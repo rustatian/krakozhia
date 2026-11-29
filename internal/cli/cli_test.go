@@ -38,6 +38,7 @@ type fakeServerState struct {
 	instructionsUnch  bool
 	learnings         []store.Learning
 	savedLearnings    []server.SaveLearningRequest
+	statusUpdates     []server.UpdateLearningStatusRequest
 	deletedLearnings  []string
 	lastLearningQuery string
 }
@@ -167,6 +168,21 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 				Status:      status,
 				SourceAgent: req.SourceAgent,
 				UpdatedAt:   time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings/status":
+			var req server.UpdateLearningStatusRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			st.statusUpdates = append(st.statusUpdates, req)
+			_ = json.NewEncoder(w).Encode(store.Learning{
+				ID:        req.ID,
+				Category:  "workflow",
+				Title:     "Updated learning",
+				Content:   "Content",
+				Status:    req.Status,
+				UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
 			})
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/learnings":
 			id := r.URL.Query().Get("id")
@@ -829,6 +845,31 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	}
 	if len(st.savedLearnings) != 2 || st.savedLearnings[1].Content != "Read content from file.\n" {
 		t.Fatalf("learnings save --file saved=%+v", st.savedLearnings)
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{"learnings", "approve", "discuss-proposals"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings approve: %v", err)
+	}
+	if len(st.statusUpdates) != 1 || st.statusUpdates[0].ID != "discuss-proposals" || st.statusUpdates[0].Status != "active" ||
+		!strings.Contains(out.String(), "approved learning discuss-proposals (active)") {
+		t.Fatalf("learnings approve out=%q updates=%+v", out.String(), st.statusUpdates)
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{"learnings", "reject", "from-file"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings reject: %v", err)
+	}
+	if len(st.statusUpdates) != 2 || st.statusUpdates[1].ID != "from-file" || st.statusUpdates[1].Status != "rejected" ||
+		!strings.Contains(out.String(), "rejected learning from-file (rejected)") {
+		t.Fatalf("learnings reject out=%q updates=%+v", out.String(), st.statusUpdates)
+	}
+
+	if err := cli.Run([]string{"learnings", "approve"}, nil, &out, &errBuf); err == nil {
+		t.Fatalf("expected usage error when approve id is missing")
+	}
+	if err := cli.Run([]string{"learnings", "reject"}, nil, &out, &errBuf); err == nil {
+		t.Fatalf("expected usage error when reject id is missing")
 	}
 
 	out.Reset()

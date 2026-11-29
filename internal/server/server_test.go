@@ -192,6 +192,12 @@ func TestBearerAuth(t *testing.T) {
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
+			name:       "learnings status POST requires bearer auth",
+			method:     http.MethodPost,
+			path:       "/api/v1/learnings/status",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
 			name:       "learnings DELETE requires bearer auth",
 			method:     http.MethodDelete,
 			path:       "/api/v1/learnings?id=test",
@@ -526,6 +532,56 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	if code != http.StatusBadRequest {
 		t.Fatalf("GET invalid status learnings = %d, want 400", code)
 	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":       "candidate-rule",
+		"category": "workflow",
+		"title":    "Candidate rule",
+		"content":  "Wait for approval before activating.",
+		"status":   "candidate",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"status":"candidate"`) {
+		t.Fatalf("POST candidate learning = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings", nil)
+	if code != http.StatusOK || strings.Contains(string(body), "candidate-rule") {
+		t.Fatalf("GET default active learnings unexpectedly included candidate = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=candidate", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), "candidate-rule") {
+		t.Fatalf("GET candidate learnings = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
+		"id":     "candidate-rule",
+		"status": "active",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"status":"active"`) {
+		t.Fatalf("POST approve learning status = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
+		"id":     "candidate-rule",
+		"status": "rejected",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"status":"rejected"`) {
+		t.Fatalf("POST reject learning status = %d (%s)", code, body)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
+		"id":     "candidate-rule",
+		"status": "bogus",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("POST invalid learning status = %d, want 400", code)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
+		"id":     "missing-rule",
+		"status": "active",
+	})
+	if code != http.StatusNotFound {
+		t.Fatalf("POST missing learning status = %d, want 404", code)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/learnings?id=candidate-rule", nil)
+	if code != http.StatusOK {
+		t.Fatalf("DELETE candidate-rule = %d, want 200", code)
+	}
 	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/learnings?id=old-rule", nil)
 	if code != http.StatusOK {
 		t.Fatalf("DELETE learning = %d, want 200", code)
@@ -549,7 +605,10 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	defer session.Close()
 
 	initRes := session.InitializeResult()
-	if initRes == nil || !strings.Contains(initRes.Instructions, "get_global_instructions") || !strings.Contains(initRes.Instructions, "get_learnings") {
+	if initRes == nil ||
+		!strings.Contains(initRes.Instructions, "get_global_instructions") ||
+		!strings.Contains(initRes.Instructions, "get_learnings") ||
+		!strings.Contains(initRes.Instructions, "immediately") {
 		t.Fatalf("MCP InitializeResult.Instructions = %+v", initRes)
 	}
 

@@ -92,6 +92,28 @@ func TestValidateLearningInput(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name: "valid learning with candidate status",
+			in: store.SaveLearningInput{
+				ID:       "auto-candidate",
+				Category: "workflow",
+				Title:    "Auto candidate",
+				Content:  "Review before activating.",
+				Status:   "candidate",
+			},
+			wantErr: false,
+		},
+		{
+			name: "valid learning with rejected status",
+			in: store.SaveLearningInput{
+				ID:       "auto-rejected",
+				Category: "workflow",
+				Title:    "Auto rejected",
+				Content:  "Dismissed candidate.",
+				Status:   "rejected",
+			},
+			wantErr: false,
+		},
+		{
 			name: "missing id rejected",
 			in: store.SaveLearningInput{
 				Category: "style",
@@ -350,5 +372,145 @@ func TestStoreGlobalInstructionsAndLearningsLifecycle(t *testing.T) {
 	}
 	if err := s.DeleteLearning(ctx, "challenge-proposals"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("second DeleteLearning err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestStoreCandidateLearningsAndStatusTransitions(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	// Secret scanner blocks candidate learning save.
+	_, _, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:       "bad-candidate",
+		Category: "workflow",
+		Title:    "Bad",
+		Content:  "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+	})
+	if secErr, ok := errors.AsType[*secrets.FindingsError](err); !ok || len(secErr.Findings) != 1 {
+		t.Fatalf("expected FindingsError for candidate secret, got %v", err)
+	}
+
+	// SaveCandidateLearning always stores status=candidate regardless of requested status.
+	c1, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:          "prefer-small-prs",
+		Category:    "Workflow",
+		Title:       "Prefer small pull requests",
+		Content:     "Split unrelated features into separate pull requests.",
+		Evidence:    "[2026-11-29 krakozhia antigravity:s1] Split into two PRs.",
+		Status:      "active",
+		SourceAgent: "antigravity",
+	})
+	if err != nil || !saved {
+		t.Fatalf("SaveCandidateLearning 1 = %+v, saved=%v, err=%v", c1, saved, err)
+	}
+	if c1.Status != "candidate" || c1.Category != "workflow" {
+		t.Fatalf("c1 = %+v, want status=candidate category=workflow", c1)
+	}
+
+	// Updating an existing candidate merges new evidence, avoids duplicate evidence, and preserves CreatedAt.
+	c1Again, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:          "prefer-small-prs",
+		Category:    "workflow",
+		Title:       "Prefer small pull requests",
+		Content:     "Keep each pull request focused on one feature.",
+		Evidence:    "[2026-11-29 krakozhia codex:s2] Separate backend and UI PRs.",
+		SourceAgent: "codex",
+	})
+	if err != nil || !saved {
+		t.Fatalf("SaveCandidateLearning merge = %+v, saved=%v, err=%v", c1Again, saved, err)
+	}
+	if c1Again.Status != "candidate" || !c1Again.CreatedAt.Equal(c1.CreatedAt) ||
+		c1Again.Evidence != "[2026-11-29 krakozhia antigravity:s1] Split into two PRs.\n[2026-11-29 krakozhia codex:s2] Separate backend and UI PRs." {
+		t.Fatalf("merged candidate = %+v", c1Again)
+	}
+
+	// Re-submitting already-recorded evidence does not duplicate it.
+	c1Dup, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:          "prefer-small-prs",
+		Category:    "workflow",
+		Title:       "Prefer small pull requests",
+		Content:     "Keep each pull request focused on one feature.",
+		Evidence:    "[2026-11-29 krakozhia codex:s2] Separate backend and UI PRs.",
+		SourceAgent: "codex",
+	})
+	if err != nil || !saved || c1Dup.Evidence != c1Again.Evidence {
+		t.Fatalf("duplicate evidence candidate = %+v, saved=%v, err=%v", c1Dup, saved, err)
+	}
+
+	// Candidate does not appear in active list or active Stats count.
+	activeRows, err := s.ListLearnings(ctx, store.LearningFilter{Status: "active"})
+	if err != nil || len(activeRows) != 0 {
+		t.Fatalf("ListLearnings active = %+v, %v; want empty", activeRows, err)
+	}
+	candRows, err := s.ListLearnings(ctx, store.LearningFilter{Status: "candidate"})
+	if err != nil || len(candRows) != 1 || candRows[0].ID != "prefer-small-prs" {
+		t.Fatalf("ListLearnings candidate = %+v, %v", candRows, err)
+	}
+	stats, err := s.Stats(ctx)
+	if err != nil || stats.Learnings != 0 {
+		t.Fatalf("Stats = %+v, %v; want Learnings=0", stats, err)
+	}
+
+	// Approve candidate -> active, then verify SaveCandidateLearning does NOT overwrite active row.
+	approved, err := s.UpdateLearningStatus(ctx, "prefer-small-prs", "active")
+	if err != nil || approved.Status != "active" || !approved.CreatedAt.Equal(c1.CreatedAt) {
+		t.Fatalf("UpdateLearningStatus active = %+v, err=%v", approved, err)
+	}
+	_, saved, err = s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:          "prefer-small-prs",
+		Category:    "style",
+		Title:       "Overwritten title",
+		Content:     "Overwritten content",
+		SourceAgent: "claude",
+	})
+	if err != nil || saved {
+		t.Fatalf("SaveCandidateLearning on active = saved:%v err:%v; want false, nil", saved, err)
+	}
+	gotActive, err := s.GetLearning(ctx, "prefer-small-prs")
+	if err != nil || gotActive.Title != "Prefer small pull requests" || gotActive.Status != "active" {
+		t.Fatalf("GetLearning active after candidate skip = %+v, %v", gotActive, err)
+	}
+
+	// Reject a second candidate and verify SaveCandidateLearning does NOT overwrite rejected row.
+	if _, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:          "noisy-rule",
+		Category:    "style",
+		Title:       "Noisy rule",
+		Content:     "One-off instruction.",
+		SourceAgent: "antigravity",
+	}); err != nil || !saved {
+		t.Fatalf("SaveCandidateLearning noisy-rule = saved:%v err:%v", saved, err)
+	}
+	rejected, err := s.UpdateLearningStatus(ctx, "noisy-rule", "rejected")
+	if err != nil || rejected.Status != "rejected" {
+		t.Fatalf("UpdateLearningStatus rejected = %+v, err=%v", rejected, err)
+	}
+	_, saved, err = s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:          "noisy-rule",
+		Category:    "style",
+		Title:       "Re-proposed noisy rule",
+		Content:     "Should stay rejected.",
+		SourceAgent: "antigravity",
+	})
+	if err != nil || saved {
+		t.Fatalf("SaveCandidateLearning on rejected = saved:%v err:%v; want false, nil", saved, err)
+	}
+	rejRows, err := s.ListLearnings(ctx, store.LearningFilter{Status: "rejected"})
+	if err != nil || len(rejRows) != 1 || rejRows[0].Title != "Noisy rule" {
+		t.Fatalf("ListLearnings rejected = %+v, %v", rejRows, err)
+	}
+
+	// Validation and missing ID errors on UpdateLearningStatus and GetLearning.
+	if _, err := s.UpdateLearningStatus(ctx, "prefer-small-prs", ""); err == nil {
+		t.Fatalf("expected error for empty status")
+	}
+	if _, err := s.UpdateLearningStatus(ctx, "prefer-small-prs", "bogus"); err == nil {
+		t.Fatalf("expected error for invalid status")
+	}
+	if _, err := s.UpdateLearningStatus(ctx, "missing-id", "active"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("UpdateLearningStatus missing err = %v, want ErrNotFound", err)
+	}
+	if _, err := s.GetLearning(ctx, "missing-id"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetLearning missing err = %v, want ErrNotFound", err)
 	}
 }

@@ -79,7 +79,7 @@ func ValidateLearningStatus(status string) error {
 	if status == "" {
 		return nil
 	}
-	if !slices.Contains([]string{"active", "promoted", "archived"}, status) {
+	if !slices.Contains([]string{"candidate", "active", "promoted", "archived", "rejected"}, status) {
 		return fmt.Errorf("invalid learning status %q", status)
 	}
 	return nil
@@ -211,6 +211,96 @@ func (s *Store) SaveLearning(ctx context.Context, in SaveLearningInput) (Learnin
 		RETURNING id, category, title, content, evidence, status, source_agent, created_at, updated_at`,
 		id, category, title, in.Content, in.Evidence, status, agent).Scan(
 		&l.ID, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+	return l, err
+}
+
+// GetLearning fetches one learning entry by ID.
+func (s *Store) GetLearning(ctx context.Context, id string) (Learning, error) {
+	var l Learning
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, category, title, content, evidence, status, source_agent, created_at, updated_at
+		FROM learnings
+		WHERE id = $1`, strings.TrimSpace(id)).Scan(
+		&l.ID, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Learning{}, ErrNotFound
+	}
+	return l, err
+}
+
+// SaveCandidateLearning inserts a new candidate learning or updates an existing candidate without overwriting curated or rejected rows.
+// It returns saved=false when a non-candidate row with the same ID already exists.
+func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput) (Learning, bool, error) {
+	in.Status = "candidate"
+	if err := ValidateLearningInput(in); err != nil {
+		return Learning{}, false, err
+	}
+	id := strings.TrimSpace(in.ID)
+	category := strings.ToLower(strings.TrimSpace(in.Category))
+	title := strings.TrimSpace(in.Title)
+	content := strings.TrimSpace(in.Content)
+	evidence := strings.TrimSpace(in.Evidence)
+	agent := strings.TrimSpace(in.SourceAgent)
+
+	if err := checkSecrets(id + "\n" + title + "\n" + content + "\n" + evidence); err != nil {
+		return Learning{}, false, err
+	}
+
+	var l Learning
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO learnings (id, category, title, content, evidence, status, source_agent)
+		VALUES ($1, $2, $3, $4, $5, 'candidate', $6)
+		ON CONFLICT (id) DO UPDATE SET
+			category = EXCLUDED.category,
+			title = EXCLUDED.title,
+			content = EXCLUDED.content,
+			evidence = CASE
+				WHEN EXCLUDED.evidence = '' THEN learnings.evidence
+				WHEN learnings.evidence = '' THEN EXCLUDED.evidence
+				WHEN position(EXCLUDED.evidence in learnings.evidence) > 0 THEN learnings.evidence
+				ELSE left(learnings.evidence || E'\n' || EXCLUDED.evidence, 2000)
+			END,
+			source_agent = EXCLUDED.source_agent,
+			updated_at = NOW()
+		WHERE learnings.status = 'candidate'
+		RETURNING id, category, title, content, evidence, status, source_agent, created_at, updated_at`,
+		id, category, title, content, evidence, agent).Scan(
+		&l.ID, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Learning{}, false, nil
+	}
+	if err != nil {
+		return Learning{}, false, err
+	}
+	return l, true, nil
+}
+
+// UpdateLearningStatus updates the lifecycle status of an existing learning entry.
+func (s *Store) UpdateLearningStatus(ctx context.Context, id, status string) (Learning, error) {
+	id = strings.TrimSpace(id)
+	status = strings.TrimSpace(status)
+	if id == "" {
+		return Learning{}, errors.New("id is required")
+	}
+	if status == "" {
+		return Learning{}, errors.New("status is required")
+	}
+	if err := ValidateLearningStatus(status); err != nil {
+		return Learning{}, err
+	}
+
+	var l Learning
+	err := s.pool.QueryRow(ctx, `
+		UPDATE learnings
+		SET status = $2,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, category, title, content, evidence, status, source_agent, created_at, updated_at`,
+		id, status).Scan(
+		&l.ID, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Learning{}, ErrNotFound
+	}
 	return l, err
 }
 

@@ -110,6 +110,7 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "POST /api/v1/instructions", s.handleSaveGlobalInstructions)
 	s.handleAuthed(mux, "GET /api/v1/learnings", s.handleListLearnings)
 	s.handleAuthed(mux, "POST /api/v1/learnings", s.handleSaveLearning)
+	s.handleAuthed(mux, "POST /api/v1/learnings/status", s.handleUpdateLearningStatus)
 	s.handleAuthed(mux, "DELETE /api/v1/learnings", s.handleDeleteLearning)
 
 	if s.webUI != nil {
@@ -460,6 +461,12 @@ type SaveLearningRequest struct {
 	SourceAgent string `json:"source_agent,omitempty"`
 }
 
+// UpdateLearningStatusRequest specifies a learning status transition payload.
+type UpdateLearningStatusRequest struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
 func (s *Server) listLearnings(ctx context.Context, category, status string, limit int) ([]store.Learning, error) {
 	st := strings.TrimSpace(status)
 	switch st {
@@ -507,6 +514,18 @@ func (s *Server) deleteLearning(ctx context.Context, id string) error {
 		return badRequestError{msg: "id is required"}
 	}
 	return s.store.DeleteLearning(ctx, id)
+}
+
+func (s *Server) updateLearningStatus(ctx context.Context, req UpdateLearningStatusRequest) (store.Learning, error) {
+	id := strings.TrimSpace(req.ID)
+	status := strings.TrimSpace(req.Status)
+	if id == "" || status == "" {
+		return store.Learning{}, badRequestError{msg: "id and status are required"}
+	}
+	if err := store.ValidateLearningStatus(status); err != nil {
+		return store.Learning{}, badRequestError{msg: err.Error()}
+	}
+	return s.store.UpdateLearningStatus(ctx, id, status)
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -795,6 +814,20 @@ func (s *Server) handleSaveLearning(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	l, err := s.saveLearning(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, l)
+}
+
+func (s *Server) handleUpdateLearningStatus(w http.ResponseWriter, r *http.Request) {
+	var req UpdateLearningStatusRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	l, err := s.updateLearningStatus(r.Context(), req)
 	if err != nil {
 		writeError(w, err)
 		return

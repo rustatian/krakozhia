@@ -570,12 +570,49 @@ func TestChatSessionStoreLifecycle(t *testing.T) {
 	if err := s.MarkChatDistilled(ctx, cs.ID, docRes.ID, cs.TranscriptHash); err != nil {
 		t.Fatalf("MarkChatDistilled: %v", err)
 	}
+	afterDistill, err := s.GetChatSession(ctx, cs.ID)
+	if err != nil || afterDistill.RawExcerpt == "" || afterDistill.DistilledHash != cs.TranscriptHash || afterDistill.DocumentID == nil || *afterDistill.DocumentID != docRes.ID {
+		t.Fatalf("after MarkChatDistilled = %+v, %v (expected raw_excerpt retained until learnings extracted)", afterDistill, err)
+	}
+	if err := s.MarkChatLearningsExtracted(ctx, cs.ID, cs.TranscriptHash); err != nil {
+		t.Fatalf("MarkChatLearningsExtracted: %v", err)
+	}
 	after, err := s.GetChatSession(ctx, cs.ID)
-	if err != nil || after.RawExcerpt != "" || after.DistilledHash != cs.TranscriptHash || after.DocumentID == nil || *after.DocumentID != docRes.ID {
-		t.Fatalf("after MarkChatDistilled = %+v, %v", after, err)
+	if err != nil || after.RawExcerpt != "" || after.DistilledHash != cs.TranscriptHash || after.LearningsHash != cs.TranscriptHash {
+		t.Fatalf("after both chat markers = %+v, %v", after, err)
 	}
 
-	// Verify a stale MarkChatDistilled does not clear a newer pending raw_excerpt.
+	// Verify reverse completion order (learnings extracted before distillation) also clears raw_excerpt once both finish.
+	queuedRev, err := s.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "codex",
+		ExternalID:  "rev-456",
+		Project:     "krakozhia",
+		Title:       "Reverse order session",
+		RawExcerpt:  "User: Keep functions short.\nAssistant: Understood.",
+	})
+	if err != nil || !queuedRev {
+		t.Fatalf("UpsertChatSession rev = %v, %v", queuedRev, err)
+	}
+	csRev, err := s.GetChatSession(ctx, "codex:rev-456")
+	if err != nil {
+		t.Fatalf("GetChatSession rev: %v", err)
+	}
+	if err := s.MarkChatLearningsExtracted(ctx, csRev.ID, csRev.TranscriptHash); err != nil {
+		t.Fatalf("MarkChatLearningsExtracted rev: %v", err)
+	}
+	afterLearnOnly, err := s.GetChatSession(ctx, csRev.ID)
+	if err != nil || afterLearnOnly.RawExcerpt == "" || afterLearnOnly.LearningsHash != csRev.TranscriptHash {
+		t.Fatalf("after learnings only = %+v, %v (expected raw_excerpt retained until distilled)", afterLearnOnly, err)
+	}
+	if err := s.MarkChatDistilled(ctx, csRev.ID, docRes.ID, csRev.TranscriptHash); err != nil {
+		t.Fatalf("MarkChatDistilled rev: %v", err)
+	}
+	afterRevBoth, err := s.GetChatSession(ctx, csRev.ID)
+	if err != nil || afterRevBoth.RawExcerpt != "" || afterRevBoth.DistilledHash != csRev.TranscriptHash {
+		t.Fatalf("after rev both = %+v, %v", afterRevBoth, err)
+	}
+
+	// Verify stale MarkChatDistilled and MarkChatLearningsExtracted do not clear a newer pending raw_excerpt or overwrite hashes.
 	if _, err := s.UpsertChatSession(ctx, store.IngestChatInput{
 		SourceAgent: "claude",
 		ExternalID:  "abc-123",
@@ -585,12 +622,22 @@ func TestChatSessionStoreLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertChatSession updated: %v", err)
 	}
+	csNew, err := s.GetChatSession(ctx, cs.ID)
+	if err != nil {
+		t.Fatalf("GetChatSession updated: %v", err)
+	}
+	if err := s.MarkChatLearningsExtracted(ctx, cs.ID, csNew.TranscriptHash); err != nil {
+		t.Fatalf("current MarkChatLearningsExtracted: %v", err)
+	}
 	if err := s.MarkChatDistilled(ctx, cs.ID, docRes.ID, cs.TranscriptHash); err != nil {
 		t.Fatalf("stale MarkChatDistilled: %v", err)
 	}
+	if err := s.MarkChatLearningsExtracted(ctx, cs.ID, cs.TranscriptHash); err != nil {
+		t.Fatalf("stale MarkChatLearningsExtracted: %v", err)
+	}
 	afterStale, err := s.GetChatSession(ctx, cs.ID)
-	if err != nil || afterStale.RawExcerpt == "" {
-		t.Fatalf("stale MarkChatDistilled wiped newer raw_excerpt: %+v, err=%v", afterStale, err)
+	if err != nil || afterStale.RawExcerpt == "" || afterStale.LearningsHash != csNew.TranscriptHash {
+		t.Fatalf("stale chat markers corrupted newer session: %+v, err=%v", afterStale, err)
 	}
 }
 
