@@ -119,11 +119,6 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// Search executes hybrid search with graceful full-text fallback for internal callers such as WebUI.
-func (s *Server) Search(ctx context.Context, req SearchRequest) (SearchResponse, error) {
-	return s.searchKnowledge(ctx, req)
-}
-
 func (s *Server) handleAuthed(mux *http.ServeMux, pattern string, fn http.HandlerFunc) {
 	mux.Handle(pattern, s.wrapRoute(pattern, s.requireAuth(fn)))
 }

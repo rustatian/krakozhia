@@ -118,12 +118,12 @@ func (s *Store) UpsertChatSession(ctx context.Context, in IngestChatInput) (bool
 		return false, err
 	}
 	if needDistill {
-		if err := enqueueJobTx(ctx, tx, "distill_chat", "chat", id); err != nil {
+		if err := enqueueJobTx(ctx, tx, "distill_chat", "chat", id, project); err != nil {
 			return false, err
 		}
 	}
 	if needLearnings {
-		if err := enqueueJobTx(ctx, tx, "extract_learnings", "chat", id); err != nil {
+		if err := enqueueJobTx(ctx, tx, "extract_learnings", "chat", id, project); err != nil {
 			return false, err
 		}
 	}

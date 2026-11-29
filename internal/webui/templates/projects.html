@@ -1,0 +1,89 @@
+{{define "projects"}}
+{{template "head" .}}
+<div class="page-header">
+  <h1>Projects</h1>
+  <input
+    class="input"
+    type="search"
+    name="q"
+    value="{{.Query}}"
+    placeholder="Filter projects..."
+    aria-label="Filter projects"
+    hx-get="/"
+    hx-trigger="input changed delay:200ms, search"
+    hx-target="#projects-list"
+    hx-swap="outerHTML"
+    hx-replace-url="true">
+</div>
+
+<div class="stats-grid">
+  <div class="stat-card">
+    <div class="stat-label">Projects</div>
+    <div class="stat-value">{{.TotalProjects}}</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Docs &amp; Chats</div>
+    <div class="stat-value">{{.Stats.Documents}}</div>
+  </div>
+  <div class="stat-card">
+    <div class="stat-label">Memory Notes</div>
+    <div class="stat-value">{{.Stats.Notes}}</div>
+  </div>
+  <a class="stat-card" href="/learnings">
+    <div class="stat-label">Active Learnings</div>
+    <div class="stat-value">{{.Stats.Learnings}}</div>
+  </a>
+  {{if .Stats.CandidateLearnings}}
+  <a class="stat-card" href="/learnings?status=candidate">
+    <div class="stat-label">Candidates</div>
+    <div class="stat-value">{{.Stats.CandidateLearnings}}</div>
+  </a>
+  {{end}}
+  <a class="stat-card" href="/jobs">
+    <div class="stat-label">Active Jobs</div>
+    <div class="stat-value">{{add (index .Stats.JobsByStatus "running") (index .Stats.JobsByStatus "pending")}}</div>
+  </a>
+</div>
+
+{{template "projects_list" .}}
+{{template "foot" .}}
+{{end}}
+
+{{define "projects_list"}}
+<div id="projects-list">
+{{if .Projects}}
+<div class="table-wrap">
+  <table>
+    <thead>
+      <tr>
+        <th>Project</th>
+        <th>Brief</th>
+        <th>Docs &amp; Chats</th>
+        <th>Notes</th>
+        <th>Jobs</th>
+        <th>Updated</th>
+      </tr>
+    </thead>
+    <tbody>
+    {{range .Projects}}
+      <tr>
+        <td><strong><a href="/projects/{{pathEscape .Project}}">{{.Project}}</a></strong></td>
+        <td>{{if .HasBrief}}<span class="badge badge-ok">brief</span>{{else}}<span class="muted">-</span>{{end}}</td>
+        <td class="num">{{.Documents}}</td>
+        <td class="num">{{.Notes}}</td>
+        <td>
+          {{if .ActiveJobs}}<a href="/projects/{{pathEscape .Project}}?tab=jobs"><span class="badge st-running"><span class="pulse"></span>{{.ActiveJobs}} active</span></a>{{end}}
+          {{if .FailedJobs}}<a href="/projects/{{pathEscape .Project}}?tab=jobs&amp;status=failed"><span class="badge st-failed">{{.FailedJobs}} failed</span></a>{{end}}
+          {{if and (eq .ActiveJobs 0) (eq .FailedJobs 0)}}<a class="muted" href="/projects/{{pathEscape .Project}}?tab=jobs">idle</a>{{end}}
+        </td>
+        <td class="num muted">{{fmtDate .LastUpdatedAt}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+<div class="empty">No matching projects.</div>
+{{end}}
+</div>
+{{end}}

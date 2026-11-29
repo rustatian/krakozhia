@@ -16,14 +16,52 @@ type fakeReader struct{}
 
 func (fakeReader) Stats(context.Context) (store.StoreStats, error) {
 	return store.StoreStats{
-		Documents:    1,
-		Chunks:       1,
-		Notes:        1,
-		Benchmarks:   1,
-		GitHubRepos:  2,
-		GitHubItems:  3,
-		Learnings:    1,
-		JobsByStatus: map[string]int64{"done": 2},
+		Documents:          2,
+		Chunks:             3,
+		Notes:              1,
+		Benchmarks:         1,
+		GitHubRepos:        2,
+		GitHubItems:        3,
+		Learnings:          1,
+		CandidateLearnings: 1,
+		JobsByStatus: map[string]int64{
+			"running": 1,
+			"pending": 1,
+			"failed":  1,
+			"done":    2,
+		},
+	}, nil
+}
+
+func (fakeReader) ListProjectSummaries(context.Context) ([]store.ProjectSummary, error) {
+	return []store.ProjectSummary{
+		{
+			Project:       "alpha",
+			Documents:     1,
+			Notes:         1,
+			ActiveJobs:    1,
+			FailedJobs:    1,
+			HasBrief:      true,
+			LastUpdatedAt: time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC),
+		},
+		{
+			Project:       "beta",
+			Documents:     1,
+			Notes:         0,
+			ActiveJobs:    0,
+			FailedJobs:    0,
+			HasBrief:      false,
+			LastUpdatedAt: time.Date(2026, 11, 28, 10, 0, 0, 0, time.UTC),
+		},
+		{
+			Project:       "gamma",
+			Documents:     0,
+			Notes:         0,
+			ActiveJobs:    1,
+			FailedJobs:    0,
+			HasBrief:      false,
+			LastUpdatedAt: time.Date(2026, 11, 29, 13, 0, 0, 0, time.UTC),
+		},
 	}, nil
 }
 
@@ -89,26 +127,33 @@ func (fakeReader) ListLearnings(_ context.Context, filter store.LearningFilter) 
 	return out, nil
 }
 
-func (fakeReader) ListProjects(context.Context) ([]string, error) {
-	return []string{"alpha", "beta"}, nil
-}
-
 func (fakeReader) ListDocuments(_ context.Context, project, docType string, _ int) ([]store.Document, error) {
-	if docType == "roadmap" {
-		return []store.Document{{
-			ID:              "rapira-rs/org-roadmap",
-			Project:         "rapira-rs",
-			Name:            "org-roadmap",
-			DocType:         "roadmap",
-			Title:           "rapira-rs Organization Roadmap",
-			Summary:         "Unified broker and stream transport plans",
+	all := []store.Document{
+		{
+			ID:              "alpha/spec",
+			Project:         "alpha",
+			Name:            "spec",
+			DocType:         "spec",
+			Title:           "Alpha <script>alert(1)</script>",
+			Summary:         "Doc summary",
+			Tags:            []string{"design"},
 			CurrentRevision: 1,
 			Revision:        1,
 			UpdatedAt:       time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
-		}}, nil
-	}
-	if project == "beta" {
-		return []store.Document{{
+		},
+		{
+			ID:              "alpha/chat-claude-1",
+			Project:         "alpha",
+			Name:            "chat-claude-1",
+			DocType:         "chat",
+			Title:           "Alpha Chat",
+			Summary:         "Chat outcome",
+			Tags:            []string{"chat"},
+			CurrentRevision: 1,
+			Revision:        1,
+			UpdatedAt:       time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+		},
+		{
 			ID:              "beta/chat-claude-1234",
 			Project:         "beta",
 			Name:            "chat-claude-1234",
@@ -118,23 +163,19 @@ func (fakeReader) ListDocuments(_ context.Context, project, docType string, _ in
 			CurrentRevision: 1,
 			Revision:        1,
 			UpdatedAt:       time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
-		}}, nil
+		},
 	}
-	if project != "" && project != "alpha" {
-		return nil, nil
+	var out []store.Document
+	for _, d := range all {
+		if project != "" && d.Project != project {
+			continue
+		}
+		if docType != "" && d.DocType != docType {
+			continue
+		}
+		out = append(out, d)
 	}
-	return []store.Document{{
-		ID:              "alpha/spec",
-		Project:         "alpha",
-		Name:            "spec",
-		DocType:         "spec",
-		Title:           "Alpha <script>alert(1)</script>",
-		Summary:         "Doc summary",
-		Tags:            []string{"design"},
-		CurrentRevision: 1,
-		Revision:        1,
-		UpdatedAt:       time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
-	}}, nil
+	return out, nil
 }
 
 func (fakeReader) GetDocument(_ context.Context, id string, _ int) (store.Document, error) {
@@ -201,10 +242,9 @@ func (fakeReader) GetNote(_ context.Context, id string) (store.Note, error) {
 }
 
 func (fakeReader) QueryBenchmarks(_ context.Context, filter store.BenchmarkFilter) ([]store.Benchmark, error) {
-	if filter.Project == "beta" {
+	if filter.Project != "" && filter.Project != "alpha" {
 		return nil, nil
 	}
-	d := -12.5
 	return []store.Benchmark{{
 		ID:          1,
 		Project:     "alpha",
@@ -212,7 +252,7 @@ func (fakeReader) QueryBenchmarks(_ context.Context, filter store.BenchmarkFilte
 		Metric:      "p95_ms",
 		Value:       42.5,
 		Unit:        "ms",
-		DeltaPct:    &d,
+		DeltaPct:    new(-12.5),
 		Status:      "kept",
 		GitCommit:   "abc1234",
 		Branch:      "main",
@@ -278,161 +318,270 @@ func (fakeReader) ListGitHubItems(_ context.Context, filter store.GitHubItemFilt
 	}}, nil
 }
 
-func (fakeReader) ListEnrichmentJobs(_ context.Context, status string, _ int) ([]store.EnrichmentJob, error) {
+func (fakeReader) ListEnrichmentJobs(_ context.Context, filter store.EnrichmentJobFilter) ([]store.EnrichmentJob, error) {
 	ts := time.Date(2026, 11, 28, 12, 30, 0, 0, time.UTC)
 	jobs := []store.EnrichmentJob{
-		{ID: 42, JobType: "refresh_brief", TargetKind: "project", TargetID: "alpha", Status: "running", Attempts: 1, CreatedAt: ts, UpdatedAt: ts},
-		{ID: 41, JobType: "enrich_doc", TargetKind: "doc", TargetID: "alpha/spec", Status: "failed", Attempts: 5, LastError: "err <script>bad()</script>", CreatedAt: ts, UpdatedAt: ts},
-	}
-	if status == "" {
-		return jobs, nil
+		{ID: 43, JobType: "extract_learnings", TargetKind: "chat", TargetID: "antigravity:s1", Project: "gamma", Status: "pending", Attempts: 0, CreatedAt: ts, UpdatedAt: ts},
+		{ID: 42, JobType: "refresh_brief", TargetKind: "project", TargetID: "alpha", Project: "alpha", Status: "running", Attempts: 1, CreatedAt: ts, UpdatedAt: ts},
+		{ID: 41, JobType: "enrich_doc", TargetKind: "doc", TargetID: "alpha/spec", Project: "alpha", Status: "failed", Attempts: 5, LastError: "err <script>bad()</script>", CreatedAt: ts, UpdatedAt: ts},
 	}
 	var out []store.EnrichmentJob
 	for _, j := range jobs {
-		if j.Status == status {
-			out = append(out, j)
+		if filter.Project != "" && j.Project != filter.Project {
+			continue
 		}
+		if filter.Status != "" && j.Status != filter.Status {
+			continue
+		}
+		out = append(out, j)
 	}
 	return out, nil
+}
+
+func (fakeReader) JobStats(_ context.Context, project string) (map[string]int64, error) {
+	switch project {
+	case "":
+		return map[string]int64{"running": 1, "pending": 1, "failed": 1, "done": 2}, nil
+	case "alpha":
+		return map[string]int64{"running": 1, "pending": 0, "failed": 1, "done": 0}, nil
+	case "gamma":
+		return map[string]int64{"running": 0, "pending": 1, "failed": 0, "done": 0}, nil
+	default:
+		return map[string]int64{"running": 0, "pending": 0, "failed": 0, "done": 0}, nil
+	}
 }
 
 func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 	t.Parallel()
 
-	ui := webui.New(fakeReader{}, func(_ context.Context, p webui.SearchParams) ([]store.SearchHit, bool, error) {
-		return []store.SearchHit{
-			{
-				Kind:       "doc",
-				ID:         "alpha/spec#0",
-				DocumentID: "alpha/spec",
-				Project:    "alpha",
-				Type:       "spec",
-				Title:      "Alpha Search Hit",
-				Snippet:    "Matched snippet for " + p.Query,
-			},
-			{
-				Kind:        "github",
-				ID:          "rapira-rs/rapira#issue:37",
-				Project:     "alpha",
-				Type:        "issue",
-				Title:       "Unified broker interface",
-				HeadingPath: "rapira-rs/rapira#37 [open]",
-				URL:         "https://github.com/rapira-rs/rapira/issues/37",
-				Snippet:     "Broker and stream architecture",
-			},
-		}, false, nil
-	})
+	ui := webui.New(fakeReader{})
 
 	cases := []struct {
-		name           string
-		method         string
-		target         string
-		wantStatus     int
-		wantContains   []string
-		wantNotContain []string
+		name             string
+		method           string
+		target           string
+		hxRequest        bool
+		hxHistoryRestore bool
+		hxTarget         string
+		wantStatus       int
+		wantCTPrefix     string
+		wantContains     []string
+		wantNotContain   []string
 	}{
 		{
-			name:       "home page lists projects docs notes and omits benchmarks",
+			name:         "static htmx bundle served from embed",
+			method:       http.MethodGet,
+			target:       "/static/htmx.min.js",
+			wantStatus:   http.StatusOK,
+			wantCTPrefix: "application/javascript",
+			wantContains: []string{"htmx"},
+		},
+		{
+			name:         "static stylesheet served from embed",
+			method:       http.MethodGet,
+			target:       "/static/style.css",
+			wantStatus:   http.StatusOK,
+			wantCTPrefix: "text/css",
+			wantContains: []string{":root"},
+		},
+		{
+			name:       "home page lists projects navigation without search",
 			method:     http.MethodGet,
 			target:     "/",
 			wantStatus: http.StatusOK,
 			wantContains: []string{
-				"krakozhia",
-				`class="projects"`,
+				`src="/static/htmx.min.js"`,
+				`href="/"`,
+				`href="/jobs"`,
+				`href="/instructions"`,
+				`href="/learnings"`,
+				`href="/projects/alpha"`,
+				`href="/projects/beta"`,
+				`href="/projects/gamma"`,
+				`href="/learnings?status=candidate"`,
+				`id="projects-list"`,
+			},
+			wantNotContain: []string{
+				`action="/search"`,
 				`href="/roadmaps"`,
 				`href="/documents"`,
 				`href="/notes"`,
-				`href="/instructions"`,
-				`href="/learnings"`,
-				`href="/jobs"`,
-				`href="/document?id=alpha%2fspec"`,
-				`href="/note?id=alpha%2fmem"`,
-				"alpha/spec",
-				"alpha/mem",
-				"3</strong> GitHub items",
-				"&lt;script&gt;alert(1)&lt;/script&gt;",
-			},
-			wantNotContain: []string{
-				"<script>alert(1)</script>",
-				"Recent Benchmarks",
 				`href="/benchmarks"`,
 			},
 		},
 		{
-			name:       "roadmaps page lists org and project roadmaps",
+			name:       "projects htmx filter swaps partial without full document shell",
 			method:     http.MethodGet,
-			target:     "/roadmaps",
+			target:     "/?q=alp",
+			hxRequest:  true,
 			wantStatus: http.StatusOK,
 			wantContains: []string{
-				"rapira-rs/org-roadmap",
-				"Unified broker and stream transport plans",
+				`id="projects-list"`,
+				`href="/projects/alpha"`,
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
+				`href="/projects/beta"`,
+				`href="/projects/gamma"`,
 			},
 		},
 		{
-			name:       "documents browse page renders documents",
-			method:     http.MethodGet,
-			target:     "/documents?project=beta",
-			wantStatus: http.StatusOK,
-			wantContains: []string{
-				"beta/chat-claude-1234",
-				"Beta Session",
-			},
-		},
-		{
-			name:       "notes browse page renders notes",
-			method:     http.MethodGet,
-			target:     "/notes?project=alpha",
-			wantStatus: http.StatusOK,
-			wantContains: []string{
-				"alpha/mem",
-				"Note sum",
-			},
-		},
-		{
-			name:       "search page renders results",
+			name:       "removed search route returns 404",
 			method:     http.MethodGet,
 			target:     "/search?q=pgvector",
-			wantStatus: http.StatusOK,
-			wantContains: []string{
-				"Alpha Search Hit",
-				"Matched snippet for pgvector",
-				"https://github.com/rapira-rs/rapira/issues/37",
-			},
+			wantStatus: http.StatusNotFound,
 		},
 		{
-			name:       "project page renders brief linked repos open tickets docs notes and benchmarks",
+			name:       "project overview renders brief linked repos and htmx tabs",
 			method:     http.MethodGet,
 			target:     "/projects/alpha",
 			wantStatus: http.StatusOK,
 			wantContains: []string{
 				"Brief text",
-				"Linked GitHub Repositories",
 				"rapira-rs/rapira",
-				"Unified broker interface",
-				"5/8",
-				"alpha/mem",
-				"Latest Benchmarks",
-				"42.5",
+				`href="/projects/alpha?tab=jobs"`,
+				`href="/projects/alpha?tab=documents"`,
+				`href="/projects/alpha?tab=notes"`,
+				`href="/projects/alpha?tab=github"`,
+				`href="/projects/alpha?tab=benchmarks"`,
 			},
 		},
 		{
-			name:       "project page hides benchmarks section when none recorded",
+			name:       "project jobs tab lists only that project jobs with htmx polling and escaped errors",
+			method:     http.MethodGet,
+			target:     "/projects/alpha?tab=jobs",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				`id="project-jobs-live"`,
+				`hx-trigger="every 3s`,
+				"refresh_brief",
+				"enrich_doc",
+				"err &lt;script&gt;bad()&lt;/script&gt;",
+			},
+			wantNotContain: []string{
+				"<script>bad()</script>",
+				"extract_learnings",
+			},
+		},
+		{
+			name:       "project jobs htmx poll returns only live jobs fragment",
+			method:     http.MethodGet,
+			target:     "/projects/alpha?tab=jobs&status=running",
+			hxRequest:  true,
+			hxTarget:   "project-jobs-live",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				`id="project-jobs-live"`,
+				"refresh_brief",
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
+				"enrich_doc",
+			},
+		},
+		{
+			name:       "project documents tab filters by doc type and escapes html",
+			method:     http.MethodGet,
+			target:     "/projects/alpha?tab=documents&type=spec",
+			hxRequest:  true,
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"alpha/spec",
+				"&lt;script&gt;alert(1)&lt;/script&gt;",
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
+				"<script>alert(1)</script>",
+				"alpha/chat-claude-1",
+			},
+		},
+		{
+			name:       "project notes tab renders notes",
+			method:     http.MethodGet,
+			target:     "/projects/alpha?tab=notes",
+			hxRequest:  true,
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"alpha/mem",
+				"Note sum",
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
+			},
+		},
+		{
+			name:             "htmx history restore returns full html page instead of partial fragment",
+			method:           http.MethodGet,
+			target:           "/jobs?status=running",
+			hxRequest:        true,
+			hxHistoryRestore: true,
+			wantStatus:       http.StatusOK,
+			wantContains: []string{
+				"<!DOCTYPE html>",
+				`id="jobs-live"`,
+				"refresh_brief",
+			},
+		},
+		{
+			name:       "project github tab renders open items with sub-issue progress",
+			method:     http.MethodGet,
+			target:     "/projects/alpha?tab=github",
+			hxRequest:  true,
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"Unified broker interface",
+				"5/8",
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
+			},
+		},
+		{
+			name:       "project benchmarks tab renders latest benchmarks",
+			method:     http.MethodGet,
+			target:     "/projects/alpha?tab=benchmarks",
+			hxRequest:  true,
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"p95_ms",
+				"42.5 ms",
+				"-12.50%",
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
+			},
+		},
+		{
+			name:       "project page hides benchmarks tab when none recorded",
 			method:     http.MethodGet,
 			target:     "/projects/beta",
 			wantStatus: http.StatusOK,
-			wantContains: []string{
-				"Beta Session",
-			},
 			wantNotContain: []string{
-				"Latest Benchmarks",
+				`tab=benchmarks`,
 			},
 		},
 		{
-			name:       "document page renders escaped markdown chunks and links",
+			name:       "project with only queued jobs resolves instead of 404",
+			method:     http.MethodGet,
+			target:     "/projects/gamma?tab=jobs",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"extract_learnings",
+			},
+		},
+		{
+			name:       "missing project returns 404",
+			method:     http.MethodGet,
+			target:     "/projects/does-not-exist",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "document page renders escaped markdown chunks and project link",
 			method:     http.MethodGet,
 			target:     "/document?id=alpha/spec",
 			wantStatus: http.StatusOK,
 			wantContains: []string{
+				`href="/projects/alpha"`,
 				"Context prefix",
 				"possible_supersedes",
 				"&lt;script&gt;xss()&lt;/script&gt;",
@@ -447,6 +596,7 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			target:     "/note?id=alpha/mem",
 			wantStatus: http.StatusOK,
 			wantContains: []string{
+				`href="/projects/alpha"`,
 				"Note sum",
 				"&lt;img src=x onerror=alert(1)&gt;",
 			},
@@ -455,32 +605,39 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			},
 		},
 		{
-			name:       "jobs page renders live queue with escaped errors and target links",
+			name:       "global jobs page uses htmx live polling and links project jobs",
 			method:     http.MethodGet,
 			target:     "/jobs",
 			wantStatus: http.StatusOK,
 			wantContains: []string{
 				`id="jobs-live"`,
+				`hx-trigger="every 3s`,
 				"refresh_brief",
-				`href="/projects/alpha"`,
+				"extract_learnings",
+				`href="/projects/alpha?tab=jobs"`,
 				`href="/document?id=alpha%2fspec"`,
 				"err &lt;script&gt;bad()&lt;/script&gt;",
 			},
 			wantNotContain: []string{
 				"<script>bad()</script>",
+				"DOMParser",
 				"%252",
 			},
 		},
 		{
-			name:       "jobs page filters by status",
+			name:       "global jobs htmx partial filters by status without page shell",
 			method:     http.MethodGet,
 			target:     "/jobs?status=running",
+			hxRequest:  true,
 			wantStatus: http.StatusOK,
 			wantContains: []string{
+				`id="jobs-live"`,
 				"refresh_brief",
 			},
 			wantNotContain: []string{
+				"<!DOCTYPE html>",
 				"enrich_doc",
+				"extract_learnings",
 			},
 		},
 		{
@@ -520,22 +677,25 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			},
 		},
 		{
-			name:       "learnings page renders candidate filter tab and rows",
+			name:       "learnings htmx candidate filter returns partial fragment",
 			method:     http.MethodGet,
 			target:     "/learnings?status=candidate",
+			hxRequest:  true,
 			wantStatus: http.StatusOK,
 			wantContains: []string{
+				`id="learnings-live"`,
 				"pending-candidate",
 				`href="/learnings?status=candidate"`,
 				`href="/learnings?status=rejected"`,
 			},
 			wantNotContain: []string{
+				"<!DOCTYPE html>",
 				"prefer-proven-answers",
 				"dismissed-rejected",
 			},
 		},
 		{
-			name:       "learnings page renders rejected filter rows",
+			name:       "learnings rejected filter shows rejected items",
 			method:     http.MethodGet,
 			target:     "/learnings?status=rejected",
 			wantStatus: http.StatusOK,
@@ -548,7 +708,7 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			},
 		},
 		{
-			name:       "learnings page filters by category without double-escaping query link",
+			name:       "learnings category filter preserves query without double escaping",
 			method:     http.MethodGet,
 			target:     "/learnings?status=all&category=discussion",
 			wantStatus: http.StatusOK,
@@ -559,26 +719,6 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			wantNotContain: []string{
 				"old-promoted",
 				"%25",
-			},
-		},
-		{
-			name:       "learnings page shows all statuses when status=all",
-			method:     http.MethodGet,
-			target:     "/learnings?status=all",
-			wantStatus: http.StatusOK,
-			wantContains: []string{
-				"prefer-proven-answers",
-				"old-promoted",
-			},
-		},
-		{
-			name:       "benchmarks page renders comparison table",
-			method:     http.MethodGet,
-			target:     "/benchmarks?project=alpha",
-			wantStatus: http.StatusOK,
-			wantContains: []string{
-				"p95_ms",
-				"-12.50%",
 			},
 		},
 		{
@@ -600,12 +740,6 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			wantStatus: http.StatusMethodNotAllowed,
 		},
 		{
-			name:       "POST instructions rejected with 405",
-			method:     http.MethodPost,
-			target:     "/instructions",
-			wantStatus: http.StatusMethodNotAllowed,
-		},
-		{
 			name:       "POST learnings rejected with 405",
 			method:     http.MethodPost,
 			target:     "/learnings",
@@ -617,10 +751,24 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			req := httptest.NewRequest(tc.method, tc.target, nil)
+			if tc.hxRequest {
+				req.Header.Set("HX-Request", "true")
+			}
+			if tc.hxHistoryRestore {
+				req.Header.Set("HX-History-Restore-Request", "true")
+			}
+			if tc.hxTarget != "" {
+				req.Header.Set("HX-Target", tc.hxTarget)
+			}
 			rec := httptest.NewRecorder()
 			ui.ServeHTTP(rec, req)
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("%s %s status = %d, want %d (body=%s)", tc.method, tc.target, rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantCTPrefix != "" {
+				if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, tc.wantCTPrefix) {
+					t.Fatalf("%s %s Content-Type = %q, want prefix %q", tc.method, tc.target, ct, tc.wantCTPrefix)
+				}
 			}
 			body := rec.Body.String()
 			for _, w := range tc.wantContains {

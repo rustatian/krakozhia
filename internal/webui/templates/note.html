@@ -1,0 +1,18 @@
+{{define "note"}}
+{{template "head" .}}
+<div class="breadcrumb"><a href="/">Projects</a> / <a href="/projects/{{pathEscape .Note.Project}}">{{.Note.Project}}</a> / {{.Note.Name}}</div>
+<div class="page-header">
+  <h1>{{.Note.Name}}</h1>
+</div>
+<div class="meta-row">
+  <span>ID: <code>{{.Note.ID}}</code></span>
+  <span class="badge badge-neutral">{{.Note.NoteType}}</span>
+  <span>Updated: {{fmtDate .Note.UpdatedAt}}</span>
+</div>
+{{if .Note.Summary}}<div class="card"><strong>Summary:</strong> {{.Note.Summary}}</div>{{end}}
+{{if .Note.Tags}}<p>{{range .Note.Tags}}<span class="tag">{{.}}</span>{{end}}</p>{{end}}
+<div class="card">
+  <pre class="prose-pre">{{.Note.Content}}</pre>
+</div>
+{{template "foot" .}}
+{{end}}

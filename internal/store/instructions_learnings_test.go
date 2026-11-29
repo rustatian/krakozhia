@@ -342,9 +342,9 @@ func TestStoreGlobalInstructionsAndLearningsLifecycle(t *testing.T) {
 	}
 
 	// Isolation: instructions and learnings must not pollute projects, search, or enrichment jobs.
-	projects, err := s.ListProjects(ctx)
+	projects, err := s.ListProjectSummaries(ctx)
 	if err != nil || len(projects) != 0 {
-		t.Fatalf("ListProjects = %v, %v; want empty", projects, err)
+		t.Fatalf("ListProjectSummaries = %v, %v; want empty", projects, err)
 	}
 	hits, err := s.SearchKnowledge(ctx, store.SearchQuery{
 		Form:  store.FormText,
@@ -354,7 +354,7 @@ func TestStoreGlobalInstructionsAndLearningsLifecycle(t *testing.T) {
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("SearchKnowledge = %+v, %v; want empty", hits, err)
 	}
-	jobs, err := s.ListEnrichmentJobs(ctx, "", 20)
+	jobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Limit: 20})
 	if err != nil || len(jobs) != 0 {
 		t.Fatalf("ListEnrichmentJobs = %+v, %v; want empty", jobs, err)
 	}
@@ -362,8 +362,8 @@ func TestStoreGlobalInstructionsAndLearningsLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stats: %v", err)
 	}
-	if stats.Learnings != 1 {
-		t.Fatalf("Stats = %+v, want Learnings=1 (active only)", stats)
+	if stats.Learnings != 1 || stats.CandidateLearnings != 0 {
+		t.Fatalf("Stats = %+v, want Learnings=1 CandidateLearnings=0", stats)
 	}
 
 	// Delete removes learning; second delete returns ErrNotFound.
@@ -447,8 +447,8 @@ func TestStoreCandidateLearningsAndStatusTransitions(t *testing.T) {
 		t.Fatalf("ListLearnings candidate = %+v, %v", candRows, err)
 	}
 	stats, err := s.Stats(ctx)
-	if err != nil || stats.Learnings != 0 {
-		t.Fatalf("Stats = %+v, %v; want Learnings=0", stats, err)
+	if err != nil || stats.Learnings != 0 || stats.CandidateLearnings != 1 {
+		t.Fatalf("Stats = %+v, %v; want Learnings=0 CandidateLearnings=1", stats, err)
 	}
 
 	// Approve candidate -> active, then verify SaveCandidateLearning does NOT overwrite active row.

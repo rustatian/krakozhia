@@ -402,9 +402,17 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 	if err != nil || len(notes) != 1 || notes[0].ID != "infra/pgvector-note" {
 		t.Fatalf("ListNotes = %+v, %v", notes, err)
 	}
-	projects, err := s.ListProjects(ctx)
-	if err != nil || !slices.Equal(projects, []string{"infra", "krakozhia"}) {
-		t.Fatalf("ListProjects = %v, %v", projects, err)
+	summaries0, err := s.ListProjectSummaries(ctx)
+	if err != nil {
+		t.Fatalf("ListProjectSummaries: %v", err)
+	}
+	var projNames []string
+	for _, ps := range summaries0 {
+		projNames = append(projNames, ps.Project)
+	}
+	slices.Sort(projNames)
+	if !slices.Equal(projNames, []string{"infra", "krakozhia"}) {
+		t.Fatalf("ListProjectSummaries names = %v", projNames)
 	}
 	links, err := s.ListRecordLinks(ctx, "note", "infra/pgvector-note")
 	if err != nil || len(links) != 1 || links[0].Relation != "supersedes" {
@@ -724,9 +732,14 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SaveDocument org-roadmap: %v", err)
 	}
-	projects, err := s.ListProjects(ctx)
-	if err != nil || slices.Contains(projects, "rapira-rs") {
-		t.Fatalf("ListProjects should exclude org-roadmap-only owners, got %v, err=%v", projects, err)
+	preSummaries, err := s.ListProjectSummaries(ctx)
+	if err != nil {
+		t.Fatalf("ListProjectSummaries: %v", err)
+	}
+	for _, ps := range preSummaries {
+		if ps.Project == "rapira-rs" {
+			t.Fatalf("ListProjectSummaries should exclude org-roadmap-only owners, got %+v", preSummaries)
+		}
 	}
 
 	// Drain existing jobs, then test concurrent follow-up enqueue while running and startup ReclaimRunningJobs.
@@ -770,22 +783,58 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 		t.Fatalf("expected reclaimed job %d, got %+v err=%v", j2.ID, j3, err)
 	}
 
-	// Verify ListEnrichmentJobs orders running -> pending -> failed -> done and supports status filter.
+	// Verify ListEnrichmentJobs orders running -> pending -> failed -> done and supports status and project filters.
 	if err := s.EnqueueJob(ctx, "enrich_doc", "doc", "krakozhia/new-design"); err != nil {
 		t.Fatalf("EnqueueJob pending: %v", err)
 	}
-	if err := s.Exec(ctx, `INSERT INTO enrichment_jobs (job_type, target_kind, target_id, status, attempts, last_error) VALUES ('enrich_note', 'note', 'krakozhia/bad', 'failed', 5, 'gpu timeout')`); err != nil {
+	if err := s.Exec(ctx, `INSERT INTO enrichment_jobs (job_type, target_kind, target_id, project, status, attempts, last_error) VALUES ('enrich_note', 'note', 'krakozhia/bad', 'krakozhia', 'failed', 5, 'gpu timeout')`); err != nil {
 		t.Fatalf("insert failed job: %v", err)
 	}
-	allJobs, err := s.ListEnrichmentJobs(ctx, "", 10)
-	if err != nil || len(allJobs) < 4 {
+	if err := s.EnqueueJob(ctx, "refresh_brief", "project", "other-proj"); err != nil {
+		t.Fatalf("EnqueueJob other-proj: %v", err)
+	}
+	allJobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Limit: 10})
+	if err != nil || len(allJobs) < 5 {
 		t.Fatalf("ListEnrichmentJobs all = %+v, err=%v", allJobs, err)
 	}
-	if allJobs[0].Status != "running" || allJobs[1].Status != "pending" || allJobs[2].Status != "failed" || allJobs[3].Status != "done" {
-		t.Fatalf("unexpected status priority order: %q, %q, %q, %q", allJobs[0].Status, allJobs[1].Status, allJobs[2].Status, allJobs[3].Status)
+	if allJobs[0].Status != "running" || allJobs[0].Project != "krakozhia" || allJobs[1].Status != "pending" || allJobs[3].Status != "failed" || allJobs[4].Status != "done" {
+		t.Fatalf("unexpected status priority order: %+v", allJobs[:5])
 	}
-	failedOnly, err := s.ListEnrichmentJobs(ctx, "failed", 10)
-	if err != nil || len(failedOnly) != 1 || failedOnly[0].LastError != "gpu timeout" {
+	failedOnly, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "failed", Limit: 10})
+	if err != nil || len(failedOnly) != 1 || failedOnly[0].LastError != "gpu timeout" || failedOnly[0].Project != "krakozhia" {
 		t.Fatalf("ListEnrichmentJobs failed = %+v, err=%v", failedOnly, err)
+	}
+	otherJobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: "other-proj", Limit: 10})
+	if err != nil || len(otherJobs) != 1 || otherJobs[0].Project != "other-proj" {
+		t.Fatalf("ListEnrichmentJobs other-proj = %+v, err=%v", otherJobs, err)
+	}
+
+	// Verify per-project JobStats and ListProjectSummaries.
+	projStats, err := s.JobStats(ctx, "krakozhia")
+	if err != nil || projStats["running"] != 1 || projStats["pending"] != 1 || projStats["failed"] != 1 {
+		t.Fatalf("JobStats krakozhia = %+v, err=%v", projStats, err)
+	}
+	otherStats, err := s.JobStats(ctx, "other-proj")
+	if err != nil || otherStats["pending"] != 1 || otherStats["running"] != 0 {
+		t.Fatalf("JobStats other-proj = %+v, err=%v", otherStats, err)
+	}
+	summaries, err := s.ListProjectSummaries(ctx)
+	if err != nil {
+		t.Fatalf("ListProjectSummaries: %v", err)
+	}
+	byProj := map[string]store.ProjectSummary{}
+	for _, ps := range summaries {
+		byProj[ps.Project] = ps
+	}
+	if _, hasOrg := byProj["rapira-rs"]; hasOrg {
+		t.Fatalf("ListProjectSummaries should exclude org-roadmap-only owner rapira-rs: %+v", summaries)
+	}
+	kSum, ok := byProj["krakozhia"]
+	if !ok || kSum.Documents != 2 || kSum.ActiveJobs != 2 || kSum.FailedJobs != 1 {
+		t.Fatalf("krakozhia summary = %+v (ok=%v)", kSum, ok)
+	}
+	oSum, ok := byProj["other-proj"]
+	if !ok || oSum.Documents != 0 || oSum.ActiveJobs != 1 {
+		t.Fatalf("other-proj summary = %+v (ok=%v)", oSum, ok)
 	}
 }

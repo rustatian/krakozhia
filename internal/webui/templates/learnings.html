@@ -1,0 +1,75 @@
+{{define "learnings"}}
+{{template "head" .}}
+<div class="page-header">
+  <h1>Learnings</h1>
+</div>
+{{template "learnings_live" .}}
+{{template "foot" .}}
+{{end}}
+
+{{define "learnings_live"}}
+<div id="learnings-live">
+  <div class="toolbar">
+    <div class="pills">
+      <a class="pill{{if eq .Status "active"}} active{{end}}"
+         href="/learnings?status=active{{if .Category}}&amp;category={{.Category}}{{end}}"
+         hx-get="/learnings?status=active{{if .Category}}&amp;category={{queryEscape .Category}}{{end}}"
+         hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Active</a>
+      <a class="pill{{if eq .Status "candidate"}} active{{end}}"
+         href="/learnings?status=candidate{{if .Category}}&amp;category={{.Category}}{{end}}"
+         hx-get="/learnings?status=candidate{{if .Category}}&amp;category={{queryEscape .Category}}{{end}}"
+         hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Candidate</a>
+      <a class="pill{{if eq .Status "promoted"}} active{{end}}"
+         href="/learnings?status=promoted{{if .Category}}&amp;category={{.Category}}{{end}}"
+         hx-get="/learnings?status=promoted{{if .Category}}&amp;category={{queryEscape .Category}}{{end}}"
+         hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Promoted</a>
+      <a class="pill{{if eq .Status "archived"}} active{{end}}"
+         href="/learnings?status=archived{{if .Category}}&amp;category={{.Category}}{{end}}"
+         hx-get="/learnings?status=archived{{if .Category}}&amp;category={{queryEscape .Category}}{{end}}"
+         hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Archived</a>
+      <a class="pill{{if eq .Status "rejected"}} active{{end}}"
+         href="/learnings?status=rejected{{if .Category}}&amp;category={{.Category}}{{end}}"
+         hx-get="/learnings?status=rejected{{if .Category}}&amp;category={{queryEscape .Category}}{{end}}"
+         hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Rejected</a>
+      <a class="pill{{if eq .Status "all"}} active{{end}}"
+         href="/learnings?status=all{{if .Category}}&amp;category={{.Category}}{{end}}"
+         hx-get="/learnings?status=all{{if .Category}}&amp;category={{queryEscape .Category}}{{end}}"
+         hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">All</a>
+    </div>
+    <form action="/learnings" method="get"
+          hx-get="/learnings"
+          hx-target="#learnings-live"
+          hx-swap="outerHTML"
+          hx-push-url="true"
+          style="display:flex;gap:0.4rem">
+      <input type="hidden" name="status" value="{{.Status}}">
+      <input class="input" type="text" name="category" value="{{.Category}}" placeholder="Category (style, workflow, ...)">
+      <button class="btn" type="submit">Filter</button>
+    </form>
+  </div>
+  {{if .Learnings}}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>ID</th><th>Category</th><th>Status</th><th>Title &amp; Content</th><th>Evidence</th><th>Updated</th></tr></thead>
+      <tbody>
+      {{range .Learnings}}
+        <tr>
+          <td class="mono">{{.ID}}</td>
+          <td><span class="badge badge-neutral">{{.Category}}</span></td>
+          <td><span class="badge st-{{.Status}}">{{.Status}}</span></td>
+          <td>
+            <div><strong>{{.Title}}</strong></div>
+            <div>{{.Content}}</div>
+          </td>
+          <td class="muted">{{.Evidence}}</td>
+          <td class="num muted">{{fmtDate .UpdatedAt}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <div class="empty">No matching learnings.</div>
+  {{end}}
+</div>
+{{end}}

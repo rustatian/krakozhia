@@ -1,0 +1,19 @@
+{{define "instructions"}}
+{{template "head" .}}
+<div class="page-header">
+  <h1>Global Instructions</h1>
+</div>
+{{if .Instructions}}
+<div class="card">
+  <div class="meta-row" style="margin-bottom:0.75rem">
+    <span class="badge badge-info">Revision: {{.Instructions.Revision}}</span>
+    {{if .Instructions.SourceAgent}}<span>Agent: <code>{{.Instructions.SourceAgent}}</code></span>{{end}}
+    <span>Updated: {{fmtDate .Instructions.CreatedAt}}</span>
+  </div>
+  <pre class="prose-pre">{{.Instructions.ContentMD}}</pre>
+</div>
+{{else}}
+<div class="empty">No global instructions uploaded yet.</div>
+{{end}}
+{{template "foot" .}}
+{{end}}

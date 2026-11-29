@@ -1,0 +1,68 @@
+{{define "jobs"}}
+{{template "head" .}}
+<div class="page-header">
+  <h1>Live Jobs</h1>
+  <button type="button" class="btn" data-live-toggle onclick="toggleLiveJobs()">Pause live</button>
+</div>
+{{template "jobs_live" .}}
+{{template "foot" .}}
+{{end}}
+
+{{define "jobs_live"}}
+<div id="jobs-live"
+     hx-get="/jobs{{if .Status}}?status={{queryEscape .Status}}{{end}}"
+     hx-trigger="every 3s[!document.hidden && !window.__jobsPaused]"
+     hx-target="#jobs-live"
+     hx-swap="outerHTML">
+  <div class="toolbar">
+    <div class="pills">
+      <a class="pill{{if eq .Status ""}} active{{end}}"
+         href="/jobs"
+         hx-get="/jobs"
+         hx-target="#jobs-live" hx-swap="outerHTML" hx-push-url="true">All</a>
+      <a class="pill{{if eq .Status "running"}} active{{end}}"
+         href="/jobs?status=running"
+         hx-get="/jobs?status=running"
+         hx-target="#jobs-live" hx-swap="outerHTML" hx-push-url="true">{{index .JobCounts "running"}} running</a>
+      <a class="pill{{if eq .Status "pending"}} active{{end}}"
+         href="/jobs?status=pending"
+         hx-get="/jobs?status=pending"
+         hx-target="#jobs-live" hx-swap="outerHTML" hx-push-url="true">{{index .JobCounts "pending"}} pending</a>
+      <a class="pill{{if eq .Status "failed"}} active{{end}}"
+         href="/jobs?status=failed"
+         hx-get="/jobs?status=failed"
+         hx-target="#jobs-live" hx-swap="outerHTML" hx-push-url="true">{{index .JobCounts "failed"}} failed</a>
+      <a class="pill{{if eq .Status "done"}} active{{end}}"
+         href="/jobs?status=done"
+         hx-get="/jobs?status=done"
+         hx-target="#jobs-live" hx-swap="outerHTML" hx-push-url="true">{{index .JobCounts "done"}} done</a>
+    </div>
+    <span class="muted num">updated {{fmtTime .RenderedAt}} UTC</span>
+  </div>
+  {{if .Jobs}}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>ID</th><th>Status</th><th>Job</th><th>Project</th><th>Target</th><th>Attempts</th><th>Updated (UTC)</th><th>Error</th></tr></thead>
+      <tbody>
+      {{range .Jobs}}
+        <tr>
+          <td class="num">{{.ID}}</td>
+          <td><span class="badge st-{{.Status}}">{{if eq .Status "running"}}<span class="pulse"></span>{{end}}{{.Status}}</span></td>
+          <td class="mono">{{.JobType}}</td>
+          <td>{{if .Project}}<a href="/projects/{{pathEscape .Project}}?tab=jobs">{{.Project}}</a>{{else}}<span class="muted">-</span>{{end}}</td>
+          <td>{{template "job_target" .}}</td>
+          <td class="num">{{.Attempts}}</td>
+          <td class="num muted">{{fmtTime .UpdatedAt}}</td>
+          <td class="muted">{{.LastError}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <div class="empty">No matching jobs.</div>
+  {{end}}
+</div>
+{{end}}
+
+{{define "job_target"}}{{if eq .TargetKind "doc"}}<a class="mono" href="/document?id={{.TargetID}}">{{.TargetID}}</a>{{else if eq .TargetKind "note"}}<a class="mono" href="/note?id={{.TargetID}}">{{.TargetID}}</a>{{else if eq .TargetKind "project"}}<a href="/projects/{{pathEscape .TargetID}}">{{.TargetID}}</a>{{else}}<code>{{.TargetKind}}:{{.TargetID}}</code>{{end}}{{end}}
