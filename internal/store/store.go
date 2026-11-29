@@ -184,12 +184,31 @@ type EnrichmentJob struct {
 	JobType    string    `json:"job_type"`
 	TargetKind string    `json:"target_kind"`
 	TargetID   string    `json:"target_id"`
+	Project    string    `json:"project"`
 	Status     string    `json:"status"`
 	Attempts   int       `json:"attempts"`
 	LastError  string    `json:"last_error"`
 	CreatedAt  time.Time `json:"created_at"`
 	RunAfter   time.Time `json:"run_after"`
 	UpdatedAt  time.Time `json:"updated_at"`
+}
+
+// EnrichmentJobFilter narrows enrichment job list queries.
+type EnrichmentJobFilter struct {
+	Project string
+	Status  string
+	Limit   int
+}
+
+// ProjectSummary holds aggregate counts for one project on the Web UI index.
+type ProjectSummary struct {
+	Project       string    `json:"project"`
+	Documents     int64     `json:"documents"`
+	Notes         int64     `json:"notes"`
+	ActiveJobs    int64     `json:"active_jobs"`
+	FailedJobs    int64     `json:"failed_jobs"`
+	HasBrief      bool      `json:"has_brief"`
+	LastUpdatedAt time.Time `json:"last_updated_at"`
 }
 
 func hashContent(s string) string {
@@ -215,17 +234,33 @@ type jobExecer interface {
 	Exec(ctx context.Context, sql string, arguments ...any) (pgconn.CommandTag, error)
 }
 
-func enqueueJobTx(ctx context.Context, tx pgx.Tx, jobType, targetKind, targetID string) error {
-	return enqueueJob(ctx, tx, jobType, targetKind, targetID)
+func enqueueJobTx(ctx context.Context, tx pgx.Tx, jobType, targetKind, targetID, project string) error {
+	return enqueueJob(ctx, tx, jobType, targetKind, targetID, project)
 }
 
-func enqueueJob(ctx context.Context, execer jobExecer, jobType, targetKind, targetID string) error {
+func enqueueJob(ctx context.Context, execer jobExecer, jobType, targetKind, targetID, project string) error {
+	project = strings.TrimSpace(project)
+	if project == "" {
+		project = inferJobProject(targetKind, targetID)
+	}
 	_, err := execer.Exec(ctx, `
-		INSERT INTO enrichment_jobs (job_type, target_kind, target_id)
-		VALUES ($1, $2, $3)
+		INSERT INTO enrichment_jobs (job_type, target_kind, target_id, project)
+		VALUES ($1, $2, $3, $4)
 		ON CONFLICT (job_type, target_kind, target_id) WHERE status = 'pending'
-		DO NOTHING`, jobType, targetKind, targetID)
+		DO NOTHING`, jobType, targetKind, targetID, project)
 	return err
+}
+
+func inferJobProject(targetKind, targetID string) string {
+	switch targetKind {
+	case "project", "org":
+		return strings.TrimSpace(targetID)
+	case "doc":
+		if before, _, ok := strings.Cut(targetID, "/"); ok {
+			return strings.TrimSpace(before)
+		}
+	}
+	return ""
 }
 
 // SaveDocument stores a document, creates a new revision when changed, replaces chunks, and queues enrichment.
@@ -326,12 +361,12 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 	}
 
 	if !in.SkipEnrichDoc {
-		if err := enqueueJobTx(ctx, tx, "enrich_doc", "doc", id); err != nil {
+		if err := enqueueJobTx(ctx, tx, "enrich_doc", "doc", id, in.Project); err != nil {
 			return SaveDocumentResult{}, err
 		}
 	}
 	if !in.SkipRefreshBrief {
-		if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", in.Project); err != nil {
+		if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", in.Project, in.Project); err != nil {
 			return SaveDocumentResult{}, err
 		}
 	}
@@ -452,10 +487,10 @@ func (s *Store) UpsertNote(ctx context.Context, in UpsertNoteInput) error {
 		in.ID, in.Project, in.NoteType, in.Name, in.Description, in.Content, hash, in.SourceAgent, optionalVector(in.Embedding), updatedAt); err != nil {
 		return err
 	}
-	if err := enqueueJobTx(ctx, tx, "enrich_note", "note", in.ID); err != nil {
+	if err := enqueueJobTx(ctx, tx, "enrich_note", "note", in.ID, in.Project); err != nil {
 		return err
 	}
-	if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", in.Project); err != nil {
+	if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", in.Project, in.Project); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -573,7 +608,7 @@ func (s *Store) RecordBenchmark(ctx context.Context, in RecordBenchmarkInput) (B
 	if err != nil {
 		return Benchmark{}, err
 	}
-	if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", in.Project); err != nil {
+	if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", in.Project, in.Project); err != nil {
 		return Benchmark{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -730,8 +765,8 @@ func (s *Store) ClaimNextJob(ctx context.Context) (*EnrichmentJob, error) {
 		SET status = 'running', attempts = e.attempts + 1, updated_at = NOW()
 		FROM next_job
 		WHERE e.id = next_job.id
-		RETURNING e.id, e.job_type, e.target_kind, e.target_id, e.status, e.attempts, e.last_error, e.created_at, e.run_after, e.updated_at`).Scan(
-		&j.ID, &j.JobType, &j.TargetKind, &j.TargetID, &j.Status, &j.Attempts, &j.LastError, &j.CreatedAt, &j.RunAfter, &j.UpdatedAt)
+		RETURNING e.id, e.job_type, e.target_kind, e.target_id, e.project, e.status, e.attempts, e.last_error, e.created_at, e.run_after, e.updated_at`).Scan(
+		&j.ID, &j.JobType, &j.TargetKind, &j.TargetID, &j.Project, &j.Status, &j.Attempts, &j.LastError, &j.CreatedAt, &j.RunAfter, &j.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -772,27 +807,36 @@ func (s *Store) FailJob(ctx context.Context, id int64, errMsg string, retryDelay
 	return err
 }
 
-// ListEnrichmentJobs returns enrichment jobs filtered by optional status, prioritizing running, pending, failed, then done.
-func (s *Store) ListEnrichmentJobs(ctx context.Context, status string, limit int) ([]EnrichmentJob, error) {
+// ListEnrichmentJobs returns enrichment jobs filtered by optional project and status, prioritizing running, pending, failed, then done.
+func (s *Store) ListEnrichmentJobs(ctx context.Context, filter EnrichmentJobFilter) ([]EnrichmentJob, error) {
+	limit := filter.Limit
 	if limit <= 0 {
 		limit = 100
 	}
-	status = strings.TrimSpace(status)
+	status := strings.TrimSpace(filter.Status)
+	project := strings.TrimSpace(filter.Project)
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, job_type, target_kind, target_id, status, attempts, last_error, created_at, run_after, updated_at
-		FROM enrichment_jobs
-		WHERE ($1 = '' OR status = $1)
+		SELECT j.id, j.job_type, j.target_kind, j.target_id, j.project, j.status, j.attempts, j.last_error, j.created_at, j.run_after, j.updated_at
+		FROM enrichment_jobs j
+		WHERE ($1 = '' OR j.status = $1)
+		  AND ($2 = '' OR j.project = $2 OR (
+				j.target_kind = 'github' AND j.target_id IN (
+					SELECT gi.id FROM github_items gi
+					JOIN project_repos pr ON pr.repo_full_name = gi.repo_full_name
+					WHERE pr.project = $2
+				)
+		      ))
 		ORDER BY
-			CASE status
+			CASE j.status
 				WHEN 'running' THEN 0
 				WHEN 'pending' THEN 1
 				WHEN 'failed' THEN 2
 				ELSE 3
 			END ASC,
-			CASE WHEN status = 'pending' THEN run_after END ASC,
-			updated_at DESC,
-			id DESC
-		LIMIT $2`, status, limit)
+			CASE WHEN j.status = 'pending' THEN j.run_after END ASC,
+			j.updated_at DESC,
+			j.id DESC
+		LIMIT $3`, status, project, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -802,13 +846,49 @@ func (s *Store) ListEnrichmentJobs(ctx context.Context, status string, limit int
 	for rows.Next() {
 		var j EnrichmentJob
 		if err := rows.Scan(
-			&j.ID, &j.JobType, &j.TargetKind, &j.TargetID, &j.Status,
+			&j.ID, &j.JobType, &j.TargetKind, &j.TargetID, &j.Project, &j.Status,
 			&j.Attempts, &j.LastError, &j.CreatedAt, &j.RunAfter, &j.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, j)
 	}
 	return out, rows.Err()
+}
+
+// JobStats returns enrichment job counts by status, globally when project is empty or scoped to one project.
+func (s *Store) JobStats(ctx context.Context, project string) (map[string]int64, error) {
+	counts := map[string]int64{
+		"pending": 0,
+		"running": 0,
+		"done":    0,
+		"failed":  0,
+	}
+	project = strings.TrimSpace(project)
+	rows, err := s.pool.Query(ctx, `
+		SELECT j.status, count(*)
+		FROM enrichment_jobs j
+		WHERE ($1 = '' OR j.project = $1 OR (
+				j.target_kind = 'github' AND j.target_id IN (
+					SELECT gi.id FROM github_items gi
+					JOIN project_repos pr ON pr.repo_full_name = gi.repo_full_name
+					WHERE pr.project = $1
+				)
+		      ))
+		GROUP BY j.status`, project)
+	if err != nil {
+		return counts, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var status string
+		var cnt int64
+		if err := rows.Scan(&status, &cnt); err != nil {
+			return counts, err
+		}
+		counts[status] = cnt
+	}
+	return counts, rows.Err()
 }
 
 // UpdateDocumentEnrichment writes derived summary and tags onto documents.
@@ -903,31 +983,6 @@ func (s *Store) ListNotes(ctx context.Context, project, noteType string, limit i
 	return out, rows.Err()
 }
 
-// ListProjects returns distinct project names sorted alphabetically, excluding org-level roadmaps.
-func (s *Store) ListProjects(ctx context.Context) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT project FROM documents WHERE name <> 'org-roadmap'
-		UNION
-		SELECT project FROM notes
-		UNION
-		SELECT project FROM benchmarks
-		ORDER BY 1 ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []string
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			return nil, err
-		}
-		out = append(out, p)
-	}
-	return out, rows.Err()
-}
-
 // ListSupersededDocs returns a map of target document ID to the newest superseding document ID.
 func (s *Store) ListSupersededDocs(ctx context.Context, docIDs []string) (map[string]string, error) {
 	out := map[string]string{}
@@ -985,16 +1040,90 @@ func (s *Store) UpdateNoteEmbedding(ctx context.Context, noteID string, emb []fl
 	return err
 }
 
+// ListProjectSummaries returns per-project record and job counts ordered by active jobs then recency.
+func (s *Store) ListProjectSummaries(ctx context.Context) ([]ProjectSummary, error) {
+	rows, err := s.pool.Query(ctx, `
+		WITH projects AS (
+			SELECT project FROM documents WHERE name <> 'org-roadmap'
+			UNION
+			SELECT project FROM notes
+			UNION
+			SELECT project FROM benchmarks
+			UNION
+			SELECT project FROM project_briefs
+			UNION
+			SELECT project FROM enrichment_jobs WHERE project <> '' AND target_kind <> 'org'
+		),
+		doc_agg AS (
+			SELECT project, count(*) AS cnt, max(updated_at) AS last_at
+			FROM documents
+			WHERE name <> 'org-roadmap'
+			GROUP BY project
+		),
+		note_agg AS (
+			SELECT project, count(*) AS cnt, max(updated_at) AS last_at
+			FROM notes
+			GROUP BY project
+		),
+		bench_agg AS (
+			SELECT project, max(recorded_at) AS last_at
+			FROM benchmarks
+			GROUP BY project
+		),
+		job_agg AS (
+			SELECT project,
+			       count(*) FILTER (WHERE status IN ('running', 'pending')) AS active_cnt,
+			       count(*) FILTER (WHERE status = 'failed') AS failed_cnt,
+			       max(updated_at) AS last_at
+			FROM enrichment_jobs
+			WHERE project <> '' AND target_kind <> 'org'
+			GROUP BY project
+		)
+		SELECT p.project,
+		       coalesce(d.cnt, 0),
+		       coalesce(n.cnt, 0),
+		       coalesce(j.active_cnt, 0),
+		       coalesce(j.failed_cnt, 0),
+		       (pb.project IS NOT NULL),
+		       coalesce(GREATEST(d.last_at, n.last_at, b.last_at, j.last_at, pb.updated_at), TO_TIMESTAMP(0))
+		FROM projects p
+		LEFT JOIN doc_agg d ON d.project = p.project
+		LEFT JOIN note_agg n ON n.project = p.project
+		LEFT JOIN bench_agg b ON b.project = p.project
+		LEFT JOIN job_agg j ON j.project = p.project
+		LEFT JOIN project_briefs pb ON pb.project = p.project
+		ORDER BY coalesce(j.active_cnt, 0) DESC,
+		         coalesce(GREATEST(d.last_at, n.last_at, b.last_at, j.last_at, pb.updated_at), TO_TIMESTAMP(0)) DESC,
+		         p.project ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []ProjectSummary
+	for rows.Next() {
+		var ps ProjectSummary
+		if err := rows.Scan(
+			&ps.Project, &ps.Documents, &ps.Notes,
+			&ps.ActiveJobs, &ps.FailedJobs, &ps.HasBrief, &ps.LastUpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ps)
+	}
+	return out, rows.Err()
+}
+
 // StoreStats reports row counts across knowledge base tables and job statuses.
 type StoreStats struct {
-	Documents    int64
-	Chunks       int64
-	Notes        int64
-	Benchmarks   int64
-	GitHubRepos  int64
-	GitHubItems  int64
-	Learnings    int64
-	JobsByStatus map[string]int64
+	Documents          int64
+	Chunks             int64
+	Notes              int64
+	Benchmarks         int64
+	GitHubRepos        int64
+	GitHubItems        int64
+	Learnings          int64
+	CandidateLearnings int64
+	JobsByStatus       map[string]int64
 }
 
 // Stats returns aggregate counts of records and enrichment jobs.
@@ -1015,29 +1144,18 @@ func (s *Store) Stats(ctx context.Context) (StoreStats, error) {
 			(SELECT count(*) FROM benchmarks),
 			(SELECT count(*) FROM github_repos WHERE NOT is_archived),
 			(SELECT count(*) FROM github_items),
-			(SELECT count(*) FROM learnings WHERE status = 'active')`).Scan(
+			(SELECT count(*) FROM learnings WHERE status = 'active'),
+			(SELECT count(*) FROM learnings WHERE status = 'candidate')`).Scan(
 		&stats.Documents, &stats.Chunks, &stats.Notes, &stats.Benchmarks,
-		&stats.GitHubRepos, &stats.GitHubItems, &stats.Learnings)
+		&stats.GitHubRepos, &stats.GitHubItems, &stats.Learnings, &stats.CandidateLearnings)
 	if err != nil {
 		return stats, err
 	}
 
-	rows, err := s.pool.Query(ctx, `
-		SELECT status, count(*)
-		FROM enrichment_jobs
-		GROUP BY status`)
+	counts, err := s.JobStats(ctx, "")
 	if err != nil {
 		return stats, err
 	}
-	defer rows.Close()
-
-	for rows.Next() {
-		var status string
-		var cnt int64
-		if err := rows.Scan(&status, &cnt); err != nil {
-			return stats, err
-		}
-		stats.JobsByStatus[status] = cnt
-	}
-	return stats, rows.Err()
+	stats.JobsByStatus = counts
+	return stats, nil
 }

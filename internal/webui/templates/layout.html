@@ -1,0 +1,44 @@
+{{define "head"}}<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}}</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/htmx.min.js" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="/"><span class="brand-dot"></span>krakozhia</a>
+    <nav>
+      <a href="/"{{if eq .Nav "projects"}} class="active"{{end}}>Projects</a>
+      <a href="/jobs"{{if eq .Nav "jobs"}} class="active"{{end}}>Jobs</a>
+      <a href="/instructions"{{if eq .Nav "instructions"}} class="active"{{end}}>Instructions</a>
+      <a href="/learnings"{{if eq .Nav "learnings"}} class="active"{{end}}>Learnings</a>
+    </nav>
+  </div>
+</header>
+<main class="container">
+{{end}}
+
+{{define "foot"}}
+</main>
+<script>
+window.__jobsPaused = false;
+function syncLiveButtons() {
+  document.querySelectorAll("[data-live-toggle]").forEach(function (btn) {
+    btn.textContent = window.__jobsPaused ? "Resume live" : "Pause live";
+    btn.classList.toggle("paused", window.__jobsPaused);
+  });
+}
+function toggleLiveJobs() {
+  window.__jobsPaused = !window.__jobsPaused;
+  syncLiveButtons();
+}
+document.addEventListener("htmx:afterSettle", syncLiveButtons);
+document.addEventListener("htmx:historyRestore", syncLiveButtons);
+</script>
+</body>
+</html>
+{{end}}

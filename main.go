@@ -128,26 +128,13 @@ func runServe() error {
 		}
 	}
 
-	// Wire read-only HTML UI using srv.Search so browser views stay consistent with API search.
-	var srv *server.Server
-	ui := webui.New(st, func(ctx context.Context, params webui.SearchParams) ([]store.SearchHit, bool, error) {
-		res, err := srv.Search(ctx, server.SearchRequest{
-			Form:       store.FormHybrid,
-			Query:      params.Query,
-			Project:    params.Project,
-			Kind:       params.Kind,
-			Limit:      20,
-			DedupeDocs: true,
-		})
-		return res.Hits, res.Degraded, err
-	})
-	srv = server.New(server.Config{
+	srv := server.New(server.Config{
 		Store:        st,
 		Inference:    inf,
 		GitHubSyncer: ghSyncer,
 		Token:        token,
 		Version:      "0.1.0",
-		WebUI:        ui,
+		WebUI:        webui.New(st),
 	})
 
 	workers := 1

@@ -23,7 +23,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
-| `/`, `/roadmaps`, `/projects/{project}`, `/instructions`, `/learnings`, `/jobs` | Read-only | HTML browser for projects, roadmaps, documents, notes, global instructions, learnings, live jobs, search, and benchmarks |
+| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings` | Read-only | HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks), live jobs, global instructions, and learnings |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 
 ## Quick Start

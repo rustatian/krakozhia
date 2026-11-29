@@ -1,0 +1,300 @@
+{{define "project"}}
+{{template "head" .}}
+<div class="breadcrumb"><a href="/">Projects</a> / {{.Project}}</div>
+<div class="page-header">
+  <h1>{{.Project}}</h1>
+  <div class="pills">
+    <span class="badge badge-neutral">{{.DocCount}} docs</span>
+    <span class="badge badge-neutral">{{.NoteCount}} notes</span>
+    {{if .ActiveJobCount}}<span class="badge st-running"><span class="pulse"></span>{{.ActiveJobCount}} active jobs</span>{{end}}
+    {{if .FailedJobCount}}<span class="badge st-failed">{{.FailedJobCount}} failed</span>{{end}}
+  </div>
+</div>
+{{template "project_shell" .}}
+{{template "foot" .}}
+{{end}}
+
+{{define "project_shell"}}
+<div id="project-shell">
+  <div class="tabs">
+    <a class="tab{{if eq .Tab "overview"}} active{{end}}"
+       href="/projects/{{pathEscape .Project}}"
+       hx-get="/projects/{{pathEscape .Project}}?tab=overview"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Overview</a>
+    <a class="tab{{if eq .Tab "jobs"}} active{{end}}"
+       href="/projects/{{pathEscape .Project}}?tab=jobs"
+       hx-get="/projects/{{pathEscape .Project}}?tab=jobs"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Jobs{{if .ActiveJobCount}} <span class="badge st-running">{{.ActiveJobCount}}</span>{{end}}</a>
+    <a class="tab{{if eq .Tab "documents"}} active{{end}}"
+       href="/projects/{{pathEscape .Project}}?tab=documents"
+       hx-get="/projects/{{pathEscape .Project}}?tab=documents"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Documents <span class="muted">({{.DocCount}})</span></a>
+    <a class="tab{{if eq .Tab "notes"}} active{{end}}"
+       href="/projects/{{pathEscape .Project}}?tab=notes"
+       hx-get="/projects/{{pathEscape .Project}}?tab=notes"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Notes <span class="muted">({{.NoteCount}})</span></a>
+    {{if or .GitHubRepos .GitHubItems}}
+    <a class="tab{{if eq .Tab "github"}} active{{end}}"
+       href="/projects/{{pathEscape .Project}}?tab=github"
+       hx-get="/projects/{{pathEscape .Project}}?tab=github"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">GitHub <span class="muted">({{len .GitHubItems}})</span></a>
+    {{end}}
+    {{if .Benchmarks}}
+    <a class="tab{{if eq .Tab "benchmarks"}} active{{end}}"
+       href="/projects/{{pathEscape .Project}}?tab=benchmarks"
+       hx-get="/projects/{{pathEscape .Project}}?tab=benchmarks"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Benchmarks <span class="muted">({{len .Benchmarks}})</span></a>
+    {{end}}
+  </div>
+
+  <div id="project-panel">
+    {{if eq .Tab "overview"}}
+      {{template "project_overview" .}}
+    {{else if eq .Tab "jobs"}}
+      {{template "project_jobs" .}}
+    {{else if eq .Tab "documents"}}
+      {{template "project_documents" .}}
+    {{else if eq .Tab "notes"}}
+      {{template "project_notes" .}}
+    {{else if eq .Tab "github"}}
+      {{template "project_github" .}}
+    {{else if eq .Tab "benchmarks"}}
+      {{template "project_benchmarks" .}}
+    {{end}}
+  </div>
+</div>
+{{end}}
+
+{{define "project_overview"}}
+{{if .Brief}}
+<div class="card">
+  <h2>Project Brief <span class="muted">(updated {{fmtDate .Brief.UpdatedAt}})</span></h2>
+  <pre class="prose-pre">{{.Brief.BriefMD}}</pre>
+</div>
+{{else}}
+<div class="card">
+  <h2>Project Brief</h2>
+  <p class="muted" style="margin:0">No project brief synthesized yet.</p>
+</div>
+{{end}}
+
+{{if .GitHubRepos}}
+<div class="card">
+  <h2>Linked GitHub Repositories</h2>
+  <ul class="repo-list">
+  {{range .GitHubRepos}}<li><code>{{.FullName}}</code>{{if .Description}} - <span class="muted">{{.Description}}</span>{{end}}</li>{{end}}
+  </ul>
+</div>
+{{end}}
+
+{{if .RecentJobs}}
+<div class="card">
+  <div class="toolbar" style="margin-bottom:0.6rem">
+    <h2 style="margin:0">Recent Jobs</h2>
+    <a href="/projects/{{pathEscape .Project}}?tab=jobs"
+       hx-get="/projects/{{pathEscape .Project}}?tab=jobs"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Open live jobs</a>
+  </div>
+  <div class="table-wrap" style="margin-bottom:0">
+    <table>
+      <thead><tr><th>ID</th><th>Status</th><th>Job</th><th>Target</th><th>Updated (UTC)</th></tr></thead>
+      <tbody>
+      {{range .RecentJobs}}
+        <tr>
+          <td class="num">{{.ID}}</td>
+          <td><span class="badge st-{{.Status}}">{{if eq .Status "running"}}<span class="pulse"></span>{{end}}{{.Status}}</span></td>
+          <td class="mono">{{.JobType}}</td>
+          <td>{{template "job_target" .}}</td>
+          <td class="num muted">{{fmtTime .UpdatedAt}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+</div>
+{{end}}
+{{end}}
+
+{{define "project_jobs"}}
+<div class="toolbar">
+  <div class="muted">Live jobs for <code>{{.Project}}</code></div>
+  <button type="button" class="btn" data-live-toggle onclick="toggleLiveJobs()">Pause live</button>
+</div>
+{{template "project_jobs_live" .}}
+{{end}}
+
+{{define "project_jobs_live"}}
+<div id="project-jobs-live"
+     hx-get="/projects/{{pathEscape .Project}}?tab=jobs{{if .JobStatus}}&amp;status={{queryEscape .JobStatus}}{{end}}"
+     hx-trigger="every 3s[!document.hidden && !window.__jobsPaused]"
+     hx-target="#project-jobs-live"
+     hx-swap="outerHTML">
+  <div class="toolbar">
+    <div class="pills">
+      <a class="pill{{if eq .JobStatus ""}} active{{end}}"
+         href="/projects/{{pathEscape .Project}}?tab=jobs"
+         hx-get="/projects/{{pathEscape .Project}}?tab=jobs"
+         hx-target="#project-jobs-live" hx-swap="outerHTML" hx-push-url="true">All</a>
+      <a class="pill{{if eq .JobStatus "running"}} active{{end}}"
+         href="/projects/{{pathEscape .Project}}?tab=jobs&amp;status=running"
+         hx-get="/projects/{{pathEscape .Project}}?tab=jobs&amp;status=running"
+         hx-target="#project-jobs-live" hx-swap="outerHTML" hx-push-url="true">{{index .JobCounts "running"}} running</a>
+      <a class="pill{{if eq .JobStatus "pending"}} active{{end}}"
+         href="/projects/{{pathEscape .Project}}?tab=jobs&amp;status=pending"
+         hx-get="/projects/{{pathEscape .Project}}?tab=jobs&amp;status=pending"
+         hx-target="#project-jobs-live" hx-swap="outerHTML" hx-push-url="true">{{index .JobCounts "pending"}} pending</a>
+      <a class="pill{{if eq .JobStatus "failed"}} active{{end}}"
+         href="/projects/{{pathEscape .Project}}?tab=jobs&amp;status=failed"
+         hx-get="/projects/{{pathEscape .Project}}?tab=jobs&amp;status=failed"
+         hx-target="#project-jobs-live" hx-swap="outerHTML" hx-push-url="true">{{index .JobCounts "failed"}} failed</a>
+      <a class="pill{{if eq .JobStatus "done"}} active{{end}}"
+         href="/projects/{{pathEscape .Project}}?tab=jobs&amp;status=done"
+         hx-get="/projects/{{pathEscape .Project}}?tab=jobs&amp;status=done"
+         hx-target="#project-jobs-live" hx-swap="outerHTML" hx-push-url="true">{{index .JobCounts "done"}} done</a>
+    </div>
+    <span class="muted num">updated {{fmtTime .RenderedAt}} UTC</span>
+  </div>
+  {{if .Jobs}}
+  <div class="table-wrap">
+    <table>
+      <thead><tr><th>ID</th><th>Status</th><th>Job</th><th>Target</th><th>Attempts</th><th>Updated (UTC)</th><th>Error</th></tr></thead>
+      <tbody>
+      {{range .Jobs}}
+        <tr>
+          <td class="num">{{.ID}}</td>
+          <td><span class="badge st-{{.Status}}">{{if eq .Status "running"}}<span class="pulse"></span>{{end}}{{.Status}}</span></td>
+          <td class="mono">{{.JobType}}</td>
+          <td>{{template "job_target" .}}</td>
+          <td class="num">{{.Attempts}}</td>
+          <td class="num muted">{{fmtTime .UpdatedAt}}</td>
+          <td class="muted">{{.LastError}}</td>
+        </tr>
+      {{end}}
+      </tbody>
+    </table>
+  </div>
+  {{else}}
+  <div class="empty">No matching jobs for {{.Project}}.</div>
+  {{end}}
+</div>
+{{end}}
+
+{{define "project_documents"}}
+<div class="toolbar">
+  <div class="pills">
+    <a class="pill{{if eq .DocType ""}} active{{end}}"
+       href="/projects/{{pathEscape .Project}}?tab=documents"
+       hx-get="/projects/{{pathEscape .Project}}?tab=documents"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">All</a>
+    {{range .DocTypes}}
+    <a class="pill{{if eq $.DocType .}} active{{end}}"
+       href="/projects/{{pathEscape $.Project}}?tab=documents&amp;type={{.}}"
+       hx-get="/projects/{{pathEscape $.Project}}?tab=documents&amp;type={{queryEscape .}}"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">{{.}}</a>
+    {{end}}
+  </div>
+</div>
+{{if .Documents}}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>ID</th><th>Type</th><th>Rev</th><th>Title</th><th>Tags</th><th>Updated</th></tr></thead>
+    <tbody>
+    {{range .Documents}}
+      <tr>
+        <td class="mono"><a href="/document?id={{.ID}}">{{.ID}}</a></td>
+        <td><span class="badge badge-neutral">{{.DocType}}</span></td>
+        <td class="num">{{.CurrentRevision}}</td>
+        <td>
+          <div>{{.Title}}</div>
+          {{if .Summary}}<div class="muted">{{.Summary}}</div>{{end}}
+        </td>
+        <td>{{range .Tags}}<span class="tag">{{.}}</span>{{end}}</td>
+        <td class="num muted">{{fmtDate .UpdatedAt}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+<div class="empty">No matching documents.</div>
+{{end}}
+{{end}}
+
+{{define "project_notes"}}
+{{if .Notes}}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>ID</th><th>Type</th><th>Description</th><th>Updated</th></tr></thead>
+    <tbody>
+    {{range .Notes}}
+      <tr>
+        <td class="mono"><a href="/note?id={{.ID}}">{{.ID}}</a></td>
+        <td><span class="badge badge-neutral">{{.NoteType}}</span></td>
+        <td class="muted">{{if .Summary}}{{.Summary}}{{else}}{{.Description}}{{end}}</td>
+        <td class="num muted">{{fmtDate .UpdatedAt}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+<div class="empty">No memory notes for {{.Project}}.</div>
+{{end}}
+{{end}}
+
+{{define "project_github"}}
+{{if .GitHubRepos}}
+<div class="card">
+  <h2>Linked Repositories</h2>
+  <ul class="repo-list">
+  {{range .GitHubRepos}}<li><code>{{.FullName}}</code>{{if .Description}} - <span class="muted">{{.Description}}</span>{{end}}</li>{{end}}
+  </ul>
+</div>
+{{end}}
+{{if .GitHubItems}}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Ref</th><th>Kind</th><th>Title</th><th>Milestone</th><th>Sub-issues</th><th>Updated</th></tr></thead>
+    <tbody>
+    {{range .GitHubItems}}
+      <tr>
+        <td class="mono">{{if .URL}}<a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.RepoFullName}}#{{.Number}}</a>{{else}}{{.RepoFullName}}#{{.Number}}{{end}}</td>
+        <td><span class="badge badge-neutral">{{.Kind}} ({{.State}})</span></td>
+        <td>{{.Title}}</td>
+        <td class="muted">{{.MilestoneTitle}}</td>
+        <td class="num muted">{{if .SubIssuesTotal}}{{.SubIssuesCompleted}}/{{.SubIssuesTotal}}{{else}}-{{end}}</td>
+        <td class="num muted">{{fmtDate .GitHubUpdatedAt}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+<div class="empty">No open GitHub items for {{.Project}}.</div>
+{{end}}
+{{end}}
+
+{{define "project_benchmarks"}}
+{{if .Benchmarks}}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Suite</th><th>Metric</th><th>Value</th><th>Delta</th><th>Status</th><th>Commit</th><th>Notes</th></tr></thead>
+    <tbody>
+    {{range .Benchmarks}}
+      <tr>
+        <td>{{.Suite}}</td>
+        <td>{{.Metric}}</td>
+        <td class="num">{{.Value}} {{.Unit}}</td>
+        <td class="num">{{fmtDelta .DeltaPct}}</td>
+        <td><span class="badge badge-neutral">{{.Status}}</span></td>
+        <td class="mono muted">{{.GitCommit}}</td>
+        <td class="muted">{{.Notes}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+<div class="empty">No benchmarks recorded for {{.Project}}.</div>
+{{end}}
+{{end}}

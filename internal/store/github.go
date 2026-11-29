@@ -403,7 +403,7 @@ func (s *Store) UpsertGitHubItem(ctx context.Context, item GitHubItem) (bool, er
 	}
 	if err == nil && prevHash == hash {
 		if !hasEmbedding {
-			if err := enqueueJobTx(ctx, tx, "embed_github_item", "github", id); err != nil {
+			if err := enqueueJobTx(ctx, tx, "embed_github_item", "github", id, project); err != nil {
 				return false, err
 			}
 		}
@@ -443,7 +443,7 @@ func (s *Store) UpsertGitHubItem(ctx context.Context, item GitHubItem) (bool, er
 		createdAt.UTC(), updatedAt.UTC()); err != nil {
 		return false, err
 	}
-	if err := enqueueJobTx(ctx, tx, "embed_github_item", "github", id); err != nil {
+	if err := enqueueJobTx(ctx, tx, "embed_github_item", "github", id, project); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -529,7 +529,7 @@ func (s *Store) ListGitHubItems(ctx context.Context, filter GitHubItemFilter) ([
 
 // EnqueueJob inserts a pending enrichment job unless an identical pending job exists.
 func (s *Store) EnqueueJob(ctx context.Context, jobType, targetKind, targetID string) error {
-	return enqueueJob(ctx, s.pool, jobType, targetKind, targetID)
+	return enqueueJob(ctx, s.pool, jobType, targetKind, targetID, "")
 }
 
 func scanGitHubRepos(rows pgx.Rows) ([]GitHubRepo, error) {

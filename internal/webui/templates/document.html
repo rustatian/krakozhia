@@ -1,0 +1,44 @@
+{{define "document"}}
+{{template "head" .}}
+<div class="breadcrumb"><a href="/">Projects</a> / <a href="/projects/{{pathEscape .Document.Project}}">{{.Document.Project}}</a> / {{.Document.Name}}</div>
+<div class="page-header">
+  <h1>{{.Document.Title}}</h1>
+</div>
+<div class="meta-row">
+  <span>ID: <code>{{.Document.ID}}</code></span>
+  <span class="badge badge-neutral">{{.Document.DocType}}</span>
+  <span>Revision: {{.Document.Revision}} / {{.Document.CurrentRevision}}</span>
+  {{if .Document.SourceAgent}}<span>Agent: <code>{{.Document.SourceAgent}}</code></span>{{end}}
+  <span>Updated: {{fmtDate .Document.UpdatedAt}}</span>
+</div>
+{{if .Document.Summary}}<div class="card"><strong>Summary:</strong> {{.Document.Summary}}</div>{{end}}
+{{if .Document.Tags}}<p>{{range .Document.Tags}}<span class="tag">{{.}}</span>{{end}}</p>{{end}}
+
+{{if .Links}}
+<div class="card">
+  <h2>Advisory Links</h2>
+  <ul class="repo-list">
+  {{range .Links}}<li><span class="badge badge-neutral">{{.Relation}}</span> <a class="mono" href="/document?id={{.SourceID}}">{{.SourceID}}</a> <span class="muted">({{.Note}})</span></li>{{end}}
+  </ul>
+</div>
+{{end}}
+
+<div class="card">
+  <h2>Content</h2>
+  <pre class="prose-pre">{{.Document.ContentMD}}</pre>
+</div>
+
+{{if .Chunks}}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>#</th><th>Heading</th><th>Context Prefix</th></tr></thead>
+    <tbody>
+    {{range .Chunks}}
+      <tr><td class="num">{{.SectionIndex}}</td><td>{{.HeadingPath}}</td><td class="muted">{{.ContextPrefix}}</td></tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+{{end}}
+{{template "foot" .}}
+{{end}}
