@@ -114,9 +114,12 @@ func TestBackoff(t *testing.T) {
 }
 
 type mockInference struct {
-	chatCalls  int
-	embedCalls int
-	failChat   bool
+	chatCalls          int
+	embedCalls         int
+	failChat           bool
+	extractPrompt      string
+	extractJSONReply   string
+	extractChatCalls   int
 }
 
 func (m *mockInference) EmbedDocument(_ context.Context, _ string) ([]float32, error) {
@@ -134,6 +137,14 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, _ int) (string
 	m.chatCalls++
 	if m.failChat {
 		return "", errors.New("gpu offline")
+	}
+	if strings.Contains(sys, "collaboration learnings") {
+		m.extractChatCalls++
+		m.extractPrompt = user
+		if m.extractJSONReply != "" {
+			return m.extractJSONReply, nil
+		}
+		return `{"learnings":[]}`, nil
 	}
 	if strings.Contains(sys, "contextual") {
 		return "This section covers storage details in Vector Design.", nil
@@ -497,6 +508,187 @@ func TestParseChatDistill(t *testing.T) {
 				t.Fatalf("ParseChatDistill() = %+v, want title=%q sum=%q tags=%v", got, tc.wantTitle, tc.wantSum, tc.wantTags)
 			}
 		})
+	}
+}
+
+func TestParseExtractedLearnings(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		raw       string
+		wantIDs   []string
+		wantCats  []string
+		wantErr   bool
+	}{
+		{
+			name:     "empty learnings array returns no candidates",
+			raw:      `{"learnings":[]}`,
+			wantIDs:  nil,
+			wantCats: nil,
+		},
+		{
+			name:     "normalizes slug category and strips think fence",
+			raw:      "<think>checking feedback</think>\n```json\n{\"learnings\":[{\"id\":\"Prefer Small/PRs!\",\"category\":\"Workflow\",\"title\":\"Prefer small pull requests\",\"content\":\"Keep one feature per pull request.\",\"evidence\":\"User asked to split PRs.\"}]}\n```",
+			wantIDs:  []string{"prefer-small-prs"},
+			wantCats: []string{"workflow"},
+		},
+		{
+			name:     "deduplicates slugs drops incomplete rows and caps at three",
+			raw:      `{"learnings":[{"id":"rule-one","category":"style","title":"One","content":"First rule."},{"id":"rule-one","category":"style","title":"Dup","content":"Duplicate slug."},{"id":"missing-body","category":"style","title":"No body","content":"  "},{"id":"rule-two","category":"discussion","title":"Two","content":"Second rule."},{"id":"rule-three","category":"engineering","title":"Three","content":"Third rule."},{"id":"rule-four","category":"workflow","title":"Four","content":"Fourth rule exceeds cap."}]}`,
+			wantIDs:  []string{"rule-one", "rule-two", "rule-three"},
+			wantCats: []string{"style", "discussion", "engineering"},
+		},
+		{
+			name:    "malformed json fails for retry",
+			raw:     `{"learnings":[{"id":"broken"`,
+			wantErr: true,
+		},
+		{
+			name:     "empty category defaults to workflow and punctuation-only id dropped",
+			raw:      `{"learnings":[{"id":"!!!","category":"style","title":"Drop me","content":"Invalid slug."},{"id":"default-cat","category":"","title":"Default category","content":"Uses workflow."}]}`,
+			wantIDs:  []string{"default-cat"},
+			wantCats: []string{"workflow"},
+		},
+		{
+			name:    "null learnings field fails for retry",
+			raw:     `{"learnings":null}`,
+			wantErr: true,
+		},
+		{
+			name:    "missing learnings field fails for retry",
+			raw:     `{"title":"wrong schema"}`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := enrich.ParseExtractedLearnings(tc.raw)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %+v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseExtractedLearnings() err = %v", err)
+			}
+			var gotIDs, gotCats []string
+			for _, item := range got {
+				gotIDs = append(gotIDs, item.ID)
+				gotCats = append(gotCats, item.Category)
+			}
+			if !slices.Equal(gotIDs, tc.wantIDs) || !slices.Equal(gotCats, tc.wantCats) {
+				t.Fatalf("got ids=%v cats=%v, want ids=%v cats=%v", gotIDs, gotCats, tc.wantIDs, tc.wantCats)
+			}
+		})
+	}
+}
+
+func TestWorkerExtractLearnings(t *testing.T) {
+	st := openEnrichTestStore(t)
+	ctx := t.Context()
+
+	if _, err := st.SaveGlobalInstructions(ctx, store.SaveGlobalInstructionsInput{
+		ContentMD:   "## Global Rules\n- Use short sentences.\n",
+		SourceAgent: "antigravity",
+	}); err != nil {
+		t.Fatalf("SaveGlobalInstructions: %v", err)
+	}
+	if _, err := st.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "existing-active",
+		Category: "discussion",
+		Title:    "Existing active rule",
+		Content:  "Verify claims from primary sources.",
+		Status:   "active",
+	}); err != nil {
+		t.Fatalf("SaveLearning active: %v", err)
+	}
+	if _, err := st.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "dismissed-rule",
+		Category: "style",
+		Title:    "Dismissed rule",
+		Content:  "Original rejected text.",
+		Status:   "rejected",
+	}); err != nil {
+		t.Fatalf("SaveLearning rejected: %v", err)
+	}
+
+	chatTime := time.Date(2026, 11, 29, 14, 0, 0, 0, time.UTC)
+	queued, err := st.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "antigravity",
+		ExternalID:  "sess-learn-1",
+		Project:     "krakozhia",
+		Title:       "Auto learnings discussion",
+		RawExcerpt:  "User: Keep AGENTS.md general and store concrete rules in the KB.\nAssistant: Understood.",
+		UpdatedAt:   &chatTime,
+	})
+	if err != nil || !queued {
+		t.Fatalf("UpsertChatSession = %v, %v", queued, err)
+	}
+
+	inf := &mockInference{
+		extractJSONReply: `{"learnings":[` +
+			`{"id":"keep-agents-general","category":"workflow","title":"Keep AGENTS.md general","content":"Store concrete rules in krakozhia instead of AGENTS.md.","evidence":"User said token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 and keep AGENTS.md general."},` +
+			`{"id":"dismissed-rule","category":"style","title":"Attempted overwrite","content":"Should not overwrite rejected entry.","evidence":"Repeated feedback."}` +
+			`]}`,
+	}
+	w := enrich.New(enrich.Config{
+		Store:        st,
+		Inference:    inf,
+		PollInterval: 10 * time.Millisecond,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	for i := range 15 {
+		worked, err := w.ProcessOnce(ctx)
+		if err != nil {
+			t.Fatalf("ProcessOnce step %d: %v", i, err)
+		}
+		if !worked {
+			break
+		}
+	}
+
+	if inf.extractChatCalls != 1 {
+		t.Fatalf("extractChatCalls = %d, want 1", inf.extractChatCalls)
+	}
+	for _, wantInPrompt := range []string{"Use short sentences.", "existing-active", "dismissed-rule", "Keep AGENTS.md general"} {
+		if !strings.Contains(inf.extractPrompt, wantInPrompt) {
+			t.Fatalf("extract prompt missing %q:\n%s", wantInPrompt, inf.extractPrompt)
+		}
+	}
+
+	cs, err := st.GetChatSession(ctx, "antigravity:sess-learn-1")
+	if err != nil || cs.RawExcerpt != "" || cs.DistilledHash != cs.TranscriptHash || cs.LearningsHash != cs.TranscriptHash {
+		t.Fatalf("chat session after drain = %+v, err=%v", cs, err)
+	}
+
+	cand, err := st.GetLearning(ctx, "keep-agents-general")
+	if err != nil {
+		t.Fatalf("GetLearning keep-agents-general: %v", err)
+	}
+	if cand.Status != "candidate" || cand.SourceAgent != "antigravity" ||
+		!strings.Contains(cand.Evidence, "[2026-11-29 krakozhia antigravity:sess-learn-1]") ||
+		!strings.Contains(cand.Evidence, "[REDACTED:github-token]") ||
+		strings.Contains(cand.Evidence, "ghp_") {
+		t.Fatalf("extracted candidate = %+v", cand)
+	}
+
+	rej, err := st.GetLearning(ctx, "dismissed-rule")
+	if err != nil || rej.Status != "rejected" || rej.Content != "Original rejected text." {
+		t.Fatalf("rejected learning was modified: %+v, err=%v", rej, err)
+	}
+
+	// Re-queuing extract_learnings for an already-extracted session makes 0 extra LLM calls.
+	if err := st.EnqueueJob(ctx, "extract_learnings", "chat", cs.ID); err != nil {
+		t.Fatalf("EnqueueJob extract_learnings repeat: %v", err)
+	}
+	worked, err := w.ProcessOnce(ctx)
+	if err != nil || !worked || inf.extractChatCalls != 1 {
+		t.Fatalf("idempotent extract_learnings = worked:%v err:%v calls:%d", worked, err, inf.extractChatCalls)
 	}
 }
 

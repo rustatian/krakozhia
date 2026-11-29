@@ -356,7 +356,7 @@ func (u *UI) handleLearnings(w http.ResponseWriter, r *http.Request) {
 	status := cmp.Or(strings.TrimSpace(q.Get("status")), "active")
 	filterStatus := status
 	switch status {
-	case "active", "promoted", "archived":
+	case "active", "candidate", "promoted", "archived", "rejected":
 	case "all":
 		filterStatus = ""
 	default:
@@ -805,8 +805,10 @@ const uiTemplates = `
 <div class="toolbar">
   <div class="stats" style="margin:0">
     <a class="stat-link" href="/learnings?status=active{{if .Category}}&amp;category={{.Category}}{{end}}"><div class="stat{{if eq .Status "active"}} active{{end}}">Active</div></a>
+    <a class="stat-link" href="/learnings?status=candidate{{if .Category}}&amp;category={{.Category}}{{end}}"><div class="stat{{if eq .Status "candidate"}} active{{end}}">Candidate</div></a>
     <a class="stat-link" href="/learnings?status=promoted{{if .Category}}&amp;category={{.Category}}{{end}}"><div class="stat{{if eq .Status "promoted"}} active{{end}}">Promoted</div></a>
     <a class="stat-link" href="/learnings?status=archived{{if .Category}}&amp;category={{.Category}}{{end}}"><div class="stat{{if eq .Status "archived"}} active{{end}}">Archived</div></a>
+    <a class="stat-link" href="/learnings?status=rejected{{if .Category}}&amp;category={{.Category}}{{end}}"><div class="stat{{if eq .Status "rejected"}} active{{end}}">Rejected</div></a>
     <a class="stat-link" href="/learnings?status=all{{if .Category}}&amp;category={{.Category}}{{end}}"><div class="stat{{if eq .Status "all"}} active{{end}}">All</div></a>
   </div>
   <form class="search" action="/learnings" method="get">

@@ -71,7 +71,7 @@ Install the Claude Code plugin from this repository to enable automatic `recall`
 | `krakozhia list [--project P] [--type T] [-k N]` | List stored documents |
 | `krakozhia brief <project>` | Print the synthesized Markdown brief for a project |
 | `krakozhia instructions <push\|pull\|get> [options]` | Upload, pull to `~/.gemini/AGENTS.md`, or print versioned global instructions |
-| `krakozhia learnings <list\|save\|delete> [options]` | List, save, or delete curated collaboration learnings |
+| `krakozhia learnings <list\|save\|approve\|reject\|delete> [options]` | List, save, approve, reject, or delete collaboration learnings |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
 | `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--dry-run]` | Redact and ingest finished chat transcripts for async GPU distillation |

@@ -297,6 +297,16 @@ func (c *Client) SaveLearning(ctx context.Context, req server.SaveLearningReques
 	return out, err
 }
 
+// UpdateLearningStatus calls POST /api/v1/learnings/status.
+func (c *Client) UpdateLearningStatus(ctx context.Context, id, status string) (store.Learning, error) {
+	var out store.Learning
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/status", server.UpdateLearningStatusRequest{
+		ID:     id,
+		Status: status,
+	}, &out)
+	return out, err
+}
+
 // DeleteLearning calls DELETE /api/v1/learnings.
 func (c *Client) DeleteLearning(ctx context.Context, id string) error {
 	q := url.Values{}

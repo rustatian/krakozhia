@@ -82,7 +82,7 @@ type mcpCompareBenchmarksInput struct {
 	Limit   int    `json:"limit,omitempty" jsonschema:"Maximum runs to compare (default 50)"`
 }
 
-const mcpServerInstructions = "At session start, call get_global_instructions if your system prompt does not include global user rules. Call get_learnings to load user collaboration preferences. Call save_learning only after the user confirms a learning or gives explicit feedback."
+const mcpServerInstructions = "At session start, call get_global_instructions if your system prompt does not include global user rules. Call get_learnings to load active user collaboration preferences. When the user corrects you or states a reusable working preference, call save_learning immediately during the turn instead of waiting for session end."
 
 type mcpGetBriefInput struct {
 	Project string `json:"project" jsonschema:"Project name"`
@@ -94,7 +94,7 @@ type mcpGetGlobalInstructionsInput struct {
 
 type mcpGetLearningsInput struct {
 	Category string `json:"category,omitempty" jsonschema:"Optional category filter (for example style, discussion, workflow, engineering, communication)"`
-	Status   string `json:"status,omitempty" jsonschema:"Status filter: active (default), promoted, archived, or all"`
+	Status   string `json:"status,omitempty" jsonschema:"Status filter: active (default), candidate, promoted, archived, rejected, or all"`
 	Limit    int    `json:"limit,omitzero" jsonschema:"Maximum entries to return (default 100)"`
 }
 
@@ -108,7 +108,7 @@ type mcpSaveLearningInput struct {
 	Title       string `json:"title" jsonschema:"Short human-readable title"`
 	Content     string `json:"content" jsonschema:"Concise description of the learning and how to apply it"`
 	Evidence    string `json:"evidence,omitempty" jsonschema:"Optional context or session source for the learning"`
-	Status      string `json:"status,omitempty" jsonschema:"Lifecycle status: active (default), promoted, or archived"`
+	Status      string `json:"status,omitempty" jsonschema:"Lifecycle status: active (default), candidate, promoted, archived, or rejected"`
 	SourceAgent string `json:"source_agent,omitempty" jsonschema:"Agent name writing the learning"`
 }
 
@@ -272,7 +272,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_learning",
-		Description: "Create or update a collaboration learning entry (for example style, discussion, or workflow preferences). Call this only after the user confirms the learning or gives explicit feedback.",
+		Description: "Create or update a collaboration learning entry (for example style, discussion, or workflow preferences). Call this immediately during the turn when the user corrects you or states a reusable preference.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSaveLearningInput) (*mcp.CallToolResult, store.Learning, error) {
 		l, err := s.saveLearning(ctx, SaveLearningRequest(in))
 		return nil, l, err

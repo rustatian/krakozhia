@@ -59,6 +59,22 @@ func (fakeReader) ListLearnings(_ context.Context, filter store.LearningFilter) 
 			Status:    "promoted",
 			UpdatedAt: time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
 		},
+		{
+			ID:        "pending-candidate",
+			Category:  "workflow",
+			Title:     "Pending candidate item",
+			Content:   "Awaiting review.",
+			Status:    "candidate",
+			UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			ID:        "dismissed-rejected",
+			Category:  "style",
+			Title:     "Dismissed rejected item",
+			Content:   "Not a durable rule.",
+			Status:    "rejected",
+			UpdatedAt: time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC),
+		},
 	}
 	var out []store.Learning
 	for _, r := range rows {
@@ -499,6 +515,36 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			wantNotContain: []string{
 				"<script>learn()</script>",
 				"old-promoted",
+				"pending-candidate",
+				"dismissed-rejected",
+			},
+		},
+		{
+			name:       "learnings page renders candidate filter tab and rows",
+			method:     http.MethodGet,
+			target:     "/learnings?status=candidate",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"pending-candidate",
+				`href="/learnings?status=candidate"`,
+				`href="/learnings?status=rejected"`,
+			},
+			wantNotContain: []string{
+				"prefer-proven-answers",
+				"dismissed-rejected",
+			},
+		},
+		{
+			name:       "learnings page renders rejected filter rows",
+			method:     http.MethodGet,
+			target:     "/learnings?status=rejected",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"dismissed-rejected",
+			},
+			wantNotContain: []string{
+				"prefer-proven-answers",
+				"pending-candidate",
 			},
 		},
 		{

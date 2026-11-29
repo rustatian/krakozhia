@@ -658,7 +658,7 @@ func runInstructions(args []string, stdout io.Writer) error {
 
 func runLearnings(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: krakozhia learnings <list|save|delete> [options]")
+		return errors.New("usage: krakozhia learnings <list|save|approve|reject|delete> [options]")
 	}
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -671,13 +671,13 @@ func runLearnings(args []string, stdout io.Writer) error {
 		fs := flag.NewFlagSet("learnings list", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		category := fs.String("category", "", "category filter")
-		status := fs.String("status", "active", "status filter: active, promoted, archived, or all")
+		status := fs.String("status", "active", "status filter: active, candidate, promoted, archived, rejected, or all")
 		limit := fs.Int("k", 100, "maximum entries")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
 		if fs.NArg() != 0 {
-			return errors.New("usage: krakozhia learnings list [--category C] [--status active|promoted|archived|all] [-k N]")
+			return errors.New("usage: krakozhia learnings list [--category C] [--status active|candidate|promoted|archived|rejected|all] [-k N]")
 		}
 		rows, err := client.ListLearnings(context.Background(), *category, *status, *limit)
 		if err != nil {
@@ -710,7 +710,7 @@ func runLearnings(args []string, stdout io.Writer) error {
 		content := fs.String("content", "", "learning content")
 		filePath := fs.String("file", "", "read learning content from file")
 		evidence := fs.String("evidence", "", "optional evidence or source")
-		status := fs.String("status", "active", "active, promoted, or archived")
+		status := fs.String("status", "active", "active, candidate, promoted, archived, or rejected")
 		agent := fs.String("agent", cfg.SourceAgent, "source agent name")
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
@@ -746,6 +746,28 @@ func runLearnings(args []string, stdout io.Writer) error {
 			return err
 		}
 		_, err = fmt.Fprintf(stdout, "saved learning %s (%s, %s)\n", l.ID, l.Category, l.Status)
+		return err
+
+	case "approve":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			return errors.New("usage: krakozhia learnings approve <id>")
+		}
+		l, err := client.UpdateLearningStatus(context.Background(), args[1], "active")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(stdout, "approved learning %s (%s)\n", l.ID, l.Status)
+		return err
+
+	case "reject":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			return errors.New("usage: krakozhia learnings reject <id>")
+		}
+		l, err := client.UpdateLearningStatus(context.Background(), args[1], "rejected")
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(stdout, "rejected learning %s (%s)\n", l.ID, l.Status)
 		return err
 
 	case "delete":
