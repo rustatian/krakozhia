@@ -106,6 +106,11 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "GET /api/v1/benchmarks", s.handleQueryBenchmarks)
 	s.handleAuthed(mux, "GET /api/v1/benchmarks/compare", s.handleCompareBenchmarks)
 	s.handleAuthed(mux, "GET /api/v1/briefs", s.handleGetBrief)
+	s.handleAuthed(mux, "GET /api/v1/instructions", s.handleGetGlobalInstructions)
+	s.handleAuthed(mux, "POST /api/v1/instructions", s.handleSaveGlobalInstructions)
+	s.handleAuthed(mux, "GET /api/v1/learnings", s.handleListLearnings)
+	s.handleAuthed(mux, "POST /api/v1/learnings", s.handleSaveLearning)
+	s.handleAuthed(mux, "DELETE /api/v1/learnings", s.handleDeleteLearning)
 
 	if s.webUI != nil {
 		mux.Handle("/", s.wrapRoute("UI", s.webUI))
@@ -423,6 +428,87 @@ func (s *Server) recordBenchmark(ctx context.Context, in store.RecordBenchmarkIn
 	return s.store.RecordBenchmark(ctx, in)
 }
 
+// SaveGlobalInstructionsRequest specifies a global instructions upload payload.
+type SaveGlobalInstructionsRequest struct {
+	ContentMD   string `json:"content_md"`
+	SourceAgent string `json:"source_agent,omitempty"`
+}
+
+func (s *Server) getGlobalInstructions(ctx context.Context, revision int) (store.GlobalInstructions, error) {
+	return s.store.GetGlobalInstructions(ctx, revision)
+}
+
+func (s *Server) saveGlobalInstructions(ctx context.Context, req SaveGlobalInstructionsRequest) (store.SaveGlobalInstructionsResult, error) {
+	in := store.SaveGlobalInstructionsInput{
+		ContentMD:   req.ContentMD,
+		SourceAgent: req.SourceAgent,
+	}
+	if err := store.ValidateGlobalInstructionsInput(in); err != nil {
+		return store.SaveGlobalInstructionsResult{}, badRequestError{msg: err.Error()}
+	}
+	return s.store.SaveGlobalInstructions(ctx, in)
+}
+
+// SaveLearningRequest specifies a learning upsert payload.
+type SaveLearningRequest struct {
+	ID          string `json:"id"`
+	Category    string `json:"category"`
+	Title       string `json:"title"`
+	Content     string `json:"content"`
+	Evidence    string `json:"evidence,omitempty"`
+	Status      string `json:"status,omitempty"`
+	SourceAgent string `json:"source_agent,omitempty"`
+}
+
+func (s *Server) listLearnings(ctx context.Context, category, status string, limit int) ([]store.Learning, error) {
+	st := strings.TrimSpace(status)
+	switch st {
+	case "":
+		st = "active"
+	case "all":
+		st = ""
+	default:
+		if err := store.ValidateLearningStatus(st); err != nil {
+			return nil, badRequestError{msg: err.Error()}
+		}
+	}
+	rows, err := s.store.ListLearnings(ctx, store.LearningFilter{
+		Category: category,
+		Status:   st,
+		Limit:    limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if rows == nil {
+		rows = []store.Learning{}
+	}
+	return rows, nil
+}
+
+func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (store.Learning, error) {
+	in := store.SaveLearningInput{
+		ID:          req.ID,
+		Category:    req.Category,
+		Title:       req.Title,
+		Content:     req.Content,
+		Evidence:    req.Evidence,
+		Status:      req.Status,
+		SourceAgent: req.SourceAgent,
+	}
+	if err := store.ValidateLearningInput(in); err != nil {
+		return store.Learning{}, badRequestError{msg: err.Error()}
+	}
+	return s.store.SaveLearning(ctx, in)
+}
+
+func (s *Server) deleteLearning(ctx context.Context, id string) error {
+	if strings.TrimSpace(id) == "" {
+		return badRequestError{msg: "id is required"}
+	}
+	return s.store.DeleteLearning(ctx, id)
+}
+
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	var req SearchRequest
 	if err := decodeJSON(r.Body, &req); err != nil {
@@ -666,6 +752,63 @@ func (s *Server) handleGetBrief(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, brief)
+}
+
+func (s *Server) handleGetGlobalInstructions(w http.ResponseWriter, r *http.Request) {
+	rev := parseIntQuery(r.URL.Query().Get("revision"), 0)
+	gi, err := s.getGlobalInstructions(r.Context(), rev)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, gi)
+}
+
+func (s *Server) handleSaveGlobalInstructions(w http.ResponseWriter, r *http.Request) {
+	var req SaveGlobalInstructionsRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	res, err := s.saveGlobalInstructions(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListLearnings(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	rows, err := s.listLearnings(r.Context(), q.Get("category"), q.Get("status"), parseIntQuery(q.Get("limit"), 100))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"learnings": rows})
+}
+
+func (s *Server) handleSaveLearning(w http.ResponseWriter, r *http.Request) {
+	var req SaveLearningRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	l, err := s.saveLearning(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, l)
+}
+
+func (s *Server) handleDeleteLearning(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if err := s.deleteLearning(r.Context(), id); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
 func decodeJSON(body io.Reader, dst any) error {

@@ -136,3 +136,15 @@ func ProjectsDir() (string, error) {
 	}
 	return filepath.Join(home, ".claude", "projects"), nil
 }
+
+// DefaultInstructionsPath returns the default local global instructions file (~/.gemini/AGENTS.md).
+func DefaultInstructionsPath() (string, error) {
+	if p := strings.TrimSpace(os.Getenv("KRAKOZHIA_INSTRUCTIONS_FILE")); p != "" {
+		return p, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".gemini", "AGENTS.md"), nil
+}

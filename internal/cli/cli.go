@@ -31,7 +31,7 @@ type localManifest struct {
 // Run dispatches a CLI command and never exits with code 2.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: krakozhia <serve|recall|search|sync|sync-chats|sync-github|save|show|list|bench|brief|eval>")
+		return errors.New("usage: krakozhia <serve|recall|search|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|eval>")
 	}
 	switch args[0] {
 	case "recall":
@@ -54,6 +54,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runBench(args[1:], stdout)
 	case "brief":
 		return runBrief(args[1:], stdout)
+	case "instructions":
+		return runInstructions(args[1:], stdout)
+	case "learnings":
+		return runLearnings(args[1:], stdout)
 	case "eval":
 		return runEval(args[1:], stdout)
 	default:
@@ -541,6 +545,269 @@ func runBrief(args []string, stdout io.Writer) error {
 	fmt.Fprint(stdout, b.BriefMD)
 	if !strings.HasSuffix(b.BriefMD, "\n") {
 		fmt.Fprintln(stdout)
+	}
+	return nil
+}
+
+func runInstructions(args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: krakozhia instructions <push|pull|get> [options]")
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	client := NewClient(cfg.URL, cfg.Token)
+
+	switch args[0] {
+	case "push":
+		fs := flag.NewFlagSet("instructions push", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		filePath := fs.String("file", "", "instructions file path (defaults to ~/.gemini/AGENTS.md)")
+		agent := fs.String("agent", cfg.SourceAgent, "source agent name")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		target := strings.TrimSpace(*filePath)
+		if target == "" && fs.NArg() == 1 {
+			target = strings.TrimSpace(fs.Arg(0))
+		} else if fs.NArg() > 1 || (target != "" && fs.NArg() > 0) {
+			return errors.New("usage: krakozhia instructions push [--file PATH] [--agent A] [FILE]")
+		}
+		if target == "" {
+			target, err = DefaultInstructionsPath()
+			if err != nil {
+				return err
+			}
+		}
+		raw, err := os.ReadFile(target)
+		if err != nil {
+			return err
+		}
+		res, err := client.SaveGlobalInstructions(context.Background(), server.SaveGlobalInstructionsRequest{
+			ContentMD:   string(raw),
+			SourceAgent: *agent,
+		})
+		if err != nil {
+			return err
+		}
+		verb := "saved"
+		if res.Unchanged {
+			verb = "unchanged"
+		}
+		_, err = fmt.Fprintf(stdout, "%s instructions rev=%d\n", verb, res.Revision)
+		return err
+
+	case "pull":
+		fs := flag.NewFlagSet("instructions pull", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		filePath := fs.String("file", "", "destination path (defaults to ~/.gemini/AGENTS.md)")
+		rev := fs.Int("revision", 0, "optional revision number (0 = latest)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		target := strings.TrimSpace(*filePath)
+		if target == "" && fs.NArg() == 1 {
+			target = strings.TrimSpace(fs.Arg(0))
+		} else if fs.NArg() > 1 || (target != "" && fs.NArg() > 0) {
+			return errors.New("usage: krakozhia instructions pull [--file PATH] [--revision N] [FILE]")
+		}
+		if target == "" {
+			target, err = DefaultInstructionsPath()
+			if err != nil {
+				return err
+			}
+		}
+		gi, err := client.GetGlobalInstructions(context.Background(), *rev)
+		if err != nil {
+			return err
+		}
+		if err := writeFileAtomicFollowSymlink(target, []byte(gi.ContentMD), 0o644); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(stdout, "pulled instructions rev=%d to %s\n", gi.Revision, target)
+		return err
+
+	case "get":
+		fs := flag.NewFlagSet("instructions get", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		rev := fs.Int("revision", 0, "optional revision number (0 = latest)")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: krakozhia instructions get [--revision N]")
+		}
+		gi, err := client.GetGlobalInstructions(context.Background(), *rev)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprint(stdout, gi.ContentMD); err != nil {
+			return err
+		}
+		if !strings.HasSuffix(gi.ContentMD, "\n") {
+			_, err = fmt.Fprintln(stdout)
+			return err
+		}
+		return nil
+
+	default:
+		return fmt.Errorf("unknown instructions subcommand %q", args[0])
+	}
+}
+
+func runLearnings(args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: krakozhia learnings <list|save|delete> [options]")
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	client := NewClient(cfg.URL, cfg.Token)
+
+	switch args[0] {
+	case "list":
+		fs := flag.NewFlagSet("learnings list", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		category := fs.String("category", "", "category filter")
+		status := fs.String("status", "active", "status filter: active, promoted, archived, or all")
+		limit := fs.Int("k", 100, "maximum entries")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: krakozhia learnings list [--category C] [--status active|promoted|archived|all] [-k N]")
+		}
+		rows, err := client.ListLearnings(context.Background(), *category, *status, *limit)
+		if err != nil {
+			return err
+		}
+		for _, l := range rows {
+			if _, err := fmt.Fprintf(stdout, "- [%s] %s (%s, %s): %s\n",
+				l.Category, l.ID, l.Status, l.UpdatedAt.UTC().Format(time.DateOnly), l.Title); err != nil {
+				return err
+			}
+			if body := strings.TrimSpace(l.Content); body != "" {
+				if _, err := fmt.Fprintf(stdout, "  %s\n", body); err != nil {
+					return err
+				}
+			}
+			if ev := strings.TrimSpace(l.Evidence); ev != "" {
+				if _, err := fmt.Fprintf(stdout, "  Evidence: %s\n", ev); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+
+	case "save":
+		fs := flag.NewFlagSet("learnings save", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		id := fs.String("id", "", "learning slug ID")
+		category := fs.String("category", "", "category (for example style, discussion, workflow, engineering)")
+		title := fs.String("title", "", "short human-readable title")
+		content := fs.String("content", "", "learning content")
+		filePath := fs.String("file", "", "read learning content from file")
+		evidence := fs.String("evidence", "", "optional evidence or source")
+		status := fs.String("status", "active", "active, promoted, or archived")
+		agent := fs.String("agent", cfg.SourceAgent, "source agent name")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: krakozhia learnings save --id ID --category CAT --title TITLE (--content TEXT | --file PATH) [--evidence TEXT] [--status S] [--agent A]")
+		}
+		if *content != "" && *filePath != "" {
+			return errors.New("specify only one of --content or --file")
+		}
+		body := *content
+		if *filePath != "" {
+			raw, err := os.ReadFile(*filePath)
+			if err != nil {
+				return err
+			}
+			body = string(raw)
+		}
+		if strings.TrimSpace(*id) == "" || strings.TrimSpace(*category) == "" ||
+			strings.TrimSpace(*title) == "" || strings.TrimSpace(body) == "" {
+			return errors.New("usage: krakozhia learnings save --id ID --category CAT --title TITLE (--content TEXT | --file PATH) [--evidence TEXT] [--status S] [--agent A]")
+		}
+		l, err := client.SaveLearning(context.Background(), server.SaveLearningRequest{
+			ID:          *id,
+			Category:    *category,
+			Title:       *title,
+			Content:     body,
+			Evidence:    *evidence,
+			Status:      *status,
+			SourceAgent: *agent,
+		})
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(stdout, "saved learning %s (%s, %s)\n", l.ID, l.Category, l.Status)
+		return err
+
+	case "delete":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			return errors.New("usage: krakozhia learnings delete <id>")
+		}
+		if err := client.DeleteLearning(context.Background(), args[1]); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(stdout, "deleted learning %s\n", args[1])
+		return err
+
+	default:
+		return fmt.Errorf("unknown learnings subcommand %q", args[0])
+	}
+}
+
+func writeFileAtomicFollowSymlink(path string, data []byte, perm os.FileMode) error {
+	target := path
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err == nil {
+			target = resolved
+		} else if errors.Is(err, os.ErrNotExist) {
+			dest, rErr := os.Readlink(path)
+			if rErr != nil {
+				return rErr
+			}
+			if !filepath.IsAbs(dest) {
+				dest = filepath.Join(filepath.Dir(path), dest)
+			}
+			target = dest
+		} else {
+			return err
+		}
+	}
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".krakozhia-inst-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
 	}
 	return nil
 }

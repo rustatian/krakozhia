@@ -18,21 +18,28 @@ import (
 )
 
 type fakeServerState struct {
-	hashes         map[string]string
-	chatHashes     map[string]string
-	ingestedChats  []server.IngestChatsRequest
-	syncedBatches  []server.SyncNotesRequest
-	searchRequests []server.SearchRequest
-	searchResponse server.SearchResponse
-	savedDocs      []server.SaveDocumentRequest
-	recordedBench  []store.RecordBenchmarkInput
-	brief          store.ProjectBrief
-	docResp        server.GetDocumentResponse
-	noteResp       store.Note
-	listDocs       []store.Document
-	benchRows      []store.Benchmark
-	ghSyncResp     githubsync.SyncSummary
-	ghSyncCalls    int
+	hashes            map[string]string
+	chatHashes        map[string]string
+	ingestedChats     []server.IngestChatsRequest
+	syncedBatches     []server.SyncNotesRequest
+	searchRequests    []server.SearchRequest
+	searchResponse    server.SearchResponse
+	savedDocs         []server.SaveDocumentRequest
+	recordedBench     []store.RecordBenchmarkInput
+	brief             store.ProjectBrief
+	docResp           server.GetDocumentResponse
+	noteResp          store.Note
+	listDocs          []store.Document
+	benchRows         []store.Benchmark
+	ghSyncResp        githubsync.SyncSummary
+	ghSyncCalls       int
+	instructions      store.GlobalInstructions
+	savedInstructions []server.SaveGlobalInstructionsRequest
+	instructionsUnch  bool
+	learnings         []store.Learning
+	savedLearnings    []server.SaveLearningRequest
+	deletedLearnings  []string
+	lastLearningQuery string
 }
 
 func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest.Server {
@@ -119,6 +126,52 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 			_ = json.NewEncoder(w).Encode(map[string]any{"benchmarks": st.benchRows})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/briefs":
 			_ = json.NewEncoder(w).Encode(st.brief)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/instructions":
+			_ = json.NewEncoder(w).Encode(st.instructions)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/instructions":
+			var req server.SaveGlobalInstructionsRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			st.savedInstructions = append(st.savedInstructions, req)
+			rev := st.instructions.Revision
+			if !st.instructionsUnch {
+				rev++
+			}
+			_ = json.NewEncoder(w).Encode(store.SaveGlobalInstructionsResult{
+				Revision:    rev,
+				ContentHash: "abc123",
+				Unchanged:   st.instructionsUnch,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/learnings":
+			st.lastLearningQuery = r.URL.RawQuery
+			_ = json.NewEncoder(w).Encode(map[string]any{"learnings": st.learnings})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings":
+			var req server.SaveLearningRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			st.savedLearnings = append(st.savedLearnings, req)
+			status := req.Status
+			if status == "" {
+				status = "active"
+			}
+			_ = json.NewEncoder(w).Encode(store.Learning{
+				ID:          req.ID,
+				Category:    strings.ToLower(req.Category),
+				Title:       req.Title,
+				Content:     req.Content,
+				Evidence:    req.Evidence,
+				Status:      status,
+				SourceAgent: req.SourceAgent,
+				UpdatedAt:   time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/learnings":
+			id := r.URL.Query().Get("id")
+			st.deletedLearnings = append(st.deletedLearnings, id)
+			_ = json.NewEncoder(w).Encode(map[string]string{"deleted": id})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -615,5 +668,174 @@ func TestSyncGitHubCommand(t *testing.T) {
 	}
 	if st.ghSyncCalls != 1 || !strings.Contains(out.String(), "owners=3 repos=110 items=240 changed=18 errors=0") {
 		t.Fatalf("unexpected sync-github output = %q (calls=%d)", out.String(), st.ghSyncCalls)
+	}
+}
+
+func TestInstructionsAndLearningsCommands(t *testing.T) {
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	st := &fakeServerState{
+		instructions: store.GlobalInstructions{
+			Revision:    3,
+			ContentMD:   "## Global Rules\n- Write short sentences.\n",
+			ContentHash: "hash-v3",
+			SourceAgent: "antigravity",
+			CreatedAt:   now,
+		},
+		learnings: []store.Learning{
+			{
+				ID:        "prefer-proven-answers",
+				Category:  "discussion",
+				Title:     "Prefer proven answers",
+				Content:   "Verify claims before answering.",
+				Status:    "active",
+				UpdatedAt: now,
+			},
+		},
+	}
+	srv := newTestAPIServer(t, "secret-tok", st)
+	defer srv.Close()
+	_, _, _ = setupTestEnv(t, srv.URL, "secret-tok")
+
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	t.Setenv("KRAKOZHIA_INSTRUCTIONS_FILE", "")
+
+	// Default instructions path resolves to ~/.gemini/AGENTS.md unless overridden by env.
+	gotDefault, err := cli.DefaultInstructionsPath()
+	wantDefault := filepath.Join(fakeHome, ".gemini", "AGENTS.md")
+	if err != nil || gotDefault != wantDefault {
+		t.Fatalf("DefaultInstructionsPath() = %q, %v; want %q", gotDefault, err, wantDefault)
+	}
+	overridePath := filepath.Join(fakeHome, "custom-agents.md")
+	t.Setenv("KRAKOZHIA_INSTRUCTIONS_FILE", overridePath)
+	gotOverride, err := cli.DefaultInstructionsPath()
+	if err != nil || gotOverride != overridePath {
+		t.Fatalf("DefaultInstructionsPath() override = %q, %v; want %q", gotOverride, err, overridePath)
+	}
+	t.Setenv("KRAKOZHIA_INSTRUCTIONS_FILE", "")
+
+	// Push default ~/.gemini/AGENTS.md.
+	if err := os.MkdirAll(filepath.Dir(wantDefault), 0o755); err != nil {
+		t.Fatalf("mkdir .gemini: %v", err)
+	}
+	if err := os.WriteFile(wantDefault, []byte("## Rules\n- Push me.\n"), 0o644); err != nil {
+		t.Fatalf("write AGENTS.md: %v", err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"instructions", "push"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("instructions push: %v", err)
+	}
+	if len(st.savedInstructions) != 1 || st.savedInstructions[0].ContentMD != "## Rules\n- Push me.\n" || !strings.Contains(out.String(), "saved instructions rev=4") {
+		t.Fatalf("push got out=%q saved=%+v", out.String(), st.savedInstructions)
+	}
+
+	// Pull updates target file through symlink without breaking symlink.
+	linkPath := filepath.Join(fakeHome, ".claude", "CLAUDE.md")
+	if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+		t.Fatalf("mkdir .claude: %v", err)
+	}
+	if err := os.Symlink(wantDefault, linkPath); err != nil {
+		t.Fatalf("symlink CLAUDE.md: %v", err)
+	}
+	out.Reset()
+	if err := cli.Run([]string{"instructions", "pull", "--file", linkPath}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("instructions pull: %v", err)
+	}
+	info, err := os.Lstat(linkPath)
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected %s to remain a symlink, got mode=%v err=%v", linkPath, info.Mode(), err)
+	}
+	pulledBytes, err := os.ReadFile(wantDefault)
+	if err != nil || string(pulledBytes) != st.instructions.ContentMD {
+		t.Fatalf("pulled content = %q, want %q", string(pulledBytes), st.instructions.ContentMD)
+	}
+
+	// Pull updates target file through dangling symlink without breaking symlink.
+	danglingTarget := filepath.Join(fakeHome, ".gemini", "dangling-target.md")
+	danglingLink := filepath.Join(fakeHome, ".codex", "AGENTS.md")
+	if err := os.MkdirAll(filepath.Dir(danglingLink), 0o755); err != nil {
+		t.Fatalf("mkdir .codex: %v", err)
+	}
+	if err := os.Symlink(danglingTarget, danglingLink); err != nil {
+		t.Fatalf("symlink dangling AGENTS.md: %v", err)
+	}
+	out.Reset()
+	if err := cli.Run([]string{"instructions", "pull", "--file", danglingLink}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("instructions pull dangling: %v", err)
+	}
+	danglingInfo, err := os.Lstat(danglingLink)
+	if err != nil || danglingInfo.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected %s to remain a symlink", danglingLink)
+	}
+	danglingBytes, err := os.ReadFile(danglingTarget)
+	if err != nil || string(danglingBytes) != st.instructions.ContentMD {
+		t.Fatalf("dangling pulled content = %q, want %q", string(danglingBytes), st.instructions.ContentMD)
+	}
+
+	// Get prints instructions markdown to stdout.
+	out.Reset()
+	if err := cli.Run([]string{"instructions", "get"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("instructions get: %v", err)
+	}
+	if out.String() != st.instructions.ContentMD {
+		t.Fatalf("instructions get = %q, want %q", out.String(), st.instructions.ContentMD)
+	}
+
+	// Learnings list includes content, save (inline and from file), rejects conflicting flags, and delete.
+	out.Reset()
+	if err := cli.Run([]string{"learnings", "list", "--category", "discussion", "--status", "all"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings list: %v", err)
+	}
+	if !strings.Contains(out.String(), "prefer-proven-answers") || !strings.Contains(out.String(), "Verify claims before answering.") ||
+		!strings.Contains(st.lastLearningQuery, "status=all") || !strings.Contains(st.lastLearningQuery, "category=discussion") {
+		t.Fatalf("learnings list out=%q query=%q", out.String(), st.lastLearningQuery)
+	}
+	if err := cli.Run([]string{
+		"learnings", "save",
+		"--id", "both", "--category", "style", "--title", "Both",
+		"--content", "inline", "--file", wantDefault,
+	}, nil, &out, &errBuf); err == nil {
+		t.Fatalf("expected error when both --content and --file are specified")
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{
+		"learnings", "save",
+		"--id", "discuss-proposals",
+		"--category", "discussion",
+		"--title", "Discuss proposals",
+		"--content", "Present trade-offs before coding.",
+		"--evidence", "User request",
+	}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings save: %v", err)
+	}
+	if len(st.savedLearnings) != 1 || st.savedLearnings[0].ID != "discuss-proposals" || !strings.Contains(out.String(), "saved learning discuss-proposals") {
+		t.Fatalf("learnings save out=%q saved=%+v", out.String(), st.savedLearnings)
+	}
+
+	contentFile := filepath.Join(t.TempDir(), "learning.md")
+	if err := os.WriteFile(contentFile, []byte("Read content from file.\n"), 0o600); err != nil {
+		t.Fatalf("write learning file: %v", err)
+	}
+	out.Reset()
+	if err := cli.Run([]string{
+		"learnings", "save",
+		"--id", "from-file",
+		"--category", "style",
+		"--title", "From file",
+		"--file", contentFile,
+	}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings save --file: %v", err)
+	}
+	if len(st.savedLearnings) != 2 || st.savedLearnings[1].Content != "Read content from file.\n" {
+		t.Fatalf("learnings save --file saved=%+v", st.savedLearnings)
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{"learnings", "delete", "discuss-proposals"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings delete: %v", err)
+	}
+	if len(st.deletedLearnings) != 1 || st.deletedLearnings[0] != "discuss-proposals" {
+		t.Fatalf("learnings delete = %v", st.deletedLearnings)
 	}
 }

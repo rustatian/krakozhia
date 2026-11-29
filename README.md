@@ -23,7 +23,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
-| `/`, `/roadmaps`, `/projects/{project}`, `/jobs` | Read-only | HTML browser for projects, roadmaps, documents, notes, live jobs, search, and benchmarks |
+| `/`, `/roadmaps`, `/projects/{project}`, `/instructions`, `/learnings`, `/jobs` | Read-only | HTML browser for projects, roadmaps, documents, notes, global instructions, learnings, live jobs, search, and benchmarks |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 
 ## Quick Start
@@ -70,6 +70,8 @@ Install the Claude Code plugin from this repository to enable automatic `recall`
 | `krakozhia show [--revision N] [--note] <id>` | Print a document, section (`<id>#<index>`), or memory note |
 | `krakozhia list [--project P] [--type T] [-k N]` | List stored documents |
 | `krakozhia brief <project>` | Print the synthesized Markdown brief for a project |
+| `krakozhia instructions <push\|pull\|get> [options]` | Upload, pull to `~/.gemini/AGENTS.md`, or print versioned global instructions |
+| `krakozhia learnings <list\|save\|delete> [options]` | List, save, or delete curated collaboration learnings |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
 | `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--dry-run]` | Redact and ingest finished chat transcripts for async GPU distillation |
