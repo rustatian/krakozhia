@@ -82,15 +82,43 @@ type mcpCompareBenchmarksInput struct {
 	Limit   int    `json:"limit,omitempty" jsonschema:"Maximum runs to compare (default 50)"`
 }
 
+const mcpServerInstructions = "At session start, call get_global_instructions if your system prompt does not include global user rules. Call get_learnings to load user collaboration preferences. Call save_learning only after the user confirms a learning or gives explicit feedback."
+
 type mcpGetBriefInput struct {
 	Project string `json:"project" jsonschema:"Project name"`
+}
+
+type mcpGetGlobalInstructionsInput struct {
+	Revision int `json:"revision,omitzero" jsonschema:"Optional revision number; 0 returns the latest revision"`
+}
+
+type mcpGetLearningsInput struct {
+	Category string `json:"category,omitempty" jsonschema:"Optional category filter (for example style, discussion, workflow, engineering, communication)"`
+	Status   string `json:"status,omitempty" jsonschema:"Status filter: active (default), promoted, archived, or all"`
+	Limit    int    `json:"limit,omitzero" jsonschema:"Maximum entries to return (default 100)"`
+}
+
+type mcpLearningsOutput struct {
+	Learnings []store.Learning `json:"learnings"`
+}
+
+type mcpSaveLearningInput struct {
+	ID          string `json:"id" jsonschema:"Unique learning slug without whitespace or slashes (for example prefer-proven-answers)"`
+	Category    string `json:"category" jsonschema:"Learning category (for example style, discussion, workflow, engineering, communication)"`
+	Title       string `json:"title" jsonschema:"Short human-readable title"`
+	Content     string `json:"content" jsonschema:"Concise description of the learning and how to apply it"`
+	Evidence    string `json:"evidence,omitempty" jsonschema:"Optional context or session source for the learning"`
+	Status      string `json:"status,omitempty" jsonschema:"Lifecycle status: active (default), promoted, or archived"`
+	SourceAgent string `json:"source_agent,omitempty" jsonschema:"Agent name writing the learning"`
 }
 
 func (s *Server) newMCPServer() *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "krakozhia",
 		Version: s.version,
-	}, nil)
+	}, &mcp.ServerOptions{
+		Instructions: mcpServerInstructions,
+	})
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search_knowledge",
@@ -221,6 +249,33 @@ func (s *Server) newMCPServer() *mcp.Server {
 		}
 		b, err := s.store.GetProjectBrief(ctx, in.Project)
 		return nil, b, err
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_global_instructions",
+		Description: "Fetch the global user instructions in Markdown. Call this at session start if your system prompt does not include global rules.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetGlobalInstructionsInput) (*mcp.CallToolResult, store.GlobalInstructions, error) {
+		gi, err := s.getGlobalInstructions(ctx, in.Revision)
+		return nil, gi, err
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_learnings",
+		Description: "Fetch curated collaboration learnings covering working style, discussion preferences, and recurring feedback. Defaults to active entries.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetLearningsInput) (*mcp.CallToolResult, mcpLearningsOutput, error) {
+		rows, err := s.listLearnings(ctx, in.Category, in.Status, in.Limit)
+		if err != nil {
+			return nil, mcpLearningsOutput{}, err
+		}
+		return nil, mcpLearningsOutput{Learnings: rows}, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "save_learning",
+		Description: "Create or update a collaboration learning entry (for example style, discussion, or workflow preferences). Call this only after the user confirms the learning or gives explicit feedback.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSaveLearningInput) (*mcp.CallToolResult, store.Learning, error) {
+		l, err := s.saveLearning(ctx, SaveLearningRequest(in))
+		return nil, l, err
 	})
 
 	return srv

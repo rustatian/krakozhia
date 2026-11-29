@@ -246,3 +246,60 @@ func (c *Client) GetBrief(ctx context.Context, project string) (store.ProjectBri
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/briefs?"+q.Encode(), nil, &out)
 	return out, err
 }
+
+// GetGlobalInstructions calls GET /api/v1/instructions.
+func (c *Client) GetGlobalInstructions(ctx context.Context, revision int) (store.GlobalInstructions, error) {
+	path := "/api/v1/instructions"
+	if revision > 0 {
+		q := url.Values{}
+		q.Set("revision", strconv.Itoa(revision))
+		path += "?" + q.Encode()
+	}
+	var out store.GlobalInstructions
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out, err
+}
+
+// SaveGlobalInstructions calls POST /api/v1/instructions.
+func (c *Client) SaveGlobalInstructions(ctx context.Context, req server.SaveGlobalInstructionsRequest) (store.SaveGlobalInstructionsResult, error) {
+	var out store.SaveGlobalInstructionsResult
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/instructions", req, &out)
+	return out, err
+}
+
+// ListLearnings calls GET /api/v1/learnings.
+func (c *Client) ListLearnings(ctx context.Context, category, status string, limit int) ([]store.Learning, error) {
+	q := url.Values{}
+	if category != "" {
+		q.Set("category", category)
+	}
+	if status != "" {
+		q.Set("status", status)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/api/v1/learnings"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var out struct {
+		Learnings []store.Learning `json:"learnings"`
+	}
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out.Learnings, err
+}
+
+// SaveLearning calls POST /api/v1/learnings.
+func (c *Client) SaveLearning(ctx context.Context, req server.SaveLearningRequest) (store.Learning, error) {
+	var out store.Learning
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings", req, &out)
+	return out, err
+}
+
+// DeleteLearning calls DELETE /api/v1/learnings.
+func (c *Client) DeleteLearning(ctx context.Context, id string) error {
+	q := url.Values{}
+	q.Set("id", id)
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/learnings?"+q.Encode(), nil, nil)
+}

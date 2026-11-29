@@ -2,6 +2,7 @@
 package webui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,8 @@ type Reader interface {
 	ListReposForProject(ctx context.Context, project string) ([]store.GitHubRepo, error)
 	ListGitHubItems(ctx context.Context, filter store.GitHubItemFilter) ([]store.GitHubItem, error)
 	ListEnrichmentJobs(ctx context.Context, status string, limit int) ([]store.EnrichmentJob, error)
+	GetGlobalInstructions(ctx context.Context, revision int) (store.GlobalInstructions, error)
+	ListLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error)
 }
 
 // SearchParams configures a UI search query.
@@ -88,6 +91,8 @@ func New(reader Reader, search SearchFunc) http.Handler {
 	u.mux.HandleFunc("GET /projects/{project}", u.handleProject)
 	u.mux.HandleFunc("GET /document", u.handleDocument)
 	u.mux.HandleFunc("GET /note", u.handleNote)
+	u.mux.HandleFunc("GET /instructions", u.handleInstructions)
+	u.mux.HandleFunc("GET /learnings", u.handleLearnings)
 	u.mux.HandleFunc("GET /jobs", u.handleJobs)
 	u.mux.HandleFunc("GET /benchmarks", u.handleBenchmarks)
 	return u
@@ -322,6 +327,59 @@ func (u *UI) handleNote(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (u *UI) handleInstructions(w http.ResponseWriter, r *http.Request) {
+	rev := 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("revision")); raw != "" {
+		rev, _ = strconv.Atoi(raw)
+	}
+	var inst *store.GlobalInstructions
+	if gi, err := u.reader.GetGlobalInstructions(r.Context(), rev); err == nil {
+		inst = &gi
+	} else if errors.Is(err, store.ErrNotFound) {
+		if rev > 0 {
+			http.NotFound(w, r)
+			return
+		}
+	} else {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	u.render(w, "instructions", map[string]any{
+		"Title":        "Global Instructions - krakozhia",
+		"Instructions": inst,
+	})
+}
+
+func (u *UI) handleLearnings(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	category := strings.TrimSpace(q.Get("category"))
+	status := cmp.Or(strings.TrimSpace(q.Get("status")), "active")
+	filterStatus := status
+	switch status {
+	case "active", "promoted", "archived":
+	case "all":
+		filterStatus = ""
+	default:
+		status = "active"
+		filterStatus = "active"
+	}
+	rows, err := u.reader.ListLearnings(r.Context(), store.LearningFilter{
+		Category: category,
+		Status:   filterStatus,
+		Limit:    200,
+	})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	u.render(w, "learnings", map[string]any{
+		"Title":     "Learnings - krakozhia",
+		"Category":  category,
+		"Status":    status,
+		"Learnings": rows,
+	})
+}
+
 func (u *UI) handleJobs(w http.ResponseWriter, r *http.Request) {
 	status := strings.TrimSpace(r.URL.Query().Get("status"))
 	switch status {
@@ -421,6 +479,8 @@ const uiTemplates = `
     <a href="/roadmaps">Roadmaps</a>
     <a href="/documents">Documents</a>
     <a href="/notes">Notes</a>
+    <a href="/instructions">Instructions</a>
+    <a href="/learnings">Learnings</a>
     <a href="/jobs">Jobs</a>
   </nav>
   <form class="search" action="/search" method="get">
@@ -437,6 +497,7 @@ const uiTemplates = `
   <div class="stat"><strong>{{len .Projects}}</strong> projects</div>
   <div class="stat"><strong>{{.Stats.Documents}}</strong> documents &amp; chats</div>
   <div class="stat"><strong>{{.Stats.Notes}}</strong> notes</div>
+  {{if .Stats.Learnings}}<a class="stat-link" href="/learnings"><div class="stat"><strong>{{.Stats.Learnings}}</strong> learnings</div></a>{{end}}
   {{if .Stats.GitHubItems}}<div class="stat"><strong>{{.Stats.GitHubItems}}</strong> GitHub items</div>{{end}}
   <a class="stat-link" href="/jobs"><div class="stat">jobs: <strong>{{index .Stats.JobsByStatus "running"}}</strong> running, <strong>{{index .Stats.JobsByStatus "pending"}}</strong> pending</div></a>
 </div>
@@ -723,6 +784,55 @@ const uiTemplates = `
 {{if .Note.Summary}}<p><strong>Summary:</strong> {{.Note.Summary}}</p>{{end}}
 {{if .Note.Tags}}<p>{{range .Note.Tags}}<span class="tag">{{.}}</span>{{end}}</p>{{end}}
 <pre>{{.Note.Content}}</pre>
+{{template "foot" .}}
+{{end}}
+
+{{define "instructions"}}
+{{template "head" .}}
+<h1>Global Instructions</h1>
+{{if .Instructions}}
+<p class="muted">
+  Revision: {{.Instructions.Revision}}{{if .Instructions.SourceAgent}} | Agent: {{.Instructions.SourceAgent}}{{end}} | Updated: {{fmtDate .Instructions.CreatedAt}}
+</p>
+<pre>{{.Instructions.ContentMD}}</pre>
+{{else}}<p class="muted">No global instructions uploaded yet.</p>{{end}}
+{{template "foot" .}}
+{{end}}
+
+{{define "learnings"}}
+{{template "head" .}}
+<h1>Learnings</h1>
+<div class="toolbar">
+  <div class="stats" style="margin:0">
+    <a class="stat-link" href="/learnings?status=active{{if .Category}}&amp;category={{.Category}}{{end}}"><div class="stat{{if eq .Status "active"}} active{{end}}">Active</div></a>
+    <a class="stat-link" href="/learnings?status=promoted{{if .Category}}&amp;category={{.Category}}{{end}}"><div class="stat{{if eq .Status "promoted"}} active{{end}}">Promoted</div></a>
+    <a class="stat-link" href="/learnings?status=archived{{if .Category}}&amp;category={{.Category}}{{end}}"><div class="stat{{if eq .Status "archived"}} active{{end}}">Archived</div></a>
+    <a class="stat-link" href="/learnings?status=all{{if .Category}}&amp;category={{.Category}}{{end}}"><div class="stat{{if eq .Status "all"}} active{{end}}">All</div></a>
+  </div>
+  <form class="search" action="/learnings" method="get">
+    <input type="hidden" name="status" value="{{.Status}}">
+    <input type="text" name="category" value="{{.Category}}" placeholder="Category (style, discussion, workflow)">
+    <button type="submit">Filter</button>
+  </form>
+</div>
+{{if .Learnings}}
+<table>
+  <thead><tr><th>ID</th><th>Category</th><th>Status</th><th>Title</th><th>Content</th><th>Evidence</th><th>Updated</th></tr></thead>
+  <tbody>
+  {{range .Learnings}}
+    <tr>
+      <td><code>{{.ID}}</code></td>
+      <td>{{.Category}}</td>
+      <td>{{.Status}}</td>
+      <td>{{.Title}}</td>
+      <td>{{.Content}}</td>
+      <td class="muted">{{.Evidence}}</td>
+      <td>{{fmtDate .UpdatedAt}}</td>
+    </tr>
+  {{end}}
+  </tbody>
+</table>
+{{else}}<p class="muted">No matching learnings.</p>{{end}}
 {{template "foot" .}}
 {{end}}
 

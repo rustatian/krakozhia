@@ -22,8 +22,55 @@ func (fakeReader) Stats(context.Context) (store.StoreStats, error) {
 		Benchmarks:   1,
 		GitHubRepos:  2,
 		GitHubItems:  3,
+		Learnings:    1,
 		JobsByStatus: map[string]int64{"done": 2},
 	}, nil
+}
+
+func (fakeReader) GetGlobalInstructions(_ context.Context, revision int) (store.GlobalInstructions, error) {
+	if revision > 0 && revision != 2 {
+		return store.GlobalInstructions{}, store.ErrNotFound
+	}
+	return store.GlobalInstructions{
+		Revision:    2,
+		ContentMD:   "## Global Rules\n<script>inst()</script>\n",
+		ContentHash: "abc123",
+		SourceAgent: "antigravity",
+		CreatedAt:   time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+	}, nil
+}
+
+func (fakeReader) ListLearnings(_ context.Context, filter store.LearningFilter) ([]store.Learning, error) {
+	rows := []store.Learning{
+		{
+			ID:        "prefer-proven-answers",
+			Category:  "discussion",
+			Title:     "Prefer proven answers <script>learn()</script>",
+			Content:   "Verify claims before answering.",
+			Evidence:  "Direct user feedback",
+			Status:    "active",
+			UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+		},
+		{
+			ID:        "old-promoted",
+			Category:  "workflow",
+			Title:     "Old promoted item",
+			Content:   "Moved to global instructions.",
+			Status:    "promoted",
+			UpdatedAt: time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
+		},
+	}
+	var out []store.Learning
+	for _, r := range rows {
+		if filter.Status != "" && r.Status != filter.Status {
+			continue
+		}
+		if filter.Category != "" && r.Category != strings.ToLower(filter.Category) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out, nil
 }
 
 func (fakeReader) ListProjects(context.Context) ([]string, error) {
@@ -279,6 +326,8 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 				`href="/roadmaps"`,
 				`href="/documents"`,
 				`href="/notes"`,
+				`href="/instructions"`,
+				`href="/learnings"`,
 				`href="/jobs"`,
 				`href="/document?id=alpha%2fspec"`,
 				`href="/note?id=alpha%2fmem"`,
@@ -419,6 +468,64 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			},
 		},
 		{
+			name:       "instructions page renders revision and escaped markdown",
+			method:     http.MethodGet,
+			target:     "/instructions",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"Global Instructions",
+				"Revision: 2",
+				"&lt;script&gt;inst()&lt;/script&gt;",
+			},
+			wantNotContain: []string{
+				"<script>inst()</script>",
+			},
+		},
+		{
+			name:       "instructions missing explicit revision returns 404",
+			method:     http.MethodGet,
+			target:     "/instructions?revision=99",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "learnings page defaults to active and escapes HTML",
+			method:     http.MethodGet,
+			target:     "/learnings",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"prefer-proven-answers",
+				"Prefer proven answers &lt;script&gt;learn()&lt;/script&gt;",
+			},
+			wantNotContain: []string{
+				"<script>learn()</script>",
+				"old-promoted",
+			},
+		},
+		{
+			name:       "learnings page filters by category without double-escaping query link",
+			method:     http.MethodGet,
+			target:     "/learnings?status=all&category=discussion",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"prefer-proven-answers",
+				`href="/learnings?status=active&amp;category=discussion"`,
+			},
+			wantNotContain: []string{
+				"old-promoted",
+				"%25",
+			},
+		},
+		{
+			name:       "learnings page shows all statuses when status=all",
+			method:     http.MethodGet,
+			target:     "/learnings?status=all",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"prefer-proven-answers",
+				"old-promoted",
+			},
+		},
+		{
 			name:       "benchmarks page renders comparison table",
 			method:     http.MethodGet,
 			target:     "/benchmarks?project=alpha",
@@ -444,6 +551,18 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			name:       "DELETE rejected with 405",
 			method:     http.MethodDelete,
 			target:     "/document?id=alpha/spec",
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:       "POST instructions rejected with 405",
+			method:     http.MethodPost,
+			target:     "/instructions",
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:       "POST learnings rejected with 405",
+			method:     http.MethodPost,
+			target:     "/learnings",
 			wantStatus: http.StatusMethodNotAllowed,
 		},
 	}

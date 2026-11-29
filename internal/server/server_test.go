@@ -167,6 +167,36 @@ func TestBearerAuth(t *testing.T) {
 			authHeader: "Basic dXNlcjpwYXNz",
 			wantStatus: http.StatusUnauthorized,
 		},
+		{
+			name:       "instructions GET requires bearer auth",
+			method:     http.MethodGet,
+			path:       "/api/v1/instructions",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "instructions POST requires bearer auth",
+			method:     http.MethodPost,
+			path:       "/api/v1/instructions",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "learnings GET requires bearer auth",
+			method:     http.MethodGet,
+			path:       "/api/v1/learnings",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "learnings POST requires bearer auth",
+			method:     http.MethodPost,
+			path:       "/api/v1/learnings",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "learnings DELETE requires bearer auth",
+			method:     http.MethodDelete,
+			path:       "/api/v1/learnings?id=test",
+			wantStatus: http.StatusUnauthorized,
+		},
 	}
 
 	for _, tc := range cases {
@@ -407,8 +437,106 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("delta_pct = %v, want -25", impBench.DeltaPct)
 	}
 
+	// Global instructions REST lifecycle: 404 before upload, 422 on secret, revisions, unchanged.
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/instructions", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("GET empty instructions = %d, want 404", code)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/instructions", map[string]any{
+		"content_md": "token=" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\n",
+	})
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("POST secret instructions = %d, want 422", code)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/instructions", map[string]any{
+		"content_md":   "## Global Rules\n- Use short sentences.\n",
+		"source_agent": "antigravity",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"revision":1`) {
+		t.Fatalf("POST instructions rev1 = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/instructions", map[string]any{
+		"content_md":   "## Global Rules\n- Use short sentences.\n",
+		"source_agent": "antigravity",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"unchanged":true`) {
+		t.Fatalf("POST unchanged instructions = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/instructions", map[string]any{
+		"content_md":   "## Global Rules\n- Use short sentences.\n- Prove answers.\n",
+		"source_agent": "antigravity",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"revision":2`) {
+		t.Fatalf("POST instructions rev2 = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/instructions?revision=1", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"revision":1`) || strings.Contains(string(body), "Prove answers") {
+		t.Fatalf("GET instructions rev1 = %d (%s)", code, body)
+	}
+
+	// Learnings REST lifecycle: validation, secret scan, default active filter, status=all, delete.
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":       "bad status",
+		"category": "style",
+		"title":    "Bad",
+		"content":  "Invalid id",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("POST invalid learning = %d, want 400", code)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":       "secret-learning",
+		"category": "style",
+		"title":    "Secret",
+		"content":  "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+	})
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("POST secret learning = %d, want 422", code)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":           "prefer-proven-answers",
+		"category":     "discussion",
+		"title":        "Prefer proven answers",
+		"content":      "Verify answers against code, docs, or measurements.",
+		"evidence":     "User feedback",
+		"source_agent": "antigravity",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"status":"active"`) {
+		t.Fatalf("POST learning 1 = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":       "old-rule",
+		"category": "workflow",
+		"title":    "Old rule",
+		"content":  "Promoted into global instructions.",
+		"status":   "promoted",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("POST learning 2 = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), "prefer-proven-answers") || strings.Contains(string(body), "old-rule") {
+		t.Fatalf("GET active learnings = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=all", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), "prefer-proven-answers") || !strings.Contains(string(body), "old-rule") {
+		t.Fatalf("GET all learnings = %d (%s)", code, body)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=bogus", nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("GET invalid status learnings = %d, want 400", code)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/learnings?id=old-rule", nil)
+	if code != http.StatusOK {
+		t.Fatalf("DELETE learning = %d, want 200", code)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/learnings?id=old-rule", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("DELETE missing learning = %d, want 404", code)
+	}
+
 	// MCP Streamable HTTP client end-to-end.
-	ctx := context.Background()
+	ctx := t.Context()
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
 	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             ts.URL + "/mcp",
@@ -419,6 +547,11 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP Connect: %v", err)
 	}
 	defer session.Close()
+
+	initRes := session.InitializeResult()
+	if initRes == nil || !strings.Contains(initRes.Instructions, "get_global_instructions") || !strings.Contains(initRes.Instructions, "get_learnings") {
+		t.Fatalf("MCP InitializeResult.Instructions = %+v", initRes)
+	}
 
 	toolsRes, err := session.ListTools(ctx, &mcp.ListToolsParams{})
 	if err != nil {
@@ -432,17 +565,58 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	wantTools := []string{
 		"compare_benchmarks",
 		"get_document",
+		"get_global_instructions",
+		"get_learnings",
 		"get_note",
 		"get_project_brief",
 		"list_documents",
 		"query_benchmarks",
 		"record_benchmark",
 		"save_document",
+		"save_learning",
 		"save_note",
 		"search_knowledge",
 	}
 	if !slices.Equal(gotTools, wantTools) {
 		t.Fatalf("MCP tools = %v, want %v", gotTools, wantTools)
+	}
+
+	instRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_global_instructions",
+		Arguments: map[string]any{},
+	})
+	if err != nil || instRes.IsError {
+		t.Fatalf("MCP get_global_instructions = %+v, err=%v", instRes, err)
+	}
+	rawInst, _ := json.Marshal(instRes.StructuredContent)
+	if !strings.Contains(string(rawInst), "Prove answers.") || !strings.Contains(string(rawInst), `"revision":2`) {
+		t.Fatalf("MCP get_global_instructions payload = %s", rawInst)
+	}
+
+	saveLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_learning",
+		Arguments: map[string]any{
+			"id":           "discuss-proposals-critically",
+			"category":     "discussion",
+			"title":        "Discuss proposals critically",
+			"content":      "Evaluate trade-offs and push back on weak parts instead of blindly following.",
+			"source_agent": "antigravity",
+		},
+	})
+	if err != nil || saveLearnRes.IsError {
+		t.Fatalf("MCP save_learning = %+v, err=%v", saveLearnRes, err)
+	}
+
+	learnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_learnings",
+		Arguments: map[string]any{"category": "discussion"},
+	})
+	if err != nil || learnRes.IsError {
+		t.Fatalf("MCP get_learnings = %+v, err=%v", learnRes, err)
+	}
+	rawLearn, _ := json.Marshal(learnRes.StructuredContent)
+	if !strings.Contains(string(rawLearn), "prefer-proven-answers") || !strings.Contains(string(rawLearn), "discuss-proposals-critically") {
+		t.Fatalf("MCP get_learnings payload = %s", rawLearn)
 	}
 
 	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{
