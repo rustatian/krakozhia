@@ -46,6 +46,11 @@ func TestResolveProject(t *testing.T) {
 		{name: "file uri resolves to git root", ws: "file://" + repo, want: "krakozhia"},
 		{name: "home dir maps to home", ws: home, want: "home"},
 		{name: "missing path falls back to basename", ws: "/nonexistent/path/rapira-core", want: "rapira-core"},
+		{name: "deleted claude worktree strips to repo", ws: "/home/other/projects/vse-composable/.claude/worktrees/pr125-review-d8826c", want: "vse-composable"},
+		{name: "deleted claude worktree nested subdir strips to repo", ws: "/home/other/projects/vse-composable/.claude/worktrees/pr125-review-d8826c/internal/api", want: "vse-composable"},
+		{name: "deleted delta worktree strips to repo", ws: "/Users/valery/projects/opensource/github/rapira/core/.delta/worktrees/6c0m1dzc58gs/rapira", want: "core"},
+		{name: "deleted dot-worktrees strips to repo", ws: "/nonexistent/repos/krakozhia/.worktrees/feature-a/cmd", want: "krakozhia"},
+		{name: "file uri deleted worktree strips to repo", ws: "file:///Users/valery/projects/vse-composable/.claude/worktrees/fix-1", want: "vse-composable"},
 		{name: "empty maps to general", ws: "", want: "general"},
 	}
 
@@ -119,6 +124,8 @@ func TestResolveGitRemote(t *testing.T) {
 		{name: "repo root reads origin remote", ws: repo, want: "rapira-rs/rapira"},
 		{name: "nested subdir resolves repo origin", ws: sub, want: "rapira-rs/rapira"},
 		{name: "worktree follows main repo config", ws: wt, want: "rapira-rs/rapira"},
+		{name: "deleted claude worktree reads parent repo origin", ws: filepath.Join(repo, ".claude", "worktrees", "gone-wt"), want: "rapira-rs/rapira"},
+		{name: "deleted delta worktree reads parent repo origin", ws: filepath.Join(repo, ".delta", "worktrees", "abc123", "rapira"), want: "rapira-rs/rapira"},
 		{name: "file uri handled", ws: "file://" + repo, want: "rapira-rs/rapira"},
 		{name: "home dir returns empty", ws: home, want: ""},
 	}
