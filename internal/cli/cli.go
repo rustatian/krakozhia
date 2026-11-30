@@ -31,7 +31,7 @@ type localManifest struct {
 // Run dispatches a CLI command and never exits with code 2.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: krakozhia <serve|recall|search|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|eval>")
+		return errors.New("usage: krakozhia <serve|recall|search|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|project|eval>")
 	}
 	switch args[0] {
 	case "recall":
@@ -58,6 +58,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runInstructions(args[1:], stdout)
 	case "learnings":
 		return runLearnings(args[1:], stdout)
+	case "project":
+		return runProject(args[1:], stdout)
 	case "eval":
 		return runEval(args[1:], stdout)
 	default:
@@ -782,6 +784,80 @@ func runLearnings(args []string, stdout io.Writer) error {
 
 	default:
 		return fmt.Errorf("unknown learnings subcommand %q", args[0])
+	}
+}
+
+func runProject(args []string, stdout io.Writer) error {
+	if len(args) == 0 {
+		return errors.New("usage: krakozhia project <merge|aliases|alias|unalias> [args]")
+	}
+	cfg, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	client := NewClient(cfg.URL, cfg.Token)
+
+	switch args[0] {
+	case "merge":
+		if len(args) != 3 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
+			return errors.New("usage: krakozhia project merge <from> <to>")
+		}
+		res, err := client.MergeProject(context.Background(), args[1], args[2])
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(stdout,
+			"merged %s -> %s (docs=%d dedup=%d roadmaps=%d notes=%d benches=%d chats=%d gh_repos=%d proj_repos=%d items=%d jobs=%d)\n",
+			res.From, res.To, res.DocumentsMoved, res.DocumentsDeduplicated, res.RoadmapsDropped,
+			res.NotesMoved, res.BenchmarksMoved, res.ChatsMoved,
+			res.GitHubReposMoved, res.ProjectReposMoved, res.GitHubItemsMoved, res.JobsMoved); err != nil {
+			return err
+		}
+		for _, rn := range res.DocumentsRenamed {
+			if _, err := fmt.Fprintf(stdout, "  renamed %s -> %s\n", rn.FromID, rn.ToID); err != nil {
+				return err
+			}
+		}
+		return nil
+
+	case "aliases":
+		if len(args) != 1 {
+			return errors.New("usage: krakozhia project aliases")
+		}
+		aliases, err := client.ListProjectAliases(context.Background())
+		if err != nil {
+			return err
+		}
+		for _, a := range aliases {
+			if _, err := fmt.Fprintf(stdout, "%s -> %s\n", a.Alias, a.Canonical); err != nil {
+				return err
+			}
+		}
+		return nil
+
+	case "alias":
+		if len(args) != 3 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
+			return errors.New("usage: krakozhia project alias <alias> <canonical>")
+		}
+		pa, err := client.SetProjectAlias(context.Background(), args[1], args[2])
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(stdout, "aliased %s -> %s\n", pa.Alias, pa.Canonical)
+		return err
+
+	case "unalias":
+		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
+			return errors.New("usage: krakozhia project unalias <alias>")
+		}
+		if err := client.DeleteProjectAlias(context.Background(), args[1]); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(stdout, "removed alias %s\n", args[1])
+		return err
+
+	default:
+		return fmt.Errorf("unknown project subcommand %q", args[0])
 	}
 }
 

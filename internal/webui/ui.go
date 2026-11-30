@@ -39,6 +39,7 @@ func init() {
 // Reader provides read-only queries required by the HTML UI.
 type Reader interface {
 	Stats(ctx context.Context) (store.StoreStats, error)
+	ResolveProjectAlias(ctx context.Context, project string) (string, error)
 	ListProjectSummaries(ctx context.Context) ([]store.ProjectSummary, error)
 	ListDocuments(ctx context.Context, project, docType string, limit int) ([]store.Document, error)
 	GetDocument(ctx context.Context, id string, revision int) (store.Document, error)
@@ -194,6 +195,23 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	canonical, err := u.reader.ResolveProjectAlias(ctx, project)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if canonical == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if canonical != project {
+		target := "/projects/" + url.PathEscape(canonical)
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusFound)
+		return
+	}
 	q := r.URL.Query()
 	tab := cmp.Or(strings.TrimSpace(q.Get("tab")), "overview")
 	switch tab {
