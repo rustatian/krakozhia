@@ -5,13 +5,13 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"embed"
 	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,8 +23,10 @@ import (
 var assetsFS embed.FS
 
 var (
-	htmxJS   []byte
-	styleCSS []byte
+	htmxJS      []byte
+	styleCSS    []byte
+	htmxVersion string
+	cssVersion  string
 )
 
 func init() {
@@ -35,6 +37,10 @@ func init() {
 	if styleCSS, err = assetsFS.ReadFile("static/style.css"); err != nil {
 		panic(err)
 	}
+	htmxSum := sha256.Sum256(htmxJS)
+	htmxVersion = fmt.Sprintf("%x", htmxSum[:6])
+	cssSum := sha256.Sum256(styleCSS)
+	cssVersion = fmt.Sprintf("%x", cssSum[:6])
 }
 
 // Store provides knowledge base queries and candidate learning updates for the HTML UI.
@@ -90,6 +96,8 @@ func New(st Store) http.Handler {
 		},
 		"pathEscape":  url.PathEscape,
 		"queryEscape": url.QueryEscape,
+		"styleURL":    func() string { return "/static/style.css?v=" + cssVersion },
+		"htmxURL":     func() string { return "/static/htmx.min.js?v=" + htmxVersion },
 		"add": func(a, b int64) int64 {
 			return a + b
 		},
@@ -482,16 +490,12 @@ func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus,
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	hasCandidates := slices.ContainsFunc(rows, func(l store.Learning) bool {
-		return l.Status == "candidate"
-	})
 	data := map[string]any{
-		"Title":         "Learnings - krakozhia",
-		"Nav":           "learnings",
-		"Category":      category,
-		"Status":        viewStatus,
-		"Learnings":     rows,
-		"HasCandidates": hasCandidates,
+		"Title":     "Learnings - krakozhia",
+		"Nav":       "learnings",
+		"Category":  category,
+		"Status":    viewStatus,
+		"Learnings": rows,
 	}
 	if partial {
 		u.render(w, "learnings_live", data)

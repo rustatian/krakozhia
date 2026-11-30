@@ -432,7 +432,7 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			target:       "/static/style.css",
 			wantStatus:   http.StatusOK,
 			wantCTPrefix: "text/css",
-			wantContains: []string{":root"},
+			wantContains: []string{":root", ".learning-card", "overflow-wrap: anywhere"},
 		},
 		{
 			name:       "home page lists projects navigation without search",
@@ -440,7 +440,8 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			target:     "/",
 			wantStatus: http.StatusOK,
 			wantContains: []string{
-				`src="/static/htmx.min.js"`,
+				`href="/static/style.css?v=`,
+				`src="/static/htmx.min.js?v=`,
 				`href="/"`,
 				`href="/jobs"`,
 				`href="/instructions"`,
@@ -716,10 +717,16 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			target:     "/learnings",
 			wantStatus: http.StatusOK,
 			wantContains: []string{
+				`class="learning-card"`,
 				"prefer-proven-answers",
 				"Prefer proven answers &lt;script&gt;learn()&lt;/script&gt;",
+				`class="learning-evidence"`,
+				"Direct user feedback",
+				"2026-11-29",
 			},
 			wantNotContain: []string{
+				"<table",
+				`class="table-wrap"`,
 				"<script>learn()</script>",
 				"old-promoted",
 				"pending-candidate",
@@ -730,14 +737,16 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			},
 		},
 		{
-			name:       "learnings htmx candidate filter returns partial fragment with approve and reject forms",
+			name:       "learnings htmx candidate filter returns partial card fragment with approve and reject forms",
 			method:     http.MethodGet,
 			target:     "/learnings?status=candidate",
 			hxRequest:  true,
 			wantStatus: http.StatusOK,
 			wantContains: []string{
 				`id="learnings-live"`,
+				`class="learning-card"`,
 				"pending-candidate",
+				"2026-11-29",
 				`href="/learnings?status=candidate"`,
 				`href="/learnings?status=rejected"`,
 				`action="/learnings/status"`,
@@ -749,6 +758,9 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			},
 			wantNotContain: []string{
 				"<!DOCTYPE html>",
+				"<table",
+				`class="table-wrap"`,
+				`class="learning-evidence"`,
 				"prefer-proven-answers",
 				"dismissed-rejected",
 			},

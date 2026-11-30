@@ -433,3 +433,66 @@ pre.prose-pre {
   flex-direction: column;
   gap: 0.45rem;
 }
+
+.learning-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+.learning-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.9rem 1.1rem;
+  min-width: 0;
+}
+.learning-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  margin-bottom: 0.55rem;
+}
+.learning-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem 0.6rem;
+  min-width: 0;
+}
+.learning-id {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.learning-date {
+  font-size: 0.82rem;
+}
+.learning-title {
+  font-size: 0.98rem;
+  margin-bottom: 0.25rem;
+  overflow-wrap: anywhere;
+}
+.learning-content {
+  overflow-wrap: anywhere;
+}
+.learning-evidence {
+  margin-top: 0.65rem;
+  padding: 0.55rem 0.75rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+.learning-evidence-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  margin-bottom: 0.2rem;
+}
+.learning-evidence-body {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
