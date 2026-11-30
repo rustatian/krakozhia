@@ -14,6 +14,14 @@ import (
 
 type fakeReader struct{}
 
+func (fakeReader) ResolveProjectAlias(_ context.Context, project string) (string, error) {
+	trimmed := strings.TrimSpace(project)
+	if trimmed == "alpha-old" {
+		return "alpha", nil
+	}
+	return trimmed, nil
+}
+
 func (fakeReader) Stats(context.Context) (store.StoreStats, error) {
 	return store.StoreStats{
 		Documents:          2,
@@ -165,6 +173,7 @@ func (fakeReader) ListDocuments(_ context.Context, project, docType string, _ in
 			UpdatedAt:       time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
 		},
 	}
+	project = strings.TrimSpace(project)
 	var out []store.Document
 	for _, d := range all {
 		if project != "" && d.Project != project {
@@ -779,6 +788,64 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			for _, nw := range tc.wantNotContain {
 				if strings.Contains(body, nw) {
 					t.Fatalf("%s %s unexpectedly contained %q", tc.method, tc.target, nw)
+				}
+			}
+		})
+	}
+}
+
+func TestUIProjectAliasRedirect(t *testing.T) {
+	t.Parallel()
+
+	ui := webui.New(fakeReader{})
+	cases := []struct {
+		name         string
+		target       string
+		wantStatus   int
+		wantLocation string
+	}{
+		{
+			name:         "alias redirects to canonical project",
+			target:       "/projects/alpha-old",
+			wantStatus:   http.StatusFound,
+			wantLocation: "/projects/alpha",
+		},
+		{
+			name:         "alias redirect preserves query string",
+			target:       "/projects/alpha-old?tab=notes",
+			wantStatus:   http.StatusFound,
+			wantLocation: "/projects/alpha?tab=notes",
+		},
+		{
+			name:       "canonical project serves 200 without redirect",
+			target:     "/projects/alpha",
+			wantStatus: http.StatusOK,
+		},
+		{
+			name:       "whitespace-only project returns 404 instead of all projects",
+			target:     "/projects/%20",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:         "padded project redirects to trimmed canonical project",
+			target:       "/projects/%20alpha%20",
+			wantStatus:   http.StatusFound,
+			wantLocation: "/projects/alpha",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			rec := httptest.NewRecorder()
+			ui.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("GET %s status = %d, want %d", tc.target, rec.Code, tc.wantStatus)
+			}
+			if tc.wantLocation != "" {
+				if got := rec.Header().Get("Location"); got != tc.wantLocation {
+					t.Fatalf("GET %s Location = %q, want %q", tc.target, got, tc.wantLocation)
 				}
 			}
 		})

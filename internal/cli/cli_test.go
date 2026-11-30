@@ -880,3 +880,146 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 		t.Fatalf("learnings delete = %v", st.deletedLearnings)
 	}
 }
+
+func TestCLIProjectCommands(t *testing.T) {
+	type aliasReq struct {
+		Alias     string `json:"alias"`
+		Canonical string `json:"canonical"`
+	}
+	type mergeReq struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	}
+	var (
+		gotMerges  []mergeReq
+		gotAliases []aliasReq
+		gotDeleted []string
+	)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer test-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/merge":
+			var req mergeReq
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			gotMerges = append(gotMerges, req)
+			_ = json.NewEncoder(w).Encode(store.MergeProjectResult{
+				From:                  req.From,
+				To:                    req.To,
+				DocumentsMoved:        2,
+				DocumentsDeduplicated: 1,
+				DocumentsRenamed: []store.RenamedDocument{
+					{FromID: req.From + "/design", ToID: req.To + "/design-" + req.From},
+				},
+				RoadmapsDropped:   1,
+				NotesMoved:        3,
+				BenchmarksMoved:   1,
+				ChatsMoved:        4,
+				GitHubReposMoved:  1,
+				ProjectReposMoved: 1,
+				GitHubItemsMoved:  5,
+				JobsMoved:         6,
+				BriefDeleted:      true,
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/aliases":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"aliases": []store.ProjectAlias{
+					{Alias: "core", Canonical: "rapira"},
+					{Alias: "rapira-core", Canonical: "rapira"},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/aliases":
+			var req aliasReq
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			gotAliases = append(gotAliases, req)
+			_ = json.NewEncoder(w).Encode(store.ProjectAlias{
+				Alias:     req.Alias,
+				Canonical: req.Canonical,
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/projects/aliases":
+			alias := r.URL.Query().Get("alias")
+			gotDeleted = append(gotDeleted, alias)
+			_ = json.NewEncoder(w).Encode(map[string]string{"deleted": alias})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer api.Close()
+
+	setupTestEnv(t, api.URL, "test-token")
+
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"project", "merge", "core", "rapira"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("project merge: %v", err)
+	}
+	if len(gotMerges) != 1 || gotMerges[0].From != "core" || gotMerges[0].To != "rapira" {
+		t.Fatalf("gotMerges = %+v", gotMerges)
+	}
+	if !strings.Contains(out.String(), "merged core -> rapira") ||
+		!strings.Contains(out.String(), "renamed core/design -> rapira/design-core") {
+		t.Fatalf("project merge output = %q", out.String())
+	}
+
+	// Leading-dash legacy Claude folder slug works without flag parsing errors.
+	out.Reset()
+	if err := cli.Run([]string{"project", "merge", "-home-valery-projects-rapira-core", "rapira"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("project merge leading dash: %v", err)
+	}
+	if len(gotMerges) != 2 || gotMerges[1].From != "-home-valery-projects-rapira-core" {
+		t.Fatalf("gotMerges leading dash = %+v", gotMerges)
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{"project", "aliases"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("project aliases: %v", err)
+	}
+	if !strings.Contains(out.String(), "core -> rapira\n") || !strings.Contains(out.String(), "rapira-core -> rapira\n") {
+		t.Fatalf("project aliases output = %q", out.String())
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{"project", "alias", "rapira-core", "rapira"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("project alias: %v", err)
+	}
+	if len(gotAliases) != 1 || gotAliases[0].Alias != "rapira-core" || gotAliases[0].Canonical != "rapira" ||
+		!strings.Contains(out.String(), "aliased rapira-core -> rapira") {
+		t.Fatalf("project alias out=%q got=%+v", out.String(), gotAliases)
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{"project", "unalias", "rapira-core"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("project unalias: %v", err)
+	}
+	if len(gotDeleted) != 1 || gotDeleted[0] != "rapira-core" || !strings.Contains(out.String(), "removed alias rapira-core") {
+		t.Fatalf("project unalias out=%q got=%+v", out.String(), gotDeleted)
+	}
+
+	usageCases := []struct {
+		name string
+		args []string
+	}{
+		{name: "missing subcommand", args: []string{"project"}},
+		{name: "unknown subcommand", args: []string{"project", "unknown"}},
+		{name: "merge missing target", args: []string{"project", "merge", "core"}},
+		{name: "alias missing canonical", args: []string{"project", "alias", "core"}},
+		{name: "unalias missing alias", args: []string{"project", "unalias"}},
+		{name: "aliases unexpected arg", args: []string{"project", "aliases", "extra"}},
+	}
+	for _, tc := range usageCases {
+		t.Run("usage/"+tc.name, func(t *testing.T) {
+			out.Reset()
+			if err := cli.Run(tc.args, nil, &out, &errBuf); err == nil {
+				t.Fatalf("cli.Run(%v) returned nil, want usage error", tc.args)
+			}
+		})
+	}
+}

@@ -112,6 +112,10 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "POST /api/v1/learnings", s.handleSaveLearning)
 	s.handleAuthed(mux, "POST /api/v1/learnings/status", s.handleUpdateLearningStatus)
 	s.handleAuthed(mux, "DELETE /api/v1/learnings", s.handleDeleteLearning)
+	s.handleAuthed(mux, "GET /api/v1/projects/aliases", s.handleListProjectAliases)
+	s.handleAuthed(mux, "POST /api/v1/projects/aliases", s.handleSetProjectAlias)
+	s.handleAuthed(mux, "DELETE /api/v1/projects/aliases", s.handleDeleteProjectAlias)
+	s.handleAuthed(mux, "POST /api/v1/projects/merge", s.handleMergeProject)
 
 	if s.webUI != nil {
 		mux.Handle("/", s.wrapRoute("UI", s.webUI))
@@ -839,6 +843,68 @@ func (s *Server) handleDeleteLearning(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
+// SetProjectAliasRequest binds an alias project name to a canonical project name.
+type SetProjectAliasRequest struct {
+	Alias     string `json:"alias"`
+	Canonical string `json:"canonical"`
+}
+
+// MergeProjectRequest merges all records from From into canonical project To.
+type MergeProjectRequest struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+func (s *Server) handleListProjectAliases(w http.ResponseWriter, r *http.Request) {
+	aliases, err := s.store.ListProjectAliases(r.Context())
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"aliases": aliases})
+}
+
+func (s *Server) handleSetProjectAlias(w http.ResponseWriter, r *http.Request) {
+	var req SetProjectAliasRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	pa, err := s.store.SetProjectAlias(r.Context(), req.Alias, req.Canonical)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, pa)
+}
+
+func (s *Server) handleDeleteProjectAlias(w http.ResponseWriter, r *http.Request) {
+	alias := strings.TrimSpace(r.URL.Query().Get("alias"))
+	if alias == "" {
+		writeError(w, badRequestError{msg: "alias query parameter is required"})
+		return
+	}
+	if err := s.store.DeleteProjectAlias(r.Context(), alias); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": alias})
+}
+
+func (s *Server) handleMergeProject(w http.ResponseWriter, r *http.Request) {
+	var req MergeProjectRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	res, err := s.store.MergeProject(r.Context(), req.From, req.To)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
 func decodeJSON(body io.Reader, dst any) error {
 	dec := json.NewDecoder(io.LimitReader(body, 4<<20))
 	if err := dec.Decode(dst); err != nil {
@@ -867,9 +933,12 @@ func writeError(w http.ResponseWriter, err error) {
 		})
 		return
 	}
-	var badReq badRequestError
-	if errors.As(err, &badReq) {
+	if badReq, ok := errors.AsType[badRequestError](err); ok {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": badReq.Error()})
+		return
+	}
+	if errors.Is(err, store.ErrInvalidInput) {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	if errors.Is(err, store.ErrNotFound) {

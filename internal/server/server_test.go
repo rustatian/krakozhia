@@ -730,3 +730,164 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP get_project_brief = %+v, err=%v", briefRes, err)
 	}
 }
+
+func TestProjectAliasesAndMergeEndpoints(t *testing.T) {
+	st := openServerTestStore(t)
+	ctx := t.Context()
+
+	srv := server.New(server.Config{
+		Store:     st,
+		Inference: &fakeInference{},
+		Token:     "tok",
+		Version:   "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	doReq := func(method, path, body string) *http.Response {
+		t.Helper()
+		req, err := http.NewRequestWithContext(ctx, method, ts.URL+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("new request: %v", err)
+		}
+		req.Header.Set("Authorization", "Bearer tok")
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		return resp
+	}
+
+	// Unauthenticated request rejected.
+	unauthResp, err := http.Get(ts.URL + "/api/v1/projects/aliases")
+	if err != nil {
+		t.Fatalf("unauth GET aliases: %v", err)
+	}
+	_ = unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauth status = %d, want 401", unauthResp.StatusCode)
+	}
+
+	// Invalid alias and merge payloads return 400 or 404.
+	invalidCases := []struct {
+		name       string
+		method     string
+		path       string
+		body       string
+		wantStatus int
+	}{
+		{
+			name:       "set alias self rejected",
+			method:     http.MethodPost,
+			path:       "/api/v1/projects/aliases",
+			body:       `{"alias":"rapira","canonical":"rapira"}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "set alias slash rejected",
+			method:     http.MethodPost,
+			path:       "/api/v1/projects/aliases",
+			body:       `{"alias":"rapira/core","canonical":"rapira"}`,
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "delete alias missing param",
+			method:     http.MethodDelete,
+			path:       "/api/v1/projects/aliases",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "delete unknown alias returns 404",
+			method:     http.MethodDelete,
+			path:       "/api/v1/projects/aliases?alias=nonexistent",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "merge self rejected",
+			method:     http.MethodPost,
+			path:       "/api/v1/projects/merge",
+			body:       `{"from":"rapira","to":"rapira"}`,
+			wantStatus: http.StatusBadRequest,
+		},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := doReq(tc.method, tc.path, tc.body)
+			defer func() { _ = resp.Body.Close() }()
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("%s %s status = %d, want %d", tc.method, tc.path, resp.StatusCode, tc.wantStatus)
+			}
+		})
+	}
+
+	// Seed documents under core and rapira before merging via HTTP.
+	resp := doReq(http.MethodPost, "/api/v1/documents", `{"project":"core","name":"engine","doc_type":"spec","content":"# Engine\n\npgvector notes."}`)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("seed core doc status = %d, want 200", resp.StatusCode)
+	}
+	resp = doReq(http.MethodPost, "/api/v1/documents", `{"project":"rapira","name":"intro","doc_type":"spec","content":"# Intro\n\nOverview."}`)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("seed rapira doc status = %d, want 200", resp.StatusCode)
+	}
+
+	mergeResp := doReq(http.MethodPost, "/api/v1/projects/merge", `{"from":"core","to":"rapira"}`)
+	defer func() { _ = mergeResp.Body.Close() }()
+	if mergeResp.StatusCode != http.StatusOK {
+		t.Fatalf("merge status = %d, want 200", mergeResp.StatusCode)
+	}
+	var mergeOut store.MergeProjectResult
+	if err := json.NewDecoder(mergeResp.Body).Decode(&mergeOut); err != nil {
+		t.Fatalf("decode merge result: %v", err)
+	}
+	if mergeOut.From != "core" || mergeOut.To != "rapira" || mergeOut.DocumentsMoved != 1 {
+		t.Fatalf("mergeOut = %+v, want core->rapira docs=1", mergeOut)
+	}
+
+	// Set a second alias and list both.
+	setResp := doReq(http.MethodPost, "/api/v1/projects/aliases", `{"alias":"rapira-core","canonical":"rapira"}`)
+	defer func() { _ = setResp.Body.Close() }()
+	if setResp.StatusCode != http.StatusOK {
+		t.Fatalf("set alias status = %d, want 200", setResp.StatusCode)
+	}
+
+	listResp := doReq(http.MethodGet, "/api/v1/projects/aliases", "")
+	defer func() { _ = listResp.Body.Close() }()
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("list aliases status = %d, want 200", listResp.StatusCode)
+	}
+	var listOut struct {
+		Aliases []store.ProjectAlias `json:"aliases"`
+	}
+	if err := json.NewDecoder(listResp.Body).Decode(&listOut); err != nil {
+		t.Fatalf("decode aliases: %v", err)
+	}
+	if len(listOut.Aliases) != 2 || listOut.Aliases[0].Alias != "core" || listOut.Aliases[1].Alias != "rapira-core" {
+		t.Fatalf("aliases = %+v, want [core, rapira-core]", listOut.Aliases)
+	}
+
+	// Saving a document through the alias writes to the canonical project.
+	saveViaAlias := doReq(http.MethodPost, "/api/v1/documents", `{"project":"rapira-core","name":"from-alias","doc_type":"decision","content":"# Decision\n\nSaved via alias."}`)
+	defer func() { _ = saveViaAlias.Body.Close() }()
+	if saveViaAlias.StatusCode != http.StatusOK {
+		t.Fatalf("save via alias status = %d, want 200", saveViaAlias.StatusCode)
+	}
+	var saveRes store.SaveDocumentResult
+	if err := json.NewDecoder(saveViaAlias.Body).Decode(&saveRes); err != nil {
+		t.Fatalf("decode save result: %v", err)
+	}
+	if saveRes.ID != "rapira/from-alias" {
+		t.Fatalf("save via alias ID = %q, want rapira/from-alias", saveRes.ID)
+	}
+
+	// Deleting one alias returns 200 and removes it.
+	delResp := doReq(http.MethodDelete, "/api/v1/projects/aliases?alias=rapira-core", "")
+	_ = delResp.Body.Close()
+	if delResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete alias status = %d, want 200", delResp.StatusCode)
+	}
+}

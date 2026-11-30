@@ -83,6 +83,20 @@ func ComputeRecencyWeight(updatedAt, now time.Time) float64 {
 
 // SearchKnowledge runs vector, full-text, or hybrid RRF search across chunks and notes.
 func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit, error) {
+	if q.Project != "" {
+		resolved, err := resolveProjectName(ctx, s.pool, q.Project)
+		if err != nil {
+			return nil, err
+		}
+		q.Project = resolved
+	}
+	if q.ExcludeNoteProject != "" {
+		resolved, err := resolveProjectName(ctx, s.pool, q.ExcludeNoteProject)
+		if err != nil {
+			return nil, err
+		}
+		q.ExcludeNoteProject = resolved
+	}
 	form := q.Form
 	if form == "" {
 		form = FormHybrid

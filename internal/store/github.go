@@ -101,45 +101,60 @@ func ParseGitHubRepo(fullName string) (owner, name string, ok bool) {
 // UpsertProjectRepo binds a krakozhia project name to a GitHub owner/repo slug.
 // When the repository is already synced and the project lacks a roadmap document, it queues distill_project_roadmap.
 func (s *Store) UpsertProjectRepo(ctx context.Context, project, repoFullName string) error {
-	project = strings.TrimSpace(project)
 	owner, name, ok := ParseGitHubRepo(repoFullName)
-	if project == "" || !ok {
+	if strings.TrimSpace(project) == "" || !ok {
 		return errors.New("valid project and owner/repo full_name are required")
 	}
 	full := owner + "/" + name
-	if _, err := s.pool.Exec(ctx, `
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	resolved, err := resolveProjectForWriteTx(ctx, tx, project)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO project_repos (project, repo_full_name, owner, updated_at)
 		VALUES ($1, $2, $3, NOW())
 		ON CONFLICT (project, repo_full_name) DO UPDATE SET
 			owner = EXCLUDED.owner,
-			updated_at = NOW()`, project, full, owner); err != nil {
+			updated_at = NOW()`, resolved, full, owner); err != nil {
 		return err
 	}
 
 	var shouldQueue bool
-	if err := s.pool.QueryRow(ctx, `
+	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1 FROM github_repos
 			WHERE full_name = $1 AND NOT is_archived AND sync_hash <> ''
 		) AND NOT EXISTS (
 			SELECT 1 FROM documents WHERE id = $2
-		)`, full, project+"/roadmap").Scan(&shouldQueue); err != nil {
+		)`, full, resolved+"/roadmap").Scan(&shouldQueue); err != nil {
 		return err
 	}
 	if shouldQueue {
-		return s.EnqueueJob(ctx, "distill_project_roadmap", "project", project)
+		if err := enqueueJobTx(ctx, tx, "distill_project_roadmap", "project", resolved, resolved); err != nil {
+			return err
+		}
 	}
-	return nil
+	return tx.Commit(ctx)
 }
 
 func upsertProjectRepoTx(ctx context.Context, tx pgx.Tx, project, repoFullName string) error {
-	project = strings.TrimSpace(project)
+	project, err := resolveProjectForWriteTx(ctx, tx, project)
+	if err != nil {
+		return err
+	}
 	owner, name, ok := ParseGitHubRepo(repoFullName)
 	if project == "" || !ok {
 		return nil
 	}
 	full := owner + "/" + name
-	_, err := tx.Exec(ctx, `
+	_, err = tx.Exec(ctx, `
 		INSERT INTO project_repos (project, repo_full_name, owner, updated_at)
 		VALUES ($1, $2, $3, NOW())
 		ON CONFLICT (project, repo_full_name) DO UPDATE SET
@@ -165,6 +180,11 @@ func (s *Store) UpsertGitHubRepo(ctx context.Context, repo GitHubRepo) error {
 		return err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	project, err = resolveProjectForWriteTx(ctx, tx, project)
+	if err != nil {
+		return err
+	}
 
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO github_repos (
@@ -226,6 +246,10 @@ func (s *Store) ListGitHubReposByOwner(ctx context.Context, owner string) ([]Git
 
 // ListReposForProject returns tracked GitHub repositories linked to a krakozhia project.
 func (s *Store) ListReposForProject(ctx context.Context, project string) ([]GitHubRepo, error) {
+	resolved, err := resolveProjectName(ctx, s.pool, project)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT r.full_name, r.owner, r.name, r.project, r.description, r.is_private,
 		       r.is_archived, r.has_discussions, r.pushed_at, r.last_synced_at, r.sync_hash, r.updated_at
@@ -233,7 +257,7 @@ func (s *Store) ListReposForProject(ctx context.Context, project string) ([]GitH
 		LEFT JOIN project_repos pr ON pr.repo_full_name = r.full_name
 		WHERE (pr.project = $1 OR r.project = $1 OR r.name = $1)
 		  AND NOT r.is_archived
-		ORDER BY r.full_name ASC`, project)
+		ORDER BY r.full_name ASC`, resolved)
 	if err != nil {
 		return nil, err
 	}
@@ -277,6 +301,10 @@ func (s *Store) ListProjectsForOwner(ctx context.Context, owner string) ([]strin
 
 // ListOwnersForProject returns distinct GitHub owners associated with project.
 func (s *Store) ListOwnersForProject(ctx context.Context, project string) ([]string, error) {
+	resolved, err := resolveProjectName(ctx, s.pool, project)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT owner
 		FROM (
@@ -284,7 +312,7 @@ func (s *Store) ListOwnersForProject(ctx context.Context, project string) ([]str
 			UNION
 			SELECT owner FROM github_repos WHERE (project = $1 OR name = $1) AND NOT is_archived
 		) o
-		ORDER BY owner ASC`, project)
+		ORDER BY owner ASC`, resolved)
 	if err != nil {
 		return nil, err
 	}
@@ -391,6 +419,11 @@ func (s *Store) UpsertGitHubItem(ctx context.Context, item GitHubItem) (bool, er
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	project, err = resolveProjectForWriteTx(ctx, tx, project)
+	if err != nil {
+		return false, err
+	}
+
 	var prevHash string
 	var hasEmbedding bool
 	err = tx.QueryRow(ctx, `
@@ -490,6 +523,10 @@ func (s *Store) ListGitHubItems(ctx context.Context, filter GitHubItemFilter) ([
 	if limit <= 0 {
 		limit = 200
 	}
+	project, err := resolveProjectName(ctx, s.pool, filter.Project)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT i.id, i.repo_full_name, i.owner, i.project, i.kind, i.number, i.state, i.issue_type,
 		       i.title, i.body, i.labels, i.milestone_title, i.parent_number,
@@ -506,7 +543,7 @@ func (s *Store) ListGitHubItems(ctx context.Context, filter GitHubItemFilter) ([
 		  AND ($5 = '' OR i.state = $5)
 		ORDER BY (i.state IN ('open', 'draft')) DESC, i.sub_issues_total DESC, i.github_updated_at DESC, i.id ASC
 		LIMIT $6`,
-		filter.Owner, filter.RepoFullName, filter.Project, filter.Kind, filter.State, limit)
+		filter.Owner, filter.RepoFullName, project, filter.Kind, filter.State, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -529,6 +566,13 @@ func (s *Store) ListGitHubItems(ctx context.Context, filter GitHubItemFilter) ([
 
 // EnqueueJob inserts a pending enrichment job unless an identical pending job exists.
 func (s *Store) EnqueueJob(ctx context.Context, jobType, targetKind, targetID string) error {
+	if targetKind == "project" {
+		resolved, err := resolveProjectName(ctx, s.pool, targetID)
+		if err != nil {
+			return err
+		}
+		targetID = resolved
+	}
 	return enqueueJob(ctx, s.pool, jobType, targetKind, targetID, "")
 }
 

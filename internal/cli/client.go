@@ -313,3 +313,39 @@ func (c *Client) DeleteLearning(ctx context.Context, id string) error {
 	q.Set("id", id)
 	return c.doJSON(ctx, http.MethodDelete, "/api/v1/learnings?"+q.Encode(), nil, nil)
 }
+
+// ListProjectAliases calls GET /api/v1/projects/aliases.
+func (c *Client) ListProjectAliases(ctx context.Context) ([]store.ProjectAlias, error) {
+	var out struct {
+		Aliases []store.ProjectAlias `json:"aliases"`
+	}
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/projects/aliases", nil, &out)
+	return out.Aliases, err
+}
+
+// SetProjectAlias calls POST /api/v1/projects/aliases.
+func (c *Client) SetProjectAlias(ctx context.Context, alias, canonical string) (store.ProjectAlias, error) {
+	var out store.ProjectAlias
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/projects/aliases", server.SetProjectAliasRequest{
+		Alias:     alias,
+		Canonical: canonical,
+	}, &out)
+	return out, err
+}
+
+// DeleteProjectAlias calls DELETE /api/v1/projects/aliases.
+func (c *Client) DeleteProjectAlias(ctx context.Context, alias string) error {
+	q := url.Values{}
+	q.Set("alias", alias)
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/projects/aliases?"+q.Encode(), nil, nil)
+}
+
+// MergeProject calls POST /api/v1/projects/merge.
+func (c *Client) MergeProject(ctx context.Context, from, to string) (store.MergeProjectResult, error) {
+	var out store.MergeProjectResult
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/projects/merge", server.MergeProjectRequest{
+		From: from,
+		To:   to,
+	}, &out)
+	return out, err
+}

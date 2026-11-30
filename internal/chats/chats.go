@@ -84,7 +84,7 @@ func ResolveWorkspace(workspacePath, homeDir string) (project, repoFullName stri
 	if ws == "" {
 		return "general", ""
 	}
-	clean := filepath.Clean(ws)
+	clean := stripWorktreePath(filepath.Clean(ws))
 	if clean == "." || clean == "/" {
 		return "general", ""
 	}
@@ -121,6 +121,26 @@ func ResolveWorkspace(workspacePath, homeDir string) (project, repoFullName stri
 		cur = parent
 	}
 	return sanitizeProjectName(filepath.Base(clean)), ""
+}
+
+// stripWorktreePath trims known agent worktree suffixes so deleted or remote-host paths keep the parent repository root.
+func stripWorktreePath(clean string) string {
+	slashed := filepath.ToSlash(clean)
+	best := len(slashed)
+	for _, marker := range []string{
+		"/.claude/worktrees/",
+		"/.delta/worktrees/",
+		"/.worktrees/",
+		"/.git/worktrees/",
+	} {
+		if idx := strings.Index(slashed, marker); idx > 0 && idx < best {
+			best = idx
+		}
+	}
+	if best < len(slashed) {
+		return filepath.Clean(filepath.FromSlash(slashed[:best]))
+	}
+	return clean
 }
 
 // ResolveProject maps a workspace path or file:// URI to a canonical short project name.

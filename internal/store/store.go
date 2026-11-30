@@ -21,6 +21,9 @@ import (
 // ErrNotFound is returned when a requested record does not exist.
 var ErrNotFound = errors.New("not found")
 
+// ErrInvalidInput is returned when caller-supplied parameters violate domain constraints.
+var ErrInvalidInput = errors.New("invalid input")
+
 // ChunkInput holds one document section and its optional embedding vector.
 type ChunkInput struct {
 	Section   chunk.Section
@@ -265,13 +268,12 @@ func inferJobProject(targetKind, targetID string) string {
 
 // SaveDocument stores a document, creates a new revision when changed, replaces chunks, and queues enrichment.
 func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDocumentResult, error) {
-	if in.Project == "" || in.Name == "" || in.DocType == "" {
+	if strings.TrimSpace(in.Project) == "" || in.Name == "" || in.DocType == "" {
 		return SaveDocumentResult{}, errors.New("project, name, and doc_type are required")
 	}
 	if err := checkSecrets(in.Content); err != nil {
 		return SaveDocumentResult{}, err
 	}
-	id := in.Project + "/" + in.Name
 	title := strings.TrimSpace(in.Title)
 	if title == "" {
 		title = chunk.Title(in.Content)
@@ -286,6 +288,12 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 		return SaveDocumentResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	project, err := resolveProjectForWriteTx(ctx, tx, in.Project)
+	if err != nil {
+		return SaveDocumentResult{}, err
+	}
+	id := project + "/" + in.Name
 
 	var curRev int
 	var curHash string
@@ -321,7 +329,7 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO documents (id, project, name, doc_type, title, summary, tags, current_revision, source_agent, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-			id, in.Project, in.Name, in.DocType, title, in.Summary, tags, nextRev, in.SourceAgent, updatedAt); err != nil {
+			id, project, in.Name, in.DocType, title, in.Summary, tags, nextRev, in.SourceAgent, updatedAt); err != nil {
 			return SaveDocumentResult{}, err
 		}
 	} else {
@@ -361,12 +369,12 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 	}
 
 	if !in.SkipEnrichDoc {
-		if err := enqueueJobTx(ctx, tx, "enrich_doc", "doc", id, in.Project); err != nil {
+		if err := enqueueJobTx(ctx, tx, "enrich_doc", "doc", id, project); err != nil {
 			return SaveDocumentResult{}, err
 		}
 	}
 	if !in.SkipRefreshBrief {
-		if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", in.Project, in.Project); err != nil {
+		if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", project, project); err != nil {
 			return SaveDocumentResult{}, err
 		}
 	}
@@ -378,6 +386,21 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 
 // GetDocument returns a document and the Markdown body for revision (0 selects current_revision).
 func (s *Store) GetDocument(ctx context.Context, id string, revision int) (Document, error) {
+	d, err := s.getDocumentExact(ctx, id, revision)
+	if !errors.Is(err, ErrNotFound) {
+		return d, err
+	}
+	rewritten, changed, resolveErr := resolveAliasPrefix(ctx, s.pool, id)
+	if resolveErr != nil {
+		return Document{}, resolveErr
+	}
+	if !changed {
+		return Document{}, ErrNotFound
+	}
+	return s.getDocumentExact(ctx, rewritten, revision)
+}
+
+func (s *Store) getDocumentExact(ctx context.Context, id string, revision int) (Document, error) {
 	var d Document
 	err := s.pool.QueryRow(ctx, `
 		SELECT d.id, d.project, d.name, d.doc_type, d.title, d.summary, d.tags,
@@ -397,6 +420,21 @@ func (s *Store) GetDocument(ctx context.Context, id string, revision int) (Docum
 
 // GetChunk returns a single document section chunk by ID (<project>/<name>#<index>).
 func (s *Store) GetChunk(ctx context.Context, chunkID string) (Chunk, error) {
+	ch, err := s.getChunkExact(ctx, chunkID)
+	if !errors.Is(err, ErrNotFound) {
+		return ch, err
+	}
+	rewritten, changed, resolveErr := resolveAliasPrefix(ctx, s.pool, chunkID)
+	if resolveErr != nil {
+		return Chunk{}, resolveErr
+	}
+	if !changed {
+		return Chunk{}, ErrNotFound
+	}
+	return s.getChunkExact(ctx, rewritten)
+}
+
+func (s *Store) getChunkExact(ctx context.Context, chunkID string) (Chunk, error) {
 	var ch Chunk
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, document_id, section_index, heading_path, content, context_prefix, updated_at
@@ -414,13 +452,17 @@ func (s *Store) ListDocuments(ctx context.Context, project, docType string, limi
 	if limit <= 0 {
 		limit = 50
 	}
+	resolved, err := resolveProjectName(ctx, s.pool, project)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, project, name, doc_type, title, summary, tags, current_revision, current_revision, '', source_agent, created_at, updated_at
 		FROM documents
 		WHERE ($1 = '' OR project = $1)
 		  AND ($2 = '' OR doc_type = $2)
 		ORDER BY updated_at DESC, id ASC
-		LIMIT $3`, project, docType, limit)
+		LIMIT $3`, resolved, docType, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -453,7 +495,7 @@ func (s *Store) DeleteDocument(ctx context.Context, id string) error {
 
 // UpsertNote creates or updates a memory note after secret scanning and queues enrichment.
 func (s *Store) UpsertNote(ctx context.Context, in UpsertNoteInput) error {
-	if in.ID == "" || in.Project == "" || in.NoteType == "" || in.Name == "" {
+	if in.ID == "" || strings.TrimSpace(in.Project) == "" || in.NoteType == "" || in.Name == "" {
 		return errors.New("id, project, note_type, and name are required")
 	}
 	if err := checkSecrets(in.Content); err != nil {
@@ -471,6 +513,11 @@ func (s *Store) UpsertNote(ctx context.Context, in UpsertNoteInput) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	project, err := resolveProjectForWriteTx(ctx, tx, in.Project)
+	if err != nil {
+		return err
+	}
+
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO notes (id, project, note_type, name, description, content, content_hash, source_agent, embedding, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
@@ -484,13 +531,13 @@ func (s *Store) UpsertNote(ctx context.Context, in UpsertNoteInput) error {
 			source_agent = EXCLUDED.source_agent,
 			embedding = EXCLUDED.embedding,
 			updated_at = EXCLUDED.updated_at`,
-		in.ID, in.Project, in.NoteType, in.Name, in.Description, in.Content, hash, in.SourceAgent, optionalVector(in.Embedding), updatedAt); err != nil {
+		in.ID, project, in.NoteType, in.Name, in.Description, in.Content, hash, in.SourceAgent, optionalVector(in.Embedding), updatedAt); err != nil {
 		return err
 	}
-	if err := enqueueJobTx(ctx, tx, "enrich_note", "note", in.ID, in.Project); err != nil {
+	if err := enqueueJobTx(ctx, tx, "enrich_note", "note", in.ID, project); err != nil {
 		return err
 	}
-	if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", in.Project, in.Project); err != nil {
+	if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", project, project); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -577,6 +624,19 @@ func (s *Store) RecordBenchmark(ctx context.Context, in RecordBenchmarkInput) (B
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	project, err := resolveProjectForWriteTx(ctx, tx, in.Project)
+	if err != nil {
+		return Benchmark{}, err
+	}
+	docID := in.DocumentID
+	if docID != nil && strings.TrimSpace(*docID) != "" {
+		resolvedDocID, err := resolveDocumentIDTx(ctx, tx, *docID)
+		if err != nil {
+			return Benchmark{}, err
+		}
+		docID = &resolvedDocID
+	}
+
 	delta := in.DeltaPct
 	if in.BaselineID != nil && delta == nil {
 		var baseVal float64
@@ -601,14 +661,14 @@ func (s *Store) RecordBenchmark(ctx context.Context, in RecordBenchmarkInput) (B
 		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
 		RETURNING id, project, suite, metric, value, unit, baseline_id, delta_pct,
 		          git_commit, branch, environment, status, notes, document_id, source_agent, recorded_at`,
-		in.Project, in.Suite, in.Metric, in.Value, in.Unit, in.BaselineID, delta,
-		in.GitCommit, in.Branch, in.Environment, status, in.Notes, in.DocumentID, in.SourceAgent, recordedAt).Scan(
+		project, in.Suite, in.Metric, in.Value, in.Unit, in.BaselineID, delta,
+		in.GitCommit, in.Branch, in.Environment, status, in.Notes, docID, in.SourceAgent, recordedAt).Scan(
 		&b.ID, &b.Project, &b.Suite, &b.Metric, &b.Value, &b.Unit, &b.BaselineID, &b.DeltaPct,
 		&b.GitCommit, &b.Branch, &b.Environment, &b.Status, &b.Notes, &b.DocumentID, &b.SourceAgent, &b.RecordedAt)
 	if err != nil {
 		return Benchmark{}, err
 	}
-	if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", in.Project, in.Project); err != nil {
+	if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", project, project); err != nil {
 		return Benchmark{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -622,6 +682,10 @@ func (s *Store) QueryBenchmarks(ctx context.Context, filter BenchmarkFilter) ([]
 	limit := filter.Limit
 	if limit <= 0 {
 		limit = 50
+	}
+	project, err := resolveProjectName(ctx, s.pool, filter.Project)
+	if err != nil {
+		return nil, err
 	}
 	query := `
 		SELECT id, project, suite, metric, value, unit, baseline_id, delta_pct,
@@ -650,7 +714,7 @@ func (s *Store) QueryBenchmarks(ctx context.Context, filter BenchmarkFilter) ([]
 			ORDER BY project, suite, metric, recorded_at DESC, id DESC
 			LIMIT $7`
 	}
-	rows, err := s.pool.Query(ctx, query, filter.Project, filter.Suite, filter.Metric, filter.Branch, filter.GitCommit, filter.Status, limit)
+	rows, err := s.pool.Query(ctx, query, project, filter.Suite, filter.Metric, filter.Branch, filter.GitCommit, filter.Status, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -663,13 +727,17 @@ func (s *Store) CompareBenchmarks(ctx context.Context, project, suite, metric st
 	if limit <= 0 {
 		limit = 50
 	}
+	resolved, err := resolveProjectName(ctx, s.pool, project)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, project, suite, metric, value, unit, baseline_id, delta_pct,
 		       git_commit, branch, environment, status, notes, document_id, source_agent, recorded_at
 		FROM benchmarks
 		WHERE project = $1 AND suite = $2 AND metric = $3
 		ORDER BY recorded_at ASC, id ASC
-		LIMIT $4`, project, suite, metric, limit)
+		LIMIT $4`, resolved, suite, metric, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -693,11 +761,15 @@ func scanBenchmarks(rows pgx.Rows) ([]Benchmark, error) {
 
 // GetProjectBrief returns the stored brief for project.
 func (s *Store) GetProjectBrief(ctx context.Context, project string) (ProjectBrief, error) {
+	resolved, err := resolveProjectName(ctx, s.pool, project)
+	if err != nil {
+		return ProjectBrief{}, err
+	}
 	var b ProjectBrief
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		SELECT project, brief_md, source_hash, updated_at
 		FROM project_briefs
-		WHERE project = $1`, project).Scan(&b.Project, &b.BriefMD, &b.SourceHash, &b.UpdatedAt)
+		WHERE project = $1`, resolved).Scan(&b.Project, &b.BriefMD, &b.SourceHash, &b.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ProjectBrief{}, ErrNotFound
 	}
@@ -706,14 +778,26 @@ func (s *Store) GetProjectBrief(ctx context.Context, project string) (ProjectBri
 
 // UpsertProjectBrief stores or replaces a project brief.
 func (s *Store) UpsertProjectBrief(ctx context.Context, project, briefMD, sourceHash string) error {
-	_, err := s.pool.Exec(ctx, `
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	resolved, err := resolveProjectForWriteTx(ctx, tx, project)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO project_briefs (project, brief_md, source_hash, updated_at)
 		VALUES ($1, $2, $3, NOW())
 		ON CONFLICT (project) DO UPDATE SET
 			brief_md = EXCLUDED.brief_md,
 			source_hash = EXCLUDED.source_hash,
-			updated_at = NOW()`, project, briefMD, sourceHash)
-	return err
+			updated_at = NOW()`, resolved, briefMD, sourceHash); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ReclaimRunningJobs resets orphaned running jobs left behind by a prior server shutdown or crash.
@@ -814,7 +898,10 @@ func (s *Store) ListEnrichmentJobs(ctx context.Context, filter EnrichmentJobFilt
 		limit = 100
 	}
 	status := strings.TrimSpace(filter.Status)
-	project := strings.TrimSpace(filter.Project)
+	project, err := resolveProjectName(ctx, s.pool, filter.Project)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT j.id, j.job_type, j.target_kind, j.target_id, j.project, j.status, j.attempts, j.last_error, j.created_at, j.run_after, j.updated_at
 		FROM enrichment_jobs j
@@ -863,7 +950,10 @@ func (s *Store) JobStats(ctx context.Context, project string) (map[string]int64,
 		"done":    0,
 		"failed":  0,
 	}
-	project = strings.TrimSpace(project)
+	resolved, err := resolveProjectName(ctx, s.pool, project)
+	if err != nil {
+		return counts, err
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT j.status, count(*)
 		FROM enrichment_jobs j
@@ -874,7 +964,7 @@ func (s *Store) JobStats(ctx context.Context, project string) (map[string]int64,
 					WHERE pr.project = $1
 				)
 		      ))
-		GROUP BY j.status`, project)
+		GROUP BY j.status`, resolved)
 	if err != nil {
 		return counts, err
 	}
@@ -958,13 +1048,17 @@ func (s *Store) ListNotes(ctx context.Context, project, noteType string, limit i
 	if limit <= 0 {
 		limit = 50
 	}
+	resolved, err := resolveProjectName(ctx, s.pool, project)
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, project, note_type, name, description, summary, tags, content, content_hash, source_agent, updated_at
 		FROM notes
 		WHERE ($1 = '' OR project = $1)
 		  AND ($2 = '' OR note_type = $2)
 		ORDER BY updated_at DESC, id ASC
-		LIMIT $3`, project, noteType, limit)
+		LIMIT $3`, resolved, noteType, limit)
 	if err != nil {
 		return nil, err
 	}
