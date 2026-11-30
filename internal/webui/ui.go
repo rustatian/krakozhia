@@ -12,6 +12,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -43,7 +44,7 @@ func init() {
 	cssVersion = fmt.Sprintf("%x", cssSum[:6])
 }
 
-// Store provides knowledge base queries and candidate learning updates for the HTML UI.
+// Store provides knowledge base queries and learning review updates for the HTML UI.
 type Store interface {
 	Stats(ctx context.Context) (store.StoreStats, error)
 	ResolveProjectAlias(ctx context.Context, project string) (string, error)
@@ -66,7 +67,7 @@ type Store interface {
 	UpdateLearningStatus(ctx context.Context, id, status string) (store.Learning, error)
 }
 
-// UI serves HTML pages, HTMX fragments, and candidate learning actions for the knowledge base.
+// UI serves HTML pages, HTMX fragments, and learning review actions for the knowledge base.
 type UI struct {
 	store   Store
 	handler http.Handler
@@ -490,12 +491,16 @@ func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus,
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	hasActions := slices.ContainsFunc(rows, func(l store.Learning) bool {
+		return l.Status == "candidate" || l.Status == "active"
+	})
 	data := map[string]any{
-		"Title":     "Learnings - krakozhia",
-		"Nav":       "learnings",
-		"Category":  category,
-		"Status":    viewStatus,
-		"Learnings": rows,
+		"Title":      "Learnings - krakozhia",
+		"Nav":        "learnings",
+		"Category":   category,
+		"Status":     viewStatus,
+		"Learnings":  rows,
+		"HasActions": hasActions,
 	}
 	if partial {
 		u.render(w, "learnings_live", data)
@@ -538,8 +543,10 @@ func (u *UI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if current.Status != "candidate" {
-		http.Error(w, "learning is not a candidate", http.StatusConflict)
+	allowed := (current.Status == "candidate" && (status == "active" || status == "rejected")) ||
+		(current.Status == "active" && status == "rejected")
+	if !allowed {
+		http.Error(w, "invalid learning status transition", http.StatusConflict)
 		return
 	}
 	if _, err := u.store.UpdateLearningStatus(ctx, id, status); errors.Is(err, store.ErrNotFound) {

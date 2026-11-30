@@ -51,46 +51,50 @@
   <div class="learning-list">
   {{range .Learnings}}
     <article class="learning-card">
-      <div class="learning-head">
+      {{if $.HasActions}}
+      <div class="learning-actions">
+        {{if eq .Status "candidate"}}
+        <form action="/learnings/status" method="post"
+              hx-post="/learnings/status"
+              hx-target="#learnings-live"
+              hx-swap="outerHTML">
+          <input type="hidden" name="id" value="{{.ID}}">
+          <input type="hidden" name="status" value="active">
+          <input type="hidden" name="filter_status" value="{{$.Status}}">
+          <input type="hidden" name="category" value="{{$.Category}}">
+          <button class="btn btn-icon btn-ok" type="submit" aria-label="Approve" title="Approve">&#10003;</button>
+        </form>
+        {{end}}
+        {{if or (eq .Status "candidate") (eq .Status "active")}}
+        <form action="/learnings/status" method="post"
+              hx-post="/learnings/status"
+              hx-target="#learnings-live"
+              hx-swap="outerHTML">
+          <input type="hidden" name="id" value="{{.ID}}">
+          <input type="hidden" name="status" value="rejected">
+          <input type="hidden" name="filter_status" value="{{$.Status}}">
+          <input type="hidden" name="category" value="{{$.Category}}">
+          <button class="btn btn-icon btn-err" type="submit" aria-label="Reject" title="Reject">&#10005;</button>
+        </form>
+        {{end}}
+      </div>
+      {{end}}
+      <div class="learning-body">
         <div class="learning-meta">
           <span class="badge st-{{.Status}}">{{.Status}}</span>
           <span class="badge badge-neutral">{{.Category}}</span>
           <span class="mono learning-id">{{.ID}}</span>
           <span class="num muted learning-date">{{fmtDate .UpdatedAt}}</span>
         </div>
-        {{if eq .Status "candidate"}}
-        <div class="actions">
-          <form action="/learnings/status" method="post"
-                hx-post="/learnings/status"
-                hx-target="#learnings-live"
-                hx-swap="outerHTML">
-            <input type="hidden" name="id" value="{{.ID}}">
-            <input type="hidden" name="status" value="active">
-            <input type="hidden" name="filter_status" value="{{$.Status}}">
-            <input type="hidden" name="category" value="{{$.Category}}">
-            <button class="btn btn-sm btn-ok" type="submit">Approve</button>
-          </form>
-          <form action="/learnings/status" method="post"
-                hx-post="/learnings/status"
-                hx-target="#learnings-live"
-                hx-swap="outerHTML">
-            <input type="hidden" name="id" value="{{.ID}}">
-            <input type="hidden" name="status" value="rejected">
-            <input type="hidden" name="filter_status" value="{{$.Status}}">
-            <input type="hidden" name="category" value="{{$.Category}}">
-            <button class="btn btn-sm btn-err" type="submit">Reject</button>
-          </form>
+        <div class="learning-title"><strong>{{.Title}}</strong></div>
+        <div class="learning-content">{{.Content}}</div>
+        {{if .Evidence}}
+        <div class="learning-evidence">
+          <div class="learning-evidence-label">Evidence</div>
+          <div class="learning-evidence-body">{{.Evidence}}</div>
         </div>
         {{end}}
       </div>
-      <div class="learning-title"><strong>{{.Title}}</strong></div>
-      <div class="learning-content">{{.Content}}</div>
-      {{if .Evidence}}
-      <div class="learning-evidence">
-        <div class="learning-evidence-label">Evidence</div>
-        <div class="learning-evidence-body">{{.Evidence}}</div>
-      </div>
-      {{end}}
     </article>
   {{end}}
   </div>

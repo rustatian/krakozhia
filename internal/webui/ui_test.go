@@ -432,7 +432,7 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			target:       "/static/style.css",
 			wantStatus:   http.StatusOK,
 			wantCTPrefix: "text/css",
-			wantContains: []string{":root", ".learning-card", "overflow-wrap: anywhere"},
+			wantContains: []string{":root", ".learning-card", ".learning-actions", ".btn-icon", "overflow-wrap: anywhere"},
 		},
 		{
 			name:       "home page lists projects navigation without search",
@@ -712,17 +712,23 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			wantStatus: http.StatusNotFound,
 		},
 		{
-			name:       "learnings page defaults to active and escapes HTML",
+			name:       "learnings page defaults to active with reject mark only and escapes HTML",
 			method:     http.MethodGet,
 			target:     "/learnings",
 			wantStatus: http.StatusOK,
 			wantContains: []string{
 				`class="learning-card"`,
+				`class="learning-actions"`,
 				"prefer-proven-answers",
 				"Prefer proven answers &lt;script&gt;learn()&lt;/script&gt;",
 				`class="learning-evidence"`,
 				"Direct user feedback",
 				"2026-11-29",
+				`action="/learnings/status"`,
+				`name="id" value="prefer-proven-answers"`,
+				`name="status" value="rejected"`,
+				`aria-label="Reject"`,
+				"&#10005;",
 			},
 			wantNotContain: []string{
 				"<table",
@@ -731,13 +737,12 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 				"old-promoted",
 				"pending-candidate",
 				"dismissed-rejected",
-				`action="/learnings/status"`,
-				">Approve<",
-				">Reject<",
+				`aria-label="Approve"`,
+				"&#10003;",
 			},
 		},
 		{
-			name:       "learnings htmx candidate filter returns partial card fragment with approve and reject forms",
+			name:       "learnings htmx candidate filter returns partial card fragment with approve and reject marks",
 			method:     http.MethodGet,
 			target:     "/learnings?status=candidate",
 			hxRequest:  true,
@@ -745,6 +750,7 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			wantContains: []string{
 				`id="learnings-live"`,
 				`class="learning-card"`,
+				`class="learning-actions"`,
 				"pending-candidate",
 				"2026-11-29",
 				`href="/learnings?status=candidate"`,
@@ -753,8 +759,10 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 				`name="id" value="pending-candidate"`,
 				`name="status" value="active"`,
 				`name="status" value="rejected"`,
-				">Approve<",
-				">Reject<",
+				`aria-label="Approve"`,
+				`aria-label="Reject"`,
+				"&#10003;",
+				"&#10005;",
 			},
 			wantNotContain: []string{
 				"<!DOCTYPE html>",
@@ -766,7 +774,7 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			},
 		},
 		{
-			name:       "learnings rejected filter shows rejected items without candidate actions",
+			name:       "learnings rejected filter shows rejected items without actions",
 			method:     http.MethodGet,
 			target:     "/learnings?status=rejected",
 			wantStatus: http.StatusOK,
@@ -776,26 +784,28 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			wantNotContain: []string{
 				"prefer-proven-answers",
 				"pending-candidate",
+				`class="learning-actions"`,
 				`action="/learnings/status"`,
-				">Approve<",
-				">Reject<",
+				`aria-label="Approve"`,
+				`aria-label="Reject"`,
 			},
 		},
 		{
-			name:       "learnings all filter shows actions only for candidate rows",
+			name:       "learnings all filter shows actions for candidate and active rows only",
 			method:     http.MethodGet,
 			target:     "/learnings?status=all",
 			wantStatus: http.StatusOK,
 			wantContains: []string{
 				"prefer-proven-answers",
 				"pending-candidate",
+				`class="learning-actions"`,
 				`action="/learnings/status"`,
 				`name="id" value="pending-candidate"`,
-				">Approve<",
-				">Reject<",
+				`name="id" value="prefer-proven-answers"`,
+				`aria-label="Approve"`,
+				`aria-label="Reject"`,
 			},
 			wantNotContain: []string{
-				`name="id" value="prefer-proven-answers"`,
 				`name="id" value="old-promoted"`,
 				`name="id" value="dismissed-rejected"`,
 			},
@@ -942,7 +952,7 @@ func TestUIProjectAliasRedirect(t *testing.T) {
 	}
 }
 
-func TestWebUILearningCandidateActions(t *testing.T) {
+func TestWebUILearningActions(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
@@ -1003,7 +1013,7 @@ func TestWebUILearningCandidateActions(t *testing.T) {
 			},
 		},
 		{
-			name: "approve candidate from all tab keeps row with active badge and removes action forms",
+			name: "approve candidate from all tab keeps row with active badge and reject mark only",
 			form: url.Values{
 				"id":            {"pending-candidate"},
 				"status":        {"active"},
@@ -1015,11 +1025,11 @@ func TestWebUILearningCandidateActions(t *testing.T) {
 			wantContains: []string{
 				"pending-candidate",
 				"st-active",
+				`aria-label="Reject"`,
 			},
 			wantNotContain: []string{
-				`action="/learnings/status"`,
-				">Approve<",
-				">Reject<",
+				`name="status" value="active"`,
+				`aria-label="Approve"`,
 			},
 			wantStoredStatus: map[string]string{
 				"pending-candidate": "active",
@@ -1128,10 +1138,32 @@ func TestWebUILearningCandidateActions(t *testing.T) {
 			wantStatus:   http.StatusNotFound,
 		},
 		{
-			name: "active learning cannot be rejected through candidate action and returns 409",
+			name: "reject active learning via HTMX updates status to rejected and removes row from active list",
+			form: url.Values{
+				"id":            {"prefer-proven-answers"},
+				"status":        {"rejected"},
+				"filter_status": {"active"},
+			},
+			hxRequest:    true,
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+			wantContains: []string{
+				`id="learnings-live"`,
+				"No matching learnings.",
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
+				"prefer-proven-answers",
+			},
+			wantStoredStatus: map[string]string{
+				"prefer-proven-answers": "rejected",
+			},
+		},
+		{
+			name: "active learning cannot be approved again and returns 409",
 			form: url.Values{
 				"id":     {"prefer-proven-answers"},
-				"status": {"rejected"},
+				"status": {"active"},
 			},
 			secFetchSite: "same-origin",
 			wantStatus:   http.StatusConflict,
@@ -1140,7 +1172,19 @@ func TestWebUILearningCandidateActions(t *testing.T) {
 			},
 		},
 		{
-			name: "rejected learning cannot be approved through candidate action and returns 409",
+			name: "promoted learning cannot be rejected and returns 409",
+			form: url.Values{
+				"id":     {"old-promoted"},
+				"status": {"rejected"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusConflict,
+			wantStoredStatus: map[string]string{
+				"old-promoted": "promoted",
+			},
+		},
+		{
+			name: "rejected learning cannot be approved through web ui and returns 409",
 			form: url.Values{
 				"id":     {"dismissed-rejected"},
 				"status": {"active"},
