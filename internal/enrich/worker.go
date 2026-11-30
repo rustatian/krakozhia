@@ -451,6 +451,13 @@ func (w *Worker) distillOrgRoadmap(ctx context.Context, owner string) error {
 }
 
 func (w *Worker) distillProjectRoadmap(ctx context.Context, project string) error {
+	resolved, err := w.store.ResolveProjectAlias(ctx, project)
+	if err != nil {
+		return err
+	}
+	if resolved != "" {
+		project = resolved
+	}
 	repos, err := w.store.ListReposForProject(ctx, project)
 	if err != nil {
 		return err
@@ -565,6 +572,13 @@ func firstSummaryLine(md, fallback string) string {
 }
 
 func (w *Worker) refreshBrief(ctx context.Context, project string) error {
+	resolved, err := w.store.ResolveProjectAlias(ctx, project)
+	if err != nil {
+		return err
+	}
+	if resolved != "" {
+		project = resolved
+	}
 	docs, err := w.store.ListDocuments(ctx, project, "", 25)
 	if err != nil {
 		return err

@@ -77,6 +77,11 @@ func (s *Store) UpsertChatSession(ctx context.Context, in IngestChatInput) (bool
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	project, err = resolveProjectForWriteTx(ctx, tx, project)
+	if err != nil {
+		return false, err
+	}
+
 	var prevHash, prevDistilled, prevLearnings, prevExcerpt string
 	err = tx.QueryRow(ctx, `
 		SELECT transcript_hash, distilled_hash, learnings_hash, raw_excerpt
