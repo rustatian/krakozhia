@@ -1,4 +1,4 @@
-// Package webui renders a read-only HTMX HTML browser for projects, live jobs, instructions, and learnings.
+// Package webui renders an HTMX HTML browser for projects, live jobs, instructions, and learnings.
 package webui
 
 import (
@@ -11,6 +11,7 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,8 +37,8 @@ func init() {
 	}
 }
 
-// Reader provides read-only queries required by the HTML UI.
-type Reader interface {
+// Store provides knowledge base queries and candidate learning updates for the HTML UI.
+type Store interface {
 	Stats(ctx context.Context) (store.StoreStats, error)
 	ResolveProjectAlias(ctx context.Context, project string) (string, error)
 	ListProjectSummaries(ctx context.Context) ([]store.ProjectSummary, error)
@@ -55,17 +56,19 @@ type Reader interface {
 	JobStats(ctx context.Context, project string) (map[string]int64, error)
 	GetGlobalInstructions(ctx context.Context, revision int) (store.GlobalInstructions, error)
 	ListLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error)
+	GetLearning(ctx context.Context, id string) (store.Learning, error)
+	UpdateLearningStatus(ctx context.Context, id, status string) (store.Learning, error)
 }
 
-// UI serves read-only HTML pages and HTMX fragments for browsing knowledge base records.
+// UI serves HTML pages, HTMX fragments, and candidate learning actions for the knowledge base.
 type UI struct {
-	reader Reader
-	mux    *http.ServeMux
-	tmpl   *template.Template
+	store   Store
+	handler http.Handler
+	tmpl    *template.Template
 }
 
-// New builds a read-only Web UI handler.
-func New(reader Reader) http.Handler {
+// New builds a Web UI handler with cross-origin protection for state-changing requests.
+func New(st Store) http.Handler {
 	funcs := template.FuncMap{
 		"fmtDate": func(t time.Time) string {
 			if t.IsZero() {
@@ -92,30 +95,27 @@ func New(reader Reader) http.Handler {
 		},
 	}
 	tmpl := template.Must(template.New("ui").Funcs(funcs).ParseFS(assetsFS, "templates/*.html"))
+	mux := http.NewServeMux()
 	u := &UI{
-		reader: reader,
-		mux:    http.NewServeMux(),
-		tmpl:   tmpl,
+		store:   st,
+		handler: http.NewCrossOriginProtection().Handler(mux),
+		tmpl:    tmpl,
 	}
-	u.mux.HandleFunc("GET /static/htmx.min.js", u.handleStatic(htmxJS, "application/javascript; charset=utf-8"))
-	u.mux.HandleFunc("GET /static/style.css", u.handleStatic(styleCSS, "text/css; charset=utf-8"))
-	u.mux.HandleFunc("GET /{$}", u.handleProjects)
-	u.mux.HandleFunc("GET /projects/{project}", u.handleProject)
-	u.mux.HandleFunc("GET /document", u.handleDocument)
-	u.mux.HandleFunc("GET /note", u.handleNote)
-	u.mux.HandleFunc("GET /jobs", u.handleJobs)
-	u.mux.HandleFunc("GET /instructions", u.handleInstructions)
-	u.mux.HandleFunc("GET /learnings", u.handleLearnings)
+	mux.HandleFunc("GET /static/htmx.min.js", u.handleStatic(htmxJS, "application/javascript; charset=utf-8"))
+	mux.HandleFunc("GET /static/style.css", u.handleStatic(styleCSS, "text/css; charset=utf-8"))
+	mux.HandleFunc("GET /{$}", u.handleProjects)
+	mux.HandleFunc("GET /projects/{project}", u.handleProject)
+	mux.HandleFunc("GET /document", u.handleDocument)
+	mux.HandleFunc("GET /note", u.handleNote)
+	mux.HandleFunc("GET /jobs", u.handleJobs)
+	mux.HandleFunc("GET /instructions", u.handleInstructions)
+	mux.HandleFunc("GET /learnings", u.handleLearnings)
+	mux.HandleFunc("POST /learnings/status", u.handleLearningStatus)
 	return u
 }
 
 func (u *UI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", "GET, HEAD")
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	u.mux.ServeHTTP(w, r)
+	u.handler.ServeHTTP(w, r)
 }
 
 func (u *UI) handleStatic(data []byte, contentType string) http.HandlerFunc {
@@ -150,7 +150,7 @@ func normalizeJobStatus(raw string) string {
 func (u *UI) handleProjects(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	query := strings.TrimSpace(r.URL.Query().Get("q"))
-	allProjects, err := u.reader.ListProjectSummaries(ctx)
+	allProjects, err := u.store.ListProjectSummaries(ctx)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -173,7 +173,7 @@ func (u *UI) handleProjects(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stats, err := u.reader.Stats(ctx)
+	stats, err := u.store.Stats(ctx)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -195,7 +195,7 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	canonical, err := u.reader.ResolveProjectAlias(ctx, project)
+	canonical, err := u.store.ResolveProjectAlias(ctx, project)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -224,12 +224,12 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 
 	// Fast path for HTMX live polling inside the project Jobs tab.
 	if isHTMX(r) && r.Header.Get("HX-Target") == "project-jobs-live" {
-		jobCounts, err := u.reader.JobStats(ctx, project)
+		jobCounts, err := u.store.JobStats(ctx, project)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		jobs, err := u.reader.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{
+		jobs, err := u.store.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{
 			Project: project,
 			Status:  jobStatus,
 			Limit:   100,
@@ -249,51 +249,51 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var brief *store.ProjectBrief
-	if b, err := u.reader.GetProjectBrief(ctx, project); err == nil {
+	if b, err := u.store.GetProjectBrief(ctx, project); err == nil {
 		brief = &b
 	} else if !errors.Is(err, store.ErrNotFound) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	allDocs, err := u.reader.ListDocuments(ctx, project, "", 100)
+	allDocs, err := u.store.ListDocuments(ctx, project, "", 100)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	docs := allDocs
 	if docType != "" {
-		docs, err = u.reader.ListDocuments(ctx, project, docType, 100)
+		docs, err = u.store.ListDocuments(ctx, project, docType, 100)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 	}
-	notes, err := u.reader.ListNotes(ctx, project, "", 100)
+	notes, err := u.store.ListNotes(ctx, project, "", 100)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	benches, err := u.reader.QueryBenchmarks(ctx, store.BenchmarkFilter{Project: project, LatestOnly: true, Limit: 30})
+	benches, err := u.store.QueryBenchmarks(ctx, store.BenchmarkFilter{Project: project, LatestOnly: true, Limit: 30})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	repos, err := u.reader.ListReposForProject(ctx, project)
+	repos, err := u.store.ListReposForProject(ctx, project)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	ghItems, err := u.reader.ListGitHubItems(ctx, store.GitHubItemFilter{Project: project, State: "open", Limit: 50})
+	ghItems, err := u.store.ListGitHubItems(ctx, store.GitHubItemFilter{Project: project, State: "open", Limit: 50})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	jobCounts, err := u.reader.JobStats(ctx, project)
+	jobCounts, err := u.store.JobStats(ctx, project)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	jobs, err := u.reader.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{
+	jobs, err := u.store.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{
 		Project: project,
 		Status:  jobStatus,
 		Limit:   100,
@@ -355,7 +355,7 @@ func (u *UI) handleDocument(w http.ResponseWriter, r *http.Request) {
 		rev, _ = strconv.Atoi(raw)
 	}
 	ctx := r.Context()
-	doc, err := u.reader.GetDocument(ctx, id, rev)
+	doc, err := u.store.GetDocument(ctx, id, rev)
 	if errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
 		return
@@ -364,12 +364,12 @@ func (u *UI) handleDocument(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	chunks, err := u.reader.ListChunks(ctx, doc.ID)
+	chunks, err := u.store.ListChunks(ctx, doc.ID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	links, err := u.reader.ListRecordLinks(ctx, "doc", doc.ID)
+	links, err := u.store.ListRecordLinks(ctx, "doc", doc.ID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -389,7 +389,7 @@ func (u *UI) handleNote(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "id is required", http.StatusBadRequest)
 		return
 	}
-	n, err := u.reader.GetNote(r.Context(), id)
+	n, err := u.store.GetNote(r.Context(), id)
 	if errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
 		return
@@ -408,12 +408,12 @@ func (u *UI) handleNote(w http.ResponseWriter, r *http.Request) {
 func (u *UI) handleJobs(w http.ResponseWriter, r *http.Request) {
 	status := normalizeJobStatus(r.URL.Query().Get("status"))
 	ctx := r.Context()
-	counts, err := u.reader.JobStats(ctx, "")
+	counts, err := u.store.JobStats(ctx, "")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	jobs, err := u.reader.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{
+	jobs, err := u.store.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{
 		Status: status,
 		Limit:  100,
 	})
@@ -442,7 +442,7 @@ func (u *UI) handleInstructions(w http.ResponseWriter, r *http.Request) {
 		rev, _ = strconv.Atoi(raw)
 	}
 	var inst *store.GlobalInstructions
-	if gi, err := u.reader.GetGlobalInstructions(r.Context(), rev); err == nil {
+	if gi, err := u.store.GetGlobalInstructions(r.Context(), rev); err == nil {
 		inst = &gi
 	} else if errors.Is(err, store.ErrNotFound) {
 		if rev > 0 {
@@ -460,20 +460,20 @@ func (u *UI) handleInstructions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (u *UI) handleLearnings(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	category := strings.TrimSpace(q.Get("category"))
-	status := cmp.Or(strings.TrimSpace(q.Get("status")), "active")
-	filterStatus := status
+func normalizeLearningStatusFilter(raw string) (string, string) {
+	status := cmp.Or(strings.TrimSpace(raw), "active")
 	switch status {
 	case "active", "candidate", "promoted", "archived", "rejected":
+		return status, status
 	case "all":
-		filterStatus = ""
+		return "all", ""
 	default:
-		status = "active"
-		filterStatus = "active"
+		return "active", "active"
 	}
-	rows, err := u.reader.ListLearnings(r.Context(), store.LearningFilter{
+}
+
+func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus, filterStatus, category string, partial bool) {
+	rows, err := u.store.ListLearnings(r.Context(), store.LearningFilter{
 		Category: category,
 		Status:   filterStatus,
 		Limit:    200,
@@ -482,18 +482,82 @@ func (u *UI) handleLearnings(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	hasCandidates := slices.ContainsFunc(rows, func(l store.Learning) bool {
+		return l.Status == "candidate"
+	})
 	data := map[string]any{
-		"Title":     "Learnings - krakozhia",
-		"Nav":       "learnings",
-		"Category":  category,
-		"Status":    status,
-		"Learnings": rows,
+		"Title":         "Learnings - krakozhia",
+		"Nav":           "learnings",
+		"Category":      category,
+		"Status":        viewStatus,
+		"Learnings":     rows,
+		"HasCandidates": hasCandidates,
 	}
-	if isHTMX(r) {
+	if partial {
 		u.render(w, "learnings_live", data)
 		return
 	}
 	u.render(w, "learnings", data)
+}
+
+func (u *UI) handleLearnings(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	category := strings.TrimSpace(q.Get("category"))
+	viewStatus, filterStatus := normalizeLearningStatusFilter(q.Get("status"))
+	u.renderLearnings(w, r, viewStatus, filterStatus, category, isHTMX(r))
+}
+
+func (u *UI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
+	if err := r.ParseForm(); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "invalid form body", http.StatusBadRequest)
+		return
+	}
+	id := strings.TrimSpace(r.PostFormValue("id"))
+	status := strings.TrimSpace(r.PostFormValue("status"))
+	if id == "" || (status != "active" && status != "rejected") {
+		http.Error(w, "id and status (active or rejected) are required", http.StatusBadRequest)
+		return
+	}
+
+	ctx := r.Context()
+	current, err := u.store.GetLearning(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if current.Status != "candidate" {
+		http.Error(w, "learning is not a candidate", http.StatusConflict)
+		return
+	}
+	if _, err := u.store.UpdateLearningStatus(ctx, id, status); errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	} else if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	viewStatus, filterStatus := normalizeLearningStatusFilter(r.PostFormValue("filter_status"))
+	category := strings.TrimSpace(r.PostFormValue("category"))
+	if isHTMX(r) {
+		u.renderLearnings(w, r, viewStatus, filterStatus, category, true)
+		return
+	}
+	q := url.Values{}
+	q.Set("status", viewStatus)
+	if category != "" {
+		q.Set("category", category)
+	}
+	http.Redirect(w, r, "/learnings?"+q.Encode(), http.StatusSeeOther)
 }
 
 func (u *UI) render(w http.ResponseWriter, name string, data any) {

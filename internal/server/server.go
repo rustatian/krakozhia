@@ -40,7 +40,7 @@ type Config struct {
 	WebUI        http.Handler
 }
 
-// Server serves REST, MCP, and optional read-only UI endpoints.
+// Server serves REST, MCP, and optional Web UI endpoints.
 type Server struct {
 	store     *store.Store
 	inf       InferenceClient

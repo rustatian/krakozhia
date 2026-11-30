@@ -1,10 +1,14 @@
 package webui_test
 
 import (
+	"cmp"
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -12,9 +16,52 @@ import (
 	"github.com/rustatian/krakozhia/internal/webui"
 )
 
-type fakeReader struct{}
+type fakeStore struct {
+	mu        sync.RWMutex
+	learnings []store.Learning
+}
 
-func (fakeReader) ResolveProjectAlias(_ context.Context, project string) (string, error) {
+func newFakeStore() *fakeStore {
+	return &fakeStore{
+		learnings: []store.Learning{
+			{
+				ID:        "prefer-proven-answers",
+				Category:  "discussion",
+				Title:     "Prefer proven answers <script>learn()</script>",
+				Content:   "Verify claims before answering.",
+				Evidence:  "Direct user feedback",
+				Status:    "active",
+				UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+			},
+			{
+				ID:        "old-promoted",
+				Category:  "workflow",
+				Title:     "Old promoted item",
+				Content:   "Moved to global instructions.",
+				Status:    "promoted",
+				UpdatedAt: time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
+			},
+			{
+				ID:        "pending-candidate",
+				Category:  "workflow",
+				Title:     "Pending candidate item",
+				Content:   "Awaiting review.",
+				Status:    "candidate",
+				UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+			},
+			{
+				ID:        "dismissed-rejected",
+				Category:  "style",
+				Title:     "Dismissed rejected item",
+				Content:   "Not a durable rule.",
+				Status:    "rejected",
+				UpdatedAt: time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC),
+			},
+		},
+	}
+}
+
+func (*fakeStore) ResolveProjectAlias(_ context.Context, project string) (string, error) {
 	trimmed := strings.TrimSpace(project)
 	if trimmed == "alpha-old" {
 		return "alpha", nil
@@ -22,7 +69,7 @@ func (fakeReader) ResolveProjectAlias(_ context.Context, project string) (string
 	return trimmed, nil
 }
 
-func (fakeReader) Stats(context.Context) (store.StoreStats, error) {
+func (*fakeStore) Stats(context.Context) (store.StoreStats, error) {
 	return store.StoreStats{
 		Documents:          2,
 		Chunks:             3,
@@ -41,7 +88,7 @@ func (fakeReader) Stats(context.Context) (store.StoreStats, error) {
 	}, nil
 }
 
-func (fakeReader) ListProjectSummaries(context.Context) ([]store.ProjectSummary, error) {
+func (*fakeStore) ListProjectSummaries(context.Context) ([]store.ProjectSummary, error) {
 	return []store.ProjectSummary{
 		{
 			Project:       "alpha",
@@ -73,7 +120,7 @@ func (fakeReader) ListProjectSummaries(context.Context) ([]store.ProjectSummary,
 	}, nil
 }
 
-func (fakeReader) GetGlobalInstructions(_ context.Context, revision int) (store.GlobalInstructions, error) {
+func (*fakeStore) GetGlobalInstructions(_ context.Context, revision int) (store.GlobalInstructions, error) {
 	if revision > 0 && revision != 2 {
 		return store.GlobalInstructions{}, store.ErrNotFound
 	}
@@ -86,42 +133,10 @@ func (fakeReader) GetGlobalInstructions(_ context.Context, revision int) (store.
 	}, nil
 }
 
-func (fakeReader) ListLearnings(_ context.Context, filter store.LearningFilter) ([]store.Learning, error) {
-	rows := []store.Learning{
-		{
-			ID:        "prefer-proven-answers",
-			Category:  "discussion",
-			Title:     "Prefer proven answers <script>learn()</script>",
-			Content:   "Verify claims before answering.",
-			Evidence:  "Direct user feedback",
-			Status:    "active",
-			UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
-		},
-		{
-			ID:        "old-promoted",
-			Category:  "workflow",
-			Title:     "Old promoted item",
-			Content:   "Moved to global instructions.",
-			Status:    "promoted",
-			UpdatedAt: time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
-		},
-		{
-			ID:        "pending-candidate",
-			Category:  "workflow",
-			Title:     "Pending candidate item",
-			Content:   "Awaiting review.",
-			Status:    "candidate",
-			UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
-		},
-		{
-			ID:        "dismissed-rejected",
-			Category:  "style",
-			Title:     "Dismissed rejected item",
-			Content:   "Not a durable rule.",
-			Status:    "rejected",
-			UpdatedAt: time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC),
-		},
-	}
+func (f *fakeStore) ListLearnings(_ context.Context, filter store.LearningFilter) ([]store.Learning, error) {
+	f.mu.RLock()
+	rows := slices.Clone(f.learnings)
+	f.mu.RUnlock()
 	var out []store.Learning
 	for _, r := range rows {
 		if filter.Status != "" && r.Status != filter.Status {
@@ -135,7 +150,33 @@ func (fakeReader) ListLearnings(_ context.Context, filter store.LearningFilter) 
 	return out, nil
 }
 
-func (fakeReader) ListDocuments(_ context.Context, project, docType string, _ int) ([]store.Document, error) {
+func (f *fakeStore) GetLearning(_ context.Context, id string) (store.Learning, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	trimmed := strings.TrimSpace(id)
+	for _, r := range f.learnings {
+		if r.ID == trimmed {
+			return r, nil
+		}
+	}
+	return store.Learning{}, store.ErrNotFound
+}
+
+func (f *fakeStore) UpdateLearningStatus(_ context.Context, id, status string) (store.Learning, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	trimmed := strings.TrimSpace(id)
+	for i := range f.learnings {
+		if f.learnings[i].ID == trimmed {
+			f.learnings[i].Status = strings.TrimSpace(status)
+			f.learnings[i].UpdatedAt = time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+			return f.learnings[i], nil
+		}
+	}
+	return store.Learning{}, store.ErrNotFound
+}
+
+func (*fakeStore) ListDocuments(_ context.Context, project, docType string, _ int) ([]store.Document, error) {
 	all := []store.Document{
 		{
 			ID:              "alpha/spec",
@@ -187,7 +228,7 @@ func (fakeReader) ListDocuments(_ context.Context, project, docType string, _ in
 	return out, nil
 }
 
-func (fakeReader) GetDocument(_ context.Context, id string, _ int) (store.Document, error) {
+func (*fakeStore) GetDocument(_ context.Context, id string, _ int) (store.Document, error) {
 	if id != "alpha/spec" {
 		return store.Document{}, store.ErrNotFound
 	}
@@ -206,7 +247,7 @@ func (fakeReader) GetDocument(_ context.Context, id string, _ int) (store.Docume
 	}, nil
 }
 
-func (fakeReader) ListChunks(context.Context, string) ([]store.Chunk, error) {
+func (*fakeStore) ListChunks(context.Context, string) ([]store.Chunk, error) {
 	return []store.Chunk{{
 		ID:            "alpha/spec#0",
 		DocumentID:    "alpha/spec",
@@ -217,7 +258,7 @@ func (fakeReader) ListChunks(context.Context, string) ([]store.Chunk, error) {
 	}}, nil
 }
 
-func (fakeReader) ListNotes(_ context.Context, project, _ string, _ int) ([]store.Note, error) {
+func (*fakeStore) ListNotes(_ context.Context, project, _ string, _ int) ([]store.Note, error) {
 	if project != "" && project != "alpha" {
 		return nil, nil
 	}
@@ -234,7 +275,7 @@ func (fakeReader) ListNotes(_ context.Context, project, _ string, _ int) ([]stor
 	}}, nil
 }
 
-func (fakeReader) GetNote(_ context.Context, id string) (store.Note, error) {
+func (*fakeStore) GetNote(_ context.Context, id string) (store.Note, error) {
 	if id != "alpha/mem" {
 		return store.Note{}, store.ErrNotFound
 	}
@@ -250,7 +291,7 @@ func (fakeReader) GetNote(_ context.Context, id string) (store.Note, error) {
 	}, nil
 }
 
-func (fakeReader) QueryBenchmarks(_ context.Context, filter store.BenchmarkFilter) ([]store.Benchmark, error) {
+func (*fakeStore) QueryBenchmarks(_ context.Context, filter store.BenchmarkFilter) ([]store.Benchmark, error) {
 	if filter.Project != "" && filter.Project != "alpha" {
 		return nil, nil
 	}
@@ -271,7 +312,7 @@ func (fakeReader) QueryBenchmarks(_ context.Context, filter store.BenchmarkFilte
 	}}, nil
 }
 
-func (fakeReader) GetProjectBrief(_ context.Context, project string) (store.ProjectBrief, error) {
+func (*fakeStore) GetProjectBrief(_ context.Context, project string) (store.ProjectBrief, error) {
 	if project != "alpha" {
 		return store.ProjectBrief{}, store.ErrNotFound
 	}
@@ -282,7 +323,7 @@ func (fakeReader) GetProjectBrief(_ context.Context, project string) (store.Proj
 	}, nil
 }
 
-func (fakeReader) ListRecordLinks(context.Context, string, string) ([]store.RecordLink, error) {
+func (*fakeStore) ListRecordLinks(context.Context, string, string) ([]store.RecordLink, error) {
 	return []store.RecordLink{{
 		SourceKind: "doc",
 		SourceID:   "alpha/new",
@@ -293,7 +334,7 @@ func (fakeReader) ListRecordLinks(context.Context, string, string) ([]store.Reco
 	}}, nil
 }
 
-func (fakeReader) ListReposForProject(_ context.Context, project string) ([]store.GitHubRepo, error) {
+func (*fakeStore) ListReposForProject(_ context.Context, project string) ([]store.GitHubRepo, error) {
 	if project != "alpha" {
 		return nil, nil
 	}
@@ -306,7 +347,7 @@ func (fakeReader) ListReposForProject(_ context.Context, project string) ([]stor
 	}}, nil
 }
 
-func (fakeReader) ListGitHubItems(_ context.Context, filter store.GitHubItemFilter) ([]store.GitHubItem, error) {
+func (*fakeStore) ListGitHubItems(_ context.Context, filter store.GitHubItemFilter) ([]store.GitHubItem, error) {
 	if filter.Project != "alpha" {
 		return nil, nil
 	}
@@ -327,7 +368,7 @@ func (fakeReader) ListGitHubItems(_ context.Context, filter store.GitHubItemFilt
 	}}, nil
 }
 
-func (fakeReader) ListEnrichmentJobs(_ context.Context, filter store.EnrichmentJobFilter) ([]store.EnrichmentJob, error) {
+func (*fakeStore) ListEnrichmentJobs(_ context.Context, filter store.EnrichmentJobFilter) ([]store.EnrichmentJob, error) {
 	ts := time.Date(2026, 11, 28, 12, 30, 0, 0, time.UTC)
 	jobs := []store.EnrichmentJob{
 		{ID: 43, JobType: "extract_learnings", TargetKind: "chat", TargetID: "antigravity:s1", Project: "gamma", Status: "pending", Attempts: 0, CreatedAt: ts, UpdatedAt: ts},
@@ -347,7 +388,7 @@ func (fakeReader) ListEnrichmentJobs(_ context.Context, filter store.EnrichmentJ
 	return out, nil
 }
 
-func (fakeReader) JobStats(_ context.Context, project string) (map[string]int64, error) {
+func (*fakeStore) JobStats(_ context.Context, project string) (map[string]int64, error) {
 	switch project {
 	case "":
 		return map[string]int64{"running": 1, "pending": 1, "failed": 1, "done": 2}, nil
@@ -360,10 +401,10 @@ func (fakeReader) JobStats(_ context.Context, project string) (map[string]int64,
 	}
 }
 
-func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
+func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 	t.Parallel()
 
-	ui := webui.New(fakeReader{})
+	ui := webui.New(newFakeStore())
 
 	cases := []struct {
 		name             string
@@ -683,10 +724,13 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 				"old-promoted",
 				"pending-candidate",
 				"dismissed-rejected",
+				`action="/learnings/status"`,
+				">Approve<",
+				">Reject<",
 			},
 		},
 		{
-			name:       "learnings htmx candidate filter returns partial fragment",
+			name:       "learnings htmx candidate filter returns partial fragment with approve and reject forms",
 			method:     http.MethodGet,
 			target:     "/learnings?status=candidate",
 			hxRequest:  true,
@@ -696,6 +740,12 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 				"pending-candidate",
 				`href="/learnings?status=candidate"`,
 				`href="/learnings?status=rejected"`,
+				`action="/learnings/status"`,
+				`name="id" value="pending-candidate"`,
+				`name="status" value="active"`,
+				`name="status" value="rejected"`,
+				">Approve<",
+				">Reject<",
 			},
 			wantNotContain: []string{
 				"<!DOCTYPE html>",
@@ -704,7 +754,7 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			},
 		},
 		{
-			name:       "learnings rejected filter shows rejected items",
+			name:       "learnings rejected filter shows rejected items without candidate actions",
 			method:     http.MethodGet,
 			target:     "/learnings?status=rejected",
 			wantStatus: http.StatusOK,
@@ -714,6 +764,28 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			wantNotContain: []string{
 				"prefer-proven-answers",
 				"pending-candidate",
+				`action="/learnings/status"`,
+				">Approve<",
+				">Reject<",
+			},
+		},
+		{
+			name:       "learnings all filter shows actions only for candidate rows",
+			method:     http.MethodGet,
+			target:     "/learnings?status=all",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"prefer-proven-answers",
+				"pending-candidate",
+				`action="/learnings/status"`,
+				`name="id" value="pending-candidate"`,
+				">Approve<",
+				">Reject<",
+			},
+			wantNotContain: []string{
+				`name="id" value="prefer-proven-answers"`,
+				`name="id" value="old-promoted"`,
+				`name="id" value="dismissed-rejected"`,
 			},
 		},
 		{
@@ -752,6 +824,12 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 			name:       "POST learnings rejected with 405",
 			method:     http.MethodPost,
 			target:     "/learnings",
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:       "GET learnings status rejected with 405",
+			method:     http.MethodGet,
+			target:     "/learnings/status",
 			wantStatus: http.StatusMethodNotAllowed,
 		},
 	}
@@ -797,7 +875,7 @@ func TestWebUIRoutesAndReadOnlyEnforcement(t *testing.T) {
 func TestUIProjectAliasRedirect(t *testing.T) {
 	t.Parallel()
 
-	ui := webui.New(fakeReader{})
+	ui := webui.New(newFakeStore())
 	cases := []struct {
 		name         string
 		target       string
@@ -846,6 +924,294 @@ func TestUIProjectAliasRedirect(t *testing.T) {
 			if tc.wantLocation != "" {
 				if got := rec.Header().Get("Location"); got != tc.wantLocation {
 					t.Fatalf("GET %s Location = %q, want %q", tc.target, got, tc.wantLocation)
+				}
+			}
+		})
+	}
+}
+
+func TestWebUILearningCandidateActions(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name             string
+		target           string
+		form             url.Values
+		hxRequest        bool
+		secFetchSite     string
+		origin           string
+		wantStatus       int
+		wantLocation     string
+		wantContains     []string
+		wantNotContain   []string
+		wantStoredStatus map[string]string
+	}{
+		{
+			name: "approve candidate via HTMX updates status to active and removes row from candidate list",
+			form: url.Values{
+				"id":            {"pending-candidate"},
+				"status":        {"active"},
+				"filter_status": {"candidate"},
+			},
+			hxRequest:    true,
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+			wantContains: []string{
+				`id="learnings-live"`,
+				"No matching learnings.",
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
+				"pending-candidate",
+			},
+			wantStoredStatus: map[string]string{
+				"pending-candidate": "active",
+			},
+		},
+		{
+			name: "reject candidate via HTMX updates status to rejected and removes row from candidate list",
+			form: url.Values{
+				"id":            {"pending-candidate"},
+				"status":        {"rejected"},
+				"filter_status": {"candidate"},
+			},
+			hxRequest:    true,
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+			wantContains: []string{
+				`id="learnings-live"`,
+				"No matching learnings.",
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
+				"pending-candidate",
+			},
+			wantStoredStatus: map[string]string{
+				"pending-candidate": "rejected",
+			},
+		},
+		{
+			name: "approve candidate from all tab keeps row with active badge and removes action forms",
+			form: url.Values{
+				"id":            {"pending-candidate"},
+				"status":        {"active"},
+				"filter_status": {"all"},
+			},
+			hxRequest:    true,
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+			wantContains: []string{
+				"pending-candidate",
+				"st-active",
+			},
+			wantNotContain: []string{
+				`action="/learnings/status"`,
+				">Approve<",
+				">Reject<",
+			},
+			wantStoredStatus: map[string]string{
+				"pending-candidate": "active",
+			},
+		},
+		{
+			name: "approve candidate preserves category filter in HTMX response",
+			form: url.Values{
+				"id":            {"pending-candidate"},
+				"status":        {"active"},
+				"filter_status": {"all"},
+				"category":      {"workflow"},
+			},
+			hxRequest:    true,
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+			wantContains: []string{
+				"pending-candidate",
+				"old-promoted",
+				`value="workflow"`,
+			},
+			wantNotContain: []string{
+				"prefer-proven-answers",
+			},
+			wantStoredStatus: map[string]string{
+				"pending-candidate": "active",
+			},
+		},
+		{
+			name: "non-HTMX approve redirects with 303 preserving status and category",
+			form: url.Values{
+				"id":            {"pending-candidate"},
+				"status":        {"active"},
+				"filter_status": {"candidate"},
+				"category":      {"workflow"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusSeeOther,
+			wantLocation: "/learnings?category=workflow&status=candidate",
+			wantStoredStatus: map[string]string{
+				"pending-candidate": "active",
+			},
+		},
+		{
+			name: "non-HTMX reject without category redirects with 303 to candidate view",
+			form: url.Values{
+				"id":            {"pending-candidate"},
+				"status":        {"rejected"},
+				"filter_status": {"candidate"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusSeeOther,
+			wantLocation: "/learnings?status=candidate",
+			wantStoredStatus: map[string]string{
+				"pending-candidate": "rejected",
+			},
+		},
+		{
+			name: "missing id returns 400",
+			form: url.Values{
+				"status": {"active"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusBadRequest,
+		},
+		{
+			name:         "query params without POST form body return 400",
+			target:       "/learnings/status?id=pending-candidate&status=active",
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusBadRequest,
+			wantStoredStatus: map[string]string{
+				"pending-candidate": "candidate",
+			},
+		},
+		{
+			name: "disallowed target status promoted returns 400",
+			form: url.Values{
+				"id":     {"pending-candidate"},
+				"status": {"promoted"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusBadRequest,
+			wantStoredStatus: map[string]string{
+				"pending-candidate": "candidate",
+			},
+		},
+		{
+			name: "disallowed target status archived returns 400",
+			form: url.Values{
+				"id":     {"pending-candidate"},
+				"status": {"archived"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusBadRequest,
+			wantStoredStatus: map[string]string{
+				"pending-candidate": "candidate",
+			},
+		},
+		{
+			name: "unknown learning id returns 404",
+			form: url.Values{
+				"id":     {"does-not-exist"},
+				"status": {"active"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusNotFound,
+		},
+		{
+			name: "active learning cannot be rejected through candidate action and returns 409",
+			form: url.Values{
+				"id":     {"prefer-proven-answers"},
+				"status": {"rejected"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusConflict,
+			wantStoredStatus: map[string]string{
+				"prefer-proven-answers": "active",
+			},
+		},
+		{
+			name: "rejected learning cannot be approved through candidate action and returns 409",
+			form: url.Values{
+				"id":     {"dismissed-rejected"},
+				"status": {"active"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusConflict,
+			wantStoredStatus: map[string]string{
+				"dismissed-rejected": "rejected",
+			},
+		},
+		{
+			name: "cross-site Sec-Fetch-Site header rejected with 403",
+			form: url.Values{
+				"id":     {"pending-candidate"},
+				"status": {"active"},
+			},
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusForbidden,
+			wantStoredStatus: map[string]string{
+				"pending-candidate": "candidate",
+			},
+		},
+		{
+			name: "mismatched Origin header rejected with 403",
+			form: url.Values{
+				"id":     {"pending-candidate"},
+				"status": {"active"},
+			},
+			origin:     "https://evil.example",
+			wantStatus: http.StatusForbidden,
+			wantStoredStatus: map[string]string{
+				"pending-candidate": "candidate",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := newFakeStore()
+			ui := webui.New(st)
+
+			target := cmp.Or(tc.target, "/learnings/status")
+			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(tc.form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if tc.hxRequest {
+				req.Header.Set("HX-Request", "true")
+			}
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+
+			rec := httptest.NewRecorder()
+			ui.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("POST /learnings/status status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantLocation != "" {
+				if got := rec.Header().Get("Location"); got != tc.wantLocation {
+					t.Fatalf("Location = %q, want %q", got, tc.wantLocation)
+				}
+			}
+			body := rec.Body.String()
+			for _, w := range tc.wantContains {
+				if !strings.Contains(body, w) {
+					t.Fatalf("response missing %q (body=%s)", w, body)
+				}
+			}
+			for _, nw := range tc.wantNotContain {
+				if strings.Contains(body, nw) {
+					t.Fatalf("response unexpectedly contained %q (body=%s)", nw, body)
+				}
+			}
+			for id, wantSt := range tc.wantStoredStatus {
+				got, err := st.GetLearning(t.Context(), id)
+				if err != nil {
+					t.Fatalf("GetLearning(%q): %v", id, err)
+				}
+				if got.Status != wantSt {
+					t.Fatalf("stored status for %q = %q, want %q", id, got.Status, wantSt)
 				}
 			}
 		})

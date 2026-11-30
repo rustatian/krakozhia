@@ -288,6 +288,37 @@ a.stat-card:hover {
   color: var(--warn);
   background: var(--warn-soft);
 }
+.actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  white-space: nowrap;
+}
+.actions form { margin: 0; }
+.btn-sm {
+  padding: 0.22rem 0.55rem;
+  font-size: 0.82rem;
+}
+.btn-ok {
+  border-color: var(--ok);
+  color: var(--ok);
+  background: var(--ok-soft);
+}
+.btn-ok:hover {
+  border-color: var(--ok);
+  background: var(--ok);
+  color: var(--surface);
+}
+.btn-err {
+  border-color: var(--err);
+  color: var(--err);
+  background: var(--err-soft);
+}
+.btn-err:hover {
+  border-color: var(--err);
+  background: var(--err);
+  color: var(--surface);
+}
 
 .table-wrap {
   background: var(--surface);

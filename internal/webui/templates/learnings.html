@@ -50,7 +50,7 @@
   {{if .Learnings}}
   <div class="table-wrap">
     <table>
-      <thead><tr><th>ID</th><th>Category</th><th>Status</th><th>Title &amp; Content</th><th>Evidence</th><th>Updated</th></tr></thead>
+      <thead><tr><th>ID</th><th>Category</th><th>Status</th><th>Title &amp; Content</th><th>Evidence</th><th>Updated</th>{{if .HasCandidates}}<th>Actions</th>{{end}}</tr></thead>
       <tbody>
       {{range .Learnings}}
         <tr>
@@ -63,6 +63,36 @@
           </td>
           <td class="muted">{{.Evidence}}</td>
           <td class="num muted">{{fmtDate .UpdatedAt}}</td>
+          {{if $.HasCandidates}}
+          <td>
+            {{if eq .Status "candidate"}}
+            <div class="actions">
+              <form action="/learnings/status" method="post"
+                    hx-post="/learnings/status"
+                    hx-target="#learnings-live"
+                    hx-swap="outerHTML">
+                <input type="hidden" name="id" value="{{.ID}}">
+                <input type="hidden" name="status" value="active">
+                <input type="hidden" name="filter_status" value="{{$.Status}}">
+                <input type="hidden" name="category" value="{{$.Category}}">
+                <button class="btn btn-sm btn-ok" type="submit">Approve</button>
+              </form>
+              <form action="/learnings/status" method="post"
+                    hx-post="/learnings/status"
+                    hx-target="#learnings-live"
+                    hx-swap="outerHTML">
+                <input type="hidden" name="id" value="{{.ID}}">
+                <input type="hidden" name="status" value="rejected">
+                <input type="hidden" name="filter_status" value="{{$.Status}}">
+                <input type="hidden" name="category" value="{{$.Category}}">
+                <button class="btn btn-sm btn-err" type="submit">Reject</button>
+              </form>
+            </div>
+            {{else}}
+            <span class="muted">-</span>
+            {{end}}
+          </td>
+          {{end}}
         </tr>
       {{end}}
       </tbody>

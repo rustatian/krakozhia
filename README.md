@@ -11,7 +11,7 @@ Self-hosted knowledge base for coding agents, backed by PostgreSQL (`pgvector`) 
 flowchart LR
     agents["AI Clients (MCP)"] --> srv["krakozhia serve"]
     cli["krakozhia CLI and Hooks"] --> srv
-    browser["Read-only Web UI"] --> srv
+    browser["Web UI"] --> srv
     srv --> pg["PostgreSQL + pgvector"]
     srv --> gpu["llama-server (Embed, Chat, Rerank)"]
     srv --> gh["GitHub GraphQL"]
@@ -23,7 +23,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
-| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings` | Read-only | HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks), live jobs, global instructions, and learnings |
+| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings` | Same-origin (`POST`) | HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks), live jobs, global instructions, and learnings (approve and reject candidates) |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 
 ## Quick Start
