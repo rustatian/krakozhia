@@ -36,8 +36,10 @@ type SaveGlobalInstructionsResult struct {
 }
 
 // Learning holds one curated collaboration or workflow learning entry.
+// An empty Project means the learning is general and applies to all projects.
 type Learning struct {
 	ID          string    `json:"id"`
+	Project     string    `json:"project"`
 	Category    string    `json:"category"`
 	Title       string    `json:"title"`
 	Content     string    `json:"content"`
@@ -51,6 +53,7 @@ type Learning struct {
 // SaveLearningInput specifies a learning upsert payload.
 type SaveLearningInput struct {
 	ID          string `json:"id"`
+	Project     string `json:"project,omitempty"`
 	Category    string `json:"category"`
 	Title       string `json:"title"`
 	Content     string `json:"content"`
@@ -61,9 +64,22 @@ type SaveLearningInput struct {
 
 // LearningFilter narrows learning list queries.
 type LearningFilter struct {
-	Category string
-	Status   string
-	Limit    int
+	Category       string
+	Status         string
+	Project        string
+	GeneralOnly    bool
+	IncludeGeneral bool
+	Limit          int
+}
+
+// NormalizeLearningProject validates an optional learning project scope.
+// Empty input or "general" normalizes to "" (applies to all projects).
+func NormalizeLearningProject(raw string) (string, error) {
+	p := strings.TrimSpace(raw)
+	if p == "" || strings.EqualFold(p, "general") {
+		return "", nil
+	}
+	return ValidateProjectName(p)
 }
 
 // ValidateGlobalInstructionsInput verifies that global instructions content is non-empty.
@@ -85,7 +101,7 @@ func ValidateLearningStatus(status string) error {
 	return nil
 }
 
-// ValidateLearningInput verifies required learning fields, ID format, and status.
+// ValidateLearningInput verifies required learning fields, ID format, project scope, and status.
 func ValidateLearningInput(in SaveLearningInput) error {
 	id := strings.TrimSpace(in.ID)
 	if id == "" {
@@ -93,6 +109,9 @@ func ValidateLearningInput(in SaveLearningInput) error {
 	}
 	if strings.IndexFunc(id, unicode.IsSpace) >= 0 || strings.ContainsAny(id, `/\#`) {
 		return fmt.Errorf("invalid learning id %q: cannot contain whitespace, /, \\, or #", id)
+	}
+	if _, err := NormalizeLearningProject(in.Project); err != nil {
+		return err
 	}
 	if strings.TrimSpace(in.Category) == "" || strings.TrimSpace(in.Title) == "" || strings.TrimSpace(in.Content) == "" {
 		return errors.New("category, title, and content are required")
@@ -187,6 +206,10 @@ func (s *Store) SaveLearning(ctx context.Context, in SaveLearningInput) (Learnin
 		return Learning{}, err
 	}
 	id := strings.TrimSpace(in.ID)
+	project, err := NormalizeLearningProject(in.Project)
+	if err != nil {
+		return Learning{}, err
+	}
 	category := strings.ToLower(strings.TrimSpace(in.Category))
 	title := strings.TrimSpace(in.Title)
 	status := cmp.Or(strings.TrimSpace(in.Status), "active")
@@ -196,11 +219,25 @@ func (s *Store) SaveLearning(ctx context.Context, in SaveLearningInput) (Learnin
 		return Learning{}, err
 	}
 
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Learning{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if project != "" {
+		project, err = resolveProjectForWriteTx(ctx, tx, project)
+		if err != nil {
+			return Learning{}, err
+		}
+	}
+
 	var l Learning
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO learnings (id, category, title, content, evidence, status, source_agent)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	err = tx.QueryRow(ctx, `
+		INSERT INTO learnings (id, project, category, title, content, evidence, status, source_agent)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (id) DO UPDATE SET
+			project = EXCLUDED.project,
 			category = EXCLUDED.category,
 			title = EXCLUDED.title,
 			content = EXCLUDED.content,
@@ -208,27 +245,33 @@ func (s *Store) SaveLearning(ctx context.Context, in SaveLearningInput) (Learnin
 			status = EXCLUDED.status,
 			source_agent = EXCLUDED.source_agent,
 			updated_at = NOW()
-		RETURNING id, category, title, content, evidence, status, source_agent, created_at, updated_at`,
-		id, category, title, in.Content, in.Evidence, status, agent).Scan(
-		&l.ID, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
-	return l, err
+		RETURNING id, project, category, title, content, evidence, status, source_agent, created_at, updated_at`,
+		id, project, category, title, in.Content, in.Evidence, status, agent).Scan(
+		&l.ID, &l.Project, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+	if err != nil {
+		return Learning{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Learning{}, err
+	}
+	return l, nil
 }
 
 // GetLearning fetches one learning entry by ID.
 func (s *Store) GetLearning(ctx context.Context, id string) (Learning, error) {
 	var l Learning
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, category, title, content, evidence, status, source_agent, created_at, updated_at
+		SELECT id, project, category, title, content, evidence, status, source_agent, created_at, updated_at
 		FROM learnings
 		WHERE id = $1`, strings.TrimSpace(id)).Scan(
-		&l.ID, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+		&l.ID, &l.Project, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Learning{}, ErrNotFound
 	}
 	return l, err
 }
 
-// SaveCandidateLearning inserts a new candidate learning or updates an existing candidate without overwriting curated or rejected rows.
+// SaveCandidateLearning inserts a new candidate learning or updates an existing candidate without overwriting curated, rejected, or manually assigned rows.
 // It returns saved=false when a non-candidate row with the same ID already exists.
 func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput) (Learning, bool, error) {
 	in.Status = "candidate"
@@ -236,6 +279,10 @@ func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput)
 		return Learning{}, false, err
 	}
 	id := strings.TrimSpace(in.ID)
+	project, err := NormalizeLearningProject(in.Project)
+	if err != nil {
+		return Learning{}, false, err
+	}
 	category := strings.ToLower(strings.TrimSpace(in.Category))
 	title := strings.TrimSpace(in.Title)
 	content := strings.TrimSpace(in.Content)
@@ -246,10 +293,23 @@ func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput)
 		return Learning{}, false, err
 	}
 
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Learning{}, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if project != "" {
+		project, err = resolveProjectForWriteTx(ctx, tx, project)
+		if err != nil {
+			return Learning{}, false, err
+		}
+	}
+
 	var l Learning
-	err := s.pool.QueryRow(ctx, `
-		INSERT INTO learnings (id, category, title, content, evidence, status, source_agent)
-		VALUES ($1, $2, $3, $4, $5, 'candidate', $6)
+	err = tx.QueryRow(ctx, `
+		INSERT INTO learnings (id, project, category, title, content, evidence, status, source_agent)
+		VALUES ($1, $2, $3, $4, $5, $6, 'candidate', $7)
 		ON CONFLICT (id) DO UPDATE SET
 			category = EXCLUDED.category,
 			title = EXCLUDED.title,
@@ -263,13 +323,16 @@ func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput)
 			source_agent = EXCLUDED.source_agent,
 			updated_at = NOW()
 		WHERE learnings.status = 'candidate'
-		RETURNING id, category, title, content, evidence, status, source_agent, created_at, updated_at`,
-		id, category, title, content, evidence, agent).Scan(
-		&l.ID, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+		RETURNING id, project, category, title, content, evidence, status, source_agent, created_at, updated_at`,
+		id, project, category, title, content, evidence, agent).Scan(
+		&l.ID, &l.Project, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Learning{}, false, nil
 	}
 	if err != nil {
+		return Learning{}, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return Learning{}, false, err
 	}
 	return l, true, nil
@@ -295,13 +358,58 @@ func (s *Store) UpdateLearningStatus(ctx context.Context, id, status string) (Le
 		SET status = $2,
 		    updated_at = NOW()
 		WHERE id = $1
-		RETURNING id, category, title, content, evidence, status, source_agent, created_at, updated_at`,
+		RETURNING id, project, category, title, content, evidence, status, source_agent, created_at, updated_at`,
 		id, status).Scan(
-		&l.ID, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+		&l.ID, &l.Project, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Learning{}, ErrNotFound
 	}
 	return l, err
+}
+
+// UpdateLearningProject assigns an existing learning entry to a canonical project or to general ("").
+func (s *Store) UpdateLearningProject(ctx context.Context, id, project string) (Learning, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Learning{}, fmt.Errorf("%w: id is required", ErrInvalidInput)
+	}
+	normalized, err := NormalizeLearningProject(project)
+	if err != nil {
+		return Learning{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Learning{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if normalized != "" {
+		normalized, err = resolveProjectForWriteTx(ctx, tx, normalized)
+		if err != nil {
+			return Learning{}, err
+		}
+	}
+
+	var l Learning
+	err = tx.QueryRow(ctx, `
+		UPDATE learnings
+		SET project = $2,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, project, category, title, content, evidence, status, source_agent, created_at, updated_at`,
+		id, normalized).Scan(
+		&l.ID, &l.Project, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Learning{}, ErrNotFound
+	}
+	if err != nil {
+		return Learning{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Learning{}, err
+	}
+	return l, nil
 }
 
 // ListLearnings returns learning rows matching filter ordered newest first.
@@ -316,13 +424,40 @@ func (s *Store) ListLearnings(ctx context.Context, filter LearningFilter) ([]Lea
 		limit = 100
 	}
 
+	projectMode := "all"
+	projectVal := ""
+	if filter.GeneralOnly {
+		projectMode = "general"
+	} else if rawProject := strings.TrimSpace(filter.Project); rawProject != "" {
+		if strings.EqualFold(rawProject, "general") {
+			projectMode = "general"
+		} else {
+			resolved, err := resolveProjectName(ctx, s.pool, rawProject)
+			if err != nil {
+				return nil, err
+			}
+			projectVal = resolved
+			if filter.IncludeGeneral {
+				projectMode = "project_or_general"
+			} else {
+				projectMode = "project"
+			}
+		}
+	}
+
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, category, title, content, evidence, status, source_agent, created_at, updated_at
+		SELECT id, project, category, title, content, evidence, status, source_agent, created_at, updated_at
 		FROM learnings
 		WHERE ($1 = '' OR status = $1)
 		  AND ($2 = '' OR category = $2)
+		  AND (
+			$3 = 'all'
+			OR ($3 = 'general' AND project = '')
+			OR ($3 = 'project' AND project = $4)
+			OR ($3 = 'project_or_general' AND project IN ('', $4))
+		  )
 		ORDER BY updated_at DESC, id ASC
-		LIMIT $3`, status, category, limit)
+		LIMIT $5`, status, category, projectMode, projectVal, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -332,7 +467,7 @@ func (s *Store) ListLearnings(ctx context.Context, filter LearningFilter) ([]Lea
 	for rows.Next() {
 		var l Learning
 		if err := rows.Scan(
-			&l.ID, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt); err != nil {
+			&l.ID, &l.Project, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, l)

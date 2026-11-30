@@ -190,6 +190,48 @@ func TestValidateLearningInput(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "valid project accepted",
+			in: store.SaveLearningInput{
+				ID:       "valid-proj-id",
+				Project:  "rapira",
+				Category: "workflow",
+				Title:    "Title",
+				Content:  "Content",
+			},
+		},
+		{
+			name: "general project keyword accepted",
+			in: store.SaveLearningInput{
+				ID:       "valid-general-id",
+				Project:  "general",
+				Category: "workflow",
+				Title:    "Title",
+				Content:  "Content",
+			},
+		},
+		{
+			name: "project containing slash rejected",
+			in: store.SaveLearningInput{
+				ID:       "bad-proj-slash",
+				Project:  "owner/repo",
+				Category: "workflow",
+				Title:    "Title",
+				Content:  "Content",
+			},
+			wantErr: true,
+		},
+		{
+			name: "project containing whitespace rejected",
+			in: store.SaveLearningInput{
+				ID:       "bad-proj-space",
+				Project:  "my repo",
+				Category: "workflow",
+				Title:    "Title",
+				Content:  "Content",
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -198,6 +240,38 @@ func TestValidateLearningInput(t *testing.T) {
 			err := store.ValidateLearningInput(tc.in)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("ValidateLearningInput() err = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestNormalizeLearningProject(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty is general", raw: "", want: ""},
+		{name: "whitespace is general", raw: "   ", want: ""},
+		{name: "general keyword is general", raw: "general", want: ""},
+		{name: "mixed case General keyword is general", raw: " General ", want: ""},
+		{name: "project name trimmed", raw: " rapira ", want: "rapira"},
+		{name: "slash rejected", raw: "a/b", wantErr: true},
+		{name: "hash rejected", raw: "a#b", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := store.NormalizeLearningProject(tc.raw)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("NormalizeLearningProject(%q) err = %v, wantErr %v", tc.raw, err, tc.wantErr)
+			}
+			if got != tc.want {
+				t.Fatalf("NormalizeLearningProject(%q) = %q, want %q", tc.raw, got, tc.want)
 			}
 		})
 	}
@@ -512,5 +586,118 @@ func TestStoreCandidateLearningsAndStatusTransitions(t *testing.T) {
 	}
 	if _, err := s.GetLearning(ctx, "missing-id"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("GetLearning missing err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestStoreLearningProjectScopingAndMerge(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	if _, err := s.SetProjectAlias(ctx, "rapira-old", "rapira"); err != nil {
+		t.Fatalf("SetProjectAlias: %v", err)
+	}
+
+	gen, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "gen-rule",
+		Project:  "general",
+		Category: "style",
+		Title:    "General rule",
+		Content:  "Applies everywhere.",
+	})
+	if err != nil || gen.Project != "" {
+		t.Fatalf("SaveLearning general = %+v, %v", gen, err)
+	}
+
+	rap, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "rapira-rule",
+		Project:  "rapira-old",
+		Category: "workflow",
+		Title:    "Rapira rule",
+		Content:  "Applies to rapira.",
+	})
+	if err != nil || rap.Project != "rapira" {
+		t.Fatalf("SaveLearning alias project = %+v, %v; want project=rapira", rap, err)
+	}
+
+	other, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "krakozhia-rule",
+		Project:  "krakozhia",
+		Category: "workflow",
+		Title:    "Krakozhia rule",
+		Content:  "Applies to krakozhia.",
+	})
+	if err != nil || other.Project != "krakozhia" {
+		t.Fatalf("SaveLearning krakozhia = %+v, %v", other, err)
+	}
+
+	// GeneralOnly returns only general learnings.
+	genOnly, err := s.ListLearnings(ctx, store.LearningFilter{Status: "active", GeneralOnly: true})
+	if err != nil || len(genOnly) != 1 || genOnly[0].ID != "gen-rule" {
+		t.Fatalf("ListLearnings GeneralOnly = %+v, %v", genOnly, err)
+	}
+
+	// Exact project filter resolves aliases and excludes general.
+	rapOnly, err := s.ListLearnings(ctx, store.LearningFilter{Status: "active", Project: "rapira-old"})
+	if err != nil || len(rapOnly) != 1 || rapOnly[0].ID != "rapira-rule" {
+		t.Fatalf("ListLearnings exact project = %+v, %v", rapOnly, err)
+	}
+
+	// IncludeGeneral returns general + target project (resolving alias) and excludes other projects.
+	rapAndGen, err := s.ListLearnings(ctx, store.LearningFilter{Status: "active", Project: "rapira-old", IncludeGeneral: true})
+	if err != nil || len(rapAndGen) != 2 {
+		t.Fatalf("ListLearnings IncludeGeneral = %+v, %v; want 2", rapAndGen, err)
+	}
+
+	// UpdateLearningProject moves a learning between projects and back to general.
+	reassigned, err := s.UpdateLearningProject(ctx, "krakozhia-rule", "rapira-old")
+	if err != nil || reassigned.Project != "rapira" {
+		t.Fatalf("UpdateLearningProject alias = %+v, %v; want project=rapira", reassigned, err)
+	}
+	reassignedGen, err := s.UpdateLearningProject(ctx, "krakozhia-rule", "general")
+	if err != nil || reassignedGen.Project != "" {
+		t.Fatalf("UpdateLearningProject general = %+v, %v; want project=\"\"", reassignedGen, err)
+	}
+	if _, err := s.UpdateLearningProject(ctx, "missing", "rapira"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("UpdateLearningProject missing err = %v, want ErrNotFound", err)
+	}
+	if _, err := s.UpdateLearningProject(ctx, "gen-rule", "bad/name"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("UpdateLearningProject invalid err = %v, want ErrInvalidInput", err)
+	}
+
+	// SaveCandidateLearning stores project on insert and preserves manual assignment on conflict.
+	cand, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:       "cand-rule",
+		Project:  "legacy-proj",
+		Category: "workflow",
+		Title:    "Candidate rule",
+		Content:  "Initial.",
+		Evidence: "[2026-11-30 legacy-proj s1]",
+	})
+	if err != nil || !saved || cand.Project != "legacy-proj" {
+		t.Fatalf("SaveCandidateLearning = %+v, saved=%v, err=%v", cand, saved, err)
+	}
+	candAgain, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:       "cand-rule",
+		Project:  "other-proj",
+		Category: "workflow",
+		Title:    "Candidate rule",
+		Content:  "Updated.",
+		Evidence: "[2026-11-30 other-proj s2]",
+	})
+	if err != nil || !saved || candAgain.Project != "legacy-proj" {
+		t.Fatalf("SaveCandidateLearning conflict should preserve project: %+v, saved=%v, err=%v", candAgain, saved, err)
+	}
+
+	// MergeProject moves learnings from source to target project.
+	merged, err := s.MergeProject(ctx, "legacy-proj", "rapira")
+	if err != nil {
+		t.Fatalf("MergeProject: %v", err)
+	}
+	if merged.LearningsMoved != 1 {
+		t.Fatalf("MergeProject LearningsMoved = %d, want 1", merged.LearningsMoved)
+	}
+	gotCand, err := s.GetLearning(ctx, "cand-rule")
+	if err != nil || gotCand.Project != "rapira" {
+		t.Fatalf("GetLearning after MergeProject = %+v, %v; want project=rapira", gotCand, err)
 	}
 }

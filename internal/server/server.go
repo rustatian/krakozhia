@@ -111,6 +111,7 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "GET /api/v1/learnings", s.handleListLearnings)
 	s.handleAuthed(mux, "POST /api/v1/learnings", s.handleSaveLearning)
 	s.handleAuthed(mux, "POST /api/v1/learnings/status", s.handleUpdateLearningStatus)
+	s.handleAuthed(mux, "POST /api/v1/learnings/project", s.handleUpdateLearningProject)
 	s.handleAuthed(mux, "DELETE /api/v1/learnings", s.handleDeleteLearning)
 	s.handleAuthed(mux, "GET /api/v1/projects/aliases", s.handleListProjectAliases)
 	s.handleAuthed(mux, "POST /api/v1/projects/aliases", s.handleSetProjectAlias)
@@ -452,6 +453,7 @@ func (s *Server) saveGlobalInstructions(ctx context.Context, req SaveGlobalInstr
 // SaveLearningRequest specifies a learning upsert payload.
 type SaveLearningRequest struct {
 	ID          string `json:"id"`
+	Project     string `json:"project,omitempty"`
 	Category    string `json:"category"`
 	Title       string `json:"title"`
 	Content     string `json:"content"`
@@ -466,8 +468,14 @@ type UpdateLearningStatusRequest struct {
 	Status string `json:"status"`
 }
 
-func (s *Server) listLearnings(ctx context.Context, category, status string, limit int) ([]store.Learning, error) {
-	st := strings.TrimSpace(status)
+// UpdateLearningProjectRequest specifies a learning project reassignment payload.
+type UpdateLearningProjectRequest struct {
+	ID      string `json:"id"`
+	Project string `json:"project"`
+}
+
+func (s *Server) listLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error) {
+	st := strings.TrimSpace(filter.Status)
 	switch st {
 	case "":
 		st = "active"
@@ -478,11 +486,8 @@ func (s *Server) listLearnings(ctx context.Context, category, status string, lim
 			return nil, badRequestError{msg: err.Error()}
 		}
 	}
-	rows, err := s.store.ListLearnings(ctx, store.LearningFilter{
-		Category: category,
-		Status:   st,
-		Limit:    limit,
-	})
+	filter.Status = st
+	rows, err := s.store.ListLearnings(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
@@ -495,6 +500,7 @@ func (s *Server) listLearnings(ctx context.Context, category, status string, lim
 func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (store.Learning, error) {
 	in := store.SaveLearningInput{
 		ID:          req.ID,
+		Project:     req.Project,
 		Category:    req.Category,
 		Title:       req.Title,
 		Content:     req.Content,
@@ -525,6 +531,18 @@ func (s *Server) updateLearningStatus(ctx context.Context, req UpdateLearningSta
 		return store.Learning{}, badRequestError{msg: err.Error()}
 	}
 	return s.store.UpdateLearningStatus(ctx, id, status)
+}
+
+func (s *Server) updateLearningProject(ctx context.Context, req UpdateLearningProjectRequest) (store.Learning, error) {
+	id := strings.TrimSpace(req.ID)
+	if id == "" {
+		return store.Learning{}, badRequestError{msg: "id is required"}
+	}
+	project, err := store.NormalizeLearningProject(req.Project)
+	if err != nil {
+		return store.Learning{}, badRequestError{msg: err.Error()}
+	}
+	return s.store.UpdateLearningProject(ctx, id, project)
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -798,7 +816,22 @@ func (s *Server) handleSaveGlobalInstructions(w http.ResponseWriter, r *http.Req
 
 func (s *Server) handleListLearnings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	rows, err := s.listLearnings(r.Context(), q.Get("category"), q.Get("status"), parseIntQuery(q.Get("limit"), 100))
+	filter := store.LearningFilter{
+		Category: q.Get("category"),
+		Status:   q.Get("status"),
+		Limit:    parseIntQuery(q.Get("limit"), 100),
+	}
+	rawProject := strings.TrimSpace(q.Get("project"))
+	switch {
+	case rawProject == "" || strings.EqualFold(rawProject, "all"):
+	case strings.EqualFold(rawProject, "general"):
+		filter.GeneralOnly = true
+	default:
+		filter.Project = rawProject
+		inc := strings.TrimSpace(q.Get("include_general"))
+		filter.IncludeGeneral = strings.EqualFold(inc, "true") || inc == "1"
+	}
+	rows, err := s.listLearnings(r.Context(), filter)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -827,6 +860,20 @@ func (s *Server) handleUpdateLearningStatus(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	l, err := s.updateLearningStatus(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, l)
+}
+
+func (s *Server) handleUpdateLearningProject(w http.ResponseWriter, r *http.Request) {
+	var req UpdateLearningProjectRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	l, err := s.updateLearningProject(r.Context(), req)
 	if err != nil {
 		writeError(w, err)
 		return

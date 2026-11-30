@@ -39,6 +39,7 @@ type fakeServerState struct {
 	learnings         []store.Learning
 	savedLearnings    []server.SaveLearningRequest
 	statusUpdates     []server.UpdateLearningStatusRequest
+	projectUpdates    []server.UpdateLearningProjectRequest
 	deletedLearnings  []string
 	lastLearningQuery string
 }
@@ -161,6 +162,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 			}
 			_ = json.NewEncoder(w).Encode(store.Learning{
 				ID:          req.ID,
+				Project:     req.Project,
 				Category:    strings.ToLower(req.Category),
 				Title:       req.Title,
 				Content:     req.Content,
@@ -182,6 +184,26 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 				Title:     "Updated learning",
 				Content:   "Content",
 				Status:    req.Status,
+				UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings/project":
+			var req server.UpdateLearningProjectRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			st.projectUpdates = append(st.projectUpdates, req)
+			proj := req.Project
+			if strings.EqualFold(proj, "general") {
+				proj = ""
+			}
+			_ = json.NewEncoder(w).Encode(store.Learning{
+				ID:        req.ID,
+				Project:   proj,
+				Category:  "workflow",
+				Title:     "Updated learning",
+				Content:   "Content",
+				Status:    "active",
 				UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
 			})
 		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/learnings":
@@ -797,13 +819,14 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 		t.Fatalf("instructions get = %q, want %q", out.String(), st.instructions.ContentMD)
 	}
 
-	// Learnings list includes content, save (inline and from file), rejects conflicting flags, and delete.
+	// Learnings list includes scope and content, save (with project, inline and from file), project assign, rejects conflicting flags, and delete.
 	out.Reset()
-	if err := cli.Run([]string{"learnings", "list", "--category", "discussion", "--status", "all"}, nil, &out, &errBuf); err != nil {
+	if err := cli.Run([]string{"learnings", "list", "--project", "krakozhia", "--include-general", "--category", "discussion", "--status", "all"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("learnings list: %v", err)
 	}
-	if !strings.Contains(out.String(), "prefer-proven-answers") || !strings.Contains(out.String(), "Verify claims before answering.") ||
-		!strings.Contains(st.lastLearningQuery, "status=all") || !strings.Contains(st.lastLearningQuery, "category=discussion") {
+	if !strings.Contains(out.String(), "[general/discussion] prefer-proven-answers") || !strings.Contains(out.String(), "Verify claims before answering.") ||
+		!strings.Contains(st.lastLearningQuery, "status=all") || !strings.Contains(st.lastLearningQuery, "category=discussion") ||
+		!strings.Contains(st.lastLearningQuery, "project=krakozhia") || !strings.Contains(st.lastLearningQuery, "include_general=true") {
 		t.Fatalf("learnings list out=%q query=%q", out.String(), st.lastLearningQuery)
 	}
 	if err := cli.Run([]string{
@@ -818,6 +841,7 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	if err := cli.Run([]string{
 		"learnings", "save",
 		"--id", "discuss-proposals",
+		"--project", "krakozhia",
 		"--category", "discussion",
 		"--title", "Discuss proposals",
 		"--content", "Present trade-offs before coding.",
@@ -825,7 +849,7 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("learnings save: %v", err)
 	}
-	if len(st.savedLearnings) != 1 || st.savedLearnings[0].ID != "discuss-proposals" || !strings.Contains(out.String(), "saved learning discuss-proposals") {
+	if len(st.savedLearnings) != 1 || st.savedLearnings[0].ID != "discuss-proposals" || st.savedLearnings[0].Project != "krakozhia" || !strings.Contains(out.String(), "saved learning discuss-proposals (krakozhia,") {
 		t.Fatalf("learnings save out=%q saved=%+v", out.String(), st.savedLearnings)
 	}
 
@@ -870,6 +894,25 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	}
 	if err := cli.Run([]string{"learnings", "reject"}, nil, &out, &errBuf); err == nil {
 		t.Fatalf("expected usage error when reject id is missing")
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{"learnings", "project", "discuss-proposals", "rapira"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings project: %v", err)
+	}
+	if len(st.projectUpdates) != 1 || st.projectUpdates[0].ID != "discuss-proposals" || st.projectUpdates[0].Project != "rapira" ||
+		!strings.Contains(out.String(), "updated learning discuss-proposals (project=rapira)") {
+		t.Fatalf("learnings project out=%q updates=%+v", out.String(), st.projectUpdates)
+	}
+	out.Reset()
+	if err := cli.Run([]string{"learnings", "project", "discuss-proposals", "general"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings project general: %v", err)
+	}
+	if len(st.projectUpdates) != 2 || !strings.Contains(out.String(), "updated learning discuss-proposals (project=general)") {
+		t.Fatalf("learnings project general out=%q updates=%+v", out.String(), st.projectUpdates)
+	}
+	if err := cli.Run([]string{"learnings", "project", "discuss-proposals"}, nil, &out, &errBuf); err == nil {
+		t.Fatalf("expected usage error when project arg is missing")
 	}
 
 	out.Reset()

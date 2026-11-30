@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -660,7 +661,7 @@ func runInstructions(args []string, stdout io.Writer) error {
 
 func runLearnings(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: krakozhia learnings <list|save|approve|reject|delete> [options]")
+		return errors.New("usage: krakozhia learnings <list|save|approve|reject|project|delete> [options]")
 	}
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -672,6 +673,8 @@ func runLearnings(args []string, stdout io.Writer) error {
 	case "list":
 		fs := flag.NewFlagSet("learnings list", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
+		project := fs.String("project", "", "project filter: project name, general, or all")
+		includeGeneral := fs.Bool("include-general", false, "include general learnings when filtering by project")
 		category := fs.String("category", "", "category filter")
 		status := fs.String("status", "active", "status filter: active, candidate, promoted, archived, rejected, or all")
 		limit := fs.Int("k", 100, "maximum entries")
@@ -679,15 +682,16 @@ func runLearnings(args []string, stdout io.Writer) error {
 			return err
 		}
 		if fs.NArg() != 0 {
-			return errors.New("usage: krakozhia learnings list [--category C] [--status active|candidate|promoted|archived|rejected|all] [-k N]")
+			return errors.New("usage: krakozhia learnings list [--project P|general|all] [--include-general] [--category C] [--status active|candidate|promoted|archived|rejected|all] [-k N]")
 		}
-		rows, err := client.ListLearnings(context.Background(), *category, *status, *limit)
+		rows, err := client.ListLearnings(context.Background(), *category, *status, *project, *includeGeneral, *limit)
 		if err != nil {
 			return err
 		}
 		for _, l := range rows {
-			if _, err := fmt.Fprintf(stdout, "- [%s] %s (%s, %s): %s\n",
-				l.Category, l.ID, l.Status, l.UpdatedAt.UTC().Format(time.DateOnly), l.Title); err != nil {
+			scope := cmp.Or(l.Project, "general")
+			if _, err := fmt.Fprintf(stdout, "- [%s/%s] %s (%s, %s): %s\n",
+				scope, l.Category, l.ID, l.Status, l.UpdatedAt.UTC().Format(time.DateOnly), l.Title); err != nil {
 				return err
 			}
 			if body := strings.TrimSpace(l.Content); body != "" {
@@ -707,6 +711,7 @@ func runLearnings(args []string, stdout io.Writer) error {
 		fs := flag.NewFlagSet("learnings save", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		id := fs.String("id", "", "learning slug ID")
+		project := fs.String("project", "", "project name (empty or general applies to all projects)")
 		category := fs.String("category", "", "category (for example style, discussion, workflow, engineering)")
 		title := fs.String("title", "", "short human-readable title")
 		content := fs.String("content", "", "learning content")
@@ -718,7 +723,7 @@ func runLearnings(args []string, stdout io.Writer) error {
 			return err
 		}
 		if fs.NArg() != 0 {
-			return errors.New("usage: krakozhia learnings save --id ID --category CAT --title TITLE (--content TEXT | --file PATH) [--evidence TEXT] [--status S] [--agent A]")
+			return errors.New("usage: krakozhia learnings save --id ID [--project P|general] --category CAT --title TITLE (--content TEXT | --file PATH) [--evidence TEXT] [--status S] [--agent A]")
 		}
 		if *content != "" && *filePath != "" {
 			return errors.New("specify only one of --content or --file")
@@ -733,10 +738,11 @@ func runLearnings(args []string, stdout io.Writer) error {
 		}
 		if strings.TrimSpace(*id) == "" || strings.TrimSpace(*category) == "" ||
 			strings.TrimSpace(*title) == "" || strings.TrimSpace(body) == "" {
-			return errors.New("usage: krakozhia learnings save --id ID --category CAT --title TITLE (--content TEXT | --file PATH) [--evidence TEXT] [--status S] [--agent A]")
+			return errors.New("usage: krakozhia learnings save --id ID [--project P|general] --category CAT --title TITLE (--content TEXT | --file PATH) [--evidence TEXT] [--status S] [--agent A]")
 		}
 		l, err := client.SaveLearning(context.Background(), server.SaveLearningRequest{
 			ID:          *id,
+			Project:     *project,
 			Category:    *category,
 			Title:       *title,
 			Content:     body,
@@ -747,7 +753,8 @@ func runLearnings(args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		_, err = fmt.Fprintf(stdout, "saved learning %s (%s, %s)\n", l.ID, l.Category, l.Status)
+		scope := cmp.Or(l.Project, "general")
+		_, err = fmt.Fprintf(stdout, "saved learning %s (%s, %s, %s)\n", l.ID, scope, l.Category, l.Status)
 		return err
 
 	case "approve":
@@ -770,6 +777,18 @@ func runLearnings(args []string, stdout io.Writer) error {
 			return err
 		}
 		_, err = fmt.Fprintf(stdout, "rejected learning %s (%s)\n", l.ID, l.Status)
+		return err
+
+	case "project":
+		if len(args) != 3 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
+			return errors.New("usage: krakozhia learnings project <id> <project|general>")
+		}
+		l, err := client.UpdateLearningProject(context.Background(), args[1], args[2])
+		if err != nil {
+			return err
+		}
+		scope := cmp.Or(l.Project, "general")
+		_, err = fmt.Fprintf(stdout, "updated learning %s (project=%s)\n", l.ID, scope)
 		return err
 
 	case "delete":
@@ -807,10 +826,10 @@ func runProject(args []string, stdout io.Writer) error {
 			return err
 		}
 		if _, err := fmt.Fprintf(stdout,
-			"merged %s -> %s (docs=%d dedup=%d roadmaps=%d notes=%d benches=%d chats=%d gh_repos=%d proj_repos=%d items=%d jobs=%d)\n",
+			"merged %s -> %s (docs=%d dedup=%d roadmaps=%d notes=%d benches=%d chats=%d gh_repos=%d proj_repos=%d items=%d learnings=%d jobs=%d)\n",
 			res.From, res.To, res.DocumentsMoved, res.DocumentsDeduplicated, res.RoadmapsDropped,
 			res.NotesMoved, res.BenchmarksMoved, res.ChatsMoved,
-			res.GitHubReposMoved, res.ProjectReposMoved, res.GitHubItemsMoved, res.JobsMoved); err != nil {
+			res.GitHubReposMoved, res.ProjectReposMoved, res.GitHubItemsMoved, res.LearningsMoved, res.JobsMoved); err != nil {
 			return err
 		}
 		for _, rn := range res.DocumentsRenamed {

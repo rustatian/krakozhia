@@ -267,9 +267,39 @@ a.stat-card:hover {
   font: inherit;
   min-width: 220px;
 }
-.input:focus {
+.input:focus, .select:focus {
   outline: none;
   border-color: var(--accent);
+}
+.select {
+  background: var(--surface);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.42rem 0.65rem;
+  font: inherit;
+  cursor: pointer;
+}
+.select-sm {
+  padding: 0.14rem 0.45rem;
+  font-size: 0.78rem;
+  font-weight: 500;
+  border-radius: 999px;
+  background: var(--info-soft);
+  border-color: color-mix(in srgb, var(--info) 35%, var(--border));
+  color: var(--info);
+}
+.filter-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+.project-assign {
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
 }
 
 .btn {

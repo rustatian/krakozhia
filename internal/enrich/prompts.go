@@ -37,14 +37,15 @@ Skip raw tool noise, retries, and filler. Preserve exact file names, commands, h
 
 	learningExtractSystemPrompt = `You extract durable user collaboration learnings from a developer and AI coding conversation and output one raw JSON object with no extra commentary.
 Output format:
-{"learnings": [{"id": "<slug>", "category": "<category>", "title": "<title>", "content": "<rule>", "evidence": "<brief user quote or context>"}]}
+{"learnings": [{"id": "<slug>", "scope": "general|project", "category": "<category>", "title": "<title>", "content": "<rule>", "evidence": "<brief user quote or context>"}]}
 Rules:
-- Most coding sessions contain NO new collaboration learnings. Return {"learnings": []} unless the user explicitly corrected the assistant, stated a reusable working-style preference, or gave durable feedback that applies across future sessions.
-- Exclude one-off task instructions, bug details, file paths, or project-specific architecture facts.
+- Most coding sessions contain NO new collaboration learnings. Return {"learnings": []} unless the user explicitly corrected the assistant, stated a reusable working-style preference, or gave a durable workflow rule that applies across future sessions.
+- Exclude one-off task instructions, temporary bug details, or project architecture facts that belong in notes or briefs.
 - Do not repeat or rephrase any rule already present in Global Instructions or Existing Learnings (including active, promoted, archived, and rejected entries).
 - Never re-propose any entry marked rejected.
 - Return at most 3 learnings.
 - "id": concise lowercase hyphenated slug of 2 to 6 words (for example "prefer-small-prs").
+- "scope": "project" when the rule applies specifically to the current project (for example release tags, image bumps, repo-specific conventions), or "general" when it applies across all projects.
 - "category": one of "style", "discussion", "workflow", "engineering", "communication".
 - "title": short human-readable title (at most 10 words).
 - "content": 1 to 2 short active-voice sentences stating the preference and how to apply it.
@@ -105,8 +106,12 @@ func buildLearningExtractPrompt(cs store.ChatSession, gi *store.GlobalInstructio
 	} else {
 		used := 0
 		for _, l := range existing {
-			line := fmt.Sprintf("- %s [%s, %s]: %s - %s\n",
-				l.ID, l.Status, l.Category, strings.TrimSpace(l.Title), truncateRunes(strings.TrimSpace(l.Content), 240))
+			scope := l.Project
+			if scope == "" {
+				scope = "general"
+			}
+			line := fmt.Sprintf("- %s [%s, %s, %s]: %s - %s\n",
+				l.ID, l.Status, scope, l.Category, strings.TrimSpace(l.Title), truncateRunes(strings.TrimSpace(l.Content), 240))
 			if used+len(line) > 6000 {
 				break
 			}

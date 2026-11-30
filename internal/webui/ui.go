@@ -65,6 +65,7 @@ type Store interface {
 	ListLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error)
 	GetLearning(ctx context.Context, id string) (store.Learning, error)
 	UpdateLearningStatus(ctx context.Context, id, status string) (store.Learning, error)
+	UpdateLearningProject(ctx context.Context, id, project string) (store.Learning, error)
 }
 
 // UI serves HTML pages, HTMX fragments, and learning review actions for the knowledge base.
@@ -95,10 +96,11 @@ func New(st Store) http.Handler {
 			}
 			return fmt.Sprintf("%+.2f%%", *d)
 		},
-		"pathEscape":  url.PathEscape,
-		"queryEscape": url.QueryEscape,
-		"styleURL":    func() string { return "/static/style.css?v=" + cssVersion },
-		"htmxURL":     func() string { return "/static/htmx.min.js?v=" + htmxVersion },
+		"pathEscape":   url.PathEscape,
+		"queryEscape":  url.QueryEscape,
+		"learningsURL": buildLearningsURL,
+		"styleURL":     func() string { return "/static/style.css?v=" + cssVersion },
+		"htmxURL":      func() string { return "/static/htmx.min.js?v=" + htmxVersion },
 		"add": func(a, b int64) int64 {
 			return a + b
 		},
@@ -120,6 +122,7 @@ func New(st Store) http.Handler {
 	mux.HandleFunc("GET /instructions", u.handleInstructions)
 	mux.HandleFunc("GET /learnings", u.handleLearnings)
 	mux.HandleFunc("POST /learnings/status", u.handleLearningStatus)
+	mux.HandleFunc("POST /learnings/project", u.handleLearningProject)
 	return u
 }
 
@@ -469,6 +472,21 @@ func (u *UI) handleInstructions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func buildLearningsURL(status, project, category string) string {
+	var b strings.Builder
+	b.WriteString("/learnings?status=")
+	b.WriteString(url.QueryEscape(status))
+	if project != "" {
+		b.WriteString("&project=")
+		b.WriteString(url.QueryEscape(project))
+	}
+	if category != "" {
+		b.WriteString("&category=")
+		b.WriteString(url.QueryEscape(category))
+	}
+	return b.String()
+}
+
 func normalizeLearningStatusFilter(raw string) (string, string) {
 	status := cmp.Or(strings.TrimSpace(raw), "active")
 	switch status {
@@ -481,16 +499,64 @@ func normalizeLearningStatusFilter(raw string) (string, string) {
 	}
 }
 
-func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus, filterStatus, category string, partial bool) {
-	rows, err := u.store.ListLearnings(r.Context(), store.LearningFilter{
-		Category: category,
-		Status:   filterStatus,
-		Limit:    200,
+func (u *UI) resolveLearningProjectFilter(ctx context.Context, raw string) (viewProject, filterProject string, generalOnly bool, err error) {
+	p := strings.TrimSpace(raw)
+	if p == "" || strings.EqualFold(p, "all") {
+		return "", "", false, nil
+	}
+	if strings.EqualFold(p, "general") {
+		return "general", "", true, nil
+	}
+	canonical, err := u.store.ResolveProjectAlias(ctx, p)
+	if err != nil {
+		return "", "", false, err
+	}
+	if canonical == "" || strings.EqualFold(canonical, "general") {
+		return "general", "", true, nil
+	}
+	return canonical, canonical, false, nil
+}
+
+func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus, filterStatus, rawProject, category string, partial bool) {
+	ctx := r.Context()
+	viewProject, filterProject, generalOnly, err := u.resolveLearningProjectFilter(ctx, rawProject)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	rows, err := u.store.ListLearnings(ctx, store.LearningFilter{
+		Category:    category,
+		Status:      filterStatus,
+		Project:     filterProject,
+		GeneralOnly: generalOnly,
+		Limit:       200,
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	summaries, err := u.store.ListProjectSummaries(ctx)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	projects := make([]string, 0, len(summaries)+len(rows)+1)
+	for _, s := range summaries {
+		if p := strings.TrimSpace(s.Project); p != "" && !strings.EqualFold(p, "general") {
+			projects = append(projects, p)
+		}
+	}
+	for _, l := range rows {
+		if p := strings.TrimSpace(l.Project); p != "" && !strings.EqualFold(p, "general") {
+			projects = append(projects, p)
+		}
+	}
+	if filterProject != "" && !strings.EqualFold(filterProject, "general") {
+		projects = append(projects, filterProject)
+	}
+	slices.Sort(projects)
+	projects = slices.Compact(projects)
+
 	hasActions := slices.ContainsFunc(rows, func(l store.Learning) bool {
 		return l.Status == "candidate" || l.Status == "active"
 	})
@@ -499,6 +565,8 @@ func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus,
 		"Nav":        "learnings",
 		"Category":   category,
 		"Status":     viewStatus,
+		"Project":    viewProject,
+		"Projects":   projects,
 		"Learnings":  rows,
 		"HasActions": hasActions,
 	}
@@ -513,17 +581,40 @@ func (u *UI) handleLearnings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	category := strings.TrimSpace(q.Get("category"))
 	viewStatus, filterStatus := normalizeLearningStatusFilter(q.Get("status"))
-	u.renderLearnings(w, r, viewStatus, filterStatus, category, isHTMX(r))
+	u.renderLearnings(w, r, viewStatus, filterStatus, q.Get("project"), category, isHTMX(r))
 }
 
-func (u *UI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
+func (u *UI) parseLearningForm(w http.ResponseWriter, r *http.Request) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<16)
 	if err := r.ParseForm(); err != nil {
 		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
-			return
+			return false
 		}
 		http.Error(w, "invalid form body", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func (u *UI) respondLearningsPost(w http.ResponseWriter, r *http.Request) {
+	viewStatus, filterStatus := normalizeLearningStatusFilter(r.PostFormValue("filter_status"))
+	rawProject := r.PostFormValue("filter_project")
+	category := strings.TrimSpace(r.PostFormValue("category"))
+	if isHTMX(r) {
+		u.renderLearnings(w, r, viewStatus, filterStatus, rawProject, category, true)
+		return
+	}
+	viewProject, _, _, err := u.resolveLearningProjectFilter(r.Context(), rawProject)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	http.Redirect(w, r, buildLearningsURL(viewStatus, viewProject, category), http.StatusSeeOther)
+}
+
+func (u *UI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
+	if !u.parseLearningForm(w, r) {
 		return
 	}
 	id := strings.TrimSpace(r.PostFormValue("id"))
@@ -557,18 +648,50 @@ func (u *UI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	viewStatus, filterStatus := normalizeLearningStatusFilter(r.PostFormValue("filter_status"))
-	category := strings.TrimSpace(r.PostFormValue("category"))
-	if isHTMX(r) {
-		u.renderLearnings(w, r, viewStatus, filterStatus, category, true)
+	u.respondLearningsPost(w, r)
+}
+
+func (u *UI) handleLearningProject(w http.ResponseWriter, r *http.Request) {
+	if !u.parseLearningForm(w, r) {
 		return
 	}
-	q := url.Values{}
-	q.Set("status", viewStatus)
-	if category != "" {
-		q.Set("category", category)
+	id := strings.TrimSpace(r.PostFormValue("id"))
+	if id == "" {
+		http.Error(w, "id is required", http.StatusBadRequest)
+		return
 	}
-	http.Redirect(w, r, "/learnings?"+q.Encode(), http.StatusSeeOther)
+	project, err := store.NormalizeLearningProject(r.PostFormValue("project"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+
+	ctx := r.Context()
+	current, err := u.store.GetLearning(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if current.Status != "candidate" && current.Status != "active" {
+		http.Error(w, "only candidate or active learnings can change project", http.StatusConflict)
+		return
+	}
+	if _, err := u.store.UpdateLearningProject(ctx, id, project); errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	} else if errors.Is(err, store.ErrInvalidInput) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	} else if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	u.respondLearningsPost(w, r)
 }
 
 func (u *UI) render(w http.ResponseWriter, name string, data any) {

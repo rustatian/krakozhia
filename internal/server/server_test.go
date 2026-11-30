@@ -198,6 +198,12 @@ func TestBearerAuth(t *testing.T) {
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
+			name:       "learnings project POST requires bearer auth",
+			method:     http.MethodPost,
+			path:       "/api/v1/learnings/project",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
 			name:       "learnings DELETE requires bearer auth",
 			method:     http.MethodDelete,
 			path:       "/api/v1/learnings?id=test",
@@ -578,6 +584,35 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	if code != http.StatusNotFound {
 		t.Fatalf("POST missing learning status = %d, want 404", code)
 	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/project", map[string]any{
+		"id":      "candidate-rule",
+		"project": "krakozhia",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"project":"krakozhia"`) {
+		t.Fatalf("POST update learning project = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=rejected&project=krakozhia", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), "candidate-rule") {
+		t.Fatalf("GET project-scoped learnings = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=rejected&project=general", nil)
+	if code != http.StatusOK || strings.Contains(string(body), "candidate-rule") {
+		t.Fatalf("GET general-only learnings unexpectedly included project learning = %d (%s)", code, body)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/project", map[string]any{
+		"id":      "candidate-rule",
+		"project": "bad/project",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("POST invalid learning project = %d, want 400", code)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/project", map[string]any{
+		"id":      "missing-rule",
+		"project": "krakozhia",
+	})
+	if code != http.StatusNotFound {
+		t.Fatalf("POST missing learning project = %d, want 404", code)
+	}
 	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/learnings?id=candidate-rule", nil)
 	if code != http.StatusOK {
 		t.Fatalf("DELETE candidate-rule = %d, want 200", code)
@@ -666,6 +701,22 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP save_learning = %+v, err=%v", saveLearnRes, err)
 	}
 
+	saveProjLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_learning",
+		Arguments: map[string]any{
+			"id":           "krakozhia-only-rule",
+			"project":      "krakozhia",
+			"category":     "discussion",
+			"title":        "Krakozhia only rule",
+			"content":      "Applies only to krakozhia.",
+			"source_agent": "antigravity",
+		},
+	})
+	if err != nil || saveProjLearnRes.IsError {
+		t.Fatalf("MCP save_learning project = %+v, err=%v", saveProjLearnRes, err)
+	}
+
+	// Omitting project in MCP get_learnings returns general learnings only.
 	learnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "get_learnings",
 		Arguments: map[string]any{"category": "discussion"},
@@ -674,8 +725,48 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP get_learnings = %+v, err=%v", learnRes, err)
 	}
 	rawLearn, _ := json.Marshal(learnRes.StructuredContent)
-	if !strings.Contains(string(rawLearn), "prefer-proven-answers") || !strings.Contains(string(rawLearn), "discuss-proposals-critically") {
-		t.Fatalf("MCP get_learnings payload = %s", rawLearn)
+	if !strings.Contains(string(rawLearn), "prefer-proven-answers") || !strings.Contains(string(rawLearn), "discuss-proposals-critically") ||
+		strings.Contains(string(rawLearn), "krakozhia-only-rule") {
+		t.Fatalf("MCP get_learnings (general only) payload = %s", rawLearn)
+	}
+
+	// Passing project in MCP get_learnings returns general + that project.
+	projLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_learnings",
+		Arguments: map[string]any{"project": "krakozhia", "category": "discussion"},
+	})
+	if err != nil || projLearnRes.IsError {
+		t.Fatalf("MCP get_learnings project = %+v, err=%v", projLearnRes, err)
+	}
+	rawProjLearn, _ := json.Marshal(projLearnRes.StructuredContent)
+	if !strings.Contains(string(rawProjLearn), "prefer-proven-answers") || !strings.Contains(string(rawProjLearn), "krakozhia-only-rule") {
+		t.Fatalf("MCP get_learnings (project+general) payload = %s", rawProjLearn)
+	}
+
+	// Passing another project excludes krakozhia-only-rule while keeping general learnings.
+	otherProjLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_learnings",
+		Arguments: map[string]any{"project": "rapira", "category": "discussion"},
+	})
+	if err != nil || otherProjLearnRes.IsError {
+		t.Fatalf("MCP get_learnings other project = %+v, err=%v", otherProjLearnRes, err)
+	}
+	rawOtherProjLearn, _ := json.Marshal(otherProjLearnRes.StructuredContent)
+	if !strings.Contains(string(rawOtherProjLearn), "prefer-proven-answers") || strings.Contains(string(rawOtherProjLearn), "krakozhia-only-rule") {
+		t.Fatalf("MCP get_learnings (other project) payload = %s", rawOtherProjLearn)
+	}
+
+	// Passing project="all" returns learnings across every project.
+	allProjLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_learnings",
+		Arguments: map[string]any{"project": "all", "category": "discussion"},
+	})
+	if err != nil || allProjLearnRes.IsError {
+		t.Fatalf("MCP get_learnings all = %+v, err=%v", allProjLearnRes, err)
+	}
+	rawAllProjLearn, _ := json.Marshal(allProjLearnRes.StructuredContent)
+	if !strings.Contains(string(rawAllProjLearn), "prefer-proven-answers") || !strings.Contains(string(rawAllProjLearn), "krakozhia-only-rule") {
+		t.Fatalf("MCP get_learnings (all) payload = %s", rawAllProjLearn)
 	}
 
 	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{

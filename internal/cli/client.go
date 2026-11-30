@@ -268,13 +268,19 @@ func (c *Client) SaveGlobalInstructions(ctx context.Context, req server.SaveGlob
 }
 
 // ListLearnings calls GET /api/v1/learnings.
-func (c *Client) ListLearnings(ctx context.Context, category, status string, limit int) ([]store.Learning, error) {
+func (c *Client) ListLearnings(ctx context.Context, category, status, project string, includeGeneral bool, limit int) ([]store.Learning, error) {
 	q := url.Values{}
 	if category != "" {
 		q.Set("category", category)
 	}
 	if status != "" {
 		q.Set("status", status)
+	}
+	if project != "" {
+		q.Set("project", project)
+	}
+	if includeGeneral {
+		q.Set("include_general", "true")
 	}
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
@@ -303,6 +309,16 @@ func (c *Client) UpdateLearningStatus(ctx context.Context, id, status string) (s
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/status", server.UpdateLearningStatusRequest{
 		ID:     id,
 		Status: status,
+	}, &out)
+	return out, err
+}
+
+// UpdateLearningProject calls POST /api/v1/learnings/project.
+func (c *Client) UpdateLearningProject(ctx context.Context, id, project string) (store.Learning, error) {
+	var out store.Learning
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/project", server.UpdateLearningProjectRequest{
+		ID:      id,
+		Project: project,
 	}, &out)
 	return out, err
 }

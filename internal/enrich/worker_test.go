@@ -515,29 +515,33 @@ func TestParseExtractedLearnings(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name      string
-		raw       string
-		wantIDs   []string
-		wantCats  []string
-		wantErr   bool
+		name       string
+		raw        string
+		wantIDs    []string
+		wantCats   []string
+		wantScopes []string
+		wantErr    bool
 	}{
 		{
-			name:     "empty learnings array returns no candidates",
-			raw:      `{"learnings":[]}`,
-			wantIDs:  nil,
-			wantCats: nil,
+			name:       "empty learnings array returns no candidates",
+			raw:        `{"learnings":[]}`,
+			wantIDs:    nil,
+			wantCats:   nil,
+			wantScopes: nil,
 		},
 		{
-			name:     "normalizes slug category and strips think fence",
-			raw:      "<think>checking feedback</think>\n```json\n{\"learnings\":[{\"id\":\"Prefer Small/PRs!\",\"category\":\"Workflow\",\"title\":\"Prefer small pull requests\",\"content\":\"Keep one feature per pull request.\",\"evidence\":\"User asked to split PRs.\"}]}\n```",
-			wantIDs:  []string{"prefer-small-prs"},
-			wantCats: []string{"workflow"},
+			name:       "normalizes slug category scope and strips think fence",
+			raw:        "<think>checking feedback</think>\n```json\n{\"learnings\":[{\"id\":\"Prefer Small/PRs!\",\"scope\":\"General\",\"category\":\"Workflow\",\"title\":\"Prefer small pull requests\",\"content\":\"Keep one feature per pull request.\",\"evidence\":\"User asked to split PRs.\"}]}\n```",
+			wantIDs:    []string{"prefer-small-prs"},
+			wantCats:   []string{"workflow"},
+			wantScopes: []string{"general"},
 		},
 		{
-			name:     "deduplicates slugs drops incomplete rows and caps at three",
-			raw:      `{"learnings":[{"id":"rule-one","category":"style","title":"One","content":"First rule."},{"id":"rule-one","category":"style","title":"Dup","content":"Duplicate slug."},{"id":"missing-body","category":"style","title":"No body","content":"  "},{"id":"rule-two","category":"discussion","title":"Two","content":"Second rule."},{"id":"rule-three","category":"engineering","title":"Three","content":"Third rule."},{"id":"rule-four","category":"workflow","title":"Four","content":"Fourth rule exceeds cap."}]}`,
-			wantIDs:  []string{"rule-one", "rule-two", "rule-three"},
-			wantCats: []string{"style", "discussion", "engineering"},
+			name:       "deduplicates slugs drops incomplete rows and caps at three",
+			raw:        `{"learnings":[{"id":"rule-one","scope":"project","category":"style","title":"One","content":"First rule."},{"id":"rule-one","category":"style","title":"Dup","content":"Duplicate slug."},{"id":"missing-body","category":"style","title":"No body","content":"  "},{"id":"rule-two","scope":"general","category":"discussion","title":"Two","content":"Second rule."},{"id":"rule-three","category":"engineering","title":"Three","content":"Third rule."},{"id":"rule-four","category":"workflow","title":"Four","content":"Fourth rule exceeds cap."}]}`,
+			wantIDs:    []string{"rule-one", "rule-two", "rule-three"},
+			wantCats:   []string{"style", "discussion", "engineering"},
+			wantScopes: []string{"project", "general", "project"},
 		},
 		{
 			name:    "malformed json fails for retry",
@@ -545,10 +549,11 @@ func TestParseExtractedLearnings(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:     "empty category defaults to workflow and punctuation-only id dropped",
-			raw:      `{"learnings":[{"id":"!!!","category":"style","title":"Drop me","content":"Invalid slug."},{"id":"default-cat","category":"","title":"Default category","content":"Uses workflow."}]}`,
-			wantIDs:  []string{"default-cat"},
-			wantCats: []string{"workflow"},
+			name:       "empty category defaults to workflow empty scope defaults to project and punctuation-only id dropped",
+			raw:        `{"learnings":[{"id":"!!!","category":"style","title":"Drop me","content":"Invalid slug."},{"id":"default-cat","category":"","title":"Default category","content":"Uses workflow."}]}`,
+			wantIDs:    []string{"default-cat"},
+			wantCats:   []string{"workflow"},
+			wantScopes: []string{"project"},
 		},
 		{
 			name:    "null learnings field fails for retry",
@@ -575,13 +580,14 @@ func TestParseExtractedLearnings(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseExtractedLearnings() err = %v", err)
 			}
-			var gotIDs, gotCats []string
+			var gotIDs, gotCats, gotScopes []string
 			for _, item := range got {
 				gotIDs = append(gotIDs, item.ID)
 				gotCats = append(gotCats, item.Category)
+				gotScopes = append(gotScopes, item.Scope)
 			}
-			if !slices.Equal(gotIDs, tc.wantIDs) || !slices.Equal(gotCats, tc.wantCats) {
-				t.Fatalf("got ids=%v cats=%v, want ids=%v cats=%v", gotIDs, gotCats, tc.wantIDs, tc.wantCats)
+			if !slices.Equal(gotIDs, tc.wantIDs) || !slices.Equal(gotCats, tc.wantCats) || !slices.Equal(gotScopes, tc.wantScopes) {
+				t.Fatalf("got ids=%v cats=%v scopes=%v, want ids=%v cats=%v scopes=%v", gotIDs, gotCats, gotScopes, tc.wantIDs, tc.wantCats, tc.wantScopes)
 			}
 		})
 	}
@@ -631,8 +637,9 @@ func TestWorkerExtractLearnings(t *testing.T) {
 
 	inf := &mockInference{
 		extractJSONReply: `{"learnings":[` +
-			`{"id":"keep-agents-general","category":"workflow","title":"Keep AGENTS.md general","content":"Store concrete rules in krakozhia instead of AGENTS.md.","evidence":"User said token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 and keep AGENTS.md general."},` +
-			`{"id":"dismissed-rule","category":"style","title":"Attempted overwrite","content":"Should not overwrite rejected entry.","evidence":"Repeated feedback."}` +
+			`{"id":"keep-agents-general","scope":"general","category":"workflow","title":"Keep AGENTS.md general","content":"Store concrete rules in krakozhia instead of AGENTS.md.","evidence":"User said token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 and keep AGENTS.md general."},` +
+			`{"id":"bump-krakozhia-image","scope":"project","category":"workflow","title":"Bump krakozhia image","content":"Bump the krakozhia image in infrastructure after pushing to main.","evidence":"User requested image bump."},` +
+			`{"id":"dismissed-rule","scope":"general","category":"style","title":"Attempted overwrite","content":"Should not overwrite rejected entry.","evidence":"Repeated feedback."}` +
 			`]}`,
 	}
 	w := enrich.New(enrich.Config{
@@ -670,11 +677,19 @@ func TestWorkerExtractLearnings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetLearning keep-agents-general: %v", err)
 	}
-	if cand.Status != "candidate" || cand.SourceAgent != "antigravity" ||
+	if cand.Status != "candidate" || cand.Project != "" || cand.SourceAgent != "antigravity" ||
 		!strings.Contains(cand.Evidence, "[2026-11-29 krakozhia antigravity:sess-learn-1]") ||
 		!strings.Contains(cand.Evidence, "[REDACTED:github-token]") ||
 		strings.Contains(cand.Evidence, "ghp_") {
-		t.Fatalf("extracted candidate = %+v", cand)
+		t.Fatalf("extracted general candidate = %+v", cand)
+	}
+
+	projCand, err := st.GetLearning(ctx, "bump-krakozhia-image")
+	if err != nil {
+		t.Fatalf("GetLearning bump-krakozhia-image: %v", err)
+	}
+	if projCand.Status != "candidate" || projCand.Project != "krakozhia" {
+		t.Fatalf("extracted project candidate = %+v, want status=candidate project=krakozhia", projCand)
 	}
 
 	rej, err := st.GetLearning(ctx, "dismissed-rule")

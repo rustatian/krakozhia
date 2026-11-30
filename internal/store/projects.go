@@ -38,6 +38,7 @@ type MergeProjectResult struct {
 	GitHubReposMoved      int64             `json:"github_repos_moved"`
 	ProjectReposMoved     int64             `json:"project_repos_moved"`
 	GitHubItemsMoved      int64             `json:"github_items_moved"`
+	LearningsMoved        int64             `json:"learnings_moved"`
 	JobsMoved             int64             `json:"jobs_moved"`
 	BriefDeleted          bool              `json:"brief_deleted"`
 }
@@ -388,6 +389,12 @@ func (s *Store) MergeProject(ctx context.Context, from, to string) (MergeProject
 		return MergeProjectResult{}, err
 	}
 	res.GitHubItemsMoved = tag.RowsAffected()
+
+	tag, err = tx.Exec(ctx, `UPDATE learnings SET project = $2, updated_at = NOW() WHERE project = $1`, src, target)
+	if err != nil {
+		return MergeProjectResult{}, err
+	}
+	res.LearningsMoved = tag.RowsAffected()
 
 	tag, err = tx.Exec(ctx, `DELETE FROM project_briefs WHERE project = $1`, src)
 	if err != nil {

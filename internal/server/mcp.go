@@ -82,7 +82,7 @@ type mcpCompareBenchmarksInput struct {
 	Limit   int    `json:"limit,omitempty" jsonschema:"Maximum runs to compare (default 50)"`
 }
 
-const mcpServerInstructions = "At session start, call get_global_instructions if your system prompt does not include global user rules. Call get_learnings to load active user collaboration preferences. When the user corrects you or states a reusable working preference, call save_learning immediately during the turn instead of waiting for session end."
+const mcpServerInstructions = "At session start, call get_global_instructions if your system prompt does not include global user rules. Call get_learnings with the current project name to load general and project-specific active collaboration preferences. When the user corrects you or states a reusable working preference, call save_learning immediately during the turn (set project for repo-specific rules, or omit it for general rules) instead of waiting for session end."
 
 type mcpGetBriefInput struct {
 	Project string `json:"project" jsonschema:"Project name"`
@@ -93,6 +93,7 @@ type mcpGetGlobalInstructionsInput struct {
 }
 
 type mcpGetLearningsInput struct {
+	Project  string `json:"project,omitempty" jsonschema:"Project name to load general plus project learnings; omit or pass general for general learnings only, or pass all for every project"`
 	Category string `json:"category,omitempty" jsonschema:"Optional category filter (for example style, discussion, workflow, engineering, communication)"`
 	Status   string `json:"status,omitempty" jsonschema:"Status filter: active (default), candidate, promoted, archived, rejected, or all"`
 	Limit    int    `json:"limit,omitzero" jsonschema:"Maximum entries to return (default 100)"`
@@ -104,6 +105,7 @@ type mcpLearningsOutput struct {
 
 type mcpSaveLearningInput struct {
 	ID          string `json:"id" jsonschema:"Unique learning slug without whitespace or slashes (for example prefer-proven-answers)"`
+	Project     string `json:"project,omitempty" jsonschema:"Optional project name for repo-specific learnings; omit or pass general for learnings active across all projects"`
 	Category    string `json:"category" jsonschema:"Learning category (for example style, discussion, workflow, engineering, communication)"`
 	Title       string `json:"title" jsonschema:"Short human-readable title"`
 	Content     string `json:"content" jsonschema:"Concise description of the learning and how to apply it"`
@@ -261,9 +263,23 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_learnings",
-		Description: "Fetch curated collaboration learnings covering working style, discussion preferences, and recurring feedback. Defaults to active entries.",
+		Description: "Fetch curated collaboration learnings covering working style, discussion preferences, and recurring feedback. Pass project for general plus project-specific learnings, omit project for general learnings only, or pass project=\"all\" for every project.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetLearningsInput) (*mcp.CallToolResult, mcpLearningsOutput, error) {
-		rows, err := s.listLearnings(ctx, in.Category, in.Status, in.Limit)
+		filter := store.LearningFilter{
+			Category: in.Category,
+			Status:   in.Status,
+			Limit:    in.Limit,
+		}
+		p := strings.TrimSpace(in.Project)
+		switch {
+		case p == "" || strings.EqualFold(p, "general"):
+			filter.GeneralOnly = true
+		case strings.EqualFold(p, "all"):
+		default:
+			filter.Project = p
+			filter.IncludeGeneral = true
+		}
+		rows, err := s.listLearnings(ctx, filter)
 		if err != nil {
 			return nil, mcpLearningsOutput{}, err
 		}

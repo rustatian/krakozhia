@@ -73,6 +73,7 @@ type ChatDistill struct {
 // ExtractedLearning holds one collaboration learning candidate extracted from a chat session.
 type ExtractedLearning struct {
 	ID       string `json:"id"`
+	Scope    string `json:"scope,omitempty"`
 	Category string `json:"category"`
 	Title    string `json:"title"`
 	Content  string `json:"content"`
@@ -363,8 +364,13 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 			evText = prefix + " " + item.Evidence
 		}
 		evText, _ = secrets.Redact(evText)
+		project := cs.Project
+		if item.Scope == "general" {
+			project = ""
+		}
 		if _, _, err := w.store.SaveCandidateLearning(ctx, store.SaveLearningInput{
 			ID:          item.ID,
+			Project:     project,
 			Category:    item.Category,
 			Title:       title,
 			Content:     content,
@@ -765,9 +771,14 @@ func ParseExtractedLearnings(raw string) ([]ExtractedLearning, error) {
 		if cat == "" {
 			cat = "workflow"
 		}
+		scope := "project"
+		if strings.EqualFold(strings.TrimSpace(item.Scope), "general") {
+			scope = "general"
+		}
 		seen[id] = true
 		out = append(out, ExtractedLearning{
 			ID:       id,
+			Scope:    scope,
 			Category: cat,
 			Title:    title,
 			Content:  content,
