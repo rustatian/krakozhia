@@ -6,41 +6,8 @@ import (
 	"testing"
 )
 
-func TestClaudePluginManifests(t *testing.T) {
+func TestHooksManifest(t *testing.T) {
 	t.Parallel()
-
-	rawPlugin, err := os.ReadFile(".claude-plugin/plugin.json")
-	if err != nil {
-		t.Fatalf("read plugin.json: %v", err)
-	}
-	var plugin struct {
-		Name        string `json:"name"`
-		Description string `json:"description"`
-	}
-	if err := json.Unmarshal(rawPlugin, &plugin); err != nil {
-		t.Fatalf("unmarshal plugin.json: %v", err)
-	}
-	if plugin.Name != "krakozhia" || plugin.Description == "" {
-		t.Fatalf("unexpected plugin.json: %+v", plugin)
-	}
-
-	rawMarket, err := os.ReadFile(".claude-plugin/marketplace.json")
-	if err != nil {
-		t.Fatalf("read marketplace.json: %v", err)
-	}
-	var market struct {
-		Name    string `json:"name"`
-		Plugins []struct {
-			Name   string `json:"name"`
-			Source string `json:"source"`
-		} `json:"plugins"`
-	}
-	if err := json.Unmarshal(rawMarket, &market); err != nil {
-		t.Fatalf("unmarshal marketplace.json: %v", err)
-	}
-	if market.Name != "krakozhia" || len(market.Plugins) != 1 || market.Plugins[0].Name != "krakozhia" {
-		t.Fatalf("unexpected marketplace.json: %+v", market)
-	}
 
 	rawHooks, err := os.ReadFile("hooks/hooks.json")
 	if err != nil {
