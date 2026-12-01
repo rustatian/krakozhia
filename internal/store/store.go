@@ -241,6 +241,22 @@ func enqueueJobTx(ctx context.Context, tx pgx.Tx, jobType, targetKind, targetID,
 	return enqueueJob(ctx, tx, jobType, targetKind, targetID, project)
 }
 
+func enqueueJobAtTx(ctx context.Context, tx pgx.Tx, jobType, targetKind, targetID, project string, runAfter time.Time, maxDelay time.Duration) error {
+	project = strings.TrimSpace(project)
+	if project == "" {
+		project = inferJobProject(targetKind, targetID)
+	}
+	_, err := tx.Exec(ctx, `
+		INSERT INTO enrichment_jobs (job_type, target_kind, target_id, project, run_after)
+		VALUES ($1, $2, $3, $4, GREATEST(NOW(), LEAST(NOW() + ($6 * INTERVAL '1 millisecond'), $5)))
+		ON CONFLICT (job_type, target_kind, target_id) WHERE status = 'pending'
+		DO UPDATE SET
+			project = EXCLUDED.project,
+			run_after = EXCLUDED.run_after,
+			updated_at = NOW()`, jobType, targetKind, targetID, project, runAfter.UTC(), maxDelay.Milliseconds())
+	return err
+}
+
 func enqueueJob(ctx context.Context, execer jobExecer, jobType, targetKind, targetID, project string) error {
 	project = strings.TrimSpace(project)
 	if project == "" {
