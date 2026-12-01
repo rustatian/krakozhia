@@ -838,3 +838,106 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 		t.Fatalf("other-proj summary = %+v (ok=%v)", oSum, ok)
 	}
 }
+
+func TestUpsertChatSessionExtractLearningsDebounce(t *testing.T) {
+	now := time.Now().UTC()
+
+	cases := []struct {
+		name               string
+		updatedAt          time.Time
+		secondUpdatedAt    *time.Time
+		wantClaimLearnings bool
+		wantMinDelay       time.Duration
+		wantMaxDelay       time.Duration
+	}{
+		{
+			name:               "recent session defers extract_learnings until cooldown elapses",
+			updatedAt:          now.Add(-2 * time.Minute),
+			wantClaimLearnings: false,
+			wantMinDelay:       25 * time.Minute,
+			wantMaxDelay:       30 * time.Minute,
+		},
+		{
+			name:               "updating a pending recent session pushes run_after forward",
+			updatedAt:          now.Add(-20 * time.Minute),
+			secondUpdatedAt:    new(now.Add(-1 * time.Minute)),
+			wantClaimLearnings: false,
+			wantMinDelay:       26 * time.Minute,
+			wantMaxDelay:       30 * time.Minute,
+		},
+		{
+			name:               "historical session older than cooldown is immediately claimable",
+			updatedAt:          now.Add(-2 * time.Hour),
+			wantClaimLearnings: true,
+		},
+		{
+			name:               "future skewed timestamp clamps run_after to cooldown",
+			updatedAt:          now.Add(5 * time.Hour),
+			wantClaimLearnings: false,
+			wantMinDelay:       28 * time.Minute,
+			wantMaxDelay:       31 * time.Minute,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openTestStore(t)
+			ctx := t.Context()
+
+			queued, err := s.UpsertChatSession(ctx, store.IngestChatInput{
+				SourceAgent: "antigravity",
+				ExternalID:  "debounce-sess",
+				Project:     "krakozhia",
+				Title:       "Debounce test",
+				RawExcerpt:  "User: Always keep commits small.\nAssistant: Understood.",
+				UpdatedAt:   new(tc.updatedAt),
+			})
+			if err != nil || !queued {
+				t.Fatalf("UpsertChatSession 1 = %v, %v", queued, err)
+			}
+
+			if tc.secondUpdatedAt != nil {
+				queued2, err := s.UpsertChatSession(ctx, store.IngestChatInput{
+					SourceAgent: "antigravity",
+					ExternalID:  "debounce-sess",
+					Project:     "krakozhia",
+					Title:       "Debounce test",
+					RawExcerpt:  "User: Always keep commits small.\nAssistant: Understood.\nUser: Also sign commits.",
+					UpdatedAt:   tc.secondUpdatedAt,
+				})
+				if err != nil || !queued2 {
+					t.Fatalf("UpsertChatSession 2 = %v, %v", queued2, err)
+				}
+			}
+
+			// distill_chat must always be immediately claimable regardless of session recency.
+			j1, err := s.ClaimNextJob(ctx)
+			if err != nil || j1 == nil || j1.JobType != "distill_chat" {
+				t.Fatalf("first ClaimNextJob = %+v, err=%v; want distill_chat", j1, err)
+			}
+
+			j2, err := s.ClaimNextJob(ctx)
+			if err != nil {
+				t.Fatalf("second ClaimNextJob: %v", err)
+			}
+			if tc.wantClaimLearnings {
+				if j2 == nil || j2.JobType != "extract_learnings" {
+					t.Fatalf("second ClaimNextJob = %+v, want extract_learnings", j2)
+				}
+				return
+			}
+			if j2 != nil {
+				t.Fatalf("expected extract_learnings to stay deferred, but ClaimNextJob returned %+v", j2)
+			}
+
+			pending, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "pending", Limit: 10})
+			if err != nil || len(pending) != 1 || pending[0].JobType != "extract_learnings" {
+				t.Fatalf("pending jobs = %+v, err=%v; want 1 pending extract_learnings", pending, err)
+			}
+			delay := time.Until(pending[0].RunAfter)
+			if delay < tc.wantMinDelay || delay > tc.wantMaxDelay {
+				t.Fatalf("extract_learnings delay = %v, want between %v and %v", delay, tc.wantMinDelay, tc.wantMaxDelay)
+			}
+		})
+	}
+}

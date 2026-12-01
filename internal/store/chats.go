@@ -41,6 +41,9 @@ type IngestChatInput struct {
 	UpdatedAt      *time.Time `json:"updated_at,omitempty"`
 }
 
+// ExtractLearningsCooldown defers learning extraction after the last chat turn so active sessions are not re-extracted repeatedly.
+const ExtractLearningsCooldown = 30 * time.Minute
+
 // UpsertChatSession stores a pending chat excerpt after secret scanning and queues distill_chat when changed.
 // It returns true when a distillation job was queued and false when the transcript hash is unchanged.
 func (s *Store) UpsertChatSession(ctx context.Context, in IngestChatInput) (bool, error) {
@@ -128,7 +131,8 @@ func (s *Store) UpsertChatSession(ctx context.Context, in IngestChatInput) (bool
 		}
 	}
 	if needLearnings {
-		if err := enqueueJobTx(ctx, tx, "extract_learnings", "chat", id, project); err != nil {
+		runAfter := updatedAt.Add(ExtractLearningsCooldown)
+		if err := enqueueJobAtTx(ctx, tx, "extract_learnings", "chat", id, project, runAfter, ExtractLearningsCooldown); err != nil {
 			return false, err
 		}
 	}

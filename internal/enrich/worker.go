@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/chunk"
@@ -41,6 +42,10 @@ type Worker struct {
 	pollInterval    time.Duration
 	maxChunksPerDoc int
 	log             *slog.Logger
+
+	giMu    sync.Mutex
+	giHash  string
+	giRules []embeddedGlobalRule
 }
 
 // DocMeta holds parsed document enrichment JSON.
@@ -68,16 +73,6 @@ type ChatDistill struct {
 	Summary  string   `json:"summary"`
 	Tags     []string `json:"tags"`
 	Markdown string   `json:"markdown"`
-}
-
-// ExtractedLearning holds one collaboration learning candidate extracted from a chat session.
-type ExtractedLearning struct {
-	ID       string `json:"id"`
-	Scope    string `json:"scope,omitempty"`
-	Category string `json:"category"`
-	Title    string `json:"title"`
-	Content  string `json:"content"`
-	Evidence string `json:"evidence"`
 }
 
 // New returns a configured enrichment Worker.
@@ -321,67 +316,6 @@ func (w *Worker) distillChat(ctx context.Context, chatID string) error {
 		return err
 	}
 	return w.store.MarkChatDistilled(ctx, cs.ID, saved.ID, cs.TranscriptHash)
-}
-
-func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
-	cs, err := w.store.GetChatSession(ctx, chatID)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if cs.LearningsHash == cs.TranscriptHash || strings.TrimSpace(cs.RawExcerpt) == "" {
-		return nil
-	}
-
-	var gi *store.GlobalInstructions
-	if doc, err := w.store.GetGlobalInstructions(ctx, 0); err == nil {
-		gi = &doc
-	} else if !errors.Is(err, store.ErrNotFound) {
-		return err
-	}
-	existing, err := w.store.ListLearnings(ctx, store.LearningFilter{Limit: 200})
-	if err != nil {
-		return err
-	}
-
-	raw, err := w.inf.ChatJSON(ctx, learningExtractSystemPrompt, buildLearningExtractPrompt(cs, gi, existing), 1024)
-	if err != nil {
-		return err
-	}
-	extracted, err := ParseExtractedLearnings(raw)
-	if err != nil {
-		return err
-	}
-
-	prefix := fmt.Sprintf("[%s %s %s]", cs.UpdatedAt.UTC().Format(time.DateOnly), cs.Project, cs.ID)
-	for _, item := range extracted {
-		title, _ := secrets.Redact(item.Title)
-		content, _ := secrets.Redact(item.Content)
-		evText := prefix
-		if item.Evidence != "" {
-			evText = prefix + " " + item.Evidence
-		}
-		evText, _ = secrets.Redact(evText)
-		project := cs.Project
-		if item.Scope == "general" {
-			project = ""
-		}
-		if _, _, err := w.store.SaveCandidateLearning(ctx, store.SaveLearningInput{
-			ID:          item.ID,
-			Project:     project,
-			Category:    item.Category,
-			Title:       title,
-			Content:     content,
-			Evidence:    evText,
-			Status:      "candidate",
-			SourceAgent: cs.SourceAgent,
-		}); err != nil {
-			return err
-		}
-	}
-	return w.store.MarkChatLearningsExtracted(ctx, cs.ID, cs.TranscriptHash)
 }
 
 func (w *Worker) embedGitHubItem(ctx context.Context, itemID string) error {
@@ -739,77 +673,6 @@ func ParseChatDistill(raw, fallbackTitle string) (ChatDistill, error) {
 		Tags:     tags,
 		Markdown: md,
 	}, nil
-}
-
-// ParseExtractedLearnings parses structured JSON collaboration learning candidates from chat extraction output.
-func ParseExtractedLearnings(raw string) ([]ExtractedLearning, error) {
-	cleaned := extractJSONObject(raw)
-	if cleaned == "" {
-		return nil, errors.New("empty learning extraction response")
-	}
-	var wire struct {
-		Learnings *[]ExtractedLearning `json:"learnings"`
-	}
-	if err := json.Unmarshal([]byte(cleaned), &wire); err != nil {
-		return nil, fmt.Errorf("parse extracted learnings json: %w", err)
-	}
-	if wire.Learnings == nil {
-		return nil, errors.New("learning extraction response missing learnings array")
-	}
-
-	const maxExtractedPerSession = 3
-	seen := make(map[string]bool, len(*wire.Learnings))
-	var out []ExtractedLearning
-	for _, item := range *wire.Learnings {
-		id := sanitizeLearningID(item.ID)
-		title := strings.TrimSpace(item.Title)
-		content := strings.TrimSpace(item.Content)
-		if id == "" || title == "" || content == "" || seen[id] {
-			continue
-		}
-		cat := strings.ToLower(strings.TrimSpace(item.Category))
-		if cat == "" {
-			cat = "workflow"
-		}
-		scope := "project"
-		if strings.EqualFold(strings.TrimSpace(item.Scope), "general") {
-			scope = "general"
-		}
-		seen[id] = true
-		out = append(out, ExtractedLearning{
-			ID:       id,
-			Scope:    scope,
-			Category: cat,
-			Title:    title,
-			Content:  content,
-			Evidence: strings.TrimSpace(item.Evidence),
-		})
-		if len(out) == maxExtractedPerSession {
-			break
-		}
-	}
-	return out, nil
-}
-
-func sanitizeLearningID(raw string) string {
-	var b strings.Builder
-	prevDash := true
-	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
-		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
-			b.WriteRune(r)
-			prevDash = false
-		case r == '-' || r == '_' || r == '/' || r == '\\' || r == '.' || r == ':' || r == ' ' || r == '\t' || r == '\n':
-			if !prevDash {
-				b.WriteByte('-')
-				prevDash = true
-			}
-		}
-		if b.Len() >= 64 {
-			break
-		}
-	}
-	return strings.Trim(b.String(), "-")
 }
 
 func parseFlexibleTags(raw json.RawMessage) []string {

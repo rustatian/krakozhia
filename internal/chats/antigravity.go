@@ -48,7 +48,8 @@ func ScanAntigravity(agyDir, homeDir string, opts ScanOptions) ([]Session, error
 		SELECT conversation_id, coalesce(title, ''), coalesce(workspace_uris, ''), coalesce(last_modified_time, '')
 		FROM conversation_summaries
 		WHERE coalesce(nesting_depth, 0) = 0
-		  AND coalesce(parent_conversation_id, '') = ''`)
+		  AND coalesce(parent_conversation_id, '') = ''
+		  AND coalesce(agent_name, '') = ''`)
 	if err != nil {
 		return nil, err
 	}
