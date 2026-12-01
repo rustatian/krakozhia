@@ -644,6 +644,12 @@ func TestFormatUserFocusedExcerpt(t *testing.T) {
 			maxRunes:     30,
 			wantContains: []string{"Plain conversation text withou"},
 		},
+		{
+			name:         "preserves user turn longer than 2000 runes up to 4000 runes",
+			raw:          "User: " + strings.Repeat("a", 2500) + " tail-rule-marker\n\nAssistant: ok",
+			maxRunes:     16000,
+			wantContains: []string{"tail-rule-marker"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1245,6 +1251,15 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			chatID: "antigravity:sess-9",
 			neighbors: []store.SimilarLearning{
 				{Learning: store.Learning{ID: "other-rule", Status: "active", Evidence: "[2026-12-01 rr antigravity:sess-9] other"}, Distance: 0.30},
+			},
+			wantMatched: false,
+		},
+		{
+			name:   "prefix chat id does not match longer session id in evidence",
+			candID: "new-slug",
+			chatID: "antigravity:sess-1",
+			neighbors: []store.SimilarLearning{
+				{Learning: store.Learning{ID: "other-rej", Status: "rejected", Evidence: "[2026-12-01 rr antigravity:sess-10] quote"}, Distance: 0.20},
 			},
 			wantMatched: false,
 		},

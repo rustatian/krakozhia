@@ -19,7 +19,7 @@ import (
 const (
 	maxExtractedPerSession = 3
 	minUserQuoteRunes      = 6
-	maxUserTurnRunes       = 2000
+	maxUserTurnRunes       = 4000
 	maxAssistantTurnRunes  = 300
 	excerptOmissionMarker  = "[... middle turns omitted ...]"
 
@@ -394,12 +394,35 @@ func EvaluateLearningFastPath(candID, chatID string, neighbors []store.SimilarLe
 	}
 	if chatID != "" {
 		for _, n := range neighbors {
-			if n.Distance <= LearningSameSessionMaxDistance && strings.Contains(n.Evidence, chatID) {
+			if n.Distance <= LearningSameSessionMaxDistance && evidenceMentionsChat(n.Evidence, chatID) {
 				return verdictForExistingStatus(n.Status, n.ID, fmt.Sprintf("same session match at cosine distance %.3f", n.Distance)), true
 			}
 		}
 	}
 	return LearningVerdict{}, false
+}
+
+func evidenceMentionsChat(evidence, chatID string) bool {
+	if chatID == "" {
+		return false
+	}
+	for rest := evidence; ; {
+		idx := strings.Index(rest, chatID)
+		if idx < 0 {
+			return false
+		}
+		beforeOK := idx == 0 || !isSessionIDByte(rest[idx-1])
+		afterIdx := idx + len(chatID)
+		afterOK := afterIdx == len(rest) || !isSessionIDByte(rest[afterIdx])
+		if beforeOK && afterOK {
+			return true
+		}
+		rest = rest[idx+1:]
+	}
+}
+
+func isSessionIDByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == ':'
 }
 
 // ParseLearningVerdict parses Stage 2 judge JSON and enforces candidate-only merge safety.
