@@ -2,7 +2,9 @@ package store_test
 
 import (
 	"errors"
+	"math"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/rustatian/krakozhia/internal/secrets"
@@ -842,5 +844,267 @@ func TestStoreListLearningsFullTextQuery(t *testing.T) {
 				t.Fatalf("ListLearnings(%+v) IDs = %v, want %v", tc.filter, gotIDs, want)
 			}
 		})
+	}
+}
+
+func TestStoreLearningEmbeddingsAndSimilarity(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	vQuery := unitVec(1024, 0, 1.0)
+	vNear := make([]float32, 1024)
+	vNear[0] = 0.98
+	vNear[1] = 0.199
+	vMid := make([]float32, 1024)
+	vMid[0] = 0.8
+	vMid[1] = 0.6
+	vFar := unitVec(1024, 1, 1.0)
+
+	// Save active learning with embedding directly.
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:        "active-near",
+		Category:  "workflow",
+		Title:     "Keep PRs small",
+		Content:   "Keep pull requests focused on one change.",
+		Status:    "active",
+		Embedding: vNear,
+	}); err != nil {
+		t.Fatalf("SaveLearning active-near: %v", err)
+	}
+	// Save rejected learning without embedding, then backfill via ListUnembeddedLearnings + UpdateLearningEmbedding.
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "rejected-mid",
+		Category: "engineering",
+		Title:    "Revert PHP version",
+		Content:  "Revert PHP in CI on incompatibility.",
+		Status:   "rejected",
+	}); err != nil {
+		t.Fatalf("SaveLearning rejected-mid: %v", err)
+	}
+	// Save candidate learning with far embedding.
+	if _, _, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:        "candidate-far",
+		Project:   "krakozhia",
+		Category:  "style",
+		Title:     "Unrelated rule",
+		Content:   "Completely different topic.",
+		Embedding: vFar,
+	}); err != nil {
+		t.Fatalf("SaveCandidateLearning candidate-far: %v", err)
+	}
+	// Save another row without embedding to verify unembedded rows are excluded from similarity results.
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "unembedded-only",
+		Category: "workflow",
+		Title:    "No vector yet",
+		Content:  "Waiting for embedding.",
+		Status:   "active",
+	}); err != nil {
+		t.Fatalf("SaveLearning unembedded-only: %v", err)
+	}
+
+	unembedded, err := s.ListUnembeddedLearnings(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListUnembeddedLearnings: %v", err)
+	}
+	var unembeddedIDs []string
+	for _, l := range unembedded {
+		unembeddedIDs = append(unembeddedIDs, l.ID)
+	}
+	slices.Sort(unembeddedIDs)
+	if !slices.Equal(unembeddedIDs, []string{"rejected-mid", "unembedded-only"}) {
+		t.Fatalf("unembedded IDs = %v, want [rejected-mid unembedded-only]", unembeddedIDs)
+	}
+
+	if err := s.UpdateLearningEmbedding(ctx, "rejected-mid", vMid); err != nil {
+		t.Fatalf("UpdateLearningEmbedding: %v", err)
+	}
+
+	// Updating only evidence on active-near preserves its existing embedding.
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "active-near",
+		Category: "workflow",
+		Title:    "Keep PRs small",
+		Content:  "Keep pull requests focused on one change.",
+		Evidence: "Confirmed again in review.",
+		Status:   "active",
+	}); err != nil {
+		t.Fatalf("SaveLearning evidence-only update: %v", err)
+	}
+	unembeddedAfterEvidence, err := s.ListUnembeddedLearnings(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListUnembeddedLearnings after evidence update: %v", err)
+	}
+	if len(unembeddedAfterEvidence) != 1 || unembeddedAfterEvidence[0].ID != "unembedded-only" {
+		t.Fatalf("unembedded after evidence update = %+v, want only unembedded-only", unembeddedAfterEvidence)
+	}
+
+	// FindSimilarLearnings returns embedded rows across all statuses ordered by cosine distance.
+	similar, err := s.FindSimilarLearnings(ctx, vQuery, 0.42, 5)
+	if err != nil {
+		t.Fatalf("FindSimilarLearnings: %v", err)
+	}
+	if len(similar) != 2 || similar[0].ID != "active-near" || similar[1].ID != "rejected-mid" {
+		t.Fatalf("FindSimilarLearnings(max=0.42) = %+v, want [active-near, rejected-mid]", similar)
+	}
+	if math.Abs(similar[0].Distance-0.02) > 0.005 || math.Abs(similar[1].Distance-0.20) > 0.005 {
+		t.Fatalf("distances = [%f, %f], want ~[0.02, 0.20]", similar[0].Distance, similar[1].Distance)
+	}
+
+	// Editing content without passing a new embedding invalidates the stale embedding.
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "active-near",
+		Category: "workflow",
+		Title:    "Keep PRs small",
+		Content:  "Keep pull requests under 10 commits and focused on one task.",
+		Status:   "active",
+	}); err != nil {
+		t.Fatalf("SaveLearning content edit: %v", err)
+	}
+	unembeddedAfterEdit, err := s.ListUnembeddedLearnings(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListUnembeddedLearnings after content edit: %v", err)
+	}
+	var afterEditIDs []string
+	for _, l := range unembeddedAfterEdit {
+		afterEditIDs = append(afterEditIDs, l.ID)
+	}
+	slices.Sort(afterEditIDs)
+	if !slices.Equal(afterEditIDs, []string{"active-near", "unembedded-only"}) {
+		t.Fatalf("unembedded after content edit = %v, want [active-near unembedded-only]", afterEditIDs)
+	}
+}
+
+func TestStoreMergeCandidateLearning(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	if _, _, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:          "cand-rule",
+		Project:     "krakozhia",
+		Category:    "workflow",
+		Title:       "Use default GOBIN",
+		Content:     "Run go install with default GOBIN.",
+		Evidence:    "[2026-12-01 krakozhia antigravity:s1] use default gobin",
+		SourceAgent: "antigravity",
+		Embedding:   unitVec(1024, 0, 1.0),
+	}); err != nil {
+		t.Fatalf("SaveCandidateLearning: %v", err)
+	}
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "active-rule",
+		Category: "workflow",
+		Title:    "Active rule",
+		Content:  "Must not be mutated by candidate merge.",
+		Evidence: "original active evidence",
+		Status:   "active",
+	}); err != nil {
+		t.Fatalf("SaveLearning active: %v", err)
+	}
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "rejected-rule",
+		Category: "workflow",
+		Title:    "Rejected rule",
+		Content:  "Must not be mutated by candidate merge.",
+		Evidence: "original rejected evidence",
+		Status:   "rejected",
+	}); err != nil {
+		t.Fatalf("SaveLearning rejected: %v", err)
+	}
+
+	cases := []struct {
+		name           string
+		targetID       string
+		evidence       string
+		sourceAgent    string
+		wantMerged     bool
+		wantSecretErr  bool
+		wantEvidenceIn []string
+	}{
+		{
+			name:           "appends new evidence to existing candidate and preserves project and content",
+			targetID:       "cand-rule",
+			evidence:       "[2026-12-01 krakozhia claude:s2] do not override gobin",
+			sourceAgent:    "claude",
+			wantMerged:     true,
+			wantEvidenceIn: []string{"antigravity:s1", "claude:s2"},
+		},
+		{
+			name:           "duplicate evidence substring is not appended twice",
+			targetID:       "cand-rule",
+			evidence:       "[2026-12-01 krakozhia claude:s2] do not override gobin",
+			sourceAgent:    "claude",
+			wantMerged:     true,
+			wantEvidenceIn: []string{"antigravity:s1", "claude:s2"},
+		},
+		{
+			name:        "skips active learning without overwriting",
+			targetID:    "active-rule",
+			evidence:    "new evidence",
+			sourceAgent: "antigravity",
+			wantMerged:  false,
+		},
+		{
+			name:        "skips rejected learning without overwriting",
+			targetID:    "rejected-rule",
+			evidence:    "new evidence",
+			sourceAgent: "antigravity",
+			wantMerged:  false,
+		},
+		{
+			name:        "missing target returns not merged without error",
+			targetID:    "does-not-exist",
+			evidence:    "new evidence",
+			sourceAgent: "antigravity",
+			wantMerged:  false,
+		},
+		{
+			name:          "secret in evidence is rejected",
+			targetID:      "cand-rule",
+			evidence:      "token ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+			sourceAgent:   "antigravity",
+			wantSecretErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, merged, err := s.MergeCandidateLearning(ctx, tc.targetID, tc.evidence, tc.sourceAgent)
+			if tc.wantSecretErr {
+				if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+					t.Fatalf("expected FindingsError, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("MergeCandidateLearning() err = %v", err)
+			}
+			if merged != tc.wantMerged {
+				t.Fatalf("merged = %v, want %v (got=%+v)", merged, tc.wantMerged, got)
+			}
+			if tc.wantMerged {
+				if got.Project != "krakozhia" || got.Title != "Use default GOBIN" || got.Status != "candidate" {
+					t.Fatalf("merged candidate metadata mutated: %+v", got)
+				}
+				for _, sub := range tc.wantEvidenceIn {
+					if !strings.Contains(got.Evidence, sub) {
+						t.Fatalf("evidence %q missing %q", got.Evidence, sub)
+					}
+				}
+				if strings.Count(got.Evidence, "claude:s2") != 1 {
+					t.Fatalf("duplicate evidence appended: %q", got.Evidence)
+				}
+			}
+		})
+	}
+
+	// Verify active and rejected rows stayed untouched.
+	act, err := s.GetLearning(ctx, "active-rule")
+	if err != nil || act.Evidence != "original active evidence" {
+		t.Fatalf("active-rule was modified: %+v, err=%v", act, err)
+	}
+	rej, err := s.GetLearning(ctx, "rejected-rule")
+	if err != nil || rej.Evidence != "original rejected evidence" {
+		t.Fatalf("rejected-rule was modified: %+v, err=%v", rej, err)
 	}
 }

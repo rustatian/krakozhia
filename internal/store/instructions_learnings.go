@@ -11,6 +11,7 @@ import (
 	"unicode"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/pgvector/pgvector-go"
 )
 
 // GlobalInstructions holds one stored revision of the global instructions Markdown document.
@@ -52,14 +53,21 @@ type Learning struct {
 
 // SaveLearningInput specifies a learning upsert payload.
 type SaveLearningInput struct {
-	ID          string `json:"id"`
-	Project     string `json:"project,omitempty"`
-	Category    string `json:"category"`
-	Title       string `json:"title"`
-	Content     string `json:"content"`
-	Evidence    string `json:"evidence,omitempty"`
-	Status      string `json:"status,omitempty"`
-	SourceAgent string `json:"source_agent,omitempty"`
+	ID          string    `json:"id"`
+	Project     string    `json:"project,omitempty"`
+	Category    string    `json:"category"`
+	Title       string    `json:"title"`
+	Content     string    `json:"content"`
+	Evidence    string    `json:"evidence,omitempty"`
+	Status      string    `json:"status,omitempty"`
+	SourceAgent string    `json:"source_agent,omitempty"`
+	Embedding   []float32 `json:"-"`
+}
+
+// SimilarLearning pairs one stored learning with its cosine distance to a query vector.
+type SimilarLearning struct {
+	Learning
+	Distance float64
 }
 
 // LearningFilter narrows learning list queries.
@@ -235,8 +243,8 @@ func (s *Store) SaveLearning(ctx context.Context, in SaveLearningInput) (Learnin
 
 	var l Learning
 	err = tx.QueryRow(ctx, `
-		INSERT INTO learnings (id, project, category, title, content, evidence, status, source_agent)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO learnings (id, project, category, title, content, evidence, status, source_agent, embedding)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		ON CONFLICT (id) DO UPDATE SET
 			project = EXCLUDED.project,
 			category = EXCLUDED.category,
@@ -245,9 +253,14 @@ func (s *Store) SaveLearning(ctx context.Context, in SaveLearningInput) (Learnin
 			evidence = EXCLUDED.evidence,
 			status = EXCLUDED.status,
 			source_agent = EXCLUDED.source_agent,
+			embedding = CASE
+				WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embedding
+				WHEN learnings.title = EXCLUDED.title AND learnings.content = EXCLUDED.content THEN learnings.embedding
+				ELSE NULL
+			END,
 			updated_at = NOW()
 		RETURNING id, project, category, title, content, evidence, status, source_agent, created_at, updated_at`,
-		id, project, category, title, in.Content, in.Evidence, status, agent).Scan(
+		id, project, category, title, in.Content, in.Evidence, status, agent, optionalVector(in.Embedding)).Scan(
 		&l.ID, &l.Project, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
 	if err != nil {
 		return Learning{}, err
@@ -309,8 +322,8 @@ func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput)
 
 	var l Learning
 	err = tx.QueryRow(ctx, `
-		INSERT INTO learnings (id, project, category, title, content, evidence, status, source_agent)
-		VALUES ($1, $2, $3, $4, $5, $6, 'candidate', $7)
+		INSERT INTO learnings (id, project, category, title, content, evidence, status, source_agent, embedding)
+		VALUES ($1, $2, $3, $4, $5, $6, 'candidate', $7, $8)
 		ON CONFLICT (id) DO UPDATE SET
 			category = EXCLUDED.category,
 			title = EXCLUDED.title,
@@ -322,10 +335,15 @@ func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput)
 				ELSE left(learnings.evidence || E'\n' || EXCLUDED.evidence, 2000)
 			END,
 			source_agent = EXCLUDED.source_agent,
+			embedding = CASE
+				WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embedding
+				WHEN learnings.title = EXCLUDED.title AND learnings.content = EXCLUDED.content THEN learnings.embedding
+				ELSE NULL
+			END,
 			updated_at = NOW()
 		WHERE learnings.status = 'candidate'
 		RETURNING id, project, category, title, content, evidence, status, source_agent, created_at, updated_at`,
-		id, project, category, title, content, evidence, agent).Scan(
+		id, project, category, title, content, evidence, agent, optionalVector(in.Embedding)).Scan(
 		&l.ID, &l.Project, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Learning{}, false, nil
@@ -337,6 +355,119 @@ func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput)
 		return Learning{}, false, err
 	}
 	return l, true, nil
+}
+
+// MergeCandidateLearning appends deduplicated evidence to an existing candidate row without altering curated or rejected entries.
+// It returns merged=false when no candidate with targetID exists.
+func (s *Store) MergeCandidateLearning(ctx context.Context, targetID, evidence, sourceAgent string) (Learning, bool, error) {
+	id := strings.TrimSpace(targetID)
+	if id == "" {
+		return Learning{}, false, nil
+	}
+	evidence = strings.TrimSpace(evidence)
+	agent := strings.TrimSpace(sourceAgent)
+	if evidence != "" {
+		if err := checkSecrets(evidence); err != nil {
+			return Learning{}, false, err
+		}
+	}
+
+	var l Learning
+	err := s.pool.QueryRow(ctx, `
+		UPDATE learnings
+		SET evidence = CASE
+				WHEN $2 = '' THEN learnings.evidence
+				WHEN learnings.evidence = '' THEN $2
+				WHEN position($2 in learnings.evidence) > 0 THEN learnings.evidence
+				ELSE left(learnings.evidence || E'\n' || $2, 2000)
+			END,
+		    source_agent = CASE WHEN $3 <> '' THEN $3 ELSE learnings.source_agent END,
+		    updated_at = NOW()
+		WHERE id = $1 AND status = 'candidate'
+		RETURNING id, project, category, title, content, evidence, status, source_agent, created_at, updated_at`,
+		id, evidence, agent).Scan(
+		&l.ID, &l.Project, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Learning{}, false, nil
+	}
+	if err != nil {
+		return Learning{}, false, err
+	}
+	return l, true, nil
+}
+
+// UpdateLearningEmbedding stores the 1024-dim vector embedding for one learning entry.
+func (s *Store) UpdateLearningEmbedding(ctx context.Context, id string, vec []float32) error {
+	if len(vec) == 0 {
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE learnings
+		SET embedding = $2
+		WHERE id = $1`, strings.TrimSpace(id), pgvector.NewVector(vec))
+	return err
+}
+
+// ListUnembeddedLearnings returns learnings that do not yet have a stored embedding vector.
+func (s *Store) ListUnembeddedLearnings(ctx context.Context, limit int) ([]Learning, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, project, category, title, content, evidence, status, source_agent, created_at, updated_at
+		FROM learnings
+		WHERE embedding IS NULL
+		ORDER BY updated_at DESC, id ASC
+		LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Learning
+	for rows.Next() {
+		var l Learning
+		if err := rows.Scan(
+			&l.ID, &l.Project, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// FindSimilarLearnings returns nearest embedded learnings across all statuses ordered by cosine distance.
+func (s *Store) FindSimilarLearnings(ctx context.Context, vec []float32, maxDistance float64, limit int) ([]SimilarLearning, error) {
+	if len(vec) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 5
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, project, category, title, content, evidence, status, source_agent, created_at, updated_at,
+		       (embedding <=> $1) AS distance
+		FROM learnings
+		WHERE embedding IS NOT NULL
+		  AND ($2::double precision <= 0 OR (embedding <=> $1) <= $2::double precision)
+		ORDER BY distance ASC, id ASC
+		LIMIT $3`, pgvector.NewVector(vec), maxDistance, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SimilarLearning
+	for rows.Next() {
+		var sl SimilarLearning
+		if err := rows.Scan(
+			&sl.ID, &sl.Project, &sl.Category, &sl.Title, &sl.Content, &sl.Evidence, &sl.Status, &sl.SourceAgent, &sl.CreatedAt, &sl.UpdatedAt,
+			&sl.Distance); err != nil {
+			return nil, err
+		}
+		out = append(out, sl)
+	}
+	return out, rows.Err()
 }
 
 // UpdateLearningStatus updates the lifecycle status of an existing learning entry.
