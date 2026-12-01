@@ -1,13 +1,16 @@
 package enrich
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/rustatian/krakozhia/internal/secrets"
@@ -20,6 +23,18 @@ const (
 	maxUserTurnRunes       = 2000
 	maxAssistantTurnRunes  = 300
 	excerptOmissionMarker  = "[... middle turns omitted ...]"
+
+	// LearningAutoMatchMaxDistance triggers deterministic dedup or candidate merge without an LLM judge call.
+	LearningAutoMatchMaxDistance = 0.14
+	// LearningSameSessionMaxDistance deduplicates re-extracted paraphrases from the same chat session.
+	LearningSameSessionMaxDistance = 0.24
+	// LearningVerifyMaxDistance bounds existing learning neighbors passed to the Stage 2 judge.
+	LearningVerifyMaxDistance = 0.42
+	// GlobalInstructionMaxDistance bounds global instruction rules passed to the Stage 2 judge.
+	GlobalInstructionMaxDistance = 0.34
+
+	maxVerifyLearningNeighbors = 5
+	maxVerifyGlobalRules       = 3
 )
 
 // ExtractedLearning holds one collaboration learning candidate extracted from a chat session.
@@ -32,6 +47,30 @@ type ExtractedLearning struct {
 	Title     string `json:"title"`
 	Content   string `json:"content"`
 	UserQuote string `json:"user_quote"`
+}
+
+// GlobalRule holds one atomic bullet or rule parsed from GlobalInstructions Markdown.
+type GlobalRule struct {
+	ID      string
+	Section string
+	Text    string
+}
+
+type embeddedGlobalRule struct {
+	GlobalRule
+	vec []float32
+}
+
+type matchedGlobalRule struct {
+	GlobalRule
+	Distance float64
+}
+
+// LearningVerdict holds the Stage 2 verification and consolidation decision for one candidate learning.
+type LearningVerdict struct {
+	Verdict  string `json:"verdict"`
+	TargetID string `json:"target_id,omitempty"`
+	Reason   string `json:"reason,omitempty"`
 }
 
 type excerptTurn struct {
@@ -60,34 +99,347 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 		return err
 	}
 	candidates := FilterExtractedLearnings(parsed, cs.RawExcerpt)
+	if len(candidates) == 0 {
+		return w.store.MarkChatLearningsExtracted(ctx, cs.ID, cs.TranscriptHash)
+	}
+
+	if err := w.ensureLearningEmbeddings(ctx); err != nil {
+		return err
+	}
 
 	prefix := fmt.Sprintf("[%s %s %s]", cs.UpdatedAt.UTC().Format(time.DateOnly), cs.Project, cs.ID)
 	for _, item := range candidates {
 		title, _ := secrets.Redact(item.Title)
 		content, _ := secrets.Redact(item.Content)
+		quote, _ := secrets.Redact(item.UserQuote)
 		evText := prefix
-		if item.UserQuote != "" {
-			evText = prefix + " " + item.UserQuote
+		if quote != "" {
+			evText = prefix + " " + quote
 		}
 		evText, _ = secrets.Redact(evText)
 		project := cs.Project
 		if item.Scope == "general" {
 			project = ""
 		}
-		if _, _, err := w.store.SaveCandidateLearning(ctx, store.SaveLearningInput{
-			ID:          item.ID,
-			Project:     project,
-			Category:    item.Category,
-			Title:       title,
-			Content:     content,
-			Evidence:    evText,
-			Status:      "candidate",
-			SourceAgent: cs.SourceAgent,
-		}); err != nil {
+
+		vec, err := w.inf.EmbedDocument(ctx, LearningEmbedText(title, content))
+		if err != nil {
 			return err
+		}
+		neighbors, err := w.store.FindSimilarLearnings(ctx, vec, LearningVerifyMaxDistance, maxVerifyLearningNeighbors)
+		if err != nil {
+			return err
+		}
+		neighbors, err = w.includeExactIDNeighbor(ctx, item.ID, neighbors)
+		if err != nil {
+			return err
+		}
+
+		verdict, matched := EvaluateLearningFastPath(item.ID, cs.ID, neighbors)
+		if !matched {
+			globalMatches, err := w.matchGlobalInstructionRules(ctx, vec)
+			if err != nil {
+				return err
+			}
+			neighborStatus := make(map[string]string, len(neighbors))
+			for _, n := range neighbors {
+				neighborStatus[n.ID] = n.Status
+			}
+			redactedCand := item
+			redactedCand.Title = title
+			redactedCand.Content = content
+			redactedCand.UserQuote = quote
+			rawVerdict, err := w.inf.ChatJSON(ctx, learningVerifySystemPrompt, buildLearningVerifyPrompt(redactedCand, project, neighbors, globalMatches), 256)
+			if err != nil {
+				return err
+			}
+			verdict, err = ParseLearningVerdict(rawVerdict, neighborStatus)
+			if err != nil {
+				return err
+			}
+		}
+
+		switch verdict.Verdict {
+		case "KEEP":
+			if _, _, err := w.store.SaveCandidateLearning(ctx, store.SaveLearningInput{
+				ID:          item.ID,
+				Project:     project,
+				Category:    item.Category,
+				Title:       title,
+				Content:     content,
+				Evidence:    evText,
+				Status:      "candidate",
+				SourceAgent: cs.SourceAgent,
+				Embedding:   vec,
+			}); err != nil {
+				return err
+			}
+		case "MERGE":
+			merged, ok, err := w.store.MergeCandidateLearning(ctx, verdict.TargetID, evText, cs.SourceAgent)
+			if err != nil {
+				return err
+			}
+			w.log.Info("merged candidate learning", "chat_id", cs.ID, "candidate_id", item.ID, "target_id", verdict.TargetID, "merged", ok, "merged_id", merged.ID, "reason", verdict.Reason)
+		default:
+			w.log.Info("dropped candidate learning", "chat_id", cs.ID, "candidate_id", item.ID, "verdict", verdict.Verdict, "target_id", verdict.TargetID, "reason", verdict.Reason)
 		}
 	}
 	return w.store.MarkChatLearningsExtracted(ctx, cs.ID, cs.TranscriptHash)
+}
+
+func (w *Worker) ensureLearningEmbeddings(ctx context.Context) error {
+	for {
+		rows, err := w.store.ListUnembeddedLearnings(ctx, 200)
+		if err != nil {
+			return err
+		}
+		if len(rows) == 0 {
+			return nil
+		}
+		for _, l := range rows {
+			vec, err := w.inf.EmbedDocument(ctx, LearningEmbedText(l.Title, l.Content))
+			if err != nil {
+				return err
+			}
+			if len(vec) == 0 {
+				return fmt.Errorf("empty embedding returned for learning %q", l.ID)
+			}
+			if err := w.store.UpdateLearningEmbedding(ctx, l.ID, vec); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (w *Worker) includeExactIDNeighbor(ctx context.Context, id string, neighbors []store.SimilarLearning) ([]store.SimilarLearning, error) {
+	for _, n := range neighbors {
+		if n.ID == id {
+			return neighbors, nil
+		}
+	}
+	existing, err := w.store.GetLearning(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		return neighbors, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return append([]store.SimilarLearning{{Learning: existing, Distance: 1.0}}, neighbors...), nil
+}
+
+func (w *Worker) matchGlobalInstructionRules(ctx context.Context, vec []float32) ([]matchedGlobalRule, error) {
+	gi, err := w.store.GetGlobalInstructions(ctx, 0)
+	if errors.Is(err, store.ErrNotFound) || strings.TrimSpace(gi.ContentMD) == "" {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	embedded, err := w.embeddedGlobalRules(ctx, gi)
+	if err != nil {
+		return nil, err
+	}
+
+	var matches []matchedGlobalRule
+	for _, r := range embedded {
+		dist := CosineDistance(vec, r.vec)
+		if dist <= GlobalInstructionMaxDistance {
+			matches = append(matches, matchedGlobalRule{
+				GlobalRule: r.GlobalRule,
+				Distance:   dist,
+			})
+		}
+	}
+	slices.SortFunc(matches, func(a, b matchedGlobalRule) int {
+		if c := cmp.Compare(a.Distance, b.Distance); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	if len(matches) > maxVerifyGlobalRules {
+		matches = matches[:maxVerifyGlobalRules]
+	}
+	return matches, nil
+}
+
+func (w *Worker) embeddedGlobalRules(ctx context.Context, gi store.GlobalInstructions) ([]embeddedGlobalRule, error) {
+	w.giMu.Lock()
+	if w.giHash == gi.ContentHash && len(w.giRules) > 0 {
+		cached := w.giRules
+		w.giMu.Unlock()
+		return cached, nil
+	}
+	w.giMu.Unlock()
+
+	rules := ParseGlobalInstructionRules(gi.ContentMD)
+	embedded := make([]embeddedGlobalRule, 0, len(rules))
+	for _, r := range rules {
+		text := r.Text
+		if r.Section != "" {
+			text = r.Section + ": " + r.Text
+		}
+		vec, err := w.inf.EmbedDocument(ctx, text)
+		if err != nil {
+			return nil, err
+		}
+		embedded = append(embedded, embeddedGlobalRule{GlobalRule: r, vec: vec})
+	}
+
+	w.giMu.Lock()
+	w.giHash = gi.ContentHash
+	w.giRules = embedded
+	w.giMu.Unlock()
+	return embedded, nil
+}
+
+// LearningEmbedText formats a learning title and body for semantic embedding.
+func LearningEmbedText(title, content string) string {
+	return strings.TrimSpace(title) + "\n" + strings.TrimSpace(content)
+}
+
+// ParseGlobalInstructionRules splits global instructions Markdown into atomic bullet-level rules.
+func ParseGlobalInstructionRules(contentMD string) []GlobalRule {
+	normalized := strings.ReplaceAll(contentMD, "\r\n", "\n")
+	var (
+		rules   []GlobalRule
+		section string
+		cur     strings.Builder
+	)
+	flush := func() {
+		text := strings.TrimSpace(cur.String())
+		cur.Reset()
+		if text == "" {
+			return
+		}
+		rules = append(rules, GlobalRule{
+			ID:      fmt.Sprintf("G%02d", len(rules)+1),
+			Section: section,
+			Text:    text,
+		})
+	}
+
+	for line := range strings.SplitSeq(normalized, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			flush()
+			section = strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
+			continue
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "- "); ok {
+			flush()
+			cur.WriteString(strings.TrimSpace(rest))
+			continue
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "* "); ok {
+			flush()
+			cur.WriteString(strings.TrimSpace(rest))
+			continue
+		}
+		if cur.Len() > 0 && len(line) > 0 && unicode.IsSpace(rune(line[0])) {
+			cur.WriteByte(' ')
+			cur.WriteString(trimmed)
+			continue
+		}
+		if cur.Len() > 0 {
+			cur.WriteByte(' ')
+		}
+		cur.WriteString(trimmed)
+	}
+	flush()
+	return rules
+}
+
+// CosineDistance computes cosine distance (1 - cosine similarity) matching pgvector's <=> operator.
+func CosineDistance(a, b []float32) float64 {
+	if len(a) == 0 || len(a) != len(b) {
+		return 1.0
+	}
+	var dot, normA, normB float64
+	for i := range a {
+		fa := float64(a[i])
+		fb := float64(b[i])
+		dot += fa * fb
+		normA += fa * fa
+		normB += fb * fb
+	}
+	if normA == 0 || normB == 0 {
+		return 1.0
+	}
+	return 1.0 - dot/(math.Sqrt(normA)*math.Sqrt(normB))
+}
+
+// EvaluateLearningFastPath resolves deterministic exact-ID, tight-cosine, and same-session matches without calling the LLM judge.
+func EvaluateLearningFastPath(candID, chatID string, neighbors []store.SimilarLearning) (LearningVerdict, bool) {
+	statusVerdict := func(n store.SimilarLearning, reason string) LearningVerdict {
+		switch n.Status {
+		case "candidate":
+			return LearningVerdict{Verdict: "MERGE", TargetID: n.ID, Reason: reason}
+		case "rejected", "archived":
+			return LearningVerdict{Verdict: "DROP_REJECTED", TargetID: n.ID, Reason: reason}
+		default:
+			return LearningVerdict{Verdict: "DROP_COVERED", TargetID: n.ID, Reason: reason}
+		}
+	}
+
+	for _, n := range neighbors {
+		if n.ID == candID {
+			return statusVerdict(n, "exact learning id match"), true
+		}
+	}
+	for _, n := range neighbors {
+		if n.Distance <= LearningAutoMatchMaxDistance {
+			return statusVerdict(n, fmt.Sprintf("cosine distance %.3f <= %.2f", n.Distance, LearningAutoMatchMaxDistance)), true
+		}
+	}
+	if chatID != "" {
+		for _, n := range neighbors {
+			if n.Distance <= LearningSameSessionMaxDistance && strings.Contains(n.Evidence, chatID) {
+				return statusVerdict(n, fmt.Sprintf("same session match at cosine distance %.3f", n.Distance)), true
+			}
+		}
+	}
+	return LearningVerdict{}, false
+}
+
+// ParseLearningVerdict parses Stage 2 judge JSON and enforces candidate-only merge safety.
+func ParseLearningVerdict(raw string, neighborStatus map[string]string) (LearningVerdict, error) {
+	cleaned := extractJSONObject(raw)
+	if cleaned == "" {
+		return LearningVerdict{}, errors.New("empty learning verdict response")
+	}
+	var v LearningVerdict
+	if err := json.Unmarshal([]byte(cleaned), &v); err != nil {
+		return LearningVerdict{}, fmt.Errorf("parse learning verdict json: %w", err)
+	}
+	v.Verdict = strings.ToUpper(strings.TrimSpace(v.Verdict))
+	v.TargetID = strings.TrimSpace(v.TargetID)
+	v.Reason = strings.TrimSpace(v.Reason)
+
+	switch v.Verdict {
+	case "KEEP", "DROP_TACTICAL", "DROP_COVERED", "DROP_REJECTED":
+		return v, nil
+	case "MERGE":
+		status, ok := neighborStatus[v.TargetID]
+		if !ok {
+			// Fall back to KEEP rather than permanently failing a deterministic temperature=0 job on a hallucinated ID.
+			return LearningVerdict{Verdict: "KEEP", Reason: "fallback: unknown merge target"}, nil
+		}
+		switch status {
+		case "candidate":
+			return v, nil
+		case "rejected", "archived":
+			return LearningVerdict{Verdict: "DROP_REJECTED", TargetID: v.TargetID, Reason: v.Reason}, nil
+		default:
+			return LearningVerdict{Verdict: "DROP_COVERED", TargetID: v.TargetID, Reason: v.Reason}, nil
+		}
+	default:
+		return LearningVerdict{}, fmt.Errorf("invalid learning verdict %q", v.Verdict)
+	}
 }
 
 // ParseExtractedLearnings parses structured JSON collaboration learning candidates from Stage 1 output.

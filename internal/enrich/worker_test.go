@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"slices"
 	"strings"
@@ -114,16 +115,23 @@ func TestBackoff(t *testing.T) {
 }
 
 type mockInference struct {
-	chatCalls          int
-	embedCalls         int
-	failChat           bool
-	extractPrompt      string
-	extractJSONReply   string
-	extractChatCalls   int
+	chatCalls        int
+	embedCalls       int
+	failChat         bool
+	extractPrompt    string
+	extractJSONReply string
+	extractChatCalls int
+	verifyPrompts    []string
+	verifyReplyFn    func(userPrompt string) string
+	verifyChatCalls  int
+	embedFn          func(text string) []float32
 }
 
-func (m *mockInference) EmbedDocument(_ context.Context, _ string) ([]float32, error) {
+func (m *mockInference) EmbedDocument(_ context.Context, text string) ([]float32, error) {
 	m.embedCalls++
+	if m.embedFn != nil {
+		return m.embedFn(text), nil
+	}
 	v := make([]float32, 1024)
 	v[0] = 1.0
 	return v, nil
@@ -137,6 +145,14 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, _ int) (string
 	m.chatCalls++
 	if m.failChat {
 		return "", errors.New("gpu offline")
+	}
+	if strings.Contains(sys, "learning verifier and consolidator") {
+		m.verifyChatCalls++
+		m.verifyPrompts = append(m.verifyPrompts, user)
+		if m.verifyReplyFn != nil {
+			return m.verifyReplyFn(user), nil
+		}
+		return `{"verdict":"KEEP","reason":"novel durable rule"}`, nil
 	}
 	if strings.Contains(sys, "collaboration learnings") {
 		m.extractChatCalls++
@@ -862,6 +878,22 @@ func TestWorkerExtractLearnings(t *testing.T) {
 	}
 
 	inf := &mockInference{
+		embedFn: func(text string) []float32 {
+			v := make([]float32, 1024)
+			switch {
+			case strings.Contains(text, "Existing active"):
+				v[0] = 1.0
+			case strings.Contains(text, "Dismissed"):
+				v[1] = 1.0
+			case strings.Contains(text, "AGENTS.md"):
+				v[2] = 1.0
+			case strings.Contains(text, "krakozhia image"):
+				v[3] = 1.0
+			default:
+				v[4] = 1.0
+			}
+			return v
+		},
 		extractJSONReply: `{"learnings":[` +
 			`{"id":"keep-agents-general","scope":"general","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Keep AGENTS.md general","content":"Store concrete rules in krakozhia instead of AGENTS.md.","user_quote":"Always keep AGENTS.md general and store concrete rules in the KB."},` +
 			`{"id":"bump-krakozhia-image","scope":"project","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Bump krakozhia image","content":"Bump the krakozhia image in infrastructure after pushing to main.","user_quote":"remember to bump the image in infrastructure after pushing to main"},` +
@@ -941,6 +973,508 @@ func TestWorkerExtractLearnings(t *testing.T) {
 	worked, err := w.ProcessOnce(ctx)
 	if err != nil || !worked || inf.extractChatCalls != 1 {
 		t.Fatalf("idempotent extract_learnings = worked:%v err:%v calls:%d", worked, err, inf.extractChatCalls)
+	}
+}
+
+func TestParseGlobalInstructionRules(t *testing.T) {
+	t.Parallel()
+
+	md := strings.Join([]string{
+		"## Tests",
+		"- Write a failing test first.",
+		"  Confirm the failure before implementing.",
+		"- Use flat table tests.",
+		"",
+		"## Git",
+		"* Sign every commit.",
+		"",
+		"Standalone rule under Git.",
+	}, "\n")
+
+	rules := enrich.ParseGlobalInstructionRules(md)
+	if len(rules) != 4 {
+		t.Fatalf("len(rules) = %d, want 4 (%+v)", len(rules), rules)
+	}
+	if rules[0].ID != "G01" || rules[0].Section != "Tests" || !strings.Contains(rules[0].Text, "Write a failing test first.") || !strings.Contains(rules[0].Text, "Confirm the failure") {
+		t.Fatalf("rules[0] = %+v", rules[0])
+	}
+	if rules[1].ID != "G02" || rules[1].Section != "Tests" || rules[1].Text != "Use flat table tests." {
+		t.Fatalf("rules[1] = %+v", rules[1])
+	}
+	if rules[2].ID != "G03" || rules[2].Section != "Git" || rules[2].Text != "Sign every commit." {
+		t.Fatalf("rules[2] = %+v", rules[2])
+	}
+	if rules[3].ID != "G04" || rules[3].Section != "Git" || rules[3].Text != "Standalone rule under Git." {
+		t.Fatalf("rules[3] = %+v", rules[3])
+	}
+}
+
+func TestCosineDistance(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		a    []float32
+		b    []float32
+		want float64
+	}{
+		{name: "identical unit vectors", a: []float32{1, 0}, b: []float32{1, 0}, want: 0.0},
+		{name: "orthogonal vectors", a: []float32{1, 0}, b: []float32{0, 1}, want: 1.0},
+		{name: "opposite vectors", a: []float32{1, 0}, b: []float32{-1, 0}, want: 2.0},
+		{name: "cos sim 0.8 gives distance 0.2", a: []float32{1, 0}, b: []float32{0.8, 0.6}, want: 0.2},
+		{name: "zero vector defaults to 1.0", a: []float32{0, 0}, b: []float32{1, 0}, want: 1.0},
+		{name: "length mismatch defaults to 1.0", a: []float32{1, 0}, b: []float32{1, 0, 0}, want: 1.0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := enrich.CosineDistance(tc.a, tc.b)
+			if math.Abs(got-tc.want) > 1e-6 {
+				t.Fatalf("CosineDistance(%v, %v) = %f, want %f", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseLearningVerdict(t *testing.T) {
+	t.Parallel()
+
+	statuses := map[string]string{
+		"cand-1": "candidate",
+		"act-1":  "active",
+		"rej-1":  "rejected",
+	}
+
+	cases := []struct {
+		name       string
+		raw        string
+		wantVerdict string
+		wantTarget string
+		wantErr    bool
+	}{
+		{
+			name:        "keep verdict parsed cleanly",
+			raw:         `{"verdict":"KEEP","reason":"novel rule"}`,
+			wantVerdict: "KEEP",
+		},
+		{
+			name:        "merge targeting existing candidate accepted",
+			raw:         `{"verdict":"merge","target_id":"cand-1","reason":"same rule"}`,
+			wantVerdict: "MERGE",
+			wantTarget:  "cand-1",
+		},
+		{
+			name:        "merge targeting active learning downgraded to drop_covered",
+			raw:         `{"verdict":"MERGE","target_id":"act-1","reason":"same as active"}`,
+			wantVerdict: "DROP_COVERED",
+			wantTarget:  "act-1",
+		},
+		{
+			name:        "merge targeting rejected learning downgraded to drop_rejected",
+			raw:         `{"verdict":"MERGE","target_id":"rej-1","reason":"same as rejected"}`,
+			wantVerdict: "DROP_REJECTED",
+			wantTarget:  "rej-1",
+		},
+		{
+			name:        "merge with hallucinated target falls back safely to keep",
+			raw:         `{"verdict":"MERGE","target_id":"invented-slug","reason":"hallucinated"}`,
+			wantVerdict: "KEEP",
+		},
+		{
+			name:        "drop_tactical parsed cleanly",
+			raw:         `{"verdict":"DROP_TACTICAL","reason":"single PR exception"}`,
+			wantVerdict: "DROP_TACTICAL",
+		},
+		{
+			name:        "drop_covered parsed cleanly",
+			raw:         `{"verdict":"DROP_COVERED","target_id":"G01","reason":"already in global instructions"}`,
+			wantVerdict: "DROP_COVERED",
+			wantTarget:  "G01",
+		},
+		{
+			name:        "drop_rejected parsed cleanly",
+			raw:         `{"verdict":"DROP_REJECTED","target_id":"rej-1","reason":"previously rejected"}`,
+			wantVerdict: "DROP_REJECTED",
+			wantTarget:  "rej-1",
+		},
+		{
+			name:    "unknown verdict fails",
+			raw:     `{"verdict":"MAYBE","reason":"unsure"}`,
+			wantErr: true,
+		},
+		{
+			name:    "malformed json fails",
+			raw:     `not json`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := enrich.ParseLearningVerdict(tc.raw, statuses)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %+v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseLearningVerdict() err = %v", err)
+			}
+			if got.Verdict != tc.wantVerdict || got.TargetID != tc.wantTarget {
+				t.Fatalf("got %+v, want verdict=%q target=%q", got, tc.wantVerdict, tc.wantTarget)
+			}
+		})
+	}
+}
+
+func TestEvaluateLearningFastPath(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		candID      string
+		chatID      string
+		neighbors   []store.SimilarLearning
+		wantMatched bool
+		wantVerdict string
+		wantTarget  string
+	}{
+		{
+			name:   "exact id match on active drops as covered",
+			candID: "same-slug",
+			chatID: "antigravity:s2",
+			neighbors: []store.SimilarLearning{
+				{Learning: store.Learning{ID: "same-slug", Status: "active"}, Distance: 0.30},
+			},
+			wantMatched: true,
+			wantVerdict: "DROP_COVERED",
+			wantTarget:  "same-slug",
+		},
+		{
+			name:   "exact id match on rejected drops as rejected",
+			candID: "same-slug",
+			chatID: "antigravity:s2",
+			neighbors: []store.SimilarLearning{
+				{Learning: store.Learning{ID: "same-slug", Status: "rejected"}, Distance: 0.30},
+			},
+			wantMatched: true,
+			wantVerdict: "DROP_REJECTED",
+			wantTarget:  "same-slug",
+		},
+		{
+			name:   "exact id match on candidate merges into existing candidate",
+			candID: "same-slug",
+			chatID: "antigravity:s2",
+			neighbors: []store.SimilarLearning{
+				{Learning: store.Learning{ID: "same-slug", Status: "candidate"}, Distance: 0.30},
+			},
+			wantMatched: true,
+			wantVerdict: "MERGE",
+			wantTarget:  "same-slug",
+		},
+		{
+			name:   "tight cosine match against active drops under different slug",
+			candID: "new-slug",
+			chatID: "antigravity:s2",
+			neighbors: []store.SimilarLearning{
+				{Learning: store.Learning{ID: "existing-active", Status: "active"}, Distance: 0.08},
+			},
+			wantMatched: true,
+			wantVerdict: "DROP_COVERED",
+			wantTarget:  "existing-active",
+		},
+		{
+			name:   "tight cosine match against rejected drops under different slug",
+			candID: "new-slug",
+			chatID: "antigravity:s2",
+			neighbors: []store.SimilarLearning{
+				{Learning: store.Learning{ID: "existing-rejected", Status: "rejected"}, Distance: 0.09},
+			},
+			wantMatched: true,
+			wantVerdict: "DROP_REJECTED",
+			wantTarget:  "existing-rejected",
+		},
+		{
+			name:   "tight cosine match against candidate merges under different slug",
+			candID: "new-slug",
+			chatID: "antigravity:s2",
+			neighbors: []store.SimilarLearning{
+				{Learning: store.Learning{ID: "existing-cand", Status: "candidate"}, Distance: 0.10},
+			},
+			wantMatched: true,
+			wantVerdict: "MERGE",
+			wantTarget:  "existing-cand",
+		},
+		{
+			name:   "same session paraphrase within 0.24 drops against rejected",
+			candID: "new-slug",
+			chatID: "antigravity:sess-9",
+			neighbors: []store.SimilarLearning{
+				{Learning: store.Learning{ID: "prev-rej", Status: "rejected", Evidence: "[2026-12-01 rr antigravity:sess-9] quote"}, Distance: 0.20},
+			},
+			wantMatched: true,
+			wantVerdict: "DROP_REJECTED",
+			wantTarget:  "prev-rej",
+		},
+		{
+			name:   "same session paraphrase within 0.24 merges against candidate",
+			candID: "new-slug",
+			chatID: "antigravity:sess-9",
+			neighbors: []store.SimilarLearning{
+				{Learning: store.Learning{ID: "prev-cand", Status: "candidate", Evidence: "[2026-12-01 rr antigravity:sess-9] quote"}, Distance: 0.20},
+			},
+			wantMatched: true,
+			wantVerdict: "MERGE",
+			wantTarget:  "prev-cand",
+		},
+		{
+			name:   "different session at medium distance 0.20 falls through to judge",
+			candID: "new-slug",
+			chatID: "antigravity:sess-2",
+			neighbors: []store.SimilarLearning{
+				{Learning: store.Learning{ID: "other-cand", Status: "candidate", Evidence: "[2026-12-01 rr antigravity:sess-1] quote"}, Distance: 0.20},
+			},
+			wantMatched: false,
+		},
+		{
+			name:   "same session beyond 0.24 falls through to judge",
+			candID: "new-slug",
+			chatID: "antigravity:sess-9",
+			neighbors: []store.SimilarLearning{
+				{Learning: store.Learning{ID: "other-rule", Status: "active", Evidence: "[2026-12-01 rr antigravity:sess-9] other"}, Distance: 0.30},
+			},
+			wantMatched: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, matched := enrich.EvaluateLearningFastPath(tc.candID, tc.chatID, tc.neighbors)
+			if matched != tc.wantMatched {
+				t.Fatalf("matched = %v, want %v (verdict=%+v)", matched, tc.wantMatched, got)
+			}
+			if matched && (got.Verdict != tc.wantVerdict || got.TargetID != tc.wantTarget) {
+				t.Fatalf("got %+v, want verdict=%q target=%q", got, tc.wantVerdict, tc.wantTarget)
+			}
+		})
+	}
+}
+
+func TestWorkerExtractLearningsStage2Verification(t *testing.T) {
+	st := openEnrichTestStore(t)
+	ctx := t.Context()
+
+	if _, err := st.SaveGlobalInstructions(ctx, store.SaveGlobalInstructionsInput{
+		ContentMD:   "## Tests\n- Write a failing test first before implementing any fix.\n\n## Git\n- Always sign commits with git commit -s -S.\n",
+		SourceAgent: "antigravity",
+	}); err != nil {
+		t.Fatalf("SaveGlobalInstructions: %v", err)
+	}
+
+	// Seed existing learnings WITHOUT embeddings to confirm Stage 2 backfills them before lookup.
+	if _, err := st.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "rejected-dependabot-rule",
+		Category: "workflow",
+		Title:    "Combine Dependabot PRs",
+		Content:  "Merge fixes into existing Dependabot PRs.",
+		Status:   "rejected",
+	}); err != nil {
+		t.Fatalf("SaveLearning rejected: %v", err)
+	}
+	if _, _, err := st.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:          "existing-simplicity-cand",
+		Project:     "redlamp.me",
+		Category:    "engineering",
+		Title:       "Prefer simple stacks",
+		Content:     "Choose the simplest viable stack and avoid overengineering.",
+		Evidence:    "[2026-12-01 redlamp.me antigravity:s-old] no need in overengineered solutions",
+		SourceAgent: "antigravity",
+	}); err != nil {
+		t.Fatalf("SaveCandidateLearning existing: %v", err)
+	}
+	if _, _, err := st.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:          "existing-medium-cand",
+		Project:     "rapira",
+		Category:    "workflow",
+		Title:       "Clean ticket titles",
+		Content:     "Do not append issue numbers to PR titles.",
+		Evidence:    "[2026-12-01 rapira antigravity:s-prev] clean titles",
+		SourceAgent: "antigravity",
+	}); err != nil {
+		t.Fatalf("SaveCandidateLearning medium: %v", err)
+	}
+
+	// Basis vectors:
+	// axis 0: rejected dependabot cluster (fast-path <= 0.14)
+	// axis 1: existing simplicity candidate cluster (fast-path <= 0.14)
+	// axis 2: existing medium candidate (distance ~0.20 -> judge MERGE)
+	// axis 3: global instruction Tests rule (distance ~0.20 -> judge DROP_COVERED)
+	// axis 4: global instruction Git rule (orthogonal -> excluded from judge prompt)
+	// axis 5: tactical rule (orthogonal -> judge DROP_TACTICAL)
+	// axis 6: novel rule (orthogonal -> judge KEEP)
+	vecFor := func(text string) []float32 {
+		v := make([]float32, 1024)
+		switch {
+		case strings.Contains(text, "Combine Dependabot"):
+			v[0] = 1.0
+		case strings.Contains(text, "Consolidate Dependabot"):
+			v[0] = 0.99
+			v[10] = 0.14 // dist ~0.01 <= 0.14
+		case strings.Contains(text, "Prefer simple stacks"):
+			v[1] = 1.0
+		case strings.Contains(text, "Avoid overengineered stacks"):
+			v[1] = 0.99
+			v[11] = 0.14 // dist ~0.01 <= 0.14
+		case strings.Contains(text, "Clean ticket titles"):
+			v[2] = 1.0
+		case strings.Contains(text, "No issue suffix in titles"):
+			v[2] = 0.8
+			v[12] = 0.6 // dist = 0.20 (grey zone -> judge)
+		case strings.Contains(text, "Write a failing test first"):
+			v[3] = 1.0
+		case strings.Contains(text, "Run failing tests first"):
+			v[3] = 0.8
+			v[13] = 0.6 // dist = 0.20 <= 0.34 GI cutoff
+		case strings.Contains(text, "sign commits"):
+			v[4] = 1.0
+		case strings.Contains(text, "Revert PHP 8.6"):
+			v[5] = 1.0
+		case strings.Contains(text, "Use default GOBIN"):
+			v[6] = 1.0
+		default:
+			v[7] = 1.0
+		}
+		return v
+	}
+
+	// Session 1 tests fast-path DROP_REJECTED, fast-path MERGE, and judge KEEP (3 items).
+	chatTime := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	if _, err := st.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "antigravity",
+		ExternalID:  "sess-s2-a",
+		Project:     "krakozhia",
+		Title:       "Stage 2 fast-path and keep",
+		RawExcerpt: "User: Always consolidate Dependabot fixes into one PR. Always avoid overengineered stacks. Always use default GOBIN in fish.\n\n" +
+			"Assistant: Understood.",
+		UpdatedAt: &chatTime,
+	}); err != nil {
+		t.Fatalf("UpsertChatSession sess-s2-a: %v", err)
+	}
+
+	inf := &mockInference{
+		embedFn: vecFor,
+		extractJSONReply: `{"learnings":[` +
+			`{"id":"consolidate-dependabot-new-slug","scope":"general","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Consolidate Dependabot PRs","content":"Merge fixes into existing Dependabot PRs.","user_quote":"Always consolidate Dependabot fixes into one PR."},` +
+			`{"id":"avoid-overengineered-new-slug","scope":"general","category":"engineering","trigger":"explicit_rule","applies_to":"standing_policy","title":"Avoid overengineered stacks","content":"Pick simple stacks and avoid overengineering.","user_quote":"Always avoid overengineered stacks."},` +
+			`{"id":"use-default-gobin","scope":"general","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Use default GOBIN","content":"Run go install with default GOBIN in fish.","user_quote":"Always use default GOBIN in fish."}` +
+			`]}`,
+		verifyReplyFn: func(userPrompt string) string {
+			switch {
+			case strings.Contains(userPrompt, "No issue suffix in titles"):
+				return `{"verdict":"MERGE","target_id":"existing-medium-cand","reason":"matches existing candidate"}`
+			case strings.Contains(userPrompt, "Run failing tests first"):
+				return `{"verdict":"DROP_COVERED","target_id":"G01","reason":"covered by global instructions"}`
+			case strings.Contains(userPrompt, "Revert PHP 8.6"):
+				return `{"verdict":"DROP_TACTICAL","reason":"single PR dependency exception"}`
+			default:
+				return `{"verdict":"KEEP","reason":"novel durable preference"}`
+			}
+		},
+	}
+
+	w := enrich.New(enrich.Config{
+		Store:        st,
+		Inference:    inf,
+		PollInterval: 10 * time.Millisecond,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	for i := range 10 {
+		worked, err := w.ProcessOnce(ctx)
+		if err != nil {
+			t.Fatalf("ProcessOnce batch A step %d: %v", i, err)
+		}
+		if !worked {
+			break
+		}
+	}
+
+	// Only use-default-gobin should hit the LLM judge; the other two must resolve on fast-path.
+	if inf.verifyChatCalls != 1 {
+		t.Fatalf("batch A verifyChatCalls = %d, want 1 (2 fast-path + 1 judge)", inf.verifyChatCalls)
+	}
+	if _, err := st.GetLearning(ctx, "consolidate-dependabot-new-slug"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("rejected duplicate should not be saved, err=%v", err)
+	}
+	if _, err := st.GetLearning(ctx, "avoid-overengineered-new-slug"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("merged duplicate should not create a second candidate row, err=%v", err)
+	}
+	mergedCand, err := st.GetLearning(ctx, "existing-simplicity-cand")
+	if err != nil || mergedCand.Project != "redlamp.me" || !strings.Contains(mergedCand.Evidence, "antigravity:s-old") || !strings.Contains(mergedCand.Evidence, "antigravity:sess-s2-a") {
+		t.Fatalf("fast-path merged candidate = %+v, err=%v", mergedCand, err)
+	}
+	keptCand, err := st.GetLearning(ctx, "use-default-gobin")
+	if err != nil || keptCand.Status != "candidate" {
+		t.Fatalf("kept candidate = %+v, err=%v", keptCand, err)
+	}
+	// Verify every learning now has an embedding stored (0 unembedded rows).
+	if rem, err := st.ListUnembeddedLearnings(ctx, 10); err != nil || len(rem) != 0 {
+		t.Fatalf("ListUnembeddedLearnings = %+v, err=%v; want 0", rem, err)
+	}
+
+	// Session 2 tests Stage 2 judge verdicts: MERGE, DROP_COVERED (with GI cutoff), and DROP_TACTICAL.
+	inf.extractJSONReply = `{"learnings":[` +
+		`{"id":"no-issue-suffix-slug","scope":"general","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"No issue suffix in titles","content":"Keep issue numbers out of titles.","user_quote":"Never put issue numbers in titles."},` +
+		`{"id":"run-failing-tests","scope":"general","category":"engineering","trigger":"explicit_rule","applies_to":"standing_policy","title":"Run failing tests first","content":"Write a failing test before fixing bugs.","user_quote":"Always write a failing test before fixing bugs."},` +
+		`{"id":"revert-php-judge","scope":"general","category":"engineering","trigger":"explicit_rule","applies_to":"standing_policy","title":"Revert PHP 8.6","content":"Revert PHP versions when SDK is incompatible.","user_quote":"Always revert PHP 8.6 in PR 883 for sdk-php."}` +
+		`]}`
+	if _, err := st.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "antigravity",
+		ExternalID:  "sess-s2-b",
+		Project:     "krakozhia",
+		Title:       "Stage 2 judge verdicts",
+		RawExcerpt: "User: Never put issue numbers in titles. Always write a failing test before fixing bugs. Always revert PHP 8.6 in PR 883 for sdk-php.\n\n" +
+			"Assistant: Understood.",
+		UpdatedAt: &chatTime,
+	}); err != nil {
+		t.Fatalf("UpsertChatSession sess-s2-b: %v", err)
+	}
+	for i := range 10 {
+		worked, err := w.ProcessOnce(ctx)
+		if err != nil {
+			t.Fatalf("ProcessOnce batch B step %d: %v", i, err)
+		}
+		if !worked {
+			break
+		}
+	}
+
+	if inf.verifyChatCalls != 4 {
+		t.Fatalf("total verifyChatCalls = %d, want 4", inf.verifyChatCalls)
+	}
+	// Verify judge prompt for run-failing-tests included close GI rule G01 (Tests) and excluded distant G02 (Git).
+	var giPrompt string
+	for _, p := range inf.verifyPrompts {
+		if strings.Contains(p, "Run failing tests first") {
+			giPrompt = p
+		}
+	}
+	if !strings.Contains(giPrompt, "Write a failing test first") || strings.Contains(giPrompt, "sign commits") {
+		t.Fatalf("judge prompt GI filtering mismatch:\n%s", giPrompt)
+	}
+
+	// Medium candidate must be merged into existing-medium-cand; covered and tactical must not be saved.
+	medCand, err := st.GetLearning(ctx, "existing-medium-cand")
+	if err != nil || !strings.Contains(medCand.Evidence, "antigravity:sess-s2-b") {
+		t.Fatalf("judge-merged candidate = %+v, err=%v", medCand, err)
+	}
+	for _, absent := range []string{"no-issue-suffix-slug", "run-failing-tests", "revert-php-judge"} {
+		if got, err := st.GetLearning(ctx, absent); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected %s to not be inserted, got %+v err=%v", absent, got, err)
+		}
 	}
 }
 

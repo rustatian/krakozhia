@@ -53,6 +53,16 @@ Rules:
 - "content": 1 to 2 short active-voice sentences stating the preference and how to apply it.
 - Return at most 3 learnings.`
 
+	learningVerifySystemPrompt = `You are a strict learning verifier and consolidator for a developer knowledge base. Output one raw JSON object with no extra commentary.
+Output format:
+{"verdict": "KEEP|MERGE|DROP_TACTICAL|DROP_COVERED|DROP_REJECTED", "target_id": "<existing_id_or_empty>", "reason": "<one short sentence>"}
+Rules:
+- Base DROP_TACTICAL strictly on the verbatim user_quote (ignore overly general wording in title or content). Emit DROP_TACTICAL when user_quote describes a one-off PR, ticket, temporary dependency exception (even an exception to a global rule), pause-after-milestone instruction, single-page UI layout or styling request, or single-file refactor.
+- Emit DROP_COVERED ONLY when a listed active or promoted learning, or a listed Global Instruction, already states the same actionable rule. Do NOT emit DROP_COVERED if the candidate adds a concrete new boundary, constraint, or distinction not stated in the existing rule.
+- Emit DROP_REJECTED when the candidate expresses the same idea as a listed rejected or archived learning.
+- Emit MERGE with target_id ONLY when the candidate expresses the same rule as a listed candidate learning. Never emit MERGE for an active, promoted, rejected, or archived learning.
+- Emit KEEP ONLY when the candidate is a genuinely novel, durable, reusable rule clearly grounded in user_quote.`
+
 	orgRoadmapSystemPrompt = `You synthesize an organization-wide GitHub roadmap and direction map in Markdown for AI coding assistants.
 Use these exact sections and omit any section that has no evidence in the input:
 ## Ecosystem Overview
@@ -96,6 +106,40 @@ func buildChatDistillPrompt(cs store.ChatSession) string {
 func buildLearningExtractPrompt(cs store.ChatSession) string {
 	return fmt.Sprintf("Project: %s\nAgent: %s\nDate: %s\nOriginal Title: %s\n\n## Conversation Transcript\n%s",
 		cs.Project, cs.SourceAgent, cs.UpdatedAt.UTC().Format(time.DateOnly), cs.Title, FormatUserFocusedExcerpt(cs.RawExcerpt, 16000))
+}
+
+func buildLearningVerifyPrompt(cand ExtractedLearning, project string, neighbors []store.SimilarLearning, globalMatches []matchedGlobalRule) string {
+	scope := project
+	if scope == "" {
+		scope = "general"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "## Candidate Learning\n- id: %s\n- scope: %s\n- category: %s\n- title: %s\n- content: %s\n- user_quote: %s\n",
+		cand.ID, scope, cand.Category, cand.Title, cand.Content, cand.UserQuote)
+
+	b.WriteString("\n## Closest Existing Learnings\n")
+	if len(neighbors) == 0 {
+		b.WriteString("- (none)\n")
+	} else {
+		for _, n := range neighbors {
+			nScope := n.Project
+			if nScope == "" {
+				nScope = "general"
+			}
+			fmt.Fprintf(&b, "- %s [status=%s, scope=%s, dist=%.3f]: %s - %s\n",
+				n.ID, n.Status, nScope, n.Distance, strings.TrimSpace(n.Title), truncateRunes(strings.TrimSpace(n.Content), 280))
+		}
+	}
+
+	b.WriteString("\n## Closest Global Instructions\n")
+	if len(globalMatches) == 0 {
+		b.WriteString("- (none)\n")
+	} else {
+		for _, g := range globalMatches {
+			fmt.Fprintf(&b, "- %s [section=%s, dist=%.3f]: %s\n", g.ID, g.Section, g.Distance, g.Text)
+		}
+	}
+	return b.String()
 }
 
 func buildDocMetaPrompt(doc store.Document, peers []store.Document) string {

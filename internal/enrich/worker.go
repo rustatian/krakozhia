@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/chunk"
@@ -41,6 +42,10 @@ type Worker struct {
 	pollInterval    time.Duration
 	maxChunksPerDoc int
 	log             *slog.Logger
+
+	giMu    sync.Mutex
+	giHash  string
+	giRules []embeddedGlobalRule
 }
 
 // DocMeta holds parsed document enrichment JSON.
