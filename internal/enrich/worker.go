@@ -2,6 +2,7 @@
 package enrich
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -268,7 +269,7 @@ func (w *Worker) distillChat(ctx context.Context, chatID string) error {
 		return nil
 	}
 
-	raw, err := w.inf.ChatJSON(ctx, chatDistillSystemPrompt, buildChatDistillPrompt(cs), 1024)
+	raw, err := w.inf.Chat(ctx, chatDistillSystemPrompt, buildChatDistillPrompt(cs), 1024)
 	if err != nil {
 		return err
 	}
@@ -633,37 +634,65 @@ func ParseNoteMeta(raw string) (NoteMeta, error) {
 	return meta, nil
 }
 
-// ParseChatDistill parses structured JSON chat distillation output.
+// ParseChatDistill parses structured Markdown chat distillation output with a metadata header.
 func ParseChatDistill(raw, fallbackTitle string) (ChatDistill, error) {
-	cleaned := extractJSONObject(raw)
+	cleaned := stripCodeFence(strings.ReplaceAll(raw, "\r\n", "\n"))
 	if cleaned == "" {
 		return ChatDistill{}, errors.New("empty chat distillation response")
 	}
-	var wire struct {
-		Title    string          `json:"title"`
-		Summary  string          `json:"summary"`
-		Tags     json.RawMessage `json:"tags"`
-		Markdown string          `json:"markdown"`
+	if strings.HasPrefix(cleaned, "{") {
+		return ChatDistill{}, errors.New("unexpected json chat distillation response")
 	}
-	if err := json.Unmarshal([]byte(cleaned), &wire); err != nil {
-		return ChatDistill{}, fmt.Errorf("parse chat distill json: %w", err)
+
+	var (
+		title     string
+		summary   string
+		rawTags   string
+		hasHeader bool
+		inBody    bool
+		bodyLines []string
+	)
+	for line := range strings.SplitSeq(cleaned, "\n") {
+		if inBody {
+			bodyLines = append(bodyLines, line)
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if isMarkdownRule(trimmed) {
+			if hasHeader {
+				inBody = true
+			}
+			continue
+		}
+		if key, val, ok := parseHeaderField(trimmed); ok {
+			hasHeader = true
+			switch key {
+			case "title":
+				title = val
+			case "summary":
+				summary = val
+			case "tags":
+				rawTags = val
+			}
+			continue
+		}
+		if !hasHeader {
+			return ChatDistill{}, errors.New("chat distillation missing metadata header")
+		}
+		inBody = true
+		bodyLines = append(bodyLines, line)
 	}
-	md := strings.TrimSpace(wire.Markdown)
+
+	md := strings.TrimSpace(strings.Join(bodyLines, "\n"))
 	if md == "" {
 		return ChatDistill{}, errors.New("chat distillation markdown is empty")
 	}
-	title := strings.TrimSpace(wire.Title)
-	if title == "" {
-		title = strings.TrimSpace(fallbackTitle)
-	}
-	if title == "" {
-		title = "Session Summary"
-	}
-	summary := strings.TrimSpace(wire.Summary)
-	if summary == "" {
-		summary = title
-	}
-	tags := parseFlexibleTags(wire.Tags)
+	title = cmp.Or(strings.TrimSpace(title), strings.TrimSpace(fallbackTitle), "Session Summary")
+	summary = cmp.Or(strings.TrimSpace(summary), title)
+	tags := parseTagString(rawTags)
 	if len(tags) == 0 {
 		tags = []string{"chat"}
 	}
@@ -673,6 +702,29 @@ func ParseChatDistill(raw, fallbackTitle string) (ChatDistill, error) {
 		Tags:     tags,
 		Markdown: md,
 	}, nil
+}
+
+func isMarkdownRule(s string) bool {
+	return len(s) >= 3 && strings.Trim(s, "-") == ""
+}
+
+func parseHeaderField(line string) (string, string, bool) {
+	rawKey, rawVal, ok := strings.Cut(line, ":")
+	if !ok {
+		return "", "", false
+	}
+	trimmedKey := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(rawKey), "- "))
+	val := strings.TrimSpace(rawVal)
+	if strings.HasPrefix(trimmedKey, "**") && !strings.HasSuffix(trimmedKey, "**") {
+		val = strings.TrimSpace(strings.TrimPrefix(val, "**"))
+	}
+	key := strings.ToLower(strings.Trim(trimmedKey, "* "))
+	switch key {
+	case "title", "summary", "tags":
+		return key, val, true
+	default:
+		return "", "", false
+	}
 }
 
 func parseFlexibleTags(raw json.RawMessage) []string {
@@ -687,10 +739,13 @@ func parseFlexibleTags(raw json.RawMessage) []string {
 	if err := json.Unmarshal(raw, &joined); err != nil {
 		return nil
 	}
+	return parseTagString(joined)
+}
+
+func parseTagString(joined string) []string {
 	replacer := strings.NewReplacer(",", " ", ";", " ", "|", " ")
-	fields := strings.Fields(replacer.Replace(joined))
 	var out []string
-	for _, f := range fields {
+	for f := range strings.FieldsSeq(replacer.Replace(joined)) {
 		if trimmed := strings.Trim(f, "-"); trimmed != "" {
 			out = append(out, trimmed)
 		}
@@ -700,12 +755,14 @@ func parseFlexibleTags(raw json.RawMessage) []string {
 
 func stripCodeFence(raw string) string {
 	s := stripThoughtBlocks(raw)
-	if strings.HasPrefix(s, "```") {
-		if _, after, ok := strings.Cut(s, "\n"); ok {
-			s = after
-		} else {
-			s = strings.TrimPrefix(s, "```")
-		}
+	rest, ok := strings.CutPrefix(s, "```")
+	if !ok {
+		return s
+	}
+	if _, after, ok := strings.Cut(rest, "\n"); ok {
+		s = after
+	} else {
+		s = rest
 	}
 	s = strings.TrimSuffix(strings.TrimSpace(s), "```")
 	return strings.TrimSpace(s)

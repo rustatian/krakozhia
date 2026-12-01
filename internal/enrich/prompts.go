@@ -24,16 +24,17 @@ Keys:
 - "summary": 1 concise sentence summarizing the fact or rule.
 - "tags": JSON array of up to 8 lowercase hyphenated strings (for example ["go", "postgres"]).`
 
-	chatDistillSystemPrompt = `You distill a developer and AI coding conversation into one raw JSON object with no extra commentary.
-Keys:
-- "title": short descriptive title (at most 10 words).
-- "summary": 1 to 2 concise sentences capturing the main decision, fix, or outcome.
-- "tags": JSON array of up to 8 lowercase hyphenated strings (for example ["go", "postgres"]).
-- "markdown": concise Markdown using these sections (omit empty sections):
-  ## Context and Goal
-  ## Decisions Made
-  ## Changes and Outcomes
-  ## Open Questions
+	chatDistillSystemPrompt = `You distill a developer and AI coding conversation into structured Markdown with a metadata header and no extra commentary.
+Format:
+Title: <short descriptive title, at most 10 words>
+Summary: <1 to 2 concise sentences capturing the main decision, fix, or outcome>
+Tags: <comma-separated list of up to 8 lowercase hyphenated tags, for example go, postgres>
+---
+<concise Markdown using these sections (omit empty sections):
+## Context and Goal
+## Decisions Made
+## Changes and Outcomes
+## Open Questions>
 Skip raw tool noise, retries, and filler. Preserve exact file names, commands, hostnames, flags, and numbers.`
 
 	learningExtractSystemPrompt = `You extract durable user collaboration learnings from a developer and AI coding conversation and output one raw JSON object with no extra commentary.

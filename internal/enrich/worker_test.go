@@ -138,6 +138,9 @@ func (m *mockInference) EmbedDocument(_ context.Context, text string) ([]float32
 }
 
 func (m *mockInference) ChatJSON(ctx context.Context, sys, user string, maxTokens int) (string, error) {
+	if strings.Contains(sys, "conversation") && !strings.Contains(sys, "collaboration learnings") {
+		return "", errors.New("distill_chat must use Chat instead of ChatJSON")
+	}
 	return m.Chat(ctx, sys, user, maxTokens)
 }
 
@@ -178,7 +181,7 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, _ int) (string
 		return "## Current Scope\nHTTP and gRPC PHP worker server.\n\n## Planned Features and Epics\n- rapira-rs/rapira#37: Add broker and stream transports.\n\n## Future Directions and Design Constraints\nAvoid HTTP-only assumptions in request traits.", nil
 	}
 	if strings.Contains(sys, "conversation") {
-		return `{"title":"Chat History Design","summary":"Decided to distill transcripts asynchronously on RX 9070 XT.","tags":["chat","gpu","postgres"],"markdown":"## Context and Goal\nStore cross-model chat history.\n\n## Decisions Made\nDistill transcripts into versioned chat documents.\n\n## Changes and Outcomes\nAdded chat_sessions table.\n\n## Open Questions\nNone."}`, nil
+		return "Title: Chat History Design\nSummary: Decided to distill transcripts asynchronously on RX 9070 XT.\nTags: chat, gpu, postgres\n\n---\n## Context and Goal\nStore cross-model chat history.\n\n## Decisions Made\nDistill transcripts into versioned chat documents.\n\n## Changes and Outcomes\nAdded chat_sessions table.\n\n## Open Questions\nNone.", nil
 	}
 	if strings.Contains(user, "Existing documents") {
 		return `{"summary":"Vector storage architecture.","tags":["PostgreSQL","pgvector"],"possible_supersedes":[{"id":"krakozhia/old-spec","reason":"replaces old spec"}]}`, nil
@@ -453,49 +456,111 @@ func TestParseChatDistill(t *testing.T) {
 		wantTitle string
 		wantSum   string
 		wantTags  []string
+		wantMD    string
 		wantErr   bool
 	}{
 		{
-			name:      "parses structured json response",
-			raw:       `{"title":"GPU Setup","summary":"Passed RX 9070 XT through to wodka-3.","tags":["GPU","Talos"],"markdown":"## Decisions Made\nUse VFIO."}`,
+			name:      "parses structured markdown with latex backslashes",
+			raw:       "Title: Verify heap push path length bound\nSummary: Check whether \\(\\lfloor \\log_2 h \\rfloor\\) includes the added element.\nTags: GPU, Talos, Heaps\n\n---\n## Context and Goal\nVerify \\(\\lfloor \\log_2 h \\rfloor\\) in `chapter2.html`.\n\n---\n## Decisions Made\nKeep explicit derivation.",
 			fallback:  "Fallback",
-			wantTitle: "GPU Setup",
-			wantSum:   "Passed RX 9070 XT through to wodka-3.",
-			wantTags:  []string{"gpu", "talos"},
+			wantTitle: "Verify heap push path length bound",
+			wantSum:   `Check whether \(\lfloor \log_2 h \rfloor\) includes the added element.`,
+			wantTags:  []string{"gpu", "talos", "heaps"},
+			wantMD:    "## Context and Goal\nVerify \\(\\lfloor \\log_2 h \\rfloor\\) in `chapter2.html`.\n\n---\n## Decisions Made\nKeep explicit derivation.",
 		},
 		{
 			name:      "parses hyphen-separated string tags",
-			raw:       `{"title":"Editorial Review","summary":"Checked cost analysis.","tags":"rust - python - cost-analysis - review","markdown":"## Context and Goal\nVerify editorial."}`,
+			raw:       "Title: Editorial Review\nSummary: Checked cost analysis.\nTags: rust - python - cost-analysis - review\n---\n## Context and Goal\nVerify editorial.",
 			fallback:  "Fallback",
 			wantTitle: "Editorial Review",
 			wantSum:   "Checked cost analysis.",
 			wantTags:  []string{"rust", "python", "cost-analysis", "review"},
+			wantMD:    "## Context and Goal\nVerify editorial.",
 		},
 		{
 			name:      "parses space-and-comma-separated string tags",
-			raw:       `{"title":"Fixer Pass","summary":"Fixed claims.","tags":"rust, html python","markdown":"## Changes and Outcomes\nUpdated claims."}`,
+			raw:       "Title: Fixer Pass\nSummary: Fixed claims.\nTags: rust, html python\n---\n## Changes and Outcomes\nUpdated claims.",
 			fallback:  "Fallback",
 			wantTitle: "Fixer Pass",
 			wantSum:   "Fixed claims.",
 			wantTags:  []string{"rust", "html", "python"},
+			wantMD:    "## Changes and Outcomes\nUpdated claims.",
 		},
 		{
-			name:     "malformed json object fails instead of embedding raw json",
-			raw:      `{"title":"Truncated","markdown":"## Context`,
-			fallback: "Fallback",
-			wantErr:  true,
+			name:      "parses header without rule separator before first heading",
+			raw:       "Title: Direct Heading\nSummary: Model omitted rule separator.\nTags: go\n\n## Decisions Made\nProceed with heading.",
+			fallback:  "Fallback",
+			wantTitle: "Direct Heading",
+			wantSum:   "Model omitted rule separator.",
+			wantTags:  []string{"go"},
+			wantMD:    "## Decisions Made\nProceed with heading.",
 		},
 		{
-			name:      "strips think block and preamble before json",
-			raw:       "<think>reasoning here</think>\nHere is the JSON:\n{\"title\":\"GPU Setup\",\"summary\":\"Switched to Gemma 4 12B.\",\"tags\":[\"gpu\",\"gemma4\"],\"markdown\":\"## Decisions Made\\nUse Gemma 4.\"}",
+			name:      "parses yaml frontmatter delimited by opening and closing rules",
+			raw:       "---\nTitle: Frontmatter Style\nSummary: Wrapped in rules.\nTags: k8s, helm\n---\n## Context and Goal\nDeploy update.",
+			fallback:  "Fallback",
+			wantTitle: "Frontmatter Style",
+			wantSum:   "Wrapped in rules.",
+			wantTags:  []string{"k8s", "helm"},
+			wantMD:    "## Context and Goal\nDeploy update.",
+		},
+		{
+			name:      "parses bold header keys while preserving bold summary values",
+			raw:       "- **Title:** GPU Setup\n**Summary**: **Switched** to Gemma 4 12B.\n- Tags: gpu, gemma4\n---\n## Decisions Made\nUse Gemma 4.",
+			fallback:  "Fallback",
+			wantTitle: "GPU Setup",
+			wantSum:   "**Switched** to Gemma 4 12B.",
+			wantTags:  []string{"gpu", "gemma4"},
+			wantMD:    "## Decisions Made\nUse Gemma 4.",
+		},
+		{
+			name:      "strips think block and outer markdown fence",
+			raw:       "<think>reasoning here</think>\n```markdown\nTitle: GPU Setup\nSummary: Switched to Gemma 4 12B.\nTags: gpu, gemma4\n---\n## Decisions Made\nUse Gemma 4.\n```",
 			fallback:  "Fallback",
 			wantTitle: "GPU Setup",
 			wantSum:   "Switched to Gemma 4 12B.",
 			wantTags:  []string{"gpu", "gemma4"},
+			wantMD:    "## Decisions Made\nUse Gemma 4.",
 		},
 		{
-			name:     "non-json markdown rejected for retry",
+			name:      "preserves trailing code fence inside markdown body",
+			raw:       "Title: Test Run\nSummary: Verified tests pass.\nTags: go\n---\n## Changes and Outcomes\n```sh\ngo test ./...\n```",
+			fallback:  "Fallback",
+			wantTitle: "Test Run",
+			wantSum:   "Verified tests pass.",
+			wantTags:  []string{"go"},
+			wantMD:    "## Changes and Outcomes\n```sh\ngo test ./...\n```",
+		},
+		{
+			name:      "falls back title summary and tags when header values are blank",
+			raw:       "Title:\nSummary:\nTags:\n---\n## Decisions Made\nKept defaults.",
+			fallback:  "Original Chat Title",
+			wantTitle: "Original Chat Title",
+			wantSum:   "Original Chat Title",
+			wantTags:  []string{"chat"},
+			wantMD:    "## Decisions Made\nKept defaults.",
+		},
+		{
+			name:     "raw json object rejected for retry",
+			raw:      `{"title":"GPU Setup","summary":"Summary","tags":["gpu"],"markdown":"## Decisions Made\nUse VFIO."}`,
+			fallback: "Fallback",
+			wantErr:  true,
+		},
+		{
+			name:     "truncated json object rejected for retry",
+			raw:      `{"title":"Truncated","summary":"bound \u2080\u2081`,
+			fallback: "Fallback",
+			wantErr:  true,
+		},
+		{
+			name:     "plain markdown without metadata header rejected for retry",
 			raw:      "# Plain Markdown Title\n\n## Decisions Made\nKept simple config.\n",
+			fallback: "Fallback",
+			wantErr:  true,
+		},
+		{
+			name:     "header without markdown body fails",
+			raw:      "Title: Empty Body\nSummary: Only header.\nTags: go\n---\n   ",
 			fallback: "Fallback",
 			wantErr:  true,
 		},
@@ -520,8 +585,8 @@ func TestParseChatDistill(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseChatDistill() err = %v", err)
 			}
-			if got.Title != tc.wantTitle || got.Summary != tc.wantSum || !slices.Equal(got.Tags, tc.wantTags) || got.Markdown == "" {
-				t.Fatalf("ParseChatDistill() = %+v, want title=%q sum=%q tags=%v", got, tc.wantTitle, tc.wantSum, tc.wantTags)
+			if got.Title != tc.wantTitle || got.Summary != tc.wantSum || !slices.Equal(got.Tags, tc.wantTags) || got.Markdown != tc.wantMD {
+				t.Fatalf("ParseChatDistill() = %+v, want title=%q sum=%q tags=%v md=%q", got, tc.wantTitle, tc.wantSum, tc.wantTags, tc.wantMD)
 			}
 		})
 	}
