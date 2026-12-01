@@ -1047,11 +1047,11 @@ func TestParseLearningVerdict(t *testing.T) {
 	}
 
 	cases := []struct {
-		name       string
-		raw        string
+		name        string
+		raw         string
 		wantVerdict string
-		wantTarget string
-		wantErr    bool
+		wantTarget  string
+		wantErr     bool
 	}{
 		{
 			name:        "keep verdict parsed cleanly",

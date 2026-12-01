@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/rustatian/krakozhia/internal/secrets"
@@ -340,11 +339,6 @@ func ParseGlobalInstructionRules(contentMD string) []GlobalRule {
 			cur.WriteString(strings.TrimSpace(rest))
 			continue
 		}
-		if cur.Len() > 0 && len(line) > 0 && unicode.IsSpace(rune(line[0])) {
-			cur.WriteByte(' ')
-			cur.WriteString(trimmed)
-			continue
-		}
 		if cur.Len() > 0 {
 			cur.WriteByte(' ')
 		}
@@ -468,10 +462,7 @@ func ParseExtractedLearnings(raw string) ([]ExtractedLearning, error) {
 		if id == "" || title == "" || content == "" || quote == "" || seen[id] {
 			continue
 		}
-		cat := strings.ToLower(strings.TrimSpace(item.Category))
-		if cat == "" {
-			cat = "workflow"
-		}
+		cat := cmp.Or(strings.ToLower(strings.TrimSpace(item.Category)), "workflow")
 		scope := "project"
 		if strings.EqualFold(strings.TrimSpace(item.Scope), "general") {
 			scope = "general"
@@ -588,24 +579,27 @@ func parseExcerptTurns(rawExcerpt string) []excerptTurn {
 
 	for line := range strings.SplitSeq(normalized, "\n") {
 		trimmed := strings.TrimSpace(line)
-		switch {
-		case trimmed == excerptOmissionMarker:
+		if trimmed == excerptOmissionMarker {
 			flush()
 			turns = append(turns, excerptTurn{role: "omitted", text: excerptOmissionMarker})
-		case strings.HasPrefix(line, "User: "):
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "User: "); ok {
 			flush()
 			curRole = "user"
-			curBuf.WriteString(strings.TrimPrefix(line, "User: "))
-		case strings.HasPrefix(line, "Assistant: "):
+			curBuf.WriteString(rest)
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "Assistant: "); ok {
 			flush()
 			curRole = "assistant"
-			curBuf.WriteString(strings.TrimPrefix(line, "Assistant: "))
-		default:
-			if curBuf.Len() > 0 {
-				curBuf.WriteByte('\n')
-			}
-			curBuf.WriteString(line)
+			curBuf.WriteString(rest)
+			continue
 		}
+		if curBuf.Len() > 0 {
+			curBuf.WriteByte('\n')
+		}
+		curBuf.WriteString(line)
 	}
 	flush()
 	return turns
