@@ -17,6 +17,17 @@ import (
 // QueryInstruction is prepended to search queries for Qwen3-Embedding models.
 const QueryInstruction = "Instruct: Given a search query, retrieve relevant technical documents, memory notes, and benchmark records\nQuery: "
 
+// jsonObjectGrammar enforces a UTF-8 JSON object in llama-server GBNF
+// (https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md#gbnf-guide).
+// String escapes allow only \", \\, \n, and \t so text such as LaTeX escapes backslashes as \\ and remains valid UTF-8.
+const jsonObjectGrammar = `root   ::= object
+value  ::= object | array | string | number | ("true" | "false" | "null") ws
+object ::= "{" ws ( string ":" ws value ("," ws string ":" ws value)* )? "}" ws
+array  ::= "[" ws ( value ("," ws value)* )? "]" ws
+string ::= "\"" ( [^"\\\x7F\x00-\x1F] | "\\" ["\\nt] )* "\"" ws
+number ::= ("-"? ([0-9] | [1-9] [0-9]{0,15})) ("." [0-9]+)? ([eE] [-+]? [0-9]{1,4})? ws
+ws     ::= | " " | "\n" [ \t]{0,20}`
+
 // Config configures the inference HTTP client.
 type Config struct {
 	BaseURL     string
@@ -128,15 +139,12 @@ func (c *Client) chat(ctx context.Context, systemPrompt, userPrompt string, maxT
 		Role    string `json:"role"`
 		Content string `json:"content"`
 	}
-	type responseFormat struct {
-		Type string `json:"type"`
-	}
 	req := struct {
-		Model          string          `json:"model"`
-		Temperature    float64         `json:"temperature"`
-		MaxTokens      int             `json:"max_tokens,omitempty"`
-		ResponseFormat *responseFormat `json:"response_format,omitempty"`
-		Messages       []msg           `json:"messages"`
+		Model       string  `json:"model"`
+		Temperature float64 `json:"temperature"`
+		MaxTokens   int     `json:"max_tokens,omitempty"`
+		Grammar     string  `json:"grammar,omitempty"`
+		Messages    []msg   `json:"messages"`
 	}{
 		Model:       c.chatModel,
 		Temperature: 0,
@@ -147,12 +155,13 @@ func (c *Client) chat(ctx context.Context, systemPrompt, userPrompt string, maxT
 		},
 	}
 	if jsonObject {
-		req.ResponseFormat = &responseFormat{Type: "json_object"}
+		req.Grammar = jsonObjectGrammar
 	}
 
 	var resp struct {
 		Choices []struct {
-			Message struct {
+			FinishReason string `json:"finish_reason"`
+			Message      struct {
 				Content string `json:"content"`
 			} `json:"message"`
 		} `json:"choices"`
@@ -162,6 +171,9 @@ func (c *Client) chat(ctx context.Context, systemPrompt, userPrompt string, maxT
 	}
 	if len(resp.Choices) == 0 {
 		return "", errors.New("inference returned no chat choices")
+	}
+	if jsonObject && resp.Choices[0].FinishReason == "length" {
+		return "", errors.New("inference truncated JSON response at max_tokens")
 	}
 	return strings.TrimSpace(resp.Choices[0].Message.Content), nil
 }

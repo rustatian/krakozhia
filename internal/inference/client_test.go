@@ -141,6 +141,7 @@ func TestChatAndRerankAndHealth(t *testing.T) {
 				Model          string  `json:"model"`
 				Temperature    float64 `json:"temperature"`
 				MaxTokens      int     `json:"max_tokens"`
+				Grammar        string  `json:"grammar"`
 				ResponseFormat *struct {
 					Type string `json:"type"`
 				} `json:"response_format"`
@@ -155,11 +156,14 @@ func TestChatAndRerankAndHealth(t *testing.T) {
 			if req.Model != "qwen3-4b-instruct" || req.MaxTokens != 64 || req.Temperature != 0 || len(req.Messages) != 2 {
 				t.Fatalf("unexpected chat payload: %+v", req)
 			}
-			if req.ResponseFormat != nil && req.ResponseFormat.Type == "json_object" {
-				_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"ok\":true}"}}]}`))
+			if req.ResponseFormat != nil {
+				t.Fatalf("unexpected response_format: %+v", req.ResponseFormat)
+			}
+			if req.Grammar != "" {
+				_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"{\"ok\":true}"}}]}`))
 				return
 			}
-			_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"  Summary line.  "}}]}`))
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"  Summary line.  "}}]}`))
 		case "/v1/rerank":
 			var req struct {
 				Model     string   `json:"model"`
@@ -230,5 +234,129 @@ func TestClientTimeout(t *testing.T) {
 	err := c.Health(context.Background())
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "deadline") && !strings.Contains(strings.ToLower(err.Error()), "timeout") {
 		t.Fatalf("expected timeout error, got %v", err)
+	}
+}
+
+func TestChatJSONGrammarAndTruncation(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		jsonMode     bool
+		finishReason string
+		content      string
+		wantGrammar  bool
+		wantReply    string
+		wantErr      bool
+	}{
+		{
+			name:         "ChatJSON enforces UTF-8 JSON object GBNF without unicode escapes",
+			jsonMode:     true,
+			finishReason: "stop",
+			content:      `{"summary":"bound \\(\\lfloor \\log_2 h \\rfloor\\)"}`,
+			wantGrammar:  true,
+			wantReply:    `{"summary":"bound \\(\\lfloor \\log_2 h \\rfloor\\)"}`,
+		},
+		{
+			name:         "ChatJSON succeeds when finish_reason is omitted",
+			jsonMode:     true,
+			finishReason: "",
+			content:      `{"ok":true}`,
+			wantGrammar:  true,
+			wantReply:    `{"ok":true}`,
+		},
+		{
+			name:         "ChatJSON fails when llama-server truncates at max_tokens",
+			jsonMode:     true,
+			finishReason: "length",
+			content:      `{"summary":"truncated`,
+			wantGrammar:  true,
+			wantErr:      true,
+		},
+		{
+			name:         "Chat omits grammar and returns reply even on length finish_reason",
+			jsonMode:     false,
+			finishReason: "length",
+			content:      "  plain markdown body  ",
+			wantGrammar:  false,
+			wantReply:    "plain markdown body",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Grammar        string `json:"grammar"`
+					ResponseFormat any    `json:"response_format"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Errorf("decode request: %v", err)
+					http.Error(w, err.Error(), http.StatusBadRequest)
+					return
+				}
+				if req.ResponseFormat != nil {
+					t.Errorf("response_format = %#v, want nil", req.ResponseFormat)
+				}
+				if tc.wantGrammar {
+					if req.Grammar == "" {
+						t.Errorf("expected non-empty grammar")
+					}
+					if !strings.Contains(req.Grammar, "root   ::= object") {
+						t.Errorf("grammar missing object root: %s", req.Grammar)
+					}
+					if !strings.Contains(req.Grammar, `["\\nt]`) {
+						t.Errorf("grammar missing restricted escape class: %s", req.Grammar)
+					}
+					if strings.Contains(req.Grammar, "[0-9a-fA-F]") {
+						t.Errorf("grammar must not allow \\uXXXX escapes: %s", req.Grammar)
+					}
+				} else if req.Grammar != "" {
+					t.Errorf("unexpected grammar for Chat: %q", req.Grammar)
+				}
+
+				resp := map[string]any{
+					"choices": []map[string]any{
+						{
+							"finish_reason": tc.finishReason,
+							"message":       map[string]string{"content": tc.content},
+						},
+					},
+				}
+				if err := json.NewEncoder(w).Encode(resp); err != nil {
+					t.Errorf("encode response: %v", err)
+				}
+			}))
+			defer srv.Close()
+
+			c := inference.New(inference.Config{
+				BaseURL:   srv.URL,
+				ChatModel: "gemma-4-12b-it",
+				Timeout:   2 * time.Second,
+			})
+
+			var (
+				got string
+				err error
+			)
+			if tc.jsonMode {
+				got, err = c.ChatJSON(t.Context(), "sys", "usr", 256)
+			} else {
+				got, err = c.Chat(t.Context(), "sys", "usr", 256)
+			}
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %q", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.wantReply {
+				t.Fatalf("got %q, want %q", got, tc.wantReply)
+			}
+		})
 	}
 }
