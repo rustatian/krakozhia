@@ -168,6 +168,21 @@ func (f *fakeStore) ListLearnings(ctx context.Context, filter store.LearningFilt
 				continue
 			}
 		}
+		if filter.Query != "" {
+			haystack := strings.ToLower(strings.Join([]string{
+				r.ID, r.Project, r.Category, r.Title, r.Content, r.Evidence, r.SourceAgent,
+			}, " "))
+			matched := true
+			for term := range strings.FieldsSeq(strings.ToLower(filter.Query)) {
+				if !strings.Contains(haystack, term) {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		}
 		out = append(out, r)
 	}
 	return out, nil
@@ -1577,6 +1592,270 @@ func TestWebUILearningProjectAssignment(t *testing.T) {
 				}
 				if got.Project != wantProj {
 					t.Fatalf("stored project for %q = %q, want %q", id, got.Project, wantProj)
+				}
+			}
+		})
+	}
+}
+
+func TestWebUILearningsSearch(t *testing.T) {
+	t.Parallel()
+
+	newSearchStore := func() *fakeStore {
+		return &fakeStore{
+			learnings: []store.Learning{
+				{
+					ID:          "active-coderabbit",
+					Category:    "communication",
+					Title:       "Evaluate AI review comments",
+					Content:     "Do not auto-apply CodeRabbit suggestions.",
+					Evidence:    "User asked to check Coderabbit output first.",
+					Status:      "active",
+					SourceAgent: "antigravity",
+					UpdatedAt:   time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+				},
+				{
+					ID:          "candidate-coderabbit",
+					Project:     "alpha",
+					Category:    "workflow",
+					Title:       "Triage CodeRabbit threads",
+					Content:     "Resolve minor bot threads without replying.",
+					Evidence:    "PR #348 review triage",
+					Status:      "candidate",
+					SourceAgent: "claude",
+					UpdatedAt:   time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+				},
+				{
+					ID:          "rejected-coderabbit",
+					Project:     "beta",
+					Category:    "style",
+					Title:       "Ignore all bots",
+					Content:     "Skip CodeRabbit completely.",
+					Status:      "rejected",
+					SourceAgent: "codex",
+					UpdatedAt:   time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC),
+				},
+				{
+					ID:          "active-gobin",
+					Project:     "alpha",
+					Category:    "workflow",
+					Title:       "Use default GOBIN in fish",
+					Content:     "Run go install with default GOBIN.",
+					Status:      "active",
+					SourceAgent: "antigravity",
+					UpdatedAt:   time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+				},
+			},
+		}
+	}
+
+	getCases := []struct {
+		name           string
+		target         string
+		hxRequest      bool
+		wantContains   []string
+		wantNotContain []string
+	}{
+		{
+			name:   "learnings page renders search input instead of category text box",
+			target: "/learnings",
+			wantContains: []string{
+				`type="search"`,
+				`name="q"`,
+				`placeholder="Search learnings..."`,
+			},
+			wantNotContain: []string{
+				`type="text" name="category"`,
+				`placeholder="Category (style, workflow, ...)"`,
+			},
+		},
+		{
+			name:   "lowercase query matches mixed-case CodeRabbit in active tab only",
+			target: "/learnings?status=active&q=coderabbit",
+			wantContains: []string{
+				"active-coderabbit",
+				`name="q" value="coderabbit"`,
+				`href="/learnings?status=candidate&amp;q=coderabbit"`,
+				`href="/learnings?status=all&amp;q=coderabbit"`,
+				`<input type="hidden" name="q" value="coderabbit">`,
+			},
+			wantNotContain: []string{
+				"candidate-coderabbit",
+				"rejected-coderabbit",
+				"active-gobin",
+			},
+		},
+		{
+			name:      "HTMX search in candidate tab returns matching candidates only",
+			target:    "/learnings?status=candidate&q=CODERABBIT",
+			hxRequest: true,
+			wantContains: []string{
+				`id="learnings-live"`,
+				"candidate-coderabbit",
+				`href="/learnings?status=active&amp;q=CODERABBIT"`,
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
+				"active-coderabbit",
+				"rejected-coderabbit",
+				"active-gobin",
+			},
+		},
+		{
+			name:   "search in all tab returns matching learnings across statuses",
+			target: "/learnings?status=all&q=coderabbit",
+			wantContains: []string{
+				"active-coderabbit",
+				"candidate-coderabbit",
+				"rejected-coderabbit",
+			},
+			wantNotContain: []string{
+				"active-gobin",
+			},
+		},
+		{
+			name:   "multi-word query matches across fields and respects project filter",
+			target: "/learnings?status=all&project=alpha&q=CodeRabbit+%23348",
+			wantContains: []string{
+				"candidate-coderabbit",
+				`href="/learnings?status=candidate&amp;project=alpha&amp;q=CodeRabbit&#43;%23348"`,
+			},
+			wantNotContain: []string{
+				"active-coderabbit",
+				"rejected-coderabbit",
+				"active-gobin",
+				"%25",
+			},
+		},
+		{
+			name:   "query matching no learnings renders empty state",
+			target: "/learnings?status=all&q=nonexistent-term",
+			wantContains: []string{
+				"No matching learnings.",
+				`name="q" value="nonexistent-term"`,
+			},
+			wantNotContain: []string{
+				"active-coderabbit",
+				"candidate-coderabbit",
+			},
+		},
+	}
+
+	for _, tc := range getCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ui := webui.New(newSearchStore())
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			if tc.hxRequest {
+				req.Header.Set("HX-Request", "true")
+			}
+			rec := httptest.NewRecorder()
+			ui.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200 (body=%s)", tc.target, rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			for _, w := range tc.wantContains {
+				if !strings.Contains(body, w) {
+					t.Fatalf("GET %s missing %q (body=%s)", tc.target, w, body)
+				}
+			}
+			for _, nw := range tc.wantNotContain {
+				if strings.Contains(body, nw) {
+					t.Fatalf("GET %s unexpectedly contained %q (body=%s)", tc.target, nw, body)
+				}
+			}
+		})
+	}
+
+	postCases := []struct {
+		name           string
+		target         string
+		form           url.Values
+		hxRequest      bool
+		wantStatus     int
+		wantLocation   string
+		wantContains   []string
+		wantNotContain []string
+	}{
+		{
+			name:   "HTMX approve preserves search query filter",
+			target: "/learnings/status",
+			form: url.Values{
+				"id":            {"candidate-coderabbit"},
+				"status":        {"active"},
+				"filter_status": {"all"},
+				"q":             {"coderabbit"},
+			},
+			hxRequest:  true,
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"candidate-coderabbit",
+				"active-coderabbit",
+				`name="q" value="coderabbit"`,
+				`href="/learnings?status=active&amp;q=coderabbit"`,
+			},
+			wantNotContain: []string{
+				"active-gobin",
+			},
+		},
+		{
+			name:   "non-HTMX approve redirect preserves search query filter",
+			target: "/learnings/status",
+			form: url.Values{
+				"id":             {"candidate-coderabbit"},
+				"status":         {"active"},
+				"filter_status":  {"candidate"},
+				"filter_project": {"alpha"},
+				"q":              {"coderabbit"},
+			},
+			wantStatus:   http.StatusSeeOther,
+			wantLocation: "/learnings?status=candidate&project=alpha&q=coderabbit",
+		},
+		{
+			name:   "non-HTMX project assignment redirect preserves search query filter",
+			target: "/learnings/project",
+			form: url.Values{
+				"id":             {"candidate-coderabbit"},
+				"project":        {"beta"},
+				"filter_status":  {"all"},
+				"filter_project": {"alpha"},
+				"q":              {"coderabbit"},
+			},
+			wantStatus:   http.StatusSeeOther,
+			wantLocation: "/learnings?status=all&project=alpha&q=coderabbit",
+		},
+	}
+
+	for _, tc := range postCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ui := webui.New(newSearchStore())
+			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			if tc.hxRequest {
+				req.Header.Set("HX-Request", "true")
+			}
+			rec := httptest.NewRecorder()
+			ui.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("POST %s status = %d, want %d (body=%s)", tc.target, rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantLocation != "" {
+				if got := rec.Header().Get("Location"); got != tc.wantLocation {
+					t.Fatalf("Location = %q, want %q", got, tc.wantLocation)
+				}
+			}
+			body := rec.Body.String()
+			for _, w := range tc.wantContains {
+				if !strings.Contains(body, w) {
+					t.Fatalf("POST %s missing %q (body=%s)", tc.target, w, body)
+				}
+			}
+			for _, nw := range tc.wantNotContain {
+				if strings.Contains(body, nw) {
+					t.Fatalf("POST %s unexpectedly contained %q (body=%s)", tc.target, nw, body)
 				}
 			}
 		})

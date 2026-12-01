@@ -472,7 +472,7 @@ func (u *UI) handleInstructions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func buildLearningsURL(status, project, category string) string {
+func buildLearningsURL(status, project, category, query string) string {
 	var b strings.Builder
 	b.WriteString("/learnings?status=")
 	b.WriteString(url.QueryEscape(status))
@@ -483,6 +483,10 @@ func buildLearningsURL(status, project, category string) string {
 	if category != "" {
 		b.WriteString("&category=")
 		b.WriteString(url.QueryEscape(category))
+	}
+	if query != "" {
+		b.WriteString("&q=")
+		b.WriteString(url.QueryEscape(query))
 	}
 	return b.String()
 }
@@ -517,7 +521,7 @@ func (u *UI) resolveLearningProjectFilter(ctx context.Context, raw string) (view
 	return canonical, canonical, false, nil
 }
 
-func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus, filterStatus, rawProject, category string, partial bool) {
+func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus, filterStatus, rawProject, category, query string, partial bool) {
 	ctx := r.Context()
 	viewProject, filterProject, generalOnly, err := u.resolveLearningProjectFilter(ctx, rawProject)
 	if err != nil {
@@ -528,6 +532,7 @@ func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus,
 		Category:    category,
 		Status:      filterStatus,
 		Project:     filterProject,
+		Query:       query,
 		GeneralOnly: generalOnly,
 		Limit:       200,
 	})
@@ -564,6 +569,7 @@ func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus,
 		"Title":      "Learnings - krakozhia",
 		"Nav":        "learnings",
 		"Category":   category,
+		"Query":      query,
 		"Status":     viewStatus,
 		"Project":    viewProject,
 		"Projects":   projects,
@@ -580,8 +586,9 @@ func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus,
 func (u *UI) handleLearnings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	category := strings.TrimSpace(q.Get("category"))
+	query := strings.TrimSpace(q.Get("q"))
 	viewStatus, filterStatus := normalizeLearningStatusFilter(q.Get("status"))
-	u.renderLearnings(w, r, viewStatus, filterStatus, q.Get("project"), category, isHTMX(r))
+	u.renderLearnings(w, r, viewStatus, filterStatus, q.Get("project"), category, query, isHTMX(r))
 }
 
 func (u *UI) parseLearningForm(w http.ResponseWriter, r *http.Request) bool {
@@ -601,8 +608,9 @@ func (u *UI) respondLearningsPost(w http.ResponseWriter, r *http.Request) {
 	viewStatus, filterStatus := normalizeLearningStatusFilter(r.PostFormValue("filter_status"))
 	rawProject := r.PostFormValue("filter_project")
 	category := strings.TrimSpace(r.PostFormValue("category"))
+	query := strings.TrimSpace(r.PostFormValue("q"))
 	if isHTMX(r) {
-		u.renderLearnings(w, r, viewStatus, filterStatus, rawProject, category, true)
+		u.renderLearnings(w, r, viewStatus, filterStatus, rawProject, category, query, true)
 		return
 	}
 	viewProject, _, _, err := u.resolveLearningProjectFilter(r.Context(), rawProject)
@@ -610,7 +618,7 @@ func (u *UI) respondLearningsPost(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	http.Redirect(w, r, buildLearningsURL(viewStatus, viewProject, category), http.StatusSeeOther)
+	http.Redirect(w, r, buildLearningsURL(viewStatus, viewProject, category, query), http.StatusSeeOther)
 }
 
 func (u *UI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {

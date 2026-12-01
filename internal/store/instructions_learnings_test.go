@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/rustatian/krakozhia/internal/secrets"
@@ -699,5 +700,147 @@ func TestStoreLearningProjectScopingAndMerge(t *testing.T) {
 	gotCand, err := s.GetLearning(ctx, "cand-rule")
 	if err != nil || gotCand.Project != "rapira" {
 		t.Fatalf("GetLearning after MergeProject = %+v, %v; want project=rapira", gotCand, err)
+	}
+}
+
+func TestStoreListLearningsFullTextQuery(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	seeds := []store.SaveLearningInput{
+		{
+			ID:          "active-coderabbit",
+			Category:    "communication",
+			Title:       "Evaluate AI review comments",
+			Content:     "Do not auto-apply CodeRabbit suggestions.",
+			Evidence:    "User asked to evaluate Coderabbit bots first.",
+			Status:      "active",
+			SourceAgent: "antigravity",
+		},
+		{
+			ID:          "candidate-coderabbit",
+			Project:     "rapira",
+			Category:    "workflow",
+			Title:       "Triage CodeRabbit threads",
+			Content:     "Resolve minor bot threads without replying.",
+			Evidence:    "PR #348 review triage",
+			Status:      "candidate",
+			SourceAgent: "claude",
+		},
+		{
+			ID:          "rejected-coderabbit",
+			Project:     "krakozhia",
+			Category:    "style",
+			Title:       "Ignore all bots",
+			Content:     "Skip CodeRabbit completely.",
+			Status:      "rejected",
+			SourceAgent: "codex",
+		},
+		{
+			ID:          "active-gobin",
+			Project:     "krakozhia",
+			Category:    "workflow",
+			Title:       "Use default GOBIN in fish",
+			Content:     "Run go install with default GOBIN.",
+			Evidence:    "Session 100%_literal check",
+			Status:      "active",
+			SourceAgent: "antigravity",
+		},
+	}
+	for _, in := range seeds {
+		if _, err := s.SaveLearning(ctx, in); err != nil {
+			t.Fatalf("SaveLearning(%q): %v", in.ID, err)
+		}
+	}
+
+	cases := []struct {
+		name    string
+		filter  store.LearningFilter
+		wantIDs []string
+	}{
+		{
+			name:    "case-insensitive single word matches active tab only",
+			filter:  store.LearningFilter{Status: "active", Query: "coderabbit"},
+			wantIDs: []string{"active-coderabbit"},
+		},
+		{
+			name:    "uppercase query matches mixed-case content in candidate tab",
+			filter:  store.LearningFilter{Status: "candidate", Query: "CODERABBIT"},
+			wantIDs: []string{"candidate-coderabbit"},
+		},
+		{
+			name:    "all statuses returns every matching learning",
+			filter:  store.LearningFilter{Query: "coderabbit"},
+			wantIDs: []string{"active-coderabbit", "candidate-coderabbit", "rejected-coderabbit"},
+		},
+		{
+			name:    "multi-word query matches terms across title and evidence",
+			filter:  store.LearningFilter{Query: "triage #348"},
+			wantIDs: []string{"candidate-coderabbit"},
+		},
+		{
+			name:    "multi-word query requires every term",
+			filter:  store.LearningFilter{Query: "coderabbit gobin"},
+			wantIDs: nil,
+		},
+		{
+			name:    "matches category and source agent fields",
+			filter:  store.LearningFilter{Query: "workflow claude"},
+			wantIDs: []string{"candidate-coderabbit"},
+		},
+		{
+			name:    "matches learning id field",
+			filter:  store.LearningFilter{Query: "active-gobin"},
+			wantIDs: []string{"active-gobin"},
+		},
+		{
+			name:    "matches project field",
+			filter:  store.LearningFilter{Query: "rapira"},
+			wantIDs: []string{"candidate-coderabbit"},
+		},
+		{
+			name:    "combines query with project filter",
+			filter:  store.LearningFilter{Project: "rapira", Query: "coderabbit"},
+			wantIDs: []string{"candidate-coderabbit"},
+		},
+		{
+			name:    "combines query with general-only filter",
+			filter:  store.LearningFilter{GeneralOnly: true, Query: "coderabbit"},
+			wantIDs: []string{"active-coderabbit"},
+		},
+		{
+			name:    "sql wildcard characters match literally",
+			filter:  store.LearningFilter{Query: "100%_literal"},
+			wantIDs: []string{"active-gobin"},
+		},
+		{
+			name:    "percent character does not act as wildcard",
+			filter:  store.LearningFilter{Query: "%"},
+			wantIDs: []string{"active-gobin"},
+		},
+		{
+			name:    "whitespace-only query returns all rows for status",
+			filter:  store.LearningFilter{Status: "active", Query: "   \t  "},
+			wantIDs: []string{"active-coderabbit", "active-gobin"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := s.ListLearnings(ctx, tc.filter)
+			if err != nil {
+				t.Fatalf("ListLearnings(%+v): %v", tc.filter, err)
+			}
+			gotIDs := make([]string, 0, len(rows))
+			for _, r := range rows {
+				gotIDs = append(gotIDs, r.ID)
+			}
+			slices.Sort(gotIDs)
+			want := slices.Clone(tc.wantIDs)
+			slices.Sort(want)
+			if !slices.Equal(gotIDs, want) {
+				t.Fatalf("ListLearnings(%+v) IDs = %v, want %v", tc.filter, gotIDs, want)
+			}
+		})
 	}
 }

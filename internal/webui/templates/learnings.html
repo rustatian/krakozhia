@@ -12,28 +12,28 @@
   <div class="toolbar">
     <div class="pills">
       <a class="pill{{if eq .Status "active"}} active{{end}}"
-         href="{{learningsURL "active" .Project .Category}}"
-         hx-get="{{learningsURL "active" .Project .Category}}"
+         href="{{learningsURL "active" .Project .Category .Query}}"
+         hx-get="{{learningsURL "active" .Project .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Active</a>
       <a class="pill{{if eq .Status "candidate"}} active{{end}}"
-         href="{{learningsURL "candidate" .Project .Category}}"
-         hx-get="{{learningsURL "candidate" .Project .Category}}"
+         href="{{learningsURL "candidate" .Project .Category .Query}}"
+         hx-get="{{learningsURL "candidate" .Project .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Candidate</a>
       <a class="pill{{if eq .Status "promoted"}} active{{end}}"
-         href="{{learningsURL "promoted" .Project .Category}}"
-         hx-get="{{learningsURL "promoted" .Project .Category}}"
+         href="{{learningsURL "promoted" .Project .Category .Query}}"
+         hx-get="{{learningsURL "promoted" .Project .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Promoted</a>
       <a class="pill{{if eq .Status "archived"}} active{{end}}"
-         href="{{learningsURL "archived" .Project .Category}}"
-         hx-get="{{learningsURL "archived" .Project .Category}}"
+         href="{{learningsURL "archived" .Project .Category .Query}}"
+         hx-get="{{learningsURL "archived" .Project .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Archived</a>
       <a class="pill{{if eq .Status "rejected"}} active{{end}}"
-         href="{{learningsURL "rejected" .Project .Category}}"
-         hx-get="{{learningsURL "rejected" .Project .Category}}"
+         href="{{learningsURL "rejected" .Project .Category .Query}}"
+         hx-get="{{learningsURL "rejected" .Project .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Rejected</a>
       <a class="pill{{if eq .Status "all"}} active{{end}}"
-         href="{{learningsURL "all" .Project .Category}}"
-         hx-get="{{learningsURL "all" .Project .Category}}"
+         href="{{learningsURL "all" .Project .Category .Query}}"
+         hx-get="{{learningsURL "all" .Project .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">All</a>
     </div>
     <form class="filter-form" action="/learnings" method="get"
@@ -42,6 +42,7 @@
           hx-swap="outerHTML"
           hx-push-url="true">
       <input type="hidden" name="status" value="{{.Status}}">
+      {{if .Category}}<input type="hidden" name="category" value="{{.Category}}">{{end}}
       <select class="select" name="project" aria-label="Filter by project"
               hx-get="/learnings"
               hx-include="closest form"
@@ -54,7 +55,7 @@
         <option value="{{.}}"{{if eq $.Project .}} selected{{end}}>{{.}}</option>
         {{end}}
       </select>
-      <input class="input" type="text" name="category" value="{{.Category}}" placeholder="Category (style, workflow, ...)">
+      <input class="input" type="search" name="q" value="{{.Query}}" placeholder="Search learnings..." aria-label="Search learnings">
       <button class="btn" type="submit">Filter</button>
     </form>
   </div>
@@ -74,6 +75,7 @@
           <input type="hidden" name="filter_status" value="{{$.Status}}">
           <input type="hidden" name="filter_project" value="{{$.Project}}">
           <input type="hidden" name="category" value="{{$.Category}}">
+          <input type="hidden" name="q" value="{{$.Query}}">
           <button class="btn btn-icon btn-ok" type="submit" aria-label="Approve" title="Approve">&#10003;</button>
         </form>
         {{end}}
@@ -87,6 +89,7 @@
           <input type="hidden" name="filter_status" value="{{$.Status}}">
           <input type="hidden" name="filter_project" value="{{$.Project}}">
           <input type="hidden" name="category" value="{{$.Category}}">
+          <input type="hidden" name="q" value="{{$.Query}}">
           <button class="btn btn-icon btn-err" type="submit" aria-label="Reject" title="Reject">&#10005;</button>
         </form>
         {{end}}
@@ -106,6 +109,7 @@
             <input type="hidden" name="filter_status" value="{{$.Status}}">
             <input type="hidden" name="filter_project" value="{{$.Project}}">
             <input type="hidden" name="category" value="{{$.Category}}">
+            <input type="hidden" name="q" value="{{$.Query}}">
             <select class="select select-sm" name="project" aria-label="Project for {{.ID}}"
                     hx-post="/learnings/project"
                     hx-include="closest form"

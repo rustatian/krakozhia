@@ -67,6 +67,7 @@ type LearningFilter struct {
 	Category       string
 	Status         string
 	Project        string
+	Query          string
 	GeneralOnly    bool
 	IncludeGeneral bool
 	Limit          int
@@ -445,6 +446,8 @@ func (s *Store) ListLearnings(ctx context.Context, filter LearningFilter) ([]Lea
 		}
 	}
 
+	queryTerms := strings.Fields(filter.Query)
+
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, project, category, title, content, evidence, status, source_agent, created_at, updated_at
 		FROM learnings
@@ -456,8 +459,13 @@ func (s *Store) ListLearnings(ctx context.Context, filter LearningFilter) ([]Lea
 			OR ($3 = 'project' AND project = $4)
 			OR ($3 = 'project_or_general' AND project IN ('', $4))
 		  )
+		  AND NOT EXISTS (
+			SELECT 1
+			FROM unnest($5::text[]) AS q(term)
+			WHERE strpos(lower(concat_ws(' ', id, project, category, title, content, evidence, source_agent)), lower(q.term)) = 0
+		  )
 		ORDER BY updated_at DESC, id ASC
-		LIMIT $5`, status, category, projectMode, projectVal, limit)
+		LIMIT $6`, status, category, projectMode, projectVal, queryTerms, limit)
 	if err != nil {
 		return nil, err
 	}
