@@ -511,6 +511,146 @@ func TestParseChatDistill(t *testing.T) {
 	}
 }
 
+func TestQuoteMatchesUserTurns(t *testing.T) {
+	t.Parallel()
+
+	excerpt := strings.Join([]string{
+		"User: Never add (#78) at the end of ticket titles.\nKeep Conventional Commits clean.",
+		"Assistant: Understood. I will list every file and wait for your approval before deleting anything.",
+		"[... middle turns omitted ...]",
+		"tail of an omitted assistant reply mentioning secret rule xyzzy.",
+		"User: Always run go install in fish with default GOBIN.",
+	}, "\n\n")
+
+	cases := []struct {
+		name  string
+		quote string
+		want  bool
+	}{
+		{
+			name:  "exact quote inside user turn matches",
+			quote: "Never add (#78) at the end of ticket titles.",
+			want:  true,
+		},
+		{
+			name:  "case and whitespace differences match",
+			quote: "  never   add (#78) at the end   of ticket titles. ",
+			want:  true,
+		},
+		{
+			name:  "surrounding quotes stripped before matching",
+			quote: `"Always run go install in fish with default GOBIN."`,
+			want:  true,
+		},
+		{
+			name:  "multiline user turn matches across newline",
+			quote: "end of ticket titles. Keep Conventional Commits clean.",
+			want:  true,
+		},
+		{
+			name:  "quote present only in assistant turn rejected",
+			quote: "I will list every file and wait for your approval",
+			want:  false,
+		},
+		{
+			name:  "paraphrased quote rejected",
+			quote: "Do not append issue numbers to PR titles.",
+			want:  false,
+		},
+		{
+			name:  "unlabeled fragment after omission marker not treated as user turn",
+			quote: "mentioning secret rule xyzzy",
+			want:  false,
+		},
+		{
+			name:  "too-short trivial quote rejected",
+			quote: "clean",
+			want:  false,
+		},
+		{
+			name:  "empty quote rejected",
+			quote: "   ",
+			want:  false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := enrich.QuoteMatchesUserTurns(excerpt, tc.quote); got != tc.want {
+				t.Fatalf("QuoteMatchesUserTurns(%q) = %v, want %v", tc.quote, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFormatUserFocusedExcerpt(t *testing.T) {
+	t.Parallel()
+
+	longAssistant := strings.Repeat("assistant narration detail ", 40)
+	cases := []struct {
+		name           string
+		raw            string
+		maxRunes       int
+		wantContains   []string
+		wantNotContain []string
+	}{
+		{
+			name: "preserves full user turns while compacting long assistant turns",
+			raw: "User: Keep AGENTS.md general and store rules in krakozhia.\n\n" +
+				"Assistant: " + longAssistant + "\n\n" +
+				"User: Do not add (#78) to titles.",
+			maxRunes: 16000,
+			wantContains: []string{
+				"User: Keep AGENTS.md general and store rules in krakozhia.",
+				"User: Do not add (#78) to titles.",
+				"Assistant: ",
+				" ... ",
+			},
+		},
+		{
+			name: "drops unlabeled truncated fragment after middle omission marker",
+			raw: "User: First user message.\n\n" +
+				"[... middle turns omitted ...]\n\n" +
+				"dangling assistant tail fragment\n\n" +
+				"User: Second user message.",
+			maxRunes: 16000,
+			wantContains: []string{
+				"User: First user message.",
+				"[... middle turns omitted ...]",
+				"User: Second user message.",
+			},
+			wantNotContain: []string{"dangling assistant tail fragment"},
+		},
+		{
+			name:         "falls back cleanly when transcript has no role prefixes",
+			raw:          "Plain conversation text without explicit turn prefixes.",
+			maxRunes:     30,
+			wantContains: []string{"Plain conversation text withou"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := enrich.FormatUserFocusedExcerpt(tc.raw, tc.maxRunes)
+			for _, sub := range tc.wantContains {
+				if !strings.Contains(got, sub) {
+					t.Fatalf("FormatUserFocusedExcerpt missing %q in:\n%s", sub, got)
+				}
+			}
+			for _, banned := range tc.wantNotContain {
+				if strings.Contains(got, banned) {
+					t.Fatalf("FormatUserFocusedExcerpt unexpectedly contained %q in:\n%s", banned, got)
+				}
+			}
+			if len([]rune(got)) > tc.maxRunes {
+				t.Fatalf("len(runes) = %d, want <= %d", len([]rune(got)), tc.maxRunes)
+			}
+		})
+	}
+}
+
 func TestParseExtractedLearnings(t *testing.T) {
 	t.Parallel()
 
@@ -530,18 +670,18 @@ func TestParseExtractedLearnings(t *testing.T) {
 			wantScopes: nil,
 		},
 		{
-			name:       "normalizes slug category scope and strips think fence",
-			raw:        "<think>checking feedback</think>\n```json\n{\"learnings\":[{\"id\":\"Prefer Small/PRs!\",\"scope\":\"General\",\"category\":\"Workflow\",\"title\":\"Prefer small pull requests\",\"content\":\"Keep one feature per pull request.\",\"evidence\":\"User asked to split PRs.\"}]}\n```",
+			name:       "normalizes slug category scope trigger applies_to and strips think fence",
+			raw:        "<think>checking feedback</think>\n```json\n{\"learnings\":[{\"id\":\"Prefer Small/PRs!\",\"scope\":\"General\",\"category\":\"Workflow\",\"trigger\":\"Explicit_Rule\",\"applies_to\":\"Standing_Policy\",\"title\":\"Prefer small pull requests\",\"content\":\"Keep one feature per pull request.\",\"user_quote\":\"Always keep PRs small.\"}]}\n```",
 			wantIDs:    []string{"prefer-small-prs"},
 			wantCats:   []string{"workflow"},
 			wantScopes: []string{"general"},
 		},
 		{
-			name:       "deduplicates slugs drops incomplete rows and caps at three",
-			raw:        `{"learnings":[{"id":"rule-one","scope":"project","category":"style","title":"One","content":"First rule."},{"id":"rule-one","category":"style","title":"Dup","content":"Duplicate slug."},{"id":"missing-body","category":"style","title":"No body","content":"  "},{"id":"rule-two","scope":"general","category":"discussion","title":"Two","content":"Second rule."},{"id":"rule-three","category":"engineering","title":"Three","content":"Third rule."},{"id":"rule-four","category":"workflow","title":"Four","content":"Fourth rule exceeds cap."}]}`,
-			wantIDs:    []string{"rule-one", "rule-two", "rule-three"},
-			wantCats:   []string{"style", "discussion", "engineering"},
-			wantScopes: []string{"project", "general", "project"},
+			name:       "deduplicates slugs and drops incomplete rows without user_quote",
+			raw:        `{"learnings":[{"id":"rule-one","scope":"project","category":"style","trigger":"explicit_rule","applies_to":"standing_policy","title":"One","content":"First rule.","user_quote":"Always use rule one."},{"id":"rule-one","category":"style","trigger":"explicit_rule","applies_to":"standing_policy","title":"Dup","content":"Duplicate slug.","user_quote":"Always use rule one."},{"id":"missing-quote","category":"style","trigger":"explicit_rule","applies_to":"standing_policy","title":"No quote","content":"Missing user quote.","user_quote":"  "},{"id":"missing-body","category":"style","trigger":"explicit_rule","applies_to":"standing_policy","title":"No body","content":"  ","user_quote":"Some quote."},{"id":"rule-two","scope":"general","category":"discussion","trigger":"behavior_correction","applies_to":"standing_policy","title":"Two","content":"Second rule.","user_quote":"Do not do that again."}]}`,
+			wantIDs:    []string{"rule-one", "rule-two"},
+			wantCats:   []string{"style", "discussion"},
+			wantScopes: []string{"project", "general"},
 		},
 		{
 			name:    "malformed json fails for retry",
@@ -550,7 +690,7 @@ func TestParseExtractedLearnings(t *testing.T) {
 		},
 		{
 			name:       "empty category defaults to workflow empty scope defaults to project and punctuation-only id dropped",
-			raw:        `{"learnings":[{"id":"!!!","category":"style","title":"Drop me","content":"Invalid slug."},{"id":"default-cat","category":"","title":"Default category","content":"Uses workflow."}]}`,
+			raw:        `{"learnings":[{"id":"!!!","category":"style","trigger":"explicit_rule","applies_to":"standing_policy","title":"Drop me","content":"Invalid slug.","user_quote":"Always drop punctuation."},{"id":"default-cat","category":"","trigger":"explicit_rule","applies_to":"standing_policy","title":"Default category","content":"Uses workflow.","user_quote":"Always use workflow."}]}`,
 			wantIDs:    []string{"default-cat"},
 			wantCats:   []string{"workflow"},
 			wantScopes: []string{"project"},
@@ -593,6 +733,90 @@ func TestParseExtractedLearnings(t *testing.T) {
 	}
 }
 
+func TestFilterExtractedLearnings(t *testing.T) {
+	t.Parallel()
+
+	excerpt := strings.Join([]string{
+		"User: Probably we should revert 8.6 php for rr temporal in 883, looks like sdk-php is not ready yet.",
+		"Assistant: I will list every file before deleting anything.",
+		"User: Never add (#78) at the end of ticket titles. Always keep commits granular. Prefer official deps. Always use fish default GOBIN.",
+	}, "\n\n")
+
+	cases := []struct {
+		name    string
+		items   []enrich.ExtractedLearning
+		wantIDs []string
+	}{
+		{
+			name: "keeps explicit_rule standing_policy with grounded user quote",
+			items: []enrich.ExtractedLearning{
+				{ID: "no-issue-in-titles", Trigger: "explicit_rule", AppliesTo: "standing_policy", Title: "T", Content: "C", UserQuote: "Never add (#78) at the end of ticket titles."},
+			},
+			wantIDs: []string{"no-issue-in-titles"},
+		},
+		{
+			name: "keeps behavior_correction standing_policy with grounded user quote",
+			items: []enrich.ExtractedLearning{
+				{ID: "granular-commits", Trigger: "behavior_correction", AppliesTo: "standing_policy", Title: "T", Content: "C", UserQuote: "Always keep commits granular."},
+			},
+			wantIDs: []string{"granular-commits"},
+		},
+		{
+			name: "drops situational_decision even when user quote matches",
+			items: []enrich.ExtractedLearning{
+				{ID: "revert-php", Trigger: "situational_decision", AppliesTo: "standing_policy", Title: "T", Content: "C", UserQuote: "revert 8.6 php for rr temporal in 883"},
+			},
+			wantIDs: nil,
+		},
+		{
+			name: "drops task_requirement even when user quote matches",
+			items: []enrich.ExtractedLearning{
+				{ID: "task-req", Trigger: "task_requirement", AppliesTo: "standing_policy", Title: "T", Content: "C", UserQuote: "Never add (#78) at the end of ticket titles."},
+			},
+			wantIDs: nil,
+		},
+		{
+			name: "drops single_task_or_pr even if trigger is explicit_rule",
+			items: []enrich.ExtractedLearning{
+				{ID: "one-off-pr", Trigger: "explicit_rule", AppliesTo: "single_task_or_pr", Title: "T", Content: "C", UserQuote: "revert 8.6 php for rr temporal in 883"},
+			},
+			wantIDs: nil,
+		},
+		{
+			name: "drops item whose user_quote appears only in assistant turn",
+			items: []enrich.ExtractedLearning{
+				{ID: "assistant-quote", Trigger: "explicit_rule", AppliesTo: "standing_policy", Title: "T", Content: "C", UserQuote: "I will list every file before deleting anything."},
+			},
+			wantIDs: nil,
+		},
+		{
+			name: "caps surviving items at three after filtering tactical entries first",
+			items: []enrich.ExtractedLearning{
+				{ID: "tactical-1", Trigger: "situational_decision", AppliesTo: "single_task_or_pr", Title: "T", Content: "C", UserQuote: "revert 8.6 php for rr temporal in 883"},
+				{ID: "rule-1", Trigger: "explicit_rule", AppliesTo: "standing_policy", Title: "T1", Content: "C1", UserQuote: "Never add (#78) at the end of ticket titles."},
+				{ID: "rule-2", Trigger: "explicit_rule", AppliesTo: "standing_policy", Title: "T2", Content: "C2", UserQuote: "Always keep commits granular."},
+				{ID: "rule-3", Trigger: "behavior_correction", AppliesTo: "standing_policy", Title: "T3", Content: "C3", UserQuote: "Prefer official deps."},
+				{ID: "rule-4", Trigger: "explicit_rule", AppliesTo: "standing_policy", Title: "T4", Content: "C4", UserQuote: "Always use fish default GOBIN."},
+			},
+			wantIDs: []string{"rule-1", "rule-2", "rule-3"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := enrich.FilterExtractedLearnings(tc.items, excerpt)
+			var gotIDs []string
+			for _, item := range got {
+				gotIDs = append(gotIDs, item.ID)
+			}
+			if !slices.Equal(gotIDs, tc.wantIDs) {
+				t.Fatalf("FilterExtractedLearnings() IDs = %v, want %v", gotIDs, tc.wantIDs)
+			}
+		})
+	}
+}
+
 func TestWorkerExtractLearnings(t *testing.T) {
 	st := openEnrichTestStore(t)
 	ctx := t.Context()
@@ -628,8 +852,10 @@ func TestWorkerExtractLearnings(t *testing.T) {
 		ExternalID:  "sess-learn-1",
 		Project:     "krakozhia",
 		Title:       "Auto learnings discussion",
-		RawExcerpt:  "User: Keep AGENTS.md general and store concrete rules in the KB.\nAssistant: Understood.",
-		UpdatedAt:   &chatTime,
+		RawExcerpt: "User: Always keep AGENTS.md general and store concrete rules in the KB.\n\n" +
+			"Assistant: Understood. I will also list every file before deleting anything.\n\n" +
+			"User: For krakozhia, remember to bump the image in infrastructure after pushing to main. Also probably revert PHP 8.6 in PR 883 because sdk-php is not ready yet.",
+		UpdatedAt: &chatTime,
 	})
 	if err != nil || !queued {
 		t.Fatalf("UpsertChatSession = %v, %v", queued, err)
@@ -637,9 +863,11 @@ func TestWorkerExtractLearnings(t *testing.T) {
 
 	inf := &mockInference{
 		extractJSONReply: `{"learnings":[` +
-			`{"id":"keep-agents-general","scope":"general","category":"workflow","title":"Keep AGENTS.md general","content":"Store concrete rules in krakozhia instead of AGENTS.md.","evidence":"User said token ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890 and keep AGENTS.md general."},` +
-			`{"id":"bump-krakozhia-image","scope":"project","category":"workflow","title":"Bump krakozhia image","content":"Bump the krakozhia image in infrastructure after pushing to main.","evidence":"User requested image bump."},` +
-			`{"id":"dismissed-rule","scope":"general","category":"style","title":"Attempted overwrite","content":"Should not overwrite rejected entry.","evidence":"Repeated feedback."}` +
+			`{"id":"keep-agents-general","scope":"general","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Keep AGENTS.md general","content":"Store concrete rules in krakozhia instead of AGENTS.md.","user_quote":"Always keep AGENTS.md general and store concrete rules in the KB."},` +
+			`{"id":"bump-krakozhia-image","scope":"project","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Bump krakozhia image","content":"Bump the krakozhia image in infrastructure after pushing to main.","user_quote":"remember to bump the image in infrastructure after pushing to main"},` +
+			`{"id":"revert-php-883","scope":"general","category":"engineering","trigger":"situational_decision","applies_to":"single_task_or_pr","title":"Revert PHP 8.6","content":"Revert PHP when SDK is not ready.","user_quote":"probably revert PHP 8.6 in PR 883 because sdk-php is not ready yet"},` +
+			`{"id":"assistant-only","scope":"general","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"List files before deleting","content":"List files before deleting anything.","user_quote":"I will also list every file before deleting anything."},` +
+			`{"id":"dismissed-rule","scope":"general","category":"style","trigger":"explicit_rule","applies_to":"standing_policy","title":"Attempted overwrite","content":"Should not overwrite rejected entry.","user_quote":"Always keep AGENTS.md general"}` +
 			`]}`,
 	}
 	w := enrich.New(enrich.Config{
@@ -662,9 +890,12 @@ func TestWorkerExtractLearnings(t *testing.T) {
 	if inf.extractChatCalls != 1 {
 		t.Fatalf("extractChatCalls = %d, want 1", inf.extractChatCalls)
 	}
-	for _, wantInPrompt := range []string{"Use short sentences.", "existing-active", "dismissed-rule", "Keep AGENTS.md general"} {
-		if !strings.Contains(inf.extractPrompt, wantInPrompt) {
-			t.Fatalf("extract prompt missing %q:\n%s", wantInPrompt, inf.extractPrompt)
+	if !strings.Contains(inf.extractPrompt, "Always keep AGENTS.md general") {
+		t.Fatalf("extract prompt missing transcript content:\n%s", inf.extractPrompt)
+	}
+	for _, banned := range []string{"Use short sentences.", "existing-active", "dismissed-rule"} {
+		if strings.Contains(inf.extractPrompt, banned) {
+			t.Fatalf("Stage 1 extract prompt should not dump %q:\n%s", banned, inf.extractPrompt)
 		}
 	}
 
@@ -679,8 +910,7 @@ func TestWorkerExtractLearnings(t *testing.T) {
 	}
 	if cand.Status != "candidate" || cand.Project != "" || cand.SourceAgent != "antigravity" ||
 		!strings.Contains(cand.Evidence, "[2026-11-29 krakozhia antigravity:sess-learn-1]") ||
-		!strings.Contains(cand.Evidence, "[REDACTED:github-token]") ||
-		strings.Contains(cand.Evidence, "ghp_") {
+		!strings.Contains(cand.Evidence, "Always keep AGENTS.md general") {
 		t.Fatalf("extracted general candidate = %+v", cand)
 	}
 
@@ -690,6 +920,13 @@ func TestWorkerExtractLearnings(t *testing.T) {
 	}
 	if projCand.Status != "candidate" || projCand.Project != "krakozhia" {
 		t.Fatalf("extracted project candidate = %+v, want status=candidate project=krakozhia", projCand)
+	}
+
+	// Tactical and assistant-quoted candidates must be filtered out before storage.
+	for _, droppedID := range []string{"revert-php-883", "assistant-only"} {
+		if got, err := st.GetLearning(ctx, droppedID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("expected %s to be dropped, got %+v err=%v", droppedID, got, err)
+		}
 	}
 
 	rej, err := st.GetLearning(ctx, "dismissed-rule")

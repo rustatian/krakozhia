@@ -37,19 +37,21 @@ Skip raw tool noise, retries, and filler. Preserve exact file names, commands, h
 
 	learningExtractSystemPrompt = `You extract durable user collaboration learnings from a developer and AI coding conversation and output one raw JSON object with no extra commentary.
 Output format:
-{"learnings": [{"id": "<slug>", "scope": "general|project", "category": "<category>", "title": "<title>", "content": "<rule>", "evidence": "<brief user quote or context>"}]}
+{"learnings": [{"id": "<slug>", "scope": "general|project", "category": "<category>", "trigger": "<trigger>", "applies_to": "<applies_to>", "title": "<title>", "content": "<rule>", "user_quote": "<exact verbatim substring from a User turn>"}]}
 Rules:
-- Most coding sessions contain NO new collaboration learnings. Return {"learnings": []} unless the user explicitly corrected the assistant, stated a reusable working-style preference, or gave a durable workflow rule that applies across future sessions.
-- Exclude one-off task instructions, temporary bug details, or project architecture facts that belong in notes or briefs.
-- Do not repeat or rephrase any rule already present in Global Instructions or Existing Learnings (including active, promoted, archived, and rejected entries).
-- Never re-propose any entry marked rejected.
-- Return at most 3 learnings.
+- Most coding sessions contain NO new collaboration learnings. Return {"learnings": []} when none apply.
+- Extract ONLY from "User:" turns. Never extract from "Assistant:" turns, tool outputs, status updates, or automated prompts.
+- Extract ONLY when the user explicitly states a standing rule ("always", "never", "remember", "I prefer", "do not") or corrects default assistant behavior in a way that applies across future sessions.
+- Do NOT generalize a single-PR, single-dependency, single-file, or single-page choice into a universal rule. Examples to OMIT or label "situational_decision" + "single_task_or_pr": reverting PHP 8.6 in one PR because one SDK is not ready, adding a fix to one Dependabot PR, pausing after one chapter, UI layout or styling for one page, or refactoring one specific module.
+- "trigger": classify honestly as one of "explicit_rule", "behavior_correction", "situational_decision", or "task_requirement".
+- "applies_to": classify honestly as "standing_policy" (reusable across future sessions) or "single_task_or_pr" (applies to the current task, PR, bug, or page only).
+- "user_quote": copy one exact contiguous verbatim substring directly from a "User:" turn that proves the rule. Do not paraphrase, translate, or insert ellipses.
 - "id": concise lowercase hyphenated slug of 2 to 6 words (for example "prefer-small-prs").
-- "scope": "project" when the rule applies specifically to the current project (for example release tags, image bumps, repo-specific conventions), or "general" when it applies across all projects.
+- "scope": "project" when the rule applies specifically to the current project, or "general" when it applies across all projects.
 - "category": one of "style", "discussion", "workflow", "engineering", "communication".
 - "title": short human-readable title (at most 10 words).
 - "content": 1 to 2 short active-voice sentences stating the preference and how to apply it.
-- "evidence": short factual summary or brief quote of what the user said.`
+- Return at most 3 learnings.`
 
 	orgRoadmapSystemPrompt = `You synthesize an organization-wide GitHub roadmap and direction map in Markdown for AI coding assistants.
 Use these exact sections and omit any section that has no evidence in the input:
@@ -91,37 +93,9 @@ func buildChatDistillPrompt(cs store.ChatSession) string {
 		cs.Project, cs.SourceAgent, cs.UpdatedAt.UTC().Format("2006-01-02"), cs.WorkspacePath, cs.Title, truncateRunes(cs.RawExcerpt, 20000))
 }
 
-func buildLearningExtractPrompt(cs store.ChatSession, gi *store.GlobalInstructions, existing []store.Learning) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "Project: %s\nAgent: %s\nDate: %s\nOriginal Title: %s\n",
-		cs.Project, cs.SourceAgent, cs.UpdatedAt.UTC().Format(time.DateOnly), cs.Title)
-	if gi != nil && strings.TrimSpace(gi.ContentMD) != "" {
-		b.WriteString("\n## Global Instructions (already enforced; do not duplicate)\n")
-		b.WriteString(truncateRunes(strings.TrimSpace(gi.ContentMD), 6000))
-		b.WriteString("\n")
-	}
-	b.WriteString("\n## Existing Learnings (do not duplicate or re-propose rejected entries)\n")
-	if len(existing) == 0 {
-		b.WriteString("- (none)\n")
-	} else {
-		used := 0
-		for _, l := range existing {
-			scope := l.Project
-			if scope == "" {
-				scope = "general"
-			}
-			line := fmt.Sprintf("- %s [%s, %s, %s]: %s - %s\n",
-				l.ID, l.Status, scope, l.Category, strings.TrimSpace(l.Title), truncateRunes(strings.TrimSpace(l.Content), 240))
-			if used+len(line) > 6000 {
-				break
-			}
-			b.WriteString(line)
-			used += len(line)
-		}
-	}
-	b.WriteString("\n## Conversation Transcript\n")
-	b.WriteString(truncateRunes(cs.RawExcerpt, 16000))
-	return b.String()
+func buildLearningExtractPrompt(cs store.ChatSession) string {
+	return fmt.Sprintf("Project: %s\nAgent: %s\nDate: %s\nOriginal Title: %s\n\n## Conversation Transcript\n%s",
+		cs.Project, cs.SourceAgent, cs.UpdatedAt.UTC().Format(time.DateOnly), cs.Title, FormatUserFocusedExcerpt(cs.RawExcerpt, 16000))
 }
 
 func buildDocMetaPrompt(doc store.Document, peers []store.Document) string {
