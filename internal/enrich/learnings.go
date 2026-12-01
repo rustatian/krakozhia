@@ -115,7 +115,6 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 		if quote != "" {
 			evText = prefix + " " + quote
 		}
-		evText, _ = secrets.Redact(evText)
 		project := cs.Project
 		if item.Scope == "general" {
 			project = ""
@@ -140,9 +139,12 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 			if err != nil {
 				return err
 			}
-			neighborStatus := make(map[string]string, len(neighbors))
+			neighborStatus := make(map[string]string, len(neighbors)+len(globalMatches))
 			for _, n := range neighbors {
 				neighborStatus[n.ID] = n.Status
+			}
+			for _, g := range globalMatches {
+				neighborStatus[g.ID] = "active"
 			}
 			redactedCand := item
 			redactedCand.Title = title
@@ -367,33 +369,33 @@ func CosineDistance(a, b []float32) float64 {
 	return 1.0 - dot/(math.Sqrt(normA)*math.Sqrt(normB))
 }
 
+func verdictForExistingStatus(status, targetID, reason string) LearningVerdict {
+	switch status {
+	case "candidate":
+		return LearningVerdict{Verdict: "MERGE", TargetID: targetID, Reason: reason}
+	case "rejected", "archived":
+		return LearningVerdict{Verdict: "DROP_REJECTED", TargetID: targetID, Reason: reason}
+	default:
+		return LearningVerdict{Verdict: "DROP_COVERED", TargetID: targetID, Reason: reason}
+	}
+}
+
 // EvaluateLearningFastPath resolves deterministic exact-ID, tight-cosine, and same-session matches without calling the LLM judge.
 func EvaluateLearningFastPath(candID, chatID string, neighbors []store.SimilarLearning) (LearningVerdict, bool) {
-	statusVerdict := func(n store.SimilarLearning, reason string) LearningVerdict {
-		switch n.Status {
-		case "candidate":
-			return LearningVerdict{Verdict: "MERGE", TargetID: n.ID, Reason: reason}
-		case "rejected", "archived":
-			return LearningVerdict{Verdict: "DROP_REJECTED", TargetID: n.ID, Reason: reason}
-		default:
-			return LearningVerdict{Verdict: "DROP_COVERED", TargetID: n.ID, Reason: reason}
-		}
-	}
-
 	for _, n := range neighbors {
 		if n.ID == candID {
-			return statusVerdict(n, "exact learning id match"), true
+			return verdictForExistingStatus(n.Status, n.ID, "exact learning id match"), true
 		}
 	}
 	for _, n := range neighbors {
 		if n.Distance <= LearningAutoMatchMaxDistance {
-			return statusVerdict(n, fmt.Sprintf("cosine distance %.3f <= %.2f", n.Distance, LearningAutoMatchMaxDistance)), true
+			return verdictForExistingStatus(n.Status, n.ID, fmt.Sprintf("cosine distance %.3f <= %.2f", n.Distance, LearningAutoMatchMaxDistance)), true
 		}
 	}
 	if chatID != "" {
 		for _, n := range neighbors {
 			if n.Distance <= LearningSameSessionMaxDistance && strings.Contains(n.Evidence, chatID) {
-				return statusVerdict(n, fmt.Sprintf("same session match at cosine distance %.3f", n.Distance)), true
+				return verdictForExistingStatus(n.Status, n.ID, fmt.Sprintf("same session match at cosine distance %.3f", n.Distance)), true
 			}
 		}
 	}
@@ -420,17 +422,10 @@ func ParseLearningVerdict(raw string, neighborStatus map[string]string) (Learnin
 	case "MERGE":
 		status, ok := neighborStatus[v.TargetID]
 		if !ok {
-			// Fall back to KEEP rather than permanently failing a deterministic temperature=0 job on a hallucinated ID.
+			// Keep the candidate for human review when a deterministic temperature=0 response names an unknown target.
 			return LearningVerdict{Verdict: "KEEP", Reason: "fallback: unknown merge target"}, nil
 		}
-		switch status {
-		case "candidate":
-			return v, nil
-		case "rejected", "archived":
-			return LearningVerdict{Verdict: "DROP_REJECTED", TargetID: v.TargetID, Reason: v.Reason}, nil
-		default:
-			return LearningVerdict{Verdict: "DROP_COVERED", TargetID: v.TargetID, Reason: v.Reason}, nil
-		}
+		return verdictForExistingStatus(status, v.TargetID, v.Reason), nil
 	default:
 		return LearningVerdict{}, fmt.Errorf("invalid learning verdict %q", v.Verdict)
 	}
@@ -526,14 +521,7 @@ func FormatUserFocusedExcerpt(rawExcerpt string, maxRunes int) string {
 		maxRunes = 16000
 	}
 	turns := parseExcerptTurns(rawExcerpt)
-	hasUser := false
-	for _, t := range turns {
-		if t.role == "user" {
-			hasUser = true
-			break
-		}
-	}
-	if !hasUser {
+	if !slices.ContainsFunc(turns, func(t excerptTurn) bool { return t.role == "user" }) {
 		return truncateRunes(rawExcerpt, maxRunes)
 	}
 

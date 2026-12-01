@@ -1377,7 +1377,8 @@ func TestWorkerExtractLearningsStage2Verification(t *testing.T) {
 			case strings.Contains(userPrompt, "No issue suffix in titles"):
 				return `{"verdict":"MERGE","target_id":"existing-medium-cand","reason":"matches existing candidate"}`
 			case strings.Contains(userPrompt, "Run failing tests first"):
-				return `{"verdict":"DROP_COVERED","target_id":"G01","reason":"covered by global instructions"}`
+				// Even if the judge outputs MERGE targeting Global Instruction G01, Stage 2 must downgrade it to DROP_COVERED.
+				return `{"verdict":"MERGE","target_id":"G01","reason":"covered by global instructions"}`
 			case strings.Contains(userPrompt, "Revert PHP 8.6"):
 				return `{"verdict":"DROP_TACTICAL","reason":"single PR dependency exception"}`
 			default:

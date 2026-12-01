@@ -1,6 +1,7 @@
 package enrich
 
 import (
+	"cmp"
 	"fmt"
 	"strings"
 	"time"
@@ -109,10 +110,7 @@ func buildLearningExtractPrompt(cs store.ChatSession) string {
 }
 
 func buildLearningVerifyPrompt(cand ExtractedLearning, project string, neighbors []store.SimilarLearning, globalMatches []matchedGlobalRule) string {
-	scope := project
-	if scope == "" {
-		scope = "general"
-	}
+	scope := cmp.Or(project, "general")
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Candidate Learning\n- id: %s\n- scope: %s\n- category: %s\n- title: %s\n- content: %s\n- user_quote: %s\n",
 		cand.ID, scope, cand.Category, cand.Title, cand.Content, cand.UserQuote)
@@ -122,10 +120,7 @@ func buildLearningVerifyPrompt(cand ExtractedLearning, project string, neighbors
 		b.WriteString("- (none)\n")
 	} else {
 		for _, n := range neighbors {
-			nScope := n.Project
-			if nScope == "" {
-				nScope = "general"
-			}
+			nScope := cmp.Or(n.Project, "general")
 			fmt.Fprintf(&b, "- %s [status=%s, scope=%s, dist=%.3f]: %s - %s\n",
 				n.ID, n.Status, nScope, n.Distance, strings.TrimSpace(n.Title), truncateRunes(strings.TrimSpace(n.Content), 280))
 		}

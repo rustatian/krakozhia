@@ -884,28 +884,26 @@ func TestUpsertChatSessionExtractLearningsDebounce(t *testing.T) {
 			s := openTestStore(t)
 			ctx := t.Context()
 
-			ts := tc.updatedAt
 			queued, err := s.UpsertChatSession(ctx, store.IngestChatInput{
 				SourceAgent: "antigravity",
 				ExternalID:  "debounce-sess",
 				Project:     "krakozhia",
 				Title:       "Debounce test",
 				RawExcerpt:  "User: Always keep commits small.\nAssistant: Understood.",
-				UpdatedAt:   &ts,
+				UpdatedAt:   new(tc.updatedAt),
 			})
 			if err != nil || !queued {
 				t.Fatalf("UpsertChatSession 1 = %v, %v", queued, err)
 			}
 
 			if tc.secondUpdatedAt != nil {
-				ts2 := *tc.secondUpdatedAt
 				queued2, err := s.UpsertChatSession(ctx, store.IngestChatInput{
 					SourceAgent: "antigravity",
 					ExternalID:  "debounce-sess",
 					Project:     "krakozhia",
 					Title:       "Debounce test",
 					RawExcerpt:  "User: Always keep commits small.\nAssistant: Understood.\nUser: Also sign commits.",
-					UpdatedAt:   &ts2,
+					UpdatedAt:   tc.secondUpdatedAt,
 				})
 				if err != nil || !queued2 {
 					t.Fatalf("UpsertChatSession 2 = %v, %v", queued2, err)
