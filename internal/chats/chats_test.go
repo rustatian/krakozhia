@@ -241,28 +241,34 @@ func TestScanAntigravity(t *testing.T) {
 	}
 	_, err = db.Exec(`CREATE TABLE conversation_summaries (
 		conversation_id TEXT, title TEXT, workspace_uris TEXT,
-		last_modified_time TEXT, parent_conversation_id TEXT, nesting_depth INTEGER
+		last_modified_time TEXT, parent_conversation_id TEXT, nesting_depth INTEGER,
+		agent_name TEXT NOT NULL DEFAULT ''
 	)`)
 	if err != nil {
 		t.Fatalf("create table: %v", err)
 	}
 	ts := time.Now().UTC().Add(-15 * time.Minute).Format("2006-01-02 15:04:05+00:00")
 	wsJSON := mustJSON(t, []string{"file://" + strings.ReplaceAll(repo, " ", "%20")})
-	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('conv-top', 'RX 9070 XT Passthrough', ?, ?, '', 0)`, wsJSON, ts)
-	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('conv-internal', 'Internal', ?, ?, '', 0)`, wsJSON, ts)
-	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('conv-sub', 'Subagent', ?, ?, 'conv-top', 1)`, wsJSON, ts)
+	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('conv-top', 'RX 9070 XT Passthrough', ?, ?, '', 0, '')`, wsJSON, ts)
+	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('conv-internal', 'Internal', ?, ?, '', 0, '')`, wsJSON, ts)
+	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('conv-sub', 'Subagent', ?, ?, 'conv-top', 1, 'self')`, wsJSON, ts)
+	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('conv-workflow-self', '', ?, ?, '', 0, 'self')`, wsJSON, ts)
+	_, _ = db.Exec(`INSERT INTO conversation_summaries VALUES ('conv-workflow-role', '', ?, ?, '', 0, 'editorial-role')`, wsJSON, ts)
 	_ = db.Close()
 
+	// Workflow workers are omitted from conversation_metadata.json to reproduce the cache flush lag.
 	meta := `{"conversations":{"conv-top":{"is_internal":false},"conv-internal":{"is_internal":true}}}`
 	_ = os.WriteFile(filepath.Join(agyDir, "cache", "conversation_metadata.json"), []byte(meta), 0o600)
 
-	logDir := filepath.Join(agyDir, "brain", "conv-top", ".system_generated", "logs")
-	_ = os.MkdirAll(logDir, 0o755)
 	transcript := strings.Join([]string{
 		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-11-27T20:00:00Z","content":"<USER_REQUEST>Let us pass through the RX 9070 XT to wodka-3 via VFIO.</USER_REQUEST>"}`,
 		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-27T20:01:00Z","thinking":"hidden","content":"Attached PCI 0000:03:00 with vfio-rx9070xt.sh and verified 3 clean VM resets."}`,
 	}, "\n") + "\n"
-	_ = os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(transcript), 0o600)
+	for _, convID := range []string{"conv-top", "conv-workflow-self", "conv-workflow-role"} {
+		logDir := filepath.Join(agyDir, "brain", convID, ".system_generated", "logs")
+		_ = os.MkdirAll(logDir, 0o755)
+		_ = os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(transcript), 0o600)
+	}
 
 	sessions, err := chats.ScanAntigravity(agyDir, home, chats.ScanOptions{MinIdle: 2 * time.Minute})
 	if err != nil {
