@@ -58,7 +58,25 @@ Create `~/.config/krakozhia/config.json` with mode `0600` (or set `KRAKOZHIA_API
 }
 ```
 
-Install the Claude Code plugin from this repository to enable automatic `recall` on `UserPromptSubmit`, async `sync` on `Stop`, and the `memory-search` and `save-document` skills.
+Configure hooks to inject active learnings and cross-project memory automatically:
+
+- **Antigravity (`~/.gemini/config/hooks.json`)**: Inject active general, project, and detected workspace language learnings on `SessionStart`:
+
+```json
+{
+  "krakozhia-learnings": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "krakozhia learnings hook --format antigravity",
+        "timeout": 4
+      }
+    ]
+  }
+}
+```
+
+- **Claude Code ([hooks/hooks.json](hooks/hooks.json))**: Wire `SessionStart` (`krakozhia learnings hook --format claude`), `UserPromptSubmit` (`krakozhia recall`), and async `Stop` (`krakozhia sync`), along with the `memory-search` and `save-document` skills under `skills/`.
 
 ## CLI Reference
 
@@ -112,10 +130,12 @@ claude mcp add --transport http --scope user krakozhia https://kb.example.com/mc
   --header "Authorization: Bearer ${KRAKOZHIA_API_TOKEN}"
 ```
 
+See [hooks/hooks.json](hooks/hooks.json) for the `SessionStart`, `UserPromptSubmit`, and `Stop` hook entries.
+
 </details>
 
 <details>
-<summary><strong>Antigravity / Gemini (<code>mcp_config.json</code> and <code>hooks.json</code>)</strong></summary>
+<summary><strong>Antigravity / Gemini (<code>mcp_config.json</code>)</strong></summary>
 
 ```json
 {
@@ -130,21 +150,7 @@ claude mcp add --transport http --scope user krakozhia https://kb.example.com/mc
 }
 ```
 
-Add to `~/.gemini/config/hooks.json` to inject active project, general, and detected language learnings at session start:
-
-```json
-{
-  "krakozhia-learnings": {
-    "SessionStart": [
-      {
-        "type": "command",
-        "command": "krakozhia learnings hook --format antigravity",
-        "timeout": 4
-      }
-    ]
-  }
-}
-```
+Add the `krakozhia-learnings` `SessionStart` hook shown in [CLI and Hooks](#cli-and-hooks) to `~/.gemini/config/hooks.json`.
 
 </details>
 
