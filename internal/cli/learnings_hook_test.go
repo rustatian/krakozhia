@@ -86,6 +86,11 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 			roots: []string{symlinkRoot},
 			want:  []string{"go"},
 		},
+		{
+			name:  "vendored minified js assets do not trigger javascript",
+			roots: []string{mkFiles(t, "go.mod", "internal/webui/static/htmx.min.js")},
+			want:  []string{"go"},
+		},
 	}
 
 	for _, tc := range cases {

@@ -170,6 +170,9 @@ func DetectWorkspaceLanguages(roots []string, homeDir string) []string {
 				seen["docker"] = struct{}{}
 				return nil
 			}
+			if strings.HasSuffix(lowerName, ".min.js") || strings.HasSuffix(lowerName, ".min.mjs") {
+				return nil
+			}
 			if lang, ok := extLanguages[filepath.Ext(lowerName)]; ok {
 				seen[lang] = struct{}{}
 			}
