@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +41,7 @@ type fakeServerState struct {
 	savedLearnings    []server.SaveLearningRequest
 	statusUpdates     []server.UpdateLearningStatusRequest
 	projectUpdates    []server.UpdateLearningProjectRequest
+	languageUpdates   []server.UpdateLearningLanguagesRequest
 	deletedLearnings  []string
 	lastLearningQuery string
 }
@@ -163,6 +165,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 			_ = json.NewEncoder(w).Encode(store.Learning{
 				ID:          req.ID,
 				Project:     req.Project,
+				Languages:   req.Languages,
 				Category:    strings.ToLower(req.Category),
 				Title:       req.Title,
 				Content:     req.Content,
@@ -201,6 +204,27 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 				ID:        req.ID,
 				Project:   proj,
 				Category:  "workflow",
+				Title:     "Updated learning",
+				Content:   "Content",
+				Status:    "active",
+				UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings/languages":
+			var req server.UpdateLearningLanguagesRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			langs, err := store.NormalizeLearningLanguages(req.Languages)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			st.languageUpdates = append(st.languageUpdates, req)
+			_ = json.NewEncoder(w).Encode(store.Learning{
+				ID:        req.ID,
+				Languages: langs,
+				Category:  "engineering",
 				Title:     "Updated learning",
 				Content:   "Content",
 				Status:    "active",
@@ -821,12 +845,13 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 
 	// Learnings list includes scope and content, save (with project, inline and from file), project assign, rejects conflicting flags, and delete.
 	out.Reset()
-	if err := cli.Run([]string{"learnings", "list", "--project", "krakozhia", "--include-general", "--category", "discussion", "--status", "all"}, nil, &out, &errBuf); err != nil {
+	if err := cli.Run([]string{"learnings", "list", "--project", "krakozhia", "--include-general", "--languages", "go,rust", "--include-agnostic", "--category", "discussion", "--status", "all"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("learnings list: %v", err)
 	}
 	if !strings.Contains(out.String(), "[general/discussion] prefer-proven-answers") || !strings.Contains(out.String(), "Verify claims before answering.") ||
 		!strings.Contains(st.lastLearningQuery, "status=all") || !strings.Contains(st.lastLearningQuery, "category=discussion") ||
-		!strings.Contains(st.lastLearningQuery, "project=krakozhia") || !strings.Contains(st.lastLearningQuery, "include_general=true") {
+		!strings.Contains(st.lastLearningQuery, "project=krakozhia") || !strings.Contains(st.lastLearningQuery, "include_general=true") ||
+		!strings.Contains(st.lastLearningQuery, "languages=go%2Crust") || !strings.Contains(st.lastLearningQuery, "include_agnostic=true") {
 		t.Fatalf("learnings list out=%q query=%q", out.String(), st.lastLearningQuery)
 	}
 	if err := cli.Run([]string{
@@ -842,6 +867,7 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 		"learnings", "save",
 		"--id", "discuss-proposals",
 		"--project", "krakozhia",
+		"--languages", "Golang, c",
 		"--category", "discussion",
 		"--title", "Discuss proposals",
 		"--content", "Present trade-offs before coding.",
@@ -849,7 +875,9 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("learnings save: %v", err)
 	}
-	if len(st.savedLearnings) != 1 || st.savedLearnings[0].ID != "discuss-proposals" || st.savedLearnings[0].Project != "krakozhia" || !strings.Contains(out.String(), "saved learning discuss-proposals (krakozhia,") {
+	if len(st.savedLearnings) != 1 || st.savedLearnings[0].ID != "discuss-proposals" || st.savedLearnings[0].Project != "krakozhia" ||
+		!slices.Equal(st.savedLearnings[0].Languages, []string{"c", "go"}) ||
+		!strings.Contains(out.String(), "saved learning discuss-proposals (krakozhia,") {
 		t.Fatalf("learnings save out=%q saved=%+v", out.String(), st.savedLearnings)
 	}
 
@@ -913,6 +941,26 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	}
 	if err := cli.Run([]string{"learnings", "project", "discuss-proposals"}, nil, &out, &errBuf); err == nil {
 		t.Fatalf("expected usage error when project arg is missing")
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{"learnings", "languages", "discuss-proposals", "Golang,rs"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings languages: %v", err)
+	}
+	if len(st.languageUpdates) != 1 || !slices.Equal(st.languageUpdates[0].Languages, []string{"go", "rust"}) ||
+		!strings.Contains(out.String(), "updated learning discuss-proposals (languages=go,rust)") {
+		t.Fatalf("learnings languages out=%q updates=%+v", out.String(), st.languageUpdates)
+	}
+	out.Reset()
+	if err := cli.Run([]string{"learnings", "languages", "discuss-proposals", "none"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings languages none: %v", err)
+	}
+	if len(st.languageUpdates) != 2 || len(st.languageUpdates[1].Languages) != 0 ||
+		!strings.Contains(out.String(), "updated learning discuss-proposals (languages=none)") {
+		t.Fatalf("learnings languages none out=%q updates=%+v", out.String(), st.languageUpdates)
+	}
+	if err := cli.Run([]string{"learnings", "languages", "discuss-proposals"}, nil, &out, &errBuf); err == nil {
+		t.Fatalf("expected usage error when languages arg is missing")
 	}
 
 	out.Reset()

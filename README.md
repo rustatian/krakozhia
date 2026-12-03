@@ -71,7 +71,7 @@ Install the Claude Code plugin from this repository to enable automatic `recall`
 | `krakozhia list [--project P] [--type T] [-k N]` | List stored documents |
 | `krakozhia brief <project>` | Print the synthesized Markdown brief for a project |
 | `krakozhia instructions <push\|pull\|get> [options]` | Upload, pull to `~/.gemini/AGENTS.md`, or print versioned global instructions |
-| `krakozhia learnings <list\|save\|approve\|reject\|project\|delete> [options]` | List, save, approve, reject, assign to a project, or delete collaboration learnings |
+| `krakozhia learnings <list\|save\|approve\|reject\|project\|languages\|hook\|delete> [options]` | List, save, approve, reject, assign project or languages, inject SessionStart learnings, or delete collaboration learnings |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
 | `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--dry-run]` | Redact and ingest finished chat transcripts for async GPU distillation |
@@ -115,7 +115,7 @@ claude mcp add --transport http --scope user krakozhia https://kb.example.com/mc
 </details>
 
 <details>
-<summary><strong>Antigravity / Gemini (<code>mcp_config.json</code>)</strong></summary>
+<summary><strong>Antigravity / Gemini (<code>mcp_config.json</code> and <code>hooks.json</code>)</strong></summary>
 
 ```json
 {
@@ -126,6 +126,22 @@ claude mcp add --transport http --scope user krakozhia https://kb.example.com/mc
         "Authorization": "Bearer ${KRAKOZHIA_API_TOKEN}"
       }
     }
+  }
+}
+```
+
+Add to `~/.gemini/config/hooks.json` to inject active project, general, and detected language learnings at session start:
+
+```json
+{
+  "krakozhia-learnings": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "krakozhia learnings hook --format antigravity",
+        "timeout": 4
+      }
+    ]
   }
 }
 ```
