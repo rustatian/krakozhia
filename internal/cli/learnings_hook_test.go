@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	json "encoding/json/v2"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -107,9 +108,9 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 func TestLearningsHookCommand(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Chdir(t.TempDir())
 
-	var lastQuery string
-	learningsResp := []store.Learning{
+	defaultLearnings := []store.Learning{
 		{
 			ID:        "go-named-structs",
 			Category:  "engineering",
@@ -135,6 +136,10 @@ func TestLearningsHookCommand(t *testing.T) {
 		},
 	}
 
+	var (
+		lastQuery string
+		respRows  []store.Learning
+	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/learnings" {
 			w.WriteHeader(http.StatusNotFound)
@@ -142,7 +147,7 @@ func TestLearningsHookCommand(t *testing.T) {
 		}
 		lastQuery = r.URL.RawQuery
 		w.Header().Set("Content-Type", "application/json")
-		raw, _ := json.Marshal(map[string]any{"learnings": learningsResp})
+		raw, _ := json.Marshal(map[string]any{"learnings": respRows})
 		_, _ = w.Write(raw)
 	}))
 	defer ts.Close()
@@ -151,8 +156,11 @@ func TestLearningsHookCommand(t *testing.T) {
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatalf("mkdir config: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(`{"url":"`+ts.URL+`","token":"secret-token"}`), 0o600); err != nil {
-		t.Fatalf("write config: %v", err)
+	writeConfig := func(t *testing.T, baseURL string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(`{"url":"`+baseURL+`","token":"secret-token"}`), 0o600); err != nil {
+			t.Fatalf("write config: %v", err)
+		}
 	}
 
 	goRepo := filepath.Join(home, "projects", "krakozhia")
@@ -163,6 +171,14 @@ func TestLearningsHookCommand(t *testing.T) {
 		t.Fatalf("write go.mod: %v", err)
 	}
 
+	rustRepo := filepath.Join(home, "projects", "rapira")
+	if err := os.MkdirAll(rustRepo, 0o755); err != nil {
+		t.Fatalf("mkdir rustRepo: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rustRepo, "Cargo.toml"), []byte("[package]\n"), 0o600); err != nil {
+		t.Fatalf("write Cargo.toml: %v", err)
+	}
+
 	docsRepo := filepath.Join(home, "projects", "notes-only")
 	if err := os.MkdirAll(docsRepo, 0o755); err != nil {
 		t.Fatalf("mkdir docsRepo: %v", err)
@@ -171,101 +187,174 @@ func TestLearningsHookCommand(t *testing.T) {
 		t.Fatalf("write README: %v", err)
 	}
 
-	t.Run("antigravity SessionStart injects systemMessage and passes detected languages", func(t *testing.T) {
-		lastQuery = ""
-		stdin := strings.NewReader(`{"hookEventName":"SessionStart","cwd":` + mustJSONQuote(t, goRepo) + `,"workspacePaths":[` + mustJSONQuote(t, goRepo) + `]}`)
-		var out, errBuf bytes.Buffer
-		if err := cli.Run([]string{"learnings", "hook"}, stdin, &out, &errBuf); err != nil {
-			t.Fatalf("learnings hook (antigravity): %v", err)
-		}
-		if !strings.Contains(lastQuery, "project=krakozhia") ||
-			!strings.Contains(lastQuery, "include_general=true") ||
-			!strings.Contains(lastQuery, "languages=go") ||
-			!strings.Contains(lastQuery, "include_agnostic=true") {
-			t.Fatalf("unexpected query: %q", lastQuery)
-		}
-		var payload struct {
-			InjectSteps []struct {
-				SystemMessage *struct {
-					SystemMessage string `json:"systemMessage"`
-				} `json:"systemMessage"`
-			} `json:"injectSteps"`
-		}
-		if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
-			t.Fatalf("unmarshal antigravity output %q: %v", out.String(), err)
-		}
-		if len(payload.InjectSteps) != 1 || payload.InjectSteps[0].SystemMessage == nil {
-			t.Fatalf("unexpected injectSteps: %+v", payload)
-		}
-		msg := payload.InjectSteps[0].SystemMessage.SystemMessage
-		for _, want := range []string{"go-named-structs", "krakozhia-bump-image", "use-fish-shell", "krakozhia", "go"} {
-			if !strings.Contains(msg, want) {
-				t.Fatalf("systemMessage missing %q:\n%s", want, msg)
+	transcript := filepath.Join(t.TempDir(), "session.jsonl")
+	if err := os.WriteFile(transcript, []byte(`{"cwd":`+mustJSONQuote(t, rustRepo)+`}`+"\n"), 0o600); err != nil {
+		t.Fatalf("write transcript: %v", err)
+	}
+
+	cases := []struct {
+		name            string
+		args            []string
+		stdin           string
+		nilStdin        bool
+		serverURL       string
+		rows            []store.Learning
+		wantErr         bool
+		wantQueryParts  []string
+		wantExactOut    string
+		wantAntigravity bool
+		wantMsgContains []string
+		wantOutContains []string
+	}{
+		{
+			name:            "antigravity SessionStart injects systemMessage and passes detected languages",
+			args:            []string{"learnings", "hook"},
+			stdin:           `{"hookEventName":"SessionStart","cwd":` + mustJSONQuote(t, goRepo) + `,"workspacePaths":[` + mustJSONQuote(t, goRepo) + `]}`,
+			serverURL:       ts.URL,
+			rows:            defaultLearnings,
+			wantQueryParts:  []string{"project=krakozhia", "include_general=true", "languages=go", "include_agnostic=true"},
+			wantAntigravity: true,
+			wantMsgContains: []string{"go-named-structs", "krakozhia-bump-image", "use-fish-shell", "krakozhia", "go"},
+		},
+		{
+			name:            "claude SessionStart outputs plain markdown and uses languages=none when no languages detected",
+			args:            []string{"learnings", "hook"},
+			stdin:           `{"session_id":"s1","cwd":` + mustJSONQuote(t, docsRepo) + `}`,
+			serverURL:       ts.URL,
+			rows:            defaultLearnings,
+			wantQueryParts:  []string{"project=notes-only", "languages=none"},
+			wantOutContains: []string{"use-fish-shell", "notes-only"},
+		},
+		{
+			name:            "claude SessionStart resolves cwd from transcript_path when cwd is omitted",
+			args:            []string{"learnings", "hook"},
+			stdin:           `{"session_id":"s2","transcript_path":` + mustJSONQuote(t, transcript) + `}`,
+			serverURL:       ts.URL,
+			rows:            defaultLearnings,
+			wantQueryParts:  []string{"project=rapira", "languages=rust", "include_agnostic=true"},
+			wantOutContains: []string{"rapira"},
+		},
+		{
+			name:            "home directory maps to project=general and languages=none",
+			args:            []string{"learnings", "hook", "--format", "claude", "--dir", home},
+			nilStdin:        true,
+			serverURL:       ts.URL,
+			rows:            defaultLearnings,
+			wantQueryParts:  []string{"project=general", "languages=none"},
+			wantOutContains: []string{"use-fish-shell"},
+		},
+		{
+			name:            "dir override with explicit format works without reading stdin",
+			args:            []string{"learnings", "hook", "--format", "text", "--dir", goRepo},
+			nilStdin:        true,
+			serverURL:       ts.URL,
+			rows:            defaultLearnings,
+			wantQueryParts:  []string{"project=krakozhia", "languages=go"},
+			wantOutContains: []string{"go-named-structs"},
+		},
+		{
+			name:           "antigravity hook returns empty json object when server returns no learnings",
+			args:           []string{"learnings", "hook", "--format", "antigravity", "--dir", goRepo},
+			nilStdin:       true,
+			serverURL:      ts.URL,
+			rows:           []store.Learning{},
+			wantQueryParts: []string{"project=krakozhia", "languages=go"},
+			wantExactOut:   "{}",
+		},
+		{
+			name:         "antigravity hook fails open with empty json object when server is unreachable",
+			args:         []string{"learnings", "hook", "--format", "antigravity"},
+			stdin:        `{"hookEventName":"SessionStart","cwd":` + mustJSONQuote(t, goRepo) + `}`,
+			serverURL:    "http://127.0.0.1:1",
+			wantExactOut: "{}",
+		},
+		{
+			name:         "claude hook fails open with empty stdout when server is unreachable",
+			args:         []string{"learnings", "hook", "--format", "claude"},
+			stdin:        `{"session_id":"s3","cwd":` + mustJSONQuote(t, goRepo) + `}`,
+			serverURL:    "http://127.0.0.1:1",
+			wantExactOut: "",
+		},
+		{
+			name:      "text format returns error when server is unreachable",
+			args:      []string{"learnings", "hook", "--format", "text", "--dir", goRepo},
+			nilStdin:  true,
+			serverURL: "http://127.0.0.1:1",
+			wantErr:   true,
+		},
+		{
+			name:      "invalid format flag returns error",
+			args:      []string{"learnings", "hook", "--format", "unknown"},
+			stdin:     `{}`,
+			serverURL: ts.URL,
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lastQuery = ""
+			respRows = tc.rows
+			writeConfig(t, tc.serverURL)
+
+			var stdin io.Reader
+			if !tc.nilStdin {
+				stdin = strings.NewReader(tc.stdin)
 			}
-		}
-	})
-
-	t.Run("claude SessionStart outputs plain markdown and uses languages=none when no languages detected", func(t *testing.T) {
-		lastQuery = ""
-		stdin := strings.NewReader(`{"session_id":"s1","cwd":` + mustJSONQuote(t, docsRepo) + `}`)
-		var out, errBuf bytes.Buffer
-		if err := cli.Run([]string{"learnings", "hook"}, stdin, &out, &errBuf); err != nil {
-			t.Fatalf("learnings hook (claude): %v", err)
-		}
-		if !strings.Contains(lastQuery, "project=notes-only") || !strings.Contains(lastQuery, "languages=none") {
-			t.Fatalf("unexpected query for language-less repo: %q", lastQuery)
-		}
-		if strings.HasPrefix(strings.TrimSpace(out.String()), "{") {
-			t.Fatalf("claude output should be plain markdown, got %q", out.String())
-		}
-		if !strings.Contains(out.String(), "use-fish-shell") {
-			t.Fatalf("claude output missing expected learning:\n%s", out.String())
-		}
-	})
-
-	t.Run("claude SessionStart resolves cwd from transcript_path when cwd is omitted", func(t *testing.T) {
-		lastQuery = ""
-		rustRepo := filepath.Join(home, "projects", "rapira")
-		if err := os.MkdirAll(rustRepo, 0o755); err != nil {
-			t.Fatalf("mkdir rustRepo: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(rustRepo, "Cargo.toml"), []byte("[package]\n"), 0o600); err != nil {
-			t.Fatalf("write Cargo.toml: %v", err)
-		}
-		transcript := filepath.Join(t.TempDir(), "session.jsonl")
-		if err := os.WriteFile(transcript, []byte(`{"cwd":`+mustJSONQuote(t, rustRepo)+`}`+"\n"), 0o600); err != nil {
-			t.Fatalf("write transcript: %v", err)
-		}
-		stdin := strings.NewReader(`{"session_id":"s2","transcript_path":` + mustJSONQuote(t, transcript) + `}`)
-		var out, errBuf bytes.Buffer
-		if err := cli.Run([]string{"learnings", "hook"}, stdin, &out, &errBuf); err != nil {
-			t.Fatalf("learnings hook (transcript cwd): %v", err)
-		}
-		if !strings.Contains(lastQuery, "project=rapira") || !strings.Contains(lastQuery, "languages=rust") {
-			t.Fatalf("unexpected query from transcript_path: %q", lastQuery)
-		}
-	})
-
-	t.Run("antigravity hook fails open with empty json object when server is unreachable", func(t *testing.T) {
-		if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(`{"url":"http://127.0.0.1:1","token":"secret-token"}`), 0o600); err != nil {
-			t.Fatalf("write unreachable config: %v", err)
-		}
-		stdin := strings.NewReader(`{"hookEventName":"SessionStart","cwd":` + mustJSONQuote(t, goRepo) + `}`)
-		var out, errBuf bytes.Buffer
-		if err := cli.Run([]string{"learnings", "hook", "--format", "antigravity"}, stdin, &out, &errBuf); err != nil {
-			t.Fatalf("expected fail-open exit nil, got %v", err)
-		}
-		if strings.TrimSpace(out.String()) != "{}" {
-			t.Fatalf("fail-open output = %q, want {}", out.String())
-		}
-	})
-
-	t.Run("invalid format flag returns error", func(t *testing.T) {
-		var out, errBuf bytes.Buffer
-		if err := cli.Run([]string{"learnings", "hook", "--format", "unknown"}, strings.NewReader(`{}`), &out, &errBuf); err == nil {
-			t.Fatalf("expected error for invalid --format")
-		}
-	})
+			var out, errBuf bytes.Buffer
+			err := cli.Run(tc.args, stdin, &out, &errBuf)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil (out=%q)", out.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			for _, part := range tc.wantQueryParts {
+				if !strings.Contains(lastQuery, part) {
+					t.Fatalf("query %q missing %q", lastQuery, part)
+				}
+			}
+			if tc.wantAntigravity {
+				var payload struct {
+					InjectSteps []struct {
+						SystemMessage *struct {
+							SystemMessage string `json:"systemMessage"`
+						} `json:"systemMessage"`
+					} `json:"injectSteps"`
+				}
+				if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+					t.Fatalf("unmarshal antigravity output %q: %v", out.String(), err)
+				}
+				if len(payload.InjectSteps) != 1 || payload.InjectSteps[0].SystemMessage == nil {
+					t.Fatalf("unexpected injectSteps: %+v", payload)
+				}
+				msg := payload.InjectSteps[0].SystemMessage.SystemMessage
+				for _, want := range tc.wantMsgContains {
+					if !strings.Contains(msg, want) {
+						t.Fatalf("systemMessage missing %q:\n%s", want, msg)
+					}
+				}
+				return
+			}
+			if len(tc.wantOutContains) > 0 {
+				if strings.HasPrefix(strings.TrimSpace(out.String()), "{") {
+					t.Fatalf("plain output should not be json, got %q", out.String())
+				}
+				for _, want := range tc.wantOutContains {
+					if !strings.Contains(out.String(), want) {
+						t.Fatalf("output missing %q:\n%s", want, out.String())
+					}
+				}
+				return
+			}
+			if got := strings.TrimSpace(out.String()); got != tc.wantExactOut {
+				t.Fatalf("output = %q, want %q", got, tc.wantExactOut)
+			}
+		})
+	}
 }
 
 func mustJSONQuote(t *testing.T, s string) string {

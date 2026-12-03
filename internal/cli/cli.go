@@ -818,11 +818,9 @@ func runLearnings(args []string, stdin io.Reader, stdout io.Writer) error {
 		if len(args) != 3 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
 			return errors.New("usage: krakozhia learnings languages <id> <lang1,lang2|none>")
 		}
-		var (
-			langs []string
-			err   error
-		)
+		langs := []string{}
 		if !strings.EqualFold(strings.TrimSpace(args[2]), "none") {
+			var err error
 			langs, err = store.ParseLearningLanguages(args[2])
 			if err != nil {
 				return err

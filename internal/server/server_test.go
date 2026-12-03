@@ -634,6 +634,10 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	if code != http.StatusOK || strings.Contains(string(body), "candidate-rule") {
 		t.Fatalf("GET language-scoped learnings (rust) unexpectedly matched = %d (%s)", code, body)
 	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=all&languages=go&include_agnostic=true", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), "candidate-rule") || !strings.Contains(string(body), "prefer-proven-answers") {
+		t.Fatalf("GET language-scoped learnings with include_agnostic = %d (%s)", code, body)
+	}
 	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=rejected&languages=none", nil)
 	if code != http.StatusOK || strings.Contains(string(body), "candidate-rule") {
 		t.Fatalf("GET language-agnostic learnings unexpectedly matched = %d (%s)", code, body)

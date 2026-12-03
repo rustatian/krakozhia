@@ -752,6 +752,15 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 				Status:    "active",
 				UpdatedAt: now,
 			},
+			{
+				ID:        "go-named-structs",
+				Languages: []string{"go"},
+				Category:  "engineering",
+				Title:     "Return named structs",
+				Content:   "Avoid opaque callbacks.",
+				Status:    "active",
+				UpdatedAt: now,
+			},
 		},
 	}
 	srv := newTestAPIServer(t, "secret-tok", st)
@@ -848,7 +857,7 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	if err := cli.Run([]string{"learnings", "list", "--project", "krakozhia", "--include-general", "--languages", "go,rust", "--include-agnostic", "--category", "discussion", "--status", "all"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("learnings list: %v", err)
 	}
-	if !strings.Contains(out.String(), "[general/discussion] prefer-proven-answers") || !strings.Contains(out.String(), "Verify claims before answering.") ||
+	if !strings.Contains(out.String(), "[general/discussion] prefer-proven-answers") || !strings.Contains(out.String(), "[general/engineering langs=go] go-named-structs") || !strings.Contains(out.String(), "Verify claims before answering.") ||
 		!strings.Contains(st.lastLearningQuery, "status=all") || !strings.Contains(st.lastLearningQuery, "category=discussion") ||
 		!strings.Contains(st.lastLearningQuery, "project=krakozhia") || !strings.Contains(st.lastLearningQuery, "include_general=true") ||
 		!strings.Contains(st.lastLearningQuery, "languages=go%2Crust") || !strings.Contains(st.lastLearningQuery, "include_agnostic=true") {

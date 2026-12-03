@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"slices"
 	"strings"
@@ -152,21 +153,7 @@ func NormalizeLearningLanguages(raw []string) ([]string, error) {
 	if len(raw) == 0 {
 		return []string{}, nil
 	}
-	seen := make(map[string]struct{}, len(raw))
-	for _, item := range raw {
-		if strings.TrimSpace(item) == "" {
-			continue
-		}
-		lang, err := NormalizeLearningLanguage(item)
-		if err != nil {
-			return nil, err
-		}
-		seen[lang] = struct{}{}
-	}
-	if len(seen) == 0 {
-		return []string{}, nil
-	}
-	return slices.Sorted(maps.Keys(seen)), nil
+	return normalizeLearningLanguageSeq(slices.Values(raw))
 }
 
 // ParseLearningLanguages parses a comma-separated list of language tokens.
@@ -174,12 +161,16 @@ func ParseLearningLanguages(raw string) ([]string, error) {
 	if strings.TrimSpace(raw) == "" {
 		return []string{}, nil
 	}
+	return normalizeLearningLanguageSeq(strings.SplitSeq(raw, ","))
+}
+
+func normalizeLearningLanguageSeq(seq iter.Seq[string]) ([]string, error) {
 	seen := make(map[string]struct{})
-	for part := range strings.SplitSeq(raw, ",") {
-		if strings.TrimSpace(part) == "" {
+	for item := range seq {
+		if strings.TrimSpace(item) == "" {
 			continue
 		}
-		lang, err := NormalizeLearningLanguage(part)
+		lang, err := NormalizeLearningLanguage(item)
 		if err != nil {
 			return nil, err
 		}

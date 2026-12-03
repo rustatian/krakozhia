@@ -218,7 +218,7 @@ func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 
 	var in sessionHookInput
-	if stdin != nil {
+	if stdin != nil && (strings.TrimSpace(*dirFlag) == "" || format == "auto") {
 		if raw, err := io.ReadAll(io.LimitReader(stdin, 1<<20)); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
 			_ = json.Unmarshal(raw, &in)
 		}
