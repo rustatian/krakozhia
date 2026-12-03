@@ -39,7 +39,7 @@ Skip raw tool noise, retries, and filler. Preserve exact file names, commands, h
 
 	learningExtractSystemPrompt = `You extract durable user collaboration learnings from a developer and AI coding conversation and output one raw JSON object with no extra commentary.
 Output format:
-{"learnings": [{"id": "<slug>", "scope": "general|project", "category": "<category>", "trigger": "<trigger>", "applies_to": "<applies_to>", "title": "<title>", "content": "<rule>", "user_quote": "<exact verbatim substring from a User turn>"}]}
+{"learnings": [{"id": "<slug>", "scope": "general|project", "languages": ["<lang>"], "category": "<category>", "trigger": "<trigger>", "applies_to": "<applies_to>", "title": "<title>", "content": "<rule>", "user_quote": "<exact verbatim substring from a User turn>"}]}
 Rules:
 - Most coding sessions contain NO new collaboration learnings. Return {"learnings": []} when none apply.
 - Extract ONLY from "User:" turns. Never extract from "Assistant:" turns, tool outputs, status updates, or automated prompts.
@@ -50,6 +50,7 @@ Rules:
 - "user_quote": copy one exact contiguous verbatim substring directly from a "User:" turn that proves the rule. Do not paraphrase, translate, or insert ellipses.
 - "id": concise lowercase hyphenated slug of 2 to 6 words (for example "prefer-small-prs").
 - "scope": "project" when the rule applies specifically to the current project, or "general" when it applies across all projects.
+- "languages": lowercase programming language slugs when the rule applies to specific languages (for example ["go"] or ["rust", "c"]), or [] when language-agnostic.
 - "category": one of "style", "discussion", "workflow", "engineering", "communication".
 - "title": short human-readable title (at most 10 words).
 - "content": 1 to 2 short active-voice sentences stating the preference and how to apply it.
@@ -113,8 +114,12 @@ func buildLearningExtractPrompt(cs store.ChatSession) string {
 func buildLearningVerifyPrompt(cand ExtractedLearning, project string, neighbors []store.SimilarLearning, globalMatches []matchedGlobalRule) string {
 	scope := cmp.Or(project, "general")
 	var b strings.Builder
-	fmt.Fprintf(&b, "## Candidate Learning\n- id: %s\n- scope: %s\n- category: %s\n- title: %s\n- content: %s\n- user_quote: %s\n",
-		cand.ID, scope, cand.Category, cand.Title, cand.Content, cand.UserQuote)
+	fmt.Fprintf(&b, "## Candidate Learning\n- id: %s\n- scope: %s\n", cand.ID, scope)
+	if len(cand.Languages) > 0 {
+		fmt.Fprintf(&b, "- languages: %s\n", strings.Join(cand.Languages, ", "))
+	}
+	fmt.Fprintf(&b, "- category: %s\n- title: %s\n- content: %s\n- user_quote: %s\n",
+		cand.Category, cand.Title, cand.Content, cand.UserQuote)
 
 	b.WriteString("\n## Closest Existing Learnings\n")
 	if len(neighbors) == 0 {
@@ -122,8 +127,12 @@ func buildLearningVerifyPrompt(cand ExtractedLearning, project string, neighbors
 	} else {
 		for _, n := range neighbors {
 			nScope := cmp.Or(n.Project, "general")
-			fmt.Fprintf(&b, "- %s [status=%s, scope=%s, dist=%.3f]: %s - %s\n",
-				n.ID, n.Status, nScope, n.Distance, strings.TrimSpace(n.Title), truncateRunes(strings.TrimSpace(n.Content), 280))
+			langMeta := ""
+			if len(n.Languages) > 0 {
+				langMeta = ", langs=" + strings.Join(n.Languages, ",")
+			}
+			fmt.Fprintf(&b, "- %s [status=%s, scope=%s%s, dist=%.3f]: %s - %s\n",
+				n.ID, n.Status, nScope, langMeta, n.Distance, strings.TrimSpace(n.Title), truncateRunes(strings.TrimSpace(n.Content), 280))
 		}
 	}
 
