@@ -5,17 +5,23 @@
 
 Self-hosted knowledge base for coding agents, backed by PostgreSQL (`pgvector`) and local GPU inference (`llama-server`).
 
-`krakozhia` stores versioned Markdown documents, Claude Code memory notes, distilled chat sessions (with original timestamps preserved), GitHub issues and roadmaps, project briefs, and structured benchmarks. Hybrid retrieval combines exact cosine similarity and bilingual (`english` + `simple`) full-text search with reciprocal rank fusion (`k=60`), whole-day recency decay, and supersede penalties. Background GPU workers run on `llama-server` (`qwen3-embedding-0.6b`, `gemma-4-12b-it` with JSON grammar enforcement, and `bge-reranker-v2-m3`) and expose live queue status at `/jobs`.
+`krakozhia` stores versioned Markdown specs and decisions, distilled multi-agent chats, memory notes, GitHub roadmaps, benchmarks, and language-scoped engineering learnings.
 
-```mermaid
-flowchart LR
-    agents["AI Clients (MCP)"] --> srv["krakozhia serve"]
-    cli["krakozhia CLI and Hooks"] --> srv
-    browser["Web UI"] --> srv
-    srv --> pg["PostgreSQL + pgvector"]
-    srv --> gpu["llama-server (Embed, Chat, Rerank)"]
-    srv --> gh["GitHub GraphQL"]
-```
+## Architecture
+
+![Krakozhia system architecture](docs/diagrams/architecture.svg)
+
+## How Decisions and Learnings Work
+
+Project documents link and supersede older specs, while collaboration and language learnings pass five automated gates before reaching `SessionStart` hooks and MCP tools.
+
+![How decisions and learnings are made, verified, and delivered](docs/diagrams/decision-lifecycle.svg)
+
+## How Ranking Weights Work
+
+Hybrid retrieval multiplies reciprocal rank fusion (`k=60`) by whole-day recency decay (`[0.70, 1.00]`) and a `0.65x` supersede penalty so newer decisions rank above older replaced ones.
+
+![Hybrid ranking weights for newer vs older and superseded decisions](docs/diagrams/ranking-weights.svg)
 
 ## Interfaces
 
@@ -23,7 +29,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
-| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings` | Same-origin (`POST`) | HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks), live jobs, global instructions, and learnings (approve, reject, and assign learnings to projects or general) |
+| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings` | Same-origin (`POST`) | HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks), live jobs, global instructions, and learnings (approve, reject, and assign project or programming languages) |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 
 ## Quick Start

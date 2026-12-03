@@ -1,0 +1,190 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 518" width="1080" height="518" role="img" aria-labelledby="life-title life-desc">
+  <title id="life-title">How Decisions and Learnings Are Made in Krakozhia</title>
+  <desc id="life-desc">Two-track lifecycle diagram: Track A shows how saved specs and distilled chats create possible_supersedes links and newest-first project briefs; Track B shows the 5-gate learning extraction, vector fast-path deduplication, Stage 2 LLM verifier judge, review curation, and automatic SessionStart language-scoped injection.</desc>
+  <defs>
+    <style>
+      .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
+      .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; }
+      .title { font-size: 17px; font-weight: 700; fill: #141918; }
+      .subtitle { font-size: 12px; fill: #4a5552; }
+      .track-lbl { font-size: 10.5px; font-weight: 700; letter-spacing: 0.07em; }
+      .card-title { font-size: 12px; font-weight: 700; }
+      .body { font-size: 10.8px; fill: #141918; }
+      .muted { font-size: 10.2px; fill: #4a5552; }
+      .code { font-size: 10px; fill: #141918; }
+      .pill { font-size: 10px; font-weight: 700; }
+    </style>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4a5552"/>
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#a83c24"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1b6e42"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="4" y="4" width="1072" height="510" rx="14" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="sans title">How Decisions and Learnings Are Made, Verified, and Delivered</text>
+  <text x="28" y="53" class="sans subtitle">Project decisions link and supersede older specs; collaboration and language learnings pass five automated gates before reaching agents.</text>
+  <line x1="28" y1="66" x2="1052" y2="66" stroke="#d5dcd7" stroke-width="1"/>
+
+  <!-- ================= TRACK A: PROJECT DECISIONS ================= -->
+  <rect x="28" y="78" width="234" height="20" rx="10" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="1"/>
+  <text x="145" y="91.5" text-anchor="middle" class="sans track-lbl" fill="#1c559c">TRACK A: PROJECT DECISIONS &amp; SPECS</text>
+
+  <!-- A1 -->
+  <rect x="28" y="106" width="232" height="92" rx="9" fill="#ffffff" stroke="#8fc4be" stroke-width="1.5"/>
+  <path d="M 28 115 Q 28 106 37 106 L 251 106 Q 260 106 260 115 L 260 130 L 28 130 Z" fill="#e4f1ef"/>
+  <text x="40" y="122" class="sans card-title" fill="#185c56">1. Save or Distill</text>
+  <text x="40" y="149" class="mono code">save_document (spec/decision)</text>
+  <text x="40" y="166" class="mono code">distill_chat (Markdown)</text>
+  <text x="40" y="185" class="sans muted">Secret scan + heading chunks</text>
+
+  <!-- Arrow A1 -> A2 -->
+  <line x1="260" y1="152" x2="288" y2="152" stroke="#4a5552" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+
+  <!-- A2 -->
+  <rect x="292" y="106" width="232" height="92" rx="9" fill="#ffffff" stroke="#ddb775" stroke-width="1.6"/>
+  <path d="M 292 115 Q 292 106 301 106 L 515 106 Q 524 106 524 115 L 524 130 L 292 130 Z" fill="#fcf3e3"/>
+  <text x="304" y="122" class="sans card-title" fill="#8f5a0d">2. enrich_doc (Gemma 4)</text>
+  <text x="304" y="149" class="sans body">Compares against &lt;=12 peer docs</text>
+  <text x="304" y="166" class="sans body">Writes summary + &lt;=8 tags</text>
+  <text x="304" y="185" class="mono code" fill="#a83c24">Detects possible_supersedes</text>
+
+  <!-- Arrow A2 -> A3 -->
+  <line x1="524" y1="152" x2="552" y2="152" stroke="#4a5552" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+
+  <!-- A3 -->
+  <rect x="556" y="106" width="232" height="92" rx="9" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
+  <path d="M 556 115 Q 556 106 565 106 L 779 106 Q 788 106 788 115 L 788 130 L 556 130 Z" fill="#e7f0fb"/>
+  <text x="568" y="122" class="sans card-title" fill="#1c559c">3. Supersede Graph &amp; Index</text>
+  <text x="568" y="149" class="mono code">record_links (new -&gt; old doc)</text>
+  <text x="568" y="166" class="sans body">Contextual prefix + qwen3 vec</text>
+  <text x="568" y="185" class="sans muted">Old doc penalized 0.65x in search</text>
+
+  <!-- Arrow A3 -> A4 -->
+  <line x1="788" y1="152" x2="816" y2="152" stroke="#4a5552" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+
+  <!-- A4 -->
+  <rect x="820" y="106" width="232" height="92" rx="9" fill="#ffffff" stroke="#96c7b1" stroke-width="1.6"/>
+  <path d="M 820 115 Q 820 106 829 106 L 1043 106 Q 1052 106 1052 115 L 1052 130 L 820 130 Z" fill="#e7f5ed"/>
+  <text x="832" y="122" class="sans card-title" fill="#1b6e42">4. Briefs &amp; Active Truth</text>
+  <text x="832" y="149" class="mono code">refresh_brief: newest-first</text>
+  <text x="832" y="166" class="mono code">search hits include superseded_by</text>
+  <text x="832" y="185" class="sans muted">Agents see current decision first</text>
+
+  <!-- Track Divider -->
+  <line x1="28" y1="214" x2="1052" y2="214" stroke="#d5dcd7" stroke-width="1" stroke-dasharray="4 4"/>
+
+  <!-- ================= TRACK B: LEARNINGS 5-GATE PIPELINE ================= -->
+  <rect x="28" y="226" width="318" height="20" rx="10" fill="#e4f1ef" stroke="#8fc4be" stroke-width="1"/>
+  <text x="187" y="239.5" text-anchor="middle" class="sans track-lbl" fill="#185c56">TRACK B: COLLABORATION &amp; LANGUAGE LEARNINGS</text>
+
+  <!-- Gate 1 (x=28..214) -->
+  <rect x="28" y="256" width="186" height="114" rx="9" fill="#ffffff" stroke="#b8c3bc" stroke-width="1.5"/>
+  <path d="M 28 265 Q 28 256 37 256 L 205 256 Q 214 256 214 265 L 214 280 L 28 280 Z" fill="#edf0ec"/>
+  <text x="40" y="272" class="sans card-title" fill="#141918">1. Ingest &amp; Debounce</text>
+  <text x="40" y="299" class="sans body">Top-level chats only</text>
+  <text x="40" y="316" class="sans body">Skip subagents &amp; meta</text>
+  <text x="40" y="333" class="mono code">30m idle cooldown</text>
+  <text x="40" y="352" class="sans muted">Secret scan &amp; redaction</text>
+
+  <!-- Arrow G1 -> G2 -->
+  <line x1="214" y1="313" x2="234" y2="313" stroke="#4a5552" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+
+  <!-- Gate 2 (x=238..424) -->
+  <rect x="238" y="256" width="186" height="114" rx="9" fill="#ffffff" stroke="#185c56" stroke-width="1.75"/>
+  <path d="M 238 265 Q 238 256 247 256 L 415 256 Q 424 256 424 265 L 424 280 L 238 280 Z" fill="#e4f1ef"/>
+  <text x="250" y="272" class="sans card-title" fill="#185c56">2. Stage 1 Extract</text>
+  <text x="250" y="299" class="mono code">gemma-4-12b-it JSON</text>
+  <text x="250" y="316" class="sans body">&lt;=3 candidates / chat</text>
+  <text x="250" y="333" class="mono code">scope + languages[]</text>
+  <text x="250" y="352" class="sans muted">Go: verbatim user quote</text>
+
+  <!-- Arrow G2 -> G3 -->
+  <line x1="424" y1="313" x2="444" y2="313" stroke="#4a5552" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+
+  <!-- Gate 3 (x=448..634) -->
+  <rect x="448" y="256" width="186" height="114" rx="9" fill="#ffffff" stroke="#185c56" stroke-width="1.75"/>
+  <path d="M 448 265 Q 448 256 457 256 L 625 256 Q 634 256 634 265 L 634 280 L 448 280 Z" fill="#e4f1ef"/>
+  <text x="460" y="272" class="sans card-title" fill="#185c56">3. Vector Fast-Path</text>
+  <text x="460" y="299" class="mono code">qwen3 cosine vs DB</text>
+  <text x="460" y="316" class="mono code">exact ID or d &lt;= 0.14</text>
+  <text x="460" y="333" class="mono code">same-chat d &lt;= 0.24</text>
+  <text x="460" y="352" class="sans muted">0 LLM judge calls on hit</text>
+
+  <!-- Arrow G3 -> G4 -->
+  <line x1="634" y1="313" x2="654" y2="313" stroke="#4a5552" stroke-width="1.6" marker-end="url(#arr-slate)"/>
+
+  <!-- Gate 4 (x=658..844) -->
+  <rect x="658" y="256" width="186" height="114" rx="9" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.75"/>
+  <path d="M 658 265 Q 658 256 667 256 L 835 256 Q 844 256 844 265 L 844 280 L 658 280 Z" fill="#fcf3e3"/>
+  <text x="670" y="272" class="sans card-title" fill="#8f5a0d">4. Stage 2 Judge</text>
+  <text x="670" y="299" class="mono code">band 0.14 .. 0.42</text>
+  <text x="670" y="316" class="sans body">Top 5 learning neighbors</text>
+  <text x="670" y="333" class="mono code">+ top 3 GI (&lt;= 0.34)</text>
+  <text x="670" y="352" class="sans muted">gemma-4-12b-it verdict</text>
+
+  <!-- Arrow G4 -> G5 -->
+  <line x1="844" y1="313" x2="864" y2="313" stroke="#1b6e42" stroke-width="1.7" marker-end="url(#arr-green)"/>
+
+  <!-- Gate 5 (x=868..1054) -->
+  <rect x="868" y="256" width="184" height="114" rx="9" fill="#ffffff" stroke="#1b6e42" stroke-width="1.75"/>
+  <path d="M 868 265 Q 868 256 877 256 L 1043 256 Q 1052 256 1052 265 L 1052 280 L 868 280 Z" fill="#e7f5ed"/>
+  <text x="880" y="272" class="sans card-title" fill="#1b6e42">5. Curate &amp; Inject</text>
+  <text x="880" y="299" class="sans body">Web UI / CLI review</text>
+  <text x="880" y="316" class="sans body">Approve -&gt; active rule</text>
+  <text x="880" y="333" class="mono code">SessionStart + MCP</text>
+  <text x="880" y="352" class="sans muted">Matches project + langs</text>
+
+  <!-- ================= OUTCOME DROP-DOWN ROW (y=396..496) ================= -->
+  <!-- Drop under Gate 1 -->
+  <line x1="121" y1="370" x2="121" y2="394" stroke="#a83c24" stroke-width="1.4" marker-end="url(#arr-red)"/>
+  <rect x="28" y="398" width="186" height="58" rx="7" fill="#fbece8" stroke="#e4b7ac" stroke-width="1.2"/>
+  <text x="121" y="418" text-anchor="middle" class="sans pill" fill="#a83c24">SKIP NOISE</text>
+  <text x="121" y="435" text-anchor="middle" class="sans muted">Subagents, sidechains,</text>
+  <text x="121" y="449" text-anchor="middle" class="sans muted">sessions under 80 chars</text>
+
+  <!-- Drop under Gate 2 -->
+  <line x1="331" y1="370" x2="331" y2="394" stroke="#a83c24" stroke-width="1.4" marker-end="url(#arr-red)"/>
+  <rect x="238" y="398" width="186" height="58" rx="7" fill="#fbece8" stroke="#e4b7ac" stroke-width="1.2"/>
+  <text x="331" y="418" text-anchor="middle" class="sans pill" fill="#a83c24">DROP AT STAGE 1</text>
+  <text x="331" y="435" text-anchor="middle" class="sans muted">Tactical single-PR choices,</text>
+  <text x="331" y="449" text-anchor="middle" class="sans muted">unquoted or assistant text</text>
+
+  <!-- Outcomes under Gate 3 -->
+  <line x1="541" y1="370" x2="541" y2="394" stroke="#4a5552" stroke-width="1.4" marker-end="url(#arr-slate)"/>
+  <rect x="448" y="398" width="186" height="40" rx="7" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="1.2"/>
+  <text x="541" y="415" text-anchor="middle" class="sans pill" fill="#1c559c">MERGE -&gt; candidate</text>
+  <text x="541" y="430" text-anchor="middle" class="sans muted">Appends deduped evidence</text>
+
+  <rect x="448" y="446" width="186" height="46" rx="7" fill="#fbece8" stroke="#e4b7ac" stroke-width="1.2"/>
+  <text x="541" y="464" text-anchor="middle" class="sans pill" fill="#a83c24">DROP_COVERED / REJECTED</text>
+  <text x="541" y="480" text-anchor="middle" class="sans muted">Never overwrites curated rows</text>
+
+  <!-- Outcomes under Gate 4 -->
+  <line x1="751" y1="370" x2="751" y2="394" stroke="#4a5552" stroke-width="1.4" marker-end="url(#arr-slate)"/>
+  <rect x="658" y="398" width="186" height="27" rx="6" fill="#e7f5ed" stroke="#96c7b1" stroke-width="1.2"/>
+  <text x="751" y="415.5" text-anchor="middle" class="sans pill" fill="#1b6e42">KEEP -&gt; new candidate</text>
+
+  <rect x="658" y="431" width="186" height="27" rx="6" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="1.2"/>
+  <text x="751" y="448.5" text-anchor="middle" class="sans pill" fill="#1c559c">MERGE -&gt; candidate only</text>
+
+  <rect x="658" y="464" width="186" height="28" rx="6" fill="#fbece8" stroke="#e4b7ac" stroke-width="1.2"/>
+  <text x="751" y="482" text-anchor="middle" class="sans pill" fill="#a83c24">DROP tactical / covered / rej</text>
+
+  <!-- Outcomes under Gate 5 -->
+  <line x1="960" y1="370" x2="960" y2="394" stroke="#1b6e42" stroke-width="1.5" marker-end="url(#arr-green)"/>
+  <rect x="868" y="398" width="184" height="46" rx="7" fill="#e7f5ed" stroke="#96c7b1" stroke-width="1.3"/>
+  <text x="960" y="416" text-anchor="middle" class="sans pill" fill="#1b6e42">AUTO-LOAD AT STARTUP</text>
+  <text x="960" y="432" text-anchor="middle" class="sans muted">General, project &amp; repo langs</text>
+
+  <rect x="868" y="452" width="184" height="40" rx="7" fill="#fbece8" stroke="#e4b7ac" stroke-width="1.2"/>
+  <text x="960" y="469" text-anchor="middle" class="sans pill" fill="#a83c24">REJECT KEEPS VECTOR</text>
+  <text x="960" y="484" text-anchor="middle" class="sans muted">Suppresses repeat extraction</text>
+</svg>
