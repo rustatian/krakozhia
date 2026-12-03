@@ -267,23 +267,40 @@ func (c *Client) SaveGlobalInstructions(ctx context.Context, req server.SaveGlob
 	return out, err
 }
 
+// ListLearningsOptions filters GET /api/v1/learnings queries.
+type ListLearningsOptions struct {
+	Category        string
+	Status          string
+	Project         string
+	IncludeGeneral  bool
+	Languages       string
+	IncludeAgnostic bool
+	Limit           int
+}
+
 // ListLearnings calls GET /api/v1/learnings.
-func (c *Client) ListLearnings(ctx context.Context, category, status, project string, includeGeneral bool, limit int) ([]store.Learning, error) {
+func (c *Client) ListLearnings(ctx context.Context, opts ListLearningsOptions) ([]store.Learning, error) {
 	q := url.Values{}
-	if category != "" {
-		q.Set("category", category)
+	if opts.Category != "" {
+		q.Set("category", opts.Category)
 	}
-	if status != "" {
-		q.Set("status", status)
+	if opts.Status != "" {
+		q.Set("status", opts.Status)
 	}
-	if project != "" {
-		q.Set("project", project)
+	if opts.Project != "" {
+		q.Set("project", opts.Project)
 	}
-	if includeGeneral {
+	if opts.IncludeGeneral {
 		q.Set("include_general", "true")
 	}
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
+	if opts.Languages != "" {
+		q.Set("languages", opts.Languages)
+	}
+	if opts.IncludeAgnostic {
+		q.Set("include_agnostic", "true")
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
 	}
 	path := "/api/v1/learnings"
 	if encoded := q.Encode(); encoded != "" {
@@ -319,6 +336,16 @@ func (c *Client) UpdateLearningProject(ctx context.Context, id, project string) 
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/project", server.UpdateLearningProjectRequest{
 		ID:      id,
 		Project: project,
+	}, &out)
+	return out, err
+}
+
+// UpdateLearningLanguages calls POST /api/v1/learnings/languages.
+func (c *Client) UpdateLearningLanguages(ctx context.Context, id string, languages []string) (store.Learning, error) {
+	var out store.Learning
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/languages", server.UpdateLearningLanguagesRequest{
+		ID:        id,
+		Languages: languages,
 	}, &out)
 	return out, err
 }

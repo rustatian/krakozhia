@@ -235,6 +235,27 @@ func TestValidateLearningInput(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "valid languages accepted",
+			in: store.SaveLearningInput{
+				ID:        "valid-lang-id",
+				Category:  "engineering",
+				Languages: []string{"Go", "c++"},
+				Title:     "Title",
+				Content:   "Content",
+			},
+		},
+		{
+			name: "invalid language rejected",
+			in: store.SaveLearningInput{
+				ID:        "bad-lang-id",
+				Category:  "engineering",
+				Languages: []string{"go/bad"},
+				Title:     "Title",
+				Content:   "Content",
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1106,5 +1127,363 @@ func TestStoreMergeCandidateLearning(t *testing.T) {
 	rej, err := s.GetLearning(ctx, "rejected-rule")
 	if err != nil || rej.Evidence != "original rejected evidence" {
 		t.Fatalf("rejected-rule was modified: %+v, err=%v", rej, err)
+	}
+}
+
+func TestNormalizeLearningLanguages(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		in      []string
+		want    []string
+		wantErr bool
+	}{
+		{
+			name: "nil input returns empty slice",
+			in:   nil,
+			want: []string{},
+		},
+		{
+			name: "whitespace entries skipped",
+			in:   []string{"", "   ", "\t"},
+			want: []string{},
+		},
+		{
+			name: "lowercased deduplicated and sorted",
+			in:   []string{"Rust", " go ", "GO", "c"},
+			want: []string{"c", "go", "rust"},
+		},
+		{
+			name: "canonical aliases normalized",
+			in:   []string{"Golang", "rs", "C++", "TS", "js", "py", "tf", "hcl", "bash", "fish", "Dockerfile", "k8s"},
+			want: []string{"cpp", "docker", "go", "javascript", "kubernetes", "python", "rust", "shell", "terraform", "typescript"},
+		},
+		{
+			name: "custom lowercase slug with hyphen accepted",
+			in:   []string{"objective-c", "zig"},
+			want: []string{"objective-c", "zig"},
+		},
+		{
+			name:    "reserved keyword none rejected",
+			in:      []string{"none"},
+			wantErr: true,
+		},
+		{
+			name:    "reserved keyword all rejected",
+			in:      []string{"all"},
+			wantErr: true,
+		},
+		{
+			name:    "whitespace inside token rejected",
+			in:      []string{"go lang"},
+			wantErr: true,
+		},
+		{
+			name:    "slash inside token rejected",
+			in:      []string{"go/v2"},
+			wantErr: true,
+		},
+		{
+			name:    "leading hyphen rejected",
+			in:      []string{"-go"},
+			wantErr: true,
+		},
+		{
+			name:    "invalid punctuation rejected",
+			in:      []string{"go!"},
+			wantErr: true,
+		},
+		{
+			name:    "token over 32 characters rejected",
+			in:      []string{strings.Repeat("a", 33)},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := store.NormalizeLearningLanguages(tc.in)
+			if tc.wantErr {
+				if !errors.Is(err, store.ErrInvalidInput) {
+					t.Fatalf("NormalizeLearningLanguages(%v) err = %v, want ErrInvalidInput", tc.in, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NormalizeLearningLanguages(%v) unexpected err: %v", tc.in, err)
+			}
+			if got == nil {
+				t.Fatalf("NormalizeLearningLanguages(%v) returned nil slice, want non-nil", tc.in)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("NormalizeLearningLanguages(%v) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestParseLearningLanguages(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		raw     string
+		want    []string
+		wantErr bool
+	}{
+		{
+			name: "empty string returns empty slice",
+			raw:  "",
+			want: []string{},
+		},
+		{
+			name: "comma list normalized and deduplicated",
+			raw:  "Golang, ts, go, , rs",
+			want: []string{"go", "rust", "typescript"},
+		},
+		{
+			name:    "invalid token in list rejected",
+			raw:     "go, bad/lang",
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := store.ParseLearningLanguages(tc.raw)
+			if tc.wantErr {
+				if !errors.Is(err, store.ErrInvalidInput) {
+					t.Fatalf("ParseLearningLanguages(%q) err = %v, want ErrInvalidInput", tc.raw, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseLearningLanguages(%q) unexpected err: %v", tc.raw, err)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("ParseLearningLanguages(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStoreLearningLanguagesLifecycleAndFiltering(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	seeds := []store.SaveLearningInput{
+		{
+			ID:       "global-ste",
+			Category: "style",
+			Title:    "Use STE",
+			Content:  "Write short active-voice sentences.",
+			Status:   "active",
+		},
+		{
+			ID:        "go-named-structs",
+			Category:  "engineering",
+			Languages: []string{"Golang"},
+			Title:     "Return named structs",
+			Content:   "Return a named struct instead of opaque callbacks.",
+			Status:    "active",
+		},
+		{
+			ID:        "ffi-boundary",
+			Category:  "engineering",
+			Languages: []string{"rs", "C"},
+			Title:     "Keep FFI layout explicit",
+			Content:   "Verify struct alignment across the boundary.",
+			Status:    "active",
+		},
+		{
+			ID:        "php-strict",
+			Category:  "engineering",
+			Languages: []string{"php"},
+			Title:     "Declare strict types",
+			Content:   "Enable strict_types in library files.",
+			Status:    "active",
+		},
+		{
+			ID:        "rapira-rust",
+			Project:   "rapira",
+			Category:  "engineering",
+			Languages: []string{"rust"},
+			Title:     "Keep SAPI guards sound",
+			Content:   "Do not unwind across C frames.",
+			Status:    "active",
+		},
+		{
+			ID:       "rapira-general",
+			Project:  "rapira",
+			Category: "workflow",
+			Title:    "Verify contract parity",
+			Content:  "Check PHP contract stubs before release.",
+			Status:   "active",
+		},
+	}
+	for _, in := range seeds {
+		saved, err := s.SaveLearning(ctx, in)
+		if err != nil {
+			t.Fatalf("SaveLearning(%q): %v", in.ID, err)
+		}
+		wantLangs, err := store.NormalizeLearningLanguages(in.Languages)
+		if err != nil {
+			t.Fatalf("NormalizeLearningLanguages(%q): %v", in.ID, err)
+		}
+		if !slices.Equal(saved.Languages, wantLangs) {
+			t.Fatalf("SaveLearning(%q) languages = %v, want %v", in.ID, saved.Languages, wantLangs)
+		}
+	}
+
+	// Verify GetLearning returns normalized languages.
+	gotFFI, err := s.GetLearning(ctx, "ffi-boundary")
+	if err != nil {
+		t.Fatalf("GetLearning(ffi-boundary): %v", err)
+	}
+	if !slices.Equal(gotFFI.Languages, []string{"c", "rust"}) {
+		t.Fatalf("GetLearning(ffi-boundary) languages = %v, want [c rust]", gotFFI.Languages)
+	}
+
+	// Verify ListLearningLanguages returns sorted distinct languages.
+	allLangs, err := s.ListLearningLanguages(ctx)
+	if err != nil {
+		t.Fatalf("ListLearningLanguages(): %v", err)
+	}
+	if !slices.Equal(allLangs, []string{"c", "go", "php", "rust"}) {
+		t.Fatalf("ListLearningLanguages() = %v, want [c go php rust]", allLangs)
+	}
+
+	cases := []struct {
+		name    string
+		filter  store.LearningFilter
+		wantIDs []string
+	}{
+		{
+			name: "go session returns agnostic and go general learnings only",
+			filter: store.LearningFilter{
+				Project:                 "krakozhia",
+				IncludeGeneral:          true,
+				Status:                  "active",
+				Languages:               []string{"go"},
+				IncludeLanguageAgnostic: true,
+			},
+			wantIDs: []string{"global-ste", "go-named-structs"},
+		},
+		{
+			name: "polyglot rapira session includes project and matching language learnings",
+			filter: store.LearningFilter{
+				Project:                 "rapira",
+				IncludeGeneral:          true,
+				Status:                  "active",
+				Languages:               []string{"rust", "php"},
+				IncludeLanguageAgnostic: true,
+			},
+			wantIDs: []string{"ffi-boundary", "global-ste", "php-strict", "rapira-general", "rapira-rust"},
+		},
+		{
+			name: "exact language filter with alias excludes agnostic learnings",
+			filter: store.LearningFilter{
+				Status:    "active",
+				Languages: []string{"Golang"},
+			},
+			wantIDs: []string{"go-named-structs"},
+		},
+		{
+			name: "language-agnostic-only filter excludes language-scoped learnings",
+			filter: store.LearningFilter{
+				Status:               "active",
+				LanguageAgnosticOnly: true,
+			},
+			wantIDs: []string{"global-ste", "rapira-general"},
+		},
+		{
+			name: "omitted languages fails open for backwards compatibility",
+			filter: store.LearningFilter{
+				Project:        "krakozhia",
+				IncludeGeneral: true,
+				Status:         "active",
+			},
+			wantIDs: []string{"ffi-boundary", "global-ste", "go-named-structs", "php-strict"},
+		},
+		{
+			name: "full-text query matches language column",
+			filter: store.LearningFilter{
+				Status: "active",
+				Query:  "rust",
+			},
+			wantIDs: []string{"ffi-boundary", "rapira-rust"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := s.ListLearnings(ctx, tc.filter)
+			if err != nil {
+				t.Fatalf("ListLearnings(%+v): %v", tc.filter, err)
+			}
+			gotIDs := make([]string, 0, len(rows))
+			for _, r := range rows {
+				gotIDs = append(gotIDs, r.ID)
+			}
+			slices.Sort(gotIDs)
+			if !slices.Equal(gotIDs, tc.wantIDs) {
+				t.Fatalf("ListLearnings(%+v) IDs = %v, want %v", tc.filter, gotIDs, tc.wantIDs)
+			}
+		})
+	}
+
+	// Verify UpdateLearningLanguages updates, clears, and validates errors.
+	updated, err := s.UpdateLearningLanguages(ctx, "go-named-structs", []string{"Golang", "c"})
+	if err != nil {
+		t.Fatalf("UpdateLearningLanguages(update): %v", err)
+	}
+	if !slices.Equal(updated.Languages, []string{"c", "go"}) {
+		t.Fatalf("UpdateLearningLanguages languages = %v, want [c go]", updated.Languages)
+	}
+	cleared, err := s.UpdateLearningLanguages(ctx, "go-named-structs", nil)
+	if err != nil {
+		t.Fatalf("UpdateLearningLanguages(clear): %v", err)
+	}
+	if len(cleared.Languages) != 0 {
+		t.Fatalf("UpdateLearningLanguages(clear) = %v, want empty", cleared.Languages)
+	}
+	if _, err := s.UpdateLearningLanguages(ctx, "go-named-structs", []string{"bad/lang"}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("UpdateLearningLanguages(invalid) err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.UpdateLearningLanguages(ctx, "missing-id", []string{"go"}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("UpdateLearningLanguages(missing) err = %v, want ErrNotFound", err)
+	}
+
+	// Verify SaveCandidateLearning stores languages and keeps manually assigned candidate languages on conflict.
+	cand, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:        "cand-lang-rule",
+		Category:  "engineering",
+		Languages: []string{"ts"},
+		Title:     "Avoid type assertions",
+		Content:   "Use type guards instead of unchecked assertions.",
+		Evidence:  "s1",
+	})
+	if err != nil || !saved {
+		t.Fatalf("SaveCandidateLearning(insert) = %+v, saved=%v, err=%v", cand, saved, err)
+	}
+	if !slices.Equal(cand.Languages, []string{"typescript"}) {
+		t.Fatalf("candidate languages = %v, want [typescript]", cand.Languages)
+	}
+	cand2, saved2, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:        "cand-lang-rule",
+		Category:  "engineering",
+		Languages: []string{"javascript"},
+		Title:     "Avoid type assertions",
+		Content:   "Use type guards instead of unchecked assertions.",
+		Evidence:  "s2",
+	})
+	if err != nil || !saved2 {
+		t.Fatalf("SaveCandidateLearning(conflict) = %+v, saved=%v, err=%v", cand2, saved2, err)
+	}
+	if !slices.Equal(cand2.Languages, []string{"typescript"}) {
+		t.Fatalf("candidate languages overwritten on conflict: %v, want [typescript]", cand2.Languages)
 	}
 }

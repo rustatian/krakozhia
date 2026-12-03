@@ -204,6 +204,12 @@ func TestBearerAuth(t *testing.T) {
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
+			name:       "learnings languages POST requires bearer auth",
+			method:     http.MethodPost,
+			path:       "/api/v1/learnings/languages",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
 			name:       "learnings DELETE requires bearer auth",
 			method:     http.MethodDelete,
 			path:       "/api/v1/learnings?id=test",
@@ -613,6 +619,47 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	if code != http.StatusNotFound {
 		t.Fatalf("POST missing learning project = %d, want 404", code)
 	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/languages", map[string]any{
+		"id":        "candidate-rule",
+		"languages": []string{"Golang", "c"},
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"languages":["c","go"]`) {
+		t.Fatalf("POST update learning languages = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=rejected&languages=go", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), "candidate-rule") {
+		t.Fatalf("GET language-scoped learnings (go) = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=rejected&languages=rust", nil)
+	if code != http.StatusOK || strings.Contains(string(body), "candidate-rule") {
+		t.Fatalf("GET language-scoped learnings (rust) unexpectedly matched = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=all&languages=go&include_agnostic=true", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), "candidate-rule") || !strings.Contains(string(body), "prefer-proven-answers") {
+		t.Fatalf("GET language-scoped learnings with include_agnostic = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=rejected&languages=none", nil)
+	if code != http.StatusOK || strings.Contains(string(body), "candidate-rule") {
+		t.Fatalf("GET language-agnostic learnings unexpectedly matched = %d (%s)", code, body)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?languages=bad/lang", nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("GET invalid languages query = %d, want 400", code)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/languages", map[string]any{
+		"id":        "candidate-rule",
+		"languages": []string{"bad/lang"},
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("POST invalid learning languages = %d, want 400", code)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/languages", map[string]any{
+		"id":        "missing-rule",
+		"languages": []string{"go"},
+	})
+	if code != http.StatusNotFound {
+		t.Fatalf("POST missing learning languages = %d, want 404", code)
+	}
 	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/learnings?id=candidate-rule", nil)
 	if code != http.StatusOK {
 		t.Fatalf("DELETE candidate-rule = %d, want 200", code)
@@ -767,6 +814,85 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	rawAllProjLearn, _ := json.Marshal(allProjLearnRes.StructuredContent)
 	if !strings.Contains(string(rawAllProjLearn), "prefer-proven-answers") || !strings.Contains(string(rawAllProjLearn), "krakozhia-only-rule") {
 		t.Fatalf("MCP get_learnings (all) payload = %s", rawAllProjLearn)
+	}
+
+	// Language-scoped engineering learnings via MCP save_learning and get_learnings.
+	saveGoLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_learning",
+		Arguments: map[string]any{
+			"id":           "go-named-structs-mcp",
+			"category":     "engineering",
+			"languages":    []string{"Golang"},
+			"title":        "Return named structs in Go",
+			"content":      "Return a named struct instead of opaque callbacks.",
+			"source_agent": "antigravity",
+		},
+	})
+	if err != nil || saveGoLearnRes.IsError {
+		t.Fatalf("MCP save_learning go = %+v, err=%v", saveGoLearnRes, err)
+	}
+	saveRustLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_learning",
+		Arguments: map[string]any{
+			"id":           "rust-no-unwrap-mcp",
+			"category":     "engineering",
+			"languages":    []string{"rs"},
+			"title":        "Avoid unwrap in Rust production code",
+			"content":      "Propagate errors instead of calling unwrap.",
+			"source_agent": "antigravity",
+		},
+	})
+	if err != nil || saveRustLearnRes.IsError {
+		t.Fatalf("MCP save_learning rust = %+v, err=%v", saveRustLearnRes, err)
+	}
+
+	goLangRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_learnings",
+		Arguments: map[string]any{"project": "krakozhia", "languages": []string{"go"}},
+	})
+	if err != nil || goLangRes.IsError {
+		t.Fatalf("MCP get_learnings (go) = %+v, err=%v", goLangRes, err)
+	}
+	rawGoLang, _ := json.Marshal(goLangRes.StructuredContent)
+	if !strings.Contains(string(rawGoLang), "go-named-structs-mcp") ||
+		!strings.Contains(string(rawGoLang), "prefer-proven-answers") ||
+		strings.Contains(string(rawGoLang), "rust-no-unwrap-mcp") {
+		t.Fatalf("MCP get_learnings (go) payload = %s", rawGoLang)
+	}
+
+	rustLangRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_learnings",
+		Arguments: map[string]any{"project": "krakozhia", "languages": []string{"rust"}},
+	})
+	if err != nil || rustLangRes.IsError {
+		t.Fatalf("MCP get_learnings (rust) = %+v, err=%v", rustLangRes, err)
+	}
+	rawRustLang, _ := json.Marshal(rustLangRes.StructuredContent)
+	if !strings.Contains(string(rawRustLang), "rust-no-unwrap-mcp") ||
+		!strings.Contains(string(rawRustLang), "prefer-proven-answers") ||
+		strings.Contains(string(rawRustLang), "go-named-structs-mcp") {
+		t.Fatalf("MCP get_learnings (rust) payload = %s", rawRustLang)
+	}
+
+	// Omitting languages fails open and includes language-scoped learnings.
+	allLangRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_learnings",
+		Arguments: map[string]any{"project": "krakozhia"},
+	})
+	if err != nil || allLangRes.IsError {
+		t.Fatalf("MCP get_learnings (omitted languages) = %+v, err=%v", allLangRes, err)
+	}
+	rawAllLang, _ := json.Marshal(allLangRes.StructuredContent)
+	if !strings.Contains(string(rawAllLang), "go-named-structs-mcp") || !strings.Contains(string(rawAllLang), "rust-no-unwrap-mcp") {
+		t.Fatalf("MCP get_learnings (omitted languages) payload = %s", rawAllLang)
+	}
+
+	badLangRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_learnings",
+		Arguments: map[string]any{"project": "krakozhia", "languages": []string{"bad/lang"}},
+	})
+	if err == nil && (badLangRes == nil || !badLangRes.IsError) {
+		t.Fatalf("MCP get_learnings invalid language unexpectedly succeeded: %+v", badLangRes)
 	}
 
 	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{

@@ -1,5 +1,17 @@
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "krakozhia",
+            "args": ["learnings", "hook", "--format", "claude"],
+            "timeout": 4
+          }
+        ]
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [

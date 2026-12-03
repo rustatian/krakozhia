@@ -58,7 +58,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "instructions":
 		return runInstructions(args[1:], stdout)
 	case "learnings":
-		return runLearnings(args[1:], stdout)
+		return runLearnings(args[1:], stdin, stdout)
 	case "project":
 		return runProject(args[1:], stdout)
 	case "eval":
@@ -659,9 +659,12 @@ func runInstructions(args []string, stdout io.Writer) error {
 	}
 }
 
-func runLearnings(args []string, stdout io.Writer) error {
+func runLearnings(args []string, stdin io.Reader, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: krakozhia learnings <list|save|approve|reject|project|delete> [options]")
+		return errors.New("usage: krakozhia learnings <list|save|approve|reject|project|languages|hook|delete> [options]")
+	}
+	if args[0] == "hook" {
+		return runLearningsHook(args[1:], stdin, stdout)
 	}
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -675,6 +678,8 @@ func runLearnings(args []string, stdout io.Writer) error {
 		fs.SetOutput(io.Discard)
 		project := fs.String("project", "", "project filter: project name, general, or all")
 		includeGeneral := fs.Bool("include-general", false, "include general learnings when filtering by project")
+		languages := fs.String("languages", "", "language filter: comma-separated slugs, none, or all")
+		includeAgnostic := fs.Bool("include-agnostic", false, "include language-agnostic learnings when filtering by languages")
 		category := fs.String("category", "", "category filter")
 		status := fs.String("status", "active", "status filter: active, candidate, promoted, archived, rejected, or all")
 		limit := fs.Int("k", 100, "maximum entries")
@@ -682,16 +687,28 @@ func runLearnings(args []string, stdout io.Writer) error {
 			return err
 		}
 		if fs.NArg() != 0 {
-			return errors.New("usage: krakozhia learnings list [--project P|general|all] [--include-general] [--category C] [--status active|candidate|promoted|archived|rejected|all] [-k N]")
+			return errors.New("usage: krakozhia learnings list [--project P|general|all] [--include-general] [--languages L1,L2|none|all] [--include-agnostic] [--category C] [--status active|candidate|promoted|archived|rejected|all] [-k N]")
 		}
-		rows, err := client.ListLearnings(context.Background(), *category, *status, *project, *includeGeneral, *limit)
+		rows, err := client.ListLearnings(context.Background(), ListLearningsOptions{
+			Category:        *category,
+			Status:          *status,
+			Project:         *project,
+			IncludeGeneral:  *includeGeneral,
+			Languages:       *languages,
+			IncludeAgnostic: *includeAgnostic,
+			Limit:           *limit,
+		})
 		if err != nil {
 			return err
 		}
 		for _, l := range rows {
 			scope := cmp.Or(l.Project, "general")
-			if _, err := fmt.Fprintf(stdout, "- [%s/%s] %s (%s, %s): %s\n",
-				scope, l.Category, l.ID, l.Status, l.UpdatedAt.UTC().Format(time.DateOnly), l.Title); err != nil {
+			langSuffix := ""
+			if len(l.Languages) > 0 {
+				langSuffix = " langs=" + strings.Join(l.Languages, ",")
+			}
+			if _, err := fmt.Fprintf(stdout, "- [%s/%s%s] %s (%s, %s): %s\n",
+				scope, l.Category, langSuffix, l.ID, l.Status, l.UpdatedAt.UTC().Format(time.DateOnly), l.Title); err != nil {
 				return err
 			}
 			if body := strings.TrimSpace(l.Content); body != "" {
@@ -712,6 +729,7 @@ func runLearnings(args []string, stdout io.Writer) error {
 		fs.SetOutput(io.Discard)
 		id := fs.String("id", "", "learning slug ID")
 		project := fs.String("project", "", "project name (empty or general applies to all projects)")
+		languagesFlag := fs.String("languages", "", "comma-separated language slugs (empty applies to all languages)")
 		category := fs.String("category", "", "category (for example style, discussion, workflow, engineering)")
 		title := fs.String("title", "", "short human-readable title")
 		content := fs.String("content", "", "learning content")
@@ -723,7 +741,7 @@ func runLearnings(args []string, stdout io.Writer) error {
 			return err
 		}
 		if fs.NArg() != 0 {
-			return errors.New("usage: krakozhia learnings save --id ID [--project P|general] --category CAT --title TITLE (--content TEXT | --file PATH) [--evidence TEXT] [--status S] [--agent A]")
+			return errors.New("usage: krakozhia learnings save --id ID [--project P|general] [--languages L1,L2] --category CAT --title TITLE (--content TEXT | --file PATH) [--evidence TEXT] [--status S] [--agent A]")
 		}
 		if *content != "" && *filePath != "" {
 			return errors.New("specify only one of --content or --file")
@@ -738,11 +756,16 @@ func runLearnings(args []string, stdout io.Writer) error {
 		}
 		if strings.TrimSpace(*id) == "" || strings.TrimSpace(*category) == "" ||
 			strings.TrimSpace(*title) == "" || strings.TrimSpace(body) == "" {
-			return errors.New("usage: krakozhia learnings save --id ID [--project P|general] --category CAT --title TITLE (--content TEXT | --file PATH) [--evidence TEXT] [--status S] [--agent A]")
+			return errors.New("usage: krakozhia learnings save --id ID [--project P|general] [--languages L1,L2] --category CAT --title TITLE (--content TEXT | --file PATH) [--evidence TEXT] [--status S] [--agent A]")
+		}
+		langs, err := store.ParseLearningLanguages(*languagesFlag)
+		if err != nil {
+			return err
 		}
 		l, err := client.SaveLearning(context.Background(), server.SaveLearningRequest{
 			ID:          *id,
 			Project:     *project,
+			Languages:   langs,
 			Category:    *category,
 			Title:       *title,
 			Content:     body,
@@ -789,6 +812,29 @@ func runLearnings(args []string, stdout io.Writer) error {
 		}
 		scope := cmp.Or(l.Project, "general")
 		_, err = fmt.Fprintf(stdout, "updated learning %s (project=%s)\n", l.ID, scope)
+		return err
+
+	case "languages":
+		if len(args) != 3 || strings.TrimSpace(args[1]) == "" || strings.TrimSpace(args[2]) == "" {
+			return errors.New("usage: krakozhia learnings languages <id> <lang1,lang2|none>")
+		}
+		langs := []string{}
+		if !strings.EqualFold(strings.TrimSpace(args[2]), "none") {
+			var err error
+			langs, err = store.ParseLearningLanguages(args[2])
+			if err != nil {
+				return err
+			}
+		}
+		l, err := client.UpdateLearningLanguages(context.Background(), args[1], langs)
+		if err != nil {
+			return err
+		}
+		label := "none"
+		if len(l.Languages) > 0 {
+			label = strings.Join(l.Languages, ",")
+		}
+		_, err = fmt.Fprintf(stdout, "updated learning %s (languages=%s)\n", l.ID, label)
 		return err
 
 	case "delete":

@@ -27,7 +27,7 @@ func TestHooksManifest(t *testing.T) {
 	if err := json.Unmarshal(rawHooks, &hooks); err != nil {
 		t.Fatalf("unmarshal hooks.json: %v", err)
 	}
-	if len(hooks.Hooks["UserPromptSubmit"]) == 0 || len(hooks.Hooks["Stop"]) == 0 {
-		t.Fatalf("expected UserPromptSubmit and Stop hooks: %+v", hooks.Hooks)
+	if len(hooks.Hooks["SessionStart"]) == 0 || len(hooks.Hooks["UserPromptSubmit"]) == 0 || len(hooks.Hooks["Stop"]) == 0 {
+		t.Fatalf("expected SessionStart, UserPromptSubmit, and Stop hooks: %+v", hooks.Hooks)
 	}
 }

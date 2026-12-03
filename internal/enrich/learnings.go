@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -38,14 +39,15 @@ const (
 
 // ExtractedLearning holds one collaboration learning candidate extracted from a chat session.
 type ExtractedLearning struct {
-	ID        string `json:"id"`
-	Scope     string `json:"scope,omitempty"`
-	Category  string `json:"category"`
-	Trigger   string `json:"trigger"`
-	AppliesTo string `json:"applies_to"`
-	Title     string `json:"title"`
-	Content   string `json:"content"`
-	UserQuote string `json:"user_quote"`
+	ID        string   `json:"id"`
+	Scope     string   `json:"scope,omitempty"`
+	Languages []string `json:"languages,omitempty"`
+	Category  string   `json:"category"`
+	Trigger   string   `json:"trigger"`
+	AppliesTo string   `json:"applies_to"`
+	Title     string   `json:"title"`
+	Content   string   `json:"content"`
+	UserQuote string   `json:"user_quote"`
 }
 
 // GlobalRule holds one atomic bullet or rule parsed from GlobalInstructions Markdown.
@@ -165,6 +167,7 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 			if _, _, err := w.store.SaveCandidateLearning(ctx, store.SaveLearningInput{
 				ID:          item.ID,
 				Project:     project,
+				Languages:   item.Languages,
 				Category:    item.Category,
 				Title:       title,
 				Content:     content,
@@ -489,6 +492,7 @@ func ParseExtractedLearnings(raw string) ([]ExtractedLearning, error) {
 		out = append(out, ExtractedLearning{
 			ID:        id,
 			Scope:     scope,
+			Languages: sanitizeExtractedLanguages(item.Languages),
 			Category:  cat,
 			Trigger:   strings.ToLower(strings.TrimSpace(item.Trigger)),
 			AppliesTo: strings.ToLower(strings.TrimSpace(item.AppliesTo)),
@@ -498,6 +502,24 @@ func ParseExtractedLearnings(raw string) ([]ExtractedLearning, error) {
 		})
 	}
 	return out, nil
+}
+
+func sanitizeExtractedLanguages(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		lang, err := store.NormalizeLearningLanguage(item)
+		if err != nil {
+			continue
+		}
+		seen[lang] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(seen))
 }
 
 // FilterExtractedLearnings keeps only durable, user-quoted rules or corrections and caps output per session.

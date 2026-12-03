@@ -12,28 +12,28 @@
   <div class="toolbar">
     <div class="pills">
       <a class="pill{{if eq .Status "active"}} active{{end}}"
-         href="{{learningsURL "active" .Project .Category .Query}}"
-         hx-get="{{learningsURL "active" .Project .Category .Query}}"
+         href="{{learningsURL "active" .Project .Language .Category .Query}}"
+         hx-get="{{learningsURL "active" .Project .Language .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Active</a>
       <a class="pill{{if eq .Status "candidate"}} active{{end}}"
-         href="{{learningsURL "candidate" .Project .Category .Query}}"
-         hx-get="{{learningsURL "candidate" .Project .Category .Query}}"
+         href="{{learningsURL "candidate" .Project .Language .Category .Query}}"
+         hx-get="{{learningsURL "candidate" .Project .Language .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Candidate</a>
       <a class="pill{{if eq .Status "promoted"}} active{{end}}"
-         href="{{learningsURL "promoted" .Project .Category .Query}}"
-         hx-get="{{learningsURL "promoted" .Project .Category .Query}}"
+         href="{{learningsURL "promoted" .Project .Language .Category .Query}}"
+         hx-get="{{learningsURL "promoted" .Project .Language .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Promoted</a>
       <a class="pill{{if eq .Status "archived"}} active{{end}}"
-         href="{{learningsURL "archived" .Project .Category .Query}}"
-         hx-get="{{learningsURL "archived" .Project .Category .Query}}"
+         href="{{learningsURL "archived" .Project .Language .Category .Query}}"
+         hx-get="{{learningsURL "archived" .Project .Language .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Archived</a>
       <a class="pill{{if eq .Status "rejected"}} active{{end}}"
-         href="{{learningsURL "rejected" .Project .Category .Query}}"
-         hx-get="{{learningsURL "rejected" .Project .Category .Query}}"
+         href="{{learningsURL "rejected" .Project .Language .Category .Query}}"
+         hx-get="{{learningsURL "rejected" .Project .Language .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">Rejected</a>
       <a class="pill{{if eq .Status "all"}} active{{end}}"
-         href="{{learningsURL "all" .Project .Category .Query}}"
-         hx-get="{{learningsURL "all" .Project .Category .Query}}"
+         href="{{learningsURL "all" .Project .Language .Category .Query}}"
+         hx-get="{{learningsURL "all" .Project .Language .Category .Query}}"
          hx-target="#learnings-live" hx-swap="outerHTML" hx-push-url="true">All</a>
     </div>
     <form class="filter-form" action="/learnings" method="get"
@@ -55,6 +55,18 @@
         <option value="{{.}}"{{if eq $.Project .}} selected{{end}}>{{.}}</option>
         {{end}}
       </select>
+      <select class="select" name="language" aria-label="Filter by language"
+              hx-get="/learnings"
+              hx-include="closest form"
+              hx-target="#learnings-live"
+              hx-swap="outerHTML"
+              hx-push-url="true">
+        <option value=""{{if eq .Language ""}} selected{{end}}>All languages</option>
+        <option value="none"{{if eq .Language "none"}} selected{{end}}>No language</option>
+        {{range .Languages}}
+        <option value="{{.}}"{{if eq $.Language .}} selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
       <input class="input" type="search" name="q" value="{{.Query}}" placeholder="Search learnings..." aria-label="Search learnings">
       <button class="btn" type="submit">Filter</button>
     </form>
@@ -74,6 +86,7 @@
           <input type="hidden" name="status" value="active">
           <input type="hidden" name="filter_status" value="{{$.Status}}">
           <input type="hidden" name="filter_project" value="{{$.Project}}">
+          <input type="hidden" name="filter_language" value="{{$.Language}}">
           <input type="hidden" name="category" value="{{$.Category}}">
           <input type="hidden" name="q" value="{{$.Query}}">
           <button class="btn btn-icon btn-ok" type="submit" aria-label="Approve" title="Approve">&#10003;</button>
@@ -88,6 +101,7 @@
           <input type="hidden" name="status" value="rejected">
           <input type="hidden" name="filter_status" value="{{$.Status}}">
           <input type="hidden" name="filter_project" value="{{$.Project}}">
+          <input type="hidden" name="filter_language" value="{{$.Language}}">
           <input type="hidden" name="category" value="{{$.Category}}">
           <input type="hidden" name="q" value="{{$.Query}}">
           <button class="btn btn-icon btn-err" type="submit" aria-label="Reject" title="Reject">&#10005;</button>
@@ -108,6 +122,7 @@
             <input type="hidden" name="id" value="{{.ID}}">
             <input type="hidden" name="filter_status" value="{{$.Status}}">
             <input type="hidden" name="filter_project" value="{{$.Project}}">
+            <input type="hidden" name="filter_language" value="{{$.Language}}">
             <input type="hidden" name="category" value="{{$.Category}}">
             <input type="hidden" name="q" value="{{$.Query}}">
             <select class="select select-sm" name="project" aria-label="Project for {{.ID}}"
@@ -123,8 +138,29 @@
             </select>
             <noscript><button class="btn" type="submit">Save</button></noscript>
           </form>
+          <form class="project-assign" action="/learnings/languages" method="post"
+                hx-post="/learnings/languages"
+                hx-target="#learnings-live"
+                hx-swap="outerHTML">
+            <input type="hidden" name="id" value="{{.ID}}">
+            <input type="hidden" name="filter_status" value="{{$.Status}}">
+            <input type="hidden" name="filter_project" value="{{$.Project}}">
+            <input type="hidden" name="filter_language" value="{{$.Language}}">
+            <input type="hidden" name="category" value="{{$.Category}}">
+            <input type="hidden" name="q" value="{{$.Query}}">
+            <input class="input input-sm" type="text" name="languages" value="{{join .Languages ","}}" placeholder="langs (go,rust)" aria-label="Languages for {{.ID}}"
+                   hx-post="/learnings/languages"
+                   hx-include="closest form"
+                   hx-target="#learnings-live"
+                   hx-swap="outerHTML"
+                   hx-trigger="change">
+            <noscript><button class="btn" type="submit">Save</button></noscript>
+          </form>
           {{else}}
           <span class="badge badge-info">{{if .Project}}{{.Project}}{{else}}general{{end}}</span>
+          {{range .Languages}}
+          <span class="badge badge-neutral">{{.}}</span>
+          {{end}}
           {{end}}
           <span class="mono learning-id">{{.ID}}</span>
           <span class="num muted learning-date">{{fmtDate .UpdatedAt}}</span>

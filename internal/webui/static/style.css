@@ -289,6 +289,12 @@ a.stat-card:hover {
   border-color: color-mix(in srgb, var(--info) 35%, var(--border));
   color: var(--info);
 }
+.input-sm {
+  padding: 0.14rem 0.55rem;
+  font-size: 0.78rem;
+  border-radius: 999px;
+  width: 9.5rem;
+}
 .filter-form {
   display: flex;
   flex-wrap: wrap;

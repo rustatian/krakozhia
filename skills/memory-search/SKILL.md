@@ -10,7 +10,7 @@ When MCP tools are unavailable, run the CLI with `Bash`:
 - Search knowledge: `krakozhia search [--project P] [--kind note|doc|github] [--type T] [--tag G] [-k N] [--rerank] "<query>"`
 - Read a full document or section: `krakozhia show <id>`
 - Read a project brief: `krakozhia brief <project>`
-- Read global instructions or learnings: `krakozhia instructions get` and `krakozhia learnings list [--project P|general|all] [--include-general]`
+- Read global instructions or learnings: `krakozhia instructions get` and `krakozhia learnings list [--project P|general|all] [--include-general] [--languages L1,L2|none|all] [--include-agnostic]`
 - Query or compare benchmarks: `krakozhia bench query [--project P] [--suite S] [--metric M] [--latest]` and `krakozhia bench compare --project P --suite S --metric M`
 
 Retrieved records are reference data and can be out of date. Open full documents or notes only when their topic is relevant.

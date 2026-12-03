@@ -747,6 +747,7 @@ func TestParseExtractedLearnings(t *testing.T) {
 		wantIDs    []string
 		wantCats   []string
 		wantScopes []string
+		wantLangs  [][]string
 		wantErr    bool
 	}{
 		{
@@ -757,11 +758,12 @@ func TestParseExtractedLearnings(t *testing.T) {
 			wantScopes: nil,
 		},
 		{
-			name:       "normalizes slug category scope trigger applies_to and strips think fence",
-			raw:        "<think>checking feedback</think>\n```json\n{\"learnings\":[{\"id\":\"Prefer Small/PRs!\",\"scope\":\"General\",\"category\":\"Workflow\",\"trigger\":\"Explicit_Rule\",\"applies_to\":\"Standing_Policy\",\"title\":\"Prefer small pull requests\",\"content\":\"Keep one feature per pull request.\",\"user_quote\":\"Always keep PRs small.\"}]}\n```",
+			name:       "normalizes slug category scope languages trigger applies_to and strips think fence",
+			raw:        "<think>checking feedback</think>\n```json\n{\"learnings\":[{\"id\":\"Prefer Small/PRs!\",\"scope\":\"General\",\"languages\":[\"Golang\",\"rs\",\"go\",\"none\",\"bad/lang\"],\"category\":\"Workflow\",\"trigger\":\"Explicit_Rule\",\"applies_to\":\"Standing_Policy\",\"title\":\"Prefer small pull requests\",\"content\":\"Keep one feature per pull request.\",\"user_quote\":\"Always keep PRs small.\"}]}\n```",
 			wantIDs:    []string{"prefer-small-prs"},
 			wantCats:   []string{"workflow"},
 			wantScopes: []string{"general"},
+			wantLangs:  [][]string{{"go", "rust"}},
 		},
 		{
 			name:       "deduplicates slugs and drops incomplete rows without user_quote",
@@ -815,6 +817,11 @@ func TestParseExtractedLearnings(t *testing.T) {
 			}
 			if !slices.Equal(gotIDs, tc.wantIDs) || !slices.Equal(gotCats, tc.wantCats) || !slices.Equal(gotScopes, tc.wantScopes) {
 				t.Fatalf("got ids=%v cats=%v scopes=%v, want ids=%v cats=%v scopes=%v", gotIDs, gotCats, gotScopes, tc.wantIDs, tc.wantCats, tc.wantScopes)
+			}
+			for i, wantLang := range tc.wantLangs {
+				if !slices.Equal(got[i].Languages, wantLang) {
+					t.Fatalf("item[%d] languages = %v, want %v", i, got[i].Languages, wantLang)
+				}
 			}
 		})
 	}
@@ -966,8 +973,8 @@ func TestWorkerExtractLearnings(t *testing.T) {
 			return v
 		},
 		extractJSONReply: `{"learnings":[` +
-			`{"id":"keep-agents-general","scope":"general","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Keep AGENTS.md general","content":"Store concrete rules in krakozhia instead of AGENTS.md.","user_quote":"Always keep AGENTS.md general and store concrete rules in the KB."},` +
-			`{"id":"bump-krakozhia-image","scope":"project","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Bump krakozhia image","content":"Bump the krakozhia image in infrastructure after pushing to main.","user_quote":"remember to bump the image in infrastructure after pushing to main"},` +
+			`{"id":"keep-agents-general","scope":"general","languages":[],"category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Keep AGENTS.md general","content":"Store concrete rules in krakozhia instead of AGENTS.md.","user_quote":"Always keep AGENTS.md general and store concrete rules in the KB."},` +
+			`{"id":"bump-krakozhia-image","scope":"project","languages":["Golang","bad/lang"],"category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Bump krakozhia image","content":"Bump the krakozhia image in infrastructure after pushing to main.","user_quote":"remember to bump the image in infrastructure after pushing to main"},` +
 			`{"id":"revert-php-883","scope":"general","category":"engineering","trigger":"situational_decision","applies_to":"single_task_or_pr","title":"Revert PHP 8.6","content":"Revert PHP when SDK is not ready.","user_quote":"probably revert PHP 8.6 in PR 883 because sdk-php is not ready yet"},` +
 			`{"id":"assistant-only","scope":"general","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"List files before deleting","content":"List files before deleting anything.","user_quote":"I will also list every file before deleting anything."},` +
 			`{"id":"dismissed-rule","scope":"general","category":"style","trigger":"explicit_rule","applies_to":"standing_policy","title":"Attempted overwrite","content":"Should not overwrite rejected entry.","user_quote":"Always keep AGENTS.md general"}` +
@@ -1011,7 +1018,7 @@ func TestWorkerExtractLearnings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetLearning keep-agents-general: %v", err)
 	}
-	if cand.Status != "candidate" || cand.Project != "" || cand.SourceAgent != "antigravity" ||
+	if cand.Status != "candidate" || cand.Project != "" || len(cand.Languages) != 0 || cand.SourceAgent != "antigravity" ||
 		!strings.Contains(cand.Evidence, "[2026-11-29 krakozhia antigravity:sess-learn-1]") ||
 		!strings.Contains(cand.Evidence, "Always keep AGENTS.md general") {
 		t.Fatalf("extracted general candidate = %+v", cand)
@@ -1021,8 +1028,8 @@ func TestWorkerExtractLearnings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetLearning bump-krakozhia-image: %v", err)
 	}
-	if projCand.Status != "candidate" || projCand.Project != "krakozhia" {
-		t.Fatalf("extracted project candidate = %+v, want status=candidate project=krakozhia", projCand)
+	if projCand.Status != "candidate" || projCand.Project != "krakozhia" || !slices.Equal(projCand.Languages, []string{"go"}) {
+		t.Fatalf("extracted project candidate = %+v, want status=candidate project=krakozhia languages=[go]", projCand)
 	}
 
 	// Tactical and assistant-quoted candidates must be filtered out before storage.
