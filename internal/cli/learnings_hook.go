@@ -114,20 +114,13 @@ var extLanguages = map[string]string{
 // DetectWorkspaceLanguages scans roots up to maxLangWalkDepth and returns sorted canonical languages found.
 // It skips homeDir itself, "/", hidden directories, and common build/vendor directories.
 func DetectWorkspaceLanguages(roots []string, homeDir string) []string {
-	cleanHome := ""
-	if strings.TrimSpace(homeDir) != "" {
-		cleanHome = filepath.Clean(homeDir)
-	}
+	cleanHome := resolveRealPath(homeDir)
 	seen := make(map[string]struct{})
 	visited := 0
 
 	for _, rawRoot := range roots {
-		root := strings.TrimSpace(rawRoot)
-		if root == "" {
-			continue
-		}
-		cleanRoot := filepath.Clean(root)
-		if cleanRoot == "/" || (cleanHome != "" && cleanRoot == cleanHome) {
+		cleanRoot := resolveRealPath(rawRoot)
+		if cleanRoot == "" || cleanRoot == "/" || (cleanHome != "" && cleanRoot == cleanHome) {
 			continue
 		}
 		if info, err := os.Stat(cleanRoot); err != nil || !info.IsDir() {
@@ -188,6 +181,18 @@ func DetectWorkspaceLanguages(roots []string, homeDir string) []string {
 		return []string{}
 	}
 	return slices.Sorted(maps.Keys(seen))
+}
+
+func resolveRealPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	clean := filepath.Clean(trimmed)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		return filepath.Clean(resolved)
+	}
+	return clean
 }
 
 func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
@@ -286,7 +291,10 @@ func resolveHookRoots(dirFlag string, in *sessionHookInput) ([]string, string) {
 	for _, p := range in.WorkspacePaths {
 		add(p)
 	}
-	if len(roots) == 0 {
+	if len(roots) == 0 && in.TranscriptPath != "" {
+		add(chats.FirstClaudeCwd(in.TranscriptPath))
+	}
+	if len(roots) == 0 && in.TranscriptPath == "" {
 		if cwd, err := os.Getwd(); err == nil && cwd != "" {
 			add(cwd)
 		}

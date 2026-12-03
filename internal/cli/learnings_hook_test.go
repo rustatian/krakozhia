@@ -40,6 +40,11 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 	}
 
 	homeDir := mkFiles(t, "go.mod", "main.go")
+	realGoRepo := mkFiles(t, "go.mod", "main.go")
+	symlinkRoot := filepath.Join(t.TempDir(), "linked-repo")
+	if err := os.Symlink(realGoRepo, symlinkRoot); err != nil {
+		t.Fatalf("symlink repo: %v", err)
+	}
 
 	cases := []struct {
 		name  string
@@ -75,6 +80,11 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 			name:  "multiple workspace roots merge deduplicated languages",
 			roots: []string{mkFiles(t, "go.mod"), mkFiles(t, "Dockerfile", "migrations/001.sql")},
 			want:  []string{"docker", "go", "sql"},
+		},
+		{
+			name:  "symlinked workspace root is traversed",
+			roots: []string{symlinkRoot},
+			want:  []string{"go"},
 		},
 	}
 
@@ -205,6 +215,29 @@ func TestLearningsHookCommand(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "use-fish-shell") {
 			t.Fatalf("claude output missing expected learning:\n%s", out.String())
+		}
+	})
+
+	t.Run("claude SessionStart resolves cwd from transcript_path when cwd is omitted", func(t *testing.T) {
+		lastQuery = ""
+		rustRepo := filepath.Join(home, "projects", "rapira")
+		if err := os.MkdirAll(rustRepo, 0o755); err != nil {
+			t.Fatalf("mkdir rustRepo: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(rustRepo, "Cargo.toml"), []byte("[package]\n"), 0o600); err != nil {
+			t.Fatalf("write Cargo.toml: %v", err)
+		}
+		transcript := filepath.Join(t.TempDir(), "session.jsonl")
+		if err := os.WriteFile(transcript, []byte(`{"cwd":`+mustJSONQuote(t, rustRepo)+`}`+"\n"), 0o600); err != nil {
+			t.Fatalf("write transcript: %v", err)
+		}
+		stdin := strings.NewReader(`{"session_id":"s2","transcript_path":` + mustJSONQuote(t, transcript) + `}`)
+		var out, errBuf bytes.Buffer
+		if err := cli.Run([]string{"learnings", "hook"}, stdin, &out, &errBuf); err != nil {
+			t.Fatalf("learnings hook (transcript cwd): %v", err)
+		}
+		if !strings.Contains(lastQuery, "project=rapira") || !strings.Contains(lastQuery, "languages=rust") {
+			t.Fatalf("unexpected query from transcript_path: %q", lastQuery)
 		}
 	})
 
