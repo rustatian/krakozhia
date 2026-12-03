@@ -107,7 +107,11 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 
 func TestLearningsHookCommand(t *testing.T) {
 	home := t.TempDir()
+	cfgDir := filepath.Join(home, ".config", "krakozhia")
+	cfgPath := filepath.Join(cfgDir, "config.json")
 	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 	t.Chdir(t.TempDir())
 
 	defaultLearnings := []store.Learning{
@@ -152,13 +156,12 @@ func TestLearningsHookCommand(t *testing.T) {
 	}))
 	defer ts.Close()
 
-	cfgDir := filepath.Join(home, ".config", "krakozhia")
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatalf("mkdir config: %v", err)
 	}
 	writeConfig := func(t *testing.T, baseURL string) {
 		t.Helper()
-		if err := os.WriteFile(filepath.Join(cfgDir, "config.json"), []byte(`{"url":"`+baseURL+`","token":"secret-token"}`), 0o600); err != nil {
+		if err := os.WriteFile(cfgPath, []byte(`{"url":"`+baseURL+`","token":"secret-token"}`), 0o600); err != nil {
 			t.Fatalf("write config: %v", err)
 		}
 	}
