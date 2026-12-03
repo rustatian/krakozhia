@@ -3,6 +3,7 @@ package webui_test
 import (
 	"cmp"
 	"context"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -168,9 +169,31 @@ func (f *fakeStore) ListLearnings(ctx context.Context, filter store.LearningFilt
 				continue
 			}
 		}
+		if filter.LanguageAgnosticOnly {
+			if len(r.Languages) > 0 {
+				continue
+			}
+		} else if len(filter.Languages) > 0 {
+			langs, err := store.NormalizeLearningLanguages(filter.Languages)
+			if err != nil {
+				return nil, err
+			}
+			if len(langs) > 0 {
+				matchedLang := false
+				for _, want := range langs {
+					if slices.Contains(r.Languages, want) {
+						matchedLang = true
+						break
+					}
+				}
+				if !matchedLang && (!filter.IncludeLanguageAgnostic || len(r.Languages) > 0) {
+					continue
+				}
+			}
+		}
 		if filter.Query != "" {
 			haystack := strings.ToLower(strings.Join([]string{
-				r.ID, r.Project, r.Category, r.Title, r.Content, r.Evidence, r.SourceAgent,
+				r.ID, r.Project, strings.Join(r.Languages, " "), r.Category, r.Title, r.Content, r.Evidence, r.SourceAgent,
 			}, " "))
 			matched := true
 			for term := range strings.FieldsSeq(strings.ToLower(filter.Query)) {
@@ -236,6 +259,41 @@ func (f *fakeStore) UpdateLearningProject(ctx context.Context, id, project strin
 		}
 	}
 	return store.Learning{}, store.ErrNotFound
+}
+
+func (f *fakeStore) UpdateLearningLanguages(_ context.Context, id string, languages []string) (store.Learning, error) {
+	normalized, err := store.NormalizeLearningLanguages(languages)
+	if err != nil {
+		return store.Learning{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	trimmed := strings.TrimSpace(id)
+	for i := range f.learnings {
+		if f.learnings[i].ID == trimmed {
+			f.learnings[i].Languages = normalized
+			f.learnings[i].UpdatedAt = time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+			return f.learnings[i], nil
+		}
+	}
+	return store.Learning{}, store.ErrNotFound
+}
+
+func (f *fakeStore) ListLearningLanguages(_ context.Context) ([]string, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	seen := make(map[string]struct{})
+	for _, r := range f.learnings {
+		for _, lang := range r.Languages {
+			if lang != "" {
+				seen[lang] = struct{}{}
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return []string{}, nil
+	}
+	return slices.Sorted(maps.Keys(seen)), nil
 }
 
 func (*fakeStore) ListDocuments(_ context.Context, project, docType string, _ int) ([]store.Document, error) {
@@ -964,6 +1022,12 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			name:       "GET learnings project rejected with 405",
 			method:     http.MethodGet,
 			target:     "/learnings/project",
+			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:       "GET learnings languages rejected with 405",
+			method:     http.MethodGet,
+			target:     "/learnings/languages",
 			wantStatus: http.StatusMethodNotAllowed,
 		},
 	}
@@ -1856,6 +1920,243 @@ func TestWebUILearningsSearch(t *testing.T) {
 			for _, nw := range tc.wantNotContain {
 				if strings.Contains(body, nw) {
 					t.Fatalf("POST %s unexpectedly contained %q (body=%s)", tc.target, nw, body)
+				}
+			}
+		})
+	}
+}
+
+func TestWebUILearningLanguages(t *testing.T) {
+	t.Parallel()
+
+	newLangStore := func() *fakeStore {
+		st := newFakeStore()
+		st.learnings = []store.Learning{
+			{
+				ID:        "global-ste",
+				Category:  "style",
+				Title:     "Use STE",
+				Content:   "Use short active-voice sentences.",
+				Status:    "active",
+				UpdatedAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC),
+			},
+			{
+				ID:        "go-named-structs",
+				Category:  "engineering",
+				Languages: []string{"go"},
+				Title:     "Return named structs",
+				Content:   "Avoid opaque callback returns.",
+				Status:    "active",
+				UpdatedAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC),
+			},
+			{
+				ID:        "rust-cand",
+				Project:   "alpha",
+				Category:  "engineering",
+				Languages: []string{"rust"},
+				Title:     "Avoid unwrap",
+				Content:   "Propagate errors.",
+				Status:    "candidate",
+				UpdatedAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC),
+			},
+			{
+				ID:        "rejected-php",
+				Category:  "engineering",
+				Languages: []string{"php"},
+				Title:     "Old PHP rule",
+				Content:   "Rejected.",
+				Status:    "rejected",
+				UpdatedAt: time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC),
+			},
+		}
+		return st
+	}
+
+	getCases := []struct {
+		name           string
+		target         string
+		wantStatus     int
+		wantContains   []string
+		wantNotContain []string
+	}{
+		{
+			name:       "filter by go shows go learning and preserves language in pill links",
+			target:     "/learnings?status=active&language=go",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"go-named-structs",
+				`action="/learnings/languages"`,
+				`href="/learnings?status=candidate&amp;language=go"`,
+				`<option value="go" selected>go</option>`,
+			},
+			wantNotContain: []string{
+				"global-ste",
+				"rust-cand",
+			},
+		},
+		{
+			name:       "filter by none shows language-agnostic learnings only",
+			target:     "/learnings?status=active&language=none",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"global-ste",
+				`<option value="none" selected>No language</option>`,
+			},
+			wantNotContain: []string{
+				"go-named-structs",
+			},
+		},
+		{
+			name:       "invalid language filter returns 400",
+			target:     "/learnings?language=bad/lang",
+			wantStatus: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range getCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ui := webui.New(newLangStore())
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			rec := httptest.NewRecorder()
+			ui.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("GET %s status = %d, want %d (body=%s)", tc.target, rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			body := rec.Body.String()
+			for _, w := range tc.wantContains {
+				if !strings.Contains(body, w) {
+					t.Fatalf("GET %s missing %q (body=%s)", tc.target, w, body)
+				}
+			}
+			for _, nw := range tc.wantNotContain {
+				if strings.Contains(body, nw) {
+					t.Fatalf("GET %s unexpectedly contained %q (body=%s)", tc.target, nw, body)
+				}
+			}
+		})
+	}
+
+	postCases := []struct {
+		name           string
+		form           url.Values
+		hxRequest      bool
+		secFetchSite   string
+		wantStatus     int
+		wantLocation   string
+		wantContains   []string
+		wantNotContain []string
+		wantID         string
+		wantLangs      []string
+	}{
+		{
+			name: "HTMX language update normalizes aliases and preserves language filter",
+			form: url.Values{
+				"id":              {"go-named-structs"},
+				"languages":       {"Golang, c"},
+				"filter_status":   {"active"},
+				"filter_language": {"go"},
+			},
+			hxRequest:    true,
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+			wantContains: []string{
+				"go-named-structs",
+				`value="c,go"`,
+			},
+			wantID:    "go-named-structs",
+			wantLangs: []string{"c", "go"},
+		},
+		{
+			name: "non-HTMX clear languages redirects preserving filters",
+			form: url.Values{
+				"id":              {"rust-cand"},
+				"languages":       {""},
+				"filter_status":   {"candidate"},
+				"filter_language": {"rust"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusSeeOther,
+			wantLocation: "/learnings?status=candidate&language=rust",
+			wantID:       "rust-cand",
+			wantLangs:    []string{},
+		},
+		{
+			name: "invalid language token rejected with 400",
+			form: url.Values{
+				"id":        {"go-named-structs"},
+				"languages": {"go, bad/lang"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusBadRequest,
+			wantID:       "go-named-structs",
+			wantLangs:    []string{"go"},
+		},
+		{
+			name: "rejected learning cannot edit languages and returns 409",
+			form: url.Values{
+				"id":        {"rejected-php"},
+				"languages": {"go"},
+			},
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusConflict,
+			wantID:       "rejected-php",
+			wantLangs:    []string{"php"},
+		},
+		{
+			name: "cross-site language POST rejected with 403",
+			form: url.Values{
+				"id":        {"go-named-structs"},
+				"languages": {"rust"},
+			},
+			secFetchSite: "cross-site",
+			wantStatus:   http.StatusForbidden,
+			wantID:       "go-named-structs",
+			wantLangs:    []string{"go"},
+		},
+	}
+
+	for _, tc := range postCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			st := newLangStore()
+			ui := webui.New(st)
+			req := httptest.NewRequest(http.MethodPost, "/learnings/languages", strings.NewReader(tc.form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			if tc.hxRequest {
+				req.Header.Set("HX-Request", "true")
+			}
+			if tc.secFetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetchSite)
+			}
+			rec := httptest.NewRecorder()
+			ui.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("POST /learnings/languages status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantLocation != "" {
+				if got := rec.Header().Get("Location"); got != tc.wantLocation {
+					t.Fatalf("Location = %q, want %q", got, tc.wantLocation)
+				}
+			}
+			body := rec.Body.String()
+			for _, w := range tc.wantContains {
+				if !strings.Contains(body, w) {
+					t.Fatalf("response missing %q (body=%s)", w, body)
+				}
+			}
+			for _, nw := range tc.wantNotContain {
+				if strings.Contains(body, nw) {
+					t.Fatalf("response unexpectedly contained %q (body=%s)", nw, body)
+				}
+			}
+			if tc.wantID != "" {
+				got, err := st.GetLearning(t.Context(), tc.wantID)
+				if err != nil {
+					t.Fatalf("GetLearning(%q): %v", tc.wantID, err)
+				}
+				if !slices.Equal(got.Languages, tc.wantLangs) {
+					t.Fatalf("stored languages for %q = %v, want %v", tc.wantID, got.Languages, tc.wantLangs)
 				}
 			}
 		})

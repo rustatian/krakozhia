@@ -66,6 +66,8 @@ type Store interface {
 	GetLearning(ctx context.Context, id string) (store.Learning, error)
 	UpdateLearningStatus(ctx context.Context, id, status string) (store.Learning, error)
 	UpdateLearningProject(ctx context.Context, id, project string) (store.Learning, error)
+	UpdateLearningLanguages(ctx context.Context, id string, languages []string) (store.Learning, error)
+	ListLearningLanguages(ctx context.Context) ([]string, error)
 }
 
 // UI serves HTML pages, HTMX fragments, and learning review actions for the knowledge base.
@@ -98,6 +100,7 @@ func New(st Store) http.Handler {
 		},
 		"pathEscape":   url.PathEscape,
 		"queryEscape":  url.QueryEscape,
+		"join":         strings.Join,
 		"learningsURL": buildLearningsURL,
 		"styleURL":     func() string { return "/static/style.css?v=" + cssVersion },
 		"htmxURL":      func() string { return "/static/htmx.min.js?v=" + htmxVersion },
@@ -123,6 +126,7 @@ func New(st Store) http.Handler {
 	mux.HandleFunc("GET /learnings", u.handleLearnings)
 	mux.HandleFunc("POST /learnings/status", u.handleLearningStatus)
 	mux.HandleFunc("POST /learnings/project", u.handleLearningProject)
+	mux.HandleFunc("POST /learnings/languages", u.handleLearningLanguages)
 	return u
 }
 
@@ -472,13 +476,17 @@ func (u *UI) handleInstructions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func buildLearningsURL(status, project, category, query string) string {
+func buildLearningsURL(status, project, language, category, query string) string {
 	var b strings.Builder
 	b.WriteString("/learnings?status=")
 	b.WriteString(url.QueryEscape(status))
 	if project != "" {
 		b.WriteString("&project=")
 		b.WriteString(url.QueryEscape(project))
+	}
+	if language != "" {
+		b.WriteString("&language=")
+		b.WriteString(url.QueryEscape(language))
 	}
 	if category != "" {
 		b.WriteString("&category=")
@@ -521,26 +529,53 @@ func (u *UI) resolveLearningProjectFilter(ctx context.Context, raw string) (view
 	return canonical, canonical, false, nil
 }
 
-func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus, filterStatus, rawProject, category, query string, partial bool) {
+func resolveLearningLanguageFilter(raw string) (viewLang string, filterLangs []string, agnosticOnly bool, err error) {
+	lang := strings.TrimSpace(raw)
+	if lang == "" || strings.EqualFold(lang, "all") {
+		return "", nil, false, nil
+	}
+	if strings.EqualFold(lang, "none") {
+		return "none", nil, true, nil
+	}
+	normalized, err := store.NormalizeLearningLanguage(lang)
+	if err != nil {
+		return "", nil, false, err
+	}
+	return normalized, []string{normalized}, false, nil
+}
+
+func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus, filterStatus, rawProject, rawLanguage, category, query string, partial bool) {
 	ctx := r.Context()
 	viewProject, filterProject, generalOnly, err := u.resolveLearningProjectFilter(ctx, rawProject)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	viewLang, filterLangs, agnosticOnly, err := resolveLearningLanguageFilter(rawLanguage)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	rows, err := u.store.ListLearnings(ctx, store.LearningFilter{
-		Category:    category,
-		Status:      filterStatus,
-		Project:     filterProject,
-		Query:       query,
-		GeneralOnly: generalOnly,
-		Limit:       200,
+		Category:             category,
+		Status:               filterStatus,
+		Project:              filterProject,
+		Languages:            filterLangs,
+		Query:                query,
+		GeneralOnly:          generalOnly,
+		LanguageAgnosticOnly: agnosticOnly,
+		Limit:                200,
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	summaries, err := u.store.ListProjectSummaries(ctx)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	storedLanguages, err := u.store.ListLearningLanguages(ctx)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -562,6 +597,13 @@ func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus,
 	slices.Sort(projects)
 	projects = slices.Compact(projects)
 
+	languages := slices.Clone(storedLanguages)
+	if viewLang != "" && viewLang != "none" {
+		languages = append(languages, viewLang)
+	}
+	slices.Sort(languages)
+	languages = slices.Compact(languages)
+
 	hasActions := slices.ContainsFunc(rows, func(l store.Learning) bool {
 		return l.Status == "candidate" || l.Status == "active"
 	})
@@ -573,6 +615,8 @@ func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus,
 		"Status":     viewStatus,
 		"Project":    viewProject,
 		"Projects":   projects,
+		"Language":   viewLang,
+		"Languages":  languages,
 		"Learnings":  rows,
 		"HasActions": hasActions,
 	}
@@ -588,7 +632,7 @@ func (u *UI) handleLearnings(w http.ResponseWriter, r *http.Request) {
 	category := strings.TrimSpace(q.Get("category"))
 	query := strings.TrimSpace(q.Get("q"))
 	viewStatus, filterStatus := normalizeLearningStatusFilter(q.Get("status"))
-	u.renderLearnings(w, r, viewStatus, filterStatus, q.Get("project"), category, query, isHTMX(r))
+	u.renderLearnings(w, r, viewStatus, filterStatus, q.Get("project"), q.Get("language"), category, query, isHTMX(r))
 }
 
 func (u *UI) parseLearningForm(w http.ResponseWriter, r *http.Request) bool {
@@ -607,10 +651,11 @@ func (u *UI) parseLearningForm(w http.ResponseWriter, r *http.Request) bool {
 func (u *UI) respondLearningsPost(w http.ResponseWriter, r *http.Request) {
 	viewStatus, filterStatus := normalizeLearningStatusFilter(r.PostFormValue("filter_status"))
 	rawProject := r.PostFormValue("filter_project")
+	rawLanguage := r.PostFormValue("filter_language")
 	category := strings.TrimSpace(r.PostFormValue("category"))
 	query := strings.TrimSpace(r.PostFormValue("q"))
 	if isHTMX(r) {
-		u.renderLearnings(w, r, viewStatus, filterStatus, rawProject, category, query, true)
+		u.renderLearnings(w, r, viewStatus, filterStatus, rawProject, rawLanguage, category, query, true)
 		return
 	}
 	viewProject, _, _, err := u.resolveLearningProjectFilter(r.Context(), rawProject)
@@ -618,7 +663,12 @@ func (u *UI) respondLearningsPost(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	http.Redirect(w, r, buildLearningsURL(viewStatus, viewProject, category, query), http.StatusSeeOther)
+	viewLang, _, _, err := resolveLearningLanguageFilter(rawLanguage)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	http.Redirect(w, r, buildLearningsURL(viewStatus, viewProject, viewLang, category, query), http.StatusSeeOther)
 }
 
 func (u *UI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
@@ -689,6 +739,56 @@ func (u *UI) handleLearningProject(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := u.store.UpdateLearningProject(ctx, id, project); errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	} else if errors.Is(err, store.ErrInvalidInput) {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	} else if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+
+	u.respondLearningsPost(w, r)
+}
+
+func (u *UI) handleLearningLanguages(w http.ResponseWriter, r *http.Request) {
+	if !u.parseLearningForm(w, r) {
+		return
+	}
+	id := strings.TrimSpace(r.PostFormValue("id"))
+	if id == "" {
+		http.Error(w, "id is required", http.StatusBadRequest)
+		return
+	}
+	rawLangs := strings.TrimSpace(r.PostFormValue("languages"))
+	var (
+		langs []string
+		err   error
+	)
+	if rawLangs != "" && !strings.EqualFold(rawLangs, "none") {
+		langs, err = store.ParseLearningLanguages(rawLangs)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+
+	ctx := r.Context()
+	current, err := u.store.GetLearning(ctx, id)
+	if errors.Is(err, store.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	if current.Status != "candidate" && current.Status != "active" {
+		http.Error(w, "only candidate or active learnings can change languages", http.StatusConflict)
+		return
+	}
+	if _, err := u.store.UpdateLearningLanguages(ctx, id, langs); errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
 		return
 	} else if errors.Is(err, store.ErrInvalidInput) {
