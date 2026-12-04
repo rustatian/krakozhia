@@ -84,6 +84,16 @@ func (s *Store) Migrate(ctx context.Context) error {
 		s.pool.Reset()
 	}
 
+	var hasTrgm bool
+	if err := s.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm')").Scan(&hasTrgm); err != nil {
+		return fmt.Errorf("check pg_trgm extension: %w", err)
+	}
+	if !hasTrgm {
+		if _, err := s.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm"); err != nil {
+			return fmt.Errorf("create pg_trgm extension: %w", err)
+		}
+	}
+
 	if _, err := s.pool.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version TEXT PRIMARY KEY,
