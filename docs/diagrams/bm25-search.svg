@@ -173,5 +173,5 @@
 
   <!-- Footer Dark Strip -->
   <rect x="28" y="518" width="1024" height="38" rx="8" fill="#141918"/>
-  <text x="44" y="541" class="mono" font-size="10.2"><tspan fill="#7cd4ae" font-weight="700">Automatic Fallback:</tspan><tspan fill="#e6ece9"> Postgres without pg_textsearch uses weighted tsvector (setweight A/B/C) + pg_trgm GIN</tspan><tspan fill="#88a39c">  |  </tspan><tspan fill="#f3c57a" font-weight="700">WAL-Logged:</tspan><tspan fill="#e6ece9"> CNPG standby safe</tspan></text>
+  <text x="44" y="541" class="mono" font-size="10.2"><tspan fill="#7cd4ae" font-weight="700">Automatic Fallback:</tspan><tspan dx="6" fill="#e6ece9">Postgres without pg_textsearch uses weighted tsvector (setweight A/B/C) + pg_trgm GIN</tspan><tspan dx="10" fill="#88a39c">|</tspan><tspan dx="10" fill="#f3c57a" font-weight="700">WAL-Logged:</tspan><tspan dx="6" fill="#e6ece9">CNPG standby safe</tspan></text>
 </svg>
