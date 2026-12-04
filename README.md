@@ -97,18 +97,25 @@ Create `~/.config/krakozhia/config.json` with mode `0600` (or set `KRAKOZHIA_API
   "max_distance": 0.42,
   "min_text_score": 0.75,
   "max_pointers": 3,
-  "source_agent": "claude"
+  "source_agent": "antigravity"
 }
 ```
 
 Configure hooks to inject active learnings and cross-project memory automatically:
 
-- **Antigravity (`~/.gemini/config/hooks.json`)**: Inject active general, project, and detected workspace language learnings on `SessionStart`:
+- **Antigravity (`~/.gemini/config/hooks.json`)**: Inject active general, project, and detected workspace language learnings on `SessionStart` and re-inject them after compaction on `PreInvocation` (with a local fallback cache under `~/.local/state/krakozhia/` when the server is unreachable):
 
 ```json
 {
   "krakozhia-learnings": {
     "SessionStart": [
+      {
+        "type": "command",
+        "command": "krakozhia learnings hook --format antigravity",
+        "timeout": 4
+      }
+    ],
+    "PreInvocation": [
       {
         "type": "command",
         "command": "krakozhia learnings hook --format antigravity",
@@ -133,7 +140,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `krakozhia list [--project P] [--type T] [-k N]` | List stored documents |
 | `krakozhia brief <project>` | Print the synthesized Markdown brief for a project |
 | `krakozhia instructions <push\|pull\|get> [options]` | Upload, pull to `~/.gemini/AGENTS.md`, or print versioned global instructions |
-| `krakozhia learnings <list\|save\|approve\|reject\|project\|languages\|hook\|delete> [options]` | List, save, approve, reject, assign project or languages, inject SessionStart learnings, or delete collaboration learnings |
+| `krakozhia learnings <list\|save\|approve\|reject\|project\|languages\|hook\|delete> [options]` | List, save, approve, reject, assign project or languages, inject SessionStart/PreInvocation learnings, or delete collaboration learnings |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
 | `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--dry-run]` | Redact and ingest finished chat transcripts for async GPU distillation |
@@ -194,7 +201,7 @@ See [hooks/hooks.json](hooks/hooks.json) for the `SessionStart`, `UserPromptSubm
 }
 ```
 
-Add the `krakozhia-learnings` `SessionStart` hook shown in [CLI and Hooks](#cli-and-hooks) to `~/.gemini/config/hooks.json`.
+Add the `krakozhia-learnings` `SessionStart` and `PreInvocation` hooks shown in [CLI and Hooks](#cli-and-hooks) to `~/.gemini/config/hooks.json`.
 
 </details>
 
