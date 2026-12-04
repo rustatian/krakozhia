@@ -54,6 +54,12 @@ Hybrid retrieval multiplies reciprocal rank fusion (`k=60`) by whole-day recency
 
 ![Hybrid ranking weights for newer vs older and superseded decisions](docs/diagrams/ranking-weights.svg)
 
+## Interactive Notebook
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/rustatian/krakozhia/blob/main/docs/notebooks/krakozhia_ai_memory_search_colab.ipynb)
+
+Explore the retrieval pipeline step by step in [docs/notebooks/krakozhia_ai_memory_search_colab.ipynb](docs/notebooks/krakozhia_ai_memory_search_colab.ipynb). The notebook implements tokenization, an inverted index, TF-IDF and Okapi BM25 from scratch with interactive parameter sliders, vector cosine similarity, Reciprocal Rank Fusion (RRF), recency decay, information retrieval evaluation metrics, and a live `rank-bm25` plus neural embeddings playground.
+
 ## Interfaces
 
 | Endpoint | Auth | Purpose |
