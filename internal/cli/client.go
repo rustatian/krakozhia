@@ -89,6 +89,24 @@ func (c *Client) Search(ctx context.Context, req server.SearchRequest) (server.S
 	return res, err
 }
 
+// FindRelated calls GET /api/v1/related.
+func (c *Client) FindRelated(ctx context.Context, kind, id string, depth, limit int) (store.RelatedResult, error) {
+	q := url.Values{}
+	if kind != "" {
+		q.Set("kind", kind)
+	}
+	q.Set("id", id)
+	if depth > 0 {
+		q.Set("depth", strconv.Itoa(depth))
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var out store.RelatedResult
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/related?"+q.Encode(), nil, &out)
+	return out, err
+}
+
 // SaveDocument calls POST /api/v1/documents.
 func (c *Client) SaveDocument(ctx context.Context, req server.SaveDocumentRequest) (store.SaveDocumentResult, error) {
 	var res store.SaveDocumentResult

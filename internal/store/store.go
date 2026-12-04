@@ -24,6 +24,9 @@ var ErrNotFound = errors.New("not found")
 // ErrInvalidInput is returned when caller-supplied parameters violate domain constraints.
 var ErrInvalidInput = errors.New("invalid input")
 
+// ErrConflict is returned when an optimistic concurrency check fails.
+var ErrConflict = errors.New("conflict")
+
 // ChunkInput holds one document section and its optional embedding vector.
 type ChunkInput struct {
 	Section   chunk.Section
@@ -41,6 +44,7 @@ type SaveDocumentInput struct {
 	Content          string
 	SourceAgent      string
 	UpdatedAt        *time.Time
+	ExpectedRevision *int
 	SkipEnrichDoc    bool
 	SkipRefreshBrief bool
 	Chunks           []ChunkInput
@@ -287,6 +291,9 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 	if strings.TrimSpace(in.Project) == "" || in.Name == "" || in.DocType == "" {
 		return SaveDocumentResult{}, errors.New("project, name, and doc_type are required")
 	}
+	if in.ExpectedRevision != nil && *in.ExpectedRevision < 0 {
+		return SaveDocumentResult{}, fmt.Errorf("%w: expected_revision must be non-negative", ErrInvalidInput)
+	}
 	if err := checkSecrets(in.Content); err != nil {
 		return SaveDocumentResult{}, err
 	}
@@ -324,6 +331,9 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return SaveDocumentResult{}, err
 	}
+	if in.ExpectedRevision != nil && curRev != *in.ExpectedRevision {
+		return SaveDocumentResult{}, fmt.Errorf("%w: document %s is at revision %d, expected %d", ErrConflict, id, curRev, *in.ExpectedRevision)
+	}
 	if err == nil && curHash == hash && curChunks > 0 {
 		if err := tx.Commit(ctx); err != nil {
 			return SaveDocumentResult{}, err
@@ -346,6 +356,9 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 			INSERT INTO documents (id, project, name, doc_type, title, summary, tags, current_revision, source_agent, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 			id, project, in.Name, in.DocType, title, in.Summary, tags, nextRev, in.SourceAgent, updatedAt); err != nil {
+			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" && in.ExpectedRevision != nil && *in.ExpectedRevision == 0 {
+				return SaveDocumentResult{}, fmt.Errorf("%w: document %s already exists", ErrConflict, id)
+			}
 			return SaveDocumentResult{}, err
 		}
 	} else {
@@ -1025,17 +1038,6 @@ func (s *Store) UpdateNoteEnrichment(ctx context.Context, noteID, summary string
 	return err
 }
 
-// AddRecordLink records an advisory link between two knowledge records.
-func (s *Store) AddRecordLink(ctx context.Context, link RecordLink) error {
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO record_links (source_kind, source_id, target_kind, target_id, relation, note)
-		VALUES ($1, $2, $3, $4, $5, $6)
-		ON CONFLICT (source_kind, source_id, target_kind, target_id, relation)
-		DO UPDATE SET note = EXCLUDED.note`,
-		link.SourceKind, link.SourceID, link.TargetKind, link.TargetID, link.Relation, link.Note)
-	return err
-}
-
 // ListChunks returns all chunks of a document ordered by section_index.
 func (s *Store) ListChunks(ctx context.Context, docID string) ([]Chunk, error) {
 	rows, err := s.pool.Query(ctx, `
@@ -1089,56 +1091,6 @@ func (s *Store) ListNotes(ctx context.Context, project, noteType string, limit i
 			return nil, err
 		}
 		out = append(out, n)
-	}
-	return out, rows.Err()
-}
-
-// ListSupersededDocs returns a map of target document ID to the newest superseding document ID.
-func (s *Store) ListSupersededDocs(ctx context.Context, docIDs []string) (map[string]string, error) {
-	out := map[string]string{}
-	if len(docIDs) == 0 {
-		return out, nil
-	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT ON (target_id) target_id, source_id
-		FROM record_links
-		WHERE target_kind = 'doc'
-		  AND relation IN ('possible_supersedes', 'supersedes')
-		  AND target_id = ANY($1)
-		ORDER BY target_id, created_at DESC, id DESC`, docIDs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var targetID, sourceID string
-		if err := rows.Scan(&targetID, &sourceID); err != nil {
-			return nil, err
-		}
-		out[targetID] = sourceID
-	}
-	return out, rows.Err()
-}
-
-// ListRecordLinks returns advisory links pointing to targetKind and targetID.
-func (s *Store) ListRecordLinks(ctx context.Context, targetKind, targetID string) ([]RecordLink, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT id, source_kind, source_id, target_kind, target_id, relation, note, created_at
-		FROM record_links
-		WHERE target_kind = $1 AND target_id = $2
-		ORDER BY created_at DESC, id DESC`, targetKind, targetID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []RecordLink
-	for rows.Next() {
-		var l RecordLink
-		if err := rows.Scan(&l.ID, &l.SourceKind, &l.SourceID, &l.TargetKind, &l.TargetID, &l.Relation, &l.Note, &l.CreatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, l)
 	}
 	return out, rows.Err()
 }

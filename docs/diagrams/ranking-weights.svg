@@ -24,7 +24,7 @@
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">Hybrid Ranking Weights: Newer vs Older and Superseded Decisions</text>
-  <text x="28" y="53" class="sans subtitle">Exact scoring in internal/store/search.go: RRF fusion multiplied by whole-day recency decay and the 0.65x supersede penalty.</text>
+  <text x="28" y="53" class="sans subtitle">Exact scoring in internal/store/search.go and server.go: RRF fusion (BM25 + pgvector) multiplied by recency, penalties, graph boost, and sigmoid rerank.</text>
   <line x1="28" y1="66" x2="1052" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Top Formula Row (y=78..166) -->
@@ -33,7 +33,7 @@
   <path d="M 28 88 Q 28 78 38 78 L 294 78 Q 304 78 304 88 L 304 104 L 28 104 Z" fill="#e7f0fb"/>
   <text x="40" y="95" class="sans card-title" fill="#1c559c">1. Hybrid RRF (k = 60)</text>
   <text x="40" y="126" class="mono code" font-weight="600">1/(60+vecRank) + 1/(60+textRank)</text>
-  <text x="40" y="147" class="sans muted">pgvector cosine + english/simple FTS</text>
+  <text x="40" y="147" class="sans muted">pgvector (&lt;=0.68) + BM25 / pg_trgm</text>
 
   <!-- Multiply symbol 1 -->
   <circle cx="320" cy="121" r="11" fill="#edf0ec" stroke="#b8c3bc" stroke-width="1"/>
@@ -53,9 +53,9 @@
   <!-- Step 3: Supersede Penalty -->
   <rect x="648" y="78" width="212" height="86" rx="10" fill="#ffffff" stroke="#e4b7ac" stroke-width="1.5"/>
   <path d="M 648 88 Q 648 78 658 78 L 850 78 Q 860 78 860 88 L 860 104 L 648 104 Z" fill="#fbece8"/>
-  <text x="660" y="95" class="sans card-title" fill="#a83c24">3. Supersede Factor</text>
-  <text x="660" y="126" class="mono code" font-weight="600">0.65x if linked doc</text>
-  <text x="660" y="147" class="sans muted">1.00x active; sets superseded_by</text>
+  <text x="660" y="95" class="sans card-title" fill="#a83c24">3. Status &amp; Graph</text>
+  <text x="660" y="126" class="mono code" font-weight="600">0.65x sup / 0.85x closed</text>
+  <text x="660" y="147" class="sans muted">6-hop CTE; 1.08x 1-hop graph boost</text>
 
   <!-- Arrow to Rerank -->
   <line x1="862" y1="121" x2="884" y2="121" stroke="#185c56" stroke-width="1.8" marker-end="url(#arr-teal)"/>
@@ -63,9 +63,9 @@
   <!-- Step 4: Optional Rerank -->
   <rect x="888" y="78" width="164" height="86" rx="10" fill="#ffffff" stroke="#8fc4be" stroke-width="1.5"/>
   <path d="M 888 88 Q 888 78 898 78 L 1042 78 Q 1052 78 1052 88 L 1052 104 L 888 104 Z" fill="#e4f1ef"/>
-  <text x="900" y="95" class="sans card-title" fill="#185c56">4. Optional Rerank</text>
-  <text x="900" y="126" class="mono code" font-weight="600">bge-reranker-v2-m3</text>
-  <text x="900" y="147" class="sans muted">Reorders top hits</text>
+  <text x="900" y="95" class="sans card-title" fill="#185c56">4. Rerank (3x pool)</text>
+  <text x="900" y="126" class="mono code" font-weight="600">sigmoid(logit) * w</text>
+  <text x="900" y="147" class="sans" font-size="9.6" fill="#4a5552">Preserves weights; MCP default</text>
 
   <!-- Bottom-Left Panel: Plotted Decay Curve (x=28..532, y=180..478) -->
   <rect x="28" y="180" width="504" height="298" rx="10" fill="#ffffff" stroke="#d5dcd7" stroke-width="1.4"/>
@@ -158,25 +158,25 @@
   <text x="765" y="325.5" class="mono" font-size="10.5" font-weight="700" fill="#a83c24">0.0213  Rank #2</text>
 
   <!-- Case B Box -->
-  <rect x="564" y="350" width="472" height="114" rx="8" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1"/>
-  <text x="576" y="369" class="sans" font-size="11.5" font-weight="700" fill="#141918">Case B: 180-day age + supersede link (all ranked #1/#1)</text>
+  <rect x="564" y="348" width="472" height="120" rx="8" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1"/>
+  <text x="576" y="366" class="sans" font-size="11.5" font-weight="700" fill="#141918">Case B: 180-day age + supersede link (all ranked #1/#1)</text>
 
   <!-- Case B Bar 1 (Day 0 active) -->
-  <text x="576" y="388" class="sans" font-size="10.5" fill="#1b6e42" font-weight="600">Newer decision (Day 0, active, 1.00x)</text>
-  <rect x="576" y="393" width="278" height="13" rx="4" fill="#1b6e42"/>
-  <text x="862" y="403.5" class="mono" font-size="10.2" font-weight="700" fill="#1b6e42">0.0328 (2.15x)</text>
+  <text x="576" y="385" class="sans" font-size="10.5" fill="#1b6e42" font-weight="600">Newer decision (Day 0, active, 1.00x)</text>
+  <rect x="576" y="390" width="278" height="13" rx="4" fill="#1b6e42"/>
+  <text x="862" y="400.5" class="mono" font-size="10.2" font-weight="700" fill="#1b6e42">0.0328 (2.15x)</text>
 
   <!-- Case B Bar 2 (Day 180 active, no link) -->
-  <text x="576" y="418" class="sans" font-size="10.5" fill="#8f5a0d" font-weight="600">Older decision (Day 180, no link, 0.715x)</text>
-  <rect x="576" y="423" width="198" height="13" rx="4" fill="#8f5a0d"/>
-  <text x="782" y="433.5" class="mono" font-size="10.2" font-weight="700" fill="#8f5a0d">0.0234 (recency only)</text>
+  <text x="576" y="415" class="sans" font-size="10.5" fill="#8f5a0d" font-weight="600">Older decision (Day 180, no link, 0.715x)</text>
+  <rect x="576" y="420" width="198" height="13" rx="4" fill="#8f5a0d"/>
+  <text x="782" y="430.5" class="mono" font-size="10.2" font-weight="700" fill="#8f5a0d">0.0234 (recency only)</text>
 
   <!-- Case B Bar 3 (Day 180 superseded) -->
-  <text x="576" y="448" class="sans" font-size="10.5" fill="#a83c24" font-weight="600">Older decision (Day 180, superseded, 0.465x)</text>
-  <rect x="576" y="453" width="129" height="13" rx="4" fill="#a83c24"/>
-  <text x="713" y="463.5" class="mono" font-size="10.2" font-weight="700" fill="#a83c24">0.0152 + superseded_by</text>
+  <text x="576" y="445" class="sans" font-size="10.5" fill="#a83c24" font-weight="600">Older decision (Day 180, superseded, 0.465x)</text>
+  <rect x="576" y="450" width="129" height="13" rx="4" fill="#a83c24"/>
+  <text x="713" y="460.5" class="mono" font-size="10.2" font-weight="700" fill="#a83c24">0.0152 + superseded_by</text>
 
   <!-- Footer Dark Strip -->
   <rect x="28" y="490" width="1024" height="38" rx="8" fill="#141918"/>
-  <text x="44" y="513" class="mono" font-size="10.2"><tspan fill="#7cd4ae" font-weight="700">Recall Gate:</tspan><tspan fill="#e6ece9"> distance &lt;= 0.42 OR text_score &gt;= 0.75 (max 3/prompt)</tspan><tspan fill="#88a39c">  |  </tspan><tspan fill="#f3a18d" font-weight="700">Degraded Fallback:</tspan><tspan fill="#e6ece9"> GPU offline -&gt; bilingual FTS only (no outage)</tspan></text>
+  <text x="44" y="513" class="mono" font-size="10.2"><tspan fill="#7cd4ae" font-weight="700">Recall Gate:</tspan><tspan dx="6" fill="#e6ece9">dist &lt;= 0.42 OR text &gt;= 0.75 (max 3)</tspan><tspan dx="10" fill="#88a39c">|</tspan><tspan dx="10" fill="#f3a18d" font-weight="700">Fallbacks:</tspan><tspan dx="6" fill="#e6ece9">GPU offline -&gt; BM25/FTS; no pg_textsearch -&gt; weighted tsvector + pg_trgm</tspan></text>
 </svg>

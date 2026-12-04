@@ -2,16 +2,20 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -91,6 +95,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/mcp", s.wrapRoute("/mcp", s.requireAuth(mcpHandler)))
 
 	s.handleAuthed(mux, "POST /api/v1/search", s.handleSearch)
+	s.handleAuthed(mux, "GET /api/v1/related", s.handleFindRelated)
 	s.handleAuthed(mux, "POST /api/v1/documents", s.handleSaveDocument)
 	s.handleAuthed(mux, "GET /api/v1/documents", s.handleListDocuments)
 	s.handleAuthed(mux, "GET /api/v1/documents/get", s.handleGetDocument)
@@ -163,7 +168,13 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "ok", "inference": infStatus})
 }
 
-// SearchRequest configures a hybrid search over documents and notes.
+const (
+	minRerankPoolSize     = 25
+	rerankPoolMultiplier  = 3
+	maxRerankPassageRunes = 2400
+)
+
+// SearchRequest configures a hybrid search over documents, notes, GitHub items, and learnings.
 type SearchRequest struct {
 	Form               string `json:"form,omitempty"`
 	Query              string `json:"query"`
@@ -172,9 +183,10 @@ type SearchRequest struct {
 	ExcludeNoteProject string `json:"exclude_note_project,omitempty"`
 	Type               string `json:"type,omitempty"`
 	Tag                string `json:"tag,omitempty"`
-	Limit              int    `json:"limit,omitempty"`
-	DedupeDocs         bool   `json:"dedupe_docs,omitempty"`
-	Rerank             bool   `json:"rerank,omitempty"`
+	State              string `json:"state,omitempty"`
+	Limit              int    `json:"limit,omitzero"`
+	DedupeDocs         bool   `json:"dedupe_docs,omitzero"`
+	Rerank             bool   `json:"rerank,omitzero"`
 }
 
 // SearchResponse returns ranked hits and step latencies.
@@ -190,49 +202,36 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	if strings.TrimSpace(req.Query) == "" {
 		return SearchResponse{}, badRequestError{msg: "query is required"}
 	}
-	form := req.Form
-	if form == "" {
-		form = store.FormHybrid
-	}
+	form := cmp.Or(req.Form, store.FormHybrid)
 	limit := req.Limit
 	if limit <= 0 {
 		limit = 10
 	}
 
-	var (
-		vec      []float32
-		embedMs  float64
-		degraded bool
-	)
-	if form != store.FormText && s.inf != nil {
-		start := time.Now()
-		emb, err := s.inf.EmbedQuery(ctx, req.Query)
-		embedMs = msSince(start)
-		if err != nil {
-			if form == store.FormVector {
-				return SearchResponse{}, fmt.Errorf("embed query: %w", err)
-			}
-			form = store.FormText
-			degraded = true
-		} else {
-			vec = emb
-		}
-	} else if form == store.FormHybrid && s.inf == nil {
-		form = store.FormText
-		degraded = true
+	emb, err := s.embedSearchQuery(ctx, form, req.Query)
+	if err != nil {
+		return SearchResponse{}, err
+	}
+	form = emb.form
+	degraded := emb.degraded
+
+	searchLimit := limit
+	if req.Rerank && s.inf != nil {
+		searchLimit = max(limit*rerankPoolMultiplier, minRerankPoolSize)
 	}
 
 	start := time.Now()
 	hits, err := s.store.SearchKnowledge(ctx, store.SearchQuery{
 		Form:               form,
 		Text:               req.Query,
-		QueryVector:        vec,
+		QueryVector:        emb.vec,
 		Kind:               req.Kind,
 		Project:            req.Project,
 		ExcludeNoteProject: req.ExcludeNoteProject,
 		Type:               req.Type,
 		Tag:                req.Tag,
-		Limit:              limit,
+		State:              req.State,
+		Limit:              searchLimit,
 		DedupeDocs:         req.DedupeDocs,
 	})
 	queryMs := msSince(start)
@@ -243,8 +242,8 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	var rerankMs float64
 	if req.Rerank && len(hits) > 1 && s.inf != nil {
 		passages := make([]string, len(hits))
-		for i, h := range hits {
-			passages[i] = h.Title + " " + h.HeadingPath + "\n" + h.Snippet
+		for i := range hits {
+			passages[i] = buildRerankPassage(&hits[i])
 		}
 		rStart := time.Now()
 		ranked, err := s.inf.Rerank(ctx, req.Query, passages)
@@ -252,16 +251,11 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 		if err != nil {
 			degraded = true
 		} else {
-			reordered := make([]store.SearchHit, 0, len(hits))
-			for _, item := range ranked {
-				if item.Index >= 0 && item.Index < len(hits) {
-					reordered = append(reordered, hits[item.Index])
-				}
-			}
-			if len(reordered) > 0 {
-				hits = reordered
-			}
+			hits = applyRerankScores(hits, ranked, strings.TrimSpace(req.State) == "", time.Now().UTC())
 		}
+	}
+	if len(hits) > limit {
+		hits = hits[:limit]
 	}
 	if hits == nil {
 		hits = []store.SearchHit{}
@@ -271,21 +265,114 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	}
 	return SearchResponse{
 		Hits:     hits,
-		EmbedMs:  embedMs,
+		EmbedMs:  emb.embedMs,
 		QueryMs:  queryMs,
 		RerankMs: rerankMs,
 		Degraded: degraded,
 	}, nil
 }
 
+type embeddedSearchQuery struct {
+	form     string
+	vec      []float32
+	embedMs  float64
+	degraded bool
+}
+
+func (s *Server) embedSearchQuery(ctx context.Context, form, query string) (embeddedSearchQuery, error) {
+	if form == store.FormText {
+		return embeddedSearchQuery{form: form}, nil
+	}
+	if s.inf == nil {
+		if form == store.FormVector {
+			return embeddedSearchQuery{}, errors.New("embed query: inference client is not configured")
+		}
+		return embeddedSearchQuery{form: store.FormText, degraded: true}, nil
+	}
+	start := time.Now()
+	vec, err := s.inf.EmbedQuery(ctx, query)
+	embedMs := msSince(start)
+	if err != nil {
+		if form == store.FormVector {
+			return embeddedSearchQuery{}, fmt.Errorf("embed query: %w", err)
+		}
+		return embeddedSearchQuery{form: store.FormText, embedMs: embedMs, degraded: true}, nil
+	}
+	return embeddedSearchQuery{form: form, vec: vec, embedMs: embedMs}, nil
+}
+
+func buildRerankPassage(h *store.SearchHit) string {
+	var parts []string
+	if header := strings.TrimSpace(h.Title + " " + h.HeadingPath); header != "" {
+		parts = append(parts, header)
+	}
+	if prefix := strings.TrimSpace(h.ContextPrefix); prefix != "" {
+		parts = append(parts, prefix)
+	}
+	if snippet := strings.TrimSpace(h.Snippet); snippet != "" {
+		parts = append(parts, snippet)
+	}
+	joined := strings.Join(parts, "\n")
+	if utf8.RuneCountInString(joined) <= maxRerankPassageRunes {
+		return joined
+	}
+	return string([]rune(joined)[:maxRerankPassageRunes])
+}
+
+func applyRerankScores(hits []store.SearchHit, ranked []inference.RerankResult, applyClosedPenalty bool, now time.Time) []store.SearchHit {
+	reordered := make([]store.SearchHit, 0, len(hits))
+	seen := make([]bool, len(hits))
+	for _, item := range ranked {
+		if item.Index < 0 || item.Index >= len(hits) || seen[item.Index] {
+			continue
+		}
+		seen[item.Index] = true
+		h := hits[item.Index]
+		h.RerankScore = new(item.Score)
+		score := sigmoid(item.Score) * store.ComputeRecencyWeight(h.UpdatedAt, now)
+		if h.Kind == "doc" && h.SupersededBy != "" {
+			score *= store.SupersededPenalty
+		}
+		if applyClosedPenalty && h.Kind == "github" && store.IsClosedGitHubState(h.State) {
+			score *= store.ClosedGitHubPenalty
+		}
+		h.Score = score
+		reordered = append(reordered, h)
+	}
+	if len(reordered) == 0 {
+		return hits
+	}
+	slices.SortFunc(reordered, func(a, b store.SearchHit) int {
+		if c := cmp.Compare(b.Score, a.Score); c != 0 {
+			return c
+		}
+		if a.RerankScore != nil && b.RerankScore != nil {
+			if c := cmp.Compare(*b.RerankScore, *a.RerankScore); c != 0 {
+				return c
+			}
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return reordered
+}
+
+func sigmoid(x float64) float64 {
+	if x >= 0 {
+		return 1.0 / (1.0 + math.Exp(-x))
+	}
+	e := math.Exp(x)
+	return e / (1.0 + e)
+}
+
 // SaveDocumentRequest specifies a document save payload.
 type SaveDocumentRequest struct {
-	Project     string `json:"project"`
-	Name        string `json:"name"`
-	DocType     string `json:"doc_type"`
-	Title       string `json:"title,omitempty"`
-	Content     string `json:"content"`
-	SourceAgent string `json:"source_agent,omitempty"`
+	Project          string `json:"project"`
+	Name             string `json:"name"`
+	DocType          string `json:"doc_type"`
+	Title            string `json:"title,omitempty"`
+	Content          string `json:"content"`
+	SourceAgent      string `json:"source_agent,omitempty"`
+	ExpectedRevision *int   `json:"expected_revision,omitempty" jsonschema:"Optional optimistic concurrency check: 0 requires a new document, N requires current_revision == N"`
 }
 
 func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (store.SaveDocumentResult, error) {
@@ -317,13 +404,14 @@ func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (sto
 		}
 	}
 	return s.store.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:     req.Project,
-		Name:        req.Name,
-		DocType:     req.DocType,
-		Title:       title,
-		Content:     req.Content,
-		SourceAgent: req.SourceAgent,
-		Chunks:      chunkInputs,
+		Project:          req.Project,
+		Name:             req.Name,
+		DocType:          req.DocType,
+		Title:            title,
+		Content:          req.Content,
+		SourceAgent:      req.SourceAgent,
+		ExpectedRevision: req.ExpectedRevision,
+		Chunks:           chunkInputs,
 	})
 }
 
@@ -573,6 +661,20 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.searchKnowledge(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleFindRelated(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	kind := cmp.Or(strings.TrimSpace(q.Get("kind")), "doc")
+	id := strings.TrimSpace(q.Get("id"))
+	depth := parseIntQuery(q.Get("depth"), 2)
+	limit := parseIntQuery(q.Get("limit"), 5)
+	res, err := s.store.FindRelated(r.Context(), kind, id, depth, limit)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -1022,8 +1124,7 @@ func parseIntQuery(raw string, def int) int {
 }
 
 func writeError(w http.ResponseWriter, err error) {
-	var secErr *secrets.FindingsError
-	if errors.As(err, &secErr) {
+	if secErr, ok := errors.AsType[*secrets.FindingsError](err); ok {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 			"error":    secErr.Error(),
 			"findings": secErr.Findings,
@@ -1036,6 +1137,10 @@ func writeError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, store.ErrInvalidInput) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if errors.Is(err, store.ErrConflict) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 	if errors.Is(err, store.ErrNotFound) {

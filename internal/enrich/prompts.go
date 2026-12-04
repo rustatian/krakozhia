@@ -14,7 +14,8 @@ const (
 Keys:
 - "summary": 1 to 2 concise sentences stating the purpose and main decision or finding.
 - "tags": JSON array of up to 8 lowercase hyphenated strings (for example ["go", "postgres"]).
-- "possible_supersedes": list of {"id": "<doc_id>", "reason": "<short reason>"} ONLY for listed existing documents that this document clearly replaces or updates. Return [] if none.`
+- "possible_supersedes": list of {"id": "<doc_id>", "reason": "<short reason>"} ONLY for listed existing documents that this document clearly replaces or updates. Return [] if none.
+- "related_docs": list of {"id": "<doc_id>", "reason": "<short reason>"} for up to 5 listed existing documents that are closely related but not superseded by this document. Return [] if none.`
 
 	chunkPrefixSystemPrompt = `You write a short contextual retrieval prefix for a document section.
 Write 1 to 2 short sentences explaining what this section covers within the full document, naming the key system, tool, or decision. Output plain text only.`
@@ -157,7 +158,11 @@ func buildDocMetaPrompt(doc store.Document, peers []store.Document) string {
 			continue
 		}
 		count++
-		fmt.Fprintf(&b, "- %s (%s): %s\n", p.ID, p.DocType, p.Title)
+		if sum := strings.TrimSpace(p.Summary); sum != "" {
+			fmt.Fprintf(&b, "- [%s] %s (%s): %s - %s\n", p.UpdatedAt.UTC().Format(time.DateOnly), p.ID, p.DocType, p.Title, truncateRunes(sum, 180))
+		} else {
+			fmt.Fprintf(&b, "- [%s] %s (%s): %s\n", p.UpdatedAt.UTC().Format(time.DateOnly), p.ID, p.DocType, p.Title)
+		}
 	}
 	if count == 0 {
 		b.WriteString("- (none)\n")

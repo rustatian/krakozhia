@@ -1,0 +1,152 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 622" width="1080" height="622" role="img" aria-labelledby="graph-title graph-desc">
+  <title id="graph-title">Typed Multi-Hop Graph Traversal and Related Discovery in Krakozhia</title>
+  <desc id="graph-desc">Diagram explaining krakozhia's typed record_links graph, cycle-guarded WITH RECURSIVE multi-hop traversal for supersede chains (up to 6 hops) and bidirectional find_related walks (1 to 4 hops), structural benchmark and GitHub parent/sub-issue links, 1-hop graph-boosted hybrid search (1.08x), centroid semantic nearest neighbors, and nearest-neighbor peer linking in enrich_doc.</desc>
+  <defs>
+    <style>
+      .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
+      .mono { font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; }
+      .title { font-size: 17px; font-weight: 700; fill: #141918; }
+      .subtitle { font-size: 12px; fill: #4a5552; }
+      .col-label { font-size: 10.5px; font-weight: 700; letter-spacing: 0.05em; }
+      .card-title { font-size: 12.5px; font-weight: 700; }
+      .body { font-size: 11px; fill: #141918; }
+      .muted { font-size: 10px; fill: #4a5552; }
+      .code { font-size: 10px; fill: #141918; }
+      .edge { font-size: 9.2px; font-weight: 700; }
+    </style>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#a83c24"/>
+    </marker>
+    <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#185c56"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1c559c"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8f5a0d"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Canvas -->
+  <rect x="4" y="4" width="1072" height="614" rx="14" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="34" class="sans title">Typed Knowledge Graph and Multi-Hop Traversal (PostgreSQL WITH RECURSIVE)</text>
+  <text x="28" y="53" class="sans subtitle">Transitive supersede resolution (up to 6 hops), bidirectional find_related walks (1..4 hops), 1-hop search boosting, and centroid nearest neighbors.</text>
+  <line x1="28" y1="66" x2="1052" y2="66" stroke="#d5dcd7" stroke-width="1"/>
+
+  <!-- ================= LEFT PANEL: MULTI-HOP GRAPH EXAMPLE ================= -->
+  <rect x="28" y="78" width="330" height="22" rx="11" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="1"/>
+  <text x="193" y="92.5" text-anchor="middle" class="sans col-label" fill="#1c559c">1. TYPED GRAPH &amp; RECURSIVE WALK</text>
+
+  <!-- Graph Canvas -->
+  <rect x="28" y="108" width="516" height="322" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
+  <text x="44" y="130" class="sans card-title" fill="#141918">Example: Multi-Hop Supersede Chain + Cross-Record Edges</text>
+  <text x="44" y="146" class="sans muted">Each step records visited[] array keys ("kind:id") to terminate cycles safely.</text>
+
+  <!-- Transitive arc: ListSupersededDocs resolves spec-v1 -> spec-v3 (label cleanly above arc) -->
+  <text x="286" y="166" text-anchor="middle" class="mono edge" fill="#a83c24">ListSupersededDocs: spec-v1 -&gt; superseded_by = spec-v3 (up to 6 hops)</text>
+  <path d="M 95 194 Q 286 168 475 194" fill="none" stroke="#a83c24" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arr-red)"/>
+
+  <!-- Node: spec-v1 (old) -->
+  <rect x="42" y="196" width="106" height="52" rx="8" fill="#fbece8" stroke="#a83c24" stroke-width="1.5"/>
+  <text x="95" y="216" text-anchor="middle" class="mono code" font-weight="700" fill="#a83c24">doc:spec-v1</text>
+  <text x="95" y="233" text-anchor="middle" class="sans muted">0.65x penalized</text>
+
+  <!-- Node: spec-v2 (intermediate) -->
+  <rect x="233" y="196" width="106" height="52" rx="8" fill="#fbece8" stroke="#a83c24" stroke-width="1.5"/>
+  <text x="286" y="216" text-anchor="middle" class="mono code" font-weight="700" fill="#a83c24">doc:spec-v2</text>
+  <text x="286" y="233" text-anchor="middle" class="sans muted">hop 1 from v1</text>
+
+  <!-- Node: spec-v3 (active terminal truth) -->
+  <rect x="424" y="196" width="106" height="52" rx="8" fill="#e7f5ed" stroke="#1b6e42" stroke-width="1.8"/>
+  <text x="477" y="216" text-anchor="middle" class="mono code" font-weight="700" fill="#1b6e42">doc:spec-v3</text>
+  <text x="477" y="233" text-anchor="middle" class="sans muted">active (hop 2)</text>
+
+  <!-- Edge: spec-v2 supersedes spec-v1 (85px clear gap: 148..233) -->
+  <line x1="231" y1="224" x2="152" y2="224" stroke="#a83c24" stroke-width="1.8" marker-end="url(#arr-red)"/>
+  <text x="191" y="215" text-anchor="middle" class="mono edge" fill="#a83c24">supersedes</text>
+
+  <!-- Edge: spec-v3 supersedes spec-v2 (85px clear gap: 339..424) -->
+  <line x1="422" y1="224" x2="343" y2="224" stroke="#a83c24" stroke-width="1.8" marker-end="url(#arr-red)"/>
+  <text x="382" y="215" text-anchor="middle" class="mono edge" fill="#a83c24">supersedes</text>
+
+  <!-- Node: github issue (structural parent/sub-issue) -->
+  <rect x="42" y="294" width="136" height="52" rx="8" fill="#e7f0fb" stroke="#1c559c" stroke-width="1.5"/>
+  <text x="110" y="314" text-anchor="middle" class="mono code" font-weight="700" fill="#1c559c">github:repo#88</text>
+  <text x="110" y="331" text-anchor="middle" class="sans muted">parent / sub-issue</text>
+
+  <!-- Node: linked-guide (related_to spec-v3) -->
+  <rect x="224" y="294" width="136" height="52" rx="8" fill="#e4f1ef" stroke="#185c56" stroke-width="1.5"/>
+  <text x="292" y="314" text-anchor="middle" class="mono code" font-weight="700" fill="#185c56">doc:ops-guide</text>
+  <text x="292" y="331" text-anchor="middle" class="sans muted">1.08x search boost</text>
+
+  <!-- Node: benchmark (structural) -->
+  <rect x="412" y="294" width="118" height="52" rx="8" fill="#fcf3e3" stroke="#8f5a0d" stroke-width="1.5"/>
+  <text x="471" y="314" text-anchor="middle" class="mono code" font-weight="700" fill="#8f5a0d">benchmark:#42</text>
+  <text x="471" y="331" text-anchor="middle" class="sans muted">document_id FK</text>
+
+  <!-- Edges: spec-v3 -> ops-guide, benchmark -> spec-v3, ops-guide -> github -->
+  <line x1="436" y1="248" x2="342" y2="292" stroke="#185c56" stroke-width="1.6" marker-end="url(#arr-teal)"/>
+  <text x="380" y="266" text-anchor="end" class="mono edge" fill="#185c56">related_to</text>
+
+  <line x1="477" y1="294" x2="477" y2="251" stroke="#8f5a0d" stroke-width="1.6" marker-end="url(#arr-amber)"/>
+  <text x="470" y="278" text-anchor="end" class="mono edge" fill="#8f5a0d">evidenced_by</text>
+
+  <line x1="222" y1="320" x2="182" y2="320" stroke="#1c559c" stroke-width="1.5" marker-end="url(#arr-blue)"/>
+  <text x="201" y="311" text-anchor="middle" class="mono edge" fill="#1c559c">impl</text>
+
+  <!-- Cycle Guard Box inside Graph Canvas -->
+  <rect x="42" y="362" width="488" height="54" rx="7" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1"/>
+  <text x="54" y="378" class="sans" font-size="10.5" font-weight="700" fill="#141918">Cycle Guard &amp; Shortest-Hop Deduplication:</text>
+  <text x="54" y="393" class="mono" font-size="9.6" fill="#141918">WHERE w.depth &lt; maxDepth AND NOT (next_key = ANY(w.visited))</text>
+  <text x="54" y="408" class="mono" font-size="9.6" fill="#141918">-&gt; DISTINCT ON (node_kind, node_id) ORDER BY depth ASC</text>
+
+  <!-- Schema & Indexes Box (Bottom Left) -->
+  <rect x="28" y="442" width="516" height="114" rx="10" fill="#ffffff" stroke="#d5dcd7" stroke-width="1.4"/>
+  <text x="44" y="463" class="sans card-title" fill="#141918">Validated Schema &amp; Composite Indexes (Migration 013)</text>
+  <text x="44" y="483" class="mono" font-size="9.6" fill="#141918">Kinds:     doc | note | github | learning (self-links rejected)</text>
+  <text x="44" y="500" class="mono" font-size="9.6" fill="#141918">Relations: supersedes | possible_supersedes | related_to</text>
+  <text x="44" y="515" class="mono" font-size="9.6" fill="#141918">           implements | evidenced_by | derived_from</text>
+  <text x="44" y="532" class="mono" font-size="9.6" fill="#141918">Indexes:   record_links_source_idx (source_kind, source_id)</text>
+  <text x="44" y="547" class="mono" font-size="9.6" fill="#141918">           record_links_target_idx, record_links_relation_target_idx</text>
+
+  <!-- ================= RIGHT PANEL: THREE GRAPH CONSUMERS ================= -->
+  <rect x="568" y="78" width="320" height="22" rx="11" fill="#e4f1ef" stroke="#8fc4be" stroke-width="1"/>
+  <text x="728" y="92.5" text-anchor="middle" class="sans col-label" fill="#185c56">2. HOW TRAVERSAL POWERS RETRIEVAL</text>
+
+  <!-- Consumer 1: 1-Hop Graph-Boosted Search -->
+  <rect x="568" y="108" width="484" height="130" rx="10" fill="#ffffff" stroke="#185c56" stroke-width="1.6"/>
+  <path d="M 568 118 Q 568 108 578 108 L 1042 108 Q 1052 108 1052 118 L 1052 134 L 568 134 Z" fill="#e4f1ef"/>
+  <text x="582" y="125" class="sans card-title" fill="#185c56">A. 1-Hop Graph-Boosted Search (SearchKnowledge)</text>
+  <text x="582" y="156" class="sans body">1. Take top 5 hybrid RRF hits as graph seeds.</text>
+  <text x="582" y="175" class="sans body">2. Batch-load 1-hop edges via UNNEST + composite source/target indexes.</text>
+  <text x="582" y="194" class="sans body">3. Non-superseded candidates linked to a seed receive a 1.08x boost.</text>
+  <text x="582" y="216" class="mono code">SearchHit.Related attaches up to 5 compact 1-hop neighbor pointers.</text>
+
+  <!-- Consumer 2: find_related (Graph + Centroid Semantic NN) -->
+  <rect x="568" y="250" width="484" height="142" rx="10" fill="#ffffff" stroke="#1c559c" stroke-width="1.6"/>
+  <path d="M 568 260 Q 568 250 578 250 L 1042 250 Q 1052 250 1052 260 L 1052 276 L 568 276 Z" fill="#e7f0fb"/>
+  <text x="582" y="267" class="sans card-title" fill="#1c559c">B. Multi-Hop find_related (REST, MCP, CLI)</text>
+  <text x="1038" y="267" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">depth 1..4</text>
+  <text x="582" y="297" class="mono code">GET /api/v1/related  |  MCP find_related  |  krakozhia related &lt;id&gt;</text>
+  <text x="582" y="318" class="sans body">1. Bidirectional WITH RECURSIVE walk over record_links (depth 1..4).</text>
+  <text x="582" y="337" class="sans body">2. Adds structural edges (benchmarks.document_id, GitHub parent/sub-issues).</text>
+  <text x="582" y="356" class="sans body">3. Computes unit-normalized chunk centroid -&gt; top-k pgvector nearest</text>
+  <text x="582" y="373" class="sans body">   neighbors across docs, notes, and GitHub (excluding graph-linked IDs).</text>
+
+  <!-- Consumer 3: Nearest-Neighbor Peer Linking in enrich_doc -->
+  <rect x="568" y="404" width="484" height="152" rx="10" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.6"/>
+  <path d="M 568 414 Q 568 404 578 404 L 1042 404 Q 1052 404 1052 414 L 1052 430 L 568 430 Z" fill="#fcf3e3"/>
+  <text x="582" y="421" class="sans card-title" fill="#8f5a0d">C. Automatic Edge Creation (enrich_doc + Gemma 4)</text>
+  <text x="582" y="452" class="sans body">FindSimilarProjectDocuments picks top-12 nearest-neighbor peer docs</text>
+  <text x="582" y="470" class="sans body">by pgvector chunk proximity (with recent-doc backfill when unembedded).</text>
+  <text x="582" y="492" class="mono" font-size="9.6" fill="#141918">Gemma 4 emits possible_supersedes + related_docs (&lt;=5) -&gt; record_links</text>
+  <text x="582" y="512" class="sans muted">Only peer IDs from the provided list pass validation (no hallucinated links).</text>
+  <text x="582" y="534" class="sans muted">Same-project peer dates and summaries are included in the prompt.</text>
+
+  <!-- Footer Dark Strip -->
+  <rect x="28" y="568" width="1024" height="38" rx="8" fill="#141918"/>
+  <text x="44" y="591" class="mono" font-size="10.2"><tspan fill="#7cd4ae" font-weight="700">Single Engine:</tspan><tspan dx="6" fill="#e6ece9">Zero external graph DB or dual-write sync; graph edges share PostgreSQL transactions with documents &amp; vectors</tspan></text>
+</svg>

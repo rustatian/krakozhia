@@ -8,10 +8,13 @@
 <script src="{{htmxURL}}" defer></script>
 </head>
 <body>
+<div class="win95-window">
 <header class="topbar">
+  <div class="win95-titlebar">
+    <a class="brand" href="/"><span class="brand-dot" aria-hidden="true"></span>krakozhia</a>
+  </div>
   <div class="topbar-inner">
-    <a class="brand" href="/"><span class="brand-dot"></span>krakozhia</a>
-    <nav>
+    <nav aria-label="Primary">
       <a href="/"{{if eq .Nav "projects"}} class="active"{{end}}>Projects</a>
       <a href="/jobs"{{if eq .Nav "jobs"}} class="active"{{end}}>Jobs</a>
       <a href="/instructions"{{if eq .Nav "instructions"}} class="active"{{end}}>Instructions</a>
@@ -24,6 +27,11 @@
 
 {{define "foot"}}
 </main>
+<footer class="win95-statusbar">
+  <span class="win95-status-pane">Ready</span>
+  <span class="win95-status-pane win95-status-right">krakozhia</span>
+</footer>
+</div>
 <script>
 window.__jobsPaused = false;
 function syncLiveButtons() {

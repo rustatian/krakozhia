@@ -3,10 +3,14 @@ package chunk
 
 import (
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
-const maxSectionRunes = 6000
+const (
+	maxSectionRunes     = 2000
+	sectionOverlapRunes = 200
+)
 
 // Section holds one searchable slice of a Markdown document.
 type Section struct {
@@ -44,15 +48,15 @@ func Title(markdown string) string {
 	return ""
 }
 
-// Split divides markdown at H1 to H3 headings outside code fences and caps each section at 6,000 runes.
+// Split divides markdown at H1 to H4 headings outside code fences and splits sections above 2,000 runes with overlap.
 func Split(markdown, fallbackTitle string) []Section {
 	var (
-		sections  []Section
-		bodyLines []string
-		inFence   bool
-		fenceChar byte
-		h1        = strings.TrimSpace(fallbackTitle)
-		h2, h3    string
+		sections   []Section
+		bodyLines  []string
+		inFence    bool
+		fenceChar  byte
+		h1         = strings.TrimSpace(fallbackTitle)
+		h2, h3, h4 string
 	)
 
 	flush := func() {
@@ -61,8 +65,8 @@ func Split(markdown, fallbackTitle string) []Section {
 		if body == "" {
 			return
 		}
-		path := joinPath(h1, h2, h3)
-		for _, part := range splitByRunes(body, maxSectionRunes) {
+		path := joinPath(h1, h2, h3, h4)
+		for _, part := range splitByRunes(body, maxSectionRunes, sectionOverlapRunes) {
 			sections = append(sections, Section{
 				Index:       len(sections),
 				HeadingPath: path,
@@ -88,14 +92,18 @@ func Split(markdown, fallbackTitle string) []Section {
 		case 1:
 			flush()
 			h1 = heading
-			h2, h3 = "", ""
+			h2, h3, h4 = "", "", ""
 		case 2:
 			flush()
 			h2 = heading
-			h3 = ""
+			h3, h4 = "", ""
 		case 3:
 			flush()
 			h3 = heading
+			h4 = ""
+		case 4:
+			flush()
+			h4 = heading
 		default:
 			bodyLines = append(bodyLines, line)
 		}
@@ -127,7 +135,7 @@ func updateFence(line string, inFence bool, fenceChar byte) (bool, byte) {
 
 func parseHeading(line string) (int, string) {
 	trimmed := strings.TrimSpace(line)
-	for level := 1; level <= 3; level++ {
+	for level := 1; level <= 4; level++ {
 		prefix := strings.Repeat("#", level) + " "
 		if rest, ok := strings.CutPrefix(trimmed, prefix); ok {
 			return level, strings.TrimSpace(rest)
@@ -146,13 +154,23 @@ func joinPath(parts ...string) string {
 	return strings.Join(out, " > ")
 }
 
-func splitByRunes(text string, limit int) []string {
+func splitByRunes(text string, limit, overlap int) []string {
 	if utf8.RuneCountInString(text) <= limit {
 		return []string{text}
 	}
 	var out []string
 	var cur strings.Builder
 	curRunes := 0
+
+	flushCur := func() {
+		if curRunes == 0 {
+			return
+		}
+		out = append(out, cur.String())
+		cur.Reset()
+		curRunes = 0
+	}
+
 	for para := range strings.SplitSeq(text, "\n\n") {
 		para = strings.TrimSpace(para)
 		if para == "" {
@@ -165,25 +183,112 @@ func splitByRunes(text string, limit int) []string {
 			curRunes += 2 + paraRunes
 			continue
 		}
-		if curRunes > 0 {
-			out = append(out, cur.String())
-			cur.Reset()
-			curRunes = 0
+
+		flushCur()
+		var prefix string
+		if len(out) > 0 && overlap > 0 {
+			prefix = tailOverlap(out[len(out)-1], overlap)
 		}
+
 		if paraRunes <= limit {
+			if prefix != "" {
+				if pRunes := utf8.RuneCountInString(prefix); pRunes+2+paraRunes <= limit {
+					cur.WriteString(prefix)
+					cur.WriteString("\n\n")
+					curRunes = pRunes + 2
+				}
+			}
 			cur.WriteString(para)
-			curRunes = paraRunes
+			curRunes += paraRunes
 			continue
 		}
-		runes := []rune(para)
-		for len(runes) > 0 {
-			n := min(limit, len(runes))
-			out = append(out, string(runes[:n]))
-			runes = runes[n:]
+
+		combined := para
+		if prefix != "" {
+			combined = prefix + "\n\n" + para
 		}
+		out = append(out, splitOversizedParagraph(combined, limit, overlap)...)
 	}
-	if curRunes > 0 {
-		out = append(out, cur.String())
+	flushCur()
+	return out
+}
+
+func tailOverlap(text string, maxOverlap int) string {
+	if maxOverlap <= 0 {
+		return ""
+	}
+	rs := []rune(strings.TrimSpace(text))
+	if len(rs) <= maxOverlap {
+		return string(rs)
+	}
+	start := snapWordStart(rs, len(rs)-maxOverlap, len(rs))
+	return strings.TrimSpace(string(rs[start:]))
+}
+
+func snapWordStart(rs []rune, start, end int) int {
+	if start >= end {
+		return end
+	}
+	if unicode.IsSpace(rs[start]) {
+		for start < end && unicode.IsSpace(rs[start]) {
+			start++
+		}
+		return start
+	}
+	i := start
+	for i < end && !unicode.IsSpace(rs[i]) {
+		i++
+	}
+	for i < end && unicode.IsSpace(rs[i]) {
+		i++
+	}
+	if i < end {
+		return i
+	}
+	return start
+}
+
+func splitOversizedParagraph(para string, limit, overlap int) []string {
+	rs := []rune(strings.TrimSpace(para))
+	if len(rs) == 0 {
+		return nil
+	}
+	var out []string
+	start := 0
+	for start < len(rs) {
+		for start < len(rs) && unicode.IsSpace(rs[start]) {
+			start++
+		}
+		if start >= len(rs) {
+			break
+		}
+		if len(rs)-start <= limit {
+			out = append(out, strings.TrimSpace(string(rs[start:])))
+			break
+		}
+
+		end := start + limit
+		minEnd := start + limit/2
+		for i := end; i > minEnd; i-- {
+			if unicode.IsSpace(rs[i]) {
+				end = i
+				break
+			}
+		}
+		if piece := strings.TrimSpace(string(rs[start:end])); piece != "" {
+			out = append(out, piece)
+		}
+
+		next := end
+		if overlap > 0 && overlap < limit {
+			if cand := snapWordStart(rs, max(start+1, end-overlap), end); cand < end {
+				next = cand
+			}
+		}
+		if next <= start {
+			next = end
+		}
+		start = next
 	}
 	return out
 }

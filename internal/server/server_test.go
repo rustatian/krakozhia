@@ -18,15 +18,19 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/rustatian/krakozhia/internal/chunk"
 	"github.com/rustatian/krakozhia/internal/inference"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
 type fakeInference struct {
-	healthErr error
-	embedErr  error
-	rerankErr error
+	healthErr      error
+	embedErr       error
+	rerankErr      error
+	rerankCalls    int
+	lastRerankDocs []string
+	rerankFn       func(query string, docs []string) ([]inference.RerankResult, error)
 }
 
 func (f *fakeInference) Health(context.Context) error { return f.healthErr }
@@ -45,9 +49,14 @@ func (f *fakeInference) EmbedDocument(_ context.Context, text string) ([]float32
 	return f.vecFor(text), nil
 }
 
-func (f *fakeInference) Rerank(_ context.Context, _ string, docs []string) ([]inference.RerankResult, error) {
+func (f *fakeInference) Rerank(_ context.Context, query string, docs []string) ([]inference.RerankResult, error) {
+	f.rerankCalls++
+	f.lastRerankDocs = slices.Clone(docs)
 	if f.rerankErr != nil {
 		return nil, f.rerankErr
+	}
+	if f.rerankFn != nil {
+		return f.rerankFn(query, docs)
 	}
 	out := make([]inference.RerankResult, 0, len(docs))
 	for i := len(docs) - 1; i >= 0; i-- {
@@ -210,6 +219,12 @@ func TestBearerAuth(t *testing.T) {
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
+			name:       "related GET requires bearer auth",
+			method:     http.MethodGet,
+			path:       "/api/v1/related?kind=doc&id=krakozhia/arch",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
 			name:       "learnings DELETE requires bearer auth",
 			method:     http.MethodDelete,
 			path:       "/api/v1/learnings?id=test",
@@ -307,16 +322,27 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("secret doc status = %d, want 422", code)
 	}
 
-	// Save document, list, get full & chunk, and verify missing is 404.
+	// Save document, list, get full & chunk, verify optimistic revision check (409), and verify missing is 404.
 	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
-		"project":      "krakozhia",
-		"name":         "arch",
-		"doc_type":     "spec",
-		"content":      "# Architecture\n\n## Database\nUses PostgreSQL with pgvector 0.8.7.\n\n## GPU\nUses RX 9070 XT.\n",
-		"source_agent": "claude",
+		"project":           "krakozhia",
+		"name":              "arch",
+		"doc_type":          "spec",
+		"content":           "# Architecture\n\n## Database\nUses PostgreSQL with pgvector 0.8.7.\n\n## GPU\nUses RX 9070 XT.\n",
+		"source_agent":      "claude",
+		"expected_revision": 0,
 	})
 	if code != http.StatusOK {
 		t.Fatalf("POST /api/v1/documents = %d (%s)", code, body)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
+		"project":           "krakozhia",
+		"name":              "arch",
+		"doc_type":          "spec",
+		"content":           "# Architecture\n\nConflicting write.\n",
+		"expected_revision": 0,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("POST /api/v1/documents stale expected_revision = %d, want 409", code)
 	}
 	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/documents/get?id=krakozhia/arch%230", nil)
 	if code != http.StatusOK || !strings.Contains(string(body), "pgvector 0.8.7") {
@@ -705,6 +731,7 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	slices.Sort(gotTools)
 	wantTools := []string{
 		"compare_benchmarks",
+		"find_related",
 		"get_document",
 		"get_global_instructions",
 		"get_learnings",
@@ -946,6 +973,36 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	if err != nil || briefRes.IsError {
 		t.Fatalf("MCP get_project_brief = %+v, err=%v", briefRes, err)
 	}
+
+	// REST and MCP find_related end-to-end (including linked benchmark and semantic neighbor).
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/related?kind=doc&id=krakozhia/arch&depth=2&limit=5", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"evidenced_by"`) || !strings.Contains(string(body), "infra/gpu-note") {
+		t.Fatalf("GET /api/v1/related = %d (%s)", code, body)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/related?kind=bogus&id=krakozhia/arch", nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("GET /api/v1/related invalid kind = %d, want 400", code)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/related?kind=doc&id=krakozhia/missing", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("GET /api/v1/related missing = %d, want 404", code)
+	}
+	relRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "find_related",
+		Arguments: map[string]any{
+			"kind":  "doc",
+			"id":    "krakozhia/arch",
+			"depth": 2,
+			"limit": 5,
+		},
+	})
+	if err != nil || relRes.IsError {
+		t.Fatalf("MCP find_related = %+v, err=%v", relRes, err)
+	}
+	rawRel, _ := json.Marshal(relRes.StructuredContent)
+	if !strings.Contains(string(rawRel), `"evidenced_by"`) || !strings.Contains(string(rawRel), "infra/gpu-note") {
+		t.Fatalf("MCP find_related payload = %s", rawRel)
+	}
 }
 
 func TestProjectAliasesAndMergeEndpoints(t *testing.T) {
@@ -1106,5 +1163,219 @@ func TestProjectAliasesAndMergeEndpoints(t *testing.T) {
 	_ = delResp.Body.Close()
 	if delResp.StatusCode != http.StatusOK {
 		t.Fatalf("delete alias status = %d, want 200", delResp.StatusCode)
+	}
+}
+
+func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
+	st := openServerTestStore(t)
+	ctx := t.Context()
+
+	// Seed three matching docs plus one oversized body to test pre-limit promotion, truncation, context prefix, and supersede weighting.
+	longTail := strings.Repeat("detail ", 500)
+	for _, item := range []struct {
+		name   string
+		title  string
+		body   string
+		prefix string
+	}{
+		{name: "doc-a", title: "Alpha Rerank", body: "pgvector rerank alpha " + longTail, prefix: "Prefix alpha context."},
+		{name: "doc-b", title: "Beta Rerank", body: "pgvector rerank beta target", prefix: "Prefix beta context."},
+		{name: "doc-c", title: "Gamma Rerank", body: "pgvector rerank gamma target", prefix: "Prefix gamma context."},
+	} {
+		vec := make([]float32, 1024)
+		vec[0] = 1.0
+		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "krakozhia",
+			Name:    item.name,
+			DocType: "spec",
+			Title:   item.title,
+			Content: "# " + item.title + "\n\n" + item.body + "\n",
+			Chunks: []store.ChunkInput{
+				{Section: chunk.Section{Index: 0, HeadingPath: item.title, Content: item.body}, Embedding: vec},
+			},
+		}); err != nil {
+			t.Fatalf("SaveDocument %s: %v", item.name, err)
+		}
+		if err := st.UpdateChunkEnrichment(ctx, "krakozhia/"+item.name+"#0", item.prefix, vec); err != nil {
+			t.Fatalf("UpdateChunkEnrichment %s: %v", item.name, err)
+		}
+	}
+	if err := st.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "doc",
+		SourceID:   "krakozhia/doc-c",
+		TargetKind: "doc",
+		TargetID:   "krakozhia/doc-b",
+		Relation:   "supersedes",
+		Note:       "doc-c replaces doc-b",
+	}); err != nil {
+		t.Fatalf("AddRecordLink: %v", err)
+	}
+
+	inf := &fakeInference{}
+	const token = "rerank-tok"
+	srv := server.New(server.Config{
+		Store:     st,
+		Inference: inf,
+		Token:     token,
+		Version:   "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. Pre-limit pool: request limit=1 with rerank=true and score doc-c highest.
+	inf.rerankFn = func(_ string, docs []string) ([]inference.RerankResult, error) {
+		out := make([]inference.RerankResult, len(docs))
+		for i, d := range docs {
+			score := -1.0
+			if strings.Contains(d, "Gamma Rerank") {
+				score = 4.0
+			}
+			out[i] = inference.RerankResult{Index: i, Score: score}
+		}
+		slices.SortFunc(out, func(a, b inference.RerankResult) int {
+			if a.Score > b.Score {
+				return -1
+			}
+			if a.Score < b.Score {
+				return 1
+			}
+			return a.Index - b.Index
+		})
+		return out, nil
+	}
+	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
+		"form":        "hybrid",
+		"query":       "pgvector rerank",
+		"kind":        "doc",
+		"limit":       1,
+		"dedupe_docs": true,
+		"rerank":      true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("rerank search = %d (%s)", code, body)
+	}
+	var res server.SearchResponse
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode search: %v", err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].DocumentID != "krakozhia/doc-c" {
+		t.Fatalf("promoted hit = %+v, want 1 hit krakozhia/doc-c", res.Hits)
+	}
+	if res.Hits[0].RerankScore == nil || *res.Hits[0].RerankScore != 4.0 {
+		t.Fatalf("RerankScore = %v, want 4.0", res.Hits[0].RerankScore)
+	}
+	if len(inf.lastRerankDocs) != 3 {
+		t.Fatalf("rerank saw %d candidates, want 3 (pre-limit overfetch)", len(inf.lastRerankDocs))
+	}
+	for _, p := range inf.lastRerankDocs {
+		if len([]rune(p)) > 2400 {
+			t.Fatalf("rerank passage rune length = %d, want <= 2400", len([]rune(p)))
+		}
+		if strings.Contains(p, "Alpha Rerank") && !strings.Contains(p, "Prefix alpha context.") {
+			t.Fatalf("rerank passage missing context prefix: %q", p)
+		}
+	}
+
+	// 2. Equal cross-encoder logits preserve supersede penalty (doc-c outranks superseded doc-b).
+	inf.rerankFn = func(_ string, docs []string) ([]inference.RerankResult, error) {
+		out := make([]inference.RerankResult, len(docs))
+		for i, d := range docs {
+			score := 1.0
+			if strings.Contains(d, "Beta Rerank") || strings.Contains(d, "Gamma Rerank") {
+				score = 3.0
+			}
+			out[i] = inference.RerankResult{Index: i, Score: score}
+		}
+		return out, nil
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
+		"form":        "hybrid",
+		"query":       "pgvector rerank",
+		"kind":        "doc",
+		"limit":       3,
+		"dedupe_docs": true,
+		"rerank":      true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("equal logit rerank = %d (%s)", code, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode equal logit rerank: %v", err)
+	}
+	if len(res.Hits) < 2 || res.Hits[0].DocumentID != "krakozhia/doc-c" {
+		t.Fatalf("expected non-superseded doc-c ranked first, got %+v", res.Hits)
+	}
+	var docBScore float64
+	for _, h := range res.Hits {
+		if h.DocumentID == "krakozhia/doc-b" {
+			docBScore = h.Score
+		}
+	}
+	if docBScore >= res.Hits[0].Score {
+		t.Fatalf("expected superseded doc-b score (%f) < doc-c score (%f)", docBScore, res.Hits[0].Score)
+	}
+
+	// 3. Rerank failure degrades gracefully and still caps output at limit.
+	inf.rerankErr = errors.New("reranker timeout")
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
+		"form":   "hybrid",
+		"query":  "pgvector rerank",
+		"kind":   "doc",
+		"limit":  1,
+		"rerank": true,
+	})
+	inf.rerankErr = nil
+	if code != http.StatusOK {
+		t.Fatalf("degraded rerank = %d (%s)", code, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode degraded rerank: %v", err)
+	}
+	if !res.Degraded || len(res.Hits) != 1 {
+		t.Fatalf("degraded rerank got degraded=%v len=%d, want true and 1", res.Degraded, len(res.Hits))
+	}
+
+	// 4. MCP search_knowledge defaults rerank to true when omitted and honors rerank=false.
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
+	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp",
+		HTTPClient:           &http.Client{Transport: bearerTransport{token: token}},
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("MCP Connect: %v", err)
+	}
+	defer session.Close()
+
+	callsBefore := inf.rerankCalls
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search_knowledge",
+		Arguments: map[string]any{"query": "pgvector rerank", "kind": "doc", "limit": 2},
+	}); err != nil {
+		t.Fatalf("MCP search default rerank: %v", err)
+	}
+	if inf.rerankCalls != callsBefore+1 {
+		t.Fatalf("MCP search omitted rerank called Rerank %d times, want 1", inf.rerankCalls-callsBefore)
+	}
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search_knowledge",
+		Arguments: map[string]any{"query": "pgvector rerank", "kind": "doc", "limit": 2, "rerank": false},
+	}); err != nil {
+		t.Fatalf("MCP search rerank=false: %v", err)
+	}
+	if inf.rerankCalls != callsBefore+1 {
+		t.Fatalf("MCP search rerank=false unexpectedly called Rerank")
+	}
+
+	// 5. form="vector" with nil inference returns error instead of silent empty 200.
+	nilInfSrv := server.New(server.Config{Store: st, Token: token, Version: "test"})
+	nilTS := httptest.NewServer(nilInfSrv.Handler())
+	defer nilTS.Close()
+	code, _ = doAuthedJSON(t, nilTS.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
+		"form":  "vector",
+		"query": "pgvector",
+	})
+	if code == http.StatusOK {
+		t.Fatalf("vector search with nil inference returned 200, want error status")
 	}
 }

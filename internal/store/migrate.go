@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -16,9 +17,10 @@ import (
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
-// Store wraps a pgxpool connection pool with pgvector support.
+// Store wraps a pgxpool connection pool with pgvector and optional pg_textsearch BM25 support.
 type Store struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	bm25Ready atomic.Bool
 }
 
 // Open connects to PostgreSQL and registers pgvector types on each connection.
@@ -52,7 +54,9 @@ func OpenWithSearchPath(ctx context.Context, dsn, searchPath string) (*Store, er
 	if err != nil {
 		return nil, fmt.Errorf("connect postgres: %w", err)
 	}
-	return &Store{pool: pool}, nil
+	s := &Store{pool: pool}
+	s.bm25Ready.Store(s.detectBM25(ctx))
+	return s, nil
 }
 
 // Close releases all pooled database connections.
@@ -78,10 +82,20 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("check vector type: %w", err)
 	}
 	if !hasVector {
-		if _, err := s.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vector"); err != nil {
+		if _, err := s.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vector SCHEMA public"); err != nil {
 			return fmt.Errorf("create vector extension: %w", err)
 		}
 		s.pool.Reset()
+	}
+
+	var hasTrgm bool
+	if err := s.pool.QueryRow(ctx, "SELECT to_regprocedure('word_similarity(text,text)') IS NOT NULL").Scan(&hasTrgm); err != nil {
+		return fmt.Errorf("check pg_trgm extension: %w", err)
+	}
+	if !hasTrgm {
+		if _, err := s.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public"); err != nil {
+			return fmt.Errorf("create pg_trgm extension: %w", err)
+		}
 	}
 
 	if _, err := s.pool.Exec(ctx, `
@@ -131,6 +145,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("commit migration %s: %w", name, err)
 		}
+	}
+	if err := s.ensureBM25(ctx); err != nil {
+		return err
 	}
 	return nil
 }
