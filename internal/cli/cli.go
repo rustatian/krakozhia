@@ -237,7 +237,7 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 			Name:        n.Name,
 			Description: n.Description,
 			Content:     n.Content,
-			SourceAgent: cfg.SourceAgent,
+			SourceAgent: cmp.Or(cfg.SourceAgent, "claude"),
 			UpdatedAt:   &ts,
 		})
 	}
@@ -1012,7 +1012,12 @@ func writeFileAtomicFollowSymlink(path string, data []byte, perm os.FileMode) er
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".krakozhia-inst-*")
+	return writeFileAtomic(target, data, perm)
+}
+
+func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(target)
+	tmp, err := os.CreateTemp(dir, ".krakozhia-tmp-*")
 	if err != nil {
 		return err
 	}

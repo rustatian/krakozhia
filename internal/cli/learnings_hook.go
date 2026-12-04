@@ -1,8 +1,12 @@
 package cli
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	json "encoding/json/v2"
 	"errors"
 	"flag"
@@ -21,17 +25,40 @@ import (
 )
 
 const (
-	sessionHookDeadline = 3 * time.Second
-	maxLangWalkDepth    = 3
-	maxLangWalkEntries  = 1000
+	sessionHookDeadline       = 3 * time.Second
+	sessionHookLearningsLimit = 500
+	maxLangWalkDepth          = 3
+	maxLangWalkEntries        = 1000
+	learningsCacheSubdir      = "learnings-cache"
+	compactionCursorSubdir    = "compaction-cursors"
+	learningsInjectMarker     = "Active krakozhia learnings loaded"
 )
 
 type sessionHookInput struct {
-	HookEventName  string   `json:"hookEventName"`
-	Cwd            string   `json:"cwd"`
-	WorkspacePaths []string `json:"workspacePaths"`
-	SessionID      string   `json:"session_id"`
-	TranscriptPath string   `json:"transcript_path"`
+	HookEventName     string   `json:"hookEventName"`
+	ConversationID    string   `json:"conversationId"`
+	Cwd               string   `json:"cwd"`
+	WorkspacePaths    []string `json:"workspacePaths"`
+	SessionID         string   `json:"session_id"`
+	TranscriptPath    string   `json:"transcript_path"`
+	AgyTranscriptPath string   `json:"transcriptPath"`
+}
+
+func (in *sessionHookInput) transcriptPath() string {
+	return cmp.Or(strings.TrimSpace(in.AgyTranscriptPath), strings.TrimSpace(in.TranscriptPath))
+}
+
+func (in *sessionHookInput) conversationKey() string {
+	return cmp.Or(strings.TrimSpace(in.ConversationID), strings.TrimSpace(in.SessionID), in.transcriptPath())
+}
+
+type compactionCursor struct {
+	Offset int64 `json:"offset"`
+}
+
+type agyStepProbe struct {
+	Type    string `json:"type"`
+	Content string `json:"content"`
 }
 
 type antigravityHookOutput struct {
@@ -72,6 +99,8 @@ var manifestLanguages = map[string]string{
 	"requirements.txt": "python",
 	"dockerfile":       "docker",
 	"gemfile":          "ruby",
+	"makefile":         "shell",
+	"gnumakefile":      "shell",
 }
 
 var extLanguages = map[string]string{
@@ -218,7 +247,7 @@ func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 
 	var in sessionHookInput
-	if stdin != nil && (strings.TrimSpace(*dirFlag) == "" || format == "auto") {
+	if shouldReadHookStdin(stdin, *dirFlag, format) {
 		if raw, err := io.ReadAll(io.LimitReader(stdin, 1<<20)); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
 			_ = json.Unmarshal(raw, &in)
 		}
@@ -230,6 +259,28 @@ func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
 		} else {
 			format = "claude"
 		}
+	}
+
+	stateDir, stateErr := StateDir()
+	eventName := strings.TrimSpace(in.HookEventName)
+	if strings.EqualFold(eventName, "PreInvocation") {
+		if stateErr != nil {
+			return writeHookOutput(stdout, format, "")
+		}
+		needInject, nextOffset, err := checkCompactionNeeded(stateDir, &in)
+		if err != nil {
+			return writeHookOutput(stdout, format, "")
+		}
+		if !needInject {
+			if nextOffset >= 0 {
+				saveCompactionCursor(stateDir, in.conversationKey(), nextOffset)
+			}
+			return writeHookOutput(stdout, format, "")
+		}
+		// Advance cursor even if injection fails offline so subsequent turns do not re-trigger timeout waits.
+		defer saveCompactionCursor(stateDir, in.conversationKey(), nextOffset)
+	} else if stateErr == nil && strings.EqualFold(eventName, "SessionStart") {
+		pruneOldSessions(filepath.Join(stateDir, compactionCursorSubdir), sessionRetention)
 	}
 
 	cfg, err := LoadConfig()
@@ -244,7 +295,7 @@ func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
 
 	opts := ListLearningsOptions{
 		Status: "active",
-		Limit:  100,
+		Limit:  sessionHookLearningsLimit,
 	}
 	if project != "" && !strings.EqualFold(project, "general") && !strings.EqualFold(project, "home") {
 		opts.Project = project
@@ -265,11 +316,37 @@ func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
 	client := NewClient(cfg.URL, cfg.Token)
 	rows, err := client.ListLearnings(ctx, opts)
 	if err != nil {
-		return writeHookEmptyOrError(stdout, format, err)
+		if format == "text" {
+			return err
+		}
+		if stateErr == nil {
+			if cached := loadCachedLearnings(stateDir, project, languages); cached != "" {
+				return writeHookOutput(stdout, format, cached)
+			}
+		}
+		return writeHookOutput(stdout, format, "")
 	}
 
 	body := formatSessionLearnings(project, languages, rows)
+	if stateErr == nil {
+		saveCachedLearnings(stateDir, project, languages, body)
+	}
 	return writeHookOutput(stdout, format, body)
+}
+
+func shouldReadHookStdin(stdin io.Reader, dirFlag, format string) bool {
+	if stdin == nil {
+		return false
+	}
+	if strings.TrimSpace(dirFlag) == "" || format == "auto" {
+		return true
+	}
+	if f, ok := stdin.(*os.File); ok {
+		if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func resolveHookRoots(dirFlag string, in *sessionHookInput) ([]string, string) {
@@ -403,4 +480,140 @@ func writeHookOutput(stdout io.Writer, format, body string) error {
 	}
 	_, err = fmt.Fprintf(stdout, "%s\n", raw)
 	return err
+}
+
+func shortHash(raw string) string {
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:16])
+}
+
+func learningsCachePath(stateDir, project string, languages []string) string {
+	key := project + "\x00" + strings.Join(languages, ",")
+	return filepath.Join(stateDir, learningsCacheSubdir, shortHash(key)+".txt")
+}
+
+func loadCachedLearnings(stateDir, project string, languages []string) string {
+	raw, err := os.ReadFile(learningsCachePath(stateDir, project, languages))
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func saveCachedLearnings(stateDir, project string, languages []string, body string) {
+	path := learningsCachePath(stateDir, project, languages)
+	if body == "" {
+		_ = os.Remove(path)
+		return
+	}
+	_ = writeStateFileAtomic(path, []byte(body), 0o600)
+}
+
+func compactionCursorPath(stateDir, convKey string) string {
+	return filepath.Join(stateDir, compactionCursorSubdir, shortHash(convKey)+".json")
+}
+
+func loadCompactionCursor(stateDir, convKey string) compactionCursor {
+	if convKey == "" {
+		return compactionCursor{}
+	}
+	raw, err := os.ReadFile(compactionCursorPath(stateDir, convKey))
+	if err != nil {
+		return compactionCursor{}
+	}
+	var c compactionCursor
+	if err := json.Unmarshal(raw, &c); err != nil || c.Offset < 0 {
+		return compactionCursor{}
+	}
+	return c
+}
+
+func saveCompactionCursor(stateDir, convKey string, offset int64) {
+	if convKey == "" || offset < 0 {
+		return
+	}
+	raw, err := json.Marshal(compactionCursor{Offset: offset})
+	if err != nil {
+		return
+	}
+	_ = writeStateFileAtomic(compactionCursorPath(stateDir, convKey), raw, 0o600)
+}
+
+// checkCompactionNeeded scans newly appended complete lines of transcriptPath since the saved cursor.
+// It returns needInject=true when a CHECKPOINT step appears without a later learnings SYSTEM_MESSAGE.
+// nextOffset is the byte offset after the last complete newline-terminated line, or -1 if unchanged.
+func checkCompactionNeeded(stateDir string, in *sessionHookInput) (bool, int64, error) {
+	tPath := in.transcriptPath()
+	if tPath == "" {
+		return false, -1, nil
+	}
+	f, err := os.Open(tPath)
+	if err != nil {
+		return false, -1, err
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return false, -1, err
+	}
+	size := info.Size()
+	if size == 0 {
+		return false, -1, nil
+	}
+
+	cursor := loadCompactionCursor(stateDir, in.conversationKey())
+	startOffset := cursor.Offset
+	if size < startOffset {
+		startOffset = 0
+	}
+	if size == startOffset {
+		return false, -1, nil
+	}
+	if startOffset > 0 {
+		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+			return false, -1, err
+		}
+	}
+
+	r := bufio.NewReaderSize(f, 64*1024)
+	nextOffset := startOffset
+	needInject := false
+	for {
+		line, readErr := r.ReadBytes('\n')
+		if len(line) > 0 {
+			if !bytes.HasSuffix(line, []byte{'\n'}) {
+				break
+			}
+			nextOffset += int64(len(line))
+			if bytes.Contains(line, []byte("CHECKPOINT")) || bytes.Contains(line, []byte(learningsInjectMarker)) {
+				var probe agyStepProbe
+				if json.Unmarshal(line, &probe) == nil {
+					switch {
+					case probe.Type == "CHECKPOINT":
+						needInject = true
+					case probe.Type == "SYSTEM_MESSAGE" && strings.Contains(probe.Content, learningsInjectMarker):
+						needInject = false
+					}
+				}
+			}
+		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			return false, -1, readErr
+		}
+	}
+	if nextOffset == cursor.Offset {
+		return false, -1, nil
+	}
+	return needInject, nextOffset, nil
+}
+
+func writeStateFileAtomic(path string, data []byte, perm os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, perm)
 }

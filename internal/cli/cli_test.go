@@ -276,15 +276,23 @@ func setupTestEnv(t *testing.T, baseURL, token string) (cfgPath, stateDir, proje
 
 func TestConfigValidation(t *testing.T) {
 	cases := []struct {
-		name    string
-		json    string
-		envTok  string
-		wantErr bool
+		name            string
+		json            string
+		envTok          string
+		wantErr         bool
+		wantSourceAgent string
 	}{
 		{
-			name:    "valid config applies defaults",
-			json:    `{"token":"tok-123"}`,
-			wantErr: false,
+			name:            "valid config applies defaults without assuming claude source agent",
+			json:            `{"token":"tok-123"}`,
+			wantErr:         false,
+			wantSourceAgent: "",
+		},
+		{
+			name:            "explicit source agent is preserved",
+			json:            `{"token":"tok-123","source_agent":"antigravity"}`,
+			wantErr:         false,
+			wantSourceAgent: "antigravity",
 		},
 		{
 			name:    "rejects unknown field",
@@ -323,8 +331,8 @@ func TestConfigValidation(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("LoadConfig error = %v, wantErr %v", err, tc.wantErr)
 			}
-			if !tc.wantErr && (cfg.URL != cli.DefaultURL || cfg.MaxDistance != cli.DefaultMaxDistance || cfg.MinTextScore != cli.DefaultMinTextScore || strings.TrimSpace(cfg.Token) != cfg.Token) {
-				t.Fatalf("defaults or trimming mismatch: %+v", cfg)
+			if !tc.wantErr && (cfg.URL != cli.DefaultURL || cfg.MaxDistance != cli.DefaultMaxDistance || cfg.MinTextScore != cli.DefaultMinTextScore || cfg.SourceAgent != tc.wantSourceAgent || strings.TrimSpace(cfg.Token) != cfg.Token) {
+				t.Fatalf("defaults or trimming mismatch: %+v (want source_agent=%q)", cfg, tc.wantSourceAgent)
 			}
 		})
 	}
@@ -565,6 +573,42 @@ func TestSyncDiffingAndDeletes(t *testing.T) {
 	}
 	if len(st.syncedBatches) != 1 {
 		t.Fatalf("expected no upload request on clean second sync, got %d batches", len(st.syncedBatches))
+	}
+}
+
+func TestSyncDefaultsSourceAgentToClaude(t *testing.T) {
+	st := &fakeServerState{hashes: map[string]string{}}
+	srv := newTestAPIServer(t, "secret-tok", st)
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	cfgPath := filepath.Join(tmp, "config.json")
+	stateDir := filepath.Join(tmp, "state")
+	projectsDir := filepath.Join(tmp, "projects")
+	if err := os.WriteFile(cfgPath, []byte(`{"url":`+mustJSONQuote(t, srv.URL)+`,"token":"secret-tok"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	memDir := filepath.Join(projectsDir, "-proj", "memory")
+	if err := os.MkdirAll(memDir, 0o755); err != nil {
+		t.Fatalf("mkdir memory: %v", err)
+	}
+	noteBody := "---\nname: mem\ndescription: desc\nmetadata:\n  type: project\n---\nbody\n"
+	if err := os.WriteFile(filepath.Join(memDir, "mem.md"), []byte(noteBody), 0o600); err != nil {
+		t.Fatalf("write note: %v", err)
+	}
+	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+	t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
+	t.Setenv("KRAKOZHIA_PROJECTS_DIR", projectsDir)
+
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"sync"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("sync failed: %v (%s)", err, errBuf.String())
+	}
+	if len(st.syncedBatches) != 1 || len(st.syncedBatches[0].Notes) != 1 {
+		t.Fatalf("unexpected synced batches: %+v", st.syncedBatches)
+	}
+	if got := st.syncedBatches[0].Notes[0].SourceAgent; got != "claude" {
+		t.Fatalf("synced note SourceAgent = %q, want %q", got, "claude")
 	}
 }
 

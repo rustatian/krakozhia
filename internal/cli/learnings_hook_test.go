@@ -92,6 +92,11 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 			roots: []string{mkFiles(t, "go.mod", "internal/webui/static/htmx.min.js")},
 			want:  []string{"go"},
 		},
+		{
+			name:  "makefile and gnumakefile detect shell",
+			roots: []string{mkFiles(t, "Makefile"), mkFiles(t, "GNUmakefile")},
+			want:  []string{"shell"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -202,9 +207,10 @@ func TestLearningsHookCommand(t *testing.T) {
 		nilStdin        bool
 		serverURL       string
 		rows            []store.Learning
-		wantErr         bool
-		wantQueryParts  []string
-		wantExactOut    string
+		wantErr              bool
+		wantQueryParts       []string
+		wantQueryNotContains []string
+		wantExactOut         string
 		wantAntigravity bool
 		wantMsgContains []string
 		wantOutContains []string
@@ -215,9 +221,20 @@ func TestLearningsHookCommand(t *testing.T) {
 			stdin:           `{"hookEventName":"SessionStart","cwd":` + mustJSONQuote(t, goRepo) + `,"workspacePaths":[` + mustJSONQuote(t, goRepo) + `]}`,
 			serverURL:       ts.URL,
 			rows:            defaultLearnings,
-			wantQueryParts:  []string{"project=krakozhia", "include_general=true", "languages=go", "include_agnostic=true"},
+			wantQueryParts:  []string{"project=krakozhia", "include_general=true", "languages=go", "include_agnostic=true", "limit=500"},
 			wantAntigravity: true,
 			wantMsgContains: []string{"go-named-structs", "krakozhia-bump-image", "use-fish-shell", "krakozhia", "go"},
+		},
+		{
+			name:                 "antigravity SessionStart without cwd does not treat transcript logs folder as project",
+			args:                 []string{"learnings", "hook"},
+			stdin:                `{"hookEventName":"SessionStart","transcriptPath":"/tmp/brain/conv-1/.system_generated/logs/transcript.jsonl"}`,
+			serverURL:            ts.URL,
+			rows:                 defaultLearnings,
+			wantQueryParts:       []string{"languages=none", "limit=500"},
+			wantQueryNotContains: []string{"project=logs"},
+			wantAntigravity:      true,
+			wantMsgContains:      []string{"use-fish-shell"},
 		},
 		{
 			name:            "claude SessionStart outputs plain markdown and uses languages=none when no languages detected",
@@ -296,6 +313,7 @@ func TestLearningsHookCommand(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("KRAKOZHIA_STATE_DIR", t.TempDir())
 			lastQuery = ""
 			respRows = tc.rows
 			writeConfig(t, tc.serverURL)
@@ -318,6 +336,11 @@ func TestLearningsHookCommand(t *testing.T) {
 			for _, part := range tc.wantQueryParts {
 				if !strings.Contains(lastQuery, part) {
 					t.Fatalf("query %q missing %q", lastQuery, part)
+				}
+			}
+			for _, bad := range tc.wantQueryNotContains {
+				if strings.Contains(lastQuery, bad) {
+					t.Fatalf("query %q unexpectedly contained %q", lastQuery, bad)
 				}
 			}
 			if tc.wantAntigravity {
@@ -355,6 +378,398 @@ func TestLearningsHookCommand(t *testing.T) {
 			}
 			if got := strings.TrimSpace(out.String()); got != tc.wantExactOut {
 				t.Fatalf("output = %q, want %q", got, tc.wantExactOut)
+			}
+		})
+	}
+}
+
+func TestLearningsHookFallbackCache(t *testing.T) {
+	defaultLearnings := []store.Learning{
+		{
+			ID:        "go-named-structs",
+			Category:  "engineering",
+			Languages: []string{"go"},
+			Title:     "Return named structs",
+			Content:   "Return a named struct instead of opaque callbacks.",
+			Status:    "active",
+		},
+	}
+
+	var respRows []store.Learning
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/learnings" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		raw, _ := json.Marshal(map[string]any{"learnings": respRows})
+		_, _ = w.Write(raw)
+	}))
+	defer ts.Close()
+
+	cases := []struct {
+		name            string
+		format          string
+		seedRows        []store.Learning
+		secondSeedRows  []store.Learning
+		runSecondSeed   bool
+		wantErr         bool
+		wantAntigravity bool
+		wantContains    []string
+		wantExactOut    string
+	}{
+		{
+			name:            "antigravity serves cached learnings when server becomes unreachable",
+			format:          "antigravity",
+			seedRows:        defaultLearnings,
+			wantAntigravity: true,
+			wantContains:    []string{"go-named-structs", "krakozhia"},
+		},
+		{
+			name:         "claude serves cached learnings when server becomes unreachable",
+			format:       "claude",
+			seedRows:     defaultLearnings,
+			wantContains: []string{"go-named-structs", "krakozhia"},
+		},
+		{
+			name:           "empty server response clears stale cached learnings",
+			format:         "antigravity",
+			seedRows:       defaultLearnings,
+			runSecondSeed:  true,
+			secondSeedRows: []store.Learning{},
+			wantExactOut:   "{}",
+		},
+		{
+			name:     "text format still returns error when server is unreachable with warm cache",
+			format:   "text",
+			seedRows: defaultLearnings,
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			stateDir := t.TempDir()
+			cfgPath := filepath.Join(home, ".config", "krakozhia", "config.json")
+			if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+				t.Fatalf("mkdir config: %v", err)
+			}
+			t.Setenv("HOME", home)
+			t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+			t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
+
+			goRepo := filepath.Join(home, "projects", "krakozhia")
+			if err := os.MkdirAll(goRepo, 0o755); err != nil {
+				t.Fatalf("mkdir repo: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(goRepo, "go.mod"), []byte("module example\n"), 0o600); err != nil {
+				t.Fatalf("write go.mod: %v", err)
+			}
+
+			writeCfg := func(baseURL string) {
+				t.Helper()
+				if err := os.WriteFile(cfgPath, []byte(`{"url":"`+baseURL+`","token":"secret-token"}`), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+
+			// Warm cache against live server.
+			writeCfg(ts.URL)
+			respRows = tc.seedRows
+			var seedOut, seedErr bytes.Buffer
+			if err := cli.Run([]string{"learnings", "hook", "--format", tc.format, "--dir", goRepo}, nil, &seedOut, &seedErr); err != nil {
+				t.Fatalf("seed hook: %v", err)
+			}
+			if tc.runSecondSeed {
+				respRows = tc.secondSeedRows
+				seedOut.Reset()
+				if err := cli.Run([]string{"learnings", "hook", "--format", tc.format, "--dir", goRepo}, nil, &seedOut, &seedErr); err != nil {
+					t.Fatalf("second seed hook: %v", err)
+				}
+			}
+
+			// Simulate unreachable server.
+			writeCfg("http://127.0.0.1:1")
+			var out, errBuf bytes.Buffer
+			err := cli.Run([]string{"learnings", "hook", "--format", tc.format, "--dir", goRepo}, nil, &out, &errBuf)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got nil (out=%q)", out.String())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantAntigravity {
+				var payload struct {
+					InjectSteps []struct {
+						SystemMessage *struct {
+							SystemMessage string `json:"systemMessage"`
+						} `json:"systemMessage"`
+					} `json:"injectSteps"`
+				}
+				if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+					t.Fatalf("unmarshal output %q: %v", out.String(), err)
+				}
+				if len(payload.InjectSteps) != 1 || payload.InjectSteps[0].SystemMessage == nil {
+					t.Fatalf("expected 1 injected systemMessage from cache, got %+v", payload)
+				}
+				msg := payload.InjectSteps[0].SystemMessage.SystemMessage
+				for _, want := range tc.wantContains {
+					if !strings.Contains(msg, want) {
+						t.Fatalf("cached systemMessage missing %q:\n%s", want, msg)
+					}
+				}
+				return
+			}
+			if len(tc.wantContains) > 0 {
+				for _, want := range tc.wantContains {
+					if !strings.Contains(out.String(), want) {
+						t.Fatalf("cached output missing %q:\n%s", want, out.String())
+					}
+				}
+				return
+			}
+			if got := strings.TrimSpace(out.String()); got != tc.wantExactOut {
+				t.Fatalf("output = %q, want %q", got, tc.wantExactOut)
+			}
+		})
+	}
+}
+
+func TestLearningsHookPreInvocationCompaction(t *testing.T) {
+	learnings := []store.Learning{
+		{
+			ID:       "use-fish-shell",
+			Category: "style",
+			Title:    "Use fish syntax",
+			Content:  "Write pasted commands in fish syntax.",
+			Status:   "active",
+		},
+	}
+
+	var requests int
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/learnings" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		raw, _ := json.Marshal(map[string]any{"learnings": learnings})
+		_, _ = w.Write(raw)
+	}))
+	defer ts.Close()
+
+	largePadding := strings.Repeat("x", 96*1024)
+	largeUserLine := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"` + largePadding + `"}` + "\n"
+	checkpointLine := `{"step_index":1,"source":"SYSTEM","type":"CHECKPOINT","content":"# Resuming from a compaction"}` + "\n"
+	checkpoint2Line := `{"step_index":3,"source":"SYSTEM","type":"CHECKPOINT","content":"# Resuming from a compaction"}` + "\n"
+	injectedLine := `{"step_index":2,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","content":"Active krakozhia learnings loaded for project ` + "`krakozhia`" + `."}` + "\n"
+	normalLine := `{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Working on it."}` + "\n"
+	mentionCheckpointLine := `{"step_index":2,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Explain how CHECKPOINT steps work."}` + "\n"
+
+	cases := []struct {
+		name               string
+		initialContent     string
+		appendAfter1       string
+		rewriteAfter1      string
+		appendAfter2       string
+		offlineOnCall2     bool
+		coldOfflineOnCall2 bool
+		passDirFlag        bool
+		wantInject1        bool
+		wantInject2        bool
+		wantInject3        bool
+		wantRequests       int
+	}{
+		{
+			name:           "no checkpoint skips injection with zero server calls",
+			initialContent: normalLine,
+			appendAfter1:   mentionCheckpointLine,
+			wantInject1:    false,
+			wantInject2:    false,
+			wantRequests:   0,
+		},
+		{
+			name:           "checkpoint after large line injects once and not again on subsequent turn",
+			initialContent: largeUserLine,
+			appendAfter1:   checkpointLine,
+			appendAfter2:   injectedLine + normalLine,
+			wantInject1:    false,
+			wantInject2:    true,
+			wantInject3:    false,
+			wantRequests:   1,
+		},
+		{
+			name:           "second checkpoint re-injects again",
+			initialContent: normalLine + checkpointLine,
+			appendAfter1:   injectedLine + checkpoint2Line,
+			wantInject1:    true,
+			wantInject2:    true,
+			wantRequests:   2,
+		},
+		{
+			name:           "checkpoint already followed by learnings does not re-inject",
+			initialContent: checkpointLine + injectedLine + normalLine,
+			wantInject1:    false,
+			wantRequests:   0,
+		},
+		{
+			name:           "partial trailing checkpoint line waits until newline completes",
+			initialContent: `{"step_index":1,"source":"SYSTEM","type":"CHECKPOINT"`,
+			appendAfter1:   `,"content":"# Resuming"}` + "\n",
+			wantInject1:    false,
+			wantInject2:    true,
+			wantRequests:   1,
+		},
+		{
+			name:           "compaction serves fallback cache when server is offline",
+			initialContent: normalLine,
+			appendAfter1:   checkpointLine,
+			offlineOnCall2: true,
+			wantInject1:    false,
+			wantInject2:    true,
+			wantRequests:   1, // 1 request from initial SessionStart cache warm
+		},
+		{
+			name:               "cold offline compaction advances cursor so later turn does not retry old checkpoint",
+			initialContent:     normalLine,
+			appendAfter1:       checkpointLine,
+			appendAfter2:       normalLine,
+			coldOfflineOnCall2: true,
+			wantInject1:        false,
+			wantInject2:        false,
+			wantInject3:        false,
+			wantRequests:       0,
+		},
+		{
+			name:           "truncated transcript resets cursor and detects new checkpoint",
+			initialContent: largeUserLine,
+			rewriteAfter1:  checkpointLine,
+			wantInject1:    false,
+			wantInject2:    true,
+			wantRequests:   1,
+		},
+		{
+			name:           "dir flag with piped antigravity PreInvocation stdin still detects checkpoint",
+			initialContent: normalLine,
+			appendAfter1:   checkpointLine,
+			passDirFlag:    true,
+			wantInject1:    false,
+			wantInject2:    true,
+			wantRequests:   1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			requests = 0
+			home := t.TempDir()
+			stateDir := t.TempDir()
+			cfgPath := filepath.Join(home, ".config", "krakozhia", "config.json")
+			if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+				t.Fatalf("mkdir config: %v", err)
+			}
+			t.Setenv("HOME", home)
+			t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+			t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
+
+			repo := filepath.Join(home, "projects", "krakozhia")
+			if err := os.MkdirAll(repo, 0o755); err != nil {
+				t.Fatalf("mkdir repo: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example\n"), 0o600); err != nil {
+				t.Fatalf("write go.mod: %v", err)
+			}
+
+			writeCfg := func(baseURL string) {
+				t.Helper()
+				if err := os.WriteFile(cfgPath, []byte(`{"url":"`+baseURL+`","token":"secret-token"}`), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+			writeCfg(ts.URL)
+
+			transcriptPath := filepath.Join(t.TempDir(), "transcript.jsonl")
+			if err := os.WriteFile(transcriptPath, []byte(tc.initialContent), 0o600); err != nil {
+				t.Fatalf("write transcript: %v", err)
+			}
+
+			if tc.offlineOnCall2 {
+				// Seed fallback cache via SessionStart before compaction happens offline.
+				var seedOut, seedErr bytes.Buffer
+				seedIn := `{"hookEventName":"SessionStart","conversationId":"conv-1","cwd":` + mustJSONQuote(t, repo) + `,"transcriptPath":` + mustJSONQuote(t, transcriptPath) + `}`
+				if err := cli.Run([]string{"learnings", "hook", "--format", "antigravity"}, strings.NewReader(seedIn), &seedOut, &seedErr); err != nil {
+					t.Fatalf("seed SessionStart: %v", err)
+				}
+			}
+
+			runPre := func(step int, wantInject bool) {
+				t.Helper()
+				args := []string{"learnings", "hook", "--format", "antigravity"}
+				if tc.passDirFlag {
+					args = append(args, "--dir", repo)
+				}
+				stdin := `{"hookEventName":"PreInvocation","conversationId":"conv-1","cwd":` + mustJSONQuote(t, repo) + `,"workspacePaths":[` + mustJSONQuote(t, repo) + `],"transcriptPath":` + mustJSONQuote(t, transcriptPath) + `}`
+				var out, errBuf bytes.Buffer
+				if err := cli.Run(args, strings.NewReader(stdin), &out, &errBuf); err != nil {
+					t.Fatalf("PreInvocation step %d: %v", step, err)
+				}
+				var payload struct {
+					InjectSteps []struct {
+						SystemMessage *struct {
+							SystemMessage string `json:"systemMessage"`
+						} `json:"systemMessage"`
+					} `json:"injectSteps"`
+				}
+				if err := json.Unmarshal(out.Bytes(), &payload); err != nil {
+					t.Fatalf("step %d unmarshal %q: %v", step, out.String(), err)
+				}
+				gotInject := len(payload.InjectSteps) == 1 && payload.InjectSteps[0].SystemMessage != nil && strings.Contains(payload.InjectSteps[0].SystemMessage.SystemMessage, "use-fish-shell")
+				if gotInject != wantInject {
+					t.Fatalf("step %d injected=%v, want %v (out=%q)", step, gotInject, wantInject, out.String())
+				}
+			}
+
+			appendTranscript := func(extra string) {
+				t.Helper()
+				f, err := os.OpenFile(transcriptPath, os.O_WRONLY|os.O_APPEND, 0o600)
+				if err != nil {
+					t.Fatalf("open transcript: %v", err)
+				}
+				if _, err := f.WriteString(extra); err != nil {
+					_ = f.Close()
+					t.Fatalf("append transcript: %v", err)
+				}
+				_ = f.Close()
+			}
+
+			runPre(1, tc.wantInject1)
+			if tc.appendAfter1 != "" || tc.rewriteAfter1 != "" {
+				if tc.rewriteAfter1 != "" {
+					if err := os.WriteFile(transcriptPath, []byte(tc.rewriteAfter1), 0o600); err != nil {
+						t.Fatalf("rewrite transcript: %v", err)
+					}
+				} else {
+					appendTranscript(tc.appendAfter1)
+				}
+				if tc.offlineOnCall2 || tc.coldOfflineOnCall2 {
+					writeCfg("http://127.0.0.1:1")
+				}
+				runPre(2, tc.wantInject2)
+			}
+			if tc.appendAfter2 != "" {
+				appendTranscript(tc.appendAfter2)
+				if tc.coldOfflineOnCall2 {
+					writeCfg(ts.URL)
+				}
+				runPre(3, tc.wantInject3)
+			}
+			if requests != tc.wantRequests {
+				t.Fatalf("server requests = %d, want %d", requests, tc.wantRequests)
 			}
 		})
 	}

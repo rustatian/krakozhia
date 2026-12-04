@@ -18,7 +18,7 @@ const (
 	DefaultMaxDistance  = 0.42
 	DefaultMinTextScore = 0.75
 	DefaultMaxPointers  = 3
-	DefaultSourceAgent  = "claude"
+	DefaultSourceAgent  = ""
 )
 
 // Config configures the krakozhia CLI HTTP client and recall gate.
