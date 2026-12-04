@@ -25,24 +25,27 @@ func TestParseDocMeta(t *testing.T) {
 	t.Parallel()
 
 	valid := map[string]bool{
-		"krakozhia/old-spec": true,
-		"krakozhia/self-doc": true,
+		"krakozhia/old-spec":    true,
+		"krakozhia/related-doc": true,
+		"krakozhia/self-doc":    true,
 	}
 
 	cases := []struct {
-		name      string
-		raw       string
-		wantSum   string
-		wantTags  []string
-		wantLinks int
-		wantErr   bool
+		name        string
+		raw         string
+		wantSum     string
+		wantTags    []string
+		wantLinks   int
+		wantRelated int
+		wantErr     bool
 	}{
 		{
-			name:      "raw json normalizes tags and filters hallucinated supersedes",
-			raw:       `{"summary":"  pgvector design  ","tags":["Postgres","pgvector","postgres","  Go "],"possible_supersedes":[{"id":"krakozhia/old-spec","reason":"replaces S3 Vectors"},{"id":"krakozhia/self-doc","reason":"self"},{"id":"krakozhia/invented","reason":"fake"}]}`,
-			wantSum:   "pgvector design",
-			wantTags:  []string{"postgres", "pgvector", "go"},
-			wantLinks: 1,
+			name:        "raw json normalizes tags and filters hallucinated supersedes and related docs",
+			raw:         `{"summary":"  pgvector design  ","tags":["Postgres","pgvector","postgres","  Go "],"possible_supersedes":[{"id":"krakozhia/old-spec","reason":"replaces S3 Vectors"},{"id":"krakozhia/self-doc","reason":"self"},{"id":"krakozhia/invented","reason":"fake"}],"related_docs":[{"id":"krakozhia/related-doc","reason":"shares vector index"},{"id":"krakozhia/old-spec","reason":"duplicate of supersede"},{"id":"krakozhia/self-doc","reason":"self"},{"id":"krakozhia/invented","reason":"fake"}]}`,
+			wantSum:     "pgvector design",
+			wantTags:    []string{"postgres", "pgvector", "go"},
+			wantLinks:   1,
+			wantRelated: 1,
 		},
 		{
 			name:      "fenced json block accepted",
@@ -83,8 +86,8 @@ func TestParseDocMeta(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseDocMeta() = %v", err)
 			}
-			if got.Summary != tc.wantSum || !slices.Equal(got.Tags, tc.wantTags) || len(got.PossibleSupersedes) != tc.wantLinks {
-				t.Fatalf("got %+v, want sum=%q tags=%v links=%d", got, tc.wantSum, tc.wantTags, tc.wantLinks)
+			if got.Summary != tc.wantSum || !slices.Equal(got.Tags, tc.wantTags) || len(got.PossibleSupersedes) != tc.wantLinks || len(got.RelatedDocs) != tc.wantRelated {
+				t.Fatalf("got %+v, want sum=%q tags=%v links=%d related=%d", got, tc.wantSum, tc.wantTags, tc.wantLinks, tc.wantRelated)
 			}
 		})
 	}
@@ -124,6 +127,8 @@ type mockInference struct {
 	verifyPrompts    []string
 	verifyReplyFn    func(userPrompt string) string
 	verifyChatCalls  int
+	docMetaPrompt    string
+	docMetaReply     string
 	embedFn          func(text string) []float32
 }
 
@@ -184,6 +189,10 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, _ int) (string
 		return "Title: Chat History Design\nSummary: Decided to distill transcripts asynchronously on RX 9070 XT.\nTags: chat, gpu, postgres\n\n---\n## Context and Goal\nStore cross-model chat history.\n\n## Decisions Made\nDistill transcripts into versioned chat documents.\n\n## Changes and Outcomes\nAdded chat_sessions table.\n\n## Open Questions\nNone.", nil
 	}
 	if strings.Contains(user, "Existing documents") {
+		m.docMetaPrompt = user
+		if m.docMetaReply != "" {
+			return m.docMetaReply, nil
+		}
 		return `{"summary":"Vector storage architecture.","tags":["PostgreSQL","pgvector"],"possible_supersedes":[{"id":"krakozhia/old-spec","reason":"replaces old spec"}]}`, nil
 	}
 	return `{"summary":"GPU note summary.","tags":["gpu","vulkan"]}`, nil
@@ -1630,4 +1639,113 @@ func TestWorkerLiveGPU(t *testing.T) {
 		t.Fatalf("live brief = %+v, err=%v", brief, err)
 	}
 	t.Logf("live GPU enrichment elapsed=%s summary=%q tags=%v prefix=%q", elapsed, doc.Summary, doc.Tags, chunks[0].ContextPrefix)
+}
+
+func TestEnrichDocUsesNearestNeighborPeersAndWritesRelatedLinks(t *testing.T) {
+	st := openEnrichTestStore(t)
+	ctx := t.Context()
+
+	vTopic := make([]float32, 1024)
+	vTopic[7] = 1.0
+	vRelated := make([]float32, 1024)
+	vRelated[7] = 0.9
+	vRelated[8] = 0.43589
+	vNoise := make([]float32, 1024)
+	vNoise[20] = 1.0
+
+	oldTime := time.Now().UTC().Add(-200 * 24 * time.Hour)
+	for _, seed := range []struct {
+		name    string
+		title   string
+		summary string
+		vec     []float32
+	}{
+		{name: "old-vector-spec", title: "Old S3 Vector Spec", summary: "Original S3 Vectors storage architecture.", vec: vTopic},
+		{name: "related-vector-guide", title: "Vector Benchmark Guide", summary: "How to benchmark retrieval recall.", vec: vRelated},
+	} {
+		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+			Project:       "krakozhia",
+			Name:          seed.name,
+			DocType:       "spec",
+			Title:         seed.title,
+			Summary:       seed.summary,
+			Content:       "# " + seed.title + "\n\n" + seed.summary + "\n",
+			UpdatedAt:     new(oldTime),
+			SkipEnrichDoc: true,
+			Chunks: []store.ChunkInput{
+				{Section: chunk.Section{Index: 0, HeadingPath: seed.title, Content: seed.summary}, Embedding: seed.vec},
+			},
+		}); err != nil {
+			t.Fatalf("SaveDocument %s: %v", seed.name, err)
+		}
+	}
+
+	// Seed 15 newer unrelated documents so recency-only ListDocuments(..., 12) would never see the old topic docs.
+	for i := range 15 {
+		name := fmt.Sprintf("noise-%02d", i+1)
+		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+			Project:       "krakozhia",
+			Name:          name,
+			DocType:       "chat",
+			Title:         "Unrelated Chat " + name,
+			Summary:       "Discussed CSS grid spacing.",
+			Content:       "# Unrelated\n\nDiscussed CSS grid spacing.\n",
+			SkipEnrichDoc: true,
+			Chunks: []store.ChunkInput{
+				{Section: chunk.Section{Index: 0, HeadingPath: "Unrelated", Content: "Discussed CSS grid spacing."}, Embedding: vNoise},
+			},
+		}); err != nil {
+			t.Fatalf("SaveDocument %s: %v", name, err)
+		}
+	}
+
+	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "krakozhia",
+		Name:             "new-vector-spec",
+		DocType:          "spec",
+		Title:            "PGVector Storage Spec",
+		Content:          "# PGVector Storage Spec\n\nReplaced S3 Vectors with PostgreSQL pgvector.\n",
+		SkipRefreshBrief: true,
+		Chunks: []store.ChunkInput{
+			{Section: chunk.Section{Index: 0, HeadingPath: "PGVector Storage Spec", Content: "Replaced S3 Vectors with PostgreSQL pgvector."}, Embedding: vTopic},
+		},
+	}); err != nil {
+		t.Fatalf("SaveDocument new-vector-spec: %v", err)
+	}
+
+	// Clear unrelated refresh_brief jobs so we only process enrich_doc for new-vector-spec.
+	if err := st.Exec(ctx, `DELETE FROM enrichment_jobs WHERE job_type <> 'enrich_doc'`); err != nil {
+		t.Fatalf("delete non-enrich_doc jobs: %v", err)
+	}
+
+	inf := &mockInference{
+		docMetaReply: `{"summary":"PostgreSQL pgvector storage spec.","tags":["postgres","pgvector"],"possible_supersedes":[{"id":"krakozhia/old-vector-spec","reason":"replaces S3 Vectors"}],"related_docs":[{"id":"krakozhia/related-vector-guide","reason":"benchmark guide for retrieval"}]}`,
+	}
+	w := enrich.New(enrich.Config{
+		Store:        st,
+		Inference:    inf,
+		PollInterval: 10 * time.Millisecond,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	worked, err := w.ProcessOnce(ctx)
+	if err != nil || !worked {
+		t.Fatalf("ProcessOnce enrich_doc = worked:%v err:%v", worked, err)
+	}
+
+	if !strings.Contains(inf.docMetaPrompt, "krakozhia/old-vector-spec") || !strings.Contains(inf.docMetaPrompt, "Original S3 Vectors storage architecture.") {
+		t.Fatalf("docMeta prompt missed nearest-neighbor old doc or its summary:\n%s", inf.docMetaPrompt)
+	}
+	if !strings.Contains(inf.docMetaPrompt, "krakozhia/related-vector-guide") {
+		t.Fatalf("docMeta prompt missed nearest-neighbor related doc:\n%s", inf.docMetaPrompt)
+	}
+
+	supLinks, err := st.ListRecordLinks(ctx, "doc", "krakozhia/old-vector-spec")
+	if err != nil || len(supLinks) != 1 || supLinks[0].Relation != "possible_supersedes" || supLinks[0].SourceID != "krakozhia/new-vector-spec" {
+		t.Fatalf("supersede links = %+v, err=%v", supLinks, err)
+	}
+	relLinks, err := st.ListRecordLinks(ctx, "doc", "krakozhia/related-vector-guide")
+	if err != nil || len(relLinks) != 1 || relLinks[0].Relation != "related_to" || relLinks[0].SourceID != "krakozhia/new-vector-spec" {
+		t.Fatalf("related_to links = %+v, err=%v", relLinks, err)
+	}
 }

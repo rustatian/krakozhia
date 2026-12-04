@@ -54,6 +54,7 @@ type DocMeta struct {
 	Summary            string          `json:"summary"`
 	Tags               []string        `json:"tags"`
 	PossibleSupersedes []SupersedeHint `json:"possible_supersedes"`
+	RelatedDocs        []SupersedeHint `json:"related_docs"`
 }
 
 // SupersedeHint links a new document to an older candidate document.
@@ -175,7 +176,7 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 	if err != nil {
 		return err
 	}
-	peers, err := w.store.ListDocuments(ctx, doc.Project, "", 12)
+	peers, err := w.store.FindSimilarProjectDocuments(ctx, doc.ID, doc.Project, 12)
 	if err != nil {
 		return err
 	}
@@ -202,6 +203,18 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 			TargetKind: "doc",
 			TargetID:   link.ID,
 			Relation:   "possible_supersedes",
+			Note:       link.Reason,
+		}); err != nil {
+			return err
+		}
+	}
+	for _, link := range meta.RelatedDocs {
+		if err := w.store.AddRecordLink(ctx, store.RecordLink{
+			SourceKind: "doc",
+			SourceID:   doc.ID,
+			TargetKind: "doc",
+			TargetID:   link.ID,
+			Relation:   "related_to",
 			Note:       link.Reason,
 		}); err != nil {
 			return err
@@ -590,6 +603,7 @@ func ParseDocMeta(raw string, validTargetIDs map[string]bool, selfID string) (Do
 		Summary            string          `json:"summary"`
 		Tags               json.RawMessage `json:"tags"`
 		PossibleSupersedes []SupersedeHint `json:"possible_supersedes"`
+		RelatedDocs        []SupersedeHint `json:"related_docs"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &wire); err != nil {
 		return DocMeta{}, fmt.Errorf("parse doc meta: %w", err)
@@ -602,15 +616,31 @@ func ParseDocMeta(raw string, validTargetIDs map[string]bool, selfID string) (Do
 		return DocMeta{}, errors.New("doc summary is empty")
 	}
 
-	var filtered []SupersedeHint
+	seen := map[string]bool{selfID: true}
+	var supersedes []SupersedeHint
 	for _, s := range wire.PossibleSupersedes {
 		id := strings.TrimSpace(s.ID)
-		if id == "" || id == selfID || !validTargetIDs[id] {
+		if id == "" || seen[id] || !validTargetIDs[id] {
 			continue
 		}
-		filtered = append(filtered, SupersedeHint{ID: id, Reason: strings.TrimSpace(s.Reason)})
+		seen[id] = true
+		supersedes = append(supersedes, SupersedeHint{ID: id, Reason: strings.TrimSpace(s.Reason)})
 	}
-	meta.PossibleSupersedes = filtered
+	meta.PossibleSupersedes = supersedes
+
+	var related []SupersedeHint
+	for _, r := range wire.RelatedDocs {
+		id := strings.TrimSpace(r.ID)
+		if id == "" || seen[id] || !validTargetIDs[id] {
+			continue
+		}
+		seen[id] = true
+		related = append(related, SupersedeHint{ID: id, Reason: strings.TrimSpace(r.Reason)})
+		if len(related) == 5 {
+			break
+		}
+	}
+	meta.RelatedDocs = related
 	return meta, nil
 }
 

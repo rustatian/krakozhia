@@ -211,6 +211,77 @@ func (s *Store) ListRecordLinks(ctx context.Context, targetKind, targetID string
 	return out, rows.Err()
 }
 
+// FindSimilarProjectDocuments returns up to limit peer documents in the same project ordered by
+// semantic chunk proximity to docID, backfilling remaining slots with recent project documents.
+func (s *Store) FindSimilarProjectDocuments(ctx context.Context, docID, project string, limit int) ([]Document, error) {
+	if limit <= 0 {
+		limit = 12
+	}
+	resolved, err := resolveProjectName(ctx, s.pool, project)
+	if err != nil {
+		return nil, err
+	}
+	seedVec, err := s.loadSeedVectorAndCheckExists(ctx, "doc", docID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, err
+	}
+
+	out := make([]Document, 0, limit)
+	seen := map[string]bool{docID: true}
+	if len(seedVec) > 0 {
+		rows, err := s.pool.Query(ctx, `
+			SELECT d.id, d.project, d.name, d.doc_type, d.title, d.summary, d.tags,
+			       d.current_revision, d.current_revision, '', d.source_agent, d.created_at, d.updated_at
+			FROM chunks c
+			JOIN documents d ON d.id = c.document_id
+			WHERE d.project = $1
+			  AND d.id <> $2
+			  AND c.embedding IS NOT NULL
+			GROUP BY d.id, d.project, d.name, d.doc_type, d.title, d.summary, d.tags,
+			         d.current_revision, d.source_agent, d.created_at, d.updated_at
+			ORDER BY MIN(c.embedding <=> $3) ASC, d.updated_at DESC, d.id ASC
+			LIMIT $4`, resolved, docID, pgvector.NewVector(seedVec), limit)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var d Document
+			if err := rows.Scan(
+				&d.ID, &d.Project, &d.Name, &d.DocType, &d.Title, &d.Summary, &d.Tags,
+				&d.CurrentRevision, &d.Revision, &d.ContentMD, &d.SourceAgent, &d.CreatedAt, &d.UpdatedAt); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			seen[d.ID] = true
+			out = append(out, d)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+
+	if len(out) >= limit {
+		return out, nil
+	}
+	recent, err := s.ListDocuments(ctx, resolved, "", limit+len(seen))
+	if err != nil {
+		return nil, err
+	}
+	for _, d := range recent {
+		if seen[d.ID] {
+			continue
+		}
+		seen[d.ID] = true
+		out = append(out, d)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
 // FindRelated returns multi-hop explicit graph links and semantic nearest neighbors for a knowledge record.
 func (s *Store) FindRelated(ctx context.Context, kind, id string, depth, limit int) (RelatedResult, error) {
 	kind = strings.ToLower(strings.TrimSpace(kind))
