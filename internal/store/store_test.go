@@ -1198,3 +1198,105 @@ func TestWeightedFTSPgTrgmStateAndLearningSearch(t *testing.T) {
 		})
 	}
 }
+
+func TestSaveDocumentExpectedRevision(t *testing.T) {
+	cases := []struct {
+		name      string
+		seedCount int
+		expected  *int
+		content   string
+		wantRev   int
+		wantErr   error
+	}{
+		{
+			name:      "create-only expected_revision 0 succeeds on new doc",
+			seedCount: 0,
+			expected:  new(0),
+			content:   "# New\n\nBody v1.\n",
+			wantRev:   1,
+		},
+		{
+			name:      "expected_revision 1 fails on missing doc with ErrConflict",
+			seedCount: 0,
+			expected:  new(1),
+			content:   "# New\n\nBody v1.\n",
+			wantErr:   store.ErrConflict,
+		},
+		{
+			name:      "expected_revision 0 fails on existing doc with ErrConflict",
+			seedCount: 1,
+			expected:  new(0),
+			content:   "# New\n\nBody v2.\n",
+			wantErr:   store.ErrConflict,
+		},
+		{
+			name:      "matching expected_revision 1 advances to revision 2",
+			seedCount: 1,
+			expected:  new(1),
+			content:   "# New\n\nBody v2.\n",
+			wantRev:   2,
+		},
+		{
+			name:      "stale expected_revision 1 fails on revision 2 with ErrConflict",
+			seedCount: 2,
+			expected:  new(1),
+			content:   "# New\n\nBody v3.\n",
+			wantErr:   store.ErrConflict,
+		},
+		{
+			name:      "negative expected_revision fails with ErrInvalidInput",
+			seedCount: 1,
+			expected:  new(-1),
+			content:   "# New\n\nBody v2.\n",
+			wantErr:   store.ErrInvalidInput,
+		},
+		{
+			name:      "omitted expected_revision still updates unconditionally",
+			seedCount: 2,
+			expected:  nil,
+			content:   "# New\n\nBody v3.\n",
+			wantRev:   3,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := openTestStore(t)
+			ctx := t.Context()
+
+			for rev := range tc.seedCount {
+				body := fmt.Sprintf("# New\n\nSeed revision %d.\n", rev+1)
+				if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+					Project: "krakozhia",
+					Name:    "cas-doc",
+					DocType: "spec",
+					Content: body,
+					Chunks:  []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "New", Content: body}}},
+				}); err != nil {
+					t.Fatalf("seed rev %d: %v", rev+1, err)
+				}
+			}
+
+			res, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+				Project:          "krakozhia",
+				Name:             "cas-doc",
+				DocType:          "spec",
+				Content:          tc.content,
+				ExpectedRevision: tc.expected,
+				Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "New", Content: tc.content}}},
+			})
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("SaveDocument err = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SaveDocument unexpected err: %v", err)
+			}
+			if res.Revision != tc.wantRev {
+				t.Fatalf("Revision = %d, want %d", res.Revision, tc.wantRev)
+			}
+		})
+	}
+}

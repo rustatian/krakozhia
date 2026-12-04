@@ -24,6 +24,9 @@ var ErrNotFound = errors.New("not found")
 // ErrInvalidInput is returned when caller-supplied parameters violate domain constraints.
 var ErrInvalidInput = errors.New("invalid input")
 
+// ErrConflict is returned when an optimistic concurrency check fails.
+var ErrConflict = errors.New("conflict")
+
 // ChunkInput holds one document section and its optional embedding vector.
 type ChunkInput struct {
 	Section   chunk.Section
@@ -41,6 +44,7 @@ type SaveDocumentInput struct {
 	Content          string
 	SourceAgent      string
 	UpdatedAt        *time.Time
+	ExpectedRevision *int
 	SkipEnrichDoc    bool
 	SkipRefreshBrief bool
 	Chunks           []ChunkInput
@@ -287,6 +291,9 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 	if strings.TrimSpace(in.Project) == "" || in.Name == "" || in.DocType == "" {
 		return SaveDocumentResult{}, errors.New("project, name, and doc_type are required")
 	}
+	if in.ExpectedRevision != nil && *in.ExpectedRevision < 0 {
+		return SaveDocumentResult{}, fmt.Errorf("%w: expected_revision must be non-negative", ErrInvalidInput)
+	}
 	if err := checkSecrets(in.Content); err != nil {
 		return SaveDocumentResult{}, err
 	}
@@ -324,6 +331,9 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return SaveDocumentResult{}, err
 	}
+	if in.ExpectedRevision != nil && curRev != *in.ExpectedRevision {
+		return SaveDocumentResult{}, fmt.Errorf("%w: document %s is at revision %d, expected %d", ErrConflict, id, curRev, *in.ExpectedRevision)
+	}
 	if err == nil && curHash == hash && curChunks > 0 {
 		if err := tx.Commit(ctx); err != nil {
 			return SaveDocumentResult{}, err
@@ -346,6 +356,9 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 			INSERT INTO documents (id, project, name, doc_type, title, summary, tags, current_revision, source_agent, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
 			id, project, in.Name, in.DocType, title, in.Summary, tags, nextRev, in.SourceAgent, updatedAt); err != nil {
+			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" && in.ExpectedRevision != nil && *in.ExpectedRevision == 0 {
+				return SaveDocumentResult{}, fmt.Errorf("%w: document %s already exists", ErrConflict, id)
+			}
 			return SaveDocumentResult{}, err
 		}
 	} else {

@@ -322,16 +322,27 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("secret doc status = %d, want 422", code)
 	}
 
-	// Save document, list, get full & chunk, and verify missing is 404.
+	// Save document, list, get full & chunk, verify optimistic revision check (409), and verify missing is 404.
 	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
-		"project":      "krakozhia",
-		"name":         "arch",
-		"doc_type":     "spec",
-		"content":      "# Architecture\n\n## Database\nUses PostgreSQL with pgvector 0.8.7.\n\n## GPU\nUses RX 9070 XT.\n",
-		"source_agent": "claude",
+		"project":           "krakozhia",
+		"name":              "arch",
+		"doc_type":          "spec",
+		"content":           "# Architecture\n\n## Database\nUses PostgreSQL with pgvector 0.8.7.\n\n## GPU\nUses RX 9070 XT.\n",
+		"source_agent":      "claude",
+		"expected_revision": 0,
 	})
 	if code != http.StatusOK {
 		t.Fatalf("POST /api/v1/documents = %d (%s)", code, body)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
+		"project":           "krakozhia",
+		"name":              "arch",
+		"doc_type":          "spec",
+		"content":           "# Architecture\n\nConflicting write.\n",
+		"expected_revision": 0,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("POST /api/v1/documents stale expected_revision = %d, want 409", code)
 	}
 	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/documents/get?id=krakozhia/arch%230", nil)
 	if code != http.StatusOK || !strings.Contains(string(body), "pgvector 0.8.7") {

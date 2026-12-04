@@ -358,12 +358,13 @@ func sigmoid(x float64) float64 {
 
 // SaveDocumentRequest specifies a document save payload.
 type SaveDocumentRequest struct {
-	Project     string `json:"project"`
-	Name        string `json:"name"`
-	DocType     string `json:"doc_type"`
-	Title       string `json:"title,omitempty"`
-	Content     string `json:"content"`
-	SourceAgent string `json:"source_agent,omitempty"`
+	Project          string `json:"project"`
+	Name             string `json:"name"`
+	DocType          string `json:"doc_type"`
+	Title            string `json:"title,omitempty"`
+	Content          string `json:"content"`
+	SourceAgent      string `json:"source_agent,omitempty"`
+	ExpectedRevision *int   `json:"expected_revision,omitempty" jsonschema:"Optional optimistic concurrency check: 0 requires a new document, N requires current_revision == N"`
 }
 
 func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (store.SaveDocumentResult, error) {
@@ -395,13 +396,14 @@ func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (sto
 		}
 	}
 	return s.store.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:     req.Project,
-		Name:        req.Name,
-		DocType:     req.DocType,
-		Title:       title,
-		Content:     req.Content,
-		SourceAgent: req.SourceAgent,
-		Chunks:      chunkInputs,
+		Project:          req.Project,
+		Name:             req.Name,
+		DocType:          req.DocType,
+		Title:            title,
+		Content:          req.Content,
+		SourceAgent:      req.SourceAgent,
+		ExpectedRevision: req.ExpectedRevision,
+		Chunks:           chunkInputs,
 	})
 }
 
@@ -1114,8 +1116,7 @@ func parseIntQuery(raw string, def int) int {
 }
 
 func writeError(w http.ResponseWriter, err error) {
-	var secErr *secrets.FindingsError
-	if errors.As(err, &secErr) {
+	if secErr, ok := errors.AsType[*secrets.FindingsError](err); ok {
 		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
 			"error":    secErr.Error(),
 			"findings": secErr.Findings,
@@ -1128,6 +1129,10 @@ func writeError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, store.ErrInvalidInput) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if errors.Is(err, store.ErrConflict) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 	if errors.Is(err, store.ErrNotFound) {

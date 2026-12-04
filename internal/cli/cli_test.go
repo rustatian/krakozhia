@@ -607,11 +607,11 @@ func TestSaveShowListBenchBriefAndEval(t *testing.T) {
 	}
 
 	var out, errBuf bytes.Buffer
-	if err := cli.Run([]string{"save", "--project", "proj", "--name", "spec", "--type", "spec", docFile}, nil, &out, &errBuf); err != nil {
+	if err := cli.Run([]string{"save", "--project", "proj", "--name", "spec", "--type", "spec", "--expected-revision", "1", docFile}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("save: %v", err)
 	}
-	if !strings.Contains(out.String(), "proj/spec") || len(st.savedDocs) != 1 {
-		t.Fatalf("unexpected save output: %q", out.String())
+	if !strings.Contains(out.String(), "proj/spec") || len(st.savedDocs) != 1 || st.savedDocs[0].ExpectedRevision == nil || *st.savedDocs[0].ExpectedRevision != 1 {
+		t.Fatalf("unexpected save output=%q savedDocs=%+v", out.String(), st.savedDocs)
 	}
 
 	out.Reset()
