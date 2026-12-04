@@ -62,6 +62,10 @@ select:focus-visible {
   outline: 1px dotted var(--bevel-dark);
   outline-offset: -3px;
 }
+.brand:focus-visible,
+nav a.active:focus-visible {
+  outline-color: var(--accent-text);
+}
 
 code, pre {
   font-family: var(--font-mono);
@@ -278,13 +282,11 @@ a.stat-card:hover {
   flex-wrap: wrap;
   align-items: flex-end;
   gap: 2px;
-  border-bottom: 2px solid var(--bevel-light);
   margin-bottom: 0;
   padding-left: 2px;
 }
 .tab {
   position: relative;
-  top: 2px;
   padding: 5px 12px;
   background: var(--surface);
   color: var(--text);
@@ -300,7 +302,7 @@ a.stat-card:hover {
   text-decoration: none;
 }
 .tab.active {
-  top: 0;
+  margin-bottom: -2px;
   padding-top: 7px;
   padding-bottom: 7px;
   font-weight: 700;
@@ -328,10 +330,12 @@ a.stat-card:hover {
 }
 .select {
   cursor: pointer;
+  max-width: 100%;
 }
 .select-sm {
   padding: 2px 6px;
   font-size: 13px;
+  max-width: 100%;
 }
 .input-sm {
   padding: 2px 6px;
@@ -599,7 +603,7 @@ pre.prose-pre {
   .container {
     padding: 8px;
   }
-  .input {
+  .input:not(.input-sm) {
     min-width: 0;
     width: 100%;
   }

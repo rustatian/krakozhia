@@ -3,10 +3,15 @@ package store
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 const bm25NormOffset = 2.0
@@ -47,7 +52,7 @@ func (s *Store) detectBM25(ctx context.Context) bool {
 }
 
 // ensureBM25 enables pg_textsearch and creates BM25 indexes when the extension is preloaded on the server.
-// Servers without pg_textsearch stay on the weighted tsvector + pg_trgm fallback path.
+// Servers without pg_textsearch or without extension privileges stay on the weighted tsvector + pg_trgm fallback path.
 func (s *Store) ensureBM25(ctx context.Context) error {
 	var hasType bool
 	if err := s.pool.QueryRow(ctx, "SELECT to_regtype('bm25query') IS NOT NULL").Scan(&hasType); err != nil {
@@ -57,7 +62,13 @@ func (s *Store) ensureBM25(ctx context.Context) error {
 		var available bool
 		if err := s.pool.QueryRow(ctx, `
 			SELECT EXISTS (SELECT 1 FROM pg_available_extensions WHERE name = 'pg_textsearch')
-			   AND position('pg_textsearch' IN current_setting('shared_preload_libraries')) > 0`).Scan(&available); err != nil {
+			   AND EXISTS (
+					SELECT 1
+					FROM pg_settings s,
+					     LATERAL regexp_split_to_table(s.setting, '\s*,\s*') AS lib
+					WHERE s.name = 'shared_preload_libraries'
+					  AND btrim(lib, ' "''') = 'pg_textsearch'
+			   )`).Scan(&available); err != nil {
 			return fmt.Errorf("check pg_textsearch availability: %w", err)
 		}
 		if !available {
@@ -65,6 +76,10 @@ func (s *Store) ensureBM25(ctx context.Context) error {
 			return nil
 		}
 		if _, err := s.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_textsearch SCHEMA public"); err != nil {
+			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "42501" {
+				s.bm25Ready.Store(false)
+				return nil
+			}
 			return fmt.Errorf("create pg_textsearch extension: %w", err)
 		}
 	}
@@ -100,7 +115,7 @@ func (s *Store) searchBM25(ctx context.Context, q *SearchQuery, limit int) ([]Se
 		byKey[key] = h
 	}
 
-	if trimmedLen := len(strings.TrimSpace(q.Text)); trimmedLen >= 3 && trimmedLen <= 80 {
+	if trimmedRunes := utf8.RuneCountInString(strings.TrimSpace(q.Text)); trimmedRunes >= 3 && trimmedRunes <= 80 {
 		trgmHits, err := s.queryTrgm(ctx, q, limit)
 		if err != nil {
 			return nil, err
@@ -246,25 +261,18 @@ func (s *Store) queryBM25(ctx context.Context, q *SearchQuery, limit int) ([]Sea
 	}
 	defer rows.Close()
 
-	var out []SearchHit
-	for rows.Next() {
-		var h SearchHit
-		var raw float64
-		if err := rows.Scan(
-			&h.Kind, &h.ID, &h.DocumentID, &h.Project, &h.Type, &h.State,
-			&h.Title, &h.HeadingPath, &h.ContextPrefix, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &raw); err != nil {
-			return nil, err
-		}
-		// Monotonic saturation maps [0, +inf) into [0, 1) to match ts_rank_cd normalization and RecallGate calibration.
-		h.TextScore = new(raw / (raw + bm25NormOffset))
-		out = append(out, h)
-	}
-	return out, rows.Err()
+	// Monotonic saturation maps [0, +inf) into [0, 1) to match ts_rank_cd normalization and RecallGate calibration.
+	return scanLexicalHits(rows, func(raw float64) float64 {
+		return raw / (raw + bm25NormOffset)
+	})
 }
 
 func (s *Store) queryTrgm(ctx context.Context, q *SearchQuery, limit int) ([]SearchHit, error) {
 	state := strings.ToLower(strings.TrimSpace(q.State))
 	rows, err := s.pool.Query(ctx, `
+		WITH qcheck AS (
+			SELECT to_tsvector('english', $1) <> ''::tsvector AS enabled
+		)
 		SELECT kind, id, document_id, project, item_type, item_state, title, heading_path, context_prefix, description, snippet, url, updated_at, score
 		FROM (
 			(SELECT 'doc'::text AS kind, c.id, c.document_id, d.project, d.doc_type AS item_type, ''::text AS item_state,
@@ -273,7 +281,9 @@ func (s *Store) queryTrgm(ctx context.Context, q *SearchQuery, limit int) ([]Sea
 			        (0.35 * word_similarity($1, c.heading_path || ' ' || c.content) + 0.15 * word_similarity($1, c.heading_path))::double precision AS score
 			 FROM chunks c
 			 JOIN documents d ON d.id = c.document_id
-			 WHERE ($2 = '' OR $2 = 'doc')
+			 CROSS JOIN qcheck
+			 WHERE qcheck.enabled
+			   AND ($2 = '' OR $2 = 'doc')
 			   AND ($3 = '' OR d.project = $3)
 			   AND ($5 = '' OR d.doc_type = $5)
 			   AND ($6 = '' OR $6 = ANY(d.tags))
@@ -286,7 +296,9 @@ func (s *Store) queryTrgm(ctx context.Context, q *SearchQuery, limit int) ([]Sea
 			        ''::text AS url, n.updated_at,
 			        (0.35 * word_similarity($1, n.name || ' ' || n.description || ' ' || n.content) + 0.15 * word_similarity($1, n.name))::double precision AS score
 			 FROM notes n
-			 WHERE ($2 = '' OR $2 = 'note')
+			 CROSS JOIN qcheck
+			 WHERE qcheck.enabled
+			   AND ($2 = '' OR $2 = 'note')
 			   AND ($3 = '' OR n.project = $3)
 			   AND ($4 = '' OR n.project <> $4)
 			   AND ($5 = '' OR n.note_type = $5)
@@ -302,7 +314,9 @@ func (s *Store) queryTrgm(ctx context.Context, q *SearchQuery, limit int) ([]Sea
 			        g.url, g.github_updated_at AS updated_at,
 			        (0.35 * word_similarity($1, g.repo_full_name || ' ' || g.title || ' ' || g.body) + 0.15 * word_similarity($1, g.title))::double precision AS score
 			 FROM github_items g
-			 WHERE ($2 = '' OR $2 = 'github')
+			 CROSS JOIN qcheck
+			 WHERE qcheck.enabled
+			   AND ($2 = '' OR $2 = 'github')
 			   AND ($3 = '' OR g.project = $3 OR g.owner = $3 OR EXISTS (
 					SELECT 1 FROM project_repos pr
 					WHERE pr.project = $3 AND pr.repo_full_name = g.repo_full_name
@@ -319,7 +333,9 @@ func (s *Store) queryTrgm(ctx context.Context, q *SearchQuery, limit int) ([]Sea
 			        l.content AS snippet, ''::text AS url, l.updated_at,
 			        (0.35 * word_similarity($1, l.title || ' ' || l.content) + 0.15 * word_similarity($1, l.title))::double precision AS score
 			 FROM learnings l
-			 WHERE $2 = 'learning'
+			 CROSS JOIN qcheck
+			 WHERE qcheck.enabled
+			   AND $2 = 'learning'
 			   AND l.status = 'active'
 			   AND ($3 = '' OR l.project = '' OR l.project = $3)
 			   AND ($5 = '' OR l.category = $5)
@@ -335,16 +351,22 @@ func (s *Store) queryTrgm(ctx context.Context, q *SearchQuery, limit int) ([]Sea
 	}
 	defer rows.Close()
 
+	return scanLexicalHits(rows, func(score float64) float64 {
+		return score
+	})
+}
+
+func scanLexicalHits(rows pgx.Rows, scoreFn func(float64) float64) ([]SearchHit, error) {
 	var out []SearchHit
 	for rows.Next() {
 		var h SearchHit
-		var score float64
+		var raw float64
 		if err := rows.Scan(
 			&h.Kind, &h.ID, &h.DocumentID, &h.Project, &h.Type, &h.State,
-			&h.Title, &h.HeadingPath, &h.ContextPrefix, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &score); err != nil {
+			&h.Title, &h.HeadingPath, &h.ContextPrefix, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &raw); err != nil {
 			return nil, err
 		}
-		h.TextScore = new(score)
+		h.TextScore = new(scoreFn(raw))
 		out = append(out, h)
 	}
 	return out, rows.Err()

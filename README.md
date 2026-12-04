@@ -3,7 +3,7 @@
 [![CI](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml/badge.svg)](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml)
 ![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
 
-Self-hosted knowledge base for coding agents, backed by PostgreSQL 18 (`pgvector`, `pg_textsearch` BM25, `pg_trgm`) and local GPU inference (`llama-server`).
+Self-hosted knowledge base for coding agents, backed by PostgreSQL 19 (`pgvector`, `pg_textsearch` BM25, `pg_trgm`) and local GPU inference (`llama-server`).
 
 `krakozhia` stores versioned Markdown specs and decisions, distilled multi-agent chats, memory notes, GitHub roadmaps, benchmarks, and language-scoped engineering learnings.
 
@@ -19,9 +19,9 @@ Okapi BM25 ("Best Matching 25") is a probabilistic lexical ranking function that
 - **Term Frequency Saturation (`k1 = 1.2`)**: The first occurrence of a query term contributes the largest score jump, while repeated occurrences taper off asymptotically toward `k1 + 1 = 2.2` so keyword stuffing cannot dominate ranking.
 - **Document Length Normalization (`b = 0.75`)**: Shorter, focused chunks score higher than long documents that contain the same term count surrounded by unrelated text.
 
-`krakozhia` uses the open-source `timescale/pg_textsearch` (`v1.6.0+`, PostgreSQL License) extension on PostgreSQL 17, 18, or 19. When `shared_preload_libraries = 'pg_textsearch'` is configured, `Migrate()` creates five WAL-logged `USING bm25` indexes (`documents`, `chunks`, `notes`, `github_items`, `learnings`) with `text_config = 'english'`, `k1 = 1.2`, and `b = 0.75`. At query time, `SearchKnowledge` runs per-branch Block-Max WAND top-k index scans with `<@>` and `to_bm25query`, boosts chunks whose parent document title or summary matches (`+0.5x`), maps raw BM25 scores monotonically via `raw / (raw + 2.0)` into `[0, 1)` to stay calibrated with `RecallGate` (`0.75`), and runs `pg_trgm` (`<%`) on 3 to 80 character queries to catch typos and partial compound identifiers missed by English stemming. On PostgreSQL servers without `pg_textsearch`, `krakozhia` falls back automatically to weighted `tsvector` (`setweight` tiers A/B/C) plus `pg_trgm`.
+`krakozhia` uses the open-source `timescale/pg_textsearch` (`v1.6.0+`, PostgreSQL License) extension on PostgreSQL 19 (PostgreSQL 17 and 18 are also supported). When `shared_preload_libraries = 'pg_textsearch'` is configured, `Migrate()` creates five WAL-logged `USING bm25` indexes (`documents`, `chunks`, `notes`, `github_items`, `learnings`) with `text_config = 'english'`, `k1 = 1.2`, and `b = 0.75`. At query time, `SearchKnowledge` runs per-branch Block-Max WAND top-k index scans with `<@>` and `to_bm25query`, boosts chunks whose parent document title or summary matches (`+0.5x`), maps raw BM25 scores monotonically via `raw / (raw + 2.0)` into `[0, 1)` to stay calibrated with `RecallGate` (`0.75`), and runs `pg_trgm` (`<%`) on 3 to 80 character queries to catch typos and partial compound identifiers missed by English stemming. On PostgreSQL servers without `pg_textsearch`, `krakozhia` falls back automatically to weighted `tsvector` (`setweight` tiers A/B/C) plus `pg_trgm`.
 
-![Okapi BM25 lexical ranking in PostgreSQL 18](docs/diagrams/bm25-search.svg)
+![Okapi BM25 lexical ranking in PostgreSQL 19](docs/diagrams/bm25-search.svg)
 
 ## How Multi-Hop Graph Traversal Works
 
@@ -50,7 +50,7 @@ Project documents link and supersede older specs across multi-hop chains using n
 
 ## How Ranking Weights Work
 
-Hybrid retrieval multiplies reciprocal rank fusion (`k=60`) by whole-day recency decay (`[0.70, 1.00]`), a `0.65x` multi-hop supersede penalty, a `0.85x` closed GitHub penalty, and a `1.08x` 1-hop graph boost, then applies `sigmoid(logit)` cross-encoder reranking while preserving those multipliers.
+Hybrid retrieval multiplies reciprocal rank fusion (`k=60`) by whole-day recency decay (`[0.70, 1.00]`), a `0.65x` multi-hop supersede penalty, a `0.85x` closed GitHub penalty, and a `1.08x` 1-hop graph boost; optional `sigmoid(logit)` cross-encoder reranking reorders the overfetched candidate pool while preserving recency, supersede, and closed penalties.
 
 ![Hybrid ranking weights for newer vs older and superseded decisions](docs/diagrams/ranking-weights.svg)
 

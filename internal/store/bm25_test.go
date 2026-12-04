@@ -1,9 +1,15 @@
 package store_test
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
+	"net/url"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/rustatian/krakozhia/internal/chunk"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -179,5 +185,64 @@ func TestBM25IDFAndLengthNormalization(t *testing.T) {
 				t.Fatalf("expected TextScore in (0, 1), got %v", hits[0].TextScore)
 			}
 		})
+	}
+}
+
+func TestMigrateNonSuperuserRole(t *testing.T) {
+	dsn := os.Getenv("KRAKOZHIA_TEST_DSN")
+	if dsn == "" {
+		t.Skip("KRAKOZHIA_TEST_DSN is not set")
+	}
+
+	ctx := t.Context()
+	// Ensure vector and pg_trgm extensions exist in public just like a DBA-provisioned cluster.
+	admin := openTestStore(t)
+	_ = admin
+
+	var raw [6]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	suffix := hex.EncodeToString(raw[:])
+	role := "krakozhia_app_" + suffix
+	schema := "krakozhia_nosu_" + suffix
+	pass := "p_" + suffix
+
+	adminStore, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("Open admin: %v", err)
+	}
+	t.Cleanup(adminStore.Close)
+
+	if err := adminStore.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN NOSUPERUSER PASSWORD '%s'", role, pass)); err != nil {
+		t.Fatalf("CREATE ROLE: %v", err)
+	}
+	if err := adminStore.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s AUTHORIZATION %s", schema, role)); err != nil {
+		t.Fatalf("CREATE SCHEMA: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = adminStore.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
+		_ = adminStore.Exec(cleanCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s", role))
+	})
+
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	u.User = url.UserPassword(role, pass)
+
+	appStore, err := store.OpenWithSearchPath(ctx, u.String(), schema+",public")
+	if err != nil {
+		t.Fatalf("OpenWithSearchPath non-superuser: %v", err)
+	}
+	t.Cleanup(appStore.Close)
+
+	if err := appStore.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate as non-superuser failed: %v", err)
+	}
+	if appStore.BM25Enabled() != admin.BM25Enabled() {
+		t.Fatalf("non-superuser BM25Enabled() = %v, want %v", appStore.BM25Enabled(), admin.BM25Enabled())
 	}
 }

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 572" width="1080" height="572" role="img" aria-labelledby="bm25-title bm25-desc">
   <title id="bm25-title">Okapi BM25 Lexical Ranking in Krakozhia</title>
-  <desc id="bm25-desc">Diagram explaining the Okapi BM25 ranking formula (IDF, term-frequency saturation k1=1.2, and document length normalization b=0.75), plotted saturation curves for short, average, and long chunks, and how krakozhia executes Block-Max WAND BM25 index scans in PostgreSQL 18 with pg_textsearch, pg_trgm typo/identifier matching, and automatic weighted tsvector fallback.</desc>
+  <desc id="bm25-desc">Diagram explaining the Okapi BM25 ranking formula (IDF, term-frequency saturation k1=1.2, and document length normalization b=0.75), plotted saturation curves for short, average, and long chunks, and how krakozhia executes Block-Max WAND BM25 index scans in PostgreSQL 19 with pg_textsearch, pg_trgm typo/identifier matching, and automatic weighted tsvector fallback.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -30,7 +30,7 @@
   <rect x="4" y="4" width="1072" height="564" rx="14" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1.5"/>
 
   <!-- Header -->
-  <text x="28" y="34" class="sans title">Okapi BM25 Lexical Ranking (PostgreSQL 18 + pg_textsearch)</text>
+  <text x="28" y="34" class="sans title">Okapi BM25 Lexical Ranking (PostgreSQL 19 + pg_textsearch)</text>
   <text x="28" y="53" class="sans subtitle">True corpus-wide IDF, term-frequency saturation (k1=1.2), and length normalization (b=0.75) with Block-Max WAND index scans and pg_trgm fallback.</text>
   <line x1="28" y1="66" x2="1052" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
@@ -42,7 +42,7 @@
   <rect x="28" y="108" width="500" height="72" rx="10" fill="#ffffff" stroke="#1c559c" stroke-width="1.5"/>
   <path d="M 28 118 Q 28 108 38 108 L 518 108 Q 528 108 528 118 L 528 134 L 28 134 Z" fill="#e7f0fb"/>
   <text x="42" y="125" class="sans card-title" fill="#1c559c">Okapi BM25 Score Formula (k1 = 1.2, b = 0.75)</text>
-  <text x="42" y="155" class="mono code" font-weight="700">BM25(D, Q) = sum_t  IDF(t) * (tf * (k1 + 1)) / (tf + k1 * (1 - b + b * |D|/avgdl))</text>
+  <text x="42" y="155" class="mono" font-size="9.5" font-weight="700" fill="#141918">BM25(D, Q) = sum_t IDF(t) * (tf*(k1+1)) / (tf + k1*(1 - b + b*|D|/avgdl))</text>
   <text x="42" y="172" class="sans muted">IDF(t) = ln(1 + (N - df(t) + 0.5) / (df(t) + 0.5))  where N = corpus rows, df(t) = matching rows</text>
 
   <!-- 3 Pillars -->
@@ -128,7 +128,7 @@
   <rect x="556" y="108" width="496" height="58" rx="10" fill="#ffffff" stroke="#8fc4be" stroke-width="1.5"/>
   <path d="M 556 118 Q 556 108 566 108 L 1042 108 Q 1052 108 1052 118 L 1052 132 L 556 132 Z" fill="#e4f1ef"/>
   <text x="570" y="124" class="sans card-title" fill="#185c56">A. Runtime Extension Detection (internal/store/bm25.go)</text>
-  <text x="570" y="151" class="mono code">Migrate() detects shared_preload_libraries='pg_textsearch' -&gt; creates 5 BM25 indexes</text>
+  <text x="570" y="151" class="mono" font-size="9.6" fill="#141918">Migrate() detects pg_textsearch preload -&gt; creates 5 USING bm25 indexes</text>
 
   <!-- Arrow R1 -> R2 -->
   <line x1="804" y1="166" x2="804" y2="184" stroke="#185c56" stroke-width="1.6" marker-end="url(#arr-teal)"/>
