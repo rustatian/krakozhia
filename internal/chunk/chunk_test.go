@@ -46,9 +46,10 @@ func TestTitle(t *testing.T) {
 func TestSplit(t *testing.T) {
 	t.Parallel()
 
-	p1 := strings.Repeat("a", 3500)
-	p2 := strings.Repeat("b", 3500)
-	huge := strings.Repeat("c", 7000)
+	p1 := strings.Repeat("alpha ", 220) + "tailone"   // 1327 runes
+	p2 := strings.Repeat("beta ", 220) + "tailtwo"    // 1107 runes
+	wordPara := strings.Repeat("token ", 420) + "end" // 2523 runes
+	unbroken := strings.Repeat("c", 2300)
 
 	cases := []struct {
 		name          string
@@ -57,11 +58,11 @@ func TestSplit(t *testing.T) {
 		want          []chunk.Section
 	}{
 		{
-			name:          "nested headings drop empty parent",
-			md:            "# Design\n\n## Architecture\n### Storage\nPostgres holds chunks.\n\n### Search\nHybrid RRF.\n",
+			name:          "nested h1 to h4 headings drop empty parent and reset deeper levels",
+			md:            "# Design\n\n## Architecture\n### Storage\n#### Indexes\nPostgres holds chunks.\n\n### Search\nHybrid RRF.\n",
 			fallbackTitle: "design",
 			want: []chunk.Section{
-				{Index: 0, HeadingPath: "Design > Architecture > Storage", Content: "Postgres holds chunks."},
+				{Index: 0, HeadingPath: "Design > Architecture > Storage > Indexes", Content: "Postgres holds chunks."},
 				{Index: 1, HeadingPath: "Design > Architecture > Search", Content: "Hybrid RRF."},
 			},
 		},
@@ -83,21 +84,30 @@ func TestSplit(t *testing.T) {
 			},
 		},
 		{
-			name:          "section above 6000 runes splits on paragraph boundary",
+			name:          "section above 2000 runes splits on paragraph boundary with overlap",
 			md:            "# Bench\n\n## Run\n" + p1 + "\n\n" + p2 + "\n",
 			fallbackTitle: "bench",
 			want: []chunk.Section{
 				{Index: 0, HeadingPath: "Bench > Run", Content: p1},
-				{Index: 1, HeadingPath: "Bench > Run", Content: p2},
+				{Index: 1, HeadingPath: "Bench > Run", Content: strings.Repeat("alpha ", 32) + "tailone\n\n" + p2},
 			},
 		},
 		{
-			name:          "single oversized paragraph splits at 6000 runes",
-			md:            "# Big\n" + huge + "\n",
+			name:          "oversized paragraph with spaces splits on word boundary with overlap",
+			md:            "# Words\n" + wordPara + "\n",
+			fallbackTitle: "words",
+			want: []chunk.Section{
+				{Index: 0, HeadingPath: "Words", Content: strings.TrimSpace(strings.Repeat("token ", 333))},
+				{Index: 1, HeadingPath: "Words", Content: strings.Repeat("token ", 120) + "end"},
+			},
+		},
+		{
+			name:          "single unbroken paragraph splits at 2000 runes with 200-rune overlap",
+			md:            "# Big\n" + unbroken + "\n",
 			fallbackTitle: "big",
 			want: []chunk.Section{
-				{Index: 0, HeadingPath: "Big", Content: strings.Repeat("c", 6000)},
-				{Index: 1, HeadingPath: "Big", Content: strings.Repeat("c", 1000)},
+				{Index: 0, HeadingPath: "Big", Content: strings.Repeat("c", 2000)},
+				{Index: 1, HeadingPath: "Big", Content: strings.Repeat("c", 500)},
 			},
 		},
 	}
