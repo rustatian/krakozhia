@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -16,9 +17,10 @@ import (
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
-// Store wraps a pgxpool connection pool with pgvector support.
+// Store wraps a pgxpool connection pool with pgvector and optional pg_textsearch BM25 support.
 type Store struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	bm25Ready atomic.Bool
 }
 
 // Open connects to PostgreSQL and registers pgvector types on each connection.
@@ -52,7 +54,9 @@ func OpenWithSearchPath(ctx context.Context, dsn, searchPath string) (*Store, er
 	if err != nil {
 		return nil, fmt.Errorf("connect postgres: %w", err)
 	}
-	return &Store{pool: pool}, nil
+	s := &Store{pool: pool}
+	s.bm25Ready.Store(s.detectBM25(ctx))
+	return s, nil
 }
 
 // Close releases all pooled database connections.
@@ -141,6 +145,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err := tx.Commit(ctx); err != nil {
 			return fmt.Errorf("commit migration %s: %w", name, err)
 		}
+	}
+	if err := s.ensureBM25(ctx); err != nil {
+		return err
 	}
 	return nil
 }
