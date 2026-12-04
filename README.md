@@ -3,7 +3,7 @@
 [![CI](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml/badge.svg)](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml)
 ![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
 
-Self-hosted knowledge base for coding agents, backed by PostgreSQL (`pgvector`) and local GPU inference (`llama-server`).
+Self-hosted knowledge base for coding agents, backed by PostgreSQL 18 (`pgvector`, `pg_textsearch` BM25, `pg_trgm`) and local GPU inference (`llama-server`).
 
 `krakozhia` stores versioned Markdown specs and decisions, distilled multi-agent chats, memory notes, GitHub roadmaps, benchmarks, and language-scoped engineering learnings.
 
@@ -11,15 +11,46 @@ Self-hosted knowledge base for coding agents, backed by PostgreSQL (`pgvector`) 
 
 ![Krakozhia system architecture](docs/diagrams/architecture.svg)
 
+## How Okapi BM25 Lexical Search Works
+
+Okapi BM25 ("Best Matching 25") is a probabilistic lexical ranking function that scores how well a document matches the query terms. Unlike PostgreSQL's built-in `ts_rank` (which counts term matches without corpus rarity or saturation), BM25 combines three signals:
+
+- **Inverse Document Frequency (IDF)**: Terms that appear in few records (for example `quorum`) receive much higher weight than common terms (for example `pipeline`) using `IDF(t) = ln(1 + (N - df(t) + 0.5) / (df(t) + 0.5))`.
+- **Term Frequency Saturation (`k1 = 1.2`)**: The first occurrence of a query term contributes the largest score jump, while repeated occurrences taper off asymptotically toward `k1 + 1 = 2.2` so keyword stuffing cannot dominate ranking.
+- **Document Length Normalization (`b = 0.75`)**: Shorter, focused chunks score higher than long documents that contain the same term count surrounded by unrelated text.
+
+`krakozhia` uses the open-source `timescale/pg_textsearch` (`v1.6.0+`, PostgreSQL License) extension on PostgreSQL 17, 18, or 19. When `shared_preload_libraries = 'pg_textsearch'` is configured, `Migrate()` creates five WAL-logged `USING bm25` indexes (`documents`, `chunks`, `notes`, `github_items`, `learnings`) with `text_config = 'english'`, `k1 = 1.2`, and `b = 0.75`. At query time, `SearchKnowledge` runs per-branch Block-Max WAND top-k index scans with `<@>` and `to_bm25query`, boosts chunks whose parent document title or summary matches (`+0.5x`), maps raw BM25 scores monotonically via `raw / (raw + 2.0)` into `[0, 1)` to stay calibrated with `RecallGate` (`0.75`), and runs `pg_trgm` (`<%`) on 3 to 80 character queries to catch typos and partial compound identifiers missed by English stemming. On PostgreSQL servers without `pg_textsearch`, `krakozhia` falls back automatically to weighted `tsvector` (`setweight` tiers A/B/C) plus `pg_trgm`.
+
+![Okapi BM25 lexical ranking in PostgreSQL 18](docs/diagrams/bm25-search.svg)
+
+## How Multi-Hop Graph Traversal Works
+
+Knowledge records connect through typed edges in `record_links` (`supersedes`, `possible_supersedes`, `related_to`, `implements`, `evidenced_by`, `derived_from` across `doc`, `note`, `github`, and `learning`) plus structural foreign-key links (`benchmarks.document_id` and `github_items.parent_number`). Multi-hop traversal runs inside PostgreSQL using cycle-guarded `WITH RECURSIVE` queries that track visited `"kind:id"` keys in an array so cyclic graphs always terminate cleanly:
+
+- **Transitive Supersede Chains (up to 6 hops)**: `ListSupersededDocs` walks `supersedes` and `possible_supersedes` chains from older documents to the newest terminal active document (`spec-v1 -> spec-v2 -> spec-v3` marks `spec-v1` as superseded by `spec-v3`, not `spec-v2`).
+- **Bidirectional `find_related` (1 to 4 hops)**: Exposed on `GET /api/v1/related`, MCP `find_related`, and `krakozhia related <id>`, `FindRelated` walks both incoming and outgoing `record_links` edges (keeping shortest hop via `DISTINCT ON`), merges structural benchmark and GitHub parent/sub-issue links, and computes a unit-normalized centroid vector across a document's chunks to return top-k `pgvector` semantic nearest neighbors that are not already graph-linked.
+- **1-Hop Graph-Boosted Search**: `SearchKnowledge` takes the top 5 hybrid RRF hits as seeds, batch-loads 1-hop edges through composite `(source_kind, source_id)` and `(target_kind, target_id)` indexes via `UNNEST`, applies a `1.08x` boost to non-superseded candidates linked to a seed, and attaches up to 5 compact `related` pointers to each returned `SearchHit`.
+- **Nearest-Neighbor Peer Linking**: During `enrich_doc`, `FindSimilarProjectDocuments` selects up to 12 semantically closest peer documents in the same project (backfilled with recent documents when unembedded) so Gemma 4 can emit both `possible_supersedes` and up to 5 `related_to` links instead of seeing only the 12 newest documents.
+
+![Typed knowledge graph and multi-hop traversal](docs/diagrams/multihop-graph.svg)
+
+## Retrieval, Graph, and Concurrency Upgrades
+
+The retrieval and storage pipeline implements three coordinated improvements:
+
+1. **Chunking, Lexical/Vector Retrieval, and Cross-Encoder Reranking**: Markdown splitting (`internal/chunk`) splits at H1 through H4 headings into tighter 2,000-rune chunks with 200-rune word-boundary overlap. Hybrid search fuses per-branch `pgvector` cosine matches (capped at distance `0.68` in hybrid mode) with Okapi BM25 (`pg_textsearch`) or weighted `tsvector` plus `pg_trgm` fuzzy/identifier matching, supports GitHub `state` filtering with a `0.85x` closed-item penalty, and supports explicit `kind=learning` search over active learnings. Reranking overfetches `max(limit*3, 25)` candidates before truncation, passes header + `context_prefix` + snippet (capped at 2,400 runes) to `bge-reranker-v2-m3`, preserves recency/supersede/closed weights via `sigmoid(logit) * weights`, records `rerank_score` on hits, and defaults to enabled on MCP `search_knowledge`.
+2. **Typed Multi-Hop Graph and Semantic Neighbor Discovery**: `record_links` adds composite source and relation-target indexes plus `ValidateRecordLink`, powers 6-hop supersede resolution, 1-hop search boosting (`1.08x`) with attached `RelatedRef` pointers, multi-hop `find_related` with centroid semantic nearest neighbors, and nearest-neighbor peer selection in `enrich_doc` that writes both `possible_supersedes` and `related_to` edges.
+3. **Optimistic Revision Concurrency Control (`expected_revision`)**: `SaveDocument` supports an optional `expected_revision` precondition (`0` requires a new document; `N` requires `current_revision == N`) guarded by `FOR UPDATE` row locking and unique-constraint handling. Mismatches return `ErrConflict` (`HTTP 409`) across Store, REST, MCP `save_document`, and CLI `krakozhia save --expected-revision N` so concurrent agents cannot silently overwrite each other's revisions.
+
 ## How Decisions and Learnings Work
 
-Project documents link and supersede older specs, while collaboration and language learnings pass five automated gates before reaching `SessionStart` hooks and MCP tools.
+Project documents link and supersede older specs across multi-hop chains using nearest-neighbor peer selection, while collaboration and language learnings pass five automated gates before reaching `SessionStart` hooks and MCP tools.
 
 ![How decisions and learnings are made, verified, and delivered](docs/diagrams/decision-lifecycle.svg)
 
 ## How Ranking Weights Work
 
-Hybrid retrieval multiplies reciprocal rank fusion (`k=60`) by whole-day recency decay (`[0.70, 1.00]`) and a `0.65x` supersede penalty so newer decisions rank above older replaced ones.
+Hybrid retrieval multiplies reciprocal rank fusion (`k=60`) by whole-day recency decay (`[0.70, 1.00]`), a `0.65x` multi-hop supersede penalty, a `0.85x` closed GitHub penalty, and a `1.08x` 1-hop graph boost, then applies `sigmoid(logit)` cross-encoder reranking while preserving those multipliers.
 
 ![Hybrid ranking weights for newer vs older and superseded decisions](docs/diagrams/ranking-weights.svg)
 
@@ -29,7 +60,7 @@ Hybrid retrieval multiplies reciprocal rank fusion (`k=60`) by whole-day recency
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
-| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings` | Same-origin (`POST`) | HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks), live jobs, global instructions, and learnings (approve, reject, and assign project or programming languages) |
+| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings` | Same-origin (`POST`) | Classic Windows 95 styled HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks), live jobs, global instructions, and learnings (approve, reject, and assign project or programming languages) |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 
 ## Quick Start
@@ -89,8 +120,9 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | Command | Purpose |
 | :--- | :--- |
 | `krakozhia serve` | Run the HTTP API, MCP server, web UI, GPU enrichment workers, and GitHub syncer |
-| `krakozhia search [--project P] [--kind note\|doc\|github] [--type T] [--tag G] [-k N] [--rerank] <query>` | Run hybrid search and print matching pointers with snippets |
-| `krakozhia save --name N --type <spec\|plan\|report\|guide\|decision> [--project P] <file>` | Secret-scan and upload a Markdown document revision |
+| `krakozhia search [--project P] [--kind note\|doc\|github\|learning] [--type T] [--tag G] [--state S] [-k N] [--rerank] <query>` | Run hybrid search and print matching pointers with snippets |
+| `krakozhia related [--kind doc\|note\|github\|learning] [--depth N] [-k N] <id>` | Show multi-hop graph links and semantic nearest neighbors for a record |
+| `krakozhia save --name N --type <spec\|plan\|report\|guide\|decision> [--project P] [--expected-revision N] <file>` | Secret-scan and upload a Markdown document revision |
 | `krakozhia show [--revision N] [--note] <id>` | Print a document, section (`<id>#<index>`), or memory note |
 | `krakozhia list [--project P] [--type T] [-k N]` | List stored documents |
 | `krakozhia brief <project>` | Print the synthesized Markdown brief for a project |

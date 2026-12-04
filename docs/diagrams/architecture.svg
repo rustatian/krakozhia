@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 500" width="1080" height="500" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, SessionStart and recall hooks, and the HTMX Web UI talking to krakozhia serve, backed by PostgreSQL with pgvector, local GPU llama-server inference, and GitHub GraphQL.</desc>
+  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, SessionStart and recall hooks, and the classic Windows 95 HTMX Web UI talking to krakozhia serve, backed by PostgreSQL 18 with pgvector, pg_textsearch BM25, and pg_trgm, local GPU llama-server inference, and GitHub GraphQL.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -33,7 +33,7 @@
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">System Architecture</text>
-  <text x="28" y="53" class="sans subtitle">Thin MCP clients and lifecycle hooks talk to krakozhia serve, backed by PostgreSQL (pgvector) and local GPU inference.</text>
+  <text x="28" y="53" class="sans subtitle">Thin MCP clients and lifecycle hooks talk to krakozhia serve, backed by PostgreSQL 18 (pgvector + BM25 + pg_trgm) and local GPU inference.</text>
   <line x1="28" y1="66" x2="1052" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column 1 Header -->
@@ -47,8 +47,8 @@
   <text x="314" y="124" text-anchor="end" class="mono" font-size="10" fill="#185c56">/mcp</text>
   <text x="42" y="153" class="sans body">Claude Code, Antigravity, Codex, OpenCode</text>
   <text x="42" y="172" class="mono code">get_learnings(project, languages)</text>
-  <text x="42" y="190" class="mono code">search_knowledge  get_project_brief</text>
-  <text x="42" y="208" class="mono code">save_document  save_learning  bench</text>
+  <text x="42" y="190" class="mono code">search_knowledge  find_related  brief</text>
+  <text x="42" y="208" class="mono code">save_document(CAS)  save_learning</text>
 
   <!-- Card 1B: CLI & Lifecycle Hooks -->
   <rect x="28" y="232" width="300" height="162" rx="10" fill="#ffffff" stroke="#96c7b1" stroke-width="1.5"/>
@@ -74,7 +74,7 @@
   <!-- Card 1C: HTMX Web UI -->
   <rect x="28" y="406" width="300" height="74" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
   <path d="M 28 416 Q 28 406 38 406 L 318 406 Q 328 406 328 416 L 328 434 L 28 434 Z" fill="#e7f0fb"/>
-  <text x="42" y="424" class="sans card-title" fill="#1c559c">HTMX Web UI (Browser)</text>
+  <text x="42" y="424" class="sans card-title" fill="#1c559c">HTMX Web UI (Windows 95)</text>
   <text x="314" y="424" text-anchor="end" class="mono" font-size="10" fill="#1c559c">HTML</text>
   <text x="42" y="452" class="mono code">/projects /jobs /instructions /learnings</text>
   <text x="42" y="469" class="sans muted">Approve/reject learnings, set project &amp; langs</text>
@@ -88,17 +88,17 @@
   <rect x="394" y="116" width="294" height="122" rx="10" fill="#ffffff" stroke="#185c56" stroke-width="1.6"/>
   <path d="M 394 126 Q 394 116 404 116 L 678 116 Q 688 116 688 126 L 688 144 L 394 144 Z" fill="#e4f1ef"/>
   <text x="408" y="134" class="sans card-title" fill="#185c56">HTTP API, MCP &amp; Retrieval</text>
-  <text x="408" y="163" class="sans body">Bearer auth + secret scanner (422 reject)</text>
-  <text x="408" y="181" class="sans body">Project alias resolver &amp; atomic merge</text>
-  <text x="408" y="199" class="mono code">Score = RRF(60) * recency * supersede</text>
-  <text x="408" y="218" class="sans muted">Optional rerank; FTS fallback if GPU offline</text>
+  <text x="408" y="163" class="sans body">Auth, secret scan (422), CAS (409)</text>
+  <text x="408" y="181" class="sans body">H1-H4 overlap chunks + alias merge</text>
+  <text x="408" y="199" class="mono code">RRF * recency * penalties * 1.08x graph</text>
+  <text x="408" y="218" class="sans muted">3x overfetch rerank (MCP default); fallback</text>
 
   <!-- Card 2B: Async GPU Enrichment Worker -->
   <rect x="394" y="250" width="294" height="144" rx="10" fill="#ffffff" stroke="#ddb775" stroke-width="1.6"/>
   <path d="M 394 260 Q 394 250 404 250 L 678 250 Q 688 250 688 260 L 688 278 L 394 278 Z" fill="#fcf3e3"/>
   <text x="408" y="268" class="sans card-title" fill="#8f5a0d">Async Enrichment Workers</text>
   <text x="674" y="268" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">SKIP LOCKED</text>
-  <text x="408" y="297" class="mono code">enrich_doc -> summary, tags, supersedes</text>
+  <text x="408" y="297" class="mono code">enrich_doc -&gt; NN peers, supersedes/rel</text>
   <text x="408" y="315" class="mono code">distill_chat -> structured Markdown</text>
   <text x="408" y="333" class="mono code">extract_learnings -> 30m debounce + gate</text>
   <text x="408" y="351" class="mono code">refresh_brief &amp; org/repo roadmaps</text>
@@ -118,15 +118,15 @@
   <!-- Card 3A: PostgreSQL + pgvector -->
   <rect x="756" y="106" width="296" height="178" rx="10" fill="#ffffff" stroke="#1c559c" stroke-width="1.6"/>
   <path d="M 756 116 Q 756 106 766 106 L 1042 106 Q 1052 106 1052 116 L 1052 134 L 756 134 Z" fill="#e7f0fb"/>
-  <text x="770" y="124" class="sans card-title" fill="#1c559c">PostgreSQL + pgvector</text>
-  <text x="1038" y="124" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">1024-dim</text>
-  <text x="770" y="153" class="mono code">documents, chunks (vec + tsv_en/simple)</text>
+  <text x="770" y="124" class="sans card-title" fill="#1c559c">PostgreSQL 18 + Extensions</text>
+  <text x="1038" y="124" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">pgvector/BM25</text>
+  <text x="770" y="153" class="mono code">documents, chunks (vec + bm25 + trgm)</text>
   <text x="770" y="171" class="mono code">notes, github_items, benchmarks</text>
-  <text x="770" y="189" class="mono code">record_links (possible_supersedes)</text>
-  <text x="770" y="207" class="mono code">learnings (project, languages[], vec)</text>
+  <text x="770" y="189" class="mono code">record_links (typed multi-hop graph)</text>
+  <text x="770" y="207" class="mono code">learnings (project, langs[], vec/bm25)</text>
   <text x="770" y="225" class="mono code">global_instructions, project_briefs</text>
   <text x="770" y="243" class="mono code">enrichment_jobs, project_aliases</text>
-  <text x="770" y="264" class="sans muted">Exact cosine (&lt;=&gt;) + bilingual GIN FTS</text>
+  <text x="770" y="264" class="sans muted">Cosine (&lt;=&gt;), BM25 (&lt;@&gt;), pg_trgm (&lt;%)</text>
 
   <!-- Card 3B: Local GPU llama-server -->
   <rect x="756" y="296" width="296" height="110" rx="10" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.6"/>
@@ -138,7 +138,7 @@
   <text x="770" y="366" class="mono code">gemma-4-12b-it</text>
   <text x="928" y="366" class="sans muted">enrich &amp; judge</text>
   <text x="770" y="388" class="mono code">bge-reranker-v2-m3</text>
-  <text x="928" y="388" class="sans muted">optional rerank</text>
+  <text x="928" y="388" class="sans muted">MCP default rerank</text>
 
   <!-- Card 3C: GitHub GraphQL API -->
   <rect x="756" y="418" width="296" height="62" rx="10" fill="#ffffff" stroke="#b8c3bc" stroke-width="1.4"/>

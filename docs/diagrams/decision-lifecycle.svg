@@ -41,9 +41,9 @@
   <rect x="28" y="106" width="232" height="92" rx="9" fill="#ffffff" stroke="#8fc4be" stroke-width="1.5"/>
   <path d="M 28 115 Q 28 106 37 106 L 251 106 Q 260 106 260 115 L 260 130 L 28 130 Z" fill="#e4f1ef"/>
   <text x="40" y="122" class="sans card-title" fill="#185c56">1. Save or Distill</text>
-  <text x="40" y="149" class="mono code">save_document (spec/decision)</text>
+  <text x="40" y="149" class="mono code">save_document (expected_revision)</text>
   <text x="40" y="166" class="mono code">distill_chat (Markdown)</text>
-  <text x="40" y="185" class="sans muted">Secret scan + heading chunks</text>
+  <text x="40" y="185" class="sans muted">H1-H4 2000-rune chunks + 200 overlap</text>
 
   <!-- Arrow A1 -> A2 -->
   <line x1="260" y1="152" x2="288" y2="152" stroke="#4a5552" stroke-width="1.6" marker-end="url(#arr-slate)"/>
@@ -52,9 +52,9 @@
   <rect x="292" y="106" width="232" height="92" rx="9" fill="#ffffff" stroke="#ddb775" stroke-width="1.6"/>
   <path d="M 292 115 Q 292 106 301 106 L 515 106 Q 524 106 524 115 L 524 130 L 292 130 Z" fill="#fcf3e3"/>
   <text x="304" y="122" class="sans card-title" fill="#8f5a0d">2. enrich_doc (Gemma 4)</text>
-  <text x="304" y="149" class="sans body">Compares against &lt;=12 peer docs</text>
+  <text x="304" y="149" class="sans body">Top-12 nearest-neighbor peer docs</text>
   <text x="304" y="166" class="sans body">Writes summary + &lt;=8 tags</text>
-  <text x="304" y="185" class="mono code" fill="#a83c24">Detects possible_supersedes</text>
+  <text x="304" y="185" class="mono code" fill="#a83c24">Emits supersedes + related_to</text>
 
   <!-- Arrow A2 -> A3 -->
   <line x1="524" y1="152" x2="552" y2="152" stroke="#4a5552" stroke-width="1.6" marker-end="url(#arr-slate)"/>
@@ -62,10 +62,10 @@
   <!-- A3 -->
   <rect x="556" y="106" width="232" height="92" rx="9" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
   <path d="M 556 115 Q 556 106 565 106 L 779 106 Q 788 106 788 115 L 788 130 L 556 130 Z" fill="#e7f0fb"/>
-  <text x="568" y="122" class="sans card-title" fill="#1c559c">3. Supersede Graph &amp; Index</text>
-  <text x="568" y="149" class="mono code">record_links (new -&gt; old doc)</text>
-  <text x="568" y="166" class="sans body">Contextual prefix + qwen3 vec</text>
-  <text x="568" y="185" class="sans muted">Old doc penalized 0.65x in search</text>
+  <text x="568" y="122" class="sans card-title" fill="#1c559c">3. Multi-Hop Graph &amp; Index</text>
+  <text x="568" y="149" class="mono code">record_links (6-hop CTE, cycle-safe)</text>
+  <text x="568" y="166" class="sans body">BM25 + pg_trgm + qwen3 vec</text>
+  <text x="568" y="185" class="sans muted">0.65x supersede; 1.08x related boost</text>
 
   <!-- Arrow A3 -> A4 -->
   <line x1="788" y1="152" x2="816" y2="152" stroke="#4a5552" stroke-width="1.6" marker-end="url(#arr-slate)"/>
@@ -74,9 +74,9 @@
   <rect x="820" y="106" width="232" height="92" rx="9" fill="#ffffff" stroke="#96c7b1" stroke-width="1.6"/>
   <path d="M 820 115 Q 820 106 829 106 L 1043 106 Q 1052 106 1052 115 L 1052 130 L 820 130 Z" fill="#e7f5ed"/>
   <text x="832" y="122" class="sans card-title" fill="#1b6e42">4. Briefs &amp; Active Truth</text>
-  <text x="832" y="149" class="mono code">refresh_brief: newest-first</text>
-  <text x="832" y="166" class="mono code">returns superseded_by doc ID</text>
-  <text x="832" y="185" class="sans muted">Agents see current decision first</text>
+  <text x="832" y="149" class="mono code">refresh_brief + find_related</text>
+  <text x="832" y="166" class="mono code">returns terminal superseded_by</text>
+  <text x="832" y="185" class="sans muted">Agents see current truth &amp; neighbors</text>
 
   <!-- Track Divider -->
   <line x1="28" y1="214" x2="1052" y2="214" stroke="#d5dcd7" stroke-width="1" stroke-dasharray="4 4"/>
