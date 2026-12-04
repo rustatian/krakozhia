@@ -32,13 +32,15 @@ type localManifest struct {
 // Run dispatches a CLI command and never exits with code 2.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: krakozhia <serve|recall|search|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|project|eval>")
+		return errors.New("usage: krakozhia <serve|recall|search|related|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|project|eval>")
 	}
 	switch args[0] {
 	case "recall":
 		return runRecall(stdin, stdout)
 	case "search":
 		return runSearch(args[1:], stdout)
+	case "related":
+		return runRelated(args[1:], stdout)
 	case "sync":
 		return runSync(args[1:], stdout, stderr)
 	case "sync-chats":
@@ -118,6 +120,54 @@ func runSearch(args []string, stdout io.Writer) error {
 		fmt.Fprintln(stdout, formatPointer(h, projectsDir))
 		if snip := cleanText(truncateRunes(h.Snippet, searchSnippetRune)); snip != "" {
 			fmt.Fprintf(stdout, "  %s\n", snip)
+		}
+	}
+	return nil
+}
+
+func runRelated(args []string, stdout io.Writer) error {
+	cfg, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	fs := flag.NewFlagSet("related", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	kind := fs.String("kind", "doc", "record kind: doc, note, github, or learning")
+	depth := fs.Int("depth", 2, "graph traversal depth (1-4)")
+	limit := fs.Int("k", 5, "maximum semantic nearest neighbors")
+	if err := fs.Parse(escapeLeadingDashID(args)); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: krakozhia related [--kind doc|note|github|learning] [--depth N] [-k N] <id>")
+	}
+
+	client := NewClient(cfg.URL, cfg.Token)
+	res, err := client.FindRelated(context.Background(), *kind, fs.Arg(0), *depth, *limit)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Related to %s %s\n", res.Kind, res.ID)
+	if len(res.GraphLinks) == 0 && len(res.SemanticNeighbors) == 0 {
+		fmt.Fprintln(stdout, "No related records.")
+		return nil
+	}
+	if len(res.GraphLinks) > 0 {
+		fmt.Fprintln(stdout, "Graph links:")
+		for _, r := range res.GraphLinks {
+			title := cmp.Or(cleanText(r.Title), r.ID)
+			fmt.Fprintf(stdout, "- [hop %d %s %s] %s (%s %s)\n", r.Depth, r.Direction, r.Relation, title, r.Kind, r.ID)
+		}
+	}
+	if len(res.SemanticNeighbors) > 0 {
+		fmt.Fprintln(stdout, "Semantic neighbors:")
+		for _, r := range res.SemanticNeighbors {
+			title := cmp.Or(cleanText(r.Title), r.ID)
+			dist := ""
+			if r.Distance != nil {
+				dist = fmt.Sprintf(" dist=%.3f", *r.Distance)
+			}
+			fmt.Fprintf(stdout, "- [%s%s] %s (%s)\n", r.Kind, dist, title, r.ID)
 		}
 	}
 	return nil

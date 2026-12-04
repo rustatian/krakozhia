@@ -95,6 +95,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/mcp", s.wrapRoute("/mcp", s.requireAuth(mcpHandler)))
 
 	s.handleAuthed(mux, "POST /api/v1/search", s.handleSearch)
+	s.handleAuthed(mux, "GET /api/v1/related", s.handleFindRelated)
 	s.handleAuthed(mux, "POST /api/v1/documents", s.handleSaveDocument)
 	s.handleAuthed(mux, "GET /api/v1/documents", s.handleListDocuments)
 	s.handleAuthed(mux, "GET /api/v1/documents/get", s.handleGetDocument)
@@ -650,6 +651,20 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.searchKnowledge(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleFindRelated(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	kind := cmp.Or(strings.TrimSpace(q.Get("kind")), "doc")
+	id := strings.TrimSpace(q.Get("id"))
+	depth := parseIntQuery(q.Get("depth"), 2)
+	limit := parseIntQuery(q.Get("limit"), 5)
+	res, err := s.store.FindRelated(r.Context(), kind, id, depth, limit)
 	if err != nil {
 		writeError(w, err)
 		return

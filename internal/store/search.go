@@ -54,9 +54,10 @@ type SearchHit struct {
 	ContextPrefix string    `json:"context_prefix,omitempty"`
 	Description   string    `json:"description,omitempty"`
 	Snippet       string    `json:"snippet"`
-	URL           string    `json:"url,omitempty"`
-	SupersededBy  string    `json:"superseded_by,omitempty"`
-	UpdatedAt     time.Time `json:"updated_at"`
+	URL           string       `json:"url,omitempty"`
+	SupersededBy  string       `json:"superseded_by,omitempty"`
+	Related       []RelatedRef `json:"related,omitempty"`
+	UpdatedAt     time.Time    `json:"updated_at"`
 	Distance      *float64  `json:"distance,omitempty"`
 	TextScore     *float64  `json:"text_score,omitempty"`
 	RerankScore   *float64  `json:"rerank_score,omitempty"`
@@ -185,23 +186,49 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 		c.hit.Score = score
 		merged = append(merged, c.hit)
 	}
-	slices.SortFunc(merged, func(a, b SearchHit) int {
-		if a.Score > b.Score {
-			return -1
-		}
-		if a.Score < b.Score {
-			return 1
-		}
-		if a.Distance != nil && b.Distance != nil {
-			if *a.Distance < *b.Distance {
-				return -1
-			}
-			if *a.Distance > *b.Distance {
-				return 1
+	sortSearchHits(merged)
+
+	var edges map[string][]graphEdge
+	if len(merged) > 0 {
+		keySet := make(map[string]bool, len(merged))
+		keys := make([]string, 0, len(merged))
+		for i := range merged {
+			k := searchHitRecordKey(&merged[i])
+			if !keySet[k] {
+				keySet[k] = true
+				keys = append(keys, k)
 			}
 		}
-		return strings.Compare(a.ID, b.ID)
-	})
+		if loaded, err := s.loadOneHopEdges(ctx, keys, docIDs); err == nil && len(loaded) > 0 {
+			edges = loaded
+			seedKeys := make(map[string]bool, min(len(merged), graphBoostSeedWindow))
+			for i := range min(len(merged), graphBoostSeedWindow) {
+				seedKeys[searchHitRecordKey(&merged[i])] = true
+			}
+			boosted := false
+			for i := range merged {
+				if merged[i].SupersededBy != "" {
+					continue
+				}
+				selfKey := searchHitRecordKey(&merged[i])
+				for _, e := range edges[selfKey] {
+					peerKey := e.PeerKind + ":" + e.PeerID
+					if peerKey == selfKey || !seedKeys[peerKey] {
+						continue
+					}
+					if (e.Relation == "supersedes" || e.Relation == "possible_supersedes") && e.Direction != "outgoing" {
+						continue
+					}
+					merged[i].Score *= GraphLinkBoost
+					boosted = true
+					break
+				}
+			}
+			if boosted {
+				sortSearchHits(merged)
+			}
+		}
+	}
 
 	if q.DedupeDocs {
 		seenDocs := map[string]bool{}
@@ -220,7 +247,87 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 	if len(merged) > limit {
 		merged = merged[:limit]
 	}
+	if len(edges) > 0 && len(merged) > 0 {
+		s.attachHitRelatedRefs(ctx, merged, edges)
+	}
 	return merged, nil
+}
+
+func sortSearchHits(hits []SearchHit) {
+	slices.SortFunc(hits, func(a, b SearchHit) int {
+		if a.Score > b.Score {
+			return -1
+		}
+		if a.Score < b.Score {
+			return 1
+		}
+		if a.Distance != nil && b.Distance != nil {
+			if *a.Distance < *b.Distance {
+				return -1
+			}
+			if *a.Distance > *b.Distance {
+				return 1
+			}
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+}
+
+func (s *Store) attachHitRelatedRefs(ctx context.Context, hits []SearchHit, edges map[string][]graphEdge) {
+	byKind := map[string][]string{}
+	seenMeta := map[string]bool{}
+	for i := range hits {
+		list := edges[searchHitRecordKey(&hits[i])]
+		if len(list) == 0 {
+			continue
+		}
+		refs := make([]RelatedRef, 0, min(len(list), maxHitRelatedRefs))
+		seenPeer := map[string]bool{}
+		for _, e := range list {
+			pk := e.PeerKind + ":" + e.PeerID
+			if seenPeer[pk] {
+				continue
+			}
+			seenPeer[pk] = true
+			ref := RelatedRef{
+				Kind:      e.PeerKind,
+				ID:        e.PeerID,
+				Relation:  e.Relation,
+				Direction: e.Direction,
+				Note:      e.Note,
+			}
+			if e.PeerKind == "benchmark" {
+				ref.Title = e.Note
+				ref.Note = ""
+			} else if !seenMeta[pk] {
+				seenMeta[pk] = true
+				byKind[e.PeerKind] = append(byKind[e.PeerKind], e.PeerID)
+			}
+			refs = append(refs, ref)
+			if len(refs) >= maxHitRelatedRefs {
+				break
+			}
+		}
+		hits[i].Related = refs
+	}
+	if len(byKind) == 0 {
+		return
+	}
+	meta, err := s.loadRecordMetaBatch(ctx, byKind)
+	if err != nil {
+		return
+	}
+	for i := range hits {
+		for j := range hits[i].Related {
+			ref := &hits[i].Related[j]
+			if ref.Title != "" {
+				continue
+			}
+			if m, ok := meta[ref.Kind+":"+ref.ID]; ok {
+				ref.Title = m.Title
+			}
+		}
+	}
 }
 
 // IsClosedGitHubState reports whether a GitHub item state represents closed or merged work.

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"strings"
 
@@ -8,6 +9,13 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/store"
 )
+
+type mcpFindRelatedInput struct {
+	Kind  string `json:"kind,omitempty" jsonschema:"Record kind: doc (default), note, github, or learning"`
+	ID    string `json:"id" jsonschema:"Record ID (for example krakozhia/design-spec or owner/repo#issue:12)"`
+	Depth int    `json:"depth,omitzero" jsonschema:"Graph traversal depth from 1 to 4 (default 2)"`
+	Limit int    `json:"limit,omitzero" jsonschema:"Maximum semantic nearest neighbors to return (default 5)"`
+}
 
 type mcpSearchInput struct {
 	Query      string `json:"query" jsonschema:"Search query text"`
@@ -145,6 +153,15 @@ func (s *Server) newMCPServer() *mcp.Server {
 			DedupeDocs: in.DedupeDocs,
 			Rerank:     rerank,
 		})
+		return nil, res, err
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "find_related",
+		Description: "Find multi-hop typed graph links (supersedes, related_to, benchmarks, parent/sub-issues) and semantic nearest neighbors for a document, note, GitHub item, or learning.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpFindRelatedInput) (*mcp.CallToolResult, store.RelatedResult, error) {
+		kind := cmp.Or(strings.TrimSpace(in.Kind), "doc")
+		res, err := s.store.FindRelated(ctx, kind, in.ID, in.Depth, in.Limit)
 		return nil, res, err
 	})
 

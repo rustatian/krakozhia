@@ -219,6 +219,12 @@ func TestBearerAuth(t *testing.T) {
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
+			name:       "related GET requires bearer auth",
+			method:     http.MethodGet,
+			path:       "/api/v1/related?kind=doc&id=krakozhia/arch",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
 			name:       "learnings DELETE requires bearer auth",
 			method:     http.MethodDelete,
 			path:       "/api/v1/learnings?id=test",
@@ -714,6 +720,7 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	slices.Sort(gotTools)
 	wantTools := []string{
 		"compare_benchmarks",
+		"find_related",
 		"get_document",
 		"get_global_instructions",
 		"get_learnings",
@@ -954,6 +961,36 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	})
 	if err != nil || briefRes.IsError {
 		t.Fatalf("MCP get_project_brief = %+v, err=%v", briefRes, err)
+	}
+
+	// REST and MCP find_related end-to-end (including linked benchmark and semantic neighbor).
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/related?kind=doc&id=krakozhia/arch&depth=2&limit=5", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), `"evidenced_by"`) || !strings.Contains(string(body), "infra/gpu-note") {
+		t.Fatalf("GET /api/v1/related = %d (%s)", code, body)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/related?kind=bogus&id=krakozhia/arch", nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("GET /api/v1/related invalid kind = %d, want 400", code)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/related?kind=doc&id=krakozhia/missing", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("GET /api/v1/related missing = %d, want 404", code)
+	}
+	relRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "find_related",
+		Arguments: map[string]any{
+			"kind":  "doc",
+			"id":    "krakozhia/arch",
+			"depth": 2,
+			"limit": 5,
+		},
+	})
+	if err != nil || relRes.IsError {
+		t.Fatalf("MCP find_related = %+v, err=%v", relRes, err)
+	}
+	rawRel, _ := json.Marshal(relRes.StructuredContent)
+	if !strings.Contains(string(rawRel), `"evidenced_by"`) || !strings.Contains(string(rawRel), "infra/gpu-note") {
+		t.Fatalf("MCP find_related payload = %s", rawRel)
 	}
 }
 

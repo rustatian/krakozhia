@@ -25,6 +25,8 @@ type fakeServerState struct {
 	syncedBatches     []server.SyncNotesRequest
 	searchRequests    []server.SearchRequest
 	searchResponse    server.SearchResponse
+	relatedResp       store.RelatedResult
+	lastRelatedQuery  string
 	savedDocs         []server.SaveDocumentRequest
 	recordedBench     []store.RecordBenchmarkInput
 	brief             store.ProjectBrief
@@ -63,6 +65,9 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 			}
 			st.searchRequests = append(st.searchRequests, req)
 			_ = json.NewEncoder(w).Encode(st.searchResponse)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/related":
+			st.lastRelatedQuery = r.URL.RawQuery
+			_ = json.NewEncoder(w).Encode(st.relatedResp)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/notes/hashes":
 			_ = json.NewEncoder(w).Encode(map[string]any{"hashes": st.hashes})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/notes/sync":
@@ -673,6 +678,27 @@ func TestSaveShowListBenchBriefAndEval(t *testing.T) {
 		if !strings.Contains(out.String(), form) {
 			t.Fatalf("eval output missing %q:\n%s", form, out.String())
 		}
+	}
+
+	st.relatedResp = store.RelatedResult{
+		Kind: "doc",
+		ID:   "proj/spec",
+		GraphLinks: []store.RelatedRecord{
+			{Kind: "doc", ID: "proj/spec-v2", Title: "Spec V2", Relation: "supersedes", Direction: "incoming", Depth: 1},
+		},
+		SemanticNeighbors: []store.RelatedRecord{
+			{Kind: "note", ID: "proj/mem", Title: "Memory note", Distance: new(0.18)},
+		},
+	}
+	out.Reset()
+	if err := cli.Run([]string{"related", "--kind", "doc", "--depth", "2", "-k", "3", "proj/spec"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("related: %v (%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "Spec V2") || !strings.Contains(out.String(), "dist=0.180") {
+		t.Fatalf("related output = %q", out.String())
+	}
+	if !strings.Contains(st.lastRelatedQuery, "id=proj%2Fspec") || !strings.Contains(st.lastRelatedQuery, "depth=2") {
+		t.Fatalf("related query = %q", st.lastRelatedQuery)
 	}
 }
 
