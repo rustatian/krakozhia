@@ -221,6 +221,15 @@ func formatPointer(h store.SearchHit, projectsDir string) string {
 		return fmt.Sprintf("- %s (%s, project %s, %s, updated %s)",
 			cleanText(h.Title), ref, cleanText(h.Project), cleanText(h.Type), date)
 	}
+	if h.Kind == "learning" {
+		scope := cleanText(h.Project)
+		if scope == "" {
+			scope = "general"
+		}
+		summary := cleanText(truncateRunes(h.Snippet, maxDescRunes))
+		return fmt.Sprintf("- %s (learning %s, scope %s, %s, updated %s): %s",
+			cleanText(h.Title), cleanText(h.ID), scope, cleanText(h.Type), date, summary)
+	}
 
 	desc := cleanText(truncateRunes(h.Description, maxDescRunes))
 	if desc == "" {

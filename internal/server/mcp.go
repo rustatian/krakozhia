@@ -11,13 +11,14 @@ import (
 
 type mcpSearchInput struct {
 	Query      string `json:"query" jsonschema:"Search query text"`
-	Kind       string `json:"kind,omitempty" jsonschema:"Filter by record kind: doc, note, or github"`
+	Kind       string `json:"kind,omitempty" jsonschema:"Filter by record kind: doc, note, github, or learning"`
 	Project    string `json:"project,omitempty" jsonschema:"Filter to one project or GitHub owner name"`
-	Type       string `json:"type,omitempty" jsonschema:"Filter by document, note, or GitHub item type (issue, pr, discussion)"`
-	Tag        string `json:"tag,omitempty" jsonschema:"Filter by derived tag or GitHub label"`
-	Limit      int    `json:"limit,omitempty" jsonschema:"Maximum results to return (default 10)"`
-	DedupeDocs bool   `json:"dedupe_docs,omitempty" jsonschema:"Keep only the highest-ranked chunk per document"`
-	Rerank     bool   `json:"rerank,omitempty" jsonschema:"Rerank top results with the cross-encoder"`
+	Type       string `json:"type,omitempty" jsonschema:"Filter by document, note, learning category, or GitHub item type (issue, pr, discussion)"`
+	Tag        string `json:"tag,omitempty" jsonschema:"Filter by derived tag, learning language, or GitHub label"`
+	State      string `json:"state,omitempty" jsonschema:"Filter GitHub items by state (open, closed, merged, draft)"`
+	Limit      int    `json:"limit,omitzero" jsonschema:"Maximum results to return (default 10)"`
+	DedupeDocs bool   `json:"dedupe_docs,omitzero" jsonschema:"Keep only the highest-ranked chunk per document"`
+	Rerank     *bool  `json:"rerank,omitempty" jsonschema:"Rerank top candidates with the cross-encoder (default true)"`
 }
 
 type mcpGetDocInput struct {
@@ -126,8 +127,12 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search_knowledge",
-		Description: "Hybrid vector and full-text search across project documents, distilled chats, roadmaps, memory notes, and synced GitHub issues, pull requests, and discussions.",
+		Description: "Hybrid vector and full-text search across project documents, distilled chats, roadmaps, memory notes, synced GitHub items, and active learnings.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSearchInput) (*mcp.CallToolResult, SearchResponse, error) {
+		rerank := true
+		if in.Rerank != nil {
+			rerank = *in.Rerank
+		}
 		res, err := s.searchKnowledge(ctx, SearchRequest{
 			Form:       store.FormHybrid,
 			Query:      in.Query,
@@ -135,9 +140,10 @@ func (s *Server) newMCPServer() *mcp.Server {
 			Project:    in.Project,
 			Type:       in.Type,
 			Tag:        in.Tag,
+			State:      in.State,
 			Limit:      in.Limit,
 			DedupeDocs: in.DedupeDocs,
-			Rerank:     in.Rerank,
+			Rerank:     rerank,
 		})
 		return nil, res, err
 	})

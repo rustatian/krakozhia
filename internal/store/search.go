@@ -59,6 +59,7 @@ type SearchHit struct {
 	UpdatedAt     time.Time `json:"updated_at"`
 	Distance      *float64  `json:"distance,omitempty"`
 	TextScore     *float64  `json:"text_score,omitempty"`
+	RerankScore   *float64  `json:"rerank_score,omitempty"`
 	Score         float64   `json:"score"`
 }
 
@@ -178,7 +179,7 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 				score *= SupersededPenalty
 			}
 		}
-		if c.hit.Kind == "github" && stateFilter == "" && isClosedGitHubState(c.hit.State) {
+		if c.hit.Kind == "github" && stateFilter == "" && IsClosedGitHubState(c.hit.State) {
 			score *= ClosedGitHubPenalty
 		}
 		c.hit.Score = score
@@ -222,7 +223,8 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 	return merged, nil
 }
 
-func isClosedGitHubState(state string) bool {
+// IsClosedGitHubState reports whether a GitHub item state represents closed or merged work.
+func IsClosedGitHubState(state string) bool {
 	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "", "open", "draft":
 		return false

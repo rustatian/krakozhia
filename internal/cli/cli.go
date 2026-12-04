@@ -76,9 +76,10 @@ func runSearch(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	project := fs.String("project", "", "filter to project")
-	kind := fs.String("kind", "", "filter by record kind: note, doc, or github")
-	typ := fs.String("type", "", "filter by document or note type")
-	tag := fs.String("tag", "", "filter by derived tag")
+	kind := fs.String("kind", "", "filter by record kind: note, doc, github, or learning")
+	typ := fs.String("type", "", "filter by document, note, learning category, or GitHub item type")
+	tag := fs.String("tag", "", "filter by derived tag, learning language, or GitHub label")
+	state := fs.String("state", "", "filter GitHub items by state (open, closed, merged, draft)")
 	limit := fs.Int("k", 5, "maximum hits")
 	rerank := fs.Bool("rerank", false, "rerank hits with cross-encoder")
 	if err := fs.Parse(args); err != nil {
@@ -86,7 +87,7 @@ func runSearch(args []string, stdout io.Writer) error {
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
-		return errors.New("usage: krakozhia search [--project P] [--kind note|doc|github] [--type T] [--tag G] [-k N] [--rerank] <query>")
+		return errors.New("usage: krakozhia search [--project P] [--kind note|doc|github|learning] [--type T] [--tag G] [--state S] [-k N] [--rerank] <query>")
 	}
 
 	projectsDir, err := ProjectsDir()
@@ -101,6 +102,7 @@ func runSearch(args []string, stdout io.Writer) error {
 		Project:    *project,
 		Type:       *typ,
 		Tag:        *tag,
+		State:      *state,
 		Limit:      *limit,
 		DedupeDocs: true,
 		Rerank:     *rerank,
