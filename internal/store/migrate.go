@@ -78,18 +78,18 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("check vector type: %w", err)
 	}
 	if !hasVector {
-		if _, err := s.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vector"); err != nil {
+		if _, err := s.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vector SCHEMA public"); err != nil {
 			return fmt.Errorf("create vector extension: %w", err)
 		}
 		s.pool.Reset()
 	}
 
 	var hasTrgm bool
-	if err := s.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_trgm')").Scan(&hasTrgm); err != nil {
+	if err := s.pool.QueryRow(ctx, "SELECT to_regprocedure('word_similarity(text,text)') IS NOT NULL").Scan(&hasTrgm); err != nil {
 		return fmt.Errorf("check pg_trgm extension: %w", err)
 	}
 	if !hasTrgm {
-		if _, err := s.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm"); err != nil {
+		if _, err := s.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public"); err != nil {
 			return fmt.Errorf("create pg_trgm extension: %w", err)
 		}
 	}

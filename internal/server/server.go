@@ -208,33 +208,12 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 		limit = 10
 	}
 
-	var (
-		vec      []float32
-		embedMs  float64
-		degraded bool
-	)
-	if form != store.FormText {
-		if s.inf == nil {
-			if form == store.FormVector {
-				return SearchResponse{}, errors.New("embed query: inference client is not configured")
-			}
-			form = store.FormText
-			degraded = true
-		} else {
-			start := time.Now()
-			emb, err := s.inf.EmbedQuery(ctx, req.Query)
-			embedMs = msSince(start)
-			if err != nil {
-				if form == store.FormVector {
-					return SearchResponse{}, fmt.Errorf("embed query: %w", err)
-				}
-				form = store.FormText
-				degraded = true
-			} else {
-				vec = emb
-			}
-		}
+	emb, err := s.embedSearchQuery(ctx, form, req.Query)
+	if err != nil {
+		return SearchResponse{}, err
 	}
+	form = emb.form
+	degraded := emb.degraded
 
 	searchLimit := limit
 	if req.Rerank && s.inf != nil {
@@ -245,7 +224,7 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	hits, err := s.store.SearchKnowledge(ctx, store.SearchQuery{
 		Form:               form,
 		Text:               req.Query,
-		QueryVector:        vec,
+		QueryVector:        emb.vec,
 		Kind:               req.Kind,
 		Project:            req.Project,
 		ExcludeNoteProject: req.ExcludeNoteProject,
@@ -263,8 +242,8 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	var rerankMs float64
 	if req.Rerank && len(hits) > 1 && s.inf != nil {
 		passages := make([]string, len(hits))
-		for i, h := range hits {
-			passages[i] = buildRerankPassage(h)
+		for i := range hits {
+			passages[i] = buildRerankPassage(&hits[i])
 		}
 		rStart := time.Now()
 		ranked, err := s.inf.Rerank(ctx, req.Query, passages)
@@ -286,14 +265,43 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	}
 	return SearchResponse{
 		Hits:     hits,
-		EmbedMs:  embedMs,
+		EmbedMs:  emb.embedMs,
 		QueryMs:  queryMs,
 		RerankMs: rerankMs,
 		Degraded: degraded,
 	}, nil
 }
 
-func buildRerankPassage(h store.SearchHit) string {
+type embeddedSearchQuery struct {
+	form     string
+	vec      []float32
+	embedMs  float64
+	degraded bool
+}
+
+func (s *Server) embedSearchQuery(ctx context.Context, form, query string) (embeddedSearchQuery, error) {
+	if form == store.FormText {
+		return embeddedSearchQuery{form: form}, nil
+	}
+	if s.inf == nil {
+		if form == store.FormVector {
+			return embeddedSearchQuery{}, errors.New("embed query: inference client is not configured")
+		}
+		return embeddedSearchQuery{form: store.FormText, degraded: true}, nil
+	}
+	start := time.Now()
+	vec, err := s.inf.EmbedQuery(ctx, query)
+	embedMs := msSince(start)
+	if err != nil {
+		if form == store.FormVector {
+			return embeddedSearchQuery{}, fmt.Errorf("embed query: %w", err)
+		}
+		return embeddedSearchQuery{form: store.FormText, embedMs: embedMs, degraded: true}, nil
+	}
+	return embeddedSearchQuery{form: form, vec: vec, embedMs: embedMs}, nil
+}
+
+func buildRerankPassage(h *store.SearchHit) string {
 	var parts []string
 	if header := strings.TrimSpace(h.Title + " " + h.HeadingPath); header != "" {
 		parts = append(parts, header)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -26,7 +27,7 @@ const (
 )
 
 var (
-	validRecordKinds = []string{"doc", "note", "github", "benchmark", "learning"}
+	validRecordKinds = []string{"doc", "note", "github", "learning"}
 	validLinkRels    = []string{
 		"supersedes",
 		"possible_supersedes",
@@ -84,6 +85,7 @@ type graphEdge struct {
 	PeerID    string
 	Relation  string
 	Direction string
+	Title     string
 	Note      string
 }
 
@@ -286,7 +288,7 @@ func (s *Store) FindSimilarProjectDocuments(ctx context.Context, docID, project 
 func (s *Store) FindRelated(ctx context.Context, kind, id string, depth, limit int) (RelatedResult, error) {
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	id = strings.TrimSpace(id)
-	if !slices.Contains([]string{"doc", "note", "github", "learning"}, kind) {
+	if !slices.Contains(validRecordKinds, kind) {
 		return RelatedResult{}, fmt.Errorf("%w: kind must be one of doc, note, github, or learning", ErrInvalidInput)
 	}
 	if id == "" {
@@ -295,15 +297,11 @@ func (s *Store) FindRelated(ctx context.Context, kind, id string, depth, limit i
 	if depth <= 0 {
 		depth = defaultRelatedDepth
 	}
-	if depth > maxRelatedDepth {
-		depth = maxRelatedDepth
-	}
+	depth = min(depth, maxRelatedDepth)
 	if limit <= 0 {
 		limit = defaultRelatedLimit
 	}
-	if limit > maxRelatedLimit {
-		limit = maxRelatedLimit
-	}
+	limit = min(limit, maxRelatedLimit)
 
 	if kind == "doc" {
 		if base, _, ok := strings.Cut(id, "#"); ok {
@@ -362,10 +360,7 @@ func (s *Store) FindRelated(ctx context.Context, kind, id string, depth, limit i
 		return strings.Compare(a.ID, b.ID)
 	})
 
-	excludeKeys := make([]string, 0, len(seen))
-	for k := range seen {
-		excludeKeys = append(excludeKeys, k)
-	}
+	excludeKeys := slices.Collect(maps.Keys(seen))
 	semantic, err := s.findSemanticNeighbors(ctx, seedVec, excludeKeys, limit)
 	if err != nil {
 		return RelatedResult{}, err
@@ -410,38 +405,26 @@ func (s *Store) loadSeedVectorAndCheckExists(ctx context.Context, kind, id strin
 		}
 		return meanNormalizedVector(vecs), nil
 	case "note":
-		var v *pgvector.Vector
-		err := s.pool.QueryRow(ctx, `SELECT embedding FROM notes WHERE id = $1`, id).Scan(&v)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		if err != nil || v == nil {
-			return nil, err
-		}
-		return v.Slice(), nil
+		return s.loadSingleVectorAndCheckExists(ctx, "notes", id)
 	case "github":
-		var v *pgvector.Vector
-		err := s.pool.QueryRow(ctx, `SELECT embedding FROM github_items WHERE id = $1`, id).Scan(&v)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		if err != nil || v == nil {
-			return nil, err
-		}
-		return v.Slice(), nil
+		return s.loadSingleVectorAndCheckExists(ctx, "github_items", id)
 	case "learning":
-		var v *pgvector.Vector
-		err := s.pool.QueryRow(ctx, `SELECT embedding FROM learnings WHERE id = $1`, id).Scan(&v)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		if err != nil || v == nil {
-			return nil, err
-		}
-		return v.Slice(), nil
+		return s.loadSingleVectorAndCheckExists(ctx, "learnings", id)
 	default:
 		return nil, ErrInvalidInput
 	}
+}
+
+func (s *Store) loadSingleVectorAndCheckExists(ctx context.Context, table, id string) ([]float32, error) {
+	var v *pgvector.Vector
+	err := s.pool.QueryRow(ctx, `SELECT embedding FROM `+table+` WHERE id = $1`, id).Scan(&v)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil || v == nil {
+		return nil, err
+	}
+	return v.Slice(), nil
 }
 
 func (s *Store) traverseGraphLinks(ctx context.Context, kind, id string, maxDepth int) ([]RelatedRecord, error) {
@@ -492,7 +475,7 @@ func (s *Store) traverseGraphLinks(ctx context.Context, kind, id string, maxDept
 		)
 		SELECT DISTINCT ON (node_kind, node_id) node_kind, node_id, relation, direction, note, depth
 		FROM walk
-		ORDER BY node_kind, node_id, depth ASC, relation ASC`, kind, id, maxDepth)
+		ORDER BY node_kind, node_id, depth ASC, relation ASC, direction ASC, note ASC`, kind, id, maxDepth)
 	if err != nil {
 		return nil, err
 	}
@@ -667,21 +650,41 @@ func (s *Store) loadOneHopEdges(ctx context.Context, keys []string, docIDs []str
 		return edges, nil
 	}
 
+	kinds := make([]string, 0, len(keys))
+	ids := make([]string, 0, len(keys))
+	keySet := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		kind, id, ok := strings.Cut(k, ":")
+		if !ok {
+			continue
+		}
+		kinds = append(kinds, kind)
+		ids = append(ids, id)
+		keySet[k] = true
+	}
+	if len(kinds) == 0 {
+		return edges, nil
+	}
+
 	rows, err := s.pool.Query(ctx, `
+		WITH targets(kind, id) AS (
+			SELECT * FROM unnest($1::text[], $2::text[])
+		)
 		SELECT source_kind, source_id, target_kind, target_id, relation, note
-		FROM record_links
-		WHERE (source_kind || ':' || source_id) = ANY($1::text[])
-		   OR (target_kind || ':' || target_id) = ANY($1::text[])
-		ORDER BY created_at DESC, id DESC`, keys)
+		FROM (
+			SELECT rl.source_kind, rl.source_id, rl.target_kind, rl.target_id, rl.relation, rl.note, rl.created_at, rl.id
+			FROM record_links rl
+			JOIN targets t ON rl.source_kind = t.kind AND rl.source_id = t.id
+			UNION
+			SELECT rl.source_kind, rl.source_id, rl.target_kind, rl.target_id, rl.relation, rl.note, rl.created_at, rl.id
+			FROM record_links rl
+			JOIN targets t ON rl.target_kind = t.kind AND rl.target_id = t.id
+		) AS matched
+		ORDER BY created_at DESC, id DESC`, kinds, ids)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	keySet := make(map[string]bool, len(keys))
-	for _, k := range keys {
-		keySet[k] = true
-	}
 
 	for rows.Next() {
 		var sk, sid, tk, tid, rel, note string
@@ -727,7 +730,7 @@ func (s *Store) loadOneHopEdges(ctx context.Context, keys []string, docIDs []str
 				PeerID:    strconv.FormatInt(bID, 10),
 				Relation:  "evidenced_by",
 				Direction: "incoming",
-				Note:      fmt.Sprintf("%s/%s: %g %s [%s]", suite, metric, val, unit, status),
+				Title:     fmt.Sprintf("%s/%s: %g %s [%s]", suite, metric, val, unit, status),
 			})
 		}
 		if err := bRows.Err(); err != nil {

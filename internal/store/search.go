@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"math"
 	"slices"
@@ -43,25 +44,25 @@ type SearchQuery struct {
 
 // SearchHit is one ranked result from SearchKnowledge.
 type SearchHit struct {
-	Kind          string    `json:"kind"`
-	ID            string    `json:"id"`
-	DocumentID    string    `json:"document_id,omitempty"`
-	Project       string    `json:"project"`
-	Type          string    `json:"type"`
-	State         string    `json:"state,omitempty"`
-	Title         string    `json:"title"`
-	HeadingPath   string    `json:"heading_path,omitempty"`
-	ContextPrefix string    `json:"context_prefix,omitempty"`
-	Description   string    `json:"description,omitempty"`
-	Snippet       string    `json:"snippet"`
+	Kind          string       `json:"kind"`
+	ID            string       `json:"id"`
+	DocumentID    string       `json:"document_id,omitempty"`
+	Project       string       `json:"project"`
+	Type          string       `json:"type"`
+	State         string       `json:"state,omitempty"`
+	Title         string       `json:"title"`
+	HeadingPath   string       `json:"heading_path,omitempty"`
+	ContextPrefix string       `json:"context_prefix,omitempty"`
+	Description   string       `json:"description,omitempty"`
+	Snippet       string       `json:"snippet"`
 	URL           string       `json:"url,omitempty"`
 	SupersededBy  string       `json:"superseded_by,omitempty"`
 	Related       []RelatedRef `json:"related,omitempty"`
 	UpdatedAt     time.Time    `json:"updated_at"`
-	Distance      *float64  `json:"distance,omitempty"`
-	TextScore     *float64  `json:"text_score,omitempty"`
-	RerankScore   *float64  `json:"rerank_score,omitempty"`
-	Score         float64   `json:"score"`
+	Distance      *float64     `json:"distance,omitempty"`
+	TextScore     *float64     `json:"text_score,omitempty"`
+	RerankScore   *float64     `json:"rerank_score,omitempty"`
+	Score         float64      `json:"score"`
 }
 
 // ComputeRRF combines 1-based vector and full-text ranks with reciprocal rank fusion (k=60).
@@ -120,23 +121,24 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 		textRank int
 	}
 	byKey := map[string]*candidate{}
-	upsert := func(h SearchHit) *candidate {
+	upsert := func(h *SearchHit) *candidate {
 		key := h.Kind + ":" + h.ID
 		if c, ok := byKey[key]; ok {
 			return c
 		}
-		c := &candidate{hit: h}
+		c := &candidate{hit: *h}
 		byKey[key] = c
 		return c
 	}
 
 	if form != FormText && len(q.QueryVector) > 0 {
-		vecHits, err := s.searchVector(ctx, q, poolLimit)
+		vecHits, err := s.searchVector(ctx, &q, poolLimit)
 		if err != nil {
 			return nil, err
 		}
 		vecRank := 0
-		for _, h := range vecHits {
+		for i := range vecHits {
+			h := &vecHits[i]
 			if form == FormHybrid && h.Distance != nil && *h.Distance > maxHybridVectorDistance {
 				continue
 			}
@@ -148,11 +150,12 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 	}
 
 	if form != FormVector && strings.TrimSpace(q.Text) != "" {
-		textHits, err := s.searchFTS(ctx, q, poolLimit)
+		textHits, err := s.searchFTS(ctx, &q, poolLimit)
 		if err != nil {
 			return nil, err
 		}
-		for i, h := range textHits {
+		for i := range textHits {
+			h := &textHits[i]
 			c := upsert(h)
 			c.textRank = i + 1
 			c.hit.TextScore = h.TextScore
@@ -188,47 +191,7 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 	}
 	sortSearchHits(merged)
 
-	var edges map[string][]graphEdge
-	if len(merged) > 0 {
-		keySet := make(map[string]bool, len(merged))
-		keys := make([]string, 0, len(merged))
-		for i := range merged {
-			k := searchHitRecordKey(&merged[i])
-			if !keySet[k] {
-				keySet[k] = true
-				keys = append(keys, k)
-			}
-		}
-		if loaded, err := s.loadOneHopEdges(ctx, keys, docIDs); err == nil && len(loaded) > 0 {
-			edges = loaded
-			seedKeys := make(map[string]bool, min(len(merged), graphBoostSeedWindow))
-			for i := range min(len(merged), graphBoostSeedWindow) {
-				seedKeys[searchHitRecordKey(&merged[i])] = true
-			}
-			boosted := false
-			for i := range merged {
-				if merged[i].SupersededBy != "" {
-					continue
-				}
-				selfKey := searchHitRecordKey(&merged[i])
-				for _, e := range edges[selfKey] {
-					peerKey := e.PeerKind + ":" + e.PeerID
-					if peerKey == selfKey || !seedKeys[peerKey] {
-						continue
-					}
-					if (e.Relation == "supersedes" || e.Relation == "possible_supersedes") && e.Direction != "outgoing" {
-						continue
-					}
-					merged[i].Score *= GraphLinkBoost
-					boosted = true
-					break
-				}
-			}
-			if boosted {
-				sortSearchHits(merged)
-			}
-		}
-	}
+	edges := s.applyGraphBoost(ctx, merged, docIDs)
 
 	if q.DedupeDocs {
 		seenDocs := map[string]bool{}
@@ -253,20 +216,66 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 	return merged, nil
 }
 
+func (s *Store) applyGraphBoost(ctx context.Context, hits []SearchHit, docIDs []string) map[string][]graphEdge {
+	if len(hits) == 0 {
+		return nil
+	}
+	keySet := make(map[string]bool, len(hits))
+	keys := make([]string, 0, len(hits))
+	for i := range hits {
+		k := searchHitRecordKey(&hits[i])
+		if keySet[k] {
+			continue
+		}
+		keySet[k] = true
+		keys = append(keys, k)
+	}
+	edges, err := s.loadOneHopEdges(ctx, keys, docIDs)
+	if err != nil || len(edges) == 0 {
+		return nil
+	}
+	seedKeys := make(map[string]bool, min(len(hits), graphBoostSeedWindow))
+	for i := range min(len(hits), graphBoostSeedWindow) {
+		seedKeys[searchHitRecordKey(&hits[i])] = true
+	}
+	boosted := false
+	for i := range hits {
+		if hits[i].SupersededBy != "" {
+			continue
+		}
+		if hasSeedGraphLink(searchHitRecordKey(&hits[i]), edges, seedKeys) {
+			hits[i].Score *= GraphLinkBoost
+			boosted = true
+		}
+	}
+	if boosted {
+		sortSearchHits(hits)
+	}
+	return edges
+}
+
+func hasSeedGraphLink(selfKey string, edges map[string][]graphEdge, seedKeys map[string]bool) bool {
+	for _, e := range edges[selfKey] {
+		peerKey := e.PeerKind + ":" + e.PeerID
+		if peerKey == selfKey || !seedKeys[peerKey] {
+			continue
+		}
+		if (e.Relation == "supersedes" || e.Relation == "possible_supersedes") && e.Direction != "outgoing" {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func sortSearchHits(hits []SearchHit) {
 	slices.SortFunc(hits, func(a, b SearchHit) int {
-		if a.Score > b.Score {
-			return -1
-		}
-		if a.Score < b.Score {
-			return 1
+		if c := cmp.Compare(b.Score, a.Score); c != 0 {
+			return c
 		}
 		if a.Distance != nil && b.Distance != nil {
-			if *a.Distance < *b.Distance {
-				return -1
-			}
-			if *a.Distance > *b.Distance {
-				return 1
+			if c := cmp.Compare(*a.Distance, *b.Distance); c != 0 {
+				return c
 			}
 		}
 		return strings.Compare(a.ID, b.ID)
@@ -294,12 +303,10 @@ func (s *Store) attachHitRelatedRefs(ctx context.Context, hits []SearchHit, edge
 				ID:        e.PeerID,
 				Relation:  e.Relation,
 				Direction: e.Direction,
+				Title:     e.Title,
 				Note:      e.Note,
 			}
-			if e.PeerKind == "benchmark" {
-				ref.Title = e.Note
-				ref.Note = ""
-			} else if !seenMeta[pk] {
+			if ref.Title == "" && e.PeerKind != "benchmark" && !seenMeta[pk] {
 				seenMeta[pk] = true
 				byKind[e.PeerKind] = append(byKind[e.PeerKind], e.PeerID)
 			}
@@ -340,7 +347,7 @@ func IsClosedGitHubState(state string) bool {
 	}
 }
 
-func (s *Store) searchVector(ctx context.Context, q SearchQuery, limit int) ([]SearchHit, error) {
+func (s *Store) searchVector(ctx context.Context, q *SearchQuery, limit int) ([]SearchHit, error) {
 	vec := pgvector.NewVector(q.QueryVector)
 	state := strings.ToLower(strings.TrimSpace(q.State))
 	rows, err := s.pool.Query(ctx, `
@@ -425,7 +432,7 @@ func (s *Store) searchVector(ctx context.Context, q SearchQuery, limit int) ([]S
 	return out, rows.Err()
 }
 
-func (s *Store) searchFTS(ctx context.Context, q SearchQuery, limit int) ([]SearchHit, error) {
+func (s *Store) searchFTS(ctx context.Context, q *SearchQuery, limit int) ([]SearchHit, error) {
 	state := strings.ToLower(strings.TrimSpace(q.State))
 	rows, err := s.pool.Query(ctx, `
 		WITH raw_queries AS (

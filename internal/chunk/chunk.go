@@ -221,24 +221,31 @@ func tailOverlap(text string, maxOverlap int) string {
 	if len(rs) <= maxOverlap {
 		return string(rs)
 	}
-	start := len(rs) - maxOverlap
-	if !unicode.IsSpace(rs[start]) {
-		i := start
-		for i < len(rs) && !unicode.IsSpace(rs[i]) {
-			i++
-		}
-		for i < len(rs) && unicode.IsSpace(rs[i]) {
-			i++
-		}
-		if i < len(rs) {
-			start = i
-		}
-	} else {
-		for start < len(rs) && unicode.IsSpace(rs[start]) {
+	start := snapWordStart(rs, len(rs)-maxOverlap, len(rs))
+	return strings.TrimSpace(string(rs[start:]))
+}
+
+func snapWordStart(rs []rune, start, end int) int {
+	if start >= end {
+		return end
+	}
+	if unicode.IsSpace(rs[start]) {
+		for start < end && unicode.IsSpace(rs[start]) {
 			start++
 		}
+		return start
 	}
-	return strings.TrimSpace(string(rs[start:]))
+	i := start
+	for i < end && !unicode.IsSpace(rs[i]) {
+		i++
+	}
+	for i < end && unicode.IsSpace(rs[i]) {
+		i++
+	}
+	if i < end {
+		return i
+	}
+	return start
 }
 
 func splitOversizedParagraph(para string, limit, overlap int) []string {
@@ -274,24 +281,7 @@ func splitOversizedParagraph(para string, limit, overlap int) []string {
 
 		next := end
 		if overlap > 0 && overlap < limit {
-			cand := max(start+1, end-overlap)
-			if !unicode.IsSpace(rs[cand]) {
-				i := cand
-				for i < end && !unicode.IsSpace(rs[i]) {
-					i++
-				}
-				for i < end && unicode.IsSpace(rs[i]) {
-					i++
-				}
-				if i < end {
-					cand = i
-				}
-			} else {
-				for cand < end && unicode.IsSpace(rs[cand]) {
-					cand++
-				}
-			}
-			if cand < end {
+			if cand := snapWordStart(rs, max(start+1, end-overlap), end); cand < end {
 				next = cand
 			}
 		}

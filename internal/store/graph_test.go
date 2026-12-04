@@ -115,7 +115,7 @@ func TestMultiHopSupersedeFindRelatedAndGraphBoost(t *testing.T) {
 		}
 	}
 
-	// Build a 2-hop supersede chain: spec-v3 -> spec-v2 -> spec-v1, plus a cycle guard test and a related_to edge.
+	// Build a 2-hop supersede chain (spec-v3 -> spec-v2 -> spec-v1) and a related_to edge.
 	for _, link := range []store.RecordLink{
 		{SourceKind: "doc", SourceID: "krakozhia/spec-v2", TargetKind: "doc", TargetID: "krakozhia/spec-v1", Relation: "supersedes", Note: "v2 replaces v1"},
 		{SourceKind: "doc", SourceID: "krakozhia/spec-v3", TargetKind: "doc", TargetID: "krakozhia/spec-v2", Relation: "supersedes", Note: "v3 replaces v2"},
@@ -228,7 +228,45 @@ func TestMultiHopSupersedeFindRelatedAndGraphBoost(t *testing.T) {
 		t.Fatalf("expected spec-v3 search hit to carry Related graph pointers: %+v", hits)
 	}
 
-	// 4. Missing seed record returns ErrNotFound.
+	// 4. Cycle guard: mutual supersedes links terminate in both ListSupersededDocs and FindRelated.
+	for _, name := range []string{"cyc-a", "cyc-b"} {
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "krakozhia",
+			Name:    name,
+			DocType: "spec",
+			Title:   name,
+			Content: "# " + name + "\n\nCycle test document.\n",
+			Chunks: []store.ChunkInput{
+				{Section: chunk.Section{Index: 0, HeadingPath: name, Content: "Cycle test document."}},
+			},
+		}); err != nil {
+			t.Fatalf("SaveDocument %s: %v", name, err)
+		}
+	}
+	for _, link := range []store.RecordLink{
+		{SourceKind: "doc", SourceID: "krakozhia/cyc-a", TargetKind: "doc", TargetID: "krakozhia/cyc-b", Relation: "supersedes"},
+		{SourceKind: "doc", SourceID: "krakozhia/cyc-b", TargetKind: "doc", TargetID: "krakozhia/cyc-a", Relation: "supersedes"},
+	} {
+		if err := s.AddRecordLink(ctx, link); err != nil {
+			t.Fatalf("AddRecordLink cycle %+v: %v", link, err)
+		}
+	}
+	cycSup, err := s.ListSupersededDocs(ctx, []string{"krakozhia/cyc-a", "krakozhia/cyc-b"})
+	if err != nil {
+		t.Fatalf("ListSupersededDocs cycle: %v", err)
+	}
+	if cycSup["krakozhia/cyc-a"] != "krakozhia/cyc-b" || cycSup["krakozhia/cyc-b"] != "krakozhia/cyc-a" {
+		t.Fatalf("unexpected cycle supersede result: %+v", cycSup)
+	}
+	cycRel, err := s.FindRelated(ctx, "doc", "krakozhia/cyc-a", 4, 5)
+	if err != nil {
+		t.Fatalf("FindRelated cycle: %v", err)
+	}
+	if len(cycRel.GraphLinks) != 1 || cycRel.GraphLinks[0].ID != "krakozhia/cyc-b" || cycRel.GraphLinks[0].Depth != 1 {
+		t.Fatalf("FindRelated cycle graph_links = %+v, want single depth-1 link to krakozhia/cyc-b", cycRel.GraphLinks)
+	}
+
+	// 5. Missing seed record returns ErrNotFound.
 	if _, err := s.FindRelated(ctx, "doc", "krakozhia/does-not-exist", 2, 5); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("FindRelated missing err = %v, want ErrNotFound", err)
 	}

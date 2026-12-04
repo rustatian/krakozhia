@@ -329,10 +329,16 @@ func runSave(args []string, stdout io.Writer) error {
 	project := fs.String("project", "", "project name (defaults to canonical repository name)")
 	title := fs.String("title", "", "optional document title")
 	agent := fs.String("agent", cfg.SourceAgent, "source agent name")
-	expectedRev := fs.Int("expected-revision", -1, "optional optimistic revision precondition (0 requires new doc)")
+	expectedRev := fs.Int("expected-revision", 0, "optional optimistic revision precondition (0 requires new doc)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	expectedRevSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "expected-revision" {
+			expectedRevSet = true
+		}
+	})
 	if *name == "" || *docType == "" || fs.NArg() != 1 {
 		return errors.New("usage: krakozhia save --name <name> --type <spec|plan|report|guide|decision> [--project P] [--title T] [--agent A] [--expected-revision N] <file>")
 	}
@@ -358,7 +364,7 @@ func runSave(args []string, stdout io.Writer) error {
 		Content:     string(raw),
 		SourceAgent: *agent,
 	}
-	if *expectedRev >= 0 {
+	if expectedRevSet {
 		req.ExpectedRevision = new(*expectedRev)
 	}
 	client := NewClient(cfg.URL, cfg.Token)

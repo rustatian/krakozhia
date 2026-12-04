@@ -615,6 +615,14 @@ func TestSaveShowListBenchBriefAndEval(t *testing.T) {
 	}
 
 	out.Reset()
+	if err := cli.Run([]string{"save", "--project", "proj", "--name", "spec", "--type", "spec", "--expected-revision", "-1", docFile}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("save negative expected-revision forwarding: %v", err)
+	}
+	if len(st.savedDocs) != 2 || st.savedDocs[1].ExpectedRevision == nil || *st.savedDocs[1].ExpectedRevision != -1 {
+		t.Fatalf("expected explicit negative expected-revision to be forwarded, got savedDocs=%+v", st.savedDocs)
+	}
+
+	out.Reset()
 	if err := cli.Run([]string{"show", "proj/spec"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("show doc: %v", err)
 	}
