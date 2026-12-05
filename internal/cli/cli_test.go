@@ -1285,3 +1285,71 @@ func TestCLIReviewRegressions(t *testing.T) {
 		})
 	}
 }
+
+func TestRecallFailsOpenOnErrors(t *testing.T) {
+	validPayload := `{"session_id":"s-failopen","transcript_path":"/home/valery/.claude/projects/-curr/a.jsonl","prompt":"How does pgvector exact search behave under load?"}`
+
+	cases := []struct {
+		name         string
+		configJSON   string
+		stdin        string
+		wantErrInLog bool
+	}{
+		{
+			name:         "missing config fails open and logs error",
+			configJSON:   "",
+			stdin:        validPayload,
+			wantErrInLog: true,
+		},
+		{
+			name:         "unreachable server fails open and logs error",
+			configJSON:   `{"url":"http://127.0.0.1:1","token":"secret-tok"}`,
+			stdin:        validPayload,
+			wantErrInLog: true,
+		},
+		{
+			name:         "malformed hook stdin fails open and logs error",
+			configJSON:   `{"url":"http://127.0.0.1:1","token":"secret-tok"}`,
+			stdin:        `{not-json`,
+			wantErrInLog: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			cfgPath := filepath.Join(tmp, "config.json")
+			stateDir := filepath.Join(tmp, "state")
+			if tc.configJSON != "" {
+				if err := os.WriteFile(cfgPath, []byte(tc.configJSON), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
+			}
+			t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+			t.Setenv("KRAKOZHIA_API_TOKEN", "")
+			t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
+			t.Setenv("KRAKOZHIA_PROJECTS_DIR", filepath.Join(tmp, "projects"))
+
+			var out, errBuf bytes.Buffer
+			if err := cli.Run([]string{"recall"}, strings.NewReader(tc.stdin), &out, &errBuf); err != nil {
+				t.Fatalf("recall returned error %v, want fail-open nil", err)
+			}
+			if out.Len() != 0 {
+				t.Fatalf("recall stdout = %q, want empty on fail-open", out.String())
+			}
+			logBytes, err := os.ReadFile(filepath.Join(stateDir, "recall.jsonl"))
+			if err != nil {
+				t.Fatalf("read recall.jsonl: %v", err)
+			}
+			var entry struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal(bytes.TrimSpace(logBytes), &entry); err != nil {
+				t.Fatalf("decode recall.jsonl: %v", err)
+			}
+			if tc.wantErrInLog && entry.Error == "" {
+				t.Fatalf("expected non-empty error in recall.jsonl, got %s", logBytes)
+			}
+		})
+	}
+}

@@ -71,36 +71,43 @@ func RecallGate(hit store.SearchHit, maxDist, minText float64) bool {
 
 func runRecall(stdin io.Reader, stdout io.Writer) error {
 	start := time.Now()
+	stateDir, stateErr := StateDir()
+
+	entry := recallLogEntry{
+		Timestamp: time.Now().UTC(),
+	}
+	defer func() {
+		if stateErr != nil {
+			return
+		}
+		entry.TotalMs = float64(time.Since(start).Microseconds()) / 1000.0
+		_ = appendRecallLog(stateDir, &entry)
+	}()
+
+	if stdin == nil {
+		entry.Skipped = "empty"
+		return nil
+	}
 	raw, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
 	if err != nil {
-		return fmt.Errorf("read hook stdin: %w", err)
+		entry.Error = fmt.Sprintf("read hook stdin: %v", err)
+		return nil
 	}
 	var in hookInput
 	if err := json.Unmarshal(raw, &in); err != nil {
-		return fmt.Errorf("decode hook json: %w", err)
+		entry.Error = fmt.Sprintf("decode hook json: %v", err)
+		return nil
 	}
 
-	stateDir, err := StateDir()
-	if err != nil {
-		return err
-	}
 	trimmed := strings.TrimSpace(in.Prompt)
 	promptRunes := utf8.RuneCountInString(trimmed)
 	currentProject := ""
 	if in.TranscriptPath != "" {
 		currentProject = filepath.Base(filepath.Dir(in.TranscriptPath))
 	}
-
-	entry := recallLogEntry{
-		Timestamp: time.Now().UTC(),
-		SessionID: in.SessionID,
-		Project:   currentProject,
-		PromptLen: promptRunes,
-	}
-	defer func() {
-		entry.TotalMs = float64(time.Since(start).Microseconds()) / 1000.0
-		_ = appendRecallLog(stateDir, &entry)
-	}()
+	entry.SessionID = in.SessionID
+	entry.Project = currentProject
+	entry.PromptLen = promptRunes
 
 	if trimmed == "" {
 		entry.Skipped = "empty"
@@ -118,13 +125,9 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 	cfg, err := LoadConfig()
 	if err != nil {
 		entry.Error = err.Error()
-		return err
+		return nil
 	}
-	projectsDir, err := ProjectsDir()
-	if err != nil {
-		entry.Error = err.Error()
-		return err
-	}
+	projectsDir, _ := ProjectsDir()
 	if currentProject != "" {
 		homeDir, _ := os.UserHomeDir()
 		if cwd := chats.FirstClaudeCwd(in.TranscriptPath); cwd != "" {
@@ -149,7 +152,7 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 	})
 	if err != nil {
 		entry.Error = err.Error()
-		return err
+		return nil
 	}
 	entry.EmbedMs = resp.EmbedMs
 	entry.QueryMs = resp.QueryMs
@@ -164,7 +167,11 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 		})
 	}
 
-	sentMap, sessFile := loadSentSession(stateDir, in.SessionID)
+	sentMap := map[string]bool{}
+	sessFile := ""
+	if stateErr == nil {
+		sentMap, sessFile = loadSentSession(stateDir, in.SessionID)
+	}
 	var lines []string
 	var newlySent []string
 	for _, h := range resp.Hits {
