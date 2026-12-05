@@ -31,13 +31,13 @@ type mcpSearchInput struct {
 
 type mcpGetDocInput struct {
 	ID       string `json:"id" jsonschema:"Document ID (<project>/<name>) or section ID (<project>/<name>#<index>)"`
-	Revision int    `json:"revision,omitempty" jsonschema:"Optional revision number; 0 returns the current revision"`
+	Revision int    `json:"revision,omitzero" jsonschema:"Optional revision number; 0 returns the current revision"`
 }
 
 type mcpListDocsInput struct {
 	Project string `json:"project,omitempty" jsonschema:"Optional project filter"`
 	DocType string `json:"doc_type,omitempty" jsonschema:"Optional document type filter (roadmap, chat, spec, plan, report)"`
-	Limit   int    `json:"limit,omitempty" jsonschema:"Maximum documents to list (default 50)"`
+	Limit   int    `json:"limit,omitzero" jsonschema:"Maximum documents to list (default 50)"`
 }
 
 type mcpListDocsOutput struct {
@@ -76,8 +76,8 @@ type mcpQueryBenchmarksInput struct {
 	Branch     string `json:"branch,omitempty" jsonschema:"Filter by branch"`
 	GitCommit  string `json:"git_commit,omitempty" jsonschema:"Filter by git commit"`
 	Status     string `json:"status,omitempty" jsonschema:"Filter by status (baseline, kept, reverted, info)"`
-	LatestOnly bool   `json:"latest_only,omitempty" jsonschema:"Return only the newest run per project, suite, and metric"`
-	Limit      int    `json:"limit,omitempty" jsonschema:"Maximum rows to return (default 50)"`
+	LatestOnly bool   `json:"latest_only,omitzero" jsonschema:"Return only the newest run per project, suite, and metric"`
+	Limit      int    `json:"limit,omitzero" jsonschema:"Maximum rows to return (default 50)"`
 }
 
 type mcpBenchmarksOutput struct {
@@ -88,7 +88,7 @@ type mcpCompareBenchmarksInput struct {
 	Project string `json:"project" jsonschema:"Project name"`
 	Suite   string `json:"suite" jsonschema:"Suite name"`
 	Metric  string `json:"metric" jsonschema:"Metric name"`
-	Limit   int    `json:"limit,omitempty" jsonschema:"Maximum runs to compare (default 50)"`
+	Limit   int    `json:"limit,omitzero" jsonschema:"Maximum runs to compare (default 50)"`
 }
 
 const mcpServerInstructions = "At session start, call get_global_instructions if your system prompt does not include global user rules. Call get_learnings and get_resources with the current project name and detected workspace languages (for example [\"go\"] or [\"rust\", \"c\"]) if active learnings and curated reading resources were not already injected by a session hook. Open and read matching curated resources when working on their topics. When the user corrects you or states a reusable working preference, call save_learning immediately during the turn (set project for repo-specific rules and languages for language-specific engineering rules) instead of waiting for session end."
@@ -113,18 +113,6 @@ type mcpLearningsOutput struct {
 	Learnings []store.Learning `json:"learnings"`
 }
 
-type mcpSaveLearningInput struct {
-	ID          string   `json:"id" jsonschema:"Unique learning slug without whitespace or slashes (for example prefer-proven-answers)"`
-	Project     string   `json:"project,omitempty" jsonschema:"Optional project name for repo-specific learnings; omit or pass general for learnings active across all projects"`
-	Languages   []string `json:"languages,omitempty" jsonschema:"Optional programming languages this learning applies to (for example [\"go\"] or [\"rust\", \"c\"]); omit for language-agnostic rules"`
-	Category    string   `json:"category" jsonschema:"Learning category (for example style, discussion, workflow, engineering, communication)"`
-	Title       string   `json:"title" jsonschema:"Short human-readable title"`
-	Content     string   `json:"content" jsonschema:"Concise description of the learning and how to apply it"`
-	Evidence    string   `json:"evidence,omitempty" jsonschema:"Optional context or session source for the learning"`
-	Status      string   `json:"status,omitempty" jsonschema:"Lifecycle status: active (default), candidate, promoted, archived, or rejected"`
-	SourceAgent string   `json:"source_agent,omitempty" jsonschema:"Agent name writing the learning"`
-}
-
 type mcpGetResourcesInput struct {
 	Project   string   `json:"project,omitempty" jsonschema:"Project name to load general plus project resources; omit or pass general for general resources only, or pass all for every project"`
 	Languages []string `json:"languages,omitempty" jsonschema:"Optional programming languages active in the workspace (for example [\"rust\"] or [\"go\", \"sql\"]). Returns language-agnostic resources plus resources matching any listed language; omit to return all languages."`
@@ -135,18 +123,6 @@ type mcpGetResourcesInput struct {
 
 type mcpResourcesOutput struct {
 	Resources []store.Resource `json:"resources"`
-}
-
-type mcpSaveResourceInput struct {
-	ID          string   `json:"id" jsonschema:"Unique resource slug without whitespace or slashes (for example rust-perf-book-benchmarking)"`
-	Project     string   `json:"project,omitempty" jsonschema:"Optional project name for repo-specific resources; omit or pass general for resources active across all projects"`
-	Languages   []string `json:"languages,omitempty" jsonschema:"Optional programming languages this resource applies to (for example [\"rust\"] or [\"go\"]); omit for language-agnostic references"`
-	Topics      []string `json:"topics,omitempty" jsonschema:"Optional topic slugs (for example [\"benchmarking\", \"performance\"])"`
-	Title       string   `json:"title" jsonschema:"Short human-readable title of the resource"`
-	URL         string   `json:"url" jsonschema:"Authoritative http or https URL to read"`
-	WhenToRead  string   `json:"when_to_read" jsonschema:"Concise trigger describing when an agent should open and read this resource"`
-	Notes       string   `json:"notes,omitempty" jsonschema:"Optional short takeaways, caveats, or section anchors"`
-	SourceAgent string   `json:"source_agent,omitempty" jsonschema:"Agent name writing the resource"`
 }
 
 type mcpDeleteResourceInput struct {
@@ -322,29 +298,19 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Name:        "get_learnings",
 		Description: "Fetch curated collaboration and language engineering learnings. Pass project for general plus project-specific learnings (omit or pass general for general only, or pass all for every project), and pass languages (for example [\"go\"]) to load language-agnostic plus matching language learnings.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetLearningsInput) (*mcp.CallToolResult, mcpLearningsOutput, error) {
+		scope, err := buildMCPScopeFilter(in.Project, in.Languages)
+		if err != nil {
+			return nil, mcpLearningsOutput{}, badRequestError{msg: err.Error()}
+		}
 		filter := store.LearningFilter{
-			Category: in.Category,
-			Status:   in.Status,
-			Limit:    in.Limit,
-		}
-		p := strings.TrimSpace(in.Project)
-		switch {
-		case p == "" || strings.EqualFold(p, "general"):
-			filter.GeneralOnly = true
-		case strings.EqualFold(p, "all"):
-		default:
-			filter.Project = p
-			filter.IncludeGeneral = true
-		}
-		if len(in.Languages) > 0 {
-			langs, err := store.NormalizeLearningLanguages(in.Languages)
-			if err != nil {
-				return nil, mcpLearningsOutput{}, badRequestError{msg: err.Error()}
-			}
-			if len(langs) > 0 {
-				filter.Languages = langs
-				filter.IncludeLanguageAgnostic = true
-			}
+			Category:                in.Category,
+			Status:                  in.Status,
+			Project:                 scope.project,
+			GeneralOnly:             scope.generalOnly,
+			IncludeGeneral:          scope.includeGeneral,
+			Languages:               scope.languages,
+			IncludeLanguageAgnostic: scope.includeLanguageAgnostic,
+			Limit:                   in.Limit,
 		}
 		rows, err := s.listLearnings(ctx, filter)
 		if err != nil {
@@ -356,8 +322,8 @@ func (s *Server) newMCPServer() *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_learning",
 		Description: "Create or update a collaboration learning entry (for example style, discussion, or workflow preferences). Call this immediately during the turn when the user corrects you or states a reusable preference.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSaveLearningInput) (*mcp.CallToolResult, store.Learning, error) {
-		l, err := s.saveLearning(ctx, SaveLearningRequest(in))
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveLearningRequest) (*mcp.CallToolResult, store.Learning, error) {
+		l, err := s.saveLearning(ctx, in)
 		return nil, l, err
 	})
 
@@ -365,28 +331,18 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Name:        "get_resources",
 		Description: "Fetch curated reading resources (authoritative URLs and when-to-read triggers) scoped by optional project, programming languages, topics, or query.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetResourcesInput) (*mcp.CallToolResult, mcpResourcesOutput, error) {
+		scope, err := buildMCPScopeFilter(in.Project, in.Languages)
+		if err != nil {
+			return nil, mcpResourcesOutput{}, badRequestError{msg: err.Error()}
+		}
 		filter := store.ResourceFilter{
-			Query: strings.TrimSpace(in.Query),
-			Limit: in.Limit,
-		}
-		p := strings.TrimSpace(in.Project)
-		switch {
-		case p == "" || strings.EqualFold(p, "general"):
-			filter.GeneralOnly = true
-		case strings.EqualFold(p, "all"):
-		default:
-			filter.Project = p
-			filter.IncludeGeneral = true
-		}
-		if len(in.Languages) > 0 {
-			langs, err := store.NormalizeLearningLanguages(in.Languages)
-			if err != nil {
-				return nil, mcpResourcesOutput{}, badRequestError{msg: err.Error()}
-			}
-			if len(langs) > 0 {
-				filter.Languages = langs
-				filter.IncludeLanguageAgnostic = true
-			}
+			Project:                 scope.project,
+			GeneralOnly:             scope.generalOnly,
+			IncludeGeneral:          scope.includeGeneral,
+			Languages:               scope.languages,
+			IncludeLanguageAgnostic: scope.includeLanguageAgnostic,
+			Query:                   strings.TrimSpace(in.Query),
+			Limit:                   in.Limit,
 		}
 		if len(in.Topics) > 0 {
 			topics, err := store.NormalizeResourceTopics(in.Topics)
@@ -405,9 +361,8 @@ func (s *Server) newMCPServer() *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_resource",
 		Description: "Create or update a curated reading resource (authoritative URL, languages, topics, and when_to_read trigger) for agents to read when working on a topic.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSaveResourceInput) (*mcp.CallToolResult, store.Resource, error) {
-		req := SaveResourceRequest(in)
-		res, err := s.saveResource(ctx, &req)
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveResourceRequest) (*mcp.CallToolResult, store.Resource, error) {
+		res, err := s.saveResource(ctx, &in)
 		return nil, res, err
 	})
 
