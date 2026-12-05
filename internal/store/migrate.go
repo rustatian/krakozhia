@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io/fs"
 	"slices"
-	"sync/atomic"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -17,10 +17,9 @@ import (
 //go:embed migrations/*.sql
 var migrationFS embed.FS
 
-// Store wraps a pgxpool connection pool with pgvector and optional pg_textsearch BM25 support.
+// Store wraps a pgxpool connection pool with pgvector and pg_trgm support.
 type Store struct {
-	pool      *pgxpool.Pool
-	bm25Ready atomic.Bool
+	pool *pgxpool.Pool
 }
 
 // Open connects to PostgreSQL and registers pgvector types on each connection.
@@ -54,9 +53,7 @@ func OpenWithSearchPath(ctx context.Context, dsn, searchPath string) (*Store, er
 	if err != nil {
 		return nil, fmt.Errorf("connect postgres: %w", err)
 	}
-	s := &Store{pool: pool}
-	s.bm25Ready.Store(s.detectBM25(ctx))
-	return s, nil
+	return &Store{pool: pool}, nil
 }
 
 // Close releases all pooled database connections.
@@ -77,28 +74,26 @@ func (s *Store) Ping(ctx context.Context) error {
 
 // Migrate applies any unapplied embedded SQL migrations in filename order.
 func (s *Store) Migrate(ctx context.Context) error {
-	var hasVector bool
-	if err := s.pool.QueryRow(ctx, "SELECT to_regtype('vector') IS NOT NULL").Scan(&hasVector); err != nil {
-		return fmt.Errorf("check vector type: %w", err)
-	}
-	if !hasVector {
-		if _, err := s.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vector SCHEMA public"); err != nil {
-			return fmt.Errorf("create vector extension: %w", err)
-		}
-		s.pool.Reset()
+	if err := s.ensureExtensions(ctx); err != nil {
+		return err
 	}
 
-	var hasTrgm bool
-	if err := s.pool.QueryRow(ctx, "SELECT to_regprocedure('word_similarity(text,text)') IS NOT NULL").Scan(&hasTrgm); err != nil {
-		return fmt.Errorf("check pg_trgm extension: %w", err)
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire migration connection: %w", err)
 	}
-	if !hasTrgm {
-		if _, err := s.pool.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public"); err != nil {
-			return fmt.Errorf("create pg_trgm extension: %w", err)
-		}
-	}
+	defer conn.Release()
 
-	if _, err := s.pool.Exec(ctx, `
+	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock(hashtext('krakozhia_migrate:' || current_schema()))"); err != nil {
+		return fmt.Errorf("acquire migration lock: %w", err)
+	}
+	defer func() {
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_, _ = conn.Exec(unlockCtx, "SELECT pg_advisory_unlock(hashtext('krakozhia_migrate:' || current_schema()))")
+	}()
+
+	if _, err := conn.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version TEXT PRIMARY KEY,
 			applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -120,7 +115,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 
 	for _, name := range names {
 		var exists bool
-		if err := s.pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)", name).Scan(&exists); err != nil {
+		if err := conn.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version = $1)", name).Scan(&exists); err != nil {
 			return fmt.Errorf("check migration %s: %w", name, err)
 		}
 		if exists {
@@ -130,7 +125,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", name, err)
 		}
-		tx, err := s.pool.Begin(ctx)
+		tx, err := conn.Begin(ctx)
 		if err != nil {
 			return fmt.Errorf("begin migration %s: %w", name, err)
 		}
@@ -146,8 +141,46 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("commit migration %s: %w", name, err)
 		}
 	}
-	if err := s.ensureBM25(ctx); err != nil {
-		return err
+	return nil
+}
+
+func (s *Store) ensureExtensions(ctx context.Context) error {
+	var hasVector, hasTrgm bool
+	if err := s.pool.QueryRow(ctx, "SELECT to_regtype('vector') IS NOT NULL, to_regprocedure('word_similarity(text,text)') IS NOT NULL").Scan(&hasVector, &hasTrgm); err != nil {
+		return fmt.Errorf("check extensions: %w", err)
+	}
+	if hasVector && hasTrgm {
+		return nil
+	}
+	needPoolReset := !hasVector
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("begin extension setup: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(hashtext('krakozhia_extensions'))"); err != nil {
+		return fmt.Errorf("lock extension setup: %w", err)
+	}
+	if err := tx.QueryRow(ctx, "SELECT to_regtype('vector') IS NOT NULL, to_regprocedure('word_similarity(text,text)') IS NOT NULL").Scan(&hasVector, &hasTrgm); err != nil {
+		return fmt.Errorf("recheck extensions: %w", err)
+	}
+	if !hasVector {
+		if _, err := tx.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS vector SCHEMA public"); err != nil {
+			return fmt.Errorf("create vector extension: %w", err)
+		}
+	}
+	if !hasTrgm {
+		if _, err := tx.Exec(ctx, "CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA public"); err != nil {
+			return fmt.Errorf("create pg_trgm extension: %w", err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return fmt.Errorf("commit extension setup: %w", err)
+	}
+	if needPoolReset {
+		s.pool.Reset()
 	}
 	return nil
 }

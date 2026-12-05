@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	json "encoding/json/v2"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -47,11 +48,23 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 		t.Fatalf("symlink repo: %v", err)
 	}
 
+	largeNonLangRoot := t.TempDir()
+	for i := range 1005 {
+		if err := os.WriteFile(filepath.Join(largeNonLangRoot, fmt.Sprintf("f%04d.txt", i)), []byte("x"), 0o600); err != nil {
+			t.Fatalf("write filler %d: %v", i, err)
+		}
+	}
+
 	cases := []struct {
 		name  string
 		roots []string
 		want  []string
 	}{
+		{
+			name:  "large first root does not exhaust entry budget for second root",
+			roots: []string{largeNonLangRoot, mkFiles(t, "Cargo.toml")},
+			want:  []string{"rust"},
+		},
 		{
 			name:  "nested polyglot repository detects go swift and terraform",
 			roots: []string{mkFiles(t, "backend/go.mod", "backend/cmd/api/main.go", "ios/App.xcodeproj/", "infra/main.tf")},
@@ -201,19 +214,19 @@ func TestLearningsHookCommand(t *testing.T) {
 	}
 
 	cases := []struct {
-		name            string
-		args            []string
-		stdin           string
-		nilStdin        bool
-		serverURL       string
-		rows            []store.Learning
+		name                 string
+		args                 []string
+		stdin                string
+		nilStdin             bool
+		serverURL            string
+		rows                 []store.Learning
 		wantErr              bool
 		wantQueryParts       []string
 		wantQueryNotContains []string
 		wantExactOut         string
-		wantAntigravity bool
-		wantMsgContains []string
-		wantOutContains []string
+		wantAntigravity      bool
+		wantMsgContains      []string
+		wantOutContains      []string
 	}{
 		{
 			name:            "antigravity SessionStart injects systemMessage and passes detected languages",
@@ -381,6 +394,26 @@ func TestLearningsHookCommand(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("antigravity SessionStart with transcriptPath only does not leak process cwd", func(t *testing.T) {
+		t.Chdir(goRepo)
+		t.Setenv("KRAKOZHIA_STATE_DIR", t.TempDir())
+		lastQuery = ""
+		respRows = defaultLearnings
+		writeConfig(t, ts.URL)
+
+		in := `{"hookEventName":"SessionStart","transcriptPath":"/tmp/brain/conv-2/.system_generated/logs/transcript.jsonl"}`
+		var out, errBuf bytes.Buffer
+		if err := cli.Run([]string{"learnings", "hook"}, strings.NewReader(in), &out, &errBuf); err != nil {
+			t.Fatalf("learnings hook err: %v", err)
+		}
+		if strings.Contains(lastQuery, "project=krakozhia") || strings.Contains(lastQuery, "languages=go") {
+			t.Fatalf("query %q leaked process cwd instead of using general/none", lastQuery)
+		}
+		if !strings.Contains(lastQuery, "project=general") || !strings.Contains(lastQuery, "languages=none") {
+			t.Fatalf("query %q missing project=general and languages=none", lastQuery)
+		}
+	})
 }
 
 func TestLearningsHookFallbackCache(t *testing.T) {

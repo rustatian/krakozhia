@@ -271,7 +271,7 @@ func doAuthedJSON(t *testing.T, baseURL, token, method, path string, body any) (
 	if err != nil {
 		t.Fatalf("do %s %s: %v", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var raw bytes.Buffer
 	_, _ = raw.ReadFrom(resp.Body)
 	return resp.StatusCode, raw.Bytes()
@@ -710,7 +710,7 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MCP Connect: %v", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	initRes := session.InitializeResult()
 	if initRes == nil ||
@@ -1348,7 +1348,7 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 	if err != nil {
 		t.Fatalf("MCP Connect: %v", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 
 	callsBefore := inf.rerankCalls
 	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -1370,7 +1370,7 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 		t.Fatalf("MCP search rerank=false unexpectedly called Rerank")
 	}
 
-	// 5. form="vector" with nil inference returns error instead of silent empty 200.
+	// 5. form="vector" with nil or failing inference returns 503, and invalid search form returns 400.
 	nilInfSrv := server.New(server.Config{Store: st, Token: token, Version: "test"})
 	nilTS := httptest.NewServer(nilInfSrv.Handler())
 	defer nilTS.Close()
@@ -1378,7 +1378,54 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 		"form":  "vector",
 		"query": "pgvector",
 	})
-	if code == http.StatusOK {
-		t.Fatalf("vector search with nil inference returned 200, want error status")
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("vector search with nil inference = %d, want 503", code)
+	}
+
+	inf.embedErr = errors.New("gpu offline")
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
+		"form":  "vector",
+		"query": "pgvector",
+	})
+	inf.embedErr = nil
+	if code != http.StatusServiceUnavailable {
+		t.Fatalf("vector search with failing inference = %d, want 503", code)
+	}
+
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
+		"form":  "bogus",
+		"query": "pgvector",
+	})
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid search form = %d, want 400", code)
+	}
+
+	// 6. Secret in document title returns 422 before embedding, and trailing JSON returns 400.
+	inf.embedErr = errors.New("embedder must not run before secret scan")
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
+		"project":  "krakozhia",
+		"name":     "secret-title-doc",
+		"doc_type": "spec",
+		"title":    "Token " + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+		"content":  "# Clean\n\nBody.\n",
+	})
+	inf.embedErr = nil
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("secret in document title = %d, want 422", code)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/search", strings.NewReader(`{"query":"pgvector"}{"extra":true}`))
+	if err != nil {
+		t.Fatalf("new trailing json request: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do trailing json request: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("trailing JSON status = %d, want 400", resp.StatusCode)
 	}
 }

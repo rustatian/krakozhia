@@ -41,42 +41,10 @@ func ScanOpenCode(opencodeDir, homeDir string, opts ScanOptions) ([]Session, err
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
-	rows, err := db.Query(`
-		SELECT id, coalesce(directory, ''), coalesce(title, ''), coalesce(time_created, 0), coalesce(time_updated, 0)
-		FROM session_v2
-		WHERE coalesce(parent_id, '') = ''`)
+	candidates, err := loadOpenCodeCandidates(db, opts)
 	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	type metaRow struct {
-		id        string
-		dir       string
-		title     string
-		createdAt time.Time
-		updatedAt time.Time
-	}
-	var candidates []metaRow
-	for rows.Next() {
-		var r metaRow
-		var createdMs, updatedMs int64
-		if err := rows.Scan(&r.id, &r.dir, &r.title, &createdMs, &updatedMs); err != nil {
-			continue
-		}
-		r.createdAt = epochToTime(createdMs)
-		r.updatedAt = epochToTime(updatedMs)
-		if r.updatedAt.IsZero() {
-			r.updatedAt = r.createdAt
-		}
-		if !opts.inWindow(r.updatedAt) {
-			continue
-		}
-		candidates = append(candidates, r)
-	}
-	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 
@@ -109,27 +77,72 @@ func ScanOpenCode(opencodeDir, homeDir string, opts ScanOptions) ([]Session, err
 	return out, nil
 }
 
-func loadOpenCodeTurns(db *sql.DB, sessionID string) ([]Turn, error) {
-	// Preload session_part text items keyed by message_id (used by newer OpenCode builds).
+type openCodeMetaRow struct {
+	id        string
+	dir       string
+	title     string
+	createdAt time.Time
+	updatedAt time.Time
+}
+
+func loadOpenCodeCandidates(db *sql.DB, opts ScanOptions) ([]openCodeMetaRow, error) {
+	rows, err := db.Query(`
+		SELECT id, coalesce(directory, ''), coalesce(title, ''), coalesce(time_created, 0), coalesce(time_updated, 0)
+		FROM session_v2
+		WHERE coalesce(parent_id, '') = ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var candidates []openCodeMetaRow
+	for rows.Next() {
+		var r openCodeMetaRow
+		var createdMs, updatedMs int64
+		if err := rows.Scan(&r.id, &r.dir, &r.title, &createdMs, &updatedMs); err != nil {
+			continue
+		}
+		r.createdAt = epochToTime(createdMs)
+		r.updatedAt = epochToTime(updatedMs)
+		if r.updatedAt.IsZero() {
+			r.updatedAt = r.createdAt
+		}
+		if !opts.inWindow(r.updatedAt) {
+			continue
+		}
+		candidates = append(candidates, r)
+	}
+	return candidates, rows.Err()
+}
+
+func loadOpenCodeParts(db *sql.DB, sessionID string) map[string][]string {
 	partsByMsg := map[string][]string{}
 	partRows, err := db.Query(`
 		SELECT message_id, data
 		FROM session_part
 		WHERE session_id = ? AND type = 'text'
 		ORDER BY ordinal ASC`, sessionID)
-	if err == nil {
-		defer partRows.Close()
-		for partRows.Next() {
-			var msgID, raw string
-			if err := partRows.Scan(&msgID, &raw); err != nil {
-				continue
-			}
-			var pd ocPartData
-			if json.Unmarshal([]byte(raw), &pd) == nil && strings.TrimSpace(pd.Text) != "" {
-				partsByMsg[msgID] = append(partsByMsg[msgID], strings.TrimSpace(pd.Text))
-			}
+	if err != nil {
+		return partsByMsg
+	}
+	defer func() { _ = partRows.Close() }()
+
+	for partRows.Next() {
+		var msgID, raw string
+		if err := partRows.Scan(&msgID, &raw); err != nil {
+			continue
+		}
+		var pd ocPartData
+		if json.Unmarshal([]byte(raw), &pd) == nil && strings.TrimSpace(pd.Text) != "" {
+			partsByMsg[msgID] = append(partsByMsg[msgID], strings.TrimSpace(pd.Text))
 		}
 	}
+	return partsByMsg
+}
+
+func loadOpenCodeTurns(db *sql.DB, sessionID string) ([]Turn, error) {
+	// Preload session_part text items keyed by message_id (used by newer OpenCode builds).
+	partsByMsg := loadOpenCodeParts(db, sessionID)
 
 	msgRows, err := db.Query(`
 		SELECT id, type, data
@@ -139,7 +152,7 @@ func loadOpenCodeTurns(db *sql.DB, sessionID string) ([]Turn, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer msgRows.Close()
+	defer func() { _ = msgRows.Close() }()
 
 	var turns []Turn
 	for msgRows.Next() {

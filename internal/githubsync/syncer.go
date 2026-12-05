@@ -3,6 +3,7 @@ package githubsync
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -249,6 +250,9 @@ func (s *Syncer) SyncAll(ctx context.Context) (SyncSummary, error) {
 		sum.ItemsChanged += ownerSum.ItemsChanged
 		sum.Errors = append(sum.Errors, ownerSum.Errors...)
 		if err != nil {
+			if ctx.Err() != nil {
+				return sum, ctx.Err()
+			}
 			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: %v", owner, err))
 			continue
 		}
@@ -286,6 +290,9 @@ func (s *Syncer) SyncAll(ctx context.Context) (SyncSummary, error) {
 		}
 		node, err := s.fetchRepoMeta(ctx, owner, name, tok)
 		if err != nil {
+			if ctx.Err() != nil {
+				return sum, ctx.Err()
+			}
 			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: %v", fullName, err))
 			continue
 		}
@@ -301,14 +308,14 @@ func (s *Syncer) SyncAll(ctx context.Context) (SyncSummary, error) {
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return sum, ctx.Err()
+	}
 	return sum, nil
 }
 
 func (s *Syncer) tokenForOwner(owner string) string {
-	if tok, ok := s.ownerTokens[strings.ToLower(strings.TrimSpace(owner))]; ok && tok != "" {
-		return tok
-	}
-	return s.defaultToken
+	return cmp.Or(s.ownerTokens[strings.ToLower(strings.TrimSpace(owner))], s.defaultToken)
 }
 
 type gqlRepoNode struct {
@@ -349,6 +356,9 @@ func (s *Syncer) syncOwner(ctx context.Context, owner, token string, syncedRepos
 		sum.ItemsChanged += repoSum.ItemsChanged
 		sum.Errors = append(sum.Errors, repoSum.Errors...)
 		changedProjects = append(changedProjects, projects...)
+	}
+	if ctx.Err() != nil {
+		return sum, changedProjects, ctx.Err()
 	}
 	return sum, changedProjects, nil
 }
@@ -415,27 +425,36 @@ func (s *Syncer) syncRepoNode(
 	sum.Errors = append(sum.Errors, warnErrs...)
 
 	syncHash := computeRepoSyncHash(r.Description, milestones, items)
-	repoRecord.SyncHash = syncHash
-	if err := s.store.UpsertGitHubRepo(ctx, repoRecord); err != nil {
-		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: save sync hash: %v", r.NameWithOwner, err))
-	}
-	if !errors.Is(getErr, store.ErrNotFound) && existing.SyncHash == syncHash {
+	if len(warnErrs) == 0 && !errors.Is(getErr, store.ErrNotFound) && existing.SyncHash == syncHash {
+		// Refresh last_synced_at while keeping existing sync_hash untouched.
+		if err := s.store.UpsertGitHubRepo(ctx, repoRecord); err != nil {
+			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: refresh repo: %v", r.NameWithOwner, err))
+		}
 		return sum, nil
 	}
 
+	writeFailed := false
 	if err := s.store.UpsertGitHubMilestones(ctx, r.NameWithOwner, milestones); err != nil {
+		writeFailed = true
 		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: milestones: %v", r.NameWithOwner, err))
 	}
 	for i := range items {
 		sum.ItemsUpserted++
 		changed, err := s.store.UpsertGitHubItem(ctx, items[i])
 		if err != nil {
+			writeFailed = true
 			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: upsert %s: %v", r.NameWithOwner, items[i].ID, err))
 			continue
 		}
 		if changed {
 			sum.ItemsChanged++
 		}
+	}
+	if len(warnErrs) == 0 && !writeFailed {
+		repoRecord.SyncHash = syncHash
+	}
+	if err := s.store.UpsertGitHubRepo(ctx, repoRecord); err != nil {
+		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: save sync hash: %v", r.NameWithOwner, err))
 	}
 
 	if len(items) > 0 || len(milestones) > 0 {
@@ -934,16 +953,20 @@ func sanitizeItem(it store.GitHubItem) store.GitHubItem {
 
 func computeRepoSyncHash(desc string, milestones []store.GitHubMilestone, items []store.GitHubItem) string {
 	h := sha256.New()
-	fmt.Fprintf(h, "desc:%s\n", strings.TrimSpace(desc))
-	msSorted := append([]store.GitHubMilestone(nil), milestones...)
-	slices.SortFunc(msSorted, func(a, b store.GitHubMilestone) int { return a.Number - b.Number })
+	_, _ = fmt.Fprintf(h, "desc:%s\n", strings.TrimSpace(desc))
+	msSorted := slices.Clone(milestones)
+	slices.SortFunc(msSorted, func(a, b store.GitHubMilestone) int { return cmp.Compare(a.Number, b.Number) })
 	for _, m := range msSorted {
-		fmt.Fprintf(h, "m:%d:%s:%s:%d:%d\n", m.Number, m.State, m.Title, m.OpenIssues, m.ClosedIssues)
+		due := ""
+		if m.DueOn != nil && !m.DueOn.IsZero() {
+			due = m.DueOn.UTC().Format(time.RFC3339)
+		}
+		_, _ = fmt.Fprintf(h, "m:%d:%s:%s:%s:%s:%d:%d\n", m.Number, m.State, m.Title, due, strings.TrimSpace(m.Description), m.OpenIssues, m.ClosedIssues)
 	}
-	itSorted := append([]store.GitHubItem(nil), items...)
+	itSorted := slices.Clone(items)
 	slices.SortFunc(itSorted, func(a, b store.GitHubItem) int { return strings.Compare(a.ID, b.ID) })
 	for _, it := range itSorted {
-		fmt.Fprintf(h, "i:%s:%s\n", it.ID, it.ContentHash)
+		_, _ = fmt.Fprintf(h, "i:%s:%s\n", it.ID, it.ContentHash)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }
@@ -969,13 +992,17 @@ func (s *Syncer) doGraphQL(ctx context.Context, token, query string, vars map[st
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	const maxGraphQLBody = 8 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGraphQLBody+1))
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode >= 300 {
+	if len(body) > maxGraphQLBody {
+		return fmt.Errorf("github graphql response exceeded %d bytes", maxGraphQLBody)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("github graphql status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var env struct {
@@ -987,16 +1014,13 @@ func (s *Syncer) doGraphQL(ctx context.Context, token, query string, vars map[st
 	if err := json.Unmarshal(body, &env); err != nil {
 		return fmt.Errorf("decode graphql envelope: %w", err)
 	}
-	if len(env.Errors) > 0 && len(env.Data) == 0 {
+	if len(env.Errors) > 0 {
 		return errors.New(env.Errors[0].Message)
 	}
 	if len(env.Data) > 0 && string(env.Data) != "null" {
 		if err := json.Unmarshal(env.Data, dst); err != nil {
 			return fmt.Errorf("decode graphql data: %w", err)
 		}
-	}
-	if len(env.Errors) > 0 {
-		return errors.New(env.Errors[0].Message)
 	}
 	return nil
 }
@@ -1010,8 +1034,7 @@ func parseOptionalTime(raw string) *time.Time {
 	if err != nil {
 		return nil
 	}
-	u := t.UTC()
-	return &u
+	return new(t.UTC())
 }
 
 func parseTimeOrNow(raw string, fallback time.Time) time.Time {
@@ -1021,9 +1044,9 @@ func parseTimeOrNow(raw string, fallback time.Time) time.Time {
 	return fallback.UTC()
 }
 
-func truncateRunes(s string, max int) string {
-	if utf8.RuneCountInString(s) <= max {
+func truncateRunes(s string, limit int) string {
+	if limit <= 0 || utf8.RuneCountInString(s) <= limit {
 		return s
 	}
-	return string([]rune(s)[:max])
+	return string([]rune(s)[:limit])
 }

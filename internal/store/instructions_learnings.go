@@ -195,7 +195,7 @@ func NormalizeLearningProject(raw string) (string, error) {
 // ValidateGlobalInstructionsInput verifies that global instructions content is non-empty.
 func ValidateGlobalInstructionsInput(in SaveGlobalInstructionsInput) error {
 	if strings.TrimSpace(in.ContentMD) == "" {
-		return errors.New("content_md is required")
+		return fmt.Errorf("%w: content_md is required", ErrInvalidInput)
 	}
 	return nil
 }
@@ -206,7 +206,7 @@ func ValidateLearningStatus(status string) error {
 		return nil
 	}
 	if !slices.Contains([]string{"candidate", "active", "promoted", "archived", "rejected"}, status) {
-		return fmt.Errorf("invalid learning status %q", status)
+		return fmt.Errorf("%w: invalid learning status %q", ErrInvalidInput, status)
 	}
 	return nil
 }
@@ -215,10 +215,10 @@ func ValidateLearningStatus(status string) error {
 func ValidateLearningInput(in SaveLearningInput) error {
 	id := strings.TrimSpace(in.ID)
 	if id == "" {
-		return errors.New("id is required")
+		return fmt.Errorf("%w: id is required", ErrInvalidInput)
 	}
 	if strings.IndexFunc(id, unicode.IsSpace) >= 0 || strings.ContainsAny(id, `/\#`) {
-		return fmt.Errorf("invalid learning id %q: cannot contain whitespace, /, \\, or #", id)
+		return fmt.Errorf("%w: invalid learning id %q: cannot contain whitespace, /, \\, or #", ErrInvalidInput, id)
 	}
 	if _, err := NormalizeLearningProject(in.Project); err != nil {
 		return err
@@ -227,7 +227,7 @@ func ValidateLearningInput(in SaveLearningInput) error {
 		return err
 	}
 	if strings.TrimSpace(in.Category) == "" || strings.TrimSpace(in.Title) == "" || strings.TrimSpace(in.Content) == "" {
-		return errors.New("category, title, and content are required")
+		return fmt.Errorf("%w: category, title, and content are required", ErrInvalidInput)
 	}
 	status := cmp.Or(strings.TrimSpace(in.Status), "active")
 	return ValidateLearningStatus(status)
@@ -291,22 +291,21 @@ func (s *Store) SaveGlobalInstructions(ctx context.Context, in SaveGlobalInstruc
 
 // GetGlobalInstructions fetches a specific revision, or the latest revision when revision <= 0.
 func (s *Store) GetGlobalInstructions(ctx context.Context, revision int) (GlobalInstructions, error) {
-	var gi GlobalInstructions
-	var err error
+	var row pgx.Row
 	if revision > 0 {
-		err = s.pool.QueryRow(ctx, `
+		row = s.pool.QueryRow(ctx, `
 			SELECT revision, content_md, content_hash, source_agent, created_at
 			FROM global_instructions
-			WHERE revision = $1`, revision).Scan(
-			&gi.Revision, &gi.ContentMD, &gi.ContentHash, &gi.SourceAgent, &gi.CreatedAt)
+			WHERE revision = $1`, revision)
 	} else {
-		err = s.pool.QueryRow(ctx, `
+		row = s.pool.QueryRow(ctx, `
 			SELECT revision, content_md, content_hash, source_agent, created_at
 			FROM global_instructions
 			ORDER BY revision DESC
-			LIMIT 1`).Scan(
-			&gi.Revision, &gi.ContentMD, &gi.ContentHash, &gi.SourceAgent, &gi.CreatedAt)
+			LIMIT 1`)
 	}
+	var gi GlobalInstructions
+	err := row.Scan(&gi.Revision, &gi.ContentMD, &gi.ContentHash, &gi.SourceAgent, &gi.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return GlobalInstructions{}, ErrNotFound
 	}
@@ -593,10 +592,10 @@ func (s *Store) UpdateLearningStatus(ctx context.Context, id, status string) (Le
 	id = strings.TrimSpace(id)
 	status = strings.TrimSpace(status)
 	if id == "" {
-		return Learning{}, errors.New("id is required")
+		return Learning{}, fmt.Errorf("%w: id is required", ErrInvalidInput)
 	}
 	if status == "" {
-		return Learning{}, errors.New("status is required")
+		return Learning{}, fmt.Errorf("%w: status is required", ErrInvalidInput)
 	}
 	if err := ValidateLearningStatus(status); err != nil {
 		return Learning{}, err
@@ -691,26 +690,7 @@ func (s *Store) UpdateLearningLanguages(ctx context.Context, id string, language
 
 // ListLearningLanguages returns sorted distinct language tags currently stored across learnings.
 func (s *Store) ListLearningLanguages(ctx context.Context) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT unnest(languages) AS lang
-		FROM learnings
-		ORDER BY lang ASC`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := []string{}
-	for rows.Next() {
-		var lang string
-		if err := rows.Scan(&lang); err != nil {
-			return nil, err
-		}
-		if lang != "" {
-			out = append(out, lang)
-		}
-	}
-	return out, rows.Err()
+	return s.listDistinctArrayColumn(ctx, `SELECT DISTINCT unnest(languages) AS token FROM learnings ORDER BY token ASC`)
 }
 
 // ListLearnings returns learning rows matching filter ordered newest first.
@@ -815,14 +795,24 @@ func normalizeScannedLearning(l Learning) Learning {
 	return l
 }
 
-// DeleteLearning deletes one learning entry by ID.
+// DeleteLearning deletes one learning entry by ID and cleans up matching record_links.
 func (s *Store) DeleteLearning(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM learnings WHERE id = $1`, strings.TrimSpace(id))
+	trimmed := strings.TrimSpace(id)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	tag, err := tx.Exec(ctx, `DELETE FROM learnings WHERE id = $1`, trimmed)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if err := deleteRecordLinksTx(ctx, tx, "learning", trimmed); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }

@@ -231,7 +231,7 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 		if err != nil {
 			return err
 		}
-		prefix = strings.TrimSpace(prefix)
+		prefix = stripCodeFence(prefix)
 		embedInput := prefix + "\n" + ch.HeadingPath + "\n\n" + ch.Content
 		vec, err := w.inf.EmbedDocument(ctx, embedInput)
 		if err != nil {
@@ -291,8 +291,11 @@ func (w *Worker) distillChat(ctx context.Context, chatID string) error {
 		return err
 	}
 
+	title, _ := secrets.Redact(distilled.Title)
+	summary, _ := secrets.Redact(distilled.Summary)
+
 	var docBody strings.Builder
-	fmt.Fprintf(&docBody, "# %s\n\n", distilled.Title)
+	fmt.Fprintf(&docBody, "# %s\n\n", title)
 	fmt.Fprintf(&docBody, "- Agent: `%s`\n- Date: `%s`\n- Session: `%s`\n", cs.SourceAgent, cs.UpdatedAt.UTC().Format(time.DateOnly), cs.ExternalID)
 	if cs.WorkspacePath != "" {
 		fmt.Fprintf(&docBody, "- Workspace: `%s`\n", cs.WorkspacePath)
@@ -302,27 +305,22 @@ func (w *Worker) distillChat(ctx context.Context, chatID string) error {
 	docBody.WriteString("\n")
 
 	content, _ := secrets.Redact(docBody.String())
-	sections := chunk.Split(content, distilled.Title)
-	chunkInputs := make([]store.ChunkInput, len(sections))
-	for i, sec := range sections {
-		chunkInputs[i] = store.ChunkInput{Section: sec}
-		if vec, err := w.inf.EmbedDocument(ctx, sec.EmbedText()); err == nil {
-			chunkInputs[i].Embedding = vec
-		}
+	chunkInputs, err := w.embedSections(ctx, content, title)
+	if err != nil {
+		return err
 	}
 
 	docName := chatDocumentName(cs.SourceAgent, cs.ExternalID)
-	updatedAt := cs.UpdatedAt
 	saved, err := w.store.SaveDocument(ctx, store.SaveDocumentInput{
 		Project:       cs.Project,
 		Name:          docName,
 		DocType:       "chat",
-		Title:         distilled.Title,
-		Summary:       distilled.Summary,
+		Title:         title,
+		Summary:       summary,
 		Tags:          distilled.Tags,
 		Content:       content,
 		SourceAgent:   cs.SourceAgent,
-		UpdatedAt:     &updatedAt,
+		UpdatedAt:     new(cs.UpdatedAt),
 		SkipEnrichDoc: true,
 		Chunks:        chunkInputs,
 	})
@@ -387,8 +385,9 @@ func (w *Worker) distillOrgRoadmap(ctx context.Context, owner string) error {
 	docBody.WriteString(body)
 	docBody.WriteString("\n")
 
+	redactedBody, _ := secrets.Redact(body)
 	content, _ := secrets.Redact(docBody.String())
-	if err := w.saveRoadmapDocument(ctx, owner, "org-roadmap", title, firstSummaryLine(body, title), []string{"roadmap", "github", strings.ToLower(owner)}, content, true); err != nil {
+	if err := w.saveRoadmapDocument(ctx, owner, "org-roadmap", title, firstSummaryLine(redactedBody, title), []string{"roadmap", "github", strings.ToLower(owner)}, content, true); err != nil {
 		return err
 	}
 
@@ -459,24 +458,34 @@ func (w *Worker) distillProjectRoadmap(ctx context.Context, project string) erro
 	docBody.WriteString(body)
 	docBody.WriteString("\n")
 
+	redactedBody, _ := secrets.Redact(body)
 	content, _ := secrets.Redact(docBody.String())
 	tags := []string{"roadmap", "github"}
 	for _, orm := range orgRoadmaps {
 		tags = append(tags, strings.ToLower(orm.Project))
 	}
-	return w.saveRoadmapDocument(ctx, project, "roadmap", title, firstSummaryLine(body, title), normalizeTags(tags), content, false)
+	return w.saveRoadmapDocument(ctx, project, "roadmap", title, firstSummaryLine(redactedBody, title), normalizeTags(tags), content, false)
 }
 
-func (w *Worker) saveRoadmapDocument(ctx context.Context, project, name, title, summary string, tags []string, content string, skipRefreshBrief bool) error {
+func (w *Worker) embedSections(ctx context.Context, content, title string) ([]store.ChunkInput, error) {
 	sections := chunk.Split(content, title)
 	chunkInputs := make([]store.ChunkInput, len(sections))
 	for i, sec := range sections {
-		chunkInputs[i] = store.ChunkInput{Section: sec}
-		if vec, err := w.inf.EmbedDocument(ctx, sec.EmbedText()); err == nil {
-			chunkInputs[i].Embedding = vec
+		vec, err := w.inf.EmbedDocument(ctx, sec.EmbedText())
+		if err != nil {
+			return nil, err
 		}
+		chunkInputs[i] = store.ChunkInput{Section: sec, Embedding: vec}
 	}
-	_, err := w.store.SaveDocument(ctx, store.SaveDocumentInput{
+	return chunkInputs, nil
+}
+
+func (w *Worker) saveRoadmapDocument(ctx context.Context, project, name, title, summary string, tags []string, content string, skipRefreshBrief bool) error {
+	chunkInputs, err := w.embedSections(ctx, content, title)
+	if err != nil {
+		return err
+	}
+	_, err = w.store.SaveDocument(ctx, store.SaveDocumentInput{
 		Project:          project,
 		Name:             name,
 		DocType:          "roadmap",
@@ -512,7 +521,7 @@ func (w *Worker) loadOrgRoadmapsForProject(ctx context.Context, project string) 
 }
 
 func firstSummaryLine(md, fallback string) string {
-	for _, line := range strings.Split(md, "\n") {
+	for line := range strings.SplitSeq(md, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
@@ -815,22 +824,22 @@ func stripThoughtBlocks(raw string) string {
 		{"<|channel>thought", "<channel|>"},
 	} {
 		for {
-			start := strings.Index(s, pair[0])
-			if start < 0 {
+			before, rest, ok := strings.Cut(s, pair[0])
+			if !ok {
 				break
 			}
-			end := strings.Index(s[start+len(pair[0]):], pair[1])
-			if end < 0 {
+			_, after, ok := strings.Cut(rest, pair[1])
+			if !ok {
 				break
 			}
-			s = strings.TrimSpace(s[:start] + s[start+len(pair[0])+end+len(pair[1]):])
+			s = strings.TrimSpace(before + after)
 		}
 	}
 	return s
 }
 
 func chatDocumentName(agent, externalID string) string {
-	clean := func(s string, max int) string {
+	clean := func(s string, maxLen int) string {
 		var b strings.Builder
 		for _, r := range strings.ToLower(s) {
 			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' {
@@ -838,20 +847,14 @@ func chatDocumentName(agent, externalID string) string {
 			} else if r == '_' || r == '.' || r == ':' || r == '/' {
 				b.WriteByte('-')
 			}
-			if b.Len() >= max {
+			if b.Len() >= maxLen {
 				break
 			}
 		}
 		return strings.Trim(b.String(), "-")
 	}
-	a := clean(agent, 12)
-	if a == "" {
-		a = "agent"
-	}
-	id := clean(externalID, 32)
-	if id == "" {
-		id = "session"
-	}
+	a := cmp.Or(clean(agent, 12), "agent")
+	id := cmp.Or(clean(externalID, 32), "session")
 	return "chat-" + a + "-" + id
 }
 
@@ -861,10 +864,7 @@ func Backoff(attempt int) time.Duration {
 		return 30 * time.Second
 	}
 	delay := 30 * time.Second << min(attempt-1, 10)
-	if delay > 15*time.Minute {
-		return 15 * time.Minute
-	}
-	return delay
+	return min(delay, 15*time.Minute)
 }
 
 func normalizeTags(tags []string) []string {
@@ -892,19 +892,19 @@ func hashBriefInputs(
 ) string {
 	h := sha256.New()
 	if projectRoadmap != nil {
-		fmt.Fprintf(h, "prm:%s:%d:%s\n", projectRoadmap.ID, projectRoadmap.CurrentRevision, projectRoadmap.Summary)
+		_, _ = fmt.Fprintf(h, "prm:%s:%d:%s\n", projectRoadmap.ID, projectRoadmap.CurrentRevision, projectRoadmap.Summary)
 	}
 	for _, orm := range orgRoadmaps {
-		fmt.Fprintf(h, "orm:%s:%d:%s\n", orm.ID, orm.CurrentRevision, orm.Summary)
+		_, _ = fmt.Fprintf(h, "orm:%s:%d:%s\n", orm.ID, orm.CurrentRevision, orm.Summary)
 	}
 	for _, d := range docs {
-		fmt.Fprintf(h, "d:%s:%d:%s\n", d.ID, d.CurrentRevision, d.Summary)
+		_, _ = fmt.Fprintf(h, "d:%s:%d:%s\n", d.ID, d.CurrentRevision, d.Summary)
 	}
 	for _, n := range notes {
-		fmt.Fprintf(h, "n:%s:%s:%s\n", n.ID, n.ContentHash, n.Summary)
+		_, _ = fmt.Fprintf(h, "n:%s:%s:%s\n", n.ID, n.ContentHash, n.Summary)
 	}
 	for _, b := range benches {
-		fmt.Fprintf(h, "b:%d:%s:%s:%g:%s\n", b.ID, b.Suite, b.Metric, b.Value, b.Status)
+		_, _ = fmt.Fprintf(h, "b:%d:%s:%s:%g:%s\n", b.ID, b.Suite, b.Metric, b.Value, b.Status)
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

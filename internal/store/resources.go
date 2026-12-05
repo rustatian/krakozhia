@@ -57,7 +57,44 @@ type ResourceFilter struct {
 	Limit                   int
 }
 
-const maxResourceTopicLen = 64
+const (
+	maxResourceTopicLen = 64
+	maxResourceSlugLen  = 64
+)
+
+// SlugifyResourceID derives a canonical URL-safe resource ID slug from title, falling back to URL host and path.
+func SlugifyResourceID(title, rawURL string) string {
+	if s := slugifyASCII(title, maxResourceSlugLen); s != "" {
+		return s
+	}
+	if u, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+		if s := slugifyASCII(u.Hostname()+" "+u.Path, maxResourceSlugLen); s != "" {
+			return s
+		}
+	}
+	return "resource"
+}
+
+func slugifyASCII(raw string, maxLen int) string {
+	var b strings.Builder
+	prevDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		isAlnum := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9')
+		if isAlnum {
+			if b.Len() >= maxLen {
+				break
+			}
+			b.WriteRune(r)
+			prevDash = false
+			continue
+		}
+		if !prevDash && b.Len() > 0 && b.Len() < maxLen {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	return strings.TrimRight(b.String(), "-")
+}
 
 // NormalizeResourceTopic validates and canonicalizes a single topic slug.
 func NormalizeResourceTopic(raw string) (string, error) {
@@ -427,10 +464,7 @@ func (s *Store) DeleteResource(ctx context.Context, id string) error {
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM record_links
-		WHERE (source_kind = 'resource' AND source_id = $1)
-		   OR (target_kind = 'resource' AND target_id = $1)`, trimmed); err != nil {
+	if err := deleteRecordLinksTx(ctx, tx, "resource", trimmed); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

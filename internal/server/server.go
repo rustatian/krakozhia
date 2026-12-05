@@ -62,18 +62,26 @@ type badRequestError struct {
 
 func (e badRequestError) Error() string { return e.msg }
 
+type serviceUnavailableError struct {
+	msg string
+}
+
+func (e serviceUnavailableError) Error() string { return e.msg }
+
+type payloadTooLargeError struct {
+	msg string
+}
+
+func (e payloadTooLargeError) Error() string { return e.msg }
+
 // New constructs a Server with its MCP tool registry.
 func New(cfg Config) *Server {
-	ver := cfg.Version
-	if ver == "" {
-		ver = "dev"
-	}
 	s := &Server{
 		store:    cfg.Store,
 		inf:      cfg.Inference,
 		ghSyncer: cfg.GitHubSyncer,
 		token:    cfg.Token,
-		version:  ver,
+		version:  cmp.Or(cfg.Version, "dev"),
 		webUI:    cfg.WebUI,
 		metrics:  newMetricsRegistry(),
 	}
@@ -206,17 +214,22 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	if strings.TrimSpace(req.Query) == "" {
 		return SearchResponse{}, badRequestError{msg: "query is required"}
 	}
-	form := cmp.Or(req.Form, store.FormHybrid)
+	requestedForm := cmp.Or(strings.ToLower(strings.TrimSpace(req.Form)), store.FormHybrid)
+	switch requestedForm {
+	case store.FormHybrid, store.FormVector, store.FormText:
+	default:
+		return SearchResponse{}, badRequestError{msg: fmt.Sprintf("invalid search form %q", req.Form)}
+	}
 	limit := req.Limit
 	if limit <= 0 {
 		limit = 10
 	}
 
-	emb, err := s.embedSearchQuery(ctx, form, req.Query)
+	emb, err := s.embedSearchQuery(ctx, requestedForm, req.Query)
 	if err != nil {
 		return SearchResponse{}, err
 	}
-	form = emb.form
+	form := emb.form
 	degraded := emb.degraded
 
 	searchLimit := limit
@@ -265,7 +278,7 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 		hits = []store.SearchHit{}
 	}
 	if s.metrics != nil {
-		s.metrics.incSearch(req.Form, degraded)
+		s.metrics.incSearch(requestedForm, degraded)
 	}
 	return SearchResponse{
 		Hits:     hits,
@@ -289,7 +302,7 @@ func (s *Server) embedSearchQuery(ctx context.Context, form, query string) (embe
 	}
 	if s.inf == nil {
 		if form == store.FormVector {
-			return embeddedSearchQuery{}, errors.New("embed query: inference client is not configured")
+			return embeddedSearchQuery{}, serviceUnavailableError{msg: "embed query: inference client is not configured"}
 		}
 		return embeddedSearchQuery{form: store.FormText, degraded: true}, nil
 	}
@@ -298,7 +311,7 @@ func (s *Server) embedSearchQuery(ctx context.Context, form, query string) (embe
 	embedMs := msSince(start)
 	if err != nil {
 		if form == store.FormVector {
-			return embeddedSearchQuery{}, fmt.Errorf("embed query: %w", err)
+			return embeddedSearchQuery{}, serviceUnavailableError{msg: fmt.Sprintf("embed query: %v", err)}
 		}
 		return embeddedSearchQuery{form: store.FormText, embedMs: embedMs, degraded: true}, nil
 	}
@@ -380,22 +393,25 @@ type SaveDocumentRequest struct {
 }
 
 func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (store.SaveDocumentResult, error) {
-	if strings.TrimSpace(req.Project) == "" || strings.TrimSpace(req.Name) == "" || strings.TrimSpace(req.DocType) == "" {
+	project, err := store.ValidateProjectName(req.Project)
+	if err != nil {
+		return store.SaveDocumentResult{}, badRequestError{msg: err.Error()}
+	}
+	name := strings.TrimSpace(req.Name)
+	docType := strings.TrimSpace(req.DocType)
+	if name == "" || docType == "" {
 		return store.SaveDocumentResult{}, badRequestError{msg: "project, name, and doc_type are required"}
 	}
-	if strings.Contains(req.Name, "#") {
+	if strings.Contains(name, "#") {
 		return store.SaveDocumentResult{}, badRequestError{msg: "document name cannot contain #"}
 	}
-	if findings := secrets.Scan(req.Content); len(findings) > 0 {
+	if strings.TrimSpace(req.Content) == "" {
+		return store.SaveDocumentResult{}, badRequestError{msg: "content is required"}
+	}
+	if findings := secrets.Scan(req.Title + "\n" + name + "\n" + req.Content); len(findings) > 0 {
 		return store.SaveDocumentResult{}, &secrets.FindingsError{Findings: findings}
 	}
-	title := strings.TrimSpace(req.Title)
-	if title == "" {
-		title = chunk.Title(req.Content)
-	}
-	if title == "" {
-		title = req.Name
-	}
+	title := cmp.Or(strings.TrimSpace(req.Title), chunk.Title(req.Content), name)
 
 	sections := chunk.Split(req.Content, title)
 	chunkInputs := make([]store.ChunkInput, len(sections))
@@ -408,9 +424,9 @@ func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (sto
 		}
 	}
 	return s.store.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          req.Project,
-		Name:             req.Name,
-		DocType:          req.DocType,
+		Project:          project,
+		Name:             name,
+		DocType:          docType,
 		Title:            title,
 		Content:          req.Content,
 		SourceAgent:      req.SourceAgent,
@@ -461,7 +477,7 @@ func (s *Server) saveNote(ctx context.Context, req SaveNoteRequest) error {
 		strings.TrimSpace(req.NoteType) == "" || strings.TrimSpace(req.Name) == "" {
 		return badRequestError{msg: "id, project, note_type, and name are required"}
 	}
-	if findings := secrets.Scan(req.Content); len(findings) > 0 {
+	if findings := secrets.Scan(req.ID + "\n" + req.Name + "\n" + req.Description + "\n" + req.Content); len(findings) > 0 {
 		return &secrets.FindingsError{Findings: findings}
 	}
 	var vec []float32
@@ -545,15 +561,15 @@ func (s *Server) saveGlobalInstructions(ctx context.Context, req SaveGlobalInstr
 
 // SaveLearningRequest specifies a learning upsert payload.
 type SaveLearningRequest struct {
-	ID          string   `json:"id"`
-	Project     string   `json:"project,omitempty"`
-	Languages   []string `json:"languages,omitempty"`
-	Category    string   `json:"category"`
-	Title       string   `json:"title"`
-	Content     string   `json:"content"`
-	Evidence    string   `json:"evidence,omitempty"`
-	Status      string   `json:"status,omitempty"`
-	SourceAgent string   `json:"source_agent,omitempty"`
+	ID          string   `json:"id" jsonschema:"Unique learning slug without whitespace or slashes (for example prefer-proven-answers)"`
+	Project     string   `json:"project,omitempty" jsonschema:"Optional project name for repo-specific learnings; omit or pass general for learnings active across all projects"`
+	Languages   []string `json:"languages,omitempty" jsonschema:"Optional programming languages this learning applies to (for example [\"go\"] or [\"rust\", \"c\"]); omit for language-agnostic rules"`
+	Category    string   `json:"category" jsonschema:"Learning category (for example style, discussion, workflow, engineering, communication)"`
+	Title       string   `json:"title" jsonschema:"Short human-readable title"`
+	Content     string   `json:"content" jsonschema:"Concise description of the learning and how to apply it"`
+	Evidence    string   `json:"evidence,omitempty" jsonschema:"Optional context or session source for the learning"`
+	Status      string   `json:"status,omitempty" jsonschema:"Lifecycle status: active (default), candidate, promoted, archived, or rejected"`
+	SourceAgent string   `json:"source_agent,omitempty" jsonschema:"Agent name writing the learning"`
 }
 
 // UpdateLearningStatusRequest specifies a learning status transition payload.
@@ -660,7 +676,7 @@ func (s *Server) updateLearningLanguages(ctx context.Context, req UpdateLearning
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	var req SearchRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -688,7 +704,7 @@ func (s *Server) handleFindRelated(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSaveDocument(w http.ResponseWriter, r *http.Request) {
 	var req SaveDocumentRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -726,8 +742,8 @@ func (s *Server) handleGetDocument(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
-	id := r.URL.Query().Get("id")
-	if strings.TrimSpace(id) == "" {
+	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if id == "" {
 		writeError(w, badRequestError{msg: "id is required"})
 		return
 	}
@@ -749,7 +765,7 @@ func (s *Server) handleListNoteHashes(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSaveNote(w http.ResponseWriter, r *http.Request) {
 	var req SaveNoteRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -762,7 +778,7 @@ func (s *Server) handleSaveNote(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSyncNotes(w http.ResponseWriter, r *http.Request) {
 	var req SyncNotesRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -807,7 +823,7 @@ func (s *Server) handleListChatHashes(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
 	var req IngestChatsRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -820,10 +836,7 @@ func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
 	for _, ch := range req.Chats {
 		queued, err := s.store.UpsertChatSession(r.Context(), ch)
 		if err != nil {
-			label := ch.ID
-			if label == "" {
-				label = ch.SourceAgent + ":" + ch.ExternalID
-			}
+			label := cmp.Or(ch.ID, ch.SourceAgent+":"+ch.ExternalID)
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", label, err))
 			continue
 		}
@@ -851,7 +864,7 @@ func (s *Server) handleSyncGitHub(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRecordBenchmark(w http.ResponseWriter, r *http.Request) {
 	var in store.RecordBenchmarkInput
-	if err := decodeJSON(r.Body, &in); err != nil {
+	if err := decodeJSON(w, r, &in); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -887,7 +900,9 @@ func (s *Server) handleQueryBenchmarks(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCompareBenchmarks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	project, suite, metric := q.Get("project"), q.Get("suite"), q.Get("metric")
+	project := strings.TrimSpace(q.Get("project"))
+	suite := strings.TrimSpace(q.Get("suite"))
+	metric := strings.TrimSpace(q.Get("metric"))
 	if project == "" || suite == "" || metric == "" {
 		writeError(w, badRequestError{msg: "project, suite, and metric are required"})
 		return
@@ -929,7 +944,7 @@ func (s *Server) handleGetGlobalInstructions(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleSaveGlobalInstructions(w http.ResponseWriter, r *http.Request) {
 	var req SaveGlobalInstructionsRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -943,35 +958,21 @@ func (s *Server) handleSaveGlobalInstructions(w http.ResponseWriter, r *http.Req
 
 func (s *Server) handleListLearnings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	scope, err := parseHTTPScopeFilter(q)
+	if err != nil {
+		writeError(w, badRequestError{msg: err.Error()})
+		return
+	}
 	filter := store.LearningFilter{
-		Category: q.Get("category"),
-		Status:   q.Get("status"),
-		Limit:    parseIntQuery(q.Get("limit"), 100),
-	}
-	rawProject := strings.TrimSpace(q.Get("project"))
-	switch {
-	case rawProject == "" || strings.EqualFold(rawProject, "all"):
-	case strings.EqualFold(rawProject, "general"):
-		filter.GeneralOnly = true
-	default:
-		filter.Project = rawProject
-		inc := strings.TrimSpace(q.Get("include_general"))
-		filter.IncludeGeneral = strings.EqualFold(inc, "true") || inc == "1"
-	}
-	rawLanguages := strings.TrimSpace(q.Get("languages"))
-	switch {
-	case rawLanguages == "" || strings.EqualFold(rawLanguages, "all"):
-	case strings.EqualFold(rawLanguages, "none"):
-		filter.LanguageAgnosticOnly = true
-	default:
-		langs, err := store.ParseLearningLanguages(rawLanguages)
-		if err != nil {
-			writeError(w, badRequestError{msg: err.Error()})
-			return
-		}
-		filter.Languages = langs
-		inc := strings.TrimSpace(q.Get("include_agnostic"))
-		filter.IncludeLanguageAgnostic = strings.EqualFold(inc, "true") || inc == "1"
+		Category:                q.Get("category"),
+		Status:                  q.Get("status"),
+		Project:                 scope.project,
+		GeneralOnly:             scope.generalOnly,
+		IncludeGeneral:          scope.includeGeneral,
+		Languages:               scope.languages,
+		LanguageAgnosticOnly:    scope.languageAgnosticOnly,
+		IncludeLanguageAgnostic: scope.includeLanguageAgnostic,
+		Limit:                   parseIntQuery(q.Get("limit"), 100),
 	}
 	rows, err := s.listLearnings(r.Context(), filter)
 	if err != nil {
@@ -983,7 +984,7 @@ func (s *Server) handleListLearnings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSaveLearning(w http.ResponseWriter, r *http.Request) {
 	var req SaveLearningRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -997,7 +998,7 @@ func (s *Server) handleSaveLearning(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateLearningStatus(w http.ResponseWriter, r *http.Request) {
 	var req UpdateLearningStatusRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -1011,7 +1012,7 @@ func (s *Server) handleUpdateLearningStatus(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleUpdateLearningProject(w http.ResponseWriter, r *http.Request) {
 	var req UpdateLearningProjectRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -1025,7 +1026,7 @@ func (s *Server) handleUpdateLearningProject(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleUpdateLearningLanguages(w http.ResponseWriter, r *http.Request) {
 	var req UpdateLearningLanguagesRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -1069,7 +1070,7 @@ func (s *Server) handleListProjectAliases(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleSetProjectAlias(w http.ResponseWriter, r *http.Request) {
 	var req SetProjectAliasRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -1096,7 +1097,7 @@ func (s *Server) handleDeleteProjectAlias(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleMergeProject(w http.ResponseWriter, r *http.Request) {
 	var req MergeProjectRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -1108,10 +1109,16 @@ func (s *Server) handleMergeProject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-func decodeJSON(body io.Reader, dst any) error {
-	dec := json.NewDecoder(io.LimitReader(body, 4<<20))
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
 	if err := dec.Decode(dst); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			return payloadTooLargeError{msg: "request body too large"}
+		}
 		return badRequestError{msg: fmt.Sprintf("invalid json: %v", err)}
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return badRequestError{msg: "invalid json: unexpected trailing data"}
 	}
 	return nil
 }
@@ -1137,6 +1144,14 @@ func writeError(w http.ResponseWriter, err error) {
 	}
 	if badReq, ok := errors.AsType[badRequestError](err); ok {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": badReq.Error()})
+		return
+	}
+	if tooLarge, ok := errors.AsType[payloadTooLargeError](err); ok {
+		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": tooLarge.Error()})
+		return
+	}
+	if unavail, ok := errors.AsType[serviceUnavailableError](err); ok {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": unavail.Error()})
 		return
 	}
 	if errors.Is(err, store.ErrInvalidInput) {

@@ -4,7 +4,7 @@ These Kustomize manifests deploy `krakozhia` and a local GPU `llama-server` on K
 
 ## Prerequisites
 
-- A PostgreSQL 19 database (PostgreSQL 17 and 18 are also supported) with `pgvector` and `pg_trgm` enabled. To enable native Okapi BM25 ranking (`timescale/pg_textsearch` v1.6.0+), install the `pg_textsearch` extension package for your PostgreSQL version, set `shared_preload_libraries = 'pg_textsearch'`, and let `krakozhia` auto-create the extension and `USING bm25` indexes on startup (servers without `pg_textsearch` automatically fall back to weighted `tsvector` plus `pg_trgm`).
+- A PostgreSQL 18 database (PostgreSQL 17 is also supported) with `pgvector` and `pg_trgm` enabled.
 - A GPU node with a Kubernetes device plugin (this example uses AMD Vulkan `amd.com/gpu`; for NVIDIA, switch the image to a CUDA build and change `amd.com/gpu` to `nvidia.com/gpu`).
 - A `ReadWriteOnce` StorageClass with at least `20Gi` available for model weights.
 

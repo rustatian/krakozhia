@@ -2,6 +2,7 @@ package chats
 
 import (
 	"bufio"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"io"
@@ -73,7 +74,7 @@ func parseCodexFile(path string, mtime time.Time, homeDir string) (Session, bool
 	if err != nil {
 		return Session{}, false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var (
 		sessionID string
@@ -104,15 +105,8 @@ func parseCodexFile(path string, mtime time.Time, homeDir string) (Session, bool
 						if isCodexSubagent(meta) {
 							return Session{}, false
 						}
-						if sessionID == "" {
-							sessionID = meta.ID
-							if sessionID == "" {
-								sessionID = meta.SessionID
-							}
-						}
-						if cwd == "" {
-							cwd = meta.Cwd
-						}
+						sessionID = cmp.Or(sessionID, meta.ID, meta.SessionID)
+						cwd = cmp.Or(cwd, meta.Cwd)
 					}
 				case "response_item":
 					var item codexResponseItem

@@ -54,7 +54,7 @@
   <text x="304" y="122" class="sans card-title" fill="#8f5a0d">2. enrich_doc (Gemma 4)</text>
   <text x="304" y="149" class="sans body">Top-12 nearest-neighbor peer docs</text>
   <text x="304" y="166" class="sans body">Writes summary + &lt;=8 tags</text>
-  <text x="304" y="185" class="mono code" fill="#a83c24">Emits supersedes + related_to</text>
+  <text x="304" y="185" class="mono" font-size="9.5" fill="#a83c24">possible_supersedes + related_to</text>
 
   <!-- Arrow A2 -> A3 -->
   <line x1="524" y1="152" x2="552" y2="152" stroke="#4a5552" stroke-width="1.6" marker-end="url(#arr-slate)"/>
@@ -64,7 +64,7 @@
   <path d="M 556 115 Q 556 106 565 106 L 779 106 Q 788 106 788 115 L 788 130 L 556 130 Z" fill="#e7f0fb"/>
   <text x="568" y="122" class="sans card-title" fill="#1c559c">3. Multi-Hop Graph &amp; Index</text>
   <text x="568" y="149" class="mono" font-size="9.5" fill="#141918">record_links (6-hop cycle-safe CTE)</text>
-  <text x="568" y="166" class="sans body">BM25 + pg_trgm + qwen3 vec</text>
+  <text x="568" y="166" class="sans body">tsvector + pg_trgm + qwen3 vec</text>
   <text x="568" y="185" class="sans muted">0.65x supersede; 1.08x related boost</text>
 
   <!-- Arrow A3 -> A4 -->

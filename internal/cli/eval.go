@@ -67,19 +67,25 @@ func runEval(args []string, stdout io.Writer) error {
 	}
 
 	client := NewClient(cfg.URL, cfg.Token)
-	fmt.Fprintf(stdout, "Evaluating %d prompts (k=%d max_distance=%.3f min_text_score=%.3f kind=%q)\n",
-		len(prompts), cfg.MaxPointers, *maxDist, *minText, *kind)
-	fmt.Fprintf(stdout, "%-14s  recall@%-2d  mrr    false_inj        p50_ms  p95_ms  pos_d50  pos_d90  neg_dmin  pos_t50  neg_tmax\n",
-		"form", cfg.MaxPointers)
+	if _, err := fmt.Fprintf(stdout, "Evaluating %d prompts (k=%d max_distance=%.3f min_text_score=%.3f kind=%q)\n",
+		len(prompts), cfg.MaxPointers, *maxDist, *minText, *kind); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(stdout, "%-14s  recall@%-2d  mrr    false_inj        p50_ms  p95_ms  pos_d50  pos_d90  neg_dmin  pos_t50  neg_tmax\n",
+		"form", cfg.MaxPointers); err != nil {
+		return err
+	}
 
 	for _, form := range forms {
 		s, err := evalForm(context.Background(), client, prompts, form, *kind, *maxDist, *minText, cfg.MaxPointers)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(stdout, "%-14s  %8.3f  %.3f  %2d/%-2d (%5.1f%%)  %6.1f  %6.1f  %7s  %7s  %8s  %7s  %8s\n",
+		if _, err := fmt.Fprintf(stdout, "%-14s  %8.3f  %.3f  %2d/%-2d (%5.1f%%)  %6.1f  %6.1f  %7s  %7s  %8s  %7s  %8s\n",
 			s.Form, s.RecallAtK, s.MRR, s.FalseInjections, s.NegativeCount, s.FalseInjectRate*100.0,
-			s.P50Ms, s.P95Ms, s.PosDistP50, s.PosDistP90, s.NegDistMin, s.PosTextP50, s.NegTextMax)
+			s.P50Ms, s.P95Ms, s.PosDistP50, s.PosDistP90, s.NegDistMin, s.PosTextP50, s.NegTextMax); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -89,7 +95,7 @@ func loadTestset(path string) ([]evalPrompt, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var prompts []evalPrompt
 	sc := bufio.NewScanner(f)

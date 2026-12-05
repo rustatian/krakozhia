@@ -89,6 +89,51 @@ func TestNormalizeResourceURL(t *testing.T) {
 	}
 }
 
+func TestSlugifyResourceID(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		title  string
+		rawURL string
+		want   string
+	}{
+		{
+			name:   "title with punctuation",
+			title:  "The Rust Performance Book: Benchmarking!",
+			rawURL: "https://nnethercote.github.io/perf-book/benchmarking.html",
+			want:   "the-rust-performance-book-benchmarking",
+		},
+		{
+			name:   "non-ascii title falls back to url host and path",
+			title:  "Бенчмаркинг",
+			rawURL: "https://nnethercote.github.io/perf-book/benchmarking.html",
+			want:   "nnethercote-github-io-perf-book-benchmarking-html",
+		},
+		{
+			name:   "long title truncated without trailing dash",
+			title:  strings.Repeat("word ", 20),
+			rawURL: "https://example.com",
+			want:   "word-word-word-word-word-word-word-word-word-word-word-word-word",
+		},
+		{
+			name:   "empty inputs fall back to resource",
+			title:  "   ",
+			rawURL: "   ",
+			want:   "resource",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := store.SlugifyResourceID(tc.title, tc.rawURL); got != tc.want {
+				t.Fatalf("SlugifyResourceID(%q, %q) = %q, want %q", tc.title, tc.rawURL, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestNormalizeResourceTopics(t *testing.T) {
 	t.Parallel()
 

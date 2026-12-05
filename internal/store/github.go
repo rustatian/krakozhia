@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -91,11 +92,11 @@ func ParseGitHubRepo(fullName string) (owner, name string, ok bool) {
 	if s == "" || strings.ContainsAny(s, " \t\r\n") {
 		return "", "", false
 	}
-	parts := strings.Split(s, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	owner, name, ok = strings.Cut(s, "/")
+	if !ok || owner == "" || name == "" || strings.Contains(name, "/") {
 		return "", "", false
 	}
-	return parts[0], parts[1], true
+	return owner, name, true
 }
 
 // UpsertProjectRepo binds a krakozhia project name to a GitHub owner/repo slug.
@@ -103,7 +104,7 @@ func ParseGitHubRepo(fullName string) (owner, name string, ok bool) {
 func (s *Store) UpsertProjectRepo(ctx context.Context, project, repoFullName string) error {
 	owner, name, ok := ParseGitHubRepo(repoFullName)
 	if strings.TrimSpace(project) == "" || !ok {
-		return errors.New("valid project and owner/repo full_name are required")
+		return fmt.Errorf("%w: valid project and owner/repo full_name are required", ErrInvalidInput)
 	}
 	full := owner + "/" + name
 
@@ -380,24 +381,20 @@ func (s *Store) ListGitHubMilestones(ctx context.Context, repoFullName string) (
 func (s *Store) UpsertGitHubItem(ctx context.Context, item GitHubItem) (bool, error) {
 	owner, name, ok := ParseGitHubRepo(item.RepoFullName)
 	if !ok {
-		return false, fmt.Errorf("invalid repo_full_name %q", item.RepoFullName)
+		return false, fmt.Errorf("%w: invalid repo_full_name %q", ErrInvalidInput, item.RepoFullName)
 	}
 	full := owner + "/" + name
 	kind := strings.ToLower(strings.TrimSpace(item.Kind))
 	if kind != "issue" && kind != "pr" && kind != "discussion" {
-		return false, fmt.Errorf("invalid github item kind %q", item.Kind)
+		return false, fmt.Errorf("%w: invalid github item kind %q", ErrInvalidInput, item.Kind)
 	}
 	if item.Number <= 0 || strings.TrimSpace(item.Title) == "" {
-		return false, errors.New("number and title are required")
+		return false, fmt.Errorf("%w: number and title are required", ErrInvalidInput)
 	}
-	id := strings.TrimSpace(item.ID)
-	if id == "" {
-		id = fmt.Sprintf("%s#%s:%d", full, kind, item.Number)
-	}
-	project := strings.TrimSpace(item.Project)
-	if project == "" {
-		project = name
-	}
+	item.RepoFullName = full
+	item.Kind = kind
+	id := cmp.Or(strings.TrimSpace(item.ID), fmt.Sprintf("%s#%s:%d", full, kind, item.Number))
+	project := cmp.Or(strings.TrimSpace(item.Project), name)
 	labels := cleanGitHubLabels(item.Labels)
 	labelsText := strings.Join(labels, " ")
 	hash := strings.TrimSpace(item.ContentHash)
@@ -540,7 +537,7 @@ func (s *Store) ListGitHubItems(ctx context.Context, filter GitHubItemFilter) ([
 				WHERE pr.project = $3 AND pr.repo_full_name = i.repo_full_name
 		      ))
 		  AND ($4 = '' OR i.kind = $4)
-		  AND ($5 = '' OR i.state = $5)
+		  AND ($5 = '' OR lower(i.state) = lower($5))
 		ORDER BY (i.state IN ('open', 'draft')) DESC, i.sub_issues_total DESC, i.github_updated_at DESC, i.id ASC
 		LIMIT $6`,
 		filter.Owner, filter.RepoFullName, project, filter.Kind, filter.State, limit)
@@ -623,7 +620,7 @@ func HashGitHubItem(it GitHubItem) string {
 	if it.ParentNumber != nil {
 		parent = *it.ParentNumber
 	}
-	fmt.Fprintf(h, "%s|%s|%d|%s|%s|%s|%s|%s|%d|%d|%d|%s",
+	_, _ = fmt.Fprintf(h, "%s|%s|%d|%s|%s|%s|%s|%s|%d|%d|%d|%s",
 		it.RepoFullName, it.Kind, it.Number, it.State, it.IssueType,
 		it.Title, labelsText, it.MilestoneTitle, parent,
 		it.SubIssuesTotal, it.SubIssuesCompleted, it.Body)

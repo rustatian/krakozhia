@@ -171,7 +171,7 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, _ int) (string
 		return `{"learnings":[]}`, nil
 	}
 	if strings.Contains(sys, "contextual") {
-		return "This section covers storage details in Vector Design.", nil
+		return "<think>reasoning about chunk</think>\nThis section covers storage details in Vector Design.", nil
 	}
 	if strings.Contains(sys, "project brief") {
 		if strings.Contains(user, "Project Roadmap") || strings.Contains(user, "Organization Direction Map") {
@@ -324,7 +324,7 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 		t.Fatalf("enriched doc = %+v, err=%v", doc, err)
 	}
 	chunks, err := st.ListChunks(ctx, "krakozhia/pg-spec")
-	if err != nil || len(chunks) != 1 || chunks[0].ContextPrefix == "" {
+	if err != nil || len(chunks) != 1 || chunks[0].ContextPrefix != "This section covers storage details in Vector Design." {
 		t.Fatalf("enriched chunks = %+v, err=%v", chunks, err)
 	}
 	links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/old-spec")
@@ -1074,6 +1074,10 @@ func TestParseGlobalInstructionRules(t *testing.T) {
 		"",
 		"## Git",
 		"* Sign every commit.",
+		"```sh",
+		"# comment inside fence",
+		"git commit -s -S",
+		"```",
 		"",
 		"Standalone rule under Git.",
 	}, "\n")
@@ -1088,7 +1092,7 @@ func TestParseGlobalInstructionRules(t *testing.T) {
 	if rules[1].ID != "G02" || rules[1].Section != "Tests" || rules[1].Text != "Use flat table tests." {
 		t.Fatalf("rules[1] = %+v", rules[1])
 	}
-	if rules[2].ID != "G03" || rules[2].Section != "Git" || rules[2].Text != "Sign every commit." {
+	if rules[2].ID != "G03" || rules[2].Section != "Git" || !strings.Contains(rules[2].Text, "Sign every commit.") {
 		t.Fatalf("rules[2] = %+v", rules[2])
 	}
 	if rules[3].ID != "G04" || rules[3].Section != "Git" || rules[3].Text != "Standalone rule under Git." {

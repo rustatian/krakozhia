@@ -18,7 +18,7 @@
 <div class="card">
   <h2>Advisory Links</h2>
   <ul class="repo-list">
-  {{range .Links}}<li><span class="badge badge-neutral">{{.Relation}}</span> <a class="mono" href="/document?id={{.SourceID}}">{{.SourceID}}</a> <span class="muted">({{.Note}})</span></li>{{end}}
+  {{range .Links}}<li><span class="badge badge-neutral">{{.Relation}}</span> {{if eq .SourceKind "doc"}}<a class="mono" href="/document?id={{queryEscape .SourceID}}">{{.SourceID}}</a>{{else if eq .SourceKind "note"}}<a class="mono" href="/note?id={{queryEscape .SourceID}}">{{.SourceID}}</a>{{else}}<code>{{.SourceKind}}:{{.SourceID}}</code>{{end}} <span class="muted">({{.Note}})</span></li>{{end}}
   </ul>
 </div>
 {{end}}

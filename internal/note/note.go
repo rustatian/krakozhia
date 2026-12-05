@@ -54,7 +54,7 @@ func ScanDir(projectsDir string) ([]Note, []string, error) {
 			continue
 		}
 		content := string(raw)
-		name, desc, noteType, updatedAt, ok := parseFrontmatter(content, info.ModTime().UTC())
+		fm, ok := parseFrontmatter(content, info.ModTime().UTC())
 		if !ok {
 			warnings = append(warnings, fmt.Sprintf("%s: missing or invalid frontmatter", id))
 			continue
@@ -63,12 +63,12 @@ func ScanDir(projectsDir string) ([]Note, []string, error) {
 		notes = append(notes, Note{
 			ID:          id,
 			Project:     project,
-			NoteType:    noteType,
-			Name:        name,
-			Description: desc,
+			NoteType:    fm.noteType,
+			Name:        fm.name,
+			Description: fm.desc,
 			Content:     content,
 			ContentHash: hex.EncodeToString(sum[:]),
-			UpdatedAt:   updatedAt,
+			UpdatedAt:   fm.updated,
 		})
 	}
 	slices.SortFunc(notes, func(a, b Note) int {
@@ -103,30 +103,39 @@ func isSafeSegment(s string) bool {
 	return !strings.ContainsAny(s, "/\\")
 }
 
-func parseFrontmatter(content string, fallbackTime time.Time) (name, desc, noteType string, updated time.Time, ok bool) {
-	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
-	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
-		return "", "", "", time.Time{}, false
-	}
-	end := -1
-	for i := 1; i < len(lines); i++ {
-		if strings.TrimSpace(lines[i]) == "---" {
-			end = i
+type frontmatter struct {
+	name     string
+	desc     string
+	noteType string
+	updated  time.Time
+}
+
+func parseFrontmatter(content string, fallbackTime time.Time) (frontmatter, bool) {
+	var (
+		fm          frontmatter
+		modifiedRaw string
+		inMetadata  bool
+		sawOpen     bool
+		sawClose    bool
+	)
+	for raw := range strings.SplitSeq(content, "\n") {
+		rawLine := strings.TrimRight(raw, "\r")
+		trimmed := strings.TrimSpace(rawLine)
+		if !sawOpen {
+			if trimmed != "---" {
+				return frontmatter{}, false
+			}
+			sawOpen = true
+			continue
+		}
+		if trimmed == "---" {
+			sawClose = true
 			break
 		}
-	}
-	if end == -1 {
-		return "", "", "", time.Time{}, false
-	}
-
-	var modifiedRaw string
-	inMetadata := false
-	for _, rawLine := range lines[1:end] {
-		if strings.TrimSpace(rawLine) == "" {
+		if trimmed == "" {
 			continue
 		}
 		indented := strings.HasPrefix(rawLine, " ") || strings.HasPrefix(rawLine, "\t")
-		trimmed := strings.TrimSpace(rawLine)
 		if !indented {
 			inMetadata = false
 			if trimmed == "metadata:" {
@@ -146,24 +155,24 @@ func parseFrontmatter(content string, fallbackTime time.Time) (name, desc, noteT
 		switch key {
 		case "name":
 			if !indented {
-				name = val
+				fm.name = val
 			}
 		case "description":
 			if !indented {
-				desc = val
+				fm.desc = val
 			}
 		case "type":
-			noteType = val
+			fm.noteType = val
 		case "modified":
 			modifiedRaw = val
 		}
 	}
 
-	if name == "" || !slices.Contains([]string{"user", "feedback", "project", "reference"}, noteType) {
-		return "", "", "", time.Time{}, false
+	if !sawClose || fm.name == "" || !slices.Contains([]string{"user", "feedback", "project", "reference"}, fm.noteType) {
+		return frontmatter{}, false
 	}
-	updated = parseTimestamp(modifiedRaw, fallbackTime)
-	return name, desc, noteType, updated, true
+	fm.updated = parseTimestamp(modifiedRaw, fallbackTime)
+	return fm, true
 }
 
 func unquoteYAML(v string) string {

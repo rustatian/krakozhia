@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -288,22 +289,28 @@ func inferJobProject(targetKind, targetID string) string {
 
 // SaveDocument stores a document, creates a new revision when changed, replaces chunks, and queues enrichment.
 func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDocumentResult, error) {
-	if strings.TrimSpace(in.Project) == "" || in.Name == "" || in.DocType == "" {
-		return SaveDocumentResult{}, errors.New("project, name, and doc_type are required")
+	rawProject, err := ValidateProjectName(in.Project)
+	if err != nil {
+		return SaveDocumentResult{}, err
+	}
+	name := strings.TrimSpace(in.Name)
+	docType := strings.TrimSpace(in.DocType)
+	if name == "" || docType == "" {
+		return SaveDocumentResult{}, fmt.Errorf("%w: project, name, and doc_type are required", ErrInvalidInput)
+	}
+	if strings.Contains(name, "#") {
+		return SaveDocumentResult{}, fmt.Errorf("%w: document name %q cannot contain '#'", ErrInvalidInput, name)
+	}
+	if strings.TrimSpace(in.Content) == "" {
+		return SaveDocumentResult{}, fmt.Errorf("%w: content is required", ErrInvalidInput)
 	}
 	if in.ExpectedRevision != nil && *in.ExpectedRevision < 0 {
 		return SaveDocumentResult{}, fmt.Errorf("%w: expected_revision must be non-negative", ErrInvalidInput)
 	}
-	if err := checkSecrets(in.Content); err != nil {
+	if err := checkSecrets(in.Title + "\n" + name + "\n" + in.Content); err != nil {
 		return SaveDocumentResult{}, err
 	}
-	title := strings.TrimSpace(in.Title)
-	if title == "" {
-		title = chunk.Title(in.Content)
-	}
-	if title == "" {
-		title = in.Name
-	}
+	title := cmp.Or(strings.TrimSpace(in.Title), chunk.Title(in.Content), name)
 	hash := hashContent(in.Content)
 
 	tx, err := s.pool.Begin(ctx)
@@ -312,11 +319,18 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	project, err := resolveProjectForWriteTx(ctx, tx, in.Project)
+	project, err := resolveProjectForWriteTx(ctx, tx, rawProject)
 	if err != nil {
 		return SaveDocumentResult{}, err
 	}
-	id := project + "/" + in.Name
+	id := project + "/" + name
+
+	// Serialize concurrent creates on the same document ID when no existing row is locked yet.
+	if in.ExpectedRevision == nil {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, "doc:"+id); err != nil {
+			return SaveDocumentResult{}, err
+		}
+	}
 
 	var curRev int
 	var curHash string
@@ -355,7 +369,7 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO documents (id, project, name, doc_type, title, summary, tags, current_revision, source_agent, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-			id, project, in.Name, in.DocType, title, in.Summary, tags, nextRev, in.SourceAgent, updatedAt); err != nil {
+			id, project, name, docType, title, in.Summary, tags, nextRev, in.SourceAgent, updatedAt); err != nil {
 			if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23505" && in.ExpectedRevision != nil && *in.ExpectedRevision == 0 {
 				return SaveDocumentResult{}, fmt.Errorf("%w: document %s already exists", ErrConflict, id)
 			}
@@ -372,7 +386,7 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 			    source_agent = $7,
 			    updated_at = $8
 			WHERE id = $1`,
-			id, in.DocType, title, in.Summary, tags, nextRev, in.SourceAgent, updatedAt); err != nil {
+			id, docType, title, in.Summary, tags, nextRev, in.SourceAgent, updatedAt); err != nil {
 			return SaveDocumentResult{}, err
 		}
 	}
@@ -510,24 +524,43 @@ func (s *Store) ListDocuments(ctx context.Context, project, docType string, limi
 	return out, rows.Err()
 }
 
-// DeleteDocument removes a document and cascades to revisions and chunks.
+// DeleteDocument removes a document, its revisions and chunks, matching record_links, and pending jobs.
 func (s *Store) DeleteDocument(ctx context.Context, id string) error {
-	tag, err := s.pool.Exec(ctx, `DELETE FROM documents WHERE id = $1`, id)
+	trimmed := strings.TrimSpace(id)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	targetID, err := resolveDocumentIDTx(ctx, tx, trimmed)
+	if err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM documents WHERE id = $1`, targetID)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if err := deleteRecordLinksTx(ctx, tx, "doc", targetID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM enrichment_jobs
+		WHERE target_kind = 'doc' AND target_id = $1 AND status = 'pending'`, targetID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // UpsertNote creates or updates a memory note after secret scanning and queues enrichment.
 func (s *Store) UpsertNote(ctx context.Context, in UpsertNoteInput) error {
-	if in.ID == "" || strings.TrimSpace(in.Project) == "" || in.NoteType == "" || in.Name == "" {
-		return errors.New("id, project, note_type, and name are required")
+	if strings.TrimSpace(in.ID) == "" || strings.TrimSpace(in.Project) == "" || strings.TrimSpace(in.NoteType) == "" || strings.TrimSpace(in.Name) == "" {
+		return fmt.Errorf("%w: id, project, note_type, and name are required", ErrInvalidInput)
 	}
-	if err := checkSecrets(in.Content); err != nil {
+	if err := checkSecrets(in.ID + "\n" + in.Name + "\n" + in.Description + "\n" + in.Content); err != nil {
 		return err
 	}
 	hash := hashContent(in.Content)
@@ -558,7 +591,11 @@ func (s *Store) UpsertNote(ctx context.Context, in UpsertNoteInput) error {
 			content = EXCLUDED.content,
 			content_hash = EXCLUDED.content_hash,
 			source_agent = EXCLUDED.source_agent,
-			embedding = EXCLUDED.embedding,
+			embedding = CASE
+				WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embedding
+				WHEN notes.content_hash = EXCLUDED.content_hash THEN notes.embedding
+				ELSE NULL
+			END,
 			updated_at = EXCLUDED.updated_at`,
 		in.ID, project, in.NoteType, in.Name, in.Description, in.Content, hash, in.SourceAgent, optionalVector(in.Embedding), updatedAt); err != nil {
 		return err
@@ -605,27 +642,40 @@ func (s *Store) ListNoteHashes(ctx context.Context) (map[string]string, error) {
 	return hashes, rows.Err()
 }
 
-// DeleteNotes deletes notes by ID.
+// DeleteNotes deletes notes by ID and cleans up matching record_links and pending jobs.
 func (s *Store) DeleteNotes(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	_, err := s.pool.Exec(ctx, `DELETE FROM notes WHERE id = ANY($1)`, ids)
-	return err
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `DELETE FROM notes WHERE id = ANY($1)`, ids); err != nil {
+		return err
+	}
+	if err := deleteRecordLinksTx(ctx, tx, "note", ids...); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM enrichment_jobs
+		WHERE target_kind = 'note' AND target_id = ANY($1) AND status = 'pending'`, ids); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ValidateBenchmarkInput verifies required fields and allowed status values.
 func ValidateBenchmarkInput(in RecordBenchmarkInput) error {
 	if strings.TrimSpace(in.Project) == "" || strings.TrimSpace(in.Suite) == "" ||
 		strings.TrimSpace(in.Metric) == "" || strings.TrimSpace(in.Unit) == "" {
-		return errors.New("project, suite, metric, and unit are required")
+		return fmt.Errorf("%w: project, suite, metric, and unit are required", ErrInvalidInput)
 	}
-	status := in.Status
-	if status == "" {
-		status = "info"
-	}
+	status := cmp.Or(in.Status, "info")
 	if !slices.Contains([]string{"baseline", "kept", "reverted", "info"}, status) {
-		return fmt.Errorf("invalid benchmark status %q", status)
+		return fmt.Errorf("%w: invalid benchmark status %q", ErrInvalidInput, status)
 	}
 	return nil
 }
@@ -638,10 +688,7 @@ func (s *Store) RecordBenchmark(ctx context.Context, in RecordBenchmarkInput) (B
 	if err := checkSecrets(in.Notes); err != nil {
 		return Benchmark{}, err
 	}
-	status := in.Status
-	if status == "" {
-		status = "info"
-	}
+	status := cmp.Or(in.Status, "info")
 	recordedAt := time.Now().UTC()
 	if in.RecordedAt != nil && !in.RecordedAt.IsZero() {
 		recordedAt = in.RecordedAt.UTC()
@@ -657,13 +704,15 @@ func (s *Store) RecordBenchmark(ctx context.Context, in RecordBenchmarkInput) (B
 	if err != nil {
 		return Benchmark{}, err
 	}
-	docID := in.DocumentID
-	if docID != nil && strings.TrimSpace(*docID) != "" {
-		resolvedDocID, err := resolveDocumentIDTx(ctx, tx, *docID)
-		if err != nil {
-			return Benchmark{}, err
+	var docID *string
+	if in.DocumentID != nil {
+		if trimmed := strings.TrimSpace(*in.DocumentID); trimmed != "" {
+			resolvedDocID, err := resolveDocumentIDTx(ctx, tx, trimmed)
+			if err != nil {
+				return Benchmark{}, err
+			}
+			docID = &resolvedDocID
 		}
-		docID = &resolvedDocID
 	}
 
 	delta := in.DeltaPct
@@ -677,8 +726,7 @@ func (s *Store) RecordBenchmark(ctx context.Context, in RecordBenchmarkInput) (B
 			return Benchmark{}, err
 		}
 		if baseVal != 0 {
-			d := ((in.Value - baseVal) / baseVal) * 100.0
-			delta = &d
+			delta = new(((in.Value - baseVal) / baseVal) * 100.0)
 		}
 	}
 
@@ -695,6 +743,9 @@ func (s *Store) RecordBenchmark(ctx context.Context, in RecordBenchmarkInput) (B
 		&b.ID, &b.Project, &b.Suite, &b.Metric, &b.Value, &b.Unit, &b.BaselineID, &b.DeltaPct,
 		&b.GitCommit, &b.Branch, &b.Environment, &b.Status, &b.Notes, &b.DocumentID, &b.SourceAgent, &b.RecordedAt)
 	if err != nil {
+		if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23503" && pgErr.ConstraintName == "benchmarks_document_id_fkey" && docID != nil {
+			return Benchmark{}, fmt.Errorf("document %s: %w", *docID, ErrNotFound)
+		}
 		return Benchmark{}, err
 	}
 	if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", project, project); err != nil {

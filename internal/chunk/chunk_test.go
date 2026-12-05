@@ -31,6 +31,16 @@ func TestTitle(t *testing.T) {
 			md:   "```sh\n# shell comment\n```\n# Real Title\n",
 			want: "Real Title",
 		},
+		{
+			name: "four backtick fence ignores nested triple backtick closing",
+			md:   "````markdown\n```sh\n# inner comment\n```\n# Still Inside Outer Fence\n````\n# Outer Real Title\n",
+			want: "Outer Real Title",
+		},
+		{
+			name: "inline triple backticks do not open code fence",
+			md:   "```inline```\n# Heading After Inline\n",
+			want: "Heading After Inline",
+		},
 	}
 
 	for _, tc := range cases {
@@ -72,6 +82,14 @@ func TestSplit(t *testing.T) {
 			fallbackTitle: "guide",
 			want: []chunk.Section{
 				{Index: 0, HeadingPath: "Guide", Content: "```bash\n# not a heading\necho ok\n```"},
+			},
+		},
+		{
+			name:          "four backtick fence keeps inner triple backticks and headings inside section",
+			md:            "# Guide\n\n````markdown\n```sh\n# comment\n```\n## Not A Section\n````\n",
+			fallbackTitle: "guide",
+			want: []chunk.Section{
+				{Index: 0, HeadingPath: "Guide", Content: "````markdown\n```sh\n# comment\n```\n## Not A Section\n````"},
 			},
 		},
 		{

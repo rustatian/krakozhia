@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/rustatian/krakozhia/internal/store"
@@ -10,15 +11,78 @@ import (
 
 // SaveResourceRequest specifies a curated reading resource upsert payload.
 type SaveResourceRequest struct {
-	ID          string   `json:"id"`
-	Project     string   `json:"project,omitempty"`
-	Languages   []string `json:"languages,omitempty"`
-	Topics      []string `json:"topics,omitempty"`
-	Title       string   `json:"title"`
-	URL         string   `json:"url"`
-	WhenToRead  string   `json:"when_to_read"`
-	Notes       string   `json:"notes,omitempty"`
-	SourceAgent string   `json:"source_agent,omitempty"`
+	ID          string   `json:"id" jsonschema:"Unique resource slug without whitespace or slashes (for example rust-perf-book-benchmarking)"`
+	Project     string   `json:"project,omitempty" jsonschema:"Optional project name for repo-specific resources; omit or pass general for resources active across all projects"`
+	Languages   []string `json:"languages,omitempty" jsonschema:"Optional programming languages this resource applies to (for example [\"rust\"] or [\"go\"]); omit for language-agnostic references"`
+	Topics      []string `json:"topics,omitempty" jsonschema:"Optional topic slugs (for example [\"benchmarking\", \"performance\"])"`
+	Title       string   `json:"title" jsonschema:"Short human-readable title of the resource"`
+	URL         string   `json:"url" jsonschema:"Authoritative http or https URL to read"`
+	WhenToRead  string   `json:"when_to_read" jsonschema:"Concise trigger describing when an agent should open and read this resource"`
+	Notes       string   `json:"notes,omitempty" jsonschema:"Optional short takeaways, caveats, or section anchors"`
+	SourceAgent string   `json:"source_agent,omitempty" jsonschema:"Agent name writing the resource"`
+}
+
+type parsedScopeFilter struct {
+	project                 string
+	generalOnly             bool
+	includeGeneral          bool
+	languages               []string
+	languageAgnosticOnly    bool
+	includeLanguageAgnostic bool
+}
+
+func parseHTTPScopeFilter(q url.Values) (parsedScopeFilter, error) {
+	var scope parsedScopeFilter
+	rawProject := strings.TrimSpace(q.Get("project"))
+	switch {
+	case rawProject == "" || strings.EqualFold(rawProject, "all"):
+	case strings.EqualFold(rawProject, "general"):
+		scope.generalOnly = true
+	default:
+		scope.project = rawProject
+		inc := strings.TrimSpace(q.Get("include_general"))
+		scope.includeGeneral = strings.EqualFold(inc, "true") || inc == "1"
+	}
+
+	rawLanguages := strings.TrimSpace(q.Get("languages"))
+	switch {
+	case rawLanguages == "" || strings.EqualFold(rawLanguages, "all"):
+	case strings.EqualFold(rawLanguages, "none"):
+		scope.languageAgnosticOnly = true
+	default:
+		langs, err := store.ParseLearningLanguages(rawLanguages)
+		if err != nil {
+			return parsedScopeFilter{}, err
+		}
+		scope.languages = langs
+		inc := strings.TrimSpace(q.Get("include_agnostic"))
+		scope.includeLanguageAgnostic = strings.EqualFold(inc, "true") || inc == "1"
+	}
+	return scope, nil
+}
+
+func buildMCPScopeFilter(project string, languages []string) (parsedScopeFilter, error) {
+	var scope parsedScopeFilter
+	p := strings.TrimSpace(project)
+	switch {
+	case p == "" || strings.EqualFold(p, "general"):
+		scope.generalOnly = true
+	case strings.EqualFold(p, "all"):
+	default:
+		scope.project = p
+		scope.includeGeneral = true
+	}
+	if len(languages) > 0 {
+		langs, err := store.NormalizeLearningLanguages(languages)
+		if err != nil {
+			return parsedScopeFilter{}, err
+		}
+		if len(langs) > 0 {
+			scope.languages = langs
+			scope.includeLanguageAgnostic = true
+		}
+	}
+	return scope, nil
 }
 
 func (s *Server) listResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error) {
@@ -82,37 +146,21 @@ func (s *Server) deleteResource(ctx context.Context, id string) error {
 
 func (s *Server) handleListResources(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
+	scope, err := parseHTTPScopeFilter(q)
+	if err != nil {
+		writeError(w, badRequestError{msg: err.Error()})
+		return
+	}
 	filter := store.ResourceFilter{
-		Query: strings.TrimSpace(q.Get("q")),
-		Limit: parseIntQuery(q.Get("limit"), 100),
+		Project:                 scope.project,
+		GeneralOnly:             scope.generalOnly,
+		IncludeGeneral:          scope.includeGeneral,
+		Languages:               scope.languages,
+		LanguageAgnosticOnly:    scope.languageAgnosticOnly,
+		IncludeLanguageAgnostic: scope.includeLanguageAgnostic,
+		Query:                   strings.TrimSpace(q.Get("q")),
+		Limit:                   parseIntQuery(q.Get("limit"), 100),
 	}
-	rawProject := strings.TrimSpace(q.Get("project"))
-	switch {
-	case rawProject == "" || strings.EqualFold(rawProject, "all"):
-	case strings.EqualFold(rawProject, "general"):
-		filter.GeneralOnly = true
-	default:
-		filter.Project = rawProject
-		inc := strings.TrimSpace(q.Get("include_general"))
-		filter.IncludeGeneral = strings.EqualFold(inc, "true") || inc == "1"
-	}
-
-	rawLanguages := strings.TrimSpace(q.Get("languages"))
-	switch {
-	case rawLanguages == "" || strings.EqualFold(rawLanguages, "all"):
-	case strings.EqualFold(rawLanguages, "none"):
-		filter.LanguageAgnosticOnly = true
-	default:
-		langs, err := store.ParseLearningLanguages(rawLanguages)
-		if err != nil {
-			writeError(w, badRequestError{msg: err.Error()})
-			return
-		}
-		filter.Languages = langs
-		inc := strings.TrimSpace(q.Get("include_agnostic"))
-		filter.IncludeLanguageAgnostic = strings.EqualFold(inc, "true") || inc == "1"
-	}
-
 	if rawTopics := strings.TrimSpace(q.Get("topics")); rawTopics != "" && !strings.EqualFold(rawTopics, "all") {
 		topics, err := store.ParseResourceTopics(rawTopics)
 		if err != nil {
@@ -141,7 +189,7 @@ func (s *Server) handleGetResource(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSaveResource(w http.ResponseWriter, r *http.Request) {
 	var req SaveResourceRequest
-	if err := decodeJSON(r.Body, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}

@@ -3,6 +3,7 @@ package inference
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -142,7 +143,7 @@ func (c *Client) chat(ctx context.Context, systemPrompt, userPrompt string, maxT
 	req := struct {
 		Model       string  `json:"model"`
 		Temperature float64 `json:"temperature"`
-		MaxTokens   int     `json:"max_tokens,omitempty"`
+		MaxTokens   int     `json:"max_tokens,omitzero"`
 		Grammar     string  `json:"grammar,omitempty"`
 		Messages    []msg   `json:"messages"`
 	}{
@@ -206,13 +207,7 @@ func (c *Client) Rerank(ctx context.Context, query string, docs []string) ([]Rer
 		out = append(out, RerankResult{Index: r.Index, Score: r.RelevanceScore})
 	}
 	slices.SortFunc(out, func(a, b RerankResult) int {
-		if a.Score > b.Score {
-			return -1
-		}
-		if a.Score < b.Score {
-			return 1
-		}
-		return a.Index - b.Index
+		return cmp.Or(cmp.Compare(b.Score, a.Score), cmp.Compare(a.Index, b.Index))
 	})
 	return out, nil
 }
@@ -243,11 +238,15 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, out 
 	if err != nil {
 		return fmt.Errorf("inference %s %s: %w", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	const maxInferenceBody = 4 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxInferenceBody+1))
 	if err != nil {
 		return fmt.Errorf("read %s response: %w", path, err)
+	}
+	if len(raw) > maxInferenceBody {
+		return fmt.Errorf("inference %s %s response exceeded %d bytes", method, path, maxInferenceBody)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("inference %s %s returned %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))

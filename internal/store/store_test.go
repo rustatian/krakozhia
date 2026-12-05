@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"slices"
 	"testing"
@@ -1298,5 +1299,169 @@ func TestSaveDocumentExpectedRevision(t *testing.T) {
 				t.Fatalf("Revision = %d, want %d", res.Revision, tc.wantRev)
 			}
 		})
+	}
+}
+
+func TestStoreReviewRegressions(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	// 1. SaveDocument rejects blank content, '#' in name, and secret in Title.
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia", Name: "blank", DocType: "spec", Content: "   \n",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("blank content err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia", Name: "bad#name", DocType: "spec", Content: "# Bad\n\nBody.\n",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("hash in name err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia", Name: "sec-title", DocType: "spec",
+		Title:   "Leak " + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+		Content: "# Clean\n\nBody.\n",
+	}); func() bool { var fe *secrets.FindingsError; return !errors.As(err, &fe) }() {
+		t.Fatalf("secret in title err = %v, want FindingsError", err)
+	}
+
+	// 2. RecordBenchmark normalizes blank DocumentID to NULL and returns ErrNotFound for missing DocumentID.
+	bBlank, err := s.RecordBenchmark(ctx, store.RecordBenchmarkInput{
+		Project: "krakozhia", Suite: "s", Metric: "m", Value: 10, Unit: "ms",
+		DocumentID: new("   "),
+	})
+	if err != nil || bBlank.DocumentID != nil {
+		t.Fatalf("blank DocumentID = %+v, err=%v; want nil DocumentID", bBlank, err)
+	}
+	if _, err := s.RecordBenchmark(ctx, store.RecordBenchmarkInput{
+		Project: "krakozhia", Suite: "s", Metric: "m", Value: 10, Unit: "ms",
+		DocumentID: new("krakozhia/nonexistent"),
+	}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing DocumentID err = %v, want ErrNotFound", err)
+	}
+
+	// 3. UpsertNote with Embedding=nil and unchanged content preserves existing embedding.
+	vec := unitVec(1024, 3, 1.0)
+	if err := s.UpsertNote(ctx, store.UpsertNoteInput{
+		ID: "krakozhia/emb-note", Project: "krakozhia", NoteType: "reference",
+		Name: "Emb", Description: "d", Content: "Body", Embedding: vec,
+	}); err != nil {
+		t.Fatalf("UpsertNote initial: %v", err)
+	}
+	if err := s.UpsertNote(ctx, store.UpsertNoteInput{
+		ID: "krakozhia/emb-note", Project: "krakozhia", NoteType: "reference",
+		Name: "Emb", Description: "d", Content: "Body", Embedding: nil,
+	}); err != nil {
+		t.Fatalf("UpsertNote re-sync without embedding: %v", err)
+	}
+	vecHits, err := s.SearchKnowledge(ctx, store.SearchQuery{
+		Form: store.FormVector, QueryVector: vec, Kind: "note", Limit: 5,
+	})
+	if err != nil || len(vecHits) != 1 || vecHits[0].ID != "krakozhia/emb-note" {
+		t.Fatalf("vector search after nil-embedding re-upsert = %+v, err=%v", vecHits, err)
+	}
+
+	// 4. DeleteDocument, DeleteNotes, and DeleteLearning clean up record_links.
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia", Name: "doc-a", DocType: "spec", Content: "# A\n\nBody.\n",
+		Chunks: []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "A", Content: "Body."}}},
+	}); err != nil {
+		t.Fatalf("SaveDocument doc-a: %v", err)
+	}
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID: "learn-a", Category: "workflow", Title: "Learn A", Content: "Rule A",
+	}); err != nil {
+		t.Fatalf("SaveLearning learn-a: %v", err)
+	}
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "doc", SourceID: "krakozhia/doc-a",
+		TargetKind: "note", TargetID: "krakozhia/emb-note", Relation: "related_to",
+	}); err != nil {
+		t.Fatalf("AddRecordLink doc->note: %v", err)
+	}
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "learning", SourceID: "learn-a",
+		TargetKind: "doc", TargetID: "krakozhia/doc-a", Relation: "derived_from",
+	}); err != nil {
+		t.Fatalf("AddRecordLink learning->doc: %v", err)
+	}
+	if err := s.DeleteNotes(ctx, []string{"krakozhia/emb-note"}); err != nil {
+		t.Fatalf("DeleteNotes: %v", err)
+	}
+	if links, err := s.ListRecordLinks(ctx, "doc", "krakozhia/doc-a"); err != nil || len(links) != 1 {
+		t.Fatalf("links after DeleteNotes = %+v, err=%v (want only learning->doc)", links, err)
+	}
+	if err := s.DeleteLearning(ctx, "learn-a"); err != nil {
+		t.Fatalf("DeleteLearning: %v", err)
+	}
+	if links, err := s.ListRecordLinks(ctx, "doc", "krakozhia/doc-a"); err != nil || len(links) != 0 {
+		t.Fatalf("links after DeleteLearning = %+v, err=%v (want 0)", links, err)
+	}
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "doc", SourceID: "krakozhia/doc-a",
+		TargetKind: "doc", TargetID: "krakozhia/doc-other", Relation: "related_to",
+	}); err != nil {
+		t.Fatalf("AddRecordLink doc->other: %v", err)
+	}
+	if err := s.DeleteDocument(ctx, "krakozhia/doc-a"); err != nil {
+		t.Fatalf("DeleteDocument: %v", err)
+	}
+	if links, err := s.ListRecordLinks(ctx, "doc", "krakozhia/doc-other"); err != nil || len(links) != 0 {
+		t.Fatalf("links after DeleteDocument = %+v, err=%v (want 0)", links, err)
+	}
+}
+
+func TestMigrateNonSuperuserRole(t *testing.T) {
+	dsn := os.Getenv("KRAKOZHIA_TEST_DSN")
+	if dsn == "" {
+		t.Skip("KRAKOZHIA_TEST_DSN is not set")
+	}
+
+	ctx := t.Context()
+	// Ensure vector and pg_trgm extensions exist in public just like a DBA-provisioned cluster.
+	_ = openTestStore(t)
+
+	var raw [6]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	suffix := hex.EncodeToString(raw[:])
+	role := "krakozhia_app_" + suffix
+	schema := "krakozhia_nosu_" + suffix
+	pass := "p_" + suffix
+
+	adminStore, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("Open admin: %v", err)
+	}
+	t.Cleanup(adminStore.Close)
+
+	if err := adminStore.Exec(ctx, fmt.Sprintf("CREATE ROLE %s LOGIN NOSUPERUSER PASSWORD '%s'", role, pass)); err != nil {
+		t.Fatalf("CREATE ROLE: %v", err)
+	}
+	if err := adminStore.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s AUTHORIZATION %s", schema, role)); err != nil {
+		t.Fatalf("CREATE SCHEMA: %v", err)
+	}
+	t.Cleanup(func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_ = adminStore.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
+		_ = adminStore.Exec(cleanCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s", role))
+	})
+
+	u, err := url.Parse(dsn)
+	if err != nil {
+		t.Fatalf("url.Parse: %v", err)
+	}
+	u.User = url.UserPassword(role, pass)
+
+	appStore, err := store.OpenWithSearchPath(ctx, u.String(), schema+",public")
+	if err != nil {
+		t.Fatalf("OpenWithSearchPath non-superuser: %v", err)
+	}
+	t.Cleanup(appStore.Close)
+
+	if err := appStore.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate as non-superuser failed: %v", err)
 	}
 }
