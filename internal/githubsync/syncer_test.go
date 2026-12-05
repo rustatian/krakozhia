@@ -3,6 +3,7 @@ package githubsync_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -102,11 +103,12 @@ func TestParseOwnerConfig(t *testing.T) {
 }
 
 type fakeSyncStore struct {
-	repos      map[string]store.GitHubRepo
-	milestones map[string][]store.GitHubMilestone
-	items      map[string]store.GitHubItem
-	projByRepo map[string][]string
-	jobs       []string
+	repos         map[string]store.GitHubRepo
+	milestones    map[string][]store.GitHubMilestone
+	items         map[string]store.GitHubItem
+	projByRepo    map[string][]string
+	jobs          []string
+	failItemWrite bool
 }
 
 func newFakeSyncStore() *fakeSyncStore {
@@ -137,6 +139,9 @@ func (f *fakeSyncStore) UpsertGitHubMilestones(_ context.Context, repoFullName s
 }
 
 func (f *fakeSyncStore) UpsertGitHubItem(_ context.Context, item store.GitHubItem) (bool, error) {
+	if f.failItemWrite {
+		return false, errors.New("simulated item write failure")
+	}
 	prev, exists := f.items[item.ID]
 	f.items[item.ID] = item
 	return !exists || prev.ContentHash != item.ContentHash, nil
@@ -621,5 +626,141 @@ func TestSyncStandaloneReposSkipsOrgRoadmap(t *testing.T) {
 	wantJobs := []string{"distill_project_roadmap:project:krakozhia"}
 	if !slices.Equal(st.jobs, wantJobs) {
 		t.Fatalf("enqueued jobs = %v, want %v (must not enqueue org roadmap)", st.jobs, wantJobs)
+	}
+}
+
+func TestSyncRepoRetriesAfterPartialFailureAndMilestoneEdits(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 11, 28, 14, 0, 0, 0, time.UTC)
+	recentOpen := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	milestoneDesc := "Initial scope"
+	milestoneDue := "2027-01-15T00:00:00Z"
+
+	gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(req.Query, "hasDiscussionsEnabled") && !strings.Contains(req.Query, "repositoryOwner"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"name":                  "krakozhia",
+						"nameWithOwner":         "rustatian/krakozhia",
+						"description":           "KB",
+						"isPrivate":             false,
+						"isArchived":            false,
+						"hasDiscussionsEnabled": false,
+						"pushedAt":              recentOpen,
+						"issues":                map[string]any{"totalCount": 1},
+						"pullRequests":          map[string]any{"totalCount": 0},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "milestones("):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"milestones": map[string]any{
+							"nodes": []map[string]any{{
+								"number":       1,
+								"title":        "v1.0",
+								"description":  milestoneDesc,
+								"state":        "OPEN",
+								"dueOn":        milestoneDue,
+								"updatedAt":    recentOpen,
+								"openIssues":   map[string]any{"totalCount": 1},
+								"closedIssues": map[string]any{"totalCount": 0},
+							}},
+						},
+						"pullRequests": map[string]any{"nodes": []map[string]any{}},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "issues(states: [OPEN]"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"issues": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{{
+								"number":           10,
+								"state":            "OPEN",
+								"title":            "Test issue",
+								"body":             "Body.",
+								"url":              "https://github.com/rustatian/krakozhia/issues/10",
+								"createdAt":        recentOpen,
+								"updatedAt":        recentOpen,
+								"labels":           map[string]any{"nodes": []map[string]any{}},
+								"subIssuesSummary": map[string]any{"total": 0, "completed": 0},
+							}},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "issues(states: [CLOSED]"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"issues": map[string]any{"nodes": []map[string]any{}},
+					},
+				},
+			})
+		}
+	}))
+	defer gqlSrv.Close()
+
+	st := newFakeSyncStore()
+	st.failItemWrite = true
+	syncer := githubsync.New(githubsync.Config{
+		Store:        st,
+		Repos:        []string{"rustatian/krakozhia"},
+		DefaultToken: "tok",
+		GraphQLURL:   gqlSrv.URL,
+		Now:          func() time.Time { return now },
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	// 1. Item write failure must NOT persist sync_hash.
+	sum1, err := syncer.SyncAll(context.Background())
+	if err != nil {
+		t.Fatalf("SyncAll #1: %v", err)
+	}
+	if len(sum1.Errors) == 0 {
+		t.Fatalf("expected sync error on item write failure")
+	}
+	if st.repos["rustatian/krakozhia"].SyncHash != "" {
+		t.Fatalf("sync_hash persisted despite item write failure: %q", st.repos["rustatian/krakozhia"].SyncHash)
+	}
+
+	// 2. Recovering item writes retries and succeeds.
+	st.failItemWrite = false
+	sum2, err := syncer.SyncAll(context.Background())
+	if err != nil {
+		t.Fatalf("SyncAll #2: %v", err)
+	}
+	if len(sum2.Errors) != 0 || sum2.ItemsChanged != 1 || st.repos["rustatian/krakozhia"].SyncHash == "" {
+		t.Fatalf("retry sync failed: summary=%+v repo=%+v", sum2, st.repos["rustatian/krakozhia"])
+	}
+	hashBefore := st.repos["rustatian/krakozhia"].SyncHash
+
+	// 3. Updating milestone description/dueOn must change sync_hash and re-sync milestones.
+	milestoneDesc = "Updated scope"
+	milestoneDue = "2027-02-01T00:00:00Z"
+	st.jobs = nil
+	if _, err := syncer.SyncAll(context.Background()); err != nil {
+		t.Fatalf("SyncAll #3: %v", err)
+	}
+	if st.repos["rustatian/krakozhia"].SyncHash == hashBefore {
+		t.Fatalf("sync_hash unchanged after milestone description and dueOn update")
+	}
+	if len(st.jobs) == 0 {
+		t.Fatalf("expected roadmap job enqueued after milestone update")
 	}
 }

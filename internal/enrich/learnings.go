@@ -306,9 +306,11 @@ func LearningEmbedText(title, content string) string {
 func ParseGlobalInstructionRules(contentMD string) []GlobalRule {
 	normalized := strings.ReplaceAll(contentMD, "\r\n", "\n")
 	var (
-		rules   []GlobalRule
-		section string
-		cur     strings.Builder
+		rules     []GlobalRule
+		section   string
+		cur       strings.Builder
+		fenceChar byte
+		fenceLen  int
 	)
 	flush := func() {
 		text := strings.TrimSpace(cur.String())
@@ -325,6 +327,22 @@ func ParseGlobalInstructionRules(contentMD string) []GlobalRule {
 
 	for line := range strings.SplitSeq(normalized, "\n") {
 		trimmed := strings.TrimSpace(line)
+		if isFenceLine(trimmed, &fenceChar, &fenceLen) {
+			if cur.Len() > 0 {
+				cur.WriteByte(' ')
+			}
+			cur.WriteString(trimmed)
+			continue
+		}
+		if fenceLen > 0 {
+			if cur.Len() > 0 {
+				cur.WriteByte(' ')
+			}
+			if trimmed != "" {
+				cur.WriteString(trimmed)
+			}
+			continue
+		}
 		if trimmed == "" {
 			flush()
 			continue
@@ -351,6 +369,37 @@ func ParseGlobalInstructionRules(contentMD string) []GlobalRule {
 	}
 	flush()
 	return rules
+}
+
+func isFenceLine(trimmed string, fenceChar *byte, fenceLen *int) bool {
+	if len(trimmed) < 3 {
+		return false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return false
+	}
+	if *fenceLen == 0 {
+		if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
+			return false
+		}
+		*fenceChar = ch
+		*fenceLen = n
+		return true
+	}
+	if ch == *fenceChar && n >= *fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+		*fenceChar = 0
+		*fenceLen = 0
+		return true
+	}
+	return false
 }
 
 // CosineDistance computes cosine distance (1 - cosine similarity) matching pgvector's <=> operator.
@@ -524,6 +573,7 @@ func sanitizeExtractedLanguages(raw []string) []string {
 
 // FilterExtractedLearnings keeps only durable, user-quoted rules or corrections and caps output per session.
 func FilterExtractedLearnings(items []ExtractedLearning, rawExcerpt string) []ExtractedLearning {
+	userTexts := normalizedUserTurnTexts(rawExcerpt)
 	var out []ExtractedLearning
 	for _, item := range items {
 		if !slices.Contains([]string{"explicit_rule", "behavior_correction"}, item.Trigger) {
@@ -532,7 +582,7 @@ func FilterExtractedLearnings(items []ExtractedLearning, rawExcerpt string) []Ex
 		if item.AppliesTo != "standing_policy" {
 			continue
 		}
-		if !QuoteMatchesUserTurns(rawExcerpt, item.UserQuote) {
+		if !quoteMatchesNormalizedTurns(userTexts, item.UserQuote) {
 			continue
 		}
 		out = append(out, item)
@@ -545,15 +595,26 @@ func FilterExtractedLearnings(items []ExtractedLearning, rawExcerpt string) []Ex
 
 // QuoteMatchesUserTurns reports whether quote appears verbatim (case- and whitespace-normalized) inside a User turn.
 func QuoteMatchesUserTurns(rawExcerpt, quote string) bool {
+	return quoteMatchesNormalizedTurns(normalizedUserTurnTexts(rawExcerpt), quote)
+}
+
+func normalizedUserTurnTexts(rawExcerpt string) []string {
+	var out []string
+	for _, t := range parseExcerptTurns(rawExcerpt) {
+		if t.role == "user" {
+			out = append(out, normalizeMatchText(t.text))
+		}
+	}
+	return out
+}
+
+func quoteMatchesNormalizedTurns(userTexts []string, quote string) bool {
 	normQuote := normalizeMatchText(stripOuterQuotes(quote))
 	if utf8.RuneCountInString(normQuote) < minUserQuoteRunes {
 		return false
 	}
-	for _, t := range parseExcerptTurns(rawExcerpt) {
-		if t.role != "user" {
-			continue
-		}
-		if strings.Contains(normalizeMatchText(t.text), normQuote) {
+	for _, text := range userTexts {
+		if strings.Contains(text, normQuote) {
 			return true
 		}
 	}
