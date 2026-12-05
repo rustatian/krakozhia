@@ -32,6 +32,9 @@ var bm25IndexDDL = []string{
 	`CREATE INDEX IF NOT EXISTS learnings_bm25_idx ON learnings
 		USING bm25 ((title || ' ' || content))
 		WITH (text_config = 'english', k1 = 1.2, b = 0.75)`,
+	`CREATE INDEX IF NOT EXISTS resources_bm25_idx ON resources
+		USING bm25 ((title || ' ' || topics_text || ' ' || languages_text || ' ' || when_to_read || ' ' || notes))
+		WITH (text_config = 'english', k1 = 1.2, b = 0.75)`,
 }
 
 // BM25Enabled reports whether pg_textsearch Okapi BM25 indexes are active for lexical retrieval.
@@ -47,7 +50,8 @@ func (s *Store) detectBM25(ctx context.Context) bool {
 		   AND to_regclass('chunks_bm25_idx') IS NOT NULL
 		   AND to_regclass('notes_bm25_idx') IS NOT NULL
 		   AND to_regclass('github_items_bm25_idx') IS NOT NULL
-		   AND to_regclass('learnings_bm25_idx') IS NOT NULL`).Scan(&ready)
+		   AND to_regclass('learnings_bm25_idx') IS NOT NULL
+		   AND to_regclass('resources_bm25_idx') IS NOT NULL`).Scan(&ready)
 	return err == nil && ready
 }
 
@@ -254,6 +258,24 @@ func (s *Store) queryBM25(ctx context.Context, q *SearchQuery, limit int) ([]Sea
 				LIMIT $8
 			 ) AS learning_bm25
 			 WHERE raw_bm25 > 0)
+			UNION ALL
+			(SELECT kind, id, document_id, project, item_type, item_state, title, heading_path, context_prefix, description, snippet, url, updated_at, raw_bm25
+			 FROM (
+				SELECT 'resource'::text AS kind, r.id, ''::text AS document_id, r.project, 'resource'::text AS item_type, ''::text AS item_state,
+				       r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))) AS heading_path,
+				       ''::text AS context_prefix, r.when_to_read AS description,
+				       CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END AS snippet,
+				       r.url, r.updated_at,
+				       (-((r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes) <@> to_bm25query($1, 'resources_bm25_idx')))::double precision AS raw_bm25
+				FROM resources r
+				WHERE ($2 = '' OR $2 = 'resource')
+				  AND ($3 = '' OR r.project = '' OR r.project = $3)
+				  AND ($5 = '' OR $5 = 'resource')
+				  AND ($6 = '' OR $6 = ANY(r.topics) OR $6 = ANY(r.languages))
+				ORDER BY (r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes) <@> to_bm25query($1, 'resources_bm25_idx') ASC
+				LIMIT $8
+			 ) AS resource_bm25
+			 WHERE raw_bm25 > 0)
 		) AS candidates
 		ORDER BY raw_bm25 DESC, id ASC`, q.Text, q.Kind, q.Project, q.ExcludeNoteProject, q.Type, q.Tag, state, limit)
 	if err != nil {
@@ -342,6 +364,23 @@ func (s *Store) queryTrgm(ctx context.Context, q *SearchQuery, limit int) ([]Sea
 			   AND ($6 = '' OR $6 = ANY(l.languages))
 			   AND ($1 <% (l.title || ' ' || l.content))
 			 ORDER BY score DESC, l.id ASC
+			 LIMIT $8)
+			UNION ALL
+			(SELECT 'resource'::text AS kind, r.id, ''::text AS document_id, r.project, 'resource'::text AS item_type, ''::text AS item_state,
+			        r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))) AS heading_path,
+			        ''::text AS context_prefix, r.when_to_read AS description,
+			        CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END AS snippet,
+			        r.url, r.updated_at,
+			        (0.35 * word_similarity($1, r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes) + 0.15 * word_similarity($1, r.title || ' ' || r.topics_text))::double precision AS score
+			 FROM resources r
+			 CROSS JOIN qcheck
+			 WHERE qcheck.enabled
+			   AND ($2 = '' OR $2 = 'resource')
+			   AND ($3 = '' OR r.project = '' OR r.project = $3)
+			   AND ($5 = '' OR $5 = 'resource')
+			   AND ($6 = '' OR $6 = ANY(r.topics) OR $6 = ANY(r.languages))
+			   AND ($1 <% (r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes))
+			 ORDER BY score DESC, r.id ASC
 			 LIMIT $8)
 		) AS candidates
 		ORDER BY score DESC, id ASC

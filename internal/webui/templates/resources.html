@@ -1,0 +1,128 @@
+{{define "resources"}}
+{{template "head" .}}
+<div class="page-header">
+  <h1>Curated Reading Resources</h1>
+</div>
+{{template "resources_live" .}}
+{{template "foot" .}}
+{{end}}
+
+{{define "resources_live"}}
+<div id="resources-live">
+  <div class="toolbar">
+    <form class="filter-form" action="/resources" method="get"
+          hx-get="/resources"
+          hx-target="#resources-live"
+          hx-swap="outerHTML"
+          hx-push-url="true">
+      <select class="select" name="project" aria-label="Filter by project"
+              hx-get="/resources"
+              hx-include="closest form"
+              hx-target="#resources-live"
+              hx-swap="outerHTML"
+              hx-push-url="true">
+        <option value=""{{if eq .Project ""}} selected{{end}}>All projects</option>
+        <option value="general"{{if eq .Project "general"}} selected{{end}}>General</option>
+        {{range .Projects}}
+        <option value="{{.}}"{{if eq $.Project .}} selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+      <select class="select" name="language" aria-label="Filter by language"
+              hx-get="/resources"
+              hx-include="closest form"
+              hx-target="#resources-live"
+              hx-swap="outerHTML"
+              hx-push-url="true">
+        <option value=""{{if eq .Language ""}} selected{{end}}>All languages</option>
+        <option value="none"{{if eq .Language "none"}} selected{{end}}>No language</option>
+        {{range .Languages}}
+        <option value="{{.}}"{{if eq $.Language .}} selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+      <select class="select" name="topic" aria-label="Filter by topic"
+              hx-get="/resources"
+              hx-include="closest form"
+              hx-target="#resources-live"
+              hx-swap="outerHTML"
+              hx-push-url="true">
+        <option value=""{{if eq .Topic ""}} selected{{end}}>All topics</option>
+        {{range .Topics}}
+        <option value="{{.}}"{{if eq $.Topic .}} selected{{end}}>{{.}}</option>
+        {{end}}
+      </select>
+      <input class="input" type="search" name="q" value="{{.Query}}" placeholder="Search resources..." aria-label="Search resources">
+      <button class="btn" type="submit">Filter</button>
+    </form>
+  </div>
+
+  <details class="card resource-add-details">
+    <summary><strong>Add Curated Resource</strong></summary>
+    <form class="resource-form-grid" action="/resources" method="post"
+          hx-post="/resources"
+          hx-target="#resources-live"
+          hx-swap="outerHTML">
+      <input type="hidden" name="filter_project" value="{{.Project}}">
+      <input type="hidden" name="filter_language" value="{{.Language}}">
+      <input type="hidden" name="filter_topic" value="{{.Topic}}">
+      <input type="hidden" name="q" value="{{.Query}}">
+      <input class="input" type="text" name="id" placeholder="id (e.g. rust-perf-book-benchmarking)" required aria-label="Resource ID">
+      <input class="input" type="text" name="title" placeholder="Title" required aria-label="Resource title">
+      <input class="input" type="url" name="url" placeholder="https://..." required aria-label="Resource URL">
+      <input class="input" type="text" name="when_to_read" placeholder="When to read (trigger)" required aria-label="When to read">
+      <input class="input" type="text" name="languages" placeholder="languages (rust,go)" aria-label="Resource languages">
+      <input class="input" type="text" name="topics" placeholder="topics (benchmarking,perf)" aria-label="Resource topics">
+      <input class="input" type="text" name="project" placeholder="project (empty = general)" aria-label="Resource project">
+      <input class="input" type="text" name="notes" placeholder="Optional notes or section anchors" aria-label="Resource notes">
+      <div><button class="btn" type="submit">Save Resource</button></div>
+    </form>
+  </details>
+
+  {{if .Resources}}
+  <div class="learning-list">
+  {{range .Resources}}
+    <article class="learning-card">
+      <div class="learning-actions">
+        <form action="/resources/delete" method="post"
+              hx-post="/resources/delete"
+              hx-target="#resources-live"
+              hx-swap="outerHTML">
+          <input type="hidden" name="id" value="{{.ID}}">
+          <input type="hidden" name="filter_project" value="{{$.Project}}">
+          <input type="hidden" name="filter_language" value="{{$.Language}}">
+          <input type="hidden" name="filter_topic" value="{{$.Topic}}">
+          <input type="hidden" name="q" value="{{$.Query}}">
+          <button class="btn btn-icon btn-err" type="submit" aria-label="Delete {{.ID}}" title="Delete">&#10005;</button>
+        </form>
+      </div>
+      <div class="learning-body">
+        <div class="learning-meta">
+          <span class="badge badge-info">{{if .Project}}{{.Project}}{{else}}general{{end}}</span>
+          {{range .Languages}}
+          <span class="badge badge-neutral">{{.}}</span>
+          {{end}}
+          {{range .Topics}}
+          <span class="tag">{{.}}</span>
+          {{end}}
+          <span class="mono learning-id">{{.ID}}</span>
+          <span class="num muted learning-date">{{fmtDate .UpdatedAt}}</span>
+        </div>
+        <div class="learning-title">
+          <strong><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Title}}</a></strong>
+        </div>
+        <div class="mono resource-url"><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.URL}}</a></div>
+        <div class="learning-content">{{.WhenToRead}}</div>
+        {{if .Notes}}
+        <div class="learning-evidence">
+          <div class="learning-evidence-label">Notes</div>
+          <div class="learning-evidence-body">{{.Notes}}</div>
+        </div>
+        {{end}}
+      </div>
+    </article>
+  {{end}}
+  </div>
+  {{else}}
+  <div class="empty">No matching curated resources.</div>
+  {{end}}
+</div>
+{{end}}

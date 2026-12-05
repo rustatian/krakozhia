@@ -375,6 +375,78 @@ func (c *Client) DeleteLearning(ctx context.Context, id string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/api/v1/learnings?"+q.Encode(), nil, nil)
 }
 
+// ListResourcesOptions filters GET /api/v1/resources queries.
+type ListResourcesOptions struct {
+	Project         string
+	IncludeGeneral  bool
+	Languages       string
+	IncludeAgnostic bool
+	Topics          string
+	Query           string
+	Limit           int
+}
+
+// ListResources calls GET /api/v1/resources.
+func (c *Client) ListResources(ctx context.Context, opts *ListResourcesOptions) ([]store.Resource, error) {
+	if opts == nil {
+		opts = &ListResourcesOptions{}
+	}
+	q := url.Values{}
+	if opts.Project != "" {
+		q.Set("project", opts.Project)
+	}
+	if opts.IncludeGeneral {
+		q.Set("include_general", "true")
+	}
+	if opts.Languages != "" {
+		q.Set("languages", opts.Languages)
+	}
+	if opts.IncludeAgnostic {
+		q.Set("include_agnostic", "true")
+	}
+	if opts.Topics != "" {
+		q.Set("topics", opts.Topics)
+	}
+	if opts.Query != "" {
+		q.Set("q", opts.Query)
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
+	path := "/api/v1/resources"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var out struct {
+		Resources []store.Resource `json:"resources"`
+	}
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out.Resources, err
+}
+
+// GetResource calls GET /api/v1/resources/get.
+func (c *Client) GetResource(ctx context.Context, id string) (store.Resource, error) {
+	q := url.Values{}
+	q.Set("id", id)
+	var out store.Resource
+	err := c.doJSON(ctx, http.MethodGet, "/api/v1/resources/get?"+q.Encode(), nil, &out)
+	return out, err
+}
+
+// SaveResource calls POST /api/v1/resources.
+func (c *Client) SaveResource(ctx context.Context, req *server.SaveResourceRequest) (store.Resource, error) {
+	var out store.Resource
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/resources", req, &out)
+	return out, err
+}
+
+// DeleteResource calls DELETE /api/v1/resources.
+func (c *Client) DeleteResource(ctx context.Context, id string) error {
+	q := url.Values{}
+	q.Set("id", id)
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/resources?"+q.Encode(), nil, nil)
+}
+
 // ListProjectAliases calls GET /api/v1/projects/aliases.
 func (c *Client) ListProjectAliases(ctx context.Context) ([]store.ProjectAlias, error) {
 	var out struct {

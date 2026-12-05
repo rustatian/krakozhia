@@ -45,6 +45,12 @@
        hx-get="/projects/{{pathEscape .Project}}?tab=benchmarks"
        hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Benchmarks <span class="muted">({{len .Benchmarks}})</span></a>
     {{end}}
+    {{if .Resources}}
+    <a class="tab{{if eq .Tab "resources"}} active{{end}}"
+       href="/projects/{{pathEscape .Project}}?tab=resources"
+       hx-get="/projects/{{pathEscape .Project}}?tab=resources"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Resources <span class="muted">({{len .Resources}})</span></a>
+    {{end}}
   </div>
 
   <div id="project-panel">
@@ -60,6 +66,8 @@
       {{template "project_github" .}}
     {{else if eq .Tab "benchmarks"}}
       {{template "project_benchmarks" .}}
+    {{else if eq .Tab "resources"}}
+      {{template "project_resources" .}}
     {{end}}
   </div>
 </div>
@@ -296,5 +304,35 @@
 </div>
 {{else}}
 <div class="empty">No benchmarks recorded for {{.Project}}.</div>
+{{end}}
+{{end}}
+
+{{define "project_resources"}}
+{{if .Resources}}
+<div class="learning-list">
+{{range .Resources}}
+  <article class="learning-card">
+    <div class="learning-body">
+      <div class="learning-meta">
+        {{range .Languages}}<span class="badge badge-neutral">{{.}}</span>{{end}}
+        {{range .Topics}}<span class="tag">{{.}}</span>{{end}}
+        <span class="mono learning-id">{{.ID}}</span>
+        <span class="num muted learning-date">{{fmtDate .UpdatedAt}}</span>
+      </div>
+      <div class="learning-title"><strong><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.Title}}</a></strong></div>
+      <div class="mono resource-url"><a href="{{.URL}}" target="_blank" rel="noopener noreferrer">{{.URL}}</a></div>
+      <div class="learning-content">{{.WhenToRead}}</div>
+      {{if .Notes}}
+      <div class="learning-evidence">
+        <div class="learning-evidence-label">Notes</div>
+        <div class="learning-evidence-body">{{.Notes}}</div>
+      </div>
+      {{end}}
+    </div>
+  </article>
+{{end}}
+</div>
+{{else}}
+<div class="empty">No curated resources for {{.Project}}.</div>
 {{end}}
 {{end}}

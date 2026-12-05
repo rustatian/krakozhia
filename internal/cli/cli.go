@@ -32,7 +32,7 @@ type localManifest struct {
 // Run dispatches a CLI command and never exits with code 2.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: krakozhia <serve|recall|search|related|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|project|eval>")
+		return errors.New("usage: krakozhia <serve|recall|search|related|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|resources|project|eval>")
 	}
 	switch args[0] {
 	case "recall":
@@ -61,6 +61,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runInstructions(args[1:], stdout)
 	case "learnings":
 		return runLearnings(args[1:], stdin, stdout)
+	case "resources":
+		return runResources(args[1:], stdout)
 	case "project":
 		return runProject(args[1:], stdout)
 	case "eval":
@@ -78,9 +80,9 @@ func runSearch(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	project := fs.String("project", "", "filter to project")
-	kind := fs.String("kind", "", "filter by record kind: note, doc, github, or learning")
-	typ := fs.String("type", "", "filter by document, note, learning category, or GitHub item type")
-	tag := fs.String("tag", "", "filter by derived tag, learning language, or GitHub label")
+	kind := fs.String("kind", "", "filter by record kind: note, doc, github, learning, or resource")
+	typ := fs.String("type", "", "filter by document, note, learning category, GitHub item type, or resource")
+	tag := fs.String("tag", "", "filter by derived tag, learning language, resource language or topic, or GitHub label")
 	state := fs.String("state", "", "filter GitHub items by state (open, closed, merged, draft)")
 	limit := fs.Int("k", 5, "maximum hits")
 	rerank := fs.Bool("rerank", false, "rerank hits with cross-encoder")
@@ -89,7 +91,7 @@ func runSearch(args []string, stdout io.Writer) error {
 	}
 	query := strings.TrimSpace(strings.Join(fs.Args(), " "))
 	if query == "" {
-		return errors.New("usage: krakozhia search [--project P] [--kind note|doc|github|learning] [--type T] [--tag G] [--state S] [-k N] [--rerank] <query>")
+		return errors.New("usage: krakozhia search [--project P] [--kind note|doc|github|learning|resource] [--type T] [--tag G] [--state S] [-k N] [--rerank] <query>")
 	}
 
 	projectsDir, err := ProjectsDir()
@@ -132,14 +134,14 @@ func runRelated(args []string, stdout io.Writer) error {
 	}
 	fs := flag.NewFlagSet("related", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	kind := fs.String("kind", "doc", "record kind: doc, note, github, or learning")
+	kind := fs.String("kind", "doc", "record kind: doc, note, github, learning, or resource")
 	depth := fs.Int("depth", 2, "graph traversal depth (1-4)")
 	limit := fs.Int("k", 5, "maximum semantic nearest neighbors")
 	if err := fs.Parse(escapeLeadingDashID(args)); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("usage: krakozhia related [--kind doc|note|github|learning] [--depth N] [-k N] <id>")
+		return errors.New("usage: krakozhia related [--kind doc|note|github|learning|resource] [--depth N] [-k N] <id>")
 	}
 
 	client := NewClient(cfg.URL, cfg.Token)
@@ -935,10 +937,10 @@ func runProject(args []string, stdout io.Writer) error {
 			return err
 		}
 		if _, err := fmt.Fprintf(stdout,
-			"merged %s -> %s (docs=%d dedup=%d roadmaps=%d notes=%d benches=%d chats=%d gh_repos=%d proj_repos=%d items=%d learnings=%d jobs=%d)\n",
+			"merged %s -> %s (docs=%d dedup=%d roadmaps=%d notes=%d benches=%d chats=%d gh_repos=%d proj_repos=%d items=%d learnings=%d resources=%d jobs=%d)\n",
 			res.From, res.To, res.DocumentsMoved, res.DocumentsDeduplicated, res.RoadmapsDropped,
 			res.NotesMoved, res.BenchmarksMoved, res.ChatsMoved,
-			res.GitHubReposMoved, res.ProjectReposMoved, res.GitHubItemsMoved, res.LearningsMoved, res.JobsMoved); err != nil {
+			res.GitHubReposMoved, res.ProjectReposMoved, res.GitHubItemsMoved, res.LearningsMoved, res.ResourcesMoved, res.JobsMoved); err != nil {
 			return err
 		}
 		for _, rn := range res.DocumentsRenamed {
