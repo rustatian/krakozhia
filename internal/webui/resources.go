@@ -1,17 +1,26 @@
 package webui
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
+const resourceEmbedTimeout = 5 * time.Second
+
 func buildResourcesURL(project, language, topic, query string) string {
+	return buildResourcesEditURL("", project, language, topic, query)
+}
+
+func buildResourcesEditURL(editID, project, language, topic, query string) string {
 	v := url.Values{}
 	if project != "" {
 		v.Set("project", project)
@@ -24,6 +33,9 @@ func buildResourcesURL(project, language, topic, query string) string {
 	}
 	if query != "" {
 		v.Set("q", query)
+	}
+	if editID != "" {
+		v.Set("edit", editID)
 	}
 	if encoded := v.Encode(); encoded != "" {
 		return "/resources?" + encoded
@@ -43,7 +55,7 @@ func resolveResourceTopicFilter(rawTopic string) (viewTopic string, filterTopics
 	return canonical, []string{canonical}, nil
 }
 
-func (u *UI) renderResources(w http.ResponseWriter, r *http.Request, rawProject, rawLanguage, rawTopic, query string, partial bool) {
+func (u *UI) renderResources(w http.ResponseWriter, r *http.Request, rawProject, rawLanguage, rawTopic, query, editID string, partial bool) {
 	ctx := r.Context()
 	viewProject, filterProject, generalOnly, err := u.resolveLearningProjectFilter(ctx, rawProject)
 	if err != nil {
@@ -90,20 +102,34 @@ func (u *UI) renderResources(w http.ResponseWriter, r *http.Request, rawProject,
 		return
 	}
 
-	projects := make([]string, 0, len(summaries)+1)
-	for _, p := range summaries {
-		if p.Project != "" {
-			projects = append(projects, p.Project)
+	var editing *store.Resource
+	if id := strings.TrimSpace(editID); id != "" {
+		res, err := u.store.GetResource(ctx, id)
+		if err == nil {
+			editing = &res
+		} else if !errors.Is(err, store.ErrNotFound) {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
 		}
+	}
+
+	projects := make([]string, 0, len(summaries)+2)
+	addProject := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p != "" && !strings.EqualFold(p, "general") {
+			projects = append(projects, p)
+		}
+	}
+	for _, p := range summaries {
+		addProject(p.Project)
 	}
 	for _, res := range rows {
-		if res.Project != "" {
-			projects = append(projects, res.Project)
-		}
+		addProject(res.Project)
 	}
-	if viewProject != "" && viewProject != "general" {
-		projects = append(projects, viewProject)
+	if editing != nil {
+		addProject(editing.Project)
 	}
+	addProject(viewProject)
 	slices.Sort(projects)
 	projects = slices.Compact(projects)
 
@@ -131,6 +157,7 @@ func (u *UI) renderResources(w http.ResponseWriter, r *http.Request, rawProject,
 		"Topic":     viewTopic,
 		"Topics":    topics,
 		"Query":     query,
+		"Editing":   editing,
 		"Resources": rows,
 	}
 	if partial {
@@ -142,7 +169,7 @@ func (u *UI) renderResources(w http.ResponseWriter, r *http.Request, rawProject,
 
 func (u *UI) handleResources(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	u.renderResources(w, r, q.Get("project"), q.Get("language"), q.Get("topic"), strings.TrimSpace(q.Get("q")), isHTMX(r))
+	u.renderResources(w, r, q.Get("project"), q.Get("language"), q.Get("topic"), strings.TrimSpace(q.Get("q")), q.Get("edit"), isHTMX(r))
 }
 
 func (u *UI) respondResourcesPost(w http.ResponseWriter, r *http.Request) {
@@ -151,7 +178,7 @@ func (u *UI) respondResourcesPost(w http.ResponseWriter, r *http.Request) {
 	rawTopic := r.PostFormValue("filter_topic")
 	query := strings.TrimSpace(r.PostFormValue("q"))
 	if isHTMX(r) {
-		u.renderResources(w, r, rawProject, rawLanguage, rawTopic, query, true)
+		u.renderResources(w, r, rawProject, rawLanguage, rawTopic, query, "", true)
 		return
 	}
 	viewProject, _, _, err := u.resolveLearningProjectFilter(r.Context(), rawProject)
@@ -172,6 +199,27 @@ func (u *UI) respondResourcesPost(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, buildResourcesURL(viewProject, viewLang, viewTopic, query), http.StatusSeeOther)
 }
 
+func (u *UI) pickUniqueResourceID(ctx context.Context, base, normURL string) (string, error) {
+	const maxSuffix = 100
+	for n := 1; n <= maxSuffix; n++ {
+		candidate := base
+		if n > 1 {
+			candidate = fmt.Sprintf("%s-%d", base, n)
+		}
+		existing, err := u.store.GetResource(ctx, candidate)
+		if errors.Is(err, store.ErrNotFound) {
+			return candidate, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if existing.URL == normURL {
+			return candidate, nil
+		}
+	}
+	return fmt.Sprintf("%s-%d", base, time.Now().UTC().Unix()), nil
+}
+
 func (u *UI) handleResourceSave(w http.ResponseWriter, r *http.Request) {
 	if !u.parseLearningForm(w, r) {
 		return
@@ -186,17 +234,52 @@ func (u *UI) handleResourceSave(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
+
+	rawTitle := strings.TrimSpace(r.PostFormValue("title"))
+	rawURL := strings.TrimSpace(r.PostFormValue("url"))
+	id := strings.TrimSpace(r.PostFormValue("id"))
+	if id == "" && rawTitle != "" && rawURL != "" {
+		normURL, urlErr := store.NormalizeResourceURL(rawURL)
+		if urlErr != nil {
+			http.Error(w, urlErr.Error(), http.StatusBadRequest)
+			return
+		}
+		picked, pickErr := u.pickUniqueResourceID(r.Context(), store.SlugifyResourceID(rawTitle, normURL), normURL)
+		if pickErr != nil {
+			http.Error(w, pickErr.Error(), http.StatusInternalServerError)
+			return
+		}
+		id = picked
+	}
+
 	in := store.SaveResourceInput{
-		ID:          r.PostFormValue("id"),
+		ID:          id,
 		Project:     r.PostFormValue("project"),
 		Languages:   langs,
 		Topics:      topics,
-		Title:       r.PostFormValue("title"),
-		URL:         r.PostFormValue("url"),
+		Title:       rawTitle,
+		URL:         rawURL,
 		WhenToRead:  r.PostFormValue("when_to_read"),
 		Notes:       r.PostFormValue("notes"),
 		SourceAgent: "webui",
 	}
+	if err := store.ValidateResourceInput(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := store.CheckResourceSecrets(&in); err != nil {
+		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+		return
+	}
+	if u.embedder != nil {
+		embedCtx, cancel := context.WithTimeout(r.Context(), resourceEmbedTimeout)
+		embedText := store.ResourceEmbedText(in.Title, langs, topics, in.WhenToRead, in.Notes)
+		if vec, embedErr := u.embedder.EmbedDocument(embedCtx, embedText); embedErr == nil {
+			in.Embedding = vec
+		}
+		cancel()
+	}
+
 	if _, err := u.store.SaveResource(r.Context(), &in); err != nil {
 		if _, ok := errors.AsType[*secrets.FindingsError](err); ok {
 			http.Error(w, err.Error(), http.StatusUnprocessableEntity)

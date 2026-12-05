@@ -1,11 +1,9 @@
 :root {
   color-scheme: light;
   --desktop: #008080;
-  --bg: #c0c0c0;
   --surface: #c0c0c0;
   --surface-2: #dfdfdf;
   --field: #ffffff;
-  --border: #808080;
   --bevel-light: #ffffff;
   --bevel-mid: #dfdfdf;
   --bevel-shadow: #808080;
@@ -466,8 +464,8 @@ tbody tr:hover {
 }
 .badge-neutral { background: var(--surface-2); color: var(--text); }
 .badge-info, .st-running, .st-promoted { background: var(--info-soft); color: var(--info); border-color: var(--info); }
-.badge-warn, .st-pending, .st-candidate { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
-.badge-err, .st-failed, .st-rejected { background: var(--err-soft); color: var(--err); border-color: var(--err); }
+.st-pending, .st-candidate { background: var(--warn-soft); color: var(--warn); border-color: var(--warn); }
+.st-failed, .st-rejected { background: var(--err-soft); color: var(--err); border-color: var(--err); }
 .badge-ok, .st-done, .st-active { background: var(--ok-soft); color: var(--ok); border-color: var(--ok); }
 .st-archived { background: var(--surface-2); color: var(--muted); }
 
@@ -608,6 +606,42 @@ pre.prose-pre {
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 8px;
   margin-top: 10px;
+}
+.resource-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+.resource-field-wide {
+  grid-column: 1 / -1;
+}
+.resource-field-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--muted);
+}
+.resource-field .input,
+.resource-field .select,
+.textarea {
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+.textarea {
+  background: var(--field);
+  color: var(--text);
+  border: 0;
+  box-shadow: var(--sink);
+  padding: 4px 8px;
+  font: inherit;
+  resize: vertical;
+}
+.resource-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
 }
 
 @media (max-width: 700px) {

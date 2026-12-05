@@ -2,6 +2,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -54,11 +55,11 @@ func runServe() error {
 		return errors.New("KRAKOZHIA_DB_DSN and KRAKOZHIA_API_TOKEN are required")
 	}
 
-	listen := envOr("KRAKOZHIA_LISTEN", ":8080")
-	infURL := envOr("KRAKOZHIA_INFERENCE_URL", "http://llama-server.inference.svc.cluster.local:8080")
-	embedModel := envOr("KRAKOZHIA_EMBED_MODEL", "qwen3-embedding-0.6b")
-	chatModel := envOr("KRAKOZHIA_CHAT_MODEL", "gemma-4-12b-it")
-	rerankModel := envOr("KRAKOZHIA_RERANK_MODEL", "bge-reranker-v2-m3")
+	listen := cmp.Or(os.Getenv("KRAKOZHIA_LISTEN"), ":8080")
+	infURL := cmp.Or(os.Getenv("KRAKOZHIA_INFERENCE_URL"), "http://llama-server.inference.svc.cluster.local:8080")
+	embedModel := cmp.Or(os.Getenv("KRAKOZHIA_EMBED_MODEL"), "qwen3-embedding-0.6b")
+	chatModel := cmp.Or(os.Getenv("KRAKOZHIA_CHAT_MODEL"), "gemma-4-12b-it")
+	rerankModel := cmp.Or(os.Getenv("KRAKOZHIA_RERANK_MODEL"), "bge-reranker-v2-m3")
 	infTimeout := 180 * time.Second
 	if raw := os.Getenv("KRAKOZHIA_INFERENCE_TIMEOUT"); raw != "" {
 		d, err := time.ParseDuration(raw)
@@ -92,40 +93,9 @@ func runServe() error {
 		Timeout:     infTimeout,
 	})
 
-	var ghSyncer *githubsync.Syncer
-	owners := githubsync.ParseOwners(os.Getenv("KRAKOZHIA_GITHUB_OWNERS"))
-	repos := githubsync.ParseRepos(os.Getenv("KRAKOZHIA_GITHUB_REPOS"))
-	if len(owners) > 0 || len(repos) > 0 {
-		ghToken := os.Getenv("KRAKOZHIA_GITHUB_TOKEN")
-		ghTokens := githubsync.ParseOwnerTokens(os.Getenv("KRAKOZHIA_GITHUB_TOKENS"))
-		if ghToken != "" || len(ghTokens) > 0 {
-			syncInterval := 2 * time.Hour
-			if raw := os.Getenv("KRAKOZHIA_GITHUB_SYNC_INTERVAL"); raw != "" {
-				d, err := time.ParseDuration(raw)
-				if err != nil || d <= 0 {
-					return fmt.Errorf("invalid KRAKOZHIA_GITHUB_SYNC_INTERVAL %q", raw)
-				}
-				syncInterval = d
-			}
-			closedLookback := 90 * 24 * time.Hour
-			if raw := os.Getenv("KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS"); raw != "" {
-				days, err := strconv.Atoi(raw)
-				if err != nil || days <= 0 {
-					return fmt.Errorf("invalid KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS %q", raw)
-				}
-				closedLookback = time.Duration(days) * 24 * time.Hour
-			}
-			ghSyncer = githubsync.New(githubsync.Config{
-				Store:          st,
-				Owners:         owners,
-				Repos:          repos,
-				DefaultToken:   ghToken,
-				OwnerTokens:    ghTokens,
-				SyncInterval:   syncInterval,
-				ClosedLookback: closedLookback,
-				Logger:         slog.Default(),
-			})
-		}
+	ghSyncer, err := buildGitHubSyncer(st)
+	if err != nil {
+		return err
 	}
 
 	srv := server.New(server.Config{
@@ -134,7 +104,7 @@ func runServe() error {
 		GitHubSyncer: ghSyncer,
 		Token:        token,
 		Version:      "0.1.0",
-		WebUI:        webui.New(st),
+		WebUI:        webui.New(st, inf),
 	})
 
 	workers := 1
@@ -153,18 +123,14 @@ func runServe() error {
 			Inference: inf,
 			Logger:    slog.Default(),
 		})
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			w.Run(ctx)
-		}()
+		})
 	}
 	if ghSyncer != nil {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			ghSyncer.Run(ctx)
-		}()
+		})
 	}
 
 	httpSrv := &http.Server{
@@ -175,7 +141,7 @@ func runServe() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		fmt.Fprintf(os.Stderr, "krakozhia serve listening on %s\n", listen)
+		_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve listening on %s\n", listen)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -196,9 +162,41 @@ func runServe() error {
 	}
 }
 
-func envOr(key, def string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
+func buildGitHubSyncer(st *store.Store) (*githubsync.Syncer, error) {
+	owners := githubsync.ParseOwners(os.Getenv("KRAKOZHIA_GITHUB_OWNERS"))
+	repos := githubsync.ParseRepos(os.Getenv("KRAKOZHIA_GITHUB_REPOS"))
+	if len(owners) == 0 && len(repos) == 0 {
+		return nil, nil
 	}
-	return def
+	ghToken := os.Getenv("KRAKOZHIA_GITHUB_TOKEN")
+	ghTokens := githubsync.ParseOwnerTokens(os.Getenv("KRAKOZHIA_GITHUB_TOKENS"))
+	if ghToken == "" && len(ghTokens) == 0 {
+		return nil, nil
+	}
+	syncInterval := 2 * time.Hour
+	if raw := os.Getenv("KRAKOZHIA_GITHUB_SYNC_INTERVAL"); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return nil, fmt.Errorf("invalid KRAKOZHIA_GITHUB_SYNC_INTERVAL %q", raw)
+		}
+		syncInterval = d
+	}
+	closedLookback := 90 * 24 * time.Hour
+	if raw := os.Getenv("KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS"); raw != "" {
+		days, err := strconv.Atoi(raw)
+		if err != nil || days <= 0 {
+			return nil, fmt.Errorf("invalid KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS %q", raw)
+		}
+		closedLookback = time.Duration(days) * 24 * time.Hour
+	}
+	return githubsync.New(githubsync.Config{
+		Store:          st,
+		Owners:         owners,
+		Repos:          repos,
+		DefaultToken:   ghToken,
+		OwnerTokens:    ghTokens,
+		SyncInterval:   syncInterval,
+		ClosedLookback: closedLookback,
+		Logger:         slog.Default(),
+	}), nil
 }

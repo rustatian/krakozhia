@@ -69,21 +69,28 @@ type Store interface {
 	UpdateLearningLanguages(ctx context.Context, id string, languages []string) (store.Learning, error)
 	ListLearningLanguages(ctx context.Context) ([]string, error)
 	ListResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error)
+	GetResource(ctx context.Context, id string) (store.Resource, error)
 	SaveResource(ctx context.Context, in *store.SaveResourceInput) (store.Resource, error)
 	DeleteResource(ctx context.Context, id string) error
 	ListResourceLanguages(ctx context.Context) ([]string, error)
 	ListResourceTopics(ctx context.Context) ([]string, error)
 }
 
-// UI serves HTML pages, HTMX fragments, and learning review actions for the knowledge base.
+// Embedder optionally computes document embeddings for Web UI writes.
+type Embedder interface {
+	EmbedDocument(ctx context.Context, text string) ([]float32, error)
+}
+
+// UI serves HTML pages, HTMX fragments, and learning/resource management actions for the knowledge base.
 type UI struct {
-	store   Store
-	handler http.Handler
-	tmpl    *template.Template
+	store    Store
+	embedder Embedder
+	handler  http.Handler
+	tmpl     *template.Template
 }
 
 // New builds a Web UI handler with cross-origin protection for state-changing requests.
-func New(st Store) http.Handler {
+func New(st Store, emb Embedder) http.Handler {
 	funcs := template.FuncMap{
 		"fmtDate": func(t time.Time) string {
 			if t.IsZero() {
@@ -103,12 +110,14 @@ func New(st Store) http.Handler {
 			}
 			return fmt.Sprintf("%+.2f%%", *d)
 		},
-		"pathEscape":   url.PathEscape,
-		"queryEscape":  url.QueryEscape,
-		"join":         strings.Join,
-		"learningsURL": buildLearningsURL,
-		"styleURL":     func() string { return "/static/style.css?v=" + cssVersion },
-		"htmxURL":      func() string { return "/static/htmx.min.js?v=" + htmxVersion },
+		"pathEscape":       url.PathEscape,
+		"queryEscape":      url.QueryEscape,
+		"join":             strings.Join,
+		"learningsURL":     buildLearningsURL,
+		"resourcesURL":     buildResourcesURL,
+		"resourcesEditURL": buildResourcesEditURL,
+		"styleURL":         func() string { return "/static/style.css?v=" + cssVersion },
+		"htmxURL":          func() string { return "/static/htmx.min.js?v=" + htmxVersion },
 		"add": func(a, b int64) int64 {
 			return a + b
 		},
@@ -116,9 +125,10 @@ func New(st Store) http.Handler {
 	tmpl := template.Must(template.New("ui").Funcs(funcs).ParseFS(assetsFS, "templates/*.html"))
 	mux := http.NewServeMux()
 	u := &UI{
-		store:   st,
-		handler: http.NewCrossOriginProtection().Handler(mux),
-		tmpl:    tmpl,
+		store:    st,
+		embedder: emb,
+		handler:  http.NewCrossOriginProtection().Handler(mux),
+		tmpl:     tmpl,
 	}
 	mux.HandleFunc("GET /static/htmx.min.js", u.handleStatic(htmxJS, "application/javascript; charset=utf-8"))
 	mux.HandleFunc("GET /static/style.css", u.handleStatic(styleCSS, "text/css; charset=utf-8"))
@@ -712,10 +722,12 @@ func (u *UI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid learning status transition", http.StatusConflict)
 		return
 	}
-	if _, err := u.store.UpdateLearningStatus(ctx, id, status); errors.Is(err, store.ErrNotFound) {
+	_, err = u.store.UpdateLearningStatus(ctx, id, status)
+	if errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
 		return
-	} else if err != nil {
+	}
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -752,13 +764,16 @@ func (u *UI) handleLearningProject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "only candidate or active learnings can change project", http.StatusConflict)
 		return
 	}
-	if _, err := u.store.UpdateLearningProject(ctx, id, project); errors.Is(err, store.ErrNotFound) {
+	_, err = u.store.UpdateLearningProject(ctx, id, project)
+	if errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
 		return
-	} else if errors.Is(err, store.ErrInvalidInput) {
+	}
+	if errors.Is(err, store.ErrInvalidInput) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
-	} else if err != nil {
+	}
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -802,13 +817,16 @@ func (u *UI) handleLearningLanguages(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "only candidate or active learnings can change languages", http.StatusConflict)
 		return
 	}
-	if _, err := u.store.UpdateLearningLanguages(ctx, id, langs); errors.Is(err, store.ErrNotFound) {
+	_, err = u.store.UpdateLearningLanguages(ctx, id, langs)
+	if errors.Is(err, store.ErrNotFound) {
 		http.NotFound(w, r)
 		return
-	} else if errors.Is(err, store.ErrInvalidInput) {
+	}
+	if errors.Is(err, store.ErrInvalidInput) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
-	} else if err != nil {
+	}
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}

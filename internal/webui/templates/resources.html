@@ -55,8 +55,8 @@
     </form>
   </div>
 
-  <details class="card resource-add-details">
-    <summary><strong>Add Curated Resource</strong></summary>
+  <details class="card resource-add-details"{{if or .Editing (not .Resources)}} open{{end}}>
+    <summary><strong>{{if .Editing}}Edit Resource: {{.Editing.ID}}{{else}}Add Curated Resource{{end}}</strong></summary>
     <form class="resource-form-grid" action="/resources" method="post"
           hx-post="/resources"
           hx-target="#resources-live"
@@ -65,15 +65,52 @@
       <input type="hidden" name="filter_language" value="{{.Language}}">
       <input type="hidden" name="filter_topic" value="{{.Topic}}">
       <input type="hidden" name="q" value="{{.Query}}">
-      <input class="input" type="text" name="id" placeholder="id (e.g. rust-perf-book-benchmarking)" required aria-label="Resource ID">
-      <input class="input" type="text" name="title" placeholder="Title" required aria-label="Resource title">
-      <input class="input" type="url" name="url" placeholder="https://..." required aria-label="Resource URL">
-      <input class="input" type="text" name="when_to_read" placeholder="When to read (trigger)" required aria-label="When to read">
-      <input class="input" type="text" name="languages" placeholder="languages (rust,go)" aria-label="Resource languages">
-      <input class="input" type="text" name="topics" placeholder="topics (benchmarking,perf)" aria-label="Resource topics">
-      <input class="input" type="text" name="project" placeholder="project (empty = general)" aria-label="Resource project">
-      <input class="input" type="text" name="notes" placeholder="Optional notes or section anchors" aria-label="Resource notes">
-      <div><button class="btn" type="submit">Save Resource</button></div>
+      <label class="resource-field">
+        <span class="resource-field-label">Title</span>
+        <input class="input" type="text" name="title" value="{{if .Editing}}{{.Editing.Title}}{{end}}" placeholder="The Rust Performance Book: Benchmarking" required>
+      </label>
+      <label class="resource-field">
+        <span class="resource-field-label">URL</span>
+        <input class="input" type="url" name="url" value="{{if .Editing}}{{.Editing.URL}}{{end}}" placeholder="https://nnethercote.github.io/perf-book/benchmarking.html" required>
+      </label>
+      <label class="resource-field">
+        <span class="resource-field-label">Project</span>
+        {{$editProj := ""}}{{if .Editing}}{{$editProj = .Editing.Project}}{{end}}
+        <select class="select" name="project">
+          <option value=""{{if eq $editProj ""}} selected{{end}}>general (all projects)</option>
+          {{range .Projects}}
+          <option value="{{.}}"{{if eq $editProj .}} selected{{end}}>{{.}}</option>
+          {{end}}
+        </select>
+      </label>
+      <label class="resource-field">
+        <span class="resource-field-label">Languages</span>
+        <input class="input" type="text" name="languages" value="{{if .Editing}}{{join .Editing.Languages ","}}{{end}}" placeholder="rust, go (empty = all)">
+      </label>
+      <label class="resource-field">
+        <span class="resource-field-label">Topics</span>
+        <input class="input" type="text" name="topics" value="{{if .Editing}}{{join .Editing.Topics ","}}{{end}}" placeholder="benchmarking, performance">
+      </label>
+      <label class="resource-field">
+        <span class="resource-field-label">ID {{if not .Editing}}(optional){{end}}</span>
+        <input class="input" type="text" name="id" value="{{if .Editing}}{{.Editing.ID}}{{end}}" placeholder="auto-generated from title"{{if .Editing}} readonly{{end}}>
+      </label>
+      <label class="resource-field resource-field-wide">
+        <span class="resource-field-label">When to read</span>
+        <textarea class="textarea" name="when_to_read" rows="2" placeholder="Read before writing, running, or interpreting Rust benchmarks." required>{{if .Editing}}{{.Editing.WhenToRead}}{{end}}</textarea>
+      </label>
+      <label class="resource-field resource-field-wide">
+        <span class="resource-field-label">Notes (optional)</span>
+        <textarea class="textarea" name="notes" rows="2" placeholder="Key takeaways, caveats, or section anchors to check.">{{if .Editing}}{{.Editing.Notes}}{{end}}</textarea>
+      </label>
+      <div class="resource-form-actions resource-field-wide">
+        <button class="btn" type="submit">{{if .Editing}}Update Resource{{else}}Save Resource{{end}}</button>
+        {{if .Editing}}
+        <a class="btn" href="{{resourcesURL .Project .Language .Topic .Query}}"
+           hx-get="{{resourcesURL .Project .Language .Topic .Query}}"
+           hx-target="#resources-live" hx-swap="outerHTML" hx-push-url="true">Cancel</a>
+        {{end}}
+      </div>
     </form>
   </details>
 
@@ -82,6 +119,13 @@
   {{range .Resources}}
     <article class="learning-card">
       <div class="learning-actions">
+        <a class="btn btn-icon"
+           href="{{resourcesEditURL .ID $.Project $.Language $.Topic $.Query}}"
+           hx-get="{{resourcesEditURL .ID $.Project $.Language $.Topic $.Query}}"
+           hx-target="#resources-live"
+           hx-swap="outerHTML"
+           hx-push-url="true"
+           aria-label="Edit {{.ID}}" title="Edit">&#9998;</a>
         <form action="/resources/delete" method="post"
               hx-post="/resources/delete"
               hx-target="#resources-live"

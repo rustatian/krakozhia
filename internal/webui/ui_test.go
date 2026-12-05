@@ -18,9 +18,10 @@ import (
 )
 
 type fakeStore struct {
-	mu        sync.RWMutex
-	learnings []store.Learning
-	resources []store.Resource
+	mu              sync.RWMutex
+	learnings       []store.Learning
+	resources       []store.Resource
+	lastResEmbedLen int
 }
 
 func newFakeStore() *fakeStore {
@@ -557,6 +558,18 @@ func (f *fakeStore) ListResources(_ context.Context, filter *store.ResourceFilte
 	return out, nil
 }
 
+func (f *fakeStore) GetResource(_ context.Context, id string) (store.Resource, error) {
+	id = strings.TrimSpace(id)
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	for _, r := range f.resources {
+		if r.ID == id {
+			return r, nil
+		}
+	}
+	return store.Resource{}, store.ErrNotFound
+}
+
 func (f *fakeStore) SaveResource(_ context.Context, in *store.SaveResourceInput) (store.Resource, error) {
 	if err := store.ValidateResourceInput(in); err != nil {
 		return store.Resource{}, err
@@ -593,6 +606,7 @@ func (f *fakeStore) SaveResource(_ context.Context, in *store.SaveResourceInput)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.lastResEmbedLen = len(in.Embedding)
 	for i := range f.resources {
 		if f.resources[i].ID == item.ID {
 			f.resources[i] = item
@@ -696,7 +710,7 @@ func (*fakeStore) JobStats(_ context.Context, project string) (map[string]int64,
 func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 	t.Parallel()
 
-	ui := webui.New(newFakeStore())
+	ui := webui.New(newFakeStore(), nil)
 
 	cases := []struct {
 		name             string
@@ -1245,7 +1259,7 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 func TestUIProjectAliasRedirect(t *testing.T) {
 	t.Parallel()
 
-	ui := webui.New(newFakeStore())
+	ui := webui.New(newFakeStore(), nil)
 	cases := []struct {
 		name         string
 		target       string
@@ -1574,7 +1588,7 @@ func TestWebUILearningActions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			st := newFakeStore()
-			ui := webui.New(st)
+			ui := webui.New(st, nil)
 
 			target := cmp.Or(tc.target, "/learnings/status")
 			req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(tc.form.Encode()))
@@ -1786,7 +1800,7 @@ func TestWebUILearningProjectAssignment(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			st := newFakeStore()
-			ui := webui.New(st)
+			ui := webui.New(st, nil)
 
 			req := httptest.NewRequest(http.MethodPost, "/learnings/project", strings.NewReader(tc.form.Encode()))
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -1980,7 +1994,7 @@ func TestWebUILearningsSearch(t *testing.T) {
 	for _, tc := range getCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ui := webui.New(newSearchStore())
+			ui := webui.New(newSearchStore(), nil)
 			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
 			if tc.hxRequest {
 				req.Header.Set("HX-Request", "true")
@@ -2066,7 +2080,7 @@ func TestWebUILearningsSearch(t *testing.T) {
 	for _, tc := range postCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ui := webui.New(newSearchStore())
+			ui := webui.New(newSearchStore(), nil)
 			req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.form.Encode()))
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			req.Header.Set("Sec-Fetch-Site", "same-origin")
@@ -2188,7 +2202,7 @@ func TestWebUILearningLanguages(t *testing.T) {
 	for _, tc := range getCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			ui := webui.New(newLangStore())
+			ui := webui.New(newLangStore(), nil)
 			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
 			rec := httptest.NewRecorder()
 			ui.ServeHTTP(rec, req)
@@ -2292,7 +2306,7 @@ func TestWebUILearningLanguages(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			st := newLangStore()
-			ui := webui.New(st)
+			ui := webui.New(st, nil)
 			req := httptest.NewRequest(http.MethodPost, "/learnings/languages", strings.NewReader(tc.form.Encode()))
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			if tc.hxRequest {
