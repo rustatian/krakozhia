@@ -44,7 +44,7 @@
   <path d="M 336 88 Q 336 78 346 78 L 606 78 Q 616 78 616 88 L 616 104 L 336 104 Z" fill="#fcf3e3"/>
   <text x="348" y="95" class="sans card-title" fill="#8f5a0d">2. Recency Weight [0.70, 1.00]</text>
   <text x="348" y="126" class="mono code" font-weight="600">0.70 + 0.30 * exp(-floor(days)/60)</text>
-  <text x="348" y="147" class="sans muted">Whole-day age for doc, note, github</text>
+  <text x="348" y="147" class="sans muted">Whole-day age across all record kinds</text>
 
   <!-- Multiply symbol 2 -->
   <circle cx="632" cy="121" r="11" fill="#edf0ec" stroke="#b8c3bc" stroke-width="1"/>
