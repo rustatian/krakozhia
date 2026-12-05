@@ -3,25 +3,13 @@
 [![CI](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml/badge.svg)](https://github.com/rustatian/krakozhia/actions/workflows/ci.yaml)
 ![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)
 
-Self-hosted knowledge base for coding agents, backed by PostgreSQL 19 (`pgvector`, `pg_textsearch` BM25, `pg_trgm`) and local GPU inference (`llama-server`).
+Self-hosted knowledge base for coding agents, backed by PostgreSQL 18 (`pgvector`, weighted `tsvector`, `pg_trgm`) and local GPU inference (`llama-server`).
 
 `krakozhia` stores versioned Markdown specs and decisions, distilled multi-agent chats, memory notes, GitHub roadmaps, benchmarks, language-scoped engineering learnings, and curated topic reading resources.
 
 ## Architecture
 
 ![Krakozhia system architecture](docs/diagrams/architecture.svg)
-
-## How Okapi BM25 Lexical Search Works
-
-Okapi BM25 ("Best Matching 25") is a probabilistic lexical ranking function that scores how well a document matches the query terms. Unlike PostgreSQL's built-in `ts_rank` (which counts term matches without corpus rarity or saturation), BM25 combines three signals:
-
-- **Inverse Document Frequency (IDF)**: Terms that appear in few records (for example `quorum`) receive much higher weight than common terms (for example `pipeline`) using `IDF(t) = ln(1 + (N - df(t) + 0.5) / (df(t) + 0.5))`.
-- **Term Frequency Saturation (`k1 = 1.2`)**: The first occurrence of a query term contributes the largest score jump, while repeated occurrences taper off asymptotically toward `k1 + 1 = 2.2` so keyword stuffing cannot dominate ranking.
-- **Document Length Normalization (`b = 0.75`)**: Shorter, focused chunks score higher than long documents that contain the same term count surrounded by unrelated text.
-
-`krakozhia` uses the open-source `timescale/pg_textsearch` (`v1.6.0+`, PostgreSQL License) extension on PostgreSQL 19 (PostgreSQL 17 and 18 are also supported). When `shared_preload_libraries = 'pg_textsearch'` is configured, `Migrate()` creates six WAL-logged `USING bm25` indexes (`documents`, `chunks`, `notes`, `github_items`, `learnings`, `resources`) with `text_config = 'english'`, `k1 = 1.2`, and `b = 0.75`. At query time, `SearchKnowledge` runs per-branch Block-Max WAND top-k index scans with `<@>` and `to_bm25query`, boosts chunks whose parent document title or summary matches (`+0.5x`), maps raw BM25 scores monotonically via `raw / (raw + 2.0)` into `[0, 1)` to stay calibrated with `RecallGate` (`0.75`), and runs `pg_trgm` (`<%`) on 3 to 80 character queries to catch typos and partial compound identifiers missed by English stemming. On PostgreSQL servers without `pg_textsearch`, `krakozhia` falls back automatically to weighted `tsvector` (`setweight` tiers A/B/C) plus `pg_trgm`.
-
-![Okapi BM25 lexical ranking in PostgreSQL 19](docs/diagrams/bm25-search.svg)
 
 ## How Multi-Hop Graph Traversal Works
 
@@ -38,7 +26,7 @@ Knowledge records connect through typed edges in `record_links` (`supersedes`, `
 
 The retrieval and storage pipeline implements three coordinated improvements:
 
-1. **Chunking, Lexical/Vector Retrieval, and Cross-Encoder Reranking**: Markdown splitting (`internal/chunk`) splits at H1 through H4 headings into tighter 2,000-rune chunks with 200-rune word-boundary overlap. Hybrid search fuses per-branch `pgvector` cosine matches (capped at distance `0.68` in hybrid mode) with Okapi BM25 (`pg_textsearch`) or weighted `tsvector` plus `pg_trgm` fuzzy/identifier matching, supports GitHub `state` filtering with a `0.85x` closed-item penalty, and supports explicit `kind=learning` search over active learnings. Reranking overfetches `max(limit*3, 25)` candidates before truncation, passes header + `context_prefix` + snippet (capped at 2,400 runes) to `bge-reranker-v2-m3`, preserves recency/supersede/closed weights via `sigmoid(logit) * weights`, records `rerank_score` on hits, and defaults to enabled on MCP `search_knowledge`.
+1. **Chunking, Lexical/Vector Retrieval, and Cross-Encoder Reranking**: Markdown splitting (`internal/chunk`) splits at H1 through H4 headings into tighter 2,000-rune chunks with 200-rune word-boundary overlap. Hybrid search fuses per-branch `pgvector` cosine matches (capped at distance `0.68` in hybrid mode) with weighted `tsvector` (`setweight` tiers A/B/C) plus `pg_trgm` fuzzy/identifier matching, supports GitHub `state` filtering with a `0.85x` closed-item penalty, and supports explicit `kind=learning` search over active learnings. Reranking overfetches `max(limit*3, 25)` candidates before truncation, passes header + `context_prefix` + snippet (capped at 2,400 runes) to `bge-reranker-v2-m3`, preserves recency/supersede/closed weights via `sigmoid(logit) * weights`, records `rerank_score` on hits, and defaults to enabled on MCP `search_knowledge`.
 2. **Typed Multi-Hop Graph and Semantic Neighbor Discovery**: `record_links` adds composite source and relation-target indexes plus `ValidateRecordLink`, powers 6-hop supersede resolution, 1-hop search boosting (`1.08x`) with attached `RelatedRef` pointers, multi-hop `find_related` with centroid semantic nearest neighbors, and nearest-neighbor peer selection in `enrich_doc` that writes both `possible_supersedes` and `related_to` edges.
 3. **Optimistic Revision Concurrency Control (`expected_revision`)**: `SaveDocument` supports an optional `expected_revision` precondition (`0` requires a new document; `N` requires `current_revision == N`) guarded by `FOR UPDATE` row locking and unique-constraint handling. Mismatches return `ErrConflict` (`HTTP 409`) across Store, REST, MCP `save_document`, and CLI `krakozhia save --expected-revision N` so concurrent agents cannot silently overwrite each other's revisions.
 

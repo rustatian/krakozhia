@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 500" width="1080" height="500" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, SessionStart and recall hooks, and the classic Windows 95 HTMX Web UI talking to krakozhia serve, backed by PostgreSQL 19 with pgvector, pg_textsearch BM25, and pg_trgm, local GPU llama-server inference, and GitHub GraphQL.</desc>
+  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, SessionStart and recall hooks, and the classic Windows 95 HTMX Web UI talking to krakozhia serve, backed by PostgreSQL 18 with pgvector, weighted tsvector, and pg_trgm, local GPU llama-server inference, and GitHub GraphQL.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -33,7 +33,7 @@
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">System Architecture</text>
-  <text x="28" y="53" class="sans subtitle">Thin MCP clients and lifecycle hooks talk to krakozhia serve, backed by PostgreSQL 19 (pgvector + BM25 + pg_trgm) and local GPU inference.</text>
+  <text x="28" y="53" class="sans subtitle">Thin MCP clients and lifecycle hooks talk to krakozhia serve, backed by PostgreSQL 18 (pgvector + FTS + pg_trgm) and local GPU inference.</text>
   <line x1="28" y1="66" x2="1052" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column 1 Header -->
@@ -118,15 +118,15 @@
   <!-- Card 3A: PostgreSQL + pgvector -->
   <rect x="756" y="106" width="296" height="178" rx="10" fill="#ffffff" stroke="#1c559c" stroke-width="1.6"/>
   <path d="M 756 116 Q 756 106 766 106 L 1042 106 Q 1052 106 1052 116 L 1052 134 L 756 134 Z" fill="#e7f0fb"/>
-  <text x="770" y="124" class="sans card-title" fill="#1c559c">PostgreSQL 19 + Extensions</text>
-  <text x="1038" y="124" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">pgvector/BM25</text>
-  <text x="770" y="153" class="mono code">documents, chunks (vec + bm25 + trgm)</text>
+  <text x="770" y="124" class="sans card-title" fill="#1c559c">PostgreSQL 18 + Extensions</text>
+  <text x="1038" y="124" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">pgvector/trgm</text>
+  <text x="770" y="153" class="mono code">documents, chunks (vec + fts + trgm)</text>
   <text x="770" y="171" class="mono code">notes, github_items, benchmarks</text>
   <text x="770" y="189" class="mono code">record_links (typed multi-hop graph)</text>
-  <text x="770" y="207" class="mono code">learnings (project, langs[], vec/bm25)</text>
+  <text x="770" y="207" class="mono code">learnings, resources (vec + fts + trgm)</text>
   <text x="770" y="225" class="mono code">global_instructions, project_briefs</text>
   <text x="770" y="243" class="mono code">enrichment_jobs, project_aliases</text>
-  <text x="770" y="264" class="sans muted">Cosine (&lt;=&gt;), BM25 (&lt;@&gt;), pg_trgm (&lt;%)</text>
+  <text x="770" y="264" class="sans muted">Cosine (&lt;=&gt;), tsvector (@@), pg_trgm (&lt;%)</text>
 
   <!-- Card 3B: Local GPU llama-server -->
   <rect x="756" y="296" width="296" height="110" rx="10" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.6"/>

@@ -147,7 +147,7 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 	}
 
 	if form != FormVector && strings.TrimSpace(q.Text) != "" {
-		textHits, err := s.searchLexical(ctx, &q, poolLimit)
+		textHits, err := s.searchFTS(ctx, &q, poolLimit)
 		if err != nil {
 			return nil, err
 		}
