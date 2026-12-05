@@ -105,10 +105,7 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 		}
 		q.ExcludeNoteProject = resolved
 	}
-	form := q.Form
-	if form == "" {
-		form = FormHybrid
-	}
+	form := cmp.Or(q.Form, FormHybrid)
 	limit := q.Limit
 	if limit <= 0 {
 		limit = 10
@@ -170,7 +167,10 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 			docIDs = append(docIDs, c.hit.DocumentID)
 		}
 	}
-	superseded, _ := s.ListSupersededDocs(ctx, docIDs)
+	superseded, err := s.ListSupersededDocs(ctx, docIDs)
+	if err != nil {
+		return nil, err
+	}
 
 	now := time.Now().UTC()
 	stateFilter := strings.ToLower(strings.TrimSpace(q.State))
@@ -234,9 +234,12 @@ func (s *Store) applyGraphBoost(ctx context.Context, hits []SearchHit, docIDs []
 	if err != nil || len(edges) == 0 {
 		return nil
 	}
-	seedKeys := make(map[string]bool, min(len(hits), graphBoostSeedWindow))
-	for i := range min(len(hits), graphBoostSeedWindow) {
+	seedKeys := make(map[string]bool, graphBoostSeedWindow)
+	for i := range hits {
 		seedKeys[searchHitRecordKey(&hits[i])] = true
+		if len(seedKeys) >= graphBoostSeedWindow {
+			break
+		}
 	}
 	boosted := false
 	for i := range hits {

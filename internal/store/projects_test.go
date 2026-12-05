@@ -470,7 +470,7 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 	now := time.Now().UTC()
 	if _, err := s.UpsertChatSession(ctx, store.IngestChatInput{
 		SourceAgent: "claude", ExternalID: "core-chat-1", Project: "core",
-		RepoFullName: "rapira-rs/rapira", Title: "Core chat", RawExcerpt: "Chat excerpt.",
+		RepoFullName: "rapira-rs/rapira", Title: "Core chat", TranscriptHash: "h1", RawExcerpt: "Chat excerpt.",
 		UpdatedAt: &now,
 	}); err != nil {
 		t.Fatalf("seed core chat: %v", err)

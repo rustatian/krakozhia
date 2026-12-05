@@ -1300,3 +1300,112 @@ func TestSaveDocumentExpectedRevision(t *testing.T) {
 		})
 	}
 }
+
+func TestStoreReviewRegressions(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	// 1. SaveDocument rejects blank content, '#' in name, and secret in Title.
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia", Name: "blank", DocType: "spec", Content: "   \n",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("blank content err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia", Name: "bad#name", DocType: "spec", Content: "# Bad\n\nBody.\n",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("hash in name err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia", Name: "sec-title", DocType: "spec",
+		Title:   "Leak " + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+		Content: "# Clean\n\nBody.\n",
+	}); func() bool { var fe *secrets.FindingsError; return !errors.As(err, &fe) }() {
+		t.Fatalf("secret in title err = %v, want FindingsError", err)
+	}
+
+	// 2. RecordBenchmark normalizes blank DocumentID to NULL and returns ErrNotFound for missing DocumentID.
+	bBlank, err := s.RecordBenchmark(ctx, store.RecordBenchmarkInput{
+		Project: "krakozhia", Suite: "s", Metric: "m", Value: 10, Unit: "ms",
+		DocumentID: new("   "),
+	})
+	if err != nil || bBlank.DocumentID != nil {
+		t.Fatalf("blank DocumentID = %+v, err=%v; want nil DocumentID", bBlank, err)
+	}
+	if _, err := s.RecordBenchmark(ctx, store.RecordBenchmarkInput{
+		Project: "krakozhia", Suite: "s", Metric: "m", Value: 10, Unit: "ms",
+		DocumentID: new("krakozhia/nonexistent"),
+	}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("missing DocumentID err = %v, want ErrNotFound", err)
+	}
+
+	// 3. UpsertNote with Embedding=nil and unchanged content preserves existing embedding.
+	vec := unitVec(1024, 3, 1.0)
+	if err := s.UpsertNote(ctx, store.UpsertNoteInput{
+		ID: "krakozhia/emb-note", Project: "krakozhia", NoteType: "reference",
+		Name: "Emb", Description: "d", Content: "Body", Embedding: vec,
+	}); err != nil {
+		t.Fatalf("UpsertNote initial: %v", err)
+	}
+	if err := s.UpsertNote(ctx, store.UpsertNoteInput{
+		ID: "krakozhia/emb-note", Project: "krakozhia", NoteType: "reference",
+		Name: "Emb", Description: "d", Content: "Body", Embedding: nil,
+	}); err != nil {
+		t.Fatalf("UpsertNote re-sync without embedding: %v", err)
+	}
+	vecHits, err := s.SearchKnowledge(ctx, store.SearchQuery{
+		Form: store.FormVector, QueryVector: vec, Kind: "note", Limit: 5,
+	})
+	if err != nil || len(vecHits) != 1 || vecHits[0].ID != "krakozhia/emb-note" {
+		t.Fatalf("vector search after nil-embedding re-upsert = %+v, err=%v", vecHits, err)
+	}
+
+	// 4. DeleteDocument, DeleteNotes, and DeleteLearning clean up record_links.
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia", Name: "doc-a", DocType: "spec", Content: "# A\n\nBody.\n",
+		Chunks: []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "A", Content: "Body."}}},
+	}); err != nil {
+		t.Fatalf("SaveDocument doc-a: %v", err)
+	}
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID: "learn-a", Category: "workflow", Title: "Learn A", Content: "Rule A",
+	}); err != nil {
+		t.Fatalf("SaveLearning learn-a: %v", err)
+	}
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "doc", SourceID: "krakozhia/doc-a",
+		TargetKind: "note", TargetID: "krakozhia/emb-note", Relation: "related_to",
+	}); err != nil {
+		t.Fatalf("AddRecordLink doc->note: %v", err)
+	}
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "learning", SourceID: "learn-a",
+		TargetKind: "doc", TargetID: "krakozhia/doc-a", Relation: "derived_from",
+	}); err != nil {
+		t.Fatalf("AddRecordLink learning->doc: %v", err)
+	}
+	if err := s.DeleteNotes(ctx, []string{"krakozhia/emb-note"}); err != nil {
+		t.Fatalf("DeleteNotes: %v", err)
+	}
+	if links, err := s.ListRecordLinks(ctx, "doc", "krakozhia/doc-a"); err != nil || len(links) != 1 {
+		t.Fatalf("links after DeleteNotes = %+v, err=%v (want only learning->doc)", links, err)
+	}
+	if err := s.DeleteLearning(ctx, "learn-a"); err != nil {
+		t.Fatalf("DeleteLearning: %v", err)
+	}
+	if links, err := s.ListRecordLinks(ctx, "doc", "krakozhia/doc-a"); err != nil || len(links) != 0 {
+		t.Fatalf("links after DeleteLearning = %+v, err=%v (want 0)", links, err)
+	}
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "doc", SourceID: "krakozhia/doc-a",
+		TargetKind: "doc", TargetID: "krakozhia/doc-other", Relation: "related_to",
+	}); err != nil {
+		t.Fatalf("AddRecordLink doc->other: %v", err)
+	}
+	if err := s.DeleteDocument(ctx, "krakozhia/doc-a"); err != nil {
+		t.Fatalf("DeleteDocument: %v", err)
+	}
+	if links, err := s.ListRecordLinks(ctx, "doc", "krakozhia/doc-other"); err != nil || len(links) != 0 {
+		t.Fatalf("links after DeleteDocument = %+v, err=%v (want 0)", links, err)
+	}
+}

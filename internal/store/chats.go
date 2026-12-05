@@ -181,7 +181,7 @@ func (s *Store) GetChatSession(ctx context.Context, id string) (ChatSession, err
 func (s *Store) MarkChatDistilled(ctx context.Context, id, documentID, distilledHash string) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE chat_sessions
-		SET document_id = $2,
+		SET document_id = CASE WHEN transcript_hash = $3 THEN $2 ELSE document_id END,
 		    distilled_hash = CASE WHEN transcript_hash = $3 THEN $3 ELSE distilled_hash END,
 		    raw_excerpt = CASE WHEN transcript_hash = $3 AND learnings_hash = $3 THEN '' ELSE raw_excerpt END
 		WHERE id = $1`, id, documentID, distilledHash)

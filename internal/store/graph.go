@@ -115,6 +115,18 @@ func ValidateRecordLink(link RecordLink) error {
 	return nil
 }
 
+// deleteRecordLinksTx deletes all incoming and outgoing record_links referencing kind and any of ids.
+func deleteRecordLinksTx(ctx context.Context, tx pgx.Tx, kind string, ids ...string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `
+		DELETE FROM record_links
+		WHERE (source_kind = $1 AND source_id = ANY($2::text[]))
+		   OR (target_kind = $1 AND target_id = ANY($2::text[]))`, kind, ids)
+	return err
+}
+
 // AddRecordLink validates and records a typed link between two knowledge records.
 func (s *Store) AddRecordLink(ctx context.Context, link RecordLink) error {
 	if err := ValidateRecordLink(link); err != nil {

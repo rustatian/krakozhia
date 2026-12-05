@@ -197,7 +197,6 @@ func TestMigrateNonSuperuserRole(t *testing.T) {
 	ctx := t.Context()
 	// Ensure vector and pg_trgm extensions exist in public just like a DBA-provisioned cluster.
 	admin := openTestStore(t)
-	_ = admin
 
 	var raw [6]byte
 	if _, err := rand.Read(raw[:]); err != nil {
