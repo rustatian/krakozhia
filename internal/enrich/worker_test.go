@@ -129,6 +129,7 @@ type mockInference struct {
 	verifyChatCalls  int
 	docMetaPrompt    string
 	docMetaReply     string
+	docMetaMaxTokens int
 	embedFn          func(text string) []float32
 }
 
@@ -149,7 +150,7 @@ func (m *mockInference) ChatJSON(ctx context.Context, sys, user string, maxToken
 	return m.Chat(ctx, sys, user, maxTokens)
 }
 
-func (m *mockInference) Chat(_ context.Context, sys, user string, _ int) (string, error) {
+func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int) (string, error) {
 	m.chatCalls++
 	if m.failChat {
 		return "", errors.New("gpu offline")
@@ -190,6 +191,7 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, _ int) (string
 	}
 	if strings.Contains(user, "Existing documents") {
 		m.docMetaPrompt = user
+		m.docMetaMaxTokens = maxTokens
 		if m.docMetaReply != "" {
 			return m.docMetaReply, nil
 		}
@@ -1737,6 +1739,9 @@ func TestEnrichDocUsesNearestNeighborPeersAndWritesRelatedLinks(t *testing.T) {
 		t.Fatalf("ProcessOnce enrich_doc = worked:%v err:%v", worked, err)
 	}
 
+	if inf.docMetaMaxTokens < 1024 {
+		t.Fatalf("docMeta maxTokens = %d, want >= 1024", inf.docMetaMaxTokens)
+	}
 	if !strings.Contains(inf.docMetaPrompt, "krakozhia/old-vector-spec") || !strings.Contains(inf.docMetaPrompt, "Original S3 Vectors storage architecture.") {
 		t.Fatalf("docMeta prompt missed nearest-neighbor old doc or its summary:\n%s", inf.docMetaPrompt)
 	}

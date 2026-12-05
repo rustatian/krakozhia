@@ -185,7 +185,7 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 		validIDs[p.ID] = true
 	}
 
-	rawMeta, err := w.inf.ChatJSON(ctx, docMetaSystemPrompt, buildDocMetaPrompt(doc, peers), 512)
+	rawMeta, err := w.inf.ChatJSON(ctx, docMetaSystemPrompt, buildDocMetaPrompt(doc, peers), 1024)
 	if err != nil {
 		return err
 	}
