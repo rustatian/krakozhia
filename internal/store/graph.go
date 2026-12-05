@@ -27,7 +27,7 @@ const (
 )
 
 var (
-	validRecordKinds = []string{"doc", "note", "github", "learning"}
+	validRecordKinds = []string{"doc", "note", "github", "learning", "resource"}
 	validLinkRels    = []string{
 		"supersedes",
 		"possible_supersedes",
@@ -289,7 +289,7 @@ func (s *Store) FindRelated(ctx context.Context, kind, id string, depth, limit i
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	id = strings.TrimSpace(id)
 	if !slices.Contains(validRecordKinds, kind) {
-		return RelatedResult{}, fmt.Errorf("%w: kind must be one of doc, note, github, or learning", ErrInvalidInput)
+		return RelatedResult{}, fmt.Errorf("%w: kind must be one of doc, note, github, learning, or resource", ErrInvalidInput)
 	}
 	if id == "" {
 		return RelatedResult{}, fmt.Errorf("%w: id is required", ErrInvalidInput)
@@ -410,6 +410,8 @@ func (s *Store) loadSeedVectorAndCheckExists(ctx context.Context, kind, id strin
 		return s.loadSingleVectorAndCheckExists(ctx, "github_items", id)
 	case "learning":
 		return s.loadSingleVectorAndCheckExists(ctx, "learnings", id)
+	case "resource":
+		return s.loadSingleVectorAndCheckExists(ctx, "resources", id)
 	default:
 		return nil, ErrInvalidInput
 	}
@@ -623,6 +625,14 @@ func (s *Store) findSemanticNeighbors(ctx context.Context, vec []float32, exclud
 			   AND NOT (('github:' || g.id) = ANY($2::text[]))
 			 ORDER BY (g.embedding <=> $1) ASC, g.id ASC
 			 LIMIT $3)
+			UNION ALL
+			(SELECT 'resource'::text AS kind, r.id, r.project, 'resource'::text AS item_type, ''::text AS item_state,
+			        r.title, r.url, (r.embedding <=> $1) AS distance
+			 FROM resources r
+			 WHERE r.embedding IS NOT NULL
+			   AND NOT (('resource:' || r.id) = ANY($2::text[]))
+			 ORDER BY (r.embedding <=> $1) ASC, r.id ASC
+			 LIMIT $3)
 		) AS neighbors
 		ORDER BY distance ASC, id ASC
 		LIMIT $3`, qv, excludeKeys, limit)
@@ -811,6 +821,25 @@ func (s *Store) loadRecordMetaBatch(ctx context.Context, kindIDs map[string][]st
 				return nil, err
 			}
 			meta["learning:"+id] = recordMeta{Project: proj, Type: typ, State: state, Title: title}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	if ids := kindIDs["resource"]; len(ids) > 0 {
+		rows, err := s.pool.Query(ctx, `SELECT id, project, title, url FROM resources WHERE id = ANY($1::text[])`, ids)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, proj, title, rawURL string
+			if err := rows.Scan(&id, &proj, &title, &rawURL); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			meta["resource:"+id] = recordMeta{Project: proj, Type: "resource", Title: title, URL: rawURL}
 		}
 		if err := rows.Err(); err != nil {
 			rows.Close()

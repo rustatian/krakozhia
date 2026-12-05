@@ -5,7 +5,7 @@
 
 Self-hosted knowledge base for coding agents, backed by PostgreSQL 19 (`pgvector`, `pg_textsearch` BM25, `pg_trgm`) and local GPU inference (`llama-server`).
 
-`krakozhia` stores versioned Markdown specs and decisions, distilled multi-agent chats, memory notes, GitHub roadmaps, benchmarks, and language-scoped engineering learnings.
+`krakozhia` stores versioned Markdown specs and decisions, distilled multi-agent chats, memory notes, GitHub roadmaps, benchmarks, language-scoped engineering learnings, and curated topic reading resources.
 
 ## Architecture
 
@@ -19,13 +19,13 @@ Okapi BM25 ("Best Matching 25") is a probabilistic lexical ranking function that
 - **Term Frequency Saturation (`k1 = 1.2`)**: The first occurrence of a query term contributes the largest score jump, while repeated occurrences taper off asymptotically toward `k1 + 1 = 2.2` so keyword stuffing cannot dominate ranking.
 - **Document Length Normalization (`b = 0.75`)**: Shorter, focused chunks score higher than long documents that contain the same term count surrounded by unrelated text.
 
-`krakozhia` uses the open-source `timescale/pg_textsearch` (`v1.6.0+`, PostgreSQL License) extension on PostgreSQL 19 (PostgreSQL 17 and 18 are also supported). When `shared_preload_libraries = 'pg_textsearch'` is configured, `Migrate()` creates five WAL-logged `USING bm25` indexes (`documents`, `chunks`, `notes`, `github_items`, `learnings`) with `text_config = 'english'`, `k1 = 1.2`, and `b = 0.75`. At query time, `SearchKnowledge` runs per-branch Block-Max WAND top-k index scans with `<@>` and `to_bm25query`, boosts chunks whose parent document title or summary matches (`+0.5x`), maps raw BM25 scores monotonically via `raw / (raw + 2.0)` into `[0, 1)` to stay calibrated with `RecallGate` (`0.75`), and runs `pg_trgm` (`<%`) on 3 to 80 character queries to catch typos and partial compound identifiers missed by English stemming. On PostgreSQL servers without `pg_textsearch`, `krakozhia` falls back automatically to weighted `tsvector` (`setweight` tiers A/B/C) plus `pg_trgm`.
+`krakozhia` uses the open-source `timescale/pg_textsearch` (`v1.6.0+`, PostgreSQL License) extension on PostgreSQL 19 (PostgreSQL 17 and 18 are also supported). When `shared_preload_libraries = 'pg_textsearch'` is configured, `Migrate()` creates six WAL-logged `USING bm25` indexes (`documents`, `chunks`, `notes`, `github_items`, `learnings`, `resources`) with `text_config = 'english'`, `k1 = 1.2`, and `b = 0.75`. At query time, `SearchKnowledge` runs per-branch Block-Max WAND top-k index scans with `<@>` and `to_bm25query`, boosts chunks whose parent document title or summary matches (`+0.5x`), maps raw BM25 scores monotonically via `raw / (raw + 2.0)` into `[0, 1)` to stay calibrated with `RecallGate` (`0.75`), and runs `pg_trgm` (`<%`) on 3 to 80 character queries to catch typos and partial compound identifiers missed by English stemming. On PostgreSQL servers without `pg_textsearch`, `krakozhia` falls back automatically to weighted `tsvector` (`setweight` tiers A/B/C) plus `pg_trgm`.
 
 ![Okapi BM25 lexical ranking in PostgreSQL 19](docs/diagrams/bm25-search.svg)
 
 ## How Multi-Hop Graph Traversal Works
 
-Knowledge records connect through typed edges in `record_links` (`supersedes`, `possible_supersedes`, `related_to`, `implements`, `evidenced_by`, `derived_from` across `doc`, `note`, `github`, and `learning`) plus structural foreign-key links (`benchmarks.document_id` and `github_items.parent_number`). Multi-hop traversal runs inside PostgreSQL using cycle-guarded `WITH RECURSIVE` queries that track visited `"kind:id"` keys in an array so cyclic graphs always terminate cleanly:
+Knowledge records connect through typed edges in `record_links` (`supersedes`, `possible_supersedes`, `related_to`, `implements`, `evidenced_by`, `derived_from` across `doc`, `note`, `github`, `learning`, and `resource`) plus structural foreign-key links (`benchmarks.document_id` and `github_items.parent_number`). Multi-hop traversal runs inside PostgreSQL using cycle-guarded `WITH RECURSIVE` queries that track visited `"kind:id"` keys in an array so cyclic graphs always terminate cleanly:
 
 - **Transitive Supersede Chains (up to 6 hops)**: `ListSupersededDocs` walks `supersedes` and `possible_supersedes` chains from older documents to the newest terminal active document (`spec-v1 -> spec-v2 -> spec-v3` marks `spec-v1` as superseded by `spec-v3`, not `spec-v2`).
 - **Bidirectional `find_related` (1 to 4 hops)**: Exposed on `GET /api/v1/related`, MCP `find_related`, and `krakozhia related <id>`, `FindRelated` walks both incoming and outgoing `record_links` edges (keeping shortest hop via `DISTINCT ON`), merges structural benchmark and GitHub parent/sub-issue links, and computes a unit-normalized centroid vector across a document's chunks to return top-k `pgvector` semantic nearest neighbors that are not already graph-linked.
@@ -66,7 +66,7 @@ Explore the retrieval pipeline step by step in [docs/notebooks/krakozhia_ai_memo
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
-| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings` | Same-origin (`POST`) | Classic Windows 95 styled HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks), live jobs, global instructions, and learnings (approve, reject, and assign project or programming languages) |
+| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings`, `/resources` | Same-origin (`POST`) | Classic Windows 95 styled HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks, resources), live jobs, global instructions, learnings (approve, reject, and assign project or programming languages), and curated reading resources |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 
 ## Quick Start
@@ -133,14 +133,15 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | Command | Purpose |
 | :--- | :--- |
 | `krakozhia serve` | Run the HTTP API, MCP server, web UI, GPU enrichment workers, and GitHub syncer |
-| `krakozhia search [--project P] [--kind note\|doc\|github\|learning] [--type T] [--tag G] [--state S] [-k N] [--rerank] <query>` | Run hybrid search and print matching pointers with snippets |
-| `krakozhia related [--kind doc\|note\|github\|learning] [--depth N] [-k N] <id>` | Show multi-hop graph links and semantic nearest neighbors for a record |
+| `krakozhia search [--project P] [--kind note\|doc\|github\|learning\|resource] [--type T] [--tag G] [--state S] [-k N] [--rerank] <query>` | Run hybrid search and print matching pointers with snippets |
+| `krakozhia related [--kind doc\|note\|github\|learning\|resource] [--depth N] [-k N] <id>` | Show multi-hop graph links and semantic nearest neighbors for a record |
 | `krakozhia save --name N --type <spec\|plan\|report\|guide\|decision> [--project P] [--expected-revision N] <file>` | Secret-scan and upload a Markdown document revision |
 | `krakozhia show [--revision N] [--note] <id>` | Print a document, section (`<id>#<index>`), or memory note |
 | `krakozhia list [--project P] [--type T] [-k N]` | List stored documents |
 | `krakozhia brief <project>` | Print the synthesized Markdown brief for a project |
 | `krakozhia instructions <push\|pull\|get> [options]` | Upload, pull to `~/.gemini/AGENTS.md`, or print versioned global instructions |
-| `krakozhia learnings <list\|save\|approve\|reject\|project\|languages\|hook\|delete> [options]` | List, save, approve, reject, assign project or languages, inject SessionStart/PreInvocation learnings, or delete collaboration learnings |
+| `krakozhia learnings <list\|save\|approve\|reject\|project\|languages\|hook\|delete> [options]` | List, save, approve, reject, assign project or languages, inject SessionStart/PreInvocation learnings and curated reading resources, or delete collaboration learnings |
+| `krakozhia resources <list\|get\|save\|delete> [options]` | List, show, save, or delete curated reading resources scoped by project, languages, and topics |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
 | `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--dry-run]` | Redact and ingest finished chat transcripts for async GPU distillation |

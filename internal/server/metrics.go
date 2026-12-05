@@ -111,6 +111,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintf(&b, "krakozhia_records_total{kind=\"benchmarks\"} %d\n", stats.Benchmarks)
 	fmt.Fprintf(&b, "krakozhia_records_total{kind=\"github_repos\"} %d\n", stats.GitHubRepos)
 	fmt.Fprintf(&b, "krakozhia_records_total{kind=\"github_items\"} %d\n", stats.GitHubItems)
+	fmt.Fprintf(&b, "krakozhia_records_total{kind=\"resources\"} %d\n", stats.Resources)
 
 	b.WriteString("# HELP krakozhia_enrichment_jobs Number of GPU enrichment jobs by status.\n")
 	b.WriteString("# TYPE krakozhia_enrichment_jobs gauge\n")

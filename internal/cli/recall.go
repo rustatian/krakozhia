@@ -228,6 +228,20 @@ func formatPointer(h store.SearchHit, projectsDir string) string {
 		return fmt.Sprintf("- %s (learning %s, scope %s, %s, updated %s): %s",
 			cleanText(h.Title), cleanText(h.ID), scope, cleanText(h.Type), date, summary)
 	}
+	if h.Kind == "resource" {
+		scope := cmp.Or(cleanText(h.Project), "general")
+		when := cleanText(truncateRunes(cmp.Or(h.Description, h.Snippet), maxDescRunes))
+		meta := "resource " + cleanText(h.ID) + ", scope " + scope
+		if hp := cleanText(h.HeadingPath); hp != "" {
+			meta += ", " + hp
+		}
+		if h.URL != "" {
+			return fmt.Sprintf("- %s (%s, updated %s): %s. URL: %s",
+				cleanText(h.Title), meta, date, when, cleanText(h.URL))
+		}
+		return fmt.Sprintf("- %s (%s, updated %s): %s",
+			cleanText(h.Title), meta, date, when)
+	}
 
 	desc := cleanText(truncateRunes(h.Description, maxDescRunes))
 	if desc == "" {

@@ -68,6 +68,11 @@ type Store interface {
 	UpdateLearningProject(ctx context.Context, id, project string) (store.Learning, error)
 	UpdateLearningLanguages(ctx context.Context, id string, languages []string) (store.Learning, error)
 	ListLearningLanguages(ctx context.Context) ([]string, error)
+	ListResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error)
+	SaveResource(ctx context.Context, in *store.SaveResourceInput) (store.Resource, error)
+	DeleteResource(ctx context.Context, id string) error
+	ListResourceLanguages(ctx context.Context) ([]string, error)
+	ListResourceTopics(ctx context.Context) ([]string, error)
 }
 
 // UI serves HTML pages, HTMX fragments, and learning review actions for the knowledge base.
@@ -127,6 +132,9 @@ func New(st Store) http.Handler {
 	mux.HandleFunc("POST /learnings/status", u.handleLearningStatus)
 	mux.HandleFunc("POST /learnings/project", u.handleLearningProject)
 	mux.HandleFunc("POST /learnings/languages", u.handleLearningLanguages)
+	mux.HandleFunc("GET /resources", u.handleResources)
+	mux.HandleFunc("POST /resources", u.handleResourceSave)
+	mux.HandleFunc("POST /resources/delete", u.handleResourceDelete)
 	return u
 }
 
@@ -231,7 +239,7 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	tab := cmp.Or(strings.TrimSpace(q.Get("tab")), "overview")
 	switch tab {
-	case "overview", "jobs", "documents", "notes", "github", "benchmarks":
+	case "overview", "jobs", "documents", "notes", "github", "benchmarks", "resources":
 	default:
 		tab = "overview"
 	}
@@ -294,6 +302,11 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	resources, err := u.store.ListResources(ctx, &store.ResourceFilter{Project: project, Limit: 100})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	repos, err := u.store.ListReposForProject(ctx, project)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -320,7 +333,7 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	totalJobs := jobCounts["running"] + jobCounts["pending"] + jobCounts["failed"] + jobCounts["done"]
-	if brief == nil && len(allDocs) == 0 && len(notes) == 0 && len(benches) == 0 && len(repos) == 0 && len(ghItems) == 0 && totalJobs == 0 {
+	if brief == nil && len(allDocs) == 0 && len(notes) == 0 && len(benches) == 0 && len(resources) == 0 && len(repos) == 0 && len(ghItems) == 0 && totalJobs == 0 {
 		http.NotFound(w, r)
 		return
 	}
@@ -343,6 +356,7 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 		"Notes":          notes,
 		"NoteCount":      len(notes),
 		"Benchmarks":     benches,
+		"Resources":      resources,
 		"GitHubRepos":    repos,
 		"GitHubItems":    ghItems,
 		"Jobs":           jobs,

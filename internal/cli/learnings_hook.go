@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/chats"
@@ -27,6 +28,7 @@ import (
 const (
 	sessionHookDeadline       = 3 * time.Second
 	sessionHookLearningsLimit = 500
+	sessionHookResourcesLimit = 30
 	maxLangWalkDepth          = 3
 	maxLangWalkEntries        = 1000
 	learningsCacheSubdir      = "learnings-cache"
@@ -313,8 +315,30 @@ func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), sessionHookDeadline)
 	defer cancel()
 
+	resOpts := ListResourcesOptions{
+		Project:         opts.Project,
+		IncludeGeneral:  opts.IncludeGeneral,
+		Languages:       opts.Languages,
+		IncludeAgnostic: opts.IncludeAgnostic,
+		Limit:           sessionHookResourcesLimit,
+	}
+
 	client := NewClient(cfg.URL, cfg.Token)
-	rows, err := client.ListLearnings(ctx, opts)
+	var (
+		rows      []store.Learning
+		resources []store.Resource
+		wg        sync.WaitGroup
+	)
+	wg.Go(func() {
+		rows, err = client.ListLearnings(ctx, opts)
+	})
+	wg.Go(func() {
+		// Curated resource injection is best-effort so older servers without /api/v1/resources still serve learnings.
+		if resRows, resErr := client.ListResources(ctx, &resOpts); resErr == nil {
+			resources = resRows
+		}
+	})
+	wg.Wait()
 	if err != nil {
 		if format == "text" {
 			return err
@@ -327,7 +351,7 @@ func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
 		return writeHookOutput(stdout, format, "")
 	}
 
-	body := formatSessionLearnings(project, languages, rows)
+	body := formatSessionLearnings(project, languages, rows, resources)
 	if stateErr == nil {
 		saveCachedLearnings(stateDir, project, languages, body)
 	}
@@ -403,8 +427,8 @@ func resolveHookProject(primaryDir, transcriptPath, homeDir string) string {
 	return ""
 }
 
-func formatSessionLearnings(project string, languages []string, rows []store.Learning) string {
-	if len(rows) == 0 {
+func formatSessionLearnings(project string, languages []string, rows []store.Learning, resources []store.Resource) string {
+	if len(rows) == 0 && len(resources) == 0 {
 		return ""
 	}
 	var langRows, projRows, genRows []store.Learning
@@ -449,7 +473,33 @@ func formatSessionLearnings(project string, languages []string, rows []store.Lea
 	writeSection("Language Engineering Learnings", langRows)
 	writeSection("Project Learnings", projRows)
 	writeSection("General Learnings", genRows)
+	writeSessionResources(&b, resources)
 	return b.String()
+}
+
+func writeSessionResources(b *strings.Builder, resources []store.Resource) {
+	if len(resources) == 0 {
+		return
+	}
+	b.WriteString("\n### Curated Reading Resources\n")
+	b.WriteString("Open and read a resource when working on its topic (or call `get_resources` / `search_knowledge` with `kind=\"resource\"` for full notes):\n")
+	for _, r := range resources {
+		var meta []string
+		if len(r.Languages) > 0 {
+			meta = append(meta, "langs="+strings.Join(r.Languages, ","))
+		}
+		if len(r.Topics) > 0 {
+			meta = append(meta, "topics="+strings.Join(r.Topics, ","))
+		}
+		if r.Project != "" {
+			meta = append(meta, "project="+r.Project)
+		}
+		if len(meta) == 0 {
+			meta = append(meta, "general")
+		}
+		fmt.Fprintf(b, "- [%s] `%s`: %s (%s) - %s\n",
+			strings.Join(meta, "; "), r.ID, strings.TrimSpace(r.Title), strings.TrimSpace(r.URL), strings.TrimSpace(r.WhenToRead))
+	}
 }
 
 func writeHookEmptyOrError(stdout io.Writer, format string, err error) error {

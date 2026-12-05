@@ -20,6 +20,7 @@ import (
 type fakeStore struct {
 	mu        sync.RWMutex
 	learnings []store.Learning
+	resources []store.Resource
 }
 
 func newFakeStore() *fakeStore {
@@ -61,6 +62,28 @@ func newFakeStore() *fakeStore {
 				UpdatedAt: time.Date(2026, 11, 27, 0, 0, 0, 0, time.UTC),
 			},
 		},
+		resources: []store.Resource{
+			{
+				ID:         "rust-perf-book-benchmarking",
+				Languages:  []string{"rust"},
+				Topics:     []string{"benchmarking", "performance"},
+				Title:      "The Rust Performance Book <script>res()</script>",
+				URL:        "https://nnethercote.github.io/perf-book/benchmarking.html",
+				WhenToRead: "Read before writing or interpreting Rust benchmarks.",
+				Notes:      "Check instruction counts.",
+				UpdatedAt:  time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC),
+			},
+			{
+				ID:         "alpha-guide",
+				Project:    "alpha",
+				Languages:  []string{"go"},
+				Topics:     []string{"sql"},
+				Title:      "Alpha SQL Guide",
+				URL:        "https://example.com/alpha-sql",
+				WhenToRead: "Read before modifying alpha queries.",
+				UpdatedAt:  time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC),
+			},
+		},
 	}
 }
 
@@ -82,6 +105,7 @@ func (*fakeStore) Stats(context.Context) (store.StoreStats, error) {
 		GitHubItems:        3,
 		Learnings:          1,
 		CandidateLearnings: 1,
+		Resources:          2,
 		JobsByStatus: map[string]int64{
 			"running": 1,
 			"pending": 1,
@@ -465,6 +489,154 @@ func (*fakeStore) ListReposForProject(_ context.Context, project string) ([]stor
 		Project:     "alpha",
 		Description: "Rust PHP server",
 	}}, nil
+}
+
+func (f *fakeStore) ListResources(_ context.Context, filter *store.ResourceFilter) ([]store.Resource, error) {
+	if filter == nil {
+		filter = &store.ResourceFilter{}
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+
+	terms := strings.Fields(strings.ToLower(filter.Query))
+	var out []store.Resource
+	for _, r := range f.resources {
+		switch {
+		case filter.GeneralOnly:
+			if r.Project != "" {
+				continue
+			}
+		case filter.Project != "":
+			if filter.IncludeGeneral {
+				if r.Project != "" && r.Project != filter.Project {
+					continue
+				}
+			} else if r.Project != filter.Project {
+				continue
+			}
+		}
+		switch {
+		case filter.LanguageAgnosticOnly:
+			if len(r.Languages) > 0 {
+				continue
+			}
+		case len(filter.Languages) > 0:
+			matched := slices.ContainsFunc(filter.Languages, func(want string) bool {
+				return slices.Contains(r.Languages, want)
+			})
+			if !matched && (!filter.IncludeLanguageAgnostic || len(r.Languages) > 0) {
+				continue
+			}
+		}
+		if len(filter.Topics) > 0 {
+			matched := slices.ContainsFunc(filter.Topics, func(want string) bool {
+				return slices.Contains(r.Topics, want)
+			})
+			if !matched {
+				continue
+			}
+		}
+		if len(terms) > 0 {
+			haystack := strings.ToLower(strings.Join([]string{
+				r.ID, r.Project, strings.Join(r.Languages, " "), strings.Join(r.Topics, " "),
+				r.Title, r.URL, r.WhenToRead, r.Notes,
+			}, " "))
+			allMatch := true
+			for _, term := range terms {
+				if !strings.Contains(haystack, term) {
+					allMatch = false
+					break
+				}
+			}
+			if !allMatch {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
+func (f *fakeStore) SaveResource(_ context.Context, in *store.SaveResourceInput) (store.Resource, error) {
+	if err := store.ValidateResourceInput(in); err != nil {
+		return store.Resource{}, err
+	}
+	proj, err := store.NormalizeLearningProject(in.Project)
+	if err != nil {
+		return store.Resource{}, err
+	}
+	langs, err := store.NormalizeLearningLanguages(in.Languages)
+	if err != nil {
+		return store.Resource{}, err
+	}
+	topics, err := store.NormalizeResourceTopics(in.Topics)
+	if err != nil {
+		return store.Resource{}, err
+	}
+	normURL, err := store.NormalizeResourceURL(in.URL)
+	if err != nil {
+		return store.Resource{}, err
+	}
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	item := store.Resource{
+		ID:          strings.TrimSpace(in.ID),
+		Project:     proj,
+		Languages:   langs,
+		Topics:      topics,
+		Title:       strings.TrimSpace(in.Title),
+		URL:         normURL,
+		WhenToRead:  strings.TrimSpace(in.WhenToRead),
+		Notes:       strings.TrimSpace(in.Notes),
+		SourceAgent: strings.TrimSpace(in.SourceAgent),
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.resources {
+		if f.resources[i].ID == item.ID {
+			f.resources[i] = item
+			return item, nil
+		}
+	}
+	f.resources = append([]store.Resource{item}, f.resources...)
+	return item, nil
+}
+
+func (f *fakeStore) DeleteResource(_ context.Context, id string) error {
+	id = strings.TrimSpace(id)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	idx := slices.IndexFunc(f.resources, func(r store.Resource) bool { return r.ID == id })
+	if idx < 0 {
+		return store.ErrNotFound
+	}
+	f.resources = slices.Delete(f.resources, idx, idx+1)
+	return nil
+}
+
+func (f *fakeStore) ListResourceLanguages(context.Context) ([]string, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	seen := map[string]struct{}{}
+	for _, r := range f.resources {
+		for _, lang := range r.Languages {
+			seen[lang] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(seen)), nil
+}
+
+func (f *fakeStore) ListResourceTopics(context.Context) ([]string, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	seen := map[string]struct{}{}
+	for _, r := range f.resources {
+		for _, topic := range r.Topics {
+			seen[topic] = struct{}{}
+		}
+	}
+	return slices.Sorted(maps.Keys(seen)), nil
 }
 
 func (*fakeStore) ListGitHubItems(_ context.Context, filter store.GitHubItemFilter) ([]store.GitHubItem, error) {

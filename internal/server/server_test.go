@@ -731,18 +731,21 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	slices.Sort(gotTools)
 	wantTools := []string{
 		"compare_benchmarks",
+		"delete_resource",
 		"find_related",
 		"get_document",
 		"get_global_instructions",
 		"get_learnings",
 		"get_note",
 		"get_project_brief",
+		"get_resources",
 		"list_documents",
 		"query_benchmarks",
 		"record_benchmark",
 		"save_document",
 		"save_learning",
 		"save_note",
+		"save_resource",
 		"search_knowledge",
 	}
 	if !slices.Equal(gotTools, wantTools) {

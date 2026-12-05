@@ -27,12 +27,12 @@ const (
 	maxHybridVectorDistance = 0.68
 )
 
-// SearchQuery configures hybrid retrieval across document chunks, memory notes, GitHub items, and learnings.
+// SearchQuery configures hybrid retrieval across document chunks, memory notes, GitHub items, learnings, and curated resources.
 type SearchQuery struct {
 	Form               string
 	Text               string
 	QueryVector        []float32
-	Kind               string // "", "doc", "note", "github", or "learning"
+	Kind               string // "", "doc", "note", "github", "learning", or "resource"
 	Project            string
 	ExcludeNoteProject string
 	Type               string
@@ -409,6 +409,20 @@ func (s *Store) searchVector(ctx context.Context, q *SearchQuery, limit int) ([]
 			   AND l.embedding IS NOT NULL
 			 ORDER BY (l.embedding <=> $1) ASC, l.id ASC
 			 LIMIT $8)
+			UNION ALL
+			(SELECT 'resource'::text AS kind, r.id, ''::text AS document_id, r.project, 'resource'::text AS item_type, ''::text AS item_state,
+			        r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))) AS heading_path,
+			        ''::text AS context_prefix, r.when_to_read AS description,
+			        CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END AS snippet,
+			        r.url, r.updated_at, (r.embedding <=> $1) AS distance
+			 FROM resources r
+			 WHERE ($2 = '' OR $2 = 'resource')
+			   AND ($3 = '' OR r.project = '' OR r.project = $3)
+			   AND ($5 = '' OR $5 = 'resource')
+			   AND ($6 = '' OR $6 = ANY(r.topics) OR $6 = ANY(r.languages))
+			   AND r.embedding IS NOT NULL
+			 ORDER BY (r.embedding <=> $1) ASC, r.id ASC
+			 LIMIT $8)
 		) AS candidates
 		ORDER BY distance ASC, id ASC
 		LIMIT $8`, vec, q.Kind, q.Project, q.ExcludeNoteProject, q.Type, q.Tag, state, limit)
@@ -570,6 +584,33 @@ func (s *Store) searchFTS(ctx context.Context, q *SearchQuery, limit int) ([]Sea
 					OR (queries.use_trgm AND ($1 <% (l.title || ' ' || l.content)))
 			   )
 			 ORDER BY score DESC, l.id ASC
+			 LIMIT $8)
+			UNION ALL
+			(SELECT 'resource'::text AS kind, r.id, ''::text AS document_id, r.project, 'resource'::text AS item_type, ''::text AS item_state,
+			        r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))) AS heading_path,
+			        ''::text AS context_prefix, r.when_to_read AS description,
+			        CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END AS snippet,
+			        r.url, r.updated_at,
+			        (
+						ts_rank_cd(r.tsv_en, queries.q_en, 1 | 32)
+						+ ts_rank_cd(r.tsv_simple, queries.q_simple, 1 | 32)
+						+ CASE WHEN queries.use_trgm AND ($1 <% (r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes))
+							   THEN 0.5 * word_similarity($1, r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes) + 0.25 * word_similarity($1, r.title || ' ' || r.topics_text)
+							   ELSE 0.0
+						  END
+					)::double precision AS score
+			 FROM resources r
+			 CROSS JOIN queries
+			 WHERE ($2 = '' OR $2 = 'resource')
+			   AND ($3 = '' OR r.project = '' OR r.project = $3)
+			   AND ($5 = '' OR $5 = 'resource')
+			   AND ($6 = '' OR $6 = ANY(r.topics) OR $6 = ANY(r.languages))
+			   AND (
+					r.tsv_en @@ queries.q_en
+					OR r.tsv_simple @@ queries.q_simple
+					OR (queries.use_trgm AND ($1 <% (r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes)))
+			   )
+			 ORDER BY score DESC, r.id ASC
 			 LIMIT $8)
 		) AS candidates
 		ORDER BY score DESC, id ASC
