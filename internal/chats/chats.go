@@ -98,10 +98,7 @@ func ResolveWorkspace(workspacePath, homeDir string) (project, repoFullName stri
 
 	// Walk up once to find a git repository root, stopping before homeDir and filesystem root.
 	cur := clean
-	for {
-		if cur == "/" || cur == "." || (cleanHome != "" && cur == cleanHome) {
-			break
-		}
+	for cur != "/" && cur != "." && (cleanHome == "" || cur != cleanHome) {
 		gitPath := filepath.Join(cur, ".git")
 		if info, err := os.Stat(gitPath); err == nil {
 			if !info.IsDir() {
@@ -149,12 +146,6 @@ func ResolveProject(workspacePath, homeDir string) string {
 	return project
 }
 
-// ResolveGitRemote returns the normalized GitHub "owner/repo" for the workspace's origin remote, or "".
-func ResolveGitRemote(workspacePath, homeDir string) string {
-	_, repo := ResolveWorkspace(workspacePath, homeDir)
-	return repo
-}
-
 func resolveGitWorktreeRoot(worktreeDir, gitFile string) string {
 	raw, err := os.ReadFile(gitFile)
 	if err != nil {
@@ -185,7 +176,7 @@ func readOriginURL(configPath string) string {
 		return ""
 	}
 	inOrigin := false
-	for _, line := range strings.Split(string(raw), "\n") {
+	for line := range strings.SplitSeq(string(raw), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
 			continue
@@ -212,26 +203,25 @@ func ParseGitHubRemoteURL(rawURL string) string {
 		return ""
 	}
 	var path string
-	switch {
-	case strings.HasPrefix(raw, "git@github.com:"):
-		path = strings.TrimPrefix(raw, "git@github.com:")
-	case strings.Contains(raw, "://"):
+	if after, ok := strings.CutPrefix(raw, "git@github.com:"); ok {
+		path = after
+	} else if strings.Contains(raw, "://") {
 		u, err := url.Parse(raw)
 		if err != nil || !strings.EqualFold(u.Hostname(), "github.com") {
 			return ""
 		}
 		path = u.Path
-	default:
+	} else {
 		return ""
 	}
 	path = strings.TrimPrefix(path, "/")
 	path = strings.TrimSuffix(path, "/")
 	path = strings.TrimSuffix(path, ".git")
-	parts := strings.Split(path, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	owner, repo, ok := strings.Cut(path, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") {
 		return ""
 	}
-	return parts[0] + "/" + parts[1]
+	return owner + "/" + repo
 }
 
 func sanitizeProjectName(name string) string {
@@ -295,6 +285,7 @@ func FormatTurns(turns []Turn, maxRunes int) (string, bool) {
 		if text == "" {
 			continue
 		}
+		text, _ = secrets.Redact(text)
 		text = truncateRunes(text, maxTurnRunes)
 		role := "Assistant"
 		if strings.EqualFold(t.Role, "user") {
@@ -317,15 +308,21 @@ func FormatTurns(turns []Turn, maxRunes int) (string, bool) {
 		b.WriteString(": ")
 		b.WriteString(t.Text)
 	}
+	const omissionMarker = "\n\n[... middle turns omitted ...]\n\n"
 	excerpt := b.String()
-	if utf8.RuneCountInString(excerpt) > maxRunes {
-		headLim := maxRunes * 2 / 5
-		tailLim := maxRunes - headLim
-		rs := []rune(excerpt)
-		excerpt = string(rs[:headLim]) + "\n\n[... middle turns omitted ...]\n\n" + string(rs[len(rs)-tailLim:])
+	rs := []rune(excerpt)
+	if len(rs) > maxRunes {
+		markerLen := utf8.RuneCountInString(omissionMarker)
+		if maxRunes <= markerLen {
+			excerpt = string(rs[:maxRunes])
+		} else {
+			budget := maxRunes - markerLen
+			headLim := budget * 2 / 5
+			tailLim := budget - headLim
+			excerpt = string(rs[:headLim]) + omissionMarker + string(rs[len(rs)-tailLim:])
+		}
 	}
-	redacted, _ := secrets.Redact(excerpt)
-	return strings.TrimSpace(redacted), true
+	return strings.TrimSpace(excerpt), true
 }
 
 func hashExcerpt(s string) string {
@@ -333,22 +330,24 @@ func hashExcerpt(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func truncateRunes(s string, max int) string {
-	if utf8.RuneCountInString(s) <= max {
+func truncateRunes(s string, limit int) string {
+	if utf8.RuneCountInString(s) <= limit {
 		return s
 	}
-	return string([]rune(s)[:max])
+	return string([]rune(s)[:limit])
 }
 
 func deriveTitle(explicit string, turns []Turn) string {
 	if t := strings.TrimSpace(explicit); t != "" {
-		return truncateRunes(strings.ReplaceAll(t, "\n", " "), 120)
+		redacted, _ := secrets.Redact(strings.ReplaceAll(t, "\n", " "))
+		return truncateRunes(redacted, 120)
 	}
 	for _, t := range turns {
 		if strings.EqualFold(t.Role, "user") {
 			if c := cleanTurnText(t.Text); c != "" {
 				firstLine, _, _ := strings.Cut(c, "\n")
-				return truncateRunes(strings.TrimSpace(firstLine), 100)
+				redacted, _ := secrets.Redact(strings.TrimSpace(firstLine))
+				return truncateRunes(redacted, 100)
 			}
 		}
 	}

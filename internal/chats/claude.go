@@ -92,9 +92,9 @@ func FirstClaudeCwd(path string) string {
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	r := bufio.NewReaderSize(f, 32*1024)
-	for i := 0; i < 64; i++ {
+	for range 64 {
 		line, err := r.ReadBytes('\n')
 		if len(line) > 0 {
 			var cl struct {
@@ -116,7 +116,7 @@ func parseClaudeFile(path string, mtime time.Time, homeDir string) (Session, boo
 	if err != nil {
 		return Session{}, false
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var (
 		sessionID string

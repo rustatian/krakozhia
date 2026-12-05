@@ -2,6 +2,7 @@ package secrets_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/rustatian/krakozhia/internal/secrets"
@@ -59,6 +60,16 @@ func TestScan(t *testing.T) {
 			text: "Authorization: Bearer abcdefghijklmnopqrstuvwxyz012345\n",
 			want: []secrets.Finding{{Line: 1, Rule: "bearer-token"}},
 		},
+		{
+			name: "base64 padded bearer token",
+			text: "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123==\n",
+			want: []secrets.Finding{{Line: 1, Rule: "bearer-token"}},
+		},
+		{
+			name: "sk key with underscore and hyphen",
+			text: "key=" + "sk-" + "live_1234567890-abcdefghij\n",
+			want: []secrets.Finding{{Line: 1, Rule: "api-key"}},
+		},
 	}
 
 	for _, tc := range cases {
@@ -96,6 +107,15 @@ func TestRedact(t *testing.T) {
 			},
 		},
 		{
+			name:      "redacts base64 padded bearer token and underscored sk key",
+			input:     "Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123==\nkey=" + "sk-" + "live_1234567890-abcdefghij\n",
+			wantCount: 2,
+			wantNotContain: []string{
+				"abcdefghijklmnopqrstuvwxyz0123==",
+				"live_1234567890-abcdefghij",
+			},
+		},
+		{
 			name:      "redacts full pem private key block",
 			input:     "before\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----\nafter\n",
 			wantCount: 1,
@@ -117,19 +137,10 @@ func TestRedact(t *testing.T) {
 				t.Fatalf("Scan after Redact found %#v in %q", findings, got)
 			}
 			for _, bad := range tc.wantNotContain {
-				if slices.Contains([]string{got}, bad) || len(bad) > 0 && containsString(got, bad) {
+				if bad != "" && strings.Contains(got, bad) {
 					t.Fatalf("redacted text still contains %q: %q", bad, got)
 				}
 			}
 		})
 	}
-}
-
-func containsString(s, sub string) bool {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return true
-		}
-	}
-	return false
 }

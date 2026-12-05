@@ -29,16 +29,10 @@ func (s Section) EmbedText() string {
 
 // Title returns the text of the first level-1 Markdown heading outside code fences.
 func Title(markdown string) string {
-	var inFence bool
-	var fenceChar byte
+	var fence fenceState
 	for raw := range strings.SplitSeq(markdown, "\n") {
 		line := strings.TrimRight(raw, "\r")
-		if toggled, ch := updateFence(line, inFence, fenceChar); toggled != inFence {
-			inFence = toggled
-			fenceChar = ch
-			continue
-		}
-		if inFence {
+		if fence.update(line) || fence.inFence() {
 			continue
 		}
 		if level, heading := parseHeading(line); level == 1 {
@@ -53,8 +47,7 @@ func Split(markdown, fallbackTitle string) []Section {
 	var (
 		sections   []Section
 		bodyLines  []string
-		inFence    bool
-		fenceChar  byte
+		fence      fenceState
 		h1         = strings.TrimSpace(fallbackTitle)
 		h2, h3, h4 string
 	)
@@ -77,13 +70,7 @@ func Split(markdown, fallbackTitle string) []Section {
 
 	for raw := range strings.SplitSeq(markdown, "\n") {
 		line := strings.TrimRight(raw, "\r")
-		if toggled, ch := updateFence(line, inFence, fenceChar); toggled != inFence {
-			inFence = toggled
-			fenceChar = ch
-			bodyLines = append(bodyLines, line)
-			continue
-		}
-		if inFence {
+		if fence.update(line) || fence.inFence() {
 			bodyLines = append(bodyLines, line)
 			continue
 		}
@@ -112,25 +99,48 @@ func Split(markdown, fallbackTitle string) []Section {
 	return sections
 }
 
-func updateFence(line string, inFence bool, fenceChar byte) (bool, byte) {
+type fenceState struct {
+	char   byte
+	length int
+}
+
+func (f fenceState) inFence() bool {
+	return f.length > 0
+}
+
+// update tracks CommonMark fenced code blocks (https://spec.commonmark.org/0.31.2/#fenced-code-blocks)
+// and reports whether line opened or closed a fence.
+func (f *fenceState) update(line string) bool {
 	trimmed := strings.TrimSpace(line)
 	if len(trimmed) < 3 {
-		return inFence, fenceChar
+		return false
 	}
 	ch := trimmed[0]
 	if ch != '`' && ch != '~' {
-		return inFence, fenceChar
+		return false
 	}
-	if trimmed[1] != ch || trimmed[2] != ch {
-		return inFence, fenceChar
+	count := 0
+	for count < len(trimmed) && trimmed[count] == ch {
+		count++
 	}
-	if !inFence {
-		return true, ch
+	if count < 3 {
+		return false
 	}
-	if ch == fenceChar {
-		return false, 0
+	rest := trimmed[count:]
+	if !f.inFence() {
+		if ch == '`' && strings.ContainsRune(rest, '`') {
+			return false
+		}
+		f.char = ch
+		f.length = count
+		return true
 	}
-	return inFence, fenceChar
+	if ch == f.char && count >= f.length && rest == "" {
+		f.char = 0
+		f.length = 0
+		return true
+	}
+	return false
 }
 
 func parseHeading(line string) (int, string) {

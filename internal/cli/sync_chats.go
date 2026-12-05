@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -33,6 +35,12 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 	dryRun := fs.Bool("dry-run", false, "list sessions that would be ingested without uploading")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: krakozhia sync-chats [--since D] [--all] [--agent A] [--limit N] [--dry-run]")
+	}
+	if *limit < 0 {
+		return fmt.Errorf("invalid --limit %d: must be non-negative", *limit)
 	}
 
 	opts := chats.ScanOptions{
@@ -68,7 +76,7 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 		}
 		list, err := fn()
 		if err != nil {
-			fmt.Fprintf(stderr, "scan %s: %v\n", name, err)
+			_, _ = fmt.Fprintf(stderr, "scan %s: %v\n", name, err)
 			return
 		}
 		discovered = append(discovered, list...)
@@ -89,13 +97,7 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 
 	// Process newest conversations first so recent context lands fastest when backfilling.
 	slices.SortFunc(discovered, func(a, b chats.Session) int {
-		if a.UpdatedAt.After(b.UpdatedAt) {
-			return -1
-		}
-		if a.UpdatedAt.Before(b.UpdatedAt) {
-			return 1
-		}
-		return strings.Compare(a.ID, b.ID)
+		return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), strings.Compare(a.ID, b.ID))
 	})
 
 	if *dryRun {
@@ -104,10 +106,12 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 			count = *limit
 		}
 		for _, s := range discovered[:count] {
-			fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", s.ID, s.Project, s.UpdatedAt.UTC().Format(time.DateOnly), s.Title)
+			if _, err := fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", s.ID, s.Project, s.UpdatedAt.UTC().Format(time.DateOnly), s.Title); err != nil {
+				return err
+			}
 		}
-		fmt.Fprintf(stdout, "sync-chats dry-run: %d sessions matched\n", count)
-		return nil
+		_, err = fmt.Fprintf(stdout, "sync-chats dry-run: %d sessions matched\n", count)
+		return err
 	}
 
 	cfg, err := LoadConfig()
@@ -141,8 +145,6 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 		if *limit > 0 && len(pending) >= *limit {
 			continue
 		}
-		started := s.StartedAt
-		updated := s.UpdatedAt
 		pending = append(pending, store.IngestChatInput{
 			ID:             s.ID,
 			SourceAgent:    s.SourceAgent,
@@ -153,19 +155,23 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 			Title:          s.Title,
 			TranscriptHash: s.TranscriptHash,
 			RawExcerpt:     s.RawExcerpt,
-			StartedAt:      &started,
-			UpdatedAt:      &updated,
+			StartedAt:      new(s.StartedAt),
+			UpdatedAt:      new(s.UpdatedAt),
 		})
 	}
 
 	if len(pending) == 0 {
 		if len(projectRepos) > 0 {
-			if _, err := client.IngestChats(ctx, server.IngestChatsRequest{ProjectRepos: projectRepos}); err != nil {
+			res, err := client.IngestChats(ctx, server.IngestChatsRequest{ProjectRepos: projectRepos})
+			if err != nil {
 				return err
 			}
+			for _, e := range res.Errors {
+				_, _ = fmt.Fprintln(stderr, "sync-chats error:", e)
+			}
 		}
-		fmt.Fprintf(stdout, "sync-chats: up to date (%d sessions scanned)\n", len(discovered))
-		return nil
+		_, err = fmt.Fprintf(stdout, "sync-chats: up to date (%d sessions scanned)\n", len(discovered))
+		return err
 	}
 
 	totalQueued := 0
@@ -187,12 +193,12 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 		totalUnchanged += res.Unchanged
 		for _, e := range res.Errors {
 			totalErrors++
-			fmt.Fprintln(stderr, "sync-chats error:", e)
+			_, _ = fmt.Fprintln(stderr, "sync-chats error:", e)
 		}
 	}
-	fmt.Fprintf(stdout, "sync-chats: queued=%d unchanged=%d errors=%d scanned=%d\n",
+	_, err = fmt.Fprintf(stdout, "sync-chats: queued=%d unchanged=%d errors=%d scanned=%d\n",
 		totalQueued, totalUnchanged, totalErrors, len(discovered))
-	return nil
+	return err
 }
 
 func parseDurationWithDays(raw string) (time.Duration, error) {
@@ -204,5 +210,12 @@ func parseDurationWithDays(raw string) (time.Duration, error) {
 		}
 		return time.Duration(days) * 24 * time.Hour, nil
 	}
-	return time.ParseDuration(s)
+	dur, err := time.ParseDuration(s)
+	if err != nil {
+		return 0, err
+	}
+	if dur <= 0 {
+		return 0, fmt.Errorf("duration must be positive: %q", raw)
+	}
+	return dur, nil
 }

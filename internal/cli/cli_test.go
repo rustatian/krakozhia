@@ -45,6 +45,7 @@ type fakeServerState struct {
 	projectUpdates    []server.UpdateLearningProjectRequest
 	languageUpdates   []server.UpdateLearningLanguagesRequest
 	deletedLearnings  []string
+	syncNotesErrs     []string
 	lastLearningQuery string
 }
 
@@ -77,9 +78,14 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 				return
 			}
 			st.syncedBatches = append(st.syncedBatches, req)
+			deleted := len(req.DeleteIDs)
+			if len(st.syncNotesErrs) > 0 {
+				deleted = 0
+			}
 			_ = json.NewEncoder(w).Encode(server.SyncNotesResponse{
 				Written: len(req.Notes),
-				Deleted: len(req.DeleteIDs),
+				Deleted: deleted,
+				Errors:  st.syncNotesErrs,
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/chats/hashes":
 			_ = json.NewEncoder(w).Encode(map[string]any{"hashes": st.chatHashes})
@@ -1197,6 +1203,84 @@ func TestCLIProjectCommands(t *testing.T) {
 			out.Reset()
 			if err := cli.Run(tc.args, nil, &out, &errBuf); err == nil {
 				t.Fatalf("cli.Run(%v) returned nil, want usage error", tc.args)
+			}
+		})
+	}
+}
+
+func TestCLIReviewRegressions(t *testing.T) {
+	st := &fakeServerState{
+		hashes:        map[string]string{"-proj/gone": "old-hash"},
+		syncNotesErrs: []string{"delete: db unavailable"},
+		searchResponse: server.SearchResponse{
+			Hits: []store.SearchHit{
+				{
+					Kind:      "note",
+					ID:        "-other/n1",
+					Project:   "-other",
+					Type:      "reference",
+					Title:     "Note 1",
+					Distance:  new(0.20),
+					UpdatedAt: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+				},
+			},
+		},
+	}
+	srv := newTestAPIServer(t, "secret-tok", st)
+	defer srv.Close()
+	_, stateDir, _ := setupTestEnv(t, srv.URL, "secret-tok")
+
+	// 1. Failed delete in sync retains deleted ID in manifest.json and counts in skipped.
+	manifestPath := filepath.Join(stateDir, "manifest.json")
+	if err := os.WriteFile(manifestPath, []byte(`{"hashes":{"-proj/gone":"old-hash"}}`), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"sync"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if !strings.Contains(out.String(), "skipped=1") {
+		t.Fatalf("sync output = %q, want skipped=1", out.String())
+	}
+	rawManifest, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	if !strings.Contains(string(rawManifest), "-proj/gone") {
+		t.Fatalf("manifest dropped failed delete ID: %s", rawManifest)
+	}
+
+	// 2. Traversal session_id ".." in recall does not create a session file outside sessions/.
+	out.Reset()
+	errBuf.Reset()
+	recallIn := `{"session_id":"..","transcript_path":"/home/valery/.claude/projects/-curr/a.jsonl","prompt":"How does pgvector exact search behave under load?"}`
+	if err := cli.Run([]string{"recall"}, strings.NewReader(recallIn), &out, &errBuf); err != nil {
+		t.Fatalf("recall with dotdot session_id: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "sessions")); err == nil {
+		t.Fatalf("recall with traversal session_id unexpectedly created sessions directory")
+	}
+
+	// 3. Flag-only subcommands reject unexpected positional arguments and malformed numeric flags.
+	argCases := []struct {
+		name string
+		args []string
+	}{
+		{name: "sync rejects extra arg", args: []string{"sync", "extra"}},
+		{name: "sync-github rejects extra arg", args: []string{"sync-github", "extra"}},
+		{name: "list rejects extra arg", args: []string{"list", "extra"}},
+		{name: "bench query rejects extra arg", args: []string{"bench", "query", "extra"}},
+		{name: "bench record rejects garbage delta", args: []string{"bench", "record", "--project", "p", "--suite", "s", "--metric", "m", "--value", "1", "--unit", "ms", "--delta", "1.5abc"}},
+		{name: "sync-chats rejects extra arg", args: []string{"sync-chats", "extra"}},
+		{name: "sync-chats rejects negative limit", args: []string{"sync-chats", "--limit", "-1"}},
+		{name: "sync-chats rejects zero since duration", args: []string{"sync-chats", "--since", "0s"}},
+	}
+	for _, tc := range argCases {
+		t.Run(tc.name, func(t *testing.T) {
+			out.Reset()
+			errBuf.Reset()
+			if err := cli.Run(tc.args, nil, &out, &errBuf); err == nil {
+				t.Fatalf("cli.Run(%v) returned nil, want error", tc.args)
 			}
 		})
 	}

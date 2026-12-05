@@ -55,7 +55,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst a
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
@@ -154,16 +154,20 @@ func (c *Client) GetNote(ctx context.Context, id string) (store.Note, error) {
 	return out, err
 }
 
-// ListNoteHashes calls GET /api/v1/notes/hashes.
-func (c *Client) ListNoteHashes(ctx context.Context) (map[string]string, error) {
+func (c *Client) listHashes(ctx context.Context, path string) (map[string]string, error) {
 	var out struct {
 		Hashes map[string]string `json:"hashes"`
 	}
-	err := c.doJSON(ctx, http.MethodGet, "/api/v1/notes/hashes", nil, &out)
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	if out.Hashes == nil {
 		out.Hashes = map[string]string{}
 	}
 	return out.Hashes, err
+}
+
+// ListNoteHashes calls GET /api/v1/notes/hashes.
+func (c *Client) ListNoteHashes(ctx context.Context) (map[string]string, error) {
+	return c.listHashes(ctx, "/api/v1/notes/hashes")
 }
 
 // SyncNotes calls POST /api/v1/notes/sync.
@@ -175,14 +179,7 @@ func (c *Client) SyncNotes(ctx context.Context, req server.SyncNotesRequest) (se
 
 // ListChatHashes calls GET /api/v1/chats/hashes.
 func (c *Client) ListChatHashes(ctx context.Context) (map[string]string, error) {
-	var out struct {
-		Hashes map[string]string `json:"hashes"`
-	}
-	err := c.doJSON(ctx, http.MethodGet, "/api/v1/chats/hashes", nil, &out)
-	if out.Hashes == nil {
-		out.Hashes = map[string]string{}
-	}
-	return out.Hashes, err
+	return c.listHashes(ctx, "/api/v1/chats/hashes")
 }
 
 // IngestChats calls POST /api/v1/chats/ingest.

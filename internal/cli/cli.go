@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -46,7 +47,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "sync-chats":
 		return runSyncChats(args[1:], stdout, stderr)
 	case "sync-github":
-		return runSyncGitHub(stdout, stderr)
+		return runSyncGitHub(args[1:], stdout, stderr)
 	case "save":
 		return runSave(args[1:], stdout)
 	case "show":
@@ -115,13 +116,17 @@ func runSearch(args []string, stdout io.Writer) error {
 		return err
 	}
 	if len(resp.Hits) == 0 {
-		fmt.Fprintln(stdout, "No matching records.")
-		return nil
+		_, err = fmt.Fprintln(stdout, "No matching records.")
+		return err
 	}
 	for _, h := range resp.Hits {
-		fmt.Fprintln(stdout, formatPointer(h, projectsDir))
+		if _, err := fmt.Fprintln(stdout, formatPointer(h, projectsDir)); err != nil {
+			return err
+		}
 		if snip := cleanText(truncateRunes(h.Snippet, searchSnippetRune)); snip != "" {
-			fmt.Fprintf(stdout, "  %s\n", snip)
+			if _, err := fmt.Fprintf(stdout, "  %s\n", snip); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -149,27 +154,37 @@ func runRelated(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "Related to %s %s\n", res.Kind, res.ID)
+	if _, err := fmt.Fprintf(stdout, "Related to %s %s\n", res.Kind, res.ID); err != nil {
+		return err
+	}
 	if len(res.GraphLinks) == 0 && len(res.SemanticNeighbors) == 0 {
-		fmt.Fprintln(stdout, "No related records.")
-		return nil
+		_, err = fmt.Fprintln(stdout, "No related records.")
+		return err
 	}
 	if len(res.GraphLinks) > 0 {
-		fmt.Fprintln(stdout, "Graph links:")
+		if _, err := fmt.Fprintln(stdout, "Graph links:"); err != nil {
+			return err
+		}
 		for _, r := range res.GraphLinks {
 			title := cmp.Or(cleanText(r.Title), r.ID)
-			fmt.Fprintf(stdout, "- [hop %d %s %s] %s (%s %s)\n", r.Depth, r.Direction, r.Relation, title, r.Kind, r.ID)
+			if _, err := fmt.Fprintf(stdout, "- [hop %d %s %s] %s (%s %s)\n", r.Depth, r.Direction, r.Relation, title, r.Kind, r.ID); err != nil {
+				return err
+			}
 		}
 	}
 	if len(res.SemanticNeighbors) > 0 {
-		fmt.Fprintln(stdout, "Semantic neighbors:")
+		if _, err := fmt.Fprintln(stdout, "Semantic neighbors:"); err != nil {
+			return err
+		}
 		for _, r := range res.SemanticNeighbors {
 			title := cmp.Or(cleanText(r.Title), r.ID)
 			dist := ""
 			if r.Distance != nil {
 				dist = fmt.Sprintf(" dist=%.3f", *r.Distance)
 			}
-			fmt.Fprintf(stdout, "- [%s%s] %s (%s)\n", r.Kind, dist, title, r.ID)
+			if _, err := fmt.Fprintf(stdout, "- [%s%s] %s (%s)\n", r.Kind, dist, title, r.ID); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -180,6 +195,9 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(io.Discard)
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: krakozhia sync")
 	}
 
 	cfg, err := LoadConfig()
@@ -213,7 +231,7 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 		notes[i].Project = canonical
 	}
 	for _, w := range warnings {
-		fmt.Fprintln(stderr, "skip:", w)
+		_, _ = fmt.Fprintln(stderr, "skip:", w)
 	}
 
 	ctx := context.Background()
@@ -222,7 +240,8 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	prevManifest := loadManifest(filepath.Join(stateDir, "manifest.json"))
+	manifestPath := filepath.Join(stateDir, "manifest.json")
+	prevManifest := loadManifest(manifestPath)
 
 	localByID := make(map[string]note.Note, len(notes))
 	var toUpsert []server.SaveNoteRequest
@@ -231,7 +250,6 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 		if serverHashes[n.ID] == n.ContentHash {
 			continue
 		}
-		ts := n.UpdatedAt
 		toUpsert = append(toUpsert, server.SaveNoteRequest{
 			ID:          n.ID,
 			Project:     n.Project,
@@ -240,7 +258,7 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 			Description: n.Description,
 			Content:     n.Content,
 			SourceAgent: cmp.Or(cfg.SourceAgent, "claude"),
-			UpdatedAt:   &ts,
+			UpdatedAt:   new(n.UpdatedAt),
 		})
 	}
 
@@ -254,18 +272,42 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if len(toUpsert) == 0 && len(toDelete) == 0 {
-		fmt.Fprintf(stdout, "sync: up to date (%d notes)\n", len(notes))
-		return saveManifest(filepath.Join(stateDir, "manifest.json"), localByID, nil)
+		if err := saveManifest(manifestPath, localByID, nil, nil); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(stdout, "sync: up to date (%d notes)\n", len(notes))
+		return err
 	}
 
 	totalWritten := 0
 	totalDeleted := 0
 	failedIDs := map[string]bool{}
+	retainDeletes := map[string]string{}
+	deleteErrors := 0
+	recordSyncErrors := func(errs []string, sentDeletes []string) {
+		for _, e := range errs {
+			_, _ = fmt.Fprintln(stderr, "sync error:", e)
+			if strings.HasPrefix(e, "delete:") {
+				deleteErrors++
+				for _, id := range sentDeletes {
+					if h, ok := prevManifest.Hashes[id]; ok {
+						retainDeletes[id] = h
+					}
+				}
+				continue
+			}
+			if id, _, ok := strings.Cut(e, ":"); ok {
+				failedIDs[strings.TrimSpace(id)] = true
+			}
+		}
+	}
 	for i := 0; i < len(toUpsert); i += syncBatchSize {
 		end := min(i+syncBatchSize, len(toUpsert))
 		req := server.SyncNotesRequest{Notes: toUpsert[i:end]}
+		var sentDeletes []string
 		if end == len(toUpsert) && len(toDelete) > 0 {
 			req.DeleteIDs = toDelete
+			sentDeletes = toDelete
 			toDelete = nil
 		}
 		res, err := client.SyncNotes(ctx, req)
@@ -274,12 +316,7 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 		}
 		totalWritten += res.Written
 		totalDeleted += res.Deleted
-		for _, e := range res.Errors {
-			fmt.Fprintln(stderr, "sync error:", e)
-			if id, _, ok := strings.Cut(e, ":"); ok {
-				failedIDs[strings.TrimSpace(id)] = true
-			}
-		}
+		recordSyncErrors(res.Errors, sentDeletes)
 	}
 	if len(toDelete) > 0 {
 		res, err := client.SyncNotes(ctx, server.SyncNotesRequest{DeleteIDs: toDelete})
@@ -287,20 +324,21 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 			return err
 		}
 		totalDeleted += res.Deleted
-		for _, e := range res.Errors {
-			fmt.Fprintln(stderr, "sync error:", e)
-		}
+		recordSyncErrors(res.Errors, toDelete)
 	}
 
-	if err := saveManifest(filepath.Join(stateDir, "manifest.json"), localByID, failedIDs); err != nil {
+	if err := saveManifest(manifestPath, localByID, failedIDs, retainDeletes); err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "sync: written=%d deleted=%d skipped=%d total=%d\n",
-		totalWritten, totalDeleted, len(warnings)+len(failedIDs), len(notes))
-	return nil
+	_, err = fmt.Fprintf(stdout, "sync: written=%d deleted=%d skipped=%d total=%d\n",
+		totalWritten, totalDeleted, len(warnings)+len(failedIDs)+deleteErrors, len(notes))
+	return err
 }
 
-func runSyncGitHub(stdout, stderr io.Writer) error {
+func runSyncGitHub(args []string, stdout, stderr io.Writer) error {
+	if len(args) != 0 {
+		return errors.New("usage: krakozhia sync-github")
+	}
 	cfg, err := LoadConfig()
 	if err != nil {
 		return err
@@ -312,11 +350,11 @@ func runSyncGitHub(stdout, stderr io.Writer) error {
 		return err
 	}
 	for _, e := range sum.Errors {
-		fmt.Fprintln(stderr, "sync-github error:", e)
+		_, _ = fmt.Fprintln(stderr, "sync-github error:", e)
 	}
-	fmt.Fprintf(stdout, "sync-github: owners=%d repos=%d items=%d changed=%d errors=%d\n",
+	_, err = fmt.Fprintf(stdout, "sync-github: owners=%d repos=%d items=%d changed=%d errors=%d\n",
 		sum.Owners, sum.ReposScanned, sum.ItemsUpserted, sum.ItemsChanged, len(sum.Errors))
-	return nil
+	return err
 }
 
 func runSave(args []string, stdout io.Writer) error {
@@ -378,8 +416,8 @@ func runSave(args []string, stdout io.Writer) error {
 	if res.Unchanged {
 		verb = "unchanged"
 	}
-	fmt.Fprintf(stdout, "%s %s rev=%d sections=%d\n", verb, res.ID, res.Revision, res.ChunkCount)
-	return nil
+	_, err = fmt.Fprintf(stdout, "%s %s rev=%d sections=%d\n", verb, res.ID, res.Revision, res.ChunkCount)
+	return err
 }
 
 func runShow(args []string, stdout io.Writer) error {
@@ -404,9 +442,12 @@ func runShow(args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprint(stdout, n.Content)
+		if _, err := fmt.Fprint(stdout, n.Content); err != nil {
+			return err
+		}
 		if !strings.HasSuffix(n.Content, "\n") {
-			fmt.Fprintln(stdout)
+			_, err = fmt.Fprintln(stdout)
+			return err
 		}
 		return nil
 	}
@@ -416,15 +457,20 @@ func runShow(args []string, stdout io.Writer) error {
 	}
 	if res.Kind == "chunk" && res.Chunk != nil {
 		if res.Chunk.HeadingPath != "" {
-			fmt.Fprintf(stdout, "# %s\n\n", res.Chunk.HeadingPath)
+			if _, err := fmt.Fprintf(stdout, "# %s\n\n", res.Chunk.HeadingPath); err != nil {
+				return err
+			}
 		}
-		fmt.Fprintln(stdout, res.Chunk.Content)
-		return nil
+		_, err = fmt.Fprintln(stdout, res.Chunk.Content)
+		return err
 	}
 	if res.Document != nil {
-		fmt.Fprint(stdout, res.Document.ContentMD)
+		if _, err := fmt.Fprint(stdout, res.Document.ContentMD); err != nil {
+			return err
+		}
 		if !strings.HasSuffix(res.Document.ContentMD, "\n") {
-			fmt.Fprintln(stdout)
+			_, err = fmt.Fprintln(stdout)
+			return err
 		}
 	}
 	return nil
@@ -443,6 +489,9 @@ func runList(args []string, stdout io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: krakozhia list [--project P] [--type T] [-k N]")
+	}
 
 	client := NewClient(cfg.URL, cfg.Token)
 	docs, err := client.ListDocuments(context.Background(), *project, *docType, *limit)
@@ -450,8 +499,10 @@ func runList(args []string, stdout io.Writer) error {
 		return err
 	}
 	for _, d := range docs {
-		fmt.Fprintf(stdout, "%s\t%s\trev %d\t%s\t%s\n",
-			d.ID, d.DocType, d.CurrentRevision, d.UpdatedAt.UTC().Format(time.DateOnly), d.Title)
+		if _, err := fmt.Fprintf(stdout, "%s\t%s\trev %d\t%s\t%s\n",
+			d.ID, d.DocType, d.CurrentRevision, d.UpdatedAt.UTC().Format(time.DateOnly), d.Title); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -487,7 +538,7 @@ func runBench(args []string, stdout io.Writer) error {
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		if *project == "" || *suite == "" || *metric == "" || *unit == "" {
+		if fs.NArg() != 0 || *project == "" || *suite == "" || *metric == "" || *unit == "" {
 			return errors.New("usage: krakozhia bench record --project P --suite S --metric M --value V --unit U [options]")
 		}
 		in := store.RecordBenchmarkInput{
@@ -504,19 +555,17 @@ func runBench(args []string, stdout io.Writer) error {
 			SourceAgent: *agent,
 		}
 		if *baseline > 0 {
-			b := *baseline
-			in.BaselineID = &b
+			in.BaselineID = new(*baseline)
 		}
 		if *delta != "" {
-			var d float64
-			if _, err := fmt.Sscanf(*delta, "%f", &d); err != nil {
+			d, err := strconv.ParseFloat(strings.TrimSpace(*delta), 64)
+			if err != nil {
 				return fmt.Errorf("invalid --delta %q: %w", *delta, err)
 			}
-			in.DeltaPct = &d
+			in.DeltaPct = new(d)
 		}
 		if *docID != "" {
-			d := *docID
-			in.DocumentID = &d
+			in.DocumentID = new(*docID)
 		}
 		b, err := client.RecordBenchmark(context.Background(), in)
 		if err != nil {
@@ -526,9 +575,9 @@ func runBench(args []string, stdout io.Writer) error {
 		if b.DeltaPct != nil {
 			deltaStr = fmt.Sprintf("%+.2f%%", *b.DeltaPct)
 		}
-		fmt.Fprintf(stdout, "id=%d project=%s suite=%s metric=%s value=%g %s delta=%s status=%s\n",
+		_, err = fmt.Fprintf(stdout, "id=%d project=%s suite=%s metric=%s value=%g %s delta=%s status=%s\n",
 			b.ID, b.Project, b.Suite, b.Metric, b.Value, b.Unit, deltaStr, b.Status)
-		return nil
+		return err
 
 	case "query":
 		fs := flag.NewFlagSet("bench query", flag.ContinueOnError)
@@ -544,6 +593,9 @@ func runBench(args []string, stdout io.Writer) error {
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
+		if fs.NArg() != 0 {
+			return errors.New("usage: krakozhia bench query [--project P] [--suite S] [--metric M] [--branch B] [--commit C] [--status S] [--latest] [-k N]")
+		}
 		rows, err := client.QueryBenchmarks(context.Background(), store.BenchmarkFilter{
 			Project:    *project,
 			Suite:      *suite,
@@ -557,8 +609,7 @@ func runBench(args []string, stdout io.Writer) error {
 		if err != nil {
 			return err
 		}
-		printBenchRows(stdout, rows)
-		return nil
+		return printBenchRows(stdout, rows)
 
 	case "compare":
 		fs := flag.NewFlagSet("bench compare", flag.ContinueOnError)
@@ -570,31 +621,33 @@ func runBench(args []string, stdout io.Writer) error {
 		if err := fs.Parse(args[1:]); err != nil {
 			return err
 		}
-		if *project == "" || *suite == "" || *metric == "" {
+		if fs.NArg() != 0 || *project == "" || *suite == "" || *metric == "" {
 			return errors.New("usage: krakozhia bench compare --project P --suite S --metric M [-k N]")
 		}
 		rows, err := client.CompareBenchmarks(context.Background(), *project, *suite, *metric, *limit)
 		if err != nil {
 			return err
 		}
-		printBenchRows(stdout, rows)
-		return nil
+		return printBenchRows(stdout, rows)
 
 	default:
 		return fmt.Errorf("unknown bench subcommand %q", args[0])
 	}
 }
 
-func printBenchRows(stdout io.Writer, rows []store.Benchmark) {
+func printBenchRows(stdout io.Writer, rows []store.Benchmark) error {
 	for _, b := range rows {
 		deltaStr := "-"
 		if b.DeltaPct != nil {
 			deltaStr = fmt.Sprintf("%+.2f%%", *b.DeltaPct)
 		}
-		fmt.Fprintf(stdout, "#%d\t%s\t%s\t%s\t%g %s\t%s\t%s\t%s\t%s\n",
+		if _, err := fmt.Fprintf(stdout, "#%d\t%s\t%s\t%s\t%g %s\t%s\t%s\t%s\t%s\n",
 			b.ID, b.Project, b.Suite, b.Metric, b.Value, b.Unit, deltaStr, b.Status,
-			b.RecordedAt.UTC().Format(time.DateOnly), b.Notes)
+			b.RecordedAt.UTC().Format(time.DateOnly), b.Notes); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
 func runBrief(args []string, stdout io.Writer) error {
@@ -610,9 +663,12 @@ func runBrief(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprint(stdout, b.BriefMD)
+	if _, err := fmt.Fprint(stdout, b.BriefMD); err != nil {
+		return err
+	}
 	if !strings.HasSuffix(b.BriefMD, "\n") {
-		fmt.Fprintln(stdout)
+		_, err = fmt.Fprintln(stdout)
+		return err
 	}
 	return nil
 }
@@ -1077,13 +1133,18 @@ func loadManifest(path string) localManifest {
 	return m
 }
 
-func saveManifest(path string, localByID map[string]note.Note, failedIDs map[string]bool) error {
-	m := localManifest{Hashes: make(map[string]string, len(localByID))}
+func saveManifest(path string, localByID map[string]note.Note, failedIDs map[string]bool, retainDeletes map[string]string) error {
+	m := localManifest{Hashes: make(map[string]string, len(localByID)+len(retainDeletes))}
 	for id, n := range localByID {
 		if failedIDs[id] {
 			continue
 		}
 		m.Hashes[id] = n.ContentHash
+	}
+	for id, h := range retainDeletes {
+		if _, exists := m.Hashes[id]; !exists {
+			m.Hashes[id] = h
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -1092,11 +1153,7 @@ func saveManifest(path string, localByID map[string]note.Note, failedIDs map[str
 	if err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, append(raw, '\n'), 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, path)
+	return writeFileAtomic(path, append(raw, '\n'), 0o600)
 }
 
 // Note IDs for directories like /home/user begin with '-' and would be misparsed as flags by flag.FlagSet.

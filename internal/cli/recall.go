@@ -41,10 +41,10 @@ type recallLogEntry struct {
 	Project    string            `json:"project"`
 	PromptLen  int               `json:"prompt_len"`
 	Skipped    string            `json:"skipped,omitempty"`
-	EmbedMs    float64           `json:"embed_ms,omitempty"`
-	QueryMs    float64           `json:"query_ms,omitempty"`
+	EmbedMs    float64           `json:"embed_ms,omitzero"`
+	QueryMs    float64           `json:"query_ms,omitzero"`
 	TotalMs    float64           `json:"total_ms"`
-	Degraded   bool              `json:"degraded,omitempty"`
+	Degraded   bool              `json:"degraded,omitzero"`
 	Candidates []recallCandidate `json:"candidates,omitempty"`
 	Sent       []string          `json:"sent,omitempty"`
 	Error      string            `json:"error,omitempty"`
@@ -99,7 +99,7 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 	}
 	defer func() {
 		entry.TotalMs = float64(time.Since(start).Microseconds()) / 1000.0
-		_ = appendRecallLog(stateDir, entry)
+		_ = appendRecallLog(stateDir, &entry)
 	}()
 
 	if trimmed == "" {
@@ -193,9 +193,13 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 	}
 	entry.Sent = newlySent
 
-	fmt.Fprintln(stdout, recallHeader)
+	if _, err := fmt.Fprintln(stdout, recallHeader); err != nil {
+		return err
+	}
 	for _, line := range lines {
-		fmt.Fprintln(stdout, line)
+		if _, err := fmt.Fprintln(stdout, line); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -279,17 +283,17 @@ func cleanText(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-func truncateRunes(s string, max int) string {
-	if max <= 0 {
+func truncateRunes(s string, limit int) string {
+	if limit <= 0 {
 		return ""
 	}
-	if utf8.RuneCountInString(s) <= max {
+	if utf8.RuneCountInString(s) <= limit {
 		return s
 	}
 	var b strings.Builder
 	count := 0
 	for _, r := range s {
-		if count == max {
+		if count == limit {
 			break
 		}
 		b.WriteRune(r)
@@ -305,7 +309,11 @@ func sanitizeSessionID(id string) string {
 			b.WriteRune(r)
 		}
 	}
-	return b.String()
+	out := b.String()
+	if out == "." || out == ".." {
+		return ""
+	}
+	return out
 }
 
 func loadSentSession(stateDir, sessionID string) (map[string]bool, string) {
@@ -319,7 +327,7 @@ func loadSentSession(stateDir, sessionID string) (map[string]bool, string) {
 	if err != nil {
 		return seen, sessFile
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		id := strings.TrimSpace(sc.Text())
@@ -341,7 +349,7 @@ func appendSentSession(path string, ids []string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	for _, id := range ids {
 		if _, err := fmt.Fprintln(f, id); err != nil {
 			return err
@@ -350,7 +358,7 @@ func appendSentSession(path string, ids []string) error {
 	return nil
 }
 
-func appendRecallLog(stateDir string, entry recallLogEntry) error {
+func appendRecallLog(stateDir string, entry *recallLogEntry) error {
 	path := filepath.Join(stateDir, "recall.jsonl")
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -359,7 +367,7 @@ func appendRecallLog(stateDir string, entry recallLogEntry) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	raw, err := json.Marshal(entry)
 	if err != nil {
 		return err

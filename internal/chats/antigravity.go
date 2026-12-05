@@ -42,7 +42,7 @@ func ScanAntigravity(agyDir, homeDir string, opts ScanOptions) ([]Session, error
 	if err != nil {
 		return nil, err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 
 	rows, err := db.Query(`
 		SELECT conversation_id, coalesce(title, ''), coalesce(workspace_uris, ''), coalesce(last_modified_time, '')
@@ -53,7 +53,7 @@ func ScanAntigravity(agyDir, homeDir string, opts ScanOptions) ([]Session, error
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 
 	var out []Session
 	for rows.Next() {
@@ -145,7 +145,7 @@ func parseAgyTranscript(path string) ([]Turn, time.Time, time.Time) {
 	if err != nil {
 		return nil, time.Time{}, time.Time{}
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var (
 		turns   []Turn
@@ -166,15 +166,13 @@ func parseAgyTranscript(path string) ([]Turn, time.Time, time.Time) {
 						updated = ts
 					}
 				}
-				content := strings.TrimSpace(entry.Content)
-				if content == "" {
-					continue
-				}
-				switch {
-				case entry.Type == "USER_INPUT" || entry.Source == "USER_EXPLICIT":
-					turns = append(turns, Turn{Role: "user", Text: content})
-				case entry.Type == "PLANNER_RESPONSE":
-					turns = append(turns, Turn{Role: "assistant", Text: content})
+				if content := strings.TrimSpace(entry.Content); content != "" {
+					switch {
+					case entry.Type == "USER_INPUT" || entry.Source == "USER_EXPLICIT":
+						turns = append(turns, Turn{Role: "user", Text: content})
+					case entry.Type == "PLANNER_RESPONSE":
+						turns = append(turns, Turn{Role: "assistant", Text: content})
+					}
 				}
 			}
 		}

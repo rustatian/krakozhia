@@ -133,8 +133,8 @@ func TestResolveGitRemote(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := chats.ResolveGitRemote(tc.ws, home); got != tc.want {
-				t.Fatalf("ResolveGitRemote(%q) = %q, want %q", tc.ws, got, tc.want)
+			if _, got := chats.ResolveWorkspace(tc.ws, home); got != tc.want {
+				t.Fatalf("ResolveWorkspace(%q) repo = %q, want %q", tc.ws, got, tc.want)
 			}
 		})
 	}
@@ -174,6 +174,24 @@ func TestFormatTurnsRedactsAndTrims(t *testing.T) {
 	// Short/empty sessions are rejected.
 	if _, ok := chats.FormatTurns([]chats.Turn{{Role: "user", Text: "hi"}}, 20000); ok {
 		t.Fatalf("expected short single-word chat to be skipped")
+	}
+
+	// Secret straddling middle-truncation boundary must be redacted before slicing,
+	// and the output including omission marker must stay within maxRunes.
+	pad := strings.Repeat("word ", 12)
+	straddleTurns := []chats.Turn{
+		{Role: "user", Text: pad + "token=" + secretTok + " " + pad},
+		{Role: "assistant", Text: "Confirmed " + pad + "end"},
+	}
+	truncated, ok := chats.FormatTurns(straddleTurns, 140)
+	if !ok {
+		t.Fatalf("FormatTurns truncated returned ok=false")
+	}
+	if len([]rune(truncated)) > 140 {
+		t.Fatalf("truncated rune length = %d, want <= 140", len([]rune(truncated)))
+	}
+	if strings.Contains(truncated, "ghp_") || strings.Contains(truncated, "ABCDEFG") || len(secrets.Scan(truncated)) != 0 {
+		t.Fatalf("secret leaked across truncation boundary: %q", truncated)
 	}
 }
 

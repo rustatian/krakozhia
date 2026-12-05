@@ -147,9 +147,9 @@ var extLanguages = map[string]string{
 func DetectWorkspaceLanguages(roots []string, homeDir string) []string {
 	cleanHome := resolveRealPath(homeDir)
 	seen := make(map[string]struct{})
-	visited := 0
 
 	for _, rawRoot := range roots {
+		visited := 0
 		cleanRoot := resolveRealPath(rawRoot)
 		if cleanRoot == "" || cleanRoot == "/" || (cleanHome != "" && cleanRoot == cleanHome) {
 			continue
@@ -249,7 +249,7 @@ func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 
 	var in sessionHookInput
-	if shouldReadHookStdin(stdin, *dirFlag, format) {
+	if shouldReadHookStdin(stdin) {
 		if raw, err := io.ReadAll(io.LimitReader(stdin, 1<<20)); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
 			_ = json.Unmarshal(raw, &in)
 		}
@@ -358,12 +358,9 @@ func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
 	return writeHookOutput(stdout, format, body)
 }
 
-func shouldReadHookStdin(stdin io.Reader, dirFlag, format string) bool {
+func shouldReadHookStdin(stdin io.Reader) bool {
 	if stdin == nil {
 		return false
-	}
-	if strings.TrimSpace(dirFlag) == "" || format == "auto" {
-		return true
 	}
 	if f, ok := stdin.(*os.File); ok {
 		if info, err := f.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
@@ -398,7 +395,7 @@ func resolveHookRoots(dirFlag string, in *sessionHookInput) ([]string, string) {
 	if len(roots) == 0 && in.TranscriptPath != "" {
 		add(chats.FirstClaudeCwd(in.TranscriptPath))
 	}
-	if len(roots) == 0 && in.TranscriptPath == "" {
+	if len(roots) == 0 && in.transcriptPath() == "" {
 		if cwd, err := os.Getwd(); err == nil && cwd != "" {
 			add(cwd)
 		}
