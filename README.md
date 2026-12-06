@@ -114,7 +114,8 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 }
 ```
 
-- **Claude Code ([hooks/hooks.json](hooks/hooks.json))**: Wire `SessionStart` (`krakozhia learnings hook --format claude`), `UserPromptSubmit` (`krakozhia recall`), and async `Stop` (`krakozhia sync`), along with the `memory-search` and `save-document` skills under `skills/`.
+- **Claude Code ([hooks/hooks.json](hooks/hooks.json))**: Wire `SessionStart` (`krakozhia learnings hook --format claude`), `UserPromptSubmit` (`krakozhia recall`), and async `Stop` (`krakozhia sync`), along with the `krakozhia` skill under `skills/krakozhia/`.
+- **Agent skill (`skills/krakozhia/SKILL.md`)**: Symlink `skills/krakozhia` into `~/.gemini/config/skills/krakozhia` so Antigravity main sessions and subagents discover all `krakozhia` MCP tools and CLI fallback commands.
 
 ## CLI Reference
 
