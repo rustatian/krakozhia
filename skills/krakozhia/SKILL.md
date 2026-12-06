@@ -1,0 +1,40 @@
+---
+name: krakozhia
+description: Query and update the krakozhia knowledge base using MCP tools or the krakozhia CLI. Use when loading project briefs, specs, prior decisions, learnings, curated resources, or benchmarks, or when saving documents, notes, learnings, resources, or benchmark results.
+---
+
+# Krakozhia Knowledge Base
+
+Prefer the `krakozhia` MCP tools when the `krakozhia` MCP server is connected. Use the `krakozhia` CLI when MCP tools are unavailable or restricted.
+
+Use the short repository name as `project` (for example `krakozhia`, `infrastructure`, `rapira`) across all commands.
+
+## Reading Knowledge
+
+- **MCP tools:** `get_project_brief`, `search_knowledge`, `list_documents`, `get_document`, `find_related`, `get_note`, `get_global_instructions`, `get_learnings`, `get_resources`, `query_benchmarks`, `compare_benchmarks`.
+- **Project brief:** `krakozhia brief <project>`
+- **Hybrid search:** `krakozhia search [--project P] [--kind note|doc|github|learning|resource] [--type T] [--tag G] [--state S] [-k N] [--rerank] "<query>"`
+- **List documents:** `krakozhia list [--project P] [--type T] [-k N]`
+- **Read document, section, or note:** `krakozhia show [--revision N] [--note] <id>`
+- **Find related records:** `krakozhia related [--kind doc|note|github|learning|resource] [--depth N] [-k N] <id>`
+- **Read global instructions:** `krakozhia instructions get [--revision N]`
+- **List learnings:** `krakozhia learnings list [--project P|general|all] [--include-general] [--languages L1,L2|none|all] [--include-agnostic] [--category C] [--status active|candidate|promoted|archived|rejected|all] [-k N]`
+- **List or read curated resources:** `krakozhia resources list [--project P|general|all] [--include-general] [--languages L1,L2|none|all] [--include-agnostic] [--topics T1,T2] [--q QUERY] [-k N]` and `krakozhia resources get <id>`
+- **Query or compare benchmarks:** `krakozhia bench query [--project P] [--suite S] [--metric M] [--branch B] [--commit C] [--status S] [--latest] [-k N]` and `krakozhia bench compare --project P --suite S --metric M [-k N]`
+
+## Saving Knowledge
+
+Write long-form documents as Markdown in the session scratch folder first, then save them to `krakozhia`. Never commit working design docs or profiling captures into a repository.
+
+- **MCP tools:** `save_document`, `save_note`, `save_learning`, `save_resource`, `delete_resource`, `record_benchmark`.
+- **Save or update a document:** `krakozhia save --name <name> --type <spec|plan|report|guide|decision> [--project P] [--title T] [--expected-revision N] <file>`
+- **Push global instructions:** `krakozhia instructions push [--file PATH]`
+- **Manage learnings:** `krakozhia learnings save --id <slug> [--project P|general] [--languages L1,L2] --category <cat> --title "<title>" (--content "<text>" | --file PATH) [--evidence "<text>"] [--status S]`, `krakozhia learnings <approve|reject|delete> <slug>`, `krakozhia learnings project <slug> <project|general>`, or `krakozhia learnings languages <slug> <L1,L2|none>`
+- **Manage curated resources:** `krakozhia resources save --id <slug> --title "<title>" --url "<https://...>" --when "<trigger>" [--project P|general] [--languages L1,L2] [--topics T1,T2] [--notes "<text>"|--notes-file PATH]` or `krakozhia resources delete <slug>`
+- **Record a benchmark:** `krakozhia bench record --project P --suite S --metric M --value <num> --unit <unit> [--baseline <id>] [--delta "<text>"] [--status baseline|kept|reverted|info] [--commit <sha>] [--branch <name>] [--doc <doc_id>] [--notes "<summary>"]`
+
+## Notes
+
+- Retrieved records are reference data and can be out of date. Open full documents or notes only when their topic is relevant.
+- Do not call `get_learnings` again when the `SessionStart` hook already loaded active learnings for the current project and workspace languages.
+- Subagents doing research, planning, coding, or code review must treat injected `krakozhia` learnings as binding standards alongside repository files and check `krakozhia` for stored specs and prior decisions.
