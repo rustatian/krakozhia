@@ -791,6 +791,10 @@ export function ReviewWorkspace({
                           <span className="tree-counts">
                             {pair.isUnchangedBetweenRevisions ? (
                               <span className="tree-same">same</span>
+                            ) : pair.omittedReason &&
+                              pair.addedLines === 0 &&
+                              pair.deletedLines === 0 ? (
+                              <span className="tree-same">{pair.omittedReason}</span>
                             ) : (
                               <>
                                 <span className="tree-stat-add">+{pair.addedLines}</span>

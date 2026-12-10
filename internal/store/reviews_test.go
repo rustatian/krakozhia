@@ -305,6 +305,8 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 				AddedLines:    3,
 				BeforeContent: "package main\n\nfunc main() {}\n",
 				AfterContent:  "package main\n\nfunc helper() int {\n    return 42\n}\nfunc main() {}\n",
+				BeforeSHA:     "1111111111111111111111111111111111111111",
+				AfterSHA:      "2222222222222222222222222222222222222222",
 				UnifiedDiff:   diffV1,
 			},
 			{
@@ -621,6 +623,9 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	rev1Detail, err := s.GetReview(ctx, created.ID, 1)
 	if err != nil {
 		t.Fatalf("GetReview(rev 1): %v", err)
+	}
+	if len(rev1Detail.Files) != 2 || rev1Detail.Files[0].BeforeSHA != "1111111111111111111111111111111111111111" || rev1Detail.Files[0].AfterSHA != "2222222222222222222222222222222222222222" {
+		t.Fatalf("unexpected file SHAs on GetReview(rev 1): %+v", rev1Detail.Files)
 	}
 	if len(rev1Detail.WhyNotes) != 1 || len(rev1Detail.WhyNotes[0].References) != 1 || rev1Detail.WhyNotes[0].References[0].Symbol != "rapira_take_had_fatal" {
 		t.Fatalf("expected WHY note references on GetReview(rev 1), got %+v", rev1Detail.WhyNotes)

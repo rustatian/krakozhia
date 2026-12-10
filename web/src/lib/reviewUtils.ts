@@ -1,3 +1,4 @@
+import { parseDiffFromFile, type FileContents } from "@pierre/diffs";
 import type {
   FileChangeType,
   ReviewCodeReference,
@@ -93,6 +94,38 @@ export function mapPierreSideToStore(
   return side === "deletions" ? "before" : "after";
 }
 
+function countInterRevisionLineDiff(
+  path: string,
+  oldPath: string | undefined,
+  changeType: FileChangeType,
+  beforeContent: string,
+  afterContent: string,
+): { added: number; deleted: number } {
+  if (beforeContent === afterContent) {
+    return { added: 0, deleted: 0 };
+  }
+  const oldFile: FileContents | null =
+    changeType === "added"
+      ? null
+      : { name: oldPath || path, contents: beforeContent };
+  const newFile: FileContents | null =
+    changeType === "deleted"
+      ? null
+      : { name: path, contents: afterContent };
+  try {
+    const meta = parseDiffFromFile(oldFile, newFile);
+    let added = 0;
+    let deleted = 0;
+    for (const hunk of meta.hunks) {
+      added += hunk.additionLines;
+      deleted += hunk.deletionLines;
+    }
+    return { added, deleted };
+  } catch {
+    return { added: 0, deleted: 0 };
+  }
+}
+
 export function pairInterRevisionFiles(
   baseFiles: ReviewFile[],
   headFiles: ReviewFile[],
@@ -113,23 +146,90 @@ export function pairInterRevisionFiles(
     }
     handled.add(hf.path);
     const bf = baseChanged.get(hf.path);
-    const beforeContent = bf ? (bf.change_type === "deleted" ? "" : bf.after_content) : hf.before_content;
+
+    if (bf) {
+      const bfDeleted = bf.change_type === "deleted";
+      const hfDeleted = hf.change_type === "deleted";
+      const beforeContent = bfDeleted ? "" : bf.after_content;
+      const afterContent = hfDeleted ? "" : hf.after_content;
+      const beforeSHA = bfDeleted ? "" : (bf.after_sha ?? "");
+      const afterSHA = hfDeleted ? "" : (hf.after_sha ?? "");
+      const omittedReason = hf.omitted_reason || bf.omitted_reason;
+
+      let changeType: FileChangeType = "modified";
+      if (bfDeleted && !hfDeleted) {
+        changeType = "added";
+      } else if (hfDeleted) {
+        changeType = "deleted";
+      }
+
+      let sameContent = false;
+      if (!omittedReason) {
+        sameContent = beforeContent === afterContent && bfDeleted === hfDeleted;
+      } else if (bfDeleted && hfDeleted) {
+        sameContent = true;
+      } else if (beforeSHA !== "" && afterSHA !== "") {
+        sameContent = beforeSHA === afterSHA && bfDeleted === hfDeleted;
+      } else {
+        sameContent =
+          (bf.omitted_reason ?? "") === (hf.omitted_reason ?? "") &&
+          bf.change_type === hf.change_type &&
+          bf.added_lines === hf.added_lines &&
+          bf.deleted_lines === hf.deleted_lines;
+      }
+
+      let counts = { added: 0, deleted: 0 };
+      if (!sameContent && !omittedReason) {
+        counts = countInterRevisionLineDiff(
+          hf.path,
+          undefined,
+          changeType,
+          beforeContent,
+          afterContent,
+        );
+      }
+
+      pairs.push({
+        path: hf.path,
+        oldPath: undefined,
+        changeType,
+        language: hf.language,
+        beforeContent,
+        afterContent,
+        addedLines: counts.added,
+        deletedLines: counts.deleted,
+        omittedReason,
+        headFile: hf,
+        isUnchangedBetweenRevisions: sameContent,
+      });
+      continue;
+    }
+
+    const beforeContent = hf.change_type === "added" ? "" : hf.before_content;
     const afterContent = hf.change_type === "deleted" ? "" : hf.after_content;
-    const omittedReason = hf.omitted_reason || bf?.omitted_reason;
-    const sameContent = !omittedReason && beforeContent === afterContent && (bf?.change_type === hf.change_type);
+    const omittedReason = hf.omitted_reason;
+    const counts = omittedReason
+      ? { added: hf.added_lines, deleted: hf.deleted_lines }
+      : countInterRevisionLineDiff(
+          hf.path,
+          hf.old_path,
+          hf.change_type,
+          beforeContent,
+          afterContent,
+        );
 
     pairs.push({
       path: hf.path,
       oldPath: hf.old_path,
-      changeType: bf ? hf.change_type : hf.change_type,
+      changeType: hf.change_type,
       language: hf.language,
       beforeContent,
       afterContent,
-      addedLines: hf.added_lines,
-      deletedLines: hf.deleted_lines,
+      addedLines: counts.added,
+      deletedLines: counts.deleted,
       omittedReason,
       headFile: hf,
-      isUnchangedBetweenRevisions: sameContent,
+      isUnchangedBetweenRevisions: false,
     });
   }
 
@@ -146,6 +246,15 @@ export function pairInterRevisionFiles(
     } else if (bf.change_type === "deleted") {
       revertType = "added";
     }
+    const counts = bf.omitted_reason
+      ? { added: bf.deleted_lines, deleted: bf.added_lines }
+      : countInterRevisionLineDiff(
+          bf.path,
+          bf.old_path,
+          revertType,
+          beforeContent,
+          afterContent,
+        );
     pairs.push({
       path: bf.path,
       oldPath: bf.old_path,
@@ -153,8 +262,8 @@ export function pairInterRevisionFiles(
       language: bf.language,
       beforeContent,
       afterContent,
-      addedLines: bf.deleted_lines,
-      deletedLines: bf.added_lines,
+      addedLines: counts.added,
+      deletedLines: counts.deleted,
       omittedReason: bf.omitted_reason,
       headFile: null,
       isUnchangedBetweenRevisions: false,

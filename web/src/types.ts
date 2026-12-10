@@ -105,6 +105,8 @@ export interface ReviewFile {
   deleted_lines: number;
   before_content: string;
   after_content: string;
+  before_sha?: string;
+  after_sha?: string;
   unified_diff: string;
   omitted_reason?: string;
   viewed: boolean;

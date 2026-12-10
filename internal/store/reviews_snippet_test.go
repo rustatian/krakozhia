@@ -92,3 +92,65 @@ func TestNormalizeReviewCodeReferences_UnescapeSingleLineSnippet(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateAndNormalizeReviewFiles_BlobSHAs(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		beforeSHA  string
+		afterSHA   string
+		wantBefore string
+		wantAfter  string
+		wantErr    bool
+	}{
+		{
+			name:       "trims_valid_shas",
+			beforeSHA:  "  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  ",
+			afterSHA:   "\tbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n",
+			wantBefore: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+			wantAfter:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		},
+		{
+			name:      "rejects_nul_byte_in_before_sha",
+			beforeSHA: "abc\x00def",
+			wantErr:   true,
+		},
+		{
+			name:     "rejects_nul_byte_in_after_sha",
+			afterSHA: "abc\x00def",
+			wantErr:  true,
+		},
+		{
+			name:     "rejects_oversized_sha",
+			afterSHA: strings.Repeat("a", 129),
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := validateAndNormalizeReviewFiles([]ReviewFileInput{
+				{
+					Path:       "Cargo.lock",
+					ChangeType: FileChangeModified,
+					BeforeSHA:  tc.beforeSHA,
+					AfterSHA:   tc.afterSHA,
+				},
+			})
+			if tc.wantErr {
+				if !errors.Is(err, ErrInvalidInput) {
+					t.Fatalf("expected ErrInvalidInput for %s, got %v", tc.name, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateAndNormalizeReviewFiles(%s): %v", tc.name, err)
+			}
+			if got[0].BeforeSHA != tc.wantBefore || got[0].AfterSHA != tc.wantAfter {
+				t.Fatalf("SHAs = (%q, %q), want (%q, %q)", got[0].BeforeSHA, got[0].AfterSHA, tc.wantBefore, tc.wantAfter)
+			}
+		})
+	}
+}
