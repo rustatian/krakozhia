@@ -221,6 +221,31 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 			SummaryMD:    "Adds health ping handler.",
 			Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
 			ReadingOrder: []string{"api.go"},
+			Diagram: &store.ReviewDiagram{
+				Title:     "Ping flow",
+				Direction: "lr",
+				Groups:    []store.ReviewDiagramGroup{{ID: "api", Title: "HTTP API", Tone: "blue"}},
+				Nodes: []store.ReviewDiagramNode{
+					{
+						ID:     "ping",
+						Group:  "api",
+						Label:  "Ping()",
+						Detail: "uses EngineSettings",
+						Role:   "entry",
+						References: []store.ReviewCodeReference{
+							{
+								FilePath:  "config/engine.go",
+								Symbol:    "EngineSettings",
+								StartLine: 10,
+								EndLine:   12,
+								Snippet:   "type EngineSettings struct {\n\tTimeoutSeconds int\n}",
+							},
+						},
+					},
+					{ID: "ok", Group: "api", Label: "200 OK"},
+				},
+				Edges: []store.ReviewDiagramEdge{{From: "ping", To: "ok", Style: "solid"}},
+			},
 			WhyNotes: []store.ReviewWhyNoteInput{
 				{
 					FilePath:  "api.go",
@@ -390,6 +415,9 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 	if getOut.URL != wantURL || len(getOut.Files) != 1 || len(getOut.Files[0].Hunks) != 1 || len(getOut.WhyNotes) != 1 || len(getOut.WhyNotes[0].References) != 1 || getOut.WhyNotes[0].References[0].Symbol != "EngineSettings" {
 		t.Fatalf("unexpected MCP get_review output: %+v", getOut)
 	}
+	if getOut.Revision.Diagram == nil || len(getOut.Revision.Diagram.Nodes) != 2 || len(getOut.Revision.Diagram.Nodes[0].References) != 1 || getOut.Revision.Diagram.Nodes[0].References[0].Symbol != "EngineSettings" {
+		t.Fatalf("expected structured diagram in MCP get_review output, got %+v", getOut.Revision.Diagram)
+	}
 	browserReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+created.ReviewID, nil)
 	if err != nil {
 		t.Fatalf("NewRequestWithContext browser review detail: %v", err)
@@ -408,6 +436,9 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 	}
 	if len(browserDetail.WhyNotes) != 1 || len(browserDetail.WhyNotes[0].References) != 1 || browserDetail.WhyNotes[0].References[0].FilePath != "config/engine.go" {
 		t.Fatalf("expected persisted WHY reference in browser detail, got %+v", browserDetail.WhyNotes)
+	}
+	if browserDetail.Revision.Diagram == nil || len(browserDetail.Revision.Diagram.Groups) != 1 || len(browserDetail.Revision.Diagram.Nodes) != 2 {
+		t.Fatalf("expected structured diagram in browser detail, got %+v", browserDetail.Revision.Diagram)
 	}
 }
 

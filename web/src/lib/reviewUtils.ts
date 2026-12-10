@@ -1139,6 +1139,7 @@ function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: numbe
 export interface ExtractInlineCodeRefsOptions {
   currentFilePath?: string;
   symbolIndex?: Map<string, SymbolDeclaration[]>;
+  maxAutoCrossFileRefs?: number;
 }
 
 function collectCandidateCodeTokens(prose: string): string[] {
@@ -1415,9 +1416,10 @@ export function extractInlineCodeRefs(
   }
 
   if (options?.symbolIndex && options.symbolIndex.size > 0) {
+    const maxAuto = options.maxAutoCrossFileRefs ?? MAX_AUTO_CROSS_FILE_REFS;
     let crossFileCount = 0;
     for (const token of collectCandidateCodeTokens(prose)) {
-      if (crossFileCount >= MAX_AUTO_CROSS_FILE_REFS) {
+      if (crossFileCount >= maxAuto) {
         break;
       }
       const decl = pickCrossFileDeclaration(

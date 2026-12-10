@@ -27,6 +27,32 @@ function renderPlainWithAutoCode(text: string, keyPrefix: string): ReactNode[] {
   );
 }
 
+export function InlineCodeText({ text, className }: { text: string; className?: string }) {
+  const nodes: ReactNode[] = [];
+  const backtickRe = /`([^`]+)`/g;
+  let lastIndex = 0;
+  let key = 0;
+
+  for (const match of text.matchAll(backtickRe)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      nodes.push(...renderPlainWithAutoCode(text.slice(lastIndex, idx), `p-${key++}`));
+    }
+    nodes.push(
+      <code key={`b-${key++}`} className="inline-code">
+        {match[1]}
+      </code>,
+    );
+    lastIndex = idx + match[0].length;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push(...renderPlainWithAutoCode(text.slice(lastIndex), `p-${key++}`));
+  }
+
+  return className ? <span className={className}>{nodes}</span> : <>{nodes}</>;
+}
+
 function renderInline(line: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(([^)]+)\))/g;
