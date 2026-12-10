@@ -33,26 +33,39 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 	agent := fs.String("agent", "", "limit to one client: claude, antigravity, codex, or opencode")
 	limit := fs.Int("limit", 0, "maximum new or changed chats to ingest (0 for unlimited)")
 	dryRun := fs.Bool("dry-run", false, "list sessions that would be ingested without uploading")
+	ids := map[string]struct{}{}
+	fs.Func("id", "sync only the specified session ID (repeatable; raw external ID or <agent>:<id>)", func(val string) error {
+		clean := strings.TrimSpace(val)
+		if clean == "" {
+			return errors.New("--id must not be empty")
+		}
+		ids[clean] = struct{}{}
+		return nil
+	})
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: krakozhia sync-chats [--since D] [--all] [--agent A] [--limit N] [--dry-run]")
+		return errors.New("usage: krakozhia sync-chats [--since D] [--all] [--agent A] [--id ID] [--limit N] [--dry-run]")
 	}
 	if *limit < 0 {
 		return fmt.Errorf("invalid --limit %d: must be non-negative", *limit)
 	}
 
 	opts := chats.ScanOptions{
-		MinIdle: defaultChatMinIdle,
-		Now:     time.Now().UTC(),
+		Now: time.Now().UTC(),
 	}
-	if !*all {
-		dur, err := parseDurationWithDays(*sinceRaw)
-		if err != nil {
-			return fmt.Errorf("invalid --since %q: %w", *sinceRaw, err)
+	if len(ids) > 0 {
+		opts.IDs = ids
+	} else {
+		opts.MinIdle = defaultChatMinIdle
+		if !*all {
+			dur, err := parseDurationWithDays(*sinceRaw)
+			if err != nil {
+				return fmt.Errorf("invalid --since %q: %w", *sinceRaw, err)
+			}
+			opts.Since = opts.Now.Add(-dur)
 		}
-		opts.Since = opts.Now.Add(-dur)
 	}
 
 	homeDir, err := os.UserHomeDir()

@@ -34,12 +34,14 @@ const (
 	learningsCacheSubdir      = "learnings-cache"
 	compactionCursorSubdir    = "compaction-cursors"
 	learningsInjectMarker     = "Active krakozhia learnings loaded"
+	trackChatsEnvVar          = "KRAKOZHIA_TRACK_CHATS"
 )
 
 type sessionHookInput struct {
-	HookEventName     string   `json:"hookEventName"`
-	ConversationID    string   `json:"conversationId"`
-	Cwd               string   `json:"cwd"`
+	HookEventName      string   `json:"hookEventName"`
+	ConversationID     string   `json:"conversationId"`
+	RootConversationID string   `json:"rootConversationId"`
+	Cwd                string   `json:"cwd"`
 	WorkspacePaths    []string `json:"workspacePaths"`
 	SessionID         string   `json:"session_id"`
 	TranscriptPath    string   `json:"transcript_path"`
@@ -254,6 +256,7 @@ func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
 			_ = json.Unmarshal(raw, &in)
 		}
 	}
+	recordTrackedChat(&in)
 
 	if format == "auto" {
 		if in.HookEventName != "" || len(in.WorkspacePaths) > 0 {
@@ -663,4 +666,21 @@ func writeStateFileAtomic(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	return writeFileAtomic(path, data, perm)
+}
+
+func recordTrackedChat(in *sessionHookInput) {
+	trackPath := strings.TrimSpace(os.Getenv(trackChatsEnvVar))
+	if trackPath == "" || in == nil {
+		return
+	}
+	chatID := cmp.Or(strings.TrimSpace(in.RootConversationID), strings.TrimSpace(in.ConversationID), strings.TrimSpace(in.SessionID))
+	if chatID == "" {
+		return
+	}
+	f, err := os.OpenFile(trackPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	_, _ = io.WriteString(f, chatID+"\n")
 }

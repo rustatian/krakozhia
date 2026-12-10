@@ -31,6 +31,11 @@ type ocPartData struct {
 
 // ScanOpenCode parses top-level OpenCode sessions from <opencodeDir>/opencode.db.
 func ScanOpenCode(opencodeDir, homeDir string, opts ScanOptions) ([]Session, error) {
+	targetIDs, filterIDs := opts.agentExternalIDs("opencode")
+	if filterIDs && len(targetIDs) == 0 {
+		return nil, nil
+	}
+
 	dbPath := filepath.Join(opencodeDir, "opencode.db")
 	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -43,7 +48,7 @@ func ScanOpenCode(opencodeDir, homeDir string, opts ScanOptions) ([]Session, err
 	}
 	defer func() { _ = db.Close() }()
 
-	candidates, err := loadOpenCodeCandidates(db, opts)
+	candidates, err := loadOpenCodeCandidates(db, opts, targetIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -85,11 +90,13 @@ type openCodeMetaRow struct {
 	updatedAt time.Time
 }
 
-func loadOpenCodeCandidates(db *sql.DB, opts ScanOptions) ([]openCodeMetaRow, error) {
-	rows, err := db.Query(`
+func loadOpenCodeCandidates(db *sql.DB, opts ScanOptions, targetIDs []string) ([]openCodeMetaRow, error) {
+	query := `
 		SELECT id, coalesce(directory, ''), coalesce(title, ''), coalesce(time_created, 0), coalesce(time_updated, 0)
 		FROM session_v2
-		WHERE coalesce(parent_id, '') = ''`)
+		WHERE coalesce(parent_id, '') = ''`
+	clause, args := sqlInClause("id", targetIDs)
+	rows, err := db.Query(query+clause, args...)
 	if err != nil {
 		return nil, err
 	}

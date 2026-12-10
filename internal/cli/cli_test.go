@@ -795,6 +795,79 @@ func TestSyncChatsCommand(t *testing.T) {
 	}
 }
 
+func TestSyncChatsByID(t *testing.T) {
+	tests := []struct {
+		name        string
+		args        []string
+		wantErrSub  string
+		wantChatIDs []string
+	}{
+		{
+			name:        "repeatable_id_bypasses_min_idle_and_since_window",
+			args:        []string{"sync-chats", "--agent", "claude", "--id", "chat-fresh", "--id", "chat-old"},
+			wantChatIDs: []string{"claude:chat-fresh", "claude:chat-old"},
+		},
+		{
+			name:       "rejects_empty_id",
+			args:       []string{"sync-chats", "--id", "   "},
+			wantErrSub: "--id",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &fakeServerState{
+				chatHashes: map[string]string{},
+			}
+			srv := newTestAPIServer(t, "secret-tok", st)
+			defer srv.Close()
+
+			_, _, projectsDir := setupTestEnv(t, srv.URL, "secret-tok")
+			fakeHome := t.TempDir()
+			t.Setenv("HOME", fakeHome)
+			t.Setenv("KRAKOZHIA_PROJECTS_DIR", projectsDir)
+			repo := filepath.Join(fakeHome, "projects", "krakozhia")
+			_ = os.MkdirAll(filepath.Join(repo, ".git"), 0o755)
+			projDir := filepath.Join(projectsDir, "-krakozhia")
+			_ = os.MkdirAll(projDir, 0o755)
+
+			writeSession := func(id string, age time.Duration) {
+				p := filepath.Join(projDir, id+".jsonl")
+				raw := `{"type":"user","sessionId":"` + id + `","cwd":"` + repo + `","timestamp":"2026-11-27T10:00:00Z","message":{"role":"user","content":"Implement targeted single-session chat upload for session ` + id + `."}}` + "\n" +
+					`{"type":"assistant","sessionId":"` + id + `","cwd":"` + repo + `","timestamp":"2026-11-27T10:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Synced targeted conversation snapshot directly without scanning unrelated chats."}]}}` + "\n"
+				_ = os.WriteFile(p, []byte(raw), 0o600)
+				ts := time.Now().Add(-age)
+				_ = os.Chtimes(p, ts, ts)
+			}
+			writeSession("chat-fresh", 0)
+			writeSession("chat-sibling", 0)
+			writeSession("chat-old", 60*24*time.Hour)
+
+			var out, errBuf bytes.Buffer
+			err := cli.Run(tc.args, nil, &out, &errBuf)
+			if tc.wantErrSub != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErrSub)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("sync-chats err = %v (stderr=%s)", err, errBuf.String())
+			}
+			var gotIDs []string
+			for _, batch := range st.ingestedChats {
+				for _, ch := range batch.Chats {
+					gotIDs = append(gotIDs, ch.ID)
+				}
+			}
+			slices.Sort(gotIDs)
+			if !slices.Equal(gotIDs, tc.wantChatIDs) {
+				t.Fatalf("ingested IDs = %v, want %v", gotIDs, tc.wantChatIDs)
+			}
+		})
+	}
+}
+
 func TestSyncGitHubCommand(t *testing.T) {
 	st := &fakeServerState{
 		ghSyncResp: githubsync.SyncSummary{

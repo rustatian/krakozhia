@@ -142,7 +142,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
 | `krakozhia review <push\|list\|watch\|delete> [options]` | Push pre-push code snapshots, list reviews, wait for live SSE review events, or delete a review |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
-| `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--dry-run]` | Redact and ingest finished chat transcripts for async GPU distillation |
+| `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--id ID] [--limit N] [--dry-run]` | Redact and ingest finished (or `--id` targeted) chat transcripts for async GPU distillation |
 | `krakozhia sync-github` | Trigger an immediate GitHub roadmap sync pass |
 | `krakozhia recall` | Claude Code `UserPromptSubmit` hook that prints up to 3 gated pointers |
 | `krakozhia eval [--rerank] [--kind note\|doc\|github\|""] <testset.jsonl>` | Measure recall@K, MRR, false-injection rate, and latency across search forms |

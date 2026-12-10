@@ -4,10 +4,12 @@ package chats
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -47,6 +49,7 @@ type ScanOptions struct {
 	Since   time.Time
 	MinIdle time.Duration
 	Now     time.Time
+	IDs     map[string]struct{}
 }
 
 func (o ScanOptions) now() time.Time {
@@ -64,6 +67,51 @@ func (o ScanOptions) inWindow(updated time.Time) bool {
 		return false
 	}
 	return true
+}
+
+func (o ScanOptions) matchID(agent, externalID string) bool {
+	if len(o.IDs) == 0 {
+		return true
+	}
+	if _, ok := o.IDs[externalID]; ok {
+		return true
+	}
+	_, ok := o.IDs[agent+":"+externalID]
+	return ok
+}
+
+func (o ScanOptions) agentExternalIDs(agent string) ([]string, bool) {
+	if len(o.IDs) == 0 {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(o.IDs))
+	for raw := range o.IDs {
+		if raw == "" {
+			continue
+		}
+		if prefix, ext, hasColon := strings.Cut(raw, ":"); hasColon {
+			if prefix == agent && ext != "" {
+				seen[ext] = struct{}{}
+			}
+			continue
+		}
+		seen[raw] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return nil, true
+	}
+	return slices.Sorted(maps.Keys(seen)), true
+}
+
+func sqlInClause(column string, ids []string) (string, []any) {
+	if len(ids) == 0 {
+		return "", nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return " AND " + column + " IN (" + strings.Repeat("?,", len(ids)-1) + "?)", args
 }
 
 func cleanWorkspacePath(workspacePath string) string {

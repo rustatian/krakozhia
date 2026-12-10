@@ -816,3 +816,100 @@ func mustJSONQuote(t *testing.T, s string) string {
 	}
 	return string(b)
 }
+
+func TestLearningsHookTracksChatID(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/learnings":
+			_, _ = w.Write([]byte(`{"learnings":[]}`))
+		case "/api/v1/resources":
+			_, _ = w.Write([]byte(`{"resources":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	cases := []struct {
+		name        string
+		format      string
+		stdin       string
+		unsetEnv    bool
+		wantTracked string
+	}{
+		{
+			name:        "session_start_prefers_root_conversation_id",
+			format:      "antigravity",
+			stdin:       `{"hookEventName":"SessionStart","conversationId":"sub-conv","rootConversationId":"root-conv"}`,
+			wantTracked: "root-conv\n",
+		},
+		{
+			name:        "pre_invocation_early_return_tracks_root_conversation_id",
+			format:      "antigravity",
+			stdin:       `{"hookEventName":"PreInvocation","conversationId":"subagent-123","rootConversationId":"root-conv"}`,
+			wantTracked: "root-conv\n",
+		},
+		{
+			name:        "fallback_to_conversation_id_without_root",
+			format:      "antigravity",
+			stdin:       `{"hookEventName":"SessionStart","conversationId":"conv-only"}`,
+			wantTracked: "conv-only\n",
+		},
+		{
+			name:        "fallback_to_claude_session_id",
+			format:      "claude",
+			stdin:       `{"session_id":"claude-sess-1"}`,
+			wantTracked: "claude-sess-1\n",
+		},
+		{
+			name:     "unset_track_env_does_not_write_file",
+			format:   "antigravity",
+			stdin:    `{"hookEventName":"SessionStart","rootConversationId":"root-conv"}`,
+			unsetEnv: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			stateDir := t.TempDir()
+			cfgPath := filepath.Join(home, ".config", "krakozhia", "config.json")
+			if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+				t.Fatalf("mkdir config: %v", err)
+			}
+			if err := os.WriteFile(cfgPath, []byte(`{"url":"`+ts.URL+`","token":"secret-token"}`), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			t.Setenv("HOME", home)
+			t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+			t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
+
+			trackPath := filepath.Join(t.TempDir(), "track.txt")
+			if tc.unsetEnv {
+				t.Setenv("KRAKOZHIA_TRACK_CHATS", "")
+			} else {
+				t.Setenv("KRAKOZHIA_TRACK_CHATS", trackPath)
+			}
+
+			var out, errBuf bytes.Buffer
+			if err := cli.Run([]string{"learnings", "hook", "--format", tc.format, "--dir", home}, strings.NewReader(tc.stdin), &out, &errBuf); err != nil {
+				t.Fatalf("learnings hook err = %v (stderr=%s)", err, errBuf.String())
+			}
+
+			got, readErr := os.ReadFile(trackPath)
+			if tc.unsetEnv {
+				if !os.IsNotExist(readErr) {
+					t.Fatalf("expected no track file when unset, got err=%v content=%q", readErr, got)
+				}
+				return
+			}
+			if readErr != nil {
+				t.Fatalf("read track file: %v", readErr)
+			}
+			if string(got) != tc.wantTracked {
+				t.Fatalf("track file = %q, want %q", string(got), tc.wantTracked)
+			}
+		})
+	}
+}
