@@ -5,7 +5,7 @@
 
 Self-hosted knowledge base for coding agents, backed by PostgreSQL 18 (`pgvector`, weighted `tsvector`, `pg_trgm`) and local GPU inference (`llama-server`).
 
-`krakozhia` stores versioned Markdown specs and decisions, distilled multi-agent chats, memory notes, GitHub roadmaps, benchmarks, language-scoped engineering learnings, and curated topic reading resources.
+`krakozhia` stores versioned Markdown specs and decisions, distilled multi-agent chats, memory notes, GitHub roadmaps, benchmarks, language-scoped engineering learnings, curated topic reading resources, and interactive pre-push code reviews.
 
 ## Architecture
 
@@ -48,13 +48,18 @@ Hybrid retrieval multiplies reciprocal rank fusion (`k=60`) by whole-day recency
 
 Explore the retrieval pipeline step by step in [docs/notebooks/krakozhia_ai_memory_search_colab.ipynb](docs/notebooks/krakozhia_ai_memory_search_colab.ipynb). The notebook implements tokenization, an inverted index, TF-IDF and Okapi BM25 from scratch with interactive parameter sliders, vector cosine similarity, Reciprocal Rank Fusion (RRF), recency decay, information retrieval evaluation metrics, and a live `rank-bm25` plus neural embeddings playground.
 
+## Interactive Code Reviews
+
+The interactive code-review workflow replaces standalone HTML walkthroughs inside `krakozhia`. In Step 1, `krakozhia review push` uploads the Git diff and full before/after file snapshots from the workspace as a draft revision. In Step 2, the coding agent calls MCP `save_review_notes` to attach a summary, test results, file reading order, optional Mermaid diagram, and inline or file-level `WHY` notes. That call marks the revision ready and returns its `/reviews/<id>` URL. Reviewers open that URL to inspect diffs or full files in a Cursor-style UI using `@pierre/diffs`, compare revisions, step through `WHY` notes, and add inline comments. Agents read those threads with `get_review_comments`, push updated revisions, and reply through `reply_review_comment`.
+
 ## Interfaces
 
 | Endpoint | Auth | Purpose |
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
-| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings`, `/resources` | Same-origin (`POST`) | Classic Windows 95 styled HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks, resources), live jobs, global instructions, learnings (approve, reject, and assign project or programming languages), and curated reading resources |
+| `/reviews`, `/reviews/{id}`, `/reviews/api/*` | Same-origin (`POST`) | Cursor-style React SPA for interactive pre-push code reviews with `@pierre/diffs`, inline `WHY` walkthroughs, and threaded comments |
+| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings`, `/resources` | Same-origin (`POST`) | Classic Windows 95 styled HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks, resources, reviews), live jobs, global instructions, learnings (approve, reject, and assign project or programming languages), and curated reading resources |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 
 ## Quick Start
@@ -73,8 +78,11 @@ kubectl apply -k deploy/k8s/krakozhia
 Install the CLI binary into `~/.local/bin`:
 
 ```sh
+npm --prefix web ci && npm --prefix web run build
 GOBIN=$HOME/.local/bin go install .
 ```
+
+Building the Go binary with the embedded `/reviews` UI requires Node 24 (`npm --prefix web ci && npm --prefix web run build` before `go build` or `go install`). Plain `go test ./...` passes without Node installed.
 
 Create `~/.config/krakozhia/config.json` with mode `0600` (or set `KRAKOZHIA_API_TOKEN` in your environment):
 
@@ -132,6 +140,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `krakozhia learnings <list\|save\|approve\|reject\|project\|languages\|hook\|delete> [options]` | List, save, approve, reject, assign project or languages, inject SessionStart/PreInvocation learnings and curated reading resources, or delete collaboration learnings |
 | `krakozhia resources <list\|get\|save\|delete> [options]` | List, show, save, or delete curated reading resources scoped by project, languages, and topics |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
+| `krakozhia review <push\|list\|delete> [options]` | Push pre-push code snapshots, list interactive reviews, or delete a review |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
 | `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--dry-run]` | Redact and ingest finished chat transcripts for async GPU distillation |
 | `krakozhia sync-github` | Trigger an immediate GitHub roadmap sync pass |
@@ -146,6 +155,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `KRAKOZHIA_DB_DSN` | required | PostgreSQL connection string |
 | `KRAKOZHIA_API_TOKEN` | required | Bearer token for `/mcp` and `/api/v1/*` |
 | `KRAKOZHIA_LISTEN` | `:8080` | HTTP listen address |
+| `KRAKOZHIA_PUBLIC_URL` | empty | Optional canonical external base URL (such as `https://kb.example.com`) used to build `/reviews/<id>` links returned by CLI and MCP |
 | `KRAKOZHIA_INFERENCE_URL` | `http://llama-server.inference.svc.cluster.local:8080` | `llama-server` base URL |
 | `KRAKOZHIA_INFERENCE_TIMEOUT` | `180s` | HTTP timeout for inference requests |
 | `KRAKOZHIA_EMBED_MODEL` | `qwen3-embedding-0.6b` | Embedding model name |
