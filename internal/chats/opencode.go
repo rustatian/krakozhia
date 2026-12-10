@@ -55,6 +55,9 @@ func ScanOpenCode(opencodeDir, homeDir string, opts ScanOptions) ([]Session, err
 
 	var out []Session
 	for _, c := range candidates {
+		if isEphemeralTempWorkspace(c.dir, homeDir) {
+			continue
+		}
 		turns, err := loadOpenCodeTurns(db, c.id)
 		if err != nil {
 			continue

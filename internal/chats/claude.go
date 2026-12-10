@@ -144,6 +144,9 @@ func parseClaudeFile(path string, mtime time.Time, homeDir string, opts ScanOpti
 				}
 				if cwd == "" && cl.Cwd != "" {
 					cwd = cl.Cwd
+					if isEphemeralTempWorkspace(cwd, homeDir) {
+						return Session{}, false
+					}
 				}
 				if cl.Type == "ai-title" && cl.Title != "" {
 					title = cl.Title

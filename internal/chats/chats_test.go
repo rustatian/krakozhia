@@ -604,3 +604,241 @@ func TestScanByID(t *testing.T) {
 		})
 	}
 }
+
+func TestFormatTurnsStripsUserSettingsChange(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		turns       []chats.Turn
+		wantOK      bool
+		wantContain string
+		wantAbsent  string
+	}{
+		{
+			name: "short_ping_with_user_settings_change_is_dropped",
+			turns: []chats.Turn{
+				{
+					Role: "user",
+					Text: "<USER_REQUEST>\nping\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nThe user changed setting `Model Selection` from None to Gemini 4 Neon.\n</USER_SETTINGS_CHANGE>",
+				},
+			},
+			wantOK: false,
+		},
+		{
+			name: "substantial_conversation_strips_user_settings_change",
+			turns: []chats.Turn{
+				{
+					Role: "user",
+					Text: "<USER_REQUEST>\nInspect why krakozhia sync-chats created a project for a temporary probe.\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>\nSwitched model selection for the session.\n</USER_SETTINGS_CHANGE>",
+				},
+				{
+					Role: "assistant",
+					Text: "Added settings change tag stripping and temporary workspace filtering in internal/chats.",
+				},
+			},
+			wantOK:      true,
+			wantContain: "Inspect why krakozhia sync-chats created a project",
+			wantAbsent:  "<USER_SETTINGS_CHANGE>",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, ok := chats.FormatTurns(tc.turns, 0)
+			if ok != tc.wantOK {
+				t.Fatalf("FormatTurns() ok = %v, want %v (excerpt=%q)", ok, tc.wantOK, got)
+			}
+			if !tc.wantOK {
+				return
+			}
+			if !strings.Contains(got, tc.wantContain) {
+				t.Fatalf("excerpt %q missing %q", got, tc.wantContain)
+			}
+			if strings.Contains(got, tc.wantAbsent) || strings.Contains(got, "Switched model selection") {
+				t.Fatalf("settings change tag leaked into excerpt: %q", got)
+			}
+		})
+	}
+}
+
+func TestScanSkipsEphemeralTempWorkspaces(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	tempWS := t.TempDir()
+	repo := filepath.Join(home, "projects", "krakozhia")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	_ = os.MkdirAll(filepath.Join(agyDir, "cache"), 0o755)
+	agyDB, err := sql.Open("sqlite", filepath.Join(agyDir, "conversation_summaries.db"))
+	if err != nil {
+		t.Fatalf("open agy sqlite: %v", err)
+	}
+	_, _ = agyDB.Exec(`CREATE TABLE conversation_summaries (
+		conversation_id TEXT, title TEXT, workspace_uris TEXT,
+		last_modified_time TEXT, parent_conversation_id TEXT, nesting_depth INTEGER,
+		agent_name TEXT NOT NULL DEFAULT ''
+	)`)
+	ts := time.Now().UTC().Add(-10 * time.Minute).Format("2006-01-02 15:04:05+00:00")
+	_, _ = agyDB.Exec(`INSERT INTO conversation_summaries VALUES ('agy-temp', 'Temp Agy', ?, ?, '', 0, '')`, mustJSON(t, []string{"file://" + tempWS}), ts)
+	_, _ = agyDB.Exec(`INSERT INTO conversation_summaries VALUES ('agy-home', 'Home Agy', ?, ?, '', 0, '')`, mustJSON(t, []string{"file://" + repo}), ts)
+	_ = agyDB.Close()
+	_ = os.WriteFile(filepath.Join(agyDir, "cache", "conversation_metadata.json"), []byte(`{}`), 0o600)
+	agyTranscript := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Verify that temporary directories outside HOME are excluded by Antigravity chat scan."}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Confirmed ephemeral temporary directory sessions are skipped while repo chats stay included."}`,
+	}, "\n") + "\n"
+	for _, id := range []string{"agy-temp", "agy-home"} {
+		dir := filepath.Join(agyDir, "brain", id, ".system_generated", "logs")
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "transcript.jsonl"), []byte(agyTranscript), 0o600)
+	}
+
+	claudeDir := filepath.Join(home, ".claude", "projects")
+	claudeProj := filepath.Join(claudeDir, "-home-projects-krakozhia")
+	_ = os.MkdirAll(claudeProj, 0o755)
+	writeClaude := func(id, ws string) {
+		lines := []string{
+			`{"type":"user","isSidechain":false,"sessionId":"` + id + `","cwd":` + mustJSON(t, ws) + `,"timestamp":"2026-11-27T10:00:00Z","message":{"role":"user","content":"Verify Claude scanner ignores temporary workspace folders outside HOME."}}`,
+			`{"type":"assistant","isSidechain":false,"cwd":` + mustJSON(t, ws) + `,"timestamp":"2026-11-27T10:01:00Z","message":{"role":"assistant","content":"Added ephemeral temp workspace filtering cleanly for all scanners."}}`,
+		}
+		_ = os.WriteFile(filepath.Join(claudeProj, id+".jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	}
+	writeClaude("cl-temp", tempWS)
+	writeClaude("cl-home", repo)
+
+	codexDir := filepath.Join(home, ".codex")
+	codexSessDir := filepath.Join(codexDir, "sessions", "2026", "11", "27")
+	_ = os.MkdirAll(codexSessDir, 0o755)
+	writeCodex := func(id, ws string) {
+		lines := []string{
+			`{"timestamp":"2026-11-27T12:00:00Z","type":"session_meta","payload":{"id":"` + id + `","cwd":` + mustJSON(t, ws) + `,"source":"cli","thread_source":"user"}}`,
+			`{"timestamp":"2026-11-27T12:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Verify Codex scanner excludes temporary probe directories outside HOME."}]}}`,
+			`{"timestamp":"2026-11-27T12:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Skipped Codex rollout files whose workspace cwd lives inside an OS temp dir."}]}}`,
+		}
+		_ = os.WriteFile(filepath.Join(codexSessDir, "rollout-"+id+".jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	}
+	writeCodex("cx-temp", tempWS)
+	writeCodex("cx-home", repo)
+
+	ocDir := filepath.Join(home, ".local", "share", "opencode")
+	_ = os.MkdirAll(ocDir, 0o755)
+	ocDB, err := sql.Open("sqlite", filepath.Join(ocDir, "opencode.db"))
+	if err != nil {
+		t.Fatalf("open opencode sqlite: %v", err)
+	}
+	_, _ = ocDB.Exec(`
+		CREATE TABLE session_v2 (id TEXT, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+		CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
+		CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);
+	`)
+	ocMs := time.Now().Add(-10 * time.Minute).UnixMilli()
+	_, _ = ocDB.Exec(`INSERT INTO session_v2 VALUES ('oc-temp', '', ?, 'Temp OC', ?, ?)`, tempWS, ocMs, ocMs)
+	_, _ = ocDB.Exec(`INSERT INTO session_v2 VALUES ('oc-home', '', ?, 'Home OC', ?, ?)`, repo, ocMs, ocMs)
+	_, _ = ocDB.Exec(`INSERT INTO session_message VALUES ('m1', 'oc-temp', 'user', 1, '{"text":"Verify OpenCode scanner excludes temporary workspaces outside HOME."}')`)
+	_, _ = ocDB.Exec(`INSERT INTO session_message VALUES ('m2', 'oc-temp', 'assistant', 2, '{"content":[{"type":"text","text":"Skipping temporary directory session in ScanOpenCode before loading turns."}]}')`)
+	_, _ = ocDB.Exec(`INSERT INTO session_message VALUES ('m3', 'oc-home', 'user', 1, '{"text":"Verify OpenCode scanner keeps real repository workspaces inside HOME."}')`)
+	_, _ = ocDB.Exec(`INSERT INTO session_message VALUES ('m4', 'oc-home', 'assistant', 2, '{"content":[{"type":"text","text":"Kept repository session inside HOME after filtering temporary workspaces."}]}')`)
+	_ = ocDB.Close()
+
+	tests := []struct {
+		name    string
+		agent   string
+		wantIDs []string
+	}{
+		{name: "antigravity_skips_temp_workspace", agent: "antigravity", wantIDs: []string{"antigravity:agy-home"}},
+		{name: "claude_skips_temp_workspace", agent: "claude", wantIDs: []string{"claude:cl-home"}},
+		{name: "codex_skips_temp_workspace", agent: "codex", wantIDs: []string{"codex:cx-home"}},
+		{name: "opencode_skips_temp_workspace", agent: "opencode", wantIDs: []string{"opencode:oc-home"}},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var (
+				got []chats.Session
+				err error
+			)
+			switch tc.agent {
+			case "antigravity":
+				got, err = chats.ScanAntigravity(agyDir, home, chats.ScanOptions{})
+			case "claude":
+				got, err = chats.ScanClaude(claudeDir, home, chats.ScanOptions{})
+			case "codex":
+				got, err = chats.ScanCodex(codexDir, home, chats.ScanOptions{})
+			case "opencode":
+				got, err = chats.ScanOpenCode(ocDir, home, chats.ScanOptions{})
+			default:
+				t.Fatalf("unexpected agent %q", tc.agent)
+			}
+			if err != nil {
+				t.Fatalf("scan %s: %v", tc.agent, err)
+			}
+			var gotIDs []string
+			for _, s := range got {
+				gotIDs = append(gotIDs, s.ID)
+			}
+			slices.Sort(gotIDs)
+			if !slices.Equal(gotIDs, tc.wantIDs) {
+				t.Fatalf("got IDs %v, want %v", gotIDs, tc.wantIDs)
+			}
+		})
+	}
+}
+
+func TestScanTempWorkspaceBoundaries(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name      string
+		workspace string
+		useHome   bool
+		wantCount int
+	}{
+		{name: "skips_var_tmp", workspace: "/var/tmp/probe-1", wantCount: 0},
+		{name: "skips_private_tmp", workspace: "/private/tmp/probe-2", wantCount: 0},
+		{name: "skips_private_var_tmp", workspace: "/private/var/tmp/probe-3", wantCount: 0},
+		{name: "skips_var_folders", workspace: "/var/folders/ab/cdef/T/probe-4", wantCount: 0},
+		{name: "skips_private_var_folders", workspace: "/private/var/folders/ab/cdef/T/probe-5", wantCount: 0},
+		{name: "skips_exact_tmp_root", workspace: "/tmp", wantCount: 0},
+		{name: "keeps_tmp_prefix_lookalike", workspace: "/tmp-repo/project", wantCount: 1},
+		{name: "keeps_empty_workspace", workspace: "", wantCount: 1},
+		{name: "keeps_exact_home_dir", useHome: true, wantCount: 1},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			ws := tc.workspace
+			if tc.useHome {
+				ws = home
+			}
+			codexDir := filepath.Join(t.TempDir(), ".codex")
+			sessDir := filepath.Join(codexDir, "sessions", "2026", "12", "10")
+			if err := os.MkdirAll(sessDir, 0o755); err != nil {
+				t.Fatalf("mkdir codex sess dir: %v", err)
+			}
+			lines := []string{
+				`{"timestamp":"2026-12-10T22:00:00Z","type":"session_meta","payload":{"id":"cx-bound","cwd":` + mustJSON(t, ws) + `,"source":"cli","thread_source":"user"}}`,
+				`{"timestamp":"2026-12-10T22:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Verify boundary handling across all temporary directory prefixes and home containment."}]}}`,
+				`{"timestamp":"2026-12-10T22:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checked prefix matching boundaries accurately without false positives on sibling names."}]}}`,
+			}
+			if err := os.WriteFile(filepath.Join(sessDir, "rollout-bound.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+				t.Fatalf("write rollout: %v", err)
+			}
+			got, err := chats.ScanCodex(codexDir, home, chats.ScanOptions{})
+			if err != nil {
+				t.Fatalf("ScanCodex: %v", err)
+			}
+			if len(got) != tc.wantCount {
+				t.Fatalf("len(got) = %d, want %d (%+v)", len(got), tc.wantCount, got)
+			}
+		})
+	}
+}
