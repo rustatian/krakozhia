@@ -1,11 +1,11 @@
-FROM docker.io/library/node:24-alpine AS web
+FROM docker.io/oven/bun:1-slim AS web
 WORKDIR /src/web
 
-COPY web/package.json web/package-lock.json ./
-RUN npm ci
+COPY web/package.json web/bun.lock ./
+RUN bun install --frozen-lockfile
 
 COPY web/ ./
-RUN npm run build
+RUN bun run build
 
 FROM docker.io/library/golang:1.27-bookworm AS build
 WORKDIR /src

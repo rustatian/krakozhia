@@ -88,6 +88,7 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 	writeTestRepoFile(t, repo, "bin.dat", []byte{0x00, 0x01, 0x02})
 	writeTestRepoFile(t, repo, "big.txt", bytes.Repeat([]byte("x\n"), (256<<10)/2+10))
 	writeTestRepoFile(t, repo, "go.sum", []byte("example.com/mod v1.1.0 h1:xyz\n"))
+	writeTestRepoFile(t, repo, "web/bun.lock", []byte("{\n  \"lockfileVersion\": 1\n}\n"))
 	runGitTest(t, repo, "add", ".")
 	runGitTest(t, repo, "commit", "-m", "feat: add and modify files")
 
@@ -158,6 +159,9 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 	}
 	if byPath["go.sum"].OmittedReason != "lockfile" {
 		t.Fatalf("expected lockfile omission for go.sum, got %+v", byPath["go.sum"])
+	}
+	if byPath["web/bun.lock"].OmittedReason != "lockfile" {
+		t.Fatalf("expected lockfile omission for web/bun.lock, got %+v", byPath["web/bun.lock"])
 	}
 	if byPath["ref.go"].ChangeType != store.FileChangeContext || !strings.Contains(byPath["ref.go"].AfterContent, "const Ref = 1") {
 		t.Fatalf("unexpected ref.go context: %+v", byPath["ref.go"])
