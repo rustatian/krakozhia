@@ -112,7 +112,7 @@ func TestReviewSPAHandler(t *testing.T) {
 			method:       http.MethodGet,
 			target:       "/reviews",
 			wantStatus:   http.StatusServiceUnavailable,
-			wantContains: "npm --prefix web run build",
+			wantContains: "bun run --cwd web build",
 		},
 		{
 			name:       "unbuilt missing asset returns 404",

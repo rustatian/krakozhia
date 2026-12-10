@@ -37,7 +37,7 @@ func newReviewSPAHandler(distRoot fs.FS) http.Handler {
 
 		indexHTML, err := fs.ReadFile(distRoot, "index.html")
 		if err != nil {
-			http.Error(w, "review web UI is not built; run npm --prefix web run build", http.StatusServiceUnavailable)
+			http.Error(w, "review web UI is not built; run bun run --cwd web build", http.StatusServiceUnavailable)
 			return
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")

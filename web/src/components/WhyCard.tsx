@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useMemo } from "react";
 import { MessageSquarePlus } from "lucide-react";
 import { extractInlineCodeRefs, type SymbolDeclaration } from "../lib/reviewUtils";
 import type { ReviewFile, ReviewWhyNote } from "../types";
@@ -7,7 +7,6 @@ import { MarkdownText } from "./MarkdownText";
 
 interface WhyCardProps {
   note: ReviewWhyNote;
-  active: boolean;
   allFiles?: ReviewFile[];
   symbolIndex?: Map<string, SymbolDeclaration[]>;
   theme?: "dark" | "light";
@@ -17,21 +16,12 @@ interface WhyCardProps {
 
 export function WhyCard({
   note,
-  active,
   allFiles = [],
   symbolIndex,
   theme = "dark",
   onJumpToFile,
   onComment,
 }: WhyCardProps) {
-  const cardRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (active) {
-      cardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }
-  }, [active]);
-
   const refs = useMemo(
     () =>
       extractInlineCodeRefs(note.body_md, allFiles, note.references, {
@@ -49,12 +39,7 @@ export function WhyCard({
         : `L${note.start_line}-${note.end_line}`;
 
   return (
-    <div
-      ref={cardRef}
-      id={`why-note-${note.id}`}
-      data-why-id={note.id}
-      className={active ? "why-card why-card--active" : "why-card"}
-    >
+    <div className="why-card">
       <div className="why-gutter">
         <span className="why-tag">WHY</span>
       </div>

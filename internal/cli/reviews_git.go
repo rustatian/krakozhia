@@ -28,6 +28,8 @@ var reviewLockfiles = map[string]struct{}{
 	"package-lock.json": {},
 	"pnpm-lock.yaml":    {},
 	"yarn.lock":         {},
+	"bun.lock":          {},
+	"bun.lockb":         {},
 	"composer.lock":     {},
 	"poetry.lock":       {},
 	"uv.lock":           {},

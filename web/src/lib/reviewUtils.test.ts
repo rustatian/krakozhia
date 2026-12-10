@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   buildCrossFileSymbolIndex,
-  buildWalkthroughItems,
   countCommentsByFile,
   extractInlineCodeRefs,
   mapPierreSideToStore,
@@ -11,7 +10,7 @@ import {
   pairInterRevisionFiles,
   splitAutoCodeTokens,
 } from "./reviewUtils";
-import type { ReviewCommentThread, ReviewFile, ReviewWhyNote } from "../types";
+import type { ReviewCommentThread, ReviewFile } from "../types";
 
 function makeFile(overrides: Partial<ReviewFile>): ReviewFile {
   return {
@@ -42,42 +41,6 @@ describe("orderReviewFiles", () => {
     const res = orderReviewFiles(files, ["b.go", "a.go", "missing.go"]);
     expect(res.changedFiles.map((f) => f.path)).toEqual(["b.go", "a.go", "c.go"]);
     expect(res.contextFiles.map((f) => f.path)).toEqual(["ctx.go"]);
-  });
-});
-
-describe("buildWalkthroughItems", () => {
-  it("sorts WHY notes by file reading order then line order", () => {
-    const files = [makeFile({ id: 10, path: "b.go" }), makeFile({ id: 11, path: "a.go" })];
-    const notes: ReviewWhyNote[] = [
-      {
-        id: 1,
-        review_id: "rev_1",
-        revision: 1,
-        file_path: "a.go",
-        side: "after",
-        start_line: 20,
-        end_line: 22,
-        order_index: 1,
-        body_md: "Second file",
-        created_at: "",
-      },
-      {
-        id: 2,
-        review_id: "rev_1",
-        revision: 1,
-        file_path: "b.go",
-        side: "after",
-        start_line: 5,
-        end_line: 8,
-        order_index: 2,
-        body_md: "First file",
-        created_at: "",
-      },
-    ];
-
-    const items = buildWalkthroughItems(files, notes);
-    expect(items.map((x) => x.noteId)).toEqual([2, 1]);
-    expect(items[0].fileId).toBe(10);
   });
 });
 

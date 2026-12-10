@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   Check,
   ChevronDown,
@@ -62,7 +62,6 @@ interface FileReviewSectionProps {
   threads: ReviewCommentThread[];
   replyingCommentID: number;
   showWhy: boolean;
-  activeWhyId: number | null;
   diffStyle: "unified" | "split";
   globalFullFile: boolean;
   theme: "dark" | "light";
@@ -167,7 +166,6 @@ export function FileReviewSection({
   threads,
   replyingCommentID,
   showWhy,
-  activeWhyId,
   diffStyle,
   globalFullFile,
   theme,
@@ -225,34 +223,6 @@ export function FileReviewSection({
     }
     return whyNotes.filter((n) => n.side !== "file");
   }, [showWhy, whyNotes, hasInlineDiffSurface]);
-
-  useEffect(() => {
-    if (activeWhyId === null) {
-      return;
-    }
-    const match = whyNotes.find((n) => n.id === activeWhyId);
-    if (!match) {
-      return;
-    }
-    setCollapsed(false);
-    if (
-      match.side !== "file" &&
-      !isContext &&
-      !fullFile &&
-      diffResult.metadata
-    ) {
-      const inVisibleHunk = diffResult.metadata.hunks.some((h) =>
-        match.side === "before"
-          ? match.end_line >= h.deletionStart &&
-            match.end_line < h.deletionStart + h.deletionCount
-          : match.end_line >= h.additionStart &&
-            match.end_line < h.additionStart + h.additionCount,
-      );
-      if (!inVisibleHunk) {
-        setLocalFullFile(true);
-      }
-    }
-  }, [activeWhyId, whyNotes, isContext, fullFile, diffResult.metadata]);
 
   const { inlineThreads, topThreads } = useMemo(() => {
     const inline: ReviewCommentThread[] = [];
@@ -370,7 +340,6 @@ export function FileReviewSection({
         return (
           <WhyCard
             note={payload.note}
-            active={activeWhyId === payload.note.id}
             allFiles={allFiles}
             symbolIndex={symbolIndex}
             theme={theme}
@@ -550,7 +519,6 @@ export function FileReviewSection({
                 <WhyCard
                   key={note.id}
                   note={note}
-                  active={activeWhyId === note.id}
                   allFiles={allFiles}
                   symbolIndex={symbolIndex}
                   theme={theme}

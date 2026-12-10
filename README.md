@@ -78,11 +78,11 @@ kubectl apply -k deploy/k8s/krakozhia
 Install the CLI binary into `~/.local/bin`:
 
 ```sh
-npm --prefix web ci && npm --prefix web run build
+bun install --cwd web --frozen-lockfile && bun run --cwd web build
 GOBIN=$HOME/.local/bin go install .
 ```
 
-Building the Go binary with the embedded `/reviews` UI requires Node 24 (`npm --prefix web ci && npm --prefix web run build` before `go build` or `go install`). Plain `go test ./...` passes without Node installed.
+Building the Go binary with the embedded `/reviews` UI requires Bun (`bun install --cwd web --frozen-lockfile && bun run --cwd web build` before `go build` or `go install`). Plain `go test ./...` passes without Bun installed.
 
 Create `~/.config/krakozhia/config.json` with mode `0600` (or set `KRAKOZHIA_API_TOKEN` in your environment):
 

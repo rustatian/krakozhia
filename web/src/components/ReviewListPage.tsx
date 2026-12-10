@@ -12,7 +12,6 @@ interface ReviewListPageProps {
 const STATUS_OPTIONS = [
   { value: "", label: "Active" },
   { value: "open", label: "Open" },
-  { value: "changes_requested", label: "Changes requested" },
   { value: "approved", label: "Approved" },
   { value: "draft", label: "Draft" },
   { value: "archived", label: "Archived" },

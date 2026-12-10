@@ -3,22 +3,11 @@ import type {
   ReviewCodeReference,
   ReviewCommentThread,
   ReviewFile,
-  ReviewWhyNote,
 } from "../types";
 
 export interface OrderedFiles {
   changedFiles: ReviewFile[];
   contextFiles: ReviewFile[];
-}
-
-export interface WalkthroughItem {
-  noteId: number;
-  fileId: number | null;
-  filePath: string;
-  side: ReviewWhyNote["side"];
-  startLine: number;
-  endLine: number;
-  category: string;
 }
 
 export interface InterRevisionFilePair {
@@ -90,43 +79,6 @@ export function orderReviewFiles(
   }
 
   return { changedFiles: orderedChanged, contextFiles: orderedContext };
-}
-
-export function buildWalkthroughItems(
-  orderedFiles: ReviewFile[],
-  whyNotes: ReviewWhyNote[],
-): WalkthroughItem[] {
-  const fileIndex = new Map<string, number>();
-  const fileIDByPath = new Map<string, number>();
-  orderedFiles.forEach((f, idx) => {
-    fileIndex.set(f.path, idx);
-    fileIDByPath.set(f.path, f.id);
-  });
-
-  const sorted = [...whyNotes].sort((a, b) => {
-    const idxA = fileIndex.get(a.file_path) ?? Number.MAX_SAFE_INTEGER;
-    const idxB = fileIndex.get(b.file_path) ?? Number.MAX_SAFE_INTEGER;
-    if (idxA !== idxB) {
-      return idxA - idxB;
-    }
-    if (a.order_index !== b.order_index) {
-      return a.order_index - b.order_index;
-    }
-    if (a.start_line !== b.start_line) {
-      return a.start_line - b.start_line;
-    }
-    return a.id - b.id;
-  });
-
-  return sorted.map((note) => ({
-    noteId: note.id,
-    fileId: fileIDByPath.get(note.file_path) ?? null,
-    filePath: note.file_path,
-    side: note.side,
-    startLine: note.start_line,
-    endLine: note.end_line,
-    category: note.category ?? "",
-  }));
 }
 
 export function mapSideToPierre(
