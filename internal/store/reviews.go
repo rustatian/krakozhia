@@ -108,7 +108,7 @@ type ReviewDiagramNode struct {
 	ID         string                `json:"id" jsonschema:"Unique node identifier within the diagram"`
 	Group      string                `json:"group,omitempty" jsonschema:"Optional group id placing this node inside a swimlane"`
 	Label      string                `json:"label" jsonschema:"Primary node label (method, type, or short action; symbol tokens style as inline code and resolve cross-file previews)"`
-	Detail     string                `json:"detail,omitempty" jsonschema:"Optional secondary explanation or signature line"`
+	Detail     string                `json:"detail,omitempty" jsonschema:"Concise 1 to 2 sentence explanation of what this step does and why it exists (shown inside the diagram node card)"`
 	Role       string                `json:"role,omitempty" jsonschema:"Optional semantic badge role: default, entry, guard, io, warn, error, or shutdown"`
 	References []ReviewCodeReference `json:"references,omitempty" jsonschema:"Optional code excerpts for symbols declared outside the review diff"`
 }
@@ -127,7 +127,7 @@ type ReviewDiagram struct {
 	Subtitle  string               `json:"subtitle,omitempty" jsonschema:"Optional one-sentence diagram summary"`
 	Direction string               `json:"direction,omitempty" jsonschema:"Preferred layout direction: lr (default) or tb"`
 	Groups    []ReviewDiagramGroup `json:"groups,omitempty" jsonschema:"Optional swimlane containers grouping related nodes"`
-	Nodes     []ReviewDiagramNode  `json:"nodes" jsonschema:"Ordered step nodes rendered in the diagram (1 to 64 nodes)"`
+	Nodes     []ReviewDiagramNode  `json:"nodes" jsonschema:"Ordered step nodes rendered in the diagram (1 to 64 nodes; include a concise 1 to 2 sentence detail explaining each step)"`
 	Edges     []ReviewDiagramEdge  `json:"edges,omitempty" jsonschema:"Optional directed connections between nodes"`
 }
 

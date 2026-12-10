@@ -11,6 +11,7 @@ interface CommentThreadCardProps {
   currentRevision: number;
   allFiles: ReviewFile[];
   symbolIndex?: Map<string, SymbolDeclaration[]>;
+  theme?: "dark" | "light";
   agentReplying?: boolean;
   onReply: (parentID: number, body: string) => Promise<void>;
   onToggleStatus: (commentID: number, nextStatus: "resolved" | "open") => Promise<void>;
@@ -37,12 +38,14 @@ function ReplyTurn({
   allFiles,
   currentFilePath,
   symbolIndex,
+  theme,
   onJumpToFile,
 }: {
   reply: ReviewComment;
   allFiles: ReviewFile[];
   currentFilePath?: string;
   symbolIndex?: Map<string, SymbolDeclaration[]>;
+  theme?: "dark" | "light";
   onJumpToFile?: (filePath: string) => void;
 }) {
   const refs = useMemo(
@@ -66,7 +69,7 @@ function ReplyTurn({
         <span className="thread-anchor">Rev {reply.revision}</span>
       </div>
       <MarkdownText text={reply.body} className="thread-body" />
-      <CodeReferenceChips refs={refs} onJumpToFile={onJumpToFile} />
+      <CodeReferenceChips refs={refs} theme={theme} onJumpToFile={onJumpToFile} />
     </div>
   );
 }
@@ -76,6 +79,7 @@ export function CommentThreadCard({
   currentRevision,
   allFiles,
   symbolIndex,
+  theme = "dark",
   agentReplying = false,
   onReply,
   onToggleStatus,
@@ -203,7 +207,7 @@ export function CommentThreadCard({
         ) : null}
 
         <MarkdownText text={root.body} className="thread-body" />
-        <CodeReferenceChips refs={rootRefs} onJumpToFile={onJumpToFile} />
+        <CodeReferenceChips refs={rootRefs} theme={theme} onJumpToFile={onJumpToFile} />
       </div>
 
       {thread.replies.length > 0 || showTyping ? (
@@ -215,6 +219,7 @@ export function CommentThreadCard({
               allFiles={allFiles}
               currentFilePath={root.file_path || undefined}
               symbolIndex={symbolIndex}
+              theme={theme}
               onJumpToFile={onJumpToFile}
             />
           ))}

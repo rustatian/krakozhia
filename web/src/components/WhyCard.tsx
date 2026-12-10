@@ -10,6 +10,7 @@ interface WhyCardProps {
   active: boolean;
   allFiles?: ReviewFile[];
   symbolIndex?: Map<string, SymbolDeclaration[]>;
+  theme?: "dark" | "light";
   onJumpToFile?: (filePath: string) => void;
   onComment?: (note: ReviewWhyNote) => void;
 }
@@ -19,6 +20,7 @@ export function WhyCard({
   active,
   allFiles = [],
   symbolIndex,
+  theme = "dark",
   onJumpToFile,
   onComment,
 }: WhyCardProps) {
@@ -73,7 +75,7 @@ export function WhyCard({
           ) : null}
         </div>
         <MarkdownText text={note.body_md} className="why-body" />
-        <CodeReferenceChips refs={refs} onJumpToFile={onJumpToFile} />
+        <CodeReferenceChips refs={refs} theme={theme} onJumpToFile={onJumpToFile} />
       </div>
     </div>
   );

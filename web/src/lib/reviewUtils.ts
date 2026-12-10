@@ -1040,7 +1040,7 @@ function resolveReviewFile(rawPath: string, files: ReviewFile[]): ReviewFile | n
   return suffixMatches.length === 1 ? suffixMatches[0] : null;
 }
 
-function getReadableContent(file: ReviewFile): string {
+export function getReadableContent(file: ReviewFile): string {
   if (file.omitted_reason) {
     return "";
   }
@@ -1050,7 +1050,7 @@ function getReadableContent(file: ReviewFile): string {
   return file.after_content || file.before_content || "";
 }
 
-function splitContentLines(content: string): string[] {
+export function splitContentLines(content: string): string[] {
   if (!content) {
     return [];
   }
