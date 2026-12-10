@@ -142,26 +142,44 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 	if byPath["app.go"].ChangeType != store.FileChangeModified || byPath["app.go"].UnifiedDiff == "" {
 		t.Fatalf("unexpected app.go: %+v", byPath["app.go"])
 	}
+	wantAppBefore := runGitTest(t, repo, "rev-parse", "main:app.go")
+	wantAppAfter := runGitTest(t, repo, "rev-parse", "HEAD:app.go")
+	if byPath["app.go"].BeforeSHA != wantAppBefore || byPath["app.go"].AfterSHA != wantAppAfter || wantAppBefore == wantAppAfter {
+		t.Fatalf("app.go SHAs = (%q, %q), want (%q, %q)", byPath["app.go"].BeforeSHA, byPath["app.go"].AfterSHA, wantAppBefore, wantAppAfter)
+	}
 	if byPath["added.go"].ChangeType != store.FileChangeAdded || byPath["added.go"].AfterContent == "" {
 		t.Fatalf("unexpected added.go: %+v", byPath["added.go"])
+	}
+	wantAddedAfter := runGitTest(t, repo, "rev-parse", "HEAD:added.go")
+	if byPath["added.go"].BeforeSHA != "" || byPath["added.go"].AfterSHA != wantAddedAfter {
+		t.Fatalf("added.go SHAs = (%q, %q), want (\"\", %q)", byPath["added.go"].BeforeSHA, byPath["added.go"].AfterSHA, wantAddedAfter)
 	}
 	if byPath["drop.go"].ChangeType != store.FileChangeDeleted || byPath["drop.go"].BeforeContent == "" {
 		t.Fatalf("unexpected drop.go: %+v", byPath["drop.go"])
 	}
+	wantDropBefore := runGitTest(t, repo, "rev-parse", "main:drop.go")
+	if byPath["drop.go"].BeforeSHA != wantDropBefore || byPath["drop.go"].AfterSHA != "" {
+		t.Fatalf("drop.go SHAs = (%q, %q), want (%q, \"\")", byPath["drop.go"].BeforeSHA, byPath["drop.go"].AfterSHA, wantDropBefore)
+	}
 	if byPath["moved.go"].ChangeType != store.FileChangeRenamed || byPath["moved.go"].OldPath != "move.go" {
 		t.Fatalf("unexpected moved.go: %+v", byPath["moved.go"])
 	}
-	if byPath["bin.dat"].OmittedReason != "binary" {
-		t.Fatalf("expected binary omission for bin.dat, got %+v", byPath["bin.dat"])
+	wantBinAfter := runGitTest(t, repo, "rev-parse", "HEAD:bin.dat")
+	if byPath["bin.dat"].OmittedReason != "binary" || byPath["bin.dat"].AfterSHA != wantBinAfter {
+		t.Fatalf("expected binary omission + after_sha for bin.dat, got %+v", byPath["bin.dat"])
 	}
-	if byPath["big.txt"].OmittedReason != "too_large" {
-		t.Fatalf("expected too_large omission for big.txt, got %+v", byPath["big.txt"])
+	wantBigAfter := runGitTest(t, repo, "rev-parse", "HEAD:big.txt")
+	if byPath["big.txt"].OmittedReason != "too_large" || byPath["big.txt"].AfterSHA != wantBigAfter {
+		t.Fatalf("expected too_large omission + after_sha for big.txt, got %+v", byPath["big.txt"])
 	}
-	if byPath["go.sum"].OmittedReason != "lockfile" {
-		t.Fatalf("expected lockfile omission for go.sum, got %+v", byPath["go.sum"])
+	wantGoSumBefore := runGitTest(t, repo, "rev-parse", "main:go.sum")
+	wantGoSumAfter := runGitTest(t, repo, "rev-parse", "HEAD:go.sum")
+	if byPath["go.sum"].OmittedReason != "lockfile" || byPath["go.sum"].BeforeSHA != wantGoSumBefore || byPath["go.sum"].AfterSHA != wantGoSumAfter {
+		t.Fatalf("expected lockfile omission + SHAs for go.sum, got %+v", byPath["go.sum"])
 	}
-	if byPath["web/bun.lock"].OmittedReason != "lockfile" {
-		t.Fatalf("expected lockfile omission for web/bun.lock, got %+v", byPath["web/bun.lock"])
+	wantBunLockAfter := runGitTest(t, repo, "rev-parse", "HEAD:web/bun.lock")
+	if byPath["web/bun.lock"].OmittedReason != "lockfile" || byPath["web/bun.lock"].AfterSHA != wantBunLockAfter {
+		t.Fatalf("expected lockfile omission + after_sha for web/bun.lock, got %+v", byPath["web/bun.lock"])
 	}
 	if byPath["ref.go"].ChangeType != store.FileChangeContext || !strings.Contains(byPath["ref.go"].AfterContent, "const Ref = 1") {
 		t.Fatalf("unexpected ref.go context: %+v", byPath["ref.go"])
@@ -184,6 +202,7 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	repo := setupTempGitRepo(t)
 	writeTestRepoFile(t, repo, "untracked.go", []byte("package app\n\nfunc Untracked() {}\n"))
+	writeTestRepoFile(t, repo, "Cargo.lock", []byte("version = 3\n"))
 	writeTestRepoFile(t, repo, "app.go", []byte("package app\n\nfunc Dirty() {}\n"))
 
 	var serverCalls atomic.Int32
@@ -273,11 +292,27 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("review push --working-tree --review: %v", err)
 	}
+	wantUntrackedSHA := runGitTest(t, repo, "hash-object", "--", "untracked.go")
+	wantCargoSHA := runGitTest(t, repo, "hash-object", "--", "Cargo.lock")
+	wantDirtyAppBefore := runGitTest(t, repo, "rev-parse", "main:app.go")
+	wantDirtyAppAfter := runGitTest(t, repo, "hash-object", "--", "app.go")
 	hasUntracked := slices.ContainsFunc(gotRev2Req.Files, func(f store.ReviewFileInput) bool {
-		return f.Path == "untracked.go" && f.ChangeType == store.FileChangeAdded && strings.Contains(f.UnifiedDiff, "+func Untracked() {}")
+		return f.Path == "untracked.go" && f.ChangeType == store.FileChangeAdded && f.AfterSHA == wantUntrackedSHA && strings.Contains(f.UnifiedDiff, "+func Untracked() {}")
 	})
 	if !hasUntracked {
-		t.Fatalf("expected untracked.go in working-tree upload, got %+v", gotRev2Req.Files)
+		t.Fatalf("expected untracked.go with SHA %q in working-tree upload, got %+v", wantUntrackedSHA, gotRev2Req.Files)
+	}
+	hasCargoLock := slices.ContainsFunc(gotRev2Req.Files, func(f store.ReviewFileInput) bool {
+		return f.Path == "Cargo.lock" && f.OmittedReason == "lockfile" && f.AfterSHA == wantCargoSHA
+	})
+	if !hasCargoLock {
+		t.Fatalf("expected omitted Cargo.lock with after_sha %q in working-tree upload, got %+v", wantCargoSHA, gotRev2Req.Files)
+	}
+	hasDirtyApp := slices.ContainsFunc(gotRev2Req.Files, func(f store.ReviewFileInput) bool {
+		return f.Path == "app.go" && f.BeforeSHA == wantDirtyAppBefore && f.AfterSHA == wantDirtyAppAfter
+	})
+	if !hasDirtyApp {
+		t.Fatalf("expected dirty app.go SHAs (%q, %q) in working-tree upload, got %+v", wantDirtyAppBefore, wantDirtyAppAfter, gotRev2Req.Files)
 	}
 
 	// 6. List and delete subcommands.

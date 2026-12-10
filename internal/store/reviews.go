@@ -159,6 +159,8 @@ type ReviewFile struct {
 	DeletedLines  int    `json:"deleted_lines"`
 	BeforeContent string `json:"before_content"`
 	AfterContent  string `json:"after_content"`
+	BeforeSHA     string `json:"before_sha,omitempty"`
+	AfterSHA      string `json:"after_sha,omitempty"`
 	UnifiedDiff   string `json:"unified_diff"`
 	OmittedReason string `json:"omitted_reason,omitempty"`
 	Viewed        bool   `json:"viewed"`
@@ -235,6 +237,8 @@ type ReviewFileInput struct {
 	DeletedLines  int    `json:"deleted_lines,omitzero"`
 	BeforeContent string `json:"before_content,omitempty"`
 	AfterContent  string `json:"after_content,omitempty"`
+	BeforeSHA     string `json:"before_sha,omitempty"`
+	AfterSHA      string `json:"after_sha,omitempty"`
 	UnifiedDiff   string `json:"unified_diff,omitempty"`
 	OmittedReason string `json:"omitted_reason,omitempty"`
 }
@@ -415,6 +419,16 @@ func validateAndNormalizeReviewFiles(rawFiles []ReviewFileInput) ([]ReviewFileIn
 		if strings.ContainsRune(f.BeforeContent, 0) || strings.ContainsRune(f.AfterContent, 0) || strings.ContainsRune(f.UnifiedDiff, 0) {
 			return nil, fmt.Errorf("%w: binary NUL byte in text content for %q", ErrInvalidInput, cleanPath)
 		}
+		beforeSHA := strings.TrimSpace(f.BeforeSHA)
+		afterSHA := strings.TrimSpace(f.AfterSHA)
+		for _, sha := range []string{beforeSHA, afterSHA} {
+			if strings.ContainsRune(sha, 0) {
+				return nil, fmt.Errorf("%w: binary NUL byte in file SHA for %q", ErrInvalidInput, cleanPath)
+			}
+			if len(sha) > 128 {
+				return nil, fmt.Errorf("%w: file SHA exceeds 128 bytes for %q", ErrInvalidInput, cleanPath)
+			}
+		}
 
 		out = append(out, ReviewFileInput{
 			Path:          cleanPath,
@@ -425,6 +439,8 @@ func validateAndNormalizeReviewFiles(rawFiles []ReviewFileInput) ([]ReviewFileIn
 			DeletedLines:  f.DeletedLines,
 			BeforeContent: f.BeforeContent,
 			AfterContent:  f.AfterContent,
+			BeforeSHA:     beforeSHA,
+			AfterSHA:      afterSHA,
 			UnifiedDiff:   f.UnifiedDiff,
 			OmittedReason: strings.TrimSpace(f.OmittedReason),
 		})
@@ -487,12 +503,12 @@ func insertReviewRevisionFilesTx(
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO review_files (
 				review_id, revision, path, old_path, change_type, language,
-				added_lines, deleted_lines, before_content, after_content, unified_diff, omitted_reason
+				added_lines, deleted_lines, before_content, after_content, before_sha, after_sha, unified_diff, omitted_reason
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
 			RETURNING id`,
 			reviewID, revision, f.Path, f.OldPath, f.ChangeType, f.Language,
-			f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent, f.UnifiedDiff, f.OmittedReason,
+			f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent, f.BeforeSHA, f.AfterSHA, f.UnifiedDiff, f.OmittedReason,
 		).Scan(&fileID); err != nil {
 			return nil, err
 		}
@@ -1428,7 +1444,7 @@ type rowsQuerier interface {
 func loadReviewFilesTx(ctx context.Context, q rowsQuerier, reviewID string, revision int) ([]ReviewFile, error) {
 	rows, err := q.Query(ctx, `
 		SELECT id, review_id, revision, path, old_path, change_type, language,
-		       added_lines, deleted_lines, before_content, after_content, unified_diff, omitted_reason, viewed
+		       added_lines, deleted_lines, before_content, after_content, before_sha, after_sha, unified_diff, omitted_reason, viewed
 		FROM review_files
 		WHERE review_id = $1 AND revision = $2
 		ORDER BY id ASC`, reviewID, revision)
@@ -1442,7 +1458,7 @@ func loadReviewFilesTx(ctx context.Context, q rowsQuerier, reviewID string, revi
 		var f ReviewFile
 		if err := rows.Scan(
 			&f.ID, &f.ReviewID, &f.Revision, &f.Path, &f.OldPath, &f.ChangeType, &f.Language,
-			&f.AddedLines, &f.DeletedLines, &f.BeforeContent, &f.AfterContent, &f.UnifiedDiff, &f.OmittedReason, &f.Viewed,
+			&f.AddedLines, &f.DeletedLines, &f.BeforeContent, &f.AfterContent, &f.BeforeSHA, &f.AfterSHA, &f.UnifiedDiff, &f.OmittedReason, &f.Viewed,
 		); err != nil {
 			return nil, err
 		}

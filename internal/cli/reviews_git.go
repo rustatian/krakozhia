@@ -60,6 +60,8 @@ type gitDiffEntry struct {
 	Path       string
 	OldPath    string
 	ChangeType string
+	BeforeSHA  string
+	AfterSHA   string
 }
 
 type gitNumstatEntry struct {
@@ -120,16 +122,16 @@ func collectGitReviewSnapshot(ctx context.Context, opts *gitSnapshotOptions) (*g
 		revArgs = []string{refs.BaseSHA, refs.HeadSHA}
 	}
 
-	nameStatusRaw, err := runGitBytes(ctx, repoRoot, slices.Concat(diffBase, []string{"--name-status"}, revArgs)...)
+	rawDiff, err := runGitBytes(ctx, repoRoot, slices.Concat(diffBase, []string{"--raw", "--no-abbrev"}, revArgs)...)
 	if err != nil {
-		return nil, fmt.Errorf("git diff --name-status: %w", err)
+		return nil, fmt.Errorf("git diff --raw: %w", err)
 	}
 	numstatRaw, err := runGitBytes(ctx, repoRoot, slices.Concat(diffBase, []string{"--numstat"}, revArgs)...)
 	if err != nil {
 		return nil, fmt.Errorf("git diff --numstat: %w", err)
 	}
 
-	entries, err := parseGitNameStatus(nameStatusRaw)
+	entries, err := parseGitRaw(rawDiff)
 	if err != nil {
 		return nil, err
 	}
@@ -182,7 +184,7 @@ func collectGitReviewSnapshot(ctx context.Context, opts *gitSnapshotOptions) (*g
 			continue
 		}
 		seenPaths[uPath] = struct{}{}
-		rf, err := buildUntrackedReviewFile(repoRoot, uPath)
+		rf, err := buildUntrackedReviewFile(ctx, repoRoot, uPath)
 		if err != nil {
 			return nil, err
 		}
@@ -297,6 +299,11 @@ func buildChangedReviewFile(
 		Language:     inferLanguageFromPath(entry.Path),
 		AddedLines:   stat.Added,
 		DeletedLines: stat.Deleted,
+		BeforeSHA:    entry.BeforeSHA,
+		AfterSHA:     entry.AfterSHA,
+	}
+	if workingTree && entry.ChangeType != store.FileChangeDeleted && rf.AfterSHA == "" {
+		rf.AfterSHA = hashWorkingTreeEntry(ctx, repoRoot, entry.Path)
 	}
 
 	if isLockfile(entry.Path) {
@@ -411,11 +418,12 @@ func readWorkingTreeEntry(repoRoot, relPath string) (raw []byte, omittedReason s
 	return data, "", nil
 }
 
-func buildUntrackedReviewFile(repoRoot, relPath string) (store.ReviewFileInput, error) {
+func buildUntrackedReviewFile(ctx context.Context, repoRoot, relPath string) (store.ReviewFileInput, error) {
 	rf := store.ReviewFileInput{
 		Path:       relPath,
 		ChangeType: store.FileChangeAdded,
 		Language:   inferLanguageFromPath(relPath),
+		AfterSHA:   hashWorkingTreeEntry(ctx, repoRoot, relPath),
 	}
 	if isLockfile(relPath) {
 		rf.OmittedReason = "lockfile"
@@ -575,20 +583,67 @@ func checkLocalSnapshotSecrets(files []store.ReviewFileInput) error {
 	return nil
 }
 
-func parseGitNameStatus(raw []byte) ([]gitDiffEntry, error) {
+func normalizeGitBlobSHA(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" || strings.Trim(clean, "0") == "" {
+		return ""
+	}
+	return clean
+}
+
+func hashWorkingTreeEntry(ctx context.Context, repoRoot, relPath string) string {
+	fullPath := filepath.Join(repoRoot, filepath.FromSlash(relPath))
+	info, err := os.Lstat(fullPath)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(fullPath)
+		if err != nil {
+			return ""
+		}
+		var stdout bytes.Buffer
+		cmd := exec.CommandContext(ctx, "git", "-C", repoRoot, "hash-object", "--stdin")
+		cmd.Stdin = strings.NewReader(target)
+		cmd.Stdout = &stdout
+		if err := cmd.Run(); err != nil {
+			return ""
+		}
+		return normalizeGitBlobSHA(stdout.String())
+	}
+	out, err := runGitTrimmed(ctx, repoRoot, "hash-object", "--", relPath)
+	if err != nil {
+		return ""
+	}
+	return normalizeGitBlobSHA(out)
+}
+
+func parseGitRaw(raw []byte) ([]gitDiffEntry, error) {
 	tokens := parseGitNullList(raw)
 	entries := make([]gitDiffEntry, 0, len(tokens)/2)
 
 	for i := 0; i < len(tokens); {
-		status := tokens[i]
+		meta := tokens[i]
 		i++
-		if status == "" {
+		if meta == "" {
 			continue
 		}
+		trimmed, ok := strings.CutPrefix(meta, ":")
+		if !ok {
+			return nil, fmt.Errorf("unexpected git diff --raw metadata token %q", meta)
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) != 5 || fields[4] == "" {
+			return nil, fmt.Errorf("invalid git diff --raw metadata token %q", meta)
+		}
+		beforeSHA := normalizeGitBlobSHA(fields[2])
+		afterSHA := normalizeGitBlobSHA(fields[3])
+		status := fields[4]
+
 		switch status[0] {
 		case 'R', 'C':
 			if i+1 >= len(tokens) {
-				return nil, fmt.Errorf("unexpected end of git diff --name-status output at %q", status)
+				return nil, fmt.Errorf("unexpected end of git diff --raw output at %q", status)
 			}
 			oldPath, newPath := tokens[i], tokens[i+1]
 			i += 2
@@ -600,24 +655,41 @@ func parseGitNameStatus(raw []byte) ([]gitDiffEntry, error) {
 				Path:       newPath,
 				OldPath:    oldPath,
 				ChangeType: ct,
+				BeforeSHA:  beforeSHA,
+				AfterSHA:   afterSHA,
 			})
 		case 'A':
 			if i >= len(tokens) {
-				return nil, errors.New("unexpected end of git diff --name-status output after A")
+				return nil, errors.New("unexpected end of git diff --raw output after A")
 			}
-			entries = append(entries, gitDiffEntry{Path: tokens[i], ChangeType: store.FileChangeAdded})
+			entries = append(entries, gitDiffEntry{
+				Path:       tokens[i],
+				ChangeType: store.FileChangeAdded,
+				BeforeSHA:  beforeSHA,
+				AfterSHA:   afterSHA,
+			})
 			i++
 		case 'D':
 			if i >= len(tokens) {
-				return nil, errors.New("unexpected end of git diff --name-status output after D")
+				return nil, errors.New("unexpected end of git diff --raw output after D")
 			}
-			entries = append(entries, gitDiffEntry{Path: tokens[i], ChangeType: store.FileChangeDeleted})
+			entries = append(entries, gitDiffEntry{
+				Path:       tokens[i],
+				ChangeType: store.FileChangeDeleted,
+				BeforeSHA:  beforeSHA,
+				AfterSHA:   afterSHA,
+			})
 			i++
 		default:
 			if i >= len(tokens) {
-				return nil, fmt.Errorf("unexpected end of git diff --name-status output after %q", status)
+				return nil, fmt.Errorf("unexpected end of git diff --raw output after %q", status)
 			}
-			entries = append(entries, gitDiffEntry{Path: tokens[i], ChangeType: store.FileChangeModified})
+			entries = append(entries, gitDiffEntry{
+				Path:       tokens[i],
+				ChangeType: store.FileChangeModified,
+				BeforeSHA:  beforeSHA,
+				AfterSHA:   afterSHA,
+			})
 			i++
 		}
 	}
