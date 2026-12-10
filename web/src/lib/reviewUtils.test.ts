@@ -54,59 +54,403 @@ describe("side mapping", () => {
 });
 
 describe("pairInterRevisionFiles", () => {
-  it("pairs modified, newly changed, unchanged, and reverted files across revisions", () => {
-    const rev1 = [
-      makeFile({ id: 1, revision: 1, path: "same.go", after_content: "same\n" }),
-      makeFile({ id: 2, revision: 1, path: "edited.go", after_content: "v1\n" }),
-      makeFile({
-        id: 3,
-        revision: 1,
-        path: "reverted_mod.go",
-        change_type: "modified",
-        before_content: "base\n",
-        after_content: "temp\n",
-      }),
-      makeFile({
-        id: 4,
-        revision: 1,
-        path: "reverted_add.go",
-        change_type: "added",
-        before_content: "",
-        after_content: "newfile\n",
-      }),
+  it("pairs modified, added-in-both, unchanged, restored, deleted, omitted, and reverted files accurately", () => {
+    const cases: Array<{
+      name: string;
+      rev1: ReviewFile[];
+      rev2: ReviewFile[];
+      want: {
+        changeType: ReviewFile["change_type"];
+        beforeContent: string;
+        afterContent: string;
+        addedLines: number;
+        deletedLines: number;
+        isUnchangedBetweenRevisions: boolean;
+        omittedReason?: string;
+      };
+      targetPath: string;
+    }> = [
+      {
+        name: "added_in_both_revs_with_removals_becomes_modified_with_exact_counts",
+        rev1: [
+          makeFile({
+            id: 1,
+            revision: 1,
+            path: "runtime.rs",
+            change_type: "added",
+            added_lines: 4,
+            deleted_lines: 0,
+            before_content: "",
+            after_content: "pub struct RuntimeHandle;\npub fn create() {}\npub fn old_only() {}\npub fn keep() {}\n",
+          }),
+        ],
+        rev2: [
+          makeFile({
+            id: 2,
+            revision: 2,
+            path: "runtime.rs",
+            change_type: "added",
+            added_lines: 3,
+            deleted_lines: 0,
+            before_content: "",
+            after_content: "pub fn create() {}\npub fn new_only() {}\npub fn keep() {}\n",
+          }),
+        ],
+        targetPath: "runtime.rs",
+        want: {
+          changeType: "modified",
+          beforeContent: "pub struct RuntimeHandle;\npub fn create() {}\npub fn old_only() {}\npub fn keep() {}\n",
+          afterContent: "pub fn create() {}\npub fn new_only() {}\npub fn keep() {}\n",
+          addedLines: 1,
+          deletedLines: 2,
+          isUnchangedBetweenRevisions: false,
+        },
+      },
+      {
+        name: "added_in_both_revs_identical_is_unchanged",
+        rev1: [
+          makeFile({
+            id: 1,
+            revision: 1,
+            path: "lib.rs",
+            change_type: "added",
+            added_lines: 2,
+            before_content: "",
+            after_content: "pub fn a() {}\npub fn b() {}\n",
+          }),
+        ],
+        rev2: [
+          makeFile({
+            id: 2,
+            revision: 2,
+            path: "lib.rs",
+            change_type: "added",
+            added_lines: 2,
+            before_content: "",
+            after_content: "pub fn a() {}\npub fn b() {}\n",
+          }),
+        ],
+        targetPath: "lib.rs",
+        want: {
+          changeType: "modified",
+          beforeContent: "pub fn a() {}\npub fn b() {}\n",
+          afterContent: "pub fn a() {}\npub fn b() {}\n",
+          addedLines: 0,
+          deletedLines: 0,
+          isUnchangedBetweenRevisions: true,
+        },
+      },
+      {
+        name: "deleted_in_rev1_then_restored_in_rev2_is_added",
+        rev1: [
+          makeFile({
+            id: 1,
+            revision: 1,
+            path: "restored.rs",
+            change_type: "deleted",
+            before_content: "old\n",
+            after_content: "",
+          }),
+        ],
+        rev2: [
+          makeFile({
+            id: 2,
+            revision: 2,
+            path: "restored.rs",
+            change_type: "modified",
+            before_content: "old\n",
+            after_content: "old\nnew\n",
+          }),
+        ],
+        targetPath: "restored.rs",
+        want: {
+          changeType: "added",
+          beforeContent: "",
+          afterContent: "old\nnew\n",
+          addedLines: 2,
+          deletedLines: 0,
+          isUnchangedBetweenRevisions: false,
+        },
+      },
+      {
+        name: "added_in_rev1_then_deleted_in_rev2_is_deleted",
+        rev1: [
+          makeFile({
+            id: 1,
+            revision: 1,
+            path: "removed.rs",
+            change_type: "added",
+            before_content: "",
+            after_content: "line1\nline2\n",
+          }),
+        ],
+        rev2: [
+          makeFile({
+            id: 2,
+            revision: 2,
+            path: "removed.rs",
+            change_type: "deleted",
+            before_content: "base\n",
+            after_content: "",
+          }),
+        ],
+        targetPath: "removed.rs",
+        want: {
+          changeType: "deleted",
+          beforeContent: "line1\nline2\n",
+          afterContent: "",
+          addedLines: 0,
+          deletedLines: 2,
+          isUnchangedBetweenRevisions: false,
+        },
+      },
+      {
+        name: "omitted_lockfile_with_identical_after_sha_is_unchanged",
+        rev1: [
+          makeFile({
+            id: 1,
+            revision: 1,
+            path: "Cargo.lock",
+            change_type: "modified",
+            added_lines: 1153,
+            deleted_lines: 4,
+            before_content: "",
+            after_content: "",
+            after_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            omitted_reason: "lockfile",
+          }),
+        ],
+        rev2: [
+          makeFile({
+            id: 2,
+            revision: 2,
+            path: "Cargo.lock",
+            change_type: "modified",
+            added_lines: 1153,
+            deleted_lines: 4,
+            before_content: "",
+            after_content: "",
+            after_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            omitted_reason: "lockfile",
+          }),
+        ],
+        targetPath: "Cargo.lock",
+        want: {
+          changeType: "modified",
+          beforeContent: "",
+          afterContent: "",
+          addedLines: 0,
+          deletedLines: 0,
+          isUnchangedBetweenRevisions: true,
+          omittedReason: "lockfile",
+        },
+      },
+      {
+        name: "omitted_lockfile_with_different_after_sha_is_changed_even_when_counts_match",
+        rev1: [
+          makeFile({
+            id: 1,
+            revision: 1,
+            path: "Cargo.lock",
+            change_type: "modified",
+            added_lines: 10,
+            deleted_lines: 2,
+            before_content: "",
+            after_content: "",
+            after_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            omitted_reason: "lockfile",
+          }),
+        ],
+        rev2: [
+          makeFile({
+            id: 2,
+            revision: 2,
+            path: "Cargo.lock",
+            change_type: "modified",
+            added_lines: 10,
+            deleted_lines: 2,
+            before_content: "",
+            after_content: "",
+            after_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            omitted_reason: "lockfile",
+          }),
+        ],
+        targetPath: "Cargo.lock",
+        want: {
+          changeType: "modified",
+          beforeContent: "",
+          afterContent: "",
+          addedLines: 0,
+          deletedLines: 0,
+          isUnchangedBetweenRevisions: false,
+          omittedReason: "lockfile",
+        },
+      },
+      {
+        name: "legacy_omitted_lockfile_without_sha_matching_stats_is_unchanged",
+        rev1: [
+          makeFile({
+            id: 1,
+            revision: 1,
+            path: "Cargo.lock",
+            change_type: "modified",
+            added_lines: 1153,
+            deleted_lines: 4,
+            before_content: "",
+            after_content: "",
+            omitted_reason: "lockfile",
+          }),
+        ],
+        rev2: [
+          makeFile({
+            id: 2,
+            revision: 2,
+            path: "Cargo.lock",
+            change_type: "modified",
+            added_lines: 1153,
+            deleted_lines: 4,
+            before_content: "",
+            after_content: "",
+            omitted_reason: "lockfile",
+          }),
+        ],
+        targetPath: "Cargo.lock",
+        want: {
+          changeType: "modified",
+          beforeContent: "",
+          afterContent: "",
+          addedLines: 0,
+          deletedLines: 0,
+          isUnchangedBetweenRevisions: true,
+          omittedReason: "lockfile",
+        },
+      },
+      {
+        name: "legacy_omitted_lockfile_without_sha_differing_stats_is_changed",
+        rev1: [
+          makeFile({
+            id: 1,
+            revision: 1,
+            path: "Cargo.lock",
+            change_type: "modified",
+            added_lines: 1153,
+            deleted_lines: 4,
+            before_content: "",
+            after_content: "",
+            omitted_reason: "lockfile",
+          }),
+        ],
+        rev2: [
+          makeFile({
+            id: 2,
+            revision: 2,
+            path: "Cargo.lock",
+            change_type: "modified",
+            added_lines: 1160,
+            deleted_lines: 5,
+            before_content: "",
+            after_content: "",
+            omitted_reason: "lockfile",
+          }),
+        ],
+        targetPath: "Cargo.lock",
+        want: {
+          changeType: "modified",
+          beforeContent: "",
+          afterContent: "",
+          addedLines: 0,
+          deletedLines: 0,
+          isUnchangedBetweenRevisions: false,
+          omittedReason: "lockfile",
+        },
+      },
+      {
+        name: "new_file_in_rev2_only_computes_diff_against_base",
+        rev1: [],
+        rev2: [
+          makeFile({
+            id: 7,
+            revision: 2,
+            path: "new_in_v2.go",
+            change_type: "modified",
+            before_content: "orig\n",
+            after_content: "orig\nchanged\n",
+          }),
+        ],
+        targetPath: "new_in_v2.go",
+        want: {
+          changeType: "modified",
+          beforeContent: "orig\n",
+          afterContent: "orig\nchanged\n",
+          addedLines: 1,
+          deletedLines: 0,
+          isUnchangedBetweenRevisions: false,
+        },
+      },
+      {
+        name: "reverted_modified_file_flips_back_to_base",
+        rev1: [
+          makeFile({
+            id: 3,
+            revision: 1,
+            path: "reverted_mod.go",
+            change_type: "modified",
+            before_content: "base\n",
+            after_content: "temp1\ntemp2\n",
+          }),
+        ],
+        rev2: [],
+        targetPath: "reverted_mod.go",
+        want: {
+          changeType: "modified",
+          beforeContent: "temp1\ntemp2\n",
+          afterContent: "base\n",
+          addedLines: 1,
+          deletedLines: 2,
+          isUnchangedBetweenRevisions: false,
+        },
+      },
+      {
+        name: "reverted_added_file_is_deleted",
+        rev1: [
+          makeFile({
+            id: 4,
+            revision: 1,
+            path: "reverted_add.go",
+            change_type: "added",
+            before_content: "",
+            after_content: "newfile\n",
+          }),
+        ],
+        rev2: [],
+        targetPath: "reverted_add.go",
+        want: {
+          changeType: "deleted",
+          beforeContent: "newfile\n",
+          afterContent: "",
+          addedLines: 0,
+          deletedLines: 1,
+          isUnchangedBetweenRevisions: false,
+        },
+      },
     ];
-    const rev2 = [
-      makeFile({ id: 5, revision: 2, path: "same.go", after_content: "same\n" }),
-      makeFile({ id: 6, revision: 2, path: "edited.go", after_content: "v2\n" }),
-      makeFile({
-        id: 7,
-        revision: 2,
-        path: "new_in_v2.go",
-        change_type: "modified",
-        before_content: "orig\n",
-        after_content: "changed\n",
-      }),
-    ];
 
-    const pairs = pairInterRevisionFiles(rev1, rev2);
-    expect(pairs.find((p) => p.path === "same.go")?.isUnchangedBetweenRevisions).toBe(true);
-    expect(pairs.find((p) => p.path === "edited.go")?.beforeContent).toBe("v1\n");
-    expect(pairs.find((p) => p.path === "edited.go")?.afterContent).toBe("v2\n");
-
-    const newInV2 = pairs.find((p) => p.path === "new_in_v2.go");
-    expect(newInV2?.changeType).toBe("modified");
-    expect(newInV2?.beforeContent).toBe("orig\n");
-    expect(newInV2?.afterContent).toBe("changed\n");
-
-    const revertedMod = pairs.find((p) => p.path === "reverted_mod.go");
-    expect(revertedMod?.changeType).toBe("modified");
-    expect(revertedMod?.beforeContent).toBe("temp\n");
-    expect(revertedMod?.afterContent).toBe("base\n");
-
-    const revertedAdd = pairs.find((p) => p.path === "reverted_add.go");
-    expect(revertedAdd?.changeType).toBe("deleted");
-    expect(revertedAdd?.beforeContent).toBe("newfile\n");
-    expect(revertedAdd?.afterContent).toBe("");
+    for (const tc of cases) {
+      const pairs = pairInterRevisionFiles(tc.rev1, tc.rev2);
+      const got = pairs.find((p) => p.path === tc.targetPath);
+      expect(got, tc.name).toBeDefined();
+      expect(got?.changeType, tc.name).toBe(tc.want.changeType);
+      expect(got?.beforeContent, tc.name).toBe(tc.want.beforeContent);
+      expect(got?.afterContent, tc.name).toBe(tc.want.afterContent);
+      expect(got?.addedLines, tc.name).toBe(tc.want.addedLines);
+      expect(got?.deletedLines, tc.name).toBe(tc.want.deletedLines);
+      expect(got?.isUnchangedBetweenRevisions, tc.name).toBe(
+        tc.want.isUnchangedBetweenRevisions,
+      );
+      if (tc.want.omittedReason !== undefined) {
+        expect(got?.omittedReason, tc.name).toBe(tc.want.omittedReason);
+      }
+    }
   });
 });
 

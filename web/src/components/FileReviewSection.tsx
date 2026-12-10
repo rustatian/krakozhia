@@ -426,7 +426,9 @@ export function FileReviewSection({
           </button>
           <span className={`chg-badge ${badge.cls}`}>{badge.label}</span>
           <span className="file-path-title">{displayTitle}</span>
-          {!isContext && !compareMode ? (
+          {!isContext &&
+          !isUnchangedInCompare &&
+          !(compareMode && omittedReason && addedLines === 0 && deletedLines === 0) ? (
             <span className="file-diffstat">
               <span className="stat-add">+{addedLines}</span>
               <span className="stat-del">-{deletedLines}</span>
@@ -547,7 +549,11 @@ export function FileReviewSection({
             </div>
           ) : null}
 
-          {omittedReason ? (
+          {isUnchangedInCompare ? (
+            <div className="file-empty-notice">
+              No changes between the compared revisions.
+            </div>
+          ) : omittedReason ? (
             <div className="file-empty-notice">
               File content omitted ({omittedReason}).
             </div>
@@ -568,10 +574,6 @@ export function FileReviewSection({
                 onLineSelectionEnd: (range) => handleSelectionEnd(range, true),
               }}
             />
-          ) : isUnchangedInCompare ? (
-            <div className="file-empty-notice">
-              No changes between the compared revisions.
-            </div>
           ) : diffResult.metadata ? (
             <FileDiff<AnnotationPayload>
               fileDiff={diffResult.metadata}
