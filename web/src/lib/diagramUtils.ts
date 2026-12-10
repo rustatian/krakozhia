@@ -5,7 +5,14 @@ import type {
   ReviewDiagramNode,
   ReviewDiagramRole,
   ReviewDiagramTone,
+  ReviewFile,
+  ReviewWhyNote,
 } from "../types";
+import {
+  getReadableContent,
+  splitContentLines,
+  type ResolvedCodeReference,
+} from "./reviewUtils";
 
 export interface DiagramChainTrack {
   kind: "chain";
@@ -801,4 +808,299 @@ export function layoutDiagramTracks(
   }
 
   return tracks;
+}
+
+const MAX_INFERRED_DETAIL_CHARS = 220;
+
+function isBoilerplateComment(text: string): boolean {
+  const clean = text.trim();
+  if (!clean) {
+    return true;
+  }
+  if (
+    /^(?:TODO|FIXME|XXX|HACK|SAFETY:|NOTE:|clippy::|nolint\b|allow\(|deny\(|warn\(|forbid\(|Copyright\b|SPDX-License-Identifier:|@ts-|eslint-|prettier-ignore\b|fmt:\s*off\b|pragma\s+once\b)/i.test(
+      clean,
+    )
+  ) {
+    return true;
+  }
+  return /^[-=*_/~#\s]{3,}$/.test(clean);
+}
+
+function takeUpToTwoSentences(raw: string, maxChars = MAX_INFERRED_DETAIL_CHARS): string | undefined {
+  const collapsed = raw.replace(/\s+/g, " ").trim();
+  if (!collapsed) {
+    return undefined;
+  }
+  const sentenceEnds: number[] = [];
+  for (let i = 0; i < collapsed.length; i += 1) {
+    const ch = collapsed[i];
+    if (ch !== "." && ch !== "!" && ch !== "?") {
+      continue;
+    }
+    const next = collapsed[i + 1] ?? "";
+    if (next && !/\s|[)"'\]]/.test(next)) {
+      continue;
+    }
+    if (ch === ".") {
+      const before = collapsed.slice(Math.max(0, i - 6), i + 1);
+      if (/(?:^|[\s(["'])(?:e\.g\.|i\.e\.|etc\.|[A-Za-z]\.)$/i.test(before)) {
+        continue;
+      }
+    }
+    let end = i + 1;
+    while (end < collapsed.length && /[)"'\]]/.test(collapsed[end])) {
+      end += 1;
+    }
+    sentenceEnds.push(end);
+    if (sentenceEnds.length === 2) {
+      break;
+    }
+  }
+
+  let selected =
+    sentenceEnds.length > 0 ? collapsed.slice(0, sentenceEnds[sentenceEnds.length - 1]).trim() : collapsed;
+
+  if (selected.length > maxChars && sentenceEnds.length === 2 && sentenceEnds[0] <= maxChars) {
+    selected = collapsed.slice(0, sentenceEnds[0]).trim();
+  }
+  if (selected.length > maxChars) {
+    const clipped = selected.slice(0, maxChars - 3);
+    const lastSpace = clipped.lastIndexOf(" ");
+    selected = `${(lastSpace > 40 ? clipped.slice(0, lastSpace) : clipped).trimEnd()}...`;
+  }
+  return selected || undefined;
+}
+
+function cleanLineCommentBody(rawLines: string[]): string {
+  const out: string[] = [];
+  for (const raw of rawLines) {
+    const trimmed = raw.trim();
+    const stripped = trimmed
+      .replace(/^\/\/\/!?/, "")
+      .replace(/^\/\/!/, "")
+      .replace(/^\/\//, "")
+      .replace(/^#/, "")
+      .trim();
+    if (!stripped) {
+      continue;
+    }
+    out.push(stripped.replace(/^[-*]\s+/, ""));
+  }
+  return out.join(" ");
+}
+
+function cleanBlockCommentBody(rawLines: string[]): string {
+  const out: string[] = [];
+  for (let i = 0; i < rawLines.length; i += 1) {
+    let line = rawLines[i].trim();
+    if (i === 0) {
+      line = line.replace(/^\/\*\*?/, "");
+    }
+    if (i === rawLines.length - 1) {
+      line = line.replace(/\*\/$/, "");
+    }
+    line = line.replace(/^\*\s?/, "").trim();
+    if (!line || /^[@\\](?:param|return|returns|note|brief)\b/i.test(line)) {
+      if (line && /^[@\\](?:brief)\s+/i.test(line)) {
+        out.push(line.replace(/^[@\\]brief\s+/i, "").trim());
+      }
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join(" ");
+}
+
+function extractLeadingDocComment(
+  ref: ResolvedCodeReference,
+  filesByPath: Map<string, ReviewFile>,
+): string | undefined {
+  if (!ref.inReview) {
+    return undefined;
+  }
+  const file = filesByPath.get(ref.filePath);
+  if (!file) {
+    return undefined;
+  }
+  const lines = splitContentLines(getReadableContent(file));
+  if (lines.length === 0) {
+    return undefined;
+  }
+  const declLine = ref.highlightStart && ref.highlightStart > 0 ? ref.highlightStart : ref.startLine;
+  if (declLine <= 0 || declLine > lines.length) {
+    return undefined;
+  }
+
+  // Python docstring immediately below def/class line.
+  if (file.path.endsWith(".py") && declLine < lines.length) {
+    const firstBody = lines[declLine].trim();
+    const quoteToken = firstBody.startsWith('"""') ? '"""' : firstBody.startsWith("'''") ? "'''" : "";
+    if (quoteToken) {
+      const docLines: string[] = [];
+      let endBody = firstBody.slice(3);
+      const sameLineClose = endBody.indexOf(quoteToken);
+      if (sameLineClose >= 0) {
+        docLines.push(endBody.slice(0, sameLineClose));
+      } else {
+        if (endBody.trim()) {
+          docLines.push(endBody.trim());
+        }
+        for (let i = declLine + 1; i < Math.min(lines.length, declLine + 12); i += 1) {
+          const cur = lines[i].trim();
+          const closeIdx = cur.indexOf(quoteToken);
+          if (closeIdx >= 0) {
+            const before = cur.slice(0, closeIdx).trim();
+            if (before) {
+              docLines.push(before);
+            }
+            break;
+          }
+          if (cur) {
+            docLines.push(cur);
+          }
+        }
+      }
+      const joined = docLines.join(" ").trim();
+      if (joined && !isBoilerplateComment(joined)) {
+        return takeUpToTwoSentences(joined);
+      }
+    }
+  }
+
+  if (declLine < 2) {
+    return undefined;
+  }
+
+  // Walk upward from just above the declaration line, skipping adjacent attributes/decorators.
+  let idx = declLine - 2;
+  let skippedAttrs = 0;
+  while (idx >= 0 && skippedAttrs < 4) {
+    const trimmed = lines[idx].trim();
+    if (
+      (trimmed.startsWith("#[") && trimmed.endsWith("]")) ||
+      (trimmed.startsWith("@") && !trimmed.startsWith("@param"))
+    ) {
+      idx -= 1;
+      skippedAttrs += 1;
+      continue;
+    }
+    break;
+  }
+  if (idx < 0) {
+    return undefined;
+  }
+
+  const startTrimmed = lines[idx].trim();
+  if (!startTrimmed) {
+    return undefined;
+  }
+
+  // Block comment (`/* ... */` or `/** ... */`).
+  if (startTrimmed.endsWith("*/")) {
+    if (startTrimmed.includes("/*") && !startTrimmed.startsWith("/*")) {
+      return undefined;
+    }
+    const blockLines: string[] = [];
+    for (let k = idx; k >= Math.max(0, idx - 24); k -= 1) {
+      const trimmed = lines[k].trim();
+      if (
+        k < idx &&
+        (trimmed.endsWith("*/") || (trimmed.includes("/*") && !trimmed.startsWith("/*") && !trimmed.startsWith("*")))
+      ) {
+        return undefined;
+      }
+      blockLines.unshift(lines[k]);
+      if (trimmed.startsWith("/*")) {
+        const cleaned = cleanBlockCommentBody(blockLines);
+        if (!cleaned || isBoilerplateComment(cleaned)) {
+          return undefined;
+        }
+        return takeUpToTwoSentences(cleaned);
+      }
+    }
+    return undefined;
+  }
+
+  // Line comment stack (`///`, `//!`, `//`, `#`).
+  const isCommentLine = (line: string): boolean => {
+    const t = line.trim();
+    return t.startsWith("//") || (file.path.endsWith(".py") && t.startsWith("#"));
+  };
+  if (!isCommentLine(startTrimmed)) {
+    return undefined;
+  }
+
+  const collected: string[] = [];
+  for (let k = idx; k >= Math.max(0, idx - 24); k -= 1) {
+    const t = lines[k].trim();
+    if (!t || !isCommentLine(t)) {
+      break;
+    }
+    collected.unshift(lines[k]);
+  }
+  const cleaned = cleanLineCommentBody(collected);
+  if (!cleaned || isBoilerplateComment(cleaned)) {
+    return undefined;
+  }
+  return takeUpToTwoSentences(cleaned);
+}
+
+function extractOverlappingWhyNote(
+  ref: ResolvedCodeReference,
+  filesByPath: Map<string, ReviewFile>,
+  whyNotes: ReviewWhyNote[] | undefined,
+): string | undefined {
+  if (!whyNotes || whyNotes.length === 0) {
+    return undefined;
+  }
+  const refStart = ref.highlightStart && ref.highlightStart > 0 ? ref.highlightStart : ref.startLine;
+  const refEnd = ref.highlightEnd && ref.highlightEnd > 0 ? ref.highlightEnd : ref.endLine >= refStart ? ref.endLine : refStart;
+  const expectedSide = filesByPath.get(ref.filePath)?.change_type === "deleted" ? "before" : "after";
+
+  for (const note of whyNotes) {
+    if (note.file_path !== ref.filePath) {
+      continue;
+    }
+    const overlaps =
+      note.side === "file" ||
+      (note.side === expectedSide && refStart > 0 && note.start_line <= refEnd && note.end_line >= refStart);
+    if (!overlaps) {
+      continue;
+    }
+    const plain = note.body_md
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/^#{1,6}\s+/gm, "")
+      .replace(/^\s*(?:[-*]|\d+\.)\s+/gm, "")
+      .replaceAll("**", "");
+    const summary = takeUpToTwoSentences(plain);
+    if (summary) {
+      return summary;
+    }
+  }
+  return undefined;
+}
+
+export function inferDiagramNodeDetail(
+  refs: ResolvedCodeReference[],
+  allFiles: ReviewFile[],
+  whyNotes?: ReviewWhyNote[],
+): string | undefined {
+  if (refs.length === 0) {
+    return undefined;
+  }
+  const filesByPath = new Map(allFiles.map((f) => [f.path, f] as const));
+
+  for (const ref of refs) {
+    const docSummary = extractLeadingDocComment(ref, filesByPath);
+    if (docSummary) {
+      return docSummary;
+    }
+    const whySummary = extractOverlappingWhyNote(ref, filesByPath, whyNotes);
+    if (whySummary) {
+      return whySummary;
+    }
+  }
+  return undefined;
 }

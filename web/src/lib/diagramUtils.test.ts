@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { ReviewDiagramEdge, ReviewDiagramNode } from "../types";
-import { layoutDiagramTracks, parseMermaidFlowchart } from "./diagramUtils";
+import type { ReviewDiagramEdge, ReviewDiagramNode, ReviewFile, ReviewWhyNote } from "../types";
+import { inferDiagramNodeDetail, layoutDiagramTracks, parseMermaidFlowchart } from "./diagramUtils";
+import type { ResolvedCodeReference } from "./reviewUtils";
 
 describe("parseMermaidFlowchart", () => {
   it("parses multi-subgraph flowcharts with quoted labels, line breaks, and long chains", () => {
@@ -153,5 +154,222 @@ describe("layoutDiagramTracks", () => {
         ["merge"],
       ]);
     }
+  });
+});
+
+describe("inferDiagramNodeDetail", () => {
+  const mkFile = (
+    filePath: string,
+    after_content: string,
+    change_type: ReviewFile["change_type"] = "modified",
+    before_content = "",
+  ): ReviewFile => ({
+    id: 1,
+    review_id: "rev_1",
+    revision: 1,
+    path: filePath,
+    change_type,
+    added_lines: 10,
+    deleted_lines: 0,
+    before_content,
+    after_content,
+    unified_diff: "",
+    viewed: false,
+  });
+
+  const mkRef = (
+    filePath: string,
+    line: number,
+    opts?: { startLine?: number; endLine?: number; inReview?: boolean },
+  ): ResolvedCodeReference => ({
+    key: `xsym-${filePath}-${line}`,
+    filePath,
+    startLine: opts?.startLine ?? line,
+    endLine: opts?.endLine ?? line + 1,
+    highlightStart: line,
+    highlightEnd: line,
+    snippet: "",
+    inReview: opts?.inReview ?? true,
+  });
+
+  const mkNote = (
+    filePath: string,
+    side: ReviewWhyNote["side"],
+    startLine: number,
+    endLine: number,
+    body_md: string,
+  ): ReviewWhyNote => ({
+    id: 1,
+    review_id: "rev_1",
+    revision: 1,
+    file_path: filePath,
+    side,
+    start_line: startLine,
+    end_line: endLine,
+    order_index: 1,
+    body_md,
+    created_at: "2026-12-10T00:00:00Z",
+  });
+
+  it.each<{
+    name: string;
+    refs: ResolvedCodeReference[];
+    files: ReviewFile[];
+    whyNotes?: ReviewWhyNote[];
+    expected: string | undefined;
+  }>([
+    {
+      name: "extracts up to two sentences from Rust /// doc comments above attributes",
+      refs: [mkRef("crates/sapi/src/engine.rs", 4)],
+      files: [
+        mkFile(
+          "crates/sapi/src/engine.rs",
+          [
+            "/// Initializes the shared Tokio runtime context once for plugins.",
+            "/// Must run before spawning any ZTS worker threads. Extra third sentence is trimmed.",
+            "#[inline]",
+            "pub fn init_runtime_context() {}",
+          ].join("\n"),
+        ),
+      ],
+      expected:
+        "Initializes the shared Tokio runtime context once for plugins. Must run before spawning any ZTS worker threads.",
+    },
+    {
+      name: "uses highlightStart instead of context-padded startLine when locating doc comments",
+      refs: [mkRef("crates/sapi/src/engine.rs", 4, { startLine: 2, endLine: 5 })],
+      files: [
+        mkFile(
+          "crates/sapi/src/engine.rs",
+          [
+            "/// Wrong comment for earlier helper.",
+            "pub fn earlier_helper() {}",
+            "/// Acquires the active worker guard handle.",
+            "pub fn spawn_handle() {}",
+          ].join("\n"),
+        ),
+      ],
+      expected: "Acquires the active worker guard handle.",
+    },
+    {
+      name: "extracts C/Go /** ... */ block comments while skipping @param lines",
+      refs: [mkRef("crates/sapi/module.c", 5)],
+      files: [
+        mkFile(
+          "crates/sapi/module.c",
+          [
+            "/**",
+            " * Captures fatal Zend errors during shutdown callbacks.",
+            " * @param type Zend error level",
+            " */",
+            "void rapira_error_cb(int type) {}",
+          ].join("\n"),
+        ),
+      ],
+      expected: "Captures fatal Zend errors during shutdown callbacks.",
+    },
+    {
+      name: "ignores trailing inline /* ... */ comment on preceding code line",
+      refs: [mkRef("crates/sapi/module.c", 2)],
+      files: [
+        mkFile(
+          "crates/sapi/module.c",
+          ["static int ready = 0; /* guarded */", "void rapira_error_cb(int type) {}"].join("\n"),
+        ),
+      ],
+      expected: undefined,
+    },
+    {
+      name: "ignores multi-line inline /* ... */ comment starting on preceding code line",
+      refs: [mkRef("crates/sapi/module.c", 3)],
+      files: [
+        mkFile(
+          "crates/sapi/module.c",
+          [
+            "static int ready = 0; /* guarded",
+            " * across lines */",
+            "void rapira_error_cb(int type) {}",
+          ].join("\n"),
+        ),
+      ],
+      expected: undefined,
+    },
+    {
+      name: "extracts Python triple-quoted docstrings",
+      refs: [mkRef("worker.py", 1)],
+      files: [
+        mkFile(
+          "worker.py",
+          [
+            "def run_job():",
+            '    """Poll queue items and execute PHP request cycles."""',
+            "    pass",
+          ].join("\n"),
+        ),
+      ],
+      expected: "Poll queue items and execute PHP request cycles.",
+    },
+    {
+      name: "skips boilerplate TODO/SAFETY comments and falls back to WHY note stripping markdown",
+      refs: [mkRef("crates/sapi/src/spawn.rs", 2)],
+      files: [
+        mkFile(
+          "crates/sapi/src/spawn.rs",
+          ["// TODO: rename this later", "pub fn spawn_php_thread() {}"].join("\n"),
+        ),
+      ],
+      whyNotes: [
+        mkNote(
+          "crates/sapi/src/spawn.rs",
+          "after",
+          1,
+          3,
+          "Spawns an [untimed thread](https://example.com) (e.g. for v1.2 queues). Ensures teardown waits cleanly. Third sentence ignored.",
+        ),
+      ],
+      expected: "Spawns an untimed thread (e.g. for v1.2 queues). Ensures teardown waits cleanly.",
+    },
+    {
+      name: "returns undefined for bare boilerplate SAFETY comment without WHY notes",
+      refs: [mkRef("crates/sapi/src/spawn.rs", 2)],
+      files: [
+        mkFile(
+          "crates/sapi/src/spawn.rs",
+          ["// SAFETY: caller holds lock", "pub fn unsafe_helper() {}"].join("\n"),
+        ),
+      ],
+      expected: undefined,
+    },
+    {
+      name: "does not match before-side WHY note onto after-side ref in modified file",
+      refs: [mkRef("crates/sapi/src/spawn.rs", 1)],
+      files: [mkFile("crates/sapi/src/spawn.rs", "pub fn replacement() {}")],
+      whyNotes: [mkNote("crates/sapi/src/spawn.rs", "before", 1, 2, "Explains deleted code.")],
+      expected: undefined,
+    },
+    {
+      name: "matches before-side WHY note for deleted file and skips doc extraction when out-of-review",
+      refs: [mkRef("old.rs", 1, { inReview: false })],
+      files: [mkFile("old.rs", "", "deleted", "// Ignored when out of review\npub fn old_fn() {}")],
+      whyNotes: [mkNote("old.rs", "before", 1, 2, "Removed obsolete hook.")],
+      expected: "Removed obsolete hook.",
+    },
+    {
+      name: "truncates overlong single-sentence summary cleanly at word boundary",
+      refs: [mkRef("crates/sapi/src/long.rs", 2)],
+      files: [
+        mkFile(
+          "crates/sapi/src/long.rs",
+          [
+            `/// ${"Initializes worker queues and validates configuration invariants ".repeat(5).trim()}!`,
+            "pub fn long_fn() {}",
+          ].join("\n"),
+        ),
+      ],
+      expected:
+        "Initializes worker queues and validates configuration invariants Initializes worker queues and validates configuration invariants Initializes worker queues and validates configuration invariants Initializes worker...",
+    },
+  ])("$name", ({ refs, files, whyNotes, expected }) => {
+    expect(inferDiagramNodeDetail(refs, files, whyNotes)).toBe(expected);
   });
 });

@@ -1049,7 +1049,9 @@ export function ReviewWorkspace({
                       diagram={rev.diagram}
                       mermaidFallback={rev.diagram_mermaid}
                       allFiles={detail.files}
+                      whyNotes={detail.why_notes}
                       symbolIndex={symbolIndex}
+                      theme={theme}
                       onJumpToFile={jumpToFile}
                     />
                   </div>
@@ -1064,6 +1066,7 @@ export function ReviewWorkspace({
                         currentRevision={rev.revision}
                         allFiles={detail.files}
                         symbolIndex={symbolIndex}
+                        theme={theme}
                         agentReplying={
                           agentStatus === "replying" && replyingCommentID === thread.root.id
                         }

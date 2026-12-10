@@ -13,7 +13,11 @@ import {
   type ResolvedCodeReference,
   type SymbolDeclaration,
 } from "../lib/reviewUtils";
-import { layoutDiagramTracks, parseMermaidFlowchart } from "../lib/diagramUtils";
+import {
+  inferDiagramNodeDetail,
+  layoutDiagramTracks,
+  parseMermaidFlowchart,
+} from "../lib/diagramUtils";
 import type {
   ReviewDiagram,
   ReviewDiagramEdge,
@@ -21,6 +25,7 @@ import type {
   ReviewDiagramNode,
   ReviewDiagramRole,
   ReviewFile,
+  ReviewWhyNote,
 } from "../types";
 import { CodeReferenceChip, CodeReferenceDrawer } from "./CodeReferenceChips";
 import { InlineCodeText } from "./MarkdownText";
@@ -29,7 +34,9 @@ interface ReviewDiagramProps {
   diagram?: ReviewDiagram | null;
   mermaidFallback?: string;
   allFiles: ReviewFile[];
+  whyNotes?: ReviewWhyNote[];
   symbolIndex: Map<string, SymbolDeclaration[]>;
+  theme?: "dark" | "light";
   onJumpToFile?: (filePath: string) => void;
 }
 
@@ -306,7 +313,9 @@ export function ReviewDiagram({
   diagram,
   mermaidFallback,
   allFiles,
+  whyNotes,
   symbolIndex,
+  theme = "dark",
   onJumpToFile,
 }: ReviewDiagramProps) {
   const reactId = useId().replace(/[^a-zA-Z0-9_-]/g, "");
@@ -323,10 +332,11 @@ export function ReviewDiagram({
     return null;
   }, [diagram, mermaidFallback]);
 
-  const nodeRefsById = useMemo(() => {
-    const map = new Map<string, ResolvedCodeReference[]>();
+  const { nodeRefsById, nodeDetailById } = useMemo(() => {
+    const refsMap = new Map<string, ResolvedCodeReference[]>();
+    const detailMap = new Map<string, string>();
     if (!effectiveDiagram) {
-      return map;
+      return { nodeRefsById: refsMap, nodeDetailById: detailMap };
     }
     for (const node of effectiveDiagram.nodes) {
       const nodeText = node.detail ? `${node.label}\n${node.detail}` : node.label;
@@ -335,11 +345,16 @@ export function ReviewDiagram({
         maxAutoCrossFileRefs: MAX_NODE_AUTO_REFS,
       });
       if (resolved.length > 0) {
-        map.set(node.id, resolved);
+        refsMap.set(node.id, resolved);
+      }
+      const resolvedDetail =
+        node.detail?.trim() || inferDiagramNodeDetail(resolved, allFiles, whyNotes);
+      if (resolvedDetail) {
+        detailMap.set(node.id, resolvedDetail);
       }
     }
-    return map;
-  }, [effectiveDiagram, allFiles, symbolIndex]);
+    return { nodeRefsById: refsMap, nodeDetailById: detailMap };
+  }, [effectiveDiagram, allFiles, whyNotes, symbolIndex]);
 
   const lanes = useMemo(() => {
     if (!effectiveDiagram) {
@@ -545,6 +560,7 @@ export function ReviewDiagram({
 
   const renderNodeCard = (node: ReviewDiagramNode, laneId: string) => {
     const refs = nodeRefsById.get(node.id) ?? [];
+    const detailText = nodeDetailById.get(node.id);
     const handoffs = crossHandoffsByNode.get(node.id) ?? [];
     const role = node.role && node.role !== "default" ? node.role : "";
     const roleLabel = role ? ROLE_LABELS[role as ReviewDiagramRole] ?? role : "";
@@ -581,9 +597,9 @@ export function ReviewDiagram({
         <div className="diagram-node-label">
           <InlineCodeText text={node.label} />
         </div>
-        {node.detail ? (
+        {detailText ? (
           <div className="diagram-node-detail">
-            <InlineCodeText text={node.detail} />
+            <InlineCodeText text={detailText} />
           </div>
         ) : null}
         {handoffs.length > 0 ? (
@@ -700,7 +716,7 @@ export function ReviewDiagram({
                   {lane.tracks.map((track, tIdx) => {
                     if (track.kind === "chain") {
                       const cols =
-                        direction === "tb" ? 1 : Math.min(4, Math.max(1, track.nodes.length));
+                        direction === "tb" ? 1 : Math.min(3, Math.max(1, track.nodes.length));
                       return (
                         <div
                           key={`${lane.key}-t-${tIdx}`}
@@ -730,6 +746,7 @@ export function ReviewDiagram({
                 <div className="diagram-drawer-slot">
                   <CodeReferenceDrawer
                     activeRef={activeRef}
+                    theme={theme}
                     onJumpToFile={onJumpToFile}
                   />
                 </div>

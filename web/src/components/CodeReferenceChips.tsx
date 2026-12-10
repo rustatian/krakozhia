@@ -1,10 +1,61 @@
-import { useState } from "react";
+import { Fragment, useEffect, useMemo, useState, type CSSProperties } from "react";
+import {
+  getFiletypeFromFileName,
+  getHighlighterIfLoaded,
+  getSharedHighlighter,
+  type ThemedToken,
+} from "@pierre/diffs";
 import { ChevronDown, ChevronRight, ExternalLink } from "lucide-react";
 import type { ResolvedCodeReference } from "../lib/reviewUtils";
 
 interface CodeReferenceChipsProps {
   refs: ResolvedCodeReference[];
+  theme?: "dark" | "light";
   onJumpToFile?: (filePath: string) => void;
+}
+
+const MAX_TOKEN_CACHE_ENTRIES = 64;
+const tokenCache = new Map<string, ThemedToken[][]>();
+
+function cacheTokens(key: string, lines: ThemedToken[][]): void {
+  if (tokenCache.has(key)) {
+    tokenCache.delete(key);
+  } else if (tokenCache.size >= MAX_TOKEN_CACHE_ENTRIES) {
+    const oldest = tokenCache.keys().next().value;
+    if (oldest !== undefined) {
+      tokenCache.delete(oldest);
+    }
+  }
+  tokenCache.set(key, lines);
+}
+
+function tokenStyle(tok: ThemedToken): CSSProperties | undefined {
+  if (!tok.color && !tok.fontStyle) {
+    return undefined;
+  }
+  const style: CSSProperties = {};
+  if (tok.color) {
+    style.color = tok.color;
+  }
+  if (tok.fontStyle) {
+    if ((tok.fontStyle & 1) !== 0) {
+      style.fontStyle = "italic";
+    }
+    if ((tok.fontStyle & 2) !== 0) {
+      style.fontWeight = 600;
+    }
+    const decorations: string[] = [];
+    if ((tok.fontStyle & 4) !== 0) {
+      decorations.push("underline");
+    }
+    if ((tok.fontStyle & 8) !== 0) {
+      decorations.push("line-through");
+    }
+    if (decorations.length > 0) {
+      style.textDecoration = decorations.join(" ");
+    }
+  }
+  return style;
 }
 
 export interface CodeReferenceChipProps {
@@ -56,13 +107,73 @@ export function CodeReferenceChip({
 
 export interface CodeReferenceDrawerProps {
   activeRef: ResolvedCodeReference;
+  theme?: "dark" | "light";
   onJumpToFile?: (filePath: string) => void;
 }
 
 export function CodeReferenceDrawer({
   activeRef,
+  theme = "dark",
   onJumpToFile,
 }: CodeReferenceDrawerProps) {
+  const lang = getFiletypeFromFileName(activeRef.filePath);
+  const themeName = theme === "light" ? "pierre-light" : "pierre-dark";
+  const cacheKey = `${themeName}\0${lang}\0${activeRef.snippet}`;
+
+  const syncTokens = useMemo(() => {
+    if (lang === "text") {
+      return null;
+    }
+    const cached = tokenCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+    const loaded = getHighlighterIfLoaded({ theme: themeName, lang });
+    if (!loaded) {
+      return null;
+    }
+    try {
+      const res = loaded.codeToTokens(activeRef.snippet, { lang, theme: themeName });
+      cacheTokens(cacheKey, res.tokens);
+      return res.tokens;
+    } catch {
+      return null;
+    }
+  }, [cacheKey, lang, themeName, activeRef.snippet]);
+
+  const [asyncState, setAsyncState] = useState<{
+    key: string;
+    tokens: ThemedToken[][];
+  } | null>(null);
+
+  useEffect(() => {
+    if (syncTokens !== null || lang === "text") {
+      return;
+    }
+    let cancelled = false;
+    void getSharedHighlighter({ themes: [themeName], langs: [lang] })
+      .then((highlighter) => {
+        if (cancelled) {
+          return;
+        }
+        const res = highlighter.codeToTokens(activeRef.snippet, {
+          lang,
+          theme: themeName,
+        });
+        cacheTokens(cacheKey, res.tokens);
+        setAsyncState({ key: cacheKey, tokens: res.tokens });
+      })
+      .catch(() => {
+        // Keep plain-text fallback when highlighter initialization fails.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheKey, lang, themeName, activeRef.snippet, syncTokens]);
+
+  const lineTokens =
+    syncTokens ?? (asyncState?.key === cacheKey ? asyncState.tokens : null);
+
   return (
     <div className="code-ref-drawer">
       <div className="code-ref-drawer-head">
@@ -103,6 +214,7 @@ export function CodeReferenceDrawer({
             activeRef.highlightEnd !== undefined &&
             lineNo >= activeRef.highlightStart &&
             lineNo <= activeRef.highlightEnd;
+          const tokens = lineTokens?.[idx];
           return (
             <div
               key={idx}
@@ -115,7 +227,20 @@ export function CodeReferenceDrawer({
               {lineNo > 0 ? (
                 <span className="code-ref-ln">{lineNo}</span>
               ) : null}
-              <code className="code-ref-text">{line || " "}</code>
+              <code className="code-ref-text">
+                {tokens && tokens.length > 0
+                  ? tokens.map((tok, tIdx) => {
+                      const style = tok.content.trim() ? tokenStyle(tok) : undefined;
+                      return style ? (
+                        <span key={tIdx} style={style}>
+                          {tok.content}
+                        </span>
+                      ) : (
+                        <Fragment key={tIdx}>{tok.content}</Fragment>
+                      );
+                    })
+                  : line || " "}
+              </code>
             </div>
           );
         })}
@@ -126,6 +251,7 @@ export function CodeReferenceDrawer({
 
 export function CodeReferenceChips({
   refs,
+  theme = "dark",
   onJumpToFile,
 }: CodeReferenceChipsProps) {
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -152,7 +278,11 @@ export function CodeReferenceChips({
       </div>
 
       {activeRef ? (
-        <CodeReferenceDrawer activeRef={activeRef} onJumpToFile={onJumpToFile} />
+        <CodeReferenceDrawer
+          activeRef={activeRef}
+          theme={theme}
+          onJumpToFile={onJumpToFile}
+        />
       ) : null}
     </div>
   );

@@ -373,6 +373,7 @@ export function FileReviewSection({
             active={activeWhyId === payload.note.id}
             allFiles={allFiles}
             symbolIndex={symbolIndex}
+            theme={theme}
             onJumpToFile={onJumpToFile}
             onComment={
               compareMode
@@ -394,6 +395,7 @@ export function FileReviewSection({
             currentRevision={revision}
             allFiles={allFiles}
             symbolIndex={symbolIndex}
+            theme={theme}
             agentReplying={replyingCommentID === payload.thread.root.id}
             onReply={onReply}
             onToggleStatus={onToggleCommentStatus}
@@ -551,6 +553,7 @@ export function FileReviewSection({
                   active={activeWhyId === note.id}
                   allFiles={allFiles}
                   symbolIndex={symbolIndex}
+                  theme={theme}
                   onJumpToFile={onJumpToFile}
                 />
               ))}
@@ -566,6 +569,7 @@ export function FileReviewSection({
                   currentRevision={revision}
                   allFiles={allFiles}
                   symbolIndex={symbolIndex}
+                  theme={theme}
                   agentReplying={replyingCommentID === thread.root.id}
                   onReply={onReply}
                   onToggleStatus={onToggleCommentStatus}

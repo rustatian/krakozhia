@@ -1247,10 +1247,6 @@ button:disabled {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
-.diagram-chain--cols-4 {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
 .diagram-dag--lr {
   display: grid;
   grid-auto-flow: column;
@@ -1380,8 +1376,9 @@ button:disabled {
 }
 
 .diagram-node-detail {
+  margin-top: 1px;
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.5;
   color: var(--text-muted);
   white-space: pre-line;
   overflow-wrap: break-word;
@@ -2242,16 +2239,14 @@ button:disabled {
 }
 
 @media (max-width: 1120px) {
-  .diagram-chain--cols-3,
-  .diagram-chain--cols-4 {
+  .diagram-chain--cols-3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 
 @media (max-width: 640px) {
   .diagram-chain--cols-2,
-  .diagram-chain--cols-3,
-  .diagram-chain--cols-4 {
+  .diagram-chain--cols-3 {
     grid-template-columns: minmax(0, 1fr);
   }
 }
