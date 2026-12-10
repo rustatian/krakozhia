@@ -12,7 +12,6 @@
   --bg-surface-hover: #252526;
   --bg-inset: #111111;
   --bg-why: rgba(94, 161, 255, 0.08);
-  --bg-why-active: rgba(94, 161, 255, 0.16);
   --bg-comment: #1b1d22;
   --bg-turn-human: rgba(210, 153, 34, 0.06);
   --bg-turn-agent: rgba(94, 161, 255, 0.07);
@@ -64,7 +63,6 @@
   --bg-surface-hover: #eff2f7;
   --bg-inset: #f4f6fa;
   --bg-why: #f4f8ff;
-  --bg-why-active: #e8f1fd;
   --bg-comment: #fbfcfe;
   --bg-turn-human: #fffcf5;
   --bg-turn-agent: #f4f8ff;
@@ -931,26 +929,6 @@ button:disabled {
   color: var(--amber);
 }
 
-.sidebar-footer {
-  padding: 10px 12px;
-  border-top: 1px solid var(--border);
-  background-color: var(--bg-elevated);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.walkthrough-pos {
-  font-size: 12px;
-  color: var(--text-muted);
-}
-
-.walkthrough-btns {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-}
-
 .ide-main {
   flex: 1 1 auto;
   min-width: 0;
@@ -1255,7 +1233,7 @@ button:disabled {
 .diagram-dag--lr {
   display: grid;
   grid-auto-flow: column;
-  grid-auto-columns: minmax(200px, 1fr);
+  grid-auto-columns: minmax(260px, 1fr);
   column-gap: 80px;
   align-items: stretch;
 }
@@ -1376,9 +1354,17 @@ button:disabled {
 }
 
 .diagram-node .inline-code {
+  display: inline-block;
+  max-width: 100%;
+  vertical-align: text-bottom;
   font-size: 11.5px;
+  line-height: 1.35;
   padding: 0 4px;
-  overflow-wrap: break-word;
+  white-space: nowrap;
+  overflow-wrap: normal;
+  overflow-x: auto;
+  scrollbar-width: none;
+  box-sizing: border-box;
 }
 
 .diagram-node-detail {
@@ -1613,12 +1599,6 @@ button:disabled {
   overflow: hidden;
   font-family: var(--font-sans);
   white-space: normal;
-  scroll-margin-top: 88px;
-}
-
-.why-card--active {
-  background-color: var(--bg-why-active);
-  border-color: var(--accent);
 }
 
 .why-gutter {
@@ -2248,6 +2228,10 @@ button:disabled {
 @media (max-width: 1120px) {
   .diagram-chain--cols-3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .diagram-dag--lr {
+    grid-auto-columns: minmax(200px, 1fr);
   }
 }
 

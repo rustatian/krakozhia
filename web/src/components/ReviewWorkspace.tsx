@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
-  ArrowDown,
-  ArrowUp,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -24,7 +22,6 @@ import {
 } from "../api";
 import {
   buildCrossFileSymbolIndex,
-  buildWalkthroughItems,
   countCommentsByFile,
   orderReviewFiles,
   pairInterRevisionFiles,
@@ -90,7 +87,6 @@ export function ReviewWorkspace({
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(290);
   const [fileQuery, setFileQuery] = useState("");
-  const [activeWhyIndex, setActiveWhyIndex] = useState<number>(-1);
 
   const [activeDraft, setActiveDraft] = useState<DraftSelection | null>(null);
   const [generalComposerOpen, setGeneralComposerOpen] = useState(false);
@@ -157,7 +153,6 @@ export function ReviewWorkspace({
     setSelectedRevision(0);
     setCompareRevision(0);
     setCompareDetail(null);
-    setActiveWhyIndex(-1);
     setActiveDraft(null);
     setGeneralComposerOpen(false);
     setAgentStatus("offline");
@@ -261,43 +256,6 @@ export function ReviewWorkspace({
     [ordered],
   );
 
-  const walkthrough = useMemo(
-    () =>
-      detail ? buildWalkthroughItems(allOrderedFiles, detail.why_notes) : [],
-    [detail, allOrderedFiles],
-  );
-
-  const activeWhyId =
-    activeWhyIndex >= 0 && activeWhyIndex < walkthrough.length
-      ? walkthrough[activeWhyIndex].noteId
-      : null;
-
-  const stepWhy = useCallback(
-    (delta: 1 | -1) => {
-      if (compareDetail !== null || walkthrough.length === 0) {
-        return;
-      }
-      if (!showWhy) {
-        setShowWhy(true);
-      }
-      const next =
-        activeWhyIndex < 0
-          ? delta > 0
-            ? 0
-            : walkthrough.length - 1
-          : (activeWhyIndex + delta + walkthrough.length) % walkthrough.length;
-      setActiveWhyIndex(next);
-      const target = walkthrough[next];
-      requestAnimationFrame(() => {
-        const el =
-          document.getElementById(`why-note-${target.noteId}`) ??
-          document.getElementById(makeSectionId(target.filePath));
-        el?.scrollIntoView({ behavior: "smooth", block: "center" });
-      });
-    },
-    [compareDetail, walkthrough, showWhy, activeWhyIndex],
-  );
-
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
@@ -314,13 +272,7 @@ export function ReviewWorkspace({
         }
         return;
       }
-      if (e.key === "n") {
-        e.preventDefault();
-        stepWhy(1);
-      } else if (e.key === "p") {
-        e.preventDefault();
-        stepWhy(-1);
-      } else if (e.key === "/") {
+      if (e.key === "/") {
         e.preventDefault();
         setSidebarOpen(true);
         requestAnimationFrame(() => fileSearchRef.current?.focus());
@@ -331,7 +283,7 @@ export function ReviewWorkspace({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [stepWhy]);
+  }, []);
 
   const comparePairs = useMemo(() => {
     if (!detail || !compareDetail) {
@@ -644,7 +596,6 @@ export function ReviewWorkspace({
               onChange={(e) => {
                 const nextRev = Number(e.target.value);
                 setCompareRevision(0);
-                setActiveWhyIndex(-1);
                 void loadDetail(nextRev);
               }}
             >
@@ -893,34 +844,6 @@ export function ReviewWorkspace({
                   </>
                 )}
               </div>
-
-              {!compareMode && walkthrough.length > 0 ? (
-                <div className="sidebar-footer">
-                  <div className="walkthrough-pos">
-                    Walkthrough {activeWhyIndex >= 0 ? activeWhyIndex + 1 : 0}/{walkthrough.length}
-                  </div>
-                  <div className="walkthrough-btns">
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm"
-                      onClick={() => stepWhy(-1)}
-                      title="Previous WHY note (p)"
-                    >
-                      <ArrowUp size={13} />
-                      <span>Prev (p)</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm"
-                      onClick={() => stepWhy(1)}
-                      title="Next WHY note (n)"
-                    >
-                      <ArrowDown size={13} />
-                      <span>Next (n)</span>
-                    </button>
-                  </div>
-                </div>
-              ) : null}
             </aside>
             <div
               role="separator"
@@ -954,7 +877,6 @@ export function ReviewWorkspace({
                   const target = pendingNewRevision;
                   setPendingNewRevision(null);
                   setCompareRevision(0);
-                  setActiveWhyIndex(-1);
                   void loadDetail(target);
                 }}
               >
@@ -1118,7 +1040,6 @@ export function ReviewWorkspace({
                     threads={[]}
                     replyingCommentID={0}
                     showWhy={false}
-                    activeWhyId={null}
                     diffStyle={diffStyle}
                     globalFullFile={globalFullFile}
                     theme={theme}
@@ -1155,7 +1076,6 @@ export function ReviewWorkspace({
                     threads={threadsByFile.get(file.path) ?? []}
                     replyingCommentID={agentStatus === "replying" ? replyingCommentID : 0}
                     showWhy={showWhy}
-                    activeWhyId={activeWhyId}
                     diffStyle={diffStyle}
                     globalFullFile={globalFullFile}
                     theme={theme}
