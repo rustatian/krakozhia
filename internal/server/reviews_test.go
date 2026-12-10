@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -434,5 +435,130 @@ func TestReviewURLHeaderFallback(t *testing.T) {
 	}
 	if out.URL != ts.URL+"/reviews/"+created.ReviewID {
 		t.Fatalf("MCP URL = %q, want %s/reviews/%s", out.URL, ts.URL, created.ReviewID)
+	}
+}
+
+func TestReviewSPARoutes(t *testing.T) {
+	t.Parallel()
+
+	srv := server.New(server.Config{
+		Inference: &fakeInference{},
+		Token:     "secret-token-123",
+		Version:   "test",
+	})
+	h := srv.Handler()
+
+	// Probe /reviews so the test adapts cleanly both before and after Vite assets are built.
+	indexReq := httptest.NewRequest(http.MethodGet, "/reviews", nil)
+	indexRec := httptest.NewRecorder()
+	h.ServeHTTP(indexRec, indexReq)
+	var builtAssetPath string
+	switch indexRec.Code {
+	case http.StatusOK:
+		assetMatch := regexp.MustCompile(`src="(/reviews/assets/[^"]+)"`).FindStringSubmatch(indexRec.Body.String())
+		if len(assetMatch) != 2 {
+			t.Fatalf("expected built script asset in /reviews HTML, got %q", indexRec.Body.String())
+		}
+		builtAssetPath = assetMatch[1]
+	case http.StatusServiceUnavailable:
+		// Plain `go test ./...` passes on clean checkouts where Vite build has not populated web/dist.
+	default:
+		t.Fatalf("GET /reviews status = %d (%s)", indexRec.Code, indexRec.Body.String())
+	}
+
+	tests := []struct {
+		name         string
+		method       string
+		target       string
+		origin       string
+		wantStatus   int
+		wantCTPrefix string
+		wantCache    string
+		wantContains string
+	}{
+		{
+			name:         "review detail matches spa route polarity",
+			method:       http.MethodGet,
+			target:       "/reviews/rev_abc123",
+			wantStatus:   indexRec.Code,
+			wantCTPrefix: "text/html",
+		},
+		{
+			name:       "missing asset returns 404 instead of html",
+			method:     http.MethodGet,
+			target:     "/reviews/assets/nonexistent.js",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "dotfile returns 404",
+			method:     http.MethodGet,
+			target:     "/reviews/.gitkeep",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "unknown browser api route returns 404",
+			method:     http.MethodGet,
+			target:     "/reviews/api/nonexistent",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "browser api route retains cross-origin guard",
+			method:     http.MethodPost,
+			target:     "/reviews/api/reviews/rev_abc123/status",
+			origin:     "https://evil.example",
+			wantStatus: http.StatusForbidden,
+		},
+	}
+	if builtAssetPath != "" {
+		tests = append(tests, struct {
+			name         string
+			method       string
+			target       string
+			origin       string
+			wantStatus   int
+			wantCTPrefix string
+			wantCache    string
+			wantContains string
+		}{
+			name:         "built asset served with immutable caching",
+			method:       http.MethodGet,
+			target:       builtAssetPath,
+			wantStatus:   http.StatusOK,
+			wantCTPrefix: "text/javascript",
+			wantCache:    "immutable",
+		})
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			req := httptest.NewRequest(tc.method, tc.target, nil)
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+				req.Host = "127.0.0.1:8080"
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantCTPrefix != "" {
+				gotCT := rec.Header().Get("Content-Type")
+				if !strings.Contains(strings.ToLower(gotCT), tc.wantCTPrefix) {
+					t.Fatalf("Content-Type = %q, want %q", gotCT, tc.wantCTPrefix)
+				}
+			}
+			if tc.wantCache != "" {
+				gotCC := rec.Header().Get("Cache-Control")
+				if !strings.Contains(gotCC, tc.wantCache) {
+					t.Fatalf("Cache-Control = %q, want %q", gotCC, tc.wantCache)
+				}
+			}
+			if tc.wantContains != "" && !strings.Contains(rec.Body.String(), tc.wantContains) {
+				t.Fatalf("body = %q, want substring %q", rec.Body.String(), tc.wantContains)
+			}
+		})
 	}
 }

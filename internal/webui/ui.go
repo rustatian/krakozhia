@@ -74,6 +74,7 @@ type Store interface {
 	DeleteResource(ctx context.Context, id string) error
 	ListResourceLanguages(ctx context.Context) ([]string, error)
 	ListResourceTopics(ctx context.Context) ([]string, error)
+	ListReviews(ctx context.Context, filter *store.ReviewFilter) ([]store.ReviewSummary, error)
 }
 
 // Embedder optionally computes document embeddings for Web UI writes.
@@ -249,7 +250,7 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	tab := cmp.Or(strings.TrimSpace(q.Get("tab")), "overview")
 	switch tab {
-	case "overview", "jobs", "documents", "notes", "github", "benchmarks", "resources":
+	case "overview", "jobs", "documents", "notes", "github", "benchmarks", "resources", "reviews":
 	default:
 		tab = "overview"
 	}
@@ -317,6 +318,11 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	reviews, err := u.store.ListReviews(ctx, &store.ReviewFilter{Project: project, Status: "all", Limit: 50})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	repos, err := u.store.ListReposForProject(ctx, project)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -343,7 +349,7 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	totalJobs := jobCounts["running"] + jobCounts["pending"] + jobCounts["failed"] + jobCounts["done"]
-	if brief == nil && len(allDocs) == 0 && len(notes) == 0 && len(benches) == 0 && len(resources) == 0 && len(repos) == 0 && len(ghItems) == 0 && totalJobs == 0 {
+	if brief == nil && len(allDocs) == 0 && len(notes) == 0 && len(benches) == 0 && len(resources) == 0 && len(reviews) == 0 && len(repos) == 0 && len(ghItems) == 0 && totalJobs == 0 {
 		http.NotFound(w, r)
 		return
 	}
@@ -367,6 +373,7 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 		"NoteCount":      len(notes),
 		"Benchmarks":     benches,
 		"Resources":      resources,
+		"Reviews":        reviews,
 		"GitHubRepos":    repos,
 		"GitHubItems":    ghItems,
 		"Jobs":           jobs,

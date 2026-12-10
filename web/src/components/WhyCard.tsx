@@ -1,0 +1,58 @@
+import { useEffect, useRef } from "react";
+import { MessageSquarePlus } from "lucide-react";
+import type { ReviewWhyNote } from "../types";
+import { MarkdownText } from "./MarkdownText";
+
+interface WhyCardProps {
+  note: ReviewWhyNote;
+  active: boolean;
+  onComment?: (note: ReviewWhyNote) => void;
+}
+
+export function WhyCard({ note, active, onComment }: WhyCardProps) {
+  const cardRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (active) {
+      cardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [active]);
+
+  const lineLabel =
+    note.side === "file"
+      ? "File note"
+      : note.start_line === note.end_line
+        ? `L${note.start_line}`
+        : `L${note.start_line}-${note.end_line}`;
+
+  return (
+    <div
+      ref={cardRef}
+      id={`why-note-${note.id}`}
+      data-why-id={note.id}
+      className={active ? "why-card why-card--active" : "why-card"}
+    >
+      <div className="why-gutter">
+        <span className="why-tag">WHY</span>
+      </div>
+      <div className="why-content">
+        <div className="why-meta">
+          <span className="why-anchor">{lineLabel}</span>
+          {note.category ? <span className="why-category">{note.category}</span> : null}
+          {note.side !== "file" && onComment ? (
+            <button
+              type="button"
+              className="why-comment-btn"
+              onClick={() => onComment(note)}
+              title="Comment on these lines"
+            >
+              <MessageSquarePlus size={13} />
+              <span>Comment</span>
+            </button>
+          ) : null}
+        </div>
+        <MarkdownText text={note.body_md} className="why-body" />
+      </div>
+    </div>
+  );
+}

@@ -155,6 +155,10 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser("POST /reviews/api/reviews/{id}/files/{fileID}/viewed", s.handleBrowserSetFileViewed)
 	handleBrowser("POST /reviews/api/reviews/{id}/status", s.handleBrowserUpdateReviewStatus)
 
+	spa := s.reviewSPAHandler()
+	mux.Handle("GET /reviews", s.wrapRoute("GET /reviews", spa))
+	mux.Handle("GET /reviews/{path...}", s.wrapRoute("GET /reviews/{path...}", spa))
+
 	if s.webUI != nil {
 		mux.Handle("/", s.wrapRoute("UI", s.webUI))
 	}
