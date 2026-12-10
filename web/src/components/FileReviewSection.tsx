@@ -49,11 +49,13 @@ interface FileReviewSectionProps {
   afterContent: string;
   omittedReason?: string;
   fileRecord: ReviewFile | null;
+  allFiles: ReviewFile[];
   revision: number;
   compareMode: boolean;
   isUnchangedInCompare: boolean;
   whyNotes: ReviewWhyNote[];
   threads: ReviewCommentThread[];
+  replyingCommentID: number;
   showWhy: boolean;
   activeWhyId: number | null;
   diffStyle: "unified" | "split";
@@ -70,6 +72,7 @@ interface FileReviewSectionProps {
     commentID: number,
     nextStatus: "resolved" | "open",
   ) => Promise<void>;
+  onJumpToFile?: (filePath: string) => void;
   onToggleViewed?: (fileID: number, viewed: boolean) => Promise<void>;
 }
 
@@ -150,11 +153,13 @@ export function FileReviewSection({
   afterContent,
   omittedReason,
   fileRecord,
+  allFiles,
   revision,
   compareMode,
   isUnchangedInCompare,
   whyNotes,
   threads,
+  replyingCommentID,
   showWhy,
   activeWhyId,
   diffStyle,
@@ -168,6 +173,7 @@ export function FileReviewSection({
   onSubmitComment,
   onReply,
   onToggleCommentStatus,
+  onJumpToFile,
   onToggleViewed,
 }: FileReviewSectionProps) {
   const [collapsed, setCollapsed] = useState(false);
@@ -377,8 +383,11 @@ export function FileReviewSection({
           <CommentThreadCard
             thread={payload.thread}
             currentRevision={revision}
+            allFiles={allFiles}
+            agentReplying={replyingCommentID === payload.thread.root.id}
             onReply={onReply}
             onToggleStatus={onToggleCommentStatus}
+            onJumpToFile={onJumpToFile}
           />
         );
       case "composer": {
@@ -542,8 +551,11 @@ export function FileReviewSection({
                   key={`${revision}-${thread.root.id}`}
                   thread={thread}
                   currentRevision={revision}
+                  allFiles={allFiles}
+                  agentReplying={replyingCommentID === thread.root.id}
                   onReply={onReply}
                   onToggleStatus={onToggleCommentStatus}
+                  onJumpToFile={onJumpToFile}
                 />
               ))}
             </div>

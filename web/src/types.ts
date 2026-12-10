@@ -81,6 +81,14 @@ export interface ReviewWhyNote {
   created_at: string;
 }
 
+export interface ReviewCodeReference {
+  file_path: string;
+  symbol?: string;
+  start_line?: number;
+  end_line?: number;
+  snippet: string;
+}
+
 export interface ReviewComment {
   id: number;
   review_id: string;
@@ -94,6 +102,7 @@ export interface ReviewComment {
   author: "human" | "agent";
   body: string;
   status: "open" | "addressed" | "resolved";
+  references?: ReviewCodeReference[];
   created_at: string;
   updated_at: string;
 }
@@ -136,5 +145,6 @@ export interface ReviewStreamEvent {
   viewed?: boolean;
   agent_status?: AgentPresenceStatus;
   watchers?: number;
+  replying_comment_id?: number;
   next_after_comment?: number;
 }

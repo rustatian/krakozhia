@@ -415,14 +415,73 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	}
 
 	reply, err := s.AddReviewComment(ctx, &store.AddReviewCommentInput{
-		ReviewID:        created.ID,
-		ParentID:        new(c1.ID),
-		Author:          store.CommentAuthorAgent,
-		Body:            "Replaced helper with const answer.",
+		ReviewID: created.ID,
+		ParentID: new(c1.ID),
+		Author:   store.CommentAuthorAgent,
+		Body:     "Replaced helper with const answer.",
+		References: []store.ReviewCodeReference{
+			{
+				FilePath:  "crates/config/src/pool.rs",
+				Symbol:    "PoolSettings",
+				StartLine: 18,
+				Snippet:   "pub struct PoolSettings {\n    pub workers: usize,\n}\n",
+			},
+		},
 		SetParentStatus: " " + store.CommentStatusAddressed + " ",
 	})
 	if err != nil {
 		t.Fatalf("AddReviewComment reply: %v", err)
+	}
+	if len(reply.References) != 1 || reply.References[0].FilePath != "crates/config/src/pool.rs" || reply.References[0].EndLine != 18 {
+		t.Fatalf("unexpected reply.References: %+v", reply.References)
+	}
+
+	badRefCases := []struct {
+		name string
+		refs []store.ReviewCodeReference
+	}{
+		{
+			name: "missing_file_path",
+			refs: []store.ReviewCodeReference{{FilePath: "", Snippet: "code"}},
+		},
+		{
+			name: "empty_snippet",
+			refs: []store.ReviewCodeReference{{FilePath: "pool.rs", Snippet: "  \n"}},
+		},
+		{
+			name: "negative_line",
+			refs: []store.ReviewCodeReference{{FilePath: "pool.rs", StartLine: -1, Snippet: "code"}},
+		},
+		{
+			name: "reversed_line_range",
+			refs: []store.ReviewCodeReference{{FilePath: "pool.rs", StartLine: 10, EndLine: 5, Snippet: "code"}},
+		},
+		{
+			name: "too_many_references",
+			refs: make([]store.ReviewCodeReference, 13),
+		},
+		{
+			name: "snippet_exceeds_8kib",
+			refs: []store.ReviewCodeReference{{FilePath: "pool.rs", Snippet: strings.Repeat("x", (8<<10)+1)}},
+		},
+		{
+			name: "nul_byte_in_snippet",
+			refs: []store.ReviewCodeReference{{FilePath: "pool.rs", Snippet: "pub fn x() {\x00}"}},
+		},
+	}
+	for _, tc := range badRefCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := s.AddReviewComment(ctx, &store.AddReviewCommentInput{
+				ReviewID:   created.ID,
+				ParentID:   new(c1.ID),
+				Author:     store.CommentAuthorAgent,
+				Body:       "bad refs",
+				References: tc.refs,
+			})
+			if !errors.Is(err, store.ErrInvalidInput) {
+				t.Fatalf("expected ErrInvalidInput for %s, got %v", tc.name, err)
+			}
+		})
 	}
 	// Nested replies to replies are rejected.
 	_, err = s.AddReviewComment(ctx, &store.AddReviewCommentInput{
@@ -488,6 +547,9 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	}
 	if detail.Revision.Revision != 2 || detail.Review.Status != store.ReviewStatusApproved || len(detail.Revisions) != 2 || !detail.Files[0].Viewed || len(detail.Comments) != 1 || len(detail.Comments[0].Replies) != 1 {
 		t.Fatalf("unexpected GetReview detail: %+v", detail)
+	}
+	if len(detail.Comments[0].Replies[0].References) != 1 || detail.Comments[0].Replies[0].References[0].Symbol != "PoolSettings" {
+		t.Fatalf("expected persisted reference on GetReview reply, got %+v", detail.Comments[0].Replies[0].References)
 	}
 
 	summaries, err := s.ListReviews(ctx, &store.ReviewFilter{Project: "krakozhia-alias"})

@@ -45,6 +45,10 @@ const (
 	CommentStatusOpen      = "open"
 	CommentStatusAddressed = "addressed"
 	CommentStatusResolved  = "resolved"
+
+	maxCommentReferences     = 12
+	maxReferenceSnippetBytes = 8 << 10
+	reviewCommentColumns     = `id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, references_json, created_at, updated_at`
 )
 
 // Review holds top-level metadata for a pre-push interactive code review.
@@ -135,22 +139,32 @@ type ReviewWhyNote struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// ReviewCodeReference attaches a collapsible code snippet from any repository file to a comment.
+type ReviewCodeReference struct {
+	FilePath  string `json:"file_path" jsonschema:"Repository-relative file path (for example crates/config/src/pool.rs)"`
+	Symbol    string `json:"symbol,omitempty" jsonschema:"Optional symbol, function, or struct name shown on the collapsed chip (for example PoolSettings)"`
+	StartLine int    `json:"start_line,omitzero" jsonschema:"1-based starting line number of snippet (0 if unknown)"`
+	EndLine   int    `json:"end_line,omitzero" jsonschema:"1-based ending line number of snippet (defaults to start_line when start_line > 0)"`
+	Snippet   string `json:"snippet" jsonschema:"Short verbatim code excerpt (at most ~40 lines) displayed when the reviewer expands the reference"`
+}
+
 // ReviewComment represents one root comment thread or single-level reply.
 type ReviewComment struct {
-	ID          int64     `json:"id"`
-	ReviewID    string    `json:"review_id"`
-	Revision    int       `json:"revision"`
-	ParentID    *int64    `json:"parent_id,omitempty"`
-	FilePath    string    `json:"file_path,omitempty"`
-	Side        string    `json:"side"`
-	StartLine   int       `json:"start_line"`
-	EndLine     int       `json:"end_line"`
-	CodeSnippet string    `json:"code_snippet,omitempty"`
-	Author      string    `json:"author"`
-	Body        string    `json:"body"`
-	Status      string    `json:"status"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          int64                 `json:"id"`
+	ReviewID    string                `json:"review_id"`
+	Revision    int                   `json:"revision"`
+	ParentID    *int64                `json:"parent_id,omitempty"`
+	FilePath    string                `json:"file_path,omitempty"`
+	Side        string                `json:"side"`
+	StartLine   int                   `json:"start_line"`
+	EndLine     int                   `json:"end_line"`
+	CodeSnippet string                `json:"code_snippet,omitempty"`
+	Author      string                `json:"author"`
+	Body        string                `json:"body"`
+	Status      string                `json:"status"`
+	References  []ReviewCodeReference `json:"references,omitempty"`
+	CreatedAt   time.Time             `json:"created_at"`
+	UpdatedAt   time.Time             `json:"updated_at"`
 }
 
 // ReviewCommentThread groups a root comment with its replies and overlapping WHY notes.
@@ -277,6 +291,7 @@ type AddReviewCommentInput struct {
 	CodeSnippet     string
 	Author          string
 	Body            string
+	References      []ReviewCodeReference
 	SetParentStatus string
 }
 
@@ -1075,6 +1090,17 @@ func (s *Store) AddReviewComment(ctx context.Context, in *AddReviewCommentInput)
 	if err := scanLabeledSecrets("code_snippet", in.CodeSnippet); err != nil {
 		return ReviewComment{}, err
 	}
+	refs, err := normalizeReviewCodeReferences(in.References)
+	if err != nil {
+		return ReviewComment{}, err
+	}
+	refsRaw := []byte("[]")
+	if len(refs) > 0 {
+		refsRaw, err = json.Marshal(refs)
+		if err != nil {
+			return ReviewComment{}, err
+		}
+	}
 	cleanParentStatus := ""
 	if in.SetParentStatus != "" {
 		var err error
@@ -1091,7 +1117,7 @@ func (s *Store) AddReviewComment(ctx context.Context, in *AddReviewCommentInput)
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	if in.ParentID != nil {
-		return addReviewReplyTx(ctx, tx, reviewID, author, body, cleanParentStatus, *in.ParentID)
+		return addReviewReplyTx(ctx, tx, reviewID, author, body, cleanParentStatus, refsRaw, *in.ParentID)
 	}
 
 	var currentRev int
@@ -1173,18 +1199,13 @@ func (s *Store) AddReviewComment(ctx context.Context, in *AddReviewCommentInput)
 		return ReviewComment{}, fmt.Errorf("%w: invalid comment side %q", ErrInvalidInput, in.Side)
 	}
 
-	var created ReviewComment
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO review_comments (review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status)
-		VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10)
-		RETURNING id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at`,
-		reviewID, targetRev, filePath, side, startLine, endLine, snippet, author, body, CommentStatusOpen,
-	).Scan(
-		&created.ID, &created.ReviewID, &created.Revision, &created.ParentID,
-		&created.FilePath, &created.Side, &created.StartLine, &created.EndLine,
-		&created.CodeSnippet, &created.Author, &created.Body, &created.Status,
-		&created.CreatedAt, &created.UpdatedAt,
-	); err != nil {
+	created, err := scanReviewComment(tx.QueryRow(ctx, `
+		INSERT INTO review_comments (review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, references_json)
+		VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+		RETURNING `+reviewCommentColumns,
+		reviewID, targetRev, filePath, side, startLine, endLine, snippet, author, body, CommentStatusOpen, string(refsRaw),
+	))
+	if err != nil {
 		return ReviewComment{}, err
 	}
 
@@ -1201,6 +1222,7 @@ func addReviewReplyTx(
 	ctx context.Context,
 	tx pgx.Tx,
 	reviewID, author, body, setParentStatus string,
+	refsRaw []byte,
 	parentID int64,
 ) (ReviewComment, error) {
 	var parentReviewID, filePath, side string
@@ -1222,18 +1244,13 @@ func addReviewReplyTx(
 		return ReviewComment{}, fmt.Errorf("%w: nested replies are not supported", ErrInvalidInput)
 	}
 
-	var created ReviewComment
-	if err := tx.QueryRow(ctx, `
-		INSERT INTO review_comments (review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $9, $10)
-		RETURNING id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at`,
-		reviewID, rev, parentID, filePath, side, startLine, endLine, author, body, CommentStatusOpen,
-	).Scan(
-		&created.ID, &created.ReviewID, &created.Revision, &created.ParentID,
-		&created.FilePath, &created.Side, &created.StartLine, &created.EndLine,
-		&created.CodeSnippet, &created.Author, &created.Body, &created.Status,
-		&created.CreatedAt, &created.UpdatedAt,
-	); err != nil {
+	created, err := scanReviewComment(tx.QueryRow(ctx, `
+		INSERT INTO review_comments (review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, references_json)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $9, $10, $11::jsonb)
+		RETURNING `+reviewCommentColumns,
+		reviewID, rev, parentID, filePath, side, startLine, endLine, author, body, CommentStatusOpen, string(refsRaw),
+	))
+	if err != nil {
 		return ReviewComment{}, err
 	}
 
@@ -1293,18 +1310,13 @@ func (s *Store) UpdateReviewCommentStatus(ctx context.Context, reviewID string, 
 		return ReviewComment{}, fmt.Errorf("%w: status can only be changed on root comment threads", ErrInvalidInput)
 	}
 
-	var updated ReviewComment
-	if err := tx.QueryRow(ctx, `
+	updated, err := scanReviewComment(tx.QueryRow(ctx, `
 		UPDATE review_comments
 		SET status = $3, updated_at = NOW()
 		WHERE id = $1 AND review_id = $2
-		RETURNING id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at`,
-		commentID, cleanID, cleanStatus).Scan(
-		&updated.ID, &updated.ReviewID, &updated.Revision, &updated.ParentID,
-		&updated.FilePath, &updated.Side, &updated.StartLine, &updated.EndLine,
-		&updated.CodeSnippet, &updated.Author, &updated.Body, &updated.Status,
-		&updated.CreatedAt, &updated.UpdatedAt,
-	); err != nil {
+		RETURNING `+reviewCommentColumns,
+		commentID, cleanID, cleanStatus))
+	if err != nil {
 		return ReviewComment{}, err
 	}
 
@@ -1463,7 +1475,7 @@ func (s *Store) listReviewWhyNotes(ctx context.Context, reviewID string, revisio
 
 func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, revision int, statusFilter string) ([]ReviewCommentThread, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at
+		SELECT `+reviewCommentColumns+`
 		FROM review_comments
 		WHERE review_id = $1
 		  AND parent_id IS NULL
@@ -1545,7 +1557,7 @@ func (s *Store) ListHumanReviewCommentsAfter(ctx context.Context, reviewID strin
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at
+		SELECT `+reviewCommentColumns+`
 		FROM review_comments
 		WHERE review_id = $1 AND author = $2 AND id > $3
 		ORDER BY id ASC`, cleanID, CommentAuthorHuman, afterID)
@@ -1570,7 +1582,7 @@ func (s *Store) ListHumanReviewCommentsAfter(ctx context.Context, reviewID strin
 
 func (s *Store) listReviewCommentReplies(ctx context.Context, rootIDs []int64) (map[int64][]ReviewComment, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at
+		SELECT `+reviewCommentColumns+`
 		FROM review_comments
 		WHERE parent_id = ANY($1)
 		ORDER BY id ASC`, rootIDs)
@@ -1594,13 +1606,84 @@ func (s *Store) listReviewCommentReplies(ctx context.Context, rootIDs []int64) (
 
 func scanReviewComment(row pgx.Row) (ReviewComment, error) {
 	var c ReviewComment
+	var refsRaw []byte
 	err := row.Scan(
 		&c.ID, &c.ReviewID, &c.Revision, &c.ParentID,
 		&c.FilePath, &c.Side, &c.StartLine, &c.EndLine,
-		&c.CodeSnippet, &c.Author, &c.Body, &c.Status,
+		&c.CodeSnippet, &c.Author, &c.Body, &c.Status, &refsRaw,
 		&c.CreatedAt, &c.UpdatedAt,
 	)
-	return c, err
+	if err != nil {
+		return c, err
+	}
+	if len(refsRaw) > 0 && string(refsRaw) != "[]" {
+		var refs []ReviewCodeReference
+		if err := json.Unmarshal(refsRaw, &refs); err != nil {
+			return c, fmt.Errorf("decode review comment references: %w", err)
+		}
+		if len(refs) > 0 {
+			c.References = refs
+		}
+	}
+	return c, nil
+}
+
+func normalizeReviewCodeReferences(refs []ReviewCodeReference) ([]ReviewCodeReference, error) {
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	if len(refs) > maxCommentReferences {
+		return nil, fmt.Errorf("%w: at most %d references are allowed per comment", ErrInvalidInput, maxCommentReferences)
+	}
+	out := make([]ReviewCodeReference, 0, len(refs))
+	for _, ref := range refs {
+		filePath, err := normalizeReviewPath(ref.FilePath)
+		if err != nil {
+			return nil, fmt.Errorf("reference file_path: %w", err)
+		}
+		symbol := strings.TrimSpace(ref.Symbol)
+		if strings.ContainsRune(symbol, 0) {
+			return nil, fmt.Errorf("%w: binary NUL byte in reference symbol for %s", ErrInvalidInput, filePath)
+		}
+		if err := scanLabeledSecrets("reference_symbol", symbol); err != nil {
+			return nil, err
+		}
+		startLine, endLine := ref.StartLine, ref.EndLine
+		if startLine < 0 || endLine < 0 {
+			return nil, fmt.Errorf("%w: reference line numbers must be non-negative", ErrInvalidInput)
+		}
+		if startLine == 0 && endLine > 0 {
+			startLine = endLine
+		}
+		if startLine > 0 && endLine == 0 {
+			endLine = startLine
+		}
+		if endLine > 0 && endLine < startLine {
+			return nil, fmt.Errorf("%w: reference end_line %d precedes start_line %d", ErrInvalidInput, endLine, startLine)
+		}
+		snippet := strings.ReplaceAll(ref.Snippet, "\r\n", "\n")
+		snippet = strings.TrimRight(strings.TrimLeft(snippet, "\n"), "\n \t")
+		if strings.ContainsRune(snippet, 0) {
+			return nil, fmt.Errorf("%w: binary NUL byte in reference snippet for %s", ErrInvalidInput, filePath)
+		}
+		if strings.TrimSpace(snippet) == "" {
+			return nil, fmt.Errorf("%w: reference snippet is required for %s", ErrInvalidInput, filePath)
+		}
+		if len(snippet) > maxReferenceSnippetBytes {
+			return nil, fmt.Errorf("%w: reference snippet for %s exceeds %d bytes", ErrInvalidInput, filePath, maxReferenceSnippetBytes)
+		}
+		if err := scanLabeledSecrets("reference_snippet", snippet); err != nil {
+			return nil, err
+		}
+		out = append(out, ReviewCodeReference{
+			FilePath:  filePath,
+			Symbol:    symbol,
+			StartLine: startLine,
+			EndLine:   endLine,
+			Snippet:   snippet,
+		})
+	}
+	return out, nil
 }
 
 func matchingWhyNotesForComment(c *ReviewComment, notes []ReviewWhyNote) []ReviewWhyNote {

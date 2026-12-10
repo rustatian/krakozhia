@@ -507,17 +507,21 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesReques
 	}, nil
 }
 
-func (s *Server) replyReviewComment(ctx context.Context, reviewID string, commentID int64, body, status string) (store.ReviewComment, error) {
-	if commentID <= 0 {
+func (s *Server) replyReviewComment(ctx context.Context, in *mcpReplyReviewCommentInput) (store.ReviewComment, error) {
+	if in == nil {
+		return store.ReviewComment{}, badRequestError{msg: "reply input is required"}
+	}
+	if in.CommentID <= 0 {
 		return store.ReviewComment{}, badRequestError{msg: "positive comment_id is required"}
 	}
-	cleanID := strings.TrimSpace(reviewID)
-	cleanStatus := cmp.Or(strings.TrimSpace(status), store.CommentStatusAddressed)
+	cleanID := strings.TrimSpace(in.ReviewID)
+	cleanStatus := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusAddressed)
 	reply, err := s.store.AddReviewComment(ctx, &store.AddReviewCommentInput{
 		ReviewID:        cleanID,
-		ParentID:        new(commentID),
+		ParentID:        new(in.CommentID),
 		Author:          store.CommentAuthorAgent,
-		Body:            body,
+		Body:            in.Body,
+		References:      in.References,
 		SetParentStatus: cleanStatus,
 	})
 	if err != nil {

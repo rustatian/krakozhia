@@ -1,14 +1,19 @@
-import { useState } from "react";
-import { CheckCircle2, MessageSquare, RotateCcw } from "lucide-react";
-import type { ReviewCommentThread } from "../types";
+import { useMemo, useState } from "react";
+import { Bot, CheckCircle2, MessageSquare, RotateCcw, User } from "lucide-react";
+import { extractInlineCodeRefs } from "../lib/reviewUtils";
+import type { ReviewComment, ReviewCommentThread, ReviewFile } from "../types";
+import { CodeReferenceChips } from "./CodeReferenceChips";
 import { CommentComposer } from "./CommentComposer";
 import { MarkdownText } from "./MarkdownText";
 
 interface CommentThreadCardProps {
   thread: ReviewCommentThread;
   currentRevision: number;
+  allFiles: ReviewFile[];
+  agentReplying?: boolean;
   onReply: (parentID: number, body: string) => Promise<void>;
   onToggleStatus: (commentID: number, nextStatus: "resolved" | "open") => Promise<void>;
+  onJumpToFile?: (filePath: string) => void;
 }
 
 const STATUS_LABELS: Record<string, string> = {
@@ -17,11 +22,54 @@ const STATUS_LABELS: Record<string, string> = {
   resolved: "Resolved",
 };
 
+function AuthorBadge({ author }: { author: "human" | "agent" }) {
+  return (
+    <span className={author === "agent" ? "author-badge author-badge--agent" : "author-badge author-badge--human"}>
+      {author === "agent" ? <Bot size={11} /> : <User size={11} />}
+      <span>{author === "agent" ? "Agent" : "You"}</span>
+    </span>
+  );
+}
+
+function ReplyTurn({
+  reply,
+  allFiles,
+  onJumpToFile,
+}: {
+  reply: ReviewComment;
+  allFiles: ReviewFile[];
+  onJumpToFile?: (filePath: string) => void;
+}) {
+  const refs = useMemo(
+    () => extractInlineCodeRefs(reply.body, allFiles, reply.references),
+    [reply.body, allFiles, reply.references],
+  );
+  return (
+    <div
+      className={
+        reply.author === "agent"
+          ? "thread-turn thread-turn--agent"
+          : "thread-turn thread-turn--human"
+      }
+    >
+      <div className="thread-reply-meta">
+        <AuthorBadge author={reply.author} />
+        <span className="thread-anchor">Rev {reply.revision}</span>
+      </div>
+      <MarkdownText text={reply.body} className="thread-body" />
+      <CodeReferenceChips refs={refs} onJumpToFile={onJumpToFile} />
+    </div>
+  );
+}
+
 export function CommentThreadCard({
   thread,
   currentRevision,
+  allFiles,
+  agentReplying = false,
   onReply,
   onToggleStatus,
+  onJumpToFile,
 }: CommentThreadCardProps) {
   const [replyOpen, setReplyOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
@@ -32,6 +80,17 @@ export function CommentThreadCard({
 
   const root = thread.root;
   const isResolved = root.status === "resolved";
+  const lastAuthor =
+    thread.replies.length > 0
+      ? thread.replies[thread.replies.length - 1].author
+      : root.author;
+  const showTyping = agentReplying && !isResolved && lastAuthor === "human";
+
+  const rootRefs = useMemo(
+    () => extractInlineCodeRefs(root.body, allFiles, root.references),
+    [root.body, allFiles, root.references],
+  );
+
   const lineLabel =
     root.side === "general"
       ? "General"
@@ -75,70 +134,91 @@ export function CommentThreadCard({
             : "thread-card"
       }
     >
-      <div className="thread-header">
-        <div className="thread-meta">
-          <span className="thread-author">
-            {root.author === "agent" ? "Agent" : "You"}
-          </span>
-          <span className="thread-anchor">
-            Rev {root.revision} · {lineLabel}
-          </span>
-          <span className={`thread-status thread-status--${root.status}`}>
-            {STATUS_LABELS[root.status] ?? root.status}
-          </span>
-          {root.code_snippet ? (
+      <div
+        className={
+          root.author === "agent"
+            ? "thread-turn thread-turn--agent"
+            : "thread-turn thread-turn--human"
+        }
+      >
+        <div className="thread-header">
+          <div className="thread-meta">
+            <AuthorBadge author={root.author} />
+            <span className="thread-anchor">
+              Rev {root.revision} · {lineLabel}
+            </span>
+            <span className={`thread-status thread-status--${root.status}`}>
+              {STATUS_LABELS[root.status] ?? root.status}
+            </span>
+            {root.code_snippet ? (
+              <button
+                type="button"
+                className="btn-link"
+                onClick={() => setShowSnippet((v) => !v)}
+              >
+                {showSnippet ? "Hide snippet" : "Show snippet"}
+              </button>
+            ) : null}
+          </div>
+          <div className="thread-actions">
             <button
               type="button"
-              className="btn-link"
-              onClick={() => setShowSnippet((v) => !v)}
+              className="btn-ghost btn-sm"
+              onClick={() => setReplyOpen((v) => !v)}
+              disabled={submitting}
             >
-              {showSnippet ? "Hide snippet" : "Show snippet"}
+              <MessageSquare size={13} />
+              <span>Reply</span>
             </button>
-          ) : null}
+            <button
+              type="button"
+              className={isResolved ? "btn-ghost btn-sm" : "btn-resolve btn-sm"}
+              onClick={() => void handleStatusToggle()}
+              disabled={submitting}
+            >
+              {isResolved ? <RotateCcw size={13} /> : <CheckCircle2 size={13} />}
+              <span>{isResolved ? "Reopen" : "Resolve"}</span>
+            </button>
+          </div>
         </div>
-        <div className="thread-actions">
-          <button
-            type="button"
-            className="btn-ghost btn-sm"
-            onClick={() => setReplyOpen((v) => !v)}
-            disabled={submitting}
-          >
-            <MessageSquare size={13} />
-            <span>Reply</span>
-          </button>
-          <button
-            type="button"
-            className={isResolved ? "btn-ghost btn-sm" : "btn-resolve btn-sm"}
-            onClick={() => void handleStatusToggle()}
-            disabled={submitting}
-          >
-            {isResolved ? <RotateCcw size={13} /> : <CheckCircle2 size={13} />}
-            <span>{isResolved ? "Reopen" : "Resolve"}</span>
-          </button>
-        </div>
+
+        {showSnippet && root.code_snippet ? (
+          <pre className="thread-snippet">
+            <code>{root.code_snippet}</code>
+          </pre>
+        ) : null}
+
+        <MarkdownText text={root.body} className="thread-body" />
+        <CodeReferenceChips refs={rootRefs} onJumpToFile={onJumpToFile} />
       </div>
 
-      {showSnippet && root.code_snippet ? (
-        <pre className="thread-snippet">
-          <code>{root.code_snippet}</code>
-        </pre>
-      ) : null}
-
-      <MarkdownText text={root.body} className="thread-body" />
-
-      {thread.replies.length > 0 ? (
+      {thread.replies.length > 0 || showTyping ? (
         <div className="thread-replies">
           {thread.replies.map((reply) => (
-            <div key={reply.id} className="thread-reply">
-              <div className="thread-reply-meta">
-                <span className="thread-author">
-                  {reply.author === "agent" ? "Agent" : "You"}
-                </span>
-                <span className="thread-anchor">Rev {reply.revision}</span>
-              </div>
-              <MarkdownText text={reply.body} className="thread-body" />
-            </div>
+            <ReplyTurn
+              key={reply.id}
+              reply={reply}
+              allFiles={allFiles}
+              onJumpToFile={onJumpToFile}
+            />
           ))}
+          {showTyping ? (
+            <div
+              className="thread-turn thread-turn--agent thread-reply--typing"
+              role="status"
+              aria-live="polite"
+            >
+              <div className="thread-reply-meta">
+                <AuthorBadge author="agent" />
+                <span className="typing-label">Responding</span>
+                <span className="typing-dots" aria-hidden="true">
+                  <span />
+                  <span />
+                  <span />
+                </span>
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
