@@ -100,13 +100,8 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 		}
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/reviews" {
 			gotEncoding = r.Header.Get("Content-Encoding")
-			gz, err := gzip.NewReader(r.Body)
-			if err != nil {
-				t.Fatalf("gzip reader: %v", err)
-			}
-			defer func() { _ = gz.Close() }()
-			if err := json.NewDecoder(gz).Decode(&gotReq); err != nil {
-				t.Fatalf("decode create review: %v", err)
+			if !decodeGzipJSON(t, w, r, &gotReq) {
+				return
 			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(server.CreateReviewResponse{
@@ -196,13 +191,8 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/reviews/rev_existing/revisions":
-			gz, err := gzip.NewReader(r.Body)
-			if err != nil {
-				t.Fatalf("gzip reader: %v", err)
-			}
-			defer func() { _ = gz.Close() }()
-			if err := json.NewDecoder(gz).Decode(&gotRev2Req); err != nil {
-				t.Fatalf("decode rev2: %v", err)
+			if !decodeGzipJSON(t, w, r, &gotRev2Req) {
+				return
 			}
 			_ = json.NewEncoder(w).Encode(server.CreateReviewResponse{
 				ReviewID: "rev_existing",
@@ -301,5 +291,59 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	}
 	if deletedID != "rev_existing" || !strings.Contains(out.String(), "deleted review rev_existing") {
 		t.Fatalf("unexpected delete result: id=%q out=%q", deletedID, out.String())
+	}
+}
+
+func decodeGzipJSON(t *testing.T, w http.ResponseWriter, r *http.Request, dst any) bool {
+	t.Helper()
+	gz, err := gzip.NewReader(r.Body)
+	if err != nil {
+		t.Errorf("gzip reader: %v", err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return false
+	}
+	defer func() { _ = gz.Close() }()
+	if err := json.NewDecoder(gz).Decode(dst); err != nil {
+		t.Errorf("decode gzip JSON: %v", err)
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+func TestReviewCLIIgnoresExternalDiffConfig(t *testing.T) {
+	repo := setupTempGitRepo(t)
+	runGitTest(t, repo, "config", "diff.external", "false")
+	runGitTest(t, repo, "config", "diff.mnemonicPrefix", "true")
+	runGitTest(t, repo, "config", "diff.noprefix", "true")
+	runGitTest(t, repo, "checkout", "-b", "feat/ext-diff")
+	writeTestRepoFile(t, repo, "app.go", []byte("package app\n\nfunc Updated() {}\n"))
+	runGitTest(t, repo, "add", "app.go")
+	runGitTest(t, repo, "commit", "-m", "feat: update app")
+
+	var gotReq server.CreateReviewRequest
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !decodeGzipJSON(t, w, r, &gotReq) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(server.CreateReviewResponse{
+			ReviewID: "rev_ext",
+			Project:  gotReq.Project,
+			Revision: 1,
+			Status:   store.ReviewStatusDraft,
+			URL:      "https://kb.example.com/reviews/rev_ext",
+		})
+	}))
+	t.Cleanup(ts.Close)
+	setupCLIConfig(t, ts.URL)
+	t.Chdir(repo)
+
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"review", "push", "--json"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
+		t.Fatalf("review push with diff.external configured failed: %v", err)
+	}
+	if len(gotReq.Files) != 1 || !strings.Contains(gotReq.Files[0].UnifiedDiff, "@@ ") || !strings.Contains(gotReq.Files[0].UnifiedDiff, "--- a/app.go") {
+		t.Fatalf("expected standard unified diff hunk despite external diff config, got: %+v", gotReq.Files)
 	}
 }

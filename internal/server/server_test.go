@@ -739,13 +739,17 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		"get_note",
 		"get_project_brief",
 		"get_resources",
+		"get_review",
+		"get_review_comments",
 		"list_documents",
 		"query_benchmarks",
 		"record_benchmark",
+		"reply_review_comment",
 		"save_document",
 		"save_learning",
 		"save_note",
 		"save_resource",
+		"save_review_notes",
 		"search_knowledge",
 	}
 	if !slices.Equal(gotTools, wantTools) {

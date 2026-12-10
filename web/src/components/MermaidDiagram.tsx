@@ -41,7 +41,7 @@ export function MermaidDiagram({ source, theme }: MermaidDiagramProps) {
           startOnLoad: false,
           securityLevel: "strict",
           htmlLabels: false,
-          flowchart: { htmlLabels: false },
+          flowchart: { htmlLabels: false, wrappingWidth: 260, nodeSpacing: 40 },
           theme: theme === "dark" ? "dark" : "default",
         });
         const renderId = `mmd_${reactId}_${theme}`;

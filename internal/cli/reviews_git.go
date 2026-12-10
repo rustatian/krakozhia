@@ -110,7 +110,7 @@ func collectGitReviewSnapshot(ctx context.Context, opts *gitSnapshotOptions) (*g
 		return nil, err
 	}
 
-	diffBase := []string{"-c", "core.quotePath=false", "diff", "--find-renames", "-z"}
+	diffBase := []string{"-c", "core.quotePath=false", "diff", "--no-ext-diff", "--find-renames", "-z"}
 	var revArgs []string
 	if opts.WorkingTree {
 		revArgs = []string{refs.BaseSHA}
@@ -348,7 +348,16 @@ func buildChangedReviewFile(
 		return rf, nil
 	}
 
-	diffArgs := []string{"-c", "core.quotePath=false", "diff", "--histogram", "--find-renames", "--no-color"}
+	diffArgs := []string{
+		"-c", "core.quotePath=false",
+		"-c", "diff.mnemonicPrefix=false",
+		"-c", "diff.noprefix=false",
+		"diff",
+		"--no-ext-diff",
+		"--histogram",
+		"--find-renames",
+		"--no-color",
+	}
 	if workingTree {
 		diffArgs = append(diffArgs, baseSHA, "--")
 	} else {
