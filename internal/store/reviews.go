@@ -1,0 +1,1588 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/rustatian/krakozhia/internal/secrets"
+)
+
+// Review lifecycle, revision, file, side, author, and comment status values.
+const (
+	ReviewStatusDraft            = "draft"
+	ReviewStatusOpen             = "open"
+	ReviewStatusChangesRequested = "changes_requested"
+	ReviewStatusApproved         = "approved"
+	ReviewStatusArchived         = "archived"
+
+	RevisionStatusDraft = "draft"
+	RevisionStatusReady = "ready"
+
+	FileChangeAdded    = "added"
+	FileChangeModified = "modified"
+	FileChangeDeleted  = "deleted"
+	FileChangeRenamed  = "renamed"
+	FileChangeContext  = "context"
+
+	SideAfter   = "after"
+	SideBefore  = "before"
+	SideFile    = "file"
+	SideGeneral = "general"
+
+	CommentAuthorHuman = "human"
+	CommentAuthorAgent = "agent"
+
+	CommentStatusOpen      = "open"
+	CommentStatusAddressed = "addressed"
+	CommentStatusResolved  = "resolved"
+)
+
+// Review holds top-level metadata for a pre-push interactive code review.
+type Review struct {
+	ID              string    `json:"id"`
+	Project         string    `json:"project"`
+	Title           string    `json:"title"`
+	Branch          string    `json:"branch"`
+	BaseRef         string    `json:"base_ref"`
+	BaseSHA         string    `json:"base_sha"`
+	Status          string    `json:"status"`
+	CurrentRevision int       `json:"current_revision"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+}
+
+// ReviewSummary extends Review with list-view aggregate counts.
+type ReviewSummary struct {
+	Review
+	FileCount            int    `json:"file_count"`
+	AddedLines           int    `json:"added_lines"`
+	DeletedLines         int    `json:"deleted_lines"`
+	OpenCommentCount     int    `json:"open_comment_count"`
+	LatestRevisionStatus string `json:"latest_revision_status"`
+}
+
+// ReviewRevisionInfo summarizes one uploaded revision of a review.
+type ReviewRevisionInfo struct {
+	Revision    int       `json:"revision"`
+	HeadSHA     string    `json:"head_sha"`
+	Status      string    `json:"status"`
+	SourceAgent string    `json:"source_agent,omitempty"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+// ReviewTestEntry records one verified test or check command result attached to a revision.
+type ReviewTestEntry struct {
+	Command string `json:"command"`
+	Scope   string `json:"scope,omitempty"`
+	Passed  bool   `json:"passed"`
+	Summary string `json:"summary,omitempty"`
+}
+
+// ReviewRevision holds summary, tests, reading order, and diagram metadata for one revision.
+type ReviewRevision struct {
+	ReviewID       string            `json:"review_id"`
+	Revision       int               `json:"revision"`
+	HeadSHA        string            `json:"head_sha"`
+	SummaryMD      string            `json:"summary_md"`
+	Tests          []ReviewTestEntry `json:"tests"`
+	ReadingOrder   []string          `json:"reading_order"`
+	DiagramMermaid string            `json:"diagram_mermaid,omitempty"`
+	Status         string            `json:"status"`
+	SourceAgent    string            `json:"source_agent,omitempty"`
+	CreatedAt      time.Time         `json:"created_at"`
+}
+
+// ReviewFile holds diff and full-file snapshots for one file in a review revision.
+type ReviewFile struct {
+	ID            int64  `json:"id"`
+	ReviewID      string `json:"review_id"`
+	Revision      int    `json:"revision"`
+	Path          string `json:"path"`
+	OldPath       string `json:"old_path,omitempty"`
+	ChangeType    string `json:"change_type"`
+	Language      string `json:"language,omitempty"`
+	AddedLines    int    `json:"added_lines"`
+	DeletedLines  int    `json:"deleted_lines"`
+	BeforeContent string `json:"before_content"`
+	AfterContent  string `json:"after_content"`
+	UnifiedDiff   string `json:"unified_diff"`
+	OmittedReason string `json:"omitted_reason,omitempty"`
+	Viewed        bool   `json:"viewed"`
+}
+
+// ReviewWhyNote stores one agent rationale annotation anchored to a file or line span.
+type ReviewWhyNote struct {
+	ID         int64     `json:"id"`
+	ReviewID   string    `json:"review_id"`
+	Revision   int       `json:"revision"`
+	FilePath   string    `json:"file_path"`
+	Side       string    `json:"side"`
+	StartLine  int       `json:"start_line"`
+	EndLine    int       `json:"end_line"`
+	OrderIndex int       `json:"order_index"`
+	Category   string    `json:"category,omitempty"`
+	BodyMD     string    `json:"body_md"`
+	CreatedAt  time.Time `json:"created_at"`
+}
+
+// ReviewComment represents one root comment thread or single-level reply.
+type ReviewComment struct {
+	ID          int64     `json:"id"`
+	ReviewID    string    `json:"review_id"`
+	Revision    int       `json:"revision"`
+	ParentID    *int64    `json:"parent_id,omitempty"`
+	FilePath    string    `json:"file_path,omitempty"`
+	Side        string    `json:"side"`
+	StartLine   int       `json:"start_line"`
+	EndLine     int       `json:"end_line"`
+	CodeSnippet string    `json:"code_snippet,omitempty"`
+	Author      string    `json:"author"`
+	Body        string    `json:"body"`
+	Status      string    `json:"status"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// ReviewCommentThread groups a root comment with its replies and overlapping WHY notes.
+type ReviewCommentThread struct {
+	Root           ReviewComment   `json:"root"`
+	Replies        []ReviewComment `json:"replies"`
+	NearbyWhyNotes []ReviewWhyNote `json:"nearby_why_notes"`
+}
+
+// ReviewDetail contains the complete payload for rendering one review revision.
+type ReviewDetail struct {
+	Review    Review                `json:"review"`
+	Revisions []ReviewRevisionInfo  `json:"revisions"`
+	Revision  ReviewRevision        `json:"revision"`
+	Files     []ReviewFile          `json:"files"`
+	WhyNotes  []ReviewWhyNote       `json:"why_notes"`
+	Comments  []ReviewCommentThread `json:"comments"`
+}
+
+// ReviewFileInput specifies one changed or reference file in a snapshot upload.
+type ReviewFileInput struct {
+	Path          string `json:"path"`
+	OldPath       string `json:"old_path,omitempty"`
+	ChangeType    string `json:"change_type"`
+	Language      string `json:"language,omitempty"`
+	AddedLines    int    `json:"added_lines,omitzero"`
+	DeletedLines  int    `json:"deleted_lines,omitzero"`
+	BeforeContent string `json:"before_content,omitempty"`
+	AfterContent  string `json:"after_content,omitempty"`
+	UnifiedDiff   string `json:"unified_diff,omitempty"`
+	OmittedReason string `json:"omitted_reason,omitempty"`
+}
+
+// CreateReviewInput specifies a new review and Revision 1 snapshot.
+type CreateReviewInput struct {
+	Project     string            `json:"project"`
+	Title       string            `json:"title"`
+	Branch      string            `json:"branch,omitempty"`
+	BaseRef     string            `json:"base_ref,omitempty"`
+	BaseSHA     string            `json:"base_sha,omitempty"`
+	HeadSHA     string            `json:"head_sha,omitempty"`
+	SourceAgent string            `json:"source_agent,omitempty"`
+	Files       []ReviewFileInput `json:"files"`
+}
+
+// AddReviewRevisionInput specifies a new snapshot revision for an existing review.
+type AddReviewRevisionInput struct {
+	ReviewID    string            `json:"review_id"`
+	Title       string            `json:"title,omitempty"`
+	HeadSHA     string            `json:"head_sha,omitempty"`
+	SourceAgent string            `json:"source_agent,omitempty"`
+	Files       []ReviewFileInput `json:"files"`
+}
+
+// ReviewFileManifest summarizes one persisted file and its parsed diff hunks.
+type ReviewFileManifest struct {
+	ID            int64      `json:"id"`
+	Path          string     `json:"path"`
+	OldPath       string     `json:"old_path,omitempty"`
+	ChangeType    string     `json:"change_type"`
+	AddedLines    int        `json:"added_lines"`
+	DeletedLines  int        `json:"deleted_lines"`
+	OmittedReason string     `json:"omitted_reason,omitempty"`
+	Hunks         []DiffHunk `json:"hunks"`
+}
+
+// CreateReviewResult reports the created review revision and diff hunk manifest.
+type CreateReviewResult struct {
+	ID       string               `json:"id"`
+	Project  string               `json:"project"`
+	Revision int                  `json:"revision"`
+	Status   string               `json:"status"`
+	Files    []ReviewFileManifest `json:"files"`
+}
+
+// ReviewWhyNoteInput specifies one WHY annotation attached to a review revision.
+type ReviewWhyNoteInput struct {
+	FilePath   string `json:"file_path" jsonschema:"Repository-relative path matching an uploaded file"`
+	Side       string `json:"side" jsonschema:"Target side: after (default for added/modified lines), before (pure deletions), or file (whole file)"`
+	StartLine  int    `json:"start_line" jsonschema:"1-based start line for after/before notes; 0 for file notes"`
+	EndLine    int    `json:"end_line" jsonschema:"1-based inclusive end line for after/before notes; 0 for file notes"`
+	OrderIndex int    `json:"order_index,omitzero" jsonschema:"Optional reading order index"`
+	Category   string `json:"category,omitempty" jsonschema:"Optional short category tag (for example safety, perf, api, test)"`
+	BodyMD     string `json:"body_md" jsonschema:"Concise Markdown WHY explanation"`
+}
+
+// SaveReviewNotesInput attaches structured summary, test verification, reading order, and WHY notes.
+type SaveReviewNotesInput struct {
+	ReviewID       string               `json:"review_id"`
+	Revision       int                  `json:"revision,omitzero"`
+	Title          string               `json:"title,omitempty"`
+	SummaryMD      string               `json:"summary_md"`
+	Tests          []ReviewTestEntry    `json:"tests"`
+	ReadingOrder   []string             `json:"reading_order"`
+	DiagramMermaid string               `json:"diagram_mermaid,omitempty"`
+	SourceAgent    string               `json:"source_agent,omitempty"`
+	WhyNotes       []ReviewWhyNoteInput `json:"why_notes"`
+}
+
+// SaveReviewNotesResult reports the promoted revision and hunk coverage summary.
+type SaveReviewNotesResult struct {
+	ID       string         `json:"id"`
+	Revision int            `json:"revision"`
+	Status   string         `json:"status"`
+	Coverage ReviewCoverage `json:"coverage"`
+}
+
+// ReviewFilter narrows review list queries.
+type ReviewFilter struct {
+	Project string
+	Status  string
+	Limit   int
+}
+
+// AddReviewCommentInput creates a new root comment thread or a single-level reply.
+type AddReviewCommentInput struct {
+	ReviewID        string
+	Revision        int
+	ParentID        *int64
+	FilePath        string
+	Side            string
+	StartLine       int
+	EndLine         int
+	CodeSnippet     string
+	Author          string
+	Body            string
+	SetParentStatus string
+}
+
+// ReviewCommentFilter narrows comment thread list queries.
+type ReviewCommentFilter struct {
+	ReviewID string
+	Revision int
+	Status   string
+}
+
+// generateReviewID returns a compact opaque review identifier (rev_<16 hex chars>).
+func generateReviewID() (string, error) {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("generate review id: %w", err)
+	}
+	return "rev_" + hex.EncodeToString(raw[:]), nil
+}
+
+func normalizeReviewPath(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: file path is required", ErrInvalidInput)
+	}
+	if strings.ContainsRune(trimmed, 0) || strings.ContainsRune(trimmed, '\\') {
+		return "", fmt.Errorf("%w: invalid file path %q", ErrInvalidInput, raw)
+	}
+	if strings.HasPrefix(trimmed, "/") {
+		return "", fmt.Errorf("%w: file path %q must be repository-relative", ErrInvalidInput, raw)
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("%w: invalid relative file path %q", ErrInvalidInput, raw)
+	}
+	return cleaned, nil
+}
+
+func validateChangeType(ct string) (string, error) {
+	switch strings.TrimSpace(ct) {
+	case FileChangeAdded, FileChangeModified, FileChangeDeleted, FileChangeRenamed, FileChangeContext:
+		return strings.TrimSpace(ct), nil
+	default:
+		return "", fmt.Errorf("%w: invalid change_type %q", ErrInvalidInput, ct)
+	}
+}
+
+func validateAndNormalizeReviewFiles(rawFiles []ReviewFileInput) ([]ReviewFileInput, error) {
+	if len(rawFiles) == 0 {
+		return nil, fmt.Errorf("%w: at least one file is required", ErrInvalidInput)
+	}
+	seen := make(map[string]struct{}, len(rawFiles))
+	out := make([]ReviewFileInput, 0, len(rawFiles))
+
+	for _, f := range rawFiles {
+		cleanPath, err := normalizeReviewPath(f.Path)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[cleanPath]; dup {
+			return nil, fmt.Errorf("%w: duplicate file path %q", ErrInvalidInput, cleanPath)
+		}
+		seen[cleanPath] = struct{}{}
+
+		cleanOld := ""
+		if strings.TrimSpace(f.OldPath) != "" {
+			cleanOld, err = normalizeReviewPath(f.OldPath)
+			if err != nil {
+				return nil, fmt.Errorf("old_path: %w", err)
+			}
+		}
+		ct, err := validateChangeType(f.ChangeType)
+		if err != nil {
+			return nil, err
+		}
+		if f.AddedLines < 0 || f.DeletedLines < 0 {
+			return nil, fmt.Errorf("%w: line counts must be non-negative for %q", ErrInvalidInput, cleanPath)
+		}
+		if strings.ContainsRune(f.BeforeContent, 0) || strings.ContainsRune(f.AfterContent, 0) || strings.ContainsRune(f.UnifiedDiff, 0) {
+			return nil, fmt.Errorf("%w: binary NUL byte in text content for %q", ErrInvalidInput, cleanPath)
+		}
+
+		out = append(out, ReviewFileInput{
+			Path:          cleanPath,
+			OldPath:       cleanOld,
+			ChangeType:    ct,
+			Language:      strings.TrimSpace(f.Language),
+			AddedLines:    f.AddedLines,
+			DeletedLines:  f.DeletedLines,
+			BeforeContent: f.BeforeContent,
+			AfterContent:  f.AfterContent,
+			UnifiedDiff:   f.UnifiedDiff,
+			OmittedReason: strings.TrimSpace(f.OmittedReason),
+		})
+	}
+	return out, nil
+}
+
+func scanLabeledSecrets(label, text string) error {
+	if text == "" {
+		return nil
+	}
+	findings := secrets.Scan(text)
+	if len(findings) == 0 {
+		return nil
+	}
+	for i := range findings {
+		findings[i].Rule = label + ":" + findings[i].Rule
+	}
+	return &secrets.FindingsError{Findings: findings}
+}
+
+func checkReviewFilesSecrets(files []ReviewFileInput) error {
+	for i := range files {
+		f := &files[i]
+		if f.OmittedReason != "" {
+			continue
+		}
+		if err := scanLabeledSecrets(f.Path+" (after)", f.AfterContent); err != nil {
+			return err
+		}
+		if err := scanLabeledSecrets(f.Path+" (before)", f.BeforeContent); err != nil {
+			return err
+		}
+		if err := scanLabeledSecrets(f.Path+" (diff)", f.UnifiedDiff); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func insertReviewRevisionFilesTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	reviewID string,
+	revision int,
+	headSHA, sourceAgent string,
+	files []ReviewFileInput,
+) ([]ReviewFileManifest, error) {
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO review_revisions (review_id, revision, head_sha, status, source_agent)
+		VALUES ($1, $2, $3, $4, $5)`,
+		reviewID, revision, strings.TrimSpace(headSHA), RevisionStatusDraft, strings.TrimSpace(sourceAgent)); err != nil {
+		return nil, err
+	}
+
+	manifests := make([]ReviewFileManifest, 0, len(files))
+	for i := range files {
+		f := &files[i]
+		var fileID int64
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO review_files (
+				review_id, revision, path, old_path, change_type, language,
+				added_lines, deleted_lines, before_content, after_content, unified_diff, omitted_reason
+			)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			RETURNING id`,
+			reviewID, revision, f.Path, f.OldPath, f.ChangeType, f.Language,
+			f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent, f.UnifiedDiff, f.OmittedReason,
+		).Scan(&fileID); err != nil {
+			return nil, err
+		}
+
+		var hunks []DiffHunk
+		if f.ChangeType != FileChangeContext && f.OmittedReason == "" {
+			hunks = ParseUnifiedDiffHunks(f.Path, f.UnifiedDiff)
+		} else {
+			hunks = []DiffHunk{}
+		}
+		manifests = append(manifests, ReviewFileManifest{
+			ID:            fileID,
+			Path:          f.Path,
+			OldPath:       f.OldPath,
+			ChangeType:    f.ChangeType,
+			AddedLines:    f.AddedLines,
+			DeletedLines:  f.DeletedLines,
+			OmittedReason: f.OmittedReason,
+			Hunks:         hunks,
+		})
+	}
+	return manifests, nil
+}
+
+// CreateReview stores a new review and Revision 1 snapshot in draft state.
+func (s *Store) CreateReview(ctx context.Context, in *CreateReviewInput) (CreateReviewResult, error) {
+	if in == nil {
+		return CreateReviewResult{}, fmt.Errorf("%w: review input is required", ErrInvalidInput)
+	}
+	project, err := ValidateProjectName(in.Project)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+	title := strings.TrimSpace(in.Title)
+	if title == "" {
+		return CreateReviewResult{}, fmt.Errorf("%w: title is required", ErrInvalidInput)
+	}
+	files, err := validateAndNormalizeReviewFiles(in.Files)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+	if err := scanLabeledSecrets("title", title); err != nil {
+		return CreateReviewResult{}, err
+	}
+	if err := checkReviewFilesSecrets(files); err != nil {
+		return CreateReviewResult{}, err
+	}
+
+	reviewID, err := generateReviewID()
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	canonicalProject, err := resolveProjectForWriteTx(ctx, tx, project)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO reviews (id, project, title, branch, base_ref, base_sha, status, current_revision)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 1)`,
+		reviewID, canonicalProject, title, strings.TrimSpace(in.Branch),
+		strings.TrimSpace(in.BaseRef), strings.TrimSpace(in.BaseSHA), ReviewStatusDraft); err != nil {
+		return CreateReviewResult{}, err
+	}
+
+	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, 1, in.HeadSHA, in.SourceAgent, files)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CreateReviewResult{}, err
+	}
+
+	return CreateReviewResult{
+		ID:       reviewID,
+		Project:  canonicalProject,
+		Revision: 1,
+		Status:   ReviewStatusDraft,
+		Files:    manifests,
+	}, nil
+}
+
+// AddReviewRevision uploads a new draft revision snapshot under an existing review.
+func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInput) (CreateReviewResult, error) {
+	if in == nil {
+		return CreateReviewResult{}, fmt.Errorf("%w: revision input is required", ErrInvalidInput)
+	}
+	reviewID := strings.TrimSpace(in.ReviewID)
+	if reviewID == "" {
+		return CreateReviewResult{}, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
+	}
+	files, err := validateAndNormalizeReviewFiles(in.Files)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+	title := strings.TrimSpace(in.Title)
+	if title != "" {
+		if err := scanLabeledSecrets("title", title); err != nil {
+			return CreateReviewResult{}, err
+		}
+	}
+	if err := checkReviewFilesSecrets(files); err != nil {
+		return CreateReviewResult{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var project, status string
+	var currentRev int
+	err = tx.QueryRow(ctx, `
+		SELECT project, status, current_revision
+		FROM reviews
+		WHERE id = $1
+		FOR UPDATE`, reviewID).Scan(&project, &status, &currentRev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CreateReviewResult{}, ErrNotFound
+	}
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+
+	nextRev := currentRev + 1
+	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, nextRev, in.HeadSHA, in.SourceAgent, files)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+
+	_, err = tx.Exec(ctx, `
+		UPDATE reviews
+		SET current_revision = $2,
+		    title = CASE WHEN $3 <> '' THEN $3 ELSE title END,
+		    updated_at = NOW()
+		WHERE id = $1`, reviewID, nextRev, title)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return CreateReviewResult{}, err
+	}
+	return CreateReviewResult{
+		ID:       reviewID,
+		Project:  project,
+		Revision: nextRev,
+		Status:   status,
+		Files:    manifests,
+	}, nil
+}
+
+// SaveReviewNotes validates WHY annotations, promotes the revision to ready, and computes hunk coverage.
+func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (SaveReviewNotesResult, error) {
+	if in == nil {
+		return SaveReviewNotesResult{}, fmt.Errorf("%w: notes input is required", ErrInvalidInput)
+	}
+	reviewID := strings.TrimSpace(in.ReviewID)
+	if reviewID == "" {
+		return SaveReviewNotesResult{}, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
+	}
+	if in.Revision < 0 {
+		return SaveReviewNotesResult{}, fmt.Errorf("%w: revision must be non-negative", ErrInvalidInput)
+	}
+	if err := checkReviewNotesSecrets(in); err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var currentRev int
+	var reviewStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT current_revision, status
+		FROM reviews
+		WHERE id = $1
+		FOR UPDATE`, reviewID).Scan(&currentRev, &reviewStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return SaveReviewNotesResult{}, ErrNotFound
+	}
+	if err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+
+	targetRev := in.Revision
+	if targetRev == 0 {
+		targetRev = currentRev
+	}
+
+	var revExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM review_revisions WHERE review_id = $1 AND revision = $2)`,
+		reviewID, targetRev).Scan(&revExists); err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+	if !revExists {
+		return SaveReviewNotesResult{}, ErrNotFound
+	}
+
+	files, err := loadReviewFilesTx(ctx, tx, reviewID, targetRev)
+	if err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+	fileByPath := make(map[string]*ReviewFile, len(files))
+	for i := range files {
+		fileByPath[files[i].Path] = &files[i]
+	}
+
+	readingOrder, err := validateReadingOrder(in.ReadingOrder, fileByPath)
+	if err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+	validatedNotes, err := validateWhyNotes(in.WhyNotes, fileByPath)
+	if err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+
+	tests := in.Tests
+	if tests == nil {
+		tests = []ReviewTestEntry{}
+	}
+	testsJSON, err := json.Marshal(tests)
+	if err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+	orderJSON, err := json.Marshal(readingOrder)
+	if err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM review_why_notes WHERE review_id = $1 AND revision = $2`,
+		reviewID, targetRev); err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+
+	savedNotes := make([]ReviewWhyNote, 0, len(validatedNotes))
+	for _, n := range validatedNotes {
+		var saved ReviewWhyNote
+		if err := tx.QueryRow(ctx, `
+			INSERT INTO review_why_notes (review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+			RETURNING id, review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md, created_at`,
+			reviewID, targetRev, n.FilePath, n.Side, n.StartLine, n.EndLine, n.OrderIndex, n.Category, n.BodyMD,
+		).Scan(
+			&saved.ID, &saved.ReviewID, &saved.Revision, &saved.FilePath, &saved.Side,
+			&saved.StartLine, &saved.EndLine, &saved.OrderIndex, &saved.Category, &saved.BodyMD, &saved.CreatedAt,
+		); err != nil {
+			return SaveReviewNotesResult{}, err
+		}
+		savedNotes = append(savedNotes, saved)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE review_revisions
+		SET summary_md = $3,
+		    tests_json = $4,
+		    reading_order = $5,
+		    diagram_mermaid = $6,
+		    source_agent = CASE WHEN $7 <> '' THEN $7 ELSE source_agent END,
+		    status = $8
+		WHERE review_id = $1 AND revision = $2`,
+		reviewID, targetRev, strings.TrimSpace(in.SummaryMD), testsJSON, orderJSON,
+		strings.TrimSpace(in.DiagramMermaid), strings.TrimSpace(in.SourceAgent), RevisionStatusReady); err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+
+	title := strings.TrimSpace(in.Title)
+	var finalStatus string
+	if err := tx.QueryRow(ctx, `
+		UPDATE reviews
+		SET title = CASE WHEN $2 <> '' THEN $2 ELSE title END,
+		    status = CASE WHEN status IN ('draft', 'changes_requested') THEN 'open' ELSE status END,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING status`, reviewID, title).Scan(&finalStatus); err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+
+	return SaveReviewNotesResult{
+		ID:       reviewID,
+		Revision: targetRev,
+		Status:   finalStatus,
+		Coverage: ComputeReviewCoverage(files, savedNotes),
+	}, nil
+}
+
+func checkReviewNotesSecrets(in *SaveReviewNotesInput) error {
+	if err := scanLabeledSecrets("title", in.Title); err != nil {
+		return err
+	}
+	if err := scanLabeledSecrets("summary_md", in.SummaryMD); err != nil {
+		return err
+	}
+	if err := scanLabeledSecrets("diagram_mermaid", in.DiagramMermaid); err != nil {
+		return err
+	}
+	for i, t := range in.Tests {
+		label := fmt.Sprintf("tests[%d]", i)
+		if err := scanLabeledSecrets(label+".command", t.Command); err != nil {
+			return err
+		}
+		if err := scanLabeledSecrets(label+".scope", t.Scope); err != nil {
+			return err
+		}
+		if err := scanLabeledSecrets(label+".summary", t.Summary); err != nil {
+			return err
+		}
+	}
+	for i := range in.WhyNotes {
+		label := fmt.Sprintf("why_notes[%d]", i)
+		if err := scanLabeledSecrets(label, in.WhyNotes[i].BodyMD); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateReadingOrder(raw []string, fileByPath map[string]*ReviewFile) ([]string, error) {
+	if len(raw) == 0 {
+		return []string{}, nil
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, p := range raw {
+		clean, err := normalizeReviewPath(p)
+		if err != nil {
+			return nil, fmt.Errorf("reading_order: %w", err)
+		}
+		if _, ok := fileByPath[clean]; !ok {
+			return nil, fmt.Errorf("%w: reading_order references unknown file %q", ErrInvalidInput, clean)
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out, nil
+}
+
+func validateWhyNotes(raw []ReviewWhyNoteInput, fileByPath map[string]*ReviewFile) ([]ReviewWhyNoteInput, error) {
+	hasExplicitOrder := slices.ContainsFunc(raw, func(n ReviewWhyNoteInput) bool {
+		return n.OrderIndex != 0
+	})
+	out := make([]ReviewWhyNoteInput, 0, len(raw))
+	for i := range raw {
+		n := raw[i]
+		cleanPath, err := normalizeReviewPath(n.FilePath)
+		if err != nil {
+			return nil, err
+		}
+		f, ok := fileByPath[cleanPath]
+		if !ok {
+			return nil, fmt.Errorf("%w: why_note references unknown file %q", ErrInvalidInput, cleanPath)
+		}
+		body := strings.TrimSpace(n.BodyMD)
+		if body == "" {
+			return nil, fmt.Errorf("%w: why_note body_md is required for %q", ErrInvalidInput, cleanPath)
+		}
+		side := strings.TrimSpace(n.Side)
+		switch side {
+		case SideFile:
+			if n.StartLine != 0 || n.EndLine != 0 {
+				return nil, fmt.Errorf("%w: file-level why_note for %q must have start_line=0 and end_line=0", ErrInvalidInput, cleanPath)
+			}
+		case SideAfter, SideBefore:
+			if f.OmittedReason != "" {
+				return nil, fmt.Errorf("%w: omitted file %q (%s) supports only side=\"file\" why_notes", ErrInvalidInput, cleanPath, f.OmittedReason)
+			}
+			content := f.AfterContent
+			if side == SideBefore {
+				content = f.BeforeContent
+			}
+			maxLines := CountLines(content)
+			if maxLines == 0 {
+				return nil, fmt.Errorf("%w: file %q has no %s content for line-anchored why_note", ErrInvalidInput, cleanPath, side)
+			}
+			if n.StartLine < 1 || n.EndLine < n.StartLine || n.EndLine > maxLines {
+				return nil, fmt.Errorf("%w: why_note range %d..%d out of bounds for %s (%s has %d lines)",
+					ErrInvalidInput, n.StartLine, n.EndLine, cleanPath, side, maxLines)
+			}
+		default:
+			return nil, fmt.Errorf("%w: invalid why_note side %q", ErrInvalidInput, n.Side)
+		}
+
+		orderIdx := n.OrderIndex
+		if !hasExplicitOrder {
+			orderIdx = i
+		}
+		out = append(out, ReviewWhyNoteInput{
+			FilePath:   cleanPath,
+			Side:       side,
+			StartLine:  n.StartLine,
+			EndLine:    n.EndLine,
+			OrderIndex: orderIdx,
+			Category:   strings.TrimSpace(n.Category),
+			BodyMD:     body,
+		})
+	}
+	return out, nil
+}
+
+// ListReviews returns review summaries ordered by most recently updated first.
+// By default (Status == ""), archived reviews are excluded; pass Status == "all" to include them.
+func (s *Store) ListReviews(ctx context.Context, filter *ReviewFilter) ([]ReviewSummary, error) {
+	var f ReviewFilter
+	if filter != nil {
+		f = *filter
+	}
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	limit = min(limit, 200)
+
+	resolvedProject, err := resolveProjectName(ctx, s.pool, f.Project)
+	if err != nil {
+		return nil, err
+	}
+
+	statusFilter := strings.TrimSpace(f.Status)
+	if statusFilter != "" && statusFilter != "all" {
+		if _, err := validateReviewStatusFilter(statusFilter); err != nil {
+			return nil, err
+		}
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT r.id, r.project, r.title, r.branch, r.base_ref, r.base_sha,
+		       r.status, r.current_revision, r.created_at, r.updated_at,
+		       coalesce(f.file_count, 0),
+		       coalesce(f.added_lines, 0),
+		       coalesce(f.deleted_lines, 0),
+		       coalesce(c.open_comments, 0),
+		       coalesce(rev.status, 'draft')
+		FROM reviews r
+		LEFT JOIN review_revisions rev
+		  ON rev.review_id = r.id AND rev.revision = r.current_revision
+		LEFT JOIN (
+			SELECT review_id, revision,
+			       count(*) FILTER (WHERE change_type <> 'context') AS file_count,
+			       coalesce(sum(added_lines), 0) AS added_lines,
+			       coalesce(sum(deleted_lines), 0) AS deleted_lines
+			FROM review_files
+			GROUP BY review_id, revision
+		) f ON f.review_id = r.id AND f.revision = r.current_revision
+		LEFT JOIN (
+			SELECT review_id, count(*) AS open_comments
+			FROM review_comments
+			WHERE parent_id IS NULL AND status = 'open'
+			GROUP BY review_id
+		) c ON c.review_id = r.id
+		WHERE ($1 = '' OR r.project = $1)
+		  AND (
+			($2 = '' AND r.status <> 'archived')
+			OR $2 = 'all'
+			OR r.status = $2
+		  )
+		ORDER BY r.updated_at DESC, r.id ASC
+		LIMIT $3`, resolvedProject, statusFilter, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []ReviewSummary{}
+	for rows.Next() {
+		var rs ReviewSummary
+		if err := rows.Scan(
+			&rs.ID, &rs.Project, &rs.Title, &rs.Branch, &rs.BaseRef, &rs.BaseSHA,
+			&rs.Status, &rs.CurrentRevision, &rs.CreatedAt, &rs.UpdatedAt,
+			&rs.FileCount, &rs.AddedLines, &rs.DeletedLines,
+			&rs.OpenCommentCount, &rs.LatestRevisionStatus,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, rs)
+	}
+	return out, rows.Err()
+}
+
+// GetReview fetches one review and its requested revision (or current revision when revision == 0).
+func (s *Store) GetReview(ctx context.Context, id string, revision int) (ReviewDetail, error) {
+	reviewID := strings.TrimSpace(id)
+	if reviewID == "" {
+		return ReviewDetail{}, fmt.Errorf("%w: review id is required", ErrInvalidInput)
+	}
+	if revision < 0 {
+		return ReviewDetail{}, fmt.Errorf("%w: revision must be non-negative", ErrInvalidInput)
+	}
+
+	var r Review
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, project, title, branch, base_ref, base_sha, status, current_revision, created_at, updated_at
+		FROM reviews
+		WHERE id = $1`, reviewID).Scan(
+		&r.ID, &r.Project, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
+		&r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewDetail{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewDetail{}, err
+	}
+
+	revisions, err := s.listReviewRevisionsInfo(ctx, reviewID)
+	if err != nil {
+		return ReviewDetail{}, err
+	}
+
+	targetRev := revision
+	if targetRev == 0 {
+		targetRev = latestReadyRevision(revisions, r.CurrentRevision)
+	}
+
+	rev, err := s.getReviewRevision(ctx, reviewID, targetRev)
+	if err != nil {
+		return ReviewDetail{}, err
+	}
+
+	files, err := loadReviewFilesTx(ctx, s.pool, reviewID, targetRev)
+	if err != nil {
+		return ReviewDetail{}, err
+	}
+	whyNotes, err := s.listReviewWhyNotes(ctx, reviewID, targetRev)
+	if err != nil {
+		return ReviewDetail{}, err
+	}
+	comments, err := s.listReviewCommentThreads(ctx, reviewID, 0, "")
+	if err != nil {
+		return ReviewDetail{}, err
+	}
+
+	return ReviewDetail{
+		Review:    r,
+		Revisions: revisions,
+		Revision:  rev,
+		Files:     files,
+		WhyNotes:  whyNotes,
+		Comments:  comments,
+	}, nil
+}
+
+// DeleteReview removes a review and all child revisions, files, WHY notes, and comments.
+func (s *Store) DeleteReview(ctx context.Context, id string) error {
+	tag, err := s.pool.Exec(ctx, `DELETE FROM reviews WHERE id = $1`, strings.TrimSpace(id))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// UpdateReviewStatus updates a review's overall decision status.
+func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string) (Review, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return Review{}, fmt.Errorf("%w: review id is required", ErrInvalidInput)
+	}
+	cleanStatus := strings.TrimSpace(status)
+	switch cleanStatus {
+	case ReviewStatusOpen, ReviewStatusChangesRequested, ReviewStatusApproved, ReviewStatusArchived:
+	default:
+		return Review{}, fmt.Errorf("%w: invalid review status %q", ErrInvalidInput, status)
+	}
+
+	var r Review
+	err := s.pool.QueryRow(ctx, `
+		UPDATE reviews
+		SET status = $2, updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, project, title, branch, base_ref, base_sha, status, current_revision, created_at, updated_at`,
+		cleanID, cleanStatus).Scan(
+		&r.ID, &r.Project, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
+		&r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Review{}, ErrNotFound
+	}
+	return r, err
+}
+
+// SetReviewFileViewed toggles whether a file row has been marked viewed by the reviewer.
+func (s *Store) SetReviewFileViewed(ctx context.Context, reviewID string, fileID int64, viewed bool) (bool, error) {
+	if strings.TrimSpace(reviewID) == "" || fileID <= 0 {
+		return false, fmt.Errorf("%w: review_id and positive file_id are required", ErrInvalidInput)
+	}
+	var out bool
+	err := s.pool.QueryRow(ctx, `
+		UPDATE review_files
+		SET viewed = $3
+		WHERE id = $1 AND review_id = $2
+		RETURNING viewed`, fileID, strings.TrimSpace(reviewID), viewed).Scan(&out)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	return out, err
+}
+
+// AddReviewComment inserts either a root comment thread or a single-level reply.
+func (s *Store) AddReviewComment(ctx context.Context, in *AddReviewCommentInput) (ReviewComment, error) {
+	if in == nil {
+		return ReviewComment{}, fmt.Errorf("%w: comment input is required", ErrInvalidInput)
+	}
+	reviewID := strings.TrimSpace(in.ReviewID)
+	if reviewID == "" {
+		return ReviewComment{}, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
+	}
+	author := strings.TrimSpace(in.Author)
+	if author != CommentAuthorHuman && author != CommentAuthorAgent {
+		return ReviewComment{}, fmt.Errorf("%w: invalid comment author %q", ErrInvalidInput, in.Author)
+	}
+	body := strings.TrimSpace(in.Body)
+	if body == "" {
+		return ReviewComment{}, fmt.Errorf("%w: comment body is required", ErrInvalidInput)
+	}
+	if err := scanLabeledSecrets("comment", body); err != nil {
+		return ReviewComment{}, err
+	}
+	if err := scanLabeledSecrets("code_snippet", in.CodeSnippet); err != nil {
+		return ReviewComment{}, err
+	}
+	cleanParentStatus := ""
+	if in.SetParentStatus != "" {
+		var err error
+		cleanParentStatus, err = validateCommentStatus(in.SetParentStatus)
+		if err != nil {
+			return ReviewComment{}, err
+		}
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReviewComment{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if in.ParentID != nil {
+		return addReviewReplyTx(ctx, tx, reviewID, author, body, cleanParentStatus, *in.ParentID)
+	}
+
+	var currentRev int
+	err = tx.QueryRow(ctx, `
+		SELECT current_revision FROM reviews WHERE id = $1 FOR UPDATE`, reviewID).Scan(&currentRev)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewComment{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewComment{}, err
+	}
+
+	targetRev := in.Revision
+	if targetRev == 0 {
+		targetRev = currentRev
+	}
+	if targetRev < 0 {
+		return ReviewComment{}, fmt.Errorf("%w: revision must be positive", ErrInvalidInput)
+	}
+
+	var revExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM review_revisions WHERE review_id = $1 AND revision = $2)`,
+		reviewID, targetRev).Scan(&revExists); err != nil {
+		return ReviewComment{}, err
+	}
+	if !revExists {
+		return ReviewComment{}, ErrNotFound
+	}
+
+	side := strings.TrimSpace(in.Side)
+	var filePath, snippet string
+	startLine, endLine := in.StartLine, in.EndLine
+
+	switch side {
+	case SideGeneral:
+		if strings.TrimSpace(in.FilePath) != "" || startLine != 0 || endLine != 0 {
+			return ReviewComment{}, fmt.Errorf("%w: general comment cannot set file_path or line numbers", ErrInvalidInput)
+		}
+		snippet = strings.TrimSpace(in.CodeSnippet)
+	case SideAfter, SideBefore:
+		var err error
+		filePath, err = normalizeReviewPath(in.FilePath)
+		if err != nil {
+			return ReviewComment{}, err
+		}
+		var beforeContent, afterContent, omittedReason string
+		err = tx.QueryRow(ctx, `
+			SELECT before_content, after_content, omitted_reason
+			FROM review_files
+			WHERE review_id = $1 AND revision = $2 AND path = $3`,
+			reviewID, targetRev, filePath).Scan(&beforeContent, &afterContent, &omittedReason)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ReviewComment{}, fmt.Errorf("%w: file %q not found in revision %d", ErrInvalidInput, filePath, targetRev)
+		}
+		if err != nil {
+			return ReviewComment{}, err
+		}
+		if omittedReason != "" {
+			return ReviewComment{}, fmt.Errorf("%w: cannot line-comment omitted file %q (%s)", ErrInvalidInput, filePath, omittedReason)
+		}
+		content := afterContent
+		if side == SideBefore {
+			content = beforeContent
+		}
+		maxLines := CountLines(content)
+		if maxLines == 0 {
+			return ReviewComment{}, fmt.Errorf("%w: file %q has no %s content", ErrInvalidInput, filePath, side)
+		}
+		if startLine < 1 || endLine < startLine || endLine > maxLines {
+			return ReviewComment{}, fmt.Errorf("%w: comment line range %d..%d out of bounds for %s (%s has %d lines)",
+				ErrInvalidInput, startLine, endLine, filePath, side, maxLines)
+		}
+		snippet = in.CodeSnippet
+		if strings.TrimSpace(snippet) == "" {
+			snippet = ExtractLineSnippet(content, startLine, endLine)
+		}
+	default:
+		return ReviewComment{}, fmt.Errorf("%w: invalid comment side %q", ErrInvalidInput, in.Side)
+	}
+
+	var created ReviewComment
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO review_comments (review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status)
+		VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10)
+		RETURNING id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at`,
+		reviewID, targetRev, filePath, side, startLine, endLine, snippet, author, body, CommentStatusOpen,
+	).Scan(
+		&created.ID, &created.ReviewID, &created.Revision, &created.ParentID,
+		&created.FilePath, &created.Side, &created.StartLine, &created.EndLine,
+		&created.CodeSnippet, &created.Author, &created.Body, &created.Status,
+		&created.CreatedAt, &created.UpdatedAt,
+	); err != nil {
+		return ReviewComment{}, err
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE reviews SET updated_at = NOW() WHERE id = $1`, reviewID); err != nil {
+		return ReviewComment{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReviewComment{}, err
+	}
+	return created, nil
+}
+
+func addReviewReplyTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	reviewID, author, body, setParentStatus string,
+	parentID int64,
+) (ReviewComment, error) {
+	var parentReviewID, filePath, side string
+	var parentParent *int64
+	var rev, startLine, endLine int
+	err := tx.QueryRow(ctx, `
+		SELECT review_id, revision, parent_id, file_path, side, start_line, end_line
+		FROM review_comments
+		WHERE id = $1
+		FOR UPDATE`, parentID).Scan(
+		&parentReviewID, &rev, &parentParent, &filePath, &side, &startLine, &endLine)
+	if errors.Is(err, pgx.ErrNoRows) || parentReviewID != reviewID {
+		return ReviewComment{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewComment{}, err
+	}
+	if parentParent != nil {
+		return ReviewComment{}, fmt.Errorf("%w: nested replies are not supported", ErrInvalidInput)
+	}
+
+	var created ReviewComment
+	if err := tx.QueryRow(ctx, `
+		INSERT INTO review_comments (review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $9, $10)
+		RETURNING id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at`,
+		reviewID, rev, parentID, filePath, side, startLine, endLine, author, body, CommentStatusOpen,
+	).Scan(
+		&created.ID, &created.ReviewID, &created.Revision, &created.ParentID,
+		&created.FilePath, &created.Side, &created.StartLine, &created.EndLine,
+		&created.CodeSnippet, &created.Author, &created.Body, &created.Status,
+		&created.CreatedAt, &created.UpdatedAt,
+	); err != nil {
+		return ReviewComment{}, err
+	}
+
+	if setParentStatus != "" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_comments SET status = $2, updated_at = NOW() WHERE id = $1`,
+			parentID, setParentStatus); err != nil {
+			return ReviewComment{}, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE reviews SET updated_at = NOW() WHERE id = $1`, reviewID); err != nil {
+		return ReviewComment{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReviewComment{}, err
+	}
+	return created, nil
+}
+
+func latestReadyRevision(revisions []ReviewRevisionInfo, fallback int) int {
+	for _, rev := range slices.Backward(revisions) {
+		if rev.Status == RevisionStatusReady {
+			return rev.Revision
+		}
+	}
+	return fallback
+}
+
+// UpdateReviewCommentStatus sets a root comment thread's resolution status.
+func (s *Store) UpdateReviewCommentStatus(ctx context.Context, reviewID string, commentID int64, status string) (ReviewComment, error) {
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" || commentID <= 0 {
+		return ReviewComment{}, fmt.Errorf("%w: review_id and positive comment_id are required", ErrInvalidInput)
+	}
+	cleanStatus, err := validateCommentStatus(status)
+	if err != nil {
+		return ReviewComment{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReviewComment{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var parentID *int64
+	err = tx.QueryRow(ctx, `
+		SELECT parent_id FROM review_comments WHERE id = $1 AND review_id = $2 FOR UPDATE`,
+		commentID, cleanID).Scan(&parentID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewComment{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewComment{}, err
+	}
+	if parentID != nil {
+		return ReviewComment{}, fmt.Errorf("%w: status can only be changed on root comment threads", ErrInvalidInput)
+	}
+
+	var updated ReviewComment
+	if err := tx.QueryRow(ctx, `
+		UPDATE review_comments
+		SET status = $3, updated_at = NOW()
+		WHERE id = $1 AND review_id = $2
+		RETURNING id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at`,
+		commentID, cleanID, cleanStatus).Scan(
+		&updated.ID, &updated.ReviewID, &updated.Revision, &updated.ParentID,
+		&updated.FilePath, &updated.Side, &updated.StartLine, &updated.EndLine,
+		&updated.CodeSnippet, &updated.Author, &updated.Body, &updated.Status,
+		&updated.CreatedAt, &updated.UpdatedAt,
+	); err != nil {
+		return ReviewComment{}, err
+	}
+
+	if _, err := tx.Exec(ctx, `UPDATE reviews SET updated_at = NOW() WHERE id = $1`, cleanID); err != nil {
+		return ReviewComment{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReviewComment{}, err
+	}
+	return updated, nil
+}
+
+// ListReviewComments returns comment threads filtered by optional revision and status.
+func (s *Store) ListReviewComments(ctx context.Context, filter *ReviewCommentFilter) ([]ReviewCommentThread, error) {
+	if filter == nil {
+		return nil, fmt.Errorf("%w: filter is required", ErrInvalidInput)
+	}
+	reviewID := strings.TrimSpace(filter.ReviewID)
+	if reviewID == "" {
+		return nil, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
+	}
+	if filter.Revision < 0 {
+		return nil, fmt.Errorf("%w: revision must be non-negative", ErrInvalidInput)
+	}
+
+	statusFilter := strings.TrimSpace(filter.Status)
+	if statusFilter != "" && statusFilter != "all" {
+		var err error
+		statusFilter, err = validateCommentStatus(statusFilter)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM reviews WHERE id = $1)`, reviewID).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, ErrNotFound
+	}
+
+	return s.listReviewCommentThreads(ctx, reviewID, filter.Revision, statusFilter)
+}
+
+type rowsQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func loadReviewFilesTx(ctx context.Context, q rowsQuerier, reviewID string, revision int) ([]ReviewFile, error) {
+	rows, err := q.Query(ctx, `
+		SELECT id, review_id, revision, path, old_path, change_type, language,
+		       added_lines, deleted_lines, before_content, after_content, unified_diff, omitted_reason, viewed
+		FROM review_files
+		WHERE review_id = $1 AND revision = $2
+		ORDER BY id ASC`, reviewID, revision)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []ReviewFile{}
+	for rows.Next() {
+		var f ReviewFile
+		if err := rows.Scan(
+			&f.ID, &f.ReviewID, &f.Revision, &f.Path, &f.OldPath, &f.ChangeType, &f.Language,
+			&f.AddedLines, &f.DeletedLines, &f.BeforeContent, &f.AfterContent, &f.UnifiedDiff, &f.OmittedReason, &f.Viewed,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) listReviewRevisionsInfo(ctx context.Context, reviewID string) ([]ReviewRevisionInfo, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT revision, head_sha, status, source_agent, created_at
+		FROM review_revisions
+		WHERE review_id = $1
+		ORDER BY revision ASC`, reviewID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []ReviewRevisionInfo{}
+	for rows.Next() {
+		var info ReviewRevisionInfo
+		if err := rows.Scan(&info.Revision, &info.HeadSHA, &info.Status, &info.SourceAgent, &info.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, info)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) getReviewRevision(ctx context.Context, reviewID string, revision int) (ReviewRevision, error) {
+	var rev ReviewRevision
+	var testsRaw, orderRaw []byte
+	err := s.pool.QueryRow(ctx, `
+		SELECT review_id, revision, head_sha, summary_md, tests_json, reading_order, diagram_mermaid, status, source_agent, created_at
+		FROM review_revisions
+		WHERE review_id = $1 AND revision = $2`, reviewID, revision).Scan(
+		&rev.ReviewID, &rev.Revision, &rev.HeadSHA, &rev.SummaryMD,
+		&testsRaw, &orderRaw, &rev.DiagramMermaid, &rev.Status, &rev.SourceAgent, &rev.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewRevision{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewRevision{}, err
+	}
+	if len(testsRaw) > 0 {
+		if err := json.Unmarshal(testsRaw, &rev.Tests); err != nil {
+			return ReviewRevision{}, err
+		}
+	}
+	if len(orderRaw) > 0 {
+		if err := json.Unmarshal(orderRaw, &rev.ReadingOrder); err != nil {
+			return ReviewRevision{}, err
+		}
+	}
+	if rev.Tests == nil {
+		rev.Tests = []ReviewTestEntry{}
+	}
+	if rev.ReadingOrder == nil {
+		rev.ReadingOrder = []string{}
+	}
+	return rev, nil
+}
+
+func (s *Store) listReviewWhyNotes(ctx context.Context, reviewID string, revision int) ([]ReviewWhyNote, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md, created_at
+		FROM review_why_notes
+		WHERE review_id = $1 AND ($2 = 0 OR revision = $2)
+		ORDER BY order_index ASC, id ASC`, reviewID, revision)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []ReviewWhyNote{}
+	for rows.Next() {
+		var n ReviewWhyNote
+		if err := rows.Scan(
+			&n.ID, &n.ReviewID, &n.Revision, &n.FilePath, &n.Side,
+			&n.StartLine, &n.EndLine, &n.OrderIndex, &n.Category, &n.BodyMD, &n.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, revision int, statusFilter string) ([]ReviewCommentThread, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at
+		FROM review_comments
+		WHERE review_id = $1
+		  AND parent_id IS NULL
+		  AND ($2 = 0 OR revision = $2)
+		  AND ($3 = '' OR $3 = 'all' OR status = $3)
+		ORDER BY id ASC`, reviewID, revision, statusFilter)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	roots := []ReviewComment{}
+	rootIDs := []int64{}
+	for rows.Next() {
+		c, err := scanReviewComment(rows)
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, c)
+		rootIDs = append(rootIDs, c.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(roots) == 0 {
+		return []ReviewCommentThread{}, nil
+	}
+
+	repliesByParent, err := s.listReviewCommentReplies(ctx, rootIDs)
+	if err != nil {
+		return nil, err
+	}
+	allWhyNotes, err := s.listReviewWhyNotes(ctx, reviewID, revision)
+	if err != nil {
+		return nil, err
+	}
+
+	threads := make([]ReviewCommentThread, 0, len(roots))
+	for _, root := range roots {
+		replies := repliesByParent[root.ID]
+		if replies == nil {
+			replies = []ReviewComment{}
+		}
+		nearby := matchingWhyNotesForComment(&root, allWhyNotes)
+		threads = append(threads, ReviewCommentThread{
+			Root:           root,
+			Replies:        replies,
+			NearbyWhyNotes: nearby,
+		})
+	}
+	return threads, nil
+}
+
+func (s *Store) listReviewCommentReplies(ctx context.Context, rootIDs []int64) (map[int64][]ReviewComment, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at
+		FROM review_comments
+		WHERE parent_id = ANY($1)
+		ORDER BY id ASC`, rootIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[int64][]ReviewComment, len(rootIDs))
+	for rows.Next() {
+		c, err := scanReviewComment(rows)
+		if err != nil {
+			return nil, err
+		}
+		if c.ParentID != nil {
+			out[*c.ParentID] = append(out[*c.ParentID], c)
+		}
+	}
+	return out, rows.Err()
+}
+
+func scanReviewComment(row pgx.Row) (ReviewComment, error) {
+	var c ReviewComment
+	err := row.Scan(
+		&c.ID, &c.ReviewID, &c.Revision, &c.ParentID,
+		&c.FilePath, &c.Side, &c.StartLine, &c.EndLine,
+		&c.CodeSnippet, &c.Author, &c.Body, &c.Status,
+		&c.CreatedAt, &c.UpdatedAt,
+	)
+	return c, err
+}
+
+func matchingWhyNotesForComment(c *ReviewComment, notes []ReviewWhyNote) []ReviewWhyNote {
+	out := []ReviewWhyNote{}
+	if c.Side == SideGeneral {
+		return out
+	}
+	for _, n := range notes {
+		if n.Revision != c.Revision || n.FilePath != c.FilePath {
+			continue
+		}
+		if n.Side == SideFile || (n.Side == c.Side && n.StartLine <= c.EndLine && n.EndLine >= c.StartLine) {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+func validateReviewStatusFilter(status string) (string, error) {
+	switch status {
+	case ReviewStatusDraft, ReviewStatusOpen, ReviewStatusChangesRequested, ReviewStatusApproved, ReviewStatusArchived:
+		return status, nil
+	default:
+		return "", fmt.Errorf("%w: invalid review status %q", ErrInvalidInput, status)
+	}
+}
+
+func validateCommentStatus(status string) (string, error) {
+	clean := strings.TrimSpace(status)
+	switch clean {
+	case CommentStatusOpen, CommentStatusAddressed, CommentStatusResolved:
+		return clean, nil
+	default:
+		return "", fmt.Errorf("%w: invalid comment status %q", ErrInvalidInput, status)
+	}
+}

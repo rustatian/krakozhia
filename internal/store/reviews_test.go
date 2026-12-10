@@ -1,0 +1,490 @@
+package store_test
+
+import (
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/rustatian/krakozhia/internal/secrets"
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+func TestParseUnifiedDiffHunks(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		file string
+		diff string
+		want []store.DiffHunk
+	}{
+		{
+			name: "empty diff returns empty slice",
+			file: "empty.go",
+			diff: "",
+			want: []store.DiffHunk{},
+		},
+		{
+			name: "added file hunk anchors on after side",
+			file: "new.go",
+			diff: strings.Join([]string{
+				"diff --git a/new.go b/new.go",
+				"new file mode 100644",
+				"--- /dev/null",
+				"+++ b/new.go",
+				"@@ -0,0 +1,3 @@",
+				"+package main",
+				"+",
+				"+func f() {}",
+			}, "\n"),
+			want: []store.DiffHunk{
+				{
+					File:      "new.go",
+					Side:      store.SideAfter,
+					OldStart:  0,
+					OldLines:  0,
+					NewStart:  1,
+					NewLines:  3,
+					StartLine: 1,
+					EndLine:   3,
+				},
+			},
+		},
+		{
+			name: "modified hunk excludes unchanged context lines",
+			file: "main.go",
+			diff: strings.Join([]string{
+				"diff --git a/main.go b/main.go",
+				"--- a/main.go",
+				"+++ b/main.go",
+				"@@ -10,8 +10,9 @@ func run() {",
+				" ctx1",
+				" ctx2",
+				" ctx3",
+				"-oldLine()",
+				"+newLine1()",
+				"+newLine2()",
+				" ctx4",
+				" ctx5",
+				" ctx6",
+			}, "\n"),
+			want: []store.DiffHunk{
+				{
+					File:      "main.go",
+					Side:      store.SideAfter,
+					OldStart:  10,
+					OldLines:  8,
+					NewStart:  10,
+					NewLines:  9,
+					StartLine: 13,
+					EndLine:   14,
+				},
+			},
+		},
+		{
+			name: "pure deletion hunk anchors on before side",
+			file: "main.go",
+			diff: strings.Join([]string{
+				"--- a/main.go",
+				"+++ b/main.go",
+				"@@ -20,8 +20,6 @@ func cleanup() {",
+				" ctx1",
+				" ctx2",
+				" ctx3",
+				"-dead1()",
+				"-dead2()",
+				" ctx4",
+				" ctx5",
+				" ctx6",
+			}, "\n"),
+			want: []store.DiffHunk{
+				{
+					File:      "main.go",
+					Side:      store.SideBefore,
+					OldStart:  20,
+					OldLines:  8,
+					NewStart:  20,
+					NewLines:  6,
+					StartLine: 23,
+					EndLine:   24,
+				},
+			},
+		},
+		{
+			name: "multi hunk with no newline marker",
+			file: "multi.txt",
+			diff: strings.Join([]string{
+				"--- a/multi.txt",
+				"+++ b/multi.txt",
+				"@@ -1 +1 @@",
+				"-a",
+				"+b",
+				"@@ -10,2 +10,3 @@",
+				" keep",
+				"+added1",
+				" end",
+				`\ No newline at end of file`,
+			}, "\n"),
+			want: []store.DiffHunk{
+				{File: "multi.txt", Side: store.SideAfter, OldStart: 1, OldLines: 1, NewStart: 1, NewLines: 1, StartLine: 1, EndLine: 1},
+				{File: "multi.txt", Side: store.SideAfter, OldStart: 10, OldLines: 2, NewStart: 10, NewLines: 3, StartLine: 11, EndLine: 11},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := store.ParseUnifiedDiffHunks(tc.file, tc.diff)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("ParseUnifiedDiffHunks() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestComputeReviewCoverage(t *testing.T) {
+	t.Parallel()
+
+	modDiff := strings.Join([]string{
+		"--- a/a.go",
+		"+++ b/a.go",
+		"@@ -1,4 +1,5 @@",
+		" line1",
+		"+added2",
+		" line2",
+		" line3",
+		"@@ -20,4 +21,3 @@",
+		" top",
+		"-removed21",
+		" mid",
+		" bot",
+	}, "\n")
+
+	files := []store.ReviewFile{
+		{Path: "a.go", ChangeType: store.FileChangeModified, UnifiedDiff: modDiff},
+		{Path: "ref.go", ChangeType: store.FileChangeContext, UnifiedDiff: "@@ -1,1 +1,1 @@\n-a\n+b"},
+		{Path: "go.sum", ChangeType: store.FileChangeModified, OmittedReason: "lockfile", UnifiedDiff: "@@ -1,1 +1,1 @@\n-a\n+b"},
+	}
+
+	cases := []struct {
+		name         string
+		notes        []store.ReviewWhyNote
+		wantTotal    int
+		wantCovered  int
+		wantUncovLen int
+	}{
+		{
+			name:         "no notes leaves both hunks uncovered",
+			notes:        nil,
+			wantTotal:    2,
+			wantCovered:  0,
+			wantUncovLen: 2,
+		},
+		{
+			name: "after note covers only first hunk",
+			notes: []store.ReviewWhyNote{
+				{FilePath: "a.go", Side: store.SideAfter, StartLine: 2, EndLine: 2},
+			},
+			wantTotal:    2,
+			wantCovered:  1,
+			wantUncovLen: 1,
+		},
+		{
+			name: "after and before notes cover both hunks",
+			notes: []store.ReviewWhyNote{
+				{FilePath: "a.go", Side: store.SideAfter, StartLine: 2, EndLine: 2},
+				{FilePath: "a.go", Side: store.SideBefore, StartLine: 21, EndLine: 21},
+			},
+			wantTotal:    2,
+			wantCovered:  2,
+			wantUncovLen: 0,
+		},
+		{
+			name: "file-level note covers all hunks in file",
+			notes: []store.ReviewWhyNote{
+				{FilePath: "a.go", Side: store.SideFile, StartLine: 0, EndLine: 0},
+			},
+			wantTotal:    2,
+			wantCovered:  2,
+			wantUncovLen: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cov := store.ComputeReviewCoverage(files, tc.notes)
+			if cov.TotalHunks != tc.wantTotal || cov.CoveredHunks != tc.wantCovered || len(cov.Uncovered) != tc.wantUncovLen {
+				t.Fatalf("ComputeReviewCoverage() = %+v, want total=%d covered=%d uncovered=%d",
+					cov, tc.wantTotal, tc.wantCovered, tc.wantUncovLen)
+			}
+		})
+	}
+}
+
+func TestCountLinesAndExtractLineSnippet(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		text       string
+		start      int
+		end        int
+		wantLines  int
+		wantResult string
+	}{
+		{name: "empty text", text: "", start: 1, end: 1, wantLines: 0, wantResult: ""},
+		{name: "single line with trailing newline", text: "alpha\n", start: 1, end: 1, wantLines: 1, wantResult: "alpha"},
+		{name: "multi line slice", text: "one\ntwo\nthree\n", start: 2, end: 3, wantLines: 3, wantResult: "two\nthree"},
+		{name: "single newline char counts as one blank line", text: "\n", start: 1, end: 1, wantLines: 1, wantResult: ""},
+		{name: "out of range returns empty", text: "one\ntwo\n", start: 4, end: 4, wantLines: 2, wantResult: ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := store.CountLines(tc.text); got != tc.wantLines {
+				t.Fatalf("CountLines() = %d, want %d", got, tc.wantLines)
+			}
+			if got := store.ExtractLineSnippet(tc.text, tc.start, tc.end); got != tc.wantResult {
+				t.Fatalf("ExtractLineSnippet() = %q, want %q", got, tc.wantResult)
+			}
+		})
+	}
+}
+
+func TestStoreReviewsLifecycle(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	// Seed an alias so CreateReview resolves project aliases inside its transaction.
+	if _, err := s.SetProjectAlias(ctx, "krakozhia-alias", "krakozhia"); err != nil {
+		t.Fatalf("SetProjectAlias: %v", err)
+	}
+
+	// Secret scanner blocks leaked credentials in uploaded files.
+	_, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Leaked key",
+		Files: []store.ReviewFileInput{
+			{Path: "secret.go", ChangeType: store.FileChangeAdded, AfterContent: "tok = \"" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\"\n"},
+		},
+	})
+	if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+		t.Fatalf("expected FindingsError, got %v", err)
+	}
+
+	diffV1 := strings.Join([]string{
+		"--- a/main.go",
+		"+++ b/main.go",
+		"@@ -1,3 +1,5 @@",
+		" package main",
+		" ",
+		"+func helper() int {",
+		"+    return 42",
+		"+}",
+		" func main() {}",
+	}, "\n")
+
+	created, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project:     "krakozhia-alias",
+		Title:       "feat: add helper",
+		Branch:      "feat/helper",
+		BaseRef:     "main",
+		BaseSHA:     "aaa111",
+		HeadSHA:     "bbb222",
+		SourceAgent: "cli",
+		Files: []store.ReviewFileInput{
+			{
+				Path:          "main.go",
+				ChangeType:    store.FileChangeModified,
+				Language:      "go",
+				AddedLines:    3,
+				BeforeContent: "package main\n\nfunc main() {}\n",
+				AfterContent:  "package main\n\nfunc helper() int {\n    return 42\n}\nfunc main() {}\n",
+				UnifiedDiff:   diffV1,
+			},
+			{
+				Path:         "ref.go",
+				ChangeType:   store.FileChangeContext,
+				Language:     "go",
+				AfterContent: "package main\n\nvar version = 1\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if created.Project != "krakozhia" || created.Revision != 1 || created.Status != store.ReviewStatusDraft {
+		t.Fatalf("unexpected CreateReview result: %+v", created)
+	}
+	if len(created.Files) != 2 || len(created.Files[0].Hunks) != 1 || created.Files[0].Hunks[0].StartLine != 3 {
+		t.Fatalf("unexpected manifest: %+v", created.Files)
+	}
+
+	// Out-of-bounds WHY line range must be rejected.
+	_, err = s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID: created.ID,
+		WhyNotes: []store.ReviewWhyNoteInput{
+			{FilePath: "main.go", Side: store.SideAfter, StartLine: 99, EndLine: 100, BodyMD: "bad range"},
+		},
+	})
+	if !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for out-of-bounds note, got %v", err)
+	}
+
+	// Save valid WHY note covering hunk and promote revision to ready.
+	saved, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     created.ID,
+		SummaryMD:    "Added helper function.",
+		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Scope: "unit", Passed: true, Summary: "ok"}},
+		ReadingOrder: []string{"main.go", "ref.go"},
+		SourceAgent:  "antigravity",
+		WhyNotes: []store.ReviewWhyNoteInput{
+			{FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, Category: "design", BodyMD: "Extract helper for reuse."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+	if saved.Status != store.ReviewStatusOpen || saved.Coverage.TotalHunks != 1 || saved.Coverage.CoveredHunks != 1 {
+		t.Fatalf("unexpected SaveReviewNotes result: %+v", saved)
+	}
+
+	// Add human comment and verify snippet auto-extraction and nearby WHY context.
+	c1, err := s.AddReviewComment(ctx, &store.AddReviewCommentInput{
+		ReviewID:  created.ID,
+		FilePath:  "main.go",
+		Side:      store.SideAfter,
+		StartLine: 3,
+		EndLine:   4,
+		Author:    store.CommentAuthorHuman,
+		Body:      "Can helper return a constant?",
+	})
+	if err != nil {
+		t.Fatalf("AddReviewComment: %v", err)
+	}
+	if c1.CodeSnippet != "func helper() int {\n    return 42" || c1.Status != store.CommentStatusOpen {
+		t.Fatalf("unexpected root comment: %+v", c1)
+	}
+
+	threads, err := s.ListReviewComments(ctx, &store.ReviewCommentFilter{ReviewID: created.ID, Status: store.CommentStatusOpen})
+	if err != nil {
+		t.Fatalf("ListReviewComments: %v", err)
+	}
+	if len(threads) != 1 || len(threads[0].NearbyWhyNotes) != 1 {
+		t.Fatalf("expected 1 thread with 1 nearby WHY note, got %+v", threads)
+	}
+
+	// Upload Revision 2 and reply as agent marking parent thread addressed.
+	rev2, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID:    created.ID,
+		HeadSHA:     "ccc333",
+		SourceAgent: "cli",
+		Files: []store.ReviewFileInput{
+			{
+				Path:          "main.go",
+				ChangeType:    store.FileChangeModified,
+				Language:      "go",
+				AddedLines:    2,
+				BeforeContent: "package main\n\nfunc main() {}\n",
+				AfterContent:  "package main\n\nconst answer = 42\nfunc main() {}\n",
+				UnifiedDiff:   "--- a/main.go\n+++ b/main.go\n@@ -1,3 +1,4 @@\n package main\n \n+const answer = 42\n func main() {}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddReviewRevision: %v", err)
+	}
+	if rev2.Revision != 2 {
+		t.Fatalf("expected revision 2, got %d", rev2.Revision)
+	}
+
+	// Unpinned GetReview stays on latest ready revision (1) while Rev 2 is draft.
+	defaultView, err := s.GetReview(ctx, created.ID, 0)
+	if err != nil || defaultView.Revision.Revision != 1 || defaultView.Revision.Status != store.RevisionStatusReady {
+		t.Fatalf("expected default GetReview on rev 1 ready, got rev=%d status=%q err=%v",
+			defaultView.Revision.Revision, defaultView.Revision.Status, err)
+	}
+	draftView, err := s.GetReview(ctx, created.ID, 2)
+	if err != nil || draftView.Revision.Revision != 2 || draftView.Revision.Status != store.RevisionStatusDraft {
+		t.Fatalf("expected explicit rev 2 draft, got rev=%d status=%q err=%v",
+			draftView.Revision.Revision, draftView.Revision.Status, err)
+	}
+
+	reply, err := s.AddReviewComment(ctx, &store.AddReviewCommentInput{
+		ReviewID:        created.ID,
+		ParentID:        new(c1.ID),
+		Author:          store.CommentAuthorAgent,
+		Body:            "Replaced helper with const answer.",
+		SetParentStatus: " " + store.CommentStatusAddressed + " ",
+	})
+	if err != nil {
+		t.Fatalf("AddReviewComment reply: %v", err)
+	}
+	// Nested replies to replies are rejected.
+	_, err = s.AddReviewComment(ctx, &store.AddReviewCommentInput{
+		ReviewID: created.ID,
+		ParentID: new(reply.ID),
+		Author:   store.CommentAuthorHuman,
+		Body:     "nested",
+	})
+	if !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for nested reply, got %v", err)
+	}
+
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     created.ID,
+		Revision:     2,
+		SummaryMD:    "Simplified helper to const answer.",
+		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Scope: "unit", Passed: true}},
+		ReadingOrder: []string{"main.go"},
+		WhyNotes: []store.ReviewWhyNoteInput{
+			{FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 3, BodyMD: "Use constant instead of helper."},
+		},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev2: %v", err)
+	}
+
+	if _, err := s.UpdateReviewCommentStatus(ctx, created.ID, c1.ID, store.CommentStatusResolved); err != nil {
+		t.Fatalf("UpdateReviewCommentStatus: %v", err)
+	}
+	if _, err := s.SetReviewFileViewed(ctx, created.ID, rev2.Files[0].ID, true); err != nil {
+		t.Fatalf("SetReviewFileViewed: %v", err)
+	}
+	if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved); err != nil {
+		t.Fatalf("UpdateReviewStatus: %v", err)
+	}
+
+	detail, err := s.GetReview(ctx, created.ID, 0)
+	if err != nil {
+		t.Fatalf("GetReview: %v", err)
+	}
+	if detail.Revision.Revision != 2 || detail.Review.Status != store.ReviewStatusApproved || len(detail.Revisions) != 2 || !detail.Files[0].Viewed || len(detail.Comments) != 1 || len(detail.Comments[0].Replies) != 1 {
+		t.Fatalf("unexpected GetReview detail: %+v", detail)
+	}
+
+	summaries, err := s.ListReviews(ctx, &store.ReviewFilter{Project: "krakozhia-alias"})
+	if err != nil || len(summaries) != 1 || summaries[0].ID != created.ID {
+		t.Fatalf("ListReviews = %+v, err=%v", summaries, err)
+	}
+
+	stats, err := s.Stats(ctx)
+	if err != nil || stats.Reviews != 1 {
+		t.Fatalf("Stats = %+v, err=%v", stats, err)
+	}
+
+	mergeRes, err := s.MergeProject(ctx, "krakozhia", "krakozhia-merged")
+	if err != nil || mergeRes.ReviewsMoved != 1 {
+		t.Fatalf("MergeProject = %+v, err=%v", mergeRes, err)
+	}
+
+	if err := s.DeleteReview(ctx, created.ID); err != nil {
+		t.Fatalf("DeleteReview: %v", err)
+	}
+	if _, err := s.GetReview(ctx, created.ID, 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after DeleteReview, got %v", err)
+	}
+}
