@@ -149,10 +149,11 @@ type mcpGetReviewCommentsOutput struct {
 }
 
 type mcpReplyReviewCommentInput struct {
-	ReviewID  string `json:"review_id" jsonschema:"Review ID"`
-	CommentID int64  `json:"comment_id" jsonschema:"Root comment thread ID to reply to"`
-	Body      string `json:"body" jsonschema:"Reply text explaining the fix or decision"`
-	Status    string `json:"status,omitempty" jsonschema:"Updated status for the parent thread: addressed (default), open, or resolved"`
+	ReviewID   string                      `json:"review_id" jsonschema:"Review ID"`
+	CommentID  int64                       `json:"comment_id" jsonschema:"Root comment thread ID to reply to"`
+	Body       string                      `json:"body" jsonschema:"Reply text explaining the fix or decision"`
+	Status     string                      `json:"status,omitempty" jsonschema:"Updated status for the parent thread: addressed (default), open, or resolved"`
+	References []store.ReviewCodeReference `json:"references,omitempty" jsonschema:"Optional code excerpts for files or symbols outside the diff so reviewers can expand them inline inside the thread"`
 }
 
 func (s *Server) newMCPServer() *mcp.Server {
@@ -436,9 +437,9 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "reply_review_comment",
-		Description: "Reply to a code review comment thread as the coding agent and mark the parent thread addressed (default), open, or resolved.",
+		Description: "Reply to a code review comment thread as the coding agent, optionally attaching expandable code references outside the diff, and mark the parent thread addressed (default), open, or resolved.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpReplyReviewCommentInput) (*mcp.CallToolResult, store.ReviewComment, error) {
-		reply, err := s.replyReviewComment(ctx, in.ReviewID, in.CommentID, in.Body, in.Status)
+		reply, err := s.replyReviewComment(ctx, &in)
 		return nil, reply, err
 	})
 

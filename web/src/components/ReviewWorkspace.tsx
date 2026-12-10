@@ -97,6 +97,7 @@ export function ReviewWorkspace({
   const [commentError, setCommentError] = useState<string | null>(null);
   const [statusBusy, setStatusBusy] = useState(false);
   const [agentStatus, setAgentStatus] = useState<AgentPresenceStatus>("offline");
+  const [replyingCommentID, setReplyingCommentID] = useState(0);
   const [pendingNewRevision, setPendingNewRevision] = useState<number | null>(null);
 
   const fileSearchRef = useRef<HTMLInputElement>(null);
@@ -159,6 +160,7 @@ export function ReviewWorkspace({
     setActiveDraft(null);
     setGeneralComposerOpen(false);
     setAgentStatus("offline");
+    setReplyingCommentID(0);
     setPendingNewRevision(null);
     void loadDetail(0);
   }, [reviewID, loadDetail]);
@@ -180,6 +182,9 @@ export function ReviewWorkspace({
       const ev = parseStreamEvent(e.data);
       if (ev?.agent_status) {
         setAgentStatus(ev.agent_status);
+        setReplyingCommentID(
+          ev.agent_status === "replying" ? (ev.replying_comment_id ?? 0) : 0,
+        );
       }
     };
 
@@ -198,6 +203,7 @@ export function ReviewWorkspace({
 
     const handleDeleted = () => {
       setAgentStatus("offline");
+      setReplyingCommentID(0);
       setError("This review was deleted.");
       source.close();
     };
@@ -1043,8 +1049,13 @@ export function ReviewWorkspace({
                         key={`${rev.revision}-${thread.root.id}`}
                         thread={thread}
                         currentRevision={rev.revision}
+                        allFiles={detail.files}
+                        agentReplying={
+                          agentStatus === "replying" && replyingCommentID === thread.root.id
+                        }
                         onReply={handleReply}
                         onToggleStatus={handleToggleCommentStatus}
+                        onJumpToFile={jumpToFile}
                       />
                     ))}
                   </div>
@@ -1082,11 +1093,13 @@ export function ReviewWorkspace({
                     afterContent={pair.afterContent}
                     omittedReason={pair.omittedReason}
                     fileRecord={pair.headFile}
+                    allFiles={detail.files}
                     revision={rev.revision}
                     compareMode={true}
                     isUnchangedInCompare={pair.isUnchangedBetweenRevisions}
                     whyNotes={[]}
                     threads={[]}
+                    replyingCommentID={0}
                     showWhy={false}
                     activeWhyId={null}
                     diffStyle={diffStyle}
@@ -1116,11 +1129,13 @@ export function ReviewWorkspace({
                     afterContent={file.after_content}
                     omittedReason={file.omitted_reason}
                     fileRecord={file}
+                    allFiles={detail.files}
                     revision={rev.revision}
                     compareMode={false}
                     isUnchangedInCompare={false}
                     whyNotes={whyByFile.get(file.path) ?? []}
                     threads={threadsByFile.get(file.path) ?? []}
+                    replyingCommentID={agentStatus === "replying" ? replyingCommentID : 0}
                     showWhy={showWhy}
                     activeWhyId={activeWhyId}
                     diffStyle={diffStyle}
@@ -1140,6 +1155,7 @@ export function ReviewWorkspace({
                     onSubmitComment={handleSubmitLineComment}
                     onReply={handleReply}
                     onToggleCommentStatus={handleToggleCommentStatus}
+                    onJumpToFile={jumpToFile}
                     onToggleViewed={
                       file.change_type === "context" ? undefined : handleToggleViewed
                     }

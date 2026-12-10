@@ -69,18 +69,73 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	hub.unsubscribe(agentSub)
 	select {
 	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != AgentStatusReplying {
-			t.Fatalf("expected AgentStatusReplying after human comment wakeup, got %+v", ev)
+		if ev.Event != "presence" || ev.AgentStatus != AgentStatusReplying || ev.ReplyingCommentID != 10 {
+			t.Fatalf("expected AgentStatusReplying with ReplyingCommentID=10 after human comment wakeup, got %+v", ev)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for replying presence event")
 	}
 
+	// Posting in a second human thread updates ReplyingCommentID while still replying.
+	secondHuman := store.ReviewComment{
+		ID:       12,
+		ReviewID: revID,
+		Revision: 1,
+		Author:   store.CommentAuthorHuman,
+		Body:     "And why this constant?",
+	}
+	hub.publish(&ReviewEvent{
+		Event:        "comment.created",
+		ReviewID:     revID,
+		Revision:     1,
+		Comment:      &secondHuman,
+		AfterComment: 12,
+	})
+	if got := <-browserSub.ch; got.Event != "comment.created" {
+		t.Fatalf("browser event = %+v, want comment.created", got)
+	}
+	select {
+	case ev := <-browserSub.ch:
+		if ev.Event != "presence" || ev.AgentStatus != AgentStatusReplying || ev.ReplyingCommentID != 12 {
+			t.Fatalf("expected ReplyingCommentID=12 presence update, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for switched ReplyingCommentID event")
+	}
+
+	// Agent reply to thread 12 clears ReplyingCommentID cleanly.
+	agentReply := store.ReviewComment{
+		ID:       13,
+		ReviewID: revID,
+		Revision: 1,
+		ParentID: new(int64(12)),
+		Author:   store.CommentAuthorAgent,
+		Body:     "Matches CLI default.",
+	}
+	hub.noteAgentActivity(revID)
+	hub.publish(&ReviewEvent{
+		Event:    "comment.replied",
+		ReviewID: revID,
+		Revision: 1,
+		Comment:  &agentReply,
+	})
+	if got := <-browserSub.ch; got.Event != "comment.replied" {
+		t.Fatalf("browser event = %+v, want comment.replied", got)
+	}
+	select {
+	case ev := <-browserSub.ch:
+		if ev.Event != "presence" || ev.AgentStatus != AgentStatusReplying || ev.ReplyingCommentID != 0 {
+			t.Fatalf("expected ReplyingCommentID=0 after agent reply, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for cleared ReplyingCommentID event")
+	}
+
 	// 4. Grace expiry transitions browser back to offline cleanly.
 	select {
 	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != AgentStatusOffline {
-			t.Fatalf("expected AgentStatusOffline after grace expiry, got %+v", ev)
+		if ev.Event != "presence" || ev.AgentStatus != AgentStatusOffline || ev.ReplyingCommentID != 0 {
+			t.Fatalf("expected AgentStatusOffline with cleared ReplyingCommentID after grace expiry, got %+v", ev)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for offline transition")

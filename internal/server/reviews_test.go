@@ -839,13 +839,13 @@ func TestServerReviewsLiveSSE(t *testing.T) {
 		return ev.Event == "comment.created" && ev.Comment != nil && ev.Comment.ID == c2.ID
 	}, "browser live c2 event")
 
-	// Agent exits watch (simulating CLI watch exit) -> browser switches to replying grace state.
+	// Agent exits watch (simulating CLI watch exit) -> browser switches to replying grace state on c2.ID.
 	cancelAgent()
 	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
-		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusReplying
+		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusReplying && ev.ReplyingCommentID == c2.ID
 	}, "browser replying presence after watch exit")
 
-	// Agent replies via MCP -> browser sees live comment.replied with author=agent.
+	// Agent replies via MCP with an inline code reference -> browser sees live comment.replied and clears replying_comment_id.
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "sse-agent", Version: "1.0"}, nil)
 	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:   ts.URL + "/mcp",
@@ -862,14 +862,44 @@ func TestServerReviewsLiveSSE(t *testing.T) {
 			"review_id":  rev.ID,
 			"comment_id": c2.ID,
 			"body":       "Because stack overflow in ZTS fibers requires at least 8 MiB.",
+			"references": []map[string]any{
+				{
+					"file_path":  "crates/config/src/pool.rs",
+					"symbol":     "PoolSettings",
+					"start_line": 12,
+					"end_line":   14,
+					"snippet":    "pub struct PoolSettings {\n    pub stack_size: usize,\n}",
+				},
+			},
 		},
 	})
 	if err != nil || replyRes.IsError {
 		t.Fatalf("MCP reply_review_comment failed: err=%v res=%+v", err, replyRes)
 	}
-	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+	repliedEv := waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
 		return ev.Event == "comment.replied" && ev.Comment != nil && ev.Comment.Author == store.CommentAuthorAgent
 	}, "browser live agent reply")
+	if len(repliedEv.Comment.References) != 1 || repliedEv.Comment.References[0].Symbol != "PoolSettings" {
+		t.Fatalf("expected live SSE reference on agent reply, got %+v", repliedEv.Comment.References)
+	}
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusReplying && ev.ReplyingCommentID == 0
+	}, "browser clears replying_comment_id after agent reply")
+
+	// Browser detail GET returns persisted reply references cleanly.
+	detailReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+rev.ID, nil)
+	detailResp, err := http.DefaultClient.Do(detailReq)
+	if err != nil || detailResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET browser review detail failed: err=%v resp=%v", err, detailResp)
+	}
+	var detailOut server.ReviewDetailResponse
+	if err := json.NewDecoder(detailResp.Body).Decode(&detailOut); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	_ = detailResp.Body.Close()
+	if len(detailOut.Comments) != 2 || len(detailOut.Comments[1].Replies) != 1 || len(detailOut.Comments[1].Replies[0].References) != 1 {
+		t.Fatalf("expected persisted reference in browser review detail, got %+v", detailOut.Comments)
+	}
 
 	// Agent reconnects after c2; human requests changes -> live review.status preserves next_after_comment = c2.ID.
 	agentCtx2, cancelAgent2 := context.WithCancel(ctx)

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildWalkthroughItems,
   countCommentsByFile,
+  extractInlineCodeRefs,
   mapPierreSideToStore,
   mapSideToPierre,
   orderReviewFiles,
@@ -203,6 +204,156 @@ describe("countCommentsByFile", () => {
 
     expect(countCommentsByFile(threads)).toEqual({
       "a.go": { open: 1, total: 2 },
+    });
+  });
+});
+
+describe("extractInlineCodeRefs", () => {
+  const files: ReviewFile[] = [
+    makeFile({
+      path: "crates/sapi/src/spawn.rs",
+      after_content: Array.from({ length: 85 }, (_, i) => `// spawn line ${i + 1}`).join("\n") + "\n",
+    }),
+    makeFile({
+      path: "crates/sapi/src/cli.rs",
+      after_content: [
+        "package cli",
+        "pub struct CliRunner {",
+        "  stack: usize,",
+        "}",
+        "impl CliRunner {",
+        "  pub fn run(&self) {}",
+        "}",
+      ].join("\n"),
+    }),
+    makeFile({
+      path: "crates/sapi/src/legacy.rs",
+      change_type: "deleted",
+      before_content: "pub fn old_hook() {\n  return;\n}\n",
+      after_content: "",
+    }),
+    makeFile({ path: "crates/a/mod.rs", after_content: "pub const A: i32 = 1;\n" }),
+    makeFile({ path: "crates/b/mod.rs", after_content: "pub const B: i32 = 2;\n" }),
+  ];
+
+  it("extracts path:line, path:start-end, and comma-followed line ranges", () => {
+    const refs = extractInlineCodeRefs(
+      "Look at crates/sapi/src/spawn.rs:55-58, 77 for details and ignore https://example.com:8080/spawn.rs:55.",
+      files,
+    );
+    expect(refs).toHaveLength(2);
+    expect(refs[0]).toMatchObject({
+      filePath: "crates/sapi/src/spawn.rs",
+      startLine: 55,
+      endLine: 58,
+      highlightStart: 55,
+      highlightEnd: 58,
+      inReview: true,
+    });
+    expect(refs[1]).toMatchObject({
+      filePath: "crates/sapi/src/spawn.rs",
+      startLine: 75,
+      endLine: 79,
+      highlightStart: 77,
+      highlightEnd: 77,
+      inReview: true,
+    });
+  });
+
+  it("resolves unambiguous basenames, Symbol (path), deleted files, and skips ambiguous basenames", () => {
+    const refs = extractInlineCodeRefs(
+      "Check CliRunner (cli.rs), old_hook (legacy.rs), and skip ambiguous mod.rs:1.",
+      files,
+    );
+    expect(refs).toHaveLength(2);
+    expect(refs[0]).toMatchObject({
+      filePath: "crates/sapi/src/cli.rs",
+      symbol: "CliRunner",
+      startLine: 1,
+      highlightStart: 2,
+      inReview: true,
+    });
+    expect(refs[1]).toMatchObject({
+      filePath: "crates/sapi/src/legacy.rs",
+      symbol: "old_hook",
+      highlightStart: 1,
+      inReview: true,
+    });
+  });
+
+  it("includes explicit out-of-diff references and deduplicates overlapping auto-detected lines", () => {
+    const refs = extractInlineCodeRefs(
+      "See crates/sapi/src/spawn.rs:55-58 and PoolSettings in crates/config/src/pool.rs.",
+      files,
+      [
+        {
+          file_path: "crates/config/src/pool.rs",
+          symbol: "PoolSettings",
+          start_line: 18,
+          end_line: 21,
+          snippet: "pub struct PoolSettings {\n  pub max_workers: usize,\n}",
+        },
+        {
+          file_path: "crates/sapi/src/spawn.rs",
+          start_line: 55,
+          end_line: 58,
+          snippet: "// explicit override",
+        },
+      ],
+    );
+    expect(refs).toHaveLength(2);
+    expect(refs[0]).toMatchObject({
+      filePath: "crates/config/src/pool.rs",
+      symbol: "PoolSettings",
+      startLine: 18,
+      endLine: 21,
+      inReview: false,
+    });
+    expect(refs[1]).toMatchObject({
+      filePath: "crates/sapi/src/spawn.rs",
+      snippet: "// explicit override",
+      inReview: true,
+    });
+  });
+
+  it("matches in-review Symbol in path, ignores plain prose words, rejects out-of-bounds lines, and canonicalizes suffix refs", () => {
+    const symbolRefs = extractInlineCodeRefs(
+      "Handle error in cli.rs and Open in cli.rs, then inspect CliRunner in cli.rs and `run` in cli.rs, skipping cli.rs:999.",
+      files,
+    );
+    expect(symbolRefs).toHaveLength(2);
+    expect(symbolRefs[0]).toMatchObject({
+      filePath: "crates/sapi/src/cli.rs",
+      symbol: "CliRunner",
+      startLine: 1,
+      highlightStart: 2,
+      inReview: true,
+    });
+    expect(symbolRefs[1]).toMatchObject({
+      filePath: "crates/sapi/src/cli.rs",
+      symbol: "run",
+      highlightStart: 6,
+      inReview: true,
+    });
+
+    const canonicalRefs = extractInlineCodeRefs(
+      "Check crates/sapi/src/cli.rs:2-4.",
+      files,
+      [
+        {
+          file_path: "cli.rs",
+          symbol: "CliRunner",
+          start_line: 2,
+          end_line: 4,
+          snippet: "pub struct CliRunner {",
+        },
+      ],
+    );
+    expect(canonicalRefs).toHaveLength(1);
+    expect(canonicalRefs[0]).toMatchObject({
+      filePath: "crates/sapi/src/cli.rs",
+      symbol: "CliRunner",
+      inReview: true,
     });
   });
 });
