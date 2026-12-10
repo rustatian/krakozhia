@@ -197,3 +197,22 @@ func (s *Store) MarkChatLearningsExtracted(ctx context.Context, id, learningsHas
 		WHERE id = $1 AND transcript_hash = $2`, id, learningsHash)
 	return err
 }
+
+// ListChatProjects returns the set of non-empty canonical project names with at least one chat session.
+func (s *Store) ListChatProjects(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.pool.Query(ctx, `SELECT DISTINCT project FROM chat_sessions WHERE project <> ''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := map[string]bool{}
+	for rows.Next() {
+		var proj string
+		if err := rows.Scan(&proj); err != nil {
+			return nil, err
+		}
+		out[proj] = true
+	}
+	return out, rows.Err()
+}

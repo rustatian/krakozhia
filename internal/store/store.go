@@ -1153,21 +1153,14 @@ func (s *Store) UpdateNoteEmbedding(ctx context.Context, noteID string, emb []fl
 	return err
 }
 
-// ListProjectSummaries returns per-project record and job counts ordered by active jobs then recency.
+// ListProjectSummaries returns per-project record and job counts for projects with at least one chat session, ordered by active jobs then recency.
 func (s *Store) ListProjectSummaries(ctx context.Context) ([]ProjectSummary, error) {
 	rows, err := s.pool.Query(ctx, `
-		WITH projects AS (
-			SELECT project FROM documents WHERE name <> 'org-roadmap'
-			UNION
-			SELECT project FROM notes
-			UNION
-			SELECT project FROM benchmarks
-			UNION
-			SELECT project FROM project_briefs
-			UNION
-			SELECT project FROM reviews
-			UNION
-			SELECT project FROM enrichment_jobs WHERE project <> '' AND target_kind <> 'org'
+		WITH chat_agg AS (
+			SELECT project, max(updated_at) AS last_at
+			FROM chat_sessions
+			WHERE project <> ''
+			GROUP BY project
 		),
 		doc_agg AS (
 			SELECT project, count(*) AS cnt, max(updated_at) AS last_at
@@ -1199,23 +1192,23 @@ func (s *Store) ListProjectSummaries(ctx context.Context) ([]ProjectSummary, err
 			WHERE project <> '' AND target_kind <> 'org'
 			GROUP BY project
 		)
-		SELECT p.project,
+		SELECT c.project,
 		       coalesce(d.cnt, 0),
 		       coalesce(n.cnt, 0),
 		       coalesce(j.active_cnt, 0),
 		       coalesce(j.failed_cnt, 0),
 		       (pb.project IS NOT NULL),
-		       coalesce(GREATEST(d.last_at, n.last_at, b.last_at, rv.last_at, j.last_at, pb.updated_at), TO_TIMESTAMP(0))
-		FROM projects p
-		LEFT JOIN doc_agg d ON d.project = p.project
-		LEFT JOIN note_agg n ON n.project = p.project
-		LEFT JOIN bench_agg b ON b.project = p.project
-		LEFT JOIN review_agg rv ON rv.project = p.project
-		LEFT JOIN job_agg j ON j.project = p.project
-		LEFT JOIN project_briefs pb ON pb.project = p.project
+		       coalesce(GREATEST(c.last_at, d.last_at, n.last_at, b.last_at, rv.last_at, j.last_at, pb.updated_at), TO_TIMESTAMP(0)) AS last_updated_at
+		FROM chat_agg c
+		LEFT JOIN doc_agg d ON d.project = c.project
+		LEFT JOIN note_agg n ON n.project = c.project
+		LEFT JOIN bench_agg b ON b.project = c.project
+		LEFT JOIN review_agg rv ON rv.project = c.project
+		LEFT JOIN job_agg j ON j.project = c.project
+		LEFT JOIN project_briefs pb ON pb.project = c.project
 		ORDER BY coalesce(j.active_cnt, 0) DESC,
-		         coalesce(GREATEST(d.last_at, n.last_at, b.last_at, rv.last_at, j.last_at, pb.updated_at), TO_TIMESTAMP(0)) DESC,
-		         p.project ASC`)
+		         last_updated_at DESC,
+		         c.project ASC`)
 	if err != nil {
 		return nil, err
 	}

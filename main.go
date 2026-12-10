@@ -113,6 +113,7 @@ func runServe() error {
 		PublicURL:    publicURL,
 		WebUI:        webui.New(st, inf),
 	})
+	defer srv.Close()
 
 	workers := 1
 	if raw := os.Getenv("KRAKOZHIA_ENRICH_WORKERS"); raw != "" {

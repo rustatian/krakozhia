@@ -9,11 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -57,6 +59,12 @@ type Server struct {
 	mcpServer *mcp.Server
 	metrics   *metricsRegistry
 	reviewHub *reviewEventHub
+
+	bgMu     sync.Mutex
+	bgClosed bool
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	bgWG     sync.WaitGroup
 }
 
 type badRequestError struct {
@@ -79,6 +87,7 @@ func (e payloadTooLargeError) Error() string { return e.msg }
 
 // New constructs a Server with its MCP tool registry.
 func New(cfg Config) *Server {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
 		store:     cfg.Store,
 		inf:       cfg.Inference,
@@ -89,16 +98,46 @@ func New(cfg Config) *Server {
 		webUI:     cfg.WebUI,
 		metrics:   newMetricsRegistry(),
 		reviewHub: newReviewEventHub(),
+		bgCtx:     bgCtx,
+		bgCancel:  bgCancel,
 	}
 	s.mcpServer = s.newMCPServer()
 	return s
 }
 
-// Close closes active long-lived SSE review streams on server shutdown.
+func (s *Server) startBackground(fn func(context.Context)) {
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if s.bgClosed {
+		return
+	}
+	ctx := s.bgCtx
+	s.bgWG.Go(func() {
+		fn(ctx)
+	})
+}
+
+// Close closes active long-lived SSE review streams and drains background sync tasks on server shutdown.
 func (s *Server) Close() {
-	if s != nil && s.reviewHub != nil {
+	if s == nil {
+		return
+	}
+	if s.reviewHub != nil {
 		s.reviewHub.close()
 	}
+	s.bgMu.Lock()
+	if s.bgClosed {
+		s.bgMu.Unlock()
+		s.bgWG.Wait()
+		return
+	}
+	s.bgClosed = true
+	cancel := s.bgCancel
+	s.bgMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.bgWG.Wait()
 }
 
 // Handler returns the configured HTTP router.
@@ -862,11 +901,7 @@ func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var res IngestChatsResponse
-	for _, mapping := range req.ProjectRepos {
-		if err := s.store.UpsertProjectRepo(r.Context(), mapping.Project, mapping.RepoFullName); err != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("repo %s->%s: %v", mapping.Project, mapping.RepoFullName, err))
-		}
-	}
+	candidateRepos := make([]string, 0, len(req.Chats)+len(req.ProjectRepos))
 	for _, ch := range req.Chats {
 		queued, err := s.store.UpsertChatSession(r.Context(), ch)
 		if err != nil {
@@ -879,8 +914,53 @@ func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
 		} else {
 			res.Unchanged++
 		}
+		if ch.RepoFullName != "" {
+			candidateRepos = append(candidateRepos, ch.RepoFullName)
+		}
 	}
+	for _, mapping := range req.ProjectRepos {
+		if err := s.store.UpsertProjectRepo(r.Context(), mapping.Project, mapping.RepoFullName); err != nil {
+			res.Errors = append(res.Errors, fmt.Sprintf("repo %s->%s: %v", mapping.Project, mapping.RepoFullName, err))
+			continue
+		}
+		candidateRepos = append(candidateRepos, mapping.RepoFullName)
+	}
+	s.triggerNewRepoSyncs(r.Context(), candidateRepos)
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) triggerNewRepoSyncs(ctx context.Context, candidateRepos []string) {
+	if s.ghSyncer == nil || len(candidateRepos) == 0 {
+		return
+	}
+	seen := map[string]bool{}
+	for _, rawRepo := range candidateRepos {
+		owner, name, ok := store.ParseGitHubRepo(rawRepo)
+		if !ok {
+			continue
+		}
+		full := owner + "/" + name
+		key := strings.ToLower(full)
+		if seen[key] || !s.ghSyncer.TracksRepo(full) {
+			continue
+		}
+		seen[key] = true
+		if _, err := s.store.GetGitHubRepo(ctx, full); !errors.Is(err, store.ErrNotFound) {
+			continue
+		}
+		s.startBackground(func(bgCtx context.Context) {
+			syncCtx, cancel := context.WithTimeout(bgCtx, 2*time.Minute)
+			defer cancel()
+			sum, err := s.ghSyncer.SyncRepo(syncCtx, full)
+			if err != nil && bgCtx.Err() == nil {
+				slog.Warn("chat-triggered github sync failed", "repo", full, "err", err)
+				return
+			}
+			if len(sum.Errors) > 0 && bgCtx.Err() == nil {
+				slog.Warn("chat-triggered github sync completed with errors", "repo", full, "errors", sum.Errors)
+			}
+		})
+	}
 }
 
 func (s *Server) handleSyncGitHub(w http.ResponseWriter, r *http.Request) {

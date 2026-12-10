@@ -38,6 +38,8 @@ type Store interface {
 	UpsertGitHubMilestones(ctx context.Context, repoFullName string, milestones []store.GitHubMilestone) error
 	UpsertGitHubItem(ctx context.Context, item store.GitHubItem) (bool, error)
 	ListProjectsForRepo(ctx context.Context, repoFullName string) ([]string, error)
+	ListChatProjects(ctx context.Context) (map[string]bool, error)
+	ResolveProjectAlias(ctx context.Context, project string) (string, error)
 	EnqueueJob(ctx context.Context, jobType, targetKind, targetID string) error
 }
 
@@ -233,6 +235,14 @@ func (s *Syncer) SyncAll(ctx context.Context) (SyncSummary, error) {
 	defer s.mu.Unlock()
 
 	var sum SyncSummary
+	activeProjects, err := s.store.ListChatProjects(ctx)
+	if err != nil {
+		return sum, err
+	}
+	if len(activeProjects) == 0 {
+		return sum, nil
+	}
+
 	syncedRepos := map[string]bool{}
 	for _, owner := range s.owners {
 		if ctx.Err() != nil {
@@ -244,7 +254,7 @@ func (s *Syncer) SyncAll(ctx context.Context) (SyncSummary, error) {
 			continue
 		}
 		sum.Owners++
-		ownerSum, changedProjects, err := s.syncOwner(ctx, owner, tok, syncedRepos)
+		ownerSum, changedProjects, err := s.syncOwner(ctx, owner, tok, activeProjects, syncedRepos)
 		sum.ReposScanned += ownerSum.ReposScanned
 		sum.ItemsUpserted += ownerSum.ItemsUpserted
 		sum.ItemsChanged += ownerSum.ItemsChanged
@@ -256,62 +266,177 @@ func (s *Syncer) SyncAll(ctx context.Context) (SyncSummary, error) {
 			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: %v", owner, err))
 			continue
 		}
-		if len(changedProjects) > 0 {
-			// Enqueue the org roadmap before project roadmaps so project synthesis sees the updated org direction.
-			if err := s.store.EnqueueJob(ctx, "distill_org_roadmap", "org", owner); err != nil {
-				sum.Errors = append(sum.Errors, fmt.Sprintf("%s enqueue org roadmap: %v", owner, err))
-			}
-			for _, proj := range changedProjects {
-				if err := s.store.EnqueueJob(ctx, "distill_project_roadmap", "project", proj); err != nil {
-					sum.Errors = append(sum.Errors, fmt.Sprintf("%s enqueue roadmap %s: %v", owner, proj, err))
-				}
-			}
-		}
+		s.enqueueRoadmapJobs(ctx, owner, changedProjects, true, &sum.Errors)
 	}
 
 	// Sync standalone allowlisted repos without generating an org-level roadmap across unrelated repositories.
-	cutoff := s.now().Add(-s.closedLookback)
 	seenStandaloneProj := map[string]bool{}
 	for _, fullName := range s.repos {
-		if ctx.Err() != nil {
-			return sum, ctx.Err()
-		}
-		if syncedRepos[strings.ToLower(fullName)] {
-			continue
-		}
-		owner, name, ok := store.ParseGitHubRepo(fullName)
-		if !ok {
-			continue
-		}
-		tok := s.tokenForOwner(owner)
-		if tok == "" {
-			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: no GitHub token configured", fullName))
-			continue
-		}
-		node, err := s.fetchRepoMeta(ctx, owner, name, tok)
-		if err != nil {
-			if ctx.Err() != nil {
-				return sum, ctx.Err()
-			}
-			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: %v", fullName, err))
-			continue
-		}
-		syncedRepos[strings.ToLower(node.NameWithOwner)] = true
-		repoSum, changedProjects := s.syncRepoNode(ctx, owner, node, cutoff, tok, seenStandaloneProj)
+		repoSum, err := s.syncSingleRepoLocked(ctx, fullName, activeProjects, syncedRepos, seenStandaloneProj)
 		sum.ReposScanned += repoSum.ReposScanned
 		sum.ItemsUpserted += repoSum.ItemsUpserted
 		sum.ItemsChanged += repoSum.ItemsChanged
 		sum.Errors = append(sum.Errors, repoSum.Errors...)
-		for _, proj := range changedProjects {
-			if err := s.store.EnqueueJob(ctx, "distill_project_roadmap", "project", proj); err != nil {
-				sum.Errors = append(sum.Errors, fmt.Sprintf("%s enqueue roadmap %s: %v", fullName, proj, err))
-			}
+		if err != nil {
+			return sum, err
 		}
 	}
 	if ctx.Err() != nil {
 		return sum, ctx.Err()
 	}
 	return sum, nil
+}
+
+// TracksRepo reports whether fullName falls under an allowlisted owner or standalone repository.
+func (s *Syncer) TracksRepo(fullName string) bool {
+	owner, name, ok := store.ParseGitHubRepo(fullName)
+	if !ok {
+		return false
+	}
+	if s.hasOwner(owner) {
+		return true
+	}
+	canonical := owner + "/" + name
+	for _, repo := range s.repos {
+		if strings.EqualFold(repo, canonical) {
+			return true
+		}
+	}
+	return false
+}
+
+// SyncRepo synchronizes one allowlisted GitHub repository when at least one mapped project has chat sessions.
+func (s *Syncer) SyncRepo(ctx context.Context, fullName string) (SyncSummary, error) {
+	if !s.TracksRepo(fullName) {
+		return SyncSummary{}, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	activeProjects, err := s.store.ListChatProjects(ctx)
+	if err != nil {
+		return SyncSummary{}, err
+	}
+	if len(activeProjects) == 0 {
+		return SyncSummary{}, nil
+	}
+	return s.syncSingleRepoLocked(ctx, fullName, activeProjects, map[string]bool{}, map[string]bool{})
+}
+
+func (s *Syncer) configuredOwner(owner string) (string, bool) {
+	for _, configured := range s.owners {
+		if strings.EqualFold(configured, owner) {
+			return configured, true
+		}
+	}
+	return "", false
+}
+
+func (s *Syncer) hasOwner(owner string) bool {
+	_, ok := s.configuredOwner(owner)
+	return ok
+}
+
+func (s *Syncer) syncSingleRepoLocked(
+	ctx context.Context,
+	fullName string,
+	activeProjects map[string]bool,
+	syncedRepos map[string]bool,
+	seenProj map[string]bool,
+) (SyncSummary, error) {
+	var sum SyncSummary
+	if ctx.Err() != nil {
+		return sum, ctx.Err()
+	}
+	owner, name, ok := store.ParseGitHubRepo(fullName)
+	if !ok {
+		return sum, nil
+	}
+	if canonicalOwner, ok := s.configuredOwner(owner); ok {
+		owner = canonicalOwner
+	}
+	full := owner + "/" + name
+	if syncedRepos[strings.ToLower(full)] {
+		return sum, nil
+	}
+	eligible, err := s.activeProjectsForRepo(ctx, full, name, activeProjects)
+	if err != nil {
+		if ctx.Err() != nil {
+			return sum, ctx.Err()
+		}
+		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: active projects: %v", full, err))
+		return sum, nil
+	}
+	if len(eligible) == 0 {
+		return sum, nil
+	}
+	tok := s.tokenForOwner(owner)
+	if tok == "" {
+		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: no GitHub token configured", full))
+		return sum, nil
+	}
+	node, err := s.fetchRepoMeta(ctx, owner, name, tok)
+	if err != nil {
+		if ctx.Err() != nil {
+			return sum, ctx.Err()
+		}
+		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: %v", full, err))
+		return sum, nil
+	}
+	syncedRepos[strings.ToLower(node.NameWithOwner)] = true
+	repoSum, changedProjects := s.syncRepoNode(ctx, owner, node, s.now().Add(-s.closedLookback), tok, activeProjects, eligible, seenProj)
+	sum.ReposScanned += repoSum.ReposScanned
+	sum.ItemsUpserted += repoSum.ItemsUpserted
+	sum.ItemsChanged += repoSum.ItemsChanged
+	sum.Errors = append(sum.Errors, repoSum.Errors...)
+	s.enqueueRoadmapJobs(ctx, owner, changedProjects, s.hasOwner(owner), &sum.Errors)
+	return sum, nil
+}
+
+func (s *Syncer) enqueueRoadmapJobs(ctx context.Context, owner string, changedProjects []string, includeOrg bool, errs *[]string) {
+	if len(changedProjects) == 0 {
+		return
+	}
+	if includeOrg {
+		// Enqueue the org roadmap before project roadmaps so project synthesis sees the updated org direction.
+		if err := s.store.EnqueueJob(ctx, "distill_org_roadmap", "org", owner); err != nil {
+			*errs = append(*errs, fmt.Sprintf("%s enqueue org roadmap: %v", owner, err))
+		}
+	}
+	for _, proj := range changedProjects {
+		if err := s.store.EnqueueJob(ctx, "distill_project_roadmap", "project", proj); err != nil {
+			*errs = append(*errs, fmt.Sprintf("%s enqueue roadmap %s: %v", owner, proj, err))
+		}
+	}
+}
+
+func (s *Syncer) activeProjectsForRepo(ctx context.Context, fullName, defaultProject string, activeProjects map[string]bool) ([]string, error) {
+	if len(activeProjects) == 0 {
+		return nil, nil
+	}
+	mapped, err := s.store.ListProjectsForRepo(ctx, fullName)
+	if err != nil {
+		return nil, err
+	}
+	candidates := slices.Clone(mapped)
+	if defaultProject != "" {
+		candidates = append(candidates, defaultProject)
+	}
+	seen := map[string]bool{}
+	var active []string
+	for _, proj := range candidates {
+		resolved, err := s.store.ResolveProjectAlias(ctx, proj)
+		if err != nil {
+			return nil, err
+		}
+		target := cmp.Or(resolved, proj)
+		if activeProjects[target] && !seen[target] {
+			seen[target] = true
+			active = append(active, target)
+		}
+	}
+	slices.Sort(active)
+	return active, nil
 }
 
 func (s *Syncer) tokenForOwner(owner string) string {
@@ -334,7 +459,7 @@ type gqlRepoNode struct {
 	} `json:"pullRequests"`
 }
 
-func (s *Syncer) syncOwner(ctx context.Context, owner, token string, syncedRepos map[string]bool) (SyncSummary, []string, error) {
+func (s *Syncer) syncOwner(ctx context.Context, owner, token string, activeProjects, syncedRepos map[string]bool) (SyncSummary, []string, error) {
 	repos, err := s.listOwnerRepos(ctx, owner, token)
 	if err != nil {
 		return SyncSummary{}, nil, err
@@ -350,7 +475,7 @@ func (s *Syncer) syncOwner(ctx context.Context, owner, token string, syncedRepos
 			return sum, changedProjects, ctx.Err()
 		}
 		syncedRepos[strings.ToLower(r.NameWithOwner)] = true
-		repoSum, projects := s.syncRepoNode(ctx, owner, r, cutoff, token, seenProj)
+		repoSum, projects := s.syncRepoNode(ctx, owner, r, cutoff, token, activeProjects, nil, seenProj)
 		sum.ReposScanned += repoSum.ReposScanned
 		sum.ItemsUpserted += repoSum.ItemsUpserted
 		sum.ItemsChanged += repoSum.ItemsChanged
@@ -369,6 +494,8 @@ func (s *Syncer) syncRepoNode(
 	r gqlRepoNode,
 	cutoff time.Time,
 	token string,
+	activeProjects map[string]bool,
+	preEligible []string,
 	seenProj map[string]bool,
 ) (SyncSummary, []string) {
 	var sum SyncSummary
@@ -380,6 +507,19 @@ func (s *Syncer) syncRepoNode(
 			existing.IsArchived = true
 			_ = s.store.UpsertGitHubRepo(ctx, existing)
 		}
+		return sum, nil
+	}
+
+	eligible := preEligible
+	if eligible == nil {
+		var err error
+		eligible, err = s.activeProjectsForRepo(ctx, r.NameWithOwner, r.Name, activeProjects)
+		if err != nil {
+			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: active projects: %v", r.NameWithOwner, err))
+			return sum, nil
+		}
+	}
+	if len(eligible) == 0 {
 		return sum, nil
 	}
 
@@ -458,12 +598,7 @@ func (s *Syncer) syncRepoNode(
 	}
 
 	if len(items) > 0 || len(milestones) > 0 {
-		projects, err := s.store.ListProjectsForRepo(ctx, r.NameWithOwner)
-		if err != nil {
-			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: list projects: %v", r.NameWithOwner, err))
-			return sum, nil
-		}
-		for _, proj := range projects {
+		for _, proj := range eligible {
 			if !seenProj[proj] {
 				seenProj[proj] = true
 				changedProjects = append(changedProjects, proj)

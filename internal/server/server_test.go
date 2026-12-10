@@ -8,17 +8,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/rustatian/krakozhia/internal/chunk"
+	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/inference"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -1431,5 +1435,215 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("trailing JSON status = %d, want 400", resp.StatusCode)
+	}
+}
+
+func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {
+	st := openServerTestStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	recentOpen := now.Add(-1 * time.Hour).Format(time.RFC3339)
+
+	var mu sync.Mutex
+	var requestedRepos []string
+
+	gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		owner, _ := req.Variables["owner"].(string)
+		name, _ := req.Variables["name"].(string)
+		if owner != "" && name != "" {
+			mu.Lock()
+			requestedRepos = append(requestedRepos, owner+"/"+name)
+			mu.Unlock()
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(req.Query, "hasDiscussionsEnabled"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"name":                  name,
+						"nameWithOwner":         owner + "/" + name,
+						"description":           "Tracked project repo",
+						"isPrivate":             false,
+						"isArchived":            false,
+						"hasDiscussionsEnabled": false,
+						"pushedAt":              recentOpen,
+						"issues":                map[string]any{"totalCount": 1},
+						"pullRequests":          map[string]any{"totalCount": 0},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "milestones("):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"milestones":   map[string]any{"nodes": []map[string]any{}},
+						"pullRequests": map[string]any{"nodes": []map[string]any{}},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "issues(states: [OPEN]"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"issues": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{
+								{
+									"number":           40,
+									"state":            "OPEN",
+									"title":            "Async chat-triggered repo sync",
+									"body":             "Sync repo immediately when first chat arrives.",
+									"url":              "https://github.com/" + owner + "/" + name + "/issues/40",
+									"createdAt":        recentOpen,
+									"updatedAt":        recentOpen,
+									"labels":           map[string]any{"nodes": []map[string]any{}},
+									"subIssuesSummary": map[string]any{"total": 0, "completed": 0},
+								},
+							},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "issues(states: [CLOSED]"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"issues": map[string]any{"nodes": []map[string]any{}},
+					},
+				},
+			})
+		}
+	}))
+	defer gqlSrv.Close()
+
+	syncer := githubsync.New(githubsync.Config{
+		Store:        st,
+		Owners:       []string{"rapira-rs"},
+		Repos:        []string{"rustatian/krakozhia"},
+		DefaultToken: "tok-test",
+		GraphQLURL:   gqlSrv.URL,
+		Now:          func() time.Time { return now },
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	const token = "integration-bearer-token"
+	srv := server.New(server.Config{
+		Store:        st,
+		Inference:    &fakeInference{},
+		GitHubSyncer: syncer,
+		Token:        token,
+		Version:      "test",
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/chats/ingest", map[string]any{
+		"chats": []map[string]any{
+			{
+				"source_agent":   "claude",
+				"external_id":    "sync-1",
+				"project":        "krakozhia",
+				"repo_full_name": "rustatian/krakozhia",
+				"title":          "Tracked repo chat",
+				"raw_excerpt":    "User: Track krakozhia repo.\nAssistant: Syncing now.",
+			},
+			{
+				"source_agent":   "claude",
+				"external_id":    "sync-2",
+				"project":        "untracked",
+				"repo_full_name": "other/untracked",
+				"title":          "Untracked repo chat",
+				"raw_excerpt":    "User: Track other repo.\nAssistant: Ignored by allowlist.",
+			},
+		},
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"queued":2`) {
+		t.Fatalf("POST /api/v1/chats/ingest = %d (%s)", code, body)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(15 * time.Millisecond)
+	defer ticker.Stop()
+
+	var syncedRepo store.GitHubRepo
+	for {
+		repo, err := st.GetGitHubRepo(ctx, "rustatian/krakozhia")
+		if err == nil && repo.SyncHash != "" {
+			syncedRepo = repo
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for async SyncRepo(rustatian/krakozhia): last=%+v err=%v", repo, err)
+		case <-ticker.C:
+		}
+	}
+	if syncedRepo.Project != "krakozhia" {
+		t.Fatalf("syncedRepo = %+v", syncedRepo)
+	}
+	if _, err := st.GetGitHubRepo(ctx, "other/untracked"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetGitHubRepo(other/untracked) err = %v, want store.ErrNotFound", err)
+	}
+
+	mu.Lock()
+	reqs := slices.Clone(requestedRepos)
+	mu.Unlock()
+	if len(reqs) == 0 {
+		t.Fatalf("expected GraphQL requests for rustatian/krakozhia")
+	}
+	for _, r := range reqs {
+		if r != "rustatian/krakozhia" {
+			t.Fatalf("unexpected GraphQL request for %q in %v", r, reqs)
+		}
+	}
+
+	// Second ingest with Chats + ProjectRepos for an already-synced repo skips SyncRepo and queues distill_project_roadmap.
+	reqsBefore := len(reqs)
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/chats/ingest", map[string]any{
+		"project_repos": []map[string]any{
+			{
+				"project":        "core",
+				"repo_full_name": "rustatian/krakozhia",
+			},
+		},
+		"chats": []map[string]any{
+			{
+				"source_agent":   "claude",
+				"external_id":    "sync-3",
+				"project":        "core",
+				"repo_full_name": "rustatian/krakozhia",
+				"title":          "Map synced repo to new chat project",
+				"raw_excerpt":    "User: Link core to synced repo.\nAssistant: Roadmap queued.",
+			},
+		},
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"queued":1`) {
+		t.Fatalf("second POST /api/v1/chats/ingest = %d (%s)", code, body)
+	}
+	jobs, err := st.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: "core", Limit: 20})
+	if err != nil {
+		t.Fatalf("ListEnrichmentJobs(core): %v", err)
+	}
+	if !slices.ContainsFunc(jobs, func(j store.EnrichmentJob) bool {
+		return j.JobType == "distill_project_roadmap" && j.TargetID == "core"
+	}) {
+		t.Fatalf("expected distill_project_roadmap job for core after chats-before-project_repos ingest, got %+v", jobs)
+	}
+	mu.Lock()
+	reqsAfter := len(requestedRepos)
+	mu.Unlock()
+	if reqsAfter != reqsBefore {
+		t.Fatalf("already-synced repo triggered extra GraphQL requests: before=%d after=%d", reqsBefore, reqsAfter)
 	}
 }
