@@ -1,5 +1,50 @@
 @import "tailwindcss";
 
+@font-face {
+  font-family: "OpenMono";
+  src: url("../assets/fonts/OpenMono-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-stretch: 100%;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "OpenMono";
+  src: url("../assets/fonts/OpenMono-Italic.woff2") format("woff2");
+  font-weight: 400;
+  font-style: italic;
+  font-stretch: 100%;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "OpenMono";
+  src: url("../assets/fonts/OpenMono-Medium.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-stretch: 100%;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "OpenMono";
+  src: url("../assets/fonts/OpenMono-SemiBold.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-stretch: 100%;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "OpenMono";
+  src: url("../assets/fonts/OpenMono-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-stretch: 100%;
+  font-display: swap;
+}
+
 :root,
 [data-theme="dark"] {
   color-scheme: dark;
