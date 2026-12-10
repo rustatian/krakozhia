@@ -97,6 +97,8 @@ export function ReviewWorkspace({
   const [pendingNewRevision, setPendingNewRevision] = useState<number | null>(null);
 
   const fileSearchRef = useRef<HTMLInputElement>(null);
+  const shellRef = useRef<HTMLDivElement>(null);
+  const topbarRef = useRef<HTMLElement>(null);
   const detailReqSeqRef = useRef(0);
   const detailRef = useRef<ReviewDetailResponse | null>(null);
   detailRef.current = detail;
@@ -283,6 +285,29 @@ export function ReviewWorkspace({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  const hasDetail = detail !== null;
+
+  useEffect(() => {
+    const shell = shellRef.current;
+    const topbar = topbarRef.current;
+    if (!shell || !topbar) {
+      return;
+    }
+    const syncStickyTop = () => {
+      const isSticky = window.getComputedStyle(topbar).position === "sticky";
+      const offset = isSticky ? Math.floor(topbar.getBoundingClientRect().height) : 0;
+      shell.style.setProperty("--sticky-topbar-offset", `${offset}px`);
+    };
+    syncStickyTop();
+    const ro = new ResizeObserver(syncStickyTop);
+    ro.observe(topbar);
+    window.addEventListener("resize", syncStickyTop);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener("resize", syncStickyTop);
+    };
+  }, [hasDetail]);
 
   const comparePairs = useMemo(() => {
     if (!detail || !compareDetail) {
@@ -523,8 +548,8 @@ export function ReviewWorkspace({
   const compareMode = compareDetail !== null;
 
   return (
-    <div className="ide-shell">
-      <header className="topbar topbar--ide">
+    <div ref={shellRef} className="ide-shell">
+      <header ref={topbarRef} className="topbar topbar--ide">
         <div className="topbar-left">
           <button
             type="button"

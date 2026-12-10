@@ -153,6 +153,10 @@
   color: var(--text);
 }
 
+.ide-shell {
+  --sticky-topbar-offset: 48px;
+}
+
 .topbar {
   position: sticky;
   top: 0;
@@ -713,16 +717,16 @@ button:disabled {
 .ide-body {
   display: flex;
   flex: 1 1 auto;
-  min-height: calc(100vh - 49px);
+  min-height: calc(100vh - var(--sticky-topbar-offset, 48px));
   align-items: flex-start;
 }
 
 .ide-sidebar {
   position: sticky;
-  top: 49px;
+  top: var(--sticky-topbar-offset, 48px);
   width: 290px;
   flex: 0 0 auto;
-  height: calc(100vh - 49px);
+  height: calc(100vh - var(--sticky-topbar-offset, 48px));
   display: flex;
   flex-direction: column;
   background-color: var(--bg-elevated);
@@ -731,10 +735,10 @@ button:disabled {
 
 .sidebar-resizer {
   position: sticky;
-  top: 49px;
+  top: var(--sticky-topbar-offset, 48px);
   width: 5px;
   flex: 0 0 5px;
-  height: calc(100vh - 49px);
+  height: calc(100vh - var(--sticky-topbar-offset, 48px));
   cursor: col-resize;
   background-color: transparent;
   transition: background-color 0.14s ease;
@@ -1445,8 +1449,8 @@ button:disabled {
   border-radius: 10px;
   background-color: var(--bg-surface);
   box-shadow: var(--shadow-card);
-  overflow: hidden;
-  scroll-margin-top: 60px;
+  overflow: clip;
+  scroll-margin-top: calc(var(--sticky-topbar-offset, 48px) + 12px);
 }
 
 .file-card--viewed {
@@ -1455,6 +1459,9 @@ button:disabled {
 }
 
 .file-card-header {
+  position: sticky;
+  top: var(--sticky-topbar-offset, 48px);
+  z-index: 15;
   padding: 8px 12px;
   display: flex;
   align-items: center;
@@ -1463,6 +1470,10 @@ button:disabled {
   flex-wrap: wrap;
   background-color: var(--bg-elevated);
   border-bottom: 1px solid var(--border);
+}
+
+.file-card-header:last-child {
+  border-bottom: none;
 }
 
 .file-card-left,
@@ -1555,6 +1566,8 @@ button:disabled {
 }
 
 .file-card-body {
+  position: relative;
+  z-index: 0;
   background-color: var(--bg-surface);
 }
 
@@ -2179,6 +2192,10 @@ button:disabled {
 }
 
 @media (max-width: 960px) {
+  .ide-shell {
+    --sticky-topbar-offset: 0px;
+  }
+
   .topbar--ide {
     position: static;
   }
