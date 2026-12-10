@@ -20,7 +20,11 @@ import type {
   ReviewFile,
   ReviewWhyNote,
 } from "../types";
-import { mapSideToPierre, mapPierreSideToStore } from "../lib/reviewUtils";
+import {
+  mapSideToPierre,
+  mapPierreSideToStore,
+  type SymbolDeclaration,
+} from "../lib/reviewUtils";
 import { WhyCard } from "./WhyCard";
 import { CommentThreadCard } from "./CommentThreadCard";
 import { CommentComposer } from "./CommentComposer";
@@ -50,6 +54,7 @@ interface FileReviewSectionProps {
   omittedReason?: string;
   fileRecord: ReviewFile | null;
   allFiles: ReviewFile[];
+  symbolIndex?: Map<string, SymbolDeclaration[]>;
   revision: number;
   compareMode: boolean;
   isUnchangedInCompare: boolean;
@@ -154,6 +159,7 @@ export function FileReviewSection({
   omittedReason,
   fileRecord,
   allFiles,
+  symbolIndex,
   revision,
   compareMode,
   isUnchangedInCompare,
@@ -365,6 +371,9 @@ export function FileReviewSection({
           <WhyCard
             note={payload.note}
             active={activeWhyId === payload.note.id}
+            allFiles={allFiles}
+            symbolIndex={symbolIndex}
+            onJumpToFile={onJumpToFile}
             onComment={
               compareMode
                 ? undefined
@@ -384,6 +393,7 @@ export function FileReviewSection({
             thread={payload.thread}
             currentRevision={revision}
             allFiles={allFiles}
+            symbolIndex={symbolIndex}
             agentReplying={replyingCommentID === payload.thread.root.id}
             onReply={onReply}
             onToggleStatus={onToggleCommentStatus}
@@ -539,6 +549,9 @@ export function FileReviewSection({
                   key={note.id}
                   note={note}
                   active={activeWhyId === note.id}
+                  allFiles={allFiles}
+                  symbolIndex={symbolIndex}
+                  onJumpToFile={onJumpToFile}
                 />
               ))}
             </div>
@@ -552,6 +565,7 @@ export function FileReviewSection({
                   thread={thread}
                   currentRevision={revision}
                   allFiles={allFiles}
+                  symbolIndex={symbolIndex}
                   agentReplying={replyingCommentID === thread.root.id}
                   onReply={onReply}
                   onToggleStatus={onToggleCommentStatus}

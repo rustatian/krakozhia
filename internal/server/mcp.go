@@ -402,7 +402,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_review_notes",
-		Description: "Attach summary, verified test matrix, reading order, optional Mermaid diagram, and inline WHY notes to an uploaded code review revision, promoting it to ready and returning its URL and hunk coverage.",
+		Description: "Attach summary, verified test matrix, reading order, optional Mermaid diagram, and inline WHY notes (wrapping symbol names in backticks and optionally attaching references for files outside the diff) to an uploaded code review revision, promoting it to ready and returning its URL and hunk coverage.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveReviewNotesRequest) (*mcp.CallToolResult, SaveReviewNotesResponse, error) {
 		res, err := s.saveReviewNotes(ctx, &in)
 		return nil, res, err

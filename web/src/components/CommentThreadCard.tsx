@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { Bot, CheckCircle2, MessageSquare, RotateCcw, User } from "lucide-react";
-import { extractInlineCodeRefs } from "../lib/reviewUtils";
+import { extractInlineCodeRefs, type SymbolDeclaration } from "../lib/reviewUtils";
 import type { ReviewComment, ReviewCommentThread, ReviewFile } from "../types";
 import { CodeReferenceChips } from "./CodeReferenceChips";
 import { CommentComposer } from "./CommentComposer";
@@ -10,6 +10,7 @@ interface CommentThreadCardProps {
   thread: ReviewCommentThread;
   currentRevision: number;
   allFiles: ReviewFile[];
+  symbolIndex?: Map<string, SymbolDeclaration[]>;
   agentReplying?: boolean;
   onReply: (parentID: number, body: string) => Promise<void>;
   onToggleStatus: (commentID: number, nextStatus: "resolved" | "open") => Promise<void>;
@@ -34,15 +35,23 @@ function AuthorBadge({ author }: { author: "human" | "agent" }) {
 function ReplyTurn({
   reply,
   allFiles,
+  currentFilePath,
+  symbolIndex,
   onJumpToFile,
 }: {
   reply: ReviewComment;
   allFiles: ReviewFile[];
+  currentFilePath?: string;
+  symbolIndex?: Map<string, SymbolDeclaration[]>;
   onJumpToFile?: (filePath: string) => void;
 }) {
   const refs = useMemo(
-    () => extractInlineCodeRefs(reply.body, allFiles, reply.references),
-    [reply.body, allFiles, reply.references],
+    () =>
+      extractInlineCodeRefs(reply.body, allFiles, reply.references, {
+        currentFilePath,
+        symbolIndex,
+      }),
+    [reply.body, allFiles, reply.references, currentFilePath, symbolIndex],
   );
   return (
     <div
@@ -66,6 +75,7 @@ export function CommentThreadCard({
   thread,
   currentRevision,
   allFiles,
+  symbolIndex,
   agentReplying = false,
   onReply,
   onToggleStatus,
@@ -87,8 +97,12 @@ export function CommentThreadCard({
   const showTyping = agentReplying && !isResolved && lastAuthor === "human";
 
   const rootRefs = useMemo(
-    () => extractInlineCodeRefs(root.body, allFiles, root.references),
-    [root.body, allFiles, root.references],
+    () =>
+      extractInlineCodeRefs(root.body, allFiles, root.references, {
+        currentFilePath: root.file_path || undefined,
+        symbolIndex,
+      }),
+    [root.body, allFiles, root.references, root.file_path, symbolIndex],
   );
 
   const lineLabel =
@@ -199,6 +213,8 @@ export function CommentThreadCard({
               key={reply.id}
               reply={reply}
               allFiles={allFiles}
+              currentFilePath={root.file_path || undefined}
+              symbolIndex={symbolIndex}
               onJumpToFile={onJumpToFile}
             />
           ))}

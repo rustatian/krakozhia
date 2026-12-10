@@ -1,15 +1,27 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { MessageSquarePlus } from "lucide-react";
-import type { ReviewWhyNote } from "../types";
+import { extractInlineCodeRefs, type SymbolDeclaration } from "../lib/reviewUtils";
+import type { ReviewFile, ReviewWhyNote } from "../types";
+import { CodeReferenceChips } from "./CodeReferenceChips";
 import { MarkdownText } from "./MarkdownText";
 
 interface WhyCardProps {
   note: ReviewWhyNote;
   active: boolean;
+  allFiles?: ReviewFile[];
+  symbolIndex?: Map<string, SymbolDeclaration[]>;
+  onJumpToFile?: (filePath: string) => void;
   onComment?: (note: ReviewWhyNote) => void;
 }
 
-export function WhyCard({ note, active, onComment }: WhyCardProps) {
+export function WhyCard({
+  note,
+  active,
+  allFiles = [],
+  symbolIndex,
+  onJumpToFile,
+  onComment,
+}: WhyCardProps) {
   const cardRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -17,6 +29,15 @@ export function WhyCard({ note, active, onComment }: WhyCardProps) {
       cardRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }, [active]);
+
+  const refs = useMemo(
+    () =>
+      extractInlineCodeRefs(note.body_md, allFiles, note.references, {
+        currentFilePath: note.file_path,
+        symbolIndex,
+      }),
+    [note.body_md, note.references, note.file_path, allFiles, symbolIndex],
+  );
 
   const lineLabel =
     note.side === "file"
@@ -52,6 +73,7 @@ export function WhyCard({ note, active, onComment }: WhyCardProps) {
           ) : null}
         </div>
         <MarkdownText text={note.body_md} className="why-body" />
+        <CodeReferenceChips refs={refs} onJumpToFile={onJumpToFile} />
       </div>
     </div>
   );

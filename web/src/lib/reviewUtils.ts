@@ -245,6 +245,786 @@ export interface ResolvedCodeReference {
 const MAX_SNIPPET_LINES = 45;
 const SYMBOL_CONTEXT_LINES = 6;
 const SINGLE_LINE_CONTEXT = 2;
+const MAX_DECL_SNIPPET_LINES = 16;
+const MAX_AUTO_CROSS_FILE_REFS = 6;
+
+const FILE_EXTENSION_SET = new Set([
+  "rs",
+  "c",
+  "h",
+  "cc",
+  "cpp",
+  "cxx",
+  "hpp",
+  "hh",
+  "go",
+  "ts",
+  "tsx",
+  "js",
+  "jsx",
+  "mts",
+  "cts",
+  "py",
+  "md",
+  "sql",
+  "json",
+  "yaml",
+  "yml",
+  "toml",
+  "css",
+  "html",
+  "sh",
+  "txt",
+  "lock",
+  "php",
+  "mod",
+  "sum",
+  "swift",
+  "proto",
+  "rb",
+  "java",
+  "kt",
+  "mjs",
+  "cjs",
+  "vue",
+  "xml",
+]);
+
+const GENERIC_BARE_SYMBOLS = new Set([
+  "new",
+  "run",
+  "get",
+  "set",
+  "err",
+  "ok",
+  "id",
+  "main",
+  "init",
+  "open",
+  "close",
+  "read",
+  "write",
+  "test",
+  "from",
+  "into",
+  "clone",
+  "default",
+  "drop",
+  "fmt",
+  "len",
+  "push",
+  "pop",
+  "call",
+  "start",
+  "stop",
+  "String",
+  "Error",
+  "Option",
+  "Result",
+  "Vec",
+  "Box",
+  "Arc",
+  "Mutex",
+]);
+
+const C_CONTROL_KEYWORDS = new Set([
+  "if",
+  "else",
+  "for",
+  "while",
+  "switch",
+  "return",
+  "sizeof",
+  "typeof",
+  "typedef",
+  "struct",
+  "enum",
+  "union",
+]);
+
+export interface InlineTextSegment {
+  text: string;
+  code: boolean;
+}
+
+const AUTO_CODE_SCANNER =
+  /(https?:\/\/[^\s<>"')]+)|\b([A-Za-z_][A-Za-z0-9_]*(?:(?:::|\.)[A-Za-z_][A-Za-z0-9_]*)*(?:\(\))?)/g;
+
+function hasCodeTokenShape(token: string): boolean {
+  if (token.endsWith("()") || token.includes("::") || token.includes(".")) {
+    return true;
+  }
+  const underscoreIdx = token.indexOf("_", 1);
+  if (underscoreIdx > 0 && underscoreIdx < token.length - 1) {
+    return true;
+  }
+  return /[a-z][0-9]*[A-Z]/.test(token);
+}
+
+function hasFileExtension(token: string): boolean {
+  const dotIdx = token.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx >= token.length - 1) {
+    return false;
+  }
+  return FILE_EXTENSION_SET.has(token.slice(dotIdx + 1).toLowerCase());
+}
+
+function shouldHighlightAutoCodeToken(
+  token: string,
+  prevChar: string,
+  nextChar: string,
+  afterNextChar: string,
+): boolean {
+  if (!hasCodeTokenShape(token)) {
+    return false;
+  }
+  if (prevChar && /[A-Za-z0-9_./-]/.test(prevChar)) {
+    return false;
+  }
+  if (nextChar && /[A-Za-z0-9_/-]/.test(nextChar)) {
+    return false;
+  }
+  if (!token.endsWith("()")) {
+    if (nextChar === ":" && afterNextChar && /[0-9]/.test(afterNextChar)) {
+      return false;
+    }
+    if (nextChar === "." && afterNextChar && /[A-Za-z0-9_]/.test(afterNextChar)) {
+      return false;
+    }
+    if (
+      !token.includes("::") &&
+      token.includes(".") &&
+      (hasFileExtension(token) || /^[A-Za-z](?:\.[A-Za-z])+$/.test(token))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function splitAutoCodeTokens(text: string): InlineTextSegment[] {
+  if (!text) {
+    return [];
+  }
+  const segments: InlineTextSegment[] = [];
+  let lastIndex = 0;
+
+  const pushSegment = (segment: InlineTextSegment) => {
+    const prev = segments[segments.length - 1];
+    if (prev && !prev.code && !segment.code) {
+      prev.text += segment.text;
+      return;
+    }
+    segments.push(segment);
+  };
+
+  for (const match of text.matchAll(AUTO_CODE_SCANNER)) {
+    const idx = match.index ?? 0;
+    const url = match[1];
+    const codeToken = match[2];
+
+    if (url) {
+      if (idx > lastIndex) {
+        pushSegment({ text: text.slice(lastIndex, idx), code: false });
+      }
+      pushSegment({ text: url, code: false });
+      lastIndex = idx + url.length;
+      continue;
+    }
+    if (!codeToken) {
+      continue;
+    }
+    const prevChar = idx > 0 ? text[idx - 1] : "";
+    const nextIdx = idx + codeToken.length;
+    const nextChar = nextIdx < text.length ? text[nextIdx] : "";
+    const afterNextChar = nextIdx + 1 < text.length ? text[nextIdx + 1] : "";
+    if (!shouldHighlightAutoCodeToken(codeToken, prevChar, nextChar, afterNextChar)) {
+      continue;
+    }
+    if (idx > lastIndex) {
+      pushSegment({ text: text.slice(lastIndex, idx), code: false });
+    }
+    pushSegment({ text: codeToken, code: true });
+    lastIndex = nextIdx;
+  }
+
+  if (lastIndex < text.length) {
+    pushSegment({ text: text.slice(lastIndex), code: false });
+  }
+  return segments;
+}
+
+export interface SymbolDeclaration {
+  symbol: string;
+  qualified?: string;
+  filePath: string;
+  line: number;
+  endLine: number;
+  snippet: string;
+  isHeaderDecl?: boolean;
+}
+
+interface CodeScanOptions {
+  isPython: boolean;
+  isRust: boolean;
+  isJSOrTS: boolean;
+  allowBacktickString: boolean;
+  stopOnBalancedLine: boolean;
+}
+
+interface ScannedCodeLine {
+  clean: string;
+  braceDelta: number;
+  parenDelta: number;
+  bracketDelta: number;
+  hasBrace: boolean;
+  inBlockComment: boolean;
+}
+
+function looksLikeJSRegexPrefix(cleanPrefix: string): boolean {
+  const trimmed = cleanPrefix.trimEnd();
+  if (!trimmed) {
+    return true;
+  }
+  const last = trimmed[trimmed.length - 1];
+  if ("=([,:!?&|;{}~+-*%^<>".includes(last)) {
+    return true;
+  }
+  return /(?:^|[^\w$])(?:return|throw|case|in|of|typeof|void|delete|await|yield)$/.test(
+    trimmed,
+  );
+}
+
+function scanCodeLine(
+  line: string,
+  opts: CodeScanOptions,
+  initialInBlockComment: boolean,
+): ScannedCodeLine {
+  let clean = "";
+  let braceDelta = 0;
+  let parenDelta = 0;
+  let bracketDelta = 0;
+  let hasBrace = false;
+  let inBlockComment = opts.isPython ? false : initialInBlockComment;
+  let quote: "" | '"' | "'" | "`" = "";
+  let inRegex = false;
+  let inRegexClass = false;
+
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    const next = line[i + 1] ?? "";
+
+    if (!opts.isPython && inBlockComment) {
+      if (ch === "*" && next === "/") {
+        inBlockComment = false;
+        clean += "  ";
+        i += 1;
+      } else {
+        clean += " ";
+      }
+      continue;
+    }
+
+    if (quote) {
+      clean += ch;
+      const allowEscape = quote !== "`" || opts.isJSOrTS;
+      if (allowEscape && ch === "\\" && i + 1 < line.length) {
+        clean += line[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) {
+        quote = "";
+      }
+      continue;
+    }
+
+    if (inRegex) {
+      clean += ch;
+      if (ch === "\\" && i + 1 < line.length) {
+        clean += line[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === "[") {
+        inRegexClass = true;
+      } else if (ch === "]" && inRegexClass) {
+        inRegexClass = false;
+      } else if (ch === "/" && !inRegexClass) {
+        inRegex = false;
+      }
+      continue;
+    }
+
+    if (opts.isPython) {
+      if (ch === "#") {
+        break;
+      }
+    } else {
+      if (ch === "/" && next === "/") {
+        break;
+      }
+      if (ch === "/" && next === "*") {
+        inBlockComment = true;
+        clean += "  ";
+        i += 1;
+        continue;
+      }
+      if (opts.isJSOrTS && ch === "/" && looksLikeJSRegexPrefix(clean)) {
+        inRegex = true;
+        clean += ch;
+        continue;
+      }
+    }
+
+    if (ch === '"') {
+      quote = '"';
+      clean += ch;
+      continue;
+    }
+    if (ch === "'") {
+      if (opts.isRust) {
+        const rustChar =
+          /^'(?:\\[nrt0\\'"]|\\x[0-9a-fA-F]{2}|\\u\{[0-9a-fA-F]{1,6}\}|[^'\\])'/.exec(
+            line.slice(i),
+          );
+        if (rustChar) {
+          clean += rustChar[0];
+          i += rustChar[0].length - 1;
+          continue;
+        }
+        clean += ch;
+        continue;
+      }
+      quote = "'";
+      clean += ch;
+      continue;
+    }
+    if (ch === "`" && opts.allowBacktickString) {
+      quote = "`";
+      clean += ch;
+      continue;
+    }
+
+    clean += ch;
+    if (ch === "{") {
+      braceDelta += 1;
+      hasBrace = true;
+    } else if (ch === "}") {
+      braceDelta -= 1;
+    } else if (ch === "(") {
+      parenDelta += 1;
+    } else if (ch === ")") {
+      parenDelta -= 1;
+    } else if (ch === "[") {
+      bracketDelta += 1;
+    } else if (ch === "]") {
+      bracketDelta -= 1;
+    }
+  }
+
+  return {
+    clean,
+    braceDelta,
+    parenDelta,
+    bracketDelta,
+    hasBrace,
+    inBlockComment,
+  };
+}
+
+function endsWithContinuation(trimmedClean: string): boolean {
+  if (!trimmedClean) {
+    return false;
+  }
+  if (trimmedClean.endsWith("=>")) {
+    return true;
+  }
+  const last = trimmedClean[trimmedClean.length - 1];
+  return (
+    last === "(" ||
+    last === "[" ||
+    last === "=" ||
+    last === "," ||
+    last === "|" ||
+    last === "&" ||
+    last === "+" ||
+    last === ":" ||
+    last === "?" ||
+    last === "." ||
+    last === "<"
+  );
+}
+
+function parseRustImplTarget(cleanLine: string): string | null {
+  const startMatch = /^\s*impl\b/.exec(cleanLine);
+  if (!startMatch) {
+    return null;
+  }
+  const braceIdx = cleanLine.indexOf("{");
+  if (braceIdx < 0) {
+    return null;
+  }
+  let pos = startMatch[0].length;
+  const header = cleanLine.slice(0, braceIdx);
+
+  while (pos < header.length && /\s/.test(header[pos])) {
+    pos += 1;
+  }
+  if (header[pos] === "<") {
+    let angle = 0;
+    while (pos < header.length) {
+      if (header[pos] === "<") {
+        angle += 1;
+      } else if (header[pos] === ">") {
+        angle -= 1;
+        if (angle === 0) {
+          pos += 1;
+          break;
+        }
+      }
+      pos += 1;
+    }
+  }
+
+  let angle = 0;
+  let paren = 0;
+  let targetStart = pos;
+  for (let i = pos; i + 4 <= header.length; i += 1) {
+    const ch = header[i];
+    if (ch === "<") {
+      angle += 1;
+    } else if (ch === ">" && angle > 0) {
+      angle -= 1;
+    } else if (ch === "(") {
+      paren += 1;
+    } else if (ch === ")" && paren > 0) {
+      paren -= 1;
+    } else if (
+      angle === 0 &&
+      paren === 0 &&
+      (i === pos || /[\s>]/.test(header[i - 1])) &&
+      /^for\s/.test(header.slice(i))
+    ) {
+      targetStart = i + 4;
+      break;
+    }
+  }
+
+  const targetSlice = header.slice(targetStart).trim();
+  const pathMatch = /^([A-Za-z_][A-Za-z0-9_:]*)/.exec(targetSlice);
+  if (!pathMatch) {
+    return null;
+  }
+  const fullPath = pathMatch[1];
+  const scopeIdx = fullPath.lastIndexOf("::");
+  return scopeIdx >= 0 ? fullPath.slice(scopeIdx + 2) : fullPath;
+}
+
+function extractDeclSnippet(
+  lines: string[],
+  startIdx: number,
+  opts: CodeScanOptions,
+): { endLine: number; snippet: string } {
+  if (lines.length === 0 || startIdx < 0 || startIdx >= lines.length) {
+    return { endLine: startIdx + 1, snippet: "" };
+  }
+  const maxIdx = Math.min(lines.length - 1, startIdx + MAX_DECL_SNIPPET_LINES - 1);
+
+  if (opts.isPython) {
+    const baseIndent = lines[startIdx].search(/\S/);
+    let endIdx = startIdx;
+    for (let i = startIdx + 1; i <= maxIdx; i += 1) {
+      const trimmed = lines[i].trim();
+      if (!trimmed) {
+        endIdx = i;
+        continue;
+      }
+      const indent = lines[i].search(/\S/);
+      if (indent <= baseIndent) {
+        break;
+      }
+      endIdx = i;
+    }
+    return {
+      endLine: endIdx + 1,
+      snippet: lines.slice(startIdx, endIdx + 1).join("\n"),
+    };
+  }
+
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let seenOpenBrace = false;
+  let inBlockComment = false;
+  let endIdx = startIdx;
+
+  for (let i = startIdx; i <= maxIdx; i += 1) {
+    endIdx = i;
+    const scanned = scanCodeLine(lines[i], opts, inBlockComment);
+    inBlockComment = scanned.inBlockComment;
+    const trimmed = scanned.clean.trim();
+
+    if (!seenOpenBrace && trimmed.startsWith("#define") && !trimmed.endsWith("\\")) {
+      break;
+    }
+    if (scanned.hasBrace) {
+      seenOpenBrace = true;
+    }
+    braceDepth += scanned.braceDelta;
+    parenDepth = Math.max(0, parenDepth + scanned.parenDelta);
+    bracketDepth = Math.max(0, bracketDepth + scanned.bracketDelta);
+
+    if (seenOpenBrace && braceDepth <= 0) {
+      break;
+    }
+    if (!seenOpenBrace && trimmed.endsWith(";")) {
+      break;
+    }
+    if (
+      opts.stopOnBalancedLine &&
+      !seenOpenBrace &&
+      parenDepth === 0 &&
+      bracketDepth === 0 &&
+      !inBlockComment &&
+      trimmed !== "" &&
+      !endsWithContinuation(trimmed)
+    ) {
+      break;
+    }
+  }
+
+  return {
+    endLine: endIdx + 1,
+    snippet: lines.slice(startIdx, endIdx + 1).join("\n"),
+  };
+}
+
+export function buildCrossFileSymbolIndex(
+  files: ReviewFile[],
+): Map<string, SymbolDeclaration[]> {
+  const index = new Map<string, SymbolDeclaration[]>();
+
+  const addDecl = (decl: SymbolDeclaration) => {
+    const bareList = index.get(decl.symbol) ?? [];
+    bareList.push(decl);
+    index.set(decl.symbol, bareList);
+    if (decl.qualified && decl.qualified !== decl.symbol) {
+      const qualList = index.get(decl.qualified) ?? [];
+      qualList.push(decl);
+      index.set(decl.qualified, qualList);
+    }
+  };
+
+  for (const file of files) {
+    const content = getReadableContent(file);
+    if (!content) {
+      continue;
+    }
+    const lines = splitContentLines(content);
+    if (lines.length === 0) {
+      continue;
+    }
+    const dotIdx = file.path.lastIndexOf(".");
+    const ext = dotIdx >= 0 ? file.path.slice(dotIdx + 1).toLowerCase() : "";
+    const isRust = ext === "rs";
+    const isGo = ext === "go";
+    const isTS =
+      ext === "ts" ||
+      ext === "tsx" ||
+      ext === "js" ||
+      ext === "jsx" ||
+      ext === "mts" ||
+      ext === "cts" ||
+      ext === "mjs" ||
+      ext === "cjs";
+    const isPy = ext === "py";
+    const isC =
+      ext === "c" ||
+      ext === "h" ||
+      ext === "cc" ||
+      ext === "cpp" ||
+      ext === "cxx" ||
+      ext === "hpp" ||
+      ext === "hh";
+    const isHeader = ext === "h" || ext === "hpp" || ext === "hh";
+
+    if (!isRust && !isGo && !isTS && !isPy && !isC) {
+      continue;
+    }
+
+    const scanOpts: CodeScanOptions = {
+      isPython: isPy,
+      isRust,
+      isJSOrTS: isTS,
+      allowBacktickString: isGo || isTS,
+      stopOnBalancedLine: isGo || isTS,
+    };
+
+    const recordDecl = (
+      symbol: string,
+      lineIdx: number,
+      extra?: { qualified?: string; isHeaderDecl?: boolean },
+    ) => {
+      const { endLine, snippet } = extractDeclSnippet(lines, lineIdx, scanOpts);
+      addDecl({
+        symbol,
+        qualified: extra?.qualified,
+        filePath: file.path,
+        line: lineIdx + 1,
+        endLine,
+        snippet,
+        isHeaderDecl: extra?.isHeaderDecl,
+      });
+    };
+
+    let braceDepth = 0;
+    let rustImplType: string | null = null;
+    let rustImplDepth = 0;
+    let inBlockComment = false;
+    let prevCleanTrimmed = "";
+
+    for (let i = 0; i < lines.length; i += 1) {
+      const rawLine = lines[i];
+      const scanned = scanCodeLine(rawLine, scanOpts, inBlockComment);
+      inBlockComment = scanned.inBlockComment;
+      const cleanLine = scanned.clean;
+      const trimmedClean = cleanLine.trim();
+
+      if (!trimmedClean) {
+        if (!isPy) {
+          braceDepth = Math.max(0, braceDepth + scanned.braceDelta);
+          if (rustImplType && braceDepth < rustImplDepth) {
+            rustImplType = null;
+            rustImplDepth = 0;
+          }
+        }
+        prevCleanTrimmed = "";
+        continue;
+      }
+
+      if (isRust) {
+        if (scanned.hasBrace) {
+          const target = parseRustImplTarget(cleanLine);
+          if (target) {
+            rustImplType = target;
+            rustImplDepth = braceDepth + 1;
+          }
+        }
+
+        const fnMatch =
+          /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+"[^"]+"\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(
+            cleanLine,
+          );
+        if (fnMatch) {
+          recordDecl(fnMatch[1], i, {
+            qualified: rustImplType ? `${rustImplType}::${fnMatch[1]}` : undefined,
+          });
+        } else {
+          const itemMatch =
+            /^\s*(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait|type|const|static)\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(
+              cleanLine,
+            ) ?? /^\s*(?:pub\s+)?macro_rules!\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(cleanLine);
+          if (itemMatch && (!rustImplType || braceDepth === 0)) {
+            recordDecl(itemMatch[1], i);
+          }
+        }
+      } else if (isGo) {
+        const funcMatch =
+          /^\s*func\s+(?:\(\s*[A-Za-z_][A-Za-z0-9_]*\s+\*?([A-Za-z_][A-Za-z0-9_]*)\s*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[\[({]/.exec(
+            cleanLine,
+          );
+        if (funcMatch) {
+          const recv = funcMatch[1];
+          const sym = funcMatch[2];
+          recordDecl(sym, i, { qualified: recv ? `${recv}.${sym}` : undefined });
+        } else if (braceDepth === 0) {
+          const typeOrVal =
+            /^\s*(?:type|const|var)\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(cleanLine);
+          if (typeOrVal) {
+            recordDecl(typeOrVal[1], i);
+          }
+        }
+      } else if (isTS) {
+        const tsDecl =
+          /^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?(?:function\*?|class|interface|type|enum)\s+([A-Za-z_$][A-Za-z0-9_$]*)\b/.exec(
+            cleanLine,
+          ) ??
+          /^\s*(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=/.exec(cleanLine);
+        if (tsDecl && braceDepth === 0) {
+          recordDecl(tsDecl[1], i);
+        }
+      } else if (isPy) {
+        const pyDecl = /^\s*(?:async\s+)?(?:def|class)\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(
+          cleanLine,
+        );
+        if (pyDecl) {
+          recordDecl(pyDecl[1], i);
+        }
+      } else if (isC && braceDepth === 0) {
+        const defineMatch = /^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\b/.exec(cleanLine);
+        if (defineMatch) {
+          recordDecl(defineMatch[1], i, { isHeaderDecl: isHeader });
+        } else {
+          const typeMatch =
+            /^\s*(?:typedef\s+)?(?:struct|enum|class)\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\{|$)/.exec(
+              cleanLine,
+            );
+          if (typeMatch) {
+            recordDecl(typeMatch[1], i, { isHeaderDecl: isHeader });
+          } else if (!trimmedClean.startsWith("#") && cleanLine.includes("(")) {
+            const cFuncSameLine =
+              /^(?:[A-Za-z_*][A-Za-z0-9_*]*\s+)+\*?([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(
+                cleanLine,
+              );
+            const cFuncNextLine =
+              !cFuncSameLine &&
+              i > 0 &&
+              prevCleanTrimmed !== "" &&
+              /^(?:[A-Za-z_*][A-Za-z0-9_*]*\s+)*[A-Za-z_*][A-Za-z0-9_*]*$/.test(prevCleanTrimmed)
+                ? /^\*?([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(cleanLine)
+                : null;
+            const match = cFuncSameLine ?? cFuncNextLine;
+            if (match && !C_CONTROL_KEYWORDS.has(match[1])) {
+              let kind: "def" | "decl" | null = null;
+              let probeBlock = inBlockComment;
+              for (let j = i; j <= Math.min(lines.length - 1, i + 4); j += 1) {
+                const probeScanned = j === i ? scanned : scanCodeLine(lines[j], scanOpts, probeBlock);
+                probeBlock = probeScanned.inBlockComment;
+                const bracePos = probeScanned.clean.indexOf("{");
+                const semiPos = probeScanned.clean.indexOf(";");
+                if (bracePos >= 0 && (semiPos < 0 || bracePos < semiPos)) {
+                  kind = "def";
+                  break;
+                }
+                if (semiPos >= 0) {
+                  kind = isHeader ? "decl" : null;
+                  break;
+                }
+              }
+              if (kind !== null) {
+                recordDecl(match[1], cFuncNextLine ? i - 1 : i, {
+                  isHeaderDecl: kind === "decl",
+                });
+              }
+            }
+          }
+        }
+      }
+
+      prevCleanTrimmed = trimmedClean;
+      if (!isPy) {
+        braceDepth = Math.max(0, braceDepth + scanned.braceDelta);
+        if (rustImplType && braceDepth < rustImplDepth) {
+          rustImplType = null;
+          rustImplDepth = 0;
+        }
+      }
+    }
+  }
+
+  return index;
+}
 
 function resolveReviewFile(rawPath: string, files: ReviewFile[]): ReviewFile | null {
   const clean = rawPath.replace(/^\.\//, "").trim();
@@ -356,10 +1136,119 @@ function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: numbe
   return aStart <= be && bStart <= ae;
 }
 
+export interface ExtractInlineCodeRefsOptions {
+  currentFilePath?: string;
+  symbolIndex?: Map<string, SymbolDeclaration[]>;
+}
+
+function collectCandidateCodeTokens(prose: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+
+  const pushCandidate = (raw: string) => {
+    const clean = raw.replace(/\(\)$/, "").trim();
+    if (!clean || clean.length < 3 || seen.has(clean)) {
+      return;
+    }
+    if (!/^[A-Za-z_][A-Za-z0-9_.:]*$/.test(clean)) {
+      return;
+    }
+    if (clean.includes(".") && hasFileExtension(clean)) {
+      return;
+    }
+    seen.add(clean);
+    out.push(clean);
+  };
+
+  const backtickRe = /`([^`]+)`/g;
+  let lastIndex = 0;
+  for (const match of prose.matchAll(backtickRe)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      for (const seg of splitAutoCodeTokens(prose.slice(lastIndex, idx))) {
+        if (seg.code) {
+          pushCandidate(seg.text);
+        }
+      }
+    }
+    const inner = match[1].trim();
+    if (!inner.includes(" ")) {
+      pushCandidate(inner);
+    }
+    lastIndex = idx + match[0].length;
+  }
+  if (lastIndex < prose.length) {
+    for (const seg of splitAutoCodeTokens(prose.slice(lastIndex))) {
+      if (seg.code) {
+        pushCandidate(seg.text);
+      }
+    }
+  }
+
+  return out;
+}
+
+function pickCrossFileDeclaration(
+  token: string,
+  symbolIndex: Map<string, SymbolDeclaration[]>,
+  currentFilePath?: string,
+): SymbolDeclaration | null {
+  const resolveList = (key: string, allowGeneric: boolean): SymbolDeclaration | null => {
+    if (!allowGeneric && GENERIC_BARE_SYMBOLS.has(key)) {
+      return null;
+    }
+    const entries = symbolIndex.get(key);
+    if (!entries || entries.length === 0) {
+      return null;
+    }
+    if (currentFilePath && entries.some((e) => e.filePath === currentFilePath)) {
+      return null;
+    }
+    const other = currentFilePath
+      ? entries.filter((e) => e.filePath !== currentFilePath)
+      : entries;
+    if (other.length === 0) {
+      return null;
+    }
+    const preferred = other.some((e) => !e.isHeaderDecl)
+      ? other.filter((e) => !e.isHeaderDecl)
+      : other;
+    if (preferred.length !== 1) {
+      return null;
+    }
+    return preferred[0];
+  };
+
+  const exact = resolveList(token, token.includes("::") || token.includes("."));
+  if (exact) {
+    return exact;
+  }
+  if (token.includes("::")) {
+    const parts = token.split("::").filter(Boolean);
+    if (parts.length >= 2) {
+      const member = parts[parts.length - 1];
+      const byMember = resolveList(member, false);
+      if (byMember) {
+        return byMember;
+      }
+      return resolveList(parts[parts.length - 2], false);
+    }
+  } else if (token.includes(".")) {
+    const dotIdx = token.lastIndexOf(".");
+    const member = token.slice(dotIdx + 1);
+    const byMember = resolveList(member, false);
+    if (byMember) {
+      return byMember;
+    }
+  }
+  return null;
+}
+
 export function extractInlineCodeRefs(
   body: string,
   files: ReviewFile[],
   explicitRefs?: ReviewCodeReference[],
+  options?: ExtractInlineCodeRefsOptions,
 ): ResolvedCodeReference[] {
   const results: ResolvedCodeReference[] = [];
   const seenKeys = new Set<string>();
@@ -399,17 +1288,36 @@ export function extractInlineCodeRefs(
 
   // Strip fenced blocks so multi-line snippets pasted inside prose do not spawn duplicate chips.
   const prose = body.replace(/```[\s\S]*?```/g, " ");
-  const hasExplicitOrSeenRange = (filePath: string, start: number, end: number) =>
-    results.some(
-      (existing) =>
-        existing.filePath === filePath &&
+  const normalizeSymbol = (sym?: string) => (sym ? sym.replace(/\(\)$/, "").trim() : "");
+  const hasExplicitOrSeen = (
+    filePath: string,
+    start: number,
+    end: number,
+    ...candidateSymbols: Array<string | undefined>
+  ) =>
+    results.some((existing) => {
+      if (existing.filePath !== filePath) {
+        return false;
+      }
+      if (
         rangesOverlap(
           existing.highlightStart ?? existing.startLine,
           existing.highlightEnd ?? existing.endLine,
           start,
           end,
-        ),
-    );
+        )
+      ) {
+        return true;
+      }
+      const existingSym = normalizeSymbol(existing.symbol);
+      if (!existingSym) {
+        return false;
+      }
+      return candidateSymbols.some((cand) => {
+        const cleanCand = normalizeSymbol(cand);
+        return cleanCand !== "" && cleanCand === existingSym;
+      });
+    });
 
   // Match path:line, path:start-end, and trailing comma ranges like spawn.rs:55-58, 77.
   const pathRangeRe =
@@ -439,7 +1347,7 @@ export function extractInlineCodeRefs(
     }
 
     for (const [s, e] of ranges) {
-      if (hasExplicitOrSeenRange(file.path, s, e)) {
+      if (hasExplicitOrSeen(file.path, s, e)) {
         continue;
       }
       const sliced = sliceLinesWithWindow(lines, s, e, SINGLE_LINE_CONTEXT);
@@ -487,7 +1395,7 @@ export function extractInlineCodeRefs(
       if (symLine <= 0) {
         continue;
       }
-      if (hasExplicitOrSeenRange(file.path, symLine, symLine)) {
+      if (hasExplicitOrSeen(file.path, symLine, symLine, symbol)) {
         continue;
       }
       const viewStart = Math.max(1, symLine - 1);
@@ -501,6 +1409,38 @@ export function extractInlineCodeRefs(
         snippet: lines.slice(viewStart - 1, viewEnd).join("\n"),
         highlightStart: symLine,
         highlightEnd: symLine,
+        inReview: true,
+      });
+    }
+  }
+
+  if (options?.symbolIndex && options.symbolIndex.size > 0) {
+    let crossFileCount = 0;
+    for (const token of collectCandidateCodeTokens(prose)) {
+      if (crossFileCount >= MAX_AUTO_CROSS_FILE_REFS) {
+        break;
+      }
+      const decl = pickCrossFileDeclaration(
+        token,
+        options.symbolIndex,
+        options.currentFilePath,
+      );
+      if (!decl || !decl.snippet) {
+        continue;
+      }
+      if (hasExplicitOrSeen(decl.filePath, decl.line, decl.endLine, decl.qualified, decl.symbol)) {
+        continue;
+      }
+      crossFileCount += 1;
+      pushRef({
+        key: `xsym-${decl.filePath}-${decl.line}-${decl.symbol}`,
+        filePath: decl.filePath,
+        symbol: decl.qualified ?? decl.symbol,
+        startLine: decl.line,
+        endLine: decl.endLine,
+        snippet: decl.snippet,
+        highlightStart: decl.line,
+        highlightEnd: decl.line,
         inReview: true,
       });
     }

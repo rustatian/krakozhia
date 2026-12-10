@@ -78,6 +78,7 @@ export interface ReviewWhyNote {
   order_index: number;
   category?: string;
   body_md: string;
+  references?: ReviewCodeReference[];
   created_at: string;
 }
 

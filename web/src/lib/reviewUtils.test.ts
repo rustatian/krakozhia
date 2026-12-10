@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  buildCrossFileSymbolIndex,
   buildWalkthroughItems,
   countCommentsByFile,
   extractInlineCodeRefs,
@@ -7,6 +8,7 @@ import {
   mapSideToPierre,
   orderReviewFiles,
   pairInterRevisionFiles,
+  splitAutoCodeTokens,
 } from "./reviewUtils";
 import type { ReviewCommentThread, ReviewFile, ReviewWhyNote } from "../types";
 
@@ -355,5 +357,223 @@ describe("extractInlineCodeRefs", () => {
       symbol: "CliRunner",
       inReview: true,
     });
+  });
+
+  it("resolves cross-file symbols automatically while skipping same-file, ambiguous, and header declarations", () => {
+    const crossFiles: ReviewFile[] = [
+      makeFile({
+        path: "crates/sapi/src/spawn.rs",
+        after_content: [
+          "pub fn spawn_php_thread(config: PhpThreadConfig) {",
+          "    let _ = fatal_error_recorded();",
+          "}",
+          "pub fn shared_helper() {}",
+        ].join("\n"),
+      }),
+      makeFile({
+        path: "crates/sapi/src/runtime.rs",
+        after_content: [
+          "pub struct PhpThreadConfig {",
+          "    pub name: String,",
+          "}",
+          "pub fn fatal_error_recorded() -> bool {",
+          "    false",
+          "}",
+          "pub fn shared_helper() {}",
+        ].join("\n"),
+      }),
+      makeFile({
+        path: "crates/sapi/module.h",
+        after_content: "bool rapira_take_had_fatal(void);\n",
+      }),
+      makeFile({
+        path: "crates/sapi/module.c",
+        after_content: [
+          "bool rapira_take_had_fatal(void) {",
+          "    bool v = rapira_had_fatal;",
+          "    rapira_had_fatal = false;",
+          "    return v;",
+          "}",
+        ].join("\n"),
+      }),
+      makeFile({
+        path: "internal/server/server.go",
+        after_content: "func (s *Server) ShutdownNow() {\n    close(s.done)\n}\n",
+      }),
+    ];
+
+    const symbolIndex = buildCrossFileSymbolIndex(crossFiles);
+    const refs = extractInlineCodeRefs(
+      "Calls fatal_error_recorded(), rapira_take_had_fatal(), and `Server.ShutdownNow()` inside spawn_php_thread() while ignoring shared_helper() and Engine::drop().",
+      crossFiles,
+      [
+        {
+          file_path: "crates/config/src/pool.rs",
+          symbol: "PoolSettings",
+          start_line: 10,
+          end_line: 12,
+          snippet: "pub struct PoolSettings {}",
+        },
+      ],
+      {
+        currentFilePath: "crates/sapi/src/spawn.rs",
+        symbolIndex,
+      },
+    );
+
+    expect(refs.map((r) => [r.symbol, r.filePath, r.startLine, r.inReview])).toEqual([
+      ["PoolSettings", "crates/config/src/pool.rs", 10, false],
+      ["fatal_error_recorded", "crates/sapi/src/runtime.rs", 4, true],
+      ["rapira_take_had_fatal", "crates/sapi/module.c", 1, true],
+      ["Server.ShutdownNow", "internal/server/server.go", 1, true],
+    ]);
+  });
+
+  it("handles URLs, regex braces, Rust generic trait impls, and single-line Go/TS declarations without over-capturing", () => {
+    const files: ReviewFile[] = [
+      makeFile({
+        path: "internal/cfg/cfg.go",
+        after_content: [
+          "func Ping() string { return \"https://example.com\" }",
+          "const MaxRetries = 5",
+          "type ReviewID string",
+          "const (",
+          "    FlagA = 1",
+          "    FlagB = 2",
+          ")",
+          "type EngineSettings struct {",
+          "    Workers int",
+          "}",
+          "func (s *EngineSettings) ShutdownNow() {}",
+        ].join("\n"),
+      }),
+      makeFile({
+        path: "web/src/lib/constants.ts",
+        after_content: [
+          "const BRACE_RE = /{foo}/g;",
+          "export const MAX_ITEMS: number = 12",
+          "export type ItemID = string",
+          "export function nextHelper() {",
+          "  return 1;",
+          "}",
+        ].join("\n"),
+      }),
+      makeFile({
+        path: "crates/core/src/wrapper.rs",
+        after_content: [
+          "impl<'a, T: Send> MyTrait<'a, T> for Wrapper<T> {",
+          "    fn execute(&self) {}",
+          "}",
+          "impl Other {",
+          "    fn execute(&self) {}",
+          "}",
+        ].join("\n"),
+      }),
+      makeFile({
+        path: "crates/core/header_only.h",
+        after_content: "int header_only_fn(int a);\n",
+      }),
+    ];
+
+    const symbolIndex = buildCrossFileSymbolIndex(files);
+    expect(symbolIndex.get("MaxRetries")?.[0]).toMatchObject({
+      line: 2,
+      endLine: 2,
+      snippet: "const MaxRetries = 5",
+    });
+    expect(symbolIndex.get("ReviewID")?.[0]).toMatchObject({
+      line: 3,
+      endLine: 3,
+      snippet: "type ReviewID string",
+    });
+    expect(symbolIndex.get("FlagA")).toBeUndefined();
+    expect(symbolIndex.get("EngineSettings")?.[0]).toMatchObject({
+      line: 8,
+      endLine: 10,
+    });
+    expect(symbolIndex.get("MAX_ITEMS")?.[0]).toMatchObject({
+      line: 2,
+      endLine: 2,
+      snippet: "export const MAX_ITEMS: number = 12",
+    });
+    expect(symbolIndex.get("ItemID")?.[0]).toMatchObject({
+      line: 3,
+      endLine: 3,
+      snippet: "export type ItemID = string",
+    });
+    expect(symbolIndex.get("Wrapper::execute")?.[0]).toMatchObject({
+      line: 2,
+      filePath: "crates/core/src/wrapper.rs",
+    });
+
+    // General comment (no currentFilePath), qualified disambiguation, header-only fallback,
+    // and explicit ref with start_line=0 deduplicating auto-detected cross-file symbol.
+    const refs = extractInlineCodeRefs(
+      "Uses EngineSettings, `EngineSettings.ShutdownNow()`, execute(), Wrapper::execute(), MAX_ITEMS, header_only_fn(), and ambiguous execute().",
+      files,
+      [
+        {
+          file_path: "internal/cfg/cfg.go",
+          symbol: "EngineSettings",
+          start_line: 0,
+          end_line: 0,
+          snippet: "type EngineSettings struct { Workers int }",
+        },
+      ],
+      { symbolIndex },
+    );
+
+    expect(refs.map((r) => [r.symbol, r.filePath, r.startLine])).toEqual([
+      ["EngineSettings", "internal/cfg/cfg.go", 0],
+      ["EngineSettings.ShutdownNow", "internal/cfg/cfg.go", 11],
+      ["Wrapper::execute", "crates/core/src/wrapper.rs", 2],
+      ["MAX_ITEMS", "web/src/lib/constants.ts", 2],
+      ["header_only_fn", "crates/core/header_only.h", 1],
+    ]);
+  });
+});
+
+describe("splitAutoCodeTokens", () => {
+  it("highlights methods, constants, scoped symbols, and camelCase types while keeping prose and URLs plain", () => {
+    const segs = splitAutoCodeTokens(
+      "Calls fatal_error_recorded() and rapira_take_had_fatal() with DEFAULT_STACK_SIZE, CycleAction::Continue, and PhpThreadConfig before checking https://example.com/my_path/FooBar.",
+    );
+    const codeTokens = segs.filter((s) => s.code).map((s) => s.text);
+    expect(codeTokens).toEqual([
+      "fatal_error_recorded()",
+      "rapira_take_had_fatal()",
+      "DEFAULT_STACK_SIZE",
+      "CycleAction::Continue",
+      "PhpThreadConfig",
+    ]);
+    expect(segs.some((s) => !s.code && s.text.includes("https://example.com/my_path/FooBar"))).toBe(true);
+  });
+
+  it("does not break file names containing underscores or camelCase mid-token", () => {
+    const segs = splitAutoCodeTokens("Edit ReviewWorkspace.tsx, go.mod, index.php, and my_mod.rs before spawn.rs:5.");
+    expect(segs.filter((s) => s.code)).toEqual([]);
+  });
+
+  it("keeps abbreviations like e.g. plain and strips trailing periods from field access", () => {
+    const segs = splitAutoCodeTokens("Updates config.name. For plugins, e.g., Temporal, pass expected_threads: 2.");
+    expect(segs.filter((s) => s.code).map((s) => s.text)).toEqual([
+      "config.name",
+      "expected_threads",
+    ]);
+  });
+
+  it("scans long unbroken strings and padded C lines without regex backtracking delays", () => {
+    const t0 = performance.now();
+    const longSegs = splitAutoCodeTokens(`A${"a".repeat(20000)}!`);
+    const longIndex = buildCrossFileSymbolIndex([
+      makeFile({
+        path: "crates/sapi/module.c",
+        after_content: `int ${" ".repeat(20000)}();\n`,
+      }),
+    ]);
+    const elapsedMs = performance.now() - t0;
+    expect(longSegs.filter((s) => s.code)).toEqual([]);
+    expect(longIndex.size).toBe(0);
+    expect(elapsedMs).toBeLessThan(200);
   });
 });
