@@ -35,6 +35,48 @@ export interface ReviewTestEntry {
   summary?: string;
 }
 
+export type ReviewDiagramTone = "neutral" | "blue" | "green" | "amber" | "red" | "purple";
+
+export type ReviewDiagramRole =
+  | "default"
+  | "entry"
+  | "guard"
+  | "io"
+  | "warn"
+  | "error"
+  | "shutdown";
+
+export interface ReviewDiagramGroup {
+  id: string;
+  title: string;
+  tone?: ReviewDiagramTone;
+}
+
+export interface ReviewDiagramNode {
+  id: string;
+  group?: string;
+  label: string;
+  detail?: string;
+  role?: ReviewDiagramRole;
+  references?: ReviewCodeReference[];
+}
+
+export interface ReviewDiagramEdge {
+  from: string;
+  to: string;
+  label?: string;
+  style?: "solid" | "dashed";
+}
+
+export interface ReviewDiagram {
+  title?: string;
+  subtitle?: string;
+  direction?: "lr" | "tb";
+  groups?: ReviewDiagramGroup[];
+  nodes: ReviewDiagramNode[];
+  edges?: ReviewDiagramEdge[];
+}
+
 export interface ReviewRevision {
   review_id: string;
   revision: number;
@@ -42,6 +84,7 @@ export interface ReviewRevision {
   summary_md: string;
   tests: ReviewTestEntry[];
   reading_order: string[];
+  diagram?: ReviewDiagram;
   diagram_mermaid?: string;
   status: "draft" | "ready";
   source_agent?: string;

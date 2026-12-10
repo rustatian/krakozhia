@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -394,13 +395,203 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 		}
 	})
 
-	// Save valid WHY note with attached code reference and promote revision to ready.
+	badDiagramCases := []struct {
+		name    string
+		diagram *store.ReviewDiagram
+	}{
+		{
+			name:    "empty_nodes",
+			diagram: &store.ReviewDiagram{Nodes: []store.ReviewDiagramNode{}},
+		},
+		{
+			name: "duplicate_group_id",
+			diagram: &store.ReviewDiagram{
+				Groups: []store.ReviewDiagramGroup{
+					{ID: "cli", Title: "CLI"},
+					{ID: "cli", Title: "CLI 2"},
+				},
+				Nodes: []store.ReviewDiagramNode{{ID: "a", Label: "A"}},
+			},
+		},
+		{
+			name: "duplicate_node_id",
+			diagram: &store.ReviewDiagram{
+				Nodes: []store.ReviewDiagramNode{
+					{ID: "a", Label: "A"},
+					{ID: "a", Label: "B"},
+				},
+			},
+		},
+		{
+			name: "unknown_group",
+			diagram: &store.ReviewDiagram{
+				Nodes: []store.ReviewDiagramNode{{ID: "a", Group: "missing", Label: "A"}},
+			},
+		},
+		{
+			name: "unknown_edge_source",
+			diagram: &store.ReviewDiagram{
+				Nodes: []store.ReviewDiagramNode{{ID: "a", Label: "A"}},
+				Edges: []store.ReviewDiagramEdge{{From: "missing", To: "a"}},
+			},
+		},
+		{
+			name: "unknown_edge_target",
+			diagram: &store.ReviewDiagram{
+				Nodes: []store.ReviewDiagramNode{{ID: "a", Label: "A"}},
+				Edges: []store.ReviewDiagramEdge{{From: "a", To: "missing"}},
+			},
+		},
+		{
+			name: "too_many_groups",
+			diagram: &store.ReviewDiagram{
+				Groups: func() []store.ReviewDiagramGroup {
+					groups := make([]store.ReviewDiagramGroup, 17)
+					for i := range groups {
+						groups[i] = store.ReviewDiagramGroup{ID: fmt.Sprintf("g%d", i), Title: "Group"}
+					}
+					return groups
+				}(),
+				Nodes: []store.ReviewDiagramNode{{ID: "a", Label: "A"}},
+			},
+		},
+		{
+			name: "too_many_nodes",
+			diagram: &store.ReviewDiagram{
+				Nodes: func() []store.ReviewDiagramNode {
+					nodes := make([]store.ReviewDiagramNode, 65)
+					for i := range nodes {
+						nodes[i] = store.ReviewDiagramNode{ID: fmt.Sprintf("n%d", i), Label: "Node"}
+					}
+					return nodes
+				}(),
+			},
+		},
+		{
+			name: "too_many_edges",
+			diagram: &store.ReviewDiagram{
+				Nodes: []store.ReviewDiagramNode{
+					{ID: "a", Label: "A"},
+					{ID: "b", Label: "B"},
+				},
+				Edges: func() []store.ReviewDiagramEdge {
+					edges := make([]store.ReviewDiagramEdge, 129)
+					for i := range edges {
+						edges[i] = store.ReviewDiagramEdge{From: "a", To: "b"}
+					}
+					return edges
+				}(),
+			},
+		},
+		{
+			name: "invalid_direction",
+			diagram: &store.ReviewDiagram{
+				Direction: "diagonal",
+				Nodes:     []store.ReviewDiagramNode{{ID: "a", Label: "A"}},
+			},
+		},
+		{
+			name: "invalid_tone",
+			diagram: &store.ReviewDiagram{
+				Groups: []store.ReviewDiagramGroup{{ID: "g", Title: "G", Tone: "neon"}},
+				Nodes:  []store.ReviewDiagramNode{{ID: "a", Group: "g", Label: "A"}},
+			},
+		},
+		{
+			name: "invalid_role",
+			diagram: &store.ReviewDiagram{
+				Nodes: []store.ReviewDiagramNode{{ID: "a", Label: "A", Role: "boss"}},
+			},
+		},
+		{
+			name: "invalid_edge_style",
+			diagram: &store.ReviewDiagram{
+				Nodes: []store.ReviewDiagramNode{
+					{ID: "a", Label: "A"},
+					{ID: "b", Label: "B"},
+				},
+				Edges: []store.ReviewDiagramEdge{{From: "a", To: "b", Style: "dotted"}},
+			},
+		},
+		{
+			name: "nul_byte",
+			diagram: &store.ReviewDiagram{
+				Nodes: []store.ReviewDiagramNode{{ID: "a", Label: "A\x00B"}},
+			},
+		},
+		{
+			name: "bad_node_ref",
+			diagram: &store.ReviewDiagram{
+				Nodes: []store.ReviewDiagramNode{
+					{
+						ID:         "a",
+						Label:      "A",
+						References: []store.ReviewCodeReference{{FilePath: "../escape.go", Snippet: "package p"}},
+					},
+				},
+			},
+		},
+	}
+	for _, tc := range badDiagramCases {
+		t.Run("diagram_"+tc.name, func(t *testing.T) {
+			_, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+				ReviewID: created.ID,
+				Diagram:  tc.diagram,
+			})
+			if !errors.Is(err, store.ErrInvalidInput) {
+				t.Fatalf("expected ErrInvalidInput for %s, got %v", tc.name, err)
+			}
+		})
+	}
+	t.Run("diagram_secret", func(t *testing.T) {
+		_, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+			ReviewID: created.ID,
+			Diagram: &store.ReviewDiagram{
+				Nodes: []store.ReviewDiagramNode{
+					{ID: "a", Label: "tok := \"" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\""},
+				},
+			},
+		})
+		if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+			t.Fatalf("expected FindingsError for diagram_secret, got %v", err)
+		}
+	})
+
+	// Save valid WHY note with attached code reference + structured diagram and promote revision to ready.
 	saved, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
 		ReviewID:     created.ID,
 		SummaryMD:    "Added helper function.",
 		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Scope: "unit", Passed: true, Summary: "ok"}},
 		ReadingOrder: []string{"main.go", "ref.go"},
 		SourceAgent:  "antigravity",
+		Diagram: &store.ReviewDiagram{
+			Title:     "Request flow",
+			Direction: "lr",
+			Groups: []store.ReviewDiagramGroup{
+				{ID: "runtime", Title: "Runtime", Tone: "blue"},
+			},
+			Nodes: []store.ReviewDiagramNode{
+				{
+					ID:     "start",
+					Group:  "runtime",
+					Label:  "helper()",
+					Detail: "returns 42",
+					Role:   "entry",
+					References: []store.ReviewCodeReference{
+						{FilePath: "config/pool.go", Symbol: "PoolConfig", StartLine: 4, EndLine: 6, Snippet: "type PoolConfig struct{}"},
+					},
+				},
+				{
+					ID:    "done",
+					Group: "runtime",
+					Label: "exit()",
+					Role:  "shutdown",
+				},
+			},
+			Edges: []store.ReviewDiagramEdge{
+				{From: "start", To: "done", Label: "ok", Style: "solid"},
+			},
+		},
 		WhyNotes: []store.ReviewWhyNoteInput{
 			{
 				FilePath:  "main.go",
@@ -433,6 +624,9 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	}
 	if len(rev1Detail.WhyNotes) != 1 || len(rev1Detail.WhyNotes[0].References) != 1 || rev1Detail.WhyNotes[0].References[0].Symbol != "rapira_take_had_fatal" {
 		t.Fatalf("expected WHY note references on GetReview(rev 1), got %+v", rev1Detail.WhyNotes)
+	}
+	if rev1Detail.Revision.Diagram == nil || len(rev1Detail.Revision.Diagram.Nodes) != 2 || len(rev1Detail.Revision.Diagram.Nodes[0].References) != 1 || rev1Detail.Revision.Diagram.Nodes[0].References[0].Symbol != "PoolConfig" {
+		t.Fatalf("expected structured diagram with node reference on GetReview(rev 1), got %+v", rev1Detail.Revision.Diagram)
 	}
 
 	// Add human comment and verify snippet auto-extraction and nearby WHY context.
@@ -650,6 +844,9 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	}
 	if detail.Revision.Revision != 2 || detail.Review.Status != store.ReviewStatusApproved || len(detail.Revisions) != 2 || !detail.Files[0].Viewed || len(detail.Comments) != 1 || len(detail.Comments[0].Replies) != 1 {
 		t.Fatalf("unexpected GetReview detail: %+v", detail)
+	}
+	if detail.Revision.Diagram != nil {
+		t.Fatalf("expected rev2 without diagram to leave Revision.Diagram nil, got %+v", detail.Revision.Diagram)
 	}
 	if len(detail.WhyNotes) != 1 || len(detail.WhyNotes[0].References) != 0 {
 		t.Fatalf("expected replaced rev2 WHY note without references, got %+v", detail.WhyNotes)

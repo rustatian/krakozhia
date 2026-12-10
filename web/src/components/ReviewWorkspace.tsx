@@ -41,7 +41,7 @@ import { CommentComposer } from "./CommentComposer";
 import { CommentThreadCard } from "./CommentThreadCard";
 import { FileReviewSection, type DraftSelection } from "./FileReviewSection";
 import { MarkdownText } from "./MarkdownText";
-import { MermaidDiagram } from "./MermaidDiagram";
+import { ReviewDiagram } from "./ReviewDiagram";
 
 interface ReviewWorkspaceProps {
   reviewID: string;
@@ -1042,9 +1042,16 @@ export function ReviewWorkspace({
                   </div>
                 ) : null}
 
-                {rev.diagram_mermaid ? (
+                {(rev.diagram && rev.diagram.nodes.length > 0) || rev.diagram_mermaid?.trim() ? (
                   <div className="diagram-wrap">
-                    <MermaidDiagram source={rev.diagram_mermaid} theme={theme} />
+                    <ReviewDiagram
+                      key={`${reviewID}-${rev.revision}`}
+                      diagram={rev.diagram}
+                      mermaidFallback={rev.diagram_mermaid}
+                      allFiles={detail.files}
+                      symbolIndex={symbolIndex}
+                      onJumpToFile={jumpToFile}
+                    />
                   </div>
                 ) : null}
 

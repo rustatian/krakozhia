@@ -48,6 +48,9 @@ const (
 
 	maxCommentReferences     = 12
 	maxReferenceSnippetBytes = 8 << 10
+	maxDiagramGroups         = 16
+	maxDiagramNodes          = 64
+	maxDiagramEdges          = 128
 	reviewWhyNoteColumns     = `id, review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md, references_json, created_at`
 	reviewCommentColumns     = `id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, references_json, created_at, updated_at`
 )
@@ -93,6 +96,41 @@ type ReviewTestEntry struct {
 	Summary string `json:"summary,omitempty"`
 }
 
+// ReviewDiagramGroup represents one swimlane container inside a structured review diagram.
+type ReviewDiagramGroup struct {
+	ID    string `json:"id" jsonschema:"Unique group identifier within the diagram"`
+	Title string `json:"title" jsonschema:"Display title of the diagram lane"`
+	Tone  string `json:"tone,omitempty" jsonschema:"Optional lane tone: neutral (default), blue, green, amber, red, or purple"`
+}
+
+// ReviewDiagramNode represents one step card inside a structured review diagram.
+type ReviewDiagramNode struct {
+	ID         string                `json:"id" jsonschema:"Unique node identifier within the diagram"`
+	Group      string                `json:"group,omitempty" jsonschema:"Optional group id placing this node inside a swimlane"`
+	Label      string                `json:"label" jsonschema:"Primary node label (method, type, or short action; symbol tokens style as inline code and resolve cross-file previews)"`
+	Detail     string                `json:"detail,omitempty" jsonschema:"Optional secondary explanation or signature line"`
+	Role       string                `json:"role,omitempty" jsonschema:"Optional semantic badge role: default, entry, guard, io, warn, error, or shutdown"`
+	References []ReviewCodeReference `json:"references,omitempty" jsonschema:"Optional code excerpts for symbols declared outside the review diff"`
+}
+
+// ReviewDiagramEdge represents one directed connection between two diagram nodes.
+type ReviewDiagramEdge struct {
+	From  string `json:"from" jsonschema:"Source node id"`
+	To    string `json:"to" jsonschema:"Target node id"`
+	Label string `json:"label,omitempty" jsonschema:"Optional short connector label"`
+	Style string `json:"style,omitempty" jsonschema:"Optional connector style: solid (default) or dashed"`
+}
+
+// ReviewDiagram holds a native structured flow diagram attached to a review revision.
+type ReviewDiagram struct {
+	Title     string               `json:"title,omitempty" jsonschema:"Optional diagram title"`
+	Subtitle  string               `json:"subtitle,omitempty" jsonschema:"Optional one-sentence diagram summary"`
+	Direction string               `json:"direction,omitempty" jsonschema:"Preferred layout direction: lr (default) or tb"`
+	Groups    []ReviewDiagramGroup `json:"groups,omitempty" jsonschema:"Optional swimlane containers grouping related nodes"`
+	Nodes     []ReviewDiagramNode  `json:"nodes" jsonschema:"Ordered step nodes rendered in the diagram (1 to 64 nodes)"`
+	Edges     []ReviewDiagramEdge  `json:"edges,omitempty" jsonschema:"Optional directed connections between nodes"`
+}
+
 // ReviewRevision holds summary, tests, reading order, and diagram metadata for one revision.
 type ReviewRevision struct {
 	ReviewID       string            `json:"review_id"`
@@ -101,6 +139,7 @@ type ReviewRevision struct {
 	SummaryMD      string            `json:"summary_md"`
 	Tests          []ReviewTestEntry `json:"tests"`
 	ReadingOrder   []string          `json:"reading_order"`
+	Diagram        *ReviewDiagram    `json:"diagram,omitempty"`
 	DiagramMermaid string            `json:"diagram_mermaid,omitempty"`
 	Status         string            `json:"status"`
 	SourceAgent    string            `json:"source_agent,omitempty"`
@@ -262,6 +301,7 @@ type SaveReviewNotesInput struct {
 	SummaryMD      string               `json:"summary_md"`
 	Tests          []ReviewTestEntry    `json:"tests"`
 	ReadingOrder   []string             `json:"reading_order"`
+	Diagram        *ReviewDiagram       `json:"diagram,omitempty"`
 	DiagramMermaid string               `json:"diagram_mermaid,omitempty"`
 	SourceAgent    string               `json:"source_agent,omitempty"`
 	WhyNotes       []ReviewWhyNoteInput `json:"why_notes"`
@@ -628,6 +668,18 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 	if err := checkReviewNotesSecrets(in); err != nil {
 		return SaveReviewNotesResult{}, err
 	}
+	normalizedDiagram, err := normalizeReviewDiagram(in.Diagram)
+	if err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+	var diagramJSON any
+	if normalizedDiagram != nil {
+		rawDiagram, err := json.Marshal(normalizedDiagram)
+		if err != nil {
+			return SaveReviewNotesResult{}, err
+		}
+		diagramJSON = string(rawDiagram)
+	}
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -725,11 +777,12 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 		    tests_json = $4,
 		    reading_order = $5,
 		    diagram_mermaid = $6,
-		    source_agent = CASE WHEN $7 <> '' THEN $7 ELSE source_agent END,
-		    status = $8
+		    diagram_json = $7::jsonb,
+		    source_agent = CASE WHEN $8 <> '' THEN $8 ELSE source_agent END,
+		    status = $9
 		WHERE review_id = $1 AND revision = $2`,
 		reviewID, targetRev, strings.TrimSpace(in.SummaryMD), testsJSON, orderJSON,
-		strings.TrimSpace(in.DiagramMermaid), strings.TrimSpace(in.SourceAgent), RevisionStatusReady); err != nil {
+		strings.TrimSpace(in.DiagramMermaid), diagramJSON, strings.TrimSpace(in.SourceAgent), RevisionStatusReady); err != nil {
 		return SaveReviewNotesResult{}, err
 	}
 
@@ -1422,13 +1475,13 @@ func (s *Store) listReviewRevisionsInfo(ctx context.Context, reviewID string) ([
 
 func (s *Store) getReviewRevision(ctx context.Context, reviewID string, revision int) (ReviewRevision, error) {
 	var rev ReviewRevision
-	var testsRaw, orderRaw []byte
+	var testsRaw, orderRaw, diagramRaw []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT review_id, revision, head_sha, summary_md, tests_json, reading_order, diagram_mermaid, status, source_agent, created_at
+		SELECT review_id, revision, head_sha, summary_md, tests_json, reading_order, diagram_mermaid, diagram_json, status, source_agent, created_at
 		FROM review_revisions
 		WHERE review_id = $1 AND revision = $2`, reviewID, revision).Scan(
 		&rev.ReviewID, &rev.Revision, &rev.HeadSHA, &rev.SummaryMD,
-		&testsRaw, &orderRaw, &rev.DiagramMermaid, &rev.Status, &rev.SourceAgent, &rev.CreatedAt)
+		&testsRaw, &orderRaw, &rev.DiagramMermaid, &diagramRaw, &rev.Status, &rev.SourceAgent, &rev.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ReviewRevision{}, ErrNotFound
 	}
@@ -1444,6 +1497,13 @@ func (s *Store) getReviewRevision(ctx context.Context, reviewID string, revision
 		if err := json.Unmarshal(orderRaw, &rev.ReadingOrder); err != nil {
 			return ReviewRevision{}, err
 		}
+	}
+	if len(diagramRaw) > 0 && string(diagramRaw) != "null" {
+		var diagram ReviewDiagram
+		if err := json.Unmarshal(diagramRaw, &diagram); err != nil {
+			return ReviewRevision{}, fmt.Errorf("decode review diagram: %w", err)
+		}
+		rev.Diagram = &diagram
 	}
 	if rev.Tests == nil {
 		rev.Tests = []ReviewTestEntry{}
@@ -1761,4 +1821,176 @@ func validateCommentStatus(status string) (string, error) {
 	default:
 		return "", fmt.Errorf("%w: invalid comment status %q", ErrInvalidInput, status)
 	}
+}
+
+func cleanDiagramText(fieldLabel, raw string, required bool) (string, error) {
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("%w: binary NUL byte in %s", ErrInvalidInput, fieldLabel)
+	}
+	clean := strings.TrimSpace(raw)
+	if required && clean == "" {
+		return "", fmt.Errorf("%w: %s is required", ErrInvalidInput, fieldLabel)
+	}
+	if err := scanLabeledSecrets(fieldLabel, clean); err != nil {
+		return "", err
+	}
+	return clean, nil
+}
+
+func validateDiagramEnum(fieldLabel, raw string, allowed []string) (string, error) {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if clean == "" {
+		return "", nil
+	}
+	if slices.Contains(allowed, clean) {
+		return clean, nil
+	}
+	return "", fmt.Errorf("%w: invalid %s %q", ErrInvalidInput, fieldLabel, raw)
+}
+
+func normalizeReviewDiagram(d *ReviewDiagram) (*ReviewDiagram, error) {
+	if d == nil {
+		return nil, nil
+	}
+	if len(d.Nodes) == 0 {
+		return nil, fmt.Errorf("%w: diagram requires at least one node", ErrInvalidInput)
+	}
+	if len(d.Groups) > maxDiagramGroups {
+		return nil, fmt.Errorf("%w: diagram allows at most %d groups", ErrInvalidInput, maxDiagramGroups)
+	}
+	if len(d.Nodes) > maxDiagramNodes {
+		return nil, fmt.Errorf("%w: diagram allows at most %d nodes", ErrInvalidInput, maxDiagramNodes)
+	}
+	if len(d.Edges) > maxDiagramEdges {
+		return nil, fmt.Errorf("%w: diagram allows at most %d edges", ErrInvalidInput, maxDiagramEdges)
+	}
+
+	title, err := cleanDiagramText("diagram.title", d.Title, false)
+	if err != nil {
+		return nil, err
+	}
+	subtitle, err := cleanDiagramText("diagram.subtitle", d.Subtitle, false)
+	if err != nil {
+		return nil, err
+	}
+	direction, err := validateDiagramEnum("diagram.direction", d.Direction, []string{"lr", "tb"})
+	if err != nil {
+		return nil, err
+	}
+
+	groupIDs := make(map[string]struct{}, len(d.Groups))
+	groups := make([]ReviewDiagramGroup, 0, len(d.Groups))
+	for i, g := range d.Groups {
+		id, err := cleanDiagramText(fmt.Sprintf("diagram.groups[%d].id", i), g.ID, true)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := groupIDs[id]; dup {
+			return nil, fmt.Errorf("%w: duplicate diagram group id %q", ErrInvalidInput, id)
+		}
+		groupIDs[id] = struct{}{}
+
+		gTitle, err := cleanDiagramText(fmt.Sprintf("diagram.groups[%d].title", i), g.Title, true)
+		if err != nil {
+			return nil, err
+		}
+		tone, err := validateDiagramEnum(fmt.Sprintf("diagram.groups[%d].tone", i), g.Tone, []string{"neutral", "blue", "green", "amber", "red", "purple"})
+		if err != nil {
+			return nil, err
+		}
+		groups = append(groups, ReviewDiagramGroup{
+			ID:    id,
+			Title: gTitle,
+			Tone:  tone,
+		})
+	}
+
+	nodeIDs := make(map[string]struct{}, len(d.Nodes))
+	nodes := make([]ReviewDiagramNode, 0, len(d.Nodes))
+	for i, n := range d.Nodes {
+		id, err := cleanDiagramText(fmt.Sprintf("diagram.nodes[%d].id", i), n.ID, true)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := nodeIDs[id]; dup {
+			return nil, fmt.Errorf("%w: duplicate diagram node id %q", ErrInvalidInput, id)
+		}
+		nodeIDs[id] = struct{}{}
+
+		groupID, err := cleanDiagramText(fmt.Sprintf("diagram.nodes[%d].group", i), n.Group, false)
+		if err != nil {
+			return nil, err
+		}
+		if groupID != "" {
+			if _, ok := groupIDs[groupID]; !ok {
+				return nil, fmt.Errorf("%w: diagram node %q references unknown group %q", ErrInvalidInput, id, groupID)
+			}
+		}
+
+		label, err := cleanDiagramText(fmt.Sprintf("diagram.nodes[%d].label", i), n.Label, true)
+		if err != nil {
+			return nil, err
+		}
+		detail, err := cleanDiagramText(fmt.Sprintf("diagram.nodes[%d].detail", i), n.Detail, false)
+		if err != nil {
+			return nil, err
+		}
+		role, err := validateDiagramEnum(fmt.Sprintf("diagram.nodes[%d].role", i), n.Role, []string{"default", "entry", "guard", "io", "warn", "error", "shutdown"})
+		if err != nil {
+			return nil, err
+		}
+		refs, err := normalizeReviewCodeReferences(n.References)
+		if err != nil {
+			return nil, err
+		}
+		nodes = append(nodes, ReviewDiagramNode{
+			ID:         id,
+			Group:      groupID,
+			Label:      label,
+			Detail:     detail,
+			Role:       role,
+			References: refs,
+		})
+	}
+
+	edges := make([]ReviewDiagramEdge, 0, len(d.Edges))
+	for i, e := range d.Edges {
+		from, err := cleanDiagramText(fmt.Sprintf("diagram.edges[%d].from", i), e.From, true)
+		if err != nil {
+			return nil, err
+		}
+		to, err := cleanDiagramText(fmt.Sprintf("diagram.edges[%d].to", i), e.To, true)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := nodeIDs[from]; !ok {
+			return nil, fmt.Errorf("%w: diagram edge references unknown source node %q", ErrInvalidInput, from)
+		}
+		if _, ok := nodeIDs[to]; !ok {
+			return nil, fmt.Errorf("%w: diagram edge references unknown target node %q", ErrInvalidInput, to)
+		}
+		eLabel, err := cleanDiagramText(fmt.Sprintf("diagram.edges[%d].label", i), e.Label, false)
+		if err != nil {
+			return nil, err
+		}
+		style, err := validateDiagramEnum(fmt.Sprintf("diagram.edges[%d].style", i), e.Style, []string{"solid", "dashed"})
+		if err != nil {
+			return nil, err
+		}
+		edges = append(edges, ReviewDiagramEdge{
+			From:  from,
+			To:    to,
+			Label: eLabel,
+			Style: style,
+		})
+	}
+
+	return &ReviewDiagram{
+		Title:     title,
+		Subtitle:  subtitle,
+		Direction: direction,
+		Groups:    groups,
+		Nodes:     nodes,
+		Edges:     edges,
+	}, nil
 }

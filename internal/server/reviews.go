@@ -68,6 +68,7 @@ type SaveReviewNotesRequest struct {
 	SummaryMD      string                     `json:"summary_md"`
 	Tests          []store.ReviewTestEntry    `json:"tests"`
 	ReadingOrder   []string                   `json:"reading_order"`
+	Diagram        *store.ReviewDiagram       `json:"diagram,omitempty"`
 	DiagramMermaid string                     `json:"diagram_mermaid,omitempty"`
 	SourceAgent    string                     `json:"source_agent,omitempty"`
 	WhyNotes       []store.ReviewWhyNoteInput `json:"why_notes"`
@@ -484,6 +485,7 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesReques
 		SummaryMD:      req.SummaryMD,
 		Tests:          req.Tests,
 		ReadingOrder:   req.ReadingOrder,
+		Diagram:        req.Diagram,
 		DiagramMermaid: req.DiagramMermaid,
 		SourceAgent:    req.SourceAgent,
 		WhyNotes:       req.WhyNotes,

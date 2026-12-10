@@ -1065,23 +1065,391 @@ button:disabled {
 
 .diagram-wrap {
   border: 1px solid var(--border);
-  border-radius: 8px;
+  border-radius: 10px;
   background-color: var(--bg-inset);
   padding: 12px;
-  overflow-x: auto;
+  overflow: hidden;
 }
 
-.mermaid-stage svg {
-  display: block;
-  max-width: 100%;
-  height: auto;
-  margin: 0 auto;
+.diagram-root {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
 }
 
-.mermaid-error {
-  color: var(--amber);
+.diagram-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.diagram-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.diagram-subtitle {
   font-size: 12.5px;
-  margin-bottom: 8px;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
+
+.diagram-stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.diagram-lane {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background-color: var(--bg-elevated);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.diagram-lane--blue {
+  border-color: rgba(94, 161, 255, 0.35);
+  background-color: rgba(94, 161, 255, 0.04);
+}
+
+.diagram-lane--green {
+  border-color: rgba(63, 185, 80, 0.35);
+  background-color: rgba(63, 185, 80, 0.04);
+}
+
+.diagram-lane--amber {
+  border-color: rgba(210, 153, 34, 0.35);
+  background-color: rgba(210, 153, 34, 0.04);
+}
+
+.diagram-lane--red {
+  border-color: rgba(248, 81, 73, 0.35);
+  background-color: rgba(248, 81, 73, 0.04);
+}
+
+.diagram-lane--purple {
+  border-color: rgba(167, 139, 250, 0.35);
+  background-color: rgba(167, 139, 250, 0.04);
+}
+
+.diagram-lane-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.diagram-lane-title {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background-color: var(--bg-surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.diagram-lane-canvas {
+  position: relative;
+  overflow-x: auto;
+  padding: 28px 6px 10px;
+}
+
+.diagram-edges-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 1;
+  overflow: visible;
+}
+
+.diagram-edge-path {
+  fill: none;
+  stroke: var(--border-strong);
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  transition: stroke 0.14s ease, opacity 0.14s ease;
+}
+
+.diagram-edge-path--active {
+  stroke: var(--accent);
+  stroke-width: 2.1;
+}
+
+.diagram-edge-head {
+  fill: var(--border-strong);
+}
+
+.diagram-edge-head--active {
+  fill: var(--accent);
+}
+
+.diagram-edge-label-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.diagram-edge-label {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 1px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background-color: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-family: var(--font-sans);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.diagram-edge-label--active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.diagram-tracks {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.diagram-chain {
+  display: grid;
+  column-gap: 44px;
+  row-gap: 38px;
+  align-items: stretch;
+}
+
+.diagram-chain--cols-1 {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.diagram-chain--cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.diagram-chain--cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.diagram-chain--cols-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.diagram-dag--lr {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(210px, 1fr);
+  column-gap: 80px;
+  align-items: stretch;
+}
+
+.diagram-dag--lr .diagram-dag-layer {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 24px;
+}
+
+.diagram-dag--tb {
+  display: flex;
+  flex-direction: column;
+  gap: 40px;
+}
+
+.diagram-dag--tb .diagram-dag-layer {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 16px 28px;
+}
+
+.diagram-dag--tb .diagram-node {
+  flex: 1 1 220px;
+  max-width: 340px;
+}
+
+.diagram-node {
+  position: relative;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border-strong);
+  border-radius: 7px;
+  background-color: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  transition: border-color 0.14s ease, background-color 0.14s ease;
+}
+
+.diagram-node:hover,
+.diagram-node--active {
+  border-color: var(--accent);
+  border-left-color: var(--accent);
+}
+
+.diagram-node--entry {
+  border-left-color: var(--green);
+}
+
+.diagram-node--guard {
+  border-left-color: var(--amber);
+}
+
+.diagram-node--io {
+  border-left-color: var(--purple);
+}
+
+.diagram-node--warn {
+  border-left-color: var(--amber);
+}
+
+.diagram-node--error,
+.diagram-node--shutdown {
+  border-left-color: var(--red);
+}
+
+.diagram-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.diagram-role-badge {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background-color: var(--bg-surface-hover);
+  color: var(--text-muted);
+}
+
+.diagram-role-badge--entry {
+  background-color: var(--green-bg);
+  color: var(--green);
+}
+
+.diagram-role-badge--guard,
+.diagram-role-badge--warn {
+  background-color: var(--amber-bg);
+  color: var(--amber);
+}
+
+.diagram-role-badge--io {
+  background-color: var(--purple-bg);
+  color: var(--purple);
+}
+
+.diagram-role-badge--error,
+.diagram-role-badge--shutdown {
+  background-color: var(--red-bg);
+  color: var(--red);
+}
+
+.diagram-node-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--text);
+  overflow-wrap: break-word;
+}
+
+.diagram-node .inline-code {
+  font-size: 11.5px;
+  padding: 0 4px;
+  overflow-wrap: break-word;
+}
+
+.diagram-node-detail {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-muted);
+  white-space: pre-line;
+  overflow-wrap: break-word;
+}
+
+.diagram-handoffs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.diagram-handoff-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px dashed var(--border-strong);
+  background-color: var(--bg-inset);
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, color 0.12s ease;
+}
+
+.diagram-handoff-chip:hover {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+.diagram-handoff-chip svg {
+  flex-shrink: 0;
+  color: var(--accent);
+}
+
+.diagram-handoff-edge {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.diagram-handoff-target {
+  font-family: var(--font-mono);
+  font-stretch: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diagram-node-refs {
+  margin-top: auto;
+  padding-top: 4px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.diagram-drawer-slot {
+  position: relative;
+  z-index: 3;
+  margin-top: 2px;
+}
+
+.diagram-raw-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
 }
 
 .general-threads {
@@ -1544,6 +1912,34 @@ button:disabled {
   color: var(--text);
 }
 
+.code-ref-chip--compact {
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  overflow: hidden;
+  padding: 2px 6px;
+  font-size: 11px;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.code-ref-chip--compact svg {
+  flex-shrink: 0;
+}
+
+.code-ref-chip--compact .code-ref-path,
+.code-ref-chip--compact .code-ref-symbol {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.code-ref-chip--compact .code-ref-lines {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .code-ref-path,
 .code-ref-lines,
 .code-ref-drawer-path,
@@ -1842,6 +2238,21 @@ button:disabled {
 
   .topbar-review-title {
     max-width: 180px;
+  }
+}
+
+@media (max-width: 1120px) {
+  .diagram-chain--cols-3,
+  .diagram-chain--cols-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .diagram-chain--cols-2,
+  .diagram-chain--cols-3,
+  .diagram-chain--cols-4 {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
