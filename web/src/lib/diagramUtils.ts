@@ -810,6 +810,115 @@ export function layoutDiagramTracks(
   return tracks;
 }
 
+export function computeTrackColumnGap(
+  edges: ReviewDiagramEdge[],
+  colCount: number,
+  baseGap: number,
+): string | undefined {
+  if (colCount <= 1) {
+    return undefined;
+  }
+  let maxLabelLen = 0;
+  for (const edge of edges) {
+    const trimmed = edge.label?.trim();
+    if (trimmed && trimmed.length > maxLabelLen) {
+      maxLabelLen = trimmed.length;
+    }
+  }
+  if (maxLabelLen === 0) {
+    return undefined;
+  }
+  const maxPx = colCount === 2 ? 196 : 156;
+  const maxPct = colCount === 2 ? 28 : 17;
+  const desiredPx = Math.min(maxPx, Math.max(baseGap, Math.ceil(maxLabelLen * 6.5) + 40));
+  if (desiredPx <= baseGap) {
+    return undefined;
+  }
+  const minLabeledPx = Math.min(desiredPx, colCount === 2 ? 140 : 112);
+  return `clamp(${minLabeledPx}px, ${maxPct}%, ${desiredPx}px)`;
+}
+
+export function resolveEdgeLabelOverlaps<
+  T extends { midX: number; midY: number; label?: string },
+>(paths: T[], canvasHeight: number): T[] {
+  const labeledIndices: number[] = [];
+  for (let i = 0; i < paths.length; i += 1) {
+    if (paths[i].label?.trim()) {
+      labeledIndices.push(i);
+    }
+  }
+  if (labeledIndices.length < 2) {
+    return paths;
+  }
+
+  const out = paths.map((p) => ({ ...p }));
+  labeledIndices.sort((ia, ib) => out[ia].midY - out[ib].midY);
+
+  const minY = 12;
+  const maxY = Math.max(minY, canvasHeight - 12);
+  const minSep = 26;
+
+  for (let pass = 0; pass < 4; pass += 1) {
+    let moved = false;
+    for (let k = 0; k < labeledIndices.length; k += 1) {
+      const ia = labeledIndices[k];
+      for (let m = k + 1; m < labeledIndices.length; m += 1) {
+        const ib = labeledIndices[m];
+        const a = out[ia];
+        const b = out[ib];
+        if (Math.abs(a.midX - b.midX) >= 72) {
+          continue;
+        }
+        const dy = b.midY - a.midY;
+        if (dy < minSep) {
+          const shift = (minSep - dy) / 2;
+          a.midY = Math.max(minY, Math.min(maxY, a.midY - shift));
+          b.midY = Math.max(minY, Math.min(maxY, b.midY + shift));
+          if (a.midY === minY && b.midY - a.midY < minSep) {
+            b.midY = Math.min(maxY, a.midY + minSep);
+          } else if (b.midY === maxY && b.midY - a.midY < minSep) {
+            a.midY = Math.max(minY, b.midY - minSep);
+          }
+          moved = true;
+        }
+      }
+    }
+    if (!moved) {
+      break;
+    }
+  }
+
+  return out;
+}
+
+export interface DiagramBoxRect {
+  left: number;
+  right: number;
+  top: number;
+  bottom: number;
+}
+
+export function hasIntermediateNodeBetween(
+  fromId: string,
+  toId: string,
+  a: DiagramBoxRect,
+  b: DiagramBoxRect,
+  nodeRects: ReadonlyMap<string, DiagramBoxRect>,
+): boolean {
+  const minY = Math.min(a.top, b.top);
+  const maxY = Math.max(a.bottom, b.bottom);
+  for (const [id, rect] of nodeRects) {
+    if (id === fromId || id === toId) {
+      continue;
+    }
+    const cx = (rect.left + rect.right) / 2;
+    if (cx > a.right && cx < b.left && rect.bottom > minY && rect.top < maxY) {
+      return true;
+    }
+  }
+  return false;
+}
+
 const MAX_INFERRED_DETAIL_CHARS = 220;
 
 function isBoilerplateComment(text: string): boolean {

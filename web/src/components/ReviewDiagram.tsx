@@ -14,9 +14,12 @@ import {
   type SymbolDeclaration,
 } from "../lib/reviewUtils";
 import {
+  computeTrackColumnGap,
+  hasIntermediateNodeBetween,
   inferDiagramNodeDetail,
   layoutDiagramTracks,
   parseMermaidFlowchart,
+  resolveEdgeLabelOverlaps,
 } from "../lib/diagramUtils";
 import type {
   ReviewDiagram,
@@ -47,6 +50,7 @@ interface ComputedEdgePath {
   d: string;
   midX: number;
   midY: number;
+  maxWidth?: number;
   label?: string;
   dashed: boolean;
 }
@@ -102,6 +106,7 @@ function computeEdgeGeometry(
   b: RelativeRect,
   edge: ReviewDiagramEdge,
   index: number,
+  laneNodeRects: ReadonlyMap<string, RelativeRect>,
 ): ComputedEdgePath {
   const cxA = a.left + a.width / 2;
   const cyA = a.top + a.height / 2;
@@ -111,10 +116,14 @@ function computeEdgeGeometry(
   let d = "";
   let midX = (cxA + cxB) / 2;
   let midY = (cyA + cyB) / 2;
+  let maxWidth: number | undefined;
 
   if (b.left >= a.right - 2 && !(b.top > a.bottom - 2 && cxB < a.left - 8)) {
     const dx = b.left - a.right;
-    if (dx > 130 && Math.abs(cyA - cyB) < Math.max(a.height, b.height) * 0.65) {
+    if (
+      hasIntermediateNodeBetween(edge.from, edge.to, a, b, laneNodeRects) &&
+      Math.abs(cyA - cyB) < Math.max(a.height, b.height) * 0.65
+    ) {
       // Skip-layer LR forward edge: arc gently above intermediate boxes cleanly inside top padding.
       const x1 = cxA;
       const y1 = a.top;
@@ -124,6 +133,7 @@ function computeEdgeGeometry(
       d = `M ${x1} ${y1} C ${x1} ${arcY}, ${x2} ${arcY}, ${x2} ${y2}`;
       midX = (x1 + x2) / 2;
       midY = (y1 + arcY * 3) / 4;
+      maxWidth = Math.max(120, Math.floor(Math.abs(x2 - x1) - 16));
     } else {
       // Horizontal neighbor or LR DAG column fan-out/fan-in.
       const x1 = a.right;
@@ -132,6 +142,7 @@ function computeEdgeGeometry(
       const y2 = cyB;
       midX = (x1 + x2) / 2;
       midY = (y1 + y2) / 2;
+      maxWidth = Math.max(40, Math.floor(dx - 18));
       if (Math.abs(y1 - y2) <= 2) {
         d = `M ${x1} ${y1} L ${x2} ${y2}`;
       } else {
@@ -150,6 +161,7 @@ function computeEdgeGeometry(
     d = `M ${x1} ${y1} V ${corridorY - r} Q ${x1} ${corridorY} ${x1 - r} ${corridorY} H ${x2 + r} Q ${x2} ${corridorY} ${x2} ${corridorY + r} V ${y2}`;
     midX = (x1 + x2) / 2;
     midY = corridorY;
+    maxWidth = Math.max(120, Math.floor(Math.min(a.width, b.width) - 16));
   } else if (b.top >= a.bottom - 2) {
     // Downward step (TB direction, stacked mobile cards, or lower DAG layer).
     const x1 = cxA;
@@ -158,6 +170,7 @@ function computeEdgeGeometry(
     const y2 = b.top;
     midX = (x1 + x2) / 2;
     midY = (y1 + y2) / 2;
+    maxWidth = Math.max(120, Math.floor(Math.min(a.width, b.width) - 16));
     if (Math.abs(x1 - x2) <= 2) {
       d = `M ${x1} ${y1} L ${x2} ${y2}`;
     } else {
@@ -174,6 +187,7 @@ function computeEdgeGeometry(
     d = `M ${x1} ${y1} C ${arcX} ${y1}, ${arcX} ${y2}, ${x2} ${y2}`;
     midX = (Math.max(x1, x2) + arcX * 3) / 4;
     midY = (y1 + y2) / 2;
+    maxWidth = 180;
   } else if (b.right <= a.left + 2) {
     // LR back-edge (cycle returning left): arc cleanly above both boxes inside top padding.
     const x1 = cxA;
@@ -184,6 +198,7 @@ function computeEdgeGeometry(
     d = `M ${x1} ${y1} C ${x1} ${arcY}, ${x2} ${arcY}, ${x2} ${y2}`;
     midX = (x1 + x2) / 2;
     midY = (y1 + arcY * 3) / 4;
+    maxWidth = Math.max(120, Math.floor(Math.abs(x2 - x1) - 16));
   } else {
     // Remaining upward diagonal edge.
     const x1 = cxA;
@@ -194,6 +209,7 @@ function computeEdgeGeometry(
     d = `M ${x1} ${y1} C ${x1} ${y1 - dy}, ${x2} ${y2 + dy}, ${x2} ${y2}`;
     midX = (x1 + x2) / 2;
     midY = (y1 + y2) / 2;
+    maxWidth = 180;
   }
 
   return {
@@ -203,6 +219,7 @@ function computeEdgeGeometry(
     d,
     midX,
     midY,
+    maxWidth,
     label: edge.label,
     dashed: edge.style === "dashed",
   };
@@ -294,7 +311,7 @@ function DiagramSvgLayer({
             return (
               <span
                 key={`lbl-${edge.key}`}
-                style={{ left: edge.midX, top: edge.midY }}
+                style={{ left: edge.midX, top: edge.midY, maxWidth: edge.maxWidth }}
                 className={
                   active ? "diagram-edge-label diagram-edge-label--active" : "diagram-edge-label"
                 }
@@ -463,6 +480,7 @@ export function ReviewDiagram({
   }, [effectiveDiagram]);
 
   const laneRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const tracksRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const nodeElRefs = useRef<Map<string, HTMLDivElement>>(new Map());
 
   const [edgeLayout, setEdgeLayout] = useState<
@@ -494,26 +512,46 @@ export function ReviewDiagram({
       const cRect = container.getBoundingClientRect();
       const sLeft = container.scrollLeft;
       const sTop = container.scrollTop;
-      const paths: ComputedEdgePath[] = [];
+      const laneNodeRects = new Map<string, RelativeRect>();
+      for (const track of lane.tracks) {
+        const trackNodes = track.kind === "chain" ? track.nodes : track.layers.flat();
+        for (const n of trackNodes) {
+          const el = nodeElRefs.current.get(n.id);
+          if (el) {
+            laneNodeRects.set(n.id, measureRelativeRect(el, cRect, sLeft, sTop));
+          }
+        }
+      }
+      const rawPaths: ComputedEdgePath[] = [];
       lane.edges.forEach((edge, idx) => {
-        const fromEl = nodeElRefs.current.get(edge.from);
-        const toEl = nodeElRefs.current.get(edge.to);
-        if (!fromEl || !toEl) {
+        const aRect = laneNodeRects.get(edge.from);
+        const bRect = laneNodeRects.get(edge.to);
+        if (!aRect || !bRect) {
           return;
         }
-        paths.push(
-          computeEdgeGeometry(
-            measureRelativeRect(fromEl, cRect, sLeft, sTop),
-            measureRelativeRect(toEl, cRect, sLeft, sTop),
-            edge,
-            idx,
-          ),
-        );
+        rawPaths.push(computeEdgeGeometry(aRect, bRect, edge, idx, laneNodeRects));
       });
+      // Measure in-flow .diagram-tracks so absolute SVG overlays do not pin scrollWidth across resizes.
+      const tracksEl = tracksRefs.current.get(lane.key);
+      const cs = getComputedStyle(container);
+      const padRight = Number.parseFloat(cs.paddingRight) || 0;
+      const padBottom = Number.parseFloat(cs.paddingBottom) || 0;
+      const width = tracksEl
+        ? Math.max(
+            container.clientWidth,
+            Math.ceil(tracksEl.offsetLeft + tracksEl.scrollWidth + padRight),
+          )
+        : container.clientWidth;
+      const height = tracksEl
+        ? Math.max(
+            container.clientHeight,
+            Math.ceil(tracksEl.offsetTop + tracksEl.scrollHeight + padBottom),
+          )
+        : container.clientHeight;
       nextLanes[lane.key] = {
-        width: container.scrollWidth,
-        height: container.scrollHeight,
-        paths,
+        width,
+        height,
+        paths: resolveEdgeLabelOverlaps(rawPaths, height),
       };
     }
 
@@ -529,6 +567,9 @@ export function ReviewDiagram({
       measureEdges();
     });
     for (const el of laneRefs.current.values()) {
+      observer.observe(el);
+    }
+    for (const el of tracksRefs.current.values()) {
       observer.observe(el);
     }
     for (const el of nodeElRefs.current.values()) {
@@ -712,24 +753,51 @@ export function ReviewDiagram({
                   />
                 ) : null}
 
-                <div className="diagram-tracks">
+                <div
+                  ref={(el) => {
+                    if (el) {
+                      tracksRefs.current.set(lane.key, el);
+                    } else {
+                      tracksRefs.current.delete(lane.key);
+                    }
+                  }}
+                  className="diagram-tracks"
+                >
                   {lane.tracks.map((track, tIdx) => {
                     if (track.kind === "chain") {
                       const cols =
                         direction === "tb" ? 1 : Math.min(3, Math.max(1, track.nodes.length));
+                      const colGap =
+                        direction === "lr"
+                          ? computeTrackColumnGap(track.edges, cols, 44)
+                          : undefined;
+                      const hasLabeledEdge = track.edges.some((e) => Boolean(e.label?.trim()));
+                      const chainStyle =
+                        colGap || hasLabeledEdge
+                          ? {
+                              ...(colGap ? { columnGap: colGap } : {}),
+                              ...(hasLabeledEdge ? { rowGap: "46px" } : {}),
+                            }
+                          : undefined;
                       return (
                         <div
                           key={`${lane.key}-t-${tIdx}`}
                           className={`diagram-chain diagram-chain--cols-${cols}`}
+                          style={chainStyle}
                         >
                           {track.nodes.map((node) => renderNodeCard(node, lane.key))}
                         </div>
                       );
                     }
+                    const colGap =
+                      direction === "lr"
+                        ? computeTrackColumnGap(track.edges, track.layers.length, 80)
+                        : undefined;
                     return (
                       <div
                         key={`${lane.key}-t-${tIdx}`}
                         className={`diagram-dag diagram-dag--${direction}`}
+                        style={colGap ? { columnGap: colGap } : undefined}
                       >
                         {track.layers.map((layerNodes, lIdx) => (
                           <div key={`${lane.key}-l-${lIdx}`} className="diagram-dag-layer">

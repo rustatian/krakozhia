@@ -6,6 +6,7 @@ import {
   extractInlineCodeRefs,
   mapPierreSideToStore,
   mapSideToPierre,
+  normalizeCodeReferenceSnippet,
   orderReviewFiles,
   pairInterRevisionFiles,
   splitAutoCodeTokens,
@@ -575,5 +576,145 @@ describe("splitAutoCodeTokens", () => {
     expect(longSegs.filter((s) => s.code)).toEqual([]);
     expect(longIndex.size).toBe(0);
     expect(elapsedMs).toBeLessThan(200);
+  });
+});
+
+describe("normalizeCodeReferenceSnippet", () => {
+  it.each<{
+    name: string;
+    input: string;
+    expected: string;
+  }>([
+    {
+      name: "unescapes double-escaped multi-line Go snippet with comment apostrophe and double quotes",
+      input:
+        '\\t\\t// might be nil if the user didn\'t set the metrics\\n\\t\\tif p.temporal.tallyCloser != nil {\\n\\t\\t\\tif err := p.temporal.tallyCloser.Close(); err != nil {\\n\\t\\t\\t\\tp.log.Error("failed to close tally metrics", "error", err)\\n\\t\\t\\t}\\n\\t\\t}',
+      expected: [
+        "\t\t// might be nil if the user didn't set the metrics",
+        "\t\tif p.temporal.tallyCloser != nil {",
+        "\t\t\tif err := p.temporal.tallyCloser.Close(); err != nil {",
+        '\t\t\t\tp.log.Error("failed to close tally metrics", "error", err)',
+        "\t\t\t}",
+        "\t\t}",
+      ].join("\n"),
+    },
+    {
+      name: "preserves string and char escapes inside double-escaped snippet",
+      input: '\\tfmt.Printf("hi\\n")\\n\\tif ch == \'\\n\' { return }',
+      expected: '\tfmt.Printf("hi\\n")\n\tif ch == \'\\n\' { return }',
+    },
+    {
+      name: "unescapes double-escaped Windows CRLF sequences",
+      input: "line1\\r\\n\\tline2\\r\\n",
+      expected: "line1\n\tline2",
+    },
+    {
+      name: "unescapes single-line snippet with leading escaped tab",
+      input: "\\treturn err",
+      expected: "\treturn err",
+    },
+    {
+      name: "keeps legitimate single-line string escapes unchanged",
+      input: 'fmt.Printf("hello\\tworld\\n")',
+      expected: 'fmt.Printf("hello\\tworld\\n")',
+    },
+    {
+      name: "keeps already multi-line snippet unchanged",
+      input: '\tif ok {\n\t\tfmt.Printf("hi\\n")\n\t}',
+      expected: '\tif ok {\n\t\tfmt.Printf("hi\\n")\n\t}',
+    },
+  ])("$name", ({ input, expected }) => {
+    expect(normalizeCodeReferenceSnippet(input)).toBe(expected);
+  });
+
+  it("normalizes double-escaped explicit references in extractInlineCodeRefs", () => {
+    const refs = extractInlineCodeRefs("See `Plugin.Stop`", [], [
+      {
+        file_path: "plugin.go",
+        symbol: "Plugin.Stop",
+        start_line: 327,
+        end_line: 332,
+        snippet: '\\t\\tif ok {\\n\\t\\t\\tclose(ch)\\n\\t\\t}',
+      },
+    ]);
+    expect(refs).toHaveLength(1);
+    expect(refs[0].snippet).toBe("\t\tif ok {\n\t\t\tclose(ch)\n\t\t}");
+  });
+});
+
+describe("extractInlineCodeRefs dotted symbol matching", () => {
+  const goAndRustFiles: ReviewFile[] = [
+    makeFile({
+      path: "statsd_reporter.go",
+      after_content: [
+        "package rrtemporal",
+        "func report(statter Statter) {",
+        '    statter.Gauge("k", 1, 1.0)',
+        "}",
+      ].join("\n"),
+    }),
+    makeFile({
+      path: "metrics.go",
+      after_content: [
+        "package rrtemporal",
+        "type tallyMetricsHandler struct{}",
+        "func (h tallyMetricsHandler) Gauge(name string) {}",
+        "func initMetrics() {}",
+        "type Server struct{}",
+        "func (s *Server) ShutdownNow() {}",
+      ].join("\n"),
+    }),
+    makeFile({
+      path: "crates/core/src/wrapper.rs",
+      after_content: [
+        "impl Wrapper {",
+        "    pub fn execute(&self) {}",
+        "}",
+      ].join("\n"),
+    }),
+    makeFile({
+      path: "crates/core/src/caller.rs",
+      after_content: "pub fn run() {}",
+    }),
+  ];
+
+  const symbolIndex = buildCrossFileSymbolIndex(goAndRustFiles);
+
+  it.each<{
+    name: string;
+    body: string;
+    currentFilePath: string;
+    expectedSymbols: Array<string | undefined>;
+  }>([
+    {
+      name: "does not link statter.Gauge to unrelated tallyMetricsHandler.Gauge",
+      body: "Calls `statter.Gauge` directly.",
+      currentFilePath: "statsd_reporter.go",
+      expectedSymbols: [],
+    },
+    {
+      name: "does not link other::execute to Wrapper::execute",
+      body: "Calls `other::execute` here.",
+      currentFilePath: "crates/core/src/caller.rs",
+      expectedSymbols: [],
+    },
+    {
+      name: "links pkg.initMetrics to top-level unqualified initMetrics declaration",
+      body: "Delegates to `pkg.initMetrics`.",
+      currentFilePath: "statsd_reporter.go",
+      expectedSymbols: ["initMetrics"],
+    },
+    {
+      name: "links lowercase server.ShutdownNow to matching receiver type Server.ShutdownNow",
+      body: "Calls `server.ShutdownNow` on exit.",
+      currentFilePath: "statsd_reporter.go",
+      expectedSymbols: ["Server.ShutdownNow"],
+    },
+  ])("$name", ({ body, currentFilePath, expectedSymbols }) => {
+    const refs = extractInlineCodeRefs(body, goAndRustFiles, undefined, {
+      currentFilePath,
+      symbolIndex,
+    });
+    expect(refs.map((r) => r.symbol)).toEqual(expectedSymbols);
   });
 });
