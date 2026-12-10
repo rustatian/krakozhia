@@ -222,7 +222,23 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 			Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
 			ReadingOrder: []string{"api.go"},
 			WhyNotes: []store.ReviewWhyNoteInput{
-				{FilePath: "api.go", Side: store.SideAfter, StartLine: 3, EndLine: 3, Category: "api", BodyMD: "Expose Ping helper."},
+				{
+					FilePath:  "api.go",
+					Side:      store.SideAfter,
+					StartLine: 3,
+					EndLine:   3,
+					Category:  "api",
+					BodyMD:    "Expose Ping helper matching EngineSettings.",
+					References: []store.ReviewCodeReference{
+						{
+							FilePath:  "config/engine.go",
+							Symbol:    "EngineSettings",
+							StartLine: 10,
+							EndLine:   12,
+							Snippet:   "type EngineSettings struct {\n\tTimeoutSeconds int\n}",
+						},
+					},
+				},
 			},
 		},
 	})
@@ -371,8 +387,27 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 	if err := json.Unmarshal(rawGet, &getOut); err != nil {
 		t.Fatalf("decode MCP get_review: %v", err)
 	}
-	if getOut.URL != wantURL || len(getOut.Files) != 1 || len(getOut.Files[0].Hunks) != 1 {
+	if getOut.URL != wantURL || len(getOut.Files) != 1 || len(getOut.Files[0].Hunks) != 1 || len(getOut.WhyNotes) != 1 || len(getOut.WhyNotes[0].References) != 1 || getOut.WhyNotes[0].References[0].Symbol != "EngineSettings" {
 		t.Fatalf("unexpected MCP get_review output: %+v", getOut)
+	}
+	browserReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+created.ReviewID, nil)
+	if err != nil {
+		t.Fatalf("NewRequestWithContext browser review detail: %v", err)
+	}
+	browserResp, err := http.DefaultClient.Do(browserReq)
+	if err != nil {
+		t.Fatalf("GET browser review detail failed: %v", err)
+	}
+	defer func() { _ = browserResp.Body.Close() }()
+	if browserResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET browser review detail status = %d", browserResp.StatusCode)
+	}
+	var browserDetail server.ReviewDetailResponse
+	if err := json.NewDecoder(browserResp.Body).Decode(&browserDetail); err != nil {
+		t.Fatalf("decode browser review detail: %v", err)
+	}
+	if len(browserDetail.WhyNotes) != 1 || len(browserDetail.WhyNotes[0].References) != 1 || browserDetail.WhyNotes[0].References[0].FilePath != "config/engine.go" {
+		t.Fatalf("expected persisted WHY reference in browser detail, got %+v", browserDetail.WhyNotes)
 	}
 }
 

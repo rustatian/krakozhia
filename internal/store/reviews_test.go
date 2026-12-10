@@ -324,18 +324,77 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 		t.Fatalf("unexpected manifest: %+v", created.Files)
 	}
 
-	// Out-of-bounds WHY line range must be rejected.
-	_, err = s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
-		ReviewID: created.ID,
-		WhyNotes: []store.ReviewWhyNoteInput{
-			{FilePath: "main.go", Side: store.SideAfter, StartLine: 99, EndLine: 100, BodyMD: "bad range"},
+	// Out-of-bounds WHY line range and invalid WHY references must be rejected.
+	badWhyRefCases := []struct {
+		name string
+		note store.ReviewWhyNoteInput
+	}{
+		{
+			name: "out_of_bounds_line_range",
+			note: store.ReviewWhyNoteInput{FilePath: "main.go", Side: store.SideAfter, StartLine: 99, EndLine: 100, BodyMD: "bad range"},
 		},
-	})
-	if !errors.Is(err, store.ErrInvalidInput) {
-		t.Fatalf("expected ErrInvalidInput for out-of-bounds note, got %v", err)
+		{
+			name: "why_ref_empty_snippet",
+			note: store.ReviewWhyNoteInput{
+				FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, BodyMD: "Extract helper.",
+				References: []store.ReviewCodeReference{{FilePath: "other.go", Snippet: "   "}},
+			},
+		},
+		{
+			name: "why_ref_bad_path",
+			note: store.ReviewWhyNoteInput{
+				FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, BodyMD: "Extract helper.",
+				References: []store.ReviewCodeReference{{FilePath: "../escape.go", Snippet: "package p"}},
+			},
+		},
+		{
+			name: "why_ref_nul_byte",
+			note: store.ReviewWhyNoteInput{
+				FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, BodyMD: "Extract helper.",
+				References: []store.ReviewCodeReference{{FilePath: "other.go", Snippet: "func x()\x00{}"}},
+			},
+		},
+		{
+			name: "why_ref_too_many",
+			note: store.ReviewWhyNoteInput{
+				FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, BodyMD: "Extract helper.",
+				References: func() []store.ReviewCodeReference {
+					refs := make([]store.ReviewCodeReference, 13)
+					for i := range refs {
+						refs[i] = store.ReviewCodeReference{FilePath: "other.go", Snippet: "func x() {}"}
+					}
+					return refs
+				}(),
+			},
+		},
 	}
+	for _, tc := range badWhyRefCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+				ReviewID: created.ID,
+				WhyNotes: []store.ReviewWhyNoteInput{tc.note},
+			})
+			if !errors.Is(err, store.ErrInvalidInput) {
+				t.Fatalf("expected ErrInvalidInput for %s, got %v", tc.name, err)
+			}
+		})
+	}
+	t.Run("why_ref_secret", func(t *testing.T) {
+		_, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+			ReviewID: created.ID,
+			WhyNotes: []store.ReviewWhyNoteInput{
+				{
+					FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, BodyMD: "Extract helper.",
+					References: []store.ReviewCodeReference{{FilePath: "other.go", Snippet: "tok := \"" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\""}},
+				},
+			},
+		})
+		if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+			t.Fatalf("expected FindingsError for why_ref_secret, got %v", err)
+		}
+	})
 
-	// Save valid WHY note covering hunk and promote revision to ready.
+	// Save valid WHY note with attached code reference and promote revision to ready.
 	saved, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
 		ReviewID:     created.ID,
 		SummaryMD:    "Added helper function.",
@@ -343,7 +402,23 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 		ReadingOrder: []string{"main.go", "ref.go"},
 		SourceAgent:  "antigravity",
 		WhyNotes: []store.ReviewWhyNoteInput{
-			{FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, Category: "design", BodyMD: "Extract helper for reuse."},
+			{
+				FilePath:  "main.go",
+				Side:      store.SideAfter,
+				StartLine: 3,
+				EndLine:   5,
+				Category:  "design",
+				BodyMD:    "Extract helper for reuse.",
+				References: []store.ReviewCodeReference{
+					{
+						FilePath:  "crates/sapi/module.c",
+						Symbol:    "rapira_take_had_fatal",
+						StartLine: 1290,
+						EndLine:   1294,
+						Snippet:   "bool rapira_take_had_fatal(void) {\n    bool v = rapira_had_fatal;\n    rapira_had_fatal = false;\n    return v;\n}",
+					},
+				},
+			},
 		},
 	})
 	if err != nil {
@@ -351,6 +426,13 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	}
 	if saved.Status != store.ReviewStatusOpen || saved.Coverage.TotalHunks != 1 || saved.Coverage.CoveredHunks != 1 {
 		t.Fatalf("unexpected SaveReviewNotes result: %+v", saved)
+	}
+	rev1Detail, err := s.GetReview(ctx, created.ID, 1)
+	if err != nil {
+		t.Fatalf("GetReview(rev 1): %v", err)
+	}
+	if len(rev1Detail.WhyNotes) != 1 || len(rev1Detail.WhyNotes[0].References) != 1 || rev1Detail.WhyNotes[0].References[0].Symbol != "rapira_take_had_fatal" {
+		t.Fatalf("expected WHY note references on GetReview(rev 1), got %+v", rev1Detail.WhyNotes)
 	}
 
 	// Add human comment and verify snippet auto-extraction and nearby WHY context.
@@ -374,8 +456,8 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListReviewComments: %v", err)
 	}
-	if len(threads) != 1 || len(threads[0].NearbyWhyNotes) != 1 {
-		t.Fatalf("expected 1 thread with 1 nearby WHY note, got %+v", threads)
+	if len(threads) != 1 || len(threads[0].NearbyWhyNotes) != 1 || len(threads[0].NearbyWhyNotes[0].References) != 1 || threads[0].NearbyWhyNotes[0].References[0].Symbol != "rapira_take_had_fatal" {
+		t.Fatalf("expected 1 thread with 1 nearby WHY note carrying reference, got %+v", threads)
 	}
 
 	// Upload Revision 2 and reply as agent marking parent thread addressed.
@@ -525,10 +607,31 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Scope: "unit", Passed: true}},
 		ReadingOrder: []string{"main.go"},
 		WhyNotes: []store.ReviewWhyNoteInput{
+			{
+				FilePath:  "main.go",
+				Side:      store.SideAfter,
+				StartLine: 3,
+				EndLine:   3,
+				BodyMD:    "Use constant instead of helper.",
+				References: []store.ReviewCodeReference{
+					{FilePath: "ref.go", Symbol: "oldRef", Snippet: "package main"},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev2 initial: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     created.ID,
+		Revision:     2,
+		SummaryMD:    "Simplified helper to const answer.",
+		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Scope: "unit", Passed: true}},
+		ReadingOrder: []string{"main.go"},
+		WhyNotes: []store.ReviewWhyNoteInput{
 			{FilePath: "main.go", Side: store.SideAfter, StartLine: 3, EndLine: 3, BodyMD: "Use constant instead of helper."},
 		},
 	}); err != nil {
-		t.Fatalf("SaveReviewNotes rev2: %v", err)
+		t.Fatalf("SaveReviewNotes rev2 replacement: %v", err)
 	}
 
 	if _, err := s.UpdateReviewCommentStatus(ctx, created.ID, c1.ID, store.CommentStatusResolved); err != nil {
@@ -547,6 +650,9 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	}
 	if detail.Revision.Revision != 2 || detail.Review.Status != store.ReviewStatusApproved || len(detail.Revisions) != 2 || !detail.Files[0].Viewed || len(detail.Comments) != 1 || len(detail.Comments[0].Replies) != 1 {
 		t.Fatalf("unexpected GetReview detail: %+v", detail)
+	}
+	if len(detail.WhyNotes) != 1 || len(detail.WhyNotes[0].References) != 0 {
+		t.Fatalf("expected replaced rev2 WHY note without references, got %+v", detail.WhyNotes)
 	}
 	if len(detail.Comments[0].Replies[0].References) != 1 || detail.Comments[0].Replies[0].References[0].Symbol != "PoolSettings" {
 		t.Fatalf("expected persisted reference on GetReview reply, got %+v", detail.Comments[0].Replies[0].References)

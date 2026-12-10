@@ -48,6 +48,7 @@ const (
 
 	maxCommentReferences     = 12
 	maxReferenceSnippetBytes = 8 << 10
+	reviewWhyNoteColumns     = `id, review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md, references_json, created_at`
 	reviewCommentColumns     = `id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, references_json, created_at, updated_at`
 )
 
@@ -126,17 +127,18 @@ type ReviewFile struct {
 
 // ReviewWhyNote stores one agent rationale annotation anchored to a file or line span.
 type ReviewWhyNote struct {
-	ID         int64     `json:"id"`
-	ReviewID   string    `json:"review_id"`
-	Revision   int       `json:"revision"`
-	FilePath   string    `json:"file_path"`
-	Side       string    `json:"side"`
-	StartLine  int       `json:"start_line"`
-	EndLine    int       `json:"end_line"`
-	OrderIndex int       `json:"order_index"`
-	Category   string    `json:"category,omitempty"`
-	BodyMD     string    `json:"body_md"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID         int64                 `json:"id"`
+	ReviewID   string                `json:"review_id"`
+	Revision   int                   `json:"revision"`
+	FilePath   string                `json:"file_path"`
+	Side       string                `json:"side"`
+	StartLine  int                   `json:"start_line"`
+	EndLine    int                   `json:"end_line"`
+	OrderIndex int                   `json:"order_index"`
+	Category   string                `json:"category,omitempty"`
+	BodyMD     string                `json:"body_md"`
+	References []ReviewCodeReference `json:"references,omitempty"`
+	CreatedAt  time.Time             `json:"created_at"`
 }
 
 // ReviewCodeReference attaches a collapsible code snippet from any repository file to a comment.
@@ -242,13 +244,14 @@ type CreateReviewResult struct {
 
 // ReviewWhyNoteInput specifies one WHY annotation attached to a review revision.
 type ReviewWhyNoteInput struct {
-	FilePath   string `json:"file_path" jsonschema:"Repository-relative path matching an uploaded file"`
-	Side       string `json:"side" jsonschema:"Target side: after (default for added/modified lines), before (pure deletions), or file (whole file)"`
-	StartLine  int    `json:"start_line" jsonschema:"1-based start line for after/before notes; 0 for file notes"`
-	EndLine    int    `json:"end_line" jsonschema:"1-based inclusive end line for after/before notes; 0 for file notes"`
-	OrderIndex int    `json:"order_index,omitzero" jsonschema:"Optional reading order index"`
-	Category   string `json:"category,omitempty" jsonschema:"Optional short category tag (for example safety, perf, api, test)"`
-	BodyMD     string `json:"body_md" jsonschema:"Concise Markdown WHY explanation"`
+	FilePath   string                `json:"file_path" jsonschema:"Repository-relative path matching an uploaded file"`
+	Side       string                `json:"side" jsonschema:"Target side: after (default for added/modified lines), before (pure deletions), or file (whole file)"`
+	StartLine  int                   `json:"start_line" jsonschema:"1-based start line for after/before notes; 0 for file notes"`
+	EndLine    int                   `json:"end_line" jsonschema:"1-based inclusive end line for after/before notes; 0 for file notes"`
+	OrderIndex int                   `json:"order_index,omitzero" jsonschema:"Optional reading order index"`
+	Category   string                `json:"category,omitempty" jsonschema:"Optional short category tag (for example safety, perf, api, test)"`
+	BodyMD     string                `json:"body_md" jsonschema:"Concise Markdown WHY explanation"`
+	References []ReviewCodeReference `json:"references,omitempty" jsonschema:"Optional code excerpts for referenced files or symbols outside the diff so reviewers can expand them inline inside the WHY card"`
 }
 
 // SaveReviewNotesInput attaches structured summary, test verification, reading order, and WHY notes.
@@ -700,16 +703,17 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 
 	savedNotes := make([]ReviewWhyNote, 0, len(validatedNotes))
 	for _, n := range validatedNotes {
-		var saved ReviewWhyNote
-		if err := tx.QueryRow(ctx, `
-			INSERT INTO review_why_notes (review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-			RETURNING id, review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md, created_at`,
-			reviewID, targetRev, n.FilePath, n.Side, n.StartLine, n.EndLine, n.OrderIndex, n.Category, n.BodyMD,
-		).Scan(
-			&saved.ID, &saved.ReviewID, &saved.Revision, &saved.FilePath, &saved.Side,
-			&saved.StartLine, &saved.EndLine, &saved.OrderIndex, &saved.Category, &saved.BodyMD, &saved.CreatedAt,
-		); err != nil {
+		refsJSON, err := marshalReviewCodeReferences(n.References)
+		if err != nil {
+			return SaveReviewNotesResult{}, err
+		}
+		saved, err := scanReviewWhyNote(tx.QueryRow(ctx, `
+			INSERT INTO review_why_notes (review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md, references_json)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+			RETURNING `+reviewWhyNoteColumns,
+			reviewID, targetRev, n.FilePath, n.Side, n.StartLine, n.EndLine, n.OrderIndex, n.Category, n.BodyMD, refsJSON,
+		))
+		if err != nil {
 			return SaveReviewNotesResult{}, err
 		}
 		savedNotes = append(savedNotes, saved)
@@ -852,6 +856,11 @@ func validateWhyNotes(raw []ReviewWhyNoteInput, fileByPath map[string]*ReviewFil
 			return nil, fmt.Errorf("%w: invalid why_note side %q", ErrInvalidInput, n.Side)
 		}
 
+		refs, err := normalizeReviewCodeReferences(n.References)
+		if err != nil {
+			return nil, err
+		}
+
 		orderIdx := n.OrderIndex
 		if !hasExplicitOrder {
 			orderIdx = i
@@ -864,6 +873,7 @@ func validateWhyNotes(raw []ReviewWhyNoteInput, fileByPath map[string]*ReviewFil
 			OrderIndex: orderIdx,
 			Category:   strings.TrimSpace(n.Category),
 			BodyMD:     body,
+			References: refs,
 		})
 	}
 	return out, nil
@@ -1094,12 +1104,9 @@ func (s *Store) AddReviewComment(ctx context.Context, in *AddReviewCommentInput)
 	if err != nil {
 		return ReviewComment{}, err
 	}
-	refsRaw := []byte("[]")
-	if len(refs) > 0 {
-		refsRaw, err = json.Marshal(refs)
-		if err != nil {
-			return ReviewComment{}, err
-		}
+	refsJSON, err := marshalReviewCodeReferences(refs)
+	if err != nil {
+		return ReviewComment{}, err
 	}
 	cleanParentStatus := ""
 	if in.SetParentStatus != "" {
@@ -1117,7 +1124,7 @@ func (s *Store) AddReviewComment(ctx context.Context, in *AddReviewCommentInput)
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	if in.ParentID != nil {
-		return addReviewReplyTx(ctx, tx, reviewID, author, body, cleanParentStatus, refsRaw, *in.ParentID)
+		return addReviewReplyTx(ctx, tx, reviewID, author, body, cleanParentStatus, refsJSON, *in.ParentID)
 	}
 
 	var currentRev int
@@ -1203,7 +1210,7 @@ func (s *Store) AddReviewComment(ctx context.Context, in *AddReviewCommentInput)
 		INSERT INTO review_comments (review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, references_json)
 		VALUES ($1, $2, NULL, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
 		RETURNING `+reviewCommentColumns,
-		reviewID, targetRev, filePath, side, startLine, endLine, snippet, author, body, CommentStatusOpen, string(refsRaw),
+		reviewID, targetRev, filePath, side, startLine, endLine, snippet, author, body, CommentStatusOpen, refsJSON,
 	))
 	if err != nil {
 		return ReviewComment{}, err
@@ -1221,8 +1228,7 @@ func (s *Store) AddReviewComment(ctx context.Context, in *AddReviewCommentInput)
 func addReviewReplyTx(
 	ctx context.Context,
 	tx pgx.Tx,
-	reviewID, author, body, setParentStatus string,
-	refsRaw []byte,
+	reviewID, author, body, setParentStatus, refsJSON string,
 	parentID int64,
 ) (ReviewComment, error) {
 	var parentReviewID, filePath, side string
@@ -1248,7 +1254,7 @@ func addReviewReplyTx(
 		INSERT INTO review_comments (review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, references_json)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, '', $8, $9, $10, $11::jsonb)
 		RETURNING `+reviewCommentColumns,
-		reviewID, rev, parentID, filePath, side, startLine, endLine, author, body, CommentStatusOpen, string(refsRaw),
+		reviewID, rev, parentID, filePath, side, startLine, endLine, author, body, CommentStatusOpen, refsJSON,
 	))
 	if err != nil {
 		return ReviewComment{}, err
@@ -1450,7 +1456,7 @@ func (s *Store) getReviewRevision(ctx context.Context, reviewID string, revision
 
 func (s *Store) listReviewWhyNotes(ctx context.Context, reviewID string, revision int) ([]ReviewWhyNote, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, review_id, revision, file_path, side, start_line, end_line, order_index, category, body_md, created_at
+		SELECT `+reviewWhyNoteColumns+`
 		FROM review_why_notes
 		WHERE review_id = $1 AND ($2 = 0 OR revision = $2)
 		ORDER BY order_index ASC, id ASC`, reviewID, revision)
@@ -1461,16 +1467,31 @@ func (s *Store) listReviewWhyNotes(ctx context.Context, reviewID string, revisio
 
 	out := []ReviewWhyNote{}
 	for rows.Next() {
-		var n ReviewWhyNote
-		if err := rows.Scan(
-			&n.ID, &n.ReviewID, &n.Revision, &n.FilePath, &n.Side,
-			&n.StartLine, &n.EndLine, &n.OrderIndex, &n.Category, &n.BodyMD, &n.CreatedAt,
-		); err != nil {
+		n, err := scanReviewWhyNote(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, n)
 	}
 	return out, rows.Err()
+}
+
+func scanReviewWhyNote(row pgx.Row) (ReviewWhyNote, error) {
+	var n ReviewWhyNote
+	var refsRaw []byte
+	err := row.Scan(
+		&n.ID, &n.ReviewID, &n.Revision, &n.FilePath, &n.Side,
+		&n.StartLine, &n.EndLine, &n.OrderIndex, &n.Category, &n.BodyMD, &refsRaw, &n.CreatedAt,
+	)
+	if err != nil {
+		return n, err
+	}
+	refs, err := decodeReviewCodeReferences(refsRaw)
+	if err != nil {
+		return n, err
+	}
+	n.References = refs
+	return n, nil
 }
 
 func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, revision int, statusFilter string) ([]ReviewCommentThread, error) {
@@ -1616,16 +1637,37 @@ func scanReviewComment(row pgx.Row) (ReviewComment, error) {
 	if err != nil {
 		return c, err
 	}
-	if len(refsRaw) > 0 && string(refsRaw) != "[]" {
-		var refs []ReviewCodeReference
-		if err := json.Unmarshal(refsRaw, &refs); err != nil {
-			return c, fmt.Errorf("decode review comment references: %w", err)
-		}
-		if len(refs) > 0 {
-			c.References = refs
-		}
+	refs, err := decodeReviewCodeReferences(refsRaw)
+	if err != nil {
+		return c, err
 	}
+	c.References = refs
 	return c, nil
+}
+
+func marshalReviewCodeReferences(refs []ReviewCodeReference) (string, error) {
+	if len(refs) == 0 {
+		return "[]", nil
+	}
+	raw, err := json.Marshal(refs)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func decodeReviewCodeReferences(refsRaw []byte) ([]ReviewCodeReference, error) {
+	if len(refsRaw) == 0 || string(refsRaw) == "[]" {
+		return nil, nil
+	}
+	var refs []ReviewCodeReference
+	if err := json.Unmarshal(refsRaw, &refs); err != nil {
+		return nil, fmt.Errorf("decode review references: %w", err)
+	}
+	if len(refs) == 0 {
+		return nil, nil
+	}
+	return refs, nil
 }
 
 func normalizeReviewCodeReferences(refs []ReviewCodeReference) ([]ReviewCodeReference, error) {
@@ -1633,7 +1675,7 @@ func normalizeReviewCodeReferences(refs []ReviewCodeReference) ([]ReviewCodeRefe
 		return nil, nil
 	}
 	if len(refs) > maxCommentReferences {
-		return nil, fmt.Errorf("%w: at most %d references are allowed per comment", ErrInvalidInput, maxCommentReferences)
+		return nil, fmt.Errorf("%w: at most %d references are allowed per entry", ErrInvalidInput, maxCommentReferences)
 	}
 	out := make([]ReviewCodeReference, 0, len(refs))
 	for _, ref := range refs {

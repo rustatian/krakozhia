@@ -23,6 +23,7 @@ import {
   updateReviewStatus,
 } from "../api";
 import {
+  buildCrossFileSymbolIndex,
   buildWalkthroughItems,
   countCommentsByFile,
   orderReviewFiles,
@@ -378,6 +379,11 @@ export function ReviewWorkspace({
     }
     return map;
   }, [detail]);
+
+  const symbolIndex = useMemo(
+    () => buildCrossFileSymbolIndex(detail?.files ?? []),
+    [detail?.files],
+  );
 
   const filteredChanged = useMemo(() => {
     const q = fileQuery.trim().toLowerCase();
@@ -1050,6 +1056,7 @@ export function ReviewWorkspace({
                         thread={thread}
                         currentRevision={rev.revision}
                         allFiles={detail.files}
+                        symbolIndex={symbolIndex}
                         agentReplying={
                           agentStatus === "replying" && replyingCommentID === thread.root.id
                         }
@@ -1130,6 +1137,7 @@ export function ReviewWorkspace({
                     omittedReason={file.omitted_reason}
                     fileRecord={file}
                     allFiles={detail.files}
+                    symbolIndex={symbolIndex}
                     revision={rev.revision}
                     compareMode={false}
                     isUnchangedInCompare={false}

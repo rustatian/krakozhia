@@ -1,4 +1,5 @@
 import { Fragment, type ReactNode } from "react";
+import { splitAutoCodeTokens } from "../lib/reviewUtils";
 
 interface MarkdownTextProps {
   text: string;
@@ -14,6 +15,18 @@ function isSafeURL(raw: string): boolean {
   }
 }
 
+function renderPlainWithAutoCode(text: string, keyPrefix: string): ReactNode[] {
+  return splitAutoCodeTokens(text).map((seg, idx) =>
+    seg.code ? (
+      <code key={`${keyPrefix}-${idx}`} className="inline-code">
+        {seg.text}
+      </code>
+    ) : (
+      <Fragment key={`${keyPrefix}-${idx}`}>{seg.text}</Fragment>
+    ),
+  );
+}
+
 function renderInline(line: string): ReactNode[] {
   const nodes: ReactNode[] = [];
   const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|\[[^\]]+\]\(([^)]+)\))/g;
@@ -23,7 +36,7 @@ function renderInline(line: string): ReactNode[] {
   for (const match of line.matchAll(tokenRe)) {
     const idx = match.index ?? 0;
     if (idx > lastIndex) {
-      nodes.push(<Fragment key={key++}>{line.slice(lastIndex, idx)}</Fragment>);
+      nodes.push(...renderPlainWithAutoCode(line.slice(lastIndex, idx), `p-${key++}`));
     }
     const token = match[0];
     if (token.startsWith("`") && token.endsWith("`")) {
@@ -58,7 +71,7 @@ function renderInline(line: string): ReactNode[] {
   }
 
   if (lastIndex < line.length) {
-    nodes.push(<Fragment key={key++}>{line.slice(lastIndex)}</Fragment>);
+    nodes.push(...renderPlainWithAutoCode(line.slice(lastIndex), `p-${key++}`));
   }
   return nodes;
 }
