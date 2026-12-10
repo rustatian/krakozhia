@@ -71,6 +71,10 @@ func ScanAntigravity(agyDir, homeDir string, opts ScanOptions) ([]Session, error
 		if convID == "" || internalIDs[convID] {
 			continue
 		}
+		wsPath := firstWorkspaceURI(wsRaw)
+		if isEphemeralTempWorkspace(wsPath, homeDir) {
+			continue
+		}
 		updated, ok := parseTimeFlex(modRaw)
 		if !ok {
 			continue
@@ -94,7 +98,6 @@ func ScanAntigravity(agyDir, homeDir string, opts ScanOptions) ([]Session, error
 			continue
 		}
 
-		wsPath := firstWorkspaceURI(wsRaw)
 		project, repoFullName := ResolveWorkspace(wsPath, homeDir)
 		out = append(out, Session{
 			ID:             "antigravity:" + convID,

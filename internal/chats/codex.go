@@ -113,6 +113,9 @@ func parseCodexFile(path string, mtime time.Time, homeDir string, opts ScanOptio
 							return Session{}, false
 						}
 						cwd = cmp.Or(cwd, meta.Cwd)
+						if isEphemeralTempWorkspace(cwd, homeDir) {
+							return Session{}, false
+						}
 					}
 				case "response_item":
 					var item codexResponseItem

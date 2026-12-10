@@ -126,6 +126,35 @@ func cleanWorkspacePath(workspacePath string) string {
 	return ws
 }
 
+var ephemeralTempPrefixes = []string{
+	"/tmp",
+	"/var/tmp",
+	"/private/tmp",
+	"/private/var/tmp",
+	"/var/folders",
+	"/private/var/folders",
+}
+
+func isEphemeralTempWorkspace(workspacePath, homeDir string) bool {
+	ws := cleanWorkspacePath(workspacePath)
+	if ws == "" {
+		return false
+	}
+	clean := filepath.ToSlash(filepath.Clean(ws))
+	if homeDir != "" {
+		cleanHome := filepath.ToSlash(filepath.Clean(homeDir))
+		if clean == cleanHome || strings.HasPrefix(clean, cleanHome+"/") {
+			return false
+		}
+	}
+	for _, prefix := range ephemeralTempPrefixes {
+		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveWorkspace maps a workspace path or file:// URI to a canonical short project name and optional GitHub "owner/repo".
 func ResolveWorkspace(workspacePath, homeDir string) (project, repoFullName string) {
 	ws := cleanWorkspacePath(workspacePath)
@@ -298,6 +327,7 @@ var (
 		regexp.MustCompile(`(?s)# AGENTS\.md instructions[^\n]*\n*<INSTRUCTIONS>.*?</INSTRUCTIONS>`),
 		regexp.MustCompile(`(?s)<INSTRUCTIONS>.*?</INSTRUCTIONS>`),
 		regexp.MustCompile(`(?s)<skill>.*?</skill>`),
+		regexp.MustCompile(`(?s)<USER_SETTINGS_CHANGE>.*?</USER_SETTINGS_CHANGE>`),
 	}
 	unwrapTagPatterns = []*regexp.Regexp{
 		regexp.MustCompile(`<USER_REQUEST>\s*`),
