@@ -1189,6 +1189,21 @@ function collectCandidateCodeTokens(prose: string): string[] {
   return out;
 }
 
+function matchesQualifier(decl: SymbolDeclaration, qualifier: string): boolean {
+  if (!decl.qualified) {
+    return true;
+  }
+  const scopeIdx = decl.qualified.indexOf("::");
+  const dotIdx = decl.qualified.indexOf(".");
+  const owner =
+    scopeIdx >= 0
+      ? decl.qualified.slice(0, scopeIdx)
+      : dotIdx >= 0
+        ? decl.qualified.slice(0, dotIdx)
+        : decl.qualified;
+  return owner.toLowerCase() === qualifier.toLowerCase();
+}
+
 function pickCrossFileDeclaration(
   token: string,
   symbolIndex: Map<string, SymbolDeclaration[]>,
@@ -1227,22 +1242,133 @@ function pickCrossFileDeclaration(
   if (token.includes("::")) {
     const parts = token.split("::").filter(Boolean);
     if (parts.length >= 2) {
+      const qualifier = parts[parts.length - 2];
       const member = parts[parts.length - 1];
       const byMember = resolveList(member, false);
-      if (byMember) {
+      if (byMember && matchesQualifier(byMember, qualifier)) {
         return byMember;
       }
-      return resolveList(parts[parts.length - 2], false);
+      return resolveList(qualifier, false);
     }
   } else if (token.includes(".")) {
     const dotIdx = token.lastIndexOf(".");
+    const prefix = token.slice(0, dotIdx);
+    const lastSegIdx = prefix.lastIndexOf(".");
+    const qualifier = lastSegIdx >= 0 ? prefix.slice(lastSegIdx + 1) : prefix;
     const member = token.slice(dotIdx + 1);
     const byMember = resolveList(member, false);
-    if (byMember) {
+    if (byMember && matchesQualifier(byMember, qualifier)) {
       return byMember;
     }
   }
   return null;
+}
+
+export function normalizeCodeReferenceSnippet(raw: string): string {
+  const normalized = raw.replaceAll("\r\n", "\n").replaceAll("\r", "\n");
+  if (
+    normalized.includes("\n") ||
+    (!normalized.includes("\\n") && !normalized.includes("\\t") && !normalized.includes("\\r"))
+  ) {
+    return normalized.trimEnd();
+  }
+
+  let out = "";
+  let inDoubleQuote = false;
+  let inBacktick = false;
+  let inLineComment = false;
+  let outerNewlines = 0;
+  let outerTabs = 0;
+
+  for (let i = 0; i < normalized.length; ) {
+    const ch = normalized[i];
+    const next = normalized[i + 1] ?? "";
+
+    if (inDoubleQuote) {
+      if (ch === "\\" && i + 1 < normalized.length) {
+        out += ch + next;
+        i += 2;
+        continue;
+      }
+      out += ch;
+      if (ch === '"') {
+        inDoubleQuote = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (inBacktick) {
+      out += ch;
+      if (ch === "`") {
+        inBacktick = false;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === "\\") {
+      if (normalized.startsWith("\\r\\n", i)) {
+        out += "\n";
+        outerNewlines += 1;
+        inLineComment = false;
+        i += 4;
+        continue;
+      }
+      if (next === "n" || next === "r") {
+        out += "\n";
+        outerNewlines += 1;
+        inLineComment = false;
+        i += 2;
+        continue;
+      }
+      if (next === "t") {
+        out += "\t";
+        outerTabs += 1;
+        i += 2;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+
+    if (!inLineComment) {
+      if (ch === "/" && next === "/") {
+        inLineComment = true;
+        out += "//";
+        i += 2;
+        continue;
+      }
+      // Preserve single-character literals like '\n' or '"' without treating comment apostrophes as delimiters.
+      if (ch === "'") {
+        if (i + 2 < normalized.length && next !== "'" && next !== "\\" && normalized[i + 2] === "'") {
+          out += normalized.slice(i, i + 3);
+          i += 3;
+          continue;
+        }
+        if (i + 3 < normalized.length && next === "\\" && normalized[i + 3] === "'") {
+          out += normalized.slice(i, i + 4);
+          i += 4;
+          continue;
+        }
+      }
+      if (ch === '"') {
+        inDoubleQuote = true;
+      } else if (ch === "`") {
+        inBacktick = true;
+      }
+    }
+
+    out += ch;
+    i += 1;
+  }
+
+  const leadingTab = /^ *\\t/.test(normalized);
+  if (outerNewlines > 0 || (leadingTab && outerTabs > 0)) {
+    return out.trimEnd();
+  }
+  return normalized.trimEnd();
 }
 
 export function extractInlineCodeRefs(
@@ -1266,7 +1392,7 @@ export function extractInlineCodeRefs(
   if (explicitRefs) {
     for (let i = 0; i < explicitRefs.length; i += 1) {
       const ref = explicitRefs[i];
-      const snippet = ref.snippet.replaceAll("\r\n", "\n").trimEnd();
+      const snippet = normalizeCodeReferenceSnippet(ref.snippet);
       if (!snippet.trim()) {
         continue;
       }

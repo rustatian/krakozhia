@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { ReviewDiagramEdge, ReviewDiagramNode, ReviewFile, ReviewWhyNote } from "../types";
-import { inferDiagramNodeDetail, layoutDiagramTracks, parseMermaidFlowchart } from "./diagramUtils";
+import {
+  computeTrackColumnGap,
+  hasIntermediateNodeBetween,
+  inferDiagramNodeDetail,
+  layoutDiagramTracks,
+  parseMermaidFlowchart,
+  resolveEdgeLabelOverlaps,
+} from "./diagramUtils";
 import type { ResolvedCodeReference } from "./reviewUtils";
 
 describe("parseMermaidFlowchart", () => {
@@ -371,5 +378,182 @@ describe("inferDiagramNodeDetail", () => {
     },
   ])("$name", ({ refs, files, whyNotes, expected }) => {
     expect(inferDiagramNodeDetail(refs, files, whyNotes)).toBe(expected);
+  });
+});
+
+describe("computeTrackColumnGap", () => {
+  it.each<{
+    name: string;
+    edges: ReviewDiagramEdge[];
+    colCount: number;
+    baseGap: number;
+    expected: string | undefined;
+  }>([
+    {
+      name: "returns undefined for single-column tracks",
+      edges: [{ from: "a", to: "b", label: "validates StatsdTagFormat" }],
+      colCount: 1,
+      baseGap: 44,
+      expected: undefined,
+    },
+    {
+      name: "returns undefined when edges have no labels",
+      edges: [{ from: "a", to: "b" }, { from: "b", to: "c", label: "   " }],
+      colCount: 2,
+      baseGap: 44,
+      expected: undefined,
+    },
+    {
+      name: "returns undefined when short label fits within base gap",
+      edges: [{ from: "a", to: "b", label: "ok" }],
+      colCount: 2,
+      baseGap: 80,
+      expected: undefined,
+    },
+    {
+      name: "clamps 2-column chain gap for validates StatsdTagFormat",
+      edges: [{ from: "init_cfg", to: "init_metrics", label: "validates StatsdTagFormat" }],
+      colCount: 2,
+      baseGap: 44,
+      expected: "clamp(140px, 28%, 196px)",
+    },
+    {
+      name: "sizes 2-column chain gap for wraps tally.Scope",
+      edges: [{ from: "new_scope", to: "handler", label: "wraps tally.Scope" }],
+      colCount: 2,
+      baseGap: 44,
+      expected: "clamp(140px, 28%, 151px)",
+    },
+    {
+      name: "sizes 2-layer LR DAG gap for flushes BufferedSender",
+      edges: [
+        { from: "legacy_mode", to: "udp_send", label: "Statter calls" },
+        { from: "tagged_mode", to: "udp_send", label: "Statter(..., tags...)" },
+        { from: "close_client", to: "udp_send", label: "flushes BufferedSender" },
+      ],
+      colCount: 2,
+      baseGap: 80,
+      expected: "clamp(140px, 28%, 183px)",
+    },
+    {
+      name: "caps 3-column chain gap at 156px and 17%",
+      edges: [{ from: "a", to: "b", label: "validates StatsdTagFormat" }],
+      colCount: 3,
+      baseGap: 44,
+      expected: "clamp(112px, 17%, 156px)",
+    },
+  ])("$name", ({ edges, colCount, baseGap, expected }) => {
+    expect(computeTrackColumnGap(edges, colCount, baseGap)).toBe(expected);
+  });
+});
+
+describe("resolveEdgeLabelOverlaps", () => {
+  it.each<{
+    name: string;
+    paths: Array<{ key: string; midX: number; midY: number; label?: string }>;
+    canvasHeight: number;
+    check: (resolved: Array<{ key: string; midX: number; midY: number; label?: string }>) => void;
+  }>([
+    {
+      name: "keeps non-overlapping and unlabeled paths unchanged",
+      paths: [
+        { key: "e1", midX: 100, midY: 60, label: "first" },
+        { key: "e2", midX: 100, midY: 120, label: "second" },
+        { key: "e3", midX: 100, midY: 122 },
+      ],
+      canvasHeight: 200,
+      check: (resolved) => {
+        expect(resolved.map((p) => p.midY)).toEqual([60, 120, 122]);
+      },
+    },
+    {
+      name: "separates vertically colliding labels with similar X within canvas bounds",
+      paths: [
+        { key: "e1", midX: 200, midY: 100, label: "first" },
+        { key: "e2", midX: 210, midY: 104, label: "second" },
+      ],
+      canvasHeight: 220,
+      check: (resolved) => {
+        expect(resolved[1].midY - resolved[0].midY).toBeGreaterThanOrEqual(26);
+        expect(resolved[0].midY).toBeGreaterThanOrEqual(12);
+        expect(resolved[1].midY).toBeLessThanOrEqual(208);
+      },
+    },
+    {
+      name: "clamps separated labels inside tight top/bottom bounds",
+      paths: [
+        { key: "e1", midX: 150, midY: 12, label: "top" },
+        { key: "e2", midX: 155, midY: 16, label: "near-top" },
+      ],
+      canvasHeight: 100,
+      check: (resolved) => {
+        expect(resolved[0].midY).toBeGreaterThanOrEqual(12);
+        expect(resolved[1].midY).toBeLessThanOrEqual(88);
+        expect(resolved[1].midY).toBeGreaterThan(resolved[0].midY);
+      },
+    },
+  ])("$name", ({ paths, canvasHeight, check }) => {
+    const snapshot = paths.map((p) => ({ ...p }));
+    const resolved = resolveEdgeLabelOverlaps(paths, canvasHeight);
+    expect(paths).toEqual(snapshot);
+    check(resolved);
+  });
+});
+
+describe("hasIntermediateNodeBetween", () => {
+  it.each<{
+    name: string;
+    fromId: string;
+    toId: string;
+    rects: Array<[string, { left: number; right: number; top: number; bottom: number }]>;
+    expected: boolean;
+  }>([
+    {
+      name: "returns false for adjacent 2-column nodes with wide 196px gap and no intermediate box",
+      fromId: "a",
+      toId: "b",
+      rects: [
+        ["a", { left: 10, right: 310, top: 40, bottom: 200 }],
+        ["b", { left: 506, right: 806, top: 40, bottom: 200 }],
+      ],
+      expected: false,
+    },
+    {
+      name: "returns false when unrelated node in separate lower track shares horizontal center without vertical overlap",
+      fromId: "a",
+      toId: "b",
+      rects: [
+        ["a", { left: 10, right: 310, top: 40, bottom: 200 }],
+        ["b", { left: 506, right: 806, top: 40, bottom: 200 }],
+        ["c", { left: 10, right: 806, top: 240, bottom: 360 }],
+      ],
+      expected: false,
+    },
+    {
+      name: "returns true for 3-column skip-layer edge when middle node sits between source and target",
+      fromId: "a",
+      toId: "c",
+      rects: [
+        ["a", { left: 10, right: 210, top: 40, bottom: 180 }],
+        ["b", { left: 260, right: 460, top: 50, bottom: 170 }],
+        ["c", { left: 510, right: 710, top: 40, bottom: 180 }],
+      ],
+      expected: true,
+    },
+    {
+      name: "returns false when only source and target exist",
+      fromId: "a",
+      toId: "b",
+      rects: [
+        ["a", { left: 10, right: 210, top: 40, bottom: 180 }],
+        ["b", { left: 510, right: 710, top: 40, bottom: 180 }],
+      ],
+      expected: false,
+    },
+  ])("$name", ({ fromId, toId, rects, expected }) => {
+    const map = new Map(rects);
+    expect(
+      hasIntermediateNodeBetween(fromId, toId, map.get(fromId)!, map.get(toId)!, map),
+    ).toBe(expected);
   });
 });

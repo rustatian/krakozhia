@@ -1730,6 +1730,118 @@ func decodeReviewCodeReferences(refsRaw []byte) ([]ReviewCodeReference, error) {
 	return refs, nil
 }
 
+func unescapeSingleLineCodeSnippet(raw string) string {
+	normalized := strings.ReplaceAll(strings.ReplaceAll(raw, "\r\n", "\n"), "\r", "\n")
+	if strings.ContainsRune(normalized, '\n') ||
+		(!strings.Contains(normalized, `\n`) && !strings.Contains(normalized, `\t`) && !strings.Contains(normalized, `\r`)) {
+		return normalized
+	}
+
+	var out strings.Builder
+	out.Grow(len(normalized))
+
+	inDoubleQuote := false
+	inBacktick := false
+	inLineComment := false
+	outerNewlines := 0
+	outerTabs := 0
+
+	for i := 0; i < len(normalized); {
+		ch := normalized[i]
+		var next byte
+		if i+1 < len(normalized) {
+			next = normalized[i+1]
+		}
+
+		if inDoubleQuote {
+			if ch == '\\' && i+1 < len(normalized) {
+				out.WriteByte(ch)
+				out.WriteByte(next)
+				i += 2
+				continue
+			}
+			out.WriteByte(ch)
+			if ch == '"' {
+				inDoubleQuote = false
+			}
+			i++
+			continue
+		}
+
+		if inBacktick {
+			out.WriteByte(ch)
+			if ch == '`' {
+				inBacktick = false
+			}
+			i++
+			continue
+		}
+
+		if ch == '\\' {
+			if strings.HasPrefix(normalized[i:], `\r\n`) {
+				out.WriteByte('\n')
+				outerNewlines++
+				inLineComment = false
+				i += 4
+				continue
+			}
+			if next == 'n' || next == 'r' {
+				out.WriteByte('\n')
+				outerNewlines++
+				inLineComment = false
+				i += 2
+				continue
+			}
+			if next == 't' {
+				out.WriteByte('\t')
+				outerTabs++
+				i += 2
+				continue
+			}
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+
+		if !inLineComment {
+			if ch == '/' && next == '/' {
+				inLineComment = true
+				out.WriteString("//")
+				i += 2
+				continue
+			}
+			// Preserve character literals like '\n' or '"' without treating comment apostrophes as delimiters.
+			if ch == '\'' {
+				if i+2 < len(normalized) && next != '\'' && next != '\\' && normalized[i+2] == '\'' {
+					out.WriteString(normalized[i : i+3])
+					i += 3
+					continue
+				}
+				if i+3 < len(normalized) && next == '\\' && normalized[i+3] == '\'' {
+					out.WriteString(normalized[i : i+4])
+					i += 4
+					continue
+				}
+			}
+			switch ch {
+			case '"':
+				inDoubleQuote = true
+			case '`':
+				inBacktick = true
+			}
+		}
+
+		out.WriteByte(ch)
+		i++
+	}
+
+	leadingTab := strings.HasPrefix(strings.TrimLeft(normalized, " "), `\t`)
+	if outerNewlines > 0 || (leadingTab && outerTabs > 0) {
+		return out.String()
+	}
+	return normalized
+}
+
 func normalizeReviewCodeReferences(refs []ReviewCodeReference) ([]ReviewCodeReference, error) {
 	if len(refs) == 0 {
 		return nil, nil
@@ -1763,7 +1875,7 @@ func normalizeReviewCodeReferences(refs []ReviewCodeReference) ([]ReviewCodeRefe
 		if endLine > 0 && endLine < startLine {
 			return nil, fmt.Errorf("%w: reference end_line %d precedes start_line %d", ErrInvalidInput, endLine, startLine)
 		}
-		snippet := strings.ReplaceAll(ref.Snippet, "\r\n", "\n")
+		snippet := unescapeSingleLineCodeSnippet(ref.Snippet)
 		snippet = strings.TrimRight(strings.TrimLeft(snippet, "\n"), "\n \t")
 		if strings.ContainsRune(snippet, 0) {
 			return nil, fmt.Errorf("%w: binary NUL byte in reference snippet for %s", ErrInvalidInput, filePath)
