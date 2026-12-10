@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"encoding/json"
@@ -272,6 +273,12 @@ func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request)
 		writeError(w, err)
 		return
 	}
+	s.reviewHub.publish(&ReviewEvent{
+		Event:    "revision.created",
+		ReviewID: res.ID,
+		Revision: res.Revision,
+		Status:   res.Status,
+	})
 	writeJSON(w, http.StatusOK, CreateReviewResponse{
 		ReviewID: res.ID,
 		Project:  res.Project,
@@ -340,6 +347,10 @@ func (s *Server) handleDeleteReview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	s.reviewHub.publish(&ReviewEvent{
+		Event:    "review.deleted",
+		ReviewID: id,
+	})
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
@@ -370,6 +381,17 @@ func (s *Server) handleBrowserCreateComment(w http.ResponseWriter, r *http.Reque
 		writeError(w, err)
 		return
 	}
+	evType := "comment.created"
+	if req.ParentID != nil {
+		evType = "comment.replied"
+	}
+	s.reviewHub.publish(&ReviewEvent{
+		Event:        evType,
+		ReviewID:     reviewID,
+		Revision:     created.Revision,
+		Comment:      &created,
+		AfterComment: created.ID,
+	})
 	writeJSON(w, http.StatusOK, created)
 }
 
@@ -395,6 +417,13 @@ func (s *Server) handleBrowserUpdateCommentStatus(w http.ResponseWriter, r *http
 		writeError(w, err)
 		return
 	}
+	s.reviewHub.publish(&ReviewEvent{
+		Event:    "comment.status",
+		ReviewID: reviewID,
+		Revision: updated.Revision,
+		Status:   updated.Status,
+		Comment:  &updated,
+	})
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -415,6 +444,12 @@ func (s *Server) handleBrowserSetFileViewed(w http.ResponseWriter, r *http.Reque
 		writeError(w, err)
 		return
 	}
+	s.reviewHub.publish(&ReviewEvent{
+		Event:    "file.viewed",
+		ReviewID: reviewID,
+		FileID:   fileID,
+		Viewed:   &viewed,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"file_id": fileID, "viewed": viewed})
 }
 
@@ -430,6 +465,11 @@ func (s *Server) handleBrowserUpdateReviewStatus(w http.ResponseWriter, r *http.
 		writeError(w, err)
 		return
 	}
+	s.reviewHub.publish(&ReviewEvent{
+		Event:    "review.status",
+		ReviewID: reviewID,
+		Status:   updated.Status,
+	})
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -451,6 +491,13 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesReques
 	if err != nil {
 		return SaveReviewNotesResponse{}, err
 	}
+	s.reviewHub.noteAgentActivity(res.ID)
+	s.reviewHub.publish(&ReviewEvent{
+		Event:    "revision.ready",
+		ReviewID: res.ID,
+		Revision: res.Revision,
+		Status:   res.Status,
+	})
 	return SaveReviewNotesResponse{
 		ReviewID: res.ID,
 		Revision: res.Revision,
@@ -458,6 +505,32 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesReques
 		URL:      s.reviewURL(ctx, nil, res.ID),
 		Coverage: res.Coverage,
 	}, nil
+}
+
+func (s *Server) replyReviewComment(ctx context.Context, reviewID string, commentID int64, body, status string) (store.ReviewComment, error) {
+	if commentID <= 0 {
+		return store.ReviewComment{}, badRequestError{msg: "positive comment_id is required"}
+	}
+	cleanID := strings.TrimSpace(reviewID)
+	cleanStatus := cmp.Or(strings.TrimSpace(status), store.CommentStatusAddressed)
+	reply, err := s.store.AddReviewComment(ctx, &store.AddReviewCommentInput{
+		ReviewID:        cleanID,
+		ParentID:        new(commentID),
+		Author:          store.CommentAuthorAgent,
+		Body:            body,
+		SetParentStatus: cleanStatus,
+	})
+	if err != nil {
+		return store.ReviewComment{}, err
+	}
+	s.reviewHub.noteAgentActivity(cleanID)
+	s.reviewHub.publish(&ReviewEvent{
+		Event:    "comment.replied",
+		ReviewID: cleanID,
+		Revision: reply.Revision,
+		Comment:  &reply,
+	})
+	return reply, nil
 }
 
 func toMCPGetReviewResponse(reviewURL string, detail *store.ReviewDetail) MCPGetReviewResponse {

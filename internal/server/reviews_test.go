@@ -1,8 +1,10 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -560,5 +563,450 @@ func TestReviewSPARoutes(t *testing.T) {
 				t.Fatalf("body = %q, want substring %q", rec.Body.String(), tc.wantContains)
 			}
 		})
+	}
+}
+
+func TestReviewsSSEAuthAndBadParams(t *testing.T) {
+	t.Parallel()
+
+	srv := server.New(server.Config{
+		Inference: &fakeInference{},
+		Token:     "secret-token-123",
+		Version:   "test",
+	})
+	h := srv.Handler()
+
+	tests := []struct {
+		name       string
+		target     string
+		token      string
+		wantStatus int
+	}{
+		{
+			name:       "agent sse requires bearer token",
+			target:     "/api/v1/reviews/rev_x/events",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "agent sse rejects negative after_comment",
+			target:     "/api/v1/reviews/rev_x/events?after_comment=-1",
+			token:      "secret-token-123",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "agent sse rejects non-numeric after_comment",
+			target:     "/api/v1/reviews/rev_x/events?after_comment=abc",
+			token:      "secret-token-123",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "agent sse rejects whitespace review id",
+			target:     "/api/v1/reviews/%20/events",
+			token:      "secret-token-123",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "browser sse rejects whitespace review id",
+			target:     "/reviews/api/reviews/%20/events",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "browser sse returns 503 when store is nil",
+			target:     "/reviews/api/reviews/rev_x/events",
+			wantStatus: http.StatusServiceUnavailable,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+		})
+	}
+}
+
+func openSSEStream(t *testing.T, ctx context.Context, url, token string) <-chan server.ReviewEvent {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		t.Fatalf("build SSE req: %v", err)
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET SSE %s: %v", url, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		t.Fatalf("SSE %s status = %d", url, resp.StatusCode)
+	}
+
+	ch := make(chan server.ReviewEvent, 16)
+	go func() {
+		defer close(ch)
+		defer func() { _ = resp.Body.Close() }()
+		scanner := bufio.NewScanner(resp.Body)
+		scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+		var dataLines []string
+		for scanner.Scan() {
+			line := strings.TrimRight(scanner.Text(), "\r")
+			if line == "" {
+				if len(dataLines) > 0 {
+					var ev server.ReviewEvent
+					if json.Unmarshal([]byte(strings.Join(dataLines, "\n")), &ev) == nil {
+						ch <- ev
+					}
+					dataLines = nil
+				}
+				continue
+			}
+			if val, ok := strings.CutPrefix(line, "data:"); ok {
+				dataLines = append(dataLines, strings.TrimSpace(val))
+			}
+		}
+	}()
+	return ch
+}
+
+func waitSSEEvent(t *testing.T, ch <-chan server.ReviewEvent, pred func(server.ReviewEvent) bool, desc string) server.ReviewEvent {
+	t.Helper()
+	deadline := time.After(4 * time.Second)
+	for {
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				t.Fatalf("SSE channel closed before receiving %s", desc)
+			}
+			if pred(ev) {
+				return ev
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for SSE event: %s", desc)
+		}
+	}
+}
+
+func TestServerReviewsLiveSSE(t *testing.T) {
+	s := openServerTestStore(t)
+	srv := server.New(server.Config{
+		Store:     s,
+		Inference: &fakeInference{},
+		Token:     "secret-token-123",
+		PublicURL: "https://kb.example.com",
+		Version:   "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	ctx := t.Context()
+
+	// Missing reviews return 404 on both SSE streams.
+	missingTests := []struct {
+		name  string
+		url   string
+		token string
+	}{
+		{name: "agent_missing_review", url: ts.URL + "/api/v1/reviews/rev_missing/events", token: "secret-token-123"},
+		{name: "browser_missing_review", url: ts.URL + "/reviews/api/reviews/rev_missing/events"},
+	}
+	for _, tc := range missingTests {
+		t.Run(tc.name, func(t *testing.T) {
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, tc.url, nil)
+			if tc.token != "" {
+				req.Header.Set("Authorization", "Bearer "+tc.token)
+			}
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatalf("missing SSE request: %v", err)
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusNotFound {
+				t.Fatalf("%s status = %d, want 404", tc.url, resp.StatusCode)
+			}
+		})
+	}
+
+	// Create a review and publish Rev 1.
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Live SSE test",
+		Branch:  "feat/sse",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   3,
+				AfterContent: "package main\n\nfunc main() {}\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1,3 @@\n+package main\n+\n+func main() {}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     rev.ID,
+		Revision:     1,
+		SummaryMD:    "Summary",
+		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+		ReadingOrder: []string{"main.go"},
+		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 3, BodyMD: "entry"}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+
+	// Post c1 before any agent connects -> replay with after_comment=0 catches it.
+	c1Payload, _ := json.Marshal(server.BrowserCreateCommentRequest{
+		Revision:  1,
+		FilePath:  "main.go",
+		Side:      store.SideAfter,
+		StartLine: 3,
+		EndLine:   3,
+		Body:      "First question before watch",
+	})
+	reqC1, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/comments", bytes.NewReader(c1Payload))
+	reqC1.Header.Set("Content-Type", "application/json")
+	reqC1.Header.Set("Origin", ts.URL)
+	respC1, err := http.DefaultClient.Do(reqC1)
+	if err != nil || respC1.StatusCode != http.StatusOK {
+		t.Fatalf("post c1 failed: status=%v err=%v", respC1, err)
+	}
+	var c1 store.ReviewComment
+	_ = json.NewDecoder(respC1.Body).Decode(&c1)
+	_ = respC1.Body.Close()
+
+	replayCtx, cancelReplay := context.WithCancel(ctx)
+	replayCh := openSSEStream(t, replayCtx, ts.URL+"/api/v1/reviews/"+rev.ID+"/events?after_comment=0", "secret-token-123")
+	replayed := waitSSEEvent(t, replayCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "comment.created" && ev.Comment != nil && ev.Comment.ID == c1.ID
+	}, "replayed c1 comment")
+	cancelReplay()
+	if replayed.AfterComment != c1.ID {
+		t.Fatalf("replayed AfterComment = %d, want %d", replayed.AfterComment, c1.ID)
+	}
+
+	// Open browser stream, then agent stream with after_comment=c1.ID.
+	browserCtx, cancelBrowser := context.WithCancel(ctx)
+	defer cancelBrowser()
+	browserCh := openSSEStream(t, browserCtx, ts.URL+"/reviews/api/reviews/"+rev.ID+"/events", "")
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusOffline
+	}, "initial browser offline presence")
+
+	agentCtx, cancelAgent := context.WithCancel(ctx)
+	agentCh := openSSEStream(t, agentCtx, ts.URL+"/api/v1/reviews/"+rev.ID+"/events?after_comment="+strconv.FormatInt(c1.ID, 10), "secret-token-123")
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusListening
+	}, "browser listening presence")
+
+	// Human posts c2 -> agent wakes with comment.created, browser sees comment.created.
+	c2Payload, _ := json.Marshal(server.BrowserCreateCommentRequest{
+		Revision:  1,
+		FilePath:  "main.go",
+		Side:      store.SideAfter,
+		StartLine: 1,
+		EndLine:   1,
+		Body:      "Live question while watching",
+	})
+	reqC2, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/comments", bytes.NewReader(c2Payload))
+	reqC2.Header.Set("Content-Type", "application/json")
+	reqC2.Header.Set("Origin", ts.URL)
+	respC2, err := http.DefaultClient.Do(reqC2)
+	if err != nil || respC2.StatusCode != http.StatusOK {
+		t.Fatalf("post c2 failed: status=%v err=%v", respC2, err)
+	}
+	var c2 store.ReviewComment
+	_ = json.NewDecoder(respC2.Body).Decode(&c2)
+	_ = respC2.Body.Close()
+
+	agentWake := waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "comment.created" && ev.Comment != nil && ev.Comment.ID == c2.ID
+	}, "agent live c2 wakeup")
+	if agentWake.AfterComment != c2.ID {
+		t.Fatalf("agentWake.AfterComment = %d, want %d", agentWake.AfterComment, c2.ID)
+	}
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "comment.created" && ev.Comment != nil && ev.Comment.ID == c2.ID
+	}, "browser live c2 event")
+
+	// Agent exits watch (simulating CLI watch exit) -> browser switches to replying grace state.
+	cancelAgent()
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusReplying
+	}, "browser replying presence after watch exit")
+
+	// Agent replies via MCP -> browser sees live comment.replied with author=agent.
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "sse-agent", Version: "1.0"}, nil)
+	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:   ts.URL + "/mcp",
+		HTTPClient: &http.Client{Transport: bearerTransport{token: "secret-token-123"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect MCP: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	replyRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "reply_review_comment",
+		Arguments: map[string]any{
+			"review_id":  rev.ID,
+			"comment_id": c2.ID,
+			"body":       "Because stack overflow in ZTS fibers requires at least 8 MiB.",
+		},
+	})
+	if err != nil || replyRes.IsError {
+		t.Fatalf("MCP reply_review_comment failed: err=%v res=%+v", err, replyRes)
+	}
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "comment.replied" && ev.Comment != nil && ev.Comment.Author == store.CommentAuthorAgent
+	}, "browser live agent reply")
+
+	// Agent reconnects after c2; human requests changes -> live review.status preserves next_after_comment = c2.ID.
+	agentCtx2, cancelAgent2 := context.WithCancel(ctx)
+	agentCh2 := openSSEStream(t, agentCtx2, ts.URL+"/api/v1/reviews/"+rev.ID+"/events?after_comment="+strconv.FormatInt(c2.ID, 10), "secret-token-123")
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusListening
+	}, "browser listening presence on second watch")
+
+	crPayload, _ := json.Marshal(server.BrowserReviewStatusRequest{Status: store.ReviewStatusChangesRequested})
+	reqCR, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/status", bytes.NewReader(crPayload))
+	reqCR.Header.Set("Content-Type", "application/json")
+	reqCR.Header.Set("Origin", ts.URL)
+	respCR, err := http.DefaultClient.Do(reqCR)
+	if err != nil || respCR.StatusCode != http.StatusOK {
+		t.Fatalf("changes_requested status failed: err=%v resp=%v", err, respCR)
+	}
+	_ = respCR.Body.Close()
+
+	crWake := waitSSEEvent(t, agentCh2, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusChangesRequested
+	}, "agent changes_requested wakeup")
+	if crWake.AfterComment != c2.ID {
+		t.Fatalf("crWake.AfterComment = %d, want %d", crWake.AfterComment, c2.ID)
+	}
+	cancelAgent2()
+
+	// Agent pushes Rev 2 and saves notes -> browser receives revision.created then revision.ready.
+	rev2Payload, _ := json.Marshal(server.CreateReviewRequest{
+		Project: "krakozhia",
+		Title:   "Live SSE test rev 2",
+		Branch:  "feat/sse",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   4,
+				AfterContent: "package main\n\nfunc main() { _ = 1 }\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1,3 @@\n+package main\n+\n+func main() { _ = 1 }\n",
+			},
+		},
+	})
+	reqRev2, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/reviews/"+rev.ID+"/revisions", bytes.NewReader(rev2Payload))
+	reqRev2.Header.Set("Authorization", "Bearer secret-token-123")
+	reqRev2.Header.Set("Content-Type", "application/json")
+	respRev2, err := http.DefaultClient.Do(reqRev2)
+	if err != nil || respRev2.StatusCode != http.StatusOK {
+		t.Fatalf("push rev 2 failed: err=%v resp=%v", err, respRev2)
+	}
+	_ = respRev2.Body.Close()
+
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "revision.created" && ev.Revision == 2
+	}, "browser revision.created event")
+
+	notesRev2Res, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_review_notes",
+		Arguments: server.SaveReviewNotesRequest{
+			ReviewID:     rev.ID,
+			Revision:     2,
+			SummaryMD:    "Rev 2 summary",
+			Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+			ReadingOrder: []string{"main.go"},
+			WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 3, BodyMD: "entry v2"}},
+		},
+	})
+	if err != nil || notesRev2Res.IsError {
+		t.Fatalf("MCP save_review_notes rev 2 failed: err=%v res=%+v", err, notesRev2Res)
+	}
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "revision.ready" && ev.Revision == 2
+	}, "browser revision.ready event")
+
+	// Human approves review -> new watcher connecting after c2 immediately receives review.status=approved.
+	statusPayload, _ := json.Marshal(server.BrowserReviewStatusRequest{Status: store.ReviewStatusApproved})
+	reqSt, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/status", bytes.NewReader(statusPayload))
+	reqSt.Header.Set("Content-Type", "application/json")
+	reqSt.Header.Set("Origin", ts.URL)
+	respSt, err := http.DefaultClient.Do(reqSt)
+	if err != nil || respSt.StatusCode != http.StatusOK {
+		t.Fatalf("approve status failed: err=%v resp=%v", err, respSt)
+	}
+	_ = respSt.Body.Close()
+
+	doneCtx, cancelDone := context.WithCancel(ctx)
+	defer cancelDone()
+	doneCh := openSSEStream(t, doneCtx, ts.URL+"/api/v1/reviews/"+rev.ID+"/events?after_comment="+strconv.FormatInt(c2.ID, 10), "secret-token-123")
+	waitSSEEvent(t, doneCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
+	}, "terminal approved status on watch reconnect")
+
+	// Deleting review notifies open browser stream and closes the stream handler cleanly.
+	delReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, ts.URL+"/api/v1/reviews/"+rev.ID, nil)
+	delReq.Header.Set("Authorization", "Bearer secret-token-123")
+	delResp, err := http.DefaultClient.Do(delReq)
+	if err != nil || delResp.StatusCode != http.StatusOK {
+		t.Fatalf("delete review failed: err=%v resp=%v", err, delResp)
+	}
+	_ = delResp.Body.Close()
+
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.deleted"
+	}, "browser review.deleted event")
+	select {
+	case _, ok := <-browserCh:
+		if ok {
+			t.Fatal("expected browser SSE channel to close after review.deleted")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for browser SSE channel close after review.deleted")
+	}
+
+	// srv.Close closes active open SSE streams promptly so http.Server.Shutdown does not block.
+	revClose, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Shutdown close SSE test",
+		Branch:  "feat/close",
+		Files: []store.ReviewFileInput{
+			{Path: "close.go", ChangeType: store.FileChangeAdded, AfterContent: "package c\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview close test: %v", err)
+	}
+	closeCtx, cancelClose := context.WithCancel(ctx)
+	defer cancelClose()
+	closeCh := openSSEStream(t, closeCtx, ts.URL+"/reviews/api/reviews/"+revClose.ID+"/events", "")
+	waitSSEEvent(t, closeCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence"
+	}, "initial presence before srv.Close")
+	srv.Close()
+	select {
+	case _, ok := <-closeCh:
+		if ok {
+			t.Fatal("expected SSE channel to close after srv.Close")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for SSE stream exit after srv.Close")
 	}
 }

@@ -56,6 +56,7 @@ type Server struct {
 	webUI     http.Handler
 	mcpServer *mcp.Server
 	metrics   *metricsRegistry
+	reviewHub *reviewEventHub
 }
 
 type badRequestError struct {
@@ -87,9 +88,17 @@ func New(cfg Config) *Server {
 		publicURL: strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		webUI:     cfg.WebUI,
 		metrics:   newMetricsRegistry(),
+		reviewHub: newReviewEventHub(),
 	}
 	s.mcpServer = s.newMCPServer()
 	return s
+}
+
+// Close closes active long-lived SSE review streams on server shutdown.
+func (s *Server) Close() {
+	if s != nil && s.reviewHub != nil {
+		s.reviewHub.close()
+	}
 }
 
 // Handler returns the configured HTTP router.
@@ -142,6 +151,7 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/revisions", s.handleAddReviewRevision)
 	s.handleAuthed(mux, "GET /api/v1/reviews", s.handleListReviews)
 	s.handleAuthed(mux, "GET /api/v1/reviews/{id}", s.handleGetReview)
+	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/events", s.handleWatchReviewEvents)
 	s.handleAuthed(mux, "DELETE /api/v1/reviews/{id}", s.handleDeleteReview)
 
 	crossOrigin := http.NewCrossOriginProtection()
@@ -150,6 +160,7 @@ func (s *Server) Handler() http.Handler {
 	}
 	handleBrowser("GET /reviews/api/reviews", s.handleListReviews)
 	handleBrowser("GET /reviews/api/reviews/{id}", s.handleGetReview)
+	handleBrowser("GET /reviews/api/reviews/{id}/events", s.handleBrowserReviewEvents)
 	handleBrowser("POST /reviews/api/reviews/{id}/comments", s.handleBrowserCreateComment)
 	handleBrowser("POST /reviews/api/reviews/{id}/comments/{commentID}/status", s.handleBrowserUpdateCommentStatus)
 	handleBrowser("POST /reviews/api/reviews/{id}/files/{fileID}/viewed", s.handleBrowserSetFileViewed)

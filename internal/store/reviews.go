@@ -1517,6 +1517,57 @@ func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, r
 	return threads, nil
 }
 
+// ReviewExists reports whether a review with reviewID exists.
+func (s *Store) ReviewExists(ctx context.Context, reviewID string) (bool, error) {
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" {
+		return false, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
+	}
+	var exists bool
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM reviews WHERE id = $1)`, cleanID).Scan(&exists)
+	return exists, err
+}
+
+// ListHumanReviewCommentsAfter returns human comments with ID > afterID for reviewID and the review status.
+func (s *Store) ListHumanReviewCommentsAfter(ctx context.Context, reviewID string, afterID int64) ([]ReviewComment, string, error) {
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" || afterID < 0 {
+		return nil, "", fmt.Errorf("%w: review_id is required and after_comment must be non-negative", ErrInvalidInput)
+	}
+
+	var reviewStatus string
+	err := s.pool.QueryRow(ctx, `SELECT status FROM reviews WHERE id = $1`, cleanID).Scan(&reviewStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, "", ErrNotFound
+	}
+	if err != nil {
+		return nil, "", err
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at
+		FROM review_comments
+		WHERE review_id = $1 AND author = $2 AND id > $3
+		ORDER BY id ASC`, cleanID, CommentAuthorHuman, afterID)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rows.Close()
+
+	comments := []ReviewComment{}
+	for rows.Next() {
+		c, err := scanReviewComment(rows)
+		if err != nil {
+			return nil, "", err
+		}
+		comments = append(comments, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", err
+	}
+	return comments, reviewStatus, nil
+}
+
 func (s *Store) listReviewCommentReplies(ctx context.Context, rootIDs []int64) (map[int64][]ReviewComment, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, review_id, revision, parent_id, file_path, side, start_line, end_line, code_snippet, author, body, status, created_at, updated_at

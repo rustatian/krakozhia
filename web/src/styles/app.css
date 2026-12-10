@@ -409,6 +409,7 @@ button:disabled {
 .status-pill {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11.5px;
@@ -439,6 +440,60 @@ button:disabled {
 .status-pill--archived {
   background-color: var(--bg-inset);
   color: var(--text-faint);
+}
+
+.agent-pill {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.agent-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background-color: currentColor;
+}
+
+.agent-pill--listening {
+  background-color: var(--green-bg);
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.agent-pill--replying {
+  background-color: var(--accent-bg);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.agent-pill--offline {
+  background-color: var(--bg-inset);
+  color: var(--text-faint);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .agent-pill--listening .agent-dot,
+  .agent-pill--replying .agent-dot {
+    animation: agent-pulse 2s ease-in-out infinite;
+  }
+}
+
+@keyframes agent-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
 }
 
 /* List view */
@@ -622,6 +677,7 @@ button:disabled {
 
 .banner-error,
 .banner-warn,
+.banner-info,
 .inline-error {
   padding: 10px 14px;
   border-radius: 8px;
@@ -640,6 +696,17 @@ button:disabled {
   background-color: var(--amber-bg);
   border: 1px solid var(--amber);
   color: var(--amber);
+}
+
+.banner-info {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  background-color: var(--accent-bg);
+  border: 1px solid var(--accent);
+  color: var(--text);
 }
 
 .inline-error {

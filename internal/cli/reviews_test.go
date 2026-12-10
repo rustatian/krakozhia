@@ -347,3 +347,205 @@ func TestReviewCLIIgnoresExternalDiffConfig(t *testing.T) {
 		t.Fatalf("expected standard unified diff hunk despite external diff config, got: %+v", gotReq.Files)
 	}
 }
+
+func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
+	setupCLIConfig(t, "http://127.0.0.1:1")
+
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"review", "watch"}, bytes.NewReader(nil), &out, &errBuf); err == nil || !strings.Contains(err.Error(), "usage:") {
+		t.Fatalf("expected usage error for missing id, got %v", err)
+	}
+	if err := cli.Run([]string{"review", "watch", "--after-comment", "-1", "rev_1"}, bytes.NewReader(nil), &out, &errBuf); err == nil {
+		t.Fatal("expected error for negative --after-comment")
+	}
+	if err := cli.Run([]string{"review", "watch", "--timeout", "-1s", "rev_1"}, bytes.NewReader(nil), &out, &errBuf); err == nil {
+		t.Fatal("expected error for negative --timeout")
+	}
+
+	// 1. Retry on 503 and early EOF, ignore presence/keepalive/agent events, then wake on human comment.
+	var attempts atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/reviews/rev_watch/events" || r.URL.Query().Get("after_comment") != "5" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer secret-token" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		n := attempts.Add(1)
+		switch n {
+		case 1:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case 2:
+			w.Header().Set("Content-Type", "text/event-stream")
+			rc := http.NewResponseController(w)
+			_, _ = w.Write([]byte("event: presence\ndata: {\"event\":\"presence\",\"review_id\":\"rev_watch\",\"agent_status\":\"listening\"}\n\n"))
+			_, _ = w.Write([]byte(": keepalive\n\n"))
+			_, _ = w.Write([]byte("event: comment.replied\ndata: {\"event\":\"comment.replied\",\"review_id\":\"rev_watch\",\"comment\":{\"id\":8,\"review_id\":\"rev_watch\",\"revision\":1,\"side\":\"after\",\"start_line\":1,\"end_line\":1,\"author\":\"agent\",\"body\":\"ignored\"}}\n\n"))
+			_ = rc.Flush()
+		default:
+			w.Header().Set("Content-Type", "text/event-stream")
+			rc := http.NewResponseController(w)
+			_, _ = w.Write([]byte("event: comment.created\ndata: {\"event\":\"comment.created\",\"review_id\":\"rev_watch\",\"revision\":1,\"comment\":{\"id\":9,\"review_id\":\"rev_watch\",\"revision\":1,\"side\":\"after\",\"start_line\":2,\"end_line\":2,\"author\":\"human\",\"body\":\"Why this guard?\"},\"next_after_comment\":9}\n\n"))
+			_ = rc.Flush()
+		}
+	}))
+	t.Cleanup(ts.Close)
+	setupCLIConfig(t, ts.URL)
+
+	out.Reset()
+	if err := cli.Run([]string{"review", "watch", "--after-comment", "5", "--timeout", "15s", "rev_watch"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
+		t.Fatalf("review watch failed: %v", err)
+	}
+	var gotEv server.ReviewEvent
+	if err := json.Unmarshal(out.Bytes(), &gotEv); err != nil {
+		t.Fatalf("unmarshal watch output (%s): %v", out.String(), err)
+	}
+	if gotEv.Event != "comment.created" || gotEv.AfterComment != 9 || gotEv.Comment == nil || gotEv.Comment.Body != "Why this guard?" {
+		t.Fatalf("unexpected watch event: %+v", gotEv)
+	}
+	if attempts.Load() < 3 {
+		t.Fatalf("expected reconnect attempts >= 3, got %d", attempts.Load())
+	}
+
+	// 2. Timeout emits structured timeout JSON with next_after_comment preserved.
+	hangServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte(": connected\n\n"))
+		_ = http.NewResponseController(w).Flush()
+		<-r.Context().Done()
+	}))
+	t.Cleanup(hangServer.Close)
+	setupCLIConfig(t, hangServer.URL)
+
+	out.Reset()
+	if err := cli.Run([]string{"review", "watch", "--after-comment", "7", "--timeout", "80ms", "rev_hang"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
+		t.Fatalf("review watch timeout returned error: %v", err)
+	}
+	var timeoutEv server.ReviewEvent
+	if err := json.Unmarshal(out.Bytes(), &timeoutEv); err != nil {
+		t.Fatalf("unmarshal timeout output (%s): %v", out.String(), err)
+	}
+	if timeoutEv.Event != "timeout" || timeoutEv.ReviewID != "rev_hang" || timeoutEv.AfterComment != 7 {
+		t.Fatalf("unexpected timeout event: %+v", timeoutEv)
+	}
+
+	// 3. Non-retryable 404 fails on first attempt without retrying.
+	var notFoundCalls atomic.Int32
+	nfServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		notFoundCalls.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"not found"}`))
+	}))
+	t.Cleanup(nfServer.Close)
+	setupCLIConfig(t, nfServer.URL)
+
+	out.Reset()
+	err := cli.Run([]string{"review", "watch", "--timeout", "2s", "rev_missing"}, bytes.NewReader(nil), &out, &errBuf)
+	if err == nil || !strings.Contains(err.Error(), "404") || notFoundCalls.Load() != 1 {
+		t.Fatalf("expected immediate 404 fail (calls=%d), got %v", notFoundCalls.Load(), err)
+	}
+
+	// 4. Non-retryable 401 fails immediately; retryable 429 retries cleanly; >1 MiB payload and status/delete wakeups succeed.
+	t.Run("non_retryable_401", func(t *testing.T) {
+		var calls atomic.Int32
+		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+		}))
+		t.Cleanup(authSrv.Close)
+		setupCLIConfig(t, authSrv.URL)
+
+		var cmdOut, cmdErr bytes.Buffer
+		err := cli.Run([]string{"review", "watch", "--timeout", "2s", "rev_auth"}, bytes.NewReader(nil), &cmdOut, &cmdErr)
+		if err == nil || !strings.Contains(err.Error(), "401") || calls.Load() != 1 {
+			t.Fatalf("expected immediate 401 fail (calls=%d), got %v", calls.Load(), err)
+		}
+	})
+
+	t.Run("retryable_429_and_status_preserves_after_comment", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if calls.Add(1) == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				_, _ = w.Write([]byte(`{"error":"rate limited"}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_429\",\"status\":\"changes_requested\"}\n\n"))
+			_ = http.NewResponseController(w).Flush()
+		}))
+		t.Cleanup(srv.Close)
+		setupCLIConfig(t, srv.URL)
+
+		var cmdOut, cmdErr bytes.Buffer
+		if err := cli.Run([]string{"review", "watch", "--after-comment", "12", "--timeout", "5s", "rev_429"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
+			t.Fatalf("watch 429 retry failed: %v", err)
+		}
+		var ev server.ReviewEvent
+		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
+			t.Fatalf("unmarshal status output: %v", err)
+		}
+		if ev.Event != "review.status" || ev.Status != store.ReviewStatusChangesRequested || ev.AfterComment != 12 || calls.Load() < 2 {
+			t.Fatalf("unexpected status event (calls=%d): %+v", calls.Load(), ev)
+		}
+	})
+
+	t.Run("large_payload_over_1mib_and_deleted", func(t *testing.T) {
+		bigBody := strings.Repeat("a", 1200<<10)
+		bigPayload, _ := json.Marshal(server.ReviewEvent{
+			Event:    "comment.created",
+			ReviewID: "rev_big",
+			Revision: 1,
+			Comment: &store.ReviewComment{
+				ID:       42,
+				ReviewID: "rev_big",
+				Revision: 1,
+				Author:   store.CommentAuthorHuman,
+				Body:     bigBody,
+			},
+			AfterComment: 42,
+		})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: comment.created\ndata: "))
+			_, _ = w.Write(bigPayload)
+			_, _ = w.Write([]byte("\n\n"))
+			_ = http.NewResponseController(w).Flush()
+		}))
+		t.Cleanup(srv.Close)
+		setupCLIConfig(t, srv.URL)
+
+		var cmdOut, cmdErr bytes.Buffer
+		if err := cli.Run([]string{"review", "watch", "--timeout", "5s", "rev_big"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
+			t.Fatalf("watch >1 MiB payload failed: %v", err)
+		}
+		var ev server.ReviewEvent
+		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
+			t.Fatalf("unmarshal large event: %v", err)
+		}
+		if ev.AfterComment != 42 || ev.Comment == nil || len(ev.Comment.Body) != len(bigBody) {
+			t.Fatalf("unexpected large comment body len=%v", ev.Comment)
+		}
+
+		delSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: review.deleted\ndata: {\"event\":\"review.deleted\",\"review_id\":\"rev_del\"}\n\n"))
+			_ = http.NewResponseController(w).Flush()
+		}))
+		t.Cleanup(delSrv.Close)
+		setupCLIConfig(t, delSrv.URL)
+
+		cmdOut.Reset()
+		if err := cli.Run([]string{"review", "watch", "--after-comment", "9", "--timeout", "5s", "rev_del"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
+			t.Fatalf("watch review.deleted failed: %v", err)
+		}
+		var delEv server.ReviewEvent
+		_ = json.Unmarshal(cmdOut.Bytes(), &delEv)
+		if delEv.Event != "review.deleted" || delEv.AfterComment != 9 {
+			t.Fatalf("unexpected review.deleted event: %+v", delEv)
+		}
+	})
+}

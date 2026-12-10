@@ -438,17 +438,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Name:        "reply_review_comment",
 		Description: "Reply to a code review comment thread as the coding agent and mark the parent thread addressed (default), open, or resolved.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpReplyReviewCommentInput) (*mcp.CallToolResult, store.ReviewComment, error) {
-		if in.CommentID <= 0 {
-			return nil, store.ReviewComment{}, badRequestError{msg: "positive comment_id is required"}
-		}
-		status := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusAddressed)
-		reply, err := s.store.AddReviewComment(ctx, &store.AddReviewCommentInput{
-			ReviewID:        in.ReviewID,
-			ParentID:        new(in.CommentID),
-			Author:          store.CommentAuthorAgent,
-			Body:            in.Body,
-			SetParentStatus: status,
-		})
+		reply, err := s.replyReviewComment(ctx, in.ReviewID, in.CommentID, in.Body, in.Status)
 		return nil, reply, err
 	})
 

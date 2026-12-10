@@ -29,9 +29,11 @@ import {
   pairInterRevisionFiles,
 } from "../lib/reviewUtils";
 import type {
+  AgentPresenceStatus,
   Review,
   ReviewCommentThread,
   ReviewDetailResponse,
+  ReviewStreamEvent,
   ReviewWhyNote,
 } from "../types";
 import { CommentComposer } from "./CommentComposer";
@@ -94,9 +96,13 @@ export function ReviewWorkspace({
   const [submittingComment, setSubmittingComment] = useState(false);
   const [commentError, setCommentError] = useState<string | null>(null);
   const [statusBusy, setStatusBusy] = useState(false);
+  const [agentStatus, setAgentStatus] = useState<AgentPresenceStatus>("offline");
+  const [pendingNewRevision, setPendingNewRevision] = useState<number | null>(null);
 
   const fileSearchRef = useRef<HTMLInputElement>(null);
   const detailReqSeqRef = useRef(0);
+  const detailRef = useRef<ReviewDetailResponse | null>(null);
+  detailRef.current = detail;
 
   const loadDetail = useCallback(
     async (rev: number) => {
@@ -109,6 +115,9 @@ export function ReviewWorkspace({
         }
         setDetail(next);
         setSelectedRevision(next.revision.revision);
+        setPendingNewRevision((prev) =>
+          prev !== null && next.revision.revision >= prev ? null : prev,
+        );
         setError(null);
       } catch (err) {
         if (reqSeq !== detailReqSeqRef.current) {
@@ -124,6 +133,24 @@ export function ReviewWorkspace({
     [reviewID],
   );
 
+  const silentRefresh = useCallback(async () => {
+    const current = detailRef.current;
+    if (!current) {
+      return;
+    }
+    const reqSeq = ++detailReqSeqRef.current;
+    try {
+      const next = await getReview(reviewID, current.revision.revision);
+      if (reqSeq !== detailReqSeqRef.current) {
+        return;
+      }
+      setDetail(next);
+      setSelectedRevision(next.revision.revision);
+    } catch {
+      // Keep the active view intact on transient SSE background refresh errors.
+    }
+  }, [reviewID]);
+
   useEffect(() => {
     setSelectedRevision(0);
     setCompareRevision(0);
@@ -131,8 +158,64 @@ export function ReviewWorkspace({
     setActiveWhyIndex(-1);
     setActiveDraft(null);
     setGeneralComposerOpen(false);
+    setAgentStatus("offline");
+    setPendingNewRevision(null);
     void loadDetail(0);
   }, [reviewID, loadDetail]);
+
+  useEffect(() => {
+    const source = new EventSource(
+      `/reviews/api/reviews/${encodeURIComponent(reviewID)}/events`,
+    );
+
+    const parseStreamEvent = (raw: string): ReviewStreamEvent | null => {
+      try {
+        return JSON.parse(raw) as ReviewStreamEvent;
+      } catch {
+        return null;
+      }
+    };
+
+    const handlePresence = (e: MessageEvent<string>) => {
+      const ev = parseStreamEvent(e.data);
+      if (ev?.agent_status) {
+        setAgentStatus(ev.agent_status);
+      }
+    };
+
+    const handleRefresh = () => {
+      void silentRefresh();
+    };
+
+    const handleRevisionReady = (e: MessageEvent<string>) => {
+      const ev = parseStreamEvent(e.data);
+      const currentRev = detailRef.current?.revision.revision ?? 0;
+      void silentRefresh();
+      if (ev?.revision && ev.revision > currentRev) {
+        setPendingNewRevision(ev.revision);
+      }
+    };
+
+    const handleDeleted = () => {
+      setAgentStatus("offline");
+      setError("This review was deleted.");
+      source.close();
+    };
+
+    source.addEventListener("presence", handlePresence);
+    source.addEventListener("comment.created", handleRefresh);
+    source.addEventListener("comment.replied", handleRefresh);
+    source.addEventListener("comment.status", handleRefresh);
+    source.addEventListener("file.viewed", handleRefresh);
+    source.addEventListener("review.status", handleRefresh);
+    source.addEventListener("revision.created", handleRefresh);
+    source.addEventListener("revision.ready", handleRevisionReady);
+    source.addEventListener("review.deleted", handleDeleted);
+
+    return () => {
+      source.close();
+    };
+  }, [reviewID, silentRefresh]);
 
   const headRevisionNumber = detail?.revision.revision ?? 0;
 
@@ -326,8 +409,11 @@ export function ReviewWorkspace({
     if (!detail) {
       return;
     }
+    const reqSeq = ++detailReqSeqRef.current;
     const next = await getReview(reviewID, detail.revision.revision);
-    setDetail(next);
+    if (reqSeq === detailReqSeqRef.current) {
+      setDetail(next);
+    }
   }
 
   async function handleSubmitLineComment(body: string) {
@@ -393,6 +479,7 @@ export function ReviewWorkspace({
   async function handleToggleViewed(fileID: number, viewed: boolean) {
     try {
       await setFileViewed(reviewID, fileID, viewed);
+      detailReqSeqRef.current += 1;
       setError(null);
       setDetail((prev) => {
         if (!prev) {
@@ -417,6 +504,7 @@ export function ReviewWorkspace({
     setStatusBusy(true);
     try {
       const updated = await updateReviewStatus(reviewID, status);
+      detailReqSeqRef.current += 1;
       setDetail((prev) => (prev ? { ...prev, review: updated } : prev));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update status");
@@ -513,6 +601,25 @@ export function ReviewWorkspace({
           </span>
           <span className={`status-pill status-pill--${review.status}`}>
             {STATUS_LABEL[review.status]}
+          </span>
+          <span
+            className={`agent-pill agent-pill--${agentStatus}`}
+            title={
+              agentStatus === "listening"
+                ? "Agent watcher connected for live answers"
+                : agentStatus === "replying"
+                  ? "Agent is actively handling this review"
+                  : "No agent watcher connected"
+            }
+          >
+            <span className="agent-dot" aria-hidden="true" />
+            <span>
+              {agentStatus === "listening"
+                ? "Agent live"
+                : agentStatus === "replying"
+                  ? "Agent replying"
+                  : "Agent offline"}
+            </span>
           </span>
         </div>
 
@@ -822,6 +929,25 @@ export function ReviewWorkspace({
           {rev.status === "draft" ? (
             <div className="banner-warn">
               Revision {rev.revision} is still a draft snapshot waiting for agent WHY annotations.
+            </div>
+          ) : null}
+
+          {pendingNewRevision !== null ? (
+            <div className="banner-info">
+              <span>Revision {pendingNewRevision} is ready from the agent.</span>
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                onClick={() => {
+                  const target = pendingNewRevision;
+                  setPendingNewRevision(null);
+                  setCompareRevision(0);
+                  setActiveWhyIndex(-1);
+                  void loadDetail(target);
+                }}
+              >
+                Load Rev {pendingNewRevision}
+              </button>
             </div>
           ) : null}
 
