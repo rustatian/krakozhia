@@ -1,9 +1,13 @@
 import { useState, type FormEvent, type KeyboardEvent } from "react";
 
 interface CommentComposerProps {
-  label: string;
+  label?: string;
   placeholder?: string;
   submitLabel?: string;
+  submittingLabel?: string;
+  hint?: string;
+  rows?: number;
+  compact?: boolean;
   submitting: boolean;
   error: string | null;
   onSubmit: (body: string) => Promise<void>;
@@ -14,6 +18,10 @@ export function CommentComposer({
   label,
   placeholder = "Write a review comment...",
   submitLabel = "Post comment",
+  submittingLabel = "Saving...",
+  hint = "Ctrl+Enter to submit",
+  rows = 3,
+  compact = false,
   submitting,
   error,
   onSubmit,
@@ -50,14 +58,19 @@ export function CommentComposer({
   }
 
   return (
-    <form className="comment-composer" onSubmit={handleSubmit}>
-      <div className="composer-header">
-        <span className="composer-target">{label}</span>
-        <span className="composer-hint">Ctrl+Enter to submit</span>
-      </div>
+    <form
+      className={compact ? "comment-composer comment-composer--compact" : "comment-composer"}
+      onSubmit={handleSubmit}
+    >
+      {!compact && label ? (
+        <div className="composer-header">
+          <span className="composer-target">{label}</span>
+          <span className="composer-hint">{hint}</span>
+        </div>
+      ) : null}
       <textarea
         autoFocus
-        rows={3}
+        rows={rows}
         className="composer-textarea"
         placeholder={placeholder}
         value={body}
@@ -67,9 +80,10 @@ export function CommentComposer({
       />
       {error ? <div className="inline-error">{error}</div> : null}
       <div className="composer-actions">
+        {compact ? <span className="composer-hint">{hint}</span> : null}
         <button
           type="button"
-          className="btn-ghost"
+          className={compact ? "btn-ghost btn-sm" : "btn-ghost"}
           onClick={onCancel}
           disabled={submitting}
         >
@@ -77,10 +91,10 @@ export function CommentComposer({
         </button>
         <button
           type="submit"
-          className="btn-primary"
+          className={compact ? "btn-primary btn-sm" : "btn-primary"}
           disabled={submitting || body.trim() === ""}
         >
-          {submitting ? "Saving..." : submitLabel}
+          {submitting ? submittingLabel : submitLabel}
         </button>
       </div>
     </form>

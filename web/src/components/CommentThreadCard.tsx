@@ -39,6 +39,9 @@ function ReplyTurn({
   currentFilePath,
   symbolIndex,
   theme,
+  showReplyAction,
+  replyDisabled,
+  onToggleReply,
   onJumpToFile,
 }: {
   reply: ReviewComment;
@@ -46,6 +49,9 @@ function ReplyTurn({
   currentFilePath?: string;
   symbolIndex?: Map<string, SymbolDeclaration[]>;
   theme?: "dark" | "light";
+  showReplyAction?: boolean;
+  replyDisabled?: boolean;
+  onToggleReply?: () => void;
   onJumpToFile?: (filePath: string) => void;
 }) {
   const refs = useMemo(
@@ -67,6 +73,17 @@ function ReplyTurn({
       <div className="thread-reply-meta">
         <AuthorBadge author={reply.author} />
         <span className="thread-anchor">Rev {reply.revision}</span>
+        {showReplyAction && onToggleReply ? (
+          <button
+            type="button"
+            className="btn-ghost btn-sm thread-reply-btn"
+            onClick={onToggleReply}
+            disabled={replyDisabled}
+          >
+            <MessageSquare size={13} />
+            <span>Reply</span>
+          </button>
+        ) : null}
       </div>
       <MarkdownText text={reply.body} className="thread-body" />
       <CodeReferenceChips refs={refs} theme={theme} onJumpToFile={onJumpToFile} />
@@ -94,6 +111,7 @@ export function CommentThreadCard({
 
   const root = thread.root;
   const isResolved = root.status === "resolved";
+  const replyComposerVisible = !isResolved && replyOpen;
   const lastAuthor =
     thread.replies.length > 0
       ? thread.replies[thread.replies.length - 1].author
@@ -130,11 +148,19 @@ export function CommentThreadCard({
     }
   }
 
+  function handleToggleReply() {
+    setReplyOpen((v) => !v);
+    setError(null);
+  }
+
   async function handleStatusToggle() {
     setSubmitting(true);
     setError(null);
     try {
       await onToggleStatus(root.id, isResolved ? "open" : "resolved");
+      if (!isResolved) {
+        setReplyOpen(false);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update comment");
     } finally {
@@ -179,15 +205,17 @@ export function CommentThreadCard({
             ) : null}
           </div>
           <div className="thread-actions">
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              onClick={() => setReplyOpen((v) => !v)}
-              disabled={submitting}
-            >
-              <MessageSquare size={13} />
-              <span>Reply</span>
-            </button>
+            {!isResolved && thread.replies.length === 0 ? (
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={handleToggleReply}
+                disabled={submitting}
+              >
+                <MessageSquare size={13} />
+                <span>Reply</span>
+              </button>
+            ) : null}
             <button
               type="button"
               className={isResolved ? "btn-ghost btn-sm" : "btn-resolve btn-sm"}
@@ -212,7 +240,7 @@ export function CommentThreadCard({
 
       {thread.replies.length > 0 || showTyping ? (
         <div className="thread-replies">
-          {thread.replies.map((reply) => (
+          {thread.replies.map((reply, idx) => (
             <ReplyTurn
               key={reply.id}
               reply={reply}
@@ -220,6 +248,9 @@ export function CommentThreadCard({
               currentFilePath={root.file_path || undefined}
               symbolIndex={symbolIndex}
               theme={theme}
+              showReplyAction={!isResolved && idx === thread.replies.length - 1}
+              replyDisabled={submitting}
+              onToggleReply={handleToggleReply}
               onJumpToFile={onJumpToFile}
             />
           ))}
@@ -243,14 +274,19 @@ export function CommentThreadCard({
         </div>
       ) : null}
 
-      {error && !replyOpen ? <div className="inline-error">{error}</div> : null}
+      {error && !replyComposerVisible ? <div className="inline-error">{error}</div> : null}
 
-      {replyOpen ? (
+      {replyComposerVisible ? (
         <div className="thread-reply-composer">
           <CommentComposer
-            label={`Reply to ${lineLabel}`}
-            placeholder="Write a reply..."
-            submitLabel="Reply"
+            compact
+            rows={2}
+            placeholder={
+              lastAuthor === "agent" ? "Reply to agent..." : "Add a follow-up..."
+            }
+            submitLabel="Send"
+            submittingLabel="Sending..."
+            hint="Ctrl+Enter to send"
             submitting={submitting}
             error={error}
             onSubmit={handleReplySubmit}

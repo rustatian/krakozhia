@@ -1809,6 +1809,10 @@ button:disabled {
   margin-bottom: 5px;
 }
 
+.thread-reply-btn {
+  margin-left: auto;
+}
+
 .thread-reply--typing {
   opacity: 0.92;
 }
@@ -2043,10 +2047,32 @@ button:disabled {
 
 .thread-reply-composer {
   margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
 }
 
-.thread-reply-composer .comment-composer {
+.comment-composer--compact {
   margin: 0;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background-color: transparent;
+}
+
+.comment-composer--compact .composer-textarea {
+  min-height: 54px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.comment-composer--compact .composer-actions {
+  margin-top: 6px;
+  align-items: center;
+}
+
+.comment-composer--compact .composer-hint {
+  margin-right: auto;
 }
 
 .composer-header {
