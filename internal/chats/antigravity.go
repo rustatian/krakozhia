@@ -30,6 +30,11 @@ type agyTranscriptLine struct {
 
 // ScanAntigravity parses top-level user conversations from ~/.gemini/antigravity-cli.
 func ScanAntigravity(agyDir, homeDir string, opts ScanOptions) ([]Session, error) {
+	targetIDs, filterIDs := opts.agentExternalIDs("antigravity")
+	if filterIDs && len(targetIDs) == 0 {
+		return nil, nil
+	}
+
 	dbPath := filepath.Join(agyDir, "conversation_summaries.db")
 	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -44,12 +49,14 @@ func ScanAntigravity(agyDir, homeDir string, opts ScanOptions) ([]Session, error
 	}
 	defer func() { _ = db.Close() }()
 
-	rows, err := db.Query(`
+	query := `
 		SELECT conversation_id, coalesce(title, ''), coalesce(workspace_uris, ''), coalesce(last_modified_time, '')
 		FROM conversation_summaries
 		WHERE coalesce(nesting_depth, 0) = 0
 		  AND coalesce(parent_conversation_id, '') = ''
-		  AND coalesce(agent_name, '') = ''`)
+		  AND coalesce(agent_name, '') = ''`
+	clause, args := sqlInClause("conversation_id", targetIDs)
+	rows, err := db.Query(query+clause, args...)
 	if err != nil {
 		return nil, err
 	}

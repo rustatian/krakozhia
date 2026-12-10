@@ -39,6 +39,9 @@ type codexResponseItem struct {
 
 // ScanCodex parses top-level Codex rollout JSONL sessions under <codexDir>/sessions.
 func ScanCodex(codexDir, homeDir string, opts ScanOptions) ([]Session, error) {
+	if ids, filterIDs := opts.agentExternalIDs("codex"); filterIDs && len(ids) == 0 {
+		return nil, nil
+	}
 	root := filepath.Join(codexDir, "sessions")
 	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -57,7 +60,7 @@ func ScanCodex(codexDir, homeDir string, opts ScanOptions) ([]Session, error) {
 		if !opts.inWindow(mtime) {
 			return nil
 		}
-		if sess, ok := parseCodexFile(p, mtime, homeDir); ok {
+		if sess, ok := parseCodexFile(p, mtime, homeDir, opts); ok {
 			out = append(out, sess)
 		}
 		return nil
@@ -69,7 +72,7 @@ func ScanCodex(codexDir, homeDir string, opts ScanOptions) ([]Session, error) {
 	return out, nil
 }
 
-func parseCodexFile(path string, mtime time.Time, homeDir string) (Session, bool) {
+func parseCodexFile(path string, mtime time.Time, homeDir string, opts ScanOptions) (Session, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return Session{}, false
@@ -106,6 +109,9 @@ func parseCodexFile(path string, mtime time.Time, homeDir string) (Session, bool
 							return Session{}, false
 						}
 						sessionID = cmp.Or(sessionID, meta.ID, meta.SessionID)
+						if sessionID != "" && !opts.matchID("codex", sessionID) {
+							return Session{}, false
+						}
 						cwd = cmp.Or(cwd, meta.Cwd)
 					}
 				case "response_item":
@@ -134,12 +140,15 @@ func parseCodexFile(path string, mtime time.Time, homeDir string) (Session, bool
 		}
 	}
 
+	if sessionID == "" {
+		sessionID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	}
+	if !opts.matchID("codex", sessionID) {
+		return Session{}, false
+	}
 	excerpt, ok := FormatTurns(turns, defaultMaxExcerptRunes)
 	if !ok {
 		return Session{}, false
-	}
-	if sessionID == "" {
-		sessionID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
 	}
 	if started.IsZero() {
 		started = mtime

@@ -30,6 +30,9 @@ type claudeMessage struct {
 
 // ScanClaude parses top-level Claude Code session JSONL files under <claudeProjectsDir>/*/*.jsonl.
 func ScanClaude(claudeProjectsDir, homeDir string, opts ScanOptions) ([]Session, error) {
+	if ids, filterIDs := opts.agentExternalIDs("claude"); filterIDs && len(ids) == 0 {
+		return nil, nil
+	}
 	if _, err := os.Stat(claudeProjectsDir); errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -48,7 +51,7 @@ func ScanClaude(claudeProjectsDir, homeDir string, opts ScanOptions) ([]Session,
 		if !opts.inWindow(mtime) {
 			continue
 		}
-		sess, ok := parseClaudeFile(p, mtime, homeDir)
+		sess, ok := parseClaudeFile(p, mtime, homeDir, opts)
 		if !ok {
 			continue
 		}
@@ -111,7 +114,7 @@ func FirstClaudeCwd(path string) string {
 	return ""
 }
 
-func parseClaudeFile(path string, mtime time.Time, homeDir string) (Session, bool) {
+func parseClaudeFile(path string, mtime time.Time, homeDir string, opts ScanOptions) (Session, bool) {
 	f, err := os.Open(path)
 	if err != nil {
 		return Session{}, false
@@ -135,6 +138,9 @@ func parseClaudeFile(path string, mtime time.Time, homeDir string) (Session, boo
 			if json.Unmarshal(line, &cl) == nil {
 				if sessionID == "" && cl.SessionID != "" {
 					sessionID = cl.SessionID
+					if !opts.matchID("claude", sessionID) {
+						return Session{}, false
+					}
 				}
 				if cwd == "" && cl.Cwd != "" {
 					cwd = cl.Cwd
@@ -165,12 +171,15 @@ func parseClaudeFile(path string, mtime time.Time, homeDir string) (Session, boo
 		}
 	}
 
+	if sessionID == "" {
+		sessionID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
+	}
+	if !opts.matchID("claude", sessionID) {
+		return Session{}, false
+	}
 	excerpt, ok := FormatTurns(turns, defaultMaxExcerptRunes)
 	if !ok {
 		return Session{}, false
-	}
-	if sessionID == "" {
-		sessionID = strings.TrimSuffix(filepath.Base(path), ".jsonl")
 	}
 	if started.IsZero() {
 		started = mtime

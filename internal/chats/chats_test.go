@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -396,4 +397,210 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatalf("marshal: %v", err)
 	}
 	return string(b)
+}
+
+func TestScanByID(t *testing.T) {
+	t.Parallel()
+
+	home := t.TempDir()
+	repo := filepath.Join(home, "projects", "krakozhia")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(filepath.Join(agyDir, "cache"), 0o755); err != nil {
+		t.Fatalf("mkdir agy cache: %v", err)
+	}
+	agyDB, err := sql.Open("sqlite", filepath.Join(agyDir, "conversation_summaries.db"))
+	if err != nil {
+		t.Fatalf("open agy sqlite: %v", err)
+	}
+	if _, err := agyDB.Exec(`CREATE TABLE conversation_summaries (
+		conversation_id TEXT, title TEXT, workspace_uris TEXT,
+		last_modified_time TEXT, parent_conversation_id TEXT, nesting_depth INTEGER,
+		agent_name TEXT NOT NULL DEFAULT ''
+	)`); err != nil {
+		t.Fatalf("create agy table: %v", err)
+	}
+	freshTS := time.Now().UTC().Format("2006-01-02 15:04:05+00:00")
+	wsJSON := mustJSON(t, []string{"file://" + repo})
+	_, _ = agyDB.Exec(`INSERT INTO conversation_summaries VALUES ('agy-1', 'First Agy', ?, ?, '', 0, '')`, wsJSON, freshTS)
+	_, _ = agyDB.Exec(`INSERT INTO conversation_summaries VALUES ('agy-2', 'Second Agy', ?, ?, '', 0, '')`, wsJSON, freshTS)
+	_ = agyDB.Close()
+	_ = os.WriteFile(filepath.Join(agyDir, "cache", "conversation_metadata.json"), []byte(`{}`), 0o600)
+	agyTranscript := strings.Join([]string{
+		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Check single-session antigravity scan filtering by conversation ID."}`,
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Verified ScanAntigravity query filter returns only targeted IDs."}`,
+	}, "\n") + "\n"
+	for _, id := range []string{"agy-1", "agy-2"} {
+		dir := filepath.Join(agyDir, "brain", id, ".system_generated", "logs")
+		_ = os.MkdirAll(dir, 0o755)
+		_ = os.WriteFile(filepath.Join(dir, "transcript.jsonl"), []byte(agyTranscript), 0o600)
+	}
+
+	claudeDir := filepath.Join(home, ".claude", "projects")
+	claudeProj := filepath.Join(claudeDir, "-home-projects-krakozhia")
+	if err := os.MkdirAll(claudeProj, 0o755); err != nil {
+		t.Fatalf("mkdir claude proj: %v", err)
+	}
+	writeClaude := func(fileName, sessionID, text string) {
+		var rows []string
+		if sessionID != "" {
+			rows = append(rows, `{"type":"user","isSidechain":false,"sessionId":"`+sessionID+`","cwd":`+mustJSON(t, repo)+`,"timestamp":"2026-11-27T10:00:00Z","message":{"role":"user","content":"`+text+`"}}`)
+		} else {
+			rows = append(rows, `{"type":"user","isSidechain":false,"cwd":`+mustJSON(t, repo)+`,"timestamp":"2026-11-27T10:00:00Z","message":{"role":"user","content":"`+text+`"}}`)
+		}
+		rows = append(rows, `{"type":"assistant","isSidechain":false,"cwd":`+mustJSON(t, repo)+`,"timestamp":"2026-11-27T10:01:00Z","message":{"role":"assistant","content":"Implemented exact single session matching across all local scanners cleanly."}}`)
+		_ = os.WriteFile(filepath.Join(claudeProj, fileName), []byte(strings.Join(rows, "\n")+"\n"), 0o600)
+	}
+	writeClaude("cl-a.jsonl", "cl-1", "Targeted Claude session with explicit sessionId matching single chat sync.")
+	writeClaude("cl-b.jsonl", "cl-2", "Sibling Claude session that should be filtered out by targeted scan.")
+	writeClaude("cl-stem.jsonl", "", "Fallback Claude session using filename stem when sessionId field is absent.")
+
+	codexDir := filepath.Join(home, ".codex")
+	codexSessDir := filepath.Join(codexDir, "sessions", "2026", "11", "27")
+	if err := os.MkdirAll(codexSessDir, 0o755); err != nil {
+		t.Fatalf("mkdir codex dir: %v", err)
+	}
+	writeCodex := func(fileName, id string) {
+		lines := []string{
+			`{"timestamp":"2026-11-27T12:00:00Z","type":"session_meta","payload":{"id":"` + id + `","cwd":` + mustJSON(t, repo) + `,"source":"cli","thread_source":"user"}}`,
+			`{"timestamp":"2026-11-27T12:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Filter Codex rollout transcripts accurately when --id is specified."}]}}`,
+			`{"timestamp":"2026-11-27T12:00:02Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Short-circuited parseCodexFile right after reading session_meta payload ID."}]}}`,
+		}
+		_ = os.WriteFile(filepath.Join(codexSessDir, fileName), []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	}
+	writeCodex("rollout-1.jsonl", "cx-1")
+	writeCodex("rollout-2.jsonl", "cx-2")
+
+	ocDir := filepath.Join(home, ".local", "share", "opencode")
+	if err := os.MkdirAll(ocDir, 0o755); err != nil {
+		t.Fatalf("mkdir opencode dir: %v", err)
+	}
+	ocDB, err := sql.Open("sqlite", filepath.Join(ocDir, "opencode.db"))
+	if err != nil {
+		t.Fatalf("open opencode sqlite: %v", err)
+	}
+	_, _ = ocDB.Exec(`
+		CREATE TABLE session_v2 (id TEXT, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+		CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
+		CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);
+	`)
+	ocMs := time.Now().UnixMilli()
+	_, _ = ocDB.Exec(`INSERT INTO session_v2 VALUES ('oc-1', '', ?, 'OC 1', ?, ?)`, repo, ocMs, ocMs)
+	_, _ = ocDB.Exec(`INSERT INTO session_v2 VALUES ('oc-2', '', ?, 'OC 2', ?, ?)`, repo, ocMs, ocMs)
+	_, _ = ocDB.Exec(`INSERT INTO session_message VALUES ('m1', 'oc-1', 'user', 1, '{"text":"Filter OpenCode SQLite rows directly by session_v2.id on sync."}')`)
+	_, _ = ocDB.Exec(`INSERT INTO session_message VALUES ('m2', 'oc-1', 'assistant', 2, '{"content":[{"type":"text","text":"Added IN clause filtering in loadOpenCodeCandidates when target IDs exist."}]}')`)
+	_, _ = ocDB.Exec(`INSERT INTO session_message VALUES ('m3', 'oc-2', 'user', 1, '{"text":"Second OpenCode session that should not match single-ID lookup."}')`)
+	_, _ = ocDB.Exec(`INSERT INTO session_message VALUES ('m4', 'oc-2', 'assistant', 2, '{"content":[{"type":"text","text":"This session belongs to another open window or historical run."}]}')`)
+	_ = ocDB.Close()
+
+	tests := []struct {
+		name    string
+		agent   string
+		ids     map[string]struct{}
+		wantIDs []string
+	}{
+		{
+			name:    "antigravity_raw_external_id_fresh_with_zero_min_idle",
+			agent:   "antigravity",
+			ids:     map[string]struct{}{"agy-1": {}},
+			wantIDs: []string{"antigravity:agy-1"},
+		},
+		{
+			name:    "antigravity_prefixed_id",
+			agent:   "antigravity",
+			ids:     map[string]struct{}{"antigravity:agy-2": {}},
+			wantIDs: []string{"antigravity:agy-2"},
+		},
+		{
+			name:    "antigravity_cross_agent_prefix_returns_empty",
+			agent:   "antigravity",
+			ids:     map[string]struct{}{"claude:agy-1": {}},
+			wantIDs: nil,
+		},
+		{
+			name:    "claude_session_id_match",
+			agent:   "claude",
+			ids:     map[string]struct{}{"cl-1": {}},
+			wantIDs: []string{"claude:cl-1"},
+		},
+		{
+			name:    "claude_prefixed_id_match",
+			agent:   "claude",
+			ids:     map[string]struct{}{"claude:cl-2": {}},
+			wantIDs: []string{"claude:cl-2"},
+		},
+		{
+			name:    "claude_filename_stem_fallback",
+			agent:   "claude",
+			ids:     map[string]struct{}{"cl-stem": {}},
+			wantIDs: []string{"claude:cl-stem"},
+		},
+		{
+			name:    "claude_cross_agent_prefix_skips",
+			agent:   "claude",
+			ids:     map[string]struct{}{"antigravity:cl-1": {}},
+			wantIDs: nil,
+		},
+		{
+			name:    "codex_session_meta_id_match",
+			agent:   "codex",
+			ids:     map[string]struct{}{"cx-2": {}},
+			wantIDs: []string{"codex:cx-2"},
+		},
+		{
+			name:    "codex_cross_agent_prefix_skips",
+			agent:   "codex",
+			ids:     map[string]struct{}{"claude:cx-1": {}},
+			wantIDs: nil,
+		},
+		{
+			name:    "opencode_session_id_match",
+			agent:   "opencode",
+			ids:     map[string]struct{}{"oc-1": {}},
+			wantIDs: []string{"opencode:oc-1"},
+		},
+		{
+			name:    "opencode_cross_agent_prefix_skips",
+			agent:   "opencode",
+			ids:     map[string]struct{}{"codex:oc-1": {}},
+			wantIDs: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			opts := chats.ScanOptions{IDs: tc.ids}
+			var (
+				got []chats.Session
+				err error
+			)
+			switch tc.agent {
+			case "antigravity":
+				got, err = chats.ScanAntigravity(agyDir, home, opts)
+			case "claude":
+				got, err = chats.ScanClaude(claudeDir, home, opts)
+			case "codex":
+				got, err = chats.ScanCodex(codexDir, home, opts)
+			case "opencode":
+				got, err = chats.ScanOpenCode(ocDir, home, opts)
+			default:
+				t.Fatalf("unexpected agent %q", tc.agent)
+			}
+			if err != nil {
+				t.Fatalf("scan %s: %v", tc.agent, err)
+			}
+			var gotIDs []string
+			for _, s := range got {
+				gotIDs = append(gotIDs, s.ID)
+			}
+			slices.Sort(gotIDs)
+			if !slices.Equal(gotIDs, tc.wantIDs) {
+				t.Fatalf("got IDs %v, want %v", gotIDs, tc.wantIDs)
+			}
+		})
+	}
 }
