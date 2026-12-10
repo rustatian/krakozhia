@@ -1,6 +1,6 @@
 ---
 name: krakozhia
-description: Query and update the krakozhia knowledge base using MCP tools or the krakozhia CLI. Use when loading project briefs, specs, prior decisions, learnings, curated resources, or benchmarks, or when saving documents, notes, learnings, resources, or benchmark results.
+description: Query and update the krakozhia knowledge base and publish interactive pre-push code reviews using MCP tools or the krakozhia CLI. Use when loading project briefs, specs, prior decisions, learnings, curated resources, or benchmarks, when saving documents, notes, learnings, resources, or benchmark results, or when creating, reading, or replying to interactive code reviews (`krakozhia review push`, `save_review_notes`, `get_review`, `get_review_comments`, `reply_review_comment`).
 ---
 
 # Krakozhia Knowledge Base
@@ -32,6 +32,14 @@ Write long-form documents as Markdown in the session scratch folder first, then 
 - **Manage learnings:** `krakozhia learnings save --id <slug> [--project P|general] [--languages L1,L2] --category <cat> --title "<title>" (--content "<text>" | --file PATH) [--evidence "<text>"] [--status S]`, `krakozhia learnings <approve|reject|delete> <slug>`, `krakozhia learnings project <slug> <project|general>`, or `krakozhia learnings languages <slug> <L1,L2|none>`
 - **Manage curated resources:** `krakozhia resources save --id <slug> --title "<title>" --url "<https://...>" --when "<trigger>" [--project P|general] [--languages L1,L2] [--topics T1,T2] [--notes "<text>"|--notes-file PATH]` or `krakozhia resources delete <slug>`
 - **Record a benchmark:** `krakozhia bench record --project P --suite S --metric M --value <num> --unit <unit> [--baseline <id>] [--delta "<text>"] [--status baseline|kept|reverted|info] [--commit <sha>] [--branch <name>] [--doc <doc_id>] [--notes "<summary>"]`
+
+## Code Reviews
+
+- **MCP tools:** `save_review_notes`, `get_review`, `get_review_comments`, `reply_review_comment`.
+- **Push snapshot (Step 1):** Run `krakozhia review push [--review ID] [--project P] [--base REF] [--range A..B] [--working-tree] [--title TEXT] [--context PATHS] [--agent A] [--json]` to upload diffs and full-file snapshots as a draft revision.
+- **Annotate and publish (Step 2):** Call MCP `save_review_notes` with `review_id`, `summary_md`, verified `tests`, `reading_order`, optional `diagram_mermaid`, and `why_notes` covering every non-trivial hunk; check `coverage.uncovered` and share the returned `/reviews/<id>` URL.
+- **Address human comments:** Fetch open threads with MCP `get_review_comments`, apply fixes, push revision `N+1` with `krakozhia review push --review <id>` and `save_review_notes`, and answer each thread via MCP `reply_review_comment` (marks the thread `addressed`; the human resolves it).
+- **Inspect, list, or delete reviews:** Call MCP `get_review`, or run `krakozhia review list [--project P] [--status S] [-k N]` and `krakozhia review delete <id>`.
 
 ## Notes
 

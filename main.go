@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -40,7 +42,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: krakozhia <serve|recall|search|related|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|resources|project|eval>")
+		return errors.New("usage: krakozhia <serve|recall|search|related|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|resources|review|project|eval>")
 	}
 	if args[0] == "serve" {
 		return runServe()
@@ -56,6 +58,10 @@ func runServe() error {
 	}
 
 	listen := cmp.Or(os.Getenv("KRAKOZHIA_LISTEN"), ":8080")
+	publicURL, err := normalizePublicURL(os.Getenv("KRAKOZHIA_PUBLIC_URL"))
+	if err != nil {
+		return err
+	}
 	infURL := cmp.Or(os.Getenv("KRAKOZHIA_INFERENCE_URL"), "http://llama-server.inference.svc.cluster.local:8080")
 	embedModel := cmp.Or(os.Getenv("KRAKOZHIA_EMBED_MODEL"), "qwen3-embedding-0.6b")
 	chatModel := cmp.Or(os.Getenv("KRAKOZHIA_CHAT_MODEL"), "gemma-4-12b-it")
@@ -104,6 +110,7 @@ func runServe() error {
 		GitHubSyncer: ghSyncer,
 		Token:        token,
 		Version:      "0.1.0",
+		PublicURL:    publicURL,
 		WebUI:        webui.New(st, inf),
 	})
 
@@ -199,4 +206,21 @@ func buildGitHubSyncer(st *store.Store) (*githubsync.Syncer, error) {
 		ClosedLookback: closedLookback,
 		Logger:         slog.Default(),
 	}), nil
+}
+
+func normalizePublicURL(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid KRAKOZHIA_PUBLIC_URL %q: %w", raw, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Hostname() == "" {
+		return "", fmt.Errorf("invalid KRAKOZHIA_PUBLIC_URL %q: http or https URL with host is required", raw)
+	}
+	u.Scheme = scheme
+	return strings.TrimRight(u.String(), "/"), nil
 }

@@ -133,6 +133,28 @@ type mcpDeleteResourceOutput struct {
 	Deleted string `json:"deleted"`
 }
 
+type mcpGetReviewInput struct {
+	ReviewID string `json:"review_id" jsonschema:"Review ID (for example rev_0123456789abcdef)"`
+	Revision int    `json:"revision,omitzero" jsonschema:"Optional revision number; 0 returns the current revision"`
+}
+
+type mcpGetReviewCommentsInput struct {
+	ReviewID string `json:"review_id" jsonschema:"Review ID"`
+	Revision int    `json:"revision,omitzero" jsonschema:"Optional revision filter; 0 returns comments across all revisions"`
+	Status   string `json:"status,omitempty" jsonschema:"Optional status filter: open (default), addressed, resolved, or all"`
+}
+
+type mcpGetReviewCommentsOutput struct {
+	Threads []store.ReviewCommentThread `json:"threads"`
+}
+
+type mcpReplyReviewCommentInput struct {
+	ReviewID  string `json:"review_id" jsonschema:"Review ID"`
+	CommentID int64  `json:"comment_id" jsonschema:"Root comment thread ID to reply to"`
+	Body      string `json:"body" jsonschema:"Reply text explaining the fix or decision"`
+	Status    string `json:"status,omitempty" jsonschema:"Updated status for the parent thread: addressed (default), open, or resolved"`
+}
+
 func (s *Server) newMCPServer() *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "krakozhia",
@@ -375,6 +397,59 @@ func (s *Server) newMCPServer() *mcp.Server {
 			return nil, mcpDeleteResourceOutput{}, err
 		}
 		return nil, mcpDeleteResourceOutput{Deleted: id}, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "save_review_notes",
+		Description: "Attach summary, verified test matrix, reading order, optional Mermaid diagram, and inline WHY notes to an uploaded code review revision, promoting it to ready and returning its URL and hunk coverage.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveReviewNotesRequest) (*mcp.CallToolResult, SaveReviewNotesResponse, error) {
+		res, err := s.saveReviewNotes(ctx, &in)
+		return nil, res, err
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_review",
+		Description: "Fetch a code review's metadata, revision summary, file stats and hunks, WHY notes, comment threads, and clickable URL.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewInput) (*mcp.CallToolResult, MCPGetReviewResponse, error) {
+		detail, err := s.store.GetReview(ctx, in.ReviewID, in.Revision)
+		if err != nil {
+			return nil, MCPGetReviewResponse{}, err
+		}
+		return nil, toMCPGetReviewResponse(s.reviewURL(ctx, nil, detail.Review.ID), &detail), nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_review_comments",
+		Description: "Fetch code review comment threads (defaulting to status=open) with exact code snippets, replies, and overlapping WHY notes.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewCommentsInput) (*mcp.CallToolResult, mcpGetReviewCommentsOutput, error) {
+		status := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusOpen)
+		threads, err := s.store.ListReviewComments(ctx, &store.ReviewCommentFilter{
+			ReviewID: in.ReviewID,
+			Revision: in.Revision,
+			Status:   status,
+		})
+		if err != nil {
+			return nil, mcpGetReviewCommentsOutput{}, err
+		}
+		return nil, mcpGetReviewCommentsOutput{Threads: threads}, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "reply_review_comment",
+		Description: "Reply to a code review comment thread as the coding agent and mark the parent thread addressed (default), open, or resolved.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpReplyReviewCommentInput) (*mcp.CallToolResult, store.ReviewComment, error) {
+		if in.CommentID <= 0 {
+			return nil, store.ReviewComment{}, badRequestError{msg: "positive comment_id is required"}
+		}
+		status := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusAddressed)
+		reply, err := s.store.AddReviewComment(ctx, &store.AddReviewCommentInput{
+			ReviewID:        in.ReviewID,
+			ParentID:        new(in.CommentID),
+			Author:          store.CommentAuthorAgent,
+			Body:            in.Body,
+			SetParentStatus: status,
+		})
+		return nil, reply, err
 	})
 
 	return srv

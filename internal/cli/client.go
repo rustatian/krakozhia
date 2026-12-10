@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -34,11 +35,30 @@ func NewClient(baseURL, token string) *Client {
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst any) error {
+	return c.doRequest(ctx, method, path, reqBody, false, dst)
+}
+
+func (c *Client) doGzipJSON(ctx context.Context, method, path string, reqBody, dst any) error {
+	return c.doRequest(ctx, method, path, reqBody, true, dst)
+}
+
+func (c *Client) doRequest(ctx context.Context, method, path string, reqBody any, compressGzip bool, dst any) error {
 	var body io.Reader
 	if reqBody != nil {
 		var buf bytes.Buffer
-		if err := json.NewEncoder(&buf).Encode(reqBody); err != nil {
-			return fmt.Errorf("encode request: %w", err)
+		if compressGzip {
+			gz := gzip.NewWriter(&buf)
+			if err := json.NewEncoder(gz).Encode(reqBody); err != nil {
+				_ = gz.Close()
+				return fmt.Errorf("encode request: %w", err)
+			}
+			if err := gz.Close(); err != nil {
+				return fmt.Errorf("compress request: %w", err)
+			}
+		} else {
+			if err := json.NewEncoder(&buf).Encode(reqBody); err != nil {
+				return fmt.Errorf("encode request: %w", err)
+			}
 		}
 		body = &buf
 	}
@@ -49,6 +69,9 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst a
 	req.Header.Set("Authorization", "Bearer "+c.token)
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
+		if compressGzip {
+			req.Header.Set("Content-Encoding", "gzip")
+		}
 	}
 
 	resp, err := c.http.Do(req)
@@ -478,4 +501,46 @@ func (c *Client) MergeProject(ctx context.Context, from, to string) (store.Merge
 		To:   to,
 	}, &out)
 	return out, err
+}
+
+// CreateReview uploads a gzipped review snapshot to POST /api/v1/reviews.
+func (c *Client) CreateReview(ctx context.Context, req *server.CreateReviewRequest) (server.CreateReviewResponse, error) {
+	var out server.CreateReviewResponse
+	err := c.doGzipJSON(ctx, http.MethodPost, "/api/v1/reviews", req, &out)
+	return out, err
+}
+
+// AddReviewRevision uploads a gzipped revision snapshot to POST /api/v1/reviews/{id}/revisions.
+func (c *Client) AddReviewRevision(ctx context.Context, reviewID string, req *server.AddReviewRevisionRequest) (server.CreateReviewResponse, error) {
+	var out server.CreateReviewResponse
+	err := c.doGzipJSON(ctx, http.MethodPost, "/api/v1/reviews/"+url.PathEscape(reviewID)+"/revisions", req, &out)
+	return out, err
+}
+
+// ListReviews calls GET /api/v1/reviews.
+func (c *Client) ListReviews(ctx context.Context, project, status string, limit int) ([]server.ReviewSummaryResponse, error) {
+	q := url.Values{}
+	if project != "" {
+		q.Set("project", project)
+	}
+	if status != "" {
+		q.Set("status", status)
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	path := "/api/v1/reviews"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	var out struct {
+		Reviews []server.ReviewSummaryResponse `json:"reviews"`
+	}
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	return out.Reviews, err
+}
+
+// DeleteReview calls DELETE /api/v1/reviews/{id}.
+func (c *Client) DeleteReview(ctx context.Context, id string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/api/v1/reviews/"+url.PathEscape(id), nil, nil)
 }

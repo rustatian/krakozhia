@@ -21,11 +21,31 @@ type fakeStore struct {
 	mu              sync.RWMutex
 	learnings       []store.Learning
 	resources       []store.Resource
+	reviews         []store.ReviewSummary
 	lastResEmbedLen int
 }
 
 func newFakeStore() *fakeStore {
 	return &fakeStore{
+		reviews: []store.ReviewSummary{
+			{
+				Review: store.Review{
+					ID:              "rev_alpha1",
+					Project:         "alpha",
+					Title:           "Add interactive review UI",
+					Branch:          "feat/review-ui",
+					BaseRef:         "main",
+					Status:          store.ReviewStatusOpen,
+					CurrentRevision: 2,
+					UpdatedAt:       time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC),
+				},
+				FileCount:            4,
+				AddedLines:           120,
+				DeletedLines:         15,
+				OpenCommentCount:     1,
+				LatestRevisionStatus: store.RevisionStatusReady,
+			},
+		},
 		learnings: []store.Learning{
 			{
 				ID:        "prefer-proven-answers",
@@ -629,6 +649,43 @@ func (f *fakeStore) DeleteResource(_ context.Context, id string) error {
 	return nil
 }
 
+func (f *fakeStore) ListReviews(ctx context.Context, filter *store.ReviewFilter) ([]store.ReviewSummary, error) {
+	if filter == nil {
+		filter = &store.ReviewFilter{}
+	}
+	project := strings.TrimSpace(filter.Project)
+	if project != "" {
+		resolved, err := f.ResolveProjectAlias(ctx, project)
+		if err != nil {
+			return nil, err
+		}
+		project = resolved
+	}
+	status := strings.TrimSpace(filter.Status)
+	f.mu.RLock()
+	rows := slices.Clone(f.reviews)
+	f.mu.RUnlock()
+	var out []store.ReviewSummary
+	for _, r := range rows {
+		if project != "" && r.Project != project {
+			continue
+		}
+		switch status {
+		case "all":
+		case "":
+			if r.Status == store.ReviewStatusArchived {
+				continue
+			}
+		default:
+			if r.Status != status {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out, nil
+}
+
 func (f *fakeStore) ListResourceLanguages(context.Context) ([]string, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -752,6 +809,7 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 				`href="/jobs"`,
 				`href="/instructions"`,
 				`href="/learnings"`,
+				`href="/reviews"`,
 				`href="/projects/alpha"`,
 				`href="/projects/beta"`,
 				`href="/projects/gamma"`,
@@ -801,6 +859,7 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 				`href="/projects/alpha?tab=notes"`,
 				`href="/projects/alpha?tab=github"`,
 				`href="/projects/alpha?tab=benchmarks"`,
+				`href="/projects/alpha?tab=reviews"`,
 			},
 		},
 		{
@@ -915,6 +974,22 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			wantStatus: http.StatusOK,
 			wantNotContain: []string{
 				`tab=benchmarks`,
+				`tab=reviews`,
+			},
+		},
+		{
+			name:       "project reviews tab renders reviews linking to SPA",
+			method:     http.MethodGet,
+			target:     "/projects/alpha?tab=reviews",
+			hxRequest:  true,
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"Add interactive review UI",
+				"feat/review-ui",
+				`href="/reviews/rev_alpha1"`,
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
 			},
 		},
 		{

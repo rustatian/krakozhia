@@ -1165,6 +1165,8 @@ func (s *Store) ListProjectSummaries(ctx context.Context) ([]ProjectSummary, err
 			UNION
 			SELECT project FROM project_briefs
 			UNION
+			SELECT project FROM reviews
+			UNION
 			SELECT project FROM enrichment_jobs WHERE project <> '' AND target_kind <> 'org'
 		),
 		doc_agg AS (
@@ -1183,6 +1185,11 @@ func (s *Store) ListProjectSummaries(ctx context.Context) ([]ProjectSummary, err
 			FROM benchmarks
 			GROUP BY project
 		),
+		review_agg AS (
+			SELECT project, max(updated_at) AS last_at
+			FROM reviews
+			GROUP BY project
+		),
 		job_agg AS (
 			SELECT project,
 			       count(*) FILTER (WHERE status IN ('running', 'pending')) AS active_cnt,
@@ -1198,15 +1205,16 @@ func (s *Store) ListProjectSummaries(ctx context.Context) ([]ProjectSummary, err
 		       coalesce(j.active_cnt, 0),
 		       coalesce(j.failed_cnt, 0),
 		       (pb.project IS NOT NULL),
-		       coalesce(GREATEST(d.last_at, n.last_at, b.last_at, j.last_at, pb.updated_at), TO_TIMESTAMP(0))
+		       coalesce(GREATEST(d.last_at, n.last_at, b.last_at, rv.last_at, j.last_at, pb.updated_at), TO_TIMESTAMP(0))
 		FROM projects p
 		LEFT JOIN doc_agg d ON d.project = p.project
 		LEFT JOIN note_agg n ON n.project = p.project
 		LEFT JOIN bench_agg b ON b.project = p.project
+		LEFT JOIN review_agg rv ON rv.project = p.project
 		LEFT JOIN job_agg j ON j.project = p.project
 		LEFT JOIN project_briefs pb ON pb.project = p.project
 		ORDER BY coalesce(j.active_cnt, 0) DESC,
-		         coalesce(GREATEST(d.last_at, n.last_at, b.last_at, j.last_at, pb.updated_at), TO_TIMESTAMP(0)) DESC,
+		         coalesce(GREATEST(d.last_at, n.last_at, b.last_at, rv.last_at, j.last_at, pb.updated_at), TO_TIMESTAMP(0)) DESC,
 		         p.project ASC`)
 	if err != nil {
 		return nil, err
@@ -1237,6 +1245,7 @@ type StoreStats struct {
 	Learnings          int64
 	CandidateLearnings int64
 	Resources          int64
+	Reviews            int64
 	JobsByStatus       map[string]int64
 }
 
@@ -1260,9 +1269,10 @@ func (s *Store) Stats(ctx context.Context) (StoreStats, error) {
 			(SELECT count(*) FROM github_items),
 			(SELECT count(*) FROM learnings WHERE status = 'active'),
 			(SELECT count(*) FROM learnings WHERE status = 'candidate'),
-			(SELECT count(*) FROM resources)`).Scan(
+			(SELECT count(*) FROM resources),
+			(SELECT count(*) FROM reviews)`).Scan(
 		&stats.Documents, &stats.Chunks, &stats.Notes, &stats.Benchmarks,
-		&stats.GitHubRepos, &stats.GitHubItems, &stats.Learnings, &stats.CandidateLearnings, &stats.Resources)
+		&stats.GitHubRepos, &stats.GitHubItems, &stats.Learnings, &stats.CandidateLearnings, &stats.Resources, &stats.Reviews)
 	if err != nil {
 		return stats, err
 	}

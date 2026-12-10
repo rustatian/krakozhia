@@ -33,7 +33,7 @@ type localManifest struct {
 // Run dispatches a CLI command and never exits with code 2.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: krakozhia <serve|recall|search|related|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|resources|project|eval>")
+		return errors.New("usage: krakozhia <serve|recall|search|related|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|resources|review|project|eval>")
 	}
 	switch args[0] {
 	case "recall":
@@ -64,6 +64,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runLearnings(args[1:], stdin, stdout)
 	case "resources":
 		return runResources(args[1:], stdout)
+	case "review":
+		return runReview(args[1:], stdout)
 	case "project":
 		return runProject(args[1:], stdout)
 	case "eval":
@@ -993,10 +995,10 @@ func runProject(args []string, stdout io.Writer) error {
 			return err
 		}
 		if _, err := fmt.Fprintf(stdout,
-			"merged %s -> %s (docs=%d dedup=%d roadmaps=%d notes=%d benches=%d chats=%d gh_repos=%d proj_repos=%d items=%d learnings=%d resources=%d jobs=%d)\n",
+			"merged %s -> %s (docs=%d dedup=%d roadmaps=%d notes=%d benches=%d chats=%d gh_repos=%d proj_repos=%d items=%d learnings=%d resources=%d reviews=%d jobs=%d)\n",
 			res.From, res.To, res.DocumentsMoved, res.DocumentsDeduplicated, res.RoadmapsDropped,
 			res.NotesMoved, res.BenchmarksMoved, res.ChatsMoved,
-			res.GitHubReposMoved, res.ProjectReposMoved, res.GitHubItemsMoved, res.LearningsMoved, res.ResourcesMoved, res.JobsMoved); err != nil {
+			res.GitHubReposMoved, res.ProjectReposMoved, res.GitHubItemsMoved, res.LearningsMoved, res.ResourcesMoved, res.ReviewsMoved, res.JobsMoved); err != nil {
 			return err
 		}
 		for _, rn := range res.DocumentsRenamed {

@@ -41,6 +41,7 @@ type Config struct {
 	GitHubSyncer *githubsync.Syncer
 	Token        string
 	Version      string
+	PublicURL    string
 	WebUI        http.Handler
 }
 
@@ -51,6 +52,7 @@ type Server struct {
 	ghSyncer  *githubsync.Syncer
 	token     string
 	version   string
+	publicURL string
 	webUI     http.Handler
 	mcpServer *mcp.Server
 	metrics   *metricsRegistry
@@ -77,13 +79,14 @@ func (e payloadTooLargeError) Error() string { return e.msg }
 // New constructs a Server with its MCP tool registry.
 func New(cfg Config) *Server {
 	s := &Server{
-		store:    cfg.Store,
-		inf:      cfg.Inference,
-		ghSyncer: cfg.GitHubSyncer,
-		token:    cfg.Token,
-		version:  cmp.Or(cfg.Version, "dev"),
-		webUI:    cfg.WebUI,
-		metrics:  newMetricsRegistry(),
+		store:     cfg.Store,
+		inf:       cfg.Inference,
+		ghSyncer:  cfg.GitHubSyncer,
+		token:     cfg.Token,
+		version:   cmp.Or(cfg.Version, "dev"),
+		publicURL: strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		webUI:     cfg.WebUI,
+		metrics:   newMetricsRegistry(),
 	}
 	s.mcpServer = s.newMCPServer()
 	return s
@@ -100,7 +103,7 @@ func (s *Server) Handler() http.Handler {
 	}, &mcp.StreamableHTTPOptions{
 		Stateless: true,
 	})
-	mux.Handle("/mcp", s.wrapRoute("/mcp", s.requireAuth(mcpHandler)))
+	mux.Handle("/mcp", s.wrapRoute("/mcp", s.requireAuth(withRequestBaseURL(mcpHandler))))
 
 	s.handleAuthed(mux, "POST /api/v1/search", s.handleSearch)
 	s.handleAuthed(mux, "GET /api/v1/related", s.handleFindRelated)
@@ -135,6 +138,26 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "POST /api/v1/projects/aliases", s.handleSetProjectAlias)
 	s.handleAuthed(mux, "DELETE /api/v1/projects/aliases", s.handleDeleteProjectAlias)
 	s.handleAuthed(mux, "POST /api/v1/projects/merge", s.handleMergeProject)
+	s.handleAuthed(mux, "POST /api/v1/reviews", s.handleCreateReview)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/revisions", s.handleAddReviewRevision)
+	s.handleAuthed(mux, "GET /api/v1/reviews", s.handleListReviews)
+	s.handleAuthed(mux, "GET /api/v1/reviews/{id}", s.handleGetReview)
+	s.handleAuthed(mux, "DELETE /api/v1/reviews/{id}", s.handleDeleteReview)
+
+	crossOrigin := http.NewCrossOriginProtection()
+	handleBrowser := func(pattern string, fn http.HandlerFunc) {
+		mux.Handle(pattern, s.wrapRoute(pattern, crossOrigin.Handler(fn)))
+	}
+	handleBrowser("GET /reviews/api/reviews", s.handleListReviews)
+	handleBrowser("GET /reviews/api/reviews/{id}", s.handleGetReview)
+	handleBrowser("POST /reviews/api/reviews/{id}/comments", s.handleBrowserCreateComment)
+	handleBrowser("POST /reviews/api/reviews/{id}/comments/{commentID}/status", s.handleBrowserUpdateCommentStatus)
+	handleBrowser("POST /reviews/api/reviews/{id}/files/{fileID}/viewed", s.handleBrowserSetFileViewed)
+	handleBrowser("POST /reviews/api/reviews/{id}/status", s.handleBrowserUpdateReviewStatus)
+
+	spa := s.reviewSPAHandler()
+	mux.Handle("GET /reviews", s.wrapRoute("GET /reviews", spa))
+	mux.Handle("GET /reviews/{path...}", s.wrapRoute("GET /reviews/{path...}", spa))
 
 	if s.webUI != nil {
 		mux.Handle("/", s.wrapRoute("UI", s.webUI))

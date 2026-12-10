@@ -1,0 +1,493 @@
+package server
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+const (
+	maxReviewWireBytes         = 16 << 20
+	maxReviewUncompressedBytes = 32 << 20
+)
+
+type requestBaseURLKey struct{}
+
+// CreateReviewRequest uploads a new pre-push review snapshot and Revision 1.
+type CreateReviewRequest struct {
+	Project     string                  `json:"project"`
+	Title       string                  `json:"title"`
+	Branch      string                  `json:"branch,omitempty"`
+	BaseRef     string                  `json:"base_ref,omitempty"`
+	BaseSHA     string                  `json:"base_sha,omitempty"`
+	HeadSHA     string                  `json:"head_sha,omitempty"`
+	SourceAgent string                  `json:"source_agent,omitempty"`
+	Files       []store.ReviewFileInput `json:"files"`
+}
+
+// AddReviewRevisionRequest uploads a new revision snapshot under an existing review.
+type AddReviewRevisionRequest struct {
+	Title       string                  `json:"title,omitempty"`
+	HeadSHA     string                  `json:"head_sha,omitempty"`
+	SourceAgent string                  `json:"source_agent,omitempty"`
+	Files       []store.ReviewFileInput `json:"files"`
+}
+
+// CreateReviewResponse returns the stored review metadata, clickable URL, and hunk manifest.
+type CreateReviewResponse struct {
+	ReviewID string                     `json:"review_id"`
+	Project  string                     `json:"project"`
+	Revision int                        `json:"revision"`
+	Status   string                     `json:"status"`
+	URL      string                     `json:"url"`
+	Files    []store.ReviewFileManifest `json:"files"`
+}
+
+// ReviewSummaryResponse extends store.ReviewSummary with the review's clickable URL.
+type ReviewSummaryResponse struct {
+	URL string `json:"url"`
+	store.ReviewSummary
+}
+
+// SaveReviewNotesRequest attaches agent summary, verified tests, reading order, and WHY notes.
+type SaveReviewNotesRequest struct {
+	ReviewID       string                     `json:"review_id"`
+	Revision       int                        `json:"revision,omitzero"`
+	Title          string                     `json:"title,omitempty"`
+	SummaryMD      string                     `json:"summary_md"`
+	Tests          []store.ReviewTestEntry    `json:"tests"`
+	ReadingOrder   []string                   `json:"reading_order"`
+	DiagramMermaid string                     `json:"diagram_mermaid,omitempty"`
+	SourceAgent    string                     `json:"source_agent,omitempty"`
+	WhyNotes       []store.ReviewWhyNoteInput `json:"why_notes"`
+}
+
+// SaveReviewNotesResponse returns the promoted review URL and hunk coverage report.
+type SaveReviewNotesResponse struct {
+	ReviewID string               `json:"review_id"`
+	Revision int                  `json:"revision"`
+	Status   string               `json:"status"`
+	URL      string               `json:"url"`
+	Coverage store.ReviewCoverage `json:"coverage"`
+}
+
+// ReviewDetailResponse returns a complete review revision payload along with its clickable URL.
+type ReviewDetailResponse struct {
+	URL string `json:"url"`
+	store.ReviewDetail
+}
+
+// MCPReviewFileStats summarizes one file in a compact get_review MCP response without raw file contents.
+type MCPReviewFileStats struct {
+	ID            int64            `json:"id"`
+	Path          string           `json:"path"`
+	OldPath       string           `json:"old_path,omitempty"`
+	ChangeType    string           `json:"change_type"`
+	Language      string           `json:"language,omitempty"`
+	AddedLines    int              `json:"added_lines"`
+	DeletedLines  int              `json:"deleted_lines"`
+	OmittedReason string           `json:"omitted_reason,omitempty"`
+	Viewed        bool             `json:"viewed"`
+	Hunks         []store.DiffHunk `json:"hunks"`
+}
+
+// MCPGetReviewResponse returns review metadata, summary, file stats, WHY notes, and comments for MCP callers.
+type MCPGetReviewResponse struct {
+	URL       string                      `json:"url"`
+	Review    store.Review                `json:"review"`
+	Revisions []store.ReviewRevisionInfo  `json:"revisions"`
+	Revision  store.ReviewRevision        `json:"revision"`
+	Files     []MCPReviewFileStats        `json:"files"`
+	WhyNotes  []store.ReviewWhyNote       `json:"why_notes"`
+	Comments  []store.ReviewCommentThread `json:"comments"`
+}
+
+// BrowserCreateCommentRequest creates a human comment thread or reply from the Web UI.
+type BrowserCreateCommentRequest struct {
+	Revision  int    `json:"revision,omitzero"`
+	ParentID  *int64 `json:"parent_id,omitempty"`
+	FilePath  string `json:"file_path,omitempty"`
+	Side      string `json:"side,omitempty"`
+	StartLine int    `json:"start_line,omitzero"`
+	EndLine   int    `json:"end_line,omitzero"`
+	Body      string `json:"body"`
+}
+
+// BrowserCommentStatusRequest toggles a human comment thread between resolved and open.
+type BrowserCommentStatusRequest struct {
+	Status string `json:"status"`
+}
+
+// BrowserFileViewedRequest updates a review file's viewed flag.
+type BrowserFileViewedRequest struct {
+	Viewed bool `json:"viewed"`
+}
+
+// BrowserReviewStatusRequest updates the overall review decision status.
+type BrowserReviewStatusRequest struct {
+	Status string `json:"status"`
+}
+
+func withRequestBaseURL(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if base := deriveRequestBaseURL(r); base != "" {
+			r = r.WithContext(context.WithValue(r.Context(), requestBaseURLKey{}, base))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func deriveRequestBaseURL(r *http.Request) string {
+	if r == nil || strings.TrimSpace(r.Host) == "" {
+		return ""
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	if rawProto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); rawProto != "" {
+		first, _, _ := strings.Cut(rawProto, ",")
+		cand := strings.ToLower(strings.TrimSpace(first))
+		if cand == "http" || cand == "https" {
+			scheme = cand
+		}
+	}
+	return scheme + "://" + strings.TrimSpace(r.Host)
+}
+
+func (s *Server) reviewURL(ctx context.Context, r *http.Request, reviewID string) string {
+	rel := "/reviews/" + url.PathEscape(reviewID)
+	if s.publicURL != "" {
+		return s.publicURL + rel
+	}
+	if base := deriveRequestBaseURL(r); base != "" {
+		return base + rel
+	}
+	if base, ok := ctx.Value(requestBaseURLKey{}).(string); ok && base != "" {
+		return base + rel
+	}
+	return rel
+}
+
+func decodeReviewJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	limited := http.MaxBytesReader(w, r.Body, maxReviewWireBytes)
+	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
+
+	var reader io.Reader = limited
+	switch enc {
+	case "", "identity":
+	case "gzip":
+		gz, err := gzip.NewReader(limited)
+		if err != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+				return payloadTooLargeError{msg: "request body too large"}
+			}
+			return badRequestError{msg: fmt.Sprintf("invalid gzip body: %v", err)}
+		}
+		defer func() { _ = gz.Close() }()
+
+		raw, err := io.ReadAll(io.LimitReader(gz, maxReviewUncompressedBytes+1))
+		if err != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+				return payloadTooLargeError{msg: "request body too large"}
+			}
+			return badRequestError{msg: fmt.Sprintf("invalid gzip body: %v", err)}
+		}
+		if len(raw) > maxReviewUncompressedBytes {
+			return payloadTooLargeError{msg: "decompressed request body too large"}
+		}
+		reader = bytes.NewReader(raw)
+	default:
+		return badRequestError{msg: fmt.Sprintf("unsupported Content-Encoding %q", enc)}
+	}
+
+	dec := json.NewDecoder(reader)
+	if err := dec.Decode(dst); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			return payloadTooLargeError{msg: "request body too large"}
+		}
+		return badRequestError{msg: fmt.Sprintf("invalid json: %v", err)}
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return badRequestError{msg: "invalid json: unexpected trailing data"}
+	}
+	return nil
+}
+
+func (s *Server) handleCreateReview(w http.ResponseWriter, r *http.Request) {
+	var req CreateReviewRequest
+	if err := decodeReviewJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	res, err := s.store.CreateReview(r.Context(), &store.CreateReviewInput{
+		Project:     req.Project,
+		Title:       req.Title,
+		Branch:      req.Branch,
+		BaseRef:     req.BaseRef,
+		BaseSHA:     req.BaseSHA,
+		HeadSHA:     req.HeadSHA,
+		SourceAgent: req.SourceAgent,
+		Files:       req.Files,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, CreateReviewResponse{
+		ReviewID: res.ID,
+		Project:  res.Project,
+		Revision: res.Revision,
+		Status:   res.Status,
+		URL:      s.reviewURL(r.Context(), r, res.ID),
+		Files:    res.Files,
+	})
+}
+
+func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	var req AddReviewRevisionRequest
+	if err := decodeReviewJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	res, err := s.store.AddReviewRevision(r.Context(), &store.AddReviewRevisionInput{
+		ReviewID:    reviewID,
+		Title:       req.Title,
+		HeadSHA:     req.HeadSHA,
+		SourceAgent: req.SourceAgent,
+		Files:       req.Files,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, CreateReviewResponse{
+		ReviewID: res.ID,
+		Project:  res.Project,
+		Revision: res.Revision,
+		Status:   res.Status,
+		URL:      s.reviewURL(r.Context(), r, res.ID),
+		Files:    res.Files,
+	})
+}
+
+func (s *Server) listReviewsFromQuery(r *http.Request) ([]store.ReviewSummary, error) {
+	q := r.URL.Query()
+	return s.store.ListReviews(r.Context(), &store.ReviewFilter{
+		Project: strings.TrimSpace(q.Get("project")),
+		Status:  strings.TrimSpace(q.Get("status")),
+		Limit:   parseIntQuery(q.Get("limit"), 50),
+	})
+}
+
+func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.listReviewsFromQuery(r)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	out := make([]ReviewSummaryResponse, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, ReviewSummaryResponse{
+			URL:           s.reviewURL(r.Context(), r, row.ID),
+			ReviewSummary: row,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reviews": out})
+}
+
+func (s *Server) handleGetReview(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	rawRev := strings.TrimSpace(r.URL.Query().Get("revision"))
+	revision := 0
+	if rawRev != "" {
+		parsed, err := strconv.Atoi(rawRev)
+		if err != nil || parsed < 0 {
+			writeError(w, badRequestError{msg: "revision must be a non-negative integer"})
+			return
+		}
+		revision = parsed
+	}
+	detail, err := s.store.GetReview(r.Context(), id, revision)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, ReviewDetailResponse{
+		URL:          s.reviewURL(r.Context(), r, id),
+		ReviewDetail: detail,
+	})
+}
+
+func (s *Server) handleDeleteReview(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, badRequestError{msg: "review id is required"})
+		return
+	}
+	if err := s.store.DeleteReview(r.Context(), id); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+func (s *Server) handleBrowserCreateComment(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	var req BrowserCreateCommentRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	setParentStatus := ""
+	if req.ParentID != nil {
+		setParentStatus = store.CommentStatusOpen
+	}
+	created, err := s.store.AddReviewComment(r.Context(), &store.AddReviewCommentInput{
+		ReviewID:        reviewID,
+		Revision:        req.Revision,
+		ParentID:        req.ParentID,
+		FilePath:        req.FilePath,
+		Side:            req.Side,
+		StartLine:       req.StartLine,
+		EndLine:         req.EndLine,
+		Author:          store.CommentAuthorHuman,
+		Body:            req.Body,
+		SetParentStatus: setParentStatus,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, created)
+}
+
+func (s *Server) handleBrowserUpdateCommentStatus(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	commentID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("commentID")), 10, 64)
+	if err != nil || commentID <= 0 {
+		writeError(w, badRequestError{msg: "valid comment_id is required"})
+		return
+	}
+	var req BrowserCommentStatusRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	status := strings.TrimSpace(req.Status)
+	if status != store.CommentStatusResolved && status != store.CommentStatusOpen {
+		writeError(w, badRequestError{msg: "status must be resolved or open"})
+		return
+	}
+	updated, err := s.store.UpdateReviewCommentStatus(r.Context(), reviewID, commentID, status)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleBrowserSetFileViewed(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	fileID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("fileID")), 10, 64)
+	if err != nil || fileID <= 0 {
+		writeError(w, badRequestError{msg: "valid file_id is required"})
+		return
+	}
+	var req BrowserFileViewedRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	viewed, err := s.store.SetReviewFileViewed(r.Context(), reviewID, fileID, req.Viewed)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"file_id": fileID, "viewed": viewed})
+}
+
+func (s *Server) handleBrowserUpdateReviewStatus(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	var req BrowserReviewStatusRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	updated, err := s.store.UpdateReviewStatus(r.Context(), reviewID, req.Status)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesRequest) (SaveReviewNotesResponse, error) {
+	if req == nil {
+		return SaveReviewNotesResponse{}, badRequestError{msg: "request is required"}
+	}
+	res, err := s.store.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:       req.ReviewID,
+		Revision:       req.Revision,
+		Title:          req.Title,
+		SummaryMD:      req.SummaryMD,
+		Tests:          req.Tests,
+		ReadingOrder:   req.ReadingOrder,
+		DiagramMermaid: req.DiagramMermaid,
+		SourceAgent:    req.SourceAgent,
+		WhyNotes:       req.WhyNotes,
+	})
+	if err != nil {
+		return SaveReviewNotesResponse{}, err
+	}
+	return SaveReviewNotesResponse{
+		ReviewID: res.ID,
+		Revision: res.Revision,
+		Status:   res.Status,
+		URL:      s.reviewURL(ctx, nil, res.ID),
+		Coverage: res.Coverage,
+	}, nil
+}
+
+func toMCPGetReviewResponse(reviewURL string, detail *store.ReviewDetail) MCPGetReviewResponse {
+	files := make([]MCPReviewFileStats, 0, len(detail.Files))
+	for i := range detail.Files {
+		f := &detail.Files[i]
+		hunks := []store.DiffHunk{}
+		if f.ChangeType != store.FileChangeContext && f.OmittedReason == "" {
+			hunks = store.ParseUnifiedDiffHunks(f.Path, f.UnifiedDiff)
+		}
+		files = append(files, MCPReviewFileStats{
+			ID:            f.ID,
+			Path:          f.Path,
+			OldPath:       f.OldPath,
+			ChangeType:    f.ChangeType,
+			Language:      f.Language,
+			AddedLines:    f.AddedLines,
+			DeletedLines:  f.DeletedLines,
+			OmittedReason: f.OmittedReason,
+			Viewed:        f.Viewed,
+			Hunks:         hunks,
+		})
+	}
+	return MCPGetReviewResponse{
+		URL:       reviewURL,
+		Review:    detail.Review,
+		Revisions: detail.Revisions,
+		Revision:  detail.Revision,
+		Files:     files,
+		WhyNotes:  detail.WhyNotes,
+		Comments:  detail.Comments,
+	}
+}

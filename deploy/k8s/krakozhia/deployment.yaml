@@ -36,6 +36,9 @@ spec:
           env:
             - name: KRAKOZHIA_LISTEN
               value: ":8080"
+            # Optional: canonical public URL for interactive review links.
+            # - name: KRAKOZHIA_PUBLIC_URL
+            #   value: "https://kb.example.com"
             - name: KRAKOZHIA_INFERENCE_URL
               value: http://llama-server.inference.svc.cluster.local:8080
             - name: KRAKOZHIA_INFERENCE_TIMEOUT

@@ -135,6 +135,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, "krakozhia_records_total{kind=\"learnings\"} %d\n", stats.Learnings)
 		fmt.Fprintf(&b, "krakozhia_records_total{kind=\"candidate_learnings\"} %d\n", stats.CandidateLearnings)
 		fmt.Fprintf(&b, "krakozhia_records_total{kind=\"resources\"} %d\n", stats.Resources)
+		fmt.Fprintf(&b, "krakozhia_records_total{kind=\"reviews\"} %d\n", stats.Reviews)
 	}
 
 	b.WriteString("# HELP krakozhia_enrichment_jobs Number of GPU enrichment jobs by status.\n")

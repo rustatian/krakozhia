@@ -51,6 +51,12 @@
        hx-get="/projects/{{pathEscape .Project}}?tab=resources"
        hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Resources <span class="muted">({{len .Resources}})</span></a>
     {{end}}
+    {{if .Reviews}}
+    <a class="tab{{if eq .Tab "reviews"}} active{{end}}"
+       href="/projects/{{pathEscape .Project}}?tab=reviews"
+       hx-get="/projects/{{pathEscape .Project}}?tab=reviews"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Reviews <span class="muted">({{len .Reviews}})</span></a>
+    {{end}}
   </div>
 
   <div id="project-panel">
@@ -68,6 +74,8 @@
       {{template "project_benchmarks" .}}
     {{else if eq .Tab "resources"}}
       {{template "project_resources" .}}
+    {{else if eq .Tab "reviews"}}
+      {{template "project_reviews" .}}
     {{end}}
   </div>
 </div>
@@ -334,5 +342,30 @@
 </div>
 {{else}}
 <div class="empty">No curated resources for {{.Project}}.</div>
+{{end}}
+{{end}}
+
+{{define "project_reviews"}}
+{{if .Reviews}}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Review</th><th>Branch</th><th>Status</th><th class="num">Rev</th><th class="num">Changes</th><th class="num">Open</th><th class="num">Updated</th></tr></thead>
+    <tbody>
+    {{range .Reviews}}
+      <tr>
+        <td><a href="/reviews/{{pathEscape .ID}}">{{.Title}}</a></td>
+        <td class="mono">{{if .Branch}}{{.Branch}}{{if .BaseRef}} -&gt; {{.BaseRef}}{{end}}{{else}}-{{end}}</td>
+        <td><span class="badge badge-neutral">{{.Status}}</span></td>
+        <td class="num">v{{.CurrentRevision}}</td>
+        <td class="num">+{{.AddedLines}} -{{.DeletedLines}}</td>
+        <td class="num">{{.OpenCommentCount}}</td>
+        <td class="num muted">{{fmtDate .UpdatedAt}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+<div class="empty">No code reviews for {{.Project}}.</div>
 {{end}}
 {{end}}

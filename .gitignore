@@ -1,3 +1,6 @@
 /krakozhia
 .env
 .claude/settings.local.json
+/web/node_modules
+/web/dist/*
+!/web/dist/.gitkeep
