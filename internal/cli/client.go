@@ -559,7 +559,7 @@ const (
 var errMaxSSEEventSize = errors.New("sse event exceeds maximum buffer size")
 
 // WatchReview streams GET /api/v1/reviews/{id}/events until an actionable review event or ctx cancellation.
-func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment int64) (server.ReviewEvent, error) {
+func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment int64, ignoreApproved bool) (server.ReviewEvent, error) {
 	cleanID := strings.TrimSpace(reviewID)
 	if cleanID == "" {
 		return server.ReviewEvent{}, errors.New("review id is required")
@@ -595,9 +595,16 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 	}
 	sseClient := &http.Client{Timeout: 0, Transport: transport}
 
-	target := c.baseURL + "/api/v1/reviews/" + url.PathEscape(cleanID) + "/events"
+	q := url.Values{}
 	if afterComment > 0 {
-		target += "?after_comment=" + strconv.FormatInt(afterComment, 10)
+		q.Set("after_comment", strconv.FormatInt(afterComment, 10))
+	}
+	if ignoreApproved {
+		q.Set("ignore_approved", "1")
+	}
+	target := c.baseURL + "/api/v1/reviews/" + url.PathEscape(cleanID) + "/events"
+	if encoded := q.Encode(); encoded != "" {
+		target += "?" + encoded
 	}
 
 	backoffs := []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second}
@@ -651,7 +658,7 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 
 		// Reset the idle watchdog on response headers and every SSE line (including keepalives).
 		idleTimer.Reset(sseIdleTimeout)
-		ev, progressed, readErr := readActionableWatchEvent(resp.Body, func() {
+		ev, progressed, readErr := readActionableWatchEvent(resp.Body, ignoreApproved, func() {
 			idleTimer.Reset(sseIdleTimeout)
 		})
 		idleTimer.Stop()
@@ -704,7 +711,7 @@ func readSSELine(reader *bufio.Reader, maxBytes int) (string, error) {
 	return buf.String(), err
 }
 
-func readActionableWatchEvent(r io.Reader, onLine func()) (server.ReviewEvent, bool, error) {
+func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (server.ReviewEvent, bool, error) {
 	reader := bufio.NewReaderSize(r, 64<<10)
 
 	var (
@@ -734,7 +741,7 @@ func readActionableWatchEvent(r io.Reader, onLine func()) (server.ReviewEvent, b
 		if ev.Event == "" {
 			ev.Event = curName
 		}
-		if isAgentWakeupEvent(&ev) {
+		if isAgentWakeupEvent(&ev, ignoreApproved) {
 			return ev, true
 		}
 		return server.ReviewEvent{}, false
@@ -784,13 +791,15 @@ func readActionableWatchEvent(r io.Reader, onLine func()) (server.ReviewEvent, b
 	}
 }
 
-func isAgentWakeupEvent(ev *server.ReviewEvent) bool {
+func isAgentWakeupEvent(ev *server.ReviewEvent, ignoreApproved bool) bool {
 	switch ev.Event {
 	case "comment.created", "comment.replied":
 		return ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman
 	case "review.status":
 		switch ev.Status {
-		case store.ReviewStatusApproved, store.ReviewStatusChangesRequested, store.ReviewStatusArchived:
+		case store.ReviewStatusApproved:
+			return !ignoreApproved
+		case store.ReviewStatusChangesRequested, store.ReviewStatusArchived:
 			return true
 		}
 	case "review.deleted":

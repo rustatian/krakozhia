@@ -588,3 +588,94 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
+	tests := []struct {
+		name               string
+		args               []string
+		wantIgnoreApproved string
+		wantAfterComment   string
+		ssePayload         string
+		wantEvent          string
+		wantStatus         string
+		wantCommentBody    string
+		wantOutAfter       int64
+	}{
+		{
+			name:               "ignore_approved_skips_approved_and_wakes_on_comment",
+			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "0", "--ignore-approved", "rev_app"},
+			wantIgnoreApproved: "1",
+			wantAfterComment:   "12",
+			ssePayload: "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_app\",\"status\":\"approved\",\"next_after_comment\":12}\n\n" +
+				"event: comment.created\ndata: {\"event\":\"comment.created\",\"review_id\":\"rev_app\",\"revision\":1,\"comment\":{\"id\":15,\"review_id\":\"rev_app\",\"revision\":1,\"author\":\"human\",\"body\":\"after approve\"},\"next_after_comment\":15}\n\n",
+			wantEvent:       "comment.created",
+			wantCommentBody: "after approve",
+			wantOutAfter:    15,
+		},
+		{
+			name:               "ignore_approved_still_wakes_on_archived",
+			args:               []string{"review", "watch", "--after-comment", "15", "--timeout", "0", "--ignore-approved", "rev_arch"},
+			wantIgnoreApproved: "1",
+			wantAfterComment:   "15",
+			ssePayload:         "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_arch\",\"status\":\"archived\",\"next_after_comment\":15}\n\n",
+			wantEvent:          "review.status",
+			wantStatus:         store.ReviewStatusArchived,
+			wantOutAfter:       15,
+		},
+		{
+			name:               "ignore_approved_still_wakes_on_deleted",
+			args:               []string{"review", "watch", "--after-comment", "15", "--timeout", "0", "--ignore-approved", "rev_del"},
+			wantIgnoreApproved: "1",
+			wantAfterComment:   "15",
+			ssePayload:         "event: review.deleted\ndata: {\"event\":\"review.deleted\",\"review_id\":\"rev_del\",\"next_after_comment\":15}\n\n",
+			wantEvent:          "review.deleted",
+			wantOutAfter:       15,
+		},
+		{
+			name:               "default_watch_with_zero_timeout_wakes_on_approved",
+			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "0", "rev_open"},
+			wantIgnoreApproved: "",
+			wantAfterComment:   "12",
+			ssePayload:         "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_open\",\"status\":\"approved\",\"next_after_comment\":12}\n\n",
+			wantEvent:          "review.status",
+			wantStatus:         store.ReviewStatusApproved,
+			wantOutAfter:       12,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotIgnoreApproved, gotAfterComment atomic.Value
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotIgnoreApproved.Store(r.URL.Query().Get("ignore_approved"))
+				gotAfterComment.Store(r.URL.Query().Get("after_comment"))
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(tc.ssePayload))
+				_ = http.NewResponseController(w).Flush()
+			}))
+			t.Cleanup(srv.Close)
+			setupCLIConfig(t, srv.URL)
+
+			var cmdOut, cmdErr bytes.Buffer
+			if err := cli.Run(tc.args, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
+				t.Fatalf("watch failed: %v (stderr=%s)", err, cmdErr.String())
+			}
+			if got := gotIgnoreApproved.Load(); got != tc.wantIgnoreApproved {
+				t.Fatalf("ignore_approved query = %v, want %q", got, tc.wantIgnoreApproved)
+			}
+			if got := gotAfterComment.Load(); got != tc.wantAfterComment {
+				t.Fatalf("after_comment query = %v, want %q", got, tc.wantAfterComment)
+			}
+			var ev server.ReviewEvent
+			if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
+				t.Fatalf("unmarshal output: %v", err)
+			}
+			if ev.Event != tc.wantEvent || ev.Status != tc.wantStatus || ev.AfterComment != tc.wantOutAfter {
+				t.Fatalf("unexpected event: %+v", ev)
+			}
+			if tc.wantCommentBody != "" && (ev.Comment == nil || ev.Comment.Body != tc.wantCommentBody) {
+				t.Fatalf("unexpected comment: %+v", ev.Comment)
+			}
+		})
+	}
+}
