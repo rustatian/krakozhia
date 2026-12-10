@@ -931,10 +931,6 @@ button:disabled {
   gap: 14px;
 }
 
-.overview-summary {
-  max-width: 78ch;
-}
-
 .muted-copy {
   margin: 0;
   color: var(--text-muted);
@@ -1201,7 +1197,6 @@ button:disabled {
 .why-content {
   flex: 1 1 auto;
   min-width: 0;
-  max-width: 82ch;
   padding: 8px 12px;
 }
 
@@ -1263,7 +1258,6 @@ button:disabled {
   background-color: var(--bg-comment);
   font-family: var(--font-sans);
   white-space: normal;
-  max-width: 88ch;
 }
 
 .thread-card--addressed {

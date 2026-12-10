@@ -864,7 +864,7 @@ export function ReviewWorkspace({
             {overviewOpen ? (
               <div className="overview-body">
                 {rev.summary_md ? (
-                  <MarkdownText text={rev.summary_md} className="overview-summary" />
+                  <MarkdownText text={rev.summary_md} />
                 ) : (
                   <p className="muted-copy">No summary attached to this revision yet.</p>
                 )}
