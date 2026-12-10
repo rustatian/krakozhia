@@ -239,7 +239,6 @@
 .btn-ghost,
 .btn-primary,
 .btn-resolve,
-.btn-warn,
 .btn-link,
 .icon-btn,
 .viewed-btn,
@@ -260,7 +259,6 @@
 .btn-ghost,
 .btn-primary,
 .btn-resolve,
-.btn-warn,
 .viewed-btn {
   padding: 6px 10px;
   border: 1px solid var(--border);
@@ -306,17 +304,6 @@
 
 .btn-resolve:hover:not(:disabled) {
   background-color: var(--green);
-  color: #ffffff;
-}
-
-.btn-warn {
-  background-color: var(--amber-bg);
-  border-color: var(--amber);
-  color: var(--amber);
-}
-
-.btn-warn:hover:not(:disabled) {
-  background-color: var(--amber);
   color: #ffffff;
 }
 

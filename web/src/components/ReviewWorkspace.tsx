@@ -9,7 +9,6 @@ import {
   Menu,
   MessageSquarePlus,
   Moon,
-  RotateCcw,
   Sun,
   X,
 } from "lucide-react";
@@ -460,7 +459,7 @@ export function ReviewWorkspace({
   }
 
   async function handleReviewDecision(
-    status: "open" | "changes_requested" | "approved" | "archived",
+    status: "open" | "approved" | "archived",
   ) {
     if (statusBusy) {
       return;
@@ -679,15 +678,6 @@ export function ReviewWorkspace({
             >
               <CheckCircle2 size={13} />
               <span>Approve</span>
-            </button>
-            <button
-              type="button"
-              className="btn-warn btn-sm"
-              onClick={() => void handleReviewDecision("changes_requested")}
-              disabled={statusBusy || review.status === "changes_requested"}
-            >
-              <RotateCcw size={13} />
-              <span>Request changes</span>
             </button>
             <button
               type="button"

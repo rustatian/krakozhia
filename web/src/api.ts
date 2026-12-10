@@ -114,7 +114,7 @@ export async function setFileViewed(
 
 export async function updateReviewStatus(
   reviewID: string,
-  status: "open" | "changes_requested" | "approved" | "archived",
+  status: "open" | "approved" | "archived",
 ): Promise<Review> {
   return requestJSON<Review>(
     `/reviews/api/reviews/${encodeURIComponent(reviewID)}/status`,
