@@ -1,0 +1,166 @@
+package server
+
+import (
+	"testing"
+	"time"
+
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+func TestReviewEventHubPresenceAndFanout(t *testing.T) {
+	t.Parallel()
+
+	hub := newReviewEventHub()
+	hub.humanGrace = 120 * time.Millisecond
+	hub.activityTTL = 80 * time.Millisecond
+
+	const revID = "rev_hub_1"
+
+	// 1. Browser subscribes with no agent connected.
+	browserSub, initEv := hub.subscribe(revID, false)
+	if initEv.Event != "presence" || initEv.AgentStatus != AgentStatusOffline || initEv.Watchers != 0 {
+		t.Fatalf("initial browser presence = %+v", initEv)
+	}
+
+	// 2. Agent subscribes -> browser immediately notified of listening state.
+	agentSub, agentInit := hub.subscribe(revID, true)
+	if agentInit.AgentStatus != AgentStatusListening || agentInit.Watchers != 1 {
+		t.Fatalf("agent initial presence = %+v", agentInit)
+	}
+	select {
+	case ev := <-browserSub.ch:
+		if ev.Event != "presence" || ev.AgentStatus != AgentStatusListening {
+			t.Fatalf("browser event = %+v, want listening", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for listening presence event")
+	}
+
+	// noteAgentActivity while agentWatchers > 0 keeps listening state and does not arm a detached replying grace.
+	hub.noteAgentActivity(revID)
+	select {
+	case ev := <-browserSub.ch:
+		t.Fatalf("unexpected presence change during active watcher: %+v", ev)
+	default:
+	}
+
+	// 3. Human comment arms grace timer, notifies both agent and browser, and keeps "replying" when agent disconnects.
+	humanComment := store.ReviewComment{
+		ID:       10,
+		ReviewID: revID,
+		Revision: 1,
+		Author:   store.CommentAuthorHuman,
+		Body:     "Why this mutex?",
+	}
+	hub.publish(&ReviewEvent{
+		Event:        "comment.created",
+		ReviewID:     revID,
+		Revision:     1,
+		Comment:      &humanComment,
+		AfterComment: 10,
+	})
+	if got := <-agentSub.ch; got.Event != "comment.created" || got.Comment == nil || got.Comment.ID != 10 {
+		t.Fatalf("agent event = %+v", got)
+	}
+	if got := <-browserSub.ch; got.Event != "comment.created" {
+		t.Fatalf("browser event = %+v", got)
+	}
+
+	hub.unsubscribe(agentSub)
+	select {
+	case ev := <-browserSub.ch:
+		if ev.Event != "presence" || ev.AgentStatus != AgentStatusReplying {
+			t.Fatalf("expected AgentStatusReplying after human comment wakeup, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for replying presence event")
+	}
+
+	// 4. Grace expiry transitions browser back to offline cleanly.
+	select {
+	case ev := <-browserSub.ch:
+		if ev.Event != "presence" || ev.AgentStatus != AgentStatusOffline {
+			t.Fatalf("expected AgentStatusOffline after grace expiry, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for offline transition")
+	}
+
+	// 5. noteAgentActivity pulses replying while browser watches and falls back to offline.
+	hub.noteAgentActivity(revID)
+	select {
+	case ev := <-browserSub.ch:
+		if ev.Event != "presence" || ev.AgentStatus != AgentStatusReplying {
+			t.Fatalf("expected AgentStatusReplying after agent activity, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for activity replying event")
+	}
+	select {
+	case ev := <-browserSub.ch:
+		if ev.Event != "presence" || ev.AgentStatus != AgentStatusOffline {
+			t.Fatalf("expected AgentStatusOffline after activity expiry, got %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for activity offline transition")
+	}
+
+	// 6. Agent attach/detach without human comment transitions straight back to offline.
+	agentSub2, _ := hub.subscribe(revID, true)
+	<-browserSub.ch
+	hub.unsubscribe(agentSub2)
+	if ev := <-browserSub.ch; ev.AgentStatus != AgentStatusOffline {
+		t.Fatalf("expected immediate offline transition, got %+v", ev)
+	}
+
+	// 7. Full subscriber channel does not block publish, and unsubscribing removes empty room.
+	slowSub, _ := hub.subscribe(revID, false)
+	for range cap(slowSub.ch) {
+		slowSub.ch <- ReviewEvent{Event: "filler", ReviewID: revID}
+	}
+	hub.publish(&ReviewEvent{Event: "file.viewed", ReviewID: revID, FileID: 99})
+	if ev := <-browserSub.ch; ev.Event != "file.viewed" {
+		t.Fatalf("expected file.viewed on healthy subscriber, got %+v", ev)
+	}
+
+	hub.unsubscribe(slowSub)
+	hub.unsubscribe(browserSub)
+	hub.mu.Lock()
+	roomsLeft := len(hub.rooms)
+	hub.mu.Unlock()
+	if roomsLeft != 0 {
+		t.Fatalf("expected empty room map after unsubscribe, got %d", roomsLeft)
+	}
+
+	// 8. review.deleted clears rooms and stops grace timers cleanly.
+	b2, _ := hub.subscribe(revID, false)
+	a2, _ := hub.subscribe(revID, true)
+	<-b2.ch
+	hub.publish(&ReviewEvent{Event: "comment.created", ReviewID: revID, Comment: &humanComment})
+	<-a2.ch
+	<-b2.ch
+	hub.publish(&ReviewEvent{Event: "review.deleted", ReviewID: revID})
+	if ev := <-b2.ch; ev.Event != "review.deleted" {
+		t.Fatalf("expected review.deleted, got %+v", ev)
+	}
+	hub.mu.Lock()
+	roomsAfterDelete := len(hub.rooms)
+	hub.mu.Unlock()
+	if roomsAfterDelete != 0 {
+		t.Fatalf("expected 0 rooms after review.deleted, got %d", roomsAfterDelete)
+	}
+
+	// 9. close stops timers, clears rooms, closes done channel, and rejects new subscriptions.
+	b3, _ := hub.subscribe(revID, false)
+	_ = b3
+	hub.noteAgentActivity(revID)
+	hub.close()
+	select {
+	case <-hub.done:
+	default:
+		t.Fatal("expected hub.done channel to be closed")
+	}
+	if subAfterClose, _ := hub.subscribe(revID, false); subAfterClose != nil {
+		t.Fatalf("expected nil subscriber after hub.close, got %+v", subAfterClose)
+	}
+}

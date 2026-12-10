@@ -435,6 +435,30 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput for nested reply, got %v", err)
 	}
 
+	humanAfter0, statusAfter0, err := s.ListHumanReviewCommentsAfter(ctx, created.ID, 0)
+	if err != nil || statusAfter0 != store.ReviewStatusOpen || len(humanAfter0) != 1 || humanAfter0[0].ID != c1.ID {
+		t.Fatalf("ListHumanReviewCommentsAfter(0) = (%+v, %q, %v)", humanAfter0, statusAfter0, err)
+	}
+	humanAfterC1, _, err := s.ListHumanReviewCommentsAfter(ctx, created.ID, c1.ID)
+	if err != nil || len(humanAfterC1) != 0 {
+		t.Fatalf("ListHumanReviewCommentsAfter(%d) = (%+v, %v), want empty", c1.ID, humanAfterC1, err)
+	}
+	if _, _, err := s.ListHumanReviewCommentsAfter(ctx, created.ID, -1); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for negative afterID, got %v", err)
+	}
+	if _, _, err := s.ListHumanReviewCommentsAfter(ctx, "rev_missing", 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing review, got %v", err)
+	}
+	if exists, err := s.ReviewExists(ctx, created.ID); err != nil || !exists {
+		t.Fatalf("ReviewExists(%q) = (%v, %v), want (true, nil)", created.ID, exists, err)
+	}
+	if exists, err := s.ReviewExists(ctx, "rev_missing"); err != nil || exists {
+		t.Fatalf("ReviewExists(missing) = (%v, %v), want (false, nil)", exists, err)
+	}
+	if _, err := s.ReviewExists(ctx, "  "); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for blank review_id in ReviewExists, got %v", err)
+	}
+
 	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
 		ReviewID:     created.ID,
 		Revision:     2,

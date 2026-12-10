@@ -145,6 +145,7 @@ func runServe() error {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+	httpSrv.RegisterOnShutdown(srv.Close)
 
 	errCh := make(chan error, 1)
 	go func() {

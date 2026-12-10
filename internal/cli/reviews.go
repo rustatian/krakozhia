@@ -8,14 +8,18 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/rustatian/krakozhia/internal/server"
 )
 
 func runReview(args []string, stdout io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: krakozhia review <push|list|delete> [options]")
+		return errors.New("usage: krakozhia review <push|list|watch|delete> [options]")
 	}
 	cfg, err := LoadConfig()
 	if err != nil {
@@ -28,6 +32,8 @@ func runReview(args []string, stdout io.Writer) error {
 		return runReviewPush(client, cfg.SourceAgent, args[1:], stdout)
 	case "list":
 		return runReviewList(client, args[1:], stdout)
+	case "watch":
+		return runReviewWatch(client, args[1:], stdout)
 	case "delete":
 		return runReviewDelete(client, args[1:], stdout)
 	default:
@@ -164,6 +170,53 @@ func runReviewList(client *Client, args []string, stdout io.Writer) error {
 		}
 	}
 	return nil
+}
+
+func runReviewWatch(client *Client, args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("review watch", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	afterComment := fs.Int64("after-comment", 0, "only return comments created after this comment ID")
+	timeout := fs.Duration("timeout", 30*time.Minute, "maximum wait duration before emitting timeout JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+		return errors.New("usage: krakozhia review watch [--after-comment ID] [--timeout DURATION] <id>")
+	}
+	if *afterComment < 0 {
+		return errors.New("--after-comment must be non-negative")
+	}
+	if *timeout < 0 {
+		return errors.New("--timeout must be non-negative")
+	}
+	reviewID := strings.TrimSpace(fs.Arg(0))
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	ctx := sigCtx
+	var cancel context.CancelFunc
+	if *timeout > 0 {
+		ctx, cancel = context.WithTimeout(sigCtx, *timeout)
+		defer cancel()
+	}
+
+	ev, err := client.WatchReview(ctx, reviewID, *afterComment)
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && sigCtx.Err() == nil {
+			ev = server.ReviewEvent{
+				Event:        "timeout",
+				ReviewID:     reviewID,
+				AfterComment: *afterComment,
+			}
+		} else {
+			return err
+		}
+	}
+
+	enc := json.NewEncoder(stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(ev)
 }
 
 func runReviewDelete(client *Client, args []string, stdout io.Writer) error {

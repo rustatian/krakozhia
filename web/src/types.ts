@@ -113,3 +113,28 @@ export interface ReviewDetailResponse {
   why_notes: ReviewWhyNote[];
   comments: ReviewCommentThread[];
 }
+
+export type AgentPresenceStatus = "listening" | "replying" | "offline";
+
+export interface ReviewStreamEvent {
+  event:
+    | "presence"
+    | "comment.created"
+    | "comment.replied"
+    | "comment.status"
+    | "file.viewed"
+    | "review.status"
+    | "revision.created"
+    | "revision.ready"
+    | "review.deleted"
+    | "timeout";
+  review_id: string;
+  revision?: number;
+  status?: string;
+  comment?: ReviewComment;
+  file_id?: number;
+  viewed?: boolean;
+  agent_status?: AgentPresenceStatus;
+  watchers?: number;
+  next_after_comment?: number;
+}

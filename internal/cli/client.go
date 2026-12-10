@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -85,17 +87,7 @@ func (c *Client) doRequest(ctx context.Context, method, path string, reqBody any
 		return err
 	}
 	if resp.StatusCode >= 300 {
-		var apiErr struct {
-			Error    string `json:"error"`
-			Findings []any  `json:"findings"`
-		}
-		if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != "" {
-			if len(apiErr.Findings) > 0 {
-				return fmt.Errorf("http %d: %s (%v)", resp.StatusCode, apiErr.Error, apiErr.Findings)
-			}
-			return fmt.Errorf("http %d: %s", resp.StatusCode, apiErr.Error)
-		}
-		return fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return formatAPIError(resp.StatusCode, raw)
 	}
 	if dst != nil && len(raw) > 0 {
 		if err := json.Unmarshal(raw, dst); err != nil {
@@ -103,6 +95,20 @@ func (c *Client) doRequest(ctx context.Context, method, path string, reqBody any
 		}
 	}
 	return nil
+}
+
+func formatAPIError(statusCode int, raw []byte) error {
+	var apiErr struct {
+		Error    string `json:"error"`
+		Findings []any  `json:"findings"`
+	}
+	if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != "" {
+		if len(apiErr.Findings) > 0 {
+			return fmt.Errorf("http %d: %s (%v)", statusCode, apiErr.Error, apiErr.Findings)
+		}
+		return fmt.Errorf("http %d: %s", statusCode, apiErr.Error)
+	}
+	return fmt.Errorf("http %d: %s", statusCode, strings.TrimSpace(string(raw)))
 }
 
 // Search queries /api/v1/search.
@@ -543,4 +549,263 @@ func (c *Client) ListReviews(ctx context.Context, project, status string, limit 
 // DeleteReview calls DELETE /api/v1/reviews/{id}.
 func (c *Client) DeleteReview(ctx context.Context, id string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/api/v1/reviews/"+url.PathEscape(id), nil, nil)
+}
+
+const (
+	sseIdleTimeout   = 75 * time.Second
+	maxSSEEventBytes = 16 << 20
+)
+
+var errMaxSSEEventSize = errors.New("sse event exceeds maximum buffer size")
+
+// WatchReview streams GET /api/v1/reviews/{id}/events until an actionable review event or ctx cancellation.
+func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment int64) (server.ReviewEvent, error) {
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" {
+		return server.ReviewEvent{}, errors.New("review id is required")
+	}
+	if afterComment < 0 {
+		return server.ReviewEvent{}, errors.New("after_comment must be non-negative")
+	}
+
+	var transport http.RoundTripper
+	if base, ok := c.http.Transport.(*http.Transport); ok && base != nil {
+		cloned := base.Clone()
+		if cloned.ResponseHeaderTimeout == 0 {
+			cloned.ResponseHeaderTimeout = 30 * time.Second
+		}
+		defer cloned.CloseIdleConnections()
+		transport = cloned
+	} else if c.http.Transport != nil {
+		transport = c.http.Transport
+	} else if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+		cloned := def.Clone()
+		if cloned.ResponseHeaderTimeout == 0 {
+			cloned.ResponseHeaderTimeout = 30 * time.Second
+		}
+		defer cloned.CloseIdleConnections()
+		transport = cloned
+	} else {
+		fallback := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ResponseHeaderTimeout: 30 * time.Second,
+		}
+		defer fallback.CloseIdleConnections()
+		transport = fallback
+	}
+	sseClient := &http.Client{Timeout: 0, Transport: transport}
+
+	target := c.baseURL + "/api/v1/reviews/" + url.PathEscape(cleanID) + "/events"
+	if afterComment > 0 {
+		target += "?after_comment=" + strconv.FormatInt(afterComment, 10)
+	}
+
+	backoffs := []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second}
+	attempt := 0
+
+	for {
+		attemptCtx, attemptCancel := context.WithCancel(ctx)
+		idleTimer := time.AfterFunc(sseIdleTimeout, attemptCancel)
+
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, target, nil)
+		if err != nil {
+			idleTimer.Stop()
+			attemptCancel()
+			return server.ReviewEvent{}, err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Cache-Control", "no-cache")
+
+		resp, err := sseClient.Do(req)
+		if err != nil {
+			idleTimer.Stop()
+			attemptCancel()
+			if ctx.Err() != nil {
+				return server.ReviewEvent{}, ctx.Err()
+			}
+			if waitErr := sleepWithContext(ctx, backoffs[min(attempt, len(backoffs)-1)]); waitErr != nil {
+				return server.ReviewEvent{}, waitErr
+			}
+			attempt++
+			continue
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			idleTimer.Stop()
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			attemptCancel()
+			apiErr := formatAPIError(resp.StatusCode, raw)
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+				resp.StatusCode != http.StatusTooManyRequests &&
+				resp.StatusCode != http.StatusRequestTimeout {
+				return server.ReviewEvent{}, apiErr
+			}
+			if waitErr := sleepWithContext(ctx, backoffs[min(attempt, len(backoffs)-1)]); waitErr != nil {
+				return server.ReviewEvent{}, waitErr
+			}
+			attempt++
+			continue
+		}
+
+		// Reset the idle watchdog on response headers and every SSE line (including keepalives).
+		idleTimer.Reset(sseIdleTimeout)
+		ev, progressed, readErr := readActionableWatchEvent(resp.Body, func() {
+			idleTimer.Reset(sseIdleTimeout)
+		})
+		idleTimer.Stop()
+		_ = resp.Body.Close()
+		attemptCancel()
+		if readErr == nil {
+			if ev.AfterComment < afterComment {
+				ev.AfterComment = afterComment
+			}
+			return ev, nil
+		}
+		if errors.Is(readErr, errMaxSSEEventSize) {
+			return server.ReviewEvent{}, readErr
+		}
+		if ctx.Err() != nil {
+			return server.ReviewEvent{}, ctx.Err()
+		}
+		waitDur := backoffs[min(attempt, len(backoffs)-1)]
+		if progressed {
+			attempt = 0
+			waitDur = backoffs[0]
+		}
+		if waitErr := sleepWithContext(ctx, waitDur); waitErr != nil {
+			return server.ReviewEvent{}, waitErr
+		}
+		attempt++
+	}
+}
+
+func readSSELine(reader *bufio.Reader, maxBytes int) (string, error) {
+	frag, err := reader.ReadSlice('\n')
+	if !errors.Is(err, bufio.ErrBufferFull) {
+		if len(frag) > maxBytes {
+			return "", fmt.Errorf("%w (%d bytes)", errMaxSSEEventSize, len(frag))
+		}
+		return string(frag), err
+	}
+	var buf strings.Builder
+	buf.Write(frag)
+	for errors.Is(err, bufio.ErrBufferFull) {
+		if buf.Len() > maxBytes {
+			return "", fmt.Errorf("%w (%d bytes)", errMaxSSEEventSize, buf.Len())
+		}
+		frag, err = reader.ReadSlice('\n')
+		buf.Write(frag)
+	}
+	if buf.Len() > maxBytes {
+		return "", fmt.Errorf("%w (%d bytes)", errMaxSSEEventSize, buf.Len())
+	}
+	return buf.String(), err
+}
+
+func readActionableWatchEvent(r io.Reader, onLine func()) (server.ReviewEvent, bool, error) {
+	reader := bufio.NewReaderSize(r, 64<<10)
+
+	var (
+		eventName  string
+		dataLines  []string
+		eventBytes int
+		progressed bool
+	)
+
+	dispatch := func() (server.ReviewEvent, bool) {
+		if len(dataLines) == 0 {
+			eventName = ""
+			eventBytes = 0
+			return server.ReviewEvent{}, false
+		}
+		payload := strings.Join(dataLines, "\n")
+		curName := eventName
+		eventName = ""
+		dataLines = nil
+		eventBytes = 0
+
+		var ev server.ReviewEvent
+		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
+			return server.ReviewEvent{}, false
+		}
+		progressed = true
+		if ev.Event == "" {
+			ev.Event = curName
+		}
+		if isAgentWakeupEvent(&ev) {
+			return ev, true
+		}
+		return server.ReviewEvent{}, false
+	}
+
+	for {
+		line, err := readSSELine(reader, maxSSEEventBytes-eventBytes)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return server.ReviewEvent{}, progressed, err
+		}
+		if len(line) > 0 {
+			if onLine != nil {
+				onLine()
+			}
+			trimmed := strings.TrimRight(line, "\r\n")
+			if trimmed == "" {
+				if ev, ok := dispatch(); ok {
+					return ev, true, nil
+				}
+			} else if strings.HasPrefix(trimmed, ":") {
+				if trimmed == ": keepalive" {
+					progressed = true
+				}
+			} else {
+				eventBytes += len(trimmed)
+				if eventBytes > maxSSEEventBytes {
+					return server.ReviewEvent{}, progressed, fmt.Errorf("%w (%d bytes)", errMaxSSEEventSize, eventBytes)
+				}
+				field, val, hasColon := strings.Cut(trimmed, ":")
+				if hasColon {
+					val = strings.TrimPrefix(val, " ")
+				}
+				switch field {
+				case "event":
+					eventName = val
+				case "data":
+					dataLines = append(dataLines, val)
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			if ev, ok := dispatch(); ok {
+				return ev, true, nil
+			}
+			return server.ReviewEvent{}, progressed, io.EOF
+		}
+	}
+}
+
+func isAgentWakeupEvent(ev *server.ReviewEvent) bool {
+	switch ev.Event {
+	case "comment.created", "comment.replied":
+		return ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman
+	case "review.status":
+		switch ev.Status {
+		case store.ReviewStatusApproved, store.ReviewStatusChangesRequested, store.ReviewStatusArchived:
+			return true
+		}
+	case "review.deleted":
+		return true
+	}
+	return false
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
 }
