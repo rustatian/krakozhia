@@ -177,11 +177,12 @@ func runReviewWatch(client *Client, args []string, stdout io.Writer) error {
 	fs.SetOutput(io.Discard)
 	afterComment := fs.Int64("after-comment", 0, "only return comments created after this comment ID")
 	timeout := fs.Duration("timeout", 30*time.Minute, "maximum wait duration before emitting timeout JSON")
+	ignoreApproved := fs.Bool("ignore-approved", false, "keep watching for follow-up comments when review status is approved")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
-		return errors.New("usage: krakozhia review watch [--after-comment ID] [--timeout DURATION] <id>")
+		return errors.New("usage: krakozhia review watch [--after-comment ID] [--timeout DURATION] [--ignore-approved] <id>")
 	}
 	if *afterComment < 0 {
 		return errors.New("--after-comment must be non-negative")
@@ -201,7 +202,7 @@ func runReviewWatch(client *Client, args []string, stdout io.Writer) error {
 		defer cancel()
 	}
 
-	ev, err := client.WatchReview(ctx, reviewID, *afterComment)
+	ev, err := client.WatchReview(ctx, reviewID, *afterComment, *ignoreApproved)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && sigCtx.Err() == nil {
 			ev = server.ReviewEvent{

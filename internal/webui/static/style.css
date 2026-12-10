@@ -27,7 +27,7 @@
   --sink: inset 1px 1px 0 var(--bevel-shadow), inset -1px -1px 0 var(--bevel-light), inset 2px 2px 0 var(--bevel-dark), inset -2px -2px 0 var(--bevel-mid);
   --sink-sm: inset 1px 1px 0 var(--bevel-shadow), inset -1px -1px 0 var(--bevel-light);
   --font-sans: "MS Sans Serif", "Tahoma", "Segoe UI", Arial, sans-serif;
-  --font-mono: "Courier New", Consolas, ui-monospace, monospace;
+  --font-mono: "OpenMono", "Courier New", Consolas, ui-monospace, monospace;
 }
 
 * {
@@ -67,6 +67,8 @@ nav a.active:focus-visible {
 
 code, pre {
   font-family: var(--font-mono);
+  font-stretch: 100%;
+  font-weight: 400;
   font-size: 13px;
 }
 
@@ -449,6 +451,8 @@ tbody tr:hover {
 }
 .mono {
   font-family: var(--font-mono);
+  font-stretch: 100%;
+  font-weight: 400;
   font-size: 13px;
 }
 

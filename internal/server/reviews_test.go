@@ -672,6 +672,18 @@ func TestReviewsSSEAuthAndBadParams(t *testing.T) {
 			wantStatus: http.StatusBadRequest,
 		},
 		{
+			name:       "agent sse rejects invalid ignore_approved",
+			target:     "/api/v1/reviews/rev_x/events?ignore_approved=nope",
+			token:      "secret-token-123",
+			wantStatus: http.StatusBadRequest,
+		},
+		{
+			name:       "agent sse accepts valid ignore_approved and reaches nil store check",
+			target:     "/api/v1/reviews/rev_x/events?ignore_approved=1",
+			token:      "secret-token-123",
+			wantStatus: http.StatusServiceUnavailable,
+		},
+		{
 			name:       "browser sse rejects whitespace review id",
 			target:     "/reviews/api/reviews/%20/events",
 			wantStatus: http.StatusBadRequest,
@@ -1056,6 +1068,96 @@ func TestServerReviewsLiveSSE(t *testing.T) {
 	waitSSEEvent(t, doneCh, func(ev server.ReviewEvent) bool {
 		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
 	}, "terminal approved status on watch reconnect")
+	cancelDone()
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence" && ev.AgentStatus != server.AgentStatusListening
+	}, "browser leaves listening after approved reconnect closes")
+
+	// Watching approved review with ignore_approved=1 stays open, skips approved events, and wakes on c3.
+	postApproveCtx, cancelPostApprove := context.WithCancel(ctx)
+	defer cancelPostApprove()
+	postApproveCh := openSSEStream(t, postApproveCtx, ts.URL+"/api/v1/reviews/"+rev.ID+"/events?after_comment="+strconv.FormatInt(c2.ID, 10)+"&ignore_approved=1", "secret-token-123")
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusListening
+	}, "browser listening while ignore_approved watches approved review")
+
+	reApproveReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/status", bytes.NewReader(statusPayload))
+	reApproveReq.Header.Set("Content-Type", "application/json")
+	reApproveReq.Header.Set("Origin", ts.URL)
+	reApproveResp, err := http.DefaultClient.Do(reApproveReq)
+	if err != nil || reApproveResp.StatusCode != http.StatusOK {
+		t.Fatalf("re-approve status failed: err=%v resp=%v", err, reApproveResp)
+	}
+	_ = reApproveResp.Body.Close()
+
+	c3Payload, _ := json.Marshal(server.BrowserCreateCommentRequest{
+		Revision:  2,
+		FilePath:  "main.go",
+		Side:      store.SideAfter,
+		StartLine: 1,
+		EndLine:   1,
+		Body:      "Post-approval follow-up",
+	})
+	reqC3, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/comments", bytes.NewReader(c3Payload))
+	reqC3.Header.Set("Content-Type", "application/json")
+	reqC3.Header.Set("Origin", ts.URL)
+	respC3, err := http.DefaultClient.Do(reqC3)
+	if err != nil || respC3.StatusCode != http.StatusOK {
+		t.Fatalf("post c3 failed: status=%v err=%v", respC3, err)
+	}
+	var c3 store.ReviewComment
+	_ = json.NewDecoder(respC3.Body).Decode(&c3)
+	_ = respC3.Body.Close()
+
+	select {
+	case ev, ok := <-postApproveCh:
+		if !ok {
+			t.Fatal("postApproveCh closed unexpectedly before c3")
+		}
+		if ev.Event != "comment.created" || ev.Comment == nil || ev.Comment.ID != c3.ID || ev.Comment.Body != "Post-approval follow-up" || ev.AfterComment != c3.ID {
+			t.Fatalf("first event after ignore_approved connect = %+v, want c3 (%d)", ev, c3.ID)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for post-approval c3 event")
+	}
+	cancelPostApprove()
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence" && ev.AgentStatus != server.AgentStatusListening
+	}, "browser leaves listening after postApproveCh closes")
+
+	// Archiving review still wakes live ignore_approved watcher and remains terminal on reconnect.
+	archLiveCtx, cancelArchLive := context.WithCancel(ctx)
+	defer cancelArchLive()
+	archLiveCh := openSSEStream(t, archLiveCtx, ts.URL+"/api/v1/reviews/"+rev.ID+"/events?after_comment="+strconv.FormatInt(c3.ID, 10)+"&ignore_approved=1", "secret-token-123")
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusListening
+	}, "browser listening before archive status")
+
+	archPayload, _ := json.Marshal(server.BrowserReviewStatusRequest{Status: store.ReviewStatusArchived})
+	archReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/status", bytes.NewReader(archPayload))
+	archReq.Header.Set("Content-Type", "application/json")
+	archReq.Header.Set("Origin", ts.URL)
+	archResp, err := http.DefaultClient.Do(archReq)
+	if err != nil || archResp.StatusCode != http.StatusOK {
+		t.Fatalf("archive status failed: err=%v resp=%v", err, archResp)
+	}
+	_ = archResp.Body.Close()
+
+	archEv := waitSSEEvent(t, archLiveCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusArchived
+	}, "live archived event with ignore_approved=1")
+	if archEv.AfterComment != c3.ID {
+		t.Fatalf("archEv.AfterComment = %d, want %d", archEv.AfterComment, c3.ID)
+	}
+	cancelArchLive()
+
+	archReconnectCtx, cancelArchReconnect := context.WithCancel(ctx)
+	defer cancelArchReconnect()
+	archReconnectCh := openSSEStream(t, archReconnectCtx, ts.URL+"/api/v1/reviews/"+rev.ID+"/events?after_comment="+strconv.FormatInt(c3.ID, 10)+"&ignore_approved=1", "secret-token-123")
+	waitSSEEvent(t, archReconnectCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusArchived
+	}, "terminal archived status on reconnect even with ignore_approved=1")
+	cancelArchReconnect()
 
 	// Deleting review notifies open browser stream and closes the stream handler cleanly.
 	delReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, ts.URL+"/api/v1/reviews/"+rev.ID, nil)

@@ -387,6 +387,15 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 		}
 		afterComment = parsed
 	}
+	var ignoreApproved bool
+	if raw := strings.TrimSpace(r.URL.Query().Get("ignore_approved")); raw != "" {
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeError(w, badRequestError{msg: "ignore_approved must be a boolean"})
+			return
+		}
+		ignoreApproved = parsed
+	}
 	if s.store == nil {
 		writeError(w, serviceUnavailableError{msg: "store unavailable"})
 		return
@@ -436,7 +445,7 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 			}
 		}
 		lastCursor = replayMaxID
-	} else if reviewStatus == store.ReviewStatusApproved || reviewStatus == store.ReviewStatusArchived {
+	} else if reviewStatus == store.ReviewStatusArchived || (reviewStatus == store.ReviewStatusApproved && !ignoreApproved) {
 		_ = writeReviewSSEEvent(w, rc, &ReviewEvent{
 			Event:        "review.status",
 			ReviewID:     reviewID,
@@ -456,6 +465,9 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 		case <-s.reviewHub.done:
 			return
 		case ev := <-sub.ch:
+			if ignoreApproved && ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved {
+				continue
+			}
 			if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
 				if ev.Comment.ID <= replayMaxID {
 					continue

@@ -41,6 +41,13 @@ type AnnotationPayload =
   | { kind: "thread"; thread: ReviewCommentThread }
   | { kind: "composer"; draft: DraftSelection };
 
+const DIFFS_FONT_CSS = `
+pre, code, [data-error-wrapper] {
+  font-stretch: 100%;
+  font-weight: 400;
+}
+`;
+
 interface FileReviewSectionProps {
   sectionId: string;
   path: string;
@@ -570,6 +577,7 @@ export function FileReviewSection({
                 themeType: theme,
                 disableFileHeader: true,
                 overflow: "scroll",
+                unsafeCSS: DIFFS_FONT_CSS,
                 enableLineSelection: !compareMode,
                 onLineSelectionEnd: (range) => handleSelectionEnd(range, true),
               }}
@@ -591,6 +599,7 @@ export function FileReviewSection({
                 diffIndicators: "bars",
                 disableFileHeader: true,
                 overflow: "scroll",
+                unsafeCSS: DIFFS_FONT_CSS,
                 enableLineSelection: !compareMode,
                 onLineSelectionEnd: (range) => handleSelectionEnd(range, false),
               }}
