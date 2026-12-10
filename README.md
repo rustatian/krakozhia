@@ -50,7 +50,7 @@ Explore the retrieval pipeline step by step in [docs/notebooks/krakozhia_ai_memo
 
 ## Interactive Code Reviews
 
-The interactive code-review workflow replaces standalone HTML walkthroughs inside `krakozhia`. In Step 1, `krakozhia review push` uploads the Git diff and full before/after file snapshots from the workspace as a draft revision. In Step 2, the coding agent calls MCP `save_review_notes` to attach a summary, test results, file reading order, optional Mermaid diagram, and inline or file-level `WHY` notes. That call marks the revision ready and returns its `/reviews/<id>` URL. Reviewers open that URL to inspect diffs or full files in a Cursor-style UI using `@pierre/diffs`, compare revisions, step through `WHY` notes, and add inline comments. Agents read those threads with `get_review_comments`, push updated revisions, and reply through `reply_review_comment`.
+The interactive code-review workflow replaces standalone HTML walkthroughs inside `krakozhia`. In Step 1, `krakozhia review push` uploads the Git diff and full before/after file snapshots from the workspace as a draft revision. In Step 2, the coding agent calls MCP `save_review_notes` to attach a summary, test results, file reading order, optional Mermaid diagram, and inline or file-level `WHY` notes. That call marks the revision ready and returns its `/reviews/<id>` URL. Reviewers open that URL to inspect diffs or full files, compare revisions, step through `WHY` notes, and write inline comments. Agents run `krakozhia review watch <id>` in the background over Server-Sent Events (SSE) so new human comments wake the session immediately. Agent replies and presence changes appear in the open browser thread without a page reload. Agents inspect open threads with `get_review_comments`, push new revisions when code changes are necessary, and reply with `reply_review_comment`.
 
 ## Interfaces
 
@@ -140,7 +140,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `krakozhia learnings <list\|save\|approve\|reject\|project\|languages\|hook\|delete> [options]` | List, save, approve, reject, assign project or languages, inject SessionStart/PreInvocation learnings and curated reading resources, or delete collaboration learnings |
 | `krakozhia resources <list\|get\|save\|delete> [options]` | List, show, save, or delete curated reading resources scoped by project, languages, and topics |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
-| `krakozhia review <push\|list\|delete> [options]` | Push pre-push code snapshots, list interactive reviews, or delete a review |
+| `krakozhia review <push\|list\|watch\|delete> [options]` | Push pre-push code snapshots, list reviews, wait for live SSE review events, or delete a review |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
 | `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--dry-run]` | Redact and ingest finished chat transcripts for async GPU distillation |
 | `krakozhia sync-github` | Trigger an immediate GitHub roadmap sync pass |
