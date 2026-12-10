@@ -100,7 +100,7 @@ func ParseGitHubRepo(fullName string) (owner, name string, ok bool) {
 }
 
 // UpsertProjectRepo binds a krakozhia project name to a GitHub owner/repo slug.
-// When the repository is already synced and the project lacks a roadmap document, it queues distill_project_roadmap.
+// When the project has at least one chat session, the repository is already synced, and the project lacks a roadmap document, it queues distill_project_roadmap.
 func (s *Store) UpsertProjectRepo(ctx context.Context, project, repoFullName string) error {
 	owner, name, ok := ParseGitHubRepo(repoFullName)
 	if strings.TrimSpace(project) == "" || !ok {
@@ -130,11 +130,13 @@ func (s *Store) UpsertProjectRepo(ctx context.Context, project, repoFullName str
 	var shouldQueue bool
 	if err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
+			SELECT 1 FROM chat_sessions WHERE project = $2
+		) AND EXISTS (
 			SELECT 1 FROM github_repos
 			WHERE full_name = $1 AND NOT is_archived AND sync_hash <> ''
 		) AND NOT EXISTS (
-			SELECT 1 FROM documents WHERE id = $2
-		)`, full, resolved+"/roadmap").Scan(&shouldQueue); err != nil {
+			SELECT 1 FROM documents WHERE id = $3
+		)`, full, resolved, resolved+"/roadmap").Scan(&shouldQueue); err != nil {
 		return err
 	}
 	if shouldQueue {

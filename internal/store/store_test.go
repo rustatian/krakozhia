@@ -403,6 +403,31 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 	if err != nil || len(notes) != 1 || notes[0].ID != "infra/pgvector-note" {
 		t.Fatalf("ListNotes = %+v, %v", notes, err)
 	}
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "ghost-proj",
+		Name:             "zero-chat-doc",
+		DocType:          "note",
+		Title:            "Zero-chat project document",
+		Content:          "# Ghost\n\nShould stay hidden with 0 chats.\n",
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+		Chunks: []store.ChunkInput{
+			{Section: chunk.Section{Index: 0, HeadingPath: "Ghost", Content: "Should stay hidden with 0 chats."}},
+		},
+	}); err != nil {
+		t.Fatalf("SaveDocument ghost-proj: %v", err)
+	}
+	for _, proj := range []string{"krakozhia", "infra"} {
+		if _, err := s.UpsertChatSession(ctx, store.IngestChatInput{
+			SourceAgent: "claude",
+			ExternalID:  "summary-" + proj,
+			Project:     proj,
+			Title:       "Seed summary for " + proj,
+			RawExcerpt:  "User: Track " + proj + ".\nAssistant: Recorded.",
+		}); err != nil {
+			t.Fatalf("UpsertChatSession(%s): %v", proj, err)
+		}
+	}
 	summaries0, err := s.ListProjectSummaries(ctx)
 	if err != nil {
 		t.Fatalf("ListProjectSummaries: %v", err)
@@ -551,6 +576,10 @@ func TestChatSessionStoreLifecycle(t *testing.T) {
 	hashes, err := s.ListChatHashes(ctx)
 	if err != nil || len(hashes["claude:abc-123"]) != 64 {
 		t.Fatalf("ListChatHashes = %+v, %v", hashes, err)
+	}
+	chatProjects, err := s.ListChatProjects(ctx)
+	if err != nil || len(chatProjects) != 1 || !chatProjects["krakozhia"] {
+		t.Fatalf("ListChatProjects = %+v, %v", chatProjects, err)
 	}
 
 	cs, err := s.GetChatSession(ctx, "claude:abc-123")
@@ -819,6 +848,16 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 	if err != nil || otherStats["pending"] != 1 || otherStats["running"] != 0 {
 		t.Fatalf("JobStats other-proj = %+v, err=%v", otherStats, err)
 	}
+	if err := s.Exec(ctx, `
+		INSERT INTO chat_sessions (id, source_agent, external_id, project, transcript_hash, raw_excerpt)
+		VALUES
+			('claude:sum-krakozhia', 'claude', 'sum-krakozhia', 'krakozhia', 'hash-sum-k', ''),
+			('claude:sum-other', 'claude', 'sum-other', 'other-proj', 'hash-sum-o', '')`); err != nil {
+		t.Fatalf("seed chat_sessions for summaries: %v", err)
+	}
+	if err := s.UpsertProjectBrief(ctx, "no-chat-brief", "# No chat brief", "hash-no-chat"); err != nil {
+		t.Fatalf("UpsertProjectBrief no-chat-brief: %v", err)
+	}
 	summaries, err := s.ListProjectSummaries(ctx)
 	if err != nil {
 		t.Fatalf("ListProjectSummaries: %v", err)
@@ -829,6 +868,9 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 	}
 	if _, hasOrg := byProj["rapira-rs"]; hasOrg {
 		t.Fatalf("ListProjectSummaries should exclude org-roadmap-only owner rapira-rs: %+v", summaries)
+	}
+	if _, hasNoChat := byProj["no-chat-brief"]; hasNoChat {
+		t.Fatalf("ListProjectSummaries should exclude zero-chat brief project no-chat-brief: %+v", summaries)
 	}
 	kSum, ok := byProj["krakozhia"]
 	if !ok || kSum.Documents != 2 || kSum.ActiveJobs != 2 || kSum.FailedJobs != 1 {

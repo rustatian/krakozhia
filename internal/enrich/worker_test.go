@@ -396,7 +396,18 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 	}
 
 	// Verify GitHub roadmap distillation (embed_github_item, distill_org_roadmap, distill_project_roadmap)
-	// flows into the project brief for a local project alias ("core" -> "rapira-rs/rapira").
+	// flows into the project brief for an active chat project alias ("core" -> "rapira-rs/rapira")
+	// while skipping zero-chat sibling project ("rapira").
+	if _, err := st.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "codex",
+		ExternalID:  "core-roadmap-chat",
+		Project:     "core",
+		Title:       "Core transport planning",
+		RawExcerpt:  "User: Plan broker trait.\nAssistant: Unify queues and streams.",
+		UpdatedAt:   &chatTime,
+	}); err != nil {
+		t.Fatalf("UpsertChatSession core: %v", err)
+	}
 	if err := st.UpsertGitHubRepo(ctx, store.GitHubRepo{
 		FullName:    "rapira-rs/rapira",
 		Owner:       "rapira-rs",
@@ -454,6 +465,9 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 	}
 	if _, err := st.GetProjectBrief(ctx, "rapira-rs"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected no project brief for org owner rapira-rs, got err=%v", err)
+	}
+	if _, err := st.GetProjectBrief(ctx, "rapira"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected no project brief for zero-chat repo project rapira, got err=%v", err)
 	}
 }
 

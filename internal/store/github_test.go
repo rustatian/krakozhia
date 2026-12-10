@@ -61,11 +61,42 @@ func TestGitHubRoadmapStoreLifecycle(t *testing.T) {
 		t.Fatalf("UpsertGitHubRepo: %v", err)
 	}
 
-	// Register local workspace project alias "core" -> "rapira-rs/rapira".
+	// Register local workspace project alias "core" -> "rapira-rs/rapira" before any chat exists.
+	if err := s.UpsertProjectRepo(ctx, "core", "rapira-rs/rapira"); err != nil {
+		t.Fatalf("UpsertProjectRepo before chat: %v", err)
+	}
+	if noChatJob, err := s.ClaimNextJob(ctx); err != nil || noChatJob != nil {
+		t.Fatalf("expected no queued job before chat session exists, got %+v, err=%v", noChatJob, err)
+	}
+
+	chatAt := now.Add(-1 * time.Hour)
+	if _, err := s.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "codex",
+		ExternalID:  "core-init",
+		Project:     "core",
+		Title:       "Core session",
+		RawExcerpt:  "User: Initialize core roadmap.\nAssistant: Seeded core chat.",
+		UpdatedAt:   &chatAt,
+	}); err != nil {
+		t.Fatalf("UpsertChatSession: %v", err)
+	}
+	for {
+		j, err := s.ClaimNextJob(ctx)
+		if err != nil {
+			t.Fatalf("drain chat ClaimNextJob: %v", err)
+		}
+		if j == nil {
+			break
+		}
+		if err := s.CompleteJob(ctx, j.ID); err != nil {
+			t.Fatalf("drain chat CompleteJob: %v", err)
+		}
+	}
+
 	if err := s.UpsertProjectRepo(ctx, "core", "rapira-rs/rapira"); err != nil {
 		t.Fatalf("UpsertProjectRepo: %v", err)
 	}
-	// Because rapira-rs/rapira already has a sync_hash and core/roadmap does not exist yet,
+	// Because core has a chat session, rapira-rs/rapira has a sync_hash, and core/roadmap does not exist yet,
 	// UpsertProjectRepo must enqueue distill_project_roadmap for "core".
 	aliasJob, err := s.ClaimNextJob(ctx)
 	if err != nil || aliasJob == nil || aliasJob.JobType != "distill_project_roadmap" || aliasJob.TargetID != "core" {

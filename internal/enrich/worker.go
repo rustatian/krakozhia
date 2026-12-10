@@ -391,11 +391,18 @@ func (w *Worker) distillOrgRoadmap(ctx context.Context, owner string) error {
 		return err
 	}
 
+	chatProjects, err := w.store.ListChatProjects(ctx)
+	if err != nil {
+		return err
+	}
 	projects, err := w.store.ListProjectsForOwner(ctx, owner)
 	if err != nil {
 		return err
 	}
 	for _, proj := range projects {
+		if !chatProjects[proj] {
+			continue
+		}
 		if err := w.store.EnqueueJob(ctx, "refresh_brief", "project", proj); err != nil {
 			return err
 		}

@@ -6,10 +6,12 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -107,16 +109,20 @@ type fakeSyncStore struct {
 	milestones    map[string][]store.GitHubMilestone
 	items         map[string]store.GitHubItem
 	projByRepo    map[string][]string
+	chatProjects  map[string]bool
+	aliases       map[string]string
 	jobs          []string
 	failItemWrite bool
 }
 
 func newFakeSyncStore() *fakeSyncStore {
 	return &fakeSyncStore{
-		repos:      map[string]store.GitHubRepo{},
-		milestones: map[string][]store.GitHubMilestone{},
-		items:      map[string]store.GitHubItem{},
-		projByRepo: map[string][]string{},
+		repos:        map[string]store.GitHubRepo{},
+		milestones:   map[string][]store.GitHubMilestone{},
+		items:        map[string]store.GitHubItem{},
+		projByRepo:   map[string][]string{},
+		chatProjects: map[string]bool{},
+		aliases:      map[string]string{},
 	}
 }
 
@@ -161,6 +167,18 @@ func (f *fakeSyncStore) ListProjectsForRepo(_ context.Context, repoFullName stri
 func (f *fakeSyncStore) EnqueueJob(_ context.Context, jobType, targetKind, targetID string) error {
 	f.jobs = append(f.jobs, jobType+":"+targetKind+":"+targetID)
 	return nil
+}
+
+func (f *fakeSyncStore) ListChatProjects(context.Context) (map[string]bool, error) {
+	return maps.Clone(f.chatProjects), nil
+}
+
+func (f *fakeSyncStore) ResolveProjectAlias(_ context.Context, project string) (string, error) {
+	trimmed := strings.TrimSpace(project)
+	if canonical, ok := f.aliases[trimmed]; ok {
+		return canonical, nil
+	}
+	return trimmed, nil
 }
 
 func TestSyncAllGraphQLAndIdempotency(t *testing.T) {
@@ -442,6 +460,7 @@ func TestSyncAllGraphQLAndIdempotency(t *testing.T) {
 
 	st := newFakeSyncStore()
 	st.projByRepo["rapira-rs/rapira"] = []string{"core", "rapira"}
+	st.chatProjects = map[string]bool{"core": true, "rapira": true, "krakozhia": true}
 	st.repos["rapira-rs/newly-archived"] = store.GitHubRepo{
 		FullName:   "rapira-rs/newly-archived",
 		Owner:      "rapira-rs",
@@ -607,6 +626,7 @@ func TestSyncStandaloneReposSkipsOrgRoadmap(t *testing.T) {
 	defer gqlSrv.Close()
 
 	st := newFakeSyncStore()
+	st.chatProjects = map[string]bool{"krakozhia": true}
 	syncer := githubsync.New(githubsync.Config{
 		Store:        st,
 		Repos:        []string{"rustatian/krakozhia"},
@@ -717,6 +737,7 @@ func TestSyncRepoRetriesAfterPartialFailureAndMilestoneEdits(t *testing.T) {
 	defer gqlSrv.Close()
 
 	st := newFakeSyncStore()
+	st.chatProjects = map[string]bool{"krakozhia": true}
 	st.failItemWrite = true
 	syncer := githubsync.New(githubsync.Config{
 		Store:        st,
@@ -762,5 +783,338 @@ func TestSyncRepoRetriesAfterPartialFailureAndMilestoneEdits(t *testing.T) {
 	}
 	if len(st.jobs) == 0 {
 		t.Fatalf("expected roadmap job enqueued after milestone update")
+	}
+}
+
+func TestSyncChatsGatingAndSyncRepo(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	recentOpen := now.Add(-1 * time.Hour).Format(time.RFC3339)
+
+	cases := []struct {
+		name             string
+		owners           []string
+		repos            []string
+		projByRepo       map[string][]string
+		chatProjects     map[string]bool
+		aliases          map[string]string
+		syncRepoTarget   string
+		wantZeroHTTP     bool
+		wantScanned      int
+		wantRepos        []string
+		wantSkippedRepos []string
+		wantJobs         []string
+	}{
+		{
+			name:         "sync all skips all GraphQL requests when no chat projects exist",
+			owners:       []string{"rapira-rs"},
+			repos:        []string{"rustatian/krakozhia"},
+			chatProjects: map[string]bool{},
+			wantZeroHTTP: true,
+			wantScanned:  0,
+		},
+		{
+			name:             "sync all syncs only active owner repo and skips zero-chat sibling repo",
+			owners:           []string{"rapira-rs"},
+			chatProjects:     map[string]bool{"rapira": true},
+			wantScanned:      1,
+			wantRepos:        []string{"rapira-rs/rapira"},
+			wantSkippedRepos: []string{"rapira-rs/dormant-unused"},
+			wantJobs: []string{
+				"distill_org_roadmap:org:rapira-rs",
+				"distill_project_roadmap:project:rapira",
+			},
+		},
+		{
+			name:         "sync all skips standalone repo without chats before fetchRepoMeta",
+			repos:        []string{"rustatian/krakozhia"},
+			chatProjects: map[string]bool{"other": true},
+			wantZeroHTTP: true,
+			wantScanned:  0,
+		},
+		{
+			name:         "sync all resolves project alias before checking chat gating",
+			owners:       []string{"alias-org"},
+			aliases:      map[string]string{"rapira-core": "rapira"},
+			chatProjects: map[string]bool{"rapira": true},
+			wantScanned:  1,
+			wantRepos:    []string{"alias-org/rapira-core"},
+			wantJobs: []string{
+				"distill_org_roadmap:org:alias-org",
+				"distill_project_roadmap:project:rapira",
+			},
+		},
+		{
+			name:             "sync all skips allowlisted repo when only unmapped projects have chats",
+			owners:           []string{"rapira-rs"},
+			projByRepo:       map[string][]string{"rapira-rs/dormant-unused": {"custom-proj"}},
+			chatProjects:     map[string]bool{"custom-proj": true},
+			wantScanned:      1,
+			wantRepos:        []string{"rapira-rs/dormant-unused"},
+			wantSkippedRepos: []string{"rapira-rs/rapira"},
+			wantJobs: []string{
+				"distill_org_roadmap:org:rapira-rs",
+				"distill_project_roadmap:project:custom-proj",
+			},
+		},
+		{
+			name:           "sync repo syncs allowlisted org repo with chats and enqueues org and project roadmaps",
+			owners:         []string{"rapira-rs"},
+			syncRepoTarget: "rapira-rs/rapira",
+			chatProjects:   map[string]bool{"rapira": true},
+			wantScanned:    1,
+			wantRepos:      []string{"rapira-rs/rapira"},
+			wantJobs: []string{
+				"distill_org_roadmap:org:rapira-rs",
+				"distill_project_roadmap:project:rapira",
+			},
+		},
+		{
+			name:           "sync repo normalizes mixed-case owner to configured owner",
+			owners:         []string{"rapira-rs"},
+			syncRepoTarget: "Rapira-RS/rapira",
+			chatProjects:   map[string]bool{"rapira": true},
+			wantScanned:    1,
+			wantRepos:      []string{"rapira-rs/rapira"},
+			wantJobs: []string{
+				"distill_org_roadmap:org:rapira-rs",
+				"distill_project_roadmap:project:rapira",
+			},
+		},
+		{
+			name:           "sync repo syncs allowlisted standalone repo with chats without org roadmap",
+			repos:          []string{"rustatian/krakozhia"},
+			syncRepoTarget: "rustatian/krakozhia",
+			chatProjects:   map[string]bool{"krakozhia": true},
+			wantScanned:    1,
+			wantRepos:      []string{"rustatian/krakozhia"},
+			wantJobs:       []string{"distill_project_roadmap:project:krakozhia"},
+		},
+		{
+			name:           "sync repo skips non-allowlisted repo",
+			owners:         []string{"rapira-rs"},
+			repos:          []string{"rustatian/krakozhia"},
+			syncRepoTarget: "other/untracked",
+			chatProjects:   map[string]bool{"untracked": true},
+			wantZeroHTTP:   true,
+			wantScanned:    0,
+		},
+		{
+			name:           "sync repo skips allowlisted repo with zero chats",
+			repos:          []string{"rustatian/krakozhia"},
+			syncRepoTarget: "rustatian/krakozhia",
+			chatProjects:   map[string]bool{"other": true},
+			wantZeroHTTP:   true,
+			wantScanned:    0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var mu sync.Mutex
+			httpRequests := 0
+			itemQueries := map[string]bool{}
+
+			gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var req struct {
+					Query     string         `json:"query"`
+					Variables map[string]any `json:"variables"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				owner, _ := req.Variables["owner"].(string)
+				name, _ := req.Variables["name"].(string)
+
+				mu.Lock()
+				httpRequests++
+				if name != "" && !strings.Contains(req.Query, "hasDiscussionsEnabled") {
+					itemQueries[owner+"/"+name] = true
+				}
+				mu.Unlock()
+
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case strings.Contains(req.Query, "repositoryOwner"):
+					var nodes []map[string]any
+					switch owner {
+					case "rapira-rs":
+						nodes = []map[string]any{
+							{
+								"name":                  "rapira",
+								"nameWithOwner":         "rapira-rs/rapira",
+								"description":           "Active tracked repo",
+								"isPrivate":             false,
+								"isArchived":            false,
+								"hasDiscussionsEnabled": false,
+								"pushedAt":              recentOpen,
+								"issues":                map[string]any{"totalCount": 1},
+								"pullRequests":          map[string]any{"totalCount": 0},
+							},
+							{
+								"name":                  "dormant-unused",
+								"nameWithOwner":         "rapira-rs/dormant-unused",
+								"description":           "Zero-chat sibling repo",
+								"isPrivate":             false,
+								"isArchived":            false,
+								"hasDiscussionsEnabled": false,
+								"pushedAt":              recentOpen,
+								"issues":                map[string]any{"totalCount": 1},
+								"pullRequests":          map[string]any{"totalCount": 0},
+							},
+						}
+					case "alias-org":
+						nodes = []map[string]any{
+							{
+								"name":                  "rapira-core",
+								"nameWithOwner":         "alias-org/rapira-core",
+								"description":           "Aliased core repo",
+								"isPrivate":             false,
+								"isArchived":            false,
+								"hasDiscussionsEnabled": false,
+								"pushedAt":              recentOpen,
+								"issues":                map[string]any{"totalCount": 1},
+								"pullRequests":          map[string]any{"totalCount": 0},
+							},
+						}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"repositoryOwner": map[string]any{
+								"repositories": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+									"nodes":    nodes,
+								},
+							},
+						},
+					})
+				case strings.Contains(req.Query, "hasDiscussionsEnabled"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"name":                  name,
+								"nameWithOwner":         owner + "/" + name,
+								"description":           "Tracked repo " + name,
+								"isPrivate":             false,
+								"isArchived":            false,
+								"hasDiscussionsEnabled": false,
+								"pushedAt":              recentOpen,
+								"issues":                map[string]any{"totalCount": 1},
+								"pullRequests":          map[string]any{"totalCount": 0},
+							},
+						},
+					})
+				case strings.Contains(req.Query, "milestones("):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"milestones":   map[string]any{"nodes": []map[string]any{}},
+								"pullRequests": map[string]any{"nodes": []map[string]any{}},
+							},
+						},
+					})
+				case strings.Contains(req.Query, "issues(states: [OPEN]"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"issues": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+									"nodes": []map[string]any{
+										{
+											"number":           1,
+											"state":            "OPEN",
+											"title":            "Open work for " + name,
+											"body":             "Track active chat repository issues.",
+											"url":              "https://github.com/" + owner + "/" + name + "/issues/1",
+											"createdAt":        recentOpen,
+											"updatedAt":        recentOpen,
+											"labels":           map[string]any{"nodes": []map[string]any{}},
+											"subIssuesSummary": map[string]any{"total": 0, "completed": 0},
+										},
+									},
+								},
+							},
+						},
+					})
+				case strings.Contains(req.Query, "issues(states: [CLOSED]"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"issues": map[string]any{"nodes": []map[string]any{}},
+							},
+						},
+					})
+				}
+			}))
+			defer gqlSrv.Close()
+
+			st := newFakeSyncStore()
+			st.chatProjects = maps.Clone(tc.chatProjects)
+			if tc.projByRepo != nil {
+				st.projByRepo = maps.Clone(tc.projByRepo)
+			}
+			if tc.aliases != nil {
+				st.aliases = maps.Clone(tc.aliases)
+			}
+
+			syncer := githubsync.New(githubsync.Config{
+				Store:        st,
+				Owners:       tc.owners,
+				Repos:        tc.repos,
+				DefaultToken: "tok",
+				GraphQLURL:   gqlSrv.URL,
+				Now:          func() time.Time { return now },
+				Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+			})
+
+			var (
+				sum githubsync.SyncSummary
+				err error
+			)
+			if tc.syncRepoTarget != "" {
+				sum, err = syncer.SyncRepo(t.Context(), tc.syncRepoTarget)
+			} else {
+				sum, err = syncer.SyncAll(t.Context())
+			}
+			if err != nil {
+				t.Fatalf("sync returned error: %v", err)
+			}
+			if len(sum.Errors) != 0 {
+				t.Fatalf("unexpected sync errors: %+v", sum.Errors)
+			}
+			if sum.ReposScanned != tc.wantScanned {
+				t.Fatalf("ReposScanned = %d, want %d", sum.ReposScanned, tc.wantScanned)
+			}
+			mu.Lock()
+			gotRequests := httpRequests
+			gotItemQueries := maps.Clone(itemQueries)
+			mu.Unlock()
+			if tc.wantZeroHTTP && gotRequests != 0 {
+				t.Fatalf("httpRequests = %d, want 0", gotRequests)
+			}
+			if !tc.wantZeroHTTP && gotRequests == 0 {
+				t.Fatalf("httpRequests = 0, want > 0")
+			}
+			for _, repoFull := range tc.wantRepos {
+				if _, ok := st.repos[repoFull]; !ok {
+					t.Fatalf("missing synced repo %q in %+v", repoFull, st.repos)
+				}
+			}
+			for _, skippedRepo := range tc.wantSkippedRepos {
+				if _, ok := st.repos[skippedRepo]; ok {
+					t.Fatalf("zero-chat repo %q was stored unexpectedly", skippedRepo)
+				}
+				if gotItemQueries[skippedRepo] {
+					t.Fatalf("zero-chat repo %q triggered GraphQL item queries", skippedRepo)
+				}
+			}
+			if !slices.Equal(st.jobs, tc.wantJobs) {
+				t.Fatalf("jobs = %v, want %v", st.jobs, tc.wantJobs)
+			}
+		})
 	}
 }
