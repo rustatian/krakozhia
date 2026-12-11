@@ -22,6 +22,7 @@ type fakeStore struct {
 	learnings       []store.Learning
 	resources       []store.Resource
 	reviews         []store.ReviewSummary
+	tutorials       []store.TutorialSummary
 	lastResEmbedLen int
 }
 
@@ -44,6 +45,21 @@ func newFakeStore() *fakeStore {
 				DeletedLines:         15,
 				OpenCommentCount:     1,
 				LatestRevisionStatus: store.RevisionStatusReady,
+			},
+		},
+		tutorials: []store.TutorialSummary{
+			{
+				Tutorial: store.Tutorial{
+					ID:        "tut_alpha1",
+					ReviewID:  new("rev_alpha1"),
+					Project:   "alpha",
+					Title:     "Learn: Add interactive review UI",
+					Status:    store.TutorialStatusReady,
+					UpdatedAt: time.Date(2026, 12, 11, 10, 0, 0, 0, time.UTC),
+				},
+				StepCount:          4,
+				CompletedStepCount: 2,
+				OpenCommentCount:   1,
 			},
 		},
 		learnings: []store.Learning{
@@ -686,6 +702,35 @@ func (f *fakeStore) ListReviews(ctx context.Context, filter *store.ReviewFilter)
 	return out, nil
 }
 
+func (f *fakeStore) ListTutorials(ctx context.Context, filter *store.TutorialFilter) ([]store.TutorialSummary, error) {
+	if filter == nil {
+		filter = &store.TutorialFilter{}
+	}
+	project := strings.TrimSpace(filter.Project)
+	if project != "" {
+		resolved, err := f.ResolveProjectAlias(ctx, project)
+		if err != nil {
+			return nil, err
+		}
+		project = resolved
+	}
+	status := strings.TrimSpace(filter.Status)
+	f.mu.RLock()
+	rows := slices.Clone(f.tutorials)
+	f.mu.RUnlock()
+	var out []store.TutorialSummary
+	for _, item := range rows {
+		if project != "" && item.Project != project {
+			continue
+		}
+		if status != "" && status != "all" && item.Status != status {
+			continue
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
 func (f *fakeStore) ListResourceLanguages(context.Context) ([]string, error) {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
@@ -810,6 +855,7 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 				`href="/instructions"`,
 				`href="/learnings"`,
 				`href="/reviews"`,
+				`href="/tutorials"`,
 				`href="/projects/alpha"`,
 				`href="/projects/beta"`,
 				`href="/projects/gamma"`,
@@ -860,6 +906,7 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 				`href="/projects/alpha?tab=github"`,
 				`href="/projects/alpha?tab=benchmarks"`,
 				`href="/projects/alpha?tab=reviews"`,
+				`href="/projects/alpha?tab=tutorials"`,
 			},
 		},
 		{
@@ -926,6 +973,22 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			},
 		},
 		{
+			name:       "project tutorials tab renders tutorials linking to SPA",
+			method:     http.MethodGet,
+			target:     "/projects/alpha?tab=tutorials",
+			hxRequest:  true,
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"Learn: Add interactive review UI",
+				`href="/tutorials/tut_alpha1"`,
+				`href="/reviews/rev_alpha1"`,
+				"2/4",
+			},
+			wantNotContain: []string{
+				"<!DOCTYPE html>",
+			},
+		},
+		{
 			name:             "htmx history restore returns full html page instead of partial fragment",
 			method:           http.MethodGet,
 			target:           "/jobs?status=running",
@@ -975,6 +1038,7 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			wantNotContain: []string{
 				`tab=benchmarks`,
 				`tab=reviews`,
+				`tab=tutorials`,
 			},
 		},
 		{

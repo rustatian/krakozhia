@@ -5,6 +5,7 @@ import {
   collectCompareStepSummaries,
   countCommentsByFile,
   extractInlineCodeRefs,
+  formatThreadReplyCount,
   getLatestOverviewRevision,
   mapPierreSideToStore,
   mapSideToPierre,
@@ -13,7 +14,10 @@ import {
   orderReviewFiles,
   pairInterRevisionFiles,
   resolveOverviewDisplayMode,
+  shouldFoldCommentSectionByDefault,
+  shouldFoldThreadByDefault,
   splitAutoCodeTokens,
+  summarizeCommentThreads,
 } from "./reviewUtils";
 import type {
   Review,
@@ -1586,5 +1590,78 @@ describe("applyReviewListStatusUpdate", () => {
     expect(got.map((r) => ({ id: r.id, status: r.status, updated_at: r.updated_at }))).toEqual(
       want,
     );
+  });
+});
+
+describe("comment folding helpers", () => {
+  it.each([
+    { name: "open_thread_expanded_by_default", status: "open", want: false },
+    { name: "addressed_thread_expanded_by_default", status: "addressed", want: false },
+    { name: "resolved_thread_folded_by_default", status: "resolved", want: true },
+    { name: "unknown_status_expanded_by_default", status: "other", want: false },
+  ])("shouldFoldThreadByDefault/$name", ({ status, want }) => {
+    expect(shouldFoldThreadByDefault(status)).toBe(want);
+  });
+
+  it.each([
+    { name: "zero_replies", count: 0, want: "" },
+    { name: "negative_replies", count: -2, want: "" },
+    { name: "single_reply", count: 1, want: "1 reply" },
+    { name: "multiple_replies", count: 4, want: "4 replies" },
+  ])("formatThreadReplyCount/$name", ({ count, want }) => {
+    expect(formatThreadReplyCount(count)).toBe(want);
+  });
+
+  function threadWithStatus(id: number, status: "open" | "addressed" | "resolved") {
+    return {
+      root: {
+        id,
+        review_id: "rev_1",
+        revision: 1,
+        side: "general" as const,
+        start_line: 0,
+        end_line: 0,
+        author: "human" as const,
+        body: "test",
+        status,
+        created_at: "2026-12-11T00:00:00Z",
+        updated_at: "2026-12-11T00:00:00Z",
+      },
+    };
+  }
+
+  it.each([
+    {
+      name: "empty_threads",
+      threads: [],
+      wantSummary: { total: 0, open: 0, addressed: 0, resolved: 0 },
+      wantSectionFolded: false,
+    },
+    {
+      name: "all_resolved_threads",
+      threads: [threadWithStatus(1, "resolved"), threadWithStatus(2, "resolved")],
+      wantSummary: { total: 2, open: 0, addressed: 0, resolved: 2 },
+      wantSectionFolded: true,
+    },
+    {
+      name: "mixed_open_addressed_resolved",
+      threads: [
+        threadWithStatus(1, "open"),
+        threadWithStatus(2, "addressed"),
+        threadWithStatus(3, "resolved"),
+        threadWithStatus(4, "open"),
+      ],
+      wantSummary: { total: 4, open: 2, addressed: 1, resolved: 1 },
+      wantSectionFolded: false,
+    },
+    {
+      name: "addressed_and_resolved_only_keeps_section_open",
+      threads: [threadWithStatus(1, "addressed"), threadWithStatus(2, "resolved")],
+      wantSummary: { total: 2, open: 0, addressed: 1, resolved: 1 },
+      wantSectionFolded: false,
+    },
+  ])("summarizeAndSectionDefault/$name", ({ threads, wantSummary, wantSectionFolded }) => {
+    expect(summarizeCommentThreads(threads)).toEqual(wantSummary);
+    expect(shouldFoldCommentSectionByDefault(threads)).toBe(wantSectionFolded);
   });
 });

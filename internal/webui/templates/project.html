@@ -57,6 +57,12 @@
        hx-get="/projects/{{pathEscape .Project}}?tab=reviews"
        hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Reviews <span class="muted">({{len .Reviews}})</span></a>
     {{end}}
+    {{if .Tutorials}}
+    <a class="tab{{if eq .Tab "tutorials"}} active{{end}}"
+       href="/projects/{{pathEscape .Project}}?tab=tutorials"
+       hx-get="/projects/{{pathEscape .Project}}?tab=tutorials"
+       hx-target="#project-shell" hx-swap="outerHTML" hx-push-url="true">Tutorials <span class="muted">({{len .Tutorials}})</span></a>
+    {{end}}
   </div>
 
   <div id="project-panel">
@@ -76,6 +82,8 @@
       {{template "project_resources" .}}
     {{else if eq .Tab "reviews"}}
       {{template "project_reviews" .}}
+    {{else if eq .Tab "tutorials"}}
+      {{template "project_tutorials" .}}
     {{end}}
   </div>
 </div>
@@ -367,5 +375,29 @@
 </div>
 {{else}}
 <div class="empty">No code reviews for {{.Project}}.</div>
+{{end}}
+{{end}}
+
+{{define "project_tutorials"}}
+{{if .Tutorials}}
+<div class="table-wrap">
+  <table>
+    <thead><tr><th>Tutorial</th><th>Source PR</th><th>Status</th><th class="num">Progress</th><th class="num">Open Q&amp;A</th><th class="num">Updated</th></tr></thead>
+    <tbody>
+    {{range .Tutorials}}
+      <tr>
+        <td><a href="/tutorials/{{pathEscape .ID}}">{{.Title}}</a></td>
+        <td class="mono">{{if .ReviewID}}<a href="/reviews/{{pathEscape .ReviewID}}">{{.ReviewID}}</a>{{else}}Standalone{{end}}</td>
+        <td><span class="badge badge-neutral">{{.Status}}</span></td>
+        <td class="num">{{.CompletedStepCount}}/{{.StepCount}}</td>
+        <td class="num">{{.OpenCommentCount}}</td>
+        <td class="num muted">{{fmtDate .UpdatedAt}}</td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+</div>
+{{else}}
+<div class="empty">No tutorials for {{.Project}}.</div>
 {{end}}
 {{end}}

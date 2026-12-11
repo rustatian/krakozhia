@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArchiveRestore, GitPullRequest, Moon, Sun } from "lucide-react";
+import { Archive, ArchiveRestore, GitPullRequest, GraduationCap, Moon, Sun } from "lucide-react";
 import { listReviews, updateReviewStatus } from "../api";
 import { applyReviewListStatusUpdate } from "../lib/reviewUtils";
+import { isReviewTutorialEligible } from "../lib/tutorialUtils";
 import type { ReviewSummaryResponse } from "../types";
+import { LearnPRModal } from "./LearnPRModal";
 
 interface ReviewListPageProps {
   theme: "dark" | "light";
   onToggleTheme: () => void;
   onOpenReview: (id: string) => void;
+  onNavigateTutorials?: () => void;
+  onOpenTutorial?: (id: string) => void;
 }
 
 const STATUS_OPTIONS = [
@@ -39,11 +43,14 @@ export function ReviewListPage({
   theme,
   onToggleTheme,
   onOpenReview,
+  onNavigateTutorials,
+  onOpenTutorial,
 }: ReviewListPageProps) {
   const [reviews, setReviews] = useState<ReviewSummaryResponse[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyIDs, setBusyIDs] = useState<Set<string>>(() => new Set());
+  const [learnTarget, setLearnTarget] = useState<ReviewSummaryResponse | null>(null);
   const [knownProjects, setKnownProjects] = useState<string[]>([]);
   const [projectFilter, setProjectFilter] = useState(() => {
     return new URLSearchParams(window.location.search).get("project") ?? "";
@@ -138,6 +145,19 @@ export function ReviewListPage({
           <span className="topbar-title">Code reviews</span>
         </div>
         <div className="topbar-right">
+          <a
+            href="/tutorials"
+            className="btn-ghost btn-sm"
+            onClick={(e) => {
+              if (!onNavigateTutorials || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                return;
+              }
+              e.preventDefault();
+              onNavigateTutorials();
+            }}
+          >
+            Tutorials
+          </a>
           <a href="/" className="btn-ghost btn-sm">
             Knowledge base
           </a>
@@ -282,16 +302,29 @@ export function ReviewListPage({
                       </td>
                       <td className="col-num muted-cell">{formatDate(r.updated_at)}</td>
                       <td className="col-actions" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          className="icon-btn"
-                          disabled={busyIDs.has(r.id)}
-                          title={isArchived ? "Reopen review" : "Archive review"}
-                          aria-label={isArchived ? `Reopen ${r.title}` : `Archive ${r.title}`}
-                          onClick={() => void handleToggleArchive(r)}
-                        >
-                          {isArchived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
-                        </button>
+                        <div className="row-actions-group">
+                          {isReviewTutorialEligible(r.status, r.latest_revision_status) ? (
+                            <button
+                              type="button"
+                              className="icon-btn"
+                              title="Learn this PR (generate standalone tutorial)"
+                              aria-label={`Learn this PR for ${r.title}`}
+                              onClick={() => setLearnTarget(r)}
+                            >
+                              <GraduationCap size={14} />
+                            </button>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            disabled={busyIDs.has(r.id)}
+                            title={isArchived ? "Reopen review" : "Archive review"}
+                            aria-label={isArchived ? `Reopen ${r.title}` : `Archive ${r.title}`}
+                            onClick={() => void handleToggleArchive(r)}
+                          >
+                            {isArchived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );
@@ -301,6 +334,23 @@ export function ReviewListPage({
           </div>
         )}
       </main>
+
+      {learnTarget ? (
+        <LearnPRModal
+          reviewID={learnTarget.id}
+          reviewTitle={learnTarget.title}
+          project={learnTarget.project}
+          onClose={() => setLearnTarget(null)}
+          onCreated={(tutorialID) => {
+            setLearnTarget(null);
+            if (onOpenTutorial) {
+              onOpenTutorial(tutorialID);
+            } else {
+              window.location.assign(`/tutorials/${encodeURIComponent(tutorialID)}`);
+            }
+          }}
+        />
+      ) : null}
     </div>
   );
 }

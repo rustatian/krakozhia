@@ -75,6 +75,7 @@ type Store interface {
 	ListResourceLanguages(ctx context.Context) ([]string, error)
 	ListResourceTopics(ctx context.Context) ([]string, error)
 	ListReviews(ctx context.Context, filter *store.ReviewFilter) ([]store.ReviewSummary, error)
+	ListTutorials(ctx context.Context, filter *store.TutorialFilter) ([]store.TutorialSummary, error)
 }
 
 // Embedder optionally computes document embeddings for Web UI writes.
@@ -250,7 +251,7 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	tab := cmp.Or(strings.TrimSpace(q.Get("tab")), "overview")
 	switch tab {
-	case "overview", "jobs", "documents", "notes", "github", "benchmarks", "resources", "reviews":
+	case "overview", "jobs", "documents", "notes", "github", "benchmarks", "resources", "reviews", "tutorials":
 	default:
 		tab = "overview"
 	}
@@ -323,6 +324,11 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	tutorials, err := u.store.ListTutorials(ctx, &store.TutorialFilter{Project: project, Status: "all", Limit: 50})
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	repos, err := u.store.ListReposForProject(ctx, project)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -349,7 +355,7 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	totalJobs := jobCounts["running"] + jobCounts["pending"] + jobCounts["failed"] + jobCounts["done"]
-	if brief == nil && len(allDocs) == 0 && len(notes) == 0 && len(benches) == 0 && len(resources) == 0 && len(reviews) == 0 && len(repos) == 0 && len(ghItems) == 0 && totalJobs == 0 {
+	if brief == nil && len(allDocs) == 0 && len(notes) == 0 && len(benches) == 0 && len(resources) == 0 && len(reviews) == 0 && len(tutorials) == 0 && len(repos) == 0 && len(ghItems) == 0 && totalJobs == 0 {
 		http.NotFound(w, r)
 		return
 	}
@@ -374,6 +380,7 @@ func (u *UI) handleProject(w http.ResponseWriter, r *http.Request) {
 		"Benchmarks":     benches,
 		"Resources":      resources,
 		"Reviews":        reviews,
+		"Tutorials":      tutorials,
 		"GitHubRepos":    repos,
 		"GitHubItems":    ghItems,
 		"Jobs":           jobs,

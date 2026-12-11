@@ -22,6 +22,7 @@ func TestReviewSPAHandler(t *testing.T) {
 
 	tests := []struct {
 		name         string
+		prefix       string
 		fs           fstest.MapFS
 		method       string
 		target       string
@@ -121,13 +122,47 @@ func TestReviewSPAHandler(t *testing.T) {
 			target:     "/reviews/assets/app-1.js",
 			wantStatus: http.StatusNotFound,
 		},
+		{
+			name:         "built tutorials root serves index html",
+			prefix:       "/tutorials",
+			fs:           builtFS,
+			method:       http.MethodGet,
+			target:       "/tutorials",
+			wantStatus:   http.StatusOK,
+			wantCTPrefix: "text/html",
+			wantCache:    "no-cache",
+			wantContains: "<div id=\"root\"></div>",
+		},
+		{
+			name:         "built tutorials detail serves index html",
+			prefix:       "/tutorials",
+			fs:           builtFS,
+			method:       http.MethodGet,
+			target:       "/tutorials/tut_1234",
+			wantStatus:   http.StatusOK,
+			wantCTPrefix: "text/html",
+			wantCache:    "no-cache",
+			wantContains: "<div id=\"root\"></div>",
+		},
+		{
+			name:       "unknown tutorials api path returns 404",
+			prefix:     "/tutorials",
+			fs:         builtFS,
+			method:     http.MethodGet,
+			target:     "/tutorials/api/nonexistent",
+			wantStatus: http.StatusNotFound,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			h := newReviewSPAHandler(tc.fs)
+			prefix := tc.prefix
+			if prefix == "" {
+				prefix = "/reviews"
+			}
+			h := newSPAHandler(prefix, tc.fs)
 			req := httptest.NewRequest(tc.method, tc.target, nil)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)

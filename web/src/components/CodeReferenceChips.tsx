@@ -1,61 +1,12 @@
-import { Fragment, useEffect, useMemo, useState, type CSSProperties } from "react";
-import {
-  getFiletypeFromFileName,
-  getHighlighterIfLoaded,
-  getSharedHighlighter,
-  type ThemedToken,
-} from "@pierre/diffs";
+import { Fragment, useState } from "react";
 import { ChevronDown, ChevronRight, ExternalLink } from "lucide-react";
+import { tokenStyle, useHighlightedLines } from "../lib/highlight";
 import type { ResolvedCodeReference } from "../lib/reviewUtils";
 
 interface CodeReferenceChipsProps {
   refs: ResolvedCodeReference[];
   theme?: "dark" | "light";
   onJumpToFile?: (filePath: string) => void;
-}
-
-const MAX_TOKEN_CACHE_ENTRIES = 64;
-const tokenCache = new Map<string, ThemedToken[][]>();
-
-function cacheTokens(key: string, lines: ThemedToken[][]): void {
-  if (tokenCache.has(key)) {
-    tokenCache.delete(key);
-  } else if (tokenCache.size >= MAX_TOKEN_CACHE_ENTRIES) {
-    const oldest = tokenCache.keys().next().value;
-    if (oldest !== undefined) {
-      tokenCache.delete(oldest);
-    }
-  }
-  tokenCache.set(key, lines);
-}
-
-function tokenStyle(tok: ThemedToken): CSSProperties | undefined {
-  if (!tok.color && !tok.fontStyle) {
-    return undefined;
-  }
-  const style: CSSProperties = {};
-  if (tok.color) {
-    style.color = tok.color;
-  }
-  if (tok.fontStyle) {
-    if ((tok.fontStyle & 1) !== 0) {
-      style.fontStyle = "italic";
-    }
-    if ((tok.fontStyle & 2) !== 0) {
-      style.fontWeight = 600;
-    }
-    const decorations: string[] = [];
-    if ((tok.fontStyle & 4) !== 0) {
-      decorations.push("underline");
-    }
-    if ((tok.fontStyle & 8) !== 0) {
-      decorations.push("line-through");
-    }
-    if (decorations.length > 0) {
-      style.textDecoration = decorations.join(" ");
-    }
-  }
-  return style;
 }
 
 export interface CodeReferenceChipProps {
@@ -116,63 +67,7 @@ export function CodeReferenceDrawer({
   theme = "dark",
   onJumpToFile,
 }: CodeReferenceDrawerProps) {
-  const lang = getFiletypeFromFileName(activeRef.filePath);
-  const themeName = theme === "light" ? "pierre-light" : "pierre-dark";
-  const cacheKey = `${themeName}\0${lang}\0${activeRef.snippet}`;
-
-  const syncTokens = useMemo(() => {
-    if (lang === "text") {
-      return null;
-    }
-    const cached = tokenCache.get(cacheKey);
-    if (cached) {
-      return cached;
-    }
-    const loaded = getHighlighterIfLoaded({ theme: themeName, lang });
-    if (!loaded) {
-      return null;
-    }
-    try {
-      const res = loaded.codeToTokens(activeRef.snippet, { lang, theme: themeName });
-      cacheTokens(cacheKey, res.tokens);
-      return res.tokens;
-    } catch {
-      return null;
-    }
-  }, [cacheKey, lang, themeName, activeRef.snippet]);
-
-  const [asyncState, setAsyncState] = useState<{
-    key: string;
-    tokens: ThemedToken[][];
-  } | null>(null);
-
-  useEffect(() => {
-    if (syncTokens !== null || lang === "text") {
-      return;
-    }
-    let cancelled = false;
-    void getSharedHighlighter({ themes: [themeName], langs: [lang] })
-      .then((highlighter) => {
-        if (cancelled) {
-          return;
-        }
-        const res = highlighter.codeToTokens(activeRef.snippet, {
-          lang,
-          theme: themeName,
-        });
-        cacheTokens(cacheKey, res.tokens);
-        setAsyncState({ key: cacheKey, tokens: res.tokens });
-      })
-      .catch(() => {
-        // Keep plain-text fallback when highlighter initialization fails.
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [cacheKey, lang, themeName, activeRef.snippet, syncTokens]);
-
-  const lineTokens =
-    syncTokens ?? (asyncState?.key === cacheKey ? asyncState.tokens : null);
+  const lineTokens = useHighlightedLines(activeRef.snippet, activeRef.filePath, theme);
 
   return (
     <div className="code-ref-drawer">

@@ -1,31 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { ReviewListPage } from "./components/ReviewListPage";
 import { ReviewWorkspace } from "./components/ReviewWorkspace";
+import { TutorialListPage } from "./components/TutorialListPage";
+import { TutorialWorkspace } from "./components/TutorialWorkspace";
+import { parseAppRoute, type AppRoute } from "./lib/tutorialUtils";
 
-type Route = { kind: "list" } | { kind: "detail"; id: string };
 type Theme = "dark" | "light";
 
 const THEME_STORAGE_KEY = "krakozhia.review.theme";
-
-function parseReviewRoute(pathname: string): Route {
-  const normalized = pathname.replace(/\/+$/, "") || "/";
-  if (normalized === "/reviews" || normalized === "/") {
-    return { kind: "list" };
-  }
-  const prefix = "/reviews/";
-  if (normalized.startsWith(prefix)) {
-    const rest = normalized.slice(prefix.length);
-    const segment = rest.split("/")[0] ?? "";
-    if (segment) {
-      try {
-        return { kind: "detail", id: decodeURIComponent(segment) };
-      } catch {
-        return { kind: "detail", id: segment };
-      }
-    }
-  }
-  return { kind: "list" };
-}
 
 function readInitialTheme(): Theme {
   const attr = document.documentElement.getAttribute("data-theme");
@@ -44,8 +26,8 @@ function readInitialTheme(): Theme {
 }
 
 export function App() {
-  const [route, setRoute] = useState<Route>(() =>
-    parseReviewRoute(window.location.pathname),
+  const [route, setRoute] = useState<AppRoute>(() =>
+    parseAppRoute(window.location.pathname),
   );
   const [theme, setTheme] = useState<Theme>(() => readInitialTheme());
 
@@ -60,7 +42,7 @@ export function App() {
 
   useEffect(() => {
     function handlePopState() {
-      setRoute(parseReviewRoute(window.location.pathname));
+      setRoute(parseAppRoute(window.location.pathname));
     }
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
@@ -75,25 +57,67 @@ export function App() {
     if (window.location.pathname !== target) {
       window.history.pushState(null, "", target);
     }
-    setRoute({ kind: "detail", id });
+    setRoute({ kind: "review_detail", id });
     window.scrollTo({ top: 0 });
   }, []);
 
-  const navigateList = useCallback(() => {
+  const navigateReviewsList = useCallback(() => {
     if (window.location.pathname !== "/reviews") {
       window.history.pushState(null, "", "/reviews");
     }
-    setRoute({ kind: "list" });
+    setRoute({ kind: "reviews_list" });
     window.scrollTo({ top: 0 });
   }, []);
 
-  if (route.kind === "detail") {
+  const openTutorial = useCallback((id: string) => {
+    const target = `/tutorials/${encodeURIComponent(id)}`;
+    if (window.location.pathname !== target) {
+      window.history.pushState(null, "", target);
+    }
+    setRoute({ kind: "tutorial_detail", id });
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  const navigateTutorialsList = useCallback(() => {
+    if (window.location.pathname !== "/tutorials") {
+      window.history.pushState(null, "", "/tutorials");
+    }
+    setRoute({ kind: "tutorials_list" });
+    window.scrollTo({ top: 0 });
+  }, []);
+
+  if (route.kind === "review_detail") {
     return (
       <ReviewWorkspace
         reviewID={route.id}
         theme={theme}
         onToggleTheme={toggleTheme}
-        onNavigateList={navigateList}
+        onNavigateList={navigateReviewsList}
+        onNavigateTutorials={navigateTutorialsList}
+        onOpenTutorial={openTutorial}
+      />
+    );
+  }
+
+  if (route.kind === "tutorials_list") {
+    return (
+      <TutorialListPage
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onOpenTutorial={openTutorial}
+        onNavigateReviews={navigateReviewsList}
+      />
+    );
+  }
+
+  if (route.kind === "tutorial_detail") {
+    return (
+      <TutorialWorkspace
+        tutorialID={route.id}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onNavigateList={navigateTutorialsList}
+        onOpenReview={openReview}
       />
     );
   }
@@ -103,6 +127,8 @@ export function App() {
       theme={theme}
       onToggleTheme={toggleTheme}
       onOpenReview={openReview}
+      onNavigateTutorials={navigateTutorialsList}
+      onOpenTutorial={openTutorial}
     />
   );
 }

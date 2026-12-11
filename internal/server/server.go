@@ -56,9 +56,10 @@ type Server struct {
 	version   string
 	publicURL string
 	webUI     http.Handler
-	mcpServer *mcp.Server
-	metrics   *metricsRegistry
-	reviewHub *reviewEventHub
+	mcpServer   *mcp.Server
+	metrics     *metricsRegistry
+	reviewHub   *reviewEventHub
+	tutorialHub *tutorialEventHub
 
 	bgMu     sync.Mutex
 	bgClosed bool
@@ -96,8 +97,9 @@ func New(cfg Config) *Server {
 		version:   cmp.Or(cfg.Version, "dev"),
 		publicURL: strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		webUI:     cfg.WebUI,
-		metrics:   newMetricsRegistry(),
-		reviewHub: newReviewEventHub(),
+		metrics:     newMetricsRegistry(),
+		reviewHub:   newReviewEventHub(),
+		tutorialHub: newTutorialEventHub(),
 		bgCtx:     bgCtx,
 		bgCancel:  bgCancel,
 	}
@@ -124,6 +126,9 @@ func (s *Server) Close() {
 	}
 	if s.reviewHub != nil {
 		s.reviewHub.close()
+	}
+	if s.tutorialHub != nil {
+		s.tutorialHub.close()
 	}
 	s.bgMu.Lock()
 	if s.bgClosed {
@@ -192,6 +197,16 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "GET /api/v1/reviews/{id}", s.handleGetReview)
 	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/events", s.handleWatchReviewEvents)
 	s.handleAuthed(mux, "DELETE /api/v1/reviews/{id}", s.handleDeleteReview)
+	s.handleAuthed(mux, "POST /api/v1/tutorials", s.handleCreateTutorial)
+	s.handleAuthed(mux, "GET /api/v1/tutorials", s.handleListTutorials)
+	s.handleAuthed(mux, "GET /api/v1/tutorials/events", s.handleWatchGlobalTutorialEvents)
+	s.handleAuthed(mux, "GET /api/v1/tutorials/{id}", s.handleGetTutorial)
+	s.handleAuthed(mux, "DELETE /api/v1/tutorials/{id}", s.handleDeleteTutorial)
+	s.handleAuthed(mux, "POST /api/v1/tutorials/{id}/steps", s.handlePushTutorialSteps)
+	s.handleAuthed(mux, "POST /api/v1/tutorials/{id}/claim", s.handleClaimTutorial)
+	s.handleAuthed(mux, "POST /api/v1/tutorials/{id}/heartbeat", s.handleHeartbeatTutorial)
+	s.handleAuthed(mux, "POST /api/v1/tutorials/{id}/status", s.handleUpdateTutorialStatus)
+	s.handleAuthed(mux, "GET /api/v1/tutorials/{id}/events", s.handleWatchSingleTutorialEvents)
 
 	crossOrigin := http.NewCrossOriginProtection()
 	handleBrowser := func(pattern string, fn http.HandlerFunc) {
@@ -204,10 +219,23 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser("POST /reviews/api/reviews/{id}/comments/{commentID}/status", s.handleBrowserUpdateCommentStatus)
 	handleBrowser("POST /reviews/api/reviews/{id}/files/{fileID}/viewed", s.handleBrowserSetFileViewed)
 	handleBrowser("POST /reviews/api/reviews/{id}/status", s.handleBrowserUpdateReviewStatus)
+	handleBrowser("GET /tutorials/api/tutorials", s.handleListTutorials)
+	handleBrowser("GET /tutorials/api/tutorials/{id}", s.handleGetTutorial)
+	handleBrowser("POST /tutorials/api/reviews/{reviewID}/tutorials", s.handleBrowserRequestTutorialFromReview)
+	handleBrowser("POST /tutorials/api/tutorials/{id}/retry", s.handleBrowserRetryTutorial)
+	handleBrowser("POST /tutorials/api/tutorials/{id}/cancel", s.handleBrowserCancelTutorial)
+	handleBrowser("POST /tutorials/api/tutorials/{id}/steps/{stepIndex}/completed", s.handleBrowserSetTutorialStepCompleted)
+	handleBrowser("POST /tutorials/api/tutorials/{id}/comments", s.handleBrowserCreateTutorialComment)
+	handleBrowser("POST /tutorials/api/tutorials/{id}/comments/{commentID}/status", s.handleBrowserUpdateTutorialCommentStatus)
+	handleBrowser("GET /tutorials/api/tutorials/{id}/events", s.handleBrowserTutorialEvents)
+	handleBrowser("GET /tutorials/api/tutorials/{id}/archive.tar.gz", s.handleDownloadTutorialArchive)
 
-	spa := s.reviewSPAHandler()
-	mux.Handle("GET /reviews", s.wrapRoute("GET /reviews", spa))
-	mux.Handle("GET /reviews/{path...}", s.wrapRoute("GET /reviews/{path...}", spa))
+	reviewSPA := s.spaHandler("/reviews")
+	mux.Handle("GET /reviews", s.wrapRoute("GET /reviews", reviewSPA))
+	mux.Handle("GET /reviews/{path...}", s.wrapRoute("GET /reviews/{path...}", reviewSPA))
+	tutorialSPA := s.spaHandler("/tutorials")
+	mux.Handle("GET /tutorials", s.wrapRoute("GET /tutorials", tutorialSPA))
+	mux.Handle("GET /tutorials/{path...}", s.wrapRoute("GET /tutorials/{path...}", tutorialSPA))
 
 	if s.webUI != nil {
 		mux.Handle("/", s.wrapRoute("UI", s.webUI))

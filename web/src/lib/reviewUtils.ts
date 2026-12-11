@@ -2070,3 +2070,57 @@ export function applyReviewListStatusUpdate(
     r.id === updated.id ? { ...r, status: updated.status, updated_at: updated.updated_at } : r,
   );
 }
+
+/** Counts of root comment threads grouped by lifecycle status. */
+export interface CommentThreadSummary {
+  total: number;
+  open: number;
+  addressed: number;
+  resolved: number;
+}
+
+/** Returns true when a comment thread card should start folded based on root status. */
+export function shouldFoldThreadByDefault(status: string): boolean {
+  return status === "resolved";
+}
+
+/** Formats a compact reply count label for thread headers. */
+export function formatThreadReplyCount(replyCount: number): string {
+  if (replyCount <= 0) {
+    return "";
+  }
+  return replyCount === 1 ? "1 reply" : `${replyCount} replies`;
+}
+
+/** Computes aggregate status counts across a list of comment threads. */
+export function summarizeCommentThreads(
+  threads: Pick<ReviewCommentThread, "root">[],
+): CommentThreadSummary {
+  const summary: CommentThreadSummary = {
+    total: threads.length,
+    open: 0,
+    addressed: 0,
+    resolved: 0,
+  };
+  for (const thread of threads) {
+    switch (thread.root.status) {
+      case "open":
+        summary.open += 1;
+        break;
+      case "addressed":
+        summary.addressed += 1;
+        break;
+      case "resolved":
+        summary.resolved += 1;
+        break;
+    }
+  }
+  return summary;
+}
+
+/** Returns true when a non-empty comment section contains only resolved threads. */
+export function shouldFoldCommentSectionByDefault(
+  threads: Pick<ReviewCommentThread, "root">[],
+): boolean {
+  return threads.length > 0 && threads.every((t) => t.root.status === "resolved");
+}

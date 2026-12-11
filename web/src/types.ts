@@ -196,3 +196,228 @@ export interface ReviewStreamEvent {
   replying_comment_id?: number;
   next_after_comment?: number;
 }
+
+export type TutorialStatus = "requested" | "generating" | "ready" | "failed" | "cancelled";
+
+export type TutorialNoteCategory = "why" | "invariant" | "gotcha" | "skip_risk";
+
+export type TutorialCalloutKind = "breaks_if_skipped" | "invariant" | "gotcha" | "tip";
+
+export type WorkerPresenceStatus = "online" | "replying" | "offline";
+
+export interface TutorialScopeItem {
+  title: string;
+  summary: string;
+  files?: string[];
+}
+
+export interface TutorialOmittedItem {
+  title: string;
+  reason: string;
+  review_file_path?: string;
+  review_start_line?: number;
+  review_end_line?: number;
+  snippet?: string;
+}
+
+export interface TutorialScope {
+  included?: TutorialScopeItem[];
+  omitted?: TutorialOmittedItem[];
+}
+
+export interface TutorialSourceLink {
+  title: string;
+  url: string;
+  note?: string;
+}
+
+export interface TutorialSourceGroup {
+  group: string;
+  links: TutorialSourceLink[];
+}
+
+export interface TutorialComparisonCard {
+  title: string;
+  tone?: ReviewDiagramTone;
+  summary: string;
+  points?: string[];
+}
+
+export interface TutorialExplorerItem {
+  id: string;
+  label: string;
+  meta?: string;
+  tone?: ReviewDiagramTone;
+  detail_md: string;
+  steps?: string[];
+}
+
+export interface TutorialExplorer {
+  mode: "layout" | "matrix" | "presets";
+  prompt?: string;
+  items: TutorialExplorerItem[];
+}
+
+export interface TutorialVisual {
+  kind: "diagram" | "comparison" | "explorer";
+  title?: string;
+  subtitle?: string;
+  diagram?: ReviewDiagram;
+  cards?: TutorialComparisonCard[];
+  explorer?: TutorialExplorer;
+}
+
+export interface TutorialCallout {
+  kind: TutorialCalloutKind;
+  title: string;
+  body_md: string;
+}
+
+export interface TutorialSection {
+  id: string;
+  title: string;
+  file_path?: string;
+  start_line?: number;
+  end_line?: number;
+  intro_md?: string;
+  after_md?: string;
+  hint_md?: string;
+  command?: string;
+  callouts?: TutorialCallout[];
+}
+
+export interface TutorialCheck {
+  command: string;
+  passed: boolean;
+  output_excerpt?: string;
+}
+
+export interface Tutorial {
+  id: string;
+  review_id?: string;
+  project: string;
+  title: string;
+  subtitle?: string;
+  language?: string;
+  focus_prompt?: string;
+  status: TutorialStatus;
+  status_message?: string;
+  error_message?: string;
+  overview_md?: string;
+  scope?: TutorialScope;
+  diagram?: ReviewDiagram;
+  sources?: TutorialSourceGroup[];
+  source_agent?: string;
+  source_conversation_id?: string;
+  worker_id?: string;
+  heartbeat_at?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TutorialSummaryResponse extends Tutorial {
+  url: string;
+  step_count: number;
+  completed_step_count: number;
+  open_comment_count: number;
+}
+
+export interface TutorialStep {
+  id: number;
+  tutorial_id: string;
+  step_index: number;
+  title: string;
+  summary_md?: string;
+  commit_sha?: string;
+  completed: boolean;
+  visuals?: TutorialVisual[];
+  sections?: TutorialSection[];
+  checks?: TutorialCheck[];
+  created_at: string;
+}
+
+export interface TutorialFile {
+  id: number;
+  tutorial_id: string;
+  step_index: number;
+  path: string;
+  change_type: "added" | "modified" | "deleted" | "renamed";
+  language?: string;
+  added_lines: number;
+  deleted_lines: number;
+  before_content: string;
+  after_content: string;
+  unified_diff: string;
+}
+
+export interface TutorialNote {
+  id: number;
+  tutorial_id: string;
+  step_index: number;
+  file_path: string;
+  start_line: number;
+  end_line: number;
+  order_index: number;
+  category: TutorialNoteCategory;
+  body_md: string;
+  references?: ReviewCodeReference[];
+  created_at: string;
+}
+
+export interface TutorialComment {
+  id: number;
+  tutorial_id: string;
+  step_index: number;
+  parent_id?: number;
+  file_path?: string;
+  side: "file" | "general";
+  start_line?: number;
+  end_line?: number;
+  code_snippet?: string;
+  author: "human" | "agent";
+  body: string;
+  status: "open" | "addressed" | "resolved";
+  references?: ReviewCodeReference[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TutorialCommentThread {
+  root: TutorialComment;
+  replies: TutorialComment[];
+}
+
+export interface TutorialDetailResponse {
+  url: string;
+  tutorial: Tutorial;
+  steps: TutorialStep[];
+  files: TutorialFile[];
+  notes: TutorialNote[];
+  comments: TutorialCommentThread[];
+}
+
+export interface TutorialStreamEvent {
+  event:
+    | "presence"
+    | "tutorial.requested"
+    | "tutorial.status"
+    | "tutorial.cancelled"
+    | "tutorial.deleted"
+    | "step.completed"
+    | "tutorial.comment.created"
+    | "comment.replied"
+    | "comment.status";
+  tutorial_id: string;
+  review_id?: string;
+  project?: string;
+  status?: TutorialStatus | string;
+  status_message?: string;
+  error_message?: string;
+  step_index?: number;
+  completed?: boolean;
+  comment?: TutorialComment;
+  worker_status?: WorkerPresenceStatus;
+  workers?: number;
+  replying_comment_id?: number;
+  next_after_comment?: number;
+}

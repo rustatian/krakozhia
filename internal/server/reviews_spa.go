@@ -10,19 +10,19 @@ import (
 	"github.com/rustatian/krakozhia/web"
 )
 
-func (s *Server) reviewSPAHandler() http.Handler {
+func (s *Server) spaHandler(prefix string) http.Handler {
 	sub, err := fs.Sub(web.DistFS, "dist")
 	if err != nil {
 		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		})
 	}
-	return newReviewSPAHandler(sub)
+	return newSPAHandler(prefix, sub)
 }
 
-func newReviewSPAHandler(distRoot fs.FS) http.Handler {
+func newSPAHandler(prefix string, distRoot fs.FS) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		rel := strings.TrimPrefix(r.URL.Path, "/reviews")
+		rel := strings.TrimPrefix(r.URL.Path, prefix)
 		clean := strings.TrimPrefix(path.Clean("/"+rel), "/")
 
 		if clean == "api" || strings.HasPrefix(clean, "api/") || hasDotSegment(clean) {

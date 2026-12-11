@@ -3,6 +3,11 @@ import type {
   ReviewComment,
   ReviewDetailResponse,
   ReviewSummaryResponse,
+  Tutorial,
+  TutorialComment,
+  TutorialDetailResponse,
+  TutorialStep,
+  TutorialSummaryResponse,
 } from "./types";
 
 async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
@@ -118,6 +123,118 @@ export async function updateReviewStatus(
 ): Promise<Review> {
   return requestJSON<Review>(
     `/reviews/api/reviews/${encodeURIComponent(reviewID)}/status`,
+    {
+      method: "POST",
+      body: JSON.stringify({ status }),
+    },
+  );
+}
+
+export async function listTutorials(params?: {
+  project?: string;
+  review_id?: string;
+  status?: string;
+  limit?: number;
+}): Promise<TutorialSummaryResponse[]> {
+  const q = new URLSearchParams();
+  if (params?.project) {
+    q.set("project", params.project);
+  }
+  if (params?.review_id) {
+    q.set("review_id", params.review_id);
+  }
+  if (params?.status) {
+    q.set("status", params.status);
+  }
+  if (params?.limit && params.limit > 0) {
+    q.set("limit", String(params.limit));
+  }
+  const qs = q.toString();
+  const data = await requestJSON<{ tutorials: TutorialSummaryResponse[] }>(
+    qs ? `/tutorials/api/tutorials?${qs}` : "/tutorials/api/tutorials",
+  );
+  return data.tutorials;
+}
+
+export async function getTutorial(
+  tutorialID: string,
+): Promise<TutorialDetailResponse> {
+  return requestJSON<TutorialDetailResponse>(
+    `/tutorials/api/tutorials/${encodeURIComponent(tutorialID)}`,
+  );
+}
+
+export async function requestTutorialFromReview(
+  reviewID: string,
+  focusPrompt?: string,
+): Promise<TutorialSummaryResponse> {
+  return requestJSON<TutorialSummaryResponse>(
+    `/tutorials/api/reviews/${encodeURIComponent(reviewID)}/tutorials`,
+    {
+      method: "POST",
+      body: JSON.stringify({ focus_prompt: focusPrompt ?? "" }),
+    },
+  );
+}
+
+export async function retryTutorial(tutorialID: string): Promise<Tutorial> {
+  return requestJSON<Tutorial>(
+    `/tutorials/api/tutorials/${encodeURIComponent(tutorialID)}/retry`,
+    { method: "POST" },
+  );
+}
+
+export async function cancelTutorial(tutorialID: string): Promise<Tutorial> {
+  return requestJSON<Tutorial>(
+    `/tutorials/api/tutorials/${encodeURIComponent(tutorialID)}/cancel`,
+    { method: "POST" },
+  );
+}
+
+export async function setTutorialStepCompleted(
+  tutorialID: string,
+  stepIndex: number,
+  completed: boolean,
+): Promise<TutorialStep> {
+  return requestJSON<TutorialStep>(
+    `/tutorials/api/tutorials/${encodeURIComponent(tutorialID)}/steps/${stepIndex}/completed`,
+    {
+      method: "POST",
+      body: JSON.stringify({ completed }),
+    },
+  );
+}
+
+export interface CreateTutorialCommentPayload {
+  step_index: number;
+  parent_id?: number;
+  file_path?: string;
+  side?: "file" | "general";
+  start_line?: number;
+  end_line?: number;
+  body: string;
+}
+
+export async function createTutorialComment(
+  tutorialID: string,
+  payload: CreateTutorialCommentPayload,
+): Promise<TutorialComment> {
+  return requestJSON<TutorialComment>(
+    `/tutorials/api/tutorials/${encodeURIComponent(tutorialID)}/comments`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function updateTutorialCommentStatus(
+  tutorialID: string,
+  commentID: number,
+  status: "resolved" | "open",
+): Promise<TutorialComment> {
+  return requestJSON<TutorialComment>(
+    `/tutorials/api/tutorials/${encodeURIComponent(tutorialID)}/comments/${commentID}/status`,
     {
       method: "POST",
       body: JSON.stringify({ status }),

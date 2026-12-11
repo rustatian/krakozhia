@@ -33,7 +33,7 @@ type localManifest struct {
 // Run dispatches a CLI command and never exits with code 2.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: krakozhia <serve|recall|search|related|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|resources|review|project|eval>")
+		return errors.New("usage: krakozhia <serve|recall|search|related|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|resources|review|tutorial|project|eval>")
 	}
 	switch args[0] {
 	case "recall":
@@ -66,6 +66,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 		return runResources(args[1:], stdout)
 	case "review":
 		return runReview(args[1:], stdout)
+	case "tutorial":
+		return runTutorial(args[1:], stdout)
 	case "project":
 		return runProject(args[1:], stdout)
 	case "eval":

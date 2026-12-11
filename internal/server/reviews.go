@@ -168,8 +168,8 @@ func deriveRequestBaseURL(r *http.Request) string {
 	return scheme + "://" + strings.TrimSpace(r.Host)
 }
 
-func (s *Server) reviewURL(ctx context.Context, r *http.Request, reviewID string) string {
-	rel := "/reviews/" + url.PathEscape(reviewID)
+func (s *Server) entityURL(ctx context.Context, r *http.Request, prefix, id string) string {
+	rel := prefix + url.PathEscape(id)
 	if s.publicURL != "" {
 		return s.publicURL + rel
 	}
@@ -180,6 +180,14 @@ func (s *Server) reviewURL(ctx context.Context, r *http.Request, reviewID string
 		return base + rel
 	}
 	return rel
+}
+
+func (s *Server) reviewURL(ctx context.Context, r *http.Request, reviewID string) string {
+	return s.entityURL(ctx, r, "/reviews/", reviewID)
+}
+
+func (s *Server) tutorialURL(ctx context.Context, r *http.Request, tutorialID string) string {
+	return s.entityURL(ctx, r, "/tutorials/", tutorialID)
 }
 
 func decodeReviewJSON(w http.ResponseWriter, r *http.Request, dst any) error {

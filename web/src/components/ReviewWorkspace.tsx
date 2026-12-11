@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Eye,
   EyeOff,
+  GraduationCap,
   Menu,
   MessageSquarePlus,
   Moon,
@@ -25,7 +26,9 @@ import {
   orderReviewFiles,
   pairInterRevisionFiles,
   resolveOverviewDisplayMode,
+  shouldFoldCommentSectionByDefault,
 } from "../lib/reviewUtils";
+import { isReviewTutorialEligible } from "../lib/tutorialUtils";
 import type {
   AgentPresenceStatus,
   Review,
@@ -35,8 +38,10 @@ import type {
   ReviewWhyNote,
 } from "../types";
 import { CommentComposer } from "./CommentComposer";
+import { CommentSection } from "./CommentSection";
 import { CommentThreadCard } from "./CommentThreadCard";
 import { FileReviewSection, type DraftSelection } from "./FileReviewSection";
+import { LearnPRModal } from "./LearnPRModal";
 import { MarkdownText } from "./MarkdownText";
 import { ReviewDiagram } from "./ReviewDiagram";
 
@@ -45,6 +50,8 @@ interface ReviewWorkspaceProps {
   theme: "dark" | "light";
   onToggleTheme: () => void;
   onNavigateList: () => void;
+  onNavigateTutorials?: () => void;
+  onOpenTutorial?: (id: string) => void;
 }
 
 const STATUS_LABEL: Record<Review["status"], string> = {
@@ -72,7 +79,10 @@ export function ReviewWorkspace({
   theme,
   onToggleTheme,
   onNavigateList,
+  onNavigateTutorials,
+  onOpenTutorial,
 }: ReviewWorkspaceProps) {
+  const [learnModalOpen, setLearnModalOpen] = useState(false);
   const [detail, setDetail] = useState<ReviewDetailResponse | null>(null);
   const [selectedRevision, setSelectedRevision] = useState<number>(0);
   const [compareRevision, setCompareRevision] = useState<number>(0);
@@ -96,6 +106,9 @@ export function ReviewWorkspace({
   const [agentStatus, setAgentStatus] = useState<AgentPresenceStatus>("offline");
   const [replyingCommentID, setReplyingCommentID] = useState(0);
   const [pendingNewRevision, setPendingNewRevision] = useState<number | null>(null);
+  const [generalCommentsFolded, setGeneralCommentsFolded] = useState<boolean | null>(
+    null,
+  );
 
   const fileSearchRef = useRef<HTMLInputElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -157,6 +170,7 @@ export function ReviewWorkspace({
     setCompareDetail(null);
     setActiveDraft(null);
     setGeneralComposerOpen(false);
+    setGeneralCommentsFolded(null);
     setAgentStatus("offline");
     setReplyingCommentID(0);
     setPendingNewRevision(null);
@@ -456,6 +470,7 @@ export function ReviewWorkspace({
         body,
       });
       setGeneralComposerOpen(false);
+      setGeneralCommentsFolded(false);
       await refreshCurrent();
     } catch (err) {
       setCommentError(err instanceof Error ? err.message : "Failed to save comment");
@@ -709,6 +724,30 @@ export function ReviewWorkspace({
           </button>
 
           <div className="action-group">
+            {isReviewTutorialEligible(review.status, rev.status) ? (
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={() => setLearnModalOpen(true)}
+                title="Generate a standalone Learn this PR tutorial"
+              >
+                <GraduationCap size={13} />
+                <span>Learn this PR</span>
+              </button>
+            ) : null}
+            <a
+              href="/tutorials"
+              className="btn-ghost btn-sm"
+              onClick={(e) => {
+                if (!onNavigateTutorials || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                  return;
+                }
+                e.preventDefault();
+                onNavigateTutorials();
+              }}
+            >
+              Tutorials
+            </a>
             <button
               type="button"
               className="btn-resolve btn-sm"
@@ -1088,26 +1127,43 @@ export function ReviewWorkspace({
                   </div>
                 ) : null}
 
-                {!compareMode && generalThreads.length > 0 ? (
-                  <div className="general-threads">
-                    {generalThreads.map((thread) => (
-                      <CommentThreadCard
-                        key={`${rev.revision}-${thread.root.id}`}
-                        thread={thread}
-                        currentRevision={rev.revision}
-                        allFiles={detail.files}
-                        symbolIndex={symbolIndex}
-                        theme={theme}
-                        agentReplying={
-                          agentStatus === "replying" && replyingCommentID === thread.root.id
-                        }
-                        onReply={handleReply}
-                        onToggleStatus={handleToggleCommentStatus}
-                        onJumpToFile={jumpToFile}
-                      />
-                    ))}
-                  </div>
-                ) : null}
+                {!compareMode && generalThreads.length > 0
+                  ? (() => {
+                      const effectiveGeneralFolded =
+                        generalCommentsFolded ??
+                        shouldFoldCommentSectionByDefault(generalThreads);
+                      return (
+                        <CommentSection
+                          title="General comments"
+                          threads={generalThreads}
+                          folded={effectiveGeneralFolded}
+                          onToggle={() =>
+                            setGeneralCommentsFolded(!effectiveGeneralFolded)
+                          }
+                        >
+                          <div className="general-threads">
+                            {generalThreads.map((thread) => (
+                              <CommentThreadCard
+                                key={`${rev.revision}-${thread.root.id}`}
+                                thread={thread}
+                                currentRevision={rev.revision}
+                                allFiles={detail.files}
+                                symbolIndex={symbolIndex}
+                                theme={theme}
+                                agentReplying={
+                                  agentStatus === "replying" &&
+                                  replyingCommentID === thread.root.id
+                                }
+                                onReply={handleReply}
+                                onToggleStatus={handleToggleCommentStatus}
+                                onJumpToFile={jumpToFile}
+                              />
+                            ))}
+                          </div>
+                        </CommentSection>
+                      );
+                    })()
+                  : null}
 
                 {!compareMode && generalComposerOpen ? (
                   <CommentComposer
@@ -1217,6 +1273,23 @@ export function ReviewWorkspace({
           </div>
         </main>
       </div>
+
+      {learnModalOpen ? (
+        <LearnPRModal
+          reviewID={review.id}
+          reviewTitle={review.title}
+          project={review.project}
+          onClose={() => setLearnModalOpen(false)}
+          onCreated={(tutorialID) => {
+            setLearnModalOpen(false);
+            if (onOpenTutorial) {
+              onOpenTutorial(tutorialID);
+            } else {
+              window.location.assign(`/tutorials/${encodeURIComponent(tutorialID)}`);
+            }
+          }}
+        />
+      ) : null}
     </div>
   );
 }

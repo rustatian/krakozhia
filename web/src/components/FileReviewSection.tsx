@@ -3,6 +3,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Eye,
+  EyeOff,
   MessageSquarePlus,
 } from "lucide-react";
 import {
@@ -23,9 +25,11 @@ import type {
 import {
   mapSideToPierre,
   mapPierreSideToStore,
+  shouldFoldCommentSectionByDefault,
   type SymbolDeclaration,
 } from "../lib/reviewUtils";
 import { WhyCard } from "./WhyCard";
+import { CommentSection } from "./CommentSection";
 import { CommentThreadCard } from "./CommentThreadCard";
 import { CommentComposer } from "./CommentComposer";
 
@@ -72,6 +76,9 @@ interface FileReviewSectionProps {
   diffStyle: "unified" | "split";
   globalFullFile: boolean;
   theme: "dark" | "light";
+  buildMode?: boolean;
+  revisionLabelPrefix?: string;
+  whyTagLabel?: string;
   activeDraft: DraftSelection | null;
   submittingComment: boolean;
   commentError: string | null;
@@ -176,6 +183,9 @@ export function FileReviewSection({
   diffStyle,
   globalFullFile,
   theme,
+  buildMode = false,
+  revisionLabelPrefix,
+  whyTagLabel,
   activeDraft,
   submittingComment,
   commentError,
@@ -190,6 +200,8 @@ export function FileReviewSection({
   const [collapsed, setCollapsed] = useState(false);
   const [localFullFile, setLocalFullFile] = useState<boolean | null>(null);
   const [viewedBusy, setViewedBusy] = useState(false);
+  const [revealed, setRevealed] = useState(false);
+  const [topThreadsFolded, setTopThreadsFolded] = useState<boolean | null>(null);
 
   const isContext = changeType === "context";
   const fullFile = isContext ? true : (localFullFile ?? globalFullFile);
@@ -350,6 +362,7 @@ export function FileReviewSection({
             allFiles={allFiles}
             symbolIndex={symbolIndex}
             theme={theme}
+            tagLabel={whyTagLabel}
             onJumpToFile={onJumpToFile}
             onComment={
               compareMode
@@ -369,6 +382,7 @@ export function FileReviewSection({
           <CommentThreadCard
             thread={payload.thread}
             currentRevision={revision}
+            revisionLabelPrefix={revisionLabelPrefix}
             allFiles={allFiles}
             symbolIndex={symbolIndex}
             theme={theme}
@@ -452,7 +466,18 @@ export function FileReviewSection({
         </div>
 
         <div className="file-card-right">
-          {!isContext && !omittedReason && !compareMode ? (
+          {buildMode && !omittedReason && !compareMode ? (
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={() => setRevealed((v) => !v)}
+            >
+              {revealed ? <EyeOff size={13} /> : <Eye size={13} />}
+              <span>{revealed ? "Hide" : "Reveal"}</span>
+            </button>
+          ) : null}
+
+          {!isContext && !omittedReason && !compareMode && (!buildMode || revealed) ? (
             <div className="segmented" role="group" aria-label={`View mode for ${path}`}>
               <button
                 type="button"
@@ -531,30 +556,46 @@ export function FileReviewSection({
                   allFiles={allFiles}
                   symbolIndex={symbolIndex}
                   theme={theme}
+                  tagLabel={whyTagLabel}
                   onJumpToFile={onJumpToFile}
                 />
               ))}
             </div>
           ) : null}
 
-          {topThreads.length > 0 ? (
-            <div className="file-top-stack">
-              {topThreads.map((thread) => (
-                <CommentThreadCard
-                  key={`${revision}-${thread.root.id}`}
-                  thread={thread}
-                  currentRevision={revision}
-                  allFiles={allFiles}
-                  symbolIndex={symbolIndex}
-                  theme={theme}
-                  agentReplying={replyingCommentID === thread.root.id}
-                  onReply={onReply}
-                  onToggleStatus={onToggleCommentStatus}
-                  onJumpToFile={onJumpToFile}
-                />
-              ))}
-            </div>
-          ) : null}
+          {topThreads.length > 0
+            ? (() => {
+                const effectiveTopThreadsFolded =
+                  topThreadsFolded ?? shouldFoldCommentSectionByDefault(topThreads);
+                return (
+                  <CommentSection
+                    title="File comments"
+                    variant="file"
+                    threads={topThreads}
+                    folded={effectiveTopThreadsFolded}
+                    onToggle={() => setTopThreadsFolded(!effectiveTopThreadsFolded)}
+                  >
+                    <div className="file-top-stack comment-section-file-body">
+                      {topThreads.map((thread) => (
+                        <CommentThreadCard
+                          key={`${revision}-${thread.root.id}`}
+                          thread={thread}
+                          currentRevision={revision}
+                          revisionLabelPrefix={revisionLabelPrefix}
+                          allFiles={allFiles}
+                          symbolIndex={symbolIndex}
+                          theme={theme}
+                          agentReplying={replyingCommentID === thread.root.id}
+                          onReply={onReply}
+                          onToggleStatus={onToggleCommentStatus}
+                          onJumpToFile={onJumpToFile}
+                        />
+                      ))}
+                    </div>
+                  </CommentSection>
+                );
+              })()
+            : null}
 
           {isUnchangedInCompare ? (
             <div className="file-empty-notice">
@@ -563,6 +604,10 @@ export function FileReviewSection({
           ) : omittedReason ? (
             <div className="file-empty-notice">
               File content omitted ({omittedReason}).
+            </div>
+          ) : buildMode && !revealed ? (
+            <div className="tut-build-placeholder">
+              Build Mode active: implement <code>{path}</code> using the step instructions and hints above, then click Reveal to compare.
             </div>
           ) : isContext ? (
             <File<AnnotationPayload>
