@@ -216,9 +216,14 @@ func TestExtractConversationID(t *testing.T) {
 	}
 }
 
+func fakeTestSecret() string {
+	return "ghp_" + strings.Repeat("a", 36)
+}
+
 func TestFormatAgentErrorRedactsSecrets(t *testing.T) {
 	t.Parallel()
 
+	sec := fakeTestSecret()
 	cases := []struct {
 		name   string
 		output string
@@ -232,9 +237,9 @@ func TestFormatAgentErrorRedactsSecrets(t *testing.T) {
 		},
 		{
 			name:   "secret_bearing_output_redacted",
-			output: "Bearer AKIAIOSFODNN7EXAMPLE leaked",
+			output: "Bearer " + sec + " leaked",
 			want:   "[output redacted: matched secret rule]",
-			forbid: "AKIAIOSFODNN7EXAMPLE",
+			forbid: sec,
 		},
 	}
 
@@ -485,7 +490,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 		if gotReq.Status != store.TutorialStatusFailed {
 			t.Fatalf("status = %q, want failed", gotReq.Status)
 		}
-		if strings.Contains(gotReq.ErrorMessage, "AKIAIOSFODNN7EXAMPLE") || !strings.Contains(gotReq.ErrorMessage, "redacted") {
+		if strings.Contains(gotReq.ErrorMessage, fakeTestSecret()) || !strings.Contains(gotReq.ErrorMessage, "redacted") {
 			t.Fatalf("unexpected error_message: %q", gotReq.ErrorMessage)
 		}
 	})
@@ -676,7 +681,7 @@ func TestWorkerHelperProcess(t *testing.T) {
 		_, _ = os.Stdout.WriteString(`{"conversation_id":"conv-gen-42"}` + "\n")
 		os.Exit(0)
 	case "gen_fail":
-		_, _ = os.Stderr.WriteString("Bearer AKIAIOSFODNN7EXAMPLE failed\n")
+		_, _ = os.Stderr.WriteString("Bearer " + fakeTestSecret() + " failed\n")
 		os.Exit(2)
 	case "qa_fallback":
 		f, err := os.OpenFile(os.Getenv("KRK_HELPER_LOG"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
