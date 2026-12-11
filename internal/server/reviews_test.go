@@ -1036,12 +1036,13 @@ func TestServerReviewsLiveSSE(t *testing.T) {
 	notesRev2Res, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "save_review_notes",
 		Arguments: server.SaveReviewNotesRequest{
-			ReviewID:     rev.ID,
-			Revision:     2,
-			SummaryMD:    "Rev 2 summary",
-			Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
-			ReadingOrder: []string{"main.go"},
-			WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 3, BodyMD: "entry v2"}},
+			ReviewID:      rev.ID,
+			Revision:      2,
+			SummaryMD:     "Rev 2 summary",
+			StepSummaryMD: "Rev 2 step summary.",
+			Tests:         []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+			ReadingOrder:  []string{"main.go"},
+			WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 3, BodyMD: "entry v2"}},
 		},
 	})
 	if err != nil || notesRev2Res.IsError {
@@ -1206,5 +1207,227 @@ func TestServerReviewsLiveSSE(t *testing.T) {
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("timed out waiting for SSE stream exit after srv.Close")
+	}
+}
+
+func TestServerReviewViewedPersistenceAndStepSummary(t *testing.T) {
+	s := openServerTestStore(t)
+	srv := server.New(server.Config{
+		Store:     s,
+		Inference: &fakeInference{},
+		Token:     "secret-token-123",
+		PublicURL: "https://kb.example.com",
+		Version:   "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	ctx := t.Context()
+
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0"}, nil)
+	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: ts.URL + "/mcp",
+		HTTPClient: &http.Client{
+			Transport: bearerTransport{token: "secret-token-123"},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect MCP: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	keepFile := store.ReviewFileInput{
+		Path:          "keep.go",
+		ChangeType:    store.FileChangeModified,
+		Language:      "go",
+		AddedLines:    1,
+		BeforeContent: "package a\n",
+		AfterContent:  "package a\nvar keep = 1\n",
+		BeforeSHA:     "k000",
+		AfterSHA:      "k111",
+		UnifiedDiff:   "--- a/keep.go\n+++ b/keep.go\n@@ -1 +1,2 @@\n package a\n+var keep = 1\n",
+	}
+
+	createPayload, err := json.Marshal(server.CreateReviewRequest{
+		Project: "krakozhia",
+		Title:   "feat: viewed and step summary",
+		Branch:  "feat/ui-update",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			keepFile,
+			{
+				Path:          "edit.go",
+				ChangeType:    store.FileChangeModified,
+				Language:      "go",
+				AddedLines:    1,
+				BeforeContent: "package a\n",
+				AfterContent:  "package a\nvar edit = 1\n",
+				BeforeSHA:     "e000",
+				AfterSHA:      "e111",
+				UnifiedDiff:   "--- a/edit.go\n+++ b/edit.go\n@@ -1 +1,2 @@\n package a\n+var edit = 1\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal create: %v", err)
+	}
+	createReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/reviews", bytes.NewReader(gzipBytes(t, createPayload)))
+	createReq.Header.Set("Authorization", "Bearer secret-token-123")
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("Content-Encoding", "gzip")
+	createResp, err := http.DefaultClient.Do(createReq)
+	if err != nil || createResp.StatusCode != http.StatusOK {
+		t.Fatalf("create review failed: err=%v resp=%v", err, createResp)
+	}
+	var created server.CreateReviewResponse
+	if err := json.NewDecoder(createResp.Body).Decode(&created); err != nil {
+		t.Fatalf("decode create response: %v", err)
+	}
+	_ = createResp.Body.Close()
+
+	rev1Notes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_review_notes",
+		Arguments: server.SaveReviewNotesRequest{
+			ReviewID:     created.ReviewID,
+			SummaryMD:    "Initial PR summary for Base -> Rev 1.",
+			Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+			ReadingOrder: []string{"keep.go", "edit.go"},
+			WhyNotes: []store.ReviewWhyNoteInput{
+				{FilePath: "keep.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Keep value."},
+				{FilePath: "edit.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Edit value."},
+			},
+		},
+	})
+	if err != nil || rev1Notes.IsError {
+		t.Fatalf("save_review_notes rev1 failed: err=%v res=%+v", err, rev1Notes)
+	}
+
+	// Browser marks both files viewed on Rev 1.
+	for _, f := range created.Files {
+		vReq, _ := http.NewRequestWithContext(ctx, http.MethodPost,
+			ts.URL+"/reviews/api/reviews/"+created.ReviewID+"/files/"+strconv.FormatInt(f.ID, 10)+"/viewed",
+			strings.NewReader(`{"viewed":true}`))
+		vReq.Header.Set("Content-Type", "application/json")
+		vResp, err := http.DefaultClient.Do(vReq)
+		if err != nil || vResp.StatusCode != http.StatusOK {
+			t.Fatalf("set viewed for %s failed: err=%v resp=%v", f.Path, err, vResp)
+		}
+		_ = vResp.Body.Close()
+	}
+
+	// Push Rev 2: keep.go is unchanged, edit.go changes.
+	rev2Payload, err := json.Marshal(server.AddReviewRevisionRequest{
+		HeadSHA: "headrev2",
+		Files: []store.ReviewFileInput{
+			keepFile,
+			{
+				Path:          "edit.go",
+				ChangeType:    store.FileChangeModified,
+				Language:      "go",
+				AddedLines:    1,
+				BeforeContent: "package a\n",
+				AfterContent:  "package a\nvar edit = 2\n",
+				BeforeSHA:     "e000",
+				AfterSHA:      "e222",
+				UnifiedDiff:   "--- a/edit.go\n+++ b/edit.go\n@@ -1 +1,2 @@\n package a\n+var edit = 2\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal rev2: %v", err)
+	}
+	rev2Req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/reviews/"+created.ReviewID+"/revisions", bytes.NewReader(gzipBytes(t, rev2Payload)))
+	rev2Req.Header.Set("Authorization", "Bearer secret-token-123")
+	rev2Req.Header.Set("Content-Type", "application/json")
+	rev2Req.Header.Set("Content-Encoding", "gzip")
+	rev2Resp, err := http.DefaultClient.Do(rev2Req)
+	if err != nil || rev2Resp.StatusCode != http.StatusOK {
+		t.Fatalf("add rev2 failed: err=%v resp=%v", err, rev2Resp)
+	}
+	_ = rev2Resp.Body.Close()
+
+	// Rev 2 save_review_notes without step_summary_md must fail.
+	missingStepRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_review_notes",
+		Arguments: server.SaveReviewNotesRequest{
+			ReviewID:     created.ReviewID,
+			Revision:     2,
+			SummaryMD:    "Updated summary.",
+			Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+			ReadingOrder: []string{"keep.go", "edit.go"},
+			WhyNotes:     []store.ReviewWhyNoteInput{},
+		},
+	})
+	if err == nil && (missingStepRes == nil || !missingStepRes.IsError) {
+		t.Fatalf("expected error when step_summary_md is omitted on rev 2, got %+v", missingStepRes)
+	}
+
+	// Rev 2 save_review_notes with step_summary_md succeeds.
+	okStepRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_review_notes",
+		Arguments: server.SaveReviewNotesRequest{
+			ReviewID:      created.ReviewID,
+			Revision:      2,
+			SummaryMD:     "Updated overall PR summary for Base -> Rev 2.",
+			StepSummaryMD: "Updated `edit` value from 1 to 2.",
+			Tests:         []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+			ReadingOrder:  []string{"edit.go", "keep.go"},
+			WhyNotes: []store.ReviewWhyNoteInput{
+				{FilePath: "keep.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Keep value."},
+				{FilePath: "edit.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Edit value to 2."},
+			},
+		},
+	})
+	if err != nil || okStepRes.IsError {
+		t.Fatalf("save_review_notes rev2 failed: err=%v res=%+v", err, okStepRes)
+	}
+
+	// Browser GET /reviews/api/reviews/{id} exposes step_summary_md and carried-over viewed flags.
+	bReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+created.ReviewID, nil)
+	bResp, err := http.DefaultClient.Do(bReq)
+	if err != nil || bResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET browser detail failed: err=%v resp=%v", err, bResp)
+	}
+	var bDetail server.ReviewDetailResponse
+	if err := json.NewDecoder(bResp.Body).Decode(&bDetail); err != nil {
+		t.Fatalf("decode browser detail: %v", err)
+	}
+	_ = bResp.Body.Close()
+
+	if bDetail.Revision.StepSummaryMD != "Updated `edit` value from 1 to 2." {
+		t.Fatalf("browser Revision.StepSummaryMD = %q", bDetail.Revision.StepSummaryMD)
+	}
+	if len(bDetail.Revisions) != 2 || bDetail.Revisions[1].StepSummaryMD != "Updated `edit` value from 1 to 2." {
+		t.Fatalf("browser Revisions = %+v", bDetail.Revisions)
+	}
+	viewedByPath := make(map[string]bool, len(bDetail.Files))
+	for _, f := range bDetail.Files {
+		viewedByPath[f.Path] = f.Viewed
+	}
+	if !viewedByPath["keep.go"] || viewedByPath["edit.go"] {
+		t.Fatalf("browser viewed flags = %+v, want keep.go=true edit.go=false", viewedByPath)
+	}
+
+	// MCP get_review also exposes step_summary_md and viewed flags.
+	getRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_review",
+		Arguments: map[string]any{"review_id": created.ReviewID, "revision": 2},
+	})
+	if err != nil || getRes.IsError {
+		t.Fatalf("get_review rev2 failed: err=%v res=%+v", err, getRes)
+	}
+	var mcpDetail server.MCPGetReviewResponse
+	rawMCP, _ := json.Marshal(getRes.StructuredContent)
+	if err := json.Unmarshal(rawMCP, &mcpDetail); err != nil {
+		t.Fatalf("decode get_review: %v", err)
+	}
+	if mcpDetail.Revision.StepSummaryMD != "Updated `edit` value from 1 to 2." || len(mcpDetail.Revisions) != 2 || mcpDetail.Revisions[1].StepSummaryMD != "Updated `edit` value from 1 to 2." {
+		t.Fatalf("MCP step summary mismatch: %+v", mcpDetail)
+	}
+	mcpViewed := make(map[string]bool, len(mcpDetail.Files))
+	for _, f := range mcpDetail.Files {
+		mcpViewed[f.Path] = f.Viewed
+	}
+	if !mcpViewed["keep.go"] || mcpViewed["edit.go"] {
+		t.Fatalf("MCP viewed flags = %+v, want keep.go=true edit.go=false", mcpViewed)
 	}
 }

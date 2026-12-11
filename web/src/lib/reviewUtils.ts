@@ -4,6 +4,7 @@ import type {
   ReviewCodeReference,
   ReviewCommentThread,
   ReviewFile,
+  ReviewRevisionInfo,
 } from "../types";
 
 export interface OrderedFiles {
@@ -23,6 +24,134 @@ export interface InterRevisionFilePair {
   omittedReason?: string;
   headFile: ReviewFile | null;
   isUnchangedBetweenRevisions: boolean;
+}
+
+export interface CompareStepSummary {
+  fromRevision: number;
+  toRevision: number;
+  headSHA: string;
+  stepSummaryMD: string;
+}
+
+export type OverviewDisplayMode =
+  | {
+      kind: "compare";
+      fromRevision: number;
+      toRevision: number;
+      steps: CompareStepSummary[];
+    }
+  | {
+      kind: "base_latest";
+      latestRevision: number;
+    }
+  | {
+      kind: "base_historical";
+      latestRevision: number;
+      previousRevision: number;
+      stepSummaryMD: string;
+    };
+
+export function getLatestOverviewRevision(
+  revisions: ReviewRevisionInfo[],
+  fallbackRevision: number,
+): number {
+  let latestReady = 0;
+  let maxRevision = 0;
+  for (const r of revisions) {
+    if (r.revision > maxRevision) {
+      maxRevision = r.revision;
+    }
+    if (r.status === "ready" && r.revision > latestReady) {
+      latestReady = r.revision;
+    }
+  }
+  if (latestReady > 0) {
+    return latestReady;
+  }
+  return fallbackRevision > 0 ? fallbackRevision : maxRevision;
+}
+
+export function collectCompareStepSummaries(
+  revisions: ReviewRevisionInfo[],
+  fromRevision: number,
+  toRevision: number,
+): CompareStepSummary[] {
+  if (fromRevision <= 0 || toRevision <= fromRevision) {
+    return [];
+  }
+  const candidates = revisions
+    .filter((r) => r.revision > fromRevision && r.revision <= toRevision)
+    .sort((a, b) => a.revision - b.revision);
+
+  const steps: CompareStepSummary[] = [];
+  let prevRev = fromRevision;
+  for (const item of candidates) {
+    if (item.status === "draft") {
+      continue;
+    }
+    steps.push({
+      fromRevision: prevRev,
+      toRevision: item.revision,
+      headSHA: item.head_sha,
+      stepSummaryMD: (item.step_summary_md ?? "").trim(),
+    });
+    prevRev = item.revision;
+  }
+  return steps;
+}
+
+export function resolveOverviewDisplayMode(params: {
+  revisions: ReviewRevisionInfo[];
+  currentRevision: number;
+  compareRevision: number;
+  fallbackLatestRevision: number;
+  currentStepSummaryMD?: string;
+}): OverviewDisplayMode {
+  const {
+    revisions,
+    currentRevision,
+    compareRevision,
+    fallbackLatestRevision,
+    currentStepSummaryMD,
+  } = params;
+
+  if (compareRevision > 0 && compareRevision < currentRevision) {
+    return {
+      kind: "compare",
+      fromRevision: compareRevision,
+      toRevision: currentRevision,
+      steps: collectCompareStepSummaries(revisions, compareRevision, currentRevision),
+    };
+  }
+
+  const latestRevision = getLatestOverviewRevision(revisions, fallbackLatestRevision);
+  if (currentRevision >= latestRevision) {
+    return { kind: "base_latest", latestRevision };
+  }
+
+  const currentEntry = revisions.find((r) => r.revision === currentRevision);
+  const stepSummaryMD = (currentStepSummaryMD ?? currentEntry?.step_summary_md ?? "").trim();
+  let prevReady = 0;
+  let prevAny = 0;
+  for (const r of revisions) {
+    if (r.revision >= currentRevision) {
+      continue;
+    }
+    if (r.revision > prevAny) {
+      prevAny = r.revision;
+    }
+    if (r.status === "ready" && r.revision > prevReady) {
+      prevReady = r.revision;
+    }
+  }
+  const previousRevision = prevReady > 0 ? prevReady : prevAny;
+
+  return {
+    kind: "base_historical",
+    latestRevision,
+    previousRevision,
+    stepSummaryMD,
+  };
 }
 
 export function orderReviewFiles(

@@ -1,16 +1,19 @@
 import { describe, expect, it } from "vitest";
 import {
   buildCrossFileSymbolIndex,
+  collectCompareStepSummaries,
   countCommentsByFile,
   extractInlineCodeRefs,
+  getLatestOverviewRevision,
   mapPierreSideToStore,
   mapSideToPierre,
   normalizeCodeReferenceSnippet,
   orderReviewFiles,
   pairInterRevisionFiles,
+  resolveOverviewDisplayMode,
   splitAutoCodeTokens,
 } from "./reviewUtils";
-import type { ReviewCommentThread, ReviewFile } from "../types";
+import type { ReviewCommentThread, ReviewFile, ReviewRevisionInfo } from "../types";
 
 function makeFile(overrides: Partial<ReviewFile>): ReviewFile {
   return {
@@ -1023,5 +1026,328 @@ describe("extractInlineCodeRefs dotted symbol matching", () => {
       symbolIndex,
     });
     expect(refs.map((r) => r.symbol)).toEqual(expectedSymbols);
+  });
+});
+
+function makeRevInfo(
+  revision: number,
+  status: "draft" | "ready" = "ready",
+  stepSummaryMD = "",
+): ReviewRevisionInfo {
+  return {
+    revision,
+    head_sha: `sha${revision}0000`,
+    status,
+    step_summary_md: stepSummaryMD,
+    created_at: `2026-12-11T10:0${revision}:00Z`,
+  };
+}
+
+describe("getLatestOverviewRevision", () => {
+  it.each<{
+    name: string;
+    revisions: ReviewRevisionInfo[];
+    fallback: number;
+    want: number;
+  }>([
+    {
+      name: "picks_highest_ready_revision",
+      revisions: [makeRevInfo(1, "ready"), makeRevInfo(5, "ready"), makeRevInfo(6, "ready")],
+      fallback: 6,
+      want: 6,
+    },
+    {
+      name: "ignores_newer_draft_when_ready_exists",
+      revisions: [makeRevInfo(1, "ready"), makeRevInfo(5, "ready"), makeRevInfo(6, "draft")],
+      fallback: 6,
+      want: 5,
+    },
+    {
+      name: "falls_back_when_only_drafts_exist",
+      revisions: [makeRevInfo(1, "draft")],
+      fallback: 1,
+      want: 1,
+    },
+    {
+      name: "uses_max_revision_when_fallback_is_zero",
+      revisions: [makeRevInfo(1, "draft"), makeRevInfo(2, "draft")],
+      fallback: 0,
+      want: 2,
+    },
+  ])("$name", ({ revisions, fallback, want }) => {
+    expect(getLatestOverviewRevision(revisions, fallback)).toBe(want);
+  });
+});
+
+describe("collectCompareStepSummaries", () => {
+  it.each<{
+    name: string;
+    revisions: ReviewRevisionInfo[];
+    fromRevision: number;
+    toRevision: number;
+    want: Array<{ fromRevision: number; toRevision: number; stepSummaryMD: string }>;
+  }>([
+    {
+      name: "single_adjacent_step",
+      revisions: [
+        makeRevInfo(5, "ready", "Step 5"),
+        makeRevInfo(6, "ready", "Fixed edge case in compare."),
+      ],
+      fromRevision: 5,
+      toRevision: 6,
+      want: [{ fromRevision: 5, toRevision: 6, stepSummaryMD: "Fixed edge case in compare." }],
+    },
+    {
+      name: "multi_step_chronological",
+      revisions: [
+        makeRevInfo(3, "ready", "Step 3"),
+        makeRevInfo(4, "ready", "Step 4 change."),
+        makeRevInfo(5, "ready", "Step 5 change."),
+        makeRevInfo(6, "ready", "Step 6 change."),
+      ],
+      fromRevision: 3,
+      toRevision: 6,
+      want: [
+        { fromRevision: 3, toRevision: 4, stepSummaryMD: "Step 4 change." },
+        { fromRevision: 4, toRevision: 5, stepSummaryMD: "Step 5 change." },
+        { fromRevision: 5, toRevision: 6, stepSummaryMD: "Step 6 change." },
+      ],
+    },
+    {
+      name: "skips_abandoned_empty_draft_in_middle",
+      revisions: [
+        makeRevInfo(3, "ready", "Step 3"),
+        makeRevInfo(4, "draft", ""),
+        makeRevInfo(5, "ready", "Combined step after draft."),
+        makeRevInfo(6, "ready", "Step 6 change."),
+      ],
+      fromRevision: 3,
+      toRevision: 6,
+      want: [
+        { fromRevision: 3, toRevision: 5, stepSummaryMD: "Combined step after draft." },
+        { fromRevision: 5, toRevision: 6, stepSummaryMD: "Step 6 change." },
+      ],
+    },
+    {
+      name: "legacy_empty_step_summary_preserved_on_ready_revision",
+      revisions: [makeRevInfo(5, "ready", ""), makeRevInfo(6, "ready", "")],
+      fromRevision: 5,
+      toRevision: 6,
+      want: [{ fromRevision: 5, toRevision: 6, stepSummaryMD: "" }],
+    },
+  ])("$name", ({ revisions, fromRevision, toRevision, want }) => {
+    const got = collectCompareStepSummaries(revisions, fromRevision, toRevision);
+    expect(
+      got.map((s) => ({
+        fromRevision: s.fromRevision,
+        toRevision: s.toRevision,
+        stepSummaryMD: s.stepSummaryMD,
+      })),
+    ).toEqual(want);
+  });
+});
+
+describe("resolveOverviewDisplayMode", () => {
+  const revisions6: ReviewRevisionInfo[] = [
+    makeRevInfo(1, "ready", ""),
+    makeRevInfo(2, "ready", "Step 2"),
+    makeRevInfo(3, "ready", "Step 3"),
+    makeRevInfo(4, "ready", "Step 4"),
+    makeRevInfo(5, "ready", "Step 5"),
+    makeRevInfo(6, "ready", "Step 6"),
+  ];
+
+  it.each<{
+    name: string;
+    revisions: ReviewRevisionInfo[];
+    currentRevision: number;
+    compareRevision: number;
+    fallbackLatestRevision: number;
+    currentStepSummaryMD?: string;
+    want: ReturnType<typeof resolveOverviewDisplayMode>;
+  }>([
+    {
+      name: "single_rev_1_draft_shows_base_latest",
+      revisions: [makeRevInfo(1, "draft", "")],
+      currentRevision: 1,
+      compareRevision: 0,
+      fallbackLatestRevision: 1,
+      want: { kind: "base_latest", latestRevision: 1 },
+    },
+    {
+      name: "single_rev_1_ready_shows_base_latest",
+      revisions: [makeRevInfo(1, "ready", "")],
+      currentRevision: 1,
+      compareRevision: 0,
+      fallbackLatestRevision: 1,
+      want: { kind: "base_latest", latestRevision: 1 },
+    },
+    {
+      name: "base_to_latest_ready_rev_6_shows_base_latest",
+      revisions: revisions6,
+      currentRevision: 6,
+      compareRevision: 0,
+      fallbackLatestRevision: 6,
+      want: { kind: "base_latest", latestRevision: 6 },
+    },
+    {
+      name: "base_to_rev_5_when_rev_6_is_draft_shows_base_latest",
+      revisions: [...revisions6.slice(0, 5), makeRevInfo(6, "draft", "")],
+      currentRevision: 5,
+      compareRevision: 0,
+      fallbackLatestRevision: 6,
+      want: { kind: "base_latest", latestRevision: 5 },
+    },
+    {
+      name: "base_to_draft_rev_6_newer_than_ready_rev_5_shows_base_latest",
+      revisions: [...revisions6.slice(0, 5), makeRevInfo(6, "draft", "")],
+      currentRevision: 6,
+      compareRevision: 0,
+      fallbackLatestRevision: 6,
+      want: { kind: "base_latest", latestRevision: 5 },
+    },
+    {
+      name: "compare_rev_5_to_rev_6_shows_compare_one_step",
+      revisions: revisions6,
+      currentRevision: 6,
+      compareRevision: 5,
+      fallbackLatestRevision: 6,
+      want: {
+        kind: "compare",
+        fromRevision: 5,
+        toRevision: 6,
+        steps: [
+          {
+            fromRevision: 5,
+            toRevision: 6,
+            headSHA: "sha60000",
+            stepSummaryMD: "Step 6",
+          },
+        ],
+      },
+    },
+    {
+      name: "compare_rev_3_to_rev_6_shows_compare_three_steps",
+      revisions: revisions6,
+      currentRevision: 6,
+      compareRevision: 3,
+      fallbackLatestRevision: 6,
+      want: {
+        kind: "compare",
+        fromRevision: 3,
+        toRevision: 6,
+        steps: [
+          { fromRevision: 3, toRevision: 4, headSHA: "sha40000", stepSummaryMD: "Step 4" },
+          { fromRevision: 4, toRevision: 5, headSHA: "sha50000", stepSummaryMD: "Step 5" },
+          { fromRevision: 5, toRevision: 6, headSHA: "sha60000", stepSummaryMD: "Step 6" },
+        ],
+      },
+    },
+    {
+      name: "compare_rev_3_to_rev_6_with_abandoned_empty_draft_rev_4",
+      revisions: [
+        makeRevInfo(3, "ready", "Step 3"),
+        makeRevInfo(4, "draft", ""),
+        makeRevInfo(5, "ready", "Step 5"),
+        makeRevInfo(6, "ready", "Step 6"),
+      ],
+      currentRevision: 6,
+      compareRevision: 3,
+      fallbackLatestRevision: 6,
+      want: {
+        kind: "compare",
+        fromRevision: 3,
+        toRevision: 6,
+        steps: [
+          { fromRevision: 3, toRevision: 5, headSHA: "sha50000", stepSummaryMD: "Step 5" },
+          { fromRevision: 5, toRevision: 6, headSHA: "sha60000", stepSummaryMD: "Step 6" },
+        ],
+      },
+    },
+    {
+      name: "compare_rev_1_to_draft_rev_3_preserves_ready_step_range",
+      revisions: [
+        makeRevInfo(1, "ready", ""),
+        makeRevInfo(2, "ready", "Step 2"),
+        makeRevInfo(3, "draft", ""),
+      ],
+      currentRevision: 3,
+      compareRevision: 1,
+      fallbackLatestRevision: 3,
+      want: {
+        kind: "compare",
+        fromRevision: 1,
+        toRevision: 3,
+        steps: [
+          { fromRevision: 1, toRevision: 2, headSHA: "sha20000", stepSummaryMD: "Step 2" },
+        ],
+      },
+    },
+    {
+      name: "compare_rev_5_to_rev_6_legacy_empty_step_summary",
+      revisions: [makeRevInfo(5, "ready", ""), makeRevInfo(6, "ready", "")],
+      currentRevision: 6,
+      compareRevision: 5,
+      fallbackLatestRevision: 6,
+      want: {
+        kind: "compare",
+        fromRevision: 5,
+        toRevision: 6,
+        steps: [
+          { fromRevision: 5, toRevision: 6, headSHA: "sha60000", stepSummaryMD: "" },
+        ],
+      },
+    },
+    {
+      name: "base_to_rev_4_historical_when_rev_6_is_latest",
+      revisions: revisions6,
+      currentRevision: 4,
+      compareRevision: 0,
+      fallbackLatestRevision: 6,
+      want: {
+        kind: "base_historical",
+        latestRevision: 6,
+        previousRevision: 3,
+        stepSummaryMD: "Step 4",
+      },
+    },
+    {
+      name: "base_to_rev_1_historical_when_rev_6_is_latest",
+      revisions: revisions6,
+      currentRevision: 1,
+      compareRevision: 0,
+      fallbackLatestRevision: 6,
+      want: {
+        kind: "base_historical",
+        latestRevision: 6,
+        previousRevision: 0,
+        stepSummaryMD: "",
+      },
+    },
+    {
+      name: "compare_rev_3_to_rev_4_when_rev_6_is_latest",
+      revisions: revisions6,
+      currentRevision: 4,
+      compareRevision: 3,
+      fallbackLatestRevision: 6,
+      want: {
+        kind: "compare",
+        fromRevision: 3,
+        toRevision: 4,
+        steps: [
+          { fromRevision: 3, toRevision: 4, headSHA: "sha40000", stepSummaryMD: "Step 4" },
+        ],
+      },
+    },
+  ])("$name", ({ revisions, currentRevision, compareRevision, fallbackLatestRevision, currentStepSummaryMD, want }) => {
+    expect(
+      resolveOverviewDisplayMode({
+        revisions,
+        currentRevision,
+        compareRevision,
+        fallbackLatestRevision,
+        currentStepSummaryMD,
+      }),
+    ).toEqual(want);
   });
 });

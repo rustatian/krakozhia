@@ -23,6 +23,7 @@ export interface ReviewSummaryResponse extends Review {
 export interface ReviewRevisionInfo {
   revision: number;
   head_sha: string;
+  step_summary_md?: string;
   status: "draft" | "ready";
   source_agent?: string;
   created_at: string;
@@ -82,6 +83,7 @@ export interface ReviewRevision {
   revision: number;
   head_sha: string;
   summary_md: string;
+  step_summary_md?: string;
   tests: ReviewTestEntry[];
   reading_order: string[];
   diagram?: ReviewDiagram;

@@ -24,6 +24,7 @@ import {
   countCommentsByFile,
   orderReviewFiles,
   pairInterRevisionFiles,
+  resolveOverviewDisplayMode,
 } from "../lib/reviewUtils";
 import type {
   AgentPresenceStatus,
@@ -223,8 +224,8 @@ export function ReviewWorkspace({
   const headRevisionNumber = detail?.revision.revision ?? 0;
 
   useEffect(() => {
+    setCompareDetail(null);
     if (compareRevision <= 0 || headRevisionNumber <= 0 || compareRevision >= headRevisionNumber) {
-      setCompareDetail(null);
       return;
     }
     let cancelled = false;
@@ -310,11 +311,24 @@ export function ReviewWorkspace({
   }, [hasDetail]);
 
   const comparePairs = useMemo(() => {
-    if (!detail || !compareDetail) {
+    if (!detail || !compareDetail || compareDetail.revision.revision !== compareRevision) {
       return null;
     }
     return pairInterRevisionFiles(compareDetail.files, detail.files);
-  }, [detail, compareDetail]);
+  }, [detail, compareDetail, compareRevision]);
+
+  const overviewMode = useMemo(() => {
+    if (!detail) {
+      return null;
+    }
+    return resolveOverviewDisplayMode({
+      revisions: detail.revisions,
+      currentRevision: detail.revision.revision,
+      compareRevision,
+      fallbackLatestRevision: detail.review.current_revision,
+      currentStepSummaryMD: detail.revision.step_summary_md,
+    });
+  }, [detail, compareRevision]);
 
   const commentCounts = useMemo(
     () => (detail ? countCommentsByFile(detail.comments) : {}),
@@ -536,7 +550,7 @@ export function ReviewWorkspace({
     );
   }
 
-  if (!detail) {
+  if (!detail || !overviewMode) {
     return null;
   }
 
@@ -545,7 +559,7 @@ export function ReviewWorkspace({
   const compareBaseOptions = detail.revisions.filter(
     (r) => r.revision < rev.revision,
   );
-  const compareMode = compareDetail !== null;
+  const compareMode = overviewMode.kind === "compare";
 
   return (
     <div ref={shellRef} className="ide-shell">
@@ -739,7 +753,7 @@ export function ReviewWorkspace({
                 <div className="sidebar-stats">
                   {compareMode ? (
                     <span>
-                      {comparePairs?.length ?? 0} compared
+                      {comparePairs ? `${comparePairs.length} compared` : "Loading comparison..."}
                     </span>
                   ) : (
                     <span>
@@ -774,38 +788,42 @@ export function ReviewWorkspace({
 
               <div className="sidebar-list">
                 {compareMode ? (
-                  <>
-                    <div className="sidebar-group-label">Compared files</div>
-                    {filteredComparePairs.map((pair) => (
-                      <div key={pair.path} className="sidebar-file-row">
-                        <button
-                          type="button"
-                          className="sidebar-file-btn"
-                          onClick={() => jumpToFile(pair.path)}
-                          title={pair.path}
-                        >
-                          <span className={`tree-letter tree-letter--${pair.changeType}`}>
-                            {CHANGE_LETTER[pair.changeType] ?? "M"}
-                          </span>
-                          <span className="tree-path">{pair.path}</span>
-                          <span className="tree-counts">
-                            {pair.isUnchangedBetweenRevisions ? (
-                              <span className="tree-same">same</span>
-                            ) : pair.omittedReason &&
-                              pair.addedLines === 0 &&
-                              pair.deletedLines === 0 ? (
-                              <span className="tree-same">{pair.omittedReason}</span>
-                            ) : (
-                              <>
-                                <span className="tree-stat-add">+{pair.addedLines}</span>
-                                <span className="tree-stat-del">-{pair.deletedLines}</span>
-                              </>
-                            )}
-                          </span>
-                        </button>
-                      </div>
-                    ))}
-                  </>
+                  comparePairs ? (
+                    <>
+                      <div className="sidebar-group-label">Compared files</div>
+                      {filteredComparePairs.map((pair) => (
+                        <div key={pair.path} className="sidebar-file-row">
+                          <button
+                            type="button"
+                            className="sidebar-file-btn"
+                            onClick={() => jumpToFile(pair.path)}
+                            title={pair.path}
+                          >
+                            <span className={`tree-letter tree-letter--${pair.changeType}`}>
+                              {CHANGE_LETTER[pair.changeType] ?? "M"}
+                            </span>
+                            <span className="tree-path">{pair.path}</span>
+                            <span className="tree-counts">
+                              {pair.isUnchangedBetweenRevisions ? (
+                                <span className="tree-same">same</span>
+                              ) : pair.omittedReason &&
+                                pair.addedLines === 0 &&
+                                pair.deletedLines === 0 ? (
+                                <span className="tree-same">{pair.omittedReason}</span>
+                              ) : (
+                                <>
+                                  <span className="tree-stat-add">+{pair.addedLines}</span>
+                                  <span className="tree-stat-del">-{pair.deletedLines}</span>
+                                </>
+                              )}
+                            </span>
+                          </button>
+                        </div>
+                      ))}
+                    </>
+                  ) : (
+                    <div className="sidebar-group-label">Loading compared files...</div>
+                  )
                 ) : (
                   <>
                     <div className="sidebar-group-label">Changed files</div>
@@ -915,7 +933,11 @@ export function ReviewWorkspace({
                 <span>Review summary and verification</span>
               </button>
               <div className="overview-meta">
-                {review.branch ? (
+                {overviewMode.kind === "compare" ? (
+                  <span className="mono-chip">
+                    Rev {overviewMode.fromRevision} -&gt; Rev {overviewMode.toRevision}
+                  </span>
+                ) : review.branch ? (
                   <span className="mono-chip">
                     {review.branch}
                     {review.base_ref ? ` -> ${review.base_ref}` : ""}
@@ -942,7 +964,73 @@ export function ReviewWorkspace({
 
             {overviewOpen ? (
               <div className="overview-body">
-                {rev.summary_md ? (
+                {overviewMode.kind === "compare" ? (
+                  overviewMode.steps.length === 0 ||
+                  overviewMode.steps.every((s) => !s.stepSummaryMD) ? (
+                    <p className="muted-copy">
+                      No step summary recorded for Rev {overviewMode.fromRevision} -&gt; Rev{" "}
+                      {overviewMode.toRevision}.
+                    </p>
+                  ) : overviewMode.steps.length === 1 &&
+                    overviewMode.steps[0].fromRevision === overviewMode.fromRevision &&
+                    overviewMode.steps[0].toRevision === overviewMode.toRevision ? (
+                    <MarkdownText text={overviewMode.steps[0].stepSummaryMD} />
+                  ) : (
+                    <div className="compare-step-list">
+                      {overviewMode.steps.map((step) => (
+                        <div
+                          key={`${step.fromRevision}-${step.toRevision}`}
+                          className="step-summary-card"
+                        >
+                          <div className="step-summary-head">
+                            <span className="mono-chip">
+                              Rev {step.fromRevision} -&gt; Rev {step.toRevision}
+                            </span>
+                            {step.headSHA ? (
+                              <span className="mono-chip">{step.headSHA.slice(0, 8)}</span>
+                            ) : null}
+                          </div>
+                          {step.stepSummaryMD ? (
+                            <MarkdownText text={step.stepSummaryMD} />
+                          ) : (
+                            <p className="muted-copy">No step summary recorded for this step.</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )
+                ) : overviewMode.kind === "base_historical" ? (
+                  <>
+                    <div className="historical-summary-notice">
+                      <span>
+                        Overall review summary is shown on Base -&gt; Rev{" "}
+                        {overviewMode.latestRevision}.
+                      </span>
+                      <button
+                        type="button"
+                        className="btn-ghost btn-sm"
+                        onClick={() => {
+                          setCompareRevision(0);
+                          void loadDetail(overviewMode.latestRevision);
+                        }}
+                      >
+                        View Base -&gt; Rev {overviewMode.latestRevision}
+                      </button>
+                    </div>
+                    {overviewMode.stepSummaryMD ? (
+                      <div className="step-summary-card">
+                        <div className="step-summary-head">
+                          <span className="mono-chip">
+                            {overviewMode.previousRevision > 0
+                              ? `Changes in Rev ${overviewMode.previousRevision} -> Rev ${rev.revision}`
+                              : `Changes in Rev ${rev.revision}`}
+                          </span>
+                        </div>
+                        <MarkdownText text={overviewMode.stepSummaryMD} />
+                      </div>
+                    ) : null}
+                  </>
+                ) : rev.summary_md ? (
                   <MarkdownText text={rev.summary_md} />
                 ) : (
                   <p className="muted-copy">No summary attached to this revision yet.</p>
@@ -983,7 +1071,9 @@ export function ReviewWorkspace({
                   </div>
                 ) : null}
 
-                {(rev.diagram && rev.diagram.nodes.length > 0) || rev.diagram_mermaid?.trim() ? (
+                {overviewMode.kind === "base_latest" &&
+                ((rev.diagram && rev.diagram.nodes.length > 0) ||
+                  rev.diagram_mermaid?.trim()) ? (
                   <div className="diagram-wrap">
                     <ReviewDiagram
                       key={`${reviewID}-${rev.revision}`}
@@ -998,7 +1088,7 @@ export function ReviewWorkspace({
                   </div>
                 ) : null}
 
-                {generalThreads.length > 0 ? (
+                {!compareMode && generalThreads.length > 0 ? (
                   <div className="general-threads">
                     {generalThreads.map((thread) => (
                       <CommentThreadCard
@@ -1019,7 +1109,7 @@ export function ReviewWorkspace({
                   </div>
                 ) : null}
 
-                {generalComposerOpen ? (
+                {!compareMode && generalComposerOpen ? (
                   <CommentComposer
                     label="General review comment"
                     submitting={submittingComment}
@@ -1036,8 +1126,9 @@ export function ReviewWorkspace({
           </section>
 
           <div className="files-stream">
-            {comparePairs
-              ? comparePairs.map((pair) => (
+            {compareMode ? (
+              comparePairs ? (
+                comparePairs.map((pair) => (
                   <FileReviewSection
                     key={`cmp-${pair.path}`}
                     sectionId={makeSectionId(pair.path)}
@@ -1072,7 +1163,11 @@ export function ReviewWorkspace({
                     onToggleCommentStatus={handleToggleCommentStatus}
                   />
                 ))
-              : allOrderedFiles.map((file) => (
+              ) : (
+                <div className="empty-state">Loading revision comparison...</div>
+              )
+            ) : (
+              allOrderedFiles.map((file) => (
                   <FileReviewSection
                     key={file.id}
                     sectionId={makeSectionId(file.path)}
@@ -1117,7 +1212,8 @@ export function ReviewWorkspace({
                       file.change_type === "context" ? undefined : handleToggleViewed
                     }
                   />
-                ))}
+                ))
+            )}
           </div>
         </main>
       </div>
