@@ -28,7 +28,7 @@ interface TutorialCodeSliceProps {
   symbolIndex?: Map<string, SymbolDeclaration[]>;
   theme: "dark" | "light";
   buildMode: boolean;
-  agentReplying: boolean;
+  replyingCommentID: number;
   onCreateQuestion: (
     filePath: string,
     startLine: number,
@@ -52,7 +52,7 @@ export function TutorialCodeSlice({
   symbolIndex,
   theme,
   buildMode,
-  agentReplying,
+  replyingCommentID,
   onCreateQuestion,
   onReply,
   onToggleCommentStatus,
@@ -244,7 +244,7 @@ export function TutorialCodeSlice({
                       allFiles={allFiles}
                       symbolIndex={symbolIndex}
                       theme={theme}
-                      agentReplying={agentReplying}
+                      agentReplying={replyingCommentID === t.root.id}
                       onReply={onReply}
                       onToggleStatus={onToggleCommentStatus}
                       onJumpToFile={onJumpToFile}

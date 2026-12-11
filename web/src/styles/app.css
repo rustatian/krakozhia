@@ -3223,3 +3223,30 @@ button:disabled {
   border-top: 1px solid var(--border);
   border-bottom: none;
 }
+
+.tut-hint {
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 6px;
+  background-color: var(--bg-elevated);
+  padding: 8px 12px;
+  font-size: 12.5px;
+}
+
+.tut-hint summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.tut-hint-title {
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 4px;
+}
+
+.explorer-pill--blue { border-left: 3px solid var(--accent); }
+.explorer-pill--green { border-left: 3px solid var(--green); }
+.explorer-pill--amber { border-left: 3px solid var(--amber); }
+.explorer-pill--red { border-left: 3px solid var(--red); }
+.explorer-pill--purple { border-left: 3px solid var(--purple); }

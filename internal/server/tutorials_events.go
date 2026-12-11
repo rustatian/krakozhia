@@ -56,13 +56,13 @@ type tutorialRoom struct {
 }
 
 func (r *tutorialRoom) presenceStatus(globalWorkers int, now time.Time) string {
+	if globalWorkers == 0 && r.watchers == 0 {
+		return WorkerStatusOffline
+	}
 	if !r.replyingUntil.IsZero() && now.Before(r.replyingUntil) {
 		return WorkerStatusReplying
 	}
-	if globalWorkers > 0 || r.watchers > 0 {
-		return WorkerStatusOnline
-	}
-	return WorkerStatusOffline
+	return WorkerStatusOnline
 }
 
 func (r *tutorialRoom) activeReplyingCommentID(now time.Time) int64 {
@@ -127,12 +127,17 @@ func (h *tutorialEventHub) getOrCreateRoomLocked(tutorialID string) *tutorialRoo
 
 func (h *tutorialEventHub) buildPresenceLocked(tutorialID string, room *tutorialRoom, now time.Time) TutorialEvent {
 	workers := len(h.globalWorkers) + room.watchers
+	status := room.presenceStatus(len(h.globalWorkers), now)
+	var replyingID int64
+	if status == WorkerStatusReplying {
+		replyingID = room.activeReplyingCommentID(now)
+	}
 	return TutorialEvent{
 		Event:             "presence",
 		TutorialID:        tutorialID,
-		WorkerStatus:      room.presenceStatus(len(h.globalWorkers), now),
+		WorkerStatus:      status,
 		Workers:           workers,
-		ReplyingCommentID: room.activeReplyingCommentID(now),
+		ReplyingCommentID: replyingID,
 	}
 }
 
@@ -427,6 +432,10 @@ func (h *tutorialEventHub) publish(ev *TutorialEvent) {
 	switch ev.Event {
 	case "tutorial.requested", "tutorial.comment.created", "tutorial.cancelled", "tutorial.deleted":
 		workers = slices.Collect(maps.Keys(h.globalWorkers))
+	case "comment.replied":
+		if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
+			workers = slices.Collect(maps.Keys(h.globalWorkers))
+		}
 	}
 
 	room := h.rooms[ev.TutorialID]
@@ -524,7 +533,7 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 	}
 
 	for i := range pending {
-		t := pending[i]
+		t := &pending[i]
 		if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
 			Event:         "tutorial.requested",
 			TutorialID:    t.ID,
@@ -540,12 +549,16 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 	replayMaxID := afterComment
 	lastCursor := afterComment
 	for i := range missedComments {
-		c := missedComments[i]
+		c := &missedComments[i]
+		evType := "tutorial.comment.created"
+		if c.ParentID != nil {
+			evType = "comment.replied"
+		}
 		if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
-			Event:        "tutorial.comment.created",
+			Event:        evType,
 			TutorialID:   c.TutorialID,
 			StepIndex:    new(c.StepIndex),
-			Comment:      &c,
+			Comment:      c,
 			AfterComment: c.ID,
 		}); err != nil {
 			return
@@ -636,7 +649,7 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 	replayMaxID := afterComment
 	lastCursor := afterComment
 	for i := range missed {
-		c := missed[i]
+		c := &missed[i]
 		evType := "tutorial.comment.created"
 		if c.ParentID != nil {
 			evType = "comment.replied"
@@ -645,7 +658,7 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 			Event:        evType,
 			TutorialID:   tutorialID,
 			StepIndex:    new(c.StepIndex),
-			Comment:      &c,
+			Comment:      c,
 			AfterComment: c.ID,
 		}); err != nil {
 			return

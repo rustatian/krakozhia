@@ -3,6 +3,8 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Eye,
+  EyeOff,
   MessageSquarePlus,
 } from "lucide-react";
 import {
@@ -74,6 +76,7 @@ interface FileReviewSectionProps {
   diffStyle: "unified" | "split";
   globalFullFile: boolean;
   theme: "dark" | "light";
+  buildMode?: boolean;
   revisionLabelPrefix?: string;
   whyTagLabel?: string;
   activeDraft: DraftSelection | null;
@@ -180,6 +183,7 @@ export function FileReviewSection({
   diffStyle,
   globalFullFile,
   theme,
+  buildMode = false,
   revisionLabelPrefix,
   whyTagLabel,
   activeDraft,
@@ -196,6 +200,7 @@ export function FileReviewSection({
   const [collapsed, setCollapsed] = useState(false);
   const [localFullFile, setLocalFullFile] = useState<boolean | null>(null);
   const [viewedBusy, setViewedBusy] = useState(false);
+  const [revealed, setRevealed] = useState(false);
   const [topThreadsFolded, setTopThreadsFolded] = useState<boolean | null>(null);
 
   const isContext = changeType === "context";
@@ -461,7 +466,18 @@ export function FileReviewSection({
         </div>
 
         <div className="file-card-right">
-          {!isContext && !omittedReason && !compareMode ? (
+          {buildMode && !omittedReason && !compareMode ? (
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={() => setRevealed((v) => !v)}
+            >
+              {revealed ? <EyeOff size={13} /> : <Eye size={13} />}
+              <span>{revealed ? "Hide" : "Reveal"}</span>
+            </button>
+          ) : null}
+
+          {!isContext && !omittedReason && !compareMode && (!buildMode || revealed) ? (
             <div className="segmented" role="group" aria-label={`View mode for ${path}`}>
               <button
                 type="button"
@@ -588,6 +604,10 @@ export function FileReviewSection({
           ) : omittedReason ? (
             <div className="file-empty-notice">
               File content omitted ({omittedReason}).
+            </div>
+          ) : buildMode && !revealed ? (
+            <div className="tut-build-placeholder">
+              Build Mode active: implement <code>{path}</code> using the step instructions and hints above, then click Reveal to compare.
             </div>
           ) : isContext ? (
             <File<AnnotationPayload>

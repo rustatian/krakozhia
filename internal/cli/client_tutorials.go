@@ -116,9 +116,9 @@ func (c *Client) WatchTutorial(ctx context.Context, tutorialID string, afterComm
 		return target
 	}
 
-	err := c.streamTutorialSSE(ctx, afterComment, targetURL, func(ev server.TutorialEvent) error {
-		if isTutorialWatchWakeupEvent(&ev) {
-			matched = ev
+	err := c.streamTutorialSSE(ctx, afterComment, targetURL, func(ev *server.TutorialEvent) error {
+		if isTutorialWatchWakeupEvent(ev) {
+			matched = *ev
 			return stopErr
 		}
 		return nil
@@ -133,7 +133,7 @@ func (c *Client) WatchTutorial(ctx context.Context, tutorialID string, afterComm
 }
 
 // StreamTutorialEvents connects to GET /api/v1/tutorials/events and delivers events to onEvent across reconnects.
-func (c *Client) StreamTutorialEvents(ctx context.Context, afterComment int64, onEvent func(server.TutorialEvent) error) error {
+func (c *Client) StreamTutorialEvents(ctx context.Context, afterComment int64, onEvent func(*server.TutorialEvent) error) error {
 	if afterComment < 0 {
 		return errors.New("after_comment must be non-negative")
 	}
@@ -151,7 +151,7 @@ func (c *Client) streamTutorialSSE(
 	ctx context.Context,
 	afterComment int64,
 	targetFn func(cursor int64) string,
-	onEvent func(server.TutorialEvent) error,
+	onEvent func(*server.TutorialEvent) error,
 ) error {
 	sseClient, closeSSE := c.newSSEClient()
 	defer closeSSE()
@@ -253,7 +253,7 @@ func readTutorialSSEStream(
 	r io.Reader,
 	cursor int64,
 	onLine func(),
-	onEvent func(server.TutorialEvent) error,
+	onEvent func(*server.TutorialEvent) error,
 ) (bool, int64, error) {
 	reader := bufio.NewReaderSize(r, 64<<10)
 	var (
@@ -290,7 +290,7 @@ func readTutorialSSEStream(
 			cursor = ev.Comment.ID
 		}
 		if onEvent != nil {
-			if cbErr := onEvent(ev); cbErr != nil {
+			if cbErr := onEvent(&ev); cbErr != nil {
 				return &sseCallbackError{err: cbErr}
 			}
 		}

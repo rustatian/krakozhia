@@ -77,6 +77,15 @@ function parseTutorialStreamEvent(raw: string): TutorialStreamEvent | null {
   }
 }
 
+function isSafeHttpURL(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function appendOrUpdateTutorialComment(
   threads: TutorialCommentThread[],
   comment: TutorialComment,
@@ -123,6 +132,7 @@ export function TutorialWorkspace({
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(280);
   const [workerStatus, setWorkerStatus] = useState<WorkerPresenceStatus>("offline");
+  const [replyingCommentID, setReplyingCommentID] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
 
   const [generalComposerOpen, setGeneralComposerOpen] = useState(false);
@@ -136,24 +146,46 @@ export function TutorialWorkspace({
   const shellRef = useRef<HTMLDivElement>(null);
   const topbarRef = useRef<HTMLElement>(null);
   const draggingRef = useRef(false);
+  const detailReqSeqRef = useRef(0);
 
   const loadDetail = useCallback(async () => {
+    const reqSeq = ++detailReqSeqRef.current;
     setLoading(true);
     setError(null);
     try {
       const data = await getTutorial(tutorialID);
+      if (reqSeq !== detailReqSeqRef.current) {
+        return;
+      }
       setDetail(data);
     } catch (err) {
+      if (reqSeq !== detailReqSeqRef.current) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load tutorial");
     } finally {
-      setLoading(false);
+      if (reqSeq === detailReqSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [tutorialID]);
 
   useEffect(() => {
     setViewTarget("overview");
+    setGeneralComposerOpen(false);
+    setGeneralError(null);
+    setActiveFileDraft(null);
+    setFileCommentError(null);
+    setReplyingCommentID(0);
     void loadDetail();
   }, [loadDetail]);
+
+  useEffect(() => {
+    setGeneralComposerOpen(false);
+    setGeneralError(null);
+    setActiveFileDraft(null);
+    setFileCommentError(null);
+  }, [viewTarget]);
 
   useEffect(() => {
     const shell = shellRef.current;
@@ -185,6 +217,9 @@ export function TutorialWorkspace({
       const data = parseTutorialStreamEvent(ev.data);
       if (data?.worker_status) {
         setWorkerStatus(data.worker_status);
+        setReplyingCommentID(
+          data.worker_status === "replying" ? (data.replying_comment_id ?? 0) : 0,
+        );
       }
     };
 
@@ -199,9 +234,14 @@ export function TutorialWorkspace({
               ...prev,
               tutorial: {
                 ...prev.tutorial,
-                status: (data.status as TutorialDetailResponse["tutorial"]["status"]) ?? prev.tutorial.status,
+                status:
+                  (data.status as TutorialDetailResponse["tutorial"]["status"]) ??
+                  prev.tutorial.status,
                 status_message: data.status_message ?? prev.tutorial.status_message,
-                error_message: data.error_message ?? prev.tutorial.error_message,
+                error_message:
+                  data.status === "failed"
+                    ? (data.error_message ?? prev.tutorial.error_message)
+                    : (data.error_message ?? ""),
               },
             }
           : prev,
@@ -252,6 +292,7 @@ export function TutorialWorkspace({
     };
 
     src.addEventListener("presence", onPresence as EventListener);
+    src.addEventListener("tutorial.requested", onTutorialStatus as EventListener);
     src.addEventListener("tutorial.status", onTutorialStatus as EventListener);
     src.addEventListener("tutorial.cancelled", onTutorialStatus as EventListener);
     src.addEventListener("step.completed", onStepCompleted as EventListener);
@@ -261,6 +302,7 @@ export function TutorialWorkspace({
     src.addEventListener("tutorial.deleted", onDeleted as EventListener);
     src.onerror = () => {
       setWorkerStatus("offline");
+      setReplyingCommentID(0);
     };
 
     return () => {
@@ -496,6 +538,19 @@ export function TutorialWorkspace({
   const uncoveredStepFiles = stepFiles.filter(
     (f) => !orderedStepFilesCovered.has(f.path),
   );
+  const activeReplyingCommentID = workerStatus === "replying" ? replyingCommentID : 0;
+
+  function jumpToStepFile(filePath: string) {
+    setCodeViewMode("diff");
+    const target = stepFiles.find((f) => f.path === filePath);
+    if (target) {
+      window.setTimeout(() => {
+        document
+          .getElementById(`tut-file-${target.id}`)
+          ?.scrollIntoView({ behavior: "smooth" });
+      }, 40);
+    }
+  }
 
   return (
     <div ref={shellRef} className="ide-shell">
@@ -922,7 +977,7 @@ export function TutorialWorkspace({
                         allFiles={allReviewFiles}
                         symbolIndex={symbolIndex}
                         theme={theme}
-                        agentReplying={workerStatus === "replying"}
+                        agentReplying={activeReplyingCommentID === t.root.id}
                         onReply={handleReply}
                         onToggleStatus={handleToggleCommentStatus}
                       />
@@ -959,14 +1014,18 @@ export function TutorialWorkspace({
                       <ul className="source-link-list">
                         {grp.links.map((link, lIdx) => (
                           <li key={lIdx}>
-                            <a
-                              href={link.url}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="source-ext-link"
-                            >
-                              {link.title}
-                            </a>
+                            {isSafeHttpURL(link.url) ? (
+                              <a
+                                href={link.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="source-ext-link"
+                              >
+                                {link.title}
+                              </a>
+                            ) : (
+                              <span>{link.title}</span>
+                            )}
                             {link.note ? (
                               <span className="source-link-note"> - {link.note}</span>
                             ) : null}
@@ -1015,13 +1074,14 @@ export function TutorialWorkspace({
               </section>
 
               {(currentStep.visuals ?? []).map((vis, idx) => (
-                <div key={idx} className="tut-card">
+                <div key={`${currentStep.step_index}-${idx}`} className="tut-card">
                   {vis.kind === "diagram" && vis.diagram ? (
                     <ReviewDiagram
                       diagram={vis.diagram}
                       allFiles={allReviewFiles}
                       symbolIndex={symbolIndex}
                       theme={theme}
+                      onJumpToFile={jumpToStepFile}
                     />
                   ) : vis.kind === "comparison" && vis.cards ? (
                     <ComparisonCardsBlock
@@ -1067,7 +1127,10 @@ export function TutorialWorkspace({
                           )
                         : [];
                     return (
-                      <section key={sec.id || sIdx} className="tut-card">
+                      <section
+                        key={`${currentStep.step_index}-${sec.id || sIdx}`}
+                        className="tut-card"
+                      >
                         <div className="tut-section-head">
                           <span className="tut-section-badge">
                             {currentStep.step_index}.{sIdx + 1}
@@ -1075,6 +1138,19 @@ export function TutorialWorkspace({
                           <h2 className="tut-h2">{sec.title}</h2>
                         </div>
                         {sec.intro_md ? <MarkdownText text={sec.intro_md} /> : null}
+                        {sec.hint_md ? (
+                          buildMode ? (
+                            <div className="tut-hint">
+                              <div className="tut-hint-title">Hint</div>
+                              <MarkdownText text={sec.hint_md} />
+                            </div>
+                          ) : (
+                            <details className="tut-hint">
+                              <summary>Hint</summary>
+                              <MarkdownText text={sec.hint_md} />
+                            </details>
+                          )
+                        ) : null}
                         {sec.command ? (
                           <pre className="tut-command-box">
                             <code>{sec.command}</code>
@@ -1090,7 +1166,7 @@ export function TutorialWorkspace({
                             symbolIndex={symbolIndex}
                             theme={theme}
                             buildMode={buildMode}
-                            agentReplying={workerStatus === "replying"}
+                            replyingCommentID={activeReplyingCommentID}
                             onCreateQuestion={(fp, start, end, body) =>
                               handleCreateFileQuestion(
                                 currentStep.step_index,
@@ -1102,17 +1178,7 @@ export function TutorialWorkspace({
                             }
                             onReply={handleReply}
                             onToggleCommentStatus={handleToggleCommentStatus}
-                            onJumpToFile={(fp) => {
-                              setCodeViewMode("diff");
-                              const target = stepFiles.find((f) => f.path === fp);
-                              if (target) {
-                                window.setTimeout(() => {
-                                  document
-                                    .getElementById(`tut-file-${target.id}`)
-                                    ?.scrollIntoView({ behavior: "smooth" });
-                                }, 40);
-                              }
-                            }}
+                            onJumpToFile={jumpToStepFile}
                           />
                         ) : null}
                         {(sec.callouts ?? []).map((callout, cIdx) => (
@@ -1149,7 +1215,7 @@ export function TutorialWorkspace({
                         .map(toReviewCommentThread);
                       return (
                         <FileReviewSection
-                          key={tf.id}
+                          key={`${currentStep.step_index}-${tf.id}`}
                           sectionId={`tut-file-${tf.id}`}
                           path={tf.path}
                           changeType={tf.change_type}
@@ -1166,13 +1232,15 @@ export function TutorialWorkspace({
                           isUnchangedInCompare={false}
                           whyNotes={fileNotes}
                           threads={fileThreads}
-                          replyingCommentID={0}
+                          replyingCommentID={activeReplyingCommentID}
                           showWhy
                           diffStyle="unified"
                           globalFullFile={codeViewMode === "full"}
                           theme={theme}
+                          buildMode={buildMode}
                           revisionLabelPrefix="Step"
                           whyTagLabel="STEP"
+                          onJumpToFile={jumpToStepFile}
                           activeDraft={
                             activeFileDraft?.filePath === tf.path
                               ? activeFileDraft
@@ -1282,14 +1350,14 @@ export function TutorialWorkspace({
                   <div className="general-threads">
                     {stepGeneralThreads.map((t) => (
                       <CommentThreadCard
-                        key={t.root.id}
+                        key={`${currentStep.step_index}-${t.root.id}`}
                         thread={toReviewCommentThread(t)}
                         currentRevision={currentStep.step_index}
                         revisionLabelPrefix="Step"
                         allFiles={allReviewFiles}
                         symbolIndex={symbolIndex}
                         theme={theme}
-                        agentReplying={workerStatus === "replying"}
+                        agentReplying={activeReplyingCommentID === t.root.id}
                         onReply={handleReply}
                         onToggleStatus={handleToggleCommentStatus}
                       />

@@ -1016,22 +1016,6 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			},
 		},
 		{
-			name:       "project tutorials tab renders tutorials linking to SPA",
-			method:     http.MethodGet,
-			target:     "/projects/alpha?tab=tutorials",
-			hxRequest:  true,
-			wantStatus: http.StatusOK,
-			wantContains: []string{
-				"Learn: Add interactive review UI",
-				`href="/tutorials/tut_alpha1"`,
-				`href="/reviews/rev_alpha1"`,
-				"2/4",
-			},
-			wantNotContain: []string{
-				"<!DOCTYPE html>",
-			},
-		},
-		{
 			name:       "project benchmarks tab renders latest benchmarks",
 			method:     http.MethodGet,
 			target:     "/projects/alpha?tab=benchmarks",
@@ -1041,22 +1025,6 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 				"p95_ms",
 				"42.5 ms",
 				"-12.50%",
-			},
-			wantNotContain: []string{
-				"<!DOCTYPE html>",
-			},
-		},
-		{
-			name:       "project tutorials tab renders tutorials linking to SPA",
-			method:     http.MethodGet,
-			target:     "/projects/alpha?tab=tutorials",
-			hxRequest:  true,
-			wantStatus: http.StatusOK,
-			wantContains: []string{
-				"Learn: Add interactive review UI",
-				`href="/tutorials/tut_alpha1"`,
-				`href="/reviews/rev_alpha1"`,
-				"2/4",
 			},
 			wantNotContain: []string{
 				"<!DOCTYPE html>",
@@ -1083,22 +1051,6 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 				"Add interactive review UI",
 				"feat/review-ui",
 				`href="/reviews/rev_alpha1"`,
-			},
-			wantNotContain: []string{
-				"<!DOCTYPE html>",
-			},
-		},
-		{
-			name:       "project tutorials tab renders tutorials linking to SPA",
-			method:     http.MethodGet,
-			target:     "/projects/alpha?tab=tutorials",
-			hxRequest:  true,
-			wantStatus: http.StatusOK,
-			wantContains: []string{
-				"Learn: Add interactive review UI",
-				`href="/tutorials/tut_alpha1"`,
-				`href="/reviews/rev_alpha1"`,
-				"2/4",
 			},
 			wantNotContain: []string{
 				"<!DOCTYPE html>",

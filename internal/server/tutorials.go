@@ -214,10 +214,8 @@ func (s *Server) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	writeJSON(w, http.StatusOK, TutorialSummaryResponse{
-		URL: s.tutorialURL(r.Context(), r, created.ID),
-		TutorialSummary: store.TutorialSummary{
-			Tutorial: created,
-		},
+		URL:      s.tutorialURL(r.Context(), r, created.ID),
+		Tutorial: created,
 	})
 }
 
@@ -385,10 +383,8 @@ func (s *Server) handleBrowserRequestTutorialFromReview(w http.ResponseWriter, r
 		StatusMessage: created.StatusMessage,
 	})
 	writeJSON(w, http.StatusOK, TutorialSummaryResponse{
-		URL: s.tutorialURL(r.Context(), r, created.ID),
-		TutorialSummary: store.TutorialSummary{
-			Tutorial: created,
-		},
+		URL:      s.tutorialURL(r.Context(), r, created.ID),
+		Tutorial: created,
 	})
 }
 

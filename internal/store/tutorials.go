@@ -6,11 +6,9 @@ import (
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
-	"net/url"
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -394,27 +392,7 @@ type TutorialCommentFilter struct {
 
 // ValidateTutorialExternalURL verifies that raw uses an http or https URL with a non-empty host.
 func ValidateTutorialExternalURL(raw string) (string, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return "", fmt.Errorf("%w: URL is required", ErrInvalidInput)
-	}
-	if strings.ContainsFunc(trimmed, func(r rune) bool {
-		return r == 0 || unicode.IsControl(r)
-	}) {
-		return "", fmt.Errorf("%w: invalid control characters in URL %q", ErrInvalidInput, raw)
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return "", fmt.Errorf("%w: invalid URL %q: %v", ErrInvalidInput, raw, err)
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return "", fmt.Errorf("%w: URL %q must use http or https", ErrInvalidInput, raw)
-	}
-	if strings.TrimSpace(u.Host) == "" {
-		return "", fmt.Errorf("%w: URL %q must include a host", ErrInvalidInput, raw)
-	}
-	return u.String(), nil
+	return NormalizeResourceURL(raw)
 }
 
 // CreateTutorial creates a new standalone or review-linked tutorial shell.
@@ -836,7 +814,7 @@ func (s *Store) SaveTutorialNotes(ctx context.Context, in *SaveTutorialNotesInpu
 		return SaveTutorialNotesResult{}, fmt.Errorf("%w: cannot publish notes for a cancelled tutorial", ErrConflict)
 	}
 
-	steps, files, err := loadTutorialStepsAndFilesTx(ctx, tx, id)
+	steps, files, err := loadTutorialStepsAndFilesQuerier(ctx, tx, id)
 	if err != nil {
 		return SaveTutorialNotesResult{}, err
 	}
@@ -854,32 +832,32 @@ func (s *Store) SaveTutorialNotes(ctx context.Context, in *SaveTutorialNotesInpu
 		return SaveTutorialNotesResult{}, err
 	}
 
-	scopeJSON, err := marshalTutorialJSON(scope)
+	scopeJSON, err := json.Marshal(scope)
 	if err != nil {
 		return SaveTutorialNotesResult{}, fmt.Errorf("marshal scope: %w", err)
 	}
 	var diagramJSON []byte
 	if diagram != nil {
-		diagramJSON, err = marshalTutorialJSON(diagram)
+		diagramJSON, err = json.Marshal(diagram)
 		if err != nil {
 			return SaveTutorialNotesResult{}, fmt.Errorf("marshal diagram: %w", err)
 		}
 	}
-	sourcesJSON, err := marshalTutorialJSON(sources)
+	sourcesJSON, err := json.Marshal(sources)
 	if err != nil {
 		return SaveTutorialNotesResult{}, fmt.Errorf("marshal sources: %w", err)
 	}
 
 	for _, st := range normalizedSteps {
-		visualsJSON, err := marshalTutorialJSON(st.Visuals)
+		visualsJSON, err := json.Marshal(st.Visuals)
 		if err != nil {
 			return SaveTutorialNotesResult{}, fmt.Errorf("marshal step %d visuals: %w", st.StepIndex, err)
 		}
-		sectionsJSON, err := marshalTutorialJSON(st.Sections)
+		sectionsJSON, err := json.Marshal(st.Sections)
 		if err != nil {
 			return SaveTutorialNotesResult{}, fmt.Errorf("marshal step %d sections: %w", st.StepIndex, err)
 		}
-		checksJSON, err := marshalTutorialJSON(st.Checks)
+		checksJSON, err := json.Marshal(st.Checks)
 		if err != nil {
 			return SaveTutorialNotesResult{}, fmt.Errorf("marshal step %d checks: %w", st.StepIndex, err)
 		}
@@ -900,7 +878,7 @@ func (s *Store) SaveTutorialNotes(ctx context.Context, in *SaveTutorialNotesInpu
 		return SaveTutorialNotesResult{}, err
 	}
 	for _, n := range normalizedNotes {
-		refsJSON, err := marshalTutorialJSON(n.References)
+		refsJSON, err := json.Marshal(n.References)
 		if err != nil {
 			return SaveTutorialNotesResult{}, fmt.Errorf("marshal note references: %w", err)
 		}
@@ -918,8 +896,8 @@ func (s *Store) SaveTutorialNotes(ctx context.Context, in *SaveTutorialNotesInpu
 	if _, err := tx.Exec(ctx, `
 		UPDATE tutorials
 		SET title = CASE WHEN $2 <> '' THEN $2 ELSE title END,
-		    subtitle = $3,
-		    language = $4,
+		    subtitle = CASE WHEN $3 <> '' THEN $3 ELSE subtitle END,
+		    language = CASE WHEN $4 <> '' THEN $4 ELSE language END,
 		    overview_md = $5,
 		    scope_json = $6,
 		    diagram_json = $7,
@@ -1409,7 +1387,7 @@ func (s *Store) AddTutorialComment(ctx context.Context, in *AddTutorialCommentIn
 	if err != nil {
 		return TutorialComment{}, err
 	}
-	refsJSON, err := marshalTutorialJSON(refs)
+	refsJSON, err := json.Marshal(refs)
 	if err != nil {
 		return TutorialComment{}, fmt.Errorf("marshal comment references: %w", err)
 	}
@@ -1565,7 +1543,9 @@ func addTutorialReplyTx(ctx context.Context, tx pgx.Tx, tutorialID, author, body
 		return TutorialComment{}, err
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE tutorial_comments SET status = $2, updated_at = NOW() WHERE id = $1`, parentID, nextParentStatus); err != nil {
+		UPDATE tutorial_comments
+		SET status = $2, updated_at = NOW()
+		WHERE id = $1 OR parent_id = $1`, parentID, nextParentStatus); err != nil {
 		return TutorialComment{}, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE tutorials SET updated_at = NOW() WHERE id = $1`, tutorialID); err != nil {
@@ -1605,6 +1585,13 @@ func (s *Store) UpdateTutorialCommentStatus(ctx context.Context, tutorialID stri
 		return TutorialComment{}, ErrNotFound
 	}
 	if err != nil {
+		return TutorialComment{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE tutorial_comments
+		SET status = $3, updated_at = NOW()
+		WHERE parent_id = $1 AND tutorial_id = $2`,
+		commentID, id, cleanStatus); err != nil {
 		return TutorialComment{}, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE tutorials SET updated_at = NOW() WHERE id = $1`, id); err != nil {
@@ -1704,13 +1691,15 @@ func (s *Store) ListTutorialComments(ctx context.Context, filter *TutorialCommen
 	return out, nil
 }
 
-// ListPendingTutorials returns queued tutorials ordered oldest-first for worker catch-up replay.
+// ListPendingTutorials returns queued or stale-generating tutorials ordered oldest-first for worker catch-up replay.
 func (s *Store) ListPendingTutorials(ctx context.Context) ([]Tutorial, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+tutorialColumns+`
 		FROM tutorials
 		WHERE status = $1
-		ORDER BY created_at ASC, id ASC`, TutorialStatusRequested)
+		   OR (status = $2 AND worker_id <> $3 AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - ($4 * INTERVAL '1 millisecond')))
+		ORDER BY created_at ASC, id ASC`,
+		TutorialStatusRequested, TutorialStatusGenerating, manualWorkerID, defaultTutorialClaimStale.Milliseconds())
 	if err != nil {
 		return nil, err
 	}
@@ -1735,10 +1724,19 @@ func (s *Store) ListOpenHumanTutorialCommentsAfter(ctx context.Context, afterID 
 		WHERE id > $1
 		  AND author = $2
 		  AND status = $3
+		  AND (
+			  parent_id IS NULL
+			  OR EXISTS (
+				  SELECT 1
+				  FROM tutorial_comments p
+				  WHERE p.id = tutorial_comments.parent_id
+				    AND p.status = $3
+			  )
+		  )
 		  AND NOT EXISTS (
 			  SELECT 1
 			  FROM tutorial_comments r
-			  WHERE r.parent_id = tutorial_comments.id
+			  WHERE r.parent_id = COALESCE(tutorial_comments.parent_id, tutorial_comments.id)
 			    AND r.author = $4
 			    AND r.id > tutorial_comments.id
 		  )
@@ -2314,15 +2312,7 @@ func validateAndNormalizeTutorialNotes(raw []TutorialNoteInput, filesByStep map[
 	return out, nil
 }
 
-type tutorialQuerier interface {
-	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
-}
-
-func loadTutorialStepsAndFilesTx(ctx context.Context, tx pgx.Tx, tutorialID string) ([]TutorialStep, []TutorialFile, error) {
-	return loadTutorialStepsAndFilesQuerier(ctx, tx, tutorialID)
-}
-
-func loadTutorialStepsAndFilesQuerier(ctx context.Context, q tutorialQuerier, tutorialID string) ([]TutorialStep, []TutorialFile, error) {
+func loadTutorialStepsAndFilesQuerier(ctx context.Context, q rowsQuerier, tutorialID string) ([]TutorialStep, []TutorialFile, error) {
 	stepRows, err := q.Query(ctx, `
 		SELECT id, tutorial_id, step_index, title, summary_md, commit_sha, completed, visuals_json, sections_json, checks_json, created_at
 		FROM tutorial_steps
@@ -2372,7 +2362,7 @@ func loadTutorialStepsAndFilesQuerier(ctx context.Context, q tutorialQuerier, tu
 	return steps, files, nil
 }
 
-func listTutorialNotes(ctx context.Context, q tutorialQuerier, tutorialID string) ([]TutorialNote, error) {
+func listTutorialNotes(ctx context.Context, q rowsQuerier, tutorialID string) ([]TutorialNote, error) {
 	rows, err := q.Query(ctx, `
 		SELECT id, tutorial_id, step_index, file_path, start_line, end_line, order_index, category, body_md, references_json, created_at
 		FROM tutorial_notes
@@ -2497,10 +2487,6 @@ func scanTutorialCommentRow(row pgx.Row) (TutorialComment, error) {
 		return TutorialComment{}, fmt.Errorf("unmarshal tutorial comment references: %w", err)
 	}
 	return c, nil
-}
-
-func marshalTutorialJSON(v any) ([]byte, error) {
-	return json.Marshal(v)
 }
 
 func unmarshalJSONSlice[T any](raw []byte, dst *[]T) error {

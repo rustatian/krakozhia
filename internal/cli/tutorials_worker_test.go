@@ -228,7 +228,7 @@ func TestFormatAgentErrorRedactsSecrets(t *testing.T) {
 		{
 			name:   "plain_error_excerpt",
 			output: "build failed on step 1",
-			want:   "exit status 1: build failed on step 1",
+			want:   "invalid argument: build failed on step 1",
 		},
 		{
 			name:   "secret_bearing_output_redacted",
@@ -242,12 +242,6 @@ func TestFormatAgentErrorRedactsSecrets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := formatAgentError(os.ErrInvalid, tc.output)
-			if tc.name == "plain_error_excerpt" {
-				if !strings.Contains(got, "build failed on step 1") {
-					t.Fatalf("got %q, want excerpt", got)
-				}
-				return
-			}
 			if !strings.Contains(got, tc.want) {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
@@ -255,6 +249,56 @@ func TestFormatAgentErrorRedactsSecrets(t *testing.T) {
 				t.Fatalf("got %q contains forbidden secret", got)
 			}
 		})
+	}
+}
+
+func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
+	t.Parallel()
+
+	qaPrompt := buildTutorialQAPrompt(
+		&store.TutorialDetail{
+			Tutorial: store.Tutorial{ID: "tut_1", Title: "Mini"},
+		},
+		&store.TutorialCommentThread{
+			Root: store.TutorialComment{ID: 77, StepIndex: 1, Side: store.TutorialCommentSideGeneral, Body: "How?"},
+		},
+		"/tmp/ref",
+		"",
+	)
+	if !strings.Contains(qaPrompt, `comment_id=77`) || !strings.Contains(qaPrompt, `status="addressed"`) {
+		t.Fatalf("Q&A prompt missing expected MCP parameter names: %s", qaPrompt)
+	}
+	if strings.Contains(qaPrompt, "parent_id=") || strings.Contains(qaPrompt, "set_parent_status=") {
+		t.Fatalf("Q&A prompt still references obsolete MCP parameter names: %s", qaPrompt)
+	}
+
+	standalonePrompt := buildTutorialGenerationPrompt(
+		&store.Tutorial{ID: "tut_2", Project: "mini", Title: "Standalone"},
+		"/tmp/ref",
+		"",
+	)
+	if !strings.Contains(standalonePrompt, "/tmp/ref/tutorial_request.json") || strings.Contains(standalonePrompt, "review/manifest.md") {
+		t.Fatalf("standalone prompt unexpected: %s", standalonePrompt)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/reviews/rev_bad" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.MarshalWrite(w, server.ReviewDetailResponse{
+				ReviewDetail: store.ReviewDetail{
+					Review: store.Review{ID: "rev_bad", Project: "mini"},
+					Files:  []store.ReviewFile{{Path: "../review.json", ChangeType: store.FileChangeAdded, AfterContent: "x"}},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	w := newTutorialWorker(NewClient(srv.URL, "tok"), &workerConfig{})
+	if err := w.materializeReviewReference(t.Context(), t.TempDir(), "rev_bad"); err == nil {
+		t.Fatal("expected traversal path rejection, got nil")
 	}
 }
 

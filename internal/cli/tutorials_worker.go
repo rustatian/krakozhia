@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -41,13 +42,8 @@ func (m *repoMapFlag) String() string {
 	if m == nil || len(*m) == 0 {
 		return ""
 	}
-	keys := make([]string, 0, len(*m))
-	for k := range *m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
+	parts := make([]string, 0, len(*m))
+	for _, k := range slices.Sorted(maps.Keys(*m)) {
 		parts = append(parts, k+"="+(*m)[k])
 	}
 	return strings.Join(parts, ",")
@@ -194,13 +190,15 @@ type tutorialWorker struct {
 	client *Client
 	cfg    *workerConfig
 
-	mu        sync.Mutex
-	queue     []workerJob
-	queuedGen map[string]struct{}
-	queuedQA  map[int64]struct{}
-	closed    bool
-	notifyCh  chan struct{}
-	onceReset chan struct{}
+	mu               sync.Mutex
+	queue            []workerJob
+	queuedGen        map[string]struct{}
+	queuedQA         map[int64]struct{}
+	activeTutorialID string
+	activeCancel     context.CancelFunc
+	closed           bool
+	notifyCh         chan struct{}
+	onceReset        chan struct{}
 }
 
 func newTutorialWorker(client *Client, cfg *workerConfig) *tutorialWorker {
@@ -272,7 +270,10 @@ func (w *tutorialWorker) closeQueue() {
 	}
 }
 
-func (w *tutorialWorker) handleEvent(ev server.TutorialEvent) error {
+func (w *tutorialWorker) handleEvent(ev *server.TutorialEvent) error {
+	if ev == nil {
+		return nil
+	}
 	if w.cfg.Once {
 		select {
 		case w.onceReset <- struct{}{}:
@@ -293,8 +294,40 @@ func (w *tutorialWorker) handleEvent(ev server.TutorialEvent) error {
 				commentID:  ev.Comment.ID,
 			})
 		}
+	case "tutorial.cancelled", "tutorial.deleted":
+		if ev.TutorialID != "" {
+			w.cancelActiveJob(ev.TutorialID)
+		}
 	}
 	return nil
+}
+
+func (w *tutorialWorker) setActiveJob(tutorialID string, cancel context.CancelFunc) {
+	w.mu.Lock()
+	w.activeTutorialID = tutorialID
+	w.activeCancel = cancel
+	w.mu.Unlock()
+}
+
+func (w *tutorialWorker) clearActiveJob(tutorialID string) {
+	w.mu.Lock()
+	if w.activeTutorialID == tutorialID {
+		w.activeTutorialID = ""
+		w.activeCancel = nil
+	}
+	w.mu.Unlock()
+}
+
+func (w *tutorialWorker) cancelActiveJob(tutorialID string) {
+	w.mu.Lock()
+	var cancel context.CancelFunc
+	if w.activeTutorialID == tutorialID {
+		cancel = w.activeCancel
+	}
+	w.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (w *tutorialWorker) enqueue(job workerJob) {
@@ -396,20 +429,21 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 		return
 	}
 
-	jobDir, cleanup, err := w.allocateJobDir(tutorialID)
-	if err != nil {
-		w.reportFailure(ctx, tutorialID, "", fmt.Sprintf("allocate workspace: %v", err))
-		return
-	}
-	defer cleanup()
-
-	repoDir, refDir, repoMapDir, err := w.materializeGenerationWorkspace(ctx, jobDir, &detail.Tutorial)
+	ws, err := w.materializeGenerationWorkspace(ctx, &detail.Tutorial)
 	if err != nil {
 		w.reportFailure(ctx, tutorialID, "", fmt.Sprintf("materialize context: %v", err))
 		return
 	}
+	defer func() { _ = ws.Close() }()
 
-	hbCtx, hbCancel := context.WithCancel(ctx)
+	jobCtx, jobCancel := context.WithCancel(ctx)
+	w.setActiveJob(tutorialID, jobCancel)
+	defer func() {
+		w.clearActiveJob(tutorialID)
+		jobCancel()
+	}()
+
+	hbCtx, hbCancel := context.WithCancel(jobCtx)
 	var hbWG sync.WaitGroup
 	hbWG.Go(func() {
 		ticker := time.NewTicker(w.cfg.Heartbeat)
@@ -420,16 +454,15 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 				return
 			case <-ticker.C:
 				_ = w.client.HeartbeatTutorial(hbCtx, tutorialID, &server.HeartbeatTutorialRequest{
-					WorkerID:      w.cfg.WorkerID,
-					StatusMessage: "Generating standalone tutorial",
+					WorkerID: w.cfg.WorkerID,
 				})
 			}
 		}
 	})
 
-	prompt := buildTutorialGenerationPrompt(&detail.Tutorial, refDir, repoMapDir)
-	runCtx, runCancel := context.WithTimeout(ctx, w.cfg.JobTimeout)
-	result, runErr := runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, repoDir, refDir, repoMapDir, "")
+	prompt := buildTutorialGenerationPrompt(&detail.Tutorial, ws.refDir, ws.repoMapDir)
+	runCtx, runCancel := context.WithTimeout(jobCtx, w.cfg.JobTimeout)
+	result, runErr := runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, ws.repoDir, ws.refDir, ws.repoMapDir, "")
 	runCancel()
 	hbCancel()
 	hbWG.Wait()
@@ -479,35 +512,39 @@ func (w *tutorialWorker) processQAJob(ctx context.Context, tutorialID string, co
 		return
 	}
 
-	jobDir, cleanup, err := w.allocateJobDir(tutorialID + "-qa")
-	if err != nil {
-		w.logf("worker: allocate Q&A workspace for %s: %v", tutorialID, err)
-		return
-	}
-	defer cleanup()
-
-	repoDir, refDir, repoMapDir, err := w.materializeQAWorkspace(ctx, jobDir, &detail.TutorialDetail)
+	ws, err := w.materializeQAWorkspace(ctx, &detail.TutorialDetail)
 	if err != nil {
 		w.logf("worker: materialize Q&A workspace for %s: %v", tutorialID, err)
 		return
 	}
+	defer func() { _ = ws.Close() }()
 
-	prompt := buildTutorialQAPrompt(&detail.TutorialDetail, &thread, refDir, repoMapDir)
-	runCtx, runCancel := context.WithTimeout(ctx, w.cfg.JobTimeout)
+	jobCtx, jobCancel := context.WithCancel(ctx)
+	w.setActiveJob(tutorialID, jobCancel)
+	defer func() {
+		w.clearActiveJob(tutorialID)
+		jobCancel()
+	}()
+
+	prompt := buildTutorialQAPrompt(&detail.TutorialDetail, &thread, ws.refDir, ws.repoMapDir)
+	runCtx, runCancel := context.WithTimeout(jobCtx, w.cfg.JobTimeout)
 	defer runCancel()
 
-	var result agentRunResult
-	var runErr error
-	if convID := strings.TrimSpace(detail.Tutorial.SourceConversationID); convID != "" {
-		result, runErr = runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, repoDir, refDir, repoMapDir, convID)
-		if runErr != nil && ctx.Err() == nil {
-			w.logf("worker: resume conversation %s failed for %s, starting fresh session", convID, tutorialID)
-			result, runErr = runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, repoDir, refDir, repoMapDir, "")
+	convID := strings.TrimSpace(detail.Tutorial.SourceConversationID)
+	var (
+		result agentRunResult
+		runErr error
+	)
+	if convID != "" {
+		result, runErr = runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, ws.repoDir, ws.refDir, ws.repoMapDir, convID)
+		if runErr == nil || jobCtx.Err() != nil {
+			goto afterQA
 		}
-	} else {
-		result, runErr = runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, repoDir, refDir, repoMapDir, "")
+		w.logf("worker: resume conversation %s failed for %s, starting fresh session", convID, tutorialID)
 	}
+	result, runErr = runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, ws.repoDir, ws.refDir, ws.repoMapDir, "")
 
+afterQA:
 	if runErr != nil {
 		w.logf("worker: Q&A failed for %s comment %d: %s", tutorialID, thread.Root.ID, formatAgentError(runErr, result.output))
 		return
@@ -540,49 +577,81 @@ func (w *tutorialWorker) reportFailure(ctx context.Context, tutorialID, convID, 
 	}
 }
 
-func (w *tutorialWorker) allocateJobDir(name string) (string, func(), error) {
+type tutorialWorkspace struct {
+	jobDir        string
+	repoDir       string
+	refDir        string
+	repoMapDir    string
+	removeOnClose bool
+}
+
+func (ws *tutorialWorkspace) Close() error {
+	if ws != nil && ws.removeOnClose && ws.jobDir != "" {
+		return os.RemoveAll(ws.jobDir)
+	}
+	return nil
+}
+
+func (w *tutorialWorker) openWorkspace(name, project string) (*tutorialWorkspace, error) {
+	var (
+		jobDir        string
+		removeOnClose bool
+	)
 	if w.cfg.WorkRoot == "" {
 		dir, err := os.MkdirTemp("", "krakozhia-tutorial-*")
 		if err != nil {
-			return "", nil, err
+			return nil, err
 		}
-		return dir, func() { _ = os.RemoveAll(dir) }, nil
+		jobDir = dir
+		removeOnClose = true
+	} else {
+		safeName := strings.Map(func(r rune) rune {
+			if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+				return r
+			}
+			return '_'
+		}, name)
+		if safeName == "" {
+			safeName = "tutorial"
+		}
+		dir := filepath.Join(w.cfg.WorkRoot, safeName)
+		if err := ensureContainedDir(w.cfg.WorkRoot, dir); err != nil {
+			return nil, err
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			return nil, err
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+		jobDir = dir
 	}
 
-	safeName := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			return r
-		}
-		return '_'
-	}, name)
-	if safeName == "" {
-		safeName = "tutorial"
+	ws := &tutorialWorkspace{
+		jobDir:        jobDir,
+		repoDir:       filepath.Join(jobDir, "repo"),
+		refDir:        filepath.Join(jobDir, "reference"),
+		repoMapDir:    w.lookupRepoMap(project),
+		removeOnClose: removeOnClose,
 	}
-	dir := filepath.Join(w.cfg.WorkRoot, safeName)
-	if err := ensureContainedDir(w.cfg.WorkRoot, dir); err != nil {
-		return "", nil, err
+	if err := os.MkdirAll(ws.repoDir, 0o700); err != nil {
+		_ = ws.Close()
+		return nil, err
 	}
-	if err := os.RemoveAll(dir); err != nil {
-		return "", nil, err
+	if err := os.MkdirAll(ws.refDir, 0o700); err != nil {
+		_ = ws.Close()
+		return nil, err
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", nil, err
-	}
-	return dir, func() {}, nil
+	return ws, nil
 }
 
 func (w *tutorialWorker) materializeGenerationWorkspace(
 	ctx context.Context,
-	jobDir string,
 	tut *store.Tutorial,
-) (repoDir, refDir, repoMapDir string, err error) {
-	repoDir = filepath.Join(jobDir, "repo")
-	refDir = filepath.Join(jobDir, "reference")
-	if err := os.MkdirAll(repoDir, 0o700); err != nil {
-		return "", "", "", err
-	}
-	if err := os.MkdirAll(refDir, 0o700); err != nil {
-		return "", "", "", err
+) (*tutorialWorkspace, error) {
+	ws, err := w.openWorkspace(tut.ID, tut.Project)
+	if err != nil {
+		return nil, err
 	}
 
 	reqPayload, err := json.Marshal(struct {
@@ -599,34 +668,30 @@ func (w *tutorialWorker) materializeGenerationWorkspace(
 		FocusPrompt: tut.FocusPrompt,
 	}, jsontext.WithIndent("  "))
 	if err != nil {
-		return "", "", "", err
+		_ = ws.Close()
+		return nil, err
 	}
-	if err := safeWriteUnderRoot(refDir, "tutorial_request.json", reqPayload, 0o600); err != nil {
-		return "", "", "", err
+	if err := safeWriteUnderRoot(ws.refDir, "tutorial_request.json", reqPayload, 0o600); err != nil {
+		_ = ws.Close()
+		return nil, err
 	}
 
 	if tut.ReviewID != nil && strings.TrimSpace(*tut.ReviewID) != "" {
-		if err := w.materializeReviewReference(ctx, refDir, *tut.ReviewID); err != nil {
-			return "", "", "", err
+		if err := w.materializeReviewReference(ctx, ws.refDir, *tut.ReviewID); err != nil {
+			_ = ws.Close()
+			return nil, err
 		}
 	}
-
-	repoMapDir = w.lookupRepoMap(tut.Project)
-	return repoDir, refDir, repoMapDir, nil
+	return ws, nil
 }
 
 func (w *tutorialWorker) materializeQAWorkspace(
 	ctx context.Context,
-	jobDir string,
 	detail *store.TutorialDetail,
-) (repoDir, refDir, repoMapDir string, err error) {
-	repoDir = filepath.Join(jobDir, "repo")
-	refDir = filepath.Join(jobDir, "reference")
-	if err := os.MkdirAll(repoDir, 0o700); err != nil {
-		return "", "", "", err
-	}
-	if err := os.MkdirAll(refDir, 0o700); err != nil {
-		return "", "", "", err
+) (*tutorialWorkspace, error) {
+	ws, err := w.openWorkspace(detail.Tutorial.ID+"-qa", detail.Tutorial.Project)
+	if err != nil {
+		return nil, err
 	}
 
 	files := slices.Clone(detail.Files)
@@ -639,20 +704,23 @@ func (w *tutorialWorker) materializeQAWorkspace(
 	for i := range files {
 		f := &files[i]
 		if f.ChangeType == store.FileChangeDeleted {
-			target, pathErr := containedTarget(repoDir, f.Path)
+			target, pathErr := containedTarget(ws.repoDir, f.Path)
 			if pathErr != nil {
-				return "", "", "", pathErr
+				_ = ws.Close()
+				return nil, pathErr
 			}
 			if rmErr := os.Remove(target); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
-				return "", "", "", rmErr
+				_ = ws.Close()
+				return nil, rmErr
 			}
 			continue
 		}
 		if len(f.AfterContent) > maxMaterializedFileSize {
 			continue
 		}
-		if writeErr := safeWriteUnderRoot(repoDir, f.Path, []byte(f.AfterContent), 0o600); writeErr != nil {
-			return "", "", "", writeErr
+		if writeErr := safeWriteUnderRoot(ws.repoDir, f.Path, []byte(f.AfterContent), 0o600); writeErr != nil {
+			_ = ws.Close()
+			return nil, writeErr
 		}
 	}
 
@@ -668,20 +736,20 @@ func (w *tutorialWorker) materializeQAWorkspace(
 		Comments: detail.Comments,
 	}, jsontext.WithIndent("  "))
 	if err != nil {
-		return "", "", "", err
+		_ = ws.Close()
+		return nil, err
 	}
-	if err := safeWriteUnderRoot(refDir, "tutorial_detail.json", detailPayload, 0o600); err != nil {
-		return "", "", "", err
+	if err := safeWriteUnderRoot(ws.refDir, "tutorial_detail.json", detailPayload, 0o600); err != nil {
+		_ = ws.Close()
+		return nil, err
 	}
 
 	if detail.Tutorial.ReviewID != nil && strings.TrimSpace(*detail.Tutorial.ReviewID) != "" {
-		if err := w.materializeReviewReference(ctx, refDir, *detail.Tutorial.ReviewID); err != nil {
+		if err := w.materializeReviewReference(ctx, ws.refDir, *detail.Tutorial.ReviewID); err != nil {
 			w.logf("worker: optional review context %s unavailable: %v", *detail.Tutorial.ReviewID, err)
 		}
 	}
-
-	repoMapDir = w.lookupRepoMap(detail.Tutorial.Project)
-	return repoDir, refDir, repoMapDir, nil
+	return ws, nil
 }
 
 func (w *tutorialWorker) materializeReviewReference(ctx context.Context, refDir, reviewID string) error {
@@ -710,8 +778,12 @@ func (w *tutorialWorker) materializeReviewReference(ctx context.Context, refDir,
 
 	for i := range rev.Files {
 		f := &rev.Files[i]
+		cleanPath, pathErr := store.ValidateRelativePath(f.Path)
+		if pathErr != nil {
+			return pathErr
+		}
 		fileSummaries = append(fileSummaries, reviewFileSummary{
-			Path:          f.Path,
+			Path:          cleanPath,
 			OldPath:       f.OldPath,
 			ChangeType:    f.ChangeType,
 			Language:      f.Language,
@@ -719,20 +791,20 @@ func (w *tutorialWorker) materializeReviewReference(ctx context.Context, refDir,
 			DeletedLines:  f.DeletedLines,
 			OmittedReason: f.OmittedReason,
 		})
-		fmt.Fprintf(&manifest, "- `%s` (%s, +%d -%d)\n", f.Path, f.ChangeType, f.AddedLines, f.DeletedLines)
+		fmt.Fprintf(&manifest, "- `%s` (%s, +%d -%d)\n", cleanPath, f.ChangeType, f.AddedLines, f.DeletedLines)
 
 		if f.ChangeType != store.FileChangeDeleted && f.AfterContent != "" && len(f.AfterContent) <= maxMaterializedFileSize {
-			if err := safeWriteUnderRoot(reviewRoot, filepath.ToSlash(filepath.Join("files", f.Path)), []byte(f.AfterContent), 0o600); err != nil {
+			if err := safeWriteUnderRoot(reviewRoot, "files/"+cleanPath, []byte(f.AfterContent), 0o600); err != nil {
 				return err
 			}
 		}
 		if f.BeforeContent != "" && len(f.BeforeContent) <= maxMaterializedFileSize {
-			if err := safeWriteUnderRoot(reviewRoot, filepath.ToSlash(filepath.Join("before", f.Path)), []byte(f.BeforeContent), 0o600); err != nil {
+			if err := safeWriteUnderRoot(reviewRoot, "before/"+cleanPath, []byte(f.BeforeContent), 0o600); err != nil {
 				return err
 			}
 		}
 		if f.UnifiedDiff != "" && len(f.UnifiedDiff) <= maxMaterializedFileSize {
-			if err := safeWriteUnderRoot(reviewRoot, filepath.ToSlash(filepath.Join("diffs", f.Path+".patch")), []byte(f.UnifiedDiff), 0o600); err != nil {
+			if err := safeWriteUnderRoot(reviewRoot, "diffs/"+cleanPath+".patch", []byte(f.UnifiedDiff), 0o600); err != nil {
 				return err
 			}
 		}
@@ -782,9 +854,8 @@ func containedTarget(rootDir, relPath string) (string, error) {
 		return "", err
 	}
 	target := filepath.Join(absRoot, filepath.FromSlash(cleanRel))
-	relCheck, err := filepath.Rel(absRoot, target)
-	if err != nil || relCheck == "." || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
-		return "", fmt.Errorf("path %q escapes workspace root", relPath)
+	if err := ensureContainedDir(absRoot, target); err != nil {
+		return "", fmt.Errorf("path %q escapes workspace root: %w", relPath, err)
 	}
 	return target, nil
 }
@@ -954,8 +1025,16 @@ func buildTutorialGenerationPrompt(tut *store.Tutorial, refDir, repoMapDir strin
 		fmt.Fprintf(&b, "- Read-only project checkout (never modify files here): %s\n", repoMapDir)
 	}
 	b.WriteString("\nInstructions:\n")
-	b.WriteString("1. Read reference/review/manifest.md, review.json, and changed files to understand the source PR design, invariants, and edge cases. Also query krakozhia MCP tools for project brief, specs, or learnings.\n")
-	b.WriteString("2. Build a standalone 20-30% scope implementation inside the current directory (do not copy reference/ files here; do not re-implement the full PR).\n")
+	if tut.ReviewID != nil {
+		fmt.Fprintf(&b, "1. Read %s, %s, and %s to understand the source PR design, invariants, and edge cases. Also query krakozhia MCP tools for project brief, specs, or learnings.\n",
+			filepath.Join(refDir, "review", "manifest.md"),
+			filepath.Join(refDir, "review", "review.json"),
+			filepath.Join(refDir, "review", "files"))
+	} else {
+		fmt.Fprintf(&b, "1. Read %s and query krakozhia MCP tools for project brief, specs, or learnings.\n",
+			filepath.Join(refDir, "tutorial_request.json"))
+	}
+	b.WriteString("2. Build a standalone 20-30% scope implementation inside the current directory (do not copy reference files here; do not re-implement the full PR).\n")
 	b.WriteString("3. Initialize a git repository with `git init` and author 5 to 8 clean, compiling, tested commits. Run build and test commands at every step and save exact commands with short output excerpts.\n")
 	fmt.Fprintf(&b, "4. Run `krakozhia tutorial push --tutorial %s --repo .` inside this directory to upload the git commit steps.\n", tut.ID)
 	fmt.Fprintf(&b, "5. Call MCP `save_tutorial_notes` with `tutorial_id=%q`, `overview_md`, explicit `scope` (`included` and `omitted` citing PR file paths, lines, and snippets), verified https `sources`, per-step `visuals` (`diagram`, `comparison`, `explorer`), line-anchored `sections`, verified `checks`, and `notes` to publish and mark the tutorial ready.\n", tut.ID)
@@ -966,7 +1045,7 @@ func buildTutorialGenerationPrompt(tut *store.Tutorial, refDir, repoMapDir strin
 func buildTutorialQAPrompt(detail *store.TutorialDetail, thread *store.TutorialCommentThread, refDir, repoMapDir string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Answer a learner question on krakozhia tutorial %q (%s).\n\n", detail.Tutorial.ID, detail.Tutorial.Title)
-	fmt.Fprintf(&b, "Thread ID: %d\nStep Index: %d\nSide: %s\n", thread.Root.ID, thread.Root.StepIndex, thread.Root.Side)
+	fmt.Fprintf(&b, "Comment ID: %d\nStep Index: %d\nSide: %s\n", thread.Root.ID, thread.Root.StepIndex, thread.Root.Side)
 	if thread.Root.FilePath != "" {
 		fmt.Fprintf(&b, "File: %s:%d-%d\n", thread.Root.FilePath, thread.Root.StartLine, thread.Root.EndLine)
 	}
@@ -984,6 +1063,6 @@ func buildTutorialQAPrompt(detail *store.TutorialDetail, thread *store.TutorialC
 	if repoMapDir != "" {
 		fmt.Fprintf(&b, "- Read-only source checkout: %s\n", repoMapDir)
 	}
-	fmt.Fprintf(&b, "\nReply via MCP `reply_tutorial_comment` with `tutorial_id=%q`, `parent_id=%d`, a clear answer in ASD-STE100 English, optional `references`, and `set_parent_status=\"addressed\"`.\n", detail.Tutorial.ID, thread.Root.ID)
+	fmt.Fprintf(&b, "\nReply via MCP `reply_tutorial_comment` with `tutorial_id=%q`, `comment_id=%d`, a clear answer in ASD-STE100 English, optional `references`, and `status=\"addressed\"`.\n", detail.Tutorial.ID, thread.Root.ID)
 	return b.String()
 }

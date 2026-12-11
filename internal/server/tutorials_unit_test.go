@@ -195,6 +195,52 @@ func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 	if !gotReply || !gotOnline {
 		t.Fatalf("gotReply=%v gotOnline=%v", gotReply, gotOnline)
 	}
+	select {
+	case ev := <-workerSub.ch:
+		t.Fatalf("agent reply should not notify global worker: %+v", ev)
+	default:
+	}
+
+	// Human follow-up reply notifies global worker immediately.
+	humanFollowUp := store.TutorialComment{
+		ID:         44,
+		TutorialID: "tut_1",
+		ParentID:   new(int64(42)),
+		Author:     store.CommentAuthorHuman,
+		Body:       "Thanks, what about locks?",
+	}
+	hub.publish(&TutorialEvent{
+		Event:      "comment.replied",
+		TutorialID: "tut_1",
+		StepIndex:  new(1),
+		Comment:    &humanFollowUp,
+	})
+	select {
+	case ev := <-workerSub.ch:
+		if ev.Event != "comment.replied" || ev.Comment == nil || ev.Comment.ID != 44 {
+			t.Fatalf("worker received unexpected follow-up event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for human comment.replied worker event")
+	}
+
+	gotFollowUp, gotFollowUpPresence := false, false
+	for range 2 {
+		select {
+		case ev := <-browserSub.ch:
+			if ev.Event == "comment.replied" && ev.Comment != nil && ev.Comment.ID == 44 {
+				gotFollowUp = true
+			}
+			if ev.Event == "presence" && ev.WorkerStatus == WorkerStatusReplying && ev.ReplyingCommentID == 42 {
+				gotFollowUpPresence = true
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for browser follow-up events")
+		}
+	}
+	if !gotFollowUp || !gotFollowUpPresence {
+		t.Fatalf("gotFollowUp=%v gotFollowUpPresence=%v", gotFollowUp, gotFollowUpPresence)
+	}
 
 	// Unsubscribing global worker moves browser room back to offline.
 	hub.unsubscribeGlobalWorker(workerSub)
