@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { TutorialExplorer } from "../types";
-import { MarkdownText } from "./MarkdownText";
+import { InlineCodeText, MarkdownText } from "./MarkdownText";
 
 interface InteractiveExplorerBlockProps {
   title?: string;
@@ -26,10 +26,20 @@ export function InteractiveExplorerBlock({
 
   return (
     <section className="visual-block">
-      {title ? <h4 className="visual-block-title">{title}</h4> : null}
-      {subtitle ? <p className="visual-block-sub">{subtitle}</p> : null}
+      {title ? (
+        <h4 className="visual-block-title">
+          <InlineCodeText text={title} />
+        </h4>
+      ) : null}
+      {subtitle ? (
+        <p className="visual-block-sub">
+          <InlineCodeText text={subtitle} />
+        </p>
+      ) : null}
       {explorer.prompt ? (
-        <p className="explorer-prompt">{explorer.prompt}</p>
+        <p className="explorer-prompt">
+          <InlineCodeText text={explorer.prompt} />
+        </p>
       ) : null}
 
       <div
@@ -54,7 +64,9 @@ export function InteractiveExplorerBlock({
                 .join(" ")}
               onClick={() => setSelectedID(item.id)}
             >
-              <span className="explorer-pill-label">{item.label}</span>
+              <span className="explorer-pill-label">
+                <InlineCodeText text={item.label} />
+              </span>
               {item.meta ? (
                 <span className="explorer-pill-meta">{item.meta}</span>
               ) : null}
@@ -65,7 +77,9 @@ export function InteractiveExplorerBlock({
 
       <div className="explorer-detail">
         <div className="explorer-detail-head">
-          <span className="explorer-detail-title">{active.label}</span>
+          <span className="explorer-detail-title">
+            <InlineCodeText text={active.label} />
+          </span>
           {active.meta ? (
             <span className="explorer-detail-meta">{active.meta}</span>
           ) : null}
