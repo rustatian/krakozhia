@@ -750,7 +750,12 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 	if in.Revision < 0 {
 		return SaveReviewNotesResult{}, fmt.Errorf("%w: revision must be non-negative", ErrInvalidInput)
 	}
-	if err := checkReviewNotesSecrets(in); err != nil {
+	cleanIn := *in
+	cleanIn.Title = strings.TrimSpace(normalizeEscapedNamespaces(in.Title))
+	cleanIn.SummaryMD = strings.TrimSpace(normalizeEscapedNamespaces(in.SummaryMD))
+	cleanIn.StepSummaryMD = strings.TrimSpace(normalizeEscapedNamespaces(in.StepSummaryMD))
+	cleanIn.WhyNotes = normalizeWhyNoteInputs(in.WhyNotes)
+	if err := checkReviewNotesSecrets(&cleanIn); err != nil {
 		return SaveReviewNotesResult{}, err
 	}
 	normalizedDiagram, err := normalizeReviewDiagram(in.Diagram)
@@ -801,8 +806,7 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 		return SaveReviewNotesResult{}, ErrNotFound
 	}
 
-	stepSummary := strings.TrimSpace(in.StepSummaryMD)
-	if targetRev > 1 && stepSummary == "" {
+	if targetRev > 1 && cleanIn.StepSummaryMD == "" {
 		return SaveReviewNotesResult{}, fmt.Errorf("%w: step_summary_md is required for revision %d to explain changes since revision %d",
 			ErrInvalidInput, targetRev, targetRev-1)
 	}
@@ -820,7 +824,7 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 	if err != nil {
 		return SaveReviewNotesResult{}, err
 	}
-	validatedNotes, err := validateWhyNotes(in.WhyNotes, fileByPath)
+	validatedNotes, err := validateWhyNotes(cleanIn.WhyNotes, fileByPath)
 	if err != nil {
 		return SaveReviewNotesResult{}, err
 	}
@@ -873,12 +877,11 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 		    source_agent = CASE WHEN $9 <> '' THEN $9 ELSE source_agent END,
 		    status = $10
 		WHERE review_id = $1 AND revision = $2`,
-		reviewID, targetRev, strings.TrimSpace(in.SummaryMD), stepSummary, testsJSON, orderJSON,
+		reviewID, targetRev, cleanIn.SummaryMD, cleanIn.StepSummaryMD, testsJSON, orderJSON,
 		strings.TrimSpace(in.DiagramMermaid), diagramJSON, strings.TrimSpace(in.SourceAgent), RevisionStatusReady); err != nil {
 		return SaveReviewNotesResult{}, err
 	}
 
-	title := strings.TrimSpace(in.Title)
 	var finalStatus string
 	if err := tx.QueryRow(ctx, `
 		UPDATE reviews
@@ -886,7 +889,7 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 		    status = CASE WHEN status IN ('draft', 'changes_requested') THEN 'open' ELSE status END,
 		    updated_at = NOW()
 		WHERE id = $1
-		RETURNING status`, reviewID, title).Scan(&finalStatus); err != nil {
+		RETURNING status`, reviewID, cleanIn.Title).Scan(&finalStatus); err != nil {
 		return SaveReviewNotesResult{}, err
 	}
 
@@ -900,6 +903,17 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 		Status:   finalStatus,
 		Coverage: ComputeReviewCoverage(files, savedNotes),
 	}, nil
+}
+
+func normalizeWhyNoteInputs(raw []ReviewWhyNoteInput) []ReviewWhyNoteInput {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := slices.Clone(raw)
+	for i := range out {
+		out[i].BodyMD = normalizeEscapedNamespaces(out[i].BodyMD)
+	}
+	return out
 }
 
 func checkReviewNotesSecrets(in *SaveReviewNotesInput) error {
@@ -1327,6 +1341,9 @@ func (s *Store) AddReviewComment(ctx context.Context, in *AddReviewCommentInput)
 		return ReviewComment{}, fmt.Errorf("%w: invalid comment author %q", ErrInvalidInput, in.Author)
 	}
 	body := strings.TrimSpace(in.Body)
+	if author == CommentAuthorAgent {
+		body = strings.TrimSpace(normalizeEscapedNamespaces(body))
+	}
 	if body == "" {
 		return ReviewComment{}, fmt.Errorf("%w: comment body is required", ErrInvalidInput)
 	}
@@ -2118,6 +2135,271 @@ func validateCommentStatus(status string) (string, error) {
 	}
 }
 
+func isASCIIUpper(b byte) bool {
+	return b >= 'A' && b <= 'Z'
+}
+
+func isASCIILower(b byte) bool {
+	return b >= 'a' && b <= 'z'
+}
+
+func isASCIIDigit(b byte) bool {
+	return b >= '0' && b <= '9'
+}
+
+func isASCIIWord(b byte) bool {
+	return isASCIIUpper(b) || isASCIILower(b) || isASCIIDigit(b) || b == '_'
+}
+
+func hasASCIILower(s string) bool {
+	for i := range len(s) {
+		if isASCIILower(s[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDisallowedNamespaceLeftChar(b byte) bool {
+	return isASCIIWord(b) || b == ':' || b == '\\' || b == '/'
+}
+
+func readASCIIIdent(s string, pos int) (string, int, bool) {
+	if pos >= len(s) {
+		return "", 0, false
+	}
+	first := s[pos]
+	if !isASCIIUpper(first) && !isASCIILower(first) && first != '_' {
+		return "", 0, false
+	}
+	end := pos + 1
+	for end < len(s) && isASCIIWord(s[end]) {
+		end++
+	}
+	return s[pos:end], end, true
+}
+
+func findClosingQuote(s string, openPos int, quote byte) int {
+	for i := openPos + 1; i < len(s); {
+		if s[i] == '\\' {
+			i += 2
+			continue
+		}
+		if s[i] == quote {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
+func isPossessiveApostrophe(s string, pos int) bool {
+	if pos > 0 && isASCIIWord(s[pos-1]) {
+		return true
+	}
+	if pos+1 < len(s) && (s[pos+1] == 's' || s[pos+1] == 'S') {
+		return pos+2 == len(s) || !isASCIIWord(s[pos+2])
+	}
+	return false
+}
+
+func classifyNamespaceSegment(ident string, priorCount int) (accepted, terminal bool) {
+	if isASCIIUpper(ident[0]) && len(ident) >= 2 {
+		return true, false
+	}
+	if (isASCIILower(ident[0]) || ident[0] == '_') && len(ident) >= 3 && strings.ContainsRune(ident, '_') {
+		return true, true
+	}
+	if priorCount >= 2 && isASCIILower(ident[0]) && len(ident) >= 2 {
+		return true, true
+	}
+	return false, false
+}
+
+func parseEscapedNamespaceToken(seg string, start int) (string, int, bool) {
+	pos := start
+	for pos < len(seg) && seg[pos] == '\\' {
+		pos++
+	}
+	leadCount := pos - start
+
+	firstIdent, pos, ok := readASCIIIdent(seg, pos)
+	if !ok || !isASCIIUpper(firstIdent[0]) || len(firstIdent) < 2 {
+		return "", 0, false
+	}
+
+	segments := []string{firstIdent}
+	hasDoubleInternal := false
+
+	for pos < len(seg) && seg[pos] == '\\' {
+		sepStart := pos
+		for pos < len(seg) && seg[pos] == '\\' {
+			pos++
+		}
+		sepCount := pos - sepStart
+		ident, next, identOK := readASCIIIdent(seg, pos)
+		if !identOK {
+			pos = sepStart
+			break
+		}
+		accepted, terminal := classifyNamespaceSegment(ident, len(segments))
+		if !accepted {
+			pos = sepStart
+			break
+		}
+		pos = next
+		segments = append(segments, ident)
+		if sepCount >= 2 {
+			hasDoubleInternal = true
+		}
+		if terminal {
+			break
+		}
+	}
+
+	if pos < len(seg) && seg[pos] == '\\' {
+		return "", 0, false
+	}
+	if len(segments) >= 2 && !hasDoubleInternal {
+		return "", 0, false
+	}
+	if len(segments) == 1 && (leadCount < 2 || !hasASCIILower(segments[0])) {
+		return "", 0, false
+	}
+
+	joined := strings.Join(segments, `\`)
+	if leadCount > 0 {
+		return `\` + joined, pos, true
+	}
+	return joined, pos, true
+}
+
+func normalizeEscapedNamespacesSegment(seg string, inCodeSpan bool) string {
+	if !strings.Contains(seg, `\\`) {
+		return seg
+	}
+	var out strings.Builder
+	out.Grow(len(seg))
+
+	for i := 0; i < len(seg); {
+		ch := seg[i]
+		if ch == '"' || (ch == '\'' && (inCodeSpan || !isPossessiveApostrophe(seg, i))) {
+			if end := findClosingQuote(seg, i, ch); end >= 0 {
+				out.WriteString(seg[i : end+1])
+				i = end + 1
+				continue
+			}
+		}
+		if (ch == '\\' || isASCIIUpper(ch)) && (i == 0 || !isDisallowedNamespaceLeftChar(seg[i-1])) {
+			if repl, nextPos, ok := parseEscapedNamespaceToken(seg, i); ok {
+				out.WriteString(repl)
+				i = nextPos
+				continue
+			}
+		}
+		out.WriteByte(ch)
+		i++
+	}
+
+	return out.String()
+}
+
+func findClosingBacktickRun(line string, start, tickLen int) int {
+	for i := start; i < len(line); {
+		if line[i] != '`' {
+			i++
+			continue
+		}
+		runEnd := i + 1
+		for runEnd < len(line) && line[runEnd] == '`' {
+			runEnd++
+		}
+		if runEnd-i == tickLen {
+			return i
+		}
+		i = runEnd
+	}
+	return -1
+}
+
+func normalizeEscapedNamespacesLine(line string) string {
+	if !strings.Contains(line, `\\`) {
+		return line
+	}
+	var out strings.Builder
+	out.Grow(len(line))
+
+	for i := 0; i < len(line); {
+		if line[i] != '`' {
+			nextTick := strings.IndexByte(line[i:], '`')
+			if nextTick < 0 {
+				out.WriteString(normalizeEscapedNamespacesSegment(line[i:], false))
+				break
+			}
+			out.WriteString(normalizeEscapedNamespacesSegment(line[i:i+nextTick], false))
+			i += nextTick
+			continue
+		}
+
+		runEnd := i + 1
+		for runEnd < len(line) && line[runEnd] == '`' {
+			runEnd++
+		}
+		closeIdx := findClosingBacktickRun(line, runEnd, runEnd-i)
+		if closeIdx < 0 {
+			out.WriteString(line[i:runEnd])
+			i = runEnd
+			continue
+		}
+		out.WriteString(line[i:runEnd])
+		out.WriteString(normalizeEscapedNamespacesSegment(line[runEnd:closeIdx], true))
+		closeEnd := closeIdx + (runEnd - i)
+		out.WriteString(line[closeIdx:closeEnd])
+		i = closeEnd
+	}
+
+	return out.String()
+}
+
+// normalizeEscapedNamespaces collapses repeated backslashes produced when JSON callers over-escape PHP-style namespaces outside fenced blocks and quotes.
+func normalizeEscapedNamespaces(raw string) string {
+	if !strings.Contains(raw, `\\`) {
+		return raw
+	}
+	var out strings.Builder
+	out.Grow(len(raw))
+	inFence := false
+
+	rest := raw
+	for rest != "" {
+		line, after, hasNL := strings.Cut(rest, "\n")
+		rest = after
+		eol := ""
+		if hasNL {
+			if trimmed, hadCR := strings.CutSuffix(line, "\r"); hadCR {
+				line = trimmed
+				eol = "\r\n"
+			} else {
+				eol = "\n"
+			}
+		}
+
+		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "```") {
+			inFence = !inFence
+		} else if !inFence {
+			line = normalizeEscapedNamespacesLine(line)
+		}
+		out.WriteString(line)
+		out.WriteString(eol)
+	}
+
+	return out.String()
+}
+
+func cleanDiagramDisplayText(fieldLabel, raw string, required bool) (string, error) {
+	return cleanDiagramText(fieldLabel, normalizeEscapedNamespaces(raw), required)
+}
+
 func cleanDiagramText(fieldLabel, raw string, required bool) (string, error) {
 	if strings.ContainsRune(raw, 0) {
 		return "", fmt.Errorf("%w: binary NUL byte in %s", ErrInvalidInput, fieldLabel)
@@ -2160,11 +2442,11 @@ func normalizeReviewDiagram(d *ReviewDiagram) (*ReviewDiagram, error) {
 		return nil, fmt.Errorf("%w: diagram allows at most %d edges", ErrInvalidInput, maxDiagramEdges)
 	}
 
-	title, err := cleanDiagramText("diagram.title", d.Title, false)
+	title, err := cleanDiagramDisplayText("diagram.title", d.Title, false)
 	if err != nil {
 		return nil, err
 	}
-	subtitle, err := cleanDiagramText("diagram.subtitle", d.Subtitle, false)
+	subtitle, err := cleanDiagramDisplayText("diagram.subtitle", d.Subtitle, false)
 	if err != nil {
 		return nil, err
 	}
@@ -2185,7 +2467,7 @@ func normalizeReviewDiagram(d *ReviewDiagram) (*ReviewDiagram, error) {
 		}
 		groupIDs[id] = struct{}{}
 
-		gTitle, err := cleanDiagramText(fmt.Sprintf("diagram.groups[%d].title", i), g.Title, true)
+		gTitle, err := cleanDiagramDisplayText(fmt.Sprintf("diagram.groups[%d].title", i), g.Title, true)
 		if err != nil {
 			return nil, err
 		}
@@ -2222,11 +2504,11 @@ func normalizeReviewDiagram(d *ReviewDiagram) (*ReviewDiagram, error) {
 			}
 		}
 
-		label, err := cleanDiagramText(fmt.Sprintf("diagram.nodes[%d].label", i), n.Label, true)
+		label, err := cleanDiagramDisplayText(fmt.Sprintf("diagram.nodes[%d].label", i), n.Label, true)
 		if err != nil {
 			return nil, err
 		}
-		detail, err := cleanDiagramText(fmt.Sprintf("diagram.nodes[%d].detail", i), n.Detail, false)
+		detail, err := cleanDiagramDisplayText(fmt.Sprintf("diagram.nodes[%d].detail", i), n.Detail, false)
 		if err != nil {
 			return nil, err
 		}
@@ -2264,7 +2546,7 @@ func normalizeReviewDiagram(d *ReviewDiagram) (*ReviewDiagram, error) {
 		if _, ok := nodeIDs[to]; !ok {
 			return nil, fmt.Errorf("%w: diagram edge references unknown target node %q", ErrInvalidInput, to)
 		}
-		eLabel, err := cleanDiagramText(fmt.Sprintf("diagram.edges[%d].label", i), e.Label, false)
+		eLabel, err := cleanDiagramDisplayText(fmt.Sprintf("diagram.edges[%d].label", i), e.Label, false)
 		if err != nil {
 			return nil, err
 		}

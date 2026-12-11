@@ -1,9 +1,10 @@
 import { Fragment, type ReactNode } from "react";
-import { splitAutoCodeTokens } from "../lib/reviewUtils";
+import { normalizeEscapedNamespaces, splitAutoCodeTokens } from "../lib/reviewUtils";
 
 interface MarkdownTextProps {
   text: string;
   className?: string;
+  normalizeNamespaces?: boolean;
 }
 
 function isSafeURL(raw: string): boolean {
@@ -102,8 +103,13 @@ function renderInline(line: string): ReactNode[] {
   return nodes;
 }
 
-export function MarkdownText({ text, className }: MarkdownTextProps) {
-  const lines = text.replaceAll("\r\n", "\n").split("\n");
+export function MarkdownText({
+  text,
+  className,
+  normalizeNamespaces = true,
+}: MarkdownTextProps) {
+  const source = normalizeNamespaces ? normalizeEscapedNamespaces(text) : text;
+  const lines = source.replaceAll("\r\n", "\n").split("\n");
   const blocks: ReactNode[] = [];
   let i = 0;
   let key = 0;
