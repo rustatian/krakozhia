@@ -841,7 +841,7 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 	if _, err := s.SetReviewFileViewed(ctx, created.ID, rev2.Files[0].ID, true); err != nil {
 		t.Fatalf("SetReviewFileViewed: %v", err)
 	}
-	if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved); err != nil {
+	if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 2); err != nil {
 		t.Fatalf("UpdateReviewStatus: %v", err)
 	}
 
@@ -1516,7 +1516,7 @@ func TestStoreAddReviewRevisionResetsApprovalStatus(t *testing.T) {
 					t.Fatalf("SaveReviewNotes rev1: %v", err)
 				}
 				if tc.initialStatus != store.ReviewStatusOpen {
-					if _, err := s.UpdateReviewStatus(ctx, created.ID, tc.initialStatus); err != nil {
+					if _, err := s.UpdateReviewStatus(ctx, created.ID, tc.initialStatus, 1); err != nil {
 						t.Fatalf("UpdateReviewStatus(%s): %v", tc.initialStatus, err)
 					}
 				}
@@ -1564,7 +1564,7 @@ func TestStoreAddReviewRevisionResetsApprovalStatus(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("SaveReviewNotes rev1: %v", err)
 		}
-		if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved); err != nil {
+		if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 1); err != nil {
 			t.Fatalf("UpdateReviewStatus rev1 approve: %v", err)
 		}
 		rev2, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
@@ -1587,7 +1587,7 @@ func TestStoreAddReviewRevisionResetsApprovalStatus(t *testing.T) {
 		if err != nil || notesRes.Status != store.ReviewStatusOpen {
 			t.Fatalf("SaveReviewNotes rev2 = %+v, err=%v", notesRes, err)
 		}
-		if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved); err != nil {
+		if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 2); err != nil {
 			t.Fatalf("UpdateReviewStatus rev2 approve: %v", err)
 		}
 		rev3, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
@@ -1607,4 +1607,92 @@ func TestStoreAddReviewRevisionResetsApprovalStatus(t *testing.T) {
 			t.Fatalf("GetReview rev3 = %+v, err=%v", detail.Review, err)
 		}
 	})
+}
+
+func TestUpdateReviewStatusRequiresCurrentReadyRevision(t *testing.T) {
+	t.Parallel()
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	filesFor := func(ver string) []store.ReviewFileInput {
+		return []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   1,
+				AfterContent: "package " + ver + "\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1 @@\n+package " + ver + "\n",
+			},
+		}
+	}
+
+	created, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Guard approval revision",
+		Branch:  "feat/guard-approval",
+		Files:   filesFor("v1"),
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+
+	if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 0); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("approve with expected_revision=0 err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 1); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("approve draft rev1 err = %v, want ErrConflict", err)
+	}
+
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     created.ID,
+		Revision:     1,
+		SummaryMD:    "Rev 1 ready.",
+		ReadingOrder: []string{"main.go"},
+		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v1"}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev1: %v", err)
+	}
+
+	// Push rev 2 (draft). GetReview serves rev 1 for display while current_revision is 2.
+	if _, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID:    created.ID,
+		HeadSHA:     "deadbeef2",
+		SourceAgent: "cli",
+		Files:       filesFor("v2"),
+	}); err != nil {
+		t.Fatalf("AddReviewRevision rev2: %v", err)
+	}
+
+	if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 1); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("approve stale rev1 while rev2 draft err = %v, want ErrConflict", err)
+	}
+	if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 2); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("approve draft rev2 err = %v, want ErrConflict", err)
+	}
+
+	// Promoting rev 2 to ready must keep status open (no inherited stale approval).
+	resRev2, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:      created.ID,
+		Revision:      2,
+		SummaryMD:     "Rev 2 ready.",
+		StepSummaryMD: "Promote rev 2 to ready.",
+		ReadingOrder:  []string{"main.go"},
+		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v2"}},
+	});
+	if err != nil {
+		t.Fatalf("SaveReviewNotes rev2: %v", err)
+	}
+	if resRev2.Status != store.ReviewStatusOpen {
+		t.Fatalf("SaveReviewNotes rev2 status = %q, want open", resRev2.Status)
+	}
+
+	if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 1); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("approve stale rev1 when rev2 ready err = %v, want ErrConflict", err)
+	}
+
+	approved, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 2)
+	if err != nil || approved.Status != store.ReviewStatusApproved {
+		t.Fatalf("approve ready rev2 = %+v, err=%v", approved, err)
+	}
 }

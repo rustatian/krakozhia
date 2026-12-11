@@ -12,6 +12,20 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: krakozhia_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h localhost -U postgres -d krakozhia_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v7
         with:
@@ -26,6 +40,8 @@ jobs:
       - run: bun run --cwd web build
       - run: go vet ./...
       - run: go test -race ./...
+        env:
+          KRAKOZHIA_TEST_DSN: postgres://postgres:test@localhost:5432/krakozhia_test?sslmode=disable
 
   image:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

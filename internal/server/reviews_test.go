@@ -373,7 +373,7 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 
 	statusReq, _ := http.NewRequestWithContext(ctx, http.MethodPost,
 		ts.URL+"/reviews/api/reviews/"+created.ReviewID+"/status",
-		strings.NewReader(`{"status":"approved"}`))
+		strings.NewReader(`{"status":"approved","expected_revision":1}`))
 	statusReq.Header.Set("Content-Type", "application/json")
 	statusResp, err := http.DefaultClient.Do(statusReq)
 	if err != nil {
@@ -1059,7 +1059,10 @@ func TestServerReviewsLiveSSE(t *testing.T) {
 	}, "browser revision.ready event")
 
 	// Human approves review -> new watcher connecting after c2 immediately receives review.status=approved.
-	statusPayload, _ := json.Marshal(server.BrowserReviewStatusRequest{Status: store.ReviewStatusApproved})
+	statusPayload, _ := json.Marshal(server.BrowserReviewStatusRequest{
+		Status:           store.ReviewStatusApproved,
+		ExpectedRevision: 2,
+	})
 	reqSt, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/status", bytes.NewReader(statusPayload))
 	reqSt.Header.Set("Content-Type", "application/json")
 	reqSt.Header.Set("Origin", ts.URL)
@@ -1479,15 +1482,18 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 		t.Fatalf("SaveReviewNotes rev1: %v", err)
 	}
 
-	postDecision := func(status string) {
+	postDecision := func(status string, expectedRev int) {
 		t.Helper()
-		payload, _ := json.Marshal(server.BrowserReviewStatusRequest{Status: status})
+		payload, _ := json.Marshal(server.BrowserReviewStatusRequest{
+			Status:           status,
+			ExpectedRevision: expectedRev,
+		})
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/status", bytes.NewReader(payload))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Origin", ts.URL)
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("POST status %s failed: err=%v resp=%v", status, err, resp)
+			t.Fatalf("POST status %s (rev %d) failed: err=%v resp=%v", status, expectedRev, err, resp)
 		}
 		_ = resp.Body.Close()
 	}
@@ -1525,7 +1531,7 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 	}
 
 	// Approve Rev 1, attach browser SSE + agent ignore_approved=1 SSE.
-	postDecision(store.ReviewStatusApproved)
+	postDecision(store.ReviewStatusApproved, 1)
 
 	browserCtx, cancelBrowser := context.WithCancel(ctx)
 	defer cancelBrowser()
@@ -1542,7 +1548,7 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 	}, "browser listening presence for agent watch")
 
 	// Re-posting approved on Rev 1 is skipped by ignore_approved=1.
-	postDecision(store.ReviewStatusApproved)
+	postDecision(store.ReviewStatusApproved, 1)
 	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
 		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
 	}, "browser receives duplicate Rev 1 approve")
@@ -1580,8 +1586,19 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 		t.Fatalf("GET review status after rev 2 = %q, want %q", detailOut.Review.Status, store.ReviewStatusOpen)
 	}
 
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:      rev.ID,
+		Revision:      2,
+		SummaryMD:     "Rev 2 summary.",
+		StepSummaryMD: "Promote rev 2 to ready.",
+		ReadingOrder:  []string{"main.go"},
+		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Rev 2."}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev2: %v", err)
+	}
+
 	// Approving Rev 2 now wakes the still-connected agent SSE stream.
-	postDecision(store.ReviewStatusApproved)
+	postDecision(store.ReviewStatusApproved, 2)
 	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
 		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
 	}, "still-connected agent wakes on Rev 2 approval")
@@ -1591,6 +1608,16 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 	rev3Resp := pushRevision(3)
 	if rev3Resp.Status != store.ReviewStatusOpen {
 		t.Fatalf("POST /revisions rev 3 status = %q, want %q", rev3Resp.Status, store.ReviewStatusOpen)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:      rev.ID,
+		Revision:      3,
+		SummaryMD:     "Rev 3 summary.",
+		StepSummaryMD: "Promote rev 3 to ready.",
+		ReadingOrder:  []string{"main.go"},
+		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Rev 3."}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev3: %v", err)
 	}
 
 	reconnectCtx, cancelReconnect := context.WithCancel(ctx)
@@ -1604,9 +1631,129 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusListening
 	}, "browser listening presence for Rev 3 reconnect")
 
-	postDecision(store.ReviewStatusApproved)
+	postDecision(store.ReviewStatusApproved, 3)
 	waitSSEEvent(t, reconnCh, func(ev server.ReviewEvent) bool {
 		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
 	}, "reconnect ignore_approved=1 stream wakes on Rev 3 approval when initial status is open")
 	cancelReconnect()
+}
+
+func TestServerReviewApproveRequiresCurrentReadyRevision(t *testing.T) {
+	s := openServerTestStore(t)
+	srv := server.New(server.Config{
+		Store:     s,
+		Inference: &fakeInference{},
+		Token:     "secret-token-123",
+		PublicURL: "https://kb.example.com",
+		Version:   "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	ctx := t.Context()
+
+	filesFor := func(ver string) []store.ReviewFileInput {
+		return []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   1,
+				AfterContent: "package " + ver + "\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1 @@\n+package " + ver + "\n",
+			},
+		}
+	}
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Approve guard HTTP+SSE test",
+		Branch:  "feat/approve-guard",
+		Files:   filesFor("v1"),
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     rev.ID,
+		Revision:     1,
+		SummaryMD:    "Rev 1 summary.",
+		ReadingOrder: []string{"main.go"},
+		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v1"}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev1: %v", err)
+	}
+
+	// Push rev 2 as draft; GET review still displays rev 1 while current_revision is 2.
+	if _, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID:    rev.ID,
+		HeadSHA:     "deadbeef2",
+		SourceAgent: "cli",
+		Files:       filesFor("v2"),
+	}); err != nil {
+		t.Fatalf("AddReviewRevision rev2: %v", err)
+	}
+
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+	agentCh := openSSEStream(t, watchCtx, ts.URL+"/api/v1/reviews/"+rev.ID+"/events", "secret-token-123")
+
+	postStatus := func(reqBody server.BrowserReviewStatusRequest) int {
+		t.Helper()
+		payload, _ := json.Marshal(reqBody)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/status", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", ts.URL)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST status: %v", err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	if code := postStatus(server.BrowserReviewStatusRequest{Status: store.ReviewStatusApproved}); code != http.StatusBadRequest {
+		t.Fatalf("missing expected_revision code = %d, want 400", code)
+	}
+	if code := postStatus(server.BrowserReviewStatusRequest{Status: store.ReviewStatusApproved, ExpectedRevision: 1}); code != http.StatusConflict {
+		t.Fatalf("stale rev 1 while rev 2 draft code = %d, want 409", code)
+	}
+	if code := postStatus(server.BrowserReviewStatusRequest{Status: store.ReviewStatusApproved, ExpectedRevision: 2}); code != http.StatusConflict {
+		t.Fatalf("draft rev 2 code = %d, want 409", code)
+	}
+
+	select {
+	case ev := <-agentCh:
+		t.Fatalf("expected no SSE event on rejected approvals, got %+v", ev)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Promote rev 2 to ready and confirm review remains open.
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:      rev.ID,
+		Revision:      2,
+		SummaryMD:     "Rev 2 summary.",
+		StepSummaryMD: "Promote rev 2 to ready.",
+		ReadingOrder:  []string{"main.go"},
+		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v2"}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev2: %v", err)
+	}
+	detailAfterRev2, err := s.GetReview(ctx, rev.ID, 0)
+	if err != nil {
+		t.Fatalf("GetReview after rev2 ready: %v", err)
+	}
+	if detailAfterRev2.Review.Status != store.ReviewStatusOpen || detailAfterRev2.Revision.Revision != 2 {
+		t.Fatalf("GetReview after rev2 ready = status:%q rev:%d, want open rev 2", detailAfterRev2.Review.Status, detailAfterRev2.Revision.Revision)
+	}
+
+	if code := postStatus(server.BrowserReviewStatusRequest{Status: store.ReviewStatusApproved, ExpectedRevision: 1}); code != http.StatusConflict {
+		t.Fatalf("stale rev 1 after rev 2 ready code = %d, want 409", code)
+	}
+	if code := postStatus(server.BrowserReviewStatusRequest{Status: store.ReviewStatusApproved, ExpectedRevision: 2}); code != http.StatusOK {
+		t.Fatalf("ready rev 2 approve code = %d, want 200", code)
+	}
+	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
+	}, "agent receives approved after rev 2 decision")
+	cancelWatch()
 }

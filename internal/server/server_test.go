@@ -137,6 +137,35 @@ func openServerTestStore(t *testing.T) *store.Store {
 	return s
 }
 
+var expectedMCPTools = []string{
+	"compare_benchmarks",
+	"delete_resource",
+	"find_related",
+	"get_document",
+	"get_global_instructions",
+	"get_learnings",
+	"get_note",
+	"get_project_brief",
+	"get_resources",
+	"get_review",
+	"get_review_comments",
+	"get_tutorial",
+	"get_tutorial_comments",
+	"list_documents",
+	"query_benchmarks",
+	"record_benchmark",
+	"reply_review_comment",
+	"reply_tutorial_comment",
+	"save_document",
+	"save_learning",
+	"save_note",
+	"save_resource",
+	"save_review_notes",
+	"save_tutorial_notes",
+	"search_knowledge",
+	"update_tutorial_status",
+}
+
 func TestBearerAuth(t *testing.T) {
 	t.Parallel()
 
@@ -733,31 +762,8 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		gotTools = append(gotTools, tool.Name)
 	}
 	slices.Sort(gotTools)
-	wantTools := []string{
-		"compare_benchmarks",
-		"delete_resource",
-		"find_related",
-		"get_document",
-		"get_global_instructions",
-		"get_learnings",
-		"get_note",
-		"get_project_brief",
-		"get_resources",
-		"get_review",
-		"get_review_comments",
-		"list_documents",
-		"query_benchmarks",
-		"record_benchmark",
-		"reply_review_comment",
-		"save_document",
-		"save_learning",
-		"save_note",
-		"save_resource",
-		"save_review_notes",
-		"search_knowledge",
-	}
-	if !slices.Equal(gotTools, wantTools) {
-		t.Fatalf("MCP tools = %v, want %v", gotTools, wantTools)
+	if !slices.Equal(gotTools, expectedMCPTools) {
+		t.Fatalf("MCP tools = %v, want %v", gotTools, expectedMCPTools)
 	}
 
 	instRes, err := session.CallTool(ctx, &mcp.CallToolParams{

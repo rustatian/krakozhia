@@ -10,6 +10,16 @@ import type {
   TutorialSummaryResponse,
 } from "./types";
 
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
     ...init,
@@ -29,7 +39,7 @@ async function requestJSON<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       // Preserve generic HTTP error when body is not JSON.
     }
-    throw new Error(msg);
+    throw new ApiError(resp.status, msg);
   }
   return (await resp.json()) as T;
 }
@@ -120,12 +130,17 @@ export async function setFileViewed(
 export async function updateReviewStatus(
   reviewID: string,
   status: "open" | "approved" | "archived",
+  expectedRevision?: number,
 ): Promise<Review> {
+  const body: { status: string; expected_revision?: number } = { status };
+  if (expectedRevision !== undefined && expectedRevision > 0) {
+    body.expected_revision = expectedRevision;
+  }
   return requestJSON<Review>(
     `/reviews/api/reviews/${encodeURIComponent(reviewID)}/status`,
     {
       method: "POST",
-      body: JSON.stringify({ status }),
+      body: JSON.stringify(body),
     },
   );
 }

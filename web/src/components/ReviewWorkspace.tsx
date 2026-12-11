@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  ApiError,
   createComment,
   getReview,
   setFileViewed,
@@ -22,7 +23,9 @@ import {
 } from "../api";
 import {
   buildCrossFileSymbolIndex,
+  canApproveReviewRevision,
   countCommentsByFile,
+  getLatestOverviewRevision,
   orderReviewFiles,
   pairInterRevisionFiles,
   resolveOverviewDisplayMode,
@@ -146,21 +149,23 @@ export function ReviewWorkspace({
     [reviewID],
   );
 
-  const silentRefresh = useCallback(async () => {
+  const silentRefresh = useCallback(async (): Promise<ReviewDetailResponse | null> => {
     const current = detailRef.current;
     if (!current) {
-      return;
+      return null;
     }
     const reqSeq = ++detailReqSeqRef.current;
     try {
       const next = await getReview(reviewID, current.revision.revision);
       if (reqSeq !== detailReqSeqRef.current) {
-        return;
+        return null;
       }
       setDetail(next);
       setSelectedRevision(next.revision.revision);
+      return next;
     } catch {
       // Keep the active view intact on transient SSE background refresh errors.
+      return null;
     }
   }, [reviewID]);
 
@@ -519,12 +524,52 @@ export function ReviewWorkspace({
       return;
     }
     setStatusBusy(true);
+    setError(null);
     try {
-      const updated = await updateReviewStatus(reviewID, status);
+      const expectedRevision =
+        status === "approved" ? detail?.revision.revision : undefined;
+      const updated = await updateReviewStatus(
+        reviewID,
+        status,
+        expectedRevision,
+      );
       detailReqSeqRef.current += 1;
       setDetail((prev) => (prev ? { ...prev, review: updated } : prev));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update status");
+      if (err instanceof ApiError && err.status === 409) {
+        const latest = await silentRefresh();
+        if (latest) {
+          const latestReady = getLatestOverviewRevision(
+            latest.revisions,
+            latest.review.current_revision,
+          );
+          if (latestReady > latest.revision.revision) {
+            setPendingNewRevision(latestReady);
+            setError(
+              `Revision ${latestReady} is ready. Load the latest revision before approving.`,
+            );
+          } else {
+            const latestRev = latest.revisions.find(
+              (r) => r.revision === latest.review.current_revision,
+            );
+            if (latestRev?.status === "draft") {
+              setError(
+                `Revision ${latestRev.revision} is still a draft waiting for agent WHY annotations.`,
+              );
+            } else {
+              setError(
+                "A newer revision is present. Load the latest ready revision before approving.",
+              );
+            }
+          }
+        } else {
+          setError(
+            "A newer revision is present. Load the latest ready revision before approving.",
+          );
+        }
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to update status");
+      }
     } finally {
       setStatusBusy(false);
     }
@@ -575,6 +620,21 @@ export function ReviewWorkspace({
     (r) => r.revision < rev.revision,
   );
   const compareMode = overviewMode.kind === "compare";
+  const canApprove = canApproveReviewRevision(review, rev);
+  const latestRevInfo = detail.revisions.find(
+    (r) => r.revision === review.current_revision,
+  );
+  let approveTitle = "Approve current revision";
+  if (review.status === "approved") {
+    approveTitle = "Review is already approved";
+  } else if (rev.status !== "ready") {
+    approveTitle = "Wait until revision notes finish loading before approving";
+  } else if (rev.revision !== review.current_revision) {
+    approveTitle =
+      latestRevInfo?.status === "draft"
+        ? `Revision ${review.current_revision} is still a draft waiting for agent WHY annotations`
+        : `Switch to revision ${review.current_revision} before approving`;
+  }
 
   return (
     <div ref={shellRef} className="ide-shell">
@@ -752,7 +812,8 @@ export function ReviewWorkspace({
               type="button"
               className="btn-resolve btn-sm"
               onClick={() => void handleReviewDecision("approved")}
-              disabled={statusBusy || review.status === "approved"}
+              disabled={statusBusy || !canApprove}
+              title={approveTitle}
             >
               <CheckCircle2 size={13} />
               <span>Approve</span>

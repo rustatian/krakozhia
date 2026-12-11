@@ -138,7 +138,8 @@ type BrowserFileViewedRequest struct {
 
 // BrowserReviewStatusRequest updates the overall review decision status.
 type BrowserReviewStatusRequest struct {
-	Status string `json:"status"`
+	Status           string `json:"status"`
+	ExpectedRevision int    `json:"expected_revision,omitzero"`
 }
 
 func withRequestBaseURL(next http.Handler) http.Handler {
@@ -470,7 +471,7 @@ func (s *Server) handleBrowserUpdateReviewStatus(w http.ResponseWriter, r *http.
 		writeError(w, err)
 		return
 	}
-	updated, err := s.store.UpdateReviewStatus(r.Context(), reviewID, req.Status)
+	updated, err := s.store.UpdateReviewStatus(r.Context(), reviewID, req.Status, req.ExpectedRevision)
 	if err != nil {
 		writeError(w, err)
 		return
