@@ -599,13 +599,13 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 	if afterComment > 0 {
 		q.Set("after_comment", strconv.FormatInt(afterComment, 10))
 	}
-	if ignoreApproved {
-		q.Set("ignore_approved", "1")
-	}
-	target := c.baseURL + "/api/v1/reviews/" + url.PathEscape(cleanID) + "/events"
+	baseTarget := c.baseURL + "/api/v1/reviews/" + url.PathEscape(cleanID) + "/events"
+	targetNoIgnore := baseTarget
 	if encoded := q.Encode(); encoded != "" {
-		target += "?" + encoded
+		targetNoIgnore += "?" + encoded
 	}
+	q.Set("ignore_approved", "1")
+	targetIgnore := baseTarget + "?" + q.Encode()
 
 	backoffs := []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second}
 	attempt := 0
@@ -614,6 +614,10 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
 		idleTimer := time.AfterFunc(sseIdleTimeout, attemptCancel)
 
+		target := targetNoIgnore
+		if ignoreApproved {
+			target = targetIgnore
+		}
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, target, nil)
 		if err != nil {
 			idleTimer.Stop()
@@ -656,19 +660,23 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 			continue
 		}
 
+		if status := strings.TrimSpace(resp.Header.Get("X-Review-Status")); status != "" && status != store.ReviewStatusApproved {
+			ignoreApproved = false
+		}
 		// Reset the idle watchdog on response headers and every SSE line (including keepalives).
 		idleTimer.Reset(sseIdleTimeout)
-		ev, progressed, readErr := readActionableWatchEvent(resp.Body, ignoreApproved, func() {
+		res, readErr := readActionableWatchEvent(resp.Body, ignoreApproved, func() {
 			idleTimer.Reset(sseIdleTimeout)
 		})
+		ignoreApproved = res.ignoreApproved
 		idleTimer.Stop()
 		_ = resp.Body.Close()
 		attemptCancel()
 		if readErr == nil {
-			if ev.AfterComment < afterComment {
-				ev.AfterComment = afterComment
+			if res.event.AfterComment < afterComment {
+				res.event.AfterComment = afterComment
 			}
-			return ev, nil
+			return res.event, nil
 		}
 		if errors.Is(readErr, errMaxSSEEventSize) {
 			return server.ReviewEvent{}, readErr
@@ -677,7 +685,7 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 			return server.ReviewEvent{}, ctx.Err()
 		}
 		waitDur := backoffs[min(attempt, len(backoffs)-1)]
-		if progressed {
+		if res.progressed {
 			attempt = 0
 			waitDur = backoffs[0]
 		}
@@ -711,14 +719,21 @@ func readSSELine(reader *bufio.Reader, maxBytes int) (string, error) {
 	return buf.String(), err
 }
 
-func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (server.ReviewEvent, bool, error) {
+type watchStreamResult struct {
+	event          server.ReviewEvent
+	progressed     bool
+	ignoreApproved bool
+}
+
+func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (watchStreamResult, error) {
 	reader := bufio.NewReaderSize(r, 64<<10)
 
 	var (
-		eventName  string
-		dataLines  []string
-		eventBytes int
-		progressed bool
+		eventName        string
+		dataLines        []string
+		eventBytes       int
+		progressed       bool
+		suppressApproved = ignoreApproved
 	)
 
 	dispatch := func() (server.ReviewEvent, bool) {
@@ -741,7 +756,10 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (
 		if ev.Event == "" {
 			ev.Event = curName
 		}
-		if isAgentWakeupEvent(&ev, ignoreApproved) {
+		if ev.Event == "revision.created" || (ev.Event == "review.status" && ev.Status != store.ReviewStatusApproved) {
+			suppressApproved = false
+		}
+		if isAgentWakeupEvent(&ev, suppressApproved) {
 			return ev, true
 		}
 		return server.ReviewEvent{}, false
@@ -750,7 +768,7 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (
 	for {
 		line, err := readSSELine(reader, maxSSEEventBytes-eventBytes)
 		if err != nil && !errors.Is(err, io.EOF) {
-			return server.ReviewEvent{}, progressed, err
+			return watchStreamResult{progressed: progressed, ignoreApproved: suppressApproved}, err
 		}
 		if len(line) > 0 {
 			if onLine != nil {
@@ -759,7 +777,7 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (
 			trimmed := strings.TrimRight(line, "\r\n")
 			if trimmed == "" {
 				if ev, ok := dispatch(); ok {
-					return ev, true, nil
+					return watchStreamResult{event: ev, progressed: true, ignoreApproved: suppressApproved}, nil
 				}
 			} else if strings.HasPrefix(trimmed, ":") {
 				if trimmed == ": keepalive" {
@@ -768,7 +786,7 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (
 			} else {
 				eventBytes += len(trimmed)
 				if eventBytes > maxSSEEventBytes {
-					return server.ReviewEvent{}, progressed, fmt.Errorf("%w (%d bytes)", errMaxSSEEventSize, eventBytes)
+					return watchStreamResult{progressed: progressed, ignoreApproved: suppressApproved}, fmt.Errorf("%w (%d bytes)", errMaxSSEEventSize, eventBytes)
 				}
 				field, val, hasColon := strings.Cut(trimmed, ":")
 				if hasColon {
@@ -784,9 +802,9 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (
 		}
 		if errors.Is(err, io.EOF) {
 			if ev, ok := dispatch(); ok {
-				return ev, true, nil
+				return watchStreamResult{event: ev, progressed: true, ignoreApproved: suppressApproved}, nil
 			}
-			return server.ReviewEvent{}, progressed, io.EOF
+			return watchStreamResult{progressed: progressed, ignoreApproved: suppressApproved}, io.EOF
 		}
 	}
 }

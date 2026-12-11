@@ -1463,3 +1463,148 @@ func TestStoreReviewNamespaceNormalizationPersistence(t *testing.T) {
 		t.Fatalf("agent reply = %+v", rev2Detail.Comments[0].Replies)
 	}
 }
+
+func TestStoreAddReviewRevisionResetsApprovalStatus(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	cases := []struct {
+		name          string
+		initialStatus string
+		wantAfterRev2 string
+	}{
+		{name: "draft_stays_draft", initialStatus: store.ReviewStatusDraft, wantAfterRev2: store.ReviewStatusDraft},
+		{name: "open_stays_open", initialStatus: store.ReviewStatusOpen, wantAfterRev2: store.ReviewStatusOpen},
+		{name: "changes_requested_stays_changes_requested", initialStatus: store.ReviewStatusChangesRequested, wantAfterRev2: store.ReviewStatusChangesRequested},
+		{name: "approved_resets_to_open", initialStatus: store.ReviewStatusApproved, wantAfterRev2: store.ReviewStatusOpen},
+		{name: "archived_stays_archived", initialStatus: store.ReviewStatusArchived, wantAfterRev2: store.ReviewStatusArchived},
+	}
+
+	fileForRev := func(rev string) []store.ReviewFileInput {
+		return []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   1,
+				AfterContent: "package " + rev + "\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1 @@\n+package " + rev + "\n",
+			},
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			created, err := s.CreateReview(ctx, &store.CreateReviewInput{
+				Project: "krakozhia",
+				Title:   "Status transition " + tc.name,
+				Branch:  "feat/" + tc.name,
+				Files:   fileForRev("v1"),
+			})
+			if err != nil {
+				t.Fatalf("CreateReview: %v", err)
+			}
+
+			if tc.initialStatus != store.ReviewStatusDraft {
+				if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+					ReviewID:     created.ID,
+					Revision:     1,
+					SummaryMD:    "Initial summary.",
+					ReadingOrder: []string{"main.go"},
+					WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Package declaration."}},
+				}); err != nil {
+					t.Fatalf("SaveReviewNotes rev1: %v", err)
+				}
+				if tc.initialStatus != store.ReviewStatusOpen {
+					if _, err := s.UpdateReviewStatus(ctx, created.ID, tc.initialStatus); err != nil {
+						t.Fatalf("UpdateReviewStatus(%s): %v", tc.initialStatus, err)
+					}
+				}
+			}
+
+			rev2, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+				ReviewID:    created.ID,
+				HeadSHA:     "deadbeef2",
+				SourceAgent: "cli",
+				Files:       fileForRev("v2"),
+			})
+			if err != nil {
+				t.Fatalf("AddReviewRevision rev2: %v", err)
+			}
+			if rev2.Status != tc.wantAfterRev2 {
+				t.Fatalf("AddReviewRevision status = %q, want %q", rev2.Status, tc.wantAfterRev2)
+			}
+
+			detail, err := s.GetReview(ctx, created.ID, 0)
+			if err != nil {
+				t.Fatalf("GetReview after rev2: %v", err)
+			}
+			if detail.Review.Status != tc.wantAfterRev2 {
+				t.Fatalf("GetReview status = %q, want %q", detail.Review.Status, tc.wantAfterRev2)
+			}
+		})
+	}
+
+	t.Run("rev2_reapprove_and_rev3_revokes_again", func(t *testing.T) {
+		created, err := s.CreateReview(ctx, &store.CreateReviewInput{
+			Project: "krakozhia",
+			Title:   "Status transition multi-rev",
+			Branch:  "feat/multi-rev-reapprove",
+			Files:   fileForRev("v1"),
+		})
+		if err != nil {
+			t.Fatalf("CreateReview: %v", err)
+		}
+		if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+			ReviewID:     created.ID,
+			Revision:     1,
+			SummaryMD:    "Initial summary.",
+			ReadingOrder: []string{"main.go"},
+			WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Package declaration."}},
+		}); err != nil {
+			t.Fatalf("SaveReviewNotes rev1: %v", err)
+		}
+		if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved); err != nil {
+			t.Fatalf("UpdateReviewStatus rev1 approve: %v", err)
+		}
+		rev2, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+			ReviewID:    created.ID,
+			HeadSHA:     "deadbeef2",
+			SourceAgent: "cli",
+			Files:       fileForRev("v2"),
+		})
+		if err != nil || rev2.Status != store.ReviewStatusOpen {
+			t.Fatalf("AddReviewRevision rev2 = %+v, err=%v", rev2, err)
+		}
+		notesRes, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+			ReviewID:      created.ID,
+			Revision:      2,
+			SummaryMD:     "Updated summary.",
+			StepSummaryMD: "Fix linter warning.",
+			ReadingOrder:  []string{"main.go"},
+			WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Updated package."}},
+		})
+		if err != nil || notesRes.Status != store.ReviewStatusOpen {
+			t.Fatalf("SaveReviewNotes rev2 = %+v, err=%v", notesRes, err)
+		}
+		if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved); err != nil {
+			t.Fatalf("UpdateReviewStatus rev2 approve: %v", err)
+		}
+		rev3, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+			ReviewID:    created.ID,
+			HeadSHA:     "deadbeef3",
+			SourceAgent: "cli",
+			Files:       fileForRev("v3"),
+		})
+		if err != nil {
+			t.Fatalf("AddReviewRevision rev3: %v", err)
+		}
+		if rev3.Status != store.ReviewStatusOpen {
+			t.Fatalf("rev3 status = %q, want %q", rev3.Status, store.ReviewStatusOpen)
+		}
+		detail, err := s.GetReview(ctx, created.ID, 0)
+		if err != nil || detail.Review.Status != store.ReviewStatusOpen {
+			t.Fatalf("GetReview rev3 = %+v, err=%v", detail.Review, err)
+		}
+	})
+}

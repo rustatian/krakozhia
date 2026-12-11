@@ -177,7 +177,7 @@ func runReviewWatch(client *Client, args []string, stdout io.Writer) error {
 	fs.SetOutput(io.Discard)
 	afterComment := fs.Int64("after-comment", 0, "only return comments created after this comment ID")
 	timeout := fs.Duration("timeout", 30*time.Minute, "maximum wait duration before emitting timeout JSON")
-	ignoreApproved := fs.Bool("ignore-approved", false, "keep watching for follow-up comments when review status is approved")
+	ignoreApproved := fs.Bool("ignore-approved", false, "keep watching when the current revision is already approved; resets if a new revision is pushed")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

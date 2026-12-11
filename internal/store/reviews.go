@@ -716,12 +716,14 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 		return CreateReviewResult{}, err
 	}
 
-	_, err = tx.Exec(ctx, `
+	err = tx.QueryRow(ctx, `
 		UPDATE reviews
 		SET current_revision = $2,
 		    title = CASE WHEN $3 <> '' THEN $3 ELSE title END,
+		    status = CASE WHEN status = 'approved' THEN 'open' ELSE status END,
 		    updated_at = NOW()
-		WHERE id = $1`, reviewID, nextRev, title)
+		WHERE id = $1
+		RETURNING status`, reviewID, nextRev, title).Scan(&status)
 	if err != nil {
 		return CreateReviewResult{}, err
 	}
