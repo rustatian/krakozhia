@@ -72,6 +72,8 @@ interface FileReviewSectionProps {
   diffStyle: "unified" | "split";
   globalFullFile: boolean;
   theme: "dark" | "light";
+  revisionLabelPrefix?: string;
+  whyTagLabel?: string;
   activeDraft: DraftSelection | null;
   submittingComment: boolean;
   commentError: string | null;
@@ -176,6 +178,8 @@ export function FileReviewSection({
   diffStyle,
   globalFullFile,
   theme,
+  revisionLabelPrefix,
+  whyTagLabel,
   activeDraft,
   submittingComment,
   commentError,
@@ -350,6 +354,7 @@ export function FileReviewSection({
             allFiles={allFiles}
             symbolIndex={symbolIndex}
             theme={theme}
+            tagLabel={whyTagLabel}
             onJumpToFile={onJumpToFile}
             onComment={
               compareMode
@@ -369,6 +374,7 @@ export function FileReviewSection({
           <CommentThreadCard
             thread={payload.thread}
             currentRevision={revision}
+            revisionLabelPrefix={revisionLabelPrefix}
             allFiles={allFiles}
             symbolIndex={symbolIndex}
             theme={theme}
@@ -531,6 +537,7 @@ export function FileReviewSection({
                   allFiles={allFiles}
                   symbolIndex={symbolIndex}
                   theme={theme}
+                  tagLabel={whyTagLabel}
                   onJumpToFile={onJumpToFile}
                 />
               ))}
@@ -544,6 +551,7 @@ export function FileReviewSection({
                   key={`${revision}-${thread.root.id}`}
                   thread={thread}
                   currentRevision={revision}
+                  revisionLabelPrefix={revisionLabelPrefix}
                   allFiles={allFiles}
                   symbolIndex={symbolIndex}
                   theme={theme}

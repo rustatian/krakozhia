@@ -10,6 +10,7 @@ interface WhyCardProps {
   allFiles?: ReviewFile[];
   symbolIndex?: Map<string, SymbolDeclaration[]>;
   theme?: "dark" | "light";
+  tagLabel?: string;
   onJumpToFile?: (filePath: string) => void;
   onComment?: (note: ReviewWhyNote) => void;
 }
@@ -19,6 +20,7 @@ export function WhyCard({
   allFiles = [],
   symbolIndex,
   theme = "dark",
+  tagLabel = "WHY",
   onJumpToFile,
   onComment,
 }: WhyCardProps) {
@@ -41,7 +43,7 @@ export function WhyCard({
   return (
     <div className="why-card">
       <div className="why-gutter">
-        <span className="why-tag">WHY</span>
+        <span className="why-tag">{tagLabel}</span>
       </div>
       <div className="why-content">
         <div className="why-meta">

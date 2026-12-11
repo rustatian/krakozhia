@@ -28,6 +28,10 @@ export default defineConfig({
         target: process.env.KRAKOZHIA_DEV_API || "http://127.0.0.1:8080",
         changeOrigin: true,
       },
+      "/tutorials/api": {
+        target: process.env.KRAKOZHIA_DEV_API || "http://127.0.0.1:8080",
+        changeOrigin: true,
+      },
     },
   },
 });

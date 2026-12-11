@@ -12,6 +12,7 @@ interface CommentThreadCardProps {
   allFiles: ReviewFile[];
   symbolIndex?: Map<string, SymbolDeclaration[]>;
   theme?: "dark" | "light";
+  revisionLabelPrefix?: string;
   agentReplying?: boolean;
   onReply: (parentID: number, body: string) => Promise<void>;
   onToggleStatus: (commentID: number, nextStatus: "resolved" | "open") => Promise<void>;
@@ -39,6 +40,7 @@ function ReplyTurn({
   currentFilePath,
   symbolIndex,
   theme,
+  revisionLabelPrefix = "Rev",
   showReplyAction,
   replyDisabled,
   onToggleReply,
@@ -49,6 +51,7 @@ function ReplyTurn({
   currentFilePath?: string;
   symbolIndex?: Map<string, SymbolDeclaration[]>;
   theme?: "dark" | "light";
+  revisionLabelPrefix?: string;
   showReplyAction?: boolean;
   replyDisabled?: boolean;
   onToggleReply?: () => void;
@@ -72,7 +75,9 @@ function ReplyTurn({
     >
       <div className="thread-reply-meta">
         <AuthorBadge author={reply.author} />
-        <span className="thread-anchor">Rev {reply.revision}</span>
+        <span className="thread-anchor">
+          {revisionLabelPrefix} {reply.revision}
+        </span>
         {showReplyAction && onToggleReply ? (
           <button
             type="button"
@@ -101,6 +106,7 @@ export function CommentThreadCard({
   allFiles,
   symbolIndex,
   theme = "dark",
+  revisionLabelPrefix = "Rev",
   agentReplying = false,
   onReply,
   onToggleStatus,
@@ -193,7 +199,7 @@ export function CommentThreadCard({
           <div className="thread-meta">
             <AuthorBadge author={root.author} />
             <span className="thread-anchor">
-              Rev {root.revision} · {lineLabel}
+              {revisionLabelPrefix} {root.revision} · {lineLabel}
             </span>
             <span className={`thread-status thread-status--${root.status}`}>
               {STATUS_LABELS[root.status] ?? root.status}
@@ -256,6 +262,7 @@ export function CommentThreadCard({
               currentFilePath={root.file_path || undefined}
               symbolIndex={symbolIndex}
               theme={theme}
+              revisionLabelPrefix={revisionLabelPrefix}
               showReplyAction={!isResolved && idx === thread.replies.length - 1}
               replyDisabled={submitting}
               onToggleReply={handleToggleReply}
