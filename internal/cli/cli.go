@@ -218,10 +218,11 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 	}
 	pruneOldSessions(filepath.Join(stateDir, "sessions"), sessionRetention)
 
-	notes, warnings, err := note.ScanDir(projectsDir)
+	scan, err := note.ScanDir(projectsDir)
 	if err != nil {
 		return err
 	}
+	notes := scan.Notes
 	homeDir, _ := os.UserHomeDir()
 	resolvedSlugs := map[string]string{}
 	for i := range notes {
@@ -234,7 +235,7 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 		resolvedSlugs[slug] = canonical
 		notes[i].Project = canonical
 	}
-	for _, w := range warnings {
+	for _, w := range scan.Warnings {
 		_, _ = fmt.Fprintln(stderr, "skip:", w)
 	}
 
@@ -267,16 +268,27 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 	}
 
 	var toDelete []string
-	for id := range prevManifest.Hashes {
-		if _, onDisk := localByID[id]; !onDisk {
-			if _, onServer := serverHashes[id]; onServer {
-				toDelete = append(toDelete, id)
-			}
+	retainManifest := map[string]string{}
+	for id, prevHash := range prevManifest.Hashes {
+		if _, parsed := localByID[id]; parsed {
+			continue
+		}
+		// Preserve server copies and prior manifest entries when scan was incomplete or file still exists with broken frontmatter.
+		if scan.Incomplete || scan.DiscoveredIDs[id] {
+			retainManifest[id] = prevHash
+			continue
+		}
+		if _, onServer := serverHashes[id]; onServer {
+			toDelete = append(toDelete, id)
 		}
 	}
 
 	if len(toUpsert) == 0 && len(toDelete) == 0 {
-		if err := saveManifest(manifestPath, localByID, nil, nil); err != nil {
+		if err := saveManifest(manifestPath, localByID, nil, retainManifest); err != nil {
+			return err
+		}
+		if len(scan.Warnings) > 0 || scan.Incomplete {
+			_, err = fmt.Fprintf(stdout, "sync: up to date (%d notes, skipped=%d)\n", len(notes), len(scan.Warnings))
 			return err
 		}
 		_, err = fmt.Fprintf(stdout, "sync: up to date (%d notes)\n", len(notes))
@@ -286,7 +298,10 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 	totalWritten := 0
 	totalDeleted := 0
 	failedIDs := map[string]bool{}
-	retainDeletes := map[string]string{}
+	retainDeletes := make(map[string]string, len(retainManifest))
+	for id, h := range retainManifest {
+		retainDeletes[id] = h
+	}
 	deleteErrors := 0
 	recordSyncErrors := func(errs []string, sentDeletes []string) {
 		for _, e := range errs {
@@ -335,7 +350,7 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "sync: written=%d deleted=%d skipped=%d total=%d\n",
-		totalWritten, totalDeleted, len(warnings)+len(failedIDs)+deleteErrors, len(notes))
+		totalWritten, totalDeleted, len(scan.Warnings)+len(failedIDs)+deleteErrors, len(notes))
 	return err
 }
 

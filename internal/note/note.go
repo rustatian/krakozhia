@@ -4,12 +4,14 @@ package note
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -25,56 +27,121 @@ type Note struct {
 	UpdatedAt   time.Time
 }
 
-// ScanDir scans <projectsDir>/*/memory/*.md, parses frontmatter, and returns notes sorted by ID.
-func ScanDir(projectsDir string) ([]Note, []string, error) {
-	pattern := filepath.Join(projectsDir, "*", "memory", "*.md")
-	paths, err := filepath.Glob(pattern)
+// ScanResult reports discovered, parsed, and skipped notes from a projects tree scan.
+type ScanResult struct {
+	Notes         []Note
+	DiscoveredIDs map[string]bool
+	Warnings      []string
+	Incomplete    bool
+}
+
+// ScanDir scans <projectsDir>/*/memory/*.md, parses frontmatter, and returns discovered and parsed note state.
+func ScanDir(projectsDir string) (ScanResult, error) {
+	res := ScanResult{
+		DiscoveredIDs: map[string]bool{},
+	}
+	rootInfo, err := os.Stat(projectsDir)
 	if err != nil {
-		return nil, nil, err
+		res.Incomplete = true
+		res.Warnings = append(res.Warnings, fmt.Sprintf("scan root %q: %v", projectsDir, err))
+		return res, nil
+	}
+	if !rootInfo.IsDir() {
+		res.Incomplete = true
+		res.Warnings = append(res.Warnings, fmt.Sprintf("scan root %q is not a directory", projectsDir))
+		return res, nil
 	}
 
-	var notes []Note
-	var warnings []string
-	for _, p := range paths {
-		if filepath.Base(p) == "MEMORY.md" {
-			continue
-		}
-		project := filepath.Base(filepath.Dir(filepath.Dir(p)))
-		stem := strings.TrimSuffix(filepath.Base(p), ".md")
-		id := project + "/" + stem
-
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("%s: read: %v", id, err))
-			continue
-		}
-		info, err := os.Stat(p)
-		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("%s: stat: %v", id, err))
-			continue
-		}
-		content := string(raw)
-		fm, ok := parseFrontmatter(content, info.ModTime().UTC())
-		if !ok {
-			warnings = append(warnings, fmt.Sprintf("%s: missing or invalid frontmatter", id))
-			continue
-		}
-		sum := sha256.Sum256(raw)
-		notes = append(notes, Note{
-			ID:          id,
-			Project:     project,
-			NoteType:    fm.noteType,
-			Name:        fm.name,
-			Description: fm.desc,
-			Content:     content,
-			ContentHash: hex.EncodeToString(sum[:]),
-			UpdatedAt:   fm.updated,
-		})
+	projEntries, err := os.ReadDir(projectsDir)
+	if err != nil {
+		res.Incomplete = true
+		res.Warnings = append(res.Warnings, fmt.Sprintf("read root %q: %v", projectsDir, err))
+		return res, nil
 	}
-	slices.SortFunc(notes, func(a, b Note) int {
+
+	for _, projEntry := range projEntries {
+		slug := projEntry.Name()
+		projPath := filepath.Join(projectsDir, slug)
+		isDir := projEntry.IsDir()
+		if projEntry.Type()&os.ModeSymlink != 0 {
+			info, err := os.Stat(projPath)
+			if err != nil {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("stat project dir %q: %v", slug, err))
+				continue
+			}
+			isDir = info.IsDir()
+		}
+		if !isDir {
+			continue
+		}
+
+		memDir := filepath.Join(projPath, "memory")
+		memEntries, err := os.ReadDir(memDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				continue
+			}
+			res.Incomplete = true
+			res.Warnings = append(res.Warnings, fmt.Sprintf("read memory dir %q: %v", slug, err))
+			continue
+		}
+
+		for _, memEntry := range memEntries {
+			name := memEntry.Name()
+			if !strings.HasSuffix(name, ".md") || name == "MEMORY.md" {
+				continue
+			}
+			filePath := filepath.Join(memDir, name)
+			if memEntry.IsDir() {
+				continue
+			}
+			if !memEntry.Type().IsRegular() && memEntry.Type()&os.ModeSymlink != 0 {
+				info, err := os.Stat(filePath)
+				if err == nil && info.IsDir() {
+					continue
+				}
+			}
+
+			stem := strings.TrimSuffix(name, ".md")
+			id := slug + "/" + stem
+			res.DiscoveredIDs[id] = true
+
+			raw, err := os.ReadFile(filePath)
+			if err != nil {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: read: %v", id, err))
+				continue
+			}
+			info, err := os.Stat(filePath)
+			if err != nil {
+				res.Incomplete = true
+				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: stat: %v", id, err))
+				continue
+			}
+			content := string(raw)
+			fm, ok := parseFrontmatter(content, info.ModTime().UTC())
+			if !ok {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: missing or invalid frontmatter", id))
+				continue
+			}
+			sum := sha256.Sum256(raw)
+			res.Notes = append(res.Notes, Note{
+				ID:          id,
+				Project:     slug,
+				NoteType:    fm.noteType,
+				Name:        fm.name,
+				Description: fm.desc,
+				Content:     content,
+				ContentHash: hex.EncodeToString(sum[:]),
+				UpdatedAt:   fm.updated,
+			})
+		}
+	}
+	slices.SortFunc(res.Notes, func(a, b Note) int {
 		return strings.Compare(a.ID, b.ID)
 	})
-	return notes, warnings, nil
+	return res, nil
 }
 
 // LocalPath returns the workstation file path for a note ID, or "" if the ID is unsafe.

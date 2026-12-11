@@ -106,12 +106,27 @@ Details.
 				}
 			}
 
-			notes, warns, err := note.ScanDir(root)
+			scan, err := note.ScanDir(root)
 			if err != nil {
 				t.Fatalf("ScanDir error: %v", err)
 			}
+			if scan.Incomplete {
+				t.Fatalf("ScanDir Incomplete = true, want false (warnings=%v)", scan.Warnings)
+			}
+			notes, warns := scan.Notes, scan.Warnings
 			if len(warns) != tc.wantWarnings {
 				t.Fatalf("warnings = %d (%v), want %d", len(warns), warns, tc.wantWarnings)
+			}
+			for rel := range tc.files {
+				if filepath.Base(rel) == "MEMORY.md" {
+					continue
+				}
+				slug := filepath.Dir(filepath.Dir(rel))
+				stem := filepath.Base(rel)
+				id := slug + "/" + stem[:len(stem)-3]
+				if !scan.DiscoveredIDs[id] {
+					t.Fatalf("DiscoveredIDs missing %q: %+v", id, scan.DiscoveredIDs)
+				}
 			}
 			if len(notes) != len(tc.wantIDs) {
 				t.Fatalf("len(notes) = %d, want %d", len(notes), len(tc.wantIDs))
@@ -139,6 +154,48 @@ Details.
 			}
 		})
 	}
+}
+
+func TestScanDirIncompleteOnUnavailablePaths(t *testing.T) {
+	t.Parallel()
+
+	t.Run("missing projects root sets Incomplete", func(t *testing.T) {
+		t.Parallel()
+		scan, err := note.ScanDir(filepath.Join(t.TempDir(), "missing"))
+		if err != nil {
+			t.Fatalf("ScanDir error: %v", err)
+		}
+		if !scan.Incomplete || len(scan.Warnings) == 0 {
+			t.Fatalf("got Incomplete=%v warnings=%v, want Incomplete=true with warning", scan.Incomplete, scan.Warnings)
+		}
+	})
+
+	t.Run("unreadable memory directory sets Incomplete", func(t *testing.T) {
+		t.Parallel()
+		if os.Geteuid() == 0 {
+			t.Skip("root ignores chmod 000 directory permissions")
+		}
+		root := t.TempDir()
+		memDir := filepath.Join(root, "-proj", "memory")
+		if err := os.MkdirAll(memDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(memDir, "n.md"), []byte("---\nname: n\ndescription: d\ntype: project\n---\nbody\n"), 0o600); err != nil {
+			t.Fatalf("write: %v", err)
+		}
+		if err := os.Chmod(memDir, 0o000); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(memDir, 0o755) })
+
+		scan, err := note.ScanDir(root)
+		if err != nil {
+			t.Fatalf("ScanDir error: %v", err)
+		}
+		if !scan.Incomplete || len(scan.Warnings) == 0 {
+			t.Fatalf("got Incomplete=%v warnings=%v, want Incomplete=true with warning", scan.Incomplete, scan.Warnings)
+		}
+	})
 }
 
 func TestLocalPath(t *testing.T) {
