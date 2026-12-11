@@ -26,6 +26,7 @@ import {
   orderReviewFiles,
   pairInterRevisionFiles,
   resolveOverviewDisplayMode,
+  shouldFoldCommentSectionByDefault,
 } from "../lib/reviewUtils";
 import { isReviewTutorialEligible } from "../lib/tutorialUtils";
 import type {
@@ -37,6 +38,7 @@ import type {
   ReviewWhyNote,
 } from "../types";
 import { CommentComposer } from "./CommentComposer";
+import { CommentSection } from "./CommentSection";
 import { CommentThreadCard } from "./CommentThreadCard";
 import { FileReviewSection, type DraftSelection } from "./FileReviewSection";
 import { LearnPRModal } from "./LearnPRModal";
@@ -104,6 +106,9 @@ export function ReviewWorkspace({
   const [agentStatus, setAgentStatus] = useState<AgentPresenceStatus>("offline");
   const [replyingCommentID, setReplyingCommentID] = useState(0);
   const [pendingNewRevision, setPendingNewRevision] = useState<number | null>(null);
+  const [generalCommentsFolded, setGeneralCommentsFolded] = useState<boolean | null>(
+    null,
+  );
 
   const fileSearchRef = useRef<HTMLInputElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -165,6 +170,7 @@ export function ReviewWorkspace({
     setCompareDetail(null);
     setActiveDraft(null);
     setGeneralComposerOpen(false);
+    setGeneralCommentsFolded(null);
     setAgentStatus("offline");
     setReplyingCommentID(0);
     setPendingNewRevision(null);
@@ -464,6 +470,7 @@ export function ReviewWorkspace({
         body,
       });
       setGeneralComposerOpen(false);
+      setGeneralCommentsFolded(false);
       await refreshCurrent();
     } catch (err) {
       setCommentError(err instanceof Error ? err.message : "Failed to save comment");
@@ -1120,26 +1127,43 @@ export function ReviewWorkspace({
                   </div>
                 ) : null}
 
-                {!compareMode && generalThreads.length > 0 ? (
-                  <div className="general-threads">
-                    {generalThreads.map((thread) => (
-                      <CommentThreadCard
-                        key={`${rev.revision}-${thread.root.id}`}
-                        thread={thread}
-                        currentRevision={rev.revision}
-                        allFiles={detail.files}
-                        symbolIndex={symbolIndex}
-                        theme={theme}
-                        agentReplying={
-                          agentStatus === "replying" && replyingCommentID === thread.root.id
-                        }
-                        onReply={handleReply}
-                        onToggleStatus={handleToggleCommentStatus}
-                        onJumpToFile={jumpToFile}
-                      />
-                    ))}
-                  </div>
-                ) : null}
+                {!compareMode && generalThreads.length > 0
+                  ? (() => {
+                      const effectiveGeneralFolded =
+                        generalCommentsFolded ??
+                        shouldFoldCommentSectionByDefault(generalThreads);
+                      return (
+                        <CommentSection
+                          title="General comments"
+                          threads={generalThreads}
+                          folded={effectiveGeneralFolded}
+                          onToggle={() =>
+                            setGeneralCommentsFolded(!effectiveGeneralFolded)
+                          }
+                        >
+                          <div className="general-threads">
+                            {generalThreads.map((thread) => (
+                              <CommentThreadCard
+                                key={`${rev.revision}-${thread.root.id}`}
+                                thread={thread}
+                                currentRevision={rev.revision}
+                                allFiles={detail.files}
+                                symbolIndex={symbolIndex}
+                                theme={theme}
+                                agentReplying={
+                                  agentStatus === "replying" &&
+                                  replyingCommentID === thread.root.id
+                                }
+                                onReply={handleReply}
+                                onToggleStatus={handleToggleCommentStatus}
+                                onJumpToFile={jumpToFile}
+                              />
+                            ))}
+                          </div>
+                        </CommentSection>
+                      );
+                    })()
+                  : null}
 
                 {!compareMode && generalComposerOpen ? (
                   <CommentComposer

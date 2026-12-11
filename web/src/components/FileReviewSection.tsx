@@ -23,9 +23,11 @@ import type {
 import {
   mapSideToPierre,
   mapPierreSideToStore,
+  shouldFoldCommentSectionByDefault,
   type SymbolDeclaration,
 } from "../lib/reviewUtils";
 import { WhyCard } from "./WhyCard";
+import { CommentSection } from "./CommentSection";
 import { CommentThreadCard } from "./CommentThreadCard";
 import { CommentComposer } from "./CommentComposer";
 
@@ -194,6 +196,7 @@ export function FileReviewSection({
   const [collapsed, setCollapsed] = useState(false);
   const [localFullFile, setLocalFullFile] = useState<boolean | null>(null);
   const [viewedBusy, setViewedBusy] = useState(false);
+  const [topThreadsFolded, setTopThreadsFolded] = useState<boolean | null>(null);
 
   const isContext = changeType === "context";
   const fullFile = isContext ? true : (localFullFile ?? globalFullFile);
@@ -544,25 +547,39 @@ export function FileReviewSection({
             </div>
           ) : null}
 
-          {topThreads.length > 0 ? (
-            <div className="file-top-stack">
-              {topThreads.map((thread) => (
-                <CommentThreadCard
-                  key={`${revision}-${thread.root.id}`}
-                  thread={thread}
-                  currentRevision={revision}
-                  revisionLabelPrefix={revisionLabelPrefix}
-                  allFiles={allFiles}
-                  symbolIndex={symbolIndex}
-                  theme={theme}
-                  agentReplying={replyingCommentID === thread.root.id}
-                  onReply={onReply}
-                  onToggleStatus={onToggleCommentStatus}
-                  onJumpToFile={onJumpToFile}
-                />
-              ))}
-            </div>
-          ) : null}
+          {topThreads.length > 0
+            ? (() => {
+                const effectiveTopThreadsFolded =
+                  topThreadsFolded ?? shouldFoldCommentSectionByDefault(topThreads);
+                return (
+                  <CommentSection
+                    title="File comments"
+                    variant="file"
+                    threads={topThreads}
+                    folded={effectiveTopThreadsFolded}
+                    onToggle={() => setTopThreadsFolded(!effectiveTopThreadsFolded)}
+                  >
+                    <div className="file-top-stack comment-section-file-body">
+                      {topThreads.map((thread) => (
+                        <CommentThreadCard
+                          key={`${revision}-${thread.root.id}`}
+                          thread={thread}
+                          currentRevision={revision}
+                          revisionLabelPrefix={revisionLabelPrefix}
+                          allFiles={allFiles}
+                          symbolIndex={symbolIndex}
+                          theme={theme}
+                          agentReplying={replyingCommentID === thread.root.id}
+                          onReply={onReply}
+                          onToggleStatus={onToggleCommentStatus}
+                          onJumpToFile={onJumpToFile}
+                        />
+                      ))}
+                    </div>
+                  </CommentSection>
+                );
+              })()
+            : null}
 
           {isUnchangedInCompare ? (
             <div className="file-empty-notice">

@@ -1,6 +1,19 @@
 import { useMemo, useState } from "react";
-import { Bot, CheckCircle2, MessageSquare, RotateCcw, User } from "lucide-react";
-import { extractInlineCodeRefs, type SymbolDeclaration } from "../lib/reviewUtils";
+import {
+  Bot,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  MessageSquare,
+  RotateCcw,
+  User,
+} from "lucide-react";
+import {
+  extractInlineCodeRefs,
+  formatThreadReplyCount,
+  shouldFoldThreadByDefault,
+  type SymbolDeclaration,
+} from "../lib/reviewUtils";
 import type { ReviewComment, ReviewCommentThread, ReviewFile } from "../types";
 import { CodeReferenceChips } from "./CodeReferenceChips";
 import { CommentComposer } from "./CommentComposer";
@@ -112,6 +125,15 @@ export function CommentThreadCard({
   onToggleStatus,
   onJumpToFile,
 }: CommentThreadCardProps) {
+  const [folded, setFolded] = useState(() =>
+    shouldFoldThreadByDefault(thread.root.status),
+  );
+  const [prevStatus, setPrevStatus] = useState(thread.root.status);
+  if (thread.root.status !== prevStatus) {
+    setPrevStatus(thread.root.status);
+    setFolded(shouldFoldThreadByDefault(thread.root.status));
+  }
+
   const [replyOpen, setReplyOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -121,7 +143,8 @@ export function CommentThreadCard({
 
   const root = thread.root;
   const isResolved = root.status === "resolved";
-  const replyComposerVisible = !isResolved && replyOpen;
+  const replyComposerVisible = !isResolved && !folded && replyOpen;
+  const replyCountLabel = formatThreadReplyCount(thread.replies.length);
   const lastAuthor =
     thread.replies.length > 0
       ? thread.replies[thread.replies.length - 1].author
@@ -159,7 +182,12 @@ export function CommentThreadCard({
   }
 
   function handleToggleReply() {
-    setReplyOpen((v) => !v);
+    if (folded) {
+      setFolded(false);
+      setReplyOpen(true);
+    } else {
+      setReplyOpen((v) => !v);
+    }
     setError(null);
   }
 
@@ -167,7 +195,9 @@ export function CommentThreadCard({
     setSubmitting(true);
     setError(null);
     try {
-      await onToggleStatus(root.id, isResolved ? "open" : "resolved");
+      const nextStatus = isResolved ? "open" : "resolved";
+      await onToggleStatus(root.id, nextStatus);
+      setFolded(shouldFoldThreadByDefault(nextStatus));
       if (!isResolved) {
         setReplyOpen(false);
       }
@@ -178,16 +208,20 @@ export function CommentThreadCard({
     }
   }
 
+  const cardClass = [
+    "thread-card",
+    isResolved
+      ? "thread-card--resolved"
+      : root.status === "addressed"
+        ? "thread-card--addressed"
+        : "",
+    folded ? "thread-card--folded" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
   return (
-    <div
-      className={
-        isResolved
-          ? "thread-card thread-card--resolved"
-          : root.status === "addressed"
-            ? "thread-card thread-card--addressed"
-            : "thread-card"
-      }
-    >
+    <div className={cardClass}>
       <div
         className={
           root.author === "agent"
@@ -197,6 +231,15 @@ export function CommentThreadCard({
       >
         <div className="thread-header">
           <div className="thread-meta">
+            <button
+              type="button"
+              className="thread-fold-btn"
+              aria-expanded={!folded}
+              aria-label={folded ? "Expand comment thread" : "Collapse comment thread"}
+              onClick={() => setFolded((v) => !v)}
+            >
+              {folded ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+            </button>
             <AuthorBadge author={root.author} />
             <span className="thread-anchor">
               {revisionLabelPrefix} {root.revision} · {lineLabel}
@@ -204,7 +247,10 @@ export function CommentThreadCard({
             <span className={`thread-status thread-status--${root.status}`}>
               {STATUS_LABELS[root.status] ?? root.status}
             </span>
-            {root.code_snippet ? (
+            {replyCountLabel ? (
+              <span className="thread-reply-count">{replyCountLabel}</span>
+            ) : null}
+            {!folded && root.code_snippet ? (
               <button
                 type="button"
                 className="btn-link"
@@ -215,7 +261,7 @@ export function CommentThreadCard({
             ) : null}
           </div>
           <div className="thread-actions">
-            {!isResolved && thread.replies.length === 0 ? (
+            {!isResolved && (thread.replies.length === 0 || folded) ? (
               <button
                 type="button"
                 className="btn-ghost btn-sm"
@@ -238,21 +284,25 @@ export function CommentThreadCard({
           </div>
         </div>
 
-        {showSnippet && root.code_snippet ? (
+        {!folded && showSnippet && root.code_snippet ? (
           <pre className="thread-snippet">
             <code>{root.code_snippet}</code>
           </pre>
         ) : null}
 
-        <MarkdownText
-          text={root.body}
-          className="thread-body"
-          normalizeNamespaces={root.author === "agent"}
-        />
-        <CodeReferenceChips refs={rootRefs} theme={theme} onJumpToFile={onJumpToFile} />
+        {!folded ? (
+          <>
+            <MarkdownText
+              text={root.body}
+              className="thread-body"
+              normalizeNamespaces={root.author === "agent"}
+            />
+            <CodeReferenceChips refs={rootRefs} theme={theme} onJumpToFile={onJumpToFile} />
+          </>
+        ) : null}
       </div>
 
-      {thread.replies.length > 0 || showTyping ? (
+      {!folded && (thread.replies.length > 0 || showTyping) ? (
         <div className="thread-replies">
           {thread.replies.map((reply, idx) => (
             <ReplyTurn
