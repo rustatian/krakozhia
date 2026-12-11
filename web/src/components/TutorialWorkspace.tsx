@@ -46,7 +46,7 @@ import { CommentThreadCard } from "./CommentThreadCard";
 import { ComparisonCardsBlock } from "./ComparisonCardsBlock";
 import { FileReviewSection, type DraftSelection } from "./FileReviewSection";
 import { InteractiveExplorerBlock } from "./InteractiveExplorerBlock";
-import { MarkdownText } from "./MarkdownText";
+import { InlineCodeText, MarkdownText } from "./MarkdownText";
 import { ReviewDiagram } from "./ReviewDiagram";
 import { TutorialCodeSlice } from "./TutorialCodeSlice";
 
@@ -759,7 +759,9 @@ export function TutorialWorkspace({
                         }}
                       >
                         <span className="tut-nav-step-idx">Step {st.step_index}</span>
-                        <span className="tut-nav-step-title">{st.title}</span>
+                        <span className="tut-nav-step-title">
+                          <InlineCodeText text={st.title} />
+                        </span>
                       </button>
                       {openQ > 0 ? <span className="open-count">{openQ}</span> : null}
                     </div>
@@ -856,8 +858,14 @@ export function TutorialWorkspace({
             <div className="tut-page-stack">
               <section className="tut-card">
                 <div className="tut-card-kicker">Tutorial Overview</div>
-                <h1 className="tut-h1">{tut.title}</h1>
-                {tut.subtitle ? <p className="tut-subtitle">{tut.subtitle}</p> : null}
+                <h1 className="tut-h1">
+                  <InlineCodeText text={tut.title} />
+                </h1>
+                {tut.subtitle ? (
+                  <p className="tut-subtitle">
+                    <InlineCodeText text={tut.subtitle} />
+                  </p>
+                ) : null}
                 {tut.overview_md ? <MarkdownText text={tut.overview_md} /> : null}
               </section>
 
@@ -869,7 +877,9 @@ export function TutorialWorkspace({
                       <h3 className="scope-heading">Implemented Standalone</h3>
                       {(tut.scope?.included ?? []).map((item, idx) => (
                         <div key={idx} className="scope-item">
-                          <div className="scope-item-title">{item.title}</div>
+                          <div className="scope-item-title">
+                            <InlineCodeText text={item.title} />
+                          </div>
                           <MarkdownText text={item.summary} className="scope-item-body" />
                           {item.files && item.files.length > 0 ? (
                             <div className="scope-files">
@@ -889,7 +899,9 @@ export function TutorialWorkspace({
                       {(tut.scope?.omitted ?? []).map((item, idx) => (
                         <div key={idx} className="scope-item">
                           <div className="scope-item-head">
-                            <span className="scope-item-title">{item.title}</span>
+                            <span className="scope-item-title">
+                              <InlineCodeText text={item.title} />
+                            </span>
                             {tut.review_id && item.review_file_path ? (
                               <a
                                 href={`/reviews/${encodeURIComponent(tut.review_id)}`}
@@ -1050,7 +1062,9 @@ export function TutorialWorkspace({
                         </code>
                       ) : null}
                     </div>
-                    <h1 className="tut-h1">{currentStep.title}</h1>
+                    <h1 className="tut-h1">
+                      <InlineCodeText text={currentStep.title} />
+                    </h1>
                   </div>
                   <button
                     type="button"
@@ -1135,7 +1149,9 @@ export function TutorialWorkspace({
                           <span className="tut-section-badge">
                             {currentStep.step_index}.{sIdx + 1}
                           </span>
-                          <h2 className="tut-h2">{sec.title}</h2>
+                          <h2 className="tut-h2">
+                            <InlineCodeText text={sec.title} />
+                          </h2>
                         </div>
                         {sec.intro_md ? <MarkdownText text={sec.intro_md} /> : null}
                         {sec.hint_md ? (
@@ -1186,7 +1202,9 @@ export function TutorialWorkspace({
                             key={cIdx}
                             className={`tut-callout tut-callout--${callout.kind}`}
                           >
-                            <div className="tut-callout-title">{callout.title}</div>
+                            <div className="tut-callout-title">
+                              <InlineCodeText text={callout.title} />
+                            </div>
                             <MarkdownText text={callout.body_md} />
                           </div>
                         ))}

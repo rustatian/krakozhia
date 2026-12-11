@@ -1,5 +1,5 @@
 import type { TutorialComparisonCard } from "../types";
-import { MarkdownText } from "./MarkdownText";
+import { InlineCodeText, MarkdownText } from "./MarkdownText";
 
 interface ComparisonCardsBlockProps {
   title?: string;
@@ -18,15 +18,25 @@ export function ComparisonCardsBlock({
 
   return (
     <section className="visual-block">
-      {title ? <h4 className="visual-block-title">{title}</h4> : null}
-      {subtitle ? <p className="visual-block-sub">{subtitle}</p> : null}
+      {title ? (
+        <h4 className="visual-block-title">
+          <InlineCodeText text={title} />
+        </h4>
+      ) : null}
+      {subtitle ? (
+        <p className="visual-block-sub">
+          <InlineCodeText text={subtitle} />
+        </p>
+      ) : null}
       <div className="comparison-grid">
         {cards.map((card, idx) => (
           <article
             key={`${card.title}-${idx}`}
             className={`comparison-card comparison-card--${card.tone || "neutral"}`}
           >
-            <div className="comparison-card-title">{card.title}</div>
+            <div className="comparison-card-title">
+              <InlineCodeText text={card.title} />
+            </div>
             <MarkdownText text={card.summary} className="comparison-card-summary" />
             {card.points && card.points.length > 0 ? (
               <ul className="comparison-card-points">
