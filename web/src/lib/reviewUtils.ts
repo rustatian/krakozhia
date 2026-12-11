@@ -1,10 +1,12 @@
 import { parseDiffFromFile, type FileContents } from "@pierre/diffs";
 import type {
   FileChangeType,
+  Review,
   ReviewCodeReference,
   ReviewCommentThread,
   ReviewFile,
   ReviewRevisionInfo,
+  ReviewSummaryResponse,
 } from "../types";
 
 export interface OrderedFiles {
@@ -2049,4 +2051,22 @@ export function extractInlineCodeRefs(
   }
 
   return results;
+}
+
+/** Updates or removes a review row after a status change based on the active list status filter. */
+export function applyReviewListStatusUpdate(
+  reviews: ReviewSummaryResponse[],
+  updated: Pick<Review, "id" | "status" | "updated_at">,
+  statusFilter: string,
+): ReviewSummaryResponse[] {
+  const matchesFilter =
+    statusFilter === "all" ||
+    (statusFilter === "" ? updated.status !== "archived" : updated.status === statusFilter);
+
+  if (!matchesFilter) {
+    return reviews.filter((r) => r.id !== updated.id);
+  }
+  return reviews.map((r) =>
+    r.id === updated.id ? { ...r, status: updated.status, updated_at: updated.updated_at } : r,
+  );
 }

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  applyReviewListStatusUpdate,
   buildCrossFileSymbolIndex,
   collectCompareStepSummaries,
   countCommentsByFile,
@@ -14,7 +15,13 @@ import {
   resolveOverviewDisplayMode,
   splitAutoCodeTokens,
 } from "./reviewUtils";
-import type { ReviewCommentThread, ReviewFile, ReviewRevisionInfo } from "../types";
+import type {
+  Review,
+  ReviewCommentThread,
+  ReviewFile,
+  ReviewRevisionInfo,
+  ReviewSummaryResponse,
+} from "../types";
 
 function makeFile(overrides: Partial<ReviewFile>): ReviewFile {
   return {
@@ -1478,5 +1485,106 @@ describe("normalizeEscapedNamespaces", () => {
     },
   ])("$name", ({ input, want }) => {
     expect(normalizeEscapedNamespaces(input)).toBe(want);
+  });
+});
+
+function makeSummary(overrides: Partial<ReviewSummaryResponse>): ReviewSummaryResponse {
+  return {
+    id: "rev_1",
+    project: "krakozhia",
+    title: "feat: first review",
+    branch: "feat/one",
+    base_ref: "main",
+    base_sha: "aaa111",
+    status: "open",
+    current_revision: 1,
+    created_at: "2026-12-10T10:00:00Z",
+    updated_at: "2026-12-10T10:00:00Z",
+    url: "https://kb.example.com/reviews/rev_1",
+    file_count: 1,
+    added_lines: 10,
+    deleted_lines: 2,
+    open_comment_count: 0,
+    latest_revision_status: "ready",
+    ...overrides,
+  };
+}
+
+describe("applyReviewListStatusUpdate", () => {
+  const baseRows: ReviewSummaryResponse[] = [
+    makeSummary({ id: "rev_a", status: "open", updated_at: "2026-12-10T10:00:00Z" }),
+    makeSummary({ id: "rev_b", status: "approved", updated_at: "2026-12-10T11:00:00Z" }),
+  ];
+
+  it.each<{
+    name: string;
+    rows: ReviewSummaryResponse[];
+    updated: Pick<Review, "id" | "status" | "updated_at">;
+    statusFilter: string;
+    want: Array<{ id: string; status: Review["status"]; updated_at: string }>;
+  }>([
+    {
+      name: "active_filter_removes_archived_review",
+      rows: baseRows,
+      updated: { id: "rev_a", status: "archived", updated_at: "2026-12-11T12:00:00Z" },
+      statusFilter: "",
+      want: [{ id: "rev_b", status: "approved", updated_at: "2026-12-10T11:00:00Z" }],
+    },
+    {
+      name: "named_status_filter_removes_mismatched_review",
+      rows: [baseRows[0], baseRows[1]],
+      updated: { id: "rev_b", status: "archived", updated_at: "2026-12-11T12:00:00Z" },
+      statusFilter: "approved",
+      want: [{ id: "rev_a", status: "open", updated_at: "2026-12-10T10:00:00Z" }],
+    },
+    {
+      name: "archived_filter_removes_reopened_review",
+      rows: [
+        makeSummary({ id: "rev_arch", status: "archived", updated_at: "2026-12-10T09:00:00Z" }),
+        makeSummary({ id: "rev_keep", status: "archived", updated_at: "2026-12-10T08:00:00Z" }),
+      ],
+      updated: { id: "rev_arch", status: "open", updated_at: "2026-12-11T12:00:00Z" },
+      statusFilter: "archived",
+      want: [{ id: "rev_keep", status: "archived", updated_at: "2026-12-10T08:00:00Z" }],
+    },
+    {
+      name: "named_status_filter_keeps_matching_review_updated_in_place",
+      rows: [baseRows[0]],
+      updated: { id: "rev_a", status: "open", updated_at: "2026-12-11T12:00:00Z" },
+      statusFilter: "open",
+      want: [{ id: "rev_a", status: "open", updated_at: "2026-12-11T12:00:00Z" }],
+    },
+    {
+      name: "all_filter_updates_status_and_timestamp_in_place",
+      rows: baseRows,
+      updated: { id: "rev_a", status: "archived", updated_at: "2026-12-11T12:00:00Z" },
+      statusFilter: "all",
+      want: [
+        { id: "rev_a", status: "archived", updated_at: "2026-12-11T12:00:00Z" },
+        { id: "rev_b", status: "approved", updated_at: "2026-12-10T11:00:00Z" },
+      ],
+    },
+    {
+      name: "active_filter_keeps_reopened_review_updated_in_place",
+      rows: [makeSummary({ id: "rev_c", status: "changes_requested", updated_at: "2026-12-10T09:00:00Z" })],
+      updated: { id: "rev_c", status: "open", updated_at: "2026-12-11T12:00:00Z" },
+      statusFilter: "",
+      want: [{ id: "rev_c", status: "open", updated_at: "2026-12-11T12:00:00Z" }],
+    },
+    {
+      name: "unknown_review_id_leaves_list_unchanged",
+      rows: baseRows,
+      updated: { id: "rev_missing", status: "archived", updated_at: "2026-12-11T12:00:00Z" },
+      statusFilter: "all",
+      want: [
+        { id: "rev_a", status: "open", updated_at: "2026-12-10T10:00:00Z" },
+        { id: "rev_b", status: "approved", updated_at: "2026-12-10T11:00:00Z" },
+      ],
+    },
+  ])("$name", ({ rows, updated, statusFilter, want }) => {
+    const got = applyReviewListStatusUpdate(rows, updated, statusFilter);
+    expect(got.map((r) => ({ id: r.id, status: r.status, updated_at: r.updated_at }))).toEqual(
+      want,
+    );
   });
 });

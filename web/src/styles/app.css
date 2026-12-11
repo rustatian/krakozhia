@@ -654,6 +654,14 @@ button:disabled {
   font-variant-numeric: tabular-nums;
 }
 
+.reviews-table th.col-actions,
+.reviews-table td.col-actions {
+  width: 1%;
+  text-align: right;
+  white-space: nowrap;
+  padding-left: 8px;
+}
+
 .mono-cell {
   font-family: var(--font-mono);
   font-stretch: 100%;
