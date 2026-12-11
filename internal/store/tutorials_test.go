@@ -1,0 +1,276 @@
+package store_test
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+func TestTutorialLifecycleAndComments(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "rapira",
+		Title:   "Add in-memory VFS",
+		Branch:  "feat/app-vfs",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "crates/vfs.rs",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "rust",
+				AddedLines:   4,
+				AfterContent: "pub fn lookup() {}\npub fn open() {}\npub fn stat() {}\npub fn read() {}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+
+	// Review is still draft until notes are saved; requesting tutorial must fail with ErrConflict.
+	if _, err := s.RequestTutorialFromReview(ctx, rev.ID, "focus on lookup"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("RequestTutorialFromReview before ready: got %v, want ErrConflict", err)
+	}
+
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     rev.ID,
+		SummaryMD:    "VFS summary",
+		ReadingOrder: []string{"crates/vfs.rs"},
+		WhyNotes: []store.ReviewWhyNoteInput{
+			{FilePath: "crates/vfs.rs", Side: store.SideAfter, StartLine: 1, EndLine: 4, Category: "architecture", BodyMD: "Core VFS entrypoints."},
+		},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+
+	tut, err := s.RequestTutorialFromReview(ctx, rev.ID, "focus on lookup fast path")
+	if err != nil {
+		t.Fatalf("RequestTutorialFromReview: %v", err)
+	}
+	if tut.Status != store.TutorialStatusRequested {
+		t.Fatalf("status = %q, want %q", tut.Status, store.TutorialStatusRequested)
+	}
+
+	// Claim and verify second worker cannot steal live lease.
+	claimedTut, claimed, err := s.ClaimTutorial(ctx, tut.ID, "worker-a", 5*time.Minute)
+	if err != nil || !claimed || claimedTut.WorkerID != "worker-a" {
+		t.Fatalf("ClaimTutorial worker-a: tut=%+v claimed=%v err=%v", claimedTut, claimed, err)
+	}
+	if _, secondClaimed, err := s.ClaimTutorial(ctx, tut.ID, "worker-b", 5*time.Minute); err != nil || secondClaimed {
+		t.Fatalf("second ClaimTutorial: claimed=%v err=%v", secondClaimed, err)
+	}
+
+	if err := s.HeartbeatTutorial(ctx, tut.ID, "worker-a", "building steps", "conv_123"); err != nil {
+		t.Fatalf("HeartbeatTutorial: %v", err)
+	}
+	if err := s.HeartbeatTutorial(ctx, tut.ID, "worker-b", "wrong worker", ""); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("HeartbeatTutorial wrong worker: got %v, want ErrConflict", err)
+	}
+
+	manifests, err := s.ReplaceTutorialSteps(ctx, tut.ID, []store.TutorialStepUploadInput{
+		{
+			StepIndex: 0,
+			Title:     "Project setup",
+			CommitSHA: "aaa111",
+			Files: []store.TutorialStepFileInput{
+				{
+					Path:         "Cargo.toml",
+					ChangeType:   store.FileChangeAdded,
+					Language:     "toml",
+					AddedLines:   2,
+					AfterContent: "[package]\nname = \"mini-vfs\"\n",
+				},
+			},
+		},
+		{
+			StepIndex: 1,
+			Title:     "VFS lookup",
+			CommitSHA: "bbb222",
+			Files: []store.TutorialStepFileInput{
+				{
+					Path:         "src/vfs.rs",
+					ChangeType:   store.FileChangeAdded,
+					Language:     "rust",
+					AddedLines:   3,
+					AfterContent: "pub fn lookup(path: &str) -> bool {\n    path.starts_with(\"/app\")\n}\n",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ReplaceTutorialSteps: %v", err)
+	}
+	if len(manifests) != 2 || manifests[1].Files[0].LineCount != 3 {
+		t.Fatalf("unexpected manifests: %+v", manifests)
+	}
+
+	res, err := s.SaveTutorialNotes(ctx, &store.SaveTutorialNotesInput{
+		TutorialID: tut.ID,
+		Title:      "Build Mini VFS",
+		Subtitle:   "Standalone /app VFS",
+		Language:   "rust",
+		OverviewMD: "Implements a small in-memory VFS.",
+		Scope: &store.TutorialScope{
+			Included: []store.TutorialScopeItem{
+				{Title: "Lookup", Summary: "Fast prefix lookup", Files: []string{"src/vfs.rs"}},
+			},
+			Omitted: []store.TutorialOmittedItem{
+				{Title: "OPcache hooks", Reason: "Production C ABI hooks", ReviewFilePath: "crates/vfs.rs", ReviewStartLine: 1, ReviewEndLine: 2, Snippet: "pub fn lookup() {}"},
+			},
+		},
+		Sources: []store.TutorialSourceGroup{
+			{
+				Group: "Rust",
+				Links: []store.TutorialSourceLink{{Title: "OnceLock", URL: "https://doc.rust-lang.org/std/sync/struct.OnceLock.html"}},
+			},
+		},
+		Steps: []store.SaveTutorialNotesStepInput{
+			{
+				StepIndex: 0,
+				Title:     "Step 0: Init",
+				SummaryMD: "Create manifest.",
+				Visuals: []store.TutorialVisual{
+					{
+						Kind:  store.TutorialVisualKindComparison,
+						Title: "Packaging tradeoffs",
+						Cards: []store.TutorialComparisonCard{
+							{Title: "In-memory", Tone: "green", Summary: "Zero disk writes", Points: []string{"Fast startup"}},
+						},
+					},
+				},
+				Sections: []store.TutorialSection{
+					{ID: "0.1", Title: "Cargo.toml", FilePath: "Cargo.toml", StartLine: 1, EndLine: 2, IntroMD: "Init crate.", Command: "cargo check"},
+				},
+				Checks: []store.TutorialCheck{{Command: "cargo check", Passed: true, OutputExcerpt: "Finished"}},
+			},
+			{
+				StepIndex: 1,
+				Title:     "Step 1: Lookup",
+				SummaryMD: "Resolve /app prefix.",
+				Sections: []store.TutorialSection{
+					{
+						ID:        "1.1",
+						Title:     "Prefix check",
+						FilePath:  "src/vfs.rs",
+						StartLine: 1,
+						EndLine:   3,
+						AfterMD:   "Only handles `/app`.",
+						HintMD:    "Use `starts_with`.",
+						Callouts:  []store.TutorialCallout{{Kind: store.TutorialCalloutKindBreaksIfSkipped, Title: "Host leak", BodyMD: "Reads host disk."}},
+					},
+				},
+			},
+		},
+		Notes: []store.TutorialNoteInput{
+			{StepIndex: 1, FilePath: "src/vfs.rs", StartLine: 2, EndLine: 2, Category: store.TutorialNoteCategoryInvariant, BodyMD: "Mount prefix must match."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SaveTutorialNotes: %v", err)
+	}
+	if res.Status != store.TutorialStatusReady || res.StepCount != 2 || res.SectionCount != 2 || res.NoteCount != 1 {
+		t.Fatalf("unexpected SaveTutorialNotesResult: %+v", res)
+	}
+
+	// Step completion toggle.
+	step1, err := s.SetTutorialStepCompleted(ctx, tut.ID, 1, true)
+	if err != nil || !step1.Completed {
+		t.Fatalf("SetTutorialStepCompleted: step=%+v err=%v", step1, err)
+	}
+
+	// Inline file question + agent reply + resolve.
+	q, err := s.AddTutorialComment(ctx, &store.AddTutorialCommentInput{
+		TutorialID: tut.ID,
+		StepIndex:  1,
+		FilePath:   "src/vfs.rs",
+		Side:       store.TutorialCommentSideFile,
+		StartLine:  1,
+		EndLine:    2,
+		Author:     store.CommentAuthorHuman,
+		Body:       "Why check /app here?",
+	})
+	if err != nil {
+		t.Fatalf("AddTutorialComment: %v", err)
+	}
+	if q.CodeSnippet == "" || q.Status != store.CommentStatusOpen {
+		t.Fatalf("unexpected root question: %+v", q)
+	}
+
+	openAfter, err := s.ListOpenHumanTutorialCommentsAfter(ctx, 0)
+	if err != nil || len(openAfter) != 1 || openAfter[0].ID != q.ID {
+		t.Fatalf("ListOpenHumanTutorialCommentsAfter: %+v, err=%v", openAfter, err)
+	}
+
+	reply, err := s.AddTutorialComment(ctx, &store.AddTutorialCommentInput{
+		TutorialID: tut.ID,
+		ParentID:   &q.ID,
+		Author:     store.CommentAuthorAgent,
+		Body:       "It isolates host paths.",
+		References: []store.ReviewCodeReference{{FilePath: "crates/vfs.rs", Symbol: "lookup", StartLine: 1, Snippet: "pub fn lookup() {}"}},
+	})
+	if err != nil {
+		t.Fatalf("AddTutorialComment reply: %v", err)
+	}
+	// Nested reply beyond 1 level must fail.
+	if _, err := s.AddTutorialComment(ctx, &store.AddTutorialCommentInput{
+		TutorialID: tut.ID,
+		ParentID:   &reply.ID,
+		Author:     store.CommentAuthorHuman,
+		Body:       "Nested",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("nested reply: got %v, want ErrInvalidInput", err)
+	}
+
+	if _, err := s.UpdateTutorialCommentStatus(ctx, tut.ID, q.ID, store.CommentStatusResolved); err != nil {
+		t.Fatalf("UpdateTutorialCommentStatus: %v", err)
+	}
+
+	detail, err := s.GetTutorial(ctx, tut.ID)
+	if err != nil {
+		t.Fatalf("GetTutorial: %v", err)
+	}
+	if detail.Tutorial.SourceConversationID != "conv_123" || len(detail.Steps) != 2 || len(detail.Files) != 2 || len(detail.Notes) != 1 || len(detail.Comments) != 1 {
+		t.Fatalf("unexpected detail: %+v", detail)
+	}
+	if len(detail.Comments[0].Replies) != 1 || detail.Comments[0].Root.Status != store.CommentStatusResolved {
+		t.Fatalf("unexpected comment thread: %+v", detail.Comments[0])
+	}
+
+	// Retry is forbidden on ready tutorial; cancel is forbidden on ready tutorial.
+	if _, err := s.RetryTutorial(ctx, tut.ID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("RetryTutorial on ready: got %v, want ErrConflict", err)
+	}
+	if _, err := s.CancelTutorial(ctx, tut.ID); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("CancelTutorial on ready: got %v, want ErrConflict", err)
+	}
+
+	// Standalone tutorial -> fail -> retry -> cancel -> delete.
+	standalone, err := s.CreateTutorial(ctx, &store.CreateTutorialInput{
+		Project: "rapira",
+		Title:   "Standalone test",
+	})
+	if err != nil {
+		t.Fatalf("CreateTutorial standalone: %v", err)
+	}
+	if _, ok, err := s.ClaimTutorial(ctx, standalone.ID, "worker-a", time.Minute); err != nil || !ok {
+		t.Fatalf("ClaimTutorial standalone: ok=%v err=%v", ok, err)
+	}
+	if _, err := s.UpdateTutorialStatus(ctx, standalone.ID, store.TutorialStatusFailed, "failed", "compile error", ""); err != nil {
+		t.Fatalf("UpdateTutorialStatus failed: %v", err)
+	}
+	retried, err := s.RetryTutorial(ctx, standalone.ID)
+	if err != nil || retried.Status != store.TutorialStatusRequested || retried.ErrorMessage != "" {
+		t.Fatalf("RetryTutorial: %+v err=%v", retried, err)
+	}
+	cancelled, err := s.CancelTutorial(ctx, standalone.ID)
+	if err != nil || cancelled.Status != store.TutorialStatusCancelled {
+		t.Fatalf("CancelTutorial: %+v err=%v", cancelled, err)
+	}
+	if err := s.DeleteTutorial(ctx, standalone.ID); err != nil {
+		t.Fatalf("DeleteTutorial: %v", err)
+	}
+}

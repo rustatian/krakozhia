@@ -352,13 +352,18 @@ type ReviewCommentFilter struct {
 	Status   string
 }
 
-// generateReviewID returns a compact opaque review identifier (rev_<16 hex chars>).
-func generateReviewID() (string, error) {
+// generatePrefixedID returns a compact opaque identifier (<prefix><16 hex chars>).
+func generatePrefixedID(prefix string) (string, error) {
 	var raw [8]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return "", fmt.Errorf("generate review id: %w", err)
+		return "", fmt.Errorf("generate id: %w", err)
 	}
-	return "rev_" + hex.EncodeToString(raw[:]), nil
+	return prefix + hex.EncodeToString(raw[:]), nil
+}
+
+// ValidateRelativePath validates and normalizes a repository-relative file path.
+func ValidateRelativePath(raw string) (string, error) {
+	return normalizeReviewPath(raw)
 }
 
 func normalizeReviewPath(raw string) (string, error) {
@@ -601,7 +606,7 @@ func (s *Store) CreateReview(ctx context.Context, in *CreateReviewInput) (Create
 		return CreateReviewResult{}, err
 	}
 
-	reviewID, err := generateReviewID()
+	reviewID, err := generatePrefixedID("rev_")
 	if err != nil {
 		return CreateReviewResult{}, err
 	}
