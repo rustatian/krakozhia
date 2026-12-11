@@ -156,20 +156,13 @@ func TestTutorialsMCPToolsRegistered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListTools: %v", err)
 	}
-	var names []string
+	names := make([]string, 0, len(toolsRes.Tools))
 	for _, tool := range toolsRes.Tools {
 		names = append(names, tool.Name)
 	}
-	for _, want := range []string{
-		"save_tutorial_notes",
-		"get_tutorial",
-		"get_tutorial_comments",
-		"reply_tutorial_comment",
-		"update_tutorial_status",
-	} {
-		if !slices.Contains(names, want) {
-			t.Fatalf("missing MCP tool %q in %v", want, names)
-		}
+	slices.Sort(names)
+	if !slices.Equal(names, expectedMCPTools) {
+		t.Fatalf("MCP tools = %v, want %v", names, expectedMCPTools)
 	}
 }
 
