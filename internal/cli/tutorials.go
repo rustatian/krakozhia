@@ -44,7 +44,7 @@ func runTutorial(args []string, stdout io.Writer) error {
 	case "delete":
 		return runTutorialDelete(client, args[1:], stdout)
 	case "worker":
-		return errors.New("krakozhia tutorial worker is not implemented yet")
+		return runTutorialWorker(client, args[1:], stdout)
 	default:
 		return fmt.Errorf("unknown tutorial subcommand %q", args[0])
 	}

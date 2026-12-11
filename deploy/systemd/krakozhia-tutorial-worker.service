@@ -1,0 +1,21 @@
+# User systemd service for the krakozhia Learn the PR tutorial worker.
+# Install to ~/.config/systemd/user/krakozhia-tutorial-worker.service and enable with:
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now krakozhia-tutorial-worker.service
+
+[Unit]
+Description=Krakozhia Learn the PR Tutorial Worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=PATH=%h/.local/bin:%h/go/bin:/usr/local/bin:/usr/bin:/bin
+# Optionally pass KRAKOZHIA_URL, KRAKOZHIA_TOKEN, or --repo-map overrides from an env file.
+EnvironmentFile=-%h/.config/krakozhia/worker.env
+ExecStart=%h/go/bin/krakozhia tutorial worker
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target
