@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   applyReviewListStatusUpdate,
   buildCrossFileSymbolIndex,
+  canApproveReviewRevision,
   collectCompareStepSummaries,
   countCommentsByFile,
   extractInlineCodeRefs,
@@ -1663,5 +1664,34 @@ describe("comment folding helpers", () => {
   ])("summarizeAndSectionDefault/$name", ({ threads, wantSummary, wantSectionFolded }) => {
     expect(summarizeCommentThreads(threads)).toEqual(wantSummary);
     expect(shouldFoldCommentSectionByDefault(threads)).toBe(wantSectionFolded);
+  });
+
+  it.each([
+    {
+      name: "allows_current_ready_revision",
+      review: { status: "open" as const, current_revision: 2 },
+      revision: { revision: 2, status: "ready" as const },
+      want: true,
+    },
+    {
+      name: "blocks_when_already_approved",
+      review: { status: "approved" as const, current_revision: 2 },
+      revision: { revision: 2, status: "ready" as const },
+      want: false,
+    },
+    {
+      name: "blocks_historical_ready_revision_when_newer_draft_exists",
+      review: { status: "open" as const, current_revision: 2 },
+      revision: { revision: 1, status: "ready" as const },
+      want: false,
+    },
+    {
+      name: "blocks_current_draft_revision",
+      review: { status: "draft" as const, current_revision: 2 },
+      revision: { revision: 2, status: "draft" as const },
+      want: false,
+    },
+  ])("canApproveReviewRevision/$name", ({ review, revision, want }) => {
+    expect(canApproveReviewRevision(review, revision)).toBe(want);
   });
 });

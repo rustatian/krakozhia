@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  ApiError,
   createComment,
   getReview,
   setFileViewed,
@@ -22,6 +23,7 @@ import {
 } from "../api";
 import {
   buildCrossFileSymbolIndex,
+  canApproveReviewRevision,
   countCommentsByFile,
   orderReviewFiles,
   pairInterRevisionFiles,
@@ -519,12 +521,26 @@ export function ReviewWorkspace({
       return;
     }
     setStatusBusy(true);
+    setError(null);
     try {
-      const updated = await updateReviewStatus(reviewID, status);
+      const expectedRevision =
+        status === "approved" ? detail?.revision.revision : undefined;
+      const updated = await updateReviewStatus(
+        reviewID,
+        status,
+        expectedRevision,
+      );
       detailReqSeqRef.current += 1;
       setDetail((prev) => (prev ? { ...prev, review: updated } : prev));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update status");
+      if (err instanceof ApiError && err.status === 409) {
+        setError(
+          "A newer revision is present. Load the latest ready revision before approving.",
+        );
+        void silentRefresh();
+      } else {
+        setError(err instanceof Error ? err.message : "Failed to update status");
+      }
     } finally {
       setStatusBusy(false);
     }
@@ -748,15 +764,29 @@ export function ReviewWorkspace({
             >
               Tutorials
             </a>
-            <button
-              type="button"
-              className="btn-resolve btn-sm"
-              onClick={() => void handleReviewDecision("approved")}
-              disabled={statusBusy || review.status === "approved"}
-            >
-              <CheckCircle2 size={13} />
-              <span>Approve</span>
-            </button>
+            {(() => {
+              const canApprove = canApproveReviewRevision(review, rev);
+              let approveTitle = "Approve current revision";
+              if (review.status === "approved") {
+                approveTitle = "Review is already approved";
+              } else if (rev.status !== "ready") {
+                approveTitle = "Wait until revision notes finish loading before approving";
+              } else if (rev.revision !== review.current_revision) {
+                approveTitle = `Switch to revision ${review.current_revision} before approving`;
+              }
+              return (
+                <button
+                  type="button"
+                  className="btn-resolve btn-sm"
+                  onClick={() => void handleReviewDecision("approved")}
+                  disabled={statusBusy || !canApprove}
+                  title={approveTitle}
+                >
+                  <CheckCircle2 size={13} />
+                  <span>Approve</span>
+                </button>
+              );
+            })()}
             <button
               type="button"
               className="icon-btn"

@@ -1202,16 +1202,66 @@ func (s *Store) DeleteReview(ctx context.Context, id string) error {
 }
 
 // UpdateReviewStatus updates a review's overall decision status.
-func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string) (Review, error) {
+// Approving a review requires expectedRevision > 0 matching the current ready revision.
+func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expectedRevision int) (Review, error) {
 	cleanID := strings.TrimSpace(id)
 	if cleanID == "" {
 		return Review{}, fmt.Errorf("%w: review id is required", ErrInvalidInput)
+	}
+	if expectedRevision < 0 {
+		return Review{}, fmt.Errorf("%w: expected_revision must be non-negative", ErrInvalidInput)
 	}
 	cleanStatus := strings.TrimSpace(status)
 	switch cleanStatus {
 	case ReviewStatusOpen, ReviewStatusChangesRequested, ReviewStatusApproved, ReviewStatusArchived:
 	default:
 		return Review{}, fmt.Errorf("%w: invalid review status %q", ErrInvalidInput, status)
+	}
+
+	if cleanStatus == ReviewStatusApproved {
+		if expectedRevision == 0 {
+			return Review{}, fmt.Errorf("%w: expected_revision is required to approve a review", ErrInvalidInput)
+		}
+		var r Review
+		err := s.pool.QueryRow(ctx, `
+			UPDATE reviews
+			SET status = $2, updated_at = NOW()
+			WHERE id = $1
+			  AND current_revision = $3
+			  AND EXISTS (
+				SELECT 1
+				FROM review_revisions
+				WHERE review_id = $1 AND revision = $3 AND status = $4
+			  )
+			RETURNING id, project, title, branch, base_ref, base_sha, status, current_revision, created_at, updated_at`,
+			cleanID, cleanStatus, expectedRevision, RevisionStatusReady).Scan(
+			&r.ID, &r.Project, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
+			&r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+		if err == nil {
+			return r, nil
+		}
+		if !errors.Is(err, pgx.ErrNoRows) {
+			return Review{}, err
+		}
+
+		var curRev int
+		var curRevStatus string
+		diagErr := s.pool.QueryRow(ctx, `
+			SELECT r.current_revision, COALESCE(rr.status, '')
+			FROM reviews r
+			LEFT JOIN review_revisions rr
+			  ON rr.review_id = r.id AND rr.revision = r.current_revision
+			WHERE r.id = $1`, cleanID).Scan(&curRev, &curRevStatus)
+		if errors.Is(diagErr, pgx.ErrNoRows) {
+			return Review{}, ErrNotFound
+		}
+		if diagErr != nil {
+			return Review{}, diagErr
+		}
+		return Review{}, fmt.Errorf(
+			"%w: review is at revision %d (%s), cannot approve revision %d",
+			ErrConflict, curRev, curRevStatus, expectedRevision,
+		)
 	}
 
 	var r Review
