@@ -85,7 +85,11 @@ function ReplyTurn({
           </button>
         ) : null}
       </div>
-      <MarkdownText text={reply.body} className="thread-body" />
+      <MarkdownText
+        text={reply.body}
+        className="thread-body"
+        normalizeNamespaces={reply.author === "agent"}
+      />
       <CodeReferenceChips refs={refs} theme={theme} onJumpToFile={onJumpToFile} />
     </div>
   );
@@ -234,7 +238,11 @@ export function CommentThreadCard({
           </pre>
         ) : null}
 
-        <MarkdownText text={root.body} className="thread-body" />
+        <MarkdownText
+          text={root.body}
+          className="thread-body"
+          normalizeNamespaces={root.author === "agent"}
+        />
         <CodeReferenceChips refs={rootRefs} theme={theme} onJumpToFile={onJumpToFile} />
       </div>
 

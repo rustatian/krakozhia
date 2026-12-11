@@ -18,6 +18,7 @@ import {
   hasIntermediateNodeBetween,
   inferDiagramNodeDetail,
   layoutDiagramTracks,
+  normalizeReviewDiagram,
   parseMermaidFlowchart,
   resolveEdgeLabelOverlaps,
 } from "../lib/diagramUtils";
@@ -341,7 +342,7 @@ export function ReviewDiagram({
 
   const effectiveDiagram = useMemo<ReviewDiagram | null>(() => {
     if (diagram && diagram.nodes.length > 0) {
-      return diagram;
+      return normalizeReviewDiagram(diagram);
     }
     if (mermaidFallback) {
       return parseMermaidFlowchart(mermaidFallback);

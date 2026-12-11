@@ -1323,3 +1323,288 @@ func TestStoreReviewStepSummaryValidationAndPersistence(t *testing.T) {
 		t.Fatalf("rev1 Revisions[1].StepSummaryMD = %+v", rev1Detail.Revisions)
 	}
 }
+
+func TestStoreReviewNamespaceNormalizationPersistence(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	created, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Initial `Temporal\\\\Internal\\\\Bridge` title",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "runtime.php",
+				ChangeType:   store.FileChangeAdded,
+				AfterContent: "<?php\nnamespace Temporal\\Internal\\Bridge;\nfinal class Runtime {}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+
+	fencedBlock := "```c\nINIT_NS_CLASS_ENTRY(ce, \"Temporal\\\\Internal\\\\Bridge\", \"Runtime\");\n```"
+	inRev1 := &store.SaveReviewNotesInput{
+		ReviewID:  created.ID,
+		Revision:  1,
+		Title:     "Register `Temporal\\\\Internal\\\\Bridge\\\\Runtime`",
+		SummaryMD: "Registers `\\\\RuntimeException` and `Temporal\\\\Internal\\\\Bridge\\\\Runtime`.\n\n" + fencedBlock,
+		ReadingOrder: []string{
+			"runtime.php",
+		},
+		Diagram: &store.ReviewDiagram{
+			Title: `Temporal\\\\Internal\\\\Bridge Architecture`,
+			Groups: []store.ReviewDiagramGroup{
+				{ID: "bridge", Title: `Temporal\\\\Internal\\\\Bridge Runtime Lifecycle (rapira serve)`, Tone: "green"},
+			},
+			Nodes: []store.ReviewDiagramNode{
+				{ID: "rt", Group: "bridge", Label: `Temporal\\Internal\\Bridge\\Runtime`, Detail: "Throws `\\\\Error` on init failure."},
+			},
+		},
+		WhyNotes: []store.ReviewWhyNoteInput{
+			{
+				FilePath: "runtime.php",
+				Side:     store.SideAfter,
+				StartLine: 1,
+				EndLine:   3,
+				BodyMD:    "Defines `Temporal\\\\Internal\\\\Bridge\\\\Runtime`.\n\n" + fencedBlock,
+			},
+		},
+	}
+
+	if _, err := s.SaveReviewNotes(ctx, inRev1); err != nil {
+		t.Fatalf("SaveReviewNotes rev1: %v", err)
+	}
+	if inRev1.SummaryMD != "Registers `\\\\RuntimeException` and `Temporal\\\\Internal\\\\Bridge\\\\Runtime`.\n\n"+fencedBlock {
+		t.Fatalf("SaveReviewNotes mutated caller SummaryMD: %q", inRev1.SummaryMD)
+	}
+
+	if _, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: created.ID,
+		HeadSHA:  "deadbeef",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "runtime.php",
+				ChangeType:   store.FileChangeAdded,
+				AfterContent: "<?php\nnamespace Temporal\\Internal\\Bridge;\nfinal class Runtime { public function ok(): void {} }\n",
+			},
+		},
+	}); err != nil {
+		t.Fatalf("AddReviewRevision rev2: %v", err)
+	}
+
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:      created.ID,
+		Revision:      2,
+		SummaryMD:     "Registers `Temporal\\\\Internal\\\\Bridge\\\\Runtime`.",
+		StepSummaryMD: "Tightened `\\\\RuntimeException` checks in `Temporal\\\\Internal\\\\Bridge`.",
+		ReadingOrder:  []string{"runtime.php"},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev2: %v", err)
+	}
+
+	rootHuman, err := s.AddReviewComment(ctx, &store.AddReviewCommentInput{
+		ReviewID: created.ID,
+		Revision: 2,
+		Side:     store.SideGeneral,
+		Author:   store.CommentAuthorHuman,
+		Body:     `Keep ` + "`Temporal\\\\Internal\\\\Bridge`" + ` verbatim in human text.`,
+	})
+	if err != nil {
+		t.Fatalf("AddReviewComment human: %v", err)
+	}
+	if _, err := s.AddReviewComment(ctx, &store.AddReviewCommentInput{
+		ReviewID: created.ID,
+		ParentID: &rootHuman.ID,
+		Author:   store.CommentAuthorAgent,
+		Body:     "Fixed `Temporal\\\\Internal\\\\Bridge\\\\Runtime` and `\\\\RuntimeException`.",
+	}); err != nil {
+		t.Fatalf("AddReviewComment agent: %v", err)
+	}
+
+	rev1Detail, err := s.GetReview(ctx, created.ID, 1)
+	if err != nil {
+		t.Fatalf("GetReview rev1: %v", err)
+	}
+	wantSummary1 := "Registers `\\RuntimeException` and `Temporal\\Internal\\Bridge\\Runtime`.\n\n" + fencedBlock
+	if rev1Detail.Revision.SummaryMD != wantSummary1 {
+		t.Fatalf("rev1 SummaryMD = %q, want %q", rev1Detail.Revision.SummaryMD, wantSummary1)
+	}
+	if rev1Detail.Revision.Diagram == nil ||
+		rev1Detail.Revision.Diagram.Title != `Temporal\Internal\Bridge Architecture` ||
+		rev1Detail.Revision.Diagram.Groups[0].Title != `Temporal\Internal\Bridge Runtime Lifecycle (rapira serve)` ||
+		rev1Detail.Revision.Diagram.Nodes[0].Label != `Temporal\Internal\Bridge\Runtime` ||
+		rev1Detail.Revision.Diagram.Nodes[0].Detail != "Throws `\\Error` on init failure." {
+		t.Fatalf("rev1 Diagram mismatch: %+v", rev1Detail.Revision.Diagram)
+	}
+	wantWhy1 := "Defines `Temporal\\Internal\\Bridge\\Runtime`.\n\n" + fencedBlock
+	if len(rev1Detail.WhyNotes) != 1 || rev1Detail.WhyNotes[0].BodyMD != wantWhy1 {
+		t.Fatalf("rev1 WhyNotes = %+v, want %q", rev1Detail.WhyNotes, wantWhy1)
+	}
+
+	rev2Detail, err := s.GetReview(ctx, created.ID, 2)
+	if err != nil {
+		t.Fatalf("GetReview rev2: %v", err)
+	}
+	if rev2Detail.Review.Title != "Register `Temporal\\Internal\\Bridge\\Runtime`" {
+		t.Fatalf("Review.Title = %q", rev2Detail.Review.Title)
+	}
+	if rev2Detail.Revision.StepSummaryMD != "Tightened `\\RuntimeException` checks in `Temporal\\Internal\\Bridge`." {
+		t.Fatalf("rev2 StepSummaryMD = %q", rev2Detail.Revision.StepSummaryMD)
+	}
+	if len(rev2Detail.Comments) != 1 {
+		t.Fatalf("comments count = %d, want 1", len(rev2Detail.Comments))
+	}
+	if rev2Detail.Comments[0].Root.Body != `Keep `+"`Temporal\\\\Internal\\\\Bridge`"+` verbatim in human text.` {
+		t.Fatalf("human comment modified: %q", rev2Detail.Comments[0].Root.Body)
+	}
+	if len(rev2Detail.Comments[0].Replies) != 1 ||
+		rev2Detail.Comments[0].Replies[0].Body != "Fixed `Temporal\\Internal\\Bridge\\Runtime` and `\\RuntimeException`." {
+		t.Fatalf("agent reply = %+v", rev2Detail.Comments[0].Replies)
+	}
+}
+
+func TestStoreAddReviewRevisionResetsApprovalStatus(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	cases := []struct {
+		name          string
+		initialStatus string
+		wantAfterRev2 string
+	}{
+		{name: "draft_stays_draft", initialStatus: store.ReviewStatusDraft, wantAfterRev2: store.ReviewStatusDraft},
+		{name: "open_stays_open", initialStatus: store.ReviewStatusOpen, wantAfterRev2: store.ReviewStatusOpen},
+		{name: "changes_requested_stays_changes_requested", initialStatus: store.ReviewStatusChangesRequested, wantAfterRev2: store.ReviewStatusChangesRequested},
+		{name: "approved_resets_to_open", initialStatus: store.ReviewStatusApproved, wantAfterRev2: store.ReviewStatusOpen},
+		{name: "archived_stays_archived", initialStatus: store.ReviewStatusArchived, wantAfterRev2: store.ReviewStatusArchived},
+	}
+
+	fileForRev := func(rev string) []store.ReviewFileInput {
+		return []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   1,
+				AfterContent: "package " + rev + "\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1 @@\n+package " + rev + "\n",
+			},
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			created, err := s.CreateReview(ctx, &store.CreateReviewInput{
+				Project: "krakozhia",
+				Title:   "Status transition " + tc.name,
+				Branch:  "feat/" + tc.name,
+				Files:   fileForRev("v1"),
+			})
+			if err != nil {
+				t.Fatalf("CreateReview: %v", err)
+			}
+
+			if tc.initialStatus != store.ReviewStatusDraft {
+				if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+					ReviewID:     created.ID,
+					Revision:     1,
+					SummaryMD:    "Initial summary.",
+					ReadingOrder: []string{"main.go"},
+					WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Package declaration."}},
+				}); err != nil {
+					t.Fatalf("SaveReviewNotes rev1: %v", err)
+				}
+				if tc.initialStatus != store.ReviewStatusOpen {
+					if _, err := s.UpdateReviewStatus(ctx, created.ID, tc.initialStatus); err != nil {
+						t.Fatalf("UpdateReviewStatus(%s): %v", tc.initialStatus, err)
+					}
+				}
+			}
+
+			rev2, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+				ReviewID:    created.ID,
+				HeadSHA:     "deadbeef2",
+				SourceAgent: "cli",
+				Files:       fileForRev("v2"),
+			})
+			if err != nil {
+				t.Fatalf("AddReviewRevision rev2: %v", err)
+			}
+			if rev2.Status != tc.wantAfterRev2 {
+				t.Fatalf("AddReviewRevision status = %q, want %q", rev2.Status, tc.wantAfterRev2)
+			}
+
+			detail, err := s.GetReview(ctx, created.ID, 0)
+			if err != nil {
+				t.Fatalf("GetReview after rev2: %v", err)
+			}
+			if detail.Review.Status != tc.wantAfterRev2 {
+				t.Fatalf("GetReview status = %q, want %q", detail.Review.Status, tc.wantAfterRev2)
+			}
+		})
+	}
+
+	t.Run("rev2_reapprove_and_rev3_revokes_again", func(t *testing.T) {
+		created, err := s.CreateReview(ctx, &store.CreateReviewInput{
+			Project: "krakozhia",
+			Title:   "Status transition multi-rev",
+			Branch:  "feat/multi-rev-reapprove",
+			Files:   fileForRev("v1"),
+		})
+		if err != nil {
+			t.Fatalf("CreateReview: %v", err)
+		}
+		if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+			ReviewID:     created.ID,
+			Revision:     1,
+			SummaryMD:    "Initial summary.",
+			ReadingOrder: []string{"main.go"},
+			WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Package declaration."}},
+		}); err != nil {
+			t.Fatalf("SaveReviewNotes rev1: %v", err)
+		}
+		if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved); err != nil {
+			t.Fatalf("UpdateReviewStatus rev1 approve: %v", err)
+		}
+		rev2, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+			ReviewID:    created.ID,
+			HeadSHA:     "deadbeef2",
+			SourceAgent: "cli",
+			Files:       fileForRev("v2"),
+		})
+		if err != nil || rev2.Status != store.ReviewStatusOpen {
+			t.Fatalf("AddReviewRevision rev2 = %+v, err=%v", rev2, err)
+		}
+		notesRes, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+			ReviewID:      created.ID,
+			Revision:      2,
+			SummaryMD:     "Updated summary.",
+			StepSummaryMD: "Fix linter warning.",
+			ReadingOrder:  []string{"main.go"},
+			WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Updated package."}},
+		})
+		if err != nil || notesRes.Status != store.ReviewStatusOpen {
+			t.Fatalf("SaveReviewNotes rev2 = %+v, err=%v", notesRes, err)
+		}
+		if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved); err != nil {
+			t.Fatalf("UpdateReviewStatus rev2 approve: %v", err)
+		}
+		rev3, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+			ReviewID:    created.ID,
+			HeadSHA:     "deadbeef3",
+			SourceAgent: "cli",
+			Files:       fileForRev("v3"),
+		})
+		if err != nil {
+			t.Fatalf("AddReviewRevision rev3: %v", err)
+		}
+		if rev3.Status != store.ReviewStatusOpen {
+			t.Fatalf("rev3 status = %q, want %q", rev3.Status, store.ReviewStatusOpen)
+		}
+		detail, err := s.GetReview(ctx, created.ID, 0)
+		if err != nil || detail.Review.Status != store.ReviewStatusOpen {
+			t.Fatalf("GetReview rev3 = %+v, err=%v", detail.Review, err)
+		}
+	})
+}

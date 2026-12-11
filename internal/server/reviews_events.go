@@ -414,6 +414,7 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	w.Header().Set("X-Review-Status", reviewStatus)
 	rc := beginReviewSSE(w)
 	if err := writeAndFlushSSE(rc, func() error {
 		_, err := fmt.Fprint(w, ": connected\n\n")
@@ -454,6 +455,9 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	}
+	if reviewStatus != store.ReviewStatusApproved {
+		ignoreApproved = false
+	}
 
 	keepalive := time.NewTicker(s.reviewHub.keepaliveDur)
 	defer keepalive.Stop()
@@ -465,6 +469,9 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 		case <-s.reviewHub.done:
 			return
 		case ev := <-sub.ch:
+			if ev.Event == "revision.created" || (ev.Event == "review.status" && ev.Status != store.ReviewStatusApproved) {
+				ignoreApproved = false
+			}
 			if ignoreApproved && ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved {
 				continue
 			}

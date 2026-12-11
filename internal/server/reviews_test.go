@@ -713,6 +713,12 @@ func TestReviewsSSEAuthAndBadParams(t *testing.T) {
 
 func openSSEStream(t *testing.T, ctx context.Context, url, token string) <-chan server.ReviewEvent {
 	t.Helper()
+	ch, _ := openSSEStreamWithHeader(t, ctx, url, token)
+	return ch
+}
+
+func openSSEStreamWithHeader(t *testing.T, ctx context.Context, url, token string) (<-chan server.ReviewEvent, http.Header) {
+	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		t.Fatalf("build SSE req: %v", err)
@@ -753,7 +759,7 @@ func openSSEStream(t *testing.T, ctx context.Context, url, token string) <-chan 
 			}
 		}
 	}()
-	return ch
+	return ch, resp.Header
 }
 
 func waitSSEEvent(t *testing.T, ch <-chan server.ReviewEvent, pred func(server.ReviewEvent) bool, desc string) server.ReviewEvent {
@@ -1430,4 +1436,177 @@ func TestServerReviewViewedPersistenceAndStepSummary(t *testing.T) {
 	if !mcpViewed["keep.go"] || mcpViewed["edit.go"] {
 		t.Fatalf("MCP viewed flags = %+v, want keep.go=true edit.go=false", mcpViewed)
 	}
+}
+
+func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
+	s := openServerTestStore(t)
+	srv := server.New(server.Config{
+		Store:     s,
+		Inference: &fakeInference{},
+		Token:     "secret-token-123",
+		PublicURL: "https://kb.example.com",
+		Version:   "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Revision revokes approval test",
+		Branch:  "feat/reapprove",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   1,
+				AfterContent: "package main\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1 @@\n+package main\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     rev.ID,
+		Revision:     1,
+		SummaryMD:    "Initial summary.",
+		ReadingOrder: []string{"main.go"},
+		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Package declaration."}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev1: %v", err)
+	}
+
+	postDecision := func(status string) {
+		t.Helper()
+		payload, _ := json.Marshal(server.BrowserReviewStatusRequest{Status: status})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/status", bytes.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", ts.URL)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST status %s failed: err=%v resp=%v", status, err, resp)
+		}
+		_ = resp.Body.Close()
+	}
+
+	pushRevision := func(revNum int) server.CreateReviewResponse {
+		t.Helper()
+		payload, _ := json.Marshal(server.AddReviewRevisionRequest{
+			Title:       "Revision " + strconv.Itoa(revNum),
+			HeadSHA:     "sha" + strconv.Itoa(revNum),
+			SourceAgent: "cli",
+			Files: []store.ReviewFileInput{
+				{
+					Path:         "main.go",
+					ChangeType:   store.FileChangeAdded,
+					Language:     "go",
+					AddedLines:   1,
+					AfterContent: "package v" + strconv.Itoa(revNum) + "\n",
+					UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1 @@\n+package v" + strconv.Itoa(revNum) + "\n",
+				},
+			},
+		})
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/reviews/"+rev.ID+"/revisions", bytes.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer secret-token-123")
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST revision %d failed: err=%v resp=%v", revNum, err, resp)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		var out server.CreateReviewResponse
+		if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+			t.Fatalf("decode revision %d response: %v", revNum, err)
+		}
+		return out
+	}
+
+	// Approve Rev 1, attach browser SSE + agent ignore_approved=1 SSE.
+	postDecision(store.ReviewStatusApproved)
+
+	browserCtx, cancelBrowser := context.WithCancel(ctx)
+	defer cancelBrowser()
+	browserCh := openSSEStream(t, browserCtx, ts.URL+"/reviews/api/reviews/"+rev.ID+"/events", "")
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence"
+	}, "browser initial presence")
+
+	agentCtx, cancelAgent := context.WithCancel(ctx)
+	defer cancelAgent()
+	agentCh := openSSEStream(t, agentCtx, ts.URL+"/api/v1/reviews/"+rev.ID+"/events?ignore_approved=1", "secret-token-123")
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusListening
+	}, "browser listening presence for agent watch")
+
+	// Re-posting approved on Rev 1 is skipped by ignore_approved=1.
+	postDecision(store.ReviewStatusApproved)
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
+	}, "browser receives duplicate Rev 1 approve")
+	select {
+	case ev := <-agentCh:
+		if ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved {
+			t.Fatalf("agent ignore_approved=1 should skip duplicate approve on Rev 1, got %+v", ev)
+		}
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Pushing Rev 2 revokes approval -> status becomes open everywhere.
+	rev2Resp := pushRevision(2)
+	if rev2Resp.Status != store.ReviewStatusOpen {
+		t.Fatalf("POST /revisions rev 2 status = %q, want %q", rev2Resp.Status, store.ReviewStatusOpen)
+	}
+	revCreatedEv := waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "revision.created" && ev.Revision == 2
+	}, "browser revision.created for rev 2")
+	if revCreatedEv.Status != store.ReviewStatusOpen {
+		t.Fatalf("revision.created status = %q, want %q", revCreatedEv.Status, store.ReviewStatusOpen)
+	}
+
+	detailReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+rev.ID, nil)
+	detailResp, err := http.DefaultClient.Do(detailReq)
+	if err != nil || detailResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET browser review failed: err=%v resp=%v", err, detailResp)
+	}
+	var detailOut server.ReviewDetailResponse
+	if err := json.NewDecoder(detailResp.Body).Decode(&detailOut); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	_ = detailResp.Body.Close()
+	if detailOut.Review.Status != store.ReviewStatusOpen {
+		t.Fatalf("GET review status after rev 2 = %q, want %q", detailOut.Review.Status, store.ReviewStatusOpen)
+	}
+
+	// Approving Rev 2 now wakes the still-connected agent SSE stream.
+	postDecision(store.ReviewStatusApproved)
+	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
+	}, "still-connected agent wakes on Rev 2 approval")
+	cancelAgent()
+
+	// Pushing Rev 3 resets to open again; a new stream even with ignore_approved=1 emits X-Review-Status=open and wakes on Rev 3 approval.
+	rev3Resp := pushRevision(3)
+	if rev3Resp.Status != store.ReviewStatusOpen {
+		t.Fatalf("POST /revisions rev 3 status = %q, want %q", rev3Resp.Status, store.ReviewStatusOpen)
+	}
+
+	reconnectCtx, cancelReconnect := context.WithCancel(ctx)
+	defer cancelReconnect()
+	reconnCh, reconnHdr := openSSEStreamWithHeader(t, reconnectCtx, ts.URL+"/api/v1/reviews/"+rev.ID+"/events?ignore_approved=1", "secret-token-123")
+	if gotHdr := reconnHdr.Get("X-Review-Status"); gotHdr != store.ReviewStatusOpen {
+		t.Fatalf("X-Review-Status = %q, want %q", gotHdr, store.ReviewStatusOpen)
+	}
+
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "presence" && ev.AgentStatus == server.AgentStatusListening
+	}, "browser listening presence for Rev 3 reconnect")
+
+	postDecision(store.ReviewStatusApproved)
+	waitSSEEvent(t, reconnCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
+	}, "reconnect ignore_approved=1 stream wakes on Rev 3 approval when initial status is open")
+	cancelReconnect()
 }

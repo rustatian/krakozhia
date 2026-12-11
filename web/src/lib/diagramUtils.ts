@@ -10,6 +10,7 @@ import type {
 } from "../types";
 import {
   getReadableContent,
+  normalizeEscapedNamespaces,
   splitContentLines,
   type ResolvedCodeReference,
 } from "./reviewUtils";
@@ -52,19 +53,55 @@ function decodeHTMLEntities(text: string): string {
     .replaceAll("&nbsp;", " ");
 }
 
-function splitLabelAndDetail(raw: string, fallbackId: string): { label: string; detail?: string } {
+function unescapeMermaidText(text: string, doubleQuoted: boolean): string {
+  if (!text.includes("\\")) {
+    return text;
+  }
+  let out = "";
+  for (let i = 0; i < text.length; ) {
+    if (text[i] === "\\" && i + 1 < text.length) {
+      const next = text[i + 1];
+      if (doubleQuoted && (next === "\\" || next === '"')) {
+        out += next;
+        i += 2;
+        continue;
+      }
+      if (next === "n") {
+        out += "\n";
+        i += 2;
+        continue;
+      }
+      out += "\\" + next;
+      i += 2;
+      continue;
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
+}
+
+function cleanMermaidLabelText(raw: string): string {
   let clean = raw.trim();
-  if (
-    clean.length >= 2 &&
-    ((clean.startsWith('"') && clean.endsWith('"')) ||
-      (clean.startsWith("'") && clean.endsWith("'")))
-  ) {
+  const doubleQuoted = clean.length >= 2 && clean.startsWith('"') && clean.endsWith('"');
+  const singleQuoted =
+    !doubleQuoted && clean.length >= 2 && clean.startsWith("'") && clean.endsWith("'");
+  if (doubleQuoted || singleQuoted) {
     clean = clean.slice(1, -1);
   }
   clean = decodeHTMLEntities(clean)
     .replace(/<br\s*\/?>/gi, "\n")
-    .replaceAll("\\n", "\n")
     .replace(/<\/?(?:code|b|strong|i|em|span)(?=\s|\/?>)[^>]*>/gi, "");
+  clean = unescapeMermaidText(clean, doubleQuoted);
+  return normalizeEscapedNamespaces(clean);
+}
+
+function cleanSingleLineMermaidText(raw: string): string {
+  return cleanMermaidLabelText(raw).replace(/\s*\n\s*/g, " ").trim();
+}
+
+function splitLabelAndDetail(raw: string, fallbackId: string): { label: string; detail?: string } {
+  const clean = cleanMermaidLabelText(raw);
 
   const lines = clean
     .split(/\r?\n/)
@@ -80,6 +117,29 @@ function splitLabelAndDetail(raw: string, fallbackId: string): { label: string; 
   return {
     label: lines[0],
     detail: lines.slice(1).join("\n"),
+  };
+}
+
+/** Normalizes over-escaped PHP-style namespaces across structured diagram display fields without mutating caller data or structural IDs. */
+export function normalizeReviewDiagram(diagram: ReviewDiagram): ReviewDiagram {
+  return {
+    ...diagram,
+    title: diagram.title !== undefined ? normalizeEscapedNamespaces(diagram.title) : undefined,
+    subtitle:
+      diagram.subtitle !== undefined ? normalizeEscapedNamespaces(diagram.subtitle) : undefined,
+    groups: diagram.groups?.map((g) => ({
+      ...g,
+      title: normalizeEscapedNamespaces(g.title),
+    })),
+    nodes: diagram.nodes.map((n) => ({
+      ...n,
+      label: normalizeEscapedNamespaces(n.label),
+      detail: n.detail !== undefined ? normalizeEscapedNamespaces(n.detail) : undefined,
+    })),
+    edges: diagram.edges?.map((e) => ({
+      ...e,
+      label: e.label !== undefined ? normalizeEscapedNamespaces(e.label) : undefined,
+    })),
   };
 }
 
@@ -351,15 +411,15 @@ function readEdgeConnector(stmt: string, pos: number): ParsedConnector | null {
 
   if (m) {
     style = "dashed";
-    label = m[1].trim();
+    label = cleanSingleLineMermaidText(m[1]) || undefined;
     consumed = m[0].length;
   } else if ((m = /^--\s+([^\n]+?)\s+--+[>ox]?/.exec(rest))) {
     style = "solid";
-    label = m[1].trim();
+    label = cleanSingleLineMermaidText(m[1]) || undefined;
     consumed = m[0].length;
   } else if ((m = /^==\s+([^\n]+?)\s+==+>?/.exec(rest))) {
     style = "solid";
-    label = m[1].trim();
+    label = cleanSingleLineMermaidText(m[1]) || undefined;
     consumed = m[0].length;
   } else if ((m = /^<-\.+->|^-\.+->|^-\.+-/.exec(rest))) {
     style = "dashed";
@@ -426,15 +486,7 @@ function parseSubgraphHeader(
     };
   }
 
-  let title = header;
-  if (
-    title.length >= 2 &&
-    ((title.startsWith('"') && title.endsWith('"')) ||
-      (title.startsWith("'") && title.endsWith("'")))
-  ) {
-    title = title.slice(1, -1).trim();
-  }
-  title = decodeHTMLEntities(title);
+  const title = cleanSingleLineMermaidText(header);
   const id = slugifyGroupID(title, usedIDs, groupIndex);
   usedIDs.add(id);
   return {
@@ -1177,7 +1229,7 @@ function extractOverlappingWhyNote(
     if (!overlaps) {
       continue;
     }
-    const plain = note.body_md
+    const plain = normalizeEscapedNamespaces(note.body_md)
       .replace(/```[\s\S]*?```/g, " ")
       .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
       .replace(/^#{1,6}\s+/gm, "")

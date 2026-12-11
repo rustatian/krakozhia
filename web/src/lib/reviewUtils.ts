@@ -1,10 +1,12 @@
 import { parseDiffFromFile, type FileContents } from "@pierre/diffs";
 import type {
   FileChangeType,
+  Review,
   ReviewCodeReference,
   ReviewCommentThread,
   ReviewFile,
   ReviewRevisionInfo,
+  ReviewSummaryResponse,
 } from "../types";
 
 export interface OrderedFiles {
@@ -1561,6 +1563,290 @@ export function normalizeCodeReferenceSnippet(raw: string): string {
   return normalized.trimEnd();
 }
 
+const CHAR_BACKSLASH = 92;
+const CHAR_UNDERSCORE = 95;
+const CHAR_COLON = 58;
+const CHAR_SLASH = 47;
+
+function isASCIIUpper(code: number): boolean {
+  return code >= 65 && code <= 90;
+}
+
+function isASCIILower(code: number): boolean {
+  return code >= 97 && code <= 122;
+}
+
+function isASCIIDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isASCIIWord(code: number): boolean {
+  return isASCIIUpper(code) || isASCIILower(code) || isASCIIDigit(code) || code === CHAR_UNDERSCORE;
+}
+
+function hasASCIILower(s: string): boolean {
+  for (let i = 0; i < s.length; i += 1) {
+    if (isASCIILower(s.charCodeAt(i))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isDisallowedNamespaceLeftChar(code: number): boolean {
+  return (
+    isASCIIWord(code) ||
+    code === CHAR_COLON ||
+    code === CHAR_BACKSLASH ||
+    code === CHAR_SLASH
+  );
+}
+
+function readASCIIIdent(s: string, pos: number): { ident: string; nextPos: number } | null {
+  if (pos >= s.length) {
+    return null;
+  }
+  const first = s.charCodeAt(pos);
+  if (!isASCIIUpper(first) && !isASCIILower(first) && first !== CHAR_UNDERSCORE) {
+    return null;
+  }
+  let end = pos + 1;
+  while (end < s.length && isASCIIWord(s.charCodeAt(end))) {
+    end += 1;
+  }
+  return { ident: s.slice(pos, end), nextPos: end };
+}
+
+function findClosingQuote(s: string, openPos: number, quote: string): number {
+  for (let i = openPos + 1; i < s.length; ) {
+    const ch = s[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function isPossessiveApostrophe(s: string, pos: number): boolean {
+  if (pos > 0 && isASCIIWord(s.charCodeAt(pos - 1))) {
+    return true;
+  }
+  const next = s[pos + 1];
+  if (next === "s" || next === "S") {
+    return pos + 2 === s.length || !isASCIIWord(s.charCodeAt(pos + 2));
+  }
+  return false;
+}
+
+function classifyNamespaceSegment(
+  ident: string,
+  priorCount: number,
+): { accepted: boolean; terminal: boolean } {
+  const firstCode = ident.charCodeAt(0);
+  if (isASCIIUpper(firstCode) && ident.length >= 2) {
+    return { accepted: true, terminal: false };
+  }
+  if (
+    (isASCIILower(firstCode) || firstCode === CHAR_UNDERSCORE) &&
+    ident.length >= 3 &&
+    ident.includes("_")
+  ) {
+    return { accepted: true, terminal: true };
+  }
+  if (priorCount >= 2 && isASCIILower(firstCode) && ident.length >= 2) {
+    return { accepted: true, terminal: true };
+  }
+  return { accepted: false, terminal: false };
+}
+
+function parseEscapedNamespaceToken(
+  seg: string,
+  start: number,
+): { replacement: string; nextPos: number } | null {
+  let pos = start;
+  while (pos < seg.length && seg.charCodeAt(pos) === CHAR_BACKSLASH) {
+    pos += 1;
+  }
+  const leadCount = pos - start;
+
+  const first = readASCIIIdent(seg, pos);
+  if (!first || !isASCIIUpper(first.ident.charCodeAt(0)) || first.ident.length < 2) {
+    return null;
+  }
+  pos = first.nextPos;
+  const segments = [first.ident];
+  let hasDoubleInternal = false;
+
+  while (pos < seg.length && seg.charCodeAt(pos) === CHAR_BACKSLASH) {
+    const sepStart = pos;
+    while (pos < seg.length && seg.charCodeAt(pos) === CHAR_BACKSLASH) {
+      pos += 1;
+    }
+    const sepCount = pos - sepStart;
+    const nextIdent = readASCIIIdent(seg, pos);
+    if (!nextIdent) {
+      pos = sepStart;
+      break;
+    }
+    const { accepted, terminal } = classifyNamespaceSegment(nextIdent.ident, segments.length);
+    if (!accepted) {
+      pos = sepStart;
+      break;
+    }
+    pos = nextIdent.nextPos;
+    segments.push(nextIdent.ident);
+    if (sepCount >= 2) {
+      hasDoubleInternal = true;
+    }
+    if (terminal) {
+      break;
+    }
+  }
+
+  if (pos < seg.length && seg.charCodeAt(pos) === CHAR_BACKSLASH) {
+    return null;
+  }
+  if (segments.length >= 2 && !hasDoubleInternal) {
+    return null;
+  }
+  if (segments.length === 1 && (leadCount < 2 || !hasASCIILower(segments[0]))) {
+    return null;
+  }
+
+  const prefix = leadCount > 0 ? "\\" : "";
+  return { replacement: prefix + segments.join("\\"), nextPos: pos };
+}
+
+function normalizeEscapedNamespacesSegment(seg: string, inCodeSpan: boolean): string {
+  if (!seg.includes("\\\\")) {
+    return seg;
+  }
+  let out = "";
+
+  for (let i = 0; i < seg.length; ) {
+    const ch = seg[i];
+    if (ch === '"' || (ch === "'" && (inCodeSpan || !isPossessiveApostrophe(seg, i)))) {
+      const end = findClosingQuote(seg, i, ch);
+      if (end >= 0) {
+        out += seg.slice(i, end + 1);
+        i = end + 1;
+        continue;
+      }
+    }
+    const code = seg.charCodeAt(i);
+    if (
+      (code === CHAR_BACKSLASH || isASCIIUpper(code)) &&
+      (i === 0 || !isDisallowedNamespaceLeftChar(seg.charCodeAt(i - 1)))
+    ) {
+      const parsed = parseEscapedNamespaceToken(seg, i);
+      if (parsed) {
+        out += parsed.replacement;
+        i = parsed.nextPos;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+
+  return out;
+}
+
+function findClosingBacktickRun(line: string, start: number, tickLen: number): number {
+  for (let i = start; i < line.length; ) {
+    if (line[i] !== "`") {
+      i += 1;
+      continue;
+    }
+    let runEnd = i + 1;
+    while (runEnd < line.length && line[runEnd] === "`") {
+      runEnd += 1;
+    }
+    if (runEnd - i === tickLen) {
+      return i;
+    }
+    i = runEnd;
+  }
+  return -1;
+}
+
+function normalizeEscapedNamespacesLine(line: string): string {
+  if (!line.includes("\\\\")) {
+    return line;
+  }
+  let out = "";
+
+  for (let i = 0; i < line.length; ) {
+    if (line[i] !== "`") {
+      const nextTick = line.indexOf("`", i);
+      if (nextTick < 0) {
+        out += normalizeEscapedNamespacesSegment(line.slice(i), false);
+        break;
+      }
+      out += normalizeEscapedNamespacesSegment(line.slice(i, nextTick), false);
+      i = nextTick;
+      continue;
+    }
+
+    let runEnd = i + 1;
+    while (runEnd < line.length && line[runEnd] === "`") {
+      runEnd += 1;
+    }
+    const tickLen = runEnd - i;
+    const closeIdx = findClosingBacktickRun(line, runEnd, tickLen);
+    if (closeIdx < 0) {
+      out += line.slice(i, runEnd);
+      i = runEnd;
+      continue;
+    }
+    out += line.slice(i, runEnd);
+    out += normalizeEscapedNamespacesSegment(line.slice(runEnd, closeIdx), true);
+    out += line.slice(closeIdx, closeIdx + tickLen);
+    i = closeIdx + tickLen;
+  }
+
+  return out;
+}
+
+/** Collapses repeated backslashes produced when JSON callers over-escape PHP-style namespaces outside fenced blocks and quotes. */
+export function normalizeEscapedNamespaces(raw: string): string {
+  if (!raw.includes("\\\\")) {
+    return raw;
+  }
+  let out = "";
+  let inFence = false;
+
+  for (let pos = 0; pos < raw.length; ) {
+    const nl = raw.indexOf("\n", pos);
+    const lineEnd = nl < 0 ? raw.length : nl + 1;
+
+    let line = raw.slice(pos, lineEnd);
+    let eol = "";
+    if (line.endsWith("\r\n")) {
+      line = line.slice(0, -2);
+      eol = "\r\n";
+    } else if (line.endsWith("\n")) {
+      line = line.slice(0, -1);
+      eol = "\n";
+    }
+
+    if (line.replace(/^[ \t]+/, "").startsWith("```")) {
+      inFence = !inFence;
+    } else if (!inFence) {
+      line = normalizeEscapedNamespacesLine(line);
+    }
+    out += line + eol;
+    pos = lineEnd;
+  }
+
+  return out;
+}
+
 export function extractInlineCodeRefs(
   body: string,
   files: ReviewFile[],
@@ -1765,4 +2051,22 @@ export function extractInlineCodeRefs(
   }
 
   return results;
+}
+
+/** Updates or removes a review row after a status change based on the active list status filter. */
+export function applyReviewListStatusUpdate(
+  reviews: ReviewSummaryResponse[],
+  updated: Pick<Review, "id" | "status" | "updated_at">,
+  statusFilter: string,
+): ReviewSummaryResponse[] {
+  const matchesFilter =
+    statusFilter === "all" ||
+    (statusFilter === "" ? updated.status !== "archived" : updated.status === statusFilter);
+
+  if (!matchesFilter) {
+    return reviews.filter((r) => r.id !== updated.id);
+  }
+  return reviews.map((r) =>
+    r.id === updated.id ? { ...r, status: updated.status, updated_at: updated.updated_at } : r,
+  );
 }

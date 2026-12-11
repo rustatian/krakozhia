@@ -1,10 +1,17 @@
 import { describe, expect, it } from "vitest";
-import type { ReviewDiagramEdge, ReviewDiagramNode, ReviewFile, ReviewWhyNote } from "../types";
+import type {
+  ReviewDiagram,
+  ReviewDiagramEdge,
+  ReviewDiagramNode,
+  ReviewFile,
+  ReviewWhyNote,
+} from "../types";
 import {
   computeTrackColumnGap,
   hasIntermediateNodeBetween,
   inferDiagramNodeDetail,
   layoutDiagramTracks,
+  normalizeReviewDiagram,
   parseMermaidFlowchart,
   resolveEdgeLabelOverlaps,
 } from "./diagramUtils";
@@ -107,6 +114,148 @@ flowchart LR
       { from: "v1.3", to: "v2.0", label: undefined, style: "solid" },
       { from: "v2.0", to: "done-box", label: "pre-push", style: "solid" },
     ]);
+  });
+
+  it.each<{
+    name: string;
+    source: string;
+    assertParsed: (parsed: ReviewDiagram | null) => void;
+  }>([
+    {
+      name: "unescapes double backslashes in bracketed subgraph title",
+      source: `flowchart LR\n  subgraph Bridge["Temporal\\\\Internal\\\\Bridge (PHP to CoreRuntime)"]\n    A["Step"]\n  end`,
+      assertParsed: (parsed) => {
+        expect(parsed?.groups?.map((g) => g.title)).toEqual([
+          "Temporal\\Internal\\Bridge (PHP to CoreRuntime)",
+        ]);
+      },
+    },
+    {
+      name: "normalizes quadruple backslashes in bracketed subgraph title",
+      source: `flowchart LR\n  subgraph Bridge["Temporal\\\\\\\\Internal\\\\\\\\Bridge (rapira serve)"]\n    A["Step"]\n  end`,
+      assertParsed: (parsed) => {
+        expect(parsed?.groups?.map((g) => g.title)).toEqual([
+          "Temporal\\Internal\\Bridge (rapira serve)",
+        ]);
+      },
+    },
+    {
+      name: "unescapes escaped quotes and newline inside quoted node label",
+      source: `flowchart LR\n  A["say \\"hi\\"\\nnext"]`,
+      assertParsed: (parsed) => {
+        expect(parsed?.nodes[0]).toMatchObject({
+          label: 'say "hi"',
+          detail: "next",
+        });
+      },
+    },
+    {
+      name: "preserves backslash before n when backslash itself is escaped in quoted node label",
+      source: `flowchart LR\n  A["C:\\\\new\\\\test"]`,
+      assertParsed: (parsed) => {
+        expect(parsed?.nodes[0]).toMatchObject({
+          label: "C:\\new\\test",
+          detail: undefined,
+        });
+      },
+    },
+    {
+      name: "unescapes unbracketed quoted and bare subgraph titles",
+      source: `flowchart LR\n  subgraph "Temporal\\\\Internal\\\\Bridge"\n    A["One"]\n  end\n  subgraph Temporal\\\\Internal\\\\Worker\n    B["Two"]\n  end`,
+      assertParsed: (parsed) => {
+        expect(parsed?.groups?.map((g) => g.title)).toEqual([
+          "Temporal\\Internal\\Bridge",
+          "Temporal\\Internal\\Worker",
+        ]);
+      },
+    },
+    {
+      name: "normalizes escaped namespaces in inline and pipe edge labels",
+      source: `flowchart LR\n  A -- Temporal\\\\Internal\\\\Bridge --> B\n  B -->|Temporal\\\\\\\\Internal\\\\\\\\Bridge| C`,
+      assertParsed: (parsed) => {
+        expect(parsed?.edges).toEqual([
+          { from: "A", to: "B", label: "Temporal\\Internal\\Bridge", style: "solid" },
+          { from: "B", to: "C", label: "Temporal\\Internal\\Bridge", style: "solid" },
+        ]);
+      },
+    },
+  ])("$name", ({ source, assertParsed }) => {
+    assertParsed(parseMermaidFlowchart(source));
+  });
+});
+
+describe("normalizeReviewDiagram", () => {
+  it.each<{
+    name: string;
+    input: ReviewDiagram;
+    want: ReviewDiagram;
+  }>([
+    {
+      name: "normalizes rev 6 group title, title, subtitle, node labels/details, and edge labels while preserving quoted strings",
+      input: {
+        title: "Temporal\\\\\\\\Internal\\\\\\\\Bridge Architecture",
+        subtitle: "Registers `\\\\RuntimeException` and `Temporal\\\\Internal\\\\Bridge\\\\Runtime`",
+        direction: "lr",
+        groups: [
+          {
+            id: "bridge",
+            title: "Temporal\\\\\\\\Internal\\\\\\\\Bridge Runtime Lifecycle (rapira serve)",
+            tone: "green",
+          },
+        ],
+        nodes: [
+          {
+            id: "n1",
+            group: "bridge",
+            label: "Temporal\\\\Internal\\\\Bridge\\\\Runtime",
+            detail: 'Throws `\\\\Error` and preserves "Temporal\\\\Internal\\\\Bridge".',
+            role: "entry",
+          },
+          {
+            id: "n2",
+            group: "bridge",
+            label: "Done",
+          },
+        ],
+        edges: [
+          { from: "n1", to: "n2", label: "returns \\\\RuntimeException", style: "dashed" },
+          { from: "n2", to: "n1" },
+        ],
+      },
+      want: {
+        title: "Temporal\\Internal\\Bridge Architecture",
+        subtitle: "Registers `\\RuntimeException` and `Temporal\\Internal\\Bridge\\Runtime`",
+        direction: "lr",
+        groups: [
+          {
+            id: "bridge",
+            title: "Temporal\\Internal\\Bridge Runtime Lifecycle (rapira serve)",
+            tone: "green",
+          },
+        ],
+        nodes: [
+          {
+            id: "n1",
+            group: "bridge",
+            label: "Temporal\\Internal\\Bridge\\Runtime",
+            detail: 'Throws `\\Error` and preserves "Temporal\\\\Internal\\\\Bridge".',
+            role: "entry",
+          },
+          {
+            id: "n2",
+            group: "bridge",
+            label: "Done",
+            detail: undefined,
+          },
+        ],
+        edges: [
+          { from: "n1", to: "n2", label: "returns \\RuntimeException", style: "dashed" },
+          { from: "n2", to: "n1", label: undefined },
+        ],
+      },
+    },
+  ])("$name", ({ input, want }) => {
+    expect(normalizeReviewDiagram(input)).toEqual(want);
   });
 });
 
@@ -360,6 +509,21 @@ describe("inferDiagramNodeDetail", () => {
       files: [mkFile("old.rs", "", "deleted", "// Ignored when out of review\npub fn old_fn() {}")],
       whyNotes: [mkNote("old.rs", "before", 1, 2, "Removed obsolete hook.")],
       expected: "Removed obsolete hook.",
+    },
+    {
+      name: "normalizes over-escaped namespace backslashes in WHY note fallback",
+      refs: [mkRef("crates/plugins/temporal/src/runtime.rs", 1)],
+      files: [mkFile("crates/plugins/temporal/src/runtime.rs", "pub fn register() {}")],
+      whyNotes: [
+        mkNote(
+          "crates/plugins/temporal/src/runtime.rs",
+          "after",
+          1,
+          2,
+          "Registers `Temporal\\\\Internal\\\\Bridge` and `\\\\RuntimeException`.",
+        ),
+      ],
+      expected: "Registers `Temporal\\Internal\\Bridge` and `\\RuntimeException`.",
     },
     {
       name: "truncates overlong single-sentence summary cleanly at word boundary",

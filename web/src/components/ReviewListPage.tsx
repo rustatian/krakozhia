@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
-import { GitPullRequest, Moon, Sun } from "lucide-react";
-import { listReviews } from "../api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Archive, ArchiveRestore, GitPullRequest, Moon, Sun } from "lucide-react";
+import { listReviews, updateReviewStatus } from "../api";
+import { applyReviewListStatusUpdate } from "../lib/reviewUtils";
 import type { ReviewSummaryResponse } from "../types";
 
 interface ReviewListPageProps {
@@ -42,6 +43,7 @@ export function ReviewListPage({
   const [reviews, setReviews] = useState<ReviewSummaryResponse[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [busyIDs, setBusyIDs] = useState<Set<string>>(() => new Set());
   const [knownProjects, setKnownProjects] = useState<string[]>([]);
   const [projectFilter, setProjectFilter] = useState(() => {
     return new URLSearchParams(window.location.search).get("project") ?? "";
@@ -49,9 +51,12 @@ export function ReviewListPage({
   const [statusFilter, setStatusFilter] = useState(() => {
     return new URLSearchParams(window.location.search).get("status") ?? "";
   });
+  const listSeqRef = useRef(0);
+  const busyRef = useRef(new Set<string>());
 
   useEffect(() => {
     let cancelled = false;
+    listSeqRef.current += 1;
     setLoading(true);
     listReviews({ project: projectFilter, status: statusFilter, limit: 100 })
       .then((rows) => {
@@ -93,6 +98,34 @@ export function ReviewListPage({
     }
     return [...knownProjects, projectFilter].sort();
   }, [knownProjects, projectFilter]);
+
+  async function handleToggleArchive(review: ReviewSummaryResponse) {
+    if (busyRef.current.has(review.id)) {
+      return;
+    }
+    const nextStatus = review.status === "archived" ? "open" : "archived";
+    const startedSeq = listSeqRef.current;
+    const startedStatusFilter = statusFilter;
+
+    busyRef.current.add(review.id);
+    setError(null);
+    setBusyIDs(new Set(busyRef.current));
+    try {
+      const updated = await updateReviewStatus(review.id, nextStatus);
+      if (listSeqRef.current === startedSeq) {
+        setReviews((prev) =>
+          applyReviewListStatusUpdate(prev, updated, startedStatusFilter),
+        );
+      }
+    } catch (err) {
+      if (listSeqRef.current === startedSeq) {
+        setError(err instanceof Error ? err.message : "Failed to update review status");
+      }
+    } finally {
+      busyRef.current.delete(review.id);
+      setBusyIDs(new Set(busyRef.current));
+    }
+  }
 
   return (
     <div className="list-shell">
@@ -188,65 +221,81 @@ export function ReviewListPage({
                   <th className="col-num">Changes</th>
                   <th className="col-num">Open</th>
                   <th className="col-num">Updated (UTC)</th>
+                  <th className="col-actions" aria-label="Actions" />
                 </tr>
               </thead>
               <tbody>
-                {reviews.map((r) => (
-                  <tr
-                    key={r.id}
-                    className="review-row"
-                    onClick={() => onOpenReview(r.id)}
-                  >
-                    <td>
-                      <a
-                        href={`/reviews/${encodeURIComponent(r.id)}`}
-                        className="review-link"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                            return;
-                          }
-                          e.preventDefault();
-                          onOpenReview(r.id);
-                        }}
-                      >
-                        {r.title}
-                      </a>
-                      <div className="review-id-sub">{r.id}</div>
-                    </td>
-                    <td>
-                      <a
-                        href={`/projects/${encodeURIComponent(r.project)}?tab=reviews`}
-                        className="project-link"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        {r.project}
-                      </a>
-                    </td>
-                    <td className="mono-cell">
-                      {r.branch || "-"}
-                      {r.base_ref ? ` -> ${r.base_ref}` : ""}
-                    </td>
-                    <td>
-                      <span className={`status-pill status-pill--${r.status}`}>
-                        {STATUS_DISPLAY[r.status] ?? r.status}
-                      </span>
-                    </td>
-                    <td className="col-num">v{r.current_revision}</td>
-                    <td className="col-num">
-                      <span className="stat-add">+{r.added_lines}</span>{" "}
-                      <span className="stat-del">-{r.deleted_lines}</span>
-                    </td>
-                    <td className="col-num">
-                      {r.open_comment_count > 0 ? (
-                        <span className="open-count">{r.open_comment_count}</span>
-                      ) : (
-                        "0"
-                      )}
-                    </td>
-                    <td className="col-num muted-cell">{formatDate(r.updated_at)}</td>
-                  </tr>
-                ))}
+                {reviews.map((r) => {
+                  const isArchived = r.status === "archived";
+                  return (
+                    <tr
+                      key={r.id}
+                      className="review-row"
+                      onClick={() => onOpenReview(r.id)}
+                    >
+                      <td>
+                        <a
+                          href={`/reviews/${encodeURIComponent(r.id)}`}
+                          className="review-link"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                              return;
+                            }
+                            e.preventDefault();
+                            onOpenReview(r.id);
+                          }}
+                        >
+                          {r.title}
+                        </a>
+                        <div className="review-id-sub">{r.id}</div>
+                      </td>
+                      <td>
+                        <a
+                          href={`/projects/${encodeURIComponent(r.project)}?tab=reviews`}
+                          className="project-link"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          {r.project}
+                        </a>
+                      </td>
+                      <td className="mono-cell">
+                        {r.branch || "-"}
+                        {r.base_ref ? ` -> ${r.base_ref}` : ""}
+                      </td>
+                      <td>
+                        <span className={`status-pill status-pill--${r.status}`}>
+                          {STATUS_DISPLAY[r.status] ?? r.status}
+                        </span>
+                      </td>
+                      <td className="col-num">v{r.current_revision}</td>
+                      <td className="col-num">
+                        <span className="stat-add">+{r.added_lines}</span>{" "}
+                        <span className="stat-del">-{r.deleted_lines}</span>
+                      </td>
+                      <td className="col-num">
+                        {r.open_comment_count > 0 ? (
+                          <span className="open-count">{r.open_comment_count}</span>
+                        ) : (
+                          "0"
+                        )}
+                      </td>
+                      <td className="col-num muted-cell">{formatDate(r.updated_at)}</td>
+                      <td className="col-actions" onClick={(e) => e.stopPropagation()}>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          disabled={busyIDs.has(r.id)}
+                          title={isArchived ? "Reopen review" : "Archive review"}
+                          aria-label={isArchived ? `Reopen ${r.title}` : `Archive ${r.title}`}
+                          onClick={() => void handleToggleArchive(r)}
+                        >
+                          {isArchived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
