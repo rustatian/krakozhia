@@ -1673,11 +1673,12 @@ func TestUpdateReviewStatusRequiresCurrentReadyRevision(t *testing.T) {
 
 	// Promoting rev 2 to ready must keep status open (no inherited stale approval).
 	resRev2, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
-		ReviewID:     created.ID,
-		Revision:     2,
-		SummaryMD:    "Rev 2 ready.",
-		ReadingOrder: []string{"main.go"},
-		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v2"}},
+		ReviewID:      created.ID,
+		Revision:      2,
+		SummaryMD:     "Rev 2 ready.",
+		StepSummaryMD: "Promote rev 2 to ready.",
+		ReadingOrder:  []string{"main.go"},
+		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v2"}},
 	});
 	if err != nil {
 		t.Fatalf("SaveReviewNotes rev2: %v", err)

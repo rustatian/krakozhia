@@ -1587,11 +1587,12 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 	}
 
 	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
-		ReviewID:     rev.ID,
-		Revision:     2,
-		SummaryMD:    "Rev 2 summary.",
-		ReadingOrder: []string{"main.go"},
-		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Rev 2."}},
+		ReviewID:      rev.ID,
+		Revision:      2,
+		SummaryMD:     "Rev 2 summary.",
+		StepSummaryMD: "Promote rev 2 to ready.",
+		ReadingOrder:  []string{"main.go"},
+		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Rev 2."}},
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes rev2: %v", err)
 	}
@@ -1609,11 +1610,12 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 		t.Fatalf("POST /revisions rev 3 status = %q, want %q", rev3Resp.Status, store.ReviewStatusOpen)
 	}
 	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
-		ReviewID:     rev.ID,
-		Revision:     3,
-		SummaryMD:    "Rev 3 summary.",
-		ReadingOrder: []string{"main.go"},
-		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Rev 3."}},
+		ReviewID:      rev.ID,
+		Revision:      3,
+		SummaryMD:     "Rev 3 summary.",
+		StepSummaryMD: "Promote rev 3 to ready.",
+		ReadingOrder:  []string{"main.go"},
+		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Rev 3."}},
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes rev3: %v", err)
 	}
@@ -1727,11 +1729,12 @@ func TestServerReviewApproveRequiresCurrentReadyRevision(t *testing.T) {
 
 	// Promote rev 2 to ready and confirm review remains open.
 	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
-		ReviewID:     rev.ID,
-		Revision:     2,
-		SummaryMD:    "Rev 2 summary.",
-		ReadingOrder: []string{"main.go"},
-		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v2"}},
+		ReviewID:      rev.ID,
+		Revision:      2,
+		SummaryMD:     "Rev 2 summary.",
+		StepSummaryMD: "Promote rev 2 to ready.",
+		ReadingOrder:  []string{"main.go"},
+		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v2"}},
 	}); err != nil {
 		t.Fatalf("SaveReviewNotes rev2: %v", err)
 	}

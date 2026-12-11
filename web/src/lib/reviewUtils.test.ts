@@ -1665,7 +1665,9 @@ describe("comment folding helpers", () => {
     expect(summarizeCommentThreads(threads)).toEqual(wantSummary);
     expect(shouldFoldCommentSectionByDefault(threads)).toBe(wantSectionFolded);
   });
+});
 
+describe("canApproveReviewRevision", () => {
   it.each([
     {
       name: "allows_current_ready_revision",
@@ -1686,9 +1688,15 @@ describe("comment folding helpers", () => {
       want: false,
     },
     {
-      name: "blocks_current_draft_revision",
-      review: { status: "draft" as const, current_revision: 2 },
+      name: "blocks_current_draft_revision_with_open_review",
+      review: { status: "open" as const, current_revision: 2 },
       revision: { revision: 2, status: "draft" as const },
+      want: false,
+    },
+    {
+      name: "blocks_initial_draft_revision",
+      review: { status: "draft" as const, current_revision: 1 },
+      revision: { revision: 1, status: "draft" as const },
       want: false,
     },
   ])("canApproveReviewRevision/$name", ({ review, revision, want }) => {

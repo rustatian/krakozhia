@@ -36,7 +36,7 @@ type ScanResult struct {
 }
 
 // ScanDir scans <projectsDir>/*/memory/*.md, parses frontmatter, and returns discovered and parsed note state.
-func ScanDir(projectsDir string) (ScanResult, error) {
+func ScanDir(projectsDir string) ScanResult {
 	res := ScanResult{
 		DiscoveredIDs: map[string]bool{},
 	}
@@ -44,19 +44,19 @@ func ScanDir(projectsDir string) (ScanResult, error) {
 	if err != nil {
 		res.Incomplete = true
 		res.Warnings = append(res.Warnings, fmt.Sprintf("scan root %q: %v", projectsDir, err))
-		return res, nil
+		return res
 	}
 	if !rootInfo.IsDir() {
 		res.Incomplete = true
 		res.Warnings = append(res.Warnings, fmt.Sprintf("scan root %q is not a directory", projectsDir))
-		return res, nil
+		return res
 	}
 
 	projEntries, err := os.ReadDir(projectsDir)
 	if err != nil {
 		res.Incomplete = true
 		res.Warnings = append(res.Warnings, fmt.Sprintf("read root %q: %v", projectsDir, err))
-		return res, nil
+		return res
 	}
 
 	for _, projEntry := range projEntries {
@@ -79,7 +79,14 @@ func ScanDir(projectsDir string) (ScanResult, error) {
 		memDir := filepath.Join(projPath, "memory")
 		memEntries, err := os.ReadDir(memDir)
 		if err != nil {
-			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+			if errors.Is(err, os.ErrNotExist) {
+				if linfo, lerr := os.Lstat(memDir); lerr == nil && linfo.Mode()&os.ModeSymlink != 0 {
+					res.Incomplete = true
+					res.Warnings = append(res.Warnings, fmt.Sprintf("stat memory symlink %q: %v", slug, err))
+				}
+				continue
+			}
+			if errors.Is(err, syscall.ENOTDIR) {
 				continue
 			}
 			res.Incomplete = true
@@ -96,7 +103,7 @@ func ScanDir(projectsDir string) (ScanResult, error) {
 			if memEntry.IsDir() {
 				continue
 			}
-			if !memEntry.Type().IsRegular() && memEntry.Type()&os.ModeSymlink != 0 {
+			if memEntry.Type()&os.ModeSymlink != 0 {
 				info, err := os.Stat(filePath)
 				if err == nil && info.IsDir() {
 					continue
@@ -141,7 +148,7 @@ func ScanDir(projectsDir string) (ScanResult, error) {
 	slices.SortFunc(res.Notes, func(a, b Note) int {
 		return strings.Compare(a.ID, b.ID)
 	})
-	return res, nil
+	return res
 }
 
 // LocalPath returns the workstation file path for a note ID, or "" if the ID is unsafe.

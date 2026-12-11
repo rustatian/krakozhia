@@ -218,10 +218,7 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 	}
 	pruneOldSessions(filepath.Join(stateDir, "sessions"), sessionRetention)
 
-	scan, err := note.ScanDir(projectsDir)
-	if err != nil {
-		return err
-	}
+	scan := note.ScanDir(projectsDir)
 	notes := scan.Notes
 	homeDir, _ := os.UserHomeDir()
 	resolvedSlugs := map[string]string{}
@@ -298,10 +295,6 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 	totalWritten := 0
 	totalDeleted := 0
 	failedIDs := map[string]bool{}
-	retainDeletes := make(map[string]string, len(retainManifest))
-	for id, h := range retainManifest {
-		retainDeletes[id] = h
-	}
 	deleteErrors := 0
 	recordSyncErrors := func(errs []string, sentDeletes []string) {
 		for _, e := range errs {
@@ -310,7 +303,7 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 				deleteErrors++
 				for _, id := range sentDeletes {
 					if h, ok := prevManifest.Hashes[id]; ok {
-						retainDeletes[id] = h
+						retainManifest[id] = h
 					}
 				}
 				continue
@@ -346,7 +339,7 @@ func runSync(args []string, stdout, stderr io.Writer) error {
 		recordSyncErrors(res.Errors, toDelete)
 	}
 
-	if err := saveManifest(manifestPath, localByID, failedIDs, retainDeletes); err != nil {
+	if err := saveManifest(manifestPath, localByID, failedIDs, retainManifest); err != nil {
 		return err
 	}
 	_, err = fmt.Fprintf(stdout, "sync: written=%d deleted=%d skipped=%d total=%d\n",

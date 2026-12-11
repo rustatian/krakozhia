@@ -106,10 +106,7 @@ Details.
 				}
 			}
 
-			scan, err := note.ScanDir(root)
-			if err != nil {
-				t.Fatalf("ScanDir error: %v", err)
-			}
+			scan := note.ScanDir(root)
 			if scan.Incomplete {
 				t.Fatalf("ScanDir Incomplete = true, want false (warnings=%v)", scan.Warnings)
 			}
@@ -161,10 +158,7 @@ func TestScanDirIncompleteOnUnavailablePaths(t *testing.T) {
 
 	t.Run("missing projects root sets Incomplete", func(t *testing.T) {
 		t.Parallel()
-		scan, err := note.ScanDir(filepath.Join(t.TempDir(), "missing"))
-		if err != nil {
-			t.Fatalf("ScanDir error: %v", err)
-		}
+		scan := note.ScanDir(filepath.Join(t.TempDir(), "missing"))
 		if !scan.Incomplete || len(scan.Warnings) == 0 {
 			t.Fatalf("got Incomplete=%v warnings=%v, want Incomplete=true with warning", scan.Incomplete, scan.Warnings)
 		}
@@ -188,10 +182,23 @@ func TestScanDirIncompleteOnUnavailablePaths(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = os.Chmod(memDir, 0o755) })
 
-		scan, err := note.ScanDir(root)
-		if err != nil {
-			t.Fatalf("ScanDir error: %v", err)
+		scan := note.ScanDir(root)
+		if !scan.Incomplete || len(scan.Warnings) == 0 {
+			t.Fatalf("got Incomplete=%v warnings=%v, want Incomplete=true with warning", scan.Incomplete, scan.Warnings)
 		}
+	})
+
+	t.Run("dangling memory symlink sets Incomplete", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		projDir := filepath.Join(root, "-proj")
+		if err := os.MkdirAll(projDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(root, "unmounted-target"), filepath.Join(projDir, "memory")); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		scan := note.ScanDir(root)
 		if !scan.Incomplete || len(scan.Warnings) == 0 {
 			t.Fatalf("got Incomplete=%v warnings=%v, want Incomplete=true with warning", scan.Incomplete, scan.Warnings)
 		}

@@ -1483,7 +1483,29 @@ func TestSyncIncompleteScanPreservesServerNotes(t *testing.T) {
 		t.Fatalf("manifest after malformed scan = %q (err=%v), want -proj/alpha retained", string(rawManifest), err)
 	}
 
-	// 2. Unavailable root directory marks scan incomplete and preserves both server note and manifest.
+	// 2. Uploading another valid note (beta) while alpha stays malformed exercises the batch-sync path cleanly without deleting alpha.
+	betaPath := filepath.Join(memDir, "beta.md")
+	validBeta := "---\nname: beta\ndescription: batch upload\nmetadata:\n  type: project\n---\nbody beta\n"
+	if err := os.WriteFile(betaPath, []byte(validBeta), 0o600); err != nil {
+		t.Fatalf("write valid beta: %v", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if err := cli.Run([]string{"sync"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("batch upload with malformed sibling: %v (%s)", err, errBuf.String())
+	}
+	if len(st.syncedBatches) != 2 || len(st.syncedBatches[1].Notes) != 1 || st.syncedBatches[1].Notes[0].ID != "-proj/beta" || len(st.syncedBatches[1].DeleteIDs) != 0 {
+		t.Fatalf("batch 2 = %+v, want single beta upload with zero DeleteIDs", st.syncedBatches)
+	}
+	rawManifest, err = os.ReadFile(manifestPath)
+	if err != nil || !strings.Contains(string(rawManifest), "-proj/alpha") || !strings.Contains(string(rawManifest), "-proj/beta") {
+		t.Fatalf("manifest after batch sync with malformed sibling = %q (err=%v), want both alpha and beta", string(rawManifest), err)
+	}
+	if err := os.Remove(betaPath); err != nil {
+		t.Fatalf("remove beta: %v", err)
+	}
+
+	// 3. Unavailable root directory marks scan incomplete and preserves both server note and manifest.
 	out.Reset()
 	errBuf.Reset()
 	missingRoot := filepath.Join(t.TempDir(), "unmounted")
@@ -1491,7 +1513,7 @@ func TestSyncIncompleteScanPreservesServerNotes(t *testing.T) {
 	if err := cli.Run([]string{"sync"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("missing root sync: %v (%s)", err, errBuf.String())
 	}
-	if len(st.syncedBatches) != 1 {
+	if len(st.syncedBatches) != 2 {
 		t.Fatalf("expected no delete batch when root is missing, got %d batches", len(st.syncedBatches))
 	}
 	rawManifest, err = os.ReadFile(manifestPath)
@@ -1499,7 +1521,7 @@ func TestSyncIncompleteScanPreservesServerNotes(t *testing.T) {
 		t.Fatalf("manifest after unavailable root = %q (err=%v), want -proj/alpha retained", string(rawManifest), err)
 	}
 
-	// 3. Restoring valid root and deleting alpha.md removes it after a complete scan.
+	// 4. Restoring valid root and deleting alpha.md removes it after a complete scan.
 	t.Setenv("KRAKOZHIA_PROJECTS_DIR", projectsDir)
 	if err := os.Remove(alphaPath); err != nil {
 		t.Fatalf("remove alpha: %v", err)
@@ -1509,7 +1531,7 @@ func TestSyncIncompleteScanPreservesServerNotes(t *testing.T) {
 	if err := cli.Run([]string{"sync"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("intentional delete sync: %v (%s)", err, errBuf.String())
 	}
-	if len(st.syncedBatches) != 2 || len(st.syncedBatches[1].DeleteIDs) != 1 || st.syncedBatches[1].DeleteIDs[0] != "-proj/alpha" {
+	if len(st.syncedBatches) != 3 || len(st.syncedBatches[2].DeleteIDs) != 1 || st.syncedBatches[2].DeleteIDs[0] != "-proj/alpha" {
 		t.Fatalf("delete batch = %+v, want [-proj/alpha]", st.syncedBatches)
 	}
 	rawManifest, err = os.ReadFile(manifestPath)
