@@ -402,7 +402,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_review_notes",
-		Description: "Attach summary, verified test matrix, reading order, optional structured diagram (groups, nodes with a concise 1 to 2 sentence detail explaining each step, edges, and optional node references) or legacy diagram_mermaid, and inline WHY notes (wrapping symbol names in backticks and optionally attaching references for files outside the diff) to an uploaded code review revision, promoting it to ready and returning its URL and hunk coverage.",
+		Description: "Attach summary, step summary, test matrix, reading order, optional diagram, and WHY notes to a review revision and mark it ready. Update summary_md for the full Base -> HEAD diff on revision 2+ (Base -> latest rev shows it). Set step_summary_md to explain Rev N-1 -> Rev N on revision 2+ (compare views show it). Wrap symbol names in backticks inside WHY notes and attach references for files outside the diff.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveReviewNotesRequest) (*mcp.CallToolResult, SaveReviewNotesResponse, error) {
 		res, err := s.saveReviewNotes(ctx, &in)
 		return nil, res, err

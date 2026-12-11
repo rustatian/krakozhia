@@ -1026,6 +1026,43 @@ button:disabled {
   font-size: 13px;
 }
 
+.compare-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.step-summary-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background-color: var(--bg-elevated);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.step-summary-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.historical-summary-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background-color: var(--bg-inset);
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
 .tests-wrap {
   border: 1px solid var(--border);
   border-radius: 8px;

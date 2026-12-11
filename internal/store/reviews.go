@@ -81,11 +81,12 @@ type ReviewSummary struct {
 
 // ReviewRevisionInfo summarizes one uploaded revision of a review.
 type ReviewRevisionInfo struct {
-	Revision    int       `json:"revision"`
-	HeadSHA     string    `json:"head_sha"`
-	Status      string    `json:"status"`
-	SourceAgent string    `json:"source_agent,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	Revision      int       `json:"revision"`
+	HeadSHA       string    `json:"head_sha"`
+	StepSummaryMD string    `json:"step_summary_md,omitempty"`
+	Status        string    `json:"status"`
+	SourceAgent   string    `json:"source_agent,omitempty"`
+	CreatedAt     time.Time `json:"created_at"`
 }
 
 // ReviewTestEntry records one verified test or check command result attached to a revision.
@@ -131,12 +132,13 @@ type ReviewDiagram struct {
 	Edges     []ReviewDiagramEdge  `json:"edges,omitempty" jsonschema:"Optional directed connections between nodes"`
 }
 
-// ReviewRevision holds summary, tests, reading order, and diagram metadata for one revision.
+// ReviewRevision holds summary, step summary, tests, reading order, and diagram metadata for one revision.
 type ReviewRevision struct {
 	ReviewID       string            `json:"review_id"`
 	Revision       int               `json:"revision"`
 	HeadSHA        string            `json:"head_sha"`
 	SummaryMD      string            `json:"summary_md"`
+	StepSummaryMD  string            `json:"step_summary_md,omitempty"`
 	Tests          []ReviewTestEntry `json:"tests"`
 	ReadingOrder   []string          `json:"reading_order"`
 	Diagram        *ReviewDiagram    `json:"diagram,omitempty"`
@@ -297,12 +299,13 @@ type ReviewWhyNoteInput struct {
 	References []ReviewCodeReference `json:"references,omitempty" jsonschema:"Optional code excerpts for referenced files or symbols outside the diff so reviewers can expand them inline inside the WHY card"`
 }
 
-// SaveReviewNotesInput attaches structured summary, test verification, reading order, and WHY notes.
+// SaveReviewNotesInput attaches structured summary, step summary, test verification, reading order, and WHY notes.
 type SaveReviewNotesInput struct {
 	ReviewID       string               `json:"review_id"`
 	Revision       int                  `json:"revision,omitzero"`
 	Title          string               `json:"title,omitempty"`
 	SummaryMD      string               `json:"summary_md"`
+	StepSummaryMD  string               `json:"step_summary_md,omitempty"`
 	Tests          []ReviewTestEntry    `json:"tests"`
 	ReadingOrder   []string             `json:"reading_order"`
 	Diagram        *ReviewDiagram       `json:"diagram,omitempty"`
@@ -481,6 +484,45 @@ func checkReviewFilesSecrets(files []ReviewFileInput) error {
 	return nil
 }
 
+type reviewFileState struct {
+	OldPath       string
+	ChangeType    string
+	OmittedReason string
+	BeforeSHA     string
+	AfterSHA      string
+	BeforeContent string
+	AfterContent  string
+}
+
+func setReviewFileState(dst *reviewFileState, oldPath, changeType, omittedReason, beforeSHA, afterSHA, beforeContent, afterContent string) {
+	dst.OldPath = oldPath
+	dst.ChangeType = changeType
+	dst.OmittedReason = omittedReason
+	dst.BeforeSHA = beforeSHA
+	dst.AfterSHA = afterSHA
+	dst.BeforeContent = beforeContent
+	dst.AfterContent = afterContent
+}
+
+func reviewFileUnchanged(a, b *reviewFileState) bool {
+	if a.ChangeType != b.ChangeType || a.OldPath != b.OldPath || a.OmittedReason != b.OmittedReason {
+		return false
+	}
+	if a.OmittedReason != "" {
+		if a.BeforeSHA == "" && b.BeforeSHA == "" && a.AfterSHA == "" && b.AfterSHA == "" {
+			return false
+		}
+		return a.BeforeSHA == b.BeforeSHA && a.AfterSHA == b.AfterSHA
+	}
+	if a.BeforeSHA != "" && b.BeforeSHA != "" && a.BeforeSHA != b.BeforeSHA {
+		return false
+	}
+	if a.AfterSHA != "" && b.AfterSHA != "" && a.AfterSHA != b.AfterSHA {
+		return false
+	}
+	return a.BeforeContent == b.BeforeContent && a.AfterContent == b.AfterContent
+}
+
 func insertReviewRevisionFilesTx(
 	ctx context.Context,
 	tx pgx.Tx,
@@ -488,6 +530,7 @@ func insertReviewRevisionFilesTx(
 	revision int,
 	headSHA, sourceAgent string,
 	files []ReviewFileInput,
+	viewedByPath map[string]bool,
 ) ([]ReviewFileManifest, error) {
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO review_revisions (review_id, revision, head_sha, status, source_agent)
@@ -499,16 +542,17 @@ func insertReviewRevisionFilesTx(
 	manifests := make([]ReviewFileManifest, 0, len(files))
 	for i := range files {
 		f := &files[i]
+		viewed := viewedByPath[f.Path]
 		var fileID int64
 		if err := tx.QueryRow(ctx, `
 			INSERT INTO review_files (
 				review_id, revision, path, old_path, change_type, language,
-				added_lines, deleted_lines, before_content, after_content, before_sha, after_sha, unified_diff, omitted_reason
+				added_lines, deleted_lines, before_content, after_content, before_sha, after_sha, unified_diff, omitted_reason, viewed
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
 			RETURNING id`,
 			reviewID, revision, f.Path, f.OldPath, f.ChangeType, f.Language,
-			f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent, f.BeforeSHA, f.AfterSHA, f.UnifiedDiff, f.OmittedReason,
+			f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent, f.BeforeSHA, f.AfterSHA, f.UnifiedDiff, f.OmittedReason, viewed,
 		).Scan(&fileID); err != nil {
 			return nil, err
 		}
@@ -581,7 +625,7 @@ func (s *Store) CreateReview(ctx context.Context, in *CreateReviewInput) (Create
 		return CreateReviewResult{}, err
 	}
 
-	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, 1, in.HeadSHA, in.SourceAgent, files)
+	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, 1, in.HeadSHA, in.SourceAgent, files, nil)
 	if err != nil {
 		return CreateReviewResult{}, err
 	}
@@ -641,8 +685,33 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 		return CreateReviewResult{}, err
 	}
 
+	prevFiles, err := loadReviewFilesTx(ctx, tx, reviewID, currentRev)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+	prevViewedByPath := make(map[string]*ReviewFile, len(prevFiles))
+	for i := range prevFiles {
+		if prevFiles[i].Viewed {
+			prevViewedByPath[prevFiles[i].Path] = &prevFiles[i]
+		}
+	}
+	var prevState, nextState reviewFileState
+	carryViewed := make(map[string]bool, len(prevViewedByPath))
+	for i := range files {
+		f := &files[i]
+		prev, ok := prevViewedByPath[f.Path]
+		if !ok {
+			continue
+		}
+		setReviewFileState(&prevState, prev.OldPath, prev.ChangeType, prev.OmittedReason, prev.BeforeSHA, prev.AfterSHA, prev.BeforeContent, prev.AfterContent)
+		setReviewFileState(&nextState, f.OldPath, f.ChangeType, f.OmittedReason, f.BeforeSHA, f.AfterSHA, f.BeforeContent, f.AfterContent)
+		if reviewFileUnchanged(&prevState, &nextState) {
+			carryViewed[f.Path] = true
+		}
+	}
+
 	nextRev := currentRev + 1
-	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, nextRev, in.HeadSHA, in.SourceAgent, files)
+	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, nextRev, in.HeadSHA, in.SourceAgent, files, carryViewed)
 	if err != nil {
 		return CreateReviewResult{}, err
 	}
@@ -732,6 +801,12 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 		return SaveReviewNotesResult{}, ErrNotFound
 	}
 
+	stepSummary := strings.TrimSpace(in.StepSummaryMD)
+	if targetRev > 1 && stepSummary == "" {
+		return SaveReviewNotesResult{}, fmt.Errorf("%w: step_summary_md is required for revision %d to explain changes since revision %d",
+			ErrInvalidInput, targetRev, targetRev-1)
+	}
+
 	files, err := loadReviewFilesTx(ctx, tx, reviewID, targetRev)
 	if err != nil {
 		return SaveReviewNotesResult{}, err
@@ -790,14 +865,15 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 	if _, err := tx.Exec(ctx, `
 		UPDATE review_revisions
 		SET summary_md = $3,
-		    tests_json = $4,
-		    reading_order = $5,
-		    diagram_mermaid = $6,
-		    diagram_json = $7::jsonb,
-		    source_agent = CASE WHEN $8 <> '' THEN $8 ELSE source_agent END,
-		    status = $9
+		    step_summary_md = $4,
+		    tests_json = $5,
+		    reading_order = $6,
+		    diagram_mermaid = $7,
+		    diagram_json = $8::jsonb,
+		    source_agent = CASE WHEN $9 <> '' THEN $9 ELSE source_agent END,
+		    status = $10
 		WHERE review_id = $1 AND revision = $2`,
-		reviewID, targetRev, strings.TrimSpace(in.SummaryMD), testsJSON, orderJSON,
+		reviewID, targetRev, strings.TrimSpace(in.SummaryMD), stepSummary, testsJSON, orderJSON,
 		strings.TrimSpace(in.DiagramMermaid), diagramJSON, strings.TrimSpace(in.SourceAgent), RevisionStatusReady); err != nil {
 		return SaveReviewNotesResult{}, err
 	}
@@ -831,6 +907,9 @@ func checkReviewNotesSecrets(in *SaveReviewNotesInput) error {
 		return err
 	}
 	if err := scanLabeledSecrets("summary_md", in.SummaryMD); err != nil {
+		return err
+	}
+	if err := scanLabeledSecrets("step_summary_md", in.StepSummaryMD); err != nil {
 		return err
 	}
 	if err := scanLabeledSecrets("diagram_mermaid", in.DiagramMermaid); err != nil {
@@ -1129,21 +1208,109 @@ func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string) (Revi
 	return r, err
 }
 
-// SetReviewFileViewed toggles whether a file row has been marked viewed by the reviewer.
+// SetReviewFileViewed toggles whether a file row has been marked viewed and propagates to unchanged later revisions.
 func (s *Store) SetReviewFileViewed(ctx context.Context, reviewID string, fileID int64, viewed bool) (bool, error) {
-	if strings.TrimSpace(reviewID) == "" || fileID <= 0 {
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" || fileID <= 0 {
 		return false, fmt.Errorf("%w: review_id and positive file_id are required", ErrInvalidInput)
 	}
-	var out bool
-	err := s.pool.QueryRow(ctx, `
-		UPDATE review_files
-		SET viewed = $3
-		WHERE id = $1 AND review_id = $2
-		RETURNING viewed`, fileID, strings.TrimSpace(reviewID), viewed).Scan(&out)
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var lockedID string
+	err = tx.QueryRow(ctx, `SELECT id FROM reviews WHERE id = $1 FOR UPDATE`, cleanID).Scan(&lockedID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, ErrNotFound
 	}
-	return out, err
+	if err != nil {
+		return false, err
+	}
+
+	var revNum int
+	var filePath string
+	var targetState reviewFileState
+	var out bool
+	err = tx.QueryRow(ctx, `
+		UPDATE review_files
+		SET viewed = $3
+		WHERE id = $1 AND review_id = $2
+		RETURNING revision, path, old_path, change_type, before_content, after_content, before_sha, after_sha, omitted_reason, viewed`,
+		fileID, cleanID, viewed,
+	).Scan(
+		&revNum, &filePath, &targetState.OldPath, &targetState.ChangeType,
+		&targetState.BeforeContent, &targetState.AfterContent,
+		&targetState.BeforeSHA, &targetState.AfterSHA, &targetState.OmittedReason, &out,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	if err != nil {
+		return false, err
+	}
+
+	propagateIDs, err := findUnchangedFollowingFileIDsTx(ctx, tx, cleanID, filePath, revNum, &targetState)
+	if err != nil {
+		return false, err
+	}
+
+	if len(propagateIDs) > 0 {
+		if _, err := tx.Exec(ctx, `UPDATE review_files SET viewed = $2 WHERE id = ANY($1)`, propagateIDs, out); err != nil {
+			return false, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return out, nil
+}
+
+func findUnchangedFollowingFileIDsTx(
+	ctx context.Context,
+	tx pgx.Tx,
+	reviewID, filePath string,
+	afterRev int,
+	target *reviewFileState,
+) ([]int64, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id, revision, old_path, change_type, before_content, after_content, before_sha, after_sha, omitted_reason
+		FROM review_files
+		WHERE review_id = $1 AND path = $2 AND revision > $3
+		ORDER BY revision ASC`,
+		reviewID, filePath, afterRev,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []int64
+	var nextState reviewFileState
+	expectedRev := afterRev + 1
+	for rows.Next() {
+		var nextID int64
+		var nextRev int
+		if err := rows.Scan(
+			&nextID, &nextRev, &nextState.OldPath, &nextState.ChangeType,
+			&nextState.BeforeContent, &nextState.AfterContent,
+			&nextState.BeforeSHA, &nextState.AfterSHA, &nextState.OmittedReason,
+		); err != nil {
+			return nil, err
+		}
+		if nextRev != expectedRev || !reviewFileUnchanged(target, &nextState) {
+			break
+		}
+		ids = append(ids, nextID)
+		expectedRev++
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 // AddReviewComment inserts either a root comment thread or a single-level reply.
@@ -1469,7 +1636,7 @@ func loadReviewFilesTx(ctx context.Context, q rowsQuerier, reviewID string, revi
 
 func (s *Store) listReviewRevisionsInfo(ctx context.Context, reviewID string) ([]ReviewRevisionInfo, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT revision, head_sha, status, source_agent, created_at
+		SELECT revision, head_sha, step_summary_md, status, source_agent, created_at
 		FROM review_revisions
 		WHERE review_id = $1
 		ORDER BY revision ASC`, reviewID)
@@ -1481,7 +1648,7 @@ func (s *Store) listReviewRevisionsInfo(ctx context.Context, reviewID string) ([
 	out := []ReviewRevisionInfo{}
 	for rows.Next() {
 		var info ReviewRevisionInfo
-		if err := rows.Scan(&info.Revision, &info.HeadSHA, &info.Status, &info.SourceAgent, &info.CreatedAt); err != nil {
+		if err := rows.Scan(&info.Revision, &info.HeadSHA, &info.StepSummaryMD, &info.Status, &info.SourceAgent, &info.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, info)
@@ -1493,10 +1660,10 @@ func (s *Store) getReviewRevision(ctx context.Context, reviewID string, revision
 	var rev ReviewRevision
 	var testsRaw, orderRaw, diagramRaw []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT review_id, revision, head_sha, summary_md, tests_json, reading_order, diagram_mermaid, diagram_json, status, source_agent, created_at
+		SELECT review_id, revision, head_sha, summary_md, step_summary_md, tests_json, reading_order, diagram_mermaid, diagram_json, status, source_agent, created_at
 		FROM review_revisions
 		WHERE review_id = $1 AND revision = $2`, reviewID, revision).Scan(
-		&rev.ReviewID, &rev.Revision, &rev.HeadSHA, &rev.SummaryMD,
+		&rev.ReviewID, &rev.Revision, &rev.HeadSHA, &rev.SummaryMD, &rev.StepSummaryMD,
 		&testsRaw, &orderRaw, &rev.DiagramMermaid, &diagramRaw, &rev.Status, &rev.SourceAgent, &rev.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ReviewRevision{}, ErrNotFound

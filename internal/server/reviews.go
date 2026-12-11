@@ -60,12 +60,13 @@ type ReviewSummaryResponse struct {
 	store.ReviewSummary
 }
 
-// SaveReviewNotesRequest attaches agent summary, verified tests, reading order, and WHY notes.
+// SaveReviewNotesRequest attaches agent summary, step summary, verified tests, reading order, and WHY notes.
 type SaveReviewNotesRequest struct {
 	ReviewID       string                     `json:"review_id"`
 	Revision       int                        `json:"revision,omitzero"`
 	Title          string                     `json:"title,omitempty"`
-	SummaryMD      string                     `json:"summary_md"`
+	SummaryMD      string                     `json:"summary_md" jsonschema:"Overall Markdown summary of the full branch diff (Base -> HEAD). On revision 2 and later, re-review and update this summary for the full branch. Only Base -> latest rev displays it."`
+	StepSummaryMD  string                     `json:"step_summary_md,omitempty" jsonschema:"Concise Markdown explanation of changes in this step (Rev N-1 -> Rev N) and their reason. Required for revision 2 and later. Revision compare views display it."`
 	Tests          []store.ReviewTestEntry    `json:"tests"`
 	ReadingOrder   []string                   `json:"reading_order"`
 	Diagram        *store.ReviewDiagram       `json:"diagram,omitempty"`
@@ -483,6 +484,7 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesReques
 		Revision:       req.Revision,
 		Title:          req.Title,
 		SummaryMD:      req.SummaryMD,
+		StepSummaryMD:  req.StepSummaryMD,
 		Tests:          req.Tests,
 		ReadingOrder:   req.ReadingOrder,
 		Diagram:        req.Diagram,
