@@ -1,0 +1,310 @@
+package server_test
+
+import (
+	"bytes"
+	json "encoding/json/v2"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/rustatian/krakozhia/internal/server"
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+func TestTutorialsHTTPAuthAndOriginProtection(t *testing.T) {
+	t.Parallel()
+
+	srv := server.New(server.Config{
+		Inference: &fakeInference{},
+		Token:     "secret-token-123",
+		PublicURL: "https://kb.example.com/",
+		Version:   "test",
+	})
+	t.Cleanup(srv.Close)
+	h := srv.Handler()
+
+	cases := []struct {
+		name        string
+		method      string
+		path        string
+		authHeader  string
+		contentEnc  string
+		secFetch    string
+		body        []byte
+		wantStatus  int
+		wantContain string
+	}{
+		{
+			name:       "create tutorial requires bearer auth",
+			method:     http.MethodPost,
+			path:       "/api/v1/tutorials",
+			body:       []byte(`{}`),
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "global tutorial SSE requires bearer auth",
+			method:     http.MethodGet,
+			path:       "/api/v1/tutorials/events",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:        "unsupported content encoding rejected",
+			method:      http.MethodPost,
+			path:        "/api/v1/tutorials",
+			authHeader:  "Bearer secret-token-123",
+			contentEnc:  "br",
+			body:        []byte(`{}`),
+			wantStatus:  http.StatusBadRequest,
+			wantContain: "unsupported Content-Encoding",
+		},
+		{
+			name:        "invalid gzip payload returns 400",
+			method:      http.MethodPost,
+			path:        "/api/v1/tutorials",
+			authHeader:  "Bearer secret-token-123",
+			contentEnc:  "gzip",
+			body:        []byte("not-gzip"),
+			wantStatus:  http.StatusBadRequest,
+			wantContain: "invalid gzip body",
+		},
+		{
+			name:        "trailing json tokens rejected by json/v2",
+			method:      http.MethodPost,
+			path:        "/api/v1/tutorials",
+			authHeader:  "Bearer secret-token-123",
+			body:        []byte(`{}{}`),
+			wantStatus:  http.StatusBadRequest,
+			wantContain: "invalid json",
+		},
+		{
+			name:       "cross-site browser request tutorial POST rejected with 403",
+			method:     http.MethodPost,
+			path:       "/tutorials/api/reviews/rev_abc/tutorials",
+			secFetch:   "cross-site",
+			body:       []byte(`{}`),
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "cross-site browser tutorial comment POST rejected with 403",
+			method:     http.MethodPost,
+			path:       "/tutorials/api/tutorials/tut_abc/comments",
+			secFetch:   "cross-site",
+			body:       []byte(`{"body":"hi"}`),
+			wantStatus: http.StatusForbidden,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			req := httptest.NewRequest(tc.method, tc.path, bytes.NewReader(tc.body))
+			if tc.authHeader != "" {
+				req.Header.Set("Authorization", tc.authHeader)
+			}
+			if tc.contentEnc != "" {
+				req.Header.Set("Content-Encoding", tc.contentEnc)
+			}
+			if tc.secFetch != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.secFetch)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			if tc.wantContain != "" && !strings.Contains(rec.Body.String(), tc.wantContain) {
+				t.Fatalf("body = %q, want substring %q", rec.Body.String(), tc.wantContain)
+			}
+		})
+	}
+}
+
+func TestTutorialsMCPToolsRegistered(t *testing.T) {
+	t.Parallel()
+
+	srv := server.New(server.Config{
+		Inference: &fakeInference{},
+		Token:     "secret-token-123",
+		PublicURL: "https://kb.example.com",
+		Version:   "test",
+	})
+	t.Cleanup(srv.Close)
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+
+	ctx := t.Context()
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "tut-test-client", Version: "1.0"}, nil)
+	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: ts.URL + "/mcp",
+		HTTPClient: &http.Client{
+			Transport: bearerTransport{token: "secret-token-123"},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("mcp Connect: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	toolsRes, err := session.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	var names []string
+	for _, tool := range toolsRes.Tools {
+		names = append(names, tool.Name)
+	}
+	for _, want := range []string{
+		"save_tutorial_notes",
+		"get_tutorial",
+		"get_tutorial_comments",
+		"reply_tutorial_comment",
+		"update_tutorial_status",
+	} {
+		if !slices.Contains(names, want) {
+			t.Fatalf("missing MCP tool %q in %v", want, names)
+		}
+	}
+}
+
+func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
+	s := openServerTestStore(t)
+	srv := server.New(server.Config{
+		Store:     s,
+		Inference: &fakeInference{},
+		Token:     "secret-token-123",
+		PublicURL: "https://kb.example.com",
+		Version:   "test",
+	})
+	t.Cleanup(srv.Close)
+
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	ctx := t.Context()
+
+	// Create and ready a review first.
+	revReqBody, _ := json.Marshal(server.CreateReviewRequest{
+		Project: "rapira",
+		Title:   "Add VFS",
+		Branch:  "feat/vfs",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{Path: "src/vfs.rs", ChangeType: store.FileChangeAdded, Language: "rust", AddedLines: 2, AfterContent: "pub fn init() {}\npub fn read() {}\n"},
+		},
+	})
+	revReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/reviews", bytes.NewReader(revReqBody))
+	revReq.Header.Set("Authorization", "Bearer secret-token-123")
+	revReq.Header.Set("Content-Type", "application/json")
+	revResp, err := http.DefaultClient.Do(revReq)
+	if err != nil {
+		t.Fatalf("create review: %v", err)
+	}
+	var revOut server.CreateReviewResponse
+	_ = json.UnmarshalRead(revResp.Body, &revOut)
+	_ = revResp.Body.Close()
+
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "tut-e2e-client", Version: "1.0"}, nil)
+	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint: ts.URL + "/mcp",
+		HTTPClient: &http.Client{
+			Transport: bearerTransport{token: "secret-token-123"},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("mcp Connect: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_review_notes",
+		Arguments: server.SaveReviewNotesRequest{
+			ReviewID:     revOut.ReviewID,
+			SummaryMD:    "VFS",
+			ReadingOrder: []string{"src/vfs.rs"},
+			WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "src/vfs.rs", Side: store.SideAfter, StartLine: 1, EndLine: 2, BodyMD: "Init."}},
+		},
+	}); err != nil {
+		t.Fatalf("save_review_notes: %v", err)
+	}
+
+	// Browser requests tutorial from ready review.
+	reqBody, _ := json.Marshal(server.RequestTutorialFromReviewRequest{FocusPrompt: "focus on init"})
+	trigReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/tutorials/api/reviews/"+revOut.ReviewID+"/tutorials", bytes.NewReader(reqBody))
+	trigReq.Header.Set("Content-Type", "application/json")
+	trigResp, err := http.DefaultClient.Do(trigReq)
+	if err != nil {
+		t.Fatalf("request tutorial: %v", err)
+	}
+	var created server.TutorialSummaryResponse
+	err = json.UnmarshalRead(trigResp.Body, &created)
+	_ = trigResp.Body.Close()
+	if err != nil || trigResp.StatusCode != http.StatusOK || created.URL != "https://kb.example.com/tutorials/"+created.ID {
+		t.Fatalf("unexpected trigger response: status=%d err=%v out=%+v", trigResp.StatusCode, err, created)
+	}
+
+	// Worker claims and uploads gzip steps.
+	claimBody, _ := json.Marshal(server.ClaimTutorialRequest{WorkerID: "w1", StaleAfterSeconds: 60})
+	claimReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/tutorials/"+created.ID+"/claim", bytes.NewReader(claimBody))
+	claimReq.Header.Set("Authorization", "Bearer secret-token-123")
+	claimResp, err := http.DefaultClient.Do(claimReq)
+	if err != nil || claimResp.StatusCode != http.StatusOK {
+		t.Fatalf("claim failed: status=%v err=%v", claimResp, err)
+	}
+	_ = claimResp.Body.Close()
+
+	stepsPayload, _ := json.Marshal(server.PushTutorialStepsRequest{
+		Steps: []store.TutorialStepUploadInput{
+			{
+				StepIndex: 0,
+				Title:     "Step 0",
+				CommitSHA: "deadbeef",
+				Files: []store.TutorialStepFileInput{
+					{Path: "main.rs", ChangeType: store.FileChangeAdded, Language: "rust", AddedLines: 2, AfterContent: "fn main() {\n    println!(\"ok\");\n}\n"},
+				},
+			},
+		},
+	})
+	pushReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/tutorials/"+created.ID+"/steps", bytes.NewReader(gzipBytes(t, stepsPayload)))
+	pushReq.Header.Set("Authorization", "Bearer secret-token-123")
+	pushReq.Header.Set("Content-Encoding", "gzip")
+	pushResp, err := http.DefaultClient.Do(pushReq)
+	if err != nil || pushResp.StatusCode != http.StatusOK {
+		t.Fatalf("push steps failed: err=%v resp=%+v", err, pushResp)
+	}
+	_ = pushResp.Body.Close()
+
+	// MCP save_tutorial_notes promotes tutorial to ready.
+	saveNotesRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_tutorial_notes",
+		Arguments: store.SaveTutorialNotesInput{
+			TutorialID: created.ID,
+			OverviewMD: "Standalone demo",
+			Steps: []store.SaveTutorialNotesStepInput{
+				{
+					StepIndex: 0,
+					Title:     "Step 0: Entry",
+					Sections: []store.TutorialSection{
+						{ID: "0.1", Title: "Main", FilePath: "main.rs", StartLine: 1, EndLine: 3},
+					},
+				},
+			},
+		},
+	})
+	if err != nil || saveNotesRes.IsError {
+		t.Fatalf("save_tutorial_notes failed: err=%v res=%+v", err, saveNotesRes)
+	}
+
+	// Download archive.tar.gz.
+	dlReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/tutorials/api/tutorials/"+created.ID+"/archive.tar.gz", nil)
+	dlResp, err := http.DefaultClient.Do(dlReq)
+	if err != nil || dlResp.StatusCode != http.StatusOK {
+		t.Fatalf("archive download failed: err=%v resp=%+v", err, dlResp)
+	}
+	_ = dlResp.Body.Close()
+}

@@ -558,6 +558,36 @@ const (
 
 var errMaxSSEEventSize = errors.New("sse event exceeds maximum buffer size")
 
+func (c *Client) newSSEClient() (*http.Client, func()) {
+	var transport http.RoundTripper
+	cleanup := func() {}
+	if base, ok := c.http.Transport.(*http.Transport); ok && base != nil {
+		cloned := base.Clone()
+		if cloned.ResponseHeaderTimeout == 0 {
+			cloned.ResponseHeaderTimeout = 30 * time.Second
+		}
+		cleanup = cloned.CloseIdleConnections
+		transport = cloned
+	} else if c.http.Transport != nil {
+		transport = c.http.Transport
+	} else if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+		cloned := def.Clone()
+		if cloned.ResponseHeaderTimeout == 0 {
+			cloned.ResponseHeaderTimeout = 30 * time.Second
+		}
+		cleanup = cloned.CloseIdleConnections
+		transport = cloned
+	} else {
+		fallback := &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ResponseHeaderTimeout: 30 * time.Second,
+		}
+		cleanup = fallback.CloseIdleConnections
+		transport = fallback
+	}
+	return &http.Client{Timeout: 0, Transport: transport}, cleanup
+}
+
 // WatchReview streams GET /api/v1/reviews/{id}/events until an actionable review event or ctx cancellation.
 func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment int64, ignoreApproved bool) (server.ReviewEvent, error) {
 	cleanID := strings.TrimSpace(reviewID)
@@ -568,32 +598,8 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 		return server.ReviewEvent{}, errors.New("after_comment must be non-negative")
 	}
 
-	var transport http.RoundTripper
-	if base, ok := c.http.Transport.(*http.Transport); ok && base != nil {
-		cloned := base.Clone()
-		if cloned.ResponseHeaderTimeout == 0 {
-			cloned.ResponseHeaderTimeout = 30 * time.Second
-		}
-		defer cloned.CloseIdleConnections()
-		transport = cloned
-	} else if c.http.Transport != nil {
-		transport = c.http.Transport
-	} else if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
-		cloned := def.Clone()
-		if cloned.ResponseHeaderTimeout == 0 {
-			cloned.ResponseHeaderTimeout = 30 * time.Second
-		}
-		defer cloned.CloseIdleConnections()
-		transport = cloned
-	} else {
-		fallback := &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
-			ResponseHeaderTimeout: 30 * time.Second,
-		}
-		defer fallback.CloseIdleConnections()
-		transport = fallback
-	}
-	sseClient := &http.Client{Timeout: 0, Transport: transport}
+	sseClient, closeSSE := c.newSSEClient()
+	defer closeSSE()
 
 	q := url.Values{}
 	if afterComment > 0 {

@@ -1,0 +1,211 @@
+package server
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"io"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+func TestBuildTutorialArchiveTarGz(t *testing.T) {
+	t.Parallel()
+
+	updatedAt := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	detail := &store.TutorialDetail{
+		Tutorial: store.Tutorial{
+			ID:        "tut_abc123",
+			Title:     "Build Mini VFS!",
+			UpdatedAt: updatedAt,
+		},
+		Steps: []store.TutorialStep{
+			{StepIndex: 0, Title: "Init"},
+			{StepIndex: 1, Title: "Add run.sh and refactor"},
+			{StepIndex: 2, Title: "Future step"},
+		},
+		Files: []store.TutorialFile{
+			{StepIndex: 0, Path: "Cargo.toml", ChangeType: store.FileChangeAdded, AfterContent: "[package]\n"},
+			{StepIndex: 0, Path: "tmp.txt", ChangeType: store.FileChangeAdded, AfterContent: "temp\n"},
+			{StepIndex: 1, Path: "tmp.txt", ChangeType: store.FileChangeDeleted, BeforeContent: "temp\n"},
+			{StepIndex: 1, Path: "scripts/run.sh", ChangeType: store.FileChangeAdded, AfterContent: "#!/bin/sh\necho ok\n"},
+			{StepIndex: 1, Path: "Cargo.toml", ChangeType: store.FileChangeModified, AfterContent: "[package]\nname = \"mini-vfs\"\n"},
+			{StepIndex: 2, Path: "future.rs", ChangeType: store.FileChangeAdded, AfterContent: "fn future() {}\n"},
+		},
+	}
+
+	raw, filename, err := buildTutorialArchiveTarGz(detail, 1)
+	if err != nil {
+		t.Fatalf("buildTutorialArchiveTarGz: %v", err)
+	}
+	if filename != "build-mini-vfs" {
+		t.Fatalf("filename = %q, want build-mini-vfs", filename)
+	}
+
+	gz, err := gzip.NewReader(bytes.NewReader(raw))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	defer func() { _ = gz.Close() }()
+	tr := tar.NewReader(gz)
+
+	type entry struct {
+		name string
+		mode int64
+		body string
+	}
+	var got []entry
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("tar.Next: %v", err)
+		}
+		data, err := io.ReadAll(tr)
+		if err != nil {
+			t.Fatalf("read tar entry %s: %v", hdr.Name, err)
+		}
+		got = append(got, entry{name: hdr.Name, mode: hdr.Mode, body: string(data)})
+	}
+
+	want := []entry{
+		{name: "build-mini-vfs/Cargo.toml", mode: 0o644, body: "[package]\nname = \"mini-vfs\"\n"},
+		{name: "build-mini-vfs/scripts/run.sh", mode: 0o755, body: "#!/bin/sh\necho ok\n"},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("tar entries = %+v, want %+v", got, want)
+	}
+}
+
+func TestBuildTutorialArchiveTarGzRejectsTraversal(t *testing.T) {
+	t.Parallel()
+
+	detail := &store.TutorialDetail{
+		Tutorial: store.Tutorial{ID: "tut_bad", Title: "Bad"},
+		Steps:    []store.TutorialStep{{StepIndex: 0}},
+		Files:    []store.TutorialFile{{StepIndex: 0, Path: "../etc/passwd", ChangeType: store.FileChangeAdded, AfterContent: "x"}},
+	}
+	if _, _, err := buildTutorialArchiveTarGz(detail, 0); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("got %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
+	t.Parallel()
+
+	hub := newTutorialEventHub()
+	t.Cleanup(hub.close)
+
+	browserSub, initial := hub.subscribeTutorial("tut_1", false)
+	if browserSub == nil || initial.WorkerStatus != WorkerStatusOffline || initial.Workers != 0 {
+		t.Fatalf("unexpected initial presence: %+v", initial)
+	}
+
+	// Connecting a global worker transitions existing browser rooms to online.
+	workerSub := hub.subscribeGlobalWorker()
+	if workerSub == nil {
+		t.Fatal("expected non-nil global worker sub")
+	}
+	select {
+	case ev := <-browserSub.ch:
+		if ev.Event != "presence" || ev.WorkerStatus != WorkerStatusOnline || ev.Workers != 1 {
+			t.Fatalf("unexpected presence after worker join: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for worker online presence")
+	}
+
+	// Publishing a human question notifies global worker and moves browser room to replying.
+	humanQ := store.TutorialComment{
+		ID:         42,
+		TutorialID: "tut_1",
+		StepIndex:  1,
+		Author:     store.CommentAuthorHuman,
+		Body:       "Why?",
+	}
+	hub.publish(&TutorialEvent{
+		Event:      "tutorial.comment.created",
+		TutorialID: "tut_1",
+		StepIndex:  new(1),
+		Comment:    &humanQ,
+	})
+
+	select {
+	case ev := <-workerSub.ch:
+		if ev.Event != "tutorial.comment.created" || ev.Comment == nil || ev.Comment.ID != 42 {
+			t.Fatalf("worker received unexpected event: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for global worker event")
+	}
+
+	// Browser should receive the comment and replying presence.
+	gotComment, gotReplying := false, false
+	for range 2 {
+		select {
+		case ev := <-browserSub.ch:
+			if ev.Event == "tutorial.comment.created" {
+				gotComment = true
+			}
+			if ev.Event == "presence" && ev.WorkerStatus == WorkerStatusReplying && ev.ReplyingCommentID == 42 {
+				gotReplying = true
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for browser comment/presence")
+		}
+	}
+	if !gotComment || !gotReplying {
+		t.Fatalf("gotComment=%v gotReplying=%v", gotComment, gotReplying)
+	}
+
+	// Agent reply transitions browser room back to online.
+	agentReply := store.TutorialComment{
+		ID:         43,
+		TutorialID: "tut_1",
+		ParentID:   new(int64(42)),
+		Author:     store.CommentAuthorAgent,
+		Body:       "Because.",
+	}
+	hub.publish(&TutorialEvent{
+		Event:      "comment.replied",
+		TutorialID: "tut_1",
+		StepIndex:  new(1),
+		Comment:    &agentReply,
+	})
+	gotReply, gotOnline := false, false
+	for range 2 {
+		select {
+		case ev := <-browserSub.ch:
+			if ev.Event == "comment.replied" {
+				gotReply = true
+			}
+			if ev.Event == "presence" && ev.WorkerStatus == WorkerStatusOnline && ev.ReplyingCommentID == 0 {
+				gotOnline = true
+			}
+		case <-time.After(time.Second):
+			t.Fatal("timed out waiting for agent reply/presence")
+		}
+	}
+	if !gotReply || !gotOnline {
+		t.Fatalf("gotReply=%v gotOnline=%v", gotReply, gotOnline)
+	}
+
+	// Unsubscribing global worker moves browser room back to offline.
+	hub.unsubscribeGlobalWorker(workerSub)
+	select {
+	case ev := <-browserSub.ch:
+		if ev.Event != "presence" || ev.WorkerStatus != WorkerStatusOffline {
+			t.Fatalf("unexpected presence after worker disconnect: %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for offline presence")
+	}
+
+	hub.unsubscribeTutorial(browserSub)
+}

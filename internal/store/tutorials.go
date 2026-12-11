@@ -1350,6 +1350,19 @@ func (s *Store) ListTutorials(ctx context.Context, filter *TutorialFilter) ([]Tu
 	return out, rows.Err()
 }
 
+// TutorialExists checks whether a tutorial row exists by ID.
+func (s *Store) TutorialExists(ctx context.Context, tutorialID string) (bool, error) {
+	id := strings.TrimSpace(tutorialID)
+	if id == "" {
+		return false, fmt.Errorf("%w: tutorial_id is required", ErrInvalidInput)
+	}
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM tutorials WHERE id = $1)`, id).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
 // DeleteTutorial deletes a tutorial and all cascading child records.
 func (s *Store) DeleteTutorial(ctx context.Context, tutorialID string) error {
 	id := strings.TrimSpace(tutorialID)

@@ -443,5 +443,56 @@ func (s *Server) newMCPServer() *mcp.Server {
 		return nil, reply, err
 	})
 
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "save_tutorial_notes",
+		Description: "Attach overview, 20-30% scope budget, primary-source links, step summaries, declarative visuals, line-anchored sub-steps, verification checks, and inline notes to a tutorial and mark it ready.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in store.SaveTutorialNotesInput) (*mcp.CallToolResult, SaveTutorialNotesResponse, error) {
+		res, err := s.saveTutorialNotes(ctx, &in)
+		return nil, res, err
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_tutorial",
+		Description: "Fetch a tutorial's metadata, overview, scope budget, step summaries and file line counts, notes, comments, and clickable URL.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetTutorialInput) (*mcp.CallToolResult, MCPGetTutorialResponse, error) {
+		detail, err := s.store.GetTutorial(ctx, in.TutorialID)
+		if err != nil {
+			return nil, MCPGetTutorialResponse{}, err
+		}
+		return nil, toMCPGetTutorialResponse(s.tutorialURL(ctx, nil, detail.Tutorial.ID), &detail), nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_tutorial_comments",
+		Description: "Fetch tutorial Q&A comment threads (defaulting to status=open) with anchored code snippets and replies.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetTutorialCommentsInput) (*mcp.CallToolResult, mcpGetTutorialCommentsOutput, error) {
+		status := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusOpen)
+		threads, err := s.store.ListTutorialComments(ctx, &store.TutorialCommentFilter{
+			TutorialID: in.TutorialID,
+			StepIndex:  in.StepIndex,
+			Status:     status,
+		})
+		if err != nil {
+			return nil, mcpGetTutorialCommentsOutput{}, err
+		}
+		return nil, mcpGetTutorialCommentsOutput{Threads: threads}, nil
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "reply_tutorial_comment",
+		Description: "Reply to a tutorial Q&A thread as the coding agent, optionally attaching code references from the tutorial or source PR, and update parent thread status (addressed by default).",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpReplyTutorialCommentInput) (*mcp.CallToolResult, store.TutorialComment, error) {
+		reply, err := s.replyTutorialComment(ctx, &in)
+		return nil, reply, err
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "update_tutorial_status",
+		Description: "Update a tutorial's generation stage message, status (generating, ready, failed), or conversation ID.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in UpdateTutorialStatusRequest) (*mcp.CallToolResult, store.Tutorial, error) {
+		updated, err := s.updateTutorialStatus(ctx, &in)
+		return nil, updated, err
+	})
+
 	return srv
 }
