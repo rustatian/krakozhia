@@ -12,9 +12,10 @@ func TestReviewSPAHandler(t *testing.T) {
 	t.Parallel()
 
 	builtFS := fstest.MapFS{
-		".gitkeep":        {Data: nil},
-		"index.html":      {Data: []byte("<!DOCTYPE html><div id=\"root\"></div>\n")},
-		"assets/app-1.js": {Data: []byte("console.log('reviews');\n")},
+		".gitkeep":         {Data: nil},
+		"index.html":       {Data: []byte("<!DOCTYPE html><div id=\"root\"></div>\n")},
+		"assets/app-1.js":  {Data: []byte("console.log('reviews');\n")},
+		"assets/app-1.css": {Data: []byte("body { color: black; }\n")},
 	}
 	emptyFS := fstest.MapFS{
 		".gitkeep": {Data: nil},
@@ -71,6 +72,16 @@ func TestReviewSPAHandler(t *testing.T) {
 			wantCTPrefix: "text/javascript",
 			wantCache:    "immutable",
 			wantContains: "console.log('reviews')",
+		},
+		{
+			name:         "built css asset uses immutable cache control",
+			fs:           builtFS,
+			method:       http.MethodGet,
+			target:       "/reviews/assets/app-1.css",
+			wantStatus:   http.StatusOK,
+			wantCTPrefix: "text/css",
+			wantCache:    "immutable",
+			wantContains: "color: black",
 		},
 		{
 			name:       "assets directory itself returns 404",
