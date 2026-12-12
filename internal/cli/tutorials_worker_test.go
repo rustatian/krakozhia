@@ -154,7 +154,18 @@ func TestBuildAgentArgs(t *testing.T) {
 			name:       "claude_resume",
 			agentBin:   "claude",
 			resumeID:   "sess-42",
-			wantPrefix: []string{"-p", "do work", "--output-format", "json", "--permission-mode", "acceptEdits", "--add-dir", "/tmp/ref", "--resume", "sess-42"},
+			wantPrefix: []string{"-p", "do work", "--output-format", "json", "--permission-mode", "auto", "--add-dir", "/tmp/ref", "--resume", "sess-42"},
+		},
+		{
+			name:       "claude_windows_exe",
+			agentBin:   `C:\Users\dev\.local\bin\Claude.EXE`,
+			wantPrefix: []string{"-p", "do work", "--output-format", "json", "--permission-mode", "auto", "--add-dir", "/tmp/ref"},
+			omitArgs:   []string{"--mode"},
+		},
+		{
+			name:       "codex_windows_cmd",
+			agentBin:   `C:\npm\codex.cmd`,
+			wantPrefix: []string{"exec", "--full-auto", "--json", "-C", "/tmp/repo", "do work"},
 		},
 		{
 			name:       "codex_exec",
@@ -203,6 +214,7 @@ func TestExtractConversationID(t *testing.T) {
 		{name: "snake_case_json", raw: `{"conversation_id":"c-1"}`, want: "c-1"},
 		{name: "camel_case_json", raw: `{"conversationId":"c-2"}`, want: "c-2"},
 		{name: "session_id_ndjson", raw: "{\"type\":\"log\"}\n{\"session_id\":\"s-3\"}\n", want: "s-3"},
+		{name: "verbose_json_array", raw: `[{"type":"system","session_id":"s-4"},{"type":"result","session_id":"s-5"}]`, want: "s-5"},
 		{name: "empty_or_non_json", raw: "plain text log output", want: ""},
 	}
 
