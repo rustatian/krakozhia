@@ -73,7 +73,7 @@ func setupCLIConfig(t *testing.T, serverURL string) {
 	if err := os.WriteFile(cfgPath, cfgRaw, 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	t.Setenv("HOME", home)
+	setTestHomeDir(t, home)
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 }
 
