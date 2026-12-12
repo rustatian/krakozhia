@@ -173,7 +173,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 			if status == "" {
 				status = "active"
 			}
-			_ = json.NewEncoder(w).Encode(store.Learning{
+			_ = json.NewEncoder(w).Encode(server.SaveLearningResponse{
 				ID:          req.ID,
 				Project:     req.Project,
 				Languages:   req.Languages,
@@ -184,6 +184,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 				Status:      status,
 				SourceAgent: req.SourceAgent,
 				UpdatedAt:   time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+				Warning:     store.LearningLengthWarning(req.Content),
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings/status":
 			var req server.UpdateLearningStatusRequest
@@ -1029,6 +1030,7 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	}
 
 	out.Reset()
+	errBuf.Reset()
 	if err := cli.Run([]string{
 		"learnings", "save",
 		"--id", "discuss-proposals",
@@ -1043,9 +1045,28 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	}
 	if len(st.savedLearnings) != 1 || st.savedLearnings[0].ID != "discuss-proposals" || st.savedLearnings[0].Project != "krakozhia" ||
 		!slices.Equal(st.savedLearnings[0].Languages, []string{"c", "go"}) ||
-		!strings.Contains(out.String(), "saved learning discuss-proposals (krakozhia,") {
-		t.Fatalf("learnings save out=%q saved=%+v", out.String(), st.savedLearnings)
+		!strings.Contains(out.String(), "saved learning discuss-proposals (krakozhia,") ||
+		strings.Contains(errBuf.String(), "warning:") {
+		t.Fatalf("learnings save out=%q err=%q saved=%+v", out.String(), errBuf.String(), st.savedLearnings)
 	}
+
+	out.Reset()
+	errBuf.Reset()
+	if err := cli.Run([]string{
+		"learnings", "save",
+		"--id", "long-rule",
+		"--category", "workflow",
+		"--title", "Long rule",
+		"--content", strings.Repeat("z", store.MaxRecommendedLearningRunes+1),
+	}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings save long: %v", err)
+	}
+	if !strings.Contains(out.String(), "saved learning long-rule (general,") ||
+		!strings.Contains(errBuf.String(), "warning:") ||
+		!strings.Contains(errBuf.String(), "recommended max 600") {
+		t.Fatalf("learnings save long out=%q err=%q", out.String(), errBuf.String())
+	}
+	errBuf.Reset()
 
 	contentFile := filepath.Join(t.TempDir(), "learning.md")
 	if err := os.WriteFile(contentFile, []byte("Read content from file.\n"), 0o600); err != nil {
@@ -1061,7 +1082,7 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("learnings save --file: %v", err)
 	}
-	if len(st.savedLearnings) != 2 || st.savedLearnings[1].Content != "Read content from file.\n" {
+	if len(st.savedLearnings) != 3 || st.savedLearnings[2].Content != "Read content from file.\n" {
 		t.Fatalf("learnings save --file saved=%+v", st.savedLearnings)
 	}
 

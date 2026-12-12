@@ -578,8 +578,25 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		"evidence":     "User feedback",
 		"source_agent": "antigravity",
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"status":"active"`) {
+	if code != http.StatusOK || !strings.Contains(string(body), `"status":"active"`) || strings.Contains(string(body), `"warning"`) {
 		t.Fatalf("POST learning 1 = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":       "long-rest-rule",
+		"category": "workflow",
+		"title":    "Long REST rule",
+		"content":  strings.Repeat("x", store.MaxRecommendedLearningRunes+1),
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"warning"`) || !strings.Contains(string(body), "601 chars") {
+		t.Fatalf("POST over-limit learning = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), "long-rest-rule") || !strings.Contains(string(body), `"evidence":"User feedback"`) {
+		t.Fatalf("GET active learnings after over-limit POST = %d (%s)", code, body)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/learnings?id=long-rest-rule", nil)
+	if code != http.StatusOK {
+		t.Fatalf("DELETE long-rest-rule = %d, want 200", code)
 	}
 	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
 		"id":       "old-rule",
@@ -791,6 +808,10 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	if err != nil || saveLearnRes.IsError {
 		t.Fatalf("MCP save_learning = %+v, err=%v", saveLearnRes, err)
 	}
+	rawConciseSave, _ := json.Marshal(saveLearnRes.StructuredContent)
+	if strings.Contains(string(rawConciseSave), `"warning"`) {
+		t.Fatalf("MCP save_learning concise unexpectedly warned: %s", rawConciseSave)
+	}
 
 	saveProjLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "save_learning",
@@ -821,7 +842,7 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP get_learnings (general only) payload = %s", rawLearn)
 	}
 
-	// Passing project in MCP get_learnings returns general + that project.
+	// Passing project in MCP get_learnings omits evidence by default while returning matching learnings.
 	projLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "get_learnings",
 		Arguments: map[string]any{"project": "krakozhia", "category": "discussion"},
@@ -832,6 +853,46 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	rawProjLearn, _ := json.Marshal(projLearnRes.StructuredContent)
 	if !strings.Contains(string(rawProjLearn), "prefer-proven-answers") || !strings.Contains(string(rawProjLearn), "krakozhia-only-rule") {
 		t.Fatalf("MCP get_learnings (project+general) payload = %s", rawProjLearn)
+	}
+	if strings.Contains(string(rawProjLearn), `"evidence"`) {
+		t.Fatalf("MCP get_learnings unexpectedly included evidence when omitted: %s", rawProjLearn)
+	}
+	var projLearnOut struct {
+		Learnings []store.Learning `json:"learnings"`
+	}
+	if err := json.Unmarshal(rawProjLearn, &projLearnOut); err != nil {
+		t.Fatalf("decode compact get_learnings: %v", err)
+	}
+	for _, l := range projLearnOut.Learnings {
+		if l.Evidence != "" {
+			t.Fatalf("compact get_learnings item %q Evidence = %q, want empty", l.ID, l.Evidence)
+		}
+	}
+
+	// Passing include_evidence=true returns stored evidence provenance notes.
+	evLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_learnings",
+		Arguments: map[string]any{"project": "krakozhia", "category": "discussion", "include_evidence": true},
+	})
+	if err != nil || evLearnRes.IsError {
+		t.Fatalf("MCP get_learnings include_evidence = %+v, err=%v", evLearnRes, err)
+	}
+	rawEvLearn, _ := json.Marshal(evLearnRes.StructuredContent)
+	var evLearnOut struct {
+		Learnings []store.Learning `json:"learnings"`
+	}
+	if err := json.Unmarshal(rawEvLearn, &evLearnOut); err != nil {
+		t.Fatalf("decode include_evidence get_learnings: %v", err)
+	}
+	var gotProvenEvidence string
+	for _, l := range evLearnOut.Learnings {
+		if l.ID == "prefer-proven-answers" {
+			gotProvenEvidence = l.Evidence
+			break
+		}
+	}
+	if gotProvenEvidence != "User feedback" {
+		t.Fatalf("include_evidence prefer-proven-answers Evidence = %q, want %q", gotProvenEvidence, "User feedback")
 	}
 
 	// Passing another project excludes krakozhia-only-rule while keeping general learnings.
@@ -937,6 +998,36 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	})
 	if err == nil && (badLangRes == nil || !badLangRes.IsError) {
 		t.Fatalf("MCP get_learnings invalid language unexpectedly succeeded: %+v", badLangRes)
+	}
+
+	// Over-limit save_learning persists the learning and returns an advisory warning.
+	longMCPLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_learning",
+		Arguments: map[string]any{
+			"id":           "long-mcp-rule",
+			"category":     "workflow",
+			"title":        "Long MCP rule",
+			"content":      strings.Repeat("y", store.MaxRecommendedLearningRunes+1),
+			"source_agent": "antigravity",
+		},
+	})
+	if err != nil || longMCPLearnRes.IsError {
+		t.Fatalf("MCP save_learning long = %+v, err=%v", longMCPLearnRes, err)
+	}
+	rawLongSave, _ := json.Marshal(longMCPLearnRes.StructuredContent)
+	if !strings.Contains(string(rawLongSave), `"warning"`) || !strings.Contains(string(rawLongSave), "601 chars") {
+		t.Fatalf("MCP save_learning long payload missing warning: %s", rawLongSave)
+	}
+	longCheckRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_learnings",
+		Arguments: map[string]any{"category": "workflow"},
+	})
+	if err != nil || longCheckRes.IsError {
+		t.Fatalf("MCP get_learnings after long save = %+v, err=%v", longCheckRes, err)
+	}
+	rawLongCheck, _ := json.Marshal(longCheckRes.StructuredContent)
+	if !strings.Contains(string(rawLongCheck), "long-mcp-rule") {
+		t.Fatalf("MCP get_learnings missing persisted long-mcp-rule: %s", rawLongCheck)
 	}
 
 	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{

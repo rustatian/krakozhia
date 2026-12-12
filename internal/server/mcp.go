@@ -102,11 +102,12 @@ type mcpGetGlobalInstructionsInput struct {
 }
 
 type mcpGetLearningsInput struct {
-	Project   string   `json:"project,omitempty" jsonschema:"Project name to load general plus project learnings; omit or pass general for general learnings only, or pass all for every project"`
-	Languages []string `json:"languages,omitempty" jsonschema:"Optional programming languages active in the workspace (for example [\"go\"] or [\"rust\", \"c\"]). Returns language-agnostic learnings plus learnings matching any listed language; omit to return all languages."`
-	Category  string   `json:"category,omitempty" jsonschema:"Optional category filter (for example style, discussion, workflow, engineering, communication)"`
-	Status    string   `json:"status,omitempty" jsonschema:"Status filter: active (default), candidate, promoted, archived, rejected, or all"`
-	Limit     int      `json:"limit,omitzero" jsonschema:"Maximum entries to return (default 100)"`
+	Project         string   `json:"project,omitempty" jsonschema:"Project name to load general plus project learnings; omit or pass general for general learnings only, or pass all for every project"`
+	Languages       []string `json:"languages,omitempty" jsonschema:"Optional programming languages active in the workspace (for example [\"go\"] or [\"rust\", \"c\"]). Returns language-agnostic learnings plus learnings matching any listed language; omit to return all languages."`
+	Category        string   `json:"category,omitempty" jsonschema:"Optional category filter (for example style, discussion, workflow, engineering, communication)"`
+	Status          string   `json:"status,omitempty" jsonschema:"Status filter: active (default), candidate, promoted, archived, rejected, or all"`
+	IncludeEvidence bool     `json:"include_evidence,omitzero" jsonschema:"Include evidence provenance notes on each learning (default false to keep responses compact)"`
+	Limit           int      `json:"limit,omitzero" jsonschema:"Maximum entries to return (default 100)"`
 }
 
 type mcpLearningsOutput struct {
@@ -339,13 +340,18 @@ func (s *Server) newMCPServer() *mcp.Server {
 		if err != nil {
 			return nil, mcpLearningsOutput{}, err
 		}
+		if !in.IncludeEvidence {
+			for i := range rows {
+				rows[i].Evidence = ""
+			}
+		}
 		return nil, mcpLearningsOutput{Learnings: rows}, nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_learning",
-		Description: "Create or update a collaboration learning entry (for example style, discussion, or workflow preferences). Call this immediately during the turn when the user corrects you or states a reusable preference.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveLearningRequest) (*mcp.CallToolResult, store.Learning, error) {
+		Description: "Create or update a concise collaboration learning entry (for example style, discussion, or workflow preferences; keep under 600 chars and store long procedures as guide documents via save_document). Call this immediately during the turn when the user corrects you or states a reusable preference.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveLearningRequest) (*mcp.CallToolResult, SaveLearningResponse, error) {
 		l, err := s.saveLearning(ctx, in)
 		return nil, l, err
 	})

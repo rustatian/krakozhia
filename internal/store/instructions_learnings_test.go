@@ -269,6 +269,58 @@ func TestValidateLearningInput(t *testing.T) {
 	}
 }
 
+func TestLearningLengthWarning(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		content     string
+		wantContain string
+	}{
+		{
+			name:    "empty content",
+			content: "",
+		},
+		{
+			name:    "short rule",
+			content: "Keep rules concise.",
+		},
+		{
+			name:    "exact 600 ascii runes",
+			content: strings.Repeat("a", store.MaxRecommendedLearningRunes),
+		},
+		{
+			name:    "exact 600 multibyte runes",
+			content: strings.Repeat("é", store.MaxRecommendedLearningRunes),
+		},
+		{
+			name:    "whitespace padded 600 runes",
+			content: "  \n\t" + strings.Repeat("b", store.MaxRecommendedLearningRunes) + "\n ",
+		},
+		{
+			name:        "601 ascii runes warns",
+			content:     strings.Repeat("a", store.MaxRecommendedLearningRunes+1),
+			wantContain: "601 chars (recommended max 600); move detailed procedures into a guide document via save_document",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := store.LearningLengthWarning(tc.content)
+			if tc.wantContain == "" {
+				if got != "" {
+					t.Fatalf("LearningLengthWarning() = %q, want empty", got)
+				}
+				return
+			}
+			if !strings.Contains(got, tc.wantContain) {
+				t.Fatalf("LearningLengthWarning() = %q, want substring %q", got, tc.wantContain)
+			}
+		})
+	}
+}
+
 func TestNormalizeLearningProject(t *testing.T) {
 	t.Parallel()
 

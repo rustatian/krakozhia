@@ -667,10 +667,16 @@ type SaveLearningRequest struct {
 	Languages   []string `json:"languages,omitempty" jsonschema:"Optional programming languages this learning applies to (for example [\"go\"] or [\"rust\", \"c\"]); omit for language-agnostic rules"`
 	Category    string   `json:"category" jsonschema:"Learning category (for example style, discussion, workflow, engineering, communication)"`
 	Title       string   `json:"title" jsonschema:"Short human-readable title"`
-	Content     string   `json:"content" jsonschema:"Concise description of the learning and how to apply it"`
+	Content     string   `json:"content" jsonschema:"Concise rule and how to apply it (keep under 600 chars; store longer procedures as a guide via save_document and link to it here)"`
 	Evidence    string   `json:"evidence,omitempty" jsonschema:"Optional context or session source for the learning"`
 	Status      string   `json:"status,omitempty" jsonschema:"Lifecycle status: active (default), candidate, promoted, archived, or rejected"`
 	SourceAgent string   `json:"source_agent,omitempty" jsonschema:"Agent name writing the learning"`
+}
+
+// SaveLearningResponse wraps a persisted learning with an optional length warning.
+type SaveLearningResponse struct {
+	store.Learning
+	Warning string `json:"warning,omitempty"`
 }
 
 // UpdateLearningStatusRequest specifies a learning status transition payload.
@@ -714,7 +720,7 @@ func (s *Server) listLearnings(ctx context.Context, filter store.LearningFilter)
 	return rows, nil
 }
 
-func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (store.Learning, error) {
+func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (SaveLearningResponse, error) {
 	in := store.SaveLearningInput{
 		ID:          req.ID,
 		Project:     req.Project,
@@ -727,9 +733,16 @@ func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (sto
 		SourceAgent: req.SourceAgent,
 	}
 	if err := store.ValidateLearningInput(in); err != nil {
-		return store.Learning{}, badRequestError{msg: err.Error()}
+		return SaveLearningResponse{}, badRequestError{msg: err.Error()}
 	}
-	return s.store.SaveLearning(ctx, in)
+	out, err := s.store.SaveLearning(ctx, in)
+	if err != nil {
+		return SaveLearningResponse{}, err
+	}
+	return SaveLearningResponse{
+		Learning: out,
+		Warning:  store.LearningLengthWarning(out.Content),
+	}, nil
 }
 
 func (s *Server) deleteLearning(ctx context.Context, id string) error {
