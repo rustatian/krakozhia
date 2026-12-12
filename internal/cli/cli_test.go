@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -250,6 +251,12 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
+}
+
+func setTestHomeDir(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 }
 
 func setupTestEnv(t *testing.T, baseURL, token string) (cfgPath, stateDir, projectsDir string) {
@@ -770,7 +777,7 @@ func TestSyncChatsCommand(t *testing.T) {
 
 	_, _, projectsDir := setupTestEnv(t, srv.URL, "secret-tok")
 	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
+	setTestHomeDir(t, fakeHome)
 	t.Setenv("KRAKOZHIA_PROJECTS_DIR", projectsDir)
 	repo := filepath.Join(fakeHome, "projects", "krakozhia")
 	_ = os.MkdirAll(filepath.Join(repo, ".git"), 0o755)
@@ -778,8 +785,9 @@ func TestSyncChatsCommand(t *testing.T) {
 	_ = os.MkdirAll(projDir, 0o755)
 
 	chatFile := filepath.Join(projDir, "chat-99.jsonl")
-	raw := `{"type":"user","sessionId":"chat-99","cwd":"` + repo + `","timestamp":"2026-11-27T10:00:00Z","message":{"role":"user","content":"Implement automatic chat transcript ingestion for all four clients."}}` + "\n" +
-		`{"type":"assistant","sessionId":"chat-99","cwd":"` + repo + `","timestamp":"2026-11-27T10:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Added PostgreSQL chat_sessions and async GPU distillation worker."}]}}` + "\n"
+	repoJSON := mustJSONQuote(t, repo)
+	raw := `{"type":"user","sessionId":"chat-99","cwd":` + repoJSON + `,"timestamp":"2026-11-27T10:00:00Z","message":{"role":"user","content":"Implement automatic chat transcript ingestion for all four clients."}}` + "\n" +
+		`{"type":"assistant","sessionId":"chat-99","cwd":` + repoJSON + `,"timestamp":"2026-11-27T10:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Added PostgreSQL chat_sessions and async GPU distillation worker."}]}}` + "\n"
 	_ = os.WriteFile(chatFile, []byte(raw), 0o600)
 	oldTime := time.Now().Add(-15 * time.Minute)
 	_ = os.Chtimes(chatFile, oldTime, oldTime)
@@ -825,17 +833,18 @@ func TestSyncChatsByID(t *testing.T) {
 
 			_, _, projectsDir := setupTestEnv(t, srv.URL, "secret-tok")
 			fakeHome := t.TempDir()
-			t.Setenv("HOME", fakeHome)
+			setTestHomeDir(t, fakeHome)
 			t.Setenv("KRAKOZHIA_PROJECTS_DIR", projectsDir)
 			repo := filepath.Join(fakeHome, "projects", "krakozhia")
 			_ = os.MkdirAll(filepath.Join(repo, ".git"), 0o755)
 			projDir := filepath.Join(projectsDir, "-krakozhia")
 			_ = os.MkdirAll(projDir, 0o755)
 
+			repoJSON := mustJSONQuote(t, repo)
 			writeSession := func(id string, age time.Duration) {
 				p := filepath.Join(projDir, id+".jsonl")
-				raw := `{"type":"user","sessionId":"` + id + `","cwd":"` + repo + `","timestamp":"2026-11-27T10:00:00Z","message":{"role":"user","content":"Implement targeted single-session chat upload for session ` + id + `."}}` + "\n" +
-					`{"type":"assistant","sessionId":"` + id + `","cwd":"` + repo + `","timestamp":"2026-11-27T10:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Synced targeted conversation snapshot directly without scanning unrelated chats."}]}}` + "\n"
+				raw := `{"type":"user","sessionId":"` + id + `","cwd":` + repoJSON + `,"timestamp":"2026-11-27T10:00:00Z","message":{"role":"user","content":"Implement targeted single-session chat upload for session ` + id + `."}}` + "\n" +
+					`{"type":"assistant","sessionId":"` + id + `","cwd":` + repoJSON + `,"timestamp":"2026-11-27T10:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Synced targeted conversation snapshot directly without scanning unrelated chats."}]}}` + "\n"
 				_ = os.WriteFile(p, []byte(raw), 0o600)
 				ts := time.Now().Add(-age)
 				_ = os.Chtimes(p, ts, ts)
@@ -926,7 +935,7 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	_, _, _ = setupTestEnv(t, srv.URL, "secret-tok")
 
 	fakeHome := t.TempDir()
-	t.Setenv("HOME", fakeHome)
+	setTestHomeDir(t, fakeHome)
 	t.Setenv("KRAKOZHIA_INSTRUCTIONS_FILE", "")
 
 	// Default instructions path resolves to ~/.gemini/AGENTS.md unless overridden by env.
@@ -959,47 +968,57 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	}
 
 	// Pull updates target file through symlink without breaking symlink.
-	linkPath := filepath.Join(fakeHome, ".claude", "CLAUDE.md")
-	if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
-		t.Fatalf("mkdir .claude: %v", err)
-	}
-	if err := os.Symlink(wantDefault, linkPath); err != nil {
-		t.Fatalf("symlink CLAUDE.md: %v", err)
-	}
-	out.Reset()
-	if err := cli.Run([]string{"instructions", "pull", "--file", linkPath}, nil, &out, &errBuf); err != nil {
-		t.Fatalf("instructions pull: %v", err)
-	}
-	info, err := os.Lstat(linkPath)
-	if err != nil || info.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("expected %s to remain a symlink, got mode=%v err=%v", linkPath, info.Mode(), err)
-	}
-	pulledBytes, err := os.ReadFile(wantDefault)
-	if err != nil || string(pulledBytes) != st.instructions.ContentMD {
-		t.Fatalf("pulled content = %q, want %q", string(pulledBytes), st.instructions.ContentMD)
-	}
+	t.Run("pull_preserves_symlink", func(t *testing.T) {
+		linkPath := filepath.Join(fakeHome, ".claude", "CLAUDE.md")
+		if err := os.MkdirAll(filepath.Dir(linkPath), 0o755); err != nil {
+			t.Fatalf("mkdir .claude: %v", err)
+		}
+		if err := os.Symlink(wantDefault, linkPath); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable on Windows: %v", err)
+			}
+			t.Fatalf("symlink CLAUDE.md: %v", err)
+		}
+		var subOut, subErr bytes.Buffer
+		if err := cli.Run([]string{"instructions", "pull", "--file", linkPath}, nil, &subOut, &subErr); err != nil {
+			t.Fatalf("instructions pull: %v", err)
+		}
+		info, err := os.Lstat(linkPath)
+		if err != nil || info.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected %s to remain a symlink, got mode=%v err=%v", linkPath, info.Mode(), err)
+		}
+		pulledBytes, err := os.ReadFile(wantDefault)
+		if err != nil || string(pulledBytes) != st.instructions.ContentMD {
+			t.Fatalf("pulled content = %q, want %q", string(pulledBytes), st.instructions.ContentMD)
+		}
+	})
 
 	// Pull updates target file through dangling symlink without breaking symlink.
-	danglingTarget := filepath.Join(fakeHome, ".gemini", "dangling-target.md")
-	danglingLink := filepath.Join(fakeHome, ".codex", "AGENTS.md")
-	if err := os.MkdirAll(filepath.Dir(danglingLink), 0o755); err != nil {
-		t.Fatalf("mkdir .codex: %v", err)
-	}
-	if err := os.Symlink(danglingTarget, danglingLink); err != nil {
-		t.Fatalf("symlink dangling AGENTS.md: %v", err)
-	}
-	out.Reset()
-	if err := cli.Run([]string{"instructions", "pull", "--file", danglingLink}, nil, &out, &errBuf); err != nil {
-		t.Fatalf("instructions pull dangling: %v", err)
-	}
-	danglingInfo, err := os.Lstat(danglingLink)
-	if err != nil || danglingInfo.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("expected %s to remain a symlink", danglingLink)
-	}
-	danglingBytes, err := os.ReadFile(danglingTarget)
-	if err != nil || string(danglingBytes) != st.instructions.ContentMD {
-		t.Fatalf("dangling pulled content = %q, want %q", string(danglingBytes), st.instructions.ContentMD)
-	}
+	t.Run("pull_preserves_dangling_symlink", func(t *testing.T) {
+		danglingTarget := filepath.Join(fakeHome, ".gemini", "dangling-target.md")
+		danglingLink := filepath.Join(fakeHome, ".codex", "AGENTS.md")
+		if err := os.MkdirAll(filepath.Dir(danglingLink), 0o755); err != nil {
+			t.Fatalf("mkdir .codex: %v", err)
+		}
+		if err := os.Symlink(danglingTarget, danglingLink); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable on Windows: %v", err)
+			}
+			t.Fatalf("symlink dangling AGENTS.md: %v", err)
+		}
+		var subOut, subErr bytes.Buffer
+		if err := cli.Run([]string{"instructions", "pull", "--file", danglingLink}, nil, &subOut, &subErr); err != nil {
+			t.Fatalf("instructions pull dangling: %v", err)
+		}
+		danglingInfo, err := os.Lstat(danglingLink)
+		if err != nil || danglingInfo.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("expected %s to remain a symlink", danglingLink)
+		}
+		danglingBytes, err := os.ReadFile(danglingTarget)
+		if err != nil || string(danglingBytes) != st.instructions.ContentMD {
+			t.Fatalf("dangling pulled content = %q, want %q", string(danglingBytes), st.instructions.ContentMD)
+		}
+	})
 
 	// Get prints instructions markdown to stdout.
 	out.Reset()

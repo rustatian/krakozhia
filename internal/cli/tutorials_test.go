@@ -46,7 +46,7 @@ func setupCLITestConfig(t *testing.T, serverURL string) {
 	if err := os.WriteFile(cfgPath, cfgBody, 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	t.Setenv("HOME", home)
+	setTestHomeDir(t, home)
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 }
 
@@ -56,6 +56,7 @@ func initTempTutorialGitRepo(t *testing.T, withSecret bool) string {
 	runGitTestCmd(t, repo, "init", "-b", "main")
 	runGitTestCmd(t, repo, "config", "user.name", "Tester")
 	runGitTestCmd(t, repo, "config", "user.email", "tester@example.com")
+	runGitTestCmd(t, repo, "config", "commit.gpgsign", "false")
 
 	// Commit 0: project init + lockfile (should be skipped).
 	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example.com/mini\n\ngo 1.27\n"), 0o644); err != nil {

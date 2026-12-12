@@ -61,6 +61,13 @@ func serveReviewAsset(w http.ResponseWriter, r *http.Request, distRoot fs.FS, cl
 		http.NotFound(w, r)
 		return
 	}
+	// Set explicit JS and CSS MIME types so OS MIME registries never override text/javascript.
+	switch strings.ToLower(path.Ext(clean)) {
+	case ".js", ".mjs":
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+	case ".css":
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+	}
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 	http.ServeFileFS(w, r, distRoot, clean)
 }

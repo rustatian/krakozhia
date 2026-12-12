@@ -535,6 +535,11 @@ func TestReviewSPARoutes(t *testing.T) {
 		t.Fatalf("GET /reviews status = %d (%s)", indexRec.Code, indexRec.Body.String())
 	}
 
+	wantDetailCT := "text/plain"
+	if indexRec.Code == http.StatusOK {
+		wantDetailCT = "text/html"
+	}
+
 	tests := []struct {
 		name         string
 		method       string
@@ -550,7 +555,7 @@ func TestReviewSPARoutes(t *testing.T) {
 			method:       http.MethodGet,
 			target:       "/reviews/rev_abc123",
 			wantStatus:   indexRec.Code,
-			wantCTPrefix: "text/html",
+			wantCTPrefix: wantDetailCT,
 		},
 		{
 			name:       "missing asset returns 404 instead of html",

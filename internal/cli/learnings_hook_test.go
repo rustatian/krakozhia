@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -44,8 +45,9 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 	homeDir := mkFiles(t, "go.mod", "main.go")
 	realGoRepo := mkFiles(t, "go.mod", "main.go")
 	symlinkRoot := filepath.Join(t.TempDir(), "linked-repo")
-	if err := os.Symlink(realGoRepo, symlinkRoot); err != nil {
-		t.Fatalf("symlink repo: %v", err)
+	symlinkErr := os.Symlink(realGoRepo, symlinkRoot)
+	if symlinkErr != nil && runtime.GOOS != "windows" {
+		t.Fatalf("symlink repo: %v", symlinkErr)
 	}
 
 	largeNonLangRoot := t.TempDir()
@@ -56,9 +58,10 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 	}
 
 	cases := []struct {
-		name  string
-		roots []string
-		want  []string
+		name            string
+		roots           []string
+		want            []string
+		requiresSymlink bool
 	}{
 		{
 			name:  "large first root does not exhaust entry budget for second root",
@@ -96,9 +99,10 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 			want:  []string{"docker", "go", "sql"},
 		},
 		{
-			name:  "symlinked workspace root is traversed",
-			roots: []string{symlinkRoot},
-			want:  []string{"go"},
+			name:            "symlinked workspace root is traversed",
+			roots:           []string{symlinkRoot},
+			want:            []string{"go"},
+			requiresSymlink: true,
 		},
 		{
 			name:  "vendored minified js assets do not trigger javascript",
@@ -115,6 +119,9 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			if tc.requiresSymlink && symlinkErr != nil {
+				t.Skipf("symlink unavailable on Windows: %v", symlinkErr)
+			}
 			got := cli.DetectWorkspaceLanguages(tc.roots, homeDir)
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("DetectWorkspaceLanguages() = %v, want %v", got, tc.want)
@@ -127,7 +134,7 @@ func TestLearningsHookCommand(t *testing.T) {
 	home := t.TempDir()
 	cfgDir := filepath.Join(home, ".config", "krakozhia")
 	cfgPath := filepath.Join(cfgDir, "config.json")
-	t.Setenv("HOME", home)
+	setTestHomeDir(t, home)
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 	t.Chdir(t.TempDir())
@@ -488,7 +495,7 @@ func TestLearningsHookFallbackCache(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 				t.Fatalf("mkdir config: %v", err)
 			}
-			t.Setenv("HOME", home)
+			setTestHomeDir(t, home)
 			t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 			t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
 
@@ -706,7 +713,7 @@ func TestLearningsHookPreInvocationCompaction(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 				t.Fatalf("mkdir config: %v", err)
 			}
-			t.Setenv("HOME", home)
+			setTestHomeDir(t, home)
 			t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 			t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
 
@@ -881,7 +888,7 @@ func TestLearningsHookTracksChatID(t *testing.T) {
 			if err := os.WriteFile(cfgPath, []byte(`{"url":"`+ts.URL+`","token":"secret-token"}`), 0o600); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
-			t.Setenv("HOME", home)
+			setTestHomeDir(t, home)
 			t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 			t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
 

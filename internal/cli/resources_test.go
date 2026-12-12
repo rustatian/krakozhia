@@ -23,7 +23,7 @@ func TestResourcesCLICommandsAndSearchFormatting(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 		t.Fatalf("mkdir config: %v", err)
 	}
-	t.Setenv("HOME", home)
+	setTestHomeDir(t, home)
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 
 	var (
@@ -186,7 +186,7 @@ func TestLearningsHookInjectsCuratedResourcesAndCachesOffline(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 		t.Fatalf("mkdir config: %v", err)
 	}
-	t.Setenv("HOME", home)
+	setTestHomeDir(t, home)
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 	t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
 

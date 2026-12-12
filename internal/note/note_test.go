@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -166,6 +167,9 @@ func TestScanDirIncompleteOnUnavailablePaths(t *testing.T) {
 
 	t.Run("unreadable memory directory sets Incomplete", func(t *testing.T) {
 		t.Parallel()
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows chmod does not revoke directory read permissions")
+		}
 		if os.Geteuid() == 0 {
 			t.Skip("root ignores chmod 000 directory permissions")
 		}
@@ -196,6 +200,9 @@ func TestScanDirIncompleteOnUnavailablePaths(t *testing.T) {
 			t.Fatalf("mkdir: %v", err)
 		}
 		if err := os.Symlink(filepath.Join(root, "unmounted-target"), filepath.Join(projDir, "memory")); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("symlink unavailable on Windows: %v", err)
+			}
 			t.Fatalf("symlink: %v", err)
 		}
 		scan := note.ScanDir(root)
