@@ -794,9 +794,16 @@ func TestScanSkipsEphemeralTempWorkspaces(t *testing.T) {
 func TestScanTempWorkspaceBoundaries(t *testing.T) {
 	t.Parallel()
 
+	tempProbe := filepath.Join(os.TempDir(), "krakozhia-probe")
+	tempProbeURI := "file://" + filepath.ToSlash(tempProbe)
+	if !strings.HasPrefix(filepath.ToSlash(tempProbe), "/") {
+		tempProbeURI = "file:///" + filepath.ToSlash(tempProbe)
+	}
+
 	tests := []struct {
 		name      string
 		workspace string
+		homeDir   string
 		useHome   bool
 		wantCount int
 	}{
@@ -806,6 +813,8 @@ func TestScanTempWorkspaceBoundaries(t *testing.T) {
 		{name: "skips_var_folders", workspace: "/var/folders/ab/cdef/T/probe-4", wantCount: 0},
 		{name: "skips_private_var_folders", workspace: "/private/var/folders/ab/cdef/T/probe-5", wantCount: 0},
 		{name: "skips_exact_tmp_root", workspace: "/tmp", wantCount: 0},
+		{name: "skips_os_temp_inside_parent_home", workspace: tempProbe, homeDir: filepath.Dir(filepath.Clean(os.TempDir())), wantCount: 0},
+		{name: "skips_os_temp_file_uri", workspace: tempProbeURI, homeDir: filepath.Dir(filepath.Clean(os.TempDir())), wantCount: 0},
 		{name: "keeps_tmp_prefix_lookalike", workspace: "/tmp-repo/project", wantCount: 1},
 		{name: "keeps_empty_workspace", workspace: "", wantCount: 1},
 		{name: "keeps_exact_home_dir", useHome: true, wantCount: 1},
@@ -814,7 +823,10 @@ func TestScanTempWorkspaceBoundaries(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			home := t.TempDir()
+			home := tc.homeDir
+			if home == "" {
+				home = t.TempDir()
+			}
 			ws := tc.workspace
 			if tc.useHome {
 				ws = home

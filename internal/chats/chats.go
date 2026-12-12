@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -122,8 +123,15 @@ func cleanWorkspacePath(workspacePath string) string {
 		} else {
 			ws = after
 		}
+		if len(ws) >= 3 && ws[0] == '/' && isASCIILetter(ws[1]) && ws[2] == ':' {
+			ws = ws[1:]
+		}
 	}
 	return ws
+}
+
+func isASCIILetter(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 var ephemeralTempPrefixes = []string{
@@ -135,24 +143,58 @@ var ephemeralTempPrefixes = []string{
 	"/private/var/folders",
 }
 
+func cleanPathForPrefix(p string) string {
+	clean := filepath.ToSlash(filepath.Clean(p))
+	if runtime.GOOS == "windows" {
+		clean = strings.ToLower(clean)
+	}
+	return strings.TrimRight(clean, "/")
+}
+
+func hasSlashPathPrefix(path, prefix string) bool {
+	if prefix == "" {
+		return false
+	}
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+func matchTempPrefix(clean, rawPrefix string) int {
+	prefix := cleanPathForPrefix(rawPrefix)
+	if prefix == "" || (len(prefix) == 2 && prefix[1] == ':') {
+		return 0
+	}
+	if hasSlashPathPrefix(clean, prefix) {
+		return len(prefix)
+	}
+	return 0
+}
+
 func isEphemeralTempWorkspace(workspacePath, homeDir string) bool {
 	ws := cleanWorkspacePath(workspacePath)
 	if ws == "" {
 		return false
 	}
-	clean := filepath.ToSlash(filepath.Clean(ws))
+	clean := cleanPathForPrefix(ws)
+	homeMatchLen := 0
 	if homeDir != "" {
-		cleanHome := filepath.ToSlash(filepath.Clean(homeDir))
-		if clean == cleanHome || strings.HasPrefix(clean, cleanHome+"/") {
-			return false
+		cleanHome := cleanPathForPrefix(homeDir)
+		if hasSlashPathPrefix(clean, cleanHome) {
+			homeMatchLen = len(cleanHome)
 		}
 	}
+	bestTempLen := 0
 	for _, prefix := range ephemeralTempPrefixes {
-		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
-			return true
+		if hasSlashPathPrefix(clean, prefix) {
+			bestTempLen = max(bestTempLen, len(prefix))
 		}
 	}
-	return false
+	if rawTemp := os.TempDir(); rawTemp != "" {
+		bestTempLen = max(bestTempLen, matchTempPrefix(clean, rawTemp))
+		if resolved, err := filepath.EvalSymlinks(rawTemp); err == nil && resolved != rawTemp {
+			bestTempLen = max(bestTempLen, matchTempPrefix(clean, resolved))
+		}
+	}
+	return bestTempLen > homeMatchLen
 }
 
 // ResolveWorkspace maps a workspace path or file:// URI to a canonical short project name and optional GitHub "owner/repo".
@@ -162,7 +204,7 @@ func ResolveWorkspace(workspacePath, homeDir string) (project, repoFullName stri
 		return "general", ""
 	}
 	clean := stripWorktreePath(filepath.Clean(ws))
-	if clean == "." || clean == "/" {
+	if clean == "." || clean == "/" || filepath.Dir(clean) == clean {
 		return "general", ""
 	}
 	cleanHome := ""
