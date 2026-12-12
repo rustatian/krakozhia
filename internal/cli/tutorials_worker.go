@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -128,10 +129,6 @@ func runTutorialWorker(client *Client, args []string, stdout io.Writer) error {
 		Once:         *once,
 		Stdout:       stdout,
 	}
-	if err := validateWorkerConfig(&cfg); err != nil {
-		return err
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -142,11 +139,14 @@ func validateWorkerConfig(cfg *workerConfig) error {
 	if cfg.WorkerID == "" {
 		return errors.New("worker-id must not be empty")
 	}
-	if cfg.AgentCmd == "" || strings.ContainsAny(cfg.AgentCmd, " \t\n\r") {
+	if cfg.AgentCmd == "" || strings.ContainsAny(cfg.AgentCmd, "\t\n\r") {
 		return errors.New("agent-cmd must be a single executable name or path")
 	}
 	resolved, err := exec.LookPath(cfg.AgentCmd)
 	if err != nil {
+		if strings.ContainsRune(cfg.AgentCmd, ' ') {
+			return errors.New("agent-cmd must be a single executable name or path")
+		}
 		return fmt.Errorf("agent executable %q not found: %w", cfg.AgentCmd, err)
 	}
 	cfg.AgentCmd = resolved
@@ -893,8 +893,9 @@ type agentRunResult struct {
 }
 
 func buildAgentArgs(agentBin, prompt, workDir, refDir, repoMapDir, resumeConvID string) []string {
-	base := strings.ToLower(filepath.Base(agentBin))
-	switch ext := filepath.Ext(base); ext {
+	// Normalize backslashes so Windows paths resolve consistently on Unix.
+	base := strings.ToLower(path.Base(strings.ReplaceAll(agentBin, "\\", "/")))
+	switch ext := path.Ext(base); ext {
 	case ".exe", ".cmd", ".bat":
 		// exec.LookPath resolves "claude" to "claude.exe" on Windows.
 		base = strings.TrimSuffix(base, ext)

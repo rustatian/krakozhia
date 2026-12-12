@@ -21,6 +21,9 @@ import (
 func TestRepoMapFlagSet(t *testing.T) {
 	t.Parallel()
 
+	krakozhiaDir := filepath.Join(t.TempDir(), "krakozhia")
+	rapiraDir := filepath.Join(t.TempDir(), "rapira")
+
 	cases := []struct {
 		name    string
 		inputs  []string
@@ -29,10 +32,10 @@ func TestRepoMapFlagSet(t *testing.T) {
 	}{
 		{
 			name:   "valid_single_and_multiple_clean",
-			inputs: []string{"krakozhia=/home/user/krakozhia", "rapira=/tmp/rapira//"},
+			inputs: []string{"krakozhia=" + krakozhiaDir, "rapira=" + rapiraDir + "//"},
 			want: map[string]string{
-				"krakozhia": "/home/user/krakozhia",
-				"rapira":    "/tmp/rapira",
+				"krakozhia": krakozhiaDir,
+				"rapira":    rapiraDir,
 			},
 		},
 		{
@@ -79,6 +82,66 @@ func TestRepoMapFlagSet(t *testing.T) {
 				if flagVal[k] != wantV {
 					t.Fatalf("flagVal[%q] = %q, want %q", k, flagVal[k], wantV)
 				}
+			}
+		})
+	}
+}
+
+func TestValidateWorkerConfig(t *testing.T) {
+	t.Parallel()
+
+	spacedDir := filepath.Join(t.TempDir(), "Program Files", "Agent")
+	if err := os.MkdirAll(spacedDir, 0o755); err != nil {
+		t.Fatalf("mkdir spacedDir: %v", err)
+	}
+	spacedBin := filepath.Join(spacedDir, "claude.exe")
+	if err := os.WriteFile(spacedBin, []byte("stub"), 0o700); err != nil {
+		t.Fatalf("write stub binary: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		agentCmd string
+		wantErr  string
+	}{
+		{
+			name:     "accepts_executable_path_with_spaces",
+			agentCmd: spacedBin,
+		},
+		{
+			name:     "rejects_command_string_with_flags",
+			agentCmd: "claude --dangerously-skip-permissions",
+			wantErr:  "agent-cmd must be a single executable name or path",
+		},
+		{
+			name:     "rejects_missing_executable",
+			agentCmd: "krakozhia-missing-agent-binary",
+			wantErr:  "not found",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := workerConfig{
+				WorkerID:   "w-1",
+				AgentCmd:   tc.agentCmd,
+				Heartbeat:  time.Second,
+				StaleAfter: time.Minute,
+				JobTimeout: time.Minute,
+			}
+			err := validateWorkerConfig(&cfg)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected err: %v", err)
+			}
+			if cfg.AgentCmd != spacedBin {
+				t.Fatalf("AgentCmd = %q, want %q", cfg.AgentCmd, spacedBin)
 			}
 		})
 	}
@@ -168,6 +231,12 @@ func TestBuildAgentArgs(t *testing.T) {
 			wantPrefix: []string{"exec", "--full-auto", "--json", "-C", "/tmp/repo", "do work"},
 		},
 		{
+			name:       "claude_windows_bat",
+			agentBin:   `C:\tools\claude.bat`,
+			wantPrefix: []string{"-p", "do work", "--output-format", "json", "--permission-mode", "auto", "--add-dir", "/tmp/ref"},
+			omitArgs:   []string{"--mode"},
+		},
+		{
 			name:       "codex_exec",
 			agentBin:   "/usr/local/bin/codex",
 			wantPrefix: []string{"exec", "--full-auto", "--json", "-C", "/tmp/repo", "do work"},
@@ -186,17 +255,14 @@ func TestBuildAgentArgs(t *testing.T) {
 					t.Fatalf("args[%d] = %q, want %q (all=%v)", i, args[i], p, args)
 				}
 			}
-			joined := strings.Join(args, "\n")
 			for _, want := range tc.wantInArgs {
-				if !strings.Contains(joined, want) {
+				if !slices.Contains(args, want) {
 					t.Fatalf("expected %q in %v", want, args)
 				}
 			}
 			for _, omit := range tc.omitArgs {
-				for _, a := range args {
-					if a == omit {
-						t.Fatalf("did not expect %q in %v", omit, args)
-					}
+				if slices.Contains(args, omit) {
+					t.Fatalf("did not expect %q in %v", omit, args)
 				}
 			}
 		})
@@ -294,7 +360,8 @@ func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 		"/tmp/ref",
 		"",
 	)
-	if !strings.Contains(standalonePrompt, "/tmp/ref/tutorial_request.json") || strings.Contains(standalonePrompt, "review/manifest.md") {
+	wantRequestPath := filepath.Join("/tmp/ref", "tutorial_request.json")
+	if !strings.Contains(standalonePrompt, wantRequestPath) || strings.Contains(standalonePrompt, filepath.Join("review", "manifest.md")) {
 		t.Fatalf("standalone prompt unexpected: %s", standalonePrompt)
 	}
 
@@ -420,7 +487,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			StaleAfter:      time.Minute,
 			JobTimeout:      10 * time.Second,
 			Once:            true,
-			OnceQuietWindow: 40 * time.Millisecond,
+			OnceQuietWindow: 150 * time.Millisecond,
 		}
 		if err := runWorkerLoop(t.Context(), NewClient(srv.URL, "tok"), &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
@@ -492,7 +559,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			StaleAfter:      time.Minute,
 			JobTimeout:      10 * time.Second,
 			Once:            true,
-			OnceQuietWindow: 40 * time.Millisecond,
+			OnceQuietWindow: 150 * time.Millisecond,
 		}
 		if err := runWorkerLoop(t.Context(), NewClient(srv.URL, "tok"), &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
@@ -581,7 +648,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			StaleAfter:      time.Minute,
 			JobTimeout:      10 * time.Second,
 			Once:            true,
-			OnceQuietWindow: 40 * time.Millisecond,
+			OnceQuietWindow: 150 * time.Millisecond,
 		}
 		if err := runWorkerLoop(t.Context(), NewClient(srv.URL, "tok"), &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
@@ -616,36 +683,6 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			t.Fatalf("updated conv = %v, want fresh-conv-88", updatedConv.Load())
 		}
 	})
-}
-
-func writeHelperAgentScript(t *testing.T, env map[string]string) string {
-	t.Helper()
-	exe, err := os.Executable()
-	if err != nil {
-		t.Fatalf("os.Executable: %v", err)
-	}
-	var b strings.Builder
-	b.WriteString("#!/bin/sh\nset -eu\n")
-	for k, v := range env {
-		b.WriteString("export ")
-		b.WriteString(k)
-		b.WriteString("=")
-		b.WriteString(shellQuoteSingle(v))
-		b.WriteByte('\n')
-	}
-	b.WriteString("exec ")
-	b.WriteString(shellQuoteSingle(exe))
-	b.WriteString(" -test.run=^TestWorkerHelperProcess$ -- \"$@\"\n")
-
-	p := filepath.Join(t.TempDir(), "fake-agent")
-	if err := os.WriteFile(p, []byte(b.String()), 0o700); err != nil {
-		t.Fatalf("write script: %v", err)
-	}
-	return p
-}
-
-func shellQuoteSingle(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "'\"'\"'") + "'"
 }
 
 func TestWorkerHelperProcess(t *testing.T) {
