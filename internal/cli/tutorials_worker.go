@@ -894,9 +894,15 @@ type agentRunResult struct {
 
 func buildAgentArgs(agentBin, prompt, workDir, refDir, repoMapDir, resumeConvID string) []string {
 	base := strings.ToLower(filepath.Base(agentBin))
+	switch ext := filepath.Ext(base); ext {
+	case ".exe", ".cmd", ".bat":
+		// exec.LookPath resolves "claude" to "claude.exe" on Windows.
+		base = strings.TrimSuffix(base, ext)
+	}
 	switch base {
 	case "claude":
-		args := []string{"-p", prompt, "--output-format", "json", "--permission-mode", "acceptEdits", "--add-dir", refDir}
+		// acceptEdits denies Bash and MCP calls in print mode, and the agent needs both.
+		args := []string{"-p", prompt, "--output-format", "json", "--permission-mode", "auto", "--add-dir", refDir}
 		if repoMapDir != "" {
 			args = append(args, "--add-dir", repoMapDir)
 		}
@@ -963,6 +969,16 @@ func extractConversationID(raw []byte) string {
 		return id
 	}
 	var lastID string
+	// Claude Code prints a JSON array of messages instead of one object when verbose is on.
+	var msgs []jsontext.Value
+	if err := json.Unmarshal(trimmed, &msgs); err == nil {
+		for _, m := range msgs {
+			if id := decodeConvIDObject(m); id != "" {
+				lastID = id
+			}
+		}
+		return lastID
+	}
 	for line := range strings.SplitSeq(string(trimmed), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || line[0] != '{' {
