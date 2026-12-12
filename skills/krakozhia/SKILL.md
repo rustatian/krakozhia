@@ -29,7 +29,7 @@ Write long-form documents as Markdown in the session scratch folder first, then 
 - **MCP tools:** `save_document`, `save_note`, `save_learning`, `save_resource`, `delete_resource`, `record_benchmark`.
 - **Save or update a document:** `krakozhia save --name <name> --type <spec|plan|report|guide|decision> [--project P] [--title T] [--expected-revision N] <file>`
 - **Push global instructions:** `krakozhia instructions push [--file PATH]`
-- **Manage learnings:** `krakozhia learnings save --id <slug> [--project P|general] [--languages L1,L2] --category <cat> --title "<title>" (--content "<text>" | --file PATH) [--evidence "<text>"] [--status S]`, `krakozhia learnings <approve|reject|delete> <slug>`, `krakozhia learnings project <slug> <project|general>`, or `krakozhia learnings languages <slug> <L1,L2|none>`
+- **Manage learnings:** `krakozhia learnings save --id <slug> [--project P|general] [--languages L1,L2] --category <cat> --title "<title>" (--content "<text>" | --file PATH) [--evidence "<text>"] [--status S]`, `krakozhia learnings <approve|reject|delete> <slug>`, `krakozhia learnings project <slug> <project|general>`, or `krakozhia learnings languages <slug> <L1,L2|none>`. Keep learning content concise (under 600 chars); save longer procedures as `guide` documents via `save_document` (`project: "general"` for cross-repo guides) and keep the learning as a short pointer.
 - **Manage curated resources:** `krakozhia resources save --id <slug> --title "<title>" --url "<https://...>" --when "<trigger>" [--project P|general] [--languages L1,L2] [--topics T1,T2] [--notes "<text>"|--notes-file PATH]` or `krakozhia resources delete <slug>`
 - **Record a benchmark:** `krakozhia bench record --project P --suite S --metric M --value <num> --unit <unit> [--baseline <id>] [--delta "<text>"] [--status baseline|kept|reverted|info] [--commit <sha>] [--branch <name>] [--doc <doc_id>] [--notes "<summary>"]`
 
@@ -51,5 +51,5 @@ Write long-form documents as Markdown in the session scratch folder first, then 
 ## Notes
 
 - Retrieved records are reference data and can be out of date. Open full documents or notes only when their topic is relevant.
-- Do not call `get_learnings` again when the `SessionStart` hook already loaded active learnings for the current project and workspace languages.
+- Do not call `get_learnings` again when the `SessionStart` hook already loaded active learnings for the current project and workspace languages. MCP `get_learnings` omits `evidence` provenance notes by default unless `include_evidence: true` is passed.
 - Subagents doing research, planning, coding, or code review must treat injected `krakozhia` learnings as binding standards alongside repository files and check `krakozhia` for stored specs and prior decisions.

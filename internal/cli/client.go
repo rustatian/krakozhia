@@ -358,8 +358,8 @@ func (c *Client) ListLearnings(ctx context.Context, opts ListLearningsOptions) (
 }
 
 // SaveLearning calls POST /api/v1/learnings.
-func (c *Client) SaveLearning(ctx context.Context, req server.SaveLearningRequest) (store.Learning, error) {
-	var out store.Learning
+func (c *Client) SaveLearning(ctx context.Context, req server.SaveLearningRequest) (server.SaveLearningResponse, error) {
+	var out server.SaveLearningResponse
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings", req, &out)
 	return out, err
 }

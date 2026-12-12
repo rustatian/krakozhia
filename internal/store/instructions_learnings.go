@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/pgvector/pgvector-go"
@@ -48,7 +49,7 @@ type Learning struct {
 	Category    string    `json:"category"`
 	Title       string    `json:"title"`
 	Content     string    `json:"content"`
-	Evidence    string    `json:"evidence"`
+	Evidence    string    `json:"evidence,omitempty"`
 	Status      string    `json:"status"`
 	SourceAgent string    `json:"source_agent"`
 	CreatedAt   time.Time `json:"created_at"`
@@ -231,6 +232,20 @@ func ValidateLearningInput(in SaveLearningInput) error {
 	}
 	status := cmp.Or(strings.TrimSpace(in.Status), "active")
 	return ValidateLearningStatus(status)
+}
+
+// MaxRecommendedLearningRunes is the soft rune limit above which save_learning warns callers
+// to move detailed procedures into a guide document instead of inflating session startup context.
+const MaxRecommendedLearningRunes = 600
+
+// LearningLengthWarning returns an advisory warning when trimmed learning content exceeds
+// MaxRecommendedLearningRunes, or an empty string when within budget.
+func LearningLengthWarning(content string) string {
+	n := utf8.RuneCountInString(strings.TrimSpace(content))
+	if n <= MaxRecommendedLearningRunes {
+		return ""
+	}
+	return fmt.Sprintf("learning content is %d chars (recommended max %d); move detailed procedures into a guide document via save_document and keep the learning as a concise trigger", n, MaxRecommendedLearningRunes)
 }
 
 // SaveGlobalInstructions stores a new revision when content changed, or reports unchanged.

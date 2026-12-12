@@ -61,7 +61,7 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	case "instructions":
 		return runInstructions(args[1:], stdout)
 	case "learnings":
-		return runLearnings(args[1:], stdin, stdout)
+		return runLearnings(args[1:], stdin, stdout, stderr)
 	case "resources":
 		return runResources(args[1:], stdout)
 	case "review":
@@ -792,7 +792,7 @@ func runInstructions(args []string, stdout io.Writer) error {
 	}
 }
 
-func runLearnings(args []string, stdin io.Reader, stdout io.Writer) error {
+func runLearnings(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
 		return errors.New("usage: krakozhia learnings <list|save|approve|reject|project|languages|hook|delete> [options]")
 	}
@@ -910,8 +910,15 @@ func runLearnings(args []string, stdin io.Reader, stdout io.Writer) error {
 			return err
 		}
 		scope := cmp.Or(l.Project, "general")
-		_, err = fmt.Fprintf(stdout, "saved learning %s (%s, %s, %s)\n", l.ID, scope, l.Category, l.Status)
-		return err
+		if _, err := fmt.Fprintf(stdout, "saved learning %s (%s, %s, %s)\n", l.ID, scope, l.Category, l.Status); err != nil {
+			return err
+		}
+		if l.Warning != "" {
+			if _, err := fmt.Fprintf(stderr, "warning: %s\n", l.Warning); err != nil {
+				return err
+			}
+		}
+		return nil
 
 	case "approve":
 		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
