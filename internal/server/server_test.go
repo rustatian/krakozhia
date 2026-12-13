@@ -1869,6 +1869,44 @@ func TestDocumentHistoricalSectionReadAndUnchangedEmbedSkip(t *testing.T) {
 	if code != http.StatusNotFound {
 		t.Fatalf("nonexistent historical section rev999 = %d (%s), want 404", code, body)
 	}
+
+	// Conflicting expected_revision skips redundant embedding calls and returns 409.
+	callsBeforeConflict := embedCalls
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
+		"project":           "krakozhia",
+		"name":              "hist-doc",
+		"doc_type":          "spec",
+		"content":           "# History\n\n## Alpha\nRevision three candidate.\n",
+		"expected_revision": 1,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("conflicting expected_revision = %d, want 409", code)
+	}
+	if embedCalls != callsBeforeConflict {
+		t.Fatalf("conflicting save invoked embedder %d times, want 0", embedCalls-callsBeforeConflict)
+	}
+
+	// Unchanged repeat save repairs missing chunk embeddings after an earlier inference outage.
+	if err := st.Exec(t.Context(), `UPDATE chunks SET embedding = NULL WHERE document_id = 'krakozhia/hist-doc'`); err != nil {
+		t.Fatalf("clear chunk embedding: %v", err)
+	}
+	callsBeforeRepair := embedCalls
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
+		"project":  "krakozhia",
+		"name":     "hist-doc",
+		"doc_type": "spec",
+		"content":  "# History\n\n## Alpha\nRevision two replacement body.\n",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"unchanged":true`) {
+		t.Fatalf("repair repeat save = %d (%s)", code, body)
+	}
+	if embedCalls == callsBeforeRepair {
+		t.Fatalf("expected repeat save with missing embeddings to call embedder")
+	}
+	repairedChunks, err := st.ListChunks(t.Context(), "krakozhia/hist-doc")
+	if err != nil || len(repairedChunks) != 1 || !repairedChunks[0].HasEmbedding {
+		t.Fatalf("repaired chunks = %+v, err=%v", repairedChunks, err)
+	}
 }
 
 func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {

@@ -188,7 +188,7 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 	}
 
 	rev := doc.CurrentRevision
-	rawMeta, err := w.inf.ChatJSON(ctx, docMetaSystemPrompt, buildDocMetaPrompt(doc, peers), 1024)
+	rawMeta, err := w.inf.ChatJSON(ctx, docMetaSystemPrompt, buildDocMetaPrompt(&doc, peers), 1024)
 	if err != nil {
 		return err
 	}
@@ -236,23 +236,24 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 			missingTail = append(missingTail, ch)
 		}
 	}
-	if len(missingTail) > 0 {
-		texts := make([]string, len(missingTail))
-		for i, ch := range missingTail {
-			texts[i] = chunk.Section{HeadingPath: ch.HeadingPath, Content: ch.Content}.EmbedText()
-		}
-		vecs, err := w.inf.EmbedDocuments(ctx, texts)
-		if err != nil {
+	if len(missingTail) == 0 {
+		return nil
+	}
+	texts := make([]string, len(missingTail))
+	for i, ch := range missingTail {
+		texts[i] = chunk.Section{HeadingPath: ch.HeadingPath, Content: ch.Content}.EmbedText()
+	}
+	vecs, err := w.inf.EmbedDocuments(ctx, texts)
+	if err != nil {
+		return err
+	}
+	if len(vecs) != len(missingTail) {
+		return fmt.Errorf("inference returned %d embeddings for %d tail chunks", len(vecs), len(missingTail))
+	}
+	for i, ch := range missingTail {
+		ok, err := w.store.UpdateChunkEmbedding(ctx, ch.ID, rev, vecs[i])
+		if err != nil || !ok {
 			return err
-		}
-		if len(vecs) != len(missingTail) {
-			return fmt.Errorf("inference returned %d embeddings for %d tail chunks", len(vecs), len(missingTail))
-		}
-		for i, ch := range missingTail {
-			ok, err := w.store.UpdateChunkEmbedding(ctx, ch.ID, rev, vecs[i])
-			if err != nil || !ok {
-				return err
-			}
 		}
 	}
 	return nil
@@ -329,24 +330,29 @@ func (w *Worker) distillChat(ctx context.Context, chatID string) error {
 
 	docName := chatDocumentName(cs.SourceAgent, cs.ExternalID)
 	saved, err := w.store.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:       cs.Project,
-		Name:          docName,
-		DocType:       "chat",
-		Title:         title,
-		Summary:       summary,
-		Tags:          distilled.Tags,
-		Content:       content,
-		SourceAgent:   cs.SourceAgent,
-		UpdatedAt:     new(cs.UpdatedAt),
-		SkipEnrichDoc: true,
-		Chunks:        chunkInputs,
+		Project:          cs.Project,
+		Name:             docName,
+		DocType:          "chat",
+		Title:            title,
+		Summary:          summary,
+		Tags:             distilled.Tags,
+		Content:          content,
+		SourceAgent:      cs.SourceAgent,
+		UpdatedAt:        new(cs.UpdatedAt),
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+		Chunks:           chunkInputs,
 	})
 	if err != nil {
 		return err
 	}
-	if err := w.linkDocumentPeers(ctx, store.Document{
+	canonicalProject := cs.Project
+	if proj, _, ok := strings.Cut(saved.ID, "/"); ok && proj != "" {
+		canonicalProject = proj
+	}
+	if err := w.linkDocumentPeers(ctx, &store.Document{
 		ID:              saved.ID,
-		Project:         cs.Project,
+		Project:         canonicalProject,
 		DocType:         "chat",
 		Title:           title,
 		CurrentRevision: saved.Revision,
@@ -354,10 +360,13 @@ func (w *Worker) distillChat(ctx context.Context, chatID string) error {
 	}); err != nil {
 		return err
 	}
+	if err := w.store.EnqueueJob(ctx, "refresh_brief", "project", canonicalProject); err != nil {
+		return err
+	}
 	return w.store.MarkChatDistilled(ctx, cs.ID, saved.ID, cs.TranscriptHash)
 }
 
-func (w *Worker) linkDocumentPeers(ctx context.Context, doc store.Document) error {
+func (w *Worker) linkDocumentPeers(ctx context.Context, doc *store.Document) error {
 	peers, err := w.store.FindSimilarProjectDocuments(ctx, doc.ID, doc.Project, 12)
 	if err != nil || len(peers) == 0 {
 		return err

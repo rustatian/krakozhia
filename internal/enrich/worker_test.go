@@ -133,6 +133,7 @@ type mockInference struct {
 	docMetaMaxTokens int
 	briefPrompts     []string
 	onDocMetaChat    func()
+	onDocLinksChat   func()
 	embedFn          func(text string) []float32
 }
 
@@ -206,6 +207,9 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int)
 		return "Title: Chat History Design\nSummary: Decided to distill transcripts asynchronously on RX 9070 XT.\nTags: chat, gpu, postgres\n\n---\n## Context and Goal\nStore cross-model chat history.\n\n## Decisions Made\nDistill transcripts into versioned chat documents.\n\n## Changes and Outcomes\nAdded chat_sessions table.\n\n## Open Questions\nNone.", nil
 	}
 	if strings.Contains(sys, "graph links between a knowledge document") {
+		if m.onDocLinksChat != nil {
+			m.onDocLinksChat()
+		}
 		if m.docLinksReply != "" {
 			return m.docLinksReply, nil
 		}
@@ -2005,14 +2009,13 @@ func TestDistillChatLinksToProjectPeers(t *testing.T) {
 		t.Fatalf("SaveDocument legacy-cache-spec: %v", err)
 	}
 
-	chatTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	if _, err := st.UpsertChatSession(ctx, store.IngestChatInput{
 		SourceAgent: "antigravity",
 		ExternalID:  "chat-link-test",
 		Project:     "krakozhia",
 		Title:       "Cache Replacement Discussion",
 		RawExcerpt:  "User: Replace the legacy cache with PostgreSQL.\nAssistant: Migrated cache state to PostgreSQL.",
-		UpdatedAt:   &chatTime,
+		UpdatedAt:   new(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)),
 	}); err != nil {
 		t.Fatalf("UpsertChatSession: %v", err)
 	}
@@ -2020,8 +2023,20 @@ func TestDistillChatLinksToProjectPeers(t *testing.T) {
 		t.Fatalf("prune jobs: %v", err)
 	}
 
+	var briefPendingDuringLinks int
 	inf := &mockInference{
 		docLinksReply: `{"possible_supersedes":[{"id":"krakozhia/legacy-cache-spec","reason":"chat decides to replace legacy cache"}],"related_docs":[]}`,
+		onDocLinksChat: func() {
+			jobs, err := st.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: "krakozhia", Status: "pending", Limit: 10})
+			if err != nil {
+				return
+			}
+			for _, j := range jobs {
+				if j.JobType == "refresh_brief" {
+					briefPendingDuringLinks++
+				}
+			}
+		},
 	}
 	w := enrich.New(enrich.Config{
 		Store:        st,
@@ -2031,6 +2046,22 @@ func TestDistillChatLinksToProjectPeers(t *testing.T) {
 	})
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
 		t.Fatalf("ProcessOnce distill_chat = worked:%v err:%v", worked, err)
+	}
+	if briefPendingDuringLinks != 0 {
+		t.Fatalf("refresh_brief was enqueued before linkDocumentPeers finished (count=%d)", briefPendingDuringLinks)
+	}
+	allPending, err := st.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: "krakozhia", Status: "pending", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListEnrichmentJobs: %v", err)
+	}
+	var briefJobs []store.EnrichmentJob
+	for _, j := range allPending {
+		if j.JobType == "refresh_brief" {
+			briefJobs = append(briefJobs, j)
+		}
+	}
+	if len(briefJobs) != 1 || briefJobs[0].TargetID != "krakozhia" {
+		t.Fatalf("expected refresh_brief queued after linkDocumentPeers, got %+v", briefJobs)
 	}
 
 	links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/legacy-cache-spec")

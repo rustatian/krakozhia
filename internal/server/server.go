@@ -536,26 +536,26 @@ func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (sto
 	}
 	title := cmp.Or(strings.TrimSpace(req.Title), chunk.Title(req.Content), name)
 
-	var chunkInputs []store.ChunkInput
-	skipEmbed := false
-	if state, err := s.store.GetDocumentWriteState(ctx, project, name, req.Content); err == nil &&
-		state.Exists && state.ContentMatch && state.ChunkCount > 0 && state.MissingEmbeddings == 0 &&
-		(req.ExpectedRevision == nil || *req.ExpectedRevision == state.CurrentRevision) {
-		skipEmbed = true
+	sections := chunk.Split(req.Content, title)
+	chunkInputs := make([]store.ChunkInput, len(sections))
+	texts := make([]string, len(sections))
+	for i, sec := range sections {
+		chunkInputs[i] = store.ChunkInput{Section: sec}
+		texts[i] = sec.EmbedText()
 	}
-	if !skipEmbed {
-		sections := chunk.Split(req.Content, title)
-		chunkInputs = make([]store.ChunkInput, len(sections))
-		texts := make([]string, len(sections))
-		for i, sec := range sections {
-			chunkInputs[i] = store.ChunkInput{Section: sec}
-			texts[i] = sec.EmbedText()
+
+	skipEmbed := false
+	if state, err := s.store.GetDocumentWriteState(ctx, project, name, req.Content); err == nil {
+		if req.ExpectedRevision != nil && *req.ExpectedRevision != state.CurrentRevision {
+			skipEmbed = true
+		} else if state.Exists && state.ContentMatch && state.ChunkCount > 0 && state.MissingEmbeddings == 0 {
+			skipEmbed = true
 		}
-		if s.inf != nil && len(texts) > 0 {
-			if vecs, err := s.inf.EmbedDocuments(ctx, texts); err == nil && len(vecs) == len(sections) {
-				for i, vec := range vecs {
-					chunkInputs[i].Embedding = vec
-				}
+	}
+	if !skipEmbed && s.inf != nil && len(texts) > 0 {
+		if vecs, err := s.inf.EmbedDocuments(ctx, texts); err == nil && len(vecs) == len(sections) {
+			for i, vec := range vecs {
+				chunkInputs[i].Embedding = vec
 			}
 		}
 	}
@@ -599,8 +599,12 @@ func (s *Server) getDocument(ctx context.Context, id string, revision int) (GetD
 			return GetDocumentResponse{}, err
 		}
 		if doc.Revision == doc.CurrentRevision {
-			if ch, err := s.store.GetChunk(ctx, fmt.Sprintf("%s#%d", doc.ID, secIdx)); err == nil {
+			ch, err := s.store.GetChunkForRevision(ctx, fmt.Sprintf("%s#%d", doc.ID, secIdx), doc.Revision)
+			if err == nil {
 				return GetDocumentResponse{Kind: "chunk", Chunk: &ch}, nil
+			}
+			if !errors.Is(err, store.ErrNotFound) {
+				return GetDocumentResponse{}, err
 			}
 		}
 		sections := chunk.Split(doc.ContentMD, doc.Title)

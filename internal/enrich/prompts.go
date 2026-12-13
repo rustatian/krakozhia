@@ -156,7 +156,7 @@ func buildLearningVerifyPrompt(cand ExtractedLearning, project string, neighbors
 	return b.String()
 }
 
-func buildDocMetaPrompt(doc store.Document, peers []store.Document) string {
+func buildDocMetaPrompt(doc *store.Document, peers []store.Document) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Target document ID: %s\nTitle: %s\nType: %s\n\nExisting documents in project %s:\n",
 		doc.ID, doc.Title, doc.DocType, doc.Project)
@@ -232,10 +232,7 @@ func buildBriefPrompt(
 		b.WriteString("- (none)\n")
 	}
 	for _, n := range notes {
-		text := n.Summary
-		if text == "" {
-			text = n.Description
-		}
+		text := cmp.Or(n.Summary, n.Description)
 		fmt.Fprintf(&b, "- [%s] %s (%s): %s - %s\n",
 			n.UpdatedAt.UTC().Format(time.DateOnly), n.ID, n.NoteType, n.Name, text)
 	}
@@ -260,10 +257,7 @@ func writeBriefDocsSection(b *strings.Builder, heading string, docs []store.Docu
 		return
 	}
 	for _, d := range docs {
-		text := d.Summary
-		if text == "" {
-			text = d.Title
-		}
+		text := cmp.Or(d.Summary, d.Title)
 		sup := ""
 		if newerID, ok := superseded[d.ID]; ok {
 			sup = fmt.Sprintf(" [superseded by %s]", newerID)
