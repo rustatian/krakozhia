@@ -114,6 +114,11 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 			roots: []string{mkFiles(t, "Makefile"), mkFiles(t, "GNUmakefile")},
 			want:  []string{"shell"},
 		},
+		{
+			name:  "cmakelists detects c",
+			roots: []string{mkFiles(t, "CMakeLists.txt")},
+			want:  []string{"c"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -822,6 +827,77 @@ func mustJSONQuote(t *testing.T, s string) string {
 		t.Fatalf("marshal string: %v", err)
 	}
 	return string(b)
+}
+
+func TestLearningsHookDeterministicIDOrder(t *testing.T) {
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, ".config", "krakozhia")
+	cfgPath := filepath.Join(cfgDir, "config.json")
+	setTestHomeDir(t, home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+	t.Chdir(t.TempDir())
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/learnings":
+			raw, _ := json.Marshal(map[string]any{
+				"learnings": []store.Learning{
+					{ID: "z-go-rule", Languages: []string{"go"}, Category: "engineering", Title: "Z Go", Content: "Z go rule.", Status: "active"},
+					{ID: "a-go-rule", Languages: []string{"go"}, Category: "engineering", Title: "A Go", Content: "A go rule.", Status: "active"},
+					{ID: "z-proj-rule", Project: "krakozhia", Category: "workflow", Title: "Z Proj", Content: "Z proj rule.", Status: "active"},
+					{ID: "a-proj-rule", Project: "krakozhia", Category: "workflow", Title: "A Proj", Content: "A proj rule.", Status: "active"},
+					{ID: "z-gen-rule", Category: "style", Title: "Z Gen", Content: "Z gen rule.", Status: "active"},
+					{ID: "a-gen-rule", Category: "style", Title: "A Gen", Content: "A gen rule.", Status: "active"},
+				},
+			})
+			_, _ = w.Write(raw)
+		case "/api/v1/resources":
+			raw, _ := json.Marshal(map[string]any{
+				"resources": []store.Resource{
+					{ID: "z-res", Title: "Z Res", URL: "https://example.com/z", WhenToRead: "When Z"},
+					{ID: "a-res", Title: "A Res", URL: "https://example.com/a", WhenToRead: "When A"},
+				},
+			})
+			_, _ = w.Write(raw)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatalf("mkdir config: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, []byte(`{"url":"`+ts.URL+`","token":"tok"}`), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	repo := filepath.Join(home, "projects", "krakozhia")
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "go.mod"), []byte("module example\n"), 0o600); err != nil {
+		t.Fatalf("write go.mod: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"learnings", "hook", "--format", "text", "--dir", repo}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("learnings hook: %v", err)
+	}
+	got := out.String()
+	for _, pair := range [][2]string{
+		{"a-go-rule", "z-go-rule"},
+		{"a-proj-rule", "z-proj-rule"},
+		{"a-gen-rule", "z-gen-rule"},
+		{"a-res", "z-res"},
+	} {
+		iA := strings.Index(got, pair[0])
+		iZ := strings.Index(got, pair[1])
+		if iA < 0 || iZ < 0 || iA > iZ {
+			t.Fatalf("expected %s before %s for prompt-cache stability:\n%s", pair[0], pair[1], got)
+		}
+	}
 }
 
 func TestLearningsHookTracksChatID(t *testing.T) {
