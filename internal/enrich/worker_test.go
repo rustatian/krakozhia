@@ -131,6 +131,7 @@ type mockInference struct {
 	docMetaReply     string
 	docLinksReply    string
 	docMetaMaxTokens int
+	briefPrompts     []string
 	onDocMetaChat    func()
 	embedFn          func(text string) []float32
 }
@@ -189,6 +190,7 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int)
 		return "<think>reasoning about chunk</think>\nThis section covers storage details in Vector Design.", nil
 	}
 	if strings.Contains(sys, "project brief") {
+		m.briefPrompts = append(m.briefPrompts, user)
 		if strings.Contains(user, "Project Roadmap") || strings.Contains(user, "Organization Direction Map") {
 			return "# core\n\nUses Rust ZTS runtime. Planned roadmap includes message brokers and streams (rapira-rs/rapira#37).", nil
 		}
@@ -2041,5 +2043,126 @@ func TestDistillChatLinksToProjectPeers(t *testing.T) {
 	chatChunks, err := st.ListChunks(ctx, links[0].SourceID)
 	if err != nil || len(chatChunks) == 0 || chatChunks[0].ContextPrefix != "" {
 		t.Fatalf("distilled chat should not generate per-chunk context prefixes: %+v, err=%v", chatChunks, err)
+	}
+}
+
+func TestRefreshBriefStratificationHashAndDeletionCleanup(t *testing.T) {
+	st := openEnrichTestStore(t)
+	ctx := t.Context()
+
+	// 1. Stratification: old foundational spec survives 25 newer chats in brief prompt.
+	oldTime := time.Now().UTC().Add(-200 * 24 * time.Hour)
+	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "strat-proj",
+		Name:             "core-arch-spec",
+		DocType:          "spec",
+		Title:            "Core Architecture Spec",
+		Summary:          "Foundational PostgreSQL storage architecture.",
+		Content:          "# Core Architecture Spec\n\nFoundational architecture.\n",
+		UpdatedAt:        new(oldTime),
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+		Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Core", Content: "Foundational."}}},
+	}); err != nil {
+		t.Fatalf("SaveDocument core-arch-spec: %v", err)
+	}
+	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "strat-proj",
+		Name:             "new-arch-spec",
+		DocType:          "spec",
+		Title:            "Updated Architecture Spec",
+		Summary:          "Replaces older architecture.",
+		Content:          "# Updated Architecture Spec\n\nNew architecture.\n",
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+		Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Updated", Content: "New."}}},
+	}); err != nil {
+		t.Fatalf("SaveDocument new-arch-spec: %v", err)
+	}
+	for i := range 25 {
+		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+			Project:          "strat-proj",
+			Name:             fmt.Sprintf("chat-%02d", i+1),
+			DocType:          "chat",
+			Title:            fmt.Sprintf("Recent Chat %02d", i+1),
+			Summary:          "Recent chat outcome.",
+			Content:          "# Recent Chat\n\nOutcome.\n",
+			SkipEnrichDoc:    true,
+			SkipRefreshBrief: true,
+			Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Chat", Content: "Outcome."}}},
+		}); err != nil {
+			t.Fatalf("SaveDocument chat-%02d: %v", i+1, err)
+		}
+	}
+
+	if err := st.EnqueueJob(ctx, "refresh_brief", "project", "strat-proj"); err != nil {
+		t.Fatalf("EnqueueJob refresh_brief 1: %v", err)
+	}
+	inf := &mockInference{}
+	w := enrich.New(enrich.Config{
+		Store:        st,
+		Inference:    inf,
+		PollInterval: 10 * time.Millisecond,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
+		t.Fatalf("ProcessOnce brief 1 = worked:%v err:%v", worked, err)
+	}
+	if len(inf.briefPrompts) != 1 || !strings.Contains(inf.briefPrompts[0], "strat-proj/core-arch-spec") {
+		t.Fatalf("stratified brief prompt dropped old foundational spec:\n%v", inf.briefPrompts)
+	}
+
+	// 2. Adding a supersedes link invalidates source_hash and forces brief regeneration.
+	if err := st.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "doc",
+		SourceID:   "strat-proj/new-arch-spec",
+		TargetKind: "doc",
+		TargetID:   "strat-proj/core-arch-spec",
+		Relation:   "supersedes",
+	}); err != nil {
+		t.Fatalf("AddRecordLink supersedes: %v", err)
+	}
+	if err := st.EnqueueJob(ctx, "refresh_brief", "project", "strat-proj"); err != nil {
+		t.Fatalf("EnqueueJob refresh_brief 2: %v", err)
+	}
+	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
+		t.Fatalf("ProcessOnce brief 2 = worked:%v err:%v", worked, err)
+	}
+	if len(inf.briefPrompts) != 2 || !strings.Contains(inf.briefPrompts[1], "[superseded by strat-proj/new-arch-spec]") {
+		t.Fatalf("supersession link did not invalidate brief source_hash (calls=%d)", len(inf.briefPrompts))
+	}
+
+	// 3. Deleting the only note queues refresh_brief and clears the stale brief when inputs become empty.
+	if err := st.UpsertNote(ctx, store.UpsertNoteInput{
+		ID:          "ephemeral/only-note",
+		Project:     "ephemeral",
+		NoteType:    "reference",
+		Name:        "Only Note",
+		Description: "Single fact",
+		Content:     "Temporary fact.",
+	}); err != nil {
+		t.Fatalf("UpsertNote ephemeral: %v", err)
+	}
+	for range 5 {
+		worked, err := w.ProcessOnce(ctx)
+		if err != nil {
+			t.Fatalf("drain ephemeral jobs: %v", err)
+		}
+		if !worked {
+			break
+		}
+	}
+	if _, err := st.GetProjectBrief(ctx, "ephemeral"); err != nil {
+		t.Fatalf("expected brief for ephemeral project before delete, got %v", err)
+	}
+	if err := st.DeleteNotes(ctx, []string{"ephemeral/only-note"}); err != nil {
+		t.Fatalf("DeleteNotes ephemeral: %v", err)
+	}
+	worked, err := w.ProcessOnce(ctx)
+	if err != nil || !worked {
+		t.Fatalf("expected DeleteNotes to enqueue refresh_brief for ephemeral, got worked=%v err=%v", worked, err)
+	}
+	if _, err := st.GetProjectBrief(ctx, "ephemeral"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected stale brief deleted when all inputs disappear, got err=%v", err)
 	}
 }

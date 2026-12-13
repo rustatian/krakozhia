@@ -561,13 +561,53 @@ func (s *Store) ListDocuments(ctx context.Context, project, docType string, limi
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.pool.Query(ctx, `
+	return s.queryDocuments(ctx, `
 		SELECT id, project, name, doc_type, title, summary, tags, current_revision, current_revision, '', source_agent, created_at, updated_at
 		FROM documents
 		WHERE ($1 = '' OR project = $1)
 		  AND ($2 = '' OR doc_type = $2)
 		ORDER BY updated_at DESC, id ASC
 		LIMIT $3`, resolved, docType, limit)
+}
+
+// ListBriefDocuments returns stratified project documents for brief synthesis:
+// foundational records (spec, decision, guide, plan) separately from recent chats and reports.
+func (s *Store) ListBriefDocuments(ctx context.Context, project string, foundationalLimit, activityLimit int) (foundational, activity []Document, err error) {
+	if foundationalLimit <= 0 {
+		foundationalLimit = 12
+	}
+	if activityLimit <= 0 {
+		activityLimit = 12
+	}
+	resolved, err := resolveProjectName(ctx, s.pool, project)
+	if err != nil {
+		return nil, nil, err
+	}
+	foundational, err = s.queryDocuments(ctx, `
+		SELECT id, project, name, doc_type, title, summary, tags, current_revision, current_revision, '', source_agent, created_at, updated_at
+		FROM documents
+		WHERE project = $1
+		  AND doc_type IN ('spec', 'decision', 'guide', 'plan')
+		ORDER BY updated_at DESC, id ASC
+		LIMIT $2`, resolved, foundationalLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	activity, err = s.queryDocuments(ctx, `
+		SELECT id, project, name, doc_type, title, summary, tags, current_revision, current_revision, '', source_agent, created_at, updated_at
+		FROM documents
+		WHERE project = $1
+		  AND doc_type NOT IN ('roadmap', 'spec', 'decision', 'guide', 'plan')
+		ORDER BY updated_at DESC, id ASC
+		LIMIT $2`, resolved, activityLimit)
+	if err != nil {
+		return nil, nil, err
+	}
+	return foundational, activity, nil
+}
+
+func (s *Store) queryDocuments(ctx context.Context, query string, args ...any) ([]Document, error) {
+	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -586,7 +626,8 @@ func (s *Store) ListDocuments(ctx context.Context, project, docType string, limi
 	return out, rows.Err()
 }
 
-// DeleteDocument removes a document, its revisions and chunks, matching record_links, and pending jobs.
+// DeleteDocument removes a document, its revisions and chunks, matching record_links, and pending jobs,
+// and queues a project brief refresh for the affected project.
 func (s *Store) DeleteDocument(ctx context.Context, id string) error {
 	trimmed := strings.TrimSpace(id)
 	tx, err := s.pool.Begin(ctx)
@@ -599,12 +640,13 @@ func (s *Store) DeleteDocument(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `DELETE FROM documents WHERE id = $1`, targetID)
+	var deletedProject string
+	err = tx.QueryRow(ctx, `DELETE FROM documents WHERE id = $1 RETURNING project`, targetID).Scan(&deletedProject)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotFound
+	}
 	if err != nil {
 		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
 	}
 	if err := deleteRecordLinksTx(ctx, tx, "doc", targetID); err != nil {
 		return err
@@ -613,6 +655,11 @@ func (s *Store) DeleteDocument(ctx context.Context, id string) error {
 		DELETE FROM enrichment_jobs
 		WHERE target_kind = 'doc' AND target_id = $1 AND status = 'pending'`, targetID); err != nil {
 		return err
+	}
+	if deletedProject != "" {
+		if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", deletedProject, deletedProject); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }
@@ -704,7 +751,8 @@ func (s *Store) ListNoteHashes(ctx context.Context) (map[string]string, error) {
 	return hashes, rows.Err()
 }
 
-// DeleteNotes deletes notes by ID and cleans up matching record_links and pending jobs.
+// DeleteNotes deletes notes by ID, cleans up matching record_links and pending jobs,
+// and queues project brief refreshes for affected projects.
 func (s *Store) DeleteNotes(ctx context.Context, ids []string) error {
 	if len(ids) == 0 {
 		return nil
@@ -715,9 +763,27 @@ func (s *Store) DeleteNotes(ctx context.Context, ids []string) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if _, err := tx.Exec(ctx, `DELETE FROM notes WHERE id = ANY($1)`, ids); err != nil {
+	rows, err := tx.Query(ctx, `DELETE FROM notes WHERE id = ANY($1) RETURNING project`, ids)
+	if err != nil {
 		return err
 	}
+	affectedProjects := map[string]bool{}
+	for rows.Next() {
+		var proj string
+		if err := rows.Scan(&proj); err != nil {
+			rows.Close()
+			return err
+		}
+		if proj != "" {
+			affectedProjects[proj] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+
 	if err := deleteRecordLinksTx(ctx, tx, "note", ids...); err != nil {
 		return err
 	}
@@ -725,6 +791,11 @@ func (s *Store) DeleteNotes(ctx context.Context, ids []string) error {
 		DELETE FROM enrichment_jobs
 		WHERE target_kind = 'note' AND target_id = ANY($1) AND status = 'pending'`, ids); err != nil {
 		return err
+	}
+	for proj := range affectedProjects {
+		if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", proj, proj); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }
@@ -916,6 +987,16 @@ func (s *Store) GetProjectBrief(ctx context.Context, project string) (ProjectBri
 		return ProjectBrief{}, ErrNotFound
 	}
 	return b, err
+}
+
+// DeleteProjectBrief removes a project's stored brief when all inputs disappear.
+func (s *Store) DeleteProjectBrief(ctx context.Context, project string) error {
+	resolved, err := resolveProjectName(ctx, s.pool, project)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `DELETE FROM project_briefs WHERE project = $1`, resolved)
+	return err
 }
 
 // UpsertProjectBrief stores or replaces a project brief.

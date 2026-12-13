@@ -105,6 +105,7 @@ Synthesize the project architecture, planned GitHub roadmap and extension points
 Rules:
 - Include ONLY facts, tickets, and plans explicitly present in the provided input. Never invent technologies, future plans, dates, word counts, or footers.
 - Every input item is prefixed with its [YYYY-MM-DD] date (newest first). When a newer record contradicts an older record on the same topic, treat the newer record as the current truth and drop the superseded decision. Ignore records marked [superseded by ...].
+- Cite supporting document revisions inline as [doc_id@revN] for architecture and decision statements when listed in the input.
 - Include a Benchmarks section ONLY when benchmark entries are provided (preserve exact numbers and units); otherwise omit it completely without writing "None" or "Not Applicable".
 - Keep the brief concise, factual, and under 750 words. Output Markdown only.`
 )
@@ -192,7 +193,8 @@ func buildNoteMetaPrompt(n store.Note) string {
 func buildBriefPrompt(
 	project string,
 	now time.Time,
-	docs []store.Document,
+	foundationalDocs []store.Document,
+	activityDocs []store.Document,
 	superseded map[string]string,
 	notes []store.Note,
 	benches []store.Benchmark,
@@ -222,25 +224,9 @@ func buildBriefPrompt(
 		b.WriteString("\n")
 	}
 
-	b.WriteString("\n## Documents and Recent Chats (newest first)\n")
-	if len(docs) == 0 {
-		b.WriteString("- (none)\n")
-	}
-	for _, d := range docs {
-		if d.DocType == "roadmap" {
-			continue
-		}
-		text := d.Summary
-		if text == "" {
-			text = d.Title
-		}
-		sup := ""
-		if newerID, ok := superseded[d.ID]; ok {
-			sup = fmt.Sprintf(" [superseded by %s]", newerID)
-		}
-		fmt.Fprintf(&b, "- [%s] %s (%s, rev %d)%s: %s - %s\n",
-			d.UpdatedAt.UTC().Format(time.DateOnly), d.ID, d.DocType, d.CurrentRevision, sup, d.Title, text)
-	}
+	writeBriefDocsSection(&b, "Architecture, Specs, Decisions, and Guides (newest first)", foundationalDocs, superseded)
+	writeBriefDocsSection(&b, "Recent Chats and Reports (newest first)", activityDocs, superseded)
+
 	b.WriteString("\n## Memory Notes (newest first)\n")
 	if len(notes) == 0 {
 		b.WriteString("- (none)\n")
@@ -265,6 +251,26 @@ func buildBriefPrompt(
 		}
 	}
 	return b.String()
+}
+
+func writeBriefDocsSection(b *strings.Builder, heading string, docs []store.Document, superseded map[string]string) {
+	fmt.Fprintf(b, "\n## %s\n", heading)
+	if len(docs) == 0 {
+		b.WriteString("- (none)\n")
+		return
+	}
+	for _, d := range docs {
+		text := d.Summary
+		if text == "" {
+			text = d.Title
+		}
+		sup := ""
+		if newerID, ok := superseded[d.ID]; ok {
+			sup = fmt.Sprintf(" [superseded by %s]", newerID)
+		}
+		fmt.Fprintf(b, "- [%s] %s (%s, rev %d)%s: %s - %s\n",
+			d.UpdatedAt.UTC().Format(time.DateOnly), d.ID, d.DocType, d.CurrentRevision, sup, d.Title, text)
+	}
 }
 
 func buildGitHubItemEmbedText(it store.GitHubItem) string {

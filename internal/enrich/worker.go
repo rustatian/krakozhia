@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -632,7 +633,7 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 	if resolved != "" {
 		project = resolved
 	}
-	docs, err := w.store.ListDocuments(ctx, project, "", 25)
+	foundationalDocs, activityDocs, err := w.store.ListBriefDocuments(ctx, project, 12, 12)
 	if err != nil {
 		return err
 	}
@@ -662,12 +663,15 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 	if err != nil {
 		return err
 	}
-	if len(docs) == 0 && len(notes) == 0 && len(benches) == 0 && projectRoadmap == nil && len(orgRoadmaps) == 0 {
-		return nil
+	if len(foundationalDocs) == 0 && len(activityDocs) == 0 && len(notes) == 0 && len(benches) == 0 && projectRoadmap == nil && len(orgRoadmaps) == 0 {
+		return w.store.DeleteProjectBrief(ctx, project)
 	}
 
-	docIDs := make([]string, 0, len(docs))
-	for _, d := range docs {
+	docIDs := make([]string, 0, len(foundationalDocs)+len(activityDocs))
+	for _, d := range foundationalDocs {
+		docIDs = append(docIDs, d.ID)
+	}
+	for _, d := range activityDocs {
 		docIDs = append(docIDs, d.ID)
 	}
 	superseded, err := w.store.ListSupersededDocs(ctx, docIDs)
@@ -675,7 +679,7 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 		return err
 	}
 
-	sourceHash := hashBriefInputs(docs, notes, benches, projectRoadmap, orgRoadmaps)
+	sourceHash := hashBriefInputs(foundationalDocs, activityDocs, superseded, notes, benches, repos, projectRoadmap, orgRoadmaps)
 	existing, err := w.store.GetProjectBrief(ctx, project)
 	if err == nil && existing.SourceHash == sourceHash {
 		return nil
@@ -684,7 +688,7 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 		return err
 	}
 
-	briefMD, err := w.inf.Chat(ctx, briefSystemPrompt, buildBriefPrompt(project, time.Now().UTC(), docs, superseded, notes, benches, repos, projectRoadmap, orgRoadmaps), 1280)
+	briefMD, err := w.inf.Chat(ctx, briefSystemPrompt, buildBriefPrompt(project, time.Now().UTC(), foundationalDocs, activityDocs, superseded, notes, benches, repos, projectRoadmap, orgRoadmaps), 1280)
 	if err != nil {
 		return err
 	}
@@ -990,21 +994,33 @@ func normalizeTags(tags []string) []string {
 }
 
 func hashBriefInputs(
-	docs []store.Document,
+	foundationalDocs []store.Document,
+	activityDocs []store.Document,
+	superseded map[string]string,
 	notes []store.Note,
 	benches []store.Benchmark,
+	repos []store.GitHubRepo,
 	projectRoadmap *store.Document,
 	orgRoadmaps []store.Document,
 ) string {
 	h := sha256.New()
+	for _, r := range repos {
+		_, _ = fmt.Fprintf(h, "r:%s:%s\n", r.FullName, strings.TrimSpace(r.Description))
+	}
 	if projectRoadmap != nil {
 		_, _ = fmt.Fprintf(h, "prm:%s:%d:%s\n", projectRoadmap.ID, projectRoadmap.CurrentRevision, projectRoadmap.Summary)
 	}
 	for _, orm := range orgRoadmaps {
 		_, _ = fmt.Fprintf(h, "orm:%s:%d:%s\n", orm.ID, orm.CurrentRevision, orm.Summary)
 	}
-	for _, d := range docs {
-		_, _ = fmt.Fprintf(h, "d:%s:%d:%s\n", d.ID, d.CurrentRevision, d.Summary)
+	for _, d := range foundationalDocs {
+		_, _ = fmt.Fprintf(h, "fd:%s:%d:%s\n", d.ID, d.CurrentRevision, d.Summary)
+	}
+	for _, d := range activityDocs {
+		_, _ = fmt.Fprintf(h, "ad:%s:%d:%s\n", d.ID, d.CurrentRevision, d.Summary)
+	}
+	for _, docID := range slices.Sorted(maps.Keys(superseded)) {
+		_, _ = fmt.Fprintf(h, "sup:%s:%s\n", docID, superseded[docID])
 	}
 	for _, n := range notes {
 		_, _ = fmt.Fprintf(h, "n:%s:%s:%s\n", n.ID, n.ContentHash, n.Summary)
