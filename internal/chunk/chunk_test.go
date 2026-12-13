@@ -128,6 +128,42 @@ func TestSplit(t *testing.T) {
 				{Index: 1, HeadingPath: "Big", Content: strings.Repeat("c", 500)},
 			},
 		},
+		{
+			name:          "fenced code block with blank lines stays intact across section split",
+			md:            "# Code\n\n" + p1 + "\n\n```go\n" + strings.Repeat("func one() {}\n", 30) + "\n" + strings.Repeat("func two() {}\n", 30) + "```\n",
+			fallbackTitle: "code",
+			want: []chunk.Section{
+				{Index: 0, HeadingPath: "Code", Content: p1},
+				{Index: 1, HeadingPath: "Code", Content: strings.Repeat("alpha ", 32) + "tailone\n\n```go\n" + strings.Repeat("func one() {}\n", 30) + "\n" + strings.Repeat("func two() {}\n", 30) + "```"},
+			},
+		},
+		{
+			name:          "prose following fenced code block does not inherit half-fence overlap",
+			md:            "# CodeFirst\n\n```go\n" + strings.Repeat("var x = 1\n", 120) + "```\n\n" + p2 + "\n",
+			fallbackTitle: "codefirst",
+			want: []chunk.Section{
+				{Index: 0, HeadingPath: "CodeFirst", Content: "```go\n" + strings.Repeat("var x = 1\n", 120) + "```"},
+				{Index: 1, HeadingPath: "CodeFirst", Content: p2},
+			},
+		},
+		{
+			name:          "oversized fenced code block splits on line boundaries with balanced fences",
+			md:            "# HugeCode\n\n```go\n" + strings.Repeat("fmt.Println(\"line\")\n", 110) + "```\n",
+			fallbackTitle: "hugecode",
+			want: []chunk.Section{
+				{Index: 0, HeadingPath: "HugeCode", Content: "```go\n" + strings.Repeat("fmt.Println(\"line\")\n", 99) + "```"},
+				{Index: 1, HeadingPath: "HugeCode", Content: "```go\n" + strings.Repeat("fmt.Println(\"line\")\n", 11) + "```"},
+			},
+		},
+		{
+			name:          "tilde fenced block with blank lines stays intact",
+			md:            "# SQL\n\n" + p1 + "\n\n~~~sql\n" + strings.Repeat("SELECT 1;\n", 40) + "\n" + strings.Repeat("SELECT 2;\n", 40) + "~~~\n",
+			fallbackTitle: "sql",
+			want: []chunk.Section{
+				{Index: 0, HeadingPath: "SQL", Content: p1},
+				{Index: 1, HeadingPath: "SQL", Content: strings.Repeat("alpha ", 32) + "tailone\n\n~~~sql\n" + strings.Repeat("SELECT 1;\n", 40) + "\n" + strings.Repeat("SELECT 2;\n", 40) + "~~~"},
+			},
+		},
 	}
 
 	for _, tc := range cases {

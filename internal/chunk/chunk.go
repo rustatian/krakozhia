@@ -164,62 +164,204 @@ func joinPath(parts ...string) string {
 	return strings.Join(out, " > ")
 }
 
+type textBlock struct {
+	text      string
+	isFence   bool
+	openLine  string
+	closeLine string
+}
+
+func splitBlocks(text string) []textBlock {
+	var (
+		blocks   []textBlock
+		lines    []string
+		fence    fenceState
+		openLine string
+	)
+	flushProse := func() {
+		if len(lines) == 0 {
+			return
+		}
+		joined := strings.TrimSpace(strings.Join(lines, "\n"))
+		lines = lines[:0]
+		if joined != "" {
+			blocks = append(blocks, textBlock{text: joined})
+		}
+	}
+
+	for line := range strings.SplitSeq(text, "\n") {
+		if fence.inFence() {
+			lines = append(lines, line)
+			if fence.update(line) {
+				blocks = append(blocks, textBlock{
+					text:      strings.Join(lines, "\n"),
+					isFence:   true,
+					openLine:  openLine,
+					closeLine: strings.TrimSpace(line),
+				})
+				lines = lines[:0]
+				openLine = ""
+			}
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			flushProse()
+			continue
+		}
+		if fence.update(line) {
+			flushProse()
+			openLine = line
+			lines = append(lines, line)
+			continue
+		}
+		lines = append(lines, line)
+	}
+	if fence.inFence() && len(lines) > 0 {
+		blocks = append(blocks, textBlock{
+			text:      strings.Join(lines, "\n"),
+			isFence:   true,
+			openLine:  openLine,
+			closeLine: strings.Repeat(string(fence.char), fence.length),
+		})
+	} else {
+		flushProse()
+	}
+	return blocks
+}
+
 func splitByRunes(text string, limit, overlap int) []string {
 	if utf8.RuneCountInString(text) <= limit {
 		return []string{text}
 	}
-	var out []string
-	var cur strings.Builder
-	curRunes := 0
+	var (
+		out                []string
+		cur                strings.Builder
+		curRunes           int
+		curEndsWithFence   bool
+		lastEndedWithFence bool
+	)
 
 	flushCur := func() {
 		if curRunes == 0 {
 			return
 		}
 		out = append(out, cur.String())
+		lastEndedWithFence = curEndsWithFence
 		cur.Reset()
 		curRunes = 0
+		curEndsWithFence = false
 	}
 
-	for para := range strings.SplitSeq(text, "\n\n") {
-		para = strings.TrimSpace(para)
-		if para == "" {
-			continue
-		}
-		paraRunes := utf8.RuneCountInString(para)
-		if curRunes > 0 && curRunes+2+paraRunes <= limit {
+	for _, blk := range splitBlocks(text) {
+		blkRunes := utf8.RuneCountInString(blk.text)
+		if curRunes > 0 && curRunes+2+blkRunes <= limit {
 			cur.WriteString("\n\n")
-			cur.WriteString(para)
-			curRunes += 2 + paraRunes
+			cur.WriteString(blk.text)
+			curRunes += 2 + blkRunes
+			curEndsWithFence = blk.isFence
 			continue
 		}
 
 		flushCur()
 		var prefix string
-		if len(out) > 0 && overlap > 0 {
+		if len(out) > 0 && overlap > 0 && !lastEndedWithFence {
 			prefix = tailOverlap(out[len(out)-1], overlap)
 		}
 
-		if paraRunes <= limit {
+		if blkRunes <= limit {
 			if prefix != "" {
-				if pRunes := utf8.RuneCountInString(prefix); pRunes+2+paraRunes <= limit {
+				if pRunes := utf8.RuneCountInString(prefix); pRunes+2+blkRunes <= limit {
 					cur.WriteString(prefix)
 					cur.WriteString("\n\n")
 					curRunes = pRunes + 2
 				}
 			}
-			cur.WriteString(para)
-			curRunes += paraRunes
+			cur.WriteString(blk.text)
+			curRunes += blkRunes
+			curEndsWithFence = blk.isFence
 			continue
 		}
 
-		combined := para
+		if blk.isFence {
+			out = append(out, splitOversizedFence(blk, limit)...)
+			lastEndedWithFence = true
+			continue
+		}
+
+		combined := blk.text
 		if prefix != "" {
-			combined = prefix + "\n\n" + para
+			combined = prefix + "\n\n" + blk.text
 		}
 		out = append(out, splitOversizedParagraph(combined, limit, overlap)...)
+		lastEndedWithFence = false
 	}
 	flushCur()
+	return out
+}
+
+func splitOversizedFence(blk textBlock, limit int) []string {
+	lines := strings.Split(blk.text, "\n")
+	if len(lines) < 2 {
+		return splitOversizedParagraph(blk.text, limit, 0)
+	}
+	openLine := blk.openLine
+	closeLine := blk.closeLine
+	innerLines := lines[1:]
+	if len(innerLines) > 0 && strings.TrimSpace(innerLines[len(innerLines)-1]) == closeLine {
+		innerLines = innerLines[:len(innerLines)-1]
+	}
+
+	// Reserve space for openLine + "\n" + ... + "\n" + closeLine.
+	wrapperRunes := utf8.RuneCountInString(openLine) + 1 + 1 + utf8.RuneCountInString(closeLine)
+	innerLimit := limit - wrapperRunes
+	if innerLimit <= 0 {
+		return splitOversizedParagraph(blk.text, limit, 0)
+	}
+
+	var (
+		out       []string
+		cur       strings.Builder
+		curRunes  int
+		hasDetail bool
+	)
+	flush := func() {
+		if !hasDetail {
+			return
+		}
+		out = append(out, openLine+"\n"+cur.String()+"\n"+closeLine)
+		cur.Reset()
+		curRunes = 0
+		hasDetail = false
+	}
+
+	for _, line := range innerLines {
+		lineRunes := utf8.RuneCountInString(line)
+		if lineRunes > innerLimit {
+			flush()
+			for _, piece := range splitOversizedParagraph(line, innerLimit, 0) {
+				out = append(out, openLine+"\n"+piece+"\n"+closeLine)
+			}
+			continue
+		}
+		addRunes := lineRunes
+		if hasDetail {
+			addRunes++ // leading "\n"
+		}
+		if hasDetail && curRunes+addRunes > innerLimit {
+			flush()
+			addRunes = lineRunes
+		}
+		if hasDetail {
+			cur.WriteByte('\n')
+		}
+		cur.WriteString(line)
+		curRunes += addRunes
+		hasDetail = true
+	}
+	flush()
+	if len(out) == 0 {
+		return []string{blk.text}
+	}
 	return out
 }
 
