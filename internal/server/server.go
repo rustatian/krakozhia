@@ -609,7 +609,8 @@ func (s *Server) saveNote(ctx context.Context, req SaveNoteRequest) error {
 	}
 	var vec []float32
 	if s.inf != nil {
-		if emb, err := s.inf.EmbedDocument(ctx, req.Content); err == nil {
+		embedText := store.NoteEmbedText(req.Name, req.Description, "", nil, req.Content)
+		if emb, err := s.inf.EmbedDocument(ctx, embedText); err == nil {
 			vec = emb
 		}
 	}

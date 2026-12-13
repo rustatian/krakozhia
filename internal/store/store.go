@@ -1061,13 +1061,59 @@ func (s *Store) JobStats(ctx context.Context, project string) (map[string]int64,
 	return counts, rows.Err()
 }
 
-// UpdateDocumentEnrichment writes derived summary and tags onto documents.
+// NoteEmbedText builds structured embedding text for a memory note, stripping leading YAML frontmatter.
+func NoteEmbedText(name, description, summary string, tags []string, content string) string {
+	var header []string
+	if n := strings.TrimSpace(name); n != "" {
+		header = append(header, n)
+	}
+	desc := strings.TrimSpace(description)
+	if desc != "" {
+		header = append(header, desc)
+	}
+	if sum := strings.TrimSpace(summary); sum != "" && !strings.EqualFold(sum, desc) {
+		header = append(header, "Summary: "+sum)
+	}
+	if len(tags) > 0 {
+		header = append(header, "Tags: "+strings.Join(tags, ", "))
+	}
+	body := stripLeadingFrontmatter(content)
+	if len(header) == 0 {
+		return body
+	}
+	if body == "" {
+		return strings.Join(header, "\n")
+	}
+	return strings.Join(header, "\n") + "\n\n" + body
+}
+
+func stripLeadingFrontmatter(content string) string {
+	normalized := strings.ReplaceAll(content, "\r\n", "\n")
+	firstLine, rest, ok := strings.Cut(normalized, "\n")
+	if !ok || strings.TrimSpace(firstLine) != "---" {
+		return strings.TrimSpace(content)
+	}
+	offset := 0
+	for line := range strings.SplitSeq(rest, "\n") {
+		nextOffset := offset + len(line)
+		if nextOffset < len(rest) && rest[nextOffset] == '\n' {
+			nextOffset++
+		}
+		if strings.TrimSpace(line) == "---" {
+			return strings.TrimSpace(rest[nextOffset:])
+		}
+		offset = nextOffset
+	}
+	return strings.TrimSpace(content)
+}
+
+// UpdateDocumentEnrichment writes derived summary and tags onto documents without altering source updated_at.
 func (s *Store) UpdateDocumentEnrichment(ctx context.Context, docID, summary string, tags []string) error {
 	if tags == nil {
 		tags = []string{}
 	}
 	_, err := s.pool.Exec(ctx, `
-		UPDATE documents SET summary = $2, tags = $3, updated_at = NOW() WHERE id = $1`, docID, summary, tags)
+		UPDATE documents SET summary = $2, tags = $3 WHERE id = $1`, docID, summary, tags)
 	return err
 }
 
@@ -1079,13 +1125,13 @@ func (s *Store) UpdateChunkEnrichment(ctx context.Context, chunkID, prefix strin
 	return err
 }
 
-// UpdateNoteEnrichment writes derived summary and tags onto a memory note.
+// UpdateNoteEnrichment writes derived summary and tags onto a memory note without altering source updated_at.
 func (s *Store) UpdateNoteEnrichment(ctx context.Context, noteID, summary string, tags []string) error {
 	if tags == nil {
 		tags = []string{}
 	}
 	_, err := s.pool.Exec(ctx, `
-		UPDATE notes SET summary = $2, tags = $3, updated_at = NOW() WHERE id = $1`, noteID, summary, tags)
+		UPDATE notes SET summary = $2, tags = $3 WHERE id = $1`, noteID, summary, tags)
 	return err
 }
 
@@ -1146,10 +1192,10 @@ func (s *Store) ListNotes(ctx context.Context, project, noteType string, limit i
 	return out, rows.Err()
 }
 
-// UpdateNoteEmbedding writes an embedding vector onto an existing memory note.
+// UpdateNoteEmbedding writes an embedding vector onto an existing memory note without altering source updated_at.
 func (s *Store) UpdateNoteEmbedding(ctx context.Context, noteID string, emb []float32) error {
 	_, err := s.pool.Exec(ctx, `
-		UPDATE notes SET embedding = $2, updated_at = NOW() WHERE id = $1`, noteID, optionalVector(emb))
+		UPDATE notes SET embedding = $2 WHERE id = $1`, noteID, optionalVector(emb))
 	return err
 }
 

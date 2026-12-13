@@ -1507,3 +1507,108 @@ func TestMigrateNonSuperuserRole(t *testing.T) {
 		t.Fatalf("Migrate as non-superuser failed: %v", err)
 	}
 }
+
+func TestNoteEmbedText(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		noteName    string
+		description string
+		summary     string
+		tags        []string
+		content     string
+		want        string
+	}{
+		{
+			name:        "strips yaml frontmatter and prepends structured metadata",
+			noteName:    "GPU Passthrough",
+			description: "RX 9070 XT reset procedure",
+			summary:     "Use vfio-rx9070xt.sh on wodka-3.",
+			tags:        []string{"gpu", "vfio"},
+			content:     "---\nname: GPU Passthrough\ntype: reference\n---\n\nRun vfio-rx9070xt.sh before starting VM.",
+			want:        "GPU Passthrough\nRX 9070 XT reset procedure\nSummary: Use vfio-rx9070xt.sh on wodka-3.\nTags: gpu, vfio\n\nRun vfio-rx9070xt.sh before starting VM.",
+		},
+		{
+			name:        "keeps body without frontmatter and omits empty metadata",
+			noteName:    "Deploy Note",
+			description: "ArgoCD rollout",
+			content:     "Bump deployment manifest in infrastructure repo.",
+			want:        "Deploy Note\nArgoCD rollout\n\nBump deployment manifest in infrastructure repo.",
+		},
+		{
+			name:        "handles crlf frontmatter and deduplicates identical summary",
+			noteName:    "WinVM",
+			description: "SSH Windows test host",
+			summary:     "SSH Windows test host",
+			content:     "---\r\nname: WinVM\r\n---\r\nHost winvm runs Windows 11.",
+			want:        "WinVM\nSSH Windows test host\n\nHost winvm runs Windows 11.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := store.NoteEmbedText(tc.noteName, tc.description, tc.summary, tc.tags, tc.content); got != tc.want {
+				t.Fatalf("NoteEmbedText() =\n%q\nwant:\n%q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEnrichmentPreservesSourceUpdatedAt(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	oldTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	vec := unitVec(1024, 12, 1.0)
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:   "krakozhia",
+		Name:      "aged-doc",
+		DocType:   "spec",
+		Title:     "Aged Doc",
+		Content:   "# Aged Doc\n\nHistorical spec.\n",
+		UpdatedAt: new(oldTime),
+		Chunks: []store.ChunkInput{
+			{Section: chunk.Section{Index: 0, HeadingPath: "Aged Doc", Content: "Historical spec."}},
+		},
+	}); err != nil {
+		t.Fatalf("SaveDocument aged-doc: %v", err)
+	}
+	if err := s.UpsertNote(ctx, store.UpsertNoteInput{
+		ID:          "krakozhia/aged-note",
+		Project:     "krakozhia",
+		NoteType:    "reference",
+		Name:        "Aged Note",
+		Description: "Historical fact",
+		Content:     "Recorded six months ago.",
+		UpdatedAt:   new(oldTime),
+	}); err != nil {
+		t.Fatalf("UpsertNote aged-note: %v", err)
+	}
+
+	if err := s.UpdateDocumentEnrichment(ctx, "krakozhia/aged-doc", "Derived summary.", []string{"history"}); err != nil {
+		t.Fatalf("UpdateDocumentEnrichment: %v", err)
+	}
+	if err := s.UpdateNoteEnrichment(ctx, "krakozhia/aged-note", "Derived note summary.", []string{"history"}); err != nil {
+		t.Fatalf("UpdateNoteEnrichment: %v", err)
+	}
+	if err := s.UpdateNoteEmbedding(ctx, "krakozhia/aged-note", vec); err != nil {
+		t.Fatalf("UpdateNoteEmbedding: %v", err)
+	}
+
+	doc, err := s.GetDocument(ctx, "krakozhia/aged-doc", 0)
+	if err != nil {
+		t.Fatalf("GetDocument aged-doc: %v", err)
+	}
+	if !doc.UpdatedAt.Equal(oldTime) {
+		t.Fatalf("doc.UpdatedAt = %v after enrichment, want preserved %v", doc.UpdatedAt, oldTime)
+	}
+	n, err := s.GetNote(ctx, "krakozhia/aged-note")
+	if err != nil {
+		t.Fatalf("GetNote aged-note: %v", err)
+	}
+	if !n.UpdatedAt.Equal(oldTime) {
+		t.Fatalf("note.UpdatedAt = %v after enrichment, want preserved %v", n.UpdatedAt, oldTime)
+	}
+}

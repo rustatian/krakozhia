@@ -264,7 +264,8 @@ func (w *Worker) enrichNote(ctx context.Context, noteID string) error {
 	if err := w.store.UpdateNoteEnrichment(ctx, n.ID, meta.Summary, meta.Tags); err != nil {
 		return err
 	}
-	vec, err := w.inf.EmbedDocument(ctx, n.Content)
+	embedText := store.NoteEmbedText(n.Name, n.Description, meta.Summary, meta.Tags, n.Content)
+	vec, err := w.inf.EmbedDocument(ctx, embedText)
 	if err != nil {
 		return err
 	}
