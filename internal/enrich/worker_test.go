@@ -129,6 +129,7 @@ type mockInference struct {
 	verifyChatCalls  int
 	docMetaPrompt    string
 	docMetaReply     string
+	docLinksReply    string
 	docMetaMaxTokens int
 	onDocMetaChat    func()
 	embedFn          func(text string) []float32
@@ -201,6 +202,12 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int)
 	}
 	if strings.Contains(sys, "conversation") {
 		return "Title: Chat History Design\nSummary: Decided to distill transcripts asynchronously on RX 9070 XT.\nTags: chat, gpu, postgres\n\n---\n## Context and Goal\nStore cross-model chat history.\n\n## Decisions Made\nDistill transcripts into versioned chat documents.\n\n## Changes and Outcomes\nAdded chat_sessions table.\n\n## Open Questions\nNone.", nil
+	}
+	if strings.Contains(sys, "graph links between a knowledge document") {
+		if m.docLinksReply != "" {
+			return m.docLinksReply, nil
+		}
+		return `{"possible_supersedes":[],"related_docs":[]}`, nil
 	}
 	if strings.Contains(user, "Existing documents") {
 		m.docMetaPrompt = user
@@ -1971,5 +1978,68 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 	}
 	if links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/peer-a"); err != nil || len(links) != 0 {
 		t.Fatalf("stale rev 1 wrote record_link after rev 2 landed: %+v", links)
+	}
+}
+
+func TestDistillChatLinksToProjectPeers(t *testing.T) {
+	st := openEnrichTestStore(t)
+	ctx := t.Context()
+
+	vec := make([]float32, 1024)
+	vec[0] = 1.0
+	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "krakozhia",
+		Name:             "legacy-cache-spec",
+		DocType:          "spec",
+		Title:            "Legacy Cache Spec",
+		Summary:          "Original in-memory cache design.",
+		Content:          "# Legacy Cache Spec\n\nOriginal in-memory cache design.\n",
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+		Chunks: []store.ChunkInput{
+			{Section: chunk.Section{Index: 0, HeadingPath: "Legacy Cache Spec", Content: "Original in-memory cache design."}, Embedding: vec},
+		},
+	}); err != nil {
+		t.Fatalf("SaveDocument legacy-cache-spec: %v", err)
+	}
+
+	chatTime := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	if _, err := st.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "antigravity",
+		ExternalID:  "chat-link-test",
+		Project:     "krakozhia",
+		Title:       "Cache Replacement Discussion",
+		RawExcerpt:  "User: Replace the legacy cache with PostgreSQL.\nAssistant: Migrated cache state to PostgreSQL.",
+		UpdatedAt:   &chatTime,
+	}); err != nil {
+		t.Fatalf("UpsertChatSession: %v", err)
+	}
+	if err := st.Exec(ctx, `DELETE FROM enrichment_jobs WHERE job_type <> 'distill_chat'`); err != nil {
+		t.Fatalf("prune jobs: %v", err)
+	}
+
+	inf := &mockInference{
+		docLinksReply: `{"possible_supersedes":[{"id":"krakozhia/legacy-cache-spec","reason":"chat decides to replace legacy cache"}],"related_docs":[]}`,
+	}
+	w := enrich.New(enrich.Config{
+		Store:        st,
+		Inference:    inf,
+		PollInterval: 10 * time.Millisecond,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
+		t.Fatalf("ProcessOnce distill_chat = worked:%v err:%v", worked, err)
+	}
+
+	links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/legacy-cache-spec")
+	if err != nil || len(links) != 1 {
+		t.Fatalf("expected 1 auto link from distilled chat to legacy-cache-spec, got %+v (err=%v)", links, err)
+	}
+	if links[0].SourceKind != "doc" || !strings.HasPrefix(links[0].SourceID, "krakozhia/chat-antigravity-") || links[0].Relation != "possible_supersedes" || links[0].Source != "auto" {
+		t.Fatalf("unexpected distilled chat link: %+v", links[0])
+	}
+	chatChunks, err := st.ListChunks(ctx, links[0].SourceID)
+	if err != nil || len(chatChunks) == 0 || chatChunks[0].ContextPrefix != "" {
+		t.Fatalf("distilled chat should not generate per-chunk context prefixes: %+v, err=%v", chatChunks, err)
 	}
 }

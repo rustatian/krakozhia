@@ -200,29 +200,7 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 		return err
 	}
 
-	autoLinks := make([]store.RecordLink, 0, len(meta.PossibleSupersedes)+len(meta.RelatedDocs))
-	for _, link := range meta.PossibleSupersedes {
-		autoLinks = append(autoLinks, store.RecordLink{
-			SourceKind: "doc",
-			SourceID:   doc.ID,
-			TargetKind: "doc",
-			TargetID:   link.ID,
-			Relation:   "possible_supersedes",
-			Source:     "auto",
-			Note:       link.Reason,
-		})
-	}
-	for _, link := range meta.RelatedDocs {
-		autoLinks = append(autoLinks, store.RecordLink{
-			SourceKind: "doc",
-			SourceID:   doc.ID,
-			TargetKind: "doc",
-			TargetID:   link.ID,
-			Relation:   "related_to",
-			Source:     "auto",
-			Note:       link.Reason,
-		})
-	}
+	autoLinks := buildAutoDocLinks(doc.ID, meta.PossibleSupersedes, meta.RelatedDocs)
 	replaced, err := w.store.ReplaceAutoRecordLinks(ctx, "doc", doc.ID, rev, autoLinks)
 	if err != nil || !replaced {
 		return err
@@ -363,7 +341,66 @@ func (w *Worker) distillChat(ctx context.Context, chatID string) error {
 	if err != nil {
 		return err
 	}
+	if err := w.linkDocumentPeers(ctx, store.Document{
+		ID:              saved.ID,
+		Project:         cs.Project,
+		DocType:         "chat",
+		Title:           title,
+		CurrentRevision: saved.Revision,
+		ContentMD:       content,
+	}); err != nil {
+		return err
+	}
 	return w.store.MarkChatDistilled(ctx, cs.ID, saved.ID, cs.TranscriptHash)
+}
+
+func (w *Worker) linkDocumentPeers(ctx context.Context, doc store.Document) error {
+	peers, err := w.store.FindSimilarProjectDocuments(ctx, doc.ID, doc.Project, 12)
+	if err != nil || len(peers) == 0 {
+		return err
+	}
+	validIDs := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		validIDs[p.ID] = true
+	}
+	rawLinks, err := w.inf.ChatJSON(ctx, docLinksSystemPrompt, buildDocMetaPrompt(doc, peers), 512)
+	if err != nil {
+		return err
+	}
+	supersedes, related, err := ParseDocLinks(rawLinks, validIDs, doc.ID)
+	if err != nil {
+		return err
+	}
+	autoLinks := buildAutoDocLinks(doc.ID, supersedes, related)
+	_, err = w.store.ReplaceAutoRecordLinks(ctx, "doc", doc.ID, doc.CurrentRevision, autoLinks)
+	return err
+}
+
+func buildAutoDocLinks(docID string, supersedes, related []SupersedeHint) []store.RecordLink {
+	out := make([]store.RecordLink, 0, len(supersedes)+len(related))
+	for _, link := range supersedes {
+		out = append(out, store.RecordLink{
+			SourceKind: "doc",
+			SourceID:   docID,
+			TargetKind: "doc",
+			TargetID:   link.ID,
+			Relation:   "possible_supersedes",
+			Source:     "auto",
+			Note:       link.Reason,
+		})
+	}
+	for _, link := range related {
+		out = append(out, store.RecordLink{
+			SourceKind: "doc",
+			SourceID:   docID,
+			TargetKind: "doc",
+			TargetID:   link.ID,
+			Relation:   "related_to",
+			Source:     "auto",
+			Note:       link.Reason,
+		})
+	}
+	return out
 }
 
 func (w *Worker) embedGitHubItem(ctx context.Context, itemID string) error {
@@ -678,9 +715,28 @@ func ParseDocMeta(raw string, validTargetIDs map[string]bool, selfID string) (Do
 		return DocMeta{}, errors.New("doc summary is empty")
 	}
 
+	meta.PossibleSupersedes, meta.RelatedDocs = filterDocLinkHints(wire.PossibleSupersedes, wire.RelatedDocs, validTargetIDs, selfID)
+	return meta, nil
+}
+
+// ParseDocLinks parses and validates JSON peer-linking output for distilled documents.
+func ParseDocLinks(raw string, validTargetIDs map[string]bool, selfID string) (supersedes, related []SupersedeHint, err error) {
+	cleaned := extractJSONObject(raw)
+	var wire struct {
+		PossibleSupersedes []SupersedeHint `json:"possible_supersedes"`
+		RelatedDocs        []SupersedeHint `json:"related_docs"`
+	}
+	if err := json.Unmarshal([]byte(cleaned), &wire); err != nil {
+		return nil, nil, fmt.Errorf("parse doc links: %w", err)
+	}
+	supersedes, related = filterDocLinkHints(wire.PossibleSupersedes, wire.RelatedDocs, validTargetIDs, selfID)
+	return supersedes, related, nil
+}
+
+func filterDocLinkHints(rawSupersedes, rawRelated []SupersedeHint, validTargetIDs map[string]bool, selfID string) ([]SupersedeHint, []SupersedeHint) {
 	seen := map[string]bool{selfID: true}
 	var supersedes []SupersedeHint
-	for _, s := range wire.PossibleSupersedes {
+	for _, s := range rawSupersedes {
 		id := strings.TrimSpace(s.ID)
 		if id == "" || seen[id] || !validTargetIDs[id] {
 			continue
@@ -688,10 +744,8 @@ func ParseDocMeta(raw string, validTargetIDs map[string]bool, selfID string) (Do
 		seen[id] = true
 		supersedes = append(supersedes, SupersedeHint{ID: id, Reason: strings.TrimSpace(s.Reason)})
 	}
-	meta.PossibleSupersedes = supersedes
-
 	var related []SupersedeHint
-	for _, r := range wire.RelatedDocs {
+	for _, r := range rawRelated {
 		id := strings.TrimSpace(r.ID)
 		if id == "" || seen[id] || !validTargetIDs[id] {
 			continue
@@ -702,8 +756,7 @@ func ParseDocMeta(raw string, validTargetIDs map[string]bool, selfID string) (Do
 			break
 		}
 	}
-	meta.RelatedDocs = related
-	return meta, nil
+	return supersedes, related
 }
 
 // ParseNoteMeta parses and validates JSON note enrichment output.

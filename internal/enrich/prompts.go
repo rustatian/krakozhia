@@ -17,6 +17,11 @@ Keys:
 - "possible_supersedes": list of {"id": "<doc_id>", "reason": "<short reason>"} ONLY for listed existing documents that this document clearly replaces or updates. Return [] if none.
 - "related_docs": list of {"id": "<doc_id>", "reason": "<short reason>"} for up to 5 listed existing documents that are closely related but not superseded by this document. Return [] if none.`
 
+	docLinksSystemPrompt = `You identify graph links between a knowledge document and listed existing documents in the same project. Output one raw JSON object with no extra commentary.
+Keys:
+- "possible_supersedes": list of {"id": "<doc_id>", "reason": "<short reason>"} ONLY for listed existing documents that this document clearly replaces or updates. Return [] if none.
+- "related_docs": list of {"id": "<doc_id>", "reason": "<short reason>"} for up to 5 listed existing documents that are closely related but not superseded by this document. Return [] if none.`
+
 	chunkPrefixSystemPrompt = `You write a short contextual retrieval prefix for a document section.
 Write 1 to 2 short sentences explaining what this section covers within the full document, naming the key system, tool, or decision. Output plain text only.`
 
