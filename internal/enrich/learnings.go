@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 	"strings"
 	"time"
@@ -24,8 +23,6 @@ const (
 	maxAssistantTurnRunes  = 300
 	excerptOmissionMarker  = "[... middle turns omitted ...]"
 
-	// LearningSameSessionMaxDistance deduplicates re-extracted paraphrases from the same chat session.
-	LearningSameSessionMaxDistance = 0.24
 	// LearningVerifyMaxDistance bounds existing learning neighbors passed to the Stage 2 judge.
 	LearningVerifyMaxDistance = 0.42
 	// GlobalInstructionMaxDistance bounds global instruction rules passed to the Stage 2 judge.
@@ -48,20 +45,13 @@ type ExtractedLearning struct {
 	UserQuote string   `json:"user_quote"`
 }
 
-// GlobalRule holds one atomic bullet or rule parsed from GlobalInstructions Markdown.
-type GlobalRule struct {
-	ID      string
-	Section string
-	Text    string
-}
-
 type embeddedGlobalRule struct {
-	GlobalRule
+	store.GlobalRule
 	vec []float32
 }
 
 type matchedGlobalRule struct {
-	GlobalRule
+	store.GlobalRule
 	Distance float64
 }
 
@@ -139,24 +129,34 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 			if err != nil {
 				return err
 			}
-			neighborStatus := make(map[string]string, len(neighbors)+len(globalMatches))
-			for _, n := range neighbors {
-				neighborStatus[n.ID] = n.Status
+			if len(globalMatches) > 0 && globalMatches[0].Distance <= store.LearningDedupMaxDistance {
+				verdict = LearningVerdict{
+					Verdict:  "DROP_COVERED",
+					TargetID: globalMatches[0].ID,
+					Reason:   fmt.Sprintf("global instruction match at cosine distance %.3f <= %.2f", globalMatches[0].Distance, store.LearningDedupMaxDistance),
+				}
+				matched = true
 			}
-			for _, g := range globalMatches {
-				neighborStatus[g.ID] = "active"
-			}
-			redactedCand := item
-			redactedCand.Title = title
-			redactedCand.Content = content
-			redactedCand.UserQuote = quote
-			rawVerdict, err := w.inf.ChatJSON(ctx, learningVerifySystemPrompt, buildLearningVerifyPrompt(redactedCand, project, neighbors, globalMatches), 256)
-			if err != nil {
-				return err
-			}
-			verdict, err = ParseLearningVerdict(rawVerdict, neighborStatus)
-			if err != nil {
-				return err
+			if !matched {
+				neighborStatus := make(map[string]string, len(neighbors)+len(globalMatches))
+				for _, n := range neighbors {
+					neighborStatus[n.ID] = n.Status
+				}
+				for _, g := range globalMatches {
+					neighborStatus[g.ID] = "active"
+				}
+				redactedCand := item
+				redactedCand.Title = title
+				redactedCand.Content = content
+				redactedCand.UserQuote = quote
+				rawVerdict, err := w.inf.ChatJSON(ctx, learningVerifySystemPrompt, buildLearningVerifyPrompt(redactedCand, project, neighbors, globalMatches), 256)
+				if err != nil {
+					return err
+				}
+				verdict, err = ParseLearningVerdict(rawVerdict, neighborStatus)
+				if err != nil {
+					return err
+				}
 			}
 		}
 
@@ -252,7 +252,7 @@ func (w *Worker) matchGlobalInstructionRules(ctx context.Context, vec []float32)
 
 	var matches []matchedGlobalRule
 	for _, r := range embedded {
-		dist := CosineDistance(vec, r.vec)
+		dist := store.CosineDistance(vec, r.vec)
 		if dist <= GlobalInstructionMaxDistance {
 			matches = append(matches, matchedGlobalRule{
 				GlobalRule: r.GlobalRule,
@@ -281,7 +281,7 @@ func (w *Worker) embeddedGlobalRules(ctx context.Context, gi store.GlobalInstruc
 	}
 	w.giMu.Unlock()
 
-	rules := ParseGlobalInstructionRules(gi.ContentMD)
+	rules := store.ParseGlobalInstructionRules(gi.ContentMD)
 	texts := make([]string, len(rules))
 	for i, r := range rules {
 		text := r.Text
@@ -309,125 +309,6 @@ func (w *Worker) embeddedGlobalRules(ctx context.Context, gi store.GlobalInstruc
 	return embedded, nil
 }
 
-// ParseGlobalInstructionRules splits global instructions Markdown into atomic bullet-level rules.
-func ParseGlobalInstructionRules(contentMD string) []GlobalRule {
-	normalized := strings.ReplaceAll(contentMD, "\r\n", "\n")
-	var (
-		rules     []GlobalRule
-		section   string
-		cur       strings.Builder
-		fenceChar byte
-		fenceLen  int
-	)
-	flush := func() {
-		text := strings.TrimSpace(cur.String())
-		cur.Reset()
-		if text == "" {
-			return
-		}
-		rules = append(rules, GlobalRule{
-			ID:      fmt.Sprintf("G%02d", len(rules)+1),
-			Section: section,
-			Text:    text,
-		})
-	}
-
-	for line := range strings.SplitSeq(normalized, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if isFenceLine(trimmed, &fenceChar, &fenceLen) {
-			if cur.Len() > 0 {
-				cur.WriteByte(' ')
-			}
-			cur.WriteString(trimmed)
-			continue
-		}
-		if fenceLen > 0 {
-			if cur.Len() > 0 {
-				cur.WriteByte(' ')
-			}
-			if trimmed != "" {
-				cur.WriteString(trimmed)
-			}
-			continue
-		}
-		if trimmed == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(trimmed, "#") {
-			flush()
-			section = strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
-			continue
-		}
-		if rest, ok := strings.CutPrefix(trimmed, "- "); ok {
-			flush()
-			cur.WriteString(strings.TrimSpace(rest))
-			continue
-		}
-		if rest, ok := strings.CutPrefix(trimmed, "* "); ok {
-			flush()
-			cur.WriteString(strings.TrimSpace(rest))
-			continue
-		}
-		if cur.Len() > 0 {
-			cur.WriteByte(' ')
-		}
-		cur.WriteString(trimmed)
-	}
-	flush()
-	return rules
-}
-
-func isFenceLine(trimmed string, fenceChar *byte, fenceLen *int) bool {
-	if len(trimmed) < 3 {
-		return false
-	}
-	ch := trimmed[0]
-	if ch != '`' && ch != '~' {
-		return false
-	}
-	n := 0
-	for n < len(trimmed) && trimmed[n] == ch {
-		n++
-	}
-	if n < 3 {
-		return false
-	}
-	if *fenceLen == 0 {
-		if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
-			return false
-		}
-		*fenceChar = ch
-		*fenceLen = n
-		return true
-	}
-	if ch == *fenceChar && n >= *fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
-		*fenceChar = 0
-		*fenceLen = 0
-		return true
-	}
-	return false
-}
-
-// CosineDistance computes cosine distance (1 - cosine similarity) matching pgvector's <=> operator.
-func CosineDistance(a, b []float32) float64 {
-	if len(a) == 0 || len(a) != len(b) {
-		return 1.0
-	}
-	var dot, normA, normB float64
-	for i := range a {
-		fa := float64(a[i])
-		fb := float64(b[i])
-		dot += fa * fb
-		normA += fa * fa
-		normB += fb * fb
-	}
-	if normA == 0 || normB == 0 {
-		return 1.0
-	}
-	return 1.0 - dot/(math.Sqrt(normA)*math.Sqrt(normB))
-}
-
 func verdictForExistingStatus(status, targetID, reason string) LearningVerdict {
 	switch status {
 	case "candidate":
@@ -453,7 +334,7 @@ func EvaluateLearningFastPath(candID, chatID string, neighbors []store.SimilarLe
 	}
 	if chatID != "" {
 		for _, n := range neighbors {
-			if n.Distance <= LearningSameSessionMaxDistance && evidenceMentionsChat(n.Evidence, chatID) {
+			if n.Distance <= store.LearningSameSessionMaxDistance && evidenceMentionsChat(n.Evidence, chatID) {
 				return verdictForExistingStatus(n.Status, n.ID, fmt.Sprintf("same session match at cosine distance %.3f", n.Distance)), true
 			}
 		}

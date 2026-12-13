@@ -1637,7 +1637,10 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 	vNear[1] = 0.199 // cosine dist ~0.02 <= 0.14
 	vDistinct := make([]float32, 1024)
 	vDistinct[0] = 0.80
-	vDistinct[2] = 0.60 // cosine dist = 0.20 > 0.14
+	vDistinct[2] = 0.60 // cosine dist = 0.20 > 0.14 and <= 0.24
+	vFar := make([]float32, 1024)
+	vFar[0] = 0.60
+	vFar[3] = 0.80 // cosine dist = 0.40 > 0.24
 
 	// Seed one active, one promoted, one rejected, and one archived learning.
 	for _, seed := range []store.SaveLearningInput{
@@ -1647,6 +1650,7 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 			Category:  "engineering",
 			Title:     "Prefer private named structs over tuples",
 			Content:   "Use named structs for multi-field Rust values.",
+			Evidence:  "Always use named structs in Rust; never return opaque multi-field tuples.",
 			Status:    "active",
 			Embedding: vBase,
 		},
@@ -1823,6 +1827,21 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 			wantExistingID: "active-rust-structs",
 			wantDistance:   true,
 		},
+		{
+			name: "blocks same-evidence paraphrase within 0.24",
+			in: store.SaveLearningInput{
+				ID:        "rust-tuples-same-quote-dup",
+				Project:   "rapira",
+				Category:  "engineering",
+				Title:     "Keep Rust return fields named",
+				Content:   "Create small structs when returning paired numbers in Rust.",
+				Evidence:  "never return opaque multi-field tuples.",
+				Embedding: vDistinct,
+			},
+			wantReason:     "duplicate",
+			wantExistingID: "active-rust-structs",
+			wantDistance:   true,
+		},
 	}
 
 	for _, tc := range conflictCases {
@@ -1844,7 +1863,7 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 		})
 	}
 
-	// Distinct rule beyond 0.14 succeeds.
+	// Distinct rule beyond 0.14 without overlapping evidence succeeds.
 	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
 		ID:        "rust-ffi-layout",
 		Category:  "engineering",
@@ -1853,6 +1872,44 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 		Embedding: vDistinct,
 	}); err != nil {
 		t.Fatalf("ProposeLearning distinct rule beyond 0.14: %v", err)
+	}
+	// Distinct rule beyond 0.24 even with shared evidence paragraph succeeds.
+	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
+		ID:        "rust-separate-rule-same-paragraph",
+		Category:  "engineering",
+		Title:     "Separate rule from same user message",
+		Content:   "Document safety preconditions on every unsafe Rust block.",
+		Evidence:  "never return opaque multi-field tuples.",
+		Embedding: vFar,
+	}); err != nil {
+		t.Fatalf("ProposeLearning distinct rule beyond 0.24 with shared evidence: %v", err)
+	}
+	// SaveCandidateLearning drops semantic duplicates of active rows and merges semantic duplicates of candidate rows.
+	if _, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:        "race-dup-active",
+		Category:  "engineering",
+		Title:     "Race dup active",
+		Content:   "Another wording of named structs.",
+		Embedding: vNear,
+	}); err != nil || saved {
+		t.Fatalf("SaveCandidateLearning semantic dup of active = saved:%v err:%v; want false, nil", saved, err)
+	}
+	if err := s.UpdateLearningEmbedding(ctx, "prefer-switch-case", unitVec(1024, 7, 1.0)); err != nil {
+		t.Fatalf("UpdateLearningEmbedding prefer-switch-case: %v", err)
+	}
+	vCandNear := make([]float32, 1024)
+	vCandNear[7] = 0.99
+	vCandNear[8] = 0.14
+	mergedCand, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:        "race-dup-cand",
+		Category:  "style",
+		Title:     "Use switch statements",
+		Content:   "Avoid chained if-else statements.",
+		Evidence:  "merged from racing candidate save",
+		Embedding: vCandNear,
+	})
+	if err != nil || !saved || mergedCand.ID != "prefer-switch-case" || !strings.Contains(mergedCand.Evidence, "merged from racing candidate save") {
+		t.Fatalf("SaveCandidateLearning semantic dup of candidate = (%+v, saved=%v, err=%v)", mergedCand, saved, err)
 	}
 
 	// SaveLearning with Deduplicate=true allows same-ID updates and blocks cross-ID duplicates.

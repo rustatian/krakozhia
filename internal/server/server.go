@@ -67,6 +67,15 @@ type Server struct {
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
+
+	giMu    sync.Mutex
+	giHash  string
+	giRules []serverEmbeddedGlobalRule
+}
+
+type serverEmbeddedGlobalRule struct {
+	store.GlobalRule
+	vec []float32
 }
 
 type badRequestError struct {
@@ -744,10 +753,11 @@ type SaveLearningRequest struct {
 	SourceAgent string   `json:"source_agent,omitempty"`
 }
 
-// SaveLearningResponse wraps a persisted learning with an optional length warning.
+// SaveLearningResponse wraps a persisted learning with an optional length or overlap warning.
 type SaveLearningResponse struct {
 	store.Learning
-	Warning string `json:"warning,omitempty"`
+	Warning string                     `json:"warning,omitempty"`
+	Similar []store.SimilarLearningRef `json:"similar,omitempty"`
 }
 
 // UpdateLearningStatusRequest specifies a learning status transition payload.
@@ -826,10 +836,7 @@ func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (Sav
 	if err != nil {
 		return SaveLearningResponse{}, err
 	}
-	return SaveLearningResponse{
-		Learning: out,
-		Warning:  store.LearningLengthWarning(out.Content),
-	}, nil
+	return s.buildSaveLearningResponse(ctx, out, in.Embedding), nil
 }
 
 func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput) (SaveLearningResponse, error) {
@@ -847,14 +854,131 @@ func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput)
 	if err := s.prepareLearningWrite(ctx, &in); err != nil {
 		return SaveLearningResponse{}, err
 	}
+	if len(in.Embedding) > 0 {
+		if rule, dist, ok := s.matchGlobalInstructionRule(ctx, in.Embedding, store.LearningDedupMaxDistance); ok {
+			section := cmp.Or(rule.Section, "Global")
+			return SaveLearningResponse{}, fmt.Errorf("%w: learning is already covered by global instructions (%s in %s, cosine_distance=%.3f): %s",
+				store.ErrConflict, rule.ID, section, dist, rule.Text)
+		}
+	}
 	out, err := s.store.ProposeLearning(ctx, &in)
 	if err != nil {
 		return SaveLearningResponse{}, err
 	}
-	return SaveLearningResponse{
+	return s.buildSaveLearningResponse(ctx, out, in.Embedding), nil
+}
+
+func (s *Server) buildSaveLearningResponse(ctx context.Context, out store.Learning, vec []float32) SaveLearningResponse {
+	resp := SaveLearningResponse{
 		Learning: out,
 		Warning:  store.LearningLengthWarning(out.Content),
-	}, nil
+	}
+	similar := s.findSimilarLearningRefs(ctx, out.ID, vec)
+	if len(similar) == 0 {
+		return resp
+	}
+	resp.Similar = similar
+	parts := make([]string, len(similar))
+	for i, ref := range similar {
+		parts[i] = fmt.Sprintf("%s (%s, dist %.2f)", ref.ID, ref.Status, ref.Distance)
+	}
+	overlapMsg := "Similar existing learnings found: " + strings.Join(parts, ", ") + ". Review for overlap or consolidate instead of creating near-duplicates."
+	if resp.Warning == "" {
+		resp.Warning = overlapMsg
+	} else {
+		resp.Warning += " " + overlapMsg
+	}
+	return resp
+}
+
+func (s *Server) findSimilarLearningRefs(ctx context.Context, selfID string, vec []float32) []store.SimilarLearningRef {
+	if len(vec) == 0 {
+		return nil
+	}
+	matches, err := s.store.FindSimilarLearnings(ctx, vec, store.LearningOverlapMaxDistance, 4)
+	if err != nil || len(matches) == 0 {
+		return nil
+	}
+	out := make([]store.SimilarLearningRef, 0, min(len(matches), 3))
+	for _, m := range matches {
+		if m.ID == selfID {
+			continue
+		}
+		out = append(out, store.SimilarLearningRef{
+			ID:       m.ID,
+			Project:  m.Project,
+			Status:   m.Status,
+			Title:    m.Title,
+			Distance: m.Distance,
+		})
+		if len(out) == 3 {
+			break
+		}
+	}
+	return out
+}
+
+func (s *Server) matchGlobalInstructionRule(ctx context.Context, vec []float32, maxDist float64) (store.GlobalRule, float64, bool) {
+	if s.inf == nil || len(vec) == 0 {
+		return store.GlobalRule{}, 0, false
+	}
+	gi, err := s.store.GetGlobalInstructions(ctx, 0)
+	if err != nil || strings.TrimSpace(gi.ContentMD) == "" {
+		return store.GlobalRule{}, 0, false
+	}
+	embedded, err := s.embeddedGlobalRules(ctx, &gi)
+	if err != nil || len(embedded) == 0 {
+		return store.GlobalRule{}, 0, false
+	}
+	bestDist := maxDist + 1.0
+	var best store.GlobalRule
+	found := false
+	for _, r := range embedded {
+		d := store.CosineDistance(vec, r.vec)
+		if d <= maxDist && (!found || d < bestDist || (d == bestDist && r.ID < best.ID)) {
+			best = r.GlobalRule
+			bestDist = d
+			found = true
+		}
+	}
+	return best, bestDist, found
+}
+
+func (s *Server) embeddedGlobalRules(ctx context.Context, gi *store.GlobalInstructions) ([]serverEmbeddedGlobalRule, error) {
+	s.giMu.Lock()
+	if s.giHash == gi.ContentHash && len(s.giRules) > 0 {
+		cached := s.giRules
+		s.giMu.Unlock()
+		return cached, nil
+	}
+	s.giMu.Unlock()
+
+	rules := store.ParseGlobalInstructionRules(gi.ContentMD)
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	texts := make([]string, len(rules))
+	for i, r := range rules {
+		if r.Section != "" {
+			texts[i] = r.Section + ": " + r.Text
+		} else {
+			texts[i] = r.Text
+		}
+	}
+	vecs, err := s.inf.EmbedDocuments(ctx, texts)
+	if err != nil || len(vecs) != len(rules) {
+		return nil, err
+	}
+	embedded := make([]serverEmbeddedGlobalRule, len(rules))
+	for i, r := range rules {
+		embedded[i] = serverEmbeddedGlobalRule{GlobalRule: r, vec: vecs[i]}
+	}
+
+	s.giMu.Lock()
+	s.giHash = gi.ContentHash
+	s.giRules = embedded
+	s.giMu.Unlock()
+	return embedded, nil
 }
 
 func (s *Server) deleteLearning(ctx context.Context, id string) error {
