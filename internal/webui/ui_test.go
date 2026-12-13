@@ -1939,6 +1939,21 @@ func TestLearningsCandidateOverlapsAndMerge(t *testing.T) {
 	if err != nil || !strings.Contains(gotTarget.Evidence, "Second user quote") {
 		t.Fatalf("merged target = %+v, err=%v", gotTarget, err)
 	}
+
+	// 3. GET /learnings/merge returns 405 and cross-site POST /learnings/merge returns 403.
+	getMergeRec := httptest.NewRecorder()
+	ui.ServeHTTP(getMergeRec, httptest.NewRequest(http.MethodGet, "/learnings/merge", nil))
+	if getMergeRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /learnings/merge = %d, want 405", getMergeRec.Code)
+	}
+	crossReq := httptest.NewRequest(http.MethodPost, "/learnings/merge", strings.NewReader(form.Encode()))
+	crossReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	crossReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossRec := httptest.NewRecorder()
+	ui.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST /learnings/merge = %d, want 403", crossRec.Code)
+	}
 }
 
 func TestWebUILearningProjectAssignment(t *testing.T) {

@@ -42,10 +42,10 @@ type sessionHookInput struct {
 	ConversationID     string   `json:"conversationId"`
 	RootConversationID string   `json:"rootConversationId"`
 	Cwd                string   `json:"cwd"`
-	WorkspacePaths    []string `json:"workspacePaths"`
-	SessionID         string   `json:"session_id"`
-	TranscriptPath    string   `json:"transcript_path"`
-	AgyTranscriptPath string   `json:"transcriptPath"`
+	WorkspacePaths     []string `json:"workspacePaths"`
+	SessionID          string   `json:"session_id"`
+	TranscriptPath     string   `json:"transcript_path"`
+	AgyTranscriptPath  string   `json:"transcriptPath"`
 }
 
 func (in *sessionHookInput) transcriptPath() string {
