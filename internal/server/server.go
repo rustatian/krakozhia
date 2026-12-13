@@ -192,6 +192,7 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "POST /api/v1/learnings/status", s.handleUpdateLearningStatus)
 	s.handleAuthed(mux, "POST /api/v1/learnings/project", s.handleUpdateLearningProject)
 	s.handleAuthed(mux, "POST /api/v1/learnings/languages", s.handleUpdateLearningLanguages)
+	s.handleAuthed(mux, "POST /api/v1/learnings/merge", s.handleMergeLearnings)
 	s.handleAuthed(mux, "DELETE /api/v1/learnings", s.handleDeleteLearning)
 	s.handleAuthed(mux, "GET /api/v1/resources", s.handleListResources)
 	s.handleAuthed(mux, "GET /api/v1/resources/get", s.handleGetResource)
@@ -776,6 +777,12 @@ type UpdateLearningProjectRequest struct {
 type UpdateLearningLanguagesRequest struct {
 	ID        string   `json:"id"`
 	Languages []string `json:"languages"`
+}
+
+// MergeLearningsRequest specifies a candidate-to-candidate learning merge payload.
+type MergeLearningsRequest struct {
+	SourceID string `json:"source_id"`
+	TargetID string `json:"target_id"`
 }
 
 func (s *Server) listLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error) {
@@ -1422,6 +1429,20 @@ func (s *Server) handleUpdateLearningLanguages(w http.ResponseWriter, r *http.Re
 		return
 	}
 	l, err := s.updateLearningLanguages(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, l)
+}
+
+func (s *Server) handleMergeLearnings(w http.ResponseWriter, r *http.Request) {
+	var req MergeLearningsRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	l, err := s.store.MergeAndDeleteCandidateLearning(r.Context(), req.SourceID, req.TargetID)
 	if err != nil {
 		writeError(w, err)
 		return

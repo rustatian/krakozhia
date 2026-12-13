@@ -1082,6 +1082,217 @@ func (s *Store) FindSimilarLearnings(ctx context.Context, vec []float32, maxDist
 	return out, rows.Err()
 }
 
+// FindSimilarLearningsBatch returns up to perIDLimit nearest embedded learnings (within maxDistance)
+// for each learning ID in ids, excluding self matches.
+func (s *Store) FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int) (map[string][]SimilarLearningRef, error) {
+	out := make(map[string][]SimilarLearningRef)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	if perIDLimit <= 0 {
+		perIDLimit = 2
+	}
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT src.id, nb.id, nb.project, nb.status, nb.title, nb.distance
+		FROM unnest($1::text[]) AS req(id)
+		JOIN learnings src ON src.id = req.id AND src.embedding IS NOT NULL
+		CROSS JOIN LATERAL (
+			SELECT l.id, l.project, l.status, l.title, (l.embedding <=> src.embedding) AS distance
+			FROM learnings l
+			WHERE l.id <> src.id
+			  AND l.embedding IS NOT NULL
+			ORDER BY (l.embedding <=> src.embedding) ASC
+			LIMIT $3
+		) nb
+		WHERE ($2::double precision <= 0 OR nb.distance <= $2::double precision)
+		ORDER BY src.id ASC, nb.distance + 0 ASC, nb.id ASC`, unique, maxDistance, perIDLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var srcID string
+		var ref SimilarLearningRef
+		if err := rows.Scan(&srcID, &ref.ID, &ref.Project, &ref.Status, &ref.Title, &ref.Distance); err != nil {
+			return nil, err
+		}
+		out[srcID] = append(out[srcID], ref)
+	}
+	return out, rows.Err()
+}
+
+// MergeAndDeleteCandidateLearning folds a duplicate candidate's evidence, languages (when target has none),
+// and record_links into targetID, then deletes sourceID. Both records must have status="candidate".
+func (s *Store) MergeAndDeleteCandidateLearning(ctx context.Context, sourceID, targetID string) (Learning, error) {
+	srcID := strings.TrimSpace(sourceID)
+	dstID := strings.TrimSpace(targetID)
+	if srcID == "" || dstID == "" {
+		return Learning{}, fmt.Errorf("%w: source_id and target_id are required", ErrInvalidInput)
+	}
+	if srcID == dstID {
+		return Learning{}, fmt.Errorf("%w: cannot merge learning %q into itself", ErrInvalidInput, srcID)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Learning{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockLearningsWriteTx(ctx, tx); err != nil {
+		return Learning{}, err
+	}
+	src, err := getLearningTx(ctx, tx, srcID)
+	if err != nil {
+		return Learning{}, err
+	}
+	dst, err := getLearningTx(ctx, tx, dstID)
+	if err != nil {
+		return Learning{}, err
+	}
+	if src.Status != "candidate" || dst.Status != "candidate" {
+		return Learning{}, fmt.Errorf("%w: both %q (%s) and %q (%s) must be candidate learnings to merge",
+			ErrConflict, src.ID, src.Status, dst.ID, dst.Status)
+	}
+
+	mergedEvidence := mergeEvidenceLines(dst.Evidence, src.Evidence, 2000)
+	mergedLangs := dst.Languages
+	if len(mergedLangs) == 0 && len(src.Languages) > 0 {
+		mergedLangs = src.Languages
+	}
+
+	var updated Learning
+	err = tx.QueryRow(ctx, `
+		UPDATE learnings
+		SET evidence = $2,
+		    languages = $3,
+		    updated_at = NOW()
+		WHERE id = $1 AND status = 'candidate'
+		RETURNING id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at`,
+		dstID, mergedEvidence, mergedLangs).Scan(
+		&updated.ID, &updated.Project, &updated.Languages, &updated.Category, &updated.Title, &updated.Content, &updated.Evidence, &updated.Status, &updated.SourceAgent, &updated.CreatedAt, &updated.UpdatedAt)
+	if err != nil {
+		return Learning{}, err
+	}
+
+	if err := repointRecordLinksTx(ctx, tx, "learning", srcID, dstID); err != nil {
+		return Learning{}, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM learnings WHERE id = $1`, srcID); err != nil {
+		return Learning{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Learning{}, err
+	}
+	return normalizeScannedLearning(updated), nil
+}
+
+func mergeEvidenceLines(dst, src string, maxRunes int) string {
+	var lines []string
+	seen := make(map[string]struct{})
+	addLines := func(raw string) {
+		for line := range strings.SplitSeq(raw, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			key := NormalizeLearningMatchText(trimmed)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			lines = append(lines, trimmed)
+		}
+	}
+	addLines(dst)
+	addLines(src)
+	joined := strings.Join(lines, "\n")
+	if maxRunes <= 0 || utf8.RuneCountInString(joined) <= maxRunes {
+		return joined
+	}
+	return string([]rune(joined)[:maxRunes])
+}
+
+func repointRecordLinksTx(ctx context.Context, tx pgx.Tx, kind, oldID, newID string) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE record_links e
+		SET source = 'manual',
+		    note = CASE WHEN rl.note <> '' THEN rl.note ELSE e.note END
+		FROM record_links rl
+		WHERE rl.source_kind = $1 AND rl.source_id = $2 AND rl.source = 'manual'
+		  AND e.source_kind = $1 AND e.source_id = $3 AND e.source <> 'manual'
+		  AND e.target_kind = rl.target_kind
+		  AND e.target_id = rl.target_id
+		  AND e.relation = rl.relation`, kind, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM record_links rl
+		WHERE rl.source_kind = $1 AND rl.source_id = $2
+		  AND (
+			(rl.target_kind = $1 AND rl.target_id = $3)
+			OR EXISTS (
+				SELECT 1 FROM record_links e
+				WHERE e.source_kind = $1 AND e.source_id = $3
+				  AND e.target_kind = rl.target_kind
+				  AND e.target_id = rl.target_id
+				  AND e.relation = rl.relation
+			)
+		  )`, kind, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE record_links SET source_id = $3 WHERE source_kind = $1 AND source_id = $2`, kind, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE record_links e
+		SET source = 'manual',
+		    note = CASE WHEN rl.note <> '' THEN rl.note ELSE e.note END
+		FROM record_links rl
+		WHERE rl.target_kind = $1 AND rl.target_id = $2 AND rl.source = 'manual'
+		  AND e.target_kind = $1 AND e.target_id = $3 AND e.source <> 'manual'
+		  AND e.source_kind = rl.source_kind
+		  AND e.source_id = rl.source_id
+		  AND e.relation = rl.relation`, kind, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM record_links rl
+		WHERE rl.target_kind = $1 AND rl.target_id = $2
+		  AND (
+			(rl.source_kind = $1 AND rl.source_id = $3)
+			OR EXISTS (
+				SELECT 1 FROM record_links e
+				WHERE e.target_kind = $1 AND e.target_id = $3
+				  AND e.source_kind = rl.source_kind
+				  AND e.source_id = rl.source_id
+				  AND e.relation = rl.relation
+			)
+		  )`, kind, oldID, newID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE record_links SET target_id = $3 WHERE target_kind = $1 AND target_id = $2`, kind, oldID, newID)
+	return err
+}
+
 // UpdateLearningStatus updates the lifecycle status of an existing learning entry.
 func (s *Store) UpdateLearningStatus(ctx context.Context, id, status string) (Learning, error) {
 	id = strings.TrimSpace(id)

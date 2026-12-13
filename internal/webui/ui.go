@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -69,6 +70,8 @@ type Store interface {
 	UpdateLearningProject(ctx context.Context, id, project string) (store.Learning, error)
 	UpdateLearningLanguages(ctx context.Context, id string, languages []string) (store.Learning, error)
 	ListLearningLanguages(ctx context.Context) ([]string, error)
+	FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int) (map[string][]store.SimilarLearningRef, error)
+	MergeAndDeleteCandidateLearning(ctx context.Context, sourceID, targetID string) (store.Learning, error)
 	ListResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error)
 	GetResource(ctx context.Context, id string) (store.Resource, error)
 	SaveResource(ctx context.Context, in *store.SaveResourceInput) (store.Resource, error)
@@ -113,6 +116,10 @@ func New(st Store, emb Embedder) http.Handler {
 			}
 			return fmt.Sprintf("%+.2f%%", *d)
 		},
+		"fmtSimPct": func(dist float64) string {
+			pct := int(math.Round((1.0 - dist) * 100))
+			return fmt.Sprintf("%d%%", max(0, min(100, pct)))
+		},
 		"pathEscape":       url.PathEscape,
 		"queryEscape":      url.QueryEscape,
 		"join":             strings.Join,
@@ -145,6 +152,7 @@ func New(st Store, emb Embedder) http.Handler {
 	mux.HandleFunc("POST /learnings/status", u.handleLearningStatus)
 	mux.HandleFunc("POST /learnings/project", u.handleLearningProject)
 	mux.HandleFunc("POST /learnings/languages", u.handleLearningLanguages)
+	mux.HandleFunc("POST /learnings/merge", u.handleLearningMerge)
 	mux.HandleFunc("GET /resources", u.handleResources)
 	mux.HandleFunc("POST /resources", u.handleResourceSave)
 	mux.HandleFunc("POST /resources/delete", u.handleResourceDelete)
@@ -659,6 +667,21 @@ func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus,
 	slices.Sort(languages)
 	languages = slices.Compact(languages)
 
+	var candIDs []string
+	for _, l := range rows {
+		if l.Status == "candidate" {
+			candIDs = append(candIDs, l.ID)
+		}
+	}
+	var overlaps map[string][]store.SimilarLearningRef
+	if len(candIDs) > 0 {
+		overlaps, err = u.store.FindSimilarLearningsBatch(ctx, candIDs, store.LearningOverlapMaxDistance, 2)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+
 	hasActions := slices.ContainsFunc(rows, func(l store.Learning) bool {
 		return l.Status == "candidate" || l.Status == "active"
 	})
@@ -673,6 +696,7 @@ func (u *UI) renderLearnings(w http.ResponseWriter, r *http.Request, viewStatus,
 		"Language":   viewLang,
 		"Languages":  languages,
 		"Learnings":  rows,
+		"Overlaps":   overlaps,
 		"HasActions": hasActions,
 	}
 	if partial {
@@ -732,8 +756,8 @@ func (u *UI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	id := strings.TrimSpace(r.PostFormValue("id"))
 	status := strings.TrimSpace(r.PostFormValue("status"))
-	if id == "" || (status != "active" && status != "rejected") {
-		http.Error(w, "id and status (active or rejected) are required", http.StatusBadRequest)
+	if id == "" || (status != "active" && status != "rejected" && status != "archived") {
+		http.Error(w, "id and status (active, archived, or rejected) are required", http.StatusBadRequest)
 		return
 	}
 
@@ -748,7 +772,7 @@ func (u *UI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	allowed := (current.Status == "candidate" && (status == "active" || status == "rejected")) ||
-		(current.Status == "active" && status == "rejected")
+		(current.Status == "active" && (status == "archived" || status == "rejected"))
 	if !allowed {
 		http.Error(w, "invalid learning status transition", http.StatusConflict)
 		return
@@ -763,6 +787,30 @@ func (u *UI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	u.respondLearningsPost(w, r)
+}
+
+func (u *UI) handleLearningMerge(w http.ResponseWriter, r *http.Request) {
+	if !u.parseLearningForm(w, r) {
+		return
+	}
+	sourceID := strings.TrimSpace(r.PostFormValue("source_id"))
+	targetID := strings.TrimSpace(r.PostFormValue("target_id"))
+	_, err := u.store.MergeAndDeleteCandidateLearning(r.Context(), sourceID, targetID)
+	switch {
+	case errors.Is(err, store.ErrInvalidInput):
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	case errors.Is(err, store.ErrNotFound):
+		http.NotFound(w, r)
+		return
+	case errors.Is(err, store.ErrConflict):
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	case err != nil:
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
 	u.respondLearningsPost(w, r)
 }
 

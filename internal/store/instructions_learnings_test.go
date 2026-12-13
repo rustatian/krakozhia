@@ -1971,3 +1971,131 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 		t.Fatalf("concurrent ProposeLearning: saved=%d conflicts=%d, want 1 and 2", savedCnt, confCnt)
 	}
 }
+
+func TestStoreLearningBatchOverlapsAndCandidateMerge(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	vBase := unitVec(1024, 0, 1.0)
+	vClose := make([]float32, 1024)
+	vClose[0] = 0.85
+	vClose[1] = 0.5268 // cosine dist ~0.15
+	vMid := make([]float32, 1024)
+	vMid[0] = 0.72
+	vMid[2] = 0.6940 // cosine dist ~0.28
+	vFar := unitVec(1024, 5, 1.0)
+
+	for _, seed := range []store.SaveLearningInput{
+		{
+			ID:        "cand-primary",
+			Project:   "redlamp.me",
+			Category:  "style",
+			Title:     "Primary pixel art rule",
+			Content:   "Check faces and hands at play size.",
+			Evidence:  "Primary quote",
+			Status:    "candidate",
+			Embedding: vBase,
+		},
+		{
+			ID:        "cand-duplicate",
+			Project:   "redlamp.me",
+			Languages: []string{"typescript"},
+			Category:  "style",
+			Title:     "Secondary pixel art rule",
+			Content:   "Inspect sprites in enlarged crops.",
+			Evidence:  "Primary quote\nSecondary crop quote",
+			Status:    "candidate",
+			Embedding: vClose,
+		},
+		{
+			ID:        "active-neighbor",
+			Project:   "redlamp.me",
+			Category:  "style",
+			Title:     "Active visual consistency rule",
+			Content:   "Keep game scenes visually consistent.",
+			Status:    "active",
+			Embedding: vMid,
+		},
+		{
+			ID:        "far-active",
+			Category:  "workflow",
+			Title:     "Unrelated workflow rule",
+			Content:   "Completely unrelated rule.",
+			Status:    "active",
+			Embedding: vFar,
+		},
+		{
+			ID:       "cand-unembedded",
+			Category: "workflow",
+			Title:    "No vector candidate",
+			Content:  "Candidate without embedding.",
+			Status:   "candidate",
+		},
+	} {
+		if _, err := s.SaveLearning(ctx, seed); err != nil {
+			t.Fatalf("SaveLearning %s: %v", seed.ID, err)
+		}
+	}
+
+	// Add an outgoing and incoming manual link on cand-duplicate to verify repointing in both directions on merge.
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "learning", SourceID: "cand-duplicate",
+		TargetKind: "learning", TargetID: "active-neighbor",
+		Relation: "related_to", Source: "manual", Note: "kept outgoing on merge",
+	}); err != nil {
+		t.Fatalf("AddRecordLink outgoing: %v", err)
+	}
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "learning", SourceID: "far-active",
+		TargetKind: "learning", TargetID: "cand-duplicate",
+		Relation: "related_to", Source: "manual", Note: "kept incoming on merge",
+	}); err != nil {
+		t.Fatalf("AddRecordLink incoming: %v", err)
+	}
+
+	overlaps, err := s.FindSimilarLearningsBatch(ctx, []string{"cand-primary", "cand-unembedded"}, 0.35, 2)
+	if err != nil {
+		t.Fatalf("FindSimilarLearningsBatch: %v", err)
+	}
+	gotPrimary := overlaps["cand-primary"]
+	if len(gotPrimary) != 2 || gotPrimary[0].ID != "cand-duplicate" || gotPrimary[1].ID != "active-neighbor" {
+		t.Fatalf("overlaps[cand-primary] = %+v, want [cand-duplicate, active-neighbor]", gotPrimary)
+	}
+	if len(overlaps["cand-unembedded"]) != 0 {
+		t.Fatalf("overlaps[cand-unembedded] = %+v, want empty", overlaps["cand-unembedded"])
+	}
+
+	// Self merge rejected with ErrInvalidInput; non-candidate rejected with ErrConflict; missing rejected with ErrNotFound.
+	if _, err := s.MergeAndDeleteCandidateLearning(ctx, "cand-primary", "cand-primary"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("self merge err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.MergeAndDeleteCandidateLearning(ctx, "cand-duplicate", "active-neighbor"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("merge into active err = %v, want ErrConflict", err)
+	}
+	if _, err := s.MergeAndDeleteCandidateLearning(ctx, "active-neighbor", "cand-primary"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("merge from active err = %v, want ErrConflict", err)
+	}
+	if _, err := s.MergeAndDeleteCandidateLearning(ctx, "missing", "cand-primary"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("merge missing err = %v, want ErrNotFound", err)
+	}
+
+	// Merging cand-duplicate into cand-primary appends deduplicated evidence, adopts languages, repoints links, and deletes source.
+	merged, err := s.MergeAndDeleteCandidateLearning(ctx, "cand-duplicate", "cand-primary")
+	if err != nil {
+		t.Fatalf("MergeAndDeleteCandidateLearning: %v", err)
+	}
+	if merged.ID != "cand-primary" || merged.Evidence != "Primary quote\nSecondary crop quote" || !slices.Equal(merged.Languages, []string{"typescript"}) {
+		t.Fatalf("merged candidate = %+v", merged)
+	}
+	if _, err := s.GetLearning(ctx, "cand-duplicate"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("source candidate should be deleted, got err=%v", err)
+	}
+	incomingLinks, err := s.ListRecordLinks(ctx, "learning", "cand-primary")
+	if err != nil || len(incomingLinks) != 1 || incomingLinks[0].SourceID != "far-active" || incomingLinks[0].Source != "manual" || incomingLinks[0].Note != "kept incoming on merge" {
+		t.Fatalf("repointed incoming links = %+v, err=%v", incomingLinks, err)
+	}
+	outgoingLinks, err := s.ListRecordLinks(ctx, "learning", "active-neighbor")
+	if err != nil || len(outgoingLinks) != 1 || outgoingLinks[0].SourceID != "cand-primary" || outgoingLinks[0].Source != "manual" || outgoingLinks[0].Note != "kept outgoing on merge" {
+		t.Fatalf("repointed outgoing links = %+v, err=%v", outgoingLinks, err)
+	}
+}

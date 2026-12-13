@@ -2507,4 +2507,23 @@ func TestServerLearningCandidateGateAndDedup(t *testing.T) {
 	if err == nil && (offlineDupRes == nil || !offlineDupRes.IsError) {
 		t.Fatalf("offline exact content duplicate unexpectedly succeeded: %+v", offlineDupRes)
 	}
+
+	// REST POST /api/v1/learnings/merge consolidates two candidates and blocks non-candidate merges.
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/merge", map[string]any{
+		"source_id": "offline-unique-rule",
+		"target_id": "rust-distinct-rule",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"id":"rust-distinct-rule"`) {
+		t.Fatalf("REST merge candidates = %d (%s), want 200 with target id", code, body)
+	}
+	if _, err := st.GetLearning(ctx, "offline-unique-rule"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("merged source learning should be deleted, got err=%v", err)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/merge", map[string]any{
+		"source_id": "rust-distinct-rule",
+		"target_id": "prefer-named-structs-rust",
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("REST merge into active = %d, want 409", code)
+	}
 }
