@@ -3,6 +3,7 @@ package store
 import (
 	"cmp"
 	"context"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -23,15 +24,17 @@ const (
 )
 
 const (
-	rrfK                    = 60.0
-	recencyFloor            = 0.70
-	recencyDecayDays        = 60.0
-	SupersededPenalty       = 0.65
-	ClosedGitHubPenalty     = 0.85
-	maxHybridVectorDistance = 0.68
-	maxChunksPerDocInPool   = 3
-	trgmMinRunes            = 3
-	trgmMaxRunes            = 64
+	rrfK                      = 60.0
+	recencyFloor              = 0.70
+	recencyDecayDays          = 60.0
+	SupersededPenalty         = 0.65
+	PossibleSupersededPenalty = 0.85
+	ClosedGitHubPenalty       = 0.85
+	maxHybridVectorDistance   = 0.68
+	maxChunksPerDocInPool     = 3
+	trgmMinRunes              = 3
+	trgmMaxRunes              = 64
+	supersederInjectScale     = 0.98
 )
 
 // SearchQuery configures hybrid retrieval across document chunks, memory notes, GitHub items, learnings, and curated resources.
@@ -63,8 +66,10 @@ type SearchHit struct {
 	Description   string       `json:"description,omitempty"`
 	Snippet       string       `json:"snippet"`
 	URL           string       `json:"url,omitempty"`
-	SupersededBy  string       `json:"superseded_by,omitempty"`
-	Related       []RelatedRef `json:"related,omitempty"`
+	SupersededBy        string       `json:"superseded_by,omitempty"`
+	SupersededConfirmed bool         `json:"-"`
+	GraphBoosted        bool         `json:"-"`
+	Related             []RelatedRef `json:"related,omitempty"`
 	UpdatedAt     time.Time    `json:"updated_at"`
 	Distance      *float64     `json:"distance,omitempty"`
 	TextScore     *float64     `json:"text_score,omitempty"`
@@ -263,7 +268,7 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 			docIDs = append(docIDs, c.hit.DocumentID)
 		}
 	}
-	superseded, err := s.ListSupersededDocs(ctx, docIDs)
+	superseded, err := s.ListSupersededDocsDetailed(ctx, docIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -271,12 +276,22 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 	now := time.Now().UTC()
 	stateFilter := strings.ToLower(strings.TrimSpace(q.State))
 	merged := make([]SearchHit, 0, len(byKey))
+	missingSupersederRRF := map[string]float64{}
 	for _, c := range byKey {
-		score := ComputeRRF(c.vecRank, c.textRank) * ComputeRecencyWeight(c.hit.UpdatedAt, now)
+		baseRRF := ComputeRRF(c.vecRank, c.textRank)
+		score := baseRRF * ComputeRecencyWeight(c.hit.UpdatedAt, now)
 		if c.hit.Kind == "doc" {
-			if newerID, ok := superseded[c.hit.DocumentID]; ok {
-				c.hit.SupersededBy = newerID
-				score *= SupersededPenalty
+			if info, ok := superseded[c.hit.DocumentID]; ok {
+				c.hit.SupersededBy = info.SupersededBy
+				c.hit.SupersededConfirmed = info.Confirmed
+				if info.Confirmed {
+					score *= SupersededPenalty
+				} else {
+					score *= PossibleSupersededPenalty
+				}
+				if !seenDoc[info.SupersededBy] && baseRRF > missingSupersederRRF[info.SupersededBy] {
+					missingSupersederRRF[info.SupersededBy] = baseRRF
+				}
 			}
 		}
 		if c.hit.Kind == "github" && stateFilter == "" && IsClosedGitHubState(c.hit.State) {
@@ -284,6 +299,20 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 		}
 		c.hit.Score = score
 		merged = append(merged, c.hit)
+	}
+
+	if len(missingSupersederRRF) > 0 && slices.Contains(kinds, "doc") {
+		injected, err := s.loadTerminalSupersederHits(ctx, &q, missingSupersederRRF, now)
+		if err != nil {
+			return nil, err
+		}
+		for _, h := range injected {
+			merged = append(merged, h)
+			if !seenDoc[h.DocumentID] {
+				seenDoc[h.DocumentID] = true
+				docIDs = append(docIDs, h.DocumentID)
+			}
+		}
 	}
 	sortSearchHits(merged)
 
@@ -349,6 +378,7 @@ func (s *Store) applyGraphBoost(ctx context.Context, hits []SearchHit, docIDs []
 		}
 		if hasSeedGraphLink(searchHitRecordKey(&hits[i]), edges, seedKeys) {
 			hits[i].Score *= GraphLinkBoost
+			hits[i].GraphBoosted = true
 			boosted = true
 		}
 	}
@@ -356,6 +386,65 @@ func (s *Store) applyGraphBoost(ctx context.Context, hits []SearchHit, docIDs []
 		sortSearchHits(hits)
 	}
 	return edges
+}
+
+func (s *Store) loadTerminalSupersederHits(ctx context.Context, q *SearchQuery, missingRRF map[string]float64, now time.Time) ([]SearchHit, error) {
+	ids := slices.Collect(maps.Keys(missingRRF))
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if len(q.QueryVector) > 0 {
+		rows, err = s.pool.Query(ctx, `
+			SELECT DISTINCT ON (d.id)
+			       'doc'::text, c.id, c.document_id, d.project, d.doc_type, ''::text,
+			       d.title, c.heading_path, c.context_prefix, d.summary, c.content, ''::text, d.updated_at,
+			       CASE WHEN c.embedding IS NOT NULL THEN (c.embedding <=> $5) ELSE NULL END AS distance
+			FROM documents d
+			JOIN chunks c ON c.document_id = d.id
+			WHERE d.id = ANY($1::text[])
+			  AND ($2 = '' OR d.project = $2)
+			  AND ($3 = '' OR d.doc_type = $3)
+			  AND ($4 = '' OR $4 = ANY(d.tags))
+			ORDER BY d.id,
+			         CASE WHEN c.embedding IS NOT NULL THEN (c.embedding <=> $5) ELSE 2.0 END ASC,
+			         c.section_index ASC`,
+			ids, q.Project, q.Type, q.Tag, pgvector.NewVector(q.QueryVector))
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT DISTINCT ON (d.id)
+			       'doc'::text, c.id, c.document_id, d.project, d.doc_type, ''::text,
+			       d.title, c.heading_path, c.context_prefix, d.summary, c.content, ''::text, d.updated_at,
+			       NULL::double precision AS distance
+			FROM documents d
+			JOIN chunks c ON c.document_id = d.id
+			WHERE d.id = ANY($1::text[])
+			  AND ($2 = '' OR d.project = $2)
+			  AND ($3 = '' OR d.doc_type = $3)
+			  AND ($4 = '' OR $4 = ANY(d.tags))
+			ORDER BY d.id, c.section_index ASC`,
+			ids, q.Project, q.Type, q.Tag)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SearchHit
+	for rows.Next() {
+		var h SearchHit
+		var dist *float64
+		if err := rows.Scan(
+			&h.Kind, &h.ID, &h.DocumentID, &h.Project, &h.Type, &h.State,
+			&h.Title, &h.HeadingPath, &h.ContextPrefix, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &dist); err != nil {
+			return nil, err
+		}
+		h.Distance = dist
+		h.Score = missingRRF[h.DocumentID] * supersederInjectScale * ComputeRecencyWeight(h.UpdatedAt, now)
+		h.GraphBoosted = true
+		out = append(out, h)
+	}
+	return out, rows.Err()
 }
 
 func hasSeedGraphLink(selfKey string, edges map[string][]graphEdge, seedKeys map[string]bool) bool {
