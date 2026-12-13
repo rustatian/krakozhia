@@ -274,7 +274,8 @@ func (w *Worker) enrichNote(ctx context.Context, noteID string) error {
 	if err != nil {
 		return err
 	}
-	if err := w.store.UpdateNoteEnrichment(ctx, n.ID, meta.Summary, meta.Tags); err != nil {
+	updated, err := w.store.UpdateNoteEnrichment(ctx, n.ID, n.ContentHash, meta.Summary, meta.Tags)
+	if err != nil || !updated {
 		return err
 	}
 	embedText := store.NoteEmbedText(n.Name, n.Description, meta.Summary, meta.Tags, n.Content)
@@ -282,7 +283,8 @@ func (w *Worker) enrichNote(ctx context.Context, noteID string) error {
 	if err != nil {
 		return err
 	}
-	return w.store.UpdateNoteEmbedding(ctx, n.ID, vec)
+	_, err = w.store.UpdateNoteEmbedding(ctx, n.ID, n.ContentHash, vec)
+	return err
 }
 
 func (w *Worker) distillChat(ctx context.Context, chatID string) error {

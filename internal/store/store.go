@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -552,6 +553,36 @@ func (s *Store) getChunkExact(ctx context.Context, chunkID string) (Chunk, error
 	return ch, err
 }
 
+// GetChunkForRevision returns a single chunk only when its parent document is currently at expectedRev.
+func (s *Store) GetChunkForRevision(ctx context.Context, chunkID string, expectedRev int) (Chunk, error) {
+	ch, err := s.getChunkForRevisionExact(ctx, chunkID, expectedRev)
+	if !errors.Is(err, ErrNotFound) {
+		return ch, err
+	}
+	rewritten, changed, resolveErr := resolveAliasPrefix(ctx, s.pool, chunkID)
+	if resolveErr != nil {
+		return Chunk{}, resolveErr
+	}
+	if !changed {
+		return Chunk{}, ErrNotFound
+	}
+	return s.getChunkForRevisionExact(ctx, rewritten, expectedRev)
+}
+
+func (s *Store) getChunkForRevisionExact(ctx context.Context, chunkID string, expectedRev int) (Chunk, error) {
+	var ch Chunk
+	err := s.pool.QueryRow(ctx, `
+		SELECT c.id, c.document_id, c.section_index, c.heading_path, c.content, c.context_prefix, (c.embedding IS NOT NULL), c.updated_at
+		FROM chunks c
+		JOIN documents d ON d.id = c.document_id
+		WHERE c.id = $1 AND d.current_revision = $2`, chunkID, expectedRev).Scan(
+		&ch.ID, &ch.DocumentID, &ch.SectionIndex, &ch.HeadingPath, &ch.Content, &ch.ContextPrefix, &ch.HasEmbedding, &ch.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Chunk{}, ErrNotFound
+	}
+	return ch, err
+}
+
 // ListDocuments returns document metadata filtered by optional project and docType.
 func (s *Store) ListDocuments(ctx context.Context, project, docType string, limit int) ([]Document, error) {
 	if limit <= 0 {
@@ -587,7 +618,7 @@ func (s *Store) ListBriefDocuments(ctx context.Context, project string, foundati
 		SELECT id, project, name, doc_type, title, summary, tags, current_revision, current_revision, '', source_agent, created_at, updated_at
 		FROM documents
 		WHERE project = $1
-		  AND doc_type IN ('spec', 'decision', 'guide', 'plan')
+		  AND lower(doc_type) IN ('spec', 'decision', 'guide', 'plan')
 		ORDER BY updated_at DESC, id ASC
 		LIMIT $2`, resolved, foundationalLimit)
 	if err != nil {
@@ -597,7 +628,7 @@ func (s *Store) ListBriefDocuments(ctx context.Context, project string, foundati
 		SELECT id, project, name, doc_type, title, summary, tags, current_revision, current_revision, '', source_agent, created_at, updated_at
 		FROM documents
 		WHERE project = $1
-		  AND doc_type NOT IN ('roadmap', 'spec', 'decision', 'guide', 'plan')
+		  AND lower(doc_type) NOT IN ('roadmap', 'spec', 'decision', 'guide', 'plan')
 		ORDER BY updated_at DESC, id ASC
 		LIMIT $2`, resolved, activityLimit)
 	if err != nil {
@@ -640,8 +671,8 @@ func (s *Store) DeleteDocument(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	var deletedProject string
-	err = tx.QueryRow(ctx, `DELETE FROM documents WHERE id = $1 RETURNING project`, targetID).Scan(&deletedProject)
+	var deletedProject, deletedName string
+	err = tx.QueryRow(ctx, `DELETE FROM documents WHERE id = $1 RETURNING project, name`, targetID).Scan(&deletedProject, &deletedName)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -656,8 +687,44 @@ func (s *Store) DeleteDocument(ctx context.Context, id string) error {
 		WHERE target_kind = 'doc' AND target_id = $1 AND status = 'pending'`, targetID); err != nil {
 		return err
 	}
-	if deletedProject != "" {
-		if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", deletedProject, deletedProject); err != nil {
+	if deletedName == "org-roadmap" {
+		rows, err := tx.Query(ctx, `
+			SELECT DISTINCT p.project
+			FROM (
+				SELECT project FROM project_repos WHERE owner = $1
+				UNION
+				SELECT project FROM github_repos WHERE owner = $1 AND NOT is_archived
+			) p
+			WHERE EXISTS (SELECT 1 FROM chat_sessions cs WHERE cs.project = p.project)
+			ORDER BY p.project ASC`, deletedProject)
+		if err != nil {
+			return err
+		}
+		var childProjects []string
+		for rows.Next() {
+			var cp string
+			if err := rows.Scan(&cp); err != nil {
+				rows.Close()
+				return err
+			}
+			childProjects = append(childProjects, cp)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		for _, cp := range childProjects {
+			if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", cp, cp); err != nil {
+				return err
+			}
+		}
+	} else if deletedProject != "" {
+		canonical, err := resolveProjectName(ctx, tx, deletedProject)
+		if err != nil {
+			return err
+		}
+		if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", canonical, canonical); err != nil {
 			return err
 		}
 	}
@@ -792,7 +859,17 @@ func (s *Store) DeleteNotes(ctx context.Context, ids []string) error {
 		WHERE target_kind = 'note' AND target_id = ANY($1) AND status = 'pending'`, ids); err != nil {
 		return err
 	}
+	canonicalProjects := make(map[string]bool, len(affectedProjects))
 	for proj := range affectedProjects {
+		canonical, err := resolveProjectName(ctx, tx, proj)
+		if err != nil {
+			return err
+		}
+		if canonical != "" {
+			canonicalProjects[canonical] = true
+		}
+	}
+	for _, proj := range slices.Sorted(maps.Keys(canonicalProjects)) {
 		if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", proj, proj); err != nil {
 			return err
 		}
@@ -1300,7 +1377,7 @@ func (s *Store) UpdateChunkEnrichment(ctx context.Context, chunkID string, expec
 // When expectedRev > 0, the update runs only while the parent document stays at expectedRev.
 func (s *Store) UpdateChunkEmbedding(ctx context.Context, chunkID string, expectedRev int, emb []float32) (bool, error) {
 	if len(emb) == 0 {
-		return false, nil
+		return false, fmt.Errorf("%w: chunk embedding is required", ErrInvalidInput)
 	}
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE chunks c
@@ -1317,13 +1394,20 @@ func (s *Store) UpdateChunkEmbedding(ctx context.Context, chunkID string, expect
 }
 
 // UpdateNoteEnrichment writes derived summary and tags onto a memory note without altering source updated_at.
-func (s *Store) UpdateNoteEnrichment(ctx context.Context, noteID, summary string, tags []string) error {
+// When expectedHash is non-empty, the update runs only while content_hash still matches expectedHash.
+func (s *Store) UpdateNoteEnrichment(ctx context.Context, noteID, expectedHash, summary string, tags []string) (bool, error) {
 	if tags == nil {
 		tags = []string{}
 	}
-	_, err := s.pool.Exec(ctx, `
-		UPDATE notes SET summary = $2, tags = $3 WHERE id = $1`, noteID, summary, tags)
-	return err
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE notes
+		SET summary = $2, tags = $3
+		WHERE id = $1
+		  AND ($4 = '' OR content_hash = $4)`, noteID, summary, tags, expectedHash)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // ListChunks returns all chunks of a document ordered by section_index.
@@ -1384,10 +1468,17 @@ func (s *Store) ListNotes(ctx context.Context, project, noteType string, limit i
 }
 
 // UpdateNoteEmbedding writes an embedding vector onto an existing memory note without altering source updated_at.
-func (s *Store) UpdateNoteEmbedding(ctx context.Context, noteID string, emb []float32) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE notes SET embedding = $2 WHERE id = $1`, noteID, optionalVector(emb))
-	return err
+// When expectedHash is non-empty, the update runs only while content_hash still matches expectedHash.
+func (s *Store) UpdateNoteEmbedding(ctx context.Context, noteID, expectedHash string, emb []float32) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE notes
+		SET embedding = $2
+		WHERE id = $1
+		  AND ($3 = '' OR content_hash = $3)`, noteID, optionalVector(emb), expectedHash)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // ListProjectSummaries returns per-project record and job counts for projects with at least one chat session, ordered by active jobs then recency.

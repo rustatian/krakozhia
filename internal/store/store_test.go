@@ -1590,11 +1590,15 @@ func TestEnrichmentPreservesSourceUpdatedAt(t *testing.T) {
 	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/aged-doc", 0, "Derived summary.", []string{"history"}); err != nil || !ok {
 		t.Fatalf("UpdateDocumentEnrichment: ok=%v err=%v", ok, err)
 	}
-	if err := s.UpdateNoteEnrichment(ctx, "krakozhia/aged-note", "Derived note summary.", []string{"history"}); err != nil {
-		t.Fatalf("UpdateNoteEnrichment: %v", err)
+	if ok, err := s.UpdateNoteEnrichment(ctx, "krakozhia/aged-note", "", "Derived note summary.", []string{"history"}); err != nil || !ok {
+		t.Fatalf("UpdateNoteEnrichment: ok=%v err=%v", ok, err)
 	}
-	if err := s.UpdateNoteEmbedding(ctx, "krakozhia/aged-note", vec); err != nil {
-		t.Fatalf("UpdateNoteEmbedding: %v", err)
+	if ok, err := s.UpdateNoteEmbedding(ctx, "krakozhia/aged-note", "", vec); err != nil || !ok {
+		t.Fatalf("UpdateNoteEmbedding: ok=%v err=%v", ok, err)
+	}
+	// Stale content_hash guard blocks outdated enrichment writes.
+	if ok, err := s.UpdateNoteEnrichment(ctx, "krakozhia/aged-note", "stale-hash", "Wrong summary.", []string{"wrong"}); err != nil || ok {
+		t.Fatalf("stale UpdateNoteEnrichment = ok:%v err:%v, want false, nil", ok, err)
 	}
 
 	doc, err := s.GetDocument(ctx, "krakozhia/aged-doc", 0)
@@ -1657,5 +1661,54 @@ func TestClaimNextJobPriorityOrder(t *testing.T) {
 	}
 	if !slices.Equal(gotOrder, wantOrder) {
 		t.Fatalf("claim order = %v, want %v", gotOrder, wantOrder)
+	}
+}
+
+func TestDeleteOrgRoadmapRefreshesChildProjectsNotOwner(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	if _, err := s.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "claude",
+		ExternalID:  "org-del-chat",
+		Project:     "child-proj",
+		Title:       "Child session",
+		RawExcerpt:  "User: Track child-proj.\nAssistant: Done.",
+	}); err != nil {
+		t.Fatalf("UpsertChatSession: %v", err)
+	}
+	if err := s.UpsertGitHubRepo(ctx, store.GitHubRepo{
+		FullName: "my-org/child-repo",
+		Owner:    "my-org",
+		Name:     "child-repo",
+		Project:  "child-proj",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepo: %v", err)
+	}
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "my-org",
+		Name:             "org-roadmap",
+		DocType:          "roadmap",
+		Title:            "my-org Roadmap",
+		Content:          "# my-org Roadmap\n\nDirection.\n",
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+		Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Roadmap", Content: "Direction."}}},
+	}); err != nil {
+		t.Fatalf("SaveDocument org-roadmap: %v", err)
+	}
+	if err := s.Exec(ctx, `DELETE FROM enrichment_jobs`); err != nil {
+		t.Fatalf("clear jobs: %v", err)
+	}
+
+	if err := s.DeleteDocument(ctx, "my-org/org-roadmap"); err != nil {
+		t.Fatalf("DeleteDocument org-roadmap: %v", err)
+	}
+	jobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "pending", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListEnrichmentJobs: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].JobType != "refresh_brief" || jobs[0].TargetID != "child-proj" {
+		t.Fatalf("pending jobs after deleting org-roadmap = %+v, want single refresh_brief for child-proj", jobs)
 	}
 }

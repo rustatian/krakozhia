@@ -147,7 +147,7 @@ func deleteRecordLinksTx(ctx context.Context, tx pgx.Tx, kind string, ids ...str
 }
 
 // AddRecordLink validates and records a typed link between two knowledge records.
-// Manual links are never downgraded to auto on conflict.
+// Manual links and their notes are never downgraded or overwritten by auto links on conflict.
 func (s *Store) AddRecordLink(ctx context.Context, link RecordLink) error {
 	if err := ValidateRecordLink(link); err != nil {
 		return err
@@ -158,7 +158,10 @@ func (s *Store) AddRecordLink(ctx context.Context, link RecordLink) error {
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (source_kind, source_id, target_kind, target_id, relation)
 		DO UPDATE SET
-			note = EXCLUDED.note,
+			note = CASE
+				WHEN record_links.source = 'manual' AND EXCLUDED.source <> 'manual' THEN record_links.note
+				ELSE EXCLUDED.note
+			END,
 			source = CASE
 				WHEN record_links.source = 'manual' OR EXCLUDED.source = 'manual' THEN 'manual'
 				ELSE EXCLUDED.source
@@ -182,13 +185,15 @@ func (s *Store) ReplaceAutoRecordLinks(ctx context.Context, sourceKind, sourceID
 	if !slices.Contains(validRecordKinds, sourceKind) || sourceID == "" {
 		return false, fmt.Errorf("%w: valid source_kind and source_id are required", ErrInvalidInput)
 	}
-	for i := range links {
-		links[i].SourceKind = sourceKind
-		links[i].SourceID = sourceID
-		links[i].Source = "auto"
-		if err := ValidateRecordLink(links[i]); err != nil {
+	normalized := make([]RecordLink, len(links))
+	for i, link := range links {
+		link.SourceKind = sourceKind
+		link.SourceID = sourceID
+		link.Source = "auto"
+		if err := ValidateRecordLink(link); err != nil {
 			return false, err
 		}
+		normalized[i] = link
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -199,7 +204,7 @@ func (s *Store) ReplaceAutoRecordLinks(ctx context.Context, sourceKind, sourceID
 
 	if sourceKind == "doc" && expectedDocRev > 0 {
 		var curRev int
-		err := tx.QueryRow(ctx, `SELECT current_revision FROM documents WHERE id = $1 FOR SHARE`, sourceID).Scan(&curRev)
+		err := tx.QueryRow(ctx, `SELECT current_revision FROM documents WHERE id = $1 FOR NO KEY UPDATE`, sourceID).Scan(&curRev)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return false, nil
 		}
@@ -216,7 +221,7 @@ func (s *Store) ReplaceAutoRecordLinks(ctx context.Context, sourceKind, sourceID
 		WHERE source_kind = $1 AND source_id = $2 AND source = 'auto'`, sourceKind, sourceID); err != nil {
 		return false, err
 	}
-	for _, link := range links {
+	for _, link := range normalized {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO record_links (source_kind, source_id, target_kind, target_id, relation, source, note)
 			VALUES ($1, $2, $3, $4, $5, 'auto', $6)
