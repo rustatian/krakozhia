@@ -51,15 +51,24 @@ type recallLogEntry struct {
 }
 
 type recallCandidate struct {
-	Kind      string   `json:"kind"`
-	ID        string   `json:"id"`
-	Distance  *float64 `json:"distance,omitempty"`
-	TextScore *float64 `json:"text_score,omitempty"`
-	Score     float64  `json:"score"`
+	Kind         string   `json:"kind"`
+	ID           string   `json:"id"`
+	Distance     *float64 `json:"distance,omitempty"`
+	TextScore    *float64 `json:"text_score,omitempty"`
+	RerankScore  *float64 `json:"rerank_score,omitempty"`
+	SupersededBy string   `json:"superseded_by,omitempty"`
+	Score        float64  `json:"score"`
 }
 
-// RecallGate returns true when a hit passes either the distance limit or text-score floor.
-func RecallGate(hit store.SearchHit, maxDist, minText float64) bool {
+// RecallGate reports whether a hit is not superseded and passes relevance gating.
+// When RerankScore is present, gating uses the cross-encoder logit floor; otherwise it checks vector distance or lexical score.
+func RecallGate(hit store.SearchHit, maxDist, minText, minRerank float64) bool {
+	if hit.SupersededBy != "" {
+		return false
+	}
+	if hit.RerankScore != nil {
+		return *hit.RerankScore >= minRerank
+	}
 	if hit.Distance != nil && *hit.Distance <= maxDist {
 		return true
 	}
@@ -159,11 +168,13 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 	entry.Degraded = resp.Degraded
 	for _, h := range resp.Hits {
 		entry.Candidates = append(entry.Candidates, recallCandidate{
-			Kind:      h.Kind,
-			ID:        h.ID,
-			Distance:  h.Distance,
-			TextScore: h.TextScore,
-			Score:     h.Score,
+			Kind:         h.Kind,
+			ID:           h.ID,
+			Distance:     h.Distance,
+			TextScore:    h.TextScore,
+			RerankScore:  h.RerankScore,
+			SupersededBy: h.SupersededBy,
+			Score:        h.Score,
 		})
 	}
 
@@ -175,7 +186,7 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 	var lines []string
 	var newlySent []string
 	for _, h := range resp.Hits {
-		if !RecallGate(h, cfg.MaxDistance, cfg.MinTextScore) {
+		if !RecallGate(h, cfg.MaxDistance, cfg.MinTextScore, cfg.MinRerankScore) {
 			continue
 		}
 		if sentMap[h.ID] {
