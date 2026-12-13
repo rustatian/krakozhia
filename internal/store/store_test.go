@@ -367,11 +367,11 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 	if err := s.CompleteJob(ctx, job.ID); err != nil {
 		t.Fatalf("CompleteJob: %v", err)
 	}
-	if err := s.UpdateDocumentEnrichment(ctx, "krakozhia/vector-design", "Summary text.", []string{"postgres", "pgvector"}); err != nil {
-		t.Fatalf("UpdateDocumentEnrichment: %v", err)
+	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/vector-design", 0, "Summary text.", []string{"postgres", "pgvector"}); err != nil || !ok {
+		t.Fatalf("UpdateDocumentEnrichment: ok=%v err=%v", ok, err)
 	}
-	if err := s.UpdateChunkEnrichment(ctx, "krakozhia/vector-design#0", "Context prefix.", v0); err != nil {
-		t.Fatalf("UpdateChunkEnrichment: %v", err)
+	if ok, err := s.UpdateChunkEnrichment(ctx, "krakozhia/vector-design#0", 0, "Context prefix.", v0); err != nil || !ok {
+		t.Fatalf("UpdateChunkEnrichment: ok=%v err=%v", ok, err)
 	}
 	if err := s.UpsertProjectBrief(ctx, "krakozhia", "# Brief\nUses pgvector.", "hash123"); err != nil {
 		t.Fatalf("UpsertProjectBrief: %v", err)
@@ -1023,14 +1023,14 @@ func TestWeightedFTSPgTrgmStateAndLearningSearch(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SaveDocument body-hit: %v", err)
 	}
-	if err := s.UpdateDocumentEnrichment(ctx, "krakozhia/heading-hit", "Covers xylophone summary metadata.", []string{"search"}); err != nil {
-		t.Fatalf("UpdateDocumentEnrichment: %v", err)
+	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/heading-hit", 0, "Covers xylophone summary metadata.", []string{"search"}); err != nil || !ok {
+		t.Fatalf("UpdateDocumentEnrichment: ok=%v err=%v", ok, err)
 	}
-	if err := s.UpdateChunkEnrichment(ctx, "krakozhia/heading-hit#0", "Storage architecture prefix.", vMatch); err != nil {
-		t.Fatalf("UpdateChunkEnrichment heading-hit: %v", err)
+	if ok, err := s.UpdateChunkEnrichment(ctx, "krakozhia/heading-hit#0", 0, "Storage architecture prefix.", vMatch); err != nil || !ok {
+		t.Fatalf("UpdateChunkEnrichment heading-hit: ok=%v err=%v", ok, err)
 	}
-	if err := s.UpdateChunkEnrichment(ctx, "krakozhia/body-hit#0", "Storage architecture prefix.", vOrth); err != nil {
-		t.Fatalf("UpdateChunkEnrichment body-hit: %v", err)
+	if ok, err := s.UpdateChunkEnrichment(ctx, "krakozhia/body-hit#0", 0, "Storage architecture prefix.", vOrth); err != nil || !ok {
+		t.Fatalf("UpdateChunkEnrichment body-hit: ok=%v err=%v", ok, err)
 	}
 
 	// Note with compound identifier for pg_trgm substring and typo matching.
@@ -1587,8 +1587,8 @@ func TestEnrichmentPreservesSourceUpdatedAt(t *testing.T) {
 		t.Fatalf("UpsertNote aged-note: %v", err)
 	}
 
-	if err := s.UpdateDocumentEnrichment(ctx, "krakozhia/aged-doc", "Derived summary.", []string{"history"}); err != nil {
-		t.Fatalf("UpdateDocumentEnrichment: %v", err)
+	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/aged-doc", 0, "Derived summary.", []string{"history"}); err != nil || !ok {
+		t.Fatalf("UpdateDocumentEnrichment: ok=%v err=%v", ok, err)
 	}
 	if err := s.UpdateNoteEnrichment(ctx, "krakozhia/aged-note", "Derived note summary.", []string{"history"}); err != nil {
 		t.Fatalf("UpdateNoteEnrichment: %v", err)

@@ -186,6 +186,7 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 		validIDs[p.ID] = true
 	}
 
+	rev := doc.CurrentRevision
 	rawMeta, err := w.inf.ChatJSON(ctx, docMetaSystemPrompt, buildDocMetaPrompt(doc, peers), 1024)
 	if err != nil {
 		return err
@@ -194,32 +195,37 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 	if err != nil {
 		return err
 	}
-	if err := w.store.UpdateDocumentEnrichment(ctx, doc.ID, meta.Summary, meta.Tags); err != nil {
+	updated, err := w.store.UpdateDocumentEnrichment(ctx, doc.ID, rev, meta.Summary, meta.Tags)
+	if err != nil || !updated {
 		return err
 	}
+
+	autoLinks := make([]store.RecordLink, 0, len(meta.PossibleSupersedes)+len(meta.RelatedDocs))
 	for _, link := range meta.PossibleSupersedes {
-		if err := w.store.AddRecordLink(ctx, store.RecordLink{
+		autoLinks = append(autoLinks, store.RecordLink{
 			SourceKind: "doc",
 			SourceID:   doc.ID,
 			TargetKind: "doc",
 			TargetID:   link.ID,
 			Relation:   "possible_supersedes",
+			Source:     "auto",
 			Note:       link.Reason,
-		}); err != nil {
-			return err
-		}
+		})
 	}
 	for _, link := range meta.RelatedDocs {
-		if err := w.store.AddRecordLink(ctx, store.RecordLink{
+		autoLinks = append(autoLinks, store.RecordLink{
 			SourceKind: "doc",
 			SourceID:   doc.ID,
 			TargetKind: "doc",
 			TargetID:   link.ID,
 			Relation:   "related_to",
+			Source:     "auto",
 			Note:       link.Reason,
-		}); err != nil {
-			return err
-		}
+		})
+	}
+	replaced, err := w.store.ReplaceAutoRecordLinks(ctx, "doc", doc.ID, rev, autoLinks)
+	if err != nil || !replaced {
+		return err
 	}
 
 	chunks, err := w.store.ListChunks(ctx, doc.ID)
@@ -238,8 +244,36 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 		if err != nil {
 			return err
 		}
-		if err := w.store.UpdateChunkEnrichment(ctx, ch.ID, prefix, vec); err != nil {
+		ok, err := w.store.UpdateChunkEnrichment(ctx, ch.ID, rev, prefix, vec)
+		if err != nil || !ok {
 			return err
+		}
+	}
+
+	// Recover base embeddings for any tail sections beyond MaxChunksPerDoc left unembedded by write-time outages.
+	var missingTail []store.Chunk
+	for _, ch := range chunks[limit:] {
+		if !ch.HasEmbedding {
+			missingTail = append(missingTail, ch)
+		}
+	}
+	if len(missingTail) > 0 {
+		texts := make([]string, len(missingTail))
+		for i, ch := range missingTail {
+			texts[i] = chunk.Section{HeadingPath: ch.HeadingPath, Content: ch.Content}.EmbedText()
+		}
+		vecs, err := w.inf.EmbedDocuments(ctx, texts)
+		if err != nil {
+			return err
+		}
+		if len(vecs) != len(missingTail) {
+			return fmt.Errorf("inference returned %d embeddings for %d tail chunks", len(vecs), len(missingTail))
+		}
+		for i, ch := range missingTail {
+			ok, err := w.store.UpdateChunkEmbedding(ctx, ch.ID, rev, vecs[i])
+			if err != nil || !ok {
+				return err
+			}
 		}
 	}
 	return nil

@@ -536,17 +536,26 @@ func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (sto
 	}
 	title := cmp.Or(strings.TrimSpace(req.Title), chunk.Title(req.Content), name)
 
-	sections := chunk.Split(req.Content, title)
-	chunkInputs := make([]store.ChunkInput, len(sections))
-	texts := make([]string, len(sections))
-	for i, sec := range sections {
-		chunkInputs[i] = store.ChunkInput{Section: sec}
-		texts[i] = sec.EmbedText()
+	var chunkInputs []store.ChunkInput
+	skipEmbed := false
+	if state, err := s.store.GetDocumentWriteState(ctx, project, name, req.Content); err == nil &&
+		state.Exists && state.ContentMatch && state.ChunkCount > 0 && state.MissingEmbeddings == 0 &&
+		(req.ExpectedRevision == nil || *req.ExpectedRevision == state.CurrentRevision) {
+		skipEmbed = true
 	}
-	if s.inf != nil && len(texts) > 0 {
-		if vecs, err := s.inf.EmbedDocuments(ctx, texts); err == nil && len(vecs) == len(sections) {
-			for i, vec := range vecs {
-				chunkInputs[i].Embedding = vec
+	if !skipEmbed {
+		sections := chunk.Split(req.Content, title)
+		chunkInputs = make([]store.ChunkInput, len(sections))
+		texts := make([]string, len(sections))
+		for i, sec := range sections {
+			chunkInputs[i] = store.ChunkInput{Section: sec}
+			texts[i] = sec.EmbedText()
+		}
+		if s.inf != nil && len(texts) > 0 {
+			if vecs, err := s.inf.EmbedDocuments(ctx, texts); err == nil && len(vecs) == len(sections) {
+				for i, vec := range vecs {
+					chunkInputs[i].Embedding = vec
+				}
 			}
 		}
 	}
@@ -573,12 +582,43 @@ func (s *Server) getDocument(ctx context.Context, id string, revision int) (GetD
 	if strings.TrimSpace(id) == "" {
 		return GetDocumentResponse{}, badRequestError{msg: "id is required"}
 	}
-	if strings.Contains(id, "#") {
-		ch, err := s.store.GetChunk(ctx, id)
+	if docID, rawIdx, hasSection := strings.Cut(id, "#"); hasSection {
+		if revision <= 0 {
+			ch, err := s.store.GetChunk(ctx, id)
+			if err != nil {
+				return GetDocumentResponse{}, err
+			}
+			return GetDocumentResponse{Kind: "chunk", Chunk: &ch}, nil
+		}
+		secIdx, err := strconv.Atoi(strings.TrimSpace(rawIdx))
+		if err != nil || secIdx < 0 {
+			return GetDocumentResponse{}, store.ErrNotFound
+		}
+		doc, err := s.store.GetDocument(ctx, docID, revision)
 		if err != nil {
 			return GetDocumentResponse{}, err
 		}
-		return GetDocumentResponse{Kind: "chunk", Chunk: &ch}, nil
+		if doc.Revision == doc.CurrentRevision {
+			if ch, err := s.store.GetChunk(ctx, fmt.Sprintf("%s#%d", doc.ID, secIdx)); err == nil {
+				return GetDocumentResponse{Kind: "chunk", Chunk: &ch}, nil
+			}
+		}
+		sections := chunk.Split(doc.ContentMD, doc.Title)
+		if secIdx >= len(sections) {
+			return GetDocumentResponse{}, store.ErrNotFound
+		}
+		sec := sections[secIdx]
+		return GetDocumentResponse{
+			Kind: "chunk",
+			Chunk: &store.Chunk{
+				ID:           fmt.Sprintf("%s#%d", doc.ID, sec.Index),
+				DocumentID:   doc.ID,
+				SectionIndex: sec.Index,
+				HeadingPath:  sec.HeadingPath,
+				Content:      sec.Content,
+				UpdatedAt:    doc.UpdatedAt,
+			},
+		}, nil
 	}
 	doc, err := s.store.GetDocument(ctx, id, revision)
 	if err != nil {

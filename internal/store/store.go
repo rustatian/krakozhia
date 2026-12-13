@@ -84,7 +84,17 @@ type Chunk struct {
 	HeadingPath   string    `json:"heading_path"`
 	Content       string    `json:"content"`
 	ContextPrefix string    `json:"context_prefix"`
+	HasEmbedding  bool      `json:"-"`
 	UpdatedAt     time.Time `json:"updated_at"`
+}
+
+// DocumentWriteState summarizes the stored revision and chunk embedding completeness for a document.
+type DocumentWriteState struct {
+	Exists            bool
+	CurrentRevision   int
+	ContentMatch      bool
+	ChunkCount        int
+	MissingEmbeddings int
 }
 
 // UpsertNoteInput specifies a memory note upsert request.
@@ -182,6 +192,7 @@ type RecordLink struct {
 	TargetKind string    `json:"target_kind"`
 	TargetID   string    `json:"target_id"`
 	Relation   string    `json:"relation"`
+	Source     string    `json:"source,omitempty"`
 	Note       string    `json:"note"`
 	CreatedAt  time.Time `json:"created_at"`
 }
@@ -287,6 +298,45 @@ func inferJobProject(targetKind, targetID string) string {
 	return ""
 }
 
+// GetDocumentWriteState checks whether a document already exists with matching content and complete embeddings.
+func (s *Store) GetDocumentWriteState(ctx context.Context, project, name, content string) (DocumentWriteState, error) {
+	resolved, err := resolveProjectName(ctx, s.pool, project)
+	if err != nil {
+		return DocumentWriteState{}, err
+	}
+	id := resolved + "/" + strings.TrimSpace(name)
+	wantHash := hashContent(content)
+
+	var (
+		curRev     int
+		curHash    string
+		chunkCount int
+		missingEmb int
+	)
+	err = s.pool.QueryRow(ctx, `
+		SELECT d.current_revision, coalesce(r.content_hash, ''),
+		       count(c.id),
+		       count(c.id) FILTER (WHERE c.embedding IS NULL)
+		FROM documents d
+		LEFT JOIN document_revisions r ON r.document_id = d.id AND r.revision = d.current_revision
+		LEFT JOIN chunks c ON c.document_id = d.id
+		WHERE d.id = $1
+		GROUP BY d.id, d.current_revision, r.content_hash`, id).Scan(&curRev, &curHash, &chunkCount, &missingEmb)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return DocumentWriteState{}, nil
+	}
+	if err != nil {
+		return DocumentWriteState{}, err
+	}
+	return DocumentWriteState{
+		Exists:            true,
+		CurrentRevision:   curRev,
+		ContentMatch:      curHash == wantHash,
+		ChunkCount:        chunkCount,
+		MissingEmbeddings: missingEmb,
+	}, nil
+}
+
 // SaveDocument stores a document, creates a new revision when changed, replaces chunks, and queues enrichment.
 func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDocumentResult, error) {
 	rawProject, err := ValidateProjectName(in.Project)
@@ -349,6 +399,18 @@ func (s *Store) SaveDocument(ctx context.Context, in SaveDocumentInput) (SaveDoc
 		return SaveDocumentResult{}, fmt.Errorf("%w: document %s is at revision %d, expected %d", ErrConflict, id, curRev, *in.ExpectedRevision)
 	}
 	if err == nil && curHash == hash && curChunks > 0 {
+		for _, ch := range in.Chunks {
+			if len(ch.Embedding) == 0 {
+				continue
+			}
+			chunkID := fmt.Sprintf("%s#%d", id, ch.Section.Index)
+			if _, err := tx.Exec(ctx, `
+				UPDATE chunks
+				SET embedding = $2, updated_at = NOW()
+				WHERE id = $1 AND embedding IS NULL`, chunkID, pgvector.NewVector(ch.Embedding)); err != nil {
+				return SaveDocumentResult{}, err
+			}
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return SaveDocumentResult{}, err
 		}
@@ -1108,21 +1170,57 @@ func stripLeadingFrontmatter(content string) string {
 }
 
 // UpdateDocumentEnrichment writes derived summary and tags onto documents without altering source updated_at.
-func (s *Store) UpdateDocumentEnrichment(ctx context.Context, docID, summary string, tags []string) error {
+// When expectedRev > 0, the update runs only while current_revision still matches expectedRev.
+func (s *Store) UpdateDocumentEnrichment(ctx context.Context, docID string, expectedRev int, summary string, tags []string) (bool, error) {
 	if tags == nil {
 		tags = []string{}
 	}
-	_, err := s.pool.Exec(ctx, `
-		UPDATE documents SET summary = $2, tags = $3 WHERE id = $1`, docID, summary, tags)
-	return err
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE documents
+		SET summary = $2, tags = $3
+		WHERE id = $1
+		  AND ($4 <= 0 OR current_revision = $4)`, docID, summary, tags, expectedRev)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // UpdateChunkEnrichment writes a contextual prefix and updated embedding onto one chunk.
-func (s *Store) UpdateChunkEnrichment(ctx context.Context, chunkID, prefix string, emb []float32) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE chunks SET context_prefix = $2, embedding = $3, updated_at = NOW() WHERE id = $1`,
-		chunkID, prefix, optionalVector(emb))
-	return err
+// When expectedRev > 0, the update runs only while the parent document stays at expectedRev.
+func (s *Store) UpdateChunkEnrichment(ctx context.Context, chunkID string, expectedRev int, prefix string, emb []float32) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE chunks c
+		SET context_prefix = $2, embedding = $3, updated_at = NOW()
+		FROM documents d
+		WHERE c.id = $1
+		  AND d.id = c.document_id
+		  AND ($4 <= 0 OR d.current_revision = $4)`,
+		chunkID, prefix, optionalVector(emb), expectedRev)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// UpdateChunkEmbedding writes an embedding vector onto one chunk without altering its context_prefix.
+// When expectedRev > 0, the update runs only while the parent document stays at expectedRev.
+func (s *Store) UpdateChunkEmbedding(ctx context.Context, chunkID string, expectedRev int, emb []float32) (bool, error) {
+	if len(emb) == 0 {
+		return false, nil
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE chunks c
+		SET embedding = $2, updated_at = NOW()
+		FROM documents d
+		WHERE c.id = $1
+		  AND d.id = c.document_id
+		  AND ($3 <= 0 OR d.current_revision = $3)`,
+		chunkID, pgvector.NewVector(emb), expectedRev)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // UpdateNoteEnrichment writes derived summary and tags onto a memory note without altering source updated_at.
@@ -1138,7 +1236,7 @@ func (s *Store) UpdateNoteEnrichment(ctx context.Context, noteID, summary string
 // ListChunks returns all chunks of a document ordered by section_index.
 func (s *Store) ListChunks(ctx context.Context, docID string) ([]Chunk, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, document_id, section_index, heading_path, content, context_prefix, updated_at
+		SELECT id, document_id, section_index, heading_path, content, context_prefix, (embedding IS NOT NULL), updated_at
 		FROM chunks
 		WHERE document_id = $1
 		ORDER BY section_index ASC`, docID)
@@ -1150,7 +1248,7 @@ func (s *Store) ListChunks(ctx context.Context, docID string) ([]Chunk, error) {
 	var out []Chunk
 	for rows.Next() {
 		var ch Chunk
-		if err := rows.Scan(&ch.ID, &ch.DocumentID, &ch.SectionIndex, &ch.HeadingPath, &ch.Content, &ch.ContextPrefix, &ch.UpdatedAt); err != nil {
+		if err := rows.Scan(&ch.ID, &ch.DocumentID, &ch.SectionIndex, &ch.HeadingPath, &ch.Content, &ch.ContextPrefix, &ch.HasEmbedding, &ch.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, ch)

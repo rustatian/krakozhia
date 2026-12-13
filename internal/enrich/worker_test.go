@@ -130,6 +130,7 @@ type mockInference struct {
 	docMetaPrompt    string
 	docMetaReply     string
 	docMetaMaxTokens int
+	onDocMetaChat    func()
 	embedFn          func(text string) []float32
 }
 
@@ -204,6 +205,9 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int)
 	if strings.Contains(user, "Existing documents") {
 		m.docMetaPrompt = user
 		m.docMetaMaxTokens = maxTokens
+		if m.onDocMetaChat != nil {
+			m.onDocMetaChat()
+		}
 		if m.docMetaReply != "" {
 			return m.docMetaReply, nil
 		}
@@ -1782,5 +1786,190 @@ func TestEnrichDocUsesNearestNeighborPeersAndWritesRelatedLinks(t *testing.T) {
 	relLinks, err := st.ListRecordLinks(ctx, "doc", "krakozhia/related-vector-guide")
 	if err != nil || len(relLinks) != 1 || relLinks[0].Relation != "related_to" || relLinks[0].SourceID != "krakozhia/new-vector-spec" {
 		t.Fatalf("related_to links = %+v, err=%v", relLinks, err)
+	}
+}
+
+func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *testing.T) {
+	st := openEnrichTestStore(t)
+	ctx := t.Context()
+
+	// Seed peer docs for link pruning test.
+	for _, name := range []string{"peer-a", "peer-b", "peer-manual"} {
+		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+			Project:          "krakozhia",
+			Name:             name,
+			DocType:          "spec",
+			Title:            name,
+			Content:          "# " + name + "\n\nPeer body.\n",
+			SkipEnrichDoc:    true,
+			SkipRefreshBrief: true,
+			Chunks: []store.ChunkInput{
+				{Section: chunk.Section{Index: 0, HeadingPath: name, Content: "Peer body."}},
+			},
+		}); err != nil {
+			t.Fatalf("SaveDocument %s: %v", name, err)
+		}
+	}
+
+	// 1. Stale auto link pruning across revisions while preserving manual links.
+	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "krakozhia",
+		Name:             "evolving-doc",
+		DocType:          "spec",
+		Title:            "Evolving Doc",
+		Content:          "# Evolving Doc\n\nRevision one references peer-a.\n",
+		SkipRefreshBrief: true,
+		Chunks: []store.ChunkInput{
+			{Section: chunk.Section{Index: 0, HeadingPath: "Evolving Doc", Content: "Revision one references peer-a."}},
+		},
+	}); err != nil {
+		t.Fatalf("SaveDocument rev1: %v", err)
+	}
+	if err := st.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "doc",
+		SourceID:   "krakozhia/evolving-doc",
+		TargetKind: "doc",
+		TargetID:   "krakozhia/peer-manual",
+		Relation:   "implements",
+		Note:       "manual link",
+	}); err != nil {
+		t.Fatalf("AddRecordLink manual: %v", err)
+	}
+
+	inf := &mockInference{
+		docMetaReply: `{"summary":"Rev 1 summary.","tags":["v1"],"possible_supersedes":[],"related_docs":[{"id":"krakozhia/peer-a","reason":"rev1 peer"}]}`,
+	}
+	w := enrich.New(enrich.Config{
+		Store:           st,
+		Inference:       inf,
+		MaxChunksPerDoc: 3,
+		PollInterval:    10 * time.Millisecond,
+		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
+		t.Fatalf("ProcessOnce rev1 = worked:%v err:%v", worked, err)
+	}
+	if links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/peer-a"); err != nil || len(links) != 1 || links[0].Source != "auto" {
+		t.Fatalf("rev1 auto link peer-a = %+v, err=%v", links, err)
+	}
+
+	// Save rev 2 and enrich with peer-b only: stale peer-a auto link must be pruned, manual peer-manual must remain.
+	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "krakozhia",
+		Name:             "evolving-doc",
+		DocType:          "spec",
+		Title:            "Evolving Doc",
+		Content:          "# Evolving Doc\n\nRevision two references peer-b.\n",
+		SkipRefreshBrief: true,
+		Chunks: []store.ChunkInput{
+			{Section: chunk.Section{Index: 0, HeadingPath: "Evolving Doc", Content: "Revision two references peer-b."}},
+		},
+	}); err != nil {
+		t.Fatalf("SaveDocument rev2: %v", err)
+	}
+	inf.docMetaReply = `{"summary":"Rev 2 summary.","tags":["v2"],"possible_supersedes":[],"related_docs":[{"id":"krakozhia/peer-b","reason":"rev2 peer"}]}`
+	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
+		t.Fatalf("ProcessOnce rev2 = worked:%v err:%v", worked, err)
+	}
+	if links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/peer-a"); err != nil || len(links) != 0 {
+		t.Fatalf("stale auto link peer-a not pruned: %+v, err=%v", links, err)
+	}
+	if links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/peer-b"); err != nil || len(links) != 1 {
+		t.Fatalf("new auto link peer-b missing: %+v, err=%v", links, err)
+	}
+	if links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/peer-manual"); err != nil || len(links) != 1 || links[0].Source != "manual" {
+		t.Fatalf("manual link peer-manual lost: %+v, err=%v", links, err)
+	}
+
+	// 2. Tail chunk vector recovery beyond MaxChunksPerDoc (3 prefix chunks + 3 tail chunks with nil embeddings).
+	sixChunks := make([]store.ChunkInput, 6)
+	for i := range 6 {
+		sixChunks[i] = store.ChunkInput{
+			Section: chunk.Section{Index: i, HeadingPath: fmt.Sprintf("Big Doc > Sec %d", i), Content: fmt.Sprintf("Body section %d.", i)},
+		}
+	}
+	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "krakozhia",
+		Name:             "tail-recovery",
+		DocType:          "spec",
+		Title:            "Tail Recovery",
+		Content:          "# Tail Recovery\n\nSix sections saved during inference outage.\n",
+		SkipRefreshBrief: true,
+		Chunks:           sixChunks,
+	}); err != nil {
+		t.Fatalf("SaveDocument tail-recovery: %v", err)
+	}
+	inf.docMetaReply = `{"summary":"Tail recovery summary.","tags":["recovery"],"possible_supersedes":[],"related_docs":[]}`
+	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
+		t.Fatalf("ProcessOnce tail-recovery = worked:%v err:%v", worked, err)
+	}
+	gotChunks, err := st.ListChunks(ctx, "krakozhia/tail-recovery")
+	if err != nil || len(gotChunks) != 6 {
+		t.Fatalf("ListChunks tail-recovery = %d, err=%v", len(gotChunks), err)
+	}
+	for i, ch := range gotChunks {
+		if !ch.HasEmbedding {
+			t.Fatalf("chunk %d still missing embedding after enrich_doc recovery", i)
+		}
+		if i < 3 && ch.ContextPrefix == "" {
+			t.Fatalf("chunk %d missing context_prefix within MaxChunksPerDoc", i)
+		}
+		if i >= 3 && ch.ContextPrefix != "" {
+			t.Fatalf("chunk %d unexpectedly generated context_prefix past MaxChunksPerDoc: %q", i, ch.ContextPrefix)
+		}
+	}
+
+	// 3. Revision guard: if rev 2 lands while rev 1 enrich_doc is running, rev 1 must not overwrite rev 2 metadata or chunks.
+	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "krakozhia",
+		Name:             "race-doc",
+		DocType:          "spec",
+		Title:            "Race Doc",
+		Content:          "# Race Doc\n\nRevision one text.\n",
+		SkipRefreshBrief: true,
+		Chunks: []store.ChunkInput{
+			{Section: chunk.Section{Index: 0, HeadingPath: "Race Doc", Content: "Revision one text."}},
+		},
+	}); err != nil {
+		t.Fatalf("SaveDocument race-doc rev1: %v", err)
+	}
+	raced := false
+	inf.onDocMetaChat = func() {
+		if raced {
+			return
+		}
+		raced = true
+		_, _ = st.SaveDocument(ctx, store.SaveDocumentInput{
+			Project:          "krakozhia",
+			Name:             "race-doc",
+			DocType:          "spec",
+			Title:            "Race Doc",
+			Summary:          "Authoritative rev 2 summary.",
+			Content:          "# Race Doc\n\nRevision two text.\n",
+			SkipEnrichDoc:    true,
+			SkipRefreshBrief: true,
+			Chunks: []store.ChunkInput{
+				{Section: chunk.Section{Index: 0, HeadingPath: "Race Doc", Content: "Revision two text."}},
+			},
+		})
+	}
+	inf.docMetaReply = `{"summary":"Stale rev 1 summary.","tags":["stale"],"possible_supersedes":[],"related_docs":[{"id":"krakozhia/peer-a","reason":"stale rev1"}]}`
+	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
+		t.Fatalf("ProcessOnce race-doc = worked:%v err:%v", worked, err)
+	}
+	inf.onDocMetaChat = nil
+	afterRace, err := st.GetDocument(ctx, "krakozhia/race-doc", 0)
+	if err != nil {
+		t.Fatalf("GetDocument race-doc: %v", err)
+	}
+	if afterRace.CurrentRevision != 2 || afterRace.Summary != "Authoritative rev 2 summary." {
+		t.Fatalf("stale rev 1 overwrote rev 2: %+v", afterRace)
+	}
+	raceChunks, err := st.ListChunks(ctx, "krakozhia/race-doc")
+	if err != nil || len(raceChunks) != 1 || raceChunks[0].ContextPrefix != "" {
+		t.Fatalf("stale rev 1 wrote context_prefix onto rev 2 chunk: %+v", raceChunks)
+	}
+	if links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/peer-a"); err != nil || len(links) != 0 {
+		t.Fatalf("stale rev 1 wrote record_link after rev 2 landed: %+v", links)
 	}
 }

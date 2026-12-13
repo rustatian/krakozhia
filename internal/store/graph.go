@@ -119,7 +119,19 @@ func ValidateRecordLink(link RecordLink) error {
 	if srcKind == dstKind && srcID == dstID {
 		return fmt.Errorf("%w: record link cannot point to itself (%s:%s)", ErrInvalidInput, srcKind, srcID)
 	}
+	switch strings.ToLower(strings.TrimSpace(link.Source)) {
+	case "", "manual", "auto":
+	default:
+		return fmt.Errorf("%w: invalid record link source %q", ErrInvalidInput, link.Source)
+	}
 	return nil
+}
+
+func normalizeLinkSource(raw string) string {
+	if strings.EqualFold(strings.TrimSpace(raw), "auto") {
+		return "auto"
+	}
+	return "manual"
 }
 
 // deleteRecordLinksTx deletes all incoming and outgoing record_links referencing kind and any of ids.
@@ -135,23 +147,95 @@ func deleteRecordLinksTx(ctx context.Context, tx pgx.Tx, kind string, ids ...str
 }
 
 // AddRecordLink validates and records a typed link between two knowledge records.
+// Manual links are never downgraded to auto on conflict.
 func (s *Store) AddRecordLink(ctx context.Context, link RecordLink) error {
 	if err := ValidateRecordLink(link); err != nil {
 		return err
 	}
+	source := normalizeLinkSource(link.Source)
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO record_links (source_kind, source_id, target_kind, target_id, relation, note)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO record_links (source_kind, source_id, target_kind, target_id, relation, source, note)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		ON CONFLICT (source_kind, source_id, target_kind, target_id, relation)
-		DO UPDATE SET note = EXCLUDED.note`,
+		DO UPDATE SET
+			note = EXCLUDED.note,
+			source = CASE
+				WHEN record_links.source = 'manual' OR EXCLUDED.source = 'manual' THEN 'manual'
+				ELSE EXCLUDED.source
+			END`,
 		strings.TrimSpace(link.SourceKind),
 		strings.TrimSpace(link.SourceID),
 		strings.TrimSpace(link.TargetKind),
 		strings.TrimSpace(link.TargetID),
 		strings.TrimSpace(link.Relation),
+		source,
 		strings.TrimSpace(link.Note),
 	)
 	return err
+}
+
+// ReplaceAutoRecordLinks atomically replaces auto-generated outgoing links for sourceKind:sourceID
+// while preserving manual links and guarding document updates against revision drift.
+func (s *Store) ReplaceAutoRecordLinks(ctx context.Context, sourceKind, sourceID string, expectedDocRev int, links []RecordLink) (bool, error) {
+	sourceKind = strings.TrimSpace(sourceKind)
+	sourceID = strings.TrimSpace(sourceID)
+	if !slices.Contains(validRecordKinds, sourceKind) || sourceID == "" {
+		return false, fmt.Errorf("%w: valid source_kind and source_id are required", ErrInvalidInput)
+	}
+	for i := range links {
+		links[i].SourceKind = sourceKind
+		links[i].SourceID = sourceID
+		links[i].Source = "auto"
+		if err := ValidateRecordLink(links[i]); err != nil {
+			return false, err
+		}
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if sourceKind == "doc" && expectedDocRev > 0 {
+		var curRev int
+		err := tx.QueryRow(ctx, `SELECT current_revision FROM documents WHERE id = $1 FOR SHARE`, sourceID).Scan(&curRev)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if curRev != expectedDocRev {
+			return false, nil
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM record_links
+		WHERE source_kind = $1 AND source_id = $2 AND source = 'auto'`, sourceKind, sourceID); err != nil {
+		return false, err
+	}
+	for _, link := range links {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO record_links (source_kind, source_id, target_kind, target_id, relation, source, note)
+			VALUES ($1, $2, $3, $4, $5, 'auto', $6)
+			ON CONFLICT (source_kind, source_id, target_kind, target_id, relation)
+			DO UPDATE SET
+				note = CASE WHEN record_links.source = 'manual' THEN record_links.note ELSE EXCLUDED.note END`,
+			sourceKind, sourceID,
+			strings.TrimSpace(link.TargetKind),
+			strings.TrimSpace(link.TargetID),
+			strings.TrimSpace(link.Relation),
+			strings.TrimSpace(link.Note),
+		); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // ListSupersededDocs resolves multi-hop supersede chains (up to 6 hops, cycle-guarded)
@@ -232,7 +316,7 @@ func (s *Store) ListSupersededDocsDetailed(ctx context.Context, docIDs []string)
 // ListRecordLinks returns advisory links pointing to targetKind and targetID.
 func (s *Store) ListRecordLinks(ctx context.Context, targetKind, targetID string) ([]RecordLink, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, source_kind, source_id, target_kind, target_id, relation, note, created_at
+		SELECT id, source_kind, source_id, target_kind, target_id, relation, source, note, created_at
 		FROM record_links
 		WHERE target_kind = $1 AND target_id = $2
 		ORDER BY created_at DESC, id DESC`, targetKind, targetID)
@@ -244,7 +328,7 @@ func (s *Store) ListRecordLinks(ctx context.Context, targetKind, targetID string
 	var out []RecordLink
 	for rows.Next() {
 		var l RecordLink
-		if err := rows.Scan(&l.ID, &l.SourceKind, &l.SourceID, &l.TargetKind, &l.TargetID, &l.Relation, &l.Note, &l.CreatedAt); err != nil {
+		if err := rows.Scan(&l.ID, &l.SourceKind, &l.SourceID, &l.TargetKind, &l.TargetID, &l.Relation, &l.Source, &l.Note, &l.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, l)
