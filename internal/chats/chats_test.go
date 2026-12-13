@@ -191,6 +191,9 @@ func TestFormatTurnsRedactsAndTrims(t *testing.T) {
 	if len([]rune(truncated)) > 140 {
 		t.Fatalf("truncated rune length = %d, want <= 140", len([]rune(truncated)))
 	}
+	if !strings.Contains(truncated, "User: ") {
+		t.Fatalf("truncated excerpt dropped the User turn: %q", truncated)
+	}
 	if strings.Contains(truncated, "ghp_") || strings.Contains(truncated, "ABCDEFG") || len(secrets.Scan(truncated)) != 0 {
 		t.Fatalf("secret leaked across truncation boundary: %q", truncated)
 	}
@@ -264,6 +267,22 @@ func TestFormatTurnsTurnAwareBudgetPreservesMiddleUserTurns(t *testing.T) {
 		if !strings.HasPrefix(block, "User: ") && !strings.HasPrefix(block, "Assistant: ") && block != "[... middle turns omitted ...]" {
 			t.Fatalf("orphaned block in tight excerpt: %q", block[:min(len(block), 80)])
 		}
+	}
+
+	// Opening user turn exceeding headBudget with a short trailing assistant turn must still retain a User turn.
+	hugeOpening := []chats.Turn{
+		{Role: "user", Text: "Opening requirement: " + strings.Repeat("detailed specification sentence. ", 120)},
+		{Role: "assistant", Text: "Short closing confirmation."},
+	}
+	bounded, ok := chats.FormatTurns(hugeOpening, 1200)
+	if !ok {
+		t.Fatalf("FormatTurns bounded returned ok=false")
+	}
+	if n := len([]rune(bounded)); n > 1200 {
+		t.Fatalf("bounded rune length = %d, want <= 1200", n)
+	}
+	if !strings.Contains(bounded, "User: Opening requirement:") {
+		t.Fatalf("bounded excerpt dropped opening User turn: %q", bounded)
 	}
 }
 
