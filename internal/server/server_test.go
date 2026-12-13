@@ -56,6 +56,18 @@ func (f *fakeInference) EmbedDocument(_ context.Context, text string) ([]float32
 	return f.vecFor(text), nil
 }
 
+func (f *fakeInference) EmbedDocuments(ctx context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i, text := range texts {
+		vec, err := f.EmbedDocument(ctx, text)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = vec
+	}
+	return out, nil
+}
+
 func (f *fakeInference) Rerank(_ context.Context, query string, docs []string) ([]inference.RerankResult, error) {
 	f.rerankCalls++
 	f.lastRerankDocs = slices.Clone(docs)

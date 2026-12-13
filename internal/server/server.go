@@ -33,6 +33,7 @@ type InferenceClient interface {
 	Health(ctx context.Context) error
 	EmbedQuery(ctx context.Context, text string) ([]float32, error)
 	EmbedDocument(ctx context.Context, text string) ([]float32, error)
+	EmbedDocuments(ctx context.Context, texts []string) ([][]float32, error)
 	Rerank(ctx context.Context, query string, docs []string) ([]inference.RerankResult, error)
 }
 
@@ -516,10 +517,14 @@ func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (sto
 
 	sections := chunk.Split(req.Content, title)
 	chunkInputs := make([]store.ChunkInput, len(sections))
+	texts := make([]string, len(sections))
 	for i, sec := range sections {
 		chunkInputs[i] = store.ChunkInput{Section: sec}
-		if s.inf != nil {
-			if vec, err := s.inf.EmbedDocument(ctx, sec.EmbedText()); err == nil {
+		texts[i] = sec.EmbedText()
+	}
+	if s.inf != nil && len(texts) > 0 {
+		if vecs, err := s.inf.EmbedDocuments(ctx, texts); err == nil && len(vecs) == len(sections) {
+			for i, vec := range vecs {
 				chunkInputs[i].Embedding = vec
 			}
 		}
