@@ -78,6 +78,9 @@ func runEval(args []string, stdout io.Writer) error {
 	if *limit <= 0 {
 		return fmt.Errorf("invalid -k %d: must be positive", *limit)
 	}
+	if math.IsNaN(*maxDist) || math.IsInf(*maxDist, 0) || math.IsNaN(*minText) || math.IsInf(*minText, 0) || math.IsNaN(*minRerank) || math.IsInf(*minRerank, 0) {
+		return fmt.Errorf("invalid gate threshold: flags must be finite numbers")
+	}
 
 	prompts, err := loadTestset(fs.Arg(0))
 	if err != nil {
@@ -202,9 +205,10 @@ func evalForm(ctx context.Context, client *Client, prompts []evalPrompt, form st
 		latencies = append(latencies, elapsed)
 
 		var gated []store.SearchHit
-		for _, h := range resp.Hits {
+		for i := range resp.Hits {
+			h := &resp.Hits[i]
 			if RecallGate(h, opts.maxDist, opts.minText, opts.minRerank) {
-				gated = append(gated, h)
+				gated = append(gated, *h)
 			}
 			if len(gated) >= opts.k {
 				break
@@ -302,9 +306,6 @@ func computeNDCG(gated []store.SearchHit, relSet map[string]bool, k int) float64
 	var idcg float64
 	for i := range idealCount {
 		idcg += 1.0 / math.Log2(float64(i+2))
-	}
-	if idcg == 0 {
-		return 0
 	}
 	seen := make(map[string]bool, len(relSet))
 	var dcg float64

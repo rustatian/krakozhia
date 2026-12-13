@@ -1636,7 +1636,7 @@ func TestRecallGate(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := cli.RecallGate(tc.hit, tc.maxDist, tc.minText, tc.minRerank); got != tc.want {
+			if got := cli.RecallGate(&tc.hit, tc.maxDist, tc.minText, tc.minRerank); got != tc.want {
 				t.Fatalf("RecallGate() = %v, want %v", got, tc.want)
 			}
 		})

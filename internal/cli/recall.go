@@ -62,8 +62,8 @@ type recallCandidate struct {
 
 // RecallGate reports whether a hit is not superseded and passes relevance gating.
 // When RerankScore is present, gating uses the cross-encoder logit floor; otherwise it checks vector distance or lexical score.
-func RecallGate(hit store.SearchHit, maxDist, minText, minRerank float64) bool {
-	if hit.SupersededBy != "" {
+func RecallGate(hit *store.SearchHit, maxDist, minText, minRerank float64) bool {
+	if hit == nil || hit.SupersededBy != "" {
 		return false
 	}
 	if hit.RerankScore != nil {
@@ -185,14 +185,15 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 	}
 	var lines []string
 	var newlySent []string
-	for _, h := range resp.Hits {
+	for i := range resp.Hits {
+		h := &resp.Hits[i]
 		if !RecallGate(h, cfg.MaxDistance, cfg.MinTextScore, cfg.MinRerankScore) {
 			continue
 		}
 		if sentMap[h.ID] {
 			continue
 		}
-		line := formatPointer(h, projectsDir)
+		line := formatPointer(*h, projectsDir)
 		lines = append(lines, line)
 		newlySent = append(newlySent, h.ID)
 		sentMap[h.ID] = true

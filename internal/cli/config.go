@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -110,9 +109,6 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.MinTextScore < 0 {
 		return errors.New("config min_text_score must be non-negative")
-	}
-	if math.IsNaN(cfg.MinRerankScore) || math.IsInf(cfg.MinRerankScore, 0) {
-		return errors.New("config min_rerank_score must be finite")
 	}
 	return nil
 }
