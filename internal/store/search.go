@@ -3,11 +3,18 @@ package store
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/pgvector/pgvector-go"
 )
 
@@ -19,12 +26,17 @@ const (
 )
 
 const (
-	rrfK                    = 60.0
-	recencyFloor            = 0.70
-	recencyDecayDays        = 60.0
-	SupersededPenalty       = 0.65
-	ClosedGitHubPenalty     = 0.85
-	maxHybridVectorDistance = 0.68
+	rrfK                      = 60.0
+	recencyFloor              = 0.70
+	recencyDecayDays          = 60.0
+	SupersededPenalty         = 0.65
+	PossibleSupersededPenalty = 0.85
+	ClosedGitHubPenalty       = 0.85
+	maxHybridVectorDistance   = 0.68
+	maxChunksPerDocInPool     = 3
+	trgmMinRunes              = 3
+	trgmMaxRunes              = 64
+	supersederInjectScale     = 0.98
 )
 
 // SearchQuery configures hybrid retrieval across document chunks, memory notes, GitHub items, learnings, and curated resources.
@@ -44,25 +56,41 @@ type SearchQuery struct {
 
 // SearchHit is one ranked result from SearchKnowledge.
 type SearchHit struct {
-	Kind          string       `json:"kind"`
-	ID            string       `json:"id"`
-	DocumentID    string       `json:"document_id,omitempty"`
-	Project       string       `json:"project"`
-	Type          string       `json:"type"`
-	State         string       `json:"state,omitempty"`
-	Title         string       `json:"title"`
-	HeadingPath   string       `json:"heading_path,omitempty"`
-	ContextPrefix string       `json:"context_prefix,omitempty"`
-	Description   string       `json:"description,omitempty"`
-	Snippet       string       `json:"snippet"`
-	URL           string       `json:"url,omitempty"`
-	SupersededBy  string       `json:"superseded_by,omitempty"`
-	Related       []RelatedRef `json:"related,omitempty"`
-	UpdatedAt     time.Time    `json:"updated_at"`
-	Distance      *float64     `json:"distance,omitempty"`
-	TextScore     *float64     `json:"text_score,omitempty"`
-	RerankScore   *float64     `json:"rerank_score,omitempty"`
-	Score         float64      `json:"score"`
+	Kind                string       `json:"kind"`
+	ID                  string       `json:"id"`
+	DocumentID          string       `json:"document_id,omitempty"`
+	Project             string       `json:"project"`
+	Type                string       `json:"type"`
+	State               string       `json:"state,omitempty"`
+	Title               string       `json:"title"`
+	HeadingPath         string       `json:"heading_path,omitempty"`
+	ContextPrefix       string       `json:"context_prefix,omitempty"`
+	Description         string       `json:"description,omitempty"`
+	Snippet             string       `json:"snippet"`
+	URL                 string       `json:"url,omitempty"`
+	SupersededBy        string       `json:"superseded_by,omitempty"`
+	SupersededConfirmed bool         `json:"-"`
+	GraphBoosted        bool         `json:"-"`
+	Related             []RelatedRef `json:"related,omitempty"`
+	UpdatedAt           time.Time    `json:"updated_at"`
+	Distance            *float64     `json:"distance,omitempty"`
+	TextScore           *float64     `json:"text_score,omitempty"`
+	RerankScore         *float64     `json:"rerank_score,omitempty"`
+	Score               float64      `json:"score"`
+}
+
+type lexicalQuery struct {
+	orEn        string
+	andEn       string
+	phraseEn    string
+	termsEn     []string
+	orSimple    string
+	andSimple   string
+	termsSimple []string
+}
+
+func (l lexicalQuery) empty() bool {
+	return len(l.termsEn) == 0 && len(l.termsSimple) == 0
 }
 
 // ComputeRRF combines 1-based vector and full-text ranks with reciprocal rank fusion (k=60).
@@ -89,7 +117,50 @@ func ComputeRecencyWeight(updatedAt, now time.Time) float64 {
 	return recencyFloor + (1.0-recencyFloor)*math.Exp(-ageDays/recencyDecayDays)
 }
 
-// SearchKnowledge runs vector, full-text, or hybrid RRF search across chunks and notes.
+func targetSearchKinds(kind string) []string {
+	switch k := strings.ToLower(strings.TrimSpace(kind)); k {
+	case "":
+		return []string{"doc", "note", "github", "resource"}
+	case "doc", "note", "github", "learning", "resource":
+		return []string{k}
+	default:
+		return nil
+	}
+}
+
+func shouldRunTrigram(query string, ftsCount, limit int) bool {
+	trimmed := strings.TrimSpace(query)
+	n := utf8.RuneCountInString(trimmed)
+	if n < trgmMinRunes || n > trgmMaxRunes {
+		return false
+	}
+	if ftsCount < max(limit, 5) {
+		return true
+	}
+	return isIdentifierQuery(trimmed)
+}
+
+func isIdentifierQuery(trimmed string) bool {
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 || len(fields) > 2 {
+		return false
+	}
+	for _, tok := range fields {
+		if strings.ContainsAny(tok, "_-./:") {
+			return true
+		}
+		var prev rune
+		for i, r := range tok {
+			if i > 0 && unicode.IsLower(prev) && unicode.IsUpper(r) {
+				return true
+			}
+			prev = r
+		}
+	}
+	return false
+}
+
+// SearchKnowledge runs vector, full-text, or hybrid RRF search across chunks, notes, GitHub items, learnings, and resources.
 func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit, error) {
 	if q.Project != "" {
 		resolved, err := resolveProjectName(ctx, s.pool, q.Project)
@@ -105,12 +176,59 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 		}
 		q.ExcludeNoteProject = resolved
 	}
+	kinds := targetSearchKinds(q.Kind)
+	if len(kinds) == 0 {
+		return []SearchHit{}, nil
+	}
+
 	form := cmp.Or(q.Form, FormHybrid)
 	limit := q.Limit
 	if limit <= 0 {
 		limit = 10
 	}
 	poolLimit := max(limit*4, 40)
+
+	runVec := form != FormText && len(q.QueryVector) > 0
+	runText := form != FormVector && strings.TrimSpace(q.Text) != ""
+
+	var (
+		vecHits  []SearchHit
+		vecErr   error
+		textHits []SearchHit
+		textErr  error
+	)
+	switch {
+	case runVec && runText:
+		searchCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			vecHits, vecErr = s.searchVector(searchCtx, &q, kinds, poolLimit)
+			if vecErr != nil {
+				cancel(vecErr)
+			}
+		})
+		wg.Go(func() {
+			textHits, textErr = s.searchFTS(searchCtx, &q, kinds, limit, poolLimit)
+			if textErr != nil {
+				cancel(textErr)
+			}
+		})
+		wg.Wait()
+		if err := firstSearchError(ctx, searchCtx, vecErr, textErr); err != nil {
+			return nil, err
+		}
+	case runVec:
+		vecHits, vecErr = s.searchVector(ctx, &q, kinds, poolLimit)
+		if vecErr != nil {
+			return nil, vecErr
+		}
+	case runText:
+		textHits, textErr = s.searchFTS(ctx, &q, kinds, limit, poolLimit)
+		if textErr != nil {
+			return nil, textErr
+		}
+	}
 
 	type candidate struct {
 		hit      SearchHit
@@ -128,46 +246,34 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 		return c
 	}
 
-	if form != FormText && len(q.QueryVector) > 0 {
-		vecHits, err := s.searchVector(ctx, &q, poolLimit)
-		if err != nil {
-			return nil, err
+	vecRank := 0
+	for i := range vecHits {
+		h := &vecHits[i]
+		if form == FormHybrid && h.Distance != nil && *h.Distance > maxHybridVectorDistance {
+			continue
 		}
-		vecRank := 0
-		for i := range vecHits {
-			h := &vecHits[i]
-			if form == FormHybrid && h.Distance != nil && *h.Distance > maxHybridVectorDistance {
-				continue
-			}
-			vecRank++
-			c := upsert(h)
-			c.vecRank = vecRank
-			c.hit.Distance = h.Distance
-		}
+		vecRank++
+		c := upsert(h)
+		c.vecRank = vecRank
+		c.hit.Distance = h.Distance
 	}
 
-	if form != FormVector && strings.TrimSpace(q.Text) != "" {
-		textHits, err := s.searchFTS(ctx, &q, poolLimit)
-		if err != nil {
-			return nil, err
-		}
-		for i := range textHits {
-			h := &textHits[i]
-			c := upsert(h)
-			c.textRank = i + 1
-			c.hit.TextScore = h.TextScore
-		}
+	for i := range textHits {
+		h := &textHits[i]
+		c := upsert(h)
+		c.textRank = i + 1
+		c.hit.TextScore = h.TextScore
 	}
 
 	var docIDs []string
 	seenDoc := map[string]bool{}
-	for _, c := range byKey {
+	for c := range maps.Values(byKey) {
 		if c.hit.Kind == "doc" && c.hit.DocumentID != "" && !seenDoc[c.hit.DocumentID] {
 			seenDoc[c.hit.DocumentID] = true
 			docIDs = append(docIDs, c.hit.DocumentID)
 		}
 	}
-	superseded, err := s.ListSupersededDocs(ctx, docIDs)
+	superseded, err := s.ListSupersededDocsDetailed(ctx, docIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -175,12 +281,22 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 	now := time.Now().UTC()
 	stateFilter := strings.ToLower(strings.TrimSpace(q.State))
 	merged := make([]SearchHit, 0, len(byKey))
-	for _, c := range byKey {
-		score := ComputeRRF(c.vecRank, c.textRank) * ComputeRecencyWeight(c.hit.UpdatedAt, now)
+	missingSupersederRRF := map[string]float64{}
+	for c := range maps.Values(byKey) {
+		baseRRF := ComputeRRF(c.vecRank, c.textRank)
+		score := baseRRF * ComputeRecencyWeight(c.hit.UpdatedAt, now)
 		if c.hit.Kind == "doc" {
-			if newerID, ok := superseded[c.hit.DocumentID]; ok {
-				c.hit.SupersededBy = newerID
-				score *= SupersededPenalty
+			if info, ok := superseded[c.hit.DocumentID]; ok {
+				c.hit.SupersededBy = info.SupersededBy
+				c.hit.SupersededConfirmed = info.Confirmed
+				if info.Confirmed {
+					score *= SupersededPenalty
+				} else {
+					score *= PossibleSupersededPenalty
+				}
+				if !seenDoc[info.SupersededBy] {
+					missingSupersederRRF[info.SupersededBy] = max(missingSupersederRRF[info.SupersededBy], baseRRF)
+				}
 			}
 		}
 		if c.hit.Kind == "github" && stateFilter == "" && IsClosedGitHubState(c.hit.State) {
@@ -189,23 +305,45 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 		c.hit.Score = score
 		merged = append(merged, c.hit)
 	}
+
+	if len(missingSupersederRRF) > 0 && slices.Contains(kinds, "doc") {
+		injected, err := s.loadTerminalSupersederHits(ctx, &q, missingSupersederRRF, now)
+		if err != nil {
+			return nil, err
+		}
+		injectedIDs := make([]string, 0, len(injected))
+		for i := range injected {
+			injectedIDs = append(injectedIDs, injected[i].DocumentID)
+		}
+		injectedSup, err := s.ListSupersededDocsDetailed(ctx, injectedIDs)
+		if err != nil {
+			return nil, err
+		}
+		for i := range injected {
+			h := &injected[i]
+			if info, ok := injectedSup[h.DocumentID]; ok {
+				h.SupersededBy = info.SupersededBy
+				h.SupersededConfirmed = info.Confirmed
+				h.GraphBoosted = false
+				if info.Confirmed {
+					h.Score *= SupersededPenalty
+				} else {
+					h.Score *= PossibleSupersededPenalty
+				}
+			}
+			merged = append(merged, *h)
+			if !seenDoc[h.DocumentID] {
+				seenDoc[h.DocumentID] = true
+				docIDs = append(docIDs, h.DocumentID)
+			}
+		}
+	}
 	sortSearchHits(merged)
 
 	edges := s.applyGraphBoost(ctx, merged, docIDs)
 
 	if q.DedupeDocs {
-		seenDocs := map[string]bool{}
-		filtered := merged[:0]
-		for _, h := range merged {
-			if h.Kind == "doc" {
-				if seenDocs[h.DocumentID] {
-					continue
-				}
-				seenDocs[h.DocumentID] = true
-			}
-			filtered = append(filtered, h)
-		}
-		merged = filtered
+		merged = DedupeDocHits(merged)
 	}
 	if len(merged) > limit {
 		merged = merged[:limit]
@@ -214,6 +352,36 @@ func (s *Store) SearchKnowledge(ctx context.Context, q SearchQuery) ([]SearchHit
 		s.attachHitRelatedRefs(ctx, merged, edges)
 	}
 	return merged, nil
+}
+
+func firstSearchError(parentCtx, searchCtx context.Context, vecErr, textErr error) error {
+	if vecErr == nil && textErr == nil {
+		return nil
+	}
+	if cause := context.Cause(searchCtx); cause != nil && !errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	if vecErr != nil && (!errors.Is(vecErr, context.Canceled) || parentCtx.Err() != nil || textErr == nil) {
+		return vecErr
+	}
+	return textErr
+}
+
+// DedupeDocHits keeps only the highest-ranked chunk per document while preserving non-document hits.
+func DedupeDocHits(hits []SearchHit) []SearchHit {
+	seenDocs := make(map[string]bool, len(hits))
+	filtered := make([]SearchHit, 0, len(hits))
+	for i := range hits {
+		h := &hits[i]
+		if h.Kind == "doc" {
+			if seenDocs[h.DocumentID] {
+				continue
+			}
+			seenDocs[h.DocumentID] = true
+		}
+		filtered = append(filtered, *h)
+	}
+	return filtered
 }
 
 func (s *Store) applyGraphBoost(ctx context.Context, hits []SearchHit, docIDs []string) map[string][]graphEdge {
@@ -248,6 +416,7 @@ func (s *Store) applyGraphBoost(ctx context.Context, hits []SearchHit, docIDs []
 		}
 		if hasSeedGraphLink(searchHitRecordKey(&hits[i]), edges, seedKeys) {
 			hits[i].Score *= GraphLinkBoost
+			hits[i].GraphBoosted = true
 			boosted = true
 		}
 	}
@@ -255,6 +424,45 @@ func (s *Store) applyGraphBoost(ctx context.Context, hits []SearchHit, docIDs []
 		sortSearchHits(hits)
 	}
 	return edges
+}
+
+func (s *Store) loadTerminalSupersederHits(ctx context.Context, q *SearchQuery, missingRRF map[string]float64, now time.Time) ([]SearchHit, error) {
+	ids := slices.Collect(maps.Keys(missingRRF))
+	rows, err := s.pool.Query(ctx, `
+		SELECT DISTINCT ON (d.id)
+		       'doc'::text, c.id, c.document_id, d.project, d.doc_type, ''::text,
+		       d.title, c.heading_path, c.context_prefix, d.summary, c.content, ''::text, d.updated_at,
+		       CASE WHEN $5::vector IS NOT NULL AND c.embedding IS NOT NULL THEN (c.embedding <=> $5::vector) ELSE NULL END AS distance
+		FROM documents d
+		JOIN chunks c ON c.document_id = d.id
+		WHERE d.id = ANY($1::text[])
+		  AND ($2 = '' OR d.project = $2)
+		  AND ($3 = '' OR d.doc_type = $3)
+		  AND ($4 = '' OR $4 = ANY(d.tags))
+		ORDER BY d.id,
+		         CASE WHEN $5::vector IS NOT NULL AND c.embedding IS NOT NULL THEN (c.embedding <=> $5::vector) ELSE 2.0 END ASC,
+		         c.section_index ASC`,
+		ids, q.Project, q.Type, q.Tag, optionalVector(q.QueryVector))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []SearchHit
+	for rows.Next() {
+		var h SearchHit
+		var dist *float64
+		if err := rows.Scan(
+			&h.Kind, &h.ID, &h.DocumentID, &h.Project, &h.Type, &h.State,
+			&h.Title, &h.HeadingPath, &h.ContextPrefix, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &dist); err != nil {
+			return nil, err
+		}
+		h.Distance = dist
+		h.Score = missingRRF[h.DocumentID] * supersederInjectScale * ComputeRecencyWeight(h.UpdatedAt, now)
+		h.GraphBoosted = true
+		out = append(out, h)
+	}
+	return out, rows.Err()
 }
 
 func hasSeedGraphLink(selfKey string, edges map[string][]graphEdge, seedKeys map[string]bool) bool {
@@ -350,289 +558,651 @@ func IsClosedGitHubState(state string) bool {
 	}
 }
 
-func (s *Store) searchVector(ctx context.Context, q *SearchQuery, limit int) ([]SearchHit, error) {
+func (s *Store) searchVector(ctx context.Context, q *SearchQuery, kinds []string, limit int) ([]SearchHit, error) {
 	vec := pgvector.NewVector(q.QueryVector)
 	state := strings.ToLower(strings.TrimSpace(q.State))
-	rows, err := s.pool.Query(ctx, `
-		SELECT kind, id, document_id, project, item_type, item_state, title, heading_path, context_prefix, description, snippet, url, updated_at, distance
-		FROM (
-			(SELECT 'doc'::text AS kind, c.id, c.document_id, d.project, d.doc_type AS item_type, ''::text AS item_state,
-			        d.title, c.heading_path, c.context_prefix, d.summary AS description, c.content AS snippet,
-			        ''::text AS url, d.updated_at, (c.embedding <=> $1) AS distance
-			 FROM chunks c
-			 JOIN documents d ON d.id = c.document_id
-			 WHERE ($2 = '' OR $2 = 'doc')
-			   AND ($3 = '' OR d.project = $3)
-			   AND ($5 = '' OR d.doc_type = $5)
-			   AND ($6 = '' OR $6 = ANY(d.tags))
-			   AND c.embedding IS NOT NULL
-			 ORDER BY (c.embedding <=> $1) ASC, c.id ASC
-			 LIMIT $8)
-			UNION ALL
-			(SELECT 'note'::text AS kind, n.id, ''::text AS document_id, n.project, n.note_type AS item_type, ''::text AS item_state,
-			        n.name AS title, ''::text AS heading_path, ''::text AS context_prefix, n.description, n.content AS snippet,
-			        ''::text AS url, n.updated_at, (n.embedding <=> $1) AS distance
-			 FROM notes n
-			 WHERE ($2 = '' OR $2 = 'note')
-			   AND ($3 = '' OR n.project = $3)
-			   AND ($4 = '' OR n.project <> $4)
-			   AND ($5 = '' OR n.note_type = $5)
-			   AND ($6 = '' OR $6 = ANY(n.tags))
-			   AND n.embedding IS NOT NULL
-			 ORDER BY (n.embedding <=> $1) ASC, n.id ASC
-			 LIMIT $8)
-			UNION ALL
-			(SELECT 'github'::text AS kind, g.id, ''::text AS document_id, g.project, g.kind AS item_type, g.state AS item_state,
-			        g.title, (g.repo_full_name || '#' || g.number || ' [' || g.state || ']') AS heading_path,
-			        ''::text AS context_prefix, g.milestone_title AS description,
-			        CASE WHEN g.body <> '' THEN g.body ELSE g.title END AS snippet,
-			        g.url, g.github_updated_at AS updated_at, (g.embedding <=> $1) AS distance
-			 FROM github_items g
-			 WHERE ($2 = '' OR $2 = 'github')
-			   AND ($3 = '' OR g.project = $3 OR g.owner = $3 OR EXISTS (
-					SELECT 1 FROM project_repos pr
-					WHERE pr.project = $3 AND pr.repo_full_name = g.repo_full_name
-			       ))
-			   AND ($5 = '' OR g.kind = $5)
-			   AND ($6 = '' OR $6 = ANY(g.labels))
-			   AND ($7 = '' OR lower(g.state) = $7)
-			   AND g.embedding IS NOT NULL
-			 ORDER BY (g.embedding <=> $1) ASC, g.id ASC
-			 LIMIT $8)
-			UNION ALL
-			(SELECT 'learning'::text AS kind, l.id, ''::text AS document_id, l.project, l.category AS item_type, l.status AS item_state,
-			        l.title, ''::text AS heading_path, ''::text AS context_prefix, l.evidence AS description,
-			        l.content AS snippet, ''::text AS url, l.updated_at, (l.embedding <=> $1) AS distance
-			 FROM learnings l
-			 WHERE $2 = 'learning'
-			   AND l.status = 'active'
-			   AND ($3 = '' OR l.project = '' OR l.project = $3)
-			   AND ($5 = '' OR l.category = $5)
-			   AND ($6 = '' OR $6 = ANY(l.languages))
-			   AND l.embedding IS NOT NULL
-			 ORDER BY (l.embedding <=> $1) ASC, l.id ASC
-			 LIMIT $8)
-			UNION ALL
-			(SELECT 'resource'::text AS kind, r.id, ''::text AS document_id, r.project, 'resource'::text AS item_type, ''::text AS item_state,
-			        r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))) AS heading_path,
-			        ''::text AS context_prefix, r.when_to_read AS description,
-			        CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END AS snippet,
-			        r.url, r.updated_at, (r.embedding <=> $1) AS distance
-			 FROM resources r
-			 WHERE ($2 = '' OR $2 = 'resource')
-			   AND ($3 = '' OR r.project = '' OR r.project = $3)
-			   AND ($5 = '' OR $5 = 'resource')
-			   AND ($6 = '' OR $6 = ANY(r.topics) OR $6 = ANY(r.languages))
-			   AND r.embedding IS NOT NULL
-			 ORDER BY (r.embedding <=> $1) ASC, r.id ASC
-			 LIMIT $8)
-		) AS candidates
-		ORDER BY distance ASC, id ASC
-		LIMIT $8`, vec, q.Kind, q.Project, q.ExcludeNoteProject, q.Type, q.Tag, state, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
 	var out []SearchHit
-	for rows.Next() {
-		var h SearchHit
-		var dist float64
-		if err := rows.Scan(
-			&h.Kind, &h.ID, &h.DocumentID, &h.Project, &h.Type, &h.State,
-			&h.Title, &h.HeadingPath, &h.ContextPrefix, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &dist); err != nil {
+	for _, kind := range kinds {
+		var (
+			hits []SearchHit
+			err  error
+		)
+		switch kind {
+		case "doc":
+			hits, err = s.searchVectorDoc(ctx, vec, q, limit)
+		case "note":
+			hits, err = s.searchVectorNote(ctx, vec, q, limit)
+		case "github":
+			hits, err = s.searchVectorGitHub(ctx, vec, q, state, limit)
+		case "learning":
+			hits, err = s.searchVectorLearning(ctx, vec, q, limit)
+		case "resource":
+			hits, err = s.searchVectorResource(ctx, vec, q, limit)
+		default:
+			continue
+		}
+		if err != nil {
 			return nil, err
 		}
-		h.Distance = &dist
-		out = append(out, h)
+		out = append(out, hits...)
 	}
-	return out, rows.Err()
+	slices.SortFunc(out, func(a, b SearchHit) int {
+		if a.Distance != nil && b.Distance != nil {
+			if c := cmp.Compare(*a.Distance, *b.Distance); c != 0 {
+				return c
+			}
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
-func (s *Store) searchFTS(ctx context.Context, q *SearchQuery, limit int) ([]SearchHit, error) {
-	state := strings.ToLower(strings.TrimSpace(q.State))
+func (s *Store) searchVectorDoc(ctx context.Context, vec pgvector.Vector, q *SearchQuery, limit int) ([]SearchHit, error) {
+	rawLimit := limit * maxChunksPerDocInPool
 	rows, err := s.pool.Query(ctx, `
-		WITH raw_queries AS (
-			-- Build OR-combined tsquery lexemes so long prompts match partial terms without ANDing every word.
-			SELECT
-				coalesce(
-					(SELECT string_agg('''' || replace(replace(w, '\', '\\'), '''', '''''') || '''', ' | ')::tsquery
-					 FROM unnest(tsvector_to_array(to_tsvector('english', $1))) AS w),
-					''::tsquery
-				) AS q_en,
-				coalesce(
-					(SELECT string_agg('''' || replace(replace(w, '\', '\\'), '''', '''''') || '''', ' | ')::tsquery
-					 FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) AS w
-					 WHERE to_tsvector('english', w) <> ''::tsvector
-					   AND length(w) >= 2),
-					''::tsquery
-				) AS q_simple
+		WITH raw_vec AS MATERIALIZED (
+			SELECT c.id, c.document_id, d.project, d.doc_type AS item_type,
+			       d.title, c.heading_path, c.context_prefix, d.summary AS description, c.content AS snippet,
+			       d.updated_at, (c.embedding <=> $1) AS distance
+			FROM chunks c
+			JOIN documents d ON d.id = c.document_id
+			WHERE ($2 = '' OR d.project = $2)
+			  AND ($3 = '' OR d.doc_type = $3)
+			  AND ($4 = '' OR $4 = ANY(d.tags))
+			  AND c.embedding IS NOT NULL
+			ORDER BY (c.embedding <=> $1) ASC
+			LIMIT $5
 		),
-		queries AS (
-			SELECT
-				q_en,
-				q_simple,
-				((q_en <> ''::tsquery OR q_simple <> ''::tsquery) AND length(btrim($1)) BETWEEN 3 AND 80) AS use_trgm
-			FROM raw_queries
+		capped AS (
+			SELECT *, ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY distance ASC, id ASC) AS doc_rn
+			FROM raw_vec
 		)
-		SELECT kind, id, document_id, project, item_type, item_state, title, heading_path, context_prefix, description, snippet, url, updated_at, score
-		FROM (
-			(SELECT 'doc'::text AS kind, c.id, c.document_id, d.project, d.doc_type AS item_type, ''::text AS item_state,
-			        d.title, c.heading_path, c.context_prefix, d.summary AS description, c.content AS snippet,
-			        ''::text AS url, d.updated_at,
-			        (
-						ts_rank_cd(c.tsv_en, queries.q_en, 1 | 32)
-						+ ts_rank_cd(c.tsv_simple, queries.q_simple, 1 | 32)
-						+ 0.5 * (ts_rank_cd(d.tsv_en, queries.q_en, 1 | 32) + ts_rank_cd(d.tsv_simple, queries.q_simple, 1 | 32))
-						+ CASE WHEN queries.use_trgm AND ($1 <% (c.heading_path || ' ' || c.content))
-							   THEN 0.5 * word_similarity($1, c.heading_path || ' ' || c.content) + 0.25 * word_similarity($1, c.heading_path)
-							   ELSE 0.0
-						  END
-					)::double precision AS score
-			 FROM chunks c
-			 JOIN documents d ON d.id = c.document_id
-			 CROSS JOIN queries
-			 WHERE ($2 = '' OR $2 = 'doc')
-			   AND ($3 = '' OR d.project = $3)
-			   AND ($5 = '' OR d.doc_type = $5)
-			   AND ($6 = '' OR $6 = ANY(d.tags))
-			   AND (
-					c.tsv_en @@ queries.q_en
-					OR c.tsv_simple @@ queries.q_simple
-					OR d.tsv_en @@ queries.q_en
-					OR d.tsv_simple @@ queries.q_simple
-					OR (queries.use_trgm AND ($1 <% (c.heading_path || ' ' || c.content)))
-			   )
-			 ORDER BY score DESC, c.id ASC
-			 LIMIT $8)
-			UNION ALL
-			(SELECT 'note'::text AS kind, n.id, ''::text AS document_id, n.project, n.note_type AS item_type, ''::text AS item_state,
-			        n.name AS title, ''::text AS heading_path, ''::text AS context_prefix, n.description, n.content AS snippet,
-			        ''::text AS url, n.updated_at,
-			        (
-						ts_rank_cd(n.tsv_en, queries.q_en, 1 | 32)
-						+ ts_rank_cd(n.tsv_simple, queries.q_simple, 1 | 32)
-						+ CASE WHEN queries.use_trgm AND ($1 <% (n.name || ' ' || n.description || ' ' || n.content))
-							   THEN 0.5 * word_similarity($1, n.name || ' ' || n.description || ' ' || n.content) + 0.25 * word_similarity($1, n.name)
-							   ELSE 0.0
-						  END
-					)::double precision AS score
-			 FROM notes n
-			 CROSS JOIN queries
-			 WHERE ($2 = '' OR $2 = 'note')
-			   AND ($3 = '' OR n.project = $3)
-			   AND ($4 = '' OR n.project <> $4)
-			   AND ($5 = '' OR n.note_type = $5)
-			   AND ($6 = '' OR $6 = ANY(n.tags))
-			   AND (
-					n.tsv_en @@ queries.q_en
-					OR n.tsv_simple @@ queries.q_simple
-					OR (queries.use_trgm AND ($1 <% (n.name || ' ' || n.description || ' ' || n.content)))
-			   )
-			 ORDER BY score DESC, n.id ASC
-			 LIMIT $8)
-			UNION ALL
-			(SELECT 'github'::text AS kind, g.id, ''::text AS document_id, g.project, g.kind AS item_type, g.state AS item_state,
-			        g.title, (g.repo_full_name || '#' || g.number || ' [' || g.state || ']') AS heading_path,
-			        ''::text AS context_prefix, g.milestone_title AS description,
-			        CASE WHEN g.body <> '' THEN g.body ELSE g.title END AS snippet,
-			        g.url, g.github_updated_at AS updated_at,
-			        (
-						ts_rank_cd(g.tsv_en, queries.q_en, 1 | 32)
-						+ ts_rank_cd(g.tsv_simple, queries.q_simple, 1 | 32)
-						+ CASE WHEN queries.use_trgm AND ($1 <% (g.repo_full_name || ' ' || g.title || ' ' || g.body))
-							   THEN 0.5 * word_similarity($1, g.repo_full_name || ' ' || g.title || ' ' || g.body) + 0.25 * word_similarity($1, g.title)
-							   ELSE 0.0
-						  END
-					)::double precision AS score
-			 FROM github_items g
-			 CROSS JOIN queries
-			 WHERE ($2 = '' OR $2 = 'github')
-			   AND ($3 = '' OR g.project = $3 OR g.owner = $3 OR EXISTS (
-					SELECT 1 FROM project_repos pr
-					WHERE pr.project = $3 AND pr.repo_full_name = g.repo_full_name
-			       ))
-			   AND ($5 = '' OR g.kind = $5)
-			   AND ($6 = '' OR $6 = ANY(g.labels))
-			   AND ($7 = '' OR lower(g.state) = $7)
-			   AND (
-					g.tsv_en @@ queries.q_en
-					OR g.tsv_simple @@ queries.q_simple
-					OR (queries.use_trgm AND ($1 <% (g.repo_full_name || ' ' || g.title || ' ' || g.body)))
-			   )
-			 ORDER BY score DESC, g.id ASC
-			 LIMIT $8)
-			UNION ALL
-			(SELECT 'learning'::text AS kind, l.id, ''::text AS document_id, l.project, l.category AS item_type, l.status AS item_state,
-			        l.title, ''::text AS heading_path, ''::text AS context_prefix, l.evidence AS description,
-			        l.content AS snippet, ''::text AS url, l.updated_at,
-			        (
-						ts_rank_cd(l.tsv_en, queries.q_en, 1 | 32)
-						+ ts_rank_cd(l.tsv_simple, queries.q_simple, 1 | 32)
-						+ CASE WHEN queries.use_trgm AND ($1 <% (l.title || ' ' || l.content))
-							   THEN 0.5 * word_similarity($1, l.title || ' ' || l.content) + 0.25 * word_similarity($1, l.title)
-							   ELSE 0.0
-						  END
-					)::double precision AS score
-			 FROM learnings l
-			 CROSS JOIN queries
-			 WHERE $2 = 'learning'
-			   AND l.status = 'active'
-			   AND ($3 = '' OR l.project = '' OR l.project = $3)
-			   AND ($5 = '' OR l.category = $5)
-			   AND ($6 = '' OR $6 = ANY(l.languages))
-			   AND (
-					l.tsv_en @@ queries.q_en
-					OR l.tsv_simple @@ queries.q_simple
-					OR (queries.use_trgm AND ($1 <% (l.title || ' ' || l.content)))
-			   )
-			 ORDER BY score DESC, l.id ASC
-			 LIMIT $8)
-			UNION ALL
-			(SELECT 'resource'::text AS kind, r.id, ''::text AS document_id, r.project, 'resource'::text AS item_type, ''::text AS item_state,
-			        r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))) AS heading_path,
-			        ''::text AS context_prefix, r.when_to_read AS description,
-			        CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END AS snippet,
-			        r.url, r.updated_at,
-			        (
-						ts_rank_cd(r.tsv_en, queries.q_en, 1 | 32)
-						+ ts_rank_cd(r.tsv_simple, queries.q_simple, 1 | 32)
-						+ CASE WHEN queries.use_trgm AND ($1 <% (r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes))
-							   THEN 0.5 * word_similarity($1, r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes) + 0.25 * word_similarity($1, r.title || ' ' || r.topics_text)
-							   ELSE 0.0
-						  END
-					)::double precision AS score
-			 FROM resources r
-			 CROSS JOIN queries
-			 WHERE ($2 = '' OR $2 = 'resource')
-			   AND ($3 = '' OR r.project = '' OR r.project = $3)
-			   AND ($5 = '' OR $5 = 'resource')
-			   AND ($6 = '' OR $6 = ANY(r.topics) OR $6 = ANY(r.languages))
-			   AND (
-					r.tsv_en @@ queries.q_en
-					OR r.tsv_simple @@ queries.q_simple
-					OR (queries.use_trgm AND ($1 <% (r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes)))
-			   )
-			 ORDER BY score DESC, r.id ASC
-			 LIMIT $8)
-		) AS candidates
-		ORDER BY score DESC, id ASC
-		LIMIT $8`, q.Text, q.Kind, q.Project, q.ExcludeNoteProject, q.Type, q.Tag, state, limit)
+		SELECT 'doc'::text, id, document_id, project, item_type, ''::text,
+		       title, heading_path, context_prefix, description, snippet, ''::text, updated_at, distance
+		FROM capped
+		WHERE doc_rn <= $6
+		ORDER BY distance ASC, id ASC
+		LIMIT $7`, vec, q.Project, q.Type, q.Tag, rawLimit, maxChunksPerDocInPool, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	return scanSearchHits(rows, true)
+}
 
+func (s *Store) searchVectorNote(ctx context.Context, vec pgvector.Vector, q *SearchQuery, limit int) ([]SearchHit, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT 'note'::text, n.id, ''::text, n.project, n.note_type, ''::text,
+		       n.name, ''::text, ''::text, n.description, n.content, ''::text, n.updated_at, (n.embedding <=> $1) AS distance
+		FROM notes n
+		WHERE ($2 = '' OR n.project = $2)
+		  AND ($3 = '' OR n.project <> $3)
+		  AND ($4 = '' OR n.note_type = $4)
+		  AND ($5 = '' OR $5 = ANY(n.tags))
+		  AND n.embedding IS NOT NULL
+		ORDER BY (n.embedding <=> $1) ASC
+		LIMIT $6`, vec, q.Project, q.ExcludeNoteProject, q.Type, q.Tag, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, true)
+}
+
+func (s *Store) searchVectorGitHub(ctx context.Context, vec pgvector.Vector, q *SearchQuery, state string, limit int) ([]SearchHit, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT 'github'::text, g.id, ''::text, g.project, g.kind, g.state,
+		       g.title, (g.repo_full_name || '#' || g.number || ' [' || g.state || ']'),
+		       ''::text, g.milestone_title,
+		       CASE WHEN g.body <> '' THEN g.body ELSE g.title END,
+		       g.url, g.github_updated_at, (g.embedding <=> $1) AS distance
+		FROM github_items g
+		WHERE ($2 = '' OR g.project = $2 OR g.owner = $2 OR EXISTS (
+				SELECT 1 FROM project_repos pr
+				WHERE pr.project = $2 AND pr.repo_full_name = g.repo_full_name
+		      ))
+		  AND ($3 = '' OR g.kind = $3)
+		  AND ($4 = '' OR $4 = ANY(g.labels))
+		  AND ($5 = '' OR lower(g.state) = $5)
+		  AND g.embedding IS NOT NULL
+		ORDER BY (g.embedding <=> $1) ASC
+		LIMIT $6`, vec, q.Project, q.Type, q.Tag, state, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, true)
+}
+
+func (s *Store) searchVectorLearning(ctx context.Context, vec pgvector.Vector, q *SearchQuery, limit int) ([]SearchHit, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT 'learning'::text, l.id, ''::text, l.project, l.category, l.status,
+		       l.title, ''::text, ''::text, l.evidence, l.content, ''::text, l.updated_at, (l.embedding <=> $1) AS distance
+		FROM learnings l
+		WHERE l.status = 'active'
+		  AND ($2 = '' OR l.project = '' OR l.project = $2)
+		  AND ($3 = '' OR l.category = $3)
+		  AND ($4 = '' OR $4 = ANY(l.languages))
+		  AND l.embedding IS NOT NULL
+		ORDER BY (l.embedding <=> $1) ASC
+		LIMIT $5`, vec, q.Project, q.Type, q.Tag, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, true)
+}
+
+func (s *Store) searchVectorResource(ctx context.Context, vec pgvector.Vector, q *SearchQuery, limit int) ([]SearchHit, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT 'resource'::text, r.id, ''::text, r.project, 'resource'::text, ''::text,
+		       r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))),
+		       ''::text, r.when_to_read,
+		       CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END,
+		       r.url, r.updated_at, (r.embedding <=> $1) AS distance
+		FROM resources r
+		WHERE ($2 = '' OR r.project = '' OR r.project = $2)
+		  AND ($3 = '' OR $3 = 'resource')
+		  AND ($4 = '' OR $4 = ANY(r.topics) OR $4 = ANY(r.languages))
+		  AND r.embedding IS NOT NULL
+		ORDER BY (r.embedding <=> $1) ASC
+		LIMIT $5`, vec, q.Project, q.Type, q.Tag, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, true)
+}
+
+func (s *Store) prepareLexicalQuery(ctx context.Context, raw string) (lexicalQuery, error) {
+	var lq lexicalQuery
+	err := s.pool.QueryRow(ctx, `
+		WITH en_words AS (
+			SELECT w FROM unnest(tsvector_to_array(to_tsvector('english', $1))) AS w
+		),
+		simple_words AS (
+			SELECT w FROM unnest(tsvector_to_array(to_tsvector('simple', $1))) AS w
+			WHERE to_tsvector('english', w) <> ''::tsvector
+			  AND length(w) >= 2
+		)
+		SELECT
+			coalesce((SELECT string_agg('''' || replace(replace(w, '\', '\\'), '''', '''''') || '''', ' | ') FROM en_words), ''),
+			coalesce((SELECT string_agg('''' || replace(replace(w, '\', '\\'), '''', '''''') || '''', ' & ') FROM en_words), ''),
+			coalesce(phraseto_tsquery('english', $1)::text, ''),
+			coalesce((SELECT array_agg('''' || replace(replace(w, '\', '\\'), '''', '''''') || '''') FROM en_words), '{}'::text[]),
+			coalesce((SELECT string_agg('''' || replace(replace(w, '\', '\\'), '''', '''''') || '''', ' | ') FROM simple_words), ''),
+			coalesce((SELECT string_agg('''' || replace(replace(w, '\', '\\'), '''', '''''') || '''', ' & ') FROM simple_words), ''),
+			coalesce((SELECT array_agg('''' || replace(replace(w, '\', '\\'), '''', '''''') || '''') FROM simple_words), '{}'::text[])`, raw).Scan(
+		&lq.orEn, &lq.andEn, &lq.phraseEn, &lq.termsEn,
+		&lq.orSimple, &lq.andSimple, &lq.termsSimple)
+	return lq, err
+}
+
+func (s *Store) searchFTS(ctx context.Context, q *SearchQuery, kinds []string, limit, poolLimit int) ([]SearchHit, error) {
+	lq, err := s.prepareLexicalQuery(ctx, q.Text)
+	if err != nil {
+		return nil, err
+	}
+	if lq.empty() {
+		return nil, nil
+	}
+
+	state := strings.ToLower(strings.TrimSpace(q.State))
+	var ftsHits []SearchHit
+	for _, kind := range kinds {
+		var (
+			hits []SearchHit
+			err  error
+		)
+		switch kind {
+		case "doc":
+			hits, err = s.searchFTSDoc(ctx, &lq, q, poolLimit)
+		case "note":
+			hits, err = s.searchFTSNote(ctx, &lq, q, poolLimit)
+		case "github":
+			hits, err = s.searchFTSGitHub(ctx, &lq, q, state, poolLimit)
+		case "learning":
+			hits, err = s.searchFTSLearning(ctx, &lq, q, poolLimit)
+		case "resource":
+			hits, err = s.searchFTSResource(ctx, &lq, q, poolLimit)
+		default:
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		ftsHits = append(ftsHits, hits...)
+	}
+
+	if shouldRunTrigram(q.Text, len(ftsHits), limit) {
+		trgmHits, err := s.searchTrgm(ctx, q, kinds, state, poolLimit)
+		if err != nil {
+			return nil, err
+		}
+		ftsHits = mergeLexicalHits(ftsHits, trgmHits)
+	}
+
+	slices.SortFunc(ftsHits, func(a, b SearchHit) int {
+		if a.TextScore != nil && b.TextScore != nil {
+			if c := cmp.Compare(*b.TextScore, *a.TextScore); c != 0 {
+				return c
+			}
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	if len(ftsHits) > poolLimit {
+		ftsHits = ftsHits[:poolLimit]
+	}
+	return ftsHits, nil
+}
+
+func mergeLexicalHits(ftsHits, trgmHits []SearchHit) []SearchHit {
+	if len(trgmHits) == 0 {
+		return ftsHits
+	}
+	byKey := make(map[string]int, len(ftsHits)+len(trgmHits))
+	out := make([]SearchHit, 0, len(ftsHits)+len(trgmHits))
+	for i := range ftsHits {
+		h := &ftsHits[i]
+		key := h.Kind + ":" + h.ID
+		byKey[key] = len(out)
+		out = append(out, *h)
+	}
+	for i := range trgmHits {
+		h := &trgmHits[i]
+		key := h.Kind + ":" + h.ID
+		if idx, ok := byKey[key]; ok {
+			if h.TextScore != nil && (out[idx].TextScore == nil || *h.TextScore > *out[idx].TextScore) {
+				out[idx].TextScore = h.TextScore
+			}
+			continue
+		}
+		byKey[key] = len(out)
+		out = append(out, *h)
+	}
+	return out
+}
+
+// singleTableFTSScoreExpr returns the coverage-weighted lexical score SQL expression for a single-table alias
+// using fixed lexical parameters: $1=orEn, $2=orSimple, $3=andEn, $4=andSimple, $5=phraseEn, $6=termsEn, $7=termsSimple.
+func singleTableFTSScoreExpr(alias string) string {
+	return fmt.Sprintf(`(
+		(CASE WHEN $2 <> ''
+			  THEN 0.5 * (ts_rank_cd(%[1]s.tsv_en, $1::tsquery, 1 | 32) + ts_rank_cd(%[1]s.tsv_simple, $2::tsquery, 1 | 32))
+			  ELSE ts_rank_cd(%[1]s.tsv_en, $1::tsquery, 1 | 32)
+		 END) * (0.20 + 0.80 * GREATEST(
+			CASE WHEN cardinality($6::text[]) > 0
+				 THEN (SELECT count(*)::double precision / cardinality($6::text[])
+				       FROM unnest($6::text[]) AS qt
+				       WHERE %[1]s.tsv_en @@ qt::tsquery)
+				 ELSE 0.0
+			END,
+			CASE WHEN cardinality($7::text[]) > 0
+				 THEN (SELECT count(*)::double precision / cardinality($7::text[])
+				       FROM unnest($7::text[]) AS qt
+				       WHERE %[1]s.tsv_simple @@ qt::tsquery)
+				 ELSE 0.0
+			END
+		 ))
+		+ CASE WHEN ($3 <> '' AND %[1]s.tsv_en @@ $3::tsquery)
+		         OR ($4 <> '' AND %[1]s.tsv_simple @@ $4::tsquery)
+			   THEN 0.25 ELSE 0.0
+		  END
+		+ CASE WHEN cardinality($6::text[]) >= 2 AND $5 <> '' AND %[1]s.tsv_en @@ $5::tsquery
+			   THEN 0.15 ELSE 0.0
+		  END
+	)::double precision`, alias)
+}
+
+func singleTableFTSMatchExpr(alias string) string {
+	return fmt.Sprintf("(($1 <> '' AND %[1]s.tsv_en @@ $1::tsquery) OR ($2 <> '' AND %[1]s.tsv_simple @@ $2::tsquery))", alias)
+}
+
+func (s *Store) searchFTSDoc(ctx context.Context, lq *lexicalQuery, q *SearchQuery, limit int) ([]SearchHit, error) {
+	rows, err := s.pool.Query(ctx, `
+		WITH matched_chunks AS (
+			SELECT c.id, c.document_id
+			FROM chunks c
+			JOIN documents d ON d.id = c.document_id
+			WHERE ($8 = '' OR d.project = $8)
+			  AND ($9 = '' OR d.doc_type = $9)
+			  AND ($10 = '' OR $10 = ANY(d.tags))
+			  AND (($1 <> '' AND c.tsv_en @@ $1::tsquery) OR ($2 <> '' AND c.tsv_simple @@ $2::tsquery))
+			UNION
+			SELECT c.id, c.document_id
+			FROM documents d
+			JOIN chunks c ON c.document_id = d.id
+			WHERE ($8 = '' OR d.project = $8)
+			  AND ($9 = '' OR d.doc_type = $9)
+			  AND ($10 = '' OR $10 = ANY(d.tags))
+			  AND (($1 <> '' AND d.tsv_en @@ $1::tsquery) OR ($2 <> '' AND d.tsv_simple @@ $2::tsquery))
+		),
+		scored AS (
+			SELECT c.id, c.document_id, d.project, d.doc_type AS item_type,
+			       d.title, c.heading_path, c.context_prefix, d.summary AS description, c.content AS snippet,
+			       d.updated_at,
+			       (
+					GREATEST(
+						CASE WHEN $2 <> ''
+							 THEN 0.5 * (ts_rank_cd(c.tsv_en, $1::tsquery, 1 | 32) + ts_rank_cd(c.tsv_simple, $2::tsquery, 1 | 32))
+							 ELSE ts_rank_cd(c.tsv_en, $1::tsquery, 1 | 32)
+						END,
+						0.85 * CASE WHEN $2 <> ''
+							 THEN 0.5 * (ts_rank_cd(d.tsv_en, $1::tsquery, 1 | 32) + ts_rank_cd(d.tsv_simple, $2::tsquery, 1 | 32))
+							 ELSE ts_rank_cd(d.tsv_en, $1::tsquery, 1 | 32)
+						END
+					) * (0.20 + 0.80 * GREATEST(
+						CASE WHEN cardinality($6::text[]) > 0
+							 THEN (SELECT count(*)::double precision / cardinality($6::text[])
+							       FROM unnest($6::text[]) AS qt
+							       WHERE c.tsv_en @@ qt::tsquery OR d.tsv_en @@ qt::tsquery)
+							 ELSE 0.0
+						END,
+						CASE WHEN cardinality($7::text[]) > 0
+							 THEN (SELECT count(*)::double precision / cardinality($7::text[])
+							       FROM unnest($7::text[]) AS qt
+							       WHERE c.tsv_simple @@ qt::tsquery OR d.tsv_simple @@ qt::tsquery)
+							 ELSE 0.0
+						END
+					))
+					+ CASE WHEN ($3 <> '' AND (c.tsv_en || d.tsv_en) @@ $3::tsquery)
+					         OR ($4 <> '' AND (c.tsv_simple || d.tsv_simple) @@ $4::tsquery)
+						   THEN 0.25 ELSE 0.0
+					  END
+					+ CASE WHEN cardinality($6::text[]) >= 2 AND $5 <> ''
+					        AND (c.tsv_en @@ $5::tsquery OR d.tsv_en @@ $5::tsquery)
+						   THEN 0.15 ELSE 0.0
+					  END
+			       )::double precision AS score
+			FROM matched_chunks mc
+			JOIN chunks c ON c.id = mc.id
+			JOIN documents d ON d.id = mc.document_id
+		),
+		capped AS (
+			SELECT *, ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY score DESC, id ASC) AS doc_rn
+			FROM scored
+		)
+		SELECT 'doc'::text, id, document_id, project, item_type, ''::text,
+		       title, heading_path, context_prefix, description, snippet, ''::text, updated_at, score
+		FROM capped
+		WHERE doc_rn <= $11
+		ORDER BY score DESC, id ASC
+		LIMIT $12`,
+		lq.orEn, lq.orSimple, lq.andEn, lq.andSimple, lq.phraseEn, lq.termsEn, lq.termsSimple,
+		q.Project, q.Type, q.Tag, maxChunksPerDocInPool, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, false)
+}
+
+func (s *Store) searchFTSNote(ctx context.Context, lq *lexicalQuery, q *SearchQuery, limit int) ([]SearchHit, error) {
+	query := `
+		SELECT 'note'::text, n.id, ''::text, n.project, n.note_type, ''::text,
+		       n.name, ''::text, ''::text, n.description, n.content, ''::text, n.updated_at,
+		       ` + singleTableFTSScoreExpr("n") + ` AS score
+		FROM notes n
+		WHERE ($8 = '' OR n.project = $8)
+		  AND ($9 = '' OR n.project <> $9)
+		  AND ($10 = '' OR n.note_type = $10)
+		  AND ($11 = '' OR $11 = ANY(n.tags))
+		  AND ` + singleTableFTSMatchExpr("n") + `
+		ORDER BY score DESC, n.id ASC
+		LIMIT $12`
+	rows, err := s.pool.Query(ctx, query,
+		lq.orEn, lq.orSimple, lq.andEn, lq.andSimple, lq.phraseEn, lq.termsEn, lq.termsSimple,
+		q.Project, q.ExcludeNoteProject, q.Type, q.Tag, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, false)
+}
+
+func (s *Store) searchFTSGitHub(ctx context.Context, lq *lexicalQuery, q *SearchQuery, state string, limit int) ([]SearchHit, error) {
+	query := `
+		SELECT 'github'::text, g.id, ''::text, g.project, g.kind, g.state,
+		       g.title, (g.repo_full_name || '#' || g.number || ' [' || g.state || ']'),
+		       ''::text, g.milestone_title,
+		       CASE WHEN g.body <> '' THEN g.body ELSE g.title END,
+		       g.url, g.github_updated_at,
+		       ` + singleTableFTSScoreExpr("g") + ` AS score
+		FROM github_items g
+		WHERE ($8 = '' OR g.project = $8 OR g.owner = $8 OR EXISTS (
+				SELECT 1 FROM project_repos pr
+				WHERE pr.project = $8 AND pr.repo_full_name = g.repo_full_name
+		      ))
+		  AND ($9 = '' OR g.kind = $9)
+		  AND ($10 = '' OR $10 = ANY(g.labels))
+		  AND ($11 = '' OR lower(g.state) = $11)
+		  AND ` + singleTableFTSMatchExpr("g") + `
+		ORDER BY score DESC, g.id ASC
+		LIMIT $12`
+	rows, err := s.pool.Query(ctx, query,
+		lq.orEn, lq.orSimple, lq.andEn, lq.andSimple, lq.phraseEn, lq.termsEn, lq.termsSimple,
+		q.Project, q.Type, q.Tag, state, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, false)
+}
+
+func (s *Store) searchFTSLearning(ctx context.Context, lq *lexicalQuery, q *SearchQuery, limit int) ([]SearchHit, error) {
+	query := `
+		SELECT 'learning'::text, l.id, ''::text, l.project, l.category, l.status,
+		       l.title, ''::text, ''::text, l.evidence, l.content, ''::text, l.updated_at,
+		       ` + singleTableFTSScoreExpr("l") + ` AS score
+		FROM learnings l
+		WHERE l.status = 'active'
+		  AND ($8 = '' OR l.project = '' OR l.project = $8)
+		  AND ($9 = '' OR l.category = $9)
+		  AND ($10 = '' OR $10 = ANY(l.languages))
+		  AND ` + singleTableFTSMatchExpr("l") + `
+		ORDER BY score DESC, l.id ASC
+		LIMIT $11`
+	rows, err := s.pool.Query(ctx, query,
+		lq.orEn, lq.orSimple, lq.andEn, lq.andSimple, lq.phraseEn, lq.termsEn, lq.termsSimple,
+		q.Project, q.Type, q.Tag, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, false)
+}
+
+func (s *Store) searchFTSResource(ctx context.Context, lq *lexicalQuery, q *SearchQuery, limit int) ([]SearchHit, error) {
+	query := `
+		SELECT 'resource'::text, r.id, ''::text, r.project, 'resource'::text, ''::text,
+		       r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))),
+		       ''::text, r.when_to_read,
+		       CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END,
+		       r.url, r.updated_at,
+		       ` + singleTableFTSScoreExpr("r") + ` AS score
+		FROM resources r
+		WHERE ($8 = '' OR r.project = '' OR r.project = $8)
+		  AND ($9 = '' OR $9 = 'resource')
+		  AND ($10 = '' OR $10 = ANY(r.topics) OR $10 = ANY(r.languages))
+		  AND ` + singleTableFTSMatchExpr("r") + `
+		ORDER BY score DESC, r.id ASC
+		LIMIT $11`
+	rows, err := s.pool.Query(ctx, query,
+		lq.orEn, lq.orSimple, lq.andEn, lq.andSimple, lq.phraseEn, lq.termsEn, lq.termsSimple,
+		q.Project, q.Type, q.Tag, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, false)
+}
+
+func (s *Store) searchTrgm(ctx context.Context, q *SearchQuery, kinds []string, state string, limit int) ([]SearchHit, error) {
+	var out []SearchHit
+	for _, kind := range kinds {
+		var (
+			hits []SearchHit
+			err  error
+		)
+		switch kind {
+		case "doc":
+			hits, err = s.searchTrgmDoc(ctx, q, limit)
+		case "note":
+			hits, err = s.searchTrgmNote(ctx, q, limit)
+		case "github":
+			hits, err = s.searchTrgmGitHub(ctx, q, state, limit)
+		case "learning":
+			hits, err = s.searchTrgmLearning(ctx, q, limit)
+		case "resource":
+			hits, err = s.searchTrgmResource(ctx, q, limit)
+		default:
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, hits...)
+	}
+	return out, nil
+}
+
+func (s *Store) searchTrgmDoc(ctx context.Context, q *SearchQuery, limit int) ([]SearchHit, error) {
+	rows, err := s.pool.Query(ctx, `
+		WITH matched AS (
+			SELECT c.id, c.document_id, d.project, d.doc_type AS item_type,
+			       d.title, c.heading_path, c.context_prefix, d.summary AS description, c.content AS snippet,
+			       d.updated_at,
+			       (0.5 * word_similarity($1, c.heading_path || ' ' || c.content) + 0.25 * word_similarity($1, c.heading_path))::double precision AS score
+			FROM chunks c
+			JOIN documents d ON d.id = c.document_id
+			WHERE ($2 = '' OR d.project = $2)
+			  AND ($3 = '' OR d.doc_type = $3)
+			  AND ($4 = '' OR $4 = ANY(d.tags))
+			  AND ($1 <% (c.heading_path || ' ' || c.content))
+		),
+		capped AS (
+			SELECT *, ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY score DESC, id ASC) AS doc_rn
+			FROM matched
+		)
+		SELECT 'doc'::text, id, document_id, project, item_type, ''::text,
+		       title, heading_path, context_prefix, description, snippet, ''::text, updated_at, score
+		FROM capped
+		WHERE doc_rn <= $5
+		ORDER BY score DESC, id ASC
+		LIMIT $6`, q.Text, q.Project, q.Type, q.Tag, maxChunksPerDocInPool, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, false)
+}
+
+func (s *Store) searchTrgmNote(ctx context.Context, q *SearchQuery, limit int) ([]SearchHit, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT 'note'::text, n.id, ''::text, n.project, n.note_type, ''::text,
+		       n.name, ''::text, ''::text, n.description, n.content, ''::text, n.updated_at,
+		       (0.5 * word_similarity($1, n.name || ' ' || n.description || ' ' || n.content) + 0.25 * word_similarity($1, n.name))::double precision AS score
+		FROM notes n
+		WHERE ($2 = '' OR n.project = $2)
+		  AND ($3 = '' OR n.project <> $3)
+		  AND ($4 = '' OR n.note_type = $4)
+		  AND ($5 = '' OR $5 = ANY(n.tags))
+		  AND ($1 <% (n.name || ' ' || n.description || ' ' || n.content))
+		ORDER BY score DESC, n.id ASC
+		LIMIT $6`, q.Text, q.Project, q.ExcludeNoteProject, q.Type, q.Tag, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, false)
+}
+
+func (s *Store) searchTrgmGitHub(ctx context.Context, q *SearchQuery, state string, limit int) ([]SearchHit, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT 'github'::text, g.id, ''::text, g.project, g.kind, g.state,
+		       g.title, (g.repo_full_name || '#' || g.number || ' [' || g.state || ']'),
+		       ''::text, g.milestone_title,
+		       CASE WHEN g.body <> '' THEN g.body ELSE g.title END,
+		       g.url, g.github_updated_at,
+		       (0.5 * word_similarity($1, g.repo_full_name || ' ' || g.title || ' ' || g.body) + 0.25 * word_similarity($1, g.title))::double precision AS score
+		FROM github_items g
+		WHERE ($2 = '' OR g.project = $2 OR g.owner = $2 OR EXISTS (
+				SELECT 1 FROM project_repos pr
+				WHERE pr.project = $2 AND pr.repo_full_name = g.repo_full_name
+		      ))
+		  AND ($3 = '' OR g.kind = $3)
+		  AND ($4 = '' OR $4 = ANY(g.labels))
+		  AND ($5 = '' OR lower(g.state) = $5)
+		  AND ($1 <% (g.repo_full_name || ' ' || g.title || ' ' || g.body))
+		ORDER BY score DESC, g.id ASC
+		LIMIT $6`, q.Text, q.Project, q.Type, q.Tag, state, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, false)
+}
+
+func (s *Store) searchTrgmLearning(ctx context.Context, q *SearchQuery, limit int) ([]SearchHit, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT 'learning'::text, l.id, ''::text, l.project, l.category, l.status,
+		       l.title, ''::text, ''::text, l.evidence, l.content, ''::text, l.updated_at,
+		       (0.5 * word_similarity($1, l.title || ' ' || l.content) + 0.25 * word_similarity($1, l.title))::double precision AS score
+		FROM learnings l
+		WHERE l.status = 'active'
+		  AND ($2 = '' OR l.project = '' OR l.project = $2)
+		  AND ($3 = '' OR l.category = $3)
+		  AND ($4 = '' OR $4 = ANY(l.languages))
+		  AND ($1 <% (l.title || ' ' || l.content))
+		ORDER BY score DESC, l.id ASC
+		LIMIT $5`, q.Text, q.Project, q.Type, q.Tag, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, false)
+}
+
+func (s *Store) searchTrgmResource(ctx context.Context, q *SearchQuery, limit int) ([]SearchHit, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT 'resource'::text, r.id, ''::text, r.project, 'resource'::text, ''::text,
+		       r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))),
+		       ''::text, r.when_to_read,
+		       CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END,
+		       r.url, r.updated_at,
+		       (0.5 * word_similarity($1, r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes) + 0.25 * word_similarity($1, r.title || ' ' || r.topics_text))::double precision AS score
+		FROM resources r
+		WHERE ($2 = '' OR r.project = '' OR r.project = $2)
+		  AND ($3 = '' OR $3 = 'resource')
+		  AND ($4 = '' OR $4 = ANY(r.topics) OR $4 = ANY(r.languages))
+		  AND ($1 <% (r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes))
+		ORDER BY score DESC, r.id ASC
+		LIMIT $5`, q.Text, q.Project, q.Type, q.Tag, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanSearchHits(rows, false)
+}
+
+func scanSearchHits(rows pgx.Rows, isDistance bool) ([]SearchHit, error) {
 	var out []SearchHit
 	for rows.Next() {
 		var h SearchHit
-		var score float64
+		var metric float64
 		if err := rows.Scan(
 			&h.Kind, &h.ID, &h.DocumentID, &h.Project, &h.Type, &h.State,
-			&h.Title, &h.HeadingPath, &h.ContextPrefix, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &score); err != nil {
+			&h.Title, &h.HeadingPath, &h.ContextPrefix, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &metric); err != nil {
 			return nil, err
 		}
-		h.TextScore = &score
+		if isDistance {
+			h.Distance = &metric
+		} else {
+			h.TextScore = &metric
+		}
 		out = append(out, h)
 	}
 	return out, rows.Err()

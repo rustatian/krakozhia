@@ -143,6 +143,18 @@ func (m *mockInference) EmbedDocument(_ context.Context, text string) ([]float32
 	return v, nil
 }
 
+func (m *mockInference) EmbedDocuments(ctx context.Context, texts []string) ([][]float32, error) {
+	out := make([][]float32, len(texts))
+	for i, text := range texts {
+		vec, err := m.EmbedDocument(ctx, text)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = vec
+	}
+	return out, nil
+}
+
 func (m *mockInference) ChatJSON(ctx context.Context, sys, user string, maxTokens int) (string, error) {
 	if strings.Contains(sys, "conversation") && !strings.Contains(sys, "collaboration learnings") {
 		return "", errors.New("distill_chat must use Chat instead of ChatJSON")

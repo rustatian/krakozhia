@@ -1579,3 +1579,161 @@ func TestSyncIncompleteScanPreservesServerNotes(t *testing.T) {
 		t.Fatalf("manifest after intentional delete = %q (err=%v), want -proj/alpha removed", string(rawManifest), err)
 	}
 }
+
+func TestRecallGate(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		hit       store.SearchHit
+		maxDist   float64
+		minText   float64
+		minRerank float64
+		want      bool
+	}{
+		{
+			name:      "passes vector distance floor",
+			hit:       store.SearchHit{Distance: new(0.35), TextScore: new(0.10)},
+			maxDist:   0.42,
+			minText:   0.75,
+			minRerank: 0.0,
+			want:      true,
+		},
+		{
+			name:      "passes lexical score floor",
+			hit:       store.SearchHit{Distance: new(0.60), TextScore: new(0.80)},
+			maxDist:   0.42,
+			minText:   0.75,
+			minRerank: 0.0,
+			want:      true,
+		},
+		{
+			name:      "blocks superseded document even with strong scores",
+			hit:       store.SearchHit{Distance: new(0.10), TextScore: new(1.00), RerankScore: new(5.0), SupersededBy: "proj/v2"},
+			maxDist:   0.42,
+			minText:   0.75,
+			minRerank: 0.0,
+			want:      false,
+		},
+		{
+			name:      "rerank logit rejects false positive even when distance and text passed",
+			hit:       store.SearchHit{Distance: new(0.30), TextScore: new(0.85), RerankScore: new(-2.5)},
+			maxDist:   0.42,
+			minText:   0.75,
+			minRerank: 0.0,
+			want:      false,
+		},
+		{
+			name:      "rerank logit admits relevant hit above threshold",
+			hit:       store.SearchHit{Distance: new(0.55), TextScore: new(0.30), RerankScore: new(1.8)},
+			maxDist:   0.42,
+			minText:   0.75,
+			minRerank: 0.0,
+			want:      true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := cli.RecallGate(&tc.hit, tc.maxDist, tc.minText, tc.minRerank); got != tc.want {
+				t.Fatalf("RecallGate() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEvalNDCGDegradedAndRerankGate(t *testing.T) {
+	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/search" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var req server.SearchRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var resp server.SearchResponse
+		switch req.Query {
+		case "clean positive":
+			if req.Rerank {
+				resp = server.SearchResponse{
+					Hits: []store.SearchHit{
+						{Kind: "note", ID: "-p/rel", Distance: new(0.30), TextScore: new(0.80), RerankScore: new(3.5), UpdatedAt: now},
+					},
+				}
+			} else {
+				resp = server.SearchResponse{
+					Hits: []store.SearchHit{
+						{Kind: "note", ID: "-p/noise", Distance: new(0.25), TextScore: new(0.85), UpdatedAt: now},
+						{Kind: "note", ID: "-p/rel", Distance: new(0.30), TextScore: new(0.80), UpdatedAt: now},
+					},
+				}
+			}
+		case "clean negative":
+			if req.Rerank {
+				resp = server.SearchResponse{
+					Hits: []store.SearchHit{
+						{Kind: "note", ID: "-p/fp", Distance: new(0.30), TextScore: new(0.85), RerankScore: new(-3.0), UpdatedAt: now},
+					},
+				}
+			} else {
+				resp = server.SearchResponse{
+					Hits: []store.SearchHit{
+						{Kind: "note", ID: "-p/fp", Distance: new(0.30), TextScore: new(0.85), UpdatedAt: now},
+					},
+				}
+			}
+		case "degraded positive":
+			resp = server.SearchResponse{
+				Degraded: req.Form != store.FormText,
+				Hits:     []store.SearchHit{},
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+	setupTestEnv(t, srv.URL, "tok")
+
+	testset := filepath.Join(t.TempDir(), "eval.jsonl")
+	lines := strings.Join([]string{
+		`{"prompt":"clean positive","project":"-p","relevant":["-p/rel"]}`,
+		`{"prompt":"clean negative","project":"-p","relevant":[]}`,
+		`{"prompt":"degraded positive","project":"-p","relevant":["-p/rel"]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(testset, []byte(lines), 0o600); err != nil {
+		t.Fatalf("write testset: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"eval", "--rerank", "--min-rerank-score", "0.0", testset}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("eval --rerank: %v (%s)", err, errBuf.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, "ndcg@3") || !strings.Contains(got, "degraded") {
+		t.Fatalf("eval output missing ndcg@3 or degraded columns:\n%s", got)
+	}
+	// hybrid+rerank should report 1/3 degraded, 0/1 false injections (blocked by rerank logit -3.0), and clean ndcg 1.000.
+	var hybridFields, rerankFields []string
+	for line := range strings.SplitSeq(got, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		switch fields[0] {
+		case "hybrid":
+			hybridFields = fields
+		case "hybrid+rerank":
+			rerankFields = fields
+		}
+	}
+	if len(hybridFields) < 7 || hybridFields[1] != "1.000" || hybridFields[2] != "0.500" || hybridFields[3] != "0.631" || hybridFields[4] != "1/1" || hybridFields[6] != "1/3" {
+		t.Fatalf("unexpected hybrid summary fields: %v\nfull output:\n%s", hybridFields, got)
+	}
+	if len(rerankFields) < 16 || rerankFields[1] != "1.000" || rerankFields[2] != "1.000" || rerankFields[3] != "1.000" || rerankFields[4] != "0/1" || rerankFields[6] != "1/3" || rerankFields[14] != "3.500" || rerankFields[15] != "-3.000" {
+		t.Fatalf("unexpected hybrid+rerank summary fields: %v\nfull output:\n%s", rerankFields, got)
+	}
+}

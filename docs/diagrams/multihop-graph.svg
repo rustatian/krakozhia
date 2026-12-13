@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 622" width="1080" height="622" role="img" aria-labelledby="graph-title graph-desc">
   <title id="graph-title">Typed Multi-Hop Graph Traversal and Related Discovery in Krakozhia</title>
-  <desc id="graph-desc">Diagram explaining krakozhia's typed record_links graph, cycle-guarded WITH RECURSIVE multi-hop traversal for supersede chains (up to 6 hops) and bidirectional find_related walks (1 to 4 hops), structural benchmark and GitHub parent/sub-issue links, 1-hop graph-boosted hybrid search (1.08x), centroid semantic nearest neighbors, and nearest-neighbor peer linking in enrich_doc.</desc>
+  <desc id="graph-desc">Diagram explaining krakozhia's typed record_links graph, cycle-guarded WITH RECURSIVE multi-hop traversal for confirmed-first supersede chains (up to 6 hops) and bidirectional find_related walks (1 to 4 hops), structural benchmark and GitHub parent/sub-issue links, terminal superseder injection and 1-hop graph-boosted hybrid search (1.08x), MaxSim representative-chunk semantic nearest neighbors across docs, notes, GitHub, active learnings, and resources, and nearest-neighbor peer linking in enrich_doc.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -33,7 +33,7 @@
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">Typed Knowledge Graph and Multi-Hop Traversal (PostgreSQL WITH RECURSIVE)</text>
-  <text x="28" y="53" class="sans subtitle">Transitive supersede resolution (up to 6 hops), bidirectional find_related walks (1..4 hops), 1-hop search boosting, and centroid nearest neighbors.</text>
+  <text x="28" y="53" class="sans subtitle">Confirmed-first supersede resolution (up to 6 hops), bidirectional find_related (1..4 hops), 1-hop search boosting, and MaxSim nearest neighbors.</text>
   <line x1="28" y1="66" x2="1052" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- ================= LEFT PANEL: MULTI-HOP GRAPH EXAMPLE ================= -->
@@ -120,12 +120,12 @@
   <rect x="568" y="108" width="484" height="130" rx="10" fill="#ffffff" stroke="#185c56" stroke-width="1.6"/>
   <path d="M 568 118 Q 568 108 578 108 L 1042 108 Q 1052 108 1052 118 L 1052 134 L 568 134 Z" fill="#e4f1ef"/>
   <text x="582" y="125" class="sans card-title" fill="#185c56">A. 1-Hop Graph-Boosted Search (SearchKnowledge)</text>
-  <text x="582" y="156" class="sans body">1. Take top 5 hybrid RRF hits as graph seeds.</text>
+  <text x="582" y="156" class="sans body">1. Inject missing terminal superseding docs and pick top 5 RRF seeds.</text>
   <text x="582" y="175" class="sans body">2. Batch-load 1-hop edges via UNNEST + composite source/target indexes.</text>
-  <text x="582" y="194" class="sans body">3. Non-superseded candidates linked to a seed receive a 1.08x boost.</text>
+  <text x="582" y="194" class="sans body">3. Linked active candidates get 1.08x boost (preserved in log-odds rerank).</text>
   <text x="582" y="216" class="mono code">SearchHit.Related attaches up to 5 compact 1-hop neighbor pointers.</text>
 
-  <!-- Consumer 2: find_related (Graph + Centroid Semantic NN) -->
+  <!-- Consumer 2: find_related (Graph + MaxSim Semantic NN) -->
   <rect x="568" y="250" width="484" height="142" rx="10" fill="#ffffff" stroke="#1c559c" stroke-width="1.6"/>
   <path d="M 568 260 Q 568 250 578 250 L 1042 250 Q 1052 250 1052 260 L 1052 276 L 568 276 Z" fill="#e7f0fb"/>
   <text x="582" y="267" class="sans card-title" fill="#1c559c">B. Multi-Hop find_related (REST, MCP, CLI)</text>
@@ -133,8 +133,8 @@
   <text x="582" y="297" class="mono code">GET /api/v1/related  |  MCP find_related  |  krakozhia related &lt;id&gt;</text>
   <text x="582" y="318" class="sans body">1. Bidirectional WITH RECURSIVE walk over record_links (depth 1..4).</text>
   <text x="582" y="337" class="sans body">2. Adds structural edges (benchmarks.document_id, GitHub parent/sub-issues).</text>
-  <text x="582" y="356" class="sans body">3. Computes unit-normalized chunk centroid -&gt; top-k pgvector nearest</text>
-  <text x="582" y="373" class="sans body">   neighbors across docs, notes, GitHub, and resources (non-graph IDs).</text>
+  <text x="582" y="356" class="sans body">3. Samples &lt;=4 diverse chunks (MaxSim) -&gt; top-k HNSW nearest</text>
+  <text x="582" y="373" class="sans body">   neighbors across docs, notes, GitHub, learnings, and resources.</text>
 
   <!-- Consumer 3: Nearest-Neighbor Peer Linking in enrich_doc -->
   <rect x="568" y="404" width="484" height="152" rx="10" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.6"/>

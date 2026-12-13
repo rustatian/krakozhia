@@ -33,6 +33,7 @@ type InferenceClient interface {
 	Health(ctx context.Context) error
 	EmbedQuery(ctx context.Context, text string) ([]float32, error)
 	EmbedDocument(ctx context.Context, text string) ([]float32, error)
+	EmbedDocuments(ctx context.Context, texts []string) ([][]float32, error)
 	Rerank(ctx context.Context, query string, docs []string) ([]inference.RerankResult, error)
 }
 
@@ -284,7 +285,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 const (
 	minRerankPoolSize     = 25
 	rerankPoolMultiplier  = 3
-	maxRerankPassageRunes = 2400
+	maxRerankPassageRunes = 2000
 )
 
 // SearchRequest configures a hybrid search over documents, notes, GitHub items, and learnings.
@@ -333,8 +334,9 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	form := emb.form
 	degraded := emb.degraded
 
+	willRerank := req.Rerank && s.inf != nil
 	searchLimit := limit
-	if req.Rerank && s.inf != nil {
+	if willRerank {
 		searchLimit = max(limit*rerankPoolMultiplier, minRerankPoolSize)
 	}
 
@@ -350,7 +352,7 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 		Tag:                req.Tag,
 		State:              req.State,
 		Limit:              searchLimit,
-		DedupeDocs:         req.DedupeDocs,
+		DedupeDocs:         req.DedupeDocs && !willRerank,
 	})
 	queryMs := msSince(start)
 	if err != nil {
@@ -358,7 +360,7 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	}
 
 	var rerankMs float64
-	if req.Rerank && len(hits) > 1 && s.inf != nil {
+	if willRerank && len(hits) > 0 {
 		passages := make([]string, len(hits))
 		for i := range hits {
 			passages[i] = buildRerankPassage(&hits[i])
@@ -371,6 +373,9 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 		} else {
 			hits = applyRerankScores(hits, ranked, strings.TrimSpace(req.State) == "", time.Now().UTC())
 		}
+	}
+	if req.DedupeDocs && willRerank {
+		hits = store.DedupeDocHits(hits)
 	}
 	if len(hits) > limit {
 		hits = hits[:limit]
@@ -438,39 +443,56 @@ func buildRerankPassage(h *store.SearchHit) string {
 }
 
 func applyRerankScores(hits []store.SearchHit, ranked []inference.RerankResult, applyClosedPenalty bool, now time.Time) []store.SearchHit {
-	reordered := make([]store.SearchHit, 0, len(hits))
+	type scoredEntry struct {
+		idx           int
+		adjustedLogit float64
+		rerankScore   float64
+	}
+	scored := make([]scoredEntry, 0, len(hits))
 	seen := make([]bool, len(hits))
 	for _, item := range ranked {
 		if item.Index < 0 || item.Index >= len(hits) || seen[item.Index] {
 			continue
 		}
 		seen[item.Index] = true
-		h := hits[item.Index]
-		h.RerankScore = new(item.Score)
-		score := sigmoid(item.Score) * store.ComputeRecencyWeight(h.UpdatedAt, now)
+		h := &hits[item.Index]
+		prior := store.ComputeRecencyWeight(h.UpdatedAt, now)
 		if h.Kind == "doc" && h.SupersededBy != "" {
-			score *= store.SupersededPenalty
-		}
-		if applyClosedPenalty && h.Kind == "github" && store.IsClosedGitHubState(h.State) {
-			score *= store.ClosedGitHubPenalty
-		}
-		h.Score = score
-		reordered = append(reordered, h)
-	}
-	if len(reordered) == 0 {
-		return hits
-	}
-	slices.SortFunc(reordered, func(a, b store.SearchHit) int {
-		if c := cmp.Compare(b.Score, a.Score); c != 0 {
-			return c
-		}
-		if a.RerankScore != nil && b.RerankScore != nil {
-			if c := cmp.Compare(*b.RerankScore, *a.RerankScore); c != 0 {
-				return c
+			if h.SupersededConfirmed {
+				prior *= store.SupersededPenalty
+			} else {
+				prior *= store.PossibleSupersededPenalty
 			}
 		}
-		return strings.Compare(a.ID, b.ID)
+		if applyClosedPenalty && h.Kind == "github" && store.IsClosedGitHubState(h.State) {
+			prior *= store.ClosedGitHubPenalty
+		}
+		if h.GraphBoosted && h.SupersededBy == "" {
+			prior *= store.GraphLinkBoost
+		}
+		scored = append(scored, scoredEntry{
+			idx:           item.Index,
+			adjustedLogit: item.Score + math.Log(prior),
+			rerankScore:   item.Score,
+		})
+	}
+	if len(scored) == 0 {
+		return hits
+	}
+	slices.SortFunc(scored, func(a, b scoredEntry) int {
+		return cmp.Or(
+			cmp.Compare(b.adjustedLogit, a.adjustedLogit),
+			cmp.Compare(b.rerankScore, a.rerankScore),
+			strings.Compare(hits[a.idx].ID, hits[b.idx].ID),
+		)
 	})
+	reordered := make([]store.SearchHit, len(scored))
+	for i, s := range scored {
+		h := hits[s.idx]
+		h.RerankScore = new(s.rerankScore)
+		h.Score = sigmoid(s.adjustedLogit)
+		reordered[i] = h
+	}
 	return reordered
 }
 
@@ -516,10 +538,14 @@ func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (sto
 
 	sections := chunk.Split(req.Content, title)
 	chunkInputs := make([]store.ChunkInput, len(sections))
+	texts := make([]string, len(sections))
 	for i, sec := range sections {
 		chunkInputs[i] = store.ChunkInput{Section: sec}
-		if s.inf != nil {
-			if vec, err := s.inf.EmbedDocument(ctx, sec.EmbedText()); err == nil {
+		texts[i] = sec.EmbedText()
+	}
+	if s.inf != nil && len(texts) > 0 {
+		if vecs, err := s.inf.EmbedDocuments(ctx, texts); err == nil && len(vecs) == len(sections) {
+			for i, vec := range vecs {
 				chunkInputs[i].Embedding = vec
 			}
 		}

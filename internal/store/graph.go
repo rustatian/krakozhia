@@ -24,7 +24,14 @@ const (
 	maxRelatedLimit      = 50
 	maxHitRelatedRefs    = 5
 	graphBoostSeedWindow = 5
+	maxSeedVectors       = 4
 )
+
+// SupersededInfo identifies the terminal superseding document and whether every hop was confirmed.
+type SupersededInfo struct {
+	SupersededBy string
+	Confirmed    bool
+}
 
 var (
 	validRecordKinds = []string{"doc", "note", "github", "learning", "resource"}
@@ -150,7 +157,21 @@ func (s *Store) AddRecordLink(ctx context.Context, link RecordLink) error {
 // ListSupersededDocs resolves multi-hop supersede chains (up to 6 hops, cycle-guarded)
 // and returns a map of superseded document ID to the newest terminal superseding document ID.
 func (s *Store) ListSupersededDocs(ctx context.Context, docIDs []string) (map[string]string, error) {
-	out := map[string]string{}
+	detailed, err := s.ListSupersededDocsDetailed(ctx, docIDs)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]string, len(detailed))
+	for id, info := range detailed {
+		out[id] = info.SupersededBy
+	}
+	return out, nil
+}
+
+// ListSupersededDocsDetailed resolves multi-hop supersede chains (up to 6 hops, cycle-guarded),
+// prioritizing confirmed supersedes chains over speculative possible_supersedes chains.
+func (s *Store) ListSupersededDocsDetailed(ctx context.Context, docIDs []string) (map[string]SupersededInfo, error) {
+	out := map[string]SupersededInfo{}
 	if len(docIDs) == 0 {
 		return out, nil
 	}
@@ -160,6 +181,7 @@ func (s *Store) ListSupersededDocs(ctx context.Context, docIDs []string) (map[st
 				rl.target_id AS origin_id,
 				rl.source_id AS current_id,
 				1 AS depth,
+				(rl.relation = 'supersedes') AS is_confirmed,
 				ARRAY[rl.target_id, rl.source_id] AS visited,
 				rl.created_at,
 				rl.id
@@ -173,6 +195,7 @@ func (s *Store) ListSupersededDocs(ctx context.Context, docIDs []string) (map[st
 				c.origin_id,
 				rl.source_id AS current_id,
 				c.depth + 1,
+				(c.is_confirmed AND rl.relation = 'supersedes') AS is_confirmed,
 				c.visited || rl.source_id,
 				rl.created_at,
 				rl.id
@@ -185,19 +208,23 @@ func (s *Store) ListSupersededDocs(ctx context.Context, docIDs []string) (map[st
 			WHERE c.depth < $2
 			  AND NOT (rl.source_id = ANY(c.visited))
 		)
-		SELECT DISTINCT ON (origin_id) origin_id, current_id
+		SELECT DISTINCT ON (origin_id) origin_id, current_id, is_confirmed
 		FROM chain
-		ORDER BY origin_id, depth DESC, created_at DESC, id DESC`, docIDs, maxSupersedeDepth)
+		ORDER BY origin_id, is_confirmed DESC, depth DESC, created_at DESC, id DESC`, docIDs, maxSupersedeDepth)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var targetID, sourceID string
-		if err := rows.Scan(&targetID, &sourceID); err != nil {
+		var confirmed bool
+		if err := rows.Scan(&targetID, &sourceID, &confirmed); err != nil {
 			return nil, err
 		}
-		out[targetID] = sourceID
+		out[targetID] = SupersededInfo{
+			SupersededBy: sourceID,
+			Confirmed:    confirmed,
+		}
 	}
 	return out, rows.Err()
 }
@@ -226,7 +253,7 @@ func (s *Store) ListRecordLinks(ctx context.Context, targetKind, targetID string
 }
 
 // FindSimilarProjectDocuments returns up to limit peer documents in the same project ordered by
-// semantic chunk proximity to docID, backfilling remaining slots with recent project documents.
+// MaxSim semantic chunk proximity to representative chunks of docID, backfilling remaining slots with recent project documents.
 func (s *Store) FindSimilarProjectDocuments(ctx context.Context, docID, project string, limit int) ([]Document, error) {
 	if limit <= 0 {
 		limit = 12
@@ -235,45 +262,77 @@ func (s *Store) FindSimilarProjectDocuments(ctx context.Context, docID, project 
 	if err != nil {
 		return nil, err
 	}
-	seedVec, err := s.loadSeedVectorAndCheckExists(ctx, "doc", docID)
+	seedVecs, err := s.loadSeedVectorsAndCheckExists(ctx, "doc", docID)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return nil, err
 	}
 
 	out := make([]Document, 0, limit)
 	seen := map[string]bool{docID: true}
-	if len(seedVec) > 0 {
-		rows, err := s.pool.Query(ctx, `
-			SELECT d.id, d.project, d.name, d.doc_type, d.title, d.summary, d.tags,
-			       d.current_revision, d.current_revision, '', d.source_agent, d.created_at, d.updated_at
-			FROM chunks c
-			JOIN documents d ON d.id = c.document_id
-			WHERE d.project = $1
-			  AND d.id <> $2
-			  AND c.embedding IS NOT NULL
-			GROUP BY d.id, d.project, d.name, d.doc_type, d.title, d.summary, d.tags,
-			         d.current_revision, d.source_agent, d.created_at, d.updated_at
-			ORDER BY MIN(c.embedding <=> $3) ASC, d.updated_at DESC, d.id ASC
-			LIMIT $4`, resolved, docID, pgvector.NewVector(seedVec), limit)
-		if err != nil {
-			return nil, err
+	if len(seedVecs) > 0 {
+		type docMatch struct {
+			doc  Document
+			dist float64
 		}
-		for rows.Next() {
-			var d Document
-			if err := rows.Scan(
-				&d.ID, &d.Project, &d.Name, &d.DocType, &d.Title, &d.Summary, &d.Tags,
-				&d.CurrentRevision, &d.Revision, &d.ContentMD, &d.SourceAgent, &d.CreatedAt, &d.UpdatedAt); err != nil {
+		byID := map[string]*docMatch{}
+		rawLimit := max(limit*10, 80)
+		for _, sv := range seedVecs {
+			rows, err := s.pool.Query(ctx, `
+				WITH raw_chunks AS MATERIALIZED (
+					SELECT c.document_id, (c.embedding <=> $3) AS distance
+					FROM chunks c
+					JOIN documents d ON d.id = c.document_id
+					WHERE d.project = $1
+					  AND d.id <> $2
+					  AND c.embedding IS NOT NULL
+					ORDER BY (c.embedding <=> $3) ASC
+					LIMIT $4
+				)
+				SELECT DISTINCT ON (d.id)
+				       d.id, d.project, d.name, d.doc_type, d.title, d.summary, d.tags,
+				       d.current_revision, d.current_revision, '', d.source_agent, d.created_at, d.updated_at,
+				       rc.distance
+				FROM raw_chunks rc
+				JOIN documents d ON d.id = rc.document_id
+				ORDER BY d.id, rc.distance ASC`, resolved, docID, pgvector.NewVector(sv), rawLimit)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var d Document
+				var dist float64
+				if err := rows.Scan(
+					&d.ID, &d.Project, &d.Name, &d.DocType, &d.Title, &d.Summary, &d.Tags,
+					&d.CurrentRevision, &d.Revision, &d.ContentMD, &d.SourceAgent, &d.CreatedAt, &d.UpdatedAt, &dist); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				if prev, ok := byID[d.ID]; !ok || dist < prev.dist {
+					byID[d.ID] = &docMatch{doc: d, dist: dist}
+				}
+			}
+			if err := rows.Err(); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			seen[d.ID] = true
-			out = append(out, d)
-		}
-		if err := rows.Err(); err != nil {
 			rows.Close()
-			return nil, err
 		}
-		rows.Close()
+
+		ranked := slices.Collect(maps.Values(byID))
+		slices.SortFunc(ranked, func(a, b *docMatch) int {
+			return cmp.Or(
+				cmp.Compare(a.dist, b.dist),
+				b.doc.UpdatedAt.Compare(a.doc.UpdatedAt),
+				strings.Compare(a.doc.ID, b.doc.ID),
+			)
+		})
+		for _, m := range ranked {
+			seen[m.doc.ID] = true
+			out = append(out, m.doc)
+			if len(out) >= limit {
+				break
+			}
+		}
 	}
 
 	if len(out) >= limit {
@@ -326,7 +385,7 @@ func (s *Store) FindRelated(ctx context.Context, kind, id string, depth, limit i
 		id = resolved
 	}
 
-	seedVec, err := s.loadSeedVectorAndCheckExists(ctx, kind, id)
+	seedVecs, err := s.loadSeedVectorsAndCheckExists(ctx, kind, id)
 	if err != nil {
 		return RelatedResult{}, err
 	}
@@ -373,7 +432,7 @@ func (s *Store) FindRelated(ctx context.Context, kind, id string, depth, limit i
 	})
 
 	excludeKeys := slices.Collect(maps.Keys(seen))
-	semantic, err := s.findSemanticNeighbors(ctx, seedVec, excludeKeys, limit)
+	semantic, err := s.findSemanticNeighbors(ctx, seedVecs, excludeKeys, limit)
 	if err != nil {
 		return RelatedResult{}, err
 	}
@@ -389,7 +448,7 @@ func (s *Store) FindRelated(ctx context.Context, kind, id string, depth, limit i
 	}, nil
 }
 
-func (s *Store) loadSeedVectorAndCheckExists(ctx context.Context, kind, id string) ([]float32, error) {
+func (s *Store) loadSeedVectorsAndCheckExists(ctx context.Context, kind, id string) ([][]float32, error) {
 	switch kind {
 	case "doc":
 		var exists bool
@@ -415,21 +474,21 @@ func (s *Store) loadSeedVectorAndCheckExists(ctx context.Context, kind, id strin
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
-		return meanNormalizedVector(vecs), nil
+		return selectRepresentativeVectors(vecs, maxSeedVectors), nil
 	case "note":
-		return s.loadSingleVectorAndCheckExists(ctx, "notes", id)
+		return s.loadSingleSeedVector(ctx, "notes", id)
 	case "github":
-		return s.loadSingleVectorAndCheckExists(ctx, "github_items", id)
+		return s.loadSingleSeedVector(ctx, "github_items", id)
 	case "learning":
-		return s.loadSingleVectorAndCheckExists(ctx, "learnings", id)
+		return s.loadSingleSeedVector(ctx, "learnings", id)
 	case "resource":
-		return s.loadSingleVectorAndCheckExists(ctx, "resources", id)
+		return s.loadSingleSeedVector(ctx, "resources", id)
 	default:
 		return nil, ErrInvalidInput
 	}
 }
 
-func (s *Store) loadSingleVectorAndCheckExists(ctx context.Context, table, id string) ([]float32, error) {
+func (s *Store) loadSingleSeedVector(ctx context.Context, table, id string) ([][]float32, error) {
 	var v *pgvector.Vector
 	err := s.pool.QueryRow(ctx, `SELECT embedding FROM `+table+` WHERE id = $1`, id).Scan(&v)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -438,7 +497,7 @@ func (s *Store) loadSingleVectorAndCheckExists(ctx context.Context, table, id st
 	if err != nil || v == nil {
 		return nil, err
 	}
-	return v.Slice(), nil
+	return [][]float32{v.Slice()}, nil
 }
 
 func (s *Store) traverseGraphLinks(ctx context.Context, kind, id string, maxDepth int) ([]RelatedRecord, error) {
@@ -604,66 +663,113 @@ func (s *Store) loadStructuralLinks(ctx context.Context, kind, id string) ([]Rel
 	}
 }
 
-func (s *Store) findSemanticNeighbors(ctx context.Context, vec []float32, excludeKeys []string, limit int) ([]RelatedRecord, error) {
-	if len(vec) == 0 || limit <= 0 {
+func (s *Store) findSemanticNeighbors(ctx context.Context, seedVecs [][]float32, excludeKeys []string, limit int) ([]RelatedRecord, error) {
+	if len(seedVecs) == 0 || limit <= 0 {
 		return nil, nil
 	}
-	qv := pgvector.NewVector(vec)
-	rows, err := s.pool.Query(ctx, `
-		SELECT kind, id, project, item_type, item_state, title, url, distance
-		FROM (
-			(SELECT 'doc'::text AS kind, d.id, d.project, d.doc_type AS item_type, ''::text AS item_state,
-			        d.title, ''::text AS url, MIN(c.embedding <=> $1) AS distance
-			 FROM chunks c
-			 JOIN documents d ON d.id = c.document_id
-			 WHERE c.embedding IS NOT NULL
-			   AND NOT (('doc:' || d.id) = ANY($2::text[]))
-			 GROUP BY d.id, d.project, d.doc_type, d.title
-			 ORDER BY distance ASC, d.id ASC
-			 LIMIT $3)
-			UNION ALL
-			(SELECT 'note'::text AS kind, n.id, n.project, n.note_type AS item_type, ''::text AS item_state,
-			        n.name AS title, ''::text AS url, (n.embedding <=> $1) AS distance
-			 FROM notes n
-			 WHERE n.embedding IS NOT NULL
-			   AND NOT (('note:' || n.id) = ANY($2::text[]))
-			 ORDER BY (n.embedding <=> $1) ASC, n.id ASC
-			 LIMIT $3)
-			UNION ALL
-			(SELECT 'github'::text AS kind, g.id, g.project, g.kind AS item_type, g.state AS item_state,
-			        g.title, g.url, (g.embedding <=> $1) AS distance
-			 FROM github_items g
-			 WHERE g.embedding IS NOT NULL
-			   AND NOT (('github:' || g.id) = ANY($2::text[]))
-			 ORDER BY (g.embedding <=> $1) ASC, g.id ASC
-			 LIMIT $3)
-			UNION ALL
-			(SELECT 'resource'::text AS kind, r.id, r.project, 'resource'::text AS item_type, ''::text AS item_state,
-			        r.title, r.url, (r.embedding <=> $1) AS distance
-			 FROM resources r
-			 WHERE r.embedding IS NOT NULL
-			   AND NOT (('resource:' || r.id) = ANY($2::text[]))
-			 ORDER BY (r.embedding <=> $1) ASC, r.id ASC
-			 LIMIT $3)
-		) AS neighbors
-		ORDER BY distance ASC, id ASC
-		LIMIT $3`, qv, excludeKeys, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
+	rawDocLimit := max(limit*8, 40)
+	byKey := map[string]RelatedRecord{}
 
-	var out []RelatedRecord
-	for rows.Next() {
-		var r RelatedRecord
-		var dist float64
-		if err := rows.Scan(&r.Kind, &r.ID, &r.Project, &r.Type, &r.State, &r.Title, &r.URL, &dist); err != nil {
+	for _, vec := range seedVecs {
+		if len(vec) == 0 {
+			continue
+		}
+		qv := pgvector.NewVector(vec)
+		rows, err := s.pool.Query(ctx, `
+			WITH raw_doc_chunks AS MATERIALIZED (
+				SELECT c.document_id, (c.embedding <=> $1) AS distance
+				FROM chunks c
+				WHERE c.embedding IS NOT NULL
+				  AND NOT (('doc:' || c.document_id) = ANY($2::text[]))
+				ORDER BY (c.embedding <=> $1) ASC
+				LIMIT $4
+			),
+			doc_neighbors AS (
+				SELECT DISTINCT ON (d.id)
+				       'doc'::text AS kind, d.id, d.project, d.doc_type AS item_type, ''::text AS item_state,
+				       d.title, ''::text AS url, rc.distance
+				FROM raw_doc_chunks rc
+				JOIN documents d ON d.id = rc.document_id
+				ORDER BY d.id, rc.distance ASC
+			)
+			SELECT kind, id, project, item_type, item_state, title, url, distance
+			FROM (
+				(SELECT kind, id, project, item_type, item_state, title, url, distance
+				 FROM doc_neighbors
+				 ORDER BY distance ASC, id ASC
+				 LIMIT $3)
+				UNION ALL
+				(SELECT 'note'::text AS kind, n.id, n.project, n.note_type AS item_type, ''::text AS item_state,
+				        n.name AS title, ''::text AS url, (n.embedding <=> $1) AS distance
+				 FROM notes n
+				 WHERE n.embedding IS NOT NULL
+				   AND NOT (('note:' || n.id) = ANY($2::text[]))
+				 ORDER BY (n.embedding <=> $1) ASC
+				 LIMIT $3)
+				UNION ALL
+				(SELECT 'github'::text AS kind, g.id, g.project, g.kind AS item_type, g.state AS item_state,
+				        g.title, g.url, (g.embedding <=> $1) AS distance
+				 FROM github_items g
+				 WHERE g.embedding IS NOT NULL
+				   AND NOT (('github:' || g.id) = ANY($2::text[]))
+				 ORDER BY (g.embedding <=> $1) ASC
+				 LIMIT $3)
+				UNION ALL
+				(SELECT 'learning'::text AS kind, l.id, l.project, l.category AS item_type, l.status AS item_state,
+				        l.title, ''::text AS url, (l.embedding <=> $1) AS distance
+				 FROM learnings l
+				 WHERE l.status = 'active'
+				   AND l.embedding IS NOT NULL
+				   AND NOT (('learning:' || l.id) = ANY($2::text[]))
+				 ORDER BY (l.embedding <=> $1) ASC
+				 LIMIT $3)
+				UNION ALL
+				(SELECT 'resource'::text AS kind, r.id, r.project, 'resource'::text AS item_type, ''::text AS item_state,
+				        r.title, r.url, (r.embedding <=> $1) AS distance
+				 FROM resources r
+				 WHERE r.embedding IS NOT NULL
+				   AND NOT (('resource:' || r.id) = ANY($2::text[]))
+				 ORDER BY (r.embedding <=> $1) ASC
+				 LIMIT $3)
+			) AS neighbors
+			ORDER BY distance ASC, id ASC
+			LIMIT $3`, qv, excludeKeys, limit, rawDocLimit)
+		if err != nil {
 			return nil, err
 		}
-		r.Distance = new(dist)
-		out = append(out, r)
+		for rows.Next() {
+			var r RelatedRecord
+			var dist float64
+			if err := rows.Scan(&r.Kind, &r.ID, &r.Project, &r.Type, &r.State, &r.Title, &r.URL, &dist); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			r.Distance = new(dist)
+			key := r.Kind + ":" + r.ID
+			if prev, ok := byKey[key]; !ok || (prev.Distance != nil && dist < *prev.Distance) {
+				byKey[key] = r
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
 	}
-	return out, rows.Err()
+
+	out := slices.Collect(maps.Values(byKey))
+	slices.SortFunc(out, func(a, b RelatedRecord) int {
+		if a.Distance != nil && b.Distance != nil {
+			if c := cmp.Compare(*a.Distance, *b.Distance); c != 0 {
+				return c
+			}
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 func (s *Store) loadOneHopEdges(ctx context.Context, keys []string, docIDs []string) (map[string][]graphEdge, error) {
@@ -902,34 +1008,86 @@ func searchHitRecordKey(h *SearchHit) string {
 	return h.Kind + ":" + h.ID
 }
 
-func meanNormalizedVector(vecs [][]float32) []float32 {
-	if len(vecs) == 0 {
+// selectRepresentativeVectors picks up to maxCount diverse unit-normalized chunk vectors
+// using farthest-point sampling starting from section 0 so multi-topic documents avoid centroid dilution.
+func selectRepresentativeVectors(vecs [][]float32, maxCount int) [][]float32 {
+	if len(vecs) == 0 || maxCount <= 0 {
 		return nil
 	}
-	dim := len(vecs[0])
-	if dim == 0 {
-		return nil
-	}
-	sum := make([]float64, dim)
-	for _, v := range vecs {
-		if len(v) != dim {
+	var unique [][]float32
+	for _, raw := range vecs {
+		normed := normalizeVector(raw)
+		if len(normed) == 0 {
 			continue
 		}
-		for i, val := range v {
-			sum[i] += float64(val)
+		if slices.ContainsFunc(unique, func(u []float32) bool {
+			return unitCosineDistance(normed, u) < 1e-6
+		}) {
+			continue
 		}
+		unique = append(unique, normed)
 	}
-	var norm float64
-	for _, val := range sum {
-		norm += val * val
+	if len(unique) <= maxCount {
+		return unique
 	}
-	if norm == 0 {
+
+	selected := make([][]float32, 0, maxCount)
+	used := make([]bool, len(unique))
+	selected = append(selected, unique[0])
+	used[0] = true
+
+	for len(selected) < maxCount {
+		bestIdx := -1
+		bestMinDist := -1.0
+		for i, cand := range unique {
+			if used[i] {
+				continue
+			}
+			minDist := 2.0
+			for _, sel := range selected {
+				minDist = min(minDist, unitCosineDistance(cand, sel))
+			}
+			if minDist > bestMinDist {
+				bestMinDist = minDist
+				bestIdx = i
+			}
+		}
+		if bestIdx < 0 {
+			break
+		}
+		used[bestIdx] = true
+		selected = append(selected, unique[bestIdx])
+	}
+	return selected
+}
+
+func normalizeVector(v []float32) []float32 {
+	if len(v) == 0 {
 		return nil
 	}
-	inv := 1.0 / math.Sqrt(norm)
-	out := make([]float32, dim)
-	for i, val := range sum {
-		out[i] = float32(val * inv)
+	var normSq float64
+	for _, x := range v {
+		f := float64(x)
+		normSq += f * f
+	}
+	if normSq == 0 {
+		return nil
+	}
+	inv := 1.0 / math.Sqrt(normSq)
+	out := make([]float32, len(v))
+	for i, x := range v {
+		out[i] = float32(float64(x) * inv)
 	}
 	return out
+}
+
+func unitCosineDistance(a, b []float32) float64 {
+	if len(a) == 0 || len(a) != len(b) {
+		return 1.0
+	}
+	var dot float64
+	for i := range a {
+		dot += float64(a[i]) * float64(b[i])
+	}
+	return 1.0 - dot
 }

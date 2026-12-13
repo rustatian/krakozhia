@@ -23,6 +23,7 @@ import (
 // InferenceClient abstracts LLM chat and document embedding operations.
 type InferenceClient interface {
 	EmbedDocument(ctx context.Context, text string) ([]float32, error)
+	EmbedDocuments(ctx context.Context, texts []string) ([][]float32, error)
 	Chat(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error)
 	ChatJSON(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error)
 }
@@ -476,13 +477,23 @@ func (w *Worker) distillProjectRoadmap(ctx context.Context, project string) erro
 
 func (w *Worker) embedSections(ctx context.Context, content, title string) ([]store.ChunkInput, error) {
 	sections := chunk.Split(content, title)
+	if len(sections) == 0 {
+		return nil, nil
+	}
+	texts := make([]string, len(sections))
+	for i, sec := range sections {
+		texts[i] = sec.EmbedText()
+	}
+	vecs, err := w.inf.EmbedDocuments(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	if len(vecs) != len(sections) {
+		return nil, fmt.Errorf("inference returned %d embeddings for %d sections", len(vecs), len(sections))
+	}
 	chunkInputs := make([]store.ChunkInput, len(sections))
 	for i, sec := range sections {
-		vec, err := w.inf.EmbedDocument(ctx, sec.EmbedText())
-		if err != nil {
-			return nil, err
-		}
-		chunkInputs[i] = store.ChunkInput{Section: sec, Embedding: vec}
+		chunkInputs[i] = store.ChunkInput{Section: sec, Embedding: vecs[i]}
 	}
 	return chunkInputs, nil
 }

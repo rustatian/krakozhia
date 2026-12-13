@@ -191,22 +191,29 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 
 func (w *Worker) ensureLearningEmbeddings(ctx context.Context) error {
 	for {
-		rows, err := w.store.ListUnembeddedLearnings(ctx, 200)
+		rows, err := w.store.ListUnembeddedLearnings(ctx, 16)
 		if err != nil {
 			return err
 		}
 		if len(rows) == 0 {
 			return nil
 		}
-		for _, l := range rows {
-			vec, err := w.inf.EmbedDocument(ctx, store.LearningEmbedText(l.Title, l.Content))
-			if err != nil {
-				return err
-			}
-			if len(vec) == 0 {
+		texts := make([]string, len(rows))
+		for i, l := range rows {
+			texts[i] = store.LearningEmbedText(l.Title, l.Content)
+		}
+		vecs, err := w.inf.EmbedDocuments(ctx, texts)
+		if err != nil {
+			return err
+		}
+		if len(vecs) != len(rows) {
+			return fmt.Errorf("inference returned %d embeddings for %d learnings", len(vecs), len(rows))
+		}
+		for i, l := range rows {
+			if len(vecs[i]) == 0 {
 				return fmt.Errorf("empty embedding returned for learning %q", l.ID)
 			}
-			if err := w.store.UpdateLearningEmbedding(ctx, l.ID, vec); err != nil {
+			if err := w.store.UpdateLearningEmbedding(ctx, l.ID, vecs[i]); err != nil {
 				return err
 			}
 		}
@@ -275,17 +282,24 @@ func (w *Worker) embeddedGlobalRules(ctx context.Context, gi store.GlobalInstruc
 	w.giMu.Unlock()
 
 	rules := ParseGlobalInstructionRules(gi.ContentMD)
-	embedded := make([]embeddedGlobalRule, 0, len(rules))
-	for _, r := range rules {
+	texts := make([]string, len(rules))
+	for i, r := range rules {
 		text := r.Text
 		if r.Section != "" {
 			text = r.Section + ": " + r.Text
 		}
-		vec, err := w.inf.EmbedDocument(ctx, text)
-		if err != nil {
-			return nil, err
-		}
-		embedded = append(embedded, embeddedGlobalRule{GlobalRule: r, vec: vec})
+		texts[i] = text
+	}
+	vecs, err := w.inf.EmbedDocuments(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	if len(vecs) != len(rules) {
+		return nil, fmt.Errorf("inference returned %d embeddings for %d global rules", len(vecs), len(rules))
+	}
+	embedded := make([]embeddedGlobalRule, len(rules))
+	for i, r := range rules {
+		embedded[i] = embeddedGlobalRule{GlobalRule: r, vec: vecs[i]}
 	}
 
 	w.giMu.Lock()

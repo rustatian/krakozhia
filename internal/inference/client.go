@@ -9,10 +9,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
+)
+
+const (
+	maxEmbedBatchItems = 8
+	maxEmbedBatchRunes = 4000
 )
 
 // QueryInstruction is prepended to search queries for Qwen3-Embedding models.
@@ -97,6 +104,99 @@ func (c *Client) EmbedQuery(ctx context.Context, text string) ([]float32, error)
 // EmbedDocument embeds a document chunk or memory note without a query prefix.
 func (c *Client) EmbedDocument(ctx context.Context, text string) ([]float32, error) {
 	return c.embed(ctx, text)
+}
+
+// EmbedDocuments embeds multiple document texts in bounded batches, falling back to single-item calls on batch rejection.
+func (c *Client) EmbedDocuments(ctx context.Context, texts []string) ([][]float32, error) {
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	if c.embedModel == "" {
+		return nil, errors.New("embed model is not configured")
+	}
+
+	out := make([][]float32, 0, len(texts))
+	for start := 0; start < len(texts); {
+		end := start
+		batchRunes := 0
+		for end < len(texts) && end-start < maxEmbedBatchItems {
+			n := utf8.RuneCountInString(texts[end])
+			if end > start && batchRunes+n > maxEmbedBatchRunes {
+				break
+			}
+			batchRunes += n
+			end++
+		}
+		batch := texts[start:end]
+		if len(batch) == 1 {
+			vec, err := c.embed(ctx, batch[0])
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, vec)
+			start = end
+			continue
+		}
+
+		vecs, err := c.embedBatch(ctx, batch)
+		if err == nil {
+			out = append(out, vecs...)
+			start = end
+			continue
+		}
+		if ctx.Err() != nil || isTimeoutOrCancel(err) {
+			return nil, err
+		}
+		for _, text := range batch {
+			vec, singleErr := c.embed(ctx, text)
+			if singleErr != nil {
+				return nil, singleErr
+			}
+			out = append(out, vec)
+		}
+		start = end
+	}
+	return out, nil
+}
+
+func isTimeoutOrCancel(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	netErr, ok := errors.AsType[net.Error](err)
+	return ok && netErr.Timeout()
+}
+
+func (c *Client) embedBatch(ctx context.Context, inputs []string) ([][]float32, error) {
+	req := struct {
+		Model string   `json:"model"`
+		Input []string `json:"input"`
+	}{Model: c.embedModel, Input: inputs}
+
+	var resp struct {
+		Data []struct {
+			Index     *int      `json:"index"`
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/embeddings", req, &resp); err != nil {
+		return nil, err
+	}
+	if len(resp.Data) != len(inputs) {
+		return nil, fmt.Errorf("inference returned %d embeddings for %d inputs", len(resp.Data), len(inputs))
+	}
+	out := make([][]float32, len(inputs))
+	for i, item := range resp.Data {
+		idx := i
+		if item.Index != nil {
+			idx = *item.Index
+		}
+		if idx < 0 || idx >= len(inputs) || out[idx] != nil || len(item.Embedding) == 0 {
+			return nil, fmt.Errorf("inference returned invalid batch embedding at index %d", idx)
+		}
+		out[idx] = item.Embedding
+	}
+	return out, nil
 }
 
 func (c *Client) embed(ctx context.Context, input string) ([]float32, error) {

@@ -14,30 +14,33 @@ import (
 
 // Default configuration values for krakozhia CLI clients.
 const (
-	DefaultURL          = "https://kb.lab.rustatian.me"
-	DefaultMaxDistance  = 0.42
-	DefaultMinTextScore = 0.75
-	DefaultMaxPointers  = 3
-	DefaultSourceAgent  = ""
+	DefaultURL            = "https://kb.lab.rustatian.me"
+	DefaultMaxDistance    = 0.42
+	DefaultMinTextScore   = 0.75
+	DefaultMinRerankScore = 0.0
+	DefaultMaxPointers    = 3
+	DefaultSourceAgent    = ""
 )
 
 // Config configures the krakozhia CLI HTTP client and recall gate.
 type Config struct {
-	URL          string  `json:"url"`
-	Token        string  `json:"token"`
-	MaxDistance  float64 `json:"max_distance"`
-	MinTextScore float64 `json:"min_text_score"`
-	MaxPointers  int     `json:"max_pointers"`
-	SourceAgent  string  `json:"source_agent"`
+	URL            string  `json:"url"`
+	Token          string  `json:"token"`
+	MaxDistance    float64 `json:"max_distance"`
+	MinTextScore   float64 `json:"min_text_score"`
+	MinRerankScore float64 `json:"min_rerank_score"`
+	MaxPointers    int     `json:"max_pointers"`
+	SourceAgent    string  `json:"source_agent"`
 }
 
 func defaultConfig() Config {
 	return Config{
-		URL:          DefaultURL,
-		MaxDistance:  DefaultMaxDistance,
-		MinTextScore: DefaultMinTextScore,
-		MaxPointers:  DefaultMaxPointers,
-		SourceAgent:  DefaultSourceAgent,
+		URL:            DefaultURL,
+		MaxDistance:    DefaultMaxDistance,
+		MinTextScore:   DefaultMinTextScore,
+		MinRerankScore: DefaultMinRerankScore,
+		MaxPointers:    DefaultMaxPointers,
+		SourceAgent:    DefaultSourceAgent,
 	}
 }
 
