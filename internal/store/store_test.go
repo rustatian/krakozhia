@@ -1612,3 +1612,50 @@ func TestEnrichmentPreservesSourceUpdatedAt(t *testing.T) {
 		t.Fatalf("note.UpdatedAt = %v after enrichment, want preserved %v", n.UpdatedAt, oldTime)
 	}
 }
+
+func TestClaimNextJobPriorityOrder(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	// Enqueue lowest priority first to prove priority overrides FIFO insertion order.
+	enqueueOrder := [][3]string{
+		{"embed_github_item", "github", "rustatian/krakozhia#issue:1"},
+		{"extract_learnings", "chat", "claude:s1"},
+		{"refresh_brief", "project", "krakozhia"},
+		{"distill_project_roadmap", "project", "krakozhia"},
+		{"distill_org_roadmap", "org", "rustatian"},
+		{"distill_chat", "chat", "claude:s2"},
+		{"enrich_note", "note", "krakozhia/n1"},
+		{"enrich_doc", "doc", "krakozhia/d1"},
+	}
+	for _, spec := range enqueueOrder {
+		if err := s.EnqueueJob(ctx, spec[0], spec[1], spec[2]); err != nil {
+			t.Fatalf("EnqueueJob(%s): %v", spec[0], err)
+		}
+	}
+
+	wantOrder := []string{
+		"enrich_note",
+		"enrich_doc",
+		"distill_chat",
+		"distill_org_roadmap",
+		"distill_project_roadmap",
+		"refresh_brief",
+		"embed_github_item",
+		"extract_learnings",
+	}
+	var gotOrder []string
+	for range len(wantOrder) {
+		j, err := s.ClaimNextJob(ctx)
+		if err != nil || j == nil {
+			t.Fatalf("ClaimNextJob() = %+v, err=%v", j, err)
+		}
+		gotOrder = append(gotOrder, j.JobType)
+		if err := s.CompleteJob(ctx, j.ID); err != nil {
+			t.Fatalf("CompleteJob(%d): %v", j.ID, err)
+		}
+	}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("claim order = %v, want %v", gotOrder, wantOrder)
+	}
+}

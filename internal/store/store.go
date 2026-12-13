@@ -1055,7 +1055,8 @@ func (s *Store) ReclaimRunningJobs(ctx context.Context) error {
 	return tx.Commit(ctx)
 }
 
-// ClaimNextJob claims one ready pending enrichment job (or stale running job >15m) using SKIP LOCKED.
+// ClaimNextJob claims one ready pending enrichment job (or stale running job >15m) using SKIP LOCKED,
+// ordering interactive enrichment ahead of downstream roadmaps, briefs, and bulk background jobs.
 func (s *Store) ClaimNextJob(ctx context.Context) (*EnrichmentJob, error) {
 	var j EnrichmentJob
 	err := s.pool.QueryRow(ctx, `
@@ -1064,7 +1065,18 @@ func (s *Store) ClaimNextJob(ctx context.Context) (*EnrichmentJob, error) {
 			FROM enrichment_jobs
 			WHERE (status = 'pending' AND run_after <= NOW())
 			   OR (status = 'running' AND updated_at < NOW() - INTERVAL '15 minutes')
-			ORDER BY run_after ASC, id ASC
+			ORDER BY
+				CASE job_type
+					WHEN 'enrich_doc' THEN 0
+					WHEN 'enrich_note' THEN 0
+					WHEN 'distill_chat' THEN 1
+					WHEN 'distill_org_roadmap' THEN 2
+					WHEN 'distill_project_roadmap' THEN 3
+					WHEN 'refresh_brief' THEN 4
+					ELSE 5
+				END ASC,
+				run_after ASC,
+				id ASC
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
 		)
