@@ -42,6 +42,7 @@ type Config struct {
 	Store        *store.Store
 	Inference    InferenceClient
 	GitHubSyncer *githubsync.Syncer
+	GlobalRules  *store.GlobalRuleCache
 	Token        string
 	Version      string
 	PublicURL    string
@@ -50,13 +51,14 @@ type Config struct {
 
 // Server serves REST, MCP, and optional Web UI endpoints.
 type Server struct {
-	store     *store.Store
-	inf       InferenceClient
-	ghSyncer  *githubsync.Syncer
-	token     string
-	version   string
-	publicURL string
-	webUI     http.Handler
+	store       *store.Store
+	inf         InferenceClient
+	ghSyncer    *githubsync.Syncer
+	globalRules *store.GlobalRuleCache
+	token       string
+	version     string
+	publicURL   string
+	webUI       http.Handler
 	mcpServer   *mcp.Server
 	metrics     *metricsRegistry
 	reviewHub   *reviewEventHub
@@ -67,15 +69,6 @@ type Server struct {
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
-
-	giMu    sync.Mutex
-	giHash  string
-	giRules []serverEmbeddedGlobalRule
-}
-
-type serverEmbeddedGlobalRule struct {
-	store.GlobalRule
-	vec []float32
 }
 
 type badRequestError struct {
@@ -99,19 +92,24 @@ func (e payloadTooLargeError) Error() string { return e.msg }
 // New constructs a Server with its MCP tool registry.
 func New(cfg Config) *Server {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	globalRules := cfg.GlobalRules
+	if globalRules == nil {
+		globalRules = store.NewGlobalRuleCache()
+	}
 	s := &Server{
-		store:     cfg.Store,
-		inf:       cfg.Inference,
-		ghSyncer:  cfg.GitHubSyncer,
-		token:     cfg.Token,
-		version:   cmp.Or(cfg.Version, "dev"),
-		publicURL: strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		webUI:     cfg.WebUI,
+		store:       cfg.Store,
+		inf:         cfg.Inference,
+		ghSyncer:    cfg.GitHubSyncer,
+		globalRules: globalRules,
+		token:       cfg.Token,
+		version:     cmp.Or(cfg.Version, "dev"),
+		publicURL:   strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		webUI:       cfg.WebUI,
 		metrics:     newMetricsRegistry(),
 		reviewHub:   newReviewEventHub(),
 		tutorialHub: newTutorialEventHub(),
-		bgCtx:     bgCtx,
-		bgCancel:  bgCancel,
+		bgCtx:       bgCtx,
+		bgCancel:    bgCancel,
 	}
 	s.mcpServer = s.newMCPServer()
 	return s
@@ -843,7 +841,7 @@ func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (Sav
 	if err != nil {
 		return SaveLearningResponse{}, err
 	}
-	return s.buildSaveLearningResponse(ctx, out, in.Embedding), nil
+	return s.buildSaveLearningResponse(ctx, &out, in.Embedding), nil
 }
 
 func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput) (SaveLearningResponse, error) {
@@ -861,23 +859,24 @@ func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput)
 	if err := s.prepareLearningWrite(ctx, &in); err != nil {
 		return SaveLearningResponse{}, err
 	}
-	if len(in.Embedding) > 0 {
-		if rule, dist, ok := s.matchGlobalInstructionRule(ctx, in.Embedding, store.LearningDedupMaxDistance); ok {
+	if s.inf != nil && len(in.Embedding) > 0 {
+		if matches, err := s.globalRules.Match(ctx, s.store, s.inf.EmbedDocuments, in.Embedding, store.LearningDedupMaxDistance, 1); err == nil && len(matches) > 0 {
+			rule := matches[0]
 			section := cmp.Or(rule.Section, "Global")
 			return SaveLearningResponse{}, fmt.Errorf("%w: learning is already covered by global instructions (%s in %s, cosine_distance=%.3f): %s",
-				store.ErrConflict, rule.ID, section, dist, rule.Text)
+				store.ErrConflict, rule.ID, section, rule.Distance, rule.Text)
 		}
 	}
 	out, err := s.store.ProposeLearning(ctx, &in)
 	if err != nil {
 		return SaveLearningResponse{}, err
 	}
-	return s.buildSaveLearningResponse(ctx, out, in.Embedding), nil
+	return s.buildSaveLearningResponse(ctx, &out, in.Embedding), nil
 }
 
-func (s *Server) buildSaveLearningResponse(ctx context.Context, out store.Learning, vec []float32) SaveLearningResponse {
+func (s *Server) buildSaveLearningResponse(ctx context.Context, out *store.Learning, vec []float32) SaveLearningResponse {
 	resp := SaveLearningResponse{
-		Learning: out,
+		Learning: *out,
 		Warning:  store.LearningLengthWarning(out.Content),
 	}
 	similar := s.findSimilarLearningRefs(ctx, out.ID, vec)
@@ -923,69 +922,6 @@ func (s *Server) findSimilarLearningRefs(ctx context.Context, selfID string, vec
 		}
 	}
 	return out
-}
-
-func (s *Server) matchGlobalInstructionRule(ctx context.Context, vec []float32, maxDist float64) (store.GlobalRule, float64, bool) {
-	if s.inf == nil || len(vec) == 0 {
-		return store.GlobalRule{}, 0, false
-	}
-	gi, err := s.store.GetGlobalInstructions(ctx, 0)
-	if err != nil || strings.TrimSpace(gi.ContentMD) == "" {
-		return store.GlobalRule{}, 0, false
-	}
-	embedded, err := s.embeddedGlobalRules(ctx, &gi)
-	if err != nil || len(embedded) == 0 {
-		return store.GlobalRule{}, 0, false
-	}
-	bestDist := maxDist + 1.0
-	var best store.GlobalRule
-	found := false
-	for _, r := range embedded {
-		d := store.CosineDistance(vec, r.vec)
-		if d <= maxDist && (!found || d < bestDist || (d == bestDist && r.ID < best.ID)) {
-			best = r.GlobalRule
-			bestDist = d
-			found = true
-		}
-	}
-	return best, bestDist, found
-}
-
-func (s *Server) embeddedGlobalRules(ctx context.Context, gi *store.GlobalInstructions) ([]serverEmbeddedGlobalRule, error) {
-	s.giMu.Lock()
-	if s.giHash == gi.ContentHash && len(s.giRules) > 0 {
-		cached := s.giRules
-		s.giMu.Unlock()
-		return cached, nil
-	}
-	s.giMu.Unlock()
-
-	rules := store.ParseGlobalInstructionRules(gi.ContentMD)
-	if len(rules) == 0 {
-		return nil, nil
-	}
-	texts := make([]string, len(rules))
-	for i, r := range rules {
-		if r.Section != "" {
-			texts[i] = r.Section + ": " + r.Text
-		} else {
-			texts[i] = r.Text
-		}
-	}
-	vecs, err := s.inf.EmbedDocuments(ctx, texts)
-	if err != nil || len(vecs) != len(rules) {
-		return nil, err
-	}
-	embedded := make([]serverEmbeddedGlobalRule, len(rules))
-	for i, r := range rules {
-		embedded[i] = serverEmbeddedGlobalRule{GlobalRule: r, vec: vecs[i]}
-	}
-
-	s.giMu.Lock()
-	s.giHash = gi.ContentHash
-	s.giRules = embedded
-	s.giMu.Unlock()
-	return embedded, nil
 }
 
 func (s *Server) deleteLearning(ctx context.Context, id string) error {

@@ -1667,14 +1667,13 @@ func TestWorkerExtractLearningsStage2Verification(t *testing.T) {
 		return vecFor(text)
 	}
 	inf.extractJSONReply = `{"learnings":[{"id":"gpg-sign-commits-gi","scope":"general","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Always GPG-sign commits","content":"Sign every commit with git commit -s -S.","user_quote":"Always GPG-sign every commit."}]}`
-	chatTimeC := time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)
 	if _, err := st.UpsertChatSession(ctx, store.IngestChatInput{
 		SourceAgent: "antigravity",
 		ExternalID:  "sess-s2-c",
 		Project:     "krakozhia",
 		Title:       "Global instruction fast-path",
 		RawExcerpt:  "User: Always GPG-sign every commit.\n\nAssistant: Done.",
-		UpdatedAt:   &chatTimeC,
+		UpdatedAt:   new(time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)),
 	}); err != nil {
 		t.Fatalf("UpsertChatSession sess-s2-c: %v", err)
 	}

@@ -120,7 +120,7 @@ func buildLearningExtractPrompt(cs store.ChatSession) string {
 		cs.Project, cs.SourceAgent, cs.UpdatedAt.UTC().Format(time.DateOnly), cs.Title, FormatUserFocusedExcerpt(cs.RawExcerpt, 16000))
 }
 
-func buildLearningVerifyPrompt(cand ExtractedLearning, project string, neighbors []store.SimilarLearning, globalMatches []matchedGlobalRule) string {
+func buildLearningVerifyPrompt(cand *ExtractedLearning, project string, neighbors []store.SimilarLearning, globalMatches []store.MatchedGlobalRule) string {
 	scope := cmp.Or(project, "general")
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Candidate Learning\n- id: %s\n- scope: %s\n", cand.ID, scope)

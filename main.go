@@ -104,10 +104,13 @@ func runServe() error {
 		return err
 	}
 
+	globalRules := store.NewGlobalRuleCache()
+
 	srv := server.New(server.Config{
 		Store:        st,
 		Inference:    inf,
 		GitHubSyncer: ghSyncer,
+		GlobalRules:  globalRules,
 		Token:        token,
 		Version:      "0.1.0",
 		PublicURL:    publicURL,
@@ -127,9 +130,10 @@ func runServe() error {
 	var wg sync.WaitGroup
 	for range workers {
 		w := enrich.New(enrich.Config{
-			Store:     st,
-			Inference: inf,
-			Logger:    slog.Default(),
+			Store:       st,
+			Inference:   inf,
+			GlobalRules: globalRules,
+			Logger:      slog.Default(),
 		})
 		wg.Go(func() {
 			w.Run(ctx)
