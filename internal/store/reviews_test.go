@@ -1695,4 +1695,21 @@ func TestUpdateReviewStatusRequiresCurrentReadyRevision(t *testing.T) {
 	if err != nil || approved.Status != store.ReviewStatusApproved {
 		t.Fatalf("approve ready rev2 = %+v, err=%v", approved, err)
 	}
+
+	// Archiving an approved review blocks direct re-approval until reopened.
+	archived, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusArchived, 0)
+	if err != nil || archived.Status != store.ReviewStatusArchived {
+		t.Fatalf("archive approved review = %+v, err=%v", archived, err)
+	}
+	if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 2); !errors.Is(err, store.ErrConflict) || !strings.Contains(err.Error(), "archived") {
+		t.Fatalf("approve archived review err = %v, want ErrConflict mentioning archived", err)
+	}
+	reopened, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusOpen, 0)
+	if err != nil || reopened.Status != store.ReviewStatusOpen {
+		t.Fatalf("reopen archived review = %+v, err=%v", reopened, err)
+	}
+	reapproved, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 2)
+	if err != nil || reapproved.Status != store.ReviewStatusApproved {
+		t.Fatalf("approve reopened review = %+v, err=%v", reapproved, err)
+	}
 }

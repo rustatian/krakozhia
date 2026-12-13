@@ -1694,6 +1694,12 @@ describe("canApproveReviewRevision", () => {
       want: false,
     },
     {
+      name: "blocks_archived_review_even_when_current_revision_ready",
+      review: { status: "archived" as const, current_revision: 2 },
+      revision: { revision: 2, status: "ready" as const },
+      want: false,
+    },
+    {
       name: "blocks_initial_draft_revision",
       review: { status: "draft" as const, current_revision: 1 },
       revision: { revision: 1, status: "draft" as const },

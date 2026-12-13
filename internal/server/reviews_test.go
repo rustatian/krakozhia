@@ -1760,5 +1760,33 @@ func TestServerReviewApproveRequiresCurrentReadyRevision(t *testing.T) {
 	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
 		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
 	}, "agent receives approved after rev 2 decision")
+
+	// Archiving an approved review rejects direct approval with 409 until reopened.
+	if code := postStatus(server.BrowserReviewStatusRequest{Status: store.ReviewStatusArchived}); code != http.StatusOK {
+		t.Fatalf("archive approved review code = %d, want 200", code)
+	}
+	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusArchived
+	}, "agent receives archived status")
+	if code := postStatus(server.BrowserReviewStatusRequest{Status: store.ReviewStatusApproved, ExpectedRevision: 2}); code != http.StatusConflict {
+		t.Fatalf("approve archived review code = %d, want 409", code)
+	}
+	select {
+	case ev := <-agentCh:
+		t.Fatalf("expected no SSE event on archived approval rejection, got %+v", ev)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if code := postStatus(server.BrowserReviewStatusRequest{Status: store.ReviewStatusOpen}); code != http.StatusOK {
+		t.Fatalf("reopen archived review code = %d, want 200", code)
+	}
+	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusOpen
+	}, "agent receives reopened status")
+	if code := postStatus(server.BrowserReviewStatusRequest{Status: store.ReviewStatusApproved, ExpectedRevision: 2}); code != http.StatusOK {
+		t.Fatalf("approve reopened review code = %d, want 200", code)
+	}
+	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
+	}, "agent receives approved after reopen")
 	cancelWatch()
 }
