@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 622" width="1080" height="622" role="img" aria-labelledby="graph-title graph-desc">
   <title id="graph-title">Typed Multi-Hop Graph Traversal and Related Discovery in Krakozhia</title>
-  <desc id="graph-desc">Diagram explaining krakozhia's typed record_links graph, cycle-guarded WITH RECURSIVE multi-hop traversal for confirmed-first supersede chains (up to 6 hops) and bidirectional find_related walks (1 to 4 hops), structural benchmark and GitHub parent/sub-issue links, 1-hop terminal superseder injection and graph-boosted hybrid search (1.08x), MaxSim representative-chunk semantic nearest neighbors across docs, notes, GitHub, active learnings, and resources, and nearest-neighbor peer linking in enrich_doc.</desc>
+  <desc id="graph-desc">Diagram explaining krakozhia's typed record_links graph, cycle-guarded WITH RECURSIVE multi-hop traversal for confirmed-first supersede chains (up to 6 hops) and bidirectional find_related walks (1 to 4 hops), structural benchmark and GitHub parent/sub-issue links, terminal superseder injection and 1-hop graph-boosted hybrid search (1.08x), MaxSim representative-chunk semantic nearest neighbors across docs, notes, GitHub, active learnings, and resources, and nearest-neighbor peer linking in enrich_doc.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
