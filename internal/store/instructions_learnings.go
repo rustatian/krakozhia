@@ -202,6 +202,18 @@ func ValidateGlobalInstructionsInput(in SaveGlobalInstructionsInput) error {
 	return nil
 }
 
+// ValidLearningCategories enumerates canonical learning category values.
+var ValidLearningCategories = []string{"style", "discussion", "workflow", "engineering", "communication"}
+
+// NormalizeLearningCategory validates and canonicalizes a learning category.
+func NormalizeLearningCategory(raw string) (string, error) {
+	cat := strings.ToLower(strings.TrimSpace(raw))
+	if !slices.Contains(ValidLearningCategories, cat) {
+		return "", fmt.Errorf("%w: invalid learning category %q (want one of: %s)", ErrInvalidInput, raw, strings.Join(ValidLearningCategories, ", "))
+	}
+	return cat, nil
+}
+
 // ValidateLearningStatus verifies an optional learning status filter or value.
 func ValidateLearningStatus(status string) error {
 	if status == "" {
@@ -213,7 +225,7 @@ func ValidateLearningStatus(status string) error {
 	return nil
 }
 
-// ValidateLearningInput verifies required learning fields, ID format, project scope, and status.
+// ValidateLearningInput verifies required learning fields, ID format, project scope, category, and status.
 func ValidateLearningInput(in SaveLearningInput) error {
 	id := strings.TrimSpace(in.ID)
 	if id == "" {
@@ -230,6 +242,9 @@ func ValidateLearningInput(in SaveLearningInput) error {
 	}
 	if strings.TrimSpace(in.Category) == "" || strings.TrimSpace(in.Title) == "" || strings.TrimSpace(in.Content) == "" {
 		return fmt.Errorf("%w: category, title, and content are required", ErrInvalidInput)
+	}
+	if _, err := NormalizeLearningCategory(in.Category); err != nil {
+		return err
 	}
 	status := cmp.Or(strings.TrimSpace(in.Status), "active")
 	return ValidateLearningStatus(status)

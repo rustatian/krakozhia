@@ -539,7 +539,10 @@ func ParseExtractedLearnings(raw string) ([]ExtractedLearning, error) {
 		if id == "" || title == "" || content == "" || quote == "" || seen[id] {
 			continue
 		}
-		cat := cmp.Or(strings.ToLower(strings.TrimSpace(item.Category)), "workflow")
+		cat, err := store.NormalizeLearningCategory(item.Category)
+		if err != nil {
+			cat = "workflow"
+		}
 		scope := "project"
 		if strings.EqualFold(strings.TrimSpace(item.Scope), "general") {
 			scope = "general"
@@ -628,7 +631,8 @@ func quoteMatchesNormalizedTurns(userTexts []string, quote string) bool {
 	return false
 }
 
-// FormatUserFocusedExcerpt keeps User turns in full and compacts long Assistant turns so Stage 1 sees all user feedback.
+// FormatUserFocusedExcerpt keeps User turns on clean turn boundaries and compacts or drops Assistant turns first
+// so Stage 1 sees early and late user feedback without mid-turn head truncation.
 func FormatUserFocusedExcerpt(rawExcerpt string, maxRunes int) string {
 	if maxRunes <= 0 {
 		maxRunes = 16000
@@ -638,25 +642,205 @@ func FormatUserFocusedExcerpt(rawExcerpt string, maxRunes int) string {
 		return truncateRunes(rawExcerpt, maxRunes)
 	}
 
-	var b strings.Builder
+	cleaned := make([]excerptTurn, 0, len(turns))
 	for _, t := range turns {
-		var block string
 		switch t.role {
 		case "user":
-			block = "User: " + truncateRunes(strings.TrimSpace(t.text), maxUserTurnRunes)
+			cleaned = append(cleaned, excerptTurn{role: "user", text: truncateRunes(strings.TrimSpace(t.text), maxUserTurnRunes)})
 		case "assistant":
-			block = "Assistant: " + compactAssistantText(strings.TrimSpace(t.text), maxAssistantTurnRunes)
+			cleaned = append(cleaned, excerptTurn{role: "assistant", text: strings.TrimSpace(t.text)})
 		case "omitted":
-			block = excerptOmissionMarker
-		default:
+			cleaned = append(cleaned, excerptTurn{role: "omitted", text: excerptOmissionMarker})
+		}
+	}
+
+	// Stage 1: progressively compact Assistant turns while keeping all User turns intact.
+	var budgeted []excerptTurn
+	for _, asstCap := range []int{maxAssistantTurnRunes, 140} {
+		budgeted = compactExcerptAssistantTurns(cleaned, asstCap)
+		if rendered := renderExcerptTurns(budgeted); utf8.RuneCountInString(rendered) <= maxRunes {
+			return rendered
+		}
+	}
+
+	// Stage 2: drop middle Assistant turns (keeping all User turns and final Assistant turn) on turn boundaries.
+	if userFocused := dropExcerptMiddleAssistants(budgeted); len(userFocused) > 0 {
+		if rendered := renderExcerptTurns(userFocused); utf8.RuneCountInString(rendered) <= maxRunes {
+			return rendered
+		}
+		budgeted = userFocused
+	}
+
+	// Stage 3: keep head (40%) and tail (60%) turns around excerptOmissionMarker so late corrections stay intact.
+	return fitExcerptHeadTail(budgeted, maxRunes)
+}
+
+func compactExcerptAssistantTurns(turns []excerptTurn, maxAsstRunes int) []excerptTurn {
+	out := make([]excerptTurn, len(turns))
+	for i, t := range turns {
+		if t.role == "assistant" {
+			t.text = compactAssistantText(t.text, maxAsstRunes)
+		}
+		out[i] = t
+	}
+	return out
+}
+
+func dropExcerptMiddleAssistants(turns []excerptTurn) []excerptTurn {
+	lastAsst := -1
+	for i := len(turns) - 1; i >= 0; i-- {
+		if turns[i].role == "assistant" {
+			lastAsst = i
+			break
+		}
+	}
+	var out []excerptTurn
+	omitted := false
+	for i, t := range turns {
+		if t.role == "user" || i == lastAsst {
+			if omitted && (len(out) == 0 || out[len(out)-1].role != "omitted") {
+				out = append(out, excerptTurn{role: "omitted", text: excerptOmissionMarker})
+			}
+			omitted = false
+			out = append(out, t)
 			continue
 		}
-		if b.Len() > 0 {
+		omitted = true
+	}
+	return out
+}
+
+func renderExcerptTurns(turns []excerptTurn) string {
+	var b strings.Builder
+	for i, t := range turns {
+		if i > 0 {
 			b.WriteString("\n\n")
 		}
-		b.WriteString(block)
+		switch t.role {
+		case "user":
+			b.WriteString("User: ")
+			b.WriteString(t.text)
+		case "assistant":
+			b.WriteString("Assistant: ")
+			b.WriteString(t.text)
+		default:
+			b.WriteString(t.text)
+		}
 	}
-	return truncateRunes(b.String(), maxRunes)
+	return strings.TrimSpace(b.String())
+}
+
+func excerptTurnRuneLen(t excerptTurn) int {
+	n := utf8.RuneCountInString(t.text)
+	switch t.role {
+	case "user":
+		n += len("User: ")
+	case "assistant":
+		n += len("Assistant: ")
+	}
+	return n
+}
+
+func fitExcerptHeadTail(turns []excerptTurn, maxRunes int) string {
+	real := make([]excerptTurn, 0, len(turns))
+	firstUserIdx := -1
+	lastUserIdx := -1
+	for _, t := range turns {
+		if t.role != "user" && t.role != "assistant" {
+			continue
+		}
+		if t.role == "user" {
+			if firstUserIdx < 0 {
+				firstUserIdx = len(real)
+			}
+			lastUserIdx = len(real)
+		}
+		real = append(real, t)
+	}
+	if len(real) == 0 {
+		return ""
+	}
+	fallbackTurn := real[0]
+	if lastUserIdx >= 0 {
+		fallbackTurn = real[lastUserIdx]
+	}
+
+	markerRunes := utf8.RuneCountInString(excerptOmissionMarker)
+	if maxRunes <= markerRunes+16 || len(real) == 1 {
+		return truncateExcerptTurn(fallbackTurn, maxRunes)
+	}
+
+	budget := maxRunes - markerRunes - 4
+	headBudget := budget * 2 / 5
+	tailBudget := budget - headBudget
+
+	var head []excerptTurn
+	headUsed := 0
+	for _, t := range real {
+		cost := excerptTurnRuneLen(t)
+		sep := 0
+		if len(head) > 0 {
+			sep = 2
+		}
+		if headUsed+sep+cost > headBudget {
+			break
+		}
+		head = append(head, t)
+		headUsed += sep + cost
+	}
+
+	tailMinIdx := len(head)
+	tailBudget += headBudget - headUsed
+	var tailRev []excerptTurn
+	tailUsed := 0
+	for i := len(real) - 1; i >= tailMinIdx; i-- {
+		cost := excerptTurnRuneLen(real[i])
+		sep := 0
+		if len(tailRev) > 0 {
+			sep = 2
+		}
+		if tailUsed+sep+cost > tailBudget {
+			break
+		}
+		tailRev = append(tailRev, real[i])
+		tailUsed += sep + cost
+	}
+	slices.Reverse(tailRev)
+
+	hasUser := slices.ContainsFunc(head, func(t excerptTurn) bool { return t.role == "user" }) ||
+		slices.ContainsFunc(tailRev, func(t excerptTurn) bool { return t.role == "user" })
+	if !hasUser && firstUserIdx >= 0 {
+		return truncateExcerptTurn(real[lastUserIdx], maxRunes)
+	}
+
+	var assembled []excerptTurn
+	assembled = append(assembled, head...)
+	if len(head)+len(tailRev) < len(real) {
+		assembled = append(assembled, excerptTurn{role: "omitted", text: excerptOmissionMarker})
+	}
+	assembled = append(assembled, tailRev...)
+	rendered := renderExcerptTurns(assembled)
+	if utf8.RuneCountInString(rendered) <= maxRunes {
+		return rendered
+	}
+	return truncateExcerptTurn(fallbackTurn, maxRunes)
+}
+
+func truncateExcerptTurn(t excerptTurn, maxRunes int) string {
+	switch t.role {
+	case "user":
+		if maxRunes <= len("User: ") {
+			return truncateRunes("User: "+t.text, maxRunes)
+		}
+		return "User: " + truncateRunes(t.text, maxRunes-len("User: "))
+	case "assistant":
+		if maxRunes <= len("Assistant: ") {
+			return truncateRunes("Assistant: "+t.text, maxRunes)
+		}
+		return "Assistant: " + truncateRunes(t.text, maxRunes-len("Assistant: "))
+	default:
+		return truncateRunes(t.text, maxRunes)
+	}
 }
 
 func parseExcerptTurns(rawExcerpt string) []excerptTurn {

@@ -769,6 +769,39 @@ func TestFormatUserFocusedExcerpt(t *testing.T) {
 			maxRunes:     16000,
 			wantContains: []string{"tail-rule-marker"},
 		},
+		{
+			name: "drops middle assistant turns before dropping user turns",
+			raw: "User: Opening goal.\n\n" +
+				"Assistant: " + strings.Repeat("middle-asst-1 ", 30) + "\n\n" +
+				"User: Middle standing preference: always use switch.\n\n" +
+				"Assistant: " + strings.Repeat("middle-asst-2 ", 30) + "\n\n" +
+				"User: Final closing rule.\n\n" +
+				"Assistant: Final confirmation.",
+			maxRunes: 260,
+			wantContains: []string{
+				"User: Opening goal.",
+				"User: Middle standing preference: always use switch.",
+				"User: Final closing rule.",
+			},
+			wantNotContain: []string{
+				"middle-asst-1",
+				"middle-asst-2",
+			},
+		},
+		{
+			name: "preserves opening and closing user corrections when user turns exceed maxRunes",
+			raw: "User: Opening project setup question.\n\n" +
+				"Assistant: Setup done.\n\n" +
+				"User: " + strings.Repeat("verbose middle prompt text ", 30) + "\n\n" +
+				"Assistant: Worked on it.\n\n" +
+				"User: Never hard-wrap Markdown prose in docs.",
+			maxRunes: 240,
+			wantContains: []string{
+				"User: Opening project setup question.",
+				"[... middle turns omitted ...]",
+				"User: Never hard-wrap Markdown prose in docs.",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -832,11 +865,11 @@ func TestParseExtractedLearnings(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:       "empty category defaults to workflow empty scope defaults to project and punctuation-only id dropped",
-			raw:        `{"learnings":[{"id":"!!!","category":"style","trigger":"explicit_rule","applies_to":"standing_policy","title":"Drop me","content":"Invalid slug.","user_quote":"Always drop punctuation."},{"id":"default-cat","category":"","trigger":"explicit_rule","applies_to":"standing_policy","title":"Default category","content":"Uses workflow.","user_quote":"Always use workflow."}]}`,
-			wantIDs:    []string{"default-cat"},
-			wantCats:   []string{"workflow"},
-			wantScopes: []string{"project"},
+			name:       "empty and non-canonical categories default to workflow empty scope defaults to project and punctuation-only id dropped",
+			raw:        `{"learnings":[{"id":"!!!","category":"style","trigger":"explicit_rule","applies_to":"standing_policy","title":"Drop me","content":"Invalid slug.","user_quote":"Always drop punctuation."},{"id":"default-cat","category":"","trigger":"explicit_rule","applies_to":"standing_policy","title":"Default category","content":"Uses workflow.","user_quote":"Always use workflow."},{"id":"non-canonical-cat","category":"collaboration","trigger":"explicit_rule","applies_to":"standing_policy","title":"Normalized category","content":"Maps unknown category to workflow.","user_quote":"Always normalize categories."}]}`,
+			wantIDs:    []string{"default-cat", "non-canonical-cat"},
+			wantCats:   []string{"workflow", "workflow"},
+			wantScopes: []string{"project", "project"},
 		},
 		{
 			name:    "null learnings field fails for retry",

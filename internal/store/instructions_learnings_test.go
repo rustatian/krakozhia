@@ -257,6 +257,25 @@ func TestValidateLearningInput(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "non-canonical category rejected",
+			in: store.SaveLearningInput{
+				ID:       "bad-cat-id",
+				Category: "collaboration",
+				Title:    "Title",
+				Content:  "Content",
+			},
+			wantErr: true,
+		},
+		{
+			name: "uppercase canonical category accepted",
+			in: store.SaveLearningInput{
+				ID:       "upper-cat-id",
+				Category: "Communication",
+				Title:    "Title",
+				Content:  "Content",
+			},
+		},
 	}
 
 	for _, tc := range cases {
