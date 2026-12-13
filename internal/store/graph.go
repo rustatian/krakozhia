@@ -274,8 +274,8 @@ func (s *Store) FindSimilarProjectDocuments(ctx context.Context, docID, project 
 			doc  Document
 			dist float64
 		}
-		byID := map[string]docMatch{}
-		rawLimit := max(limit*4, 32)
+		byID := map[string]*docMatch{}
+		rawLimit := max(limit*10, 80)
 		for _, sv := range seedVecs {
 			rows, err := s.pool.Query(ctx, `
 				WITH raw_chunks AS MATERIALIZED (
@@ -308,7 +308,7 @@ func (s *Store) FindSimilarProjectDocuments(ctx context.Context, docID, project 
 					return nil, err
 				}
 				if prev, ok := byID[d.ID]; !ok || dist < prev.dist {
-					byID[d.ID] = docMatch{doc: d, dist: dist}
+					byID[d.ID] = &docMatch{doc: d, dist: dist}
 				}
 			}
 			if err := rows.Err(); err != nil {
@@ -319,14 +319,12 @@ func (s *Store) FindSimilarProjectDocuments(ctx context.Context, docID, project 
 		}
 
 		ranked := slices.Collect(maps.Values(byID))
-		slices.SortFunc(ranked, func(a, b docMatch) int {
-			if c := cmp.Compare(a.dist, b.dist); c != 0 {
-				return c
-			}
-			if c := b.doc.UpdatedAt.Compare(a.doc.UpdatedAt); c != 0 {
-				return c
-			}
-			return strings.Compare(a.doc.ID, b.doc.ID)
+		slices.SortFunc(ranked, func(a, b *docMatch) int {
+			return cmp.Or(
+				cmp.Compare(a.dist, b.dist),
+				b.doc.UpdatedAt.Compare(a.doc.UpdatedAt),
+				strings.Compare(a.doc.ID, b.doc.ID),
+			)
 		})
 		for _, m := range ranked {
 			seen[m.doc.ID] = true
@@ -682,6 +680,7 @@ func (s *Store) findSemanticNeighbors(ctx context.Context, seedVecs [][]float32,
 				SELECT c.document_id, (c.embedding <=> $1) AS distance
 				FROM chunks c
 				WHERE c.embedding IS NOT NULL
+				  AND NOT (('doc:' || c.document_id) = ANY($2::text[]))
 				ORDER BY (c.embedding <=> $1) ASC
 				LIMIT $4
 			),
@@ -691,7 +690,6 @@ func (s *Store) findSemanticNeighbors(ctx context.Context, seedVecs [][]float32,
 				       d.title, ''::text AS url, rc.distance
 				FROM raw_doc_chunks rc
 				JOIN documents d ON d.id = rc.document_id
-				WHERE NOT (('doc:' || d.id) = ANY($2::text[]))
 				ORDER BY d.id, rc.distance ASC
 			)
 			SELECT kind, id, project, item_type, item_state, title, url, distance
@@ -1022,16 +1020,12 @@ func selectRepresentativeVectors(vecs [][]float32, maxCount int) [][]float32 {
 		if len(normed) == 0 {
 			continue
 		}
-		duplicate := false
-		for _, u := range unique {
-			if unitCosineDistance(normed, u) < 1e-6 {
-				duplicate = true
-				break
-			}
+		if slices.ContainsFunc(unique, func(u []float32) bool {
+			return unitCosineDistance(normed, u) < 1e-6
+		}) {
+			continue
 		}
-		if !duplicate {
-			unique = append(unique, normed)
-		}
+		unique = append(unique, normed)
 	}
 	if len(unique) <= maxCount {
 		return unique
@@ -1051,9 +1045,7 @@ func selectRepresentativeVectors(vecs [][]float32, maxCount int) [][]float32 {
 			}
 			minDist := 2.0
 			for _, sel := range selected {
-				if d := unitCosineDistance(cand, sel); d < minDist {
-					minDist = d
-				}
+				minDist = min(minDist, unitCosineDistance(cand, sel))
 			}
 			if minDist > bestMinDist {
 				bestMinDist = minDist

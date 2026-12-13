@@ -681,7 +681,7 @@ func rejectDuplicateLearningTx(ctx context.Context, tx pgx.Tx, excludeID, title,
 		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at, distance
 		FROM nearest
 		WHERE distance <= $3::double precision
-		ORDER BY distance ASC, id ASC
+		ORDER BY distance + 0 ASC, id ASC
 		LIMIT 1`, pgvector.NewVector(vec), excludeID, LearningDedupMaxDistance).Scan(
 		&similar.ID, &similar.Project, &similar.Languages, &similar.Category, &similar.Title, &similar.Content, &similar.Evidence, &similar.Status, &similar.SourceAgent, &similar.CreatedAt, &similar.UpdatedAt, &dist)
 	if err == nil {
@@ -829,13 +829,13 @@ func (s *Store) FindSimilarLearnings(ctx context.Context, vec []float32, maxDist
 			       (embedding <=> $1) AS distance
 			FROM learnings
 			WHERE embedding IS NOT NULL
-			ORDER BY (embedding <=> $1) ASC, id ASC
+			ORDER BY (embedding <=> $1) ASC
 			LIMIT $3
 		)
 		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at, distance
 		FROM nearest
 		WHERE ($2::double precision <= 0 OR distance <= $2::double precision)
-		ORDER BY distance ASC, id ASC`, pgvector.NewVector(vec), maxDistance, limit)
+		ORDER BY distance + 0 ASC, id ASC`, pgvector.NewVector(vec), maxDistance, limit)
 	if err != nil {
 		return nil, err
 	}

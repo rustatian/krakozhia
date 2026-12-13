@@ -445,4 +445,97 @@ func TestGraphSupersessionPrecedenceInjectionMaxSimAndLearnings(t *testing.T) {
 	if !sawActiveLearning || sawRejectedLearning {
 		t.Fatalf("learnings in FindRelated: active=%v rejected=%v neighbors=%+v", sawActiveLearning, sawRejectedLearning, rel.SemanticNeighbors)
 	}
+
+	// 5. Large 45-chunk seed document must not starve doc semantic neighbors in FindRelated.
+	vLarge := unitVec(1024, 40, 1.0)
+	vNear := make([]float32, 1024)
+	vNear[40] = 0.95
+	vNear[41] = 0.31225 // cosine distance ~0.05 to vLarge
+	largeChunks := make([]store.ChunkInput, 45)
+	for i := range 45 {
+		largeChunks[i] = store.ChunkInput{
+			Section:   chunk.Section{Index: i, HeadingPath: "Large Spec", Content: "Repeated large spec section."},
+			Embedding: vLarge,
+		}
+	}
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia",
+		Name:    "large-seed-doc",
+		DocType: "spec",
+		Title:   "Large Seed Doc",
+		Content: "# Large Seed Doc\n\nRepeated sections.\n",
+		Chunks:  largeChunks,
+	}); err != nil {
+		t.Fatalf("SaveDocument large-seed-doc: %v", err)
+	}
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia",
+		Name:    "large-peer-doc",
+		DocType: "spec",
+		Title:   "Large Peer Doc",
+		Content: "# Large Peer Doc\n\nClose semantic neighbor.\n",
+		Chunks: []store.ChunkInput{
+			{Section: chunk.Section{Index: 0, HeadingPath: "Large Peer Doc", Content: "Close semantic neighbor."}, Embedding: vNear},
+		},
+	}); err != nil {
+		t.Fatalf("SaveDocument large-peer-doc: %v", err)
+	}
+	relLarge, err := s.FindRelated(ctx, "doc", "krakozhia/large-seed-doc", 1, 5)
+	if err != nil {
+		t.Fatalf("FindRelated large-seed-doc: %v", err)
+	}
+	sawLargePeer := false
+	for _, n := range relLarge.SemanticNeighbors {
+		if n.Kind == "doc" && n.ID == "krakozhia/large-peer-doc" {
+			sawLargePeer = true
+			break
+		}
+	}
+	if !sawLargePeer {
+		t.Fatalf("45-chunk seed starved large-peer-doc from FindRelated semantic neighbors: %+v", relLarge.SemanticNeighbors)
+	}
+
+	// 6. Cyclic superseder injection must not inject the cycle partner as an un-superseded active doc.
+	for _, d := range []struct {
+		name string
+		body string
+	}{
+		{name: "cyc-inj-a", body: "Quartzcycle unique query token."},
+		{name: "cyc-inj-b", body: "Disjoint text without matching keywords."},
+	} {
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "krakozhia",
+			Name:    d.name,
+			DocType: "spec",
+			Title:   d.name,
+			Content: "# " + d.name + "\n\n" + d.body + "\n",
+			Chunks: []store.ChunkInput{
+				{Section: chunk.Section{Index: 0, HeadingPath: d.name, Content: d.body}},
+			},
+		}); err != nil {
+			t.Fatalf("SaveDocument %s: %v", d.name, err)
+		}
+	}
+	for _, link := range []store.RecordLink{
+		{SourceKind: "doc", SourceID: "krakozhia/cyc-inj-a", TargetKind: "doc", TargetID: "krakozhia/cyc-inj-b", Relation: "supersedes"},
+		{SourceKind: "doc", SourceID: "krakozhia/cyc-inj-b", TargetKind: "doc", TargetID: "krakozhia/cyc-inj-a", Relation: "supersedes"},
+	} {
+		if err := s.AddRecordLink(ctx, link); err != nil {
+			t.Fatalf("AddRecordLink cycle inj %+v: %v", link, err)
+		}
+	}
+	cycHits, err := s.SearchKnowledge(ctx, store.SearchQuery{
+		Form:  store.FormText,
+		Text:  "Quartzcycle",
+		Kind:  "doc",
+		Limit: 5,
+	})
+	if err != nil {
+		t.Fatalf("SearchKnowledge cycle inj: %v", err)
+	}
+	for _, h := range cycHits {
+		if h.DocumentID == "krakozhia/cyc-inj-b" && (h.SupersededBy != "krakozhia/cyc-inj-a" || h.GraphBoosted) {
+			t.Fatalf("injected cycle partner cyc-inj-b was treated as active/boosted: %+v", h)
+		}
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -359,5 +360,56 @@ func TestSearchPerDocChunkPoolCap(t *testing.T) {
 	}
 	if !sawSecond {
 		t.Fatalf("second-doc was crowded out by big-doc chunks: %+v", hits)
+	}
+}
+
+func TestFirstSearchErrorPreservesRootCause(t *testing.T) {
+	t.Parallel()
+
+	dbErr := errors.New("fts query failed")
+	cases := []struct {
+		name      string
+		cancelErr error
+		vecErr    error
+		textErr   error
+		want      error
+	}{
+		{
+			name:      "searchFTS failure is not masked by canceled searchVector",
+			cancelErr: dbErr,
+			vecErr:    context.Canceled,
+			textErr:   dbErr,
+			want:      dbErr,
+		},
+		{
+			name:      "searchVector failure wins when searchFTS cancels",
+			cancelErr: dbErr,
+			vecErr:    dbErr,
+			textErr:   context.Canceled,
+			want:      dbErr,
+		},
+		{
+			name:    "both nil returns nil",
+			vecErr:  nil,
+			textErr: nil,
+			want:    nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			parent := t.Context()
+			searchCtx, cancel := context.WithCancelCause(parent)
+			if tc.cancelErr != nil {
+				cancel(tc.cancelErr)
+			} else {
+				defer cancel(nil)
+			}
+			got := firstSearchError(parent, searchCtx, tc.vecErr, tc.textErr)
+			if !errors.Is(got, tc.want) {
+				t.Fatalf("firstSearchError() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
