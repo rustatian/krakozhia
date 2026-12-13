@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -143,7 +144,7 @@ func (c *Client) EmbedDocuments(ctx context.Context, texts []string) ([][]float3
 			start = end
 			continue
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || isTimeoutOrCancel(err) {
 			return nil, err
 		}
 		for _, text := range batch {
@@ -156,6 +157,14 @@ func (c *Client) EmbedDocuments(ctx context.Context, texts []string) ([][]float3
 		start = end
 	}
 	return out, nil
+}
+
+func isTimeoutOrCancel(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	netErr, ok := errors.AsType[net.Error](err)
+	return ok && netErr.Timeout()
 }
 
 func (c *Client) embedBatch(ctx context.Context, inputs []string) ([][]float32, error) {

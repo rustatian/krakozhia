@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -132,19 +133,20 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name           string
-		inputs         []string
-		handler        func(t *testing.T, calls *int) http.HandlerFunc
-		wantCalls      int
-		wantVecs       [][]float32
-		wantErr        bool
+		name      string
+		inputs    []string
+		handler   func(t *testing.T, calls *atomic.Int32) http.HandlerFunc
+		timeout   time.Duration
+		wantCalls int32
+		wantVecs  [][]float32
+		wantErr   bool
 	}{
 		{
 			name:   "empty input skips http",
 			inputs: nil,
-			handler: func(t *testing.T, calls *int) http.HandlerFunc {
+			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
-					*calls++
+					calls.Add(1)
 					w.WriteHeader(http.StatusInternalServerError)
 				}
 			},
@@ -154,9 +156,9 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 		{
 			name:   "batches small texts in one request and respects out-of-order indices",
 			inputs: []string{"doc a", "doc b", "doc c"},
-			handler: func(t *testing.T, calls *int) http.HandlerFunc {
+			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
-					*calls++
+					calls.Add(1)
 					var req struct {
 						Model string   `json:"model"`
 						Input []string `json:"input"`
@@ -178,9 +180,9 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 		{
 			name:   "splits large rune inputs into multiple bounded batches",
 			inputs: []string{strings.Repeat("a", 2500), strings.Repeat("b", 2500), strings.Repeat("c", 1000)},
-			handler: func(t *testing.T, calls *int) http.HandlerFunc {
+			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
-					*calls++
+					calls.Add(1)
 					var raw struct {
 						Input json.RawMessage `json:"input"`
 					}
@@ -211,9 +213,9 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 		{
 			name:   "falls back to single-item calls when batch endpoint rejects array input",
 			inputs: []string{"one", "two"},
-			handler: func(t *testing.T, calls *int) http.HandlerFunc {
+			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
-					*calls++
+					calls.Add(1)
 					var raw struct {
 						Input json.RawMessage `json:"input"`
 					}
@@ -239,32 +241,66 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 			wantCalls: 3,
 			wantVecs:  [][]float32{{0.5}, {0.9}},
 		},
+		{
+			name:   "batch timeout aborts without retrying single-item calls",
+			inputs: []string{"slow one", "slow two"},
+			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					time.Sleep(120 * time.Millisecond)
+					w.WriteHeader(http.StatusOK)
+				}
+			},
+			timeout:   30 * time.Millisecond,
+			wantCalls: 1,
+			wantErr:   true,
+		},
+		{
+			name:   "returns error when both batch and single-item fallback fail",
+			inputs: []string{"bad one", "bad two"},
+			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
+				return func(w http.ResponseWriter, r *http.Request) {
+					calls.Add(1)
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`bad request`))
+				}
+			},
+			wantCalls: 2,
+			wantErr:   true,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			calls := 0
+			var calls atomic.Int32
 			srv := httptest.NewServer(tc.handler(t, &calls))
 			defer srv.Close()
 
+			timeout := tc.timeout
+			if timeout == 0 {
+				timeout = 2 * time.Second
+			}
 			c := inference.New(inference.Config{
 				BaseURL:    srv.URL,
 				EmbedModel: "qwen3-embedding-0.6b",
-				Timeout:    2 * time.Second,
+				Timeout:    timeout,
 			})
 			got, err := c.EmbedDocuments(t.Context(), tc.inputs)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got %v", got)
 				}
+				if gotCalls := calls.Load(); gotCalls != tc.wantCalls {
+					t.Fatalf("HTTP calls on error = %d, want %d", gotCalls, tc.wantCalls)
+				}
 				return
 			}
 			if err != nil {
 				t.Fatalf("EmbedDocuments() err = %v", err)
 			}
-			if calls != tc.wantCalls {
-				t.Fatalf("HTTP calls = %d, want %d", calls, tc.wantCalls)
+			if gotCalls := calls.Load(); gotCalls != tc.wantCalls {
+				t.Fatalf("HTTP calls = %d, want %d", gotCalls, tc.wantCalls)
 			}
 			if len(got) != len(tc.wantVecs) {
 				t.Fatalf("len(got) = %d, want %d", len(got), len(tc.wantVecs))

@@ -191,7 +191,7 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 
 func (w *Worker) ensureLearningEmbeddings(ctx context.Context) error {
 	for {
-		rows, err := w.store.ListUnembeddedLearnings(ctx, 200)
+		rows, err := w.store.ListUnembeddedLearnings(ctx, 16)
 		if err != nil {
 			return err
 		}
