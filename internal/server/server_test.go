@@ -1607,6 +1607,176 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 	}
 }
 
+func TestSearchRerankLogOddsGraphBoostAndPostDedupe(t *testing.T) {
+	st := openServerTestStore(t)
+	ctx := t.Context()
+
+	vec := make([]float32, 1024)
+	vec[0] = 1.0
+
+	// 1. Multi-chunk document: chunk #0 has stronger lexical match, chunk #1 has exact rerank answer.
+	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia",
+		Name:    "multi-sec",
+		DocType: "spec",
+		Title:   "pgvector Multi Section",
+		Content: "# pgvector Multi Section\n\n## Overview\npgvector overview summary.\n\n## Exact Answer\nDetailed HNSW tuning answer.\n",
+		Chunks: []store.ChunkInput{
+			{Section: chunk.Section{Index: 0, HeadingPath: "pgvector Multi Section > Overview", Content: "pgvector pgvector overview summary."}, Embedding: vec},
+			{Section: chunk.Section{Index: 1, HeadingPath: "pgvector Multi Section > Exact Answer", Content: "Detailed HNSW tuning answer."}, Embedding: vec},
+		},
+	}); err != nil {
+		t.Fatalf("SaveDocument multi-sec: %v", err)
+	}
+
+	// 2. Two docs to test sigmoid saturation resistance (7-day-old logit 7.0 vs today logit 5.0).
+	for _, item := range []struct {
+		name  string
+		title string
+	}{
+		{name: "strong-older", title: "Strong Older pgvector"},
+		{name: "weaker-newer", title: "Weaker Newer pgvector"},
+	} {
+		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "krakozhia",
+			Name:    item.name,
+			DocType: "spec",
+			Title:   item.title,
+			Content: "# " + item.title + "\n\npgvector calibration body.\n",
+			Chunks: []store.ChunkInput{
+				{Section: chunk.Section{Index: 0, HeadingPath: item.title, Content: "pgvector calibration body."}, Embedding: vec},
+			},
+		}); err != nil {
+			t.Fatalf("SaveDocument %s: %v", item.name, err)
+		}
+	}
+	if err := st.Exec(ctx, `UPDATE documents SET updated_at = NOW() - INTERVAL '7 days' WHERE id = 'krakozhia/strong-older'`); err != nil {
+		t.Fatalf("age strong-older: %v", err)
+	}
+
+	// 3. Graph boost survival under equal rerank logits: linked-peer vs identical unlinked-peer.
+	for _, item := range []struct {
+		name  string
+		title string
+	}{
+		{name: "anchor-doc", title: "Anchor pgvector"},
+		{name: "linked-peer", title: "Peer Alpha pgvector"},
+		{name: "unlinked-peer", title: "Peer Beta pgvector"},
+	} {
+		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "krakozhia",
+			Name:    item.name,
+			DocType: "spec",
+			Title:   item.title,
+			Content: "# " + item.title + "\n\npgvector peer body.\n",
+			Chunks: []store.ChunkInput{
+				{Section: chunk.Section{Index: 0, HeadingPath: item.title, Content: "pgvector peer body."}, Embedding: vec},
+			},
+		}); err != nil {
+			t.Fatalf("SaveDocument %s: %v", item.name, err)
+		}
+	}
+	if err := st.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "doc",
+		SourceID:   "krakozhia/linked-peer",
+		TargetKind: "doc",
+		TargetID:   "krakozhia/anchor-doc",
+		Relation:   "related_to",
+		Note:       "linked to anchor",
+	}); err != nil {
+		t.Fatalf("AddRecordLink: %v", err)
+	}
+
+	inf := &fakeInference{}
+	const token = "logodds-tok"
+	srv := server.New(server.Config{
+		Store:     st,
+		Inference: inf,
+		Token:     token,
+		Version:   "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Check 1: Post-rerank DedupeDocs lets cross-encoder promote chunk #1 of multi-sec over chunk #0.
+	inf.rerankFn = func(_ string, docs []string) ([]inference.RerankResult, error) {
+		out := make([]inference.RerankResult, len(docs))
+		for i, d := range docs {
+			score := -2.0
+			if strings.Contains(d, "Detailed HNSW tuning answer") {
+				score = 6.0
+			} else if strings.Contains(d, "overview summary") {
+				score = 1.0
+			}
+			out[i] = inference.RerankResult{Index: i, Score: score}
+		}
+		return out, nil
+	}
+	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
+		"form":        "hybrid",
+		"query":       "pgvector",
+		"kind":        "doc",
+		"limit":       1,
+		"dedupe_docs": true,
+		"rerank":      true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("post-dedupe rerank = %d (%s)", code, body)
+	}
+	var res server.SearchResponse
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode post-dedupe: %v", err)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].ID != "krakozhia/multi-sec#1" {
+		t.Fatalf("post-rerank dedupe top hit = %+v, want krakozhia/multi-sec#1", res.Hits)
+	}
+
+	// Check 2: Log-odds avoids sigmoid saturation (7d-old logit 7.0 outranks today logit 5.0)
+	// AND preserves GraphLinkBoost on equal logits (linked-peer outranks unlinked-peer).
+	inf.rerankFn = func(_ string, docs []string) ([]inference.RerankResult, error) {
+		out := make([]inference.RerankResult, len(docs))
+		for i, d := range docs {
+			score := -1.0
+			switch {
+			case strings.Contains(d, "Strong Older"):
+				score = 7.0
+			case strings.Contains(d, "Weaker Newer"):
+				score = 5.0
+			case strings.Contains(d, "Anchor pgvector"):
+				score = 4.0
+			case strings.Contains(d, "Peer Alpha"), strings.Contains(d, "Peer Beta"):
+				score = 3.0
+			}
+			out[i] = inference.RerankResult{Index: i, Score: score}
+		}
+		return out, nil
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
+		"form":        "hybrid",
+		"query":       "pgvector",
+		"kind":        "doc",
+		"limit":       6,
+		"dedupe_docs": true,
+		"rerank":      true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("log-odds rerank = %d (%s)", code, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode log-odds: %v", err)
+	}
+	pos := map[string]int{}
+	for i, h := range res.Hits {
+		pos[h.DocumentID] = i
+	}
+	if pos["krakozhia/strong-older"] >= pos["krakozhia/weaker-newer"] {
+		t.Fatalf("strong-older (logit 7.0, 7d old) ranked behind weaker-newer (logit 5.0, today): %+v", res.Hits)
+	}
+	if pos["krakozhia/linked-peer"] >= pos["krakozhia/unlinked-peer"] {
+		t.Fatalf("linked-peer (graph boosted) ranked behind unlinked-peer on equal logits: %+v", res.Hits)
+	}
+}
+
 func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {
 	st := openServerTestStore(t)
 	now := time.Now().UTC().Truncate(time.Second)
