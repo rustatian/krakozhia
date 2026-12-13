@@ -91,7 +91,7 @@ type mcpCompareBenchmarksInput struct {
 	Limit   int    `json:"limit,omitzero" jsonschema:"Maximum runs to compare (default 50)"`
 }
 
-const mcpServerInstructions = "At session start, call get_global_instructions if your system prompt does not include global user rules. Call get_learnings and get_resources with the current project name and detected workspace languages (for example [\"go\"] or [\"rust\", \"c\"]) if active learnings and curated reading resources were not already injected by a session hook. Open and read matching curated resources when working on their topics. When the user corrects you or states a reusable working preference, call save_learning immediately during the turn (set project for repo-specific rules and languages for language-specific engineering rules) instead of waiting for session end."
+const mcpServerInstructions = "At session start, call get_global_instructions if your system prompt does not include global user rules. Call get_learnings and get_resources with the current project name and detected workspace languages (for example [\"go\"] or [\"rust\", \"c\"]) if active learnings and curated reading resources were not already injected by a session hook. Open and read matching curated resources when working on their topics. Call save_learning only when the user states a long-lived coding style, engineering, review, workflow, or collaboration rule that stays valid across future tasks and releases (for example, preferring private named structs over multi-field tuples in Rust). Never call save_learning for tasks, follow-up PRs, ticket or milestone triage, release holds, feature design choices, error recovery, or anything that expires after a task, PR, or release; save those with save_document (decision, plan, spec, report) or save_note instead. Never duplicate one learning across multiple projects; use project=\"general\" for cross-repo rules. MCP save_learning always creates a candidate entry for human approval."
 
 type mcpGetBriefInput struct {
 	Project string `json:"project" jsonschema:"Project name"`
@@ -112,6 +112,17 @@ type mcpGetLearningsInput struct {
 
 type mcpLearningsOutput struct {
 	Learnings []store.Learning `json:"learnings"`
+}
+
+type mcpSaveLearningInput struct {
+	ID          string   `json:"id" jsonschema:"Unique learning slug without whitespace or slashes (for example prefer-named-structs-over-tuples-in-rust)"`
+	Project     string   `json:"project,omitempty" jsonschema:"Optional single project name for long-lived repo-specific rules; omit or pass general for rules that apply across multiple repositories (never duplicate a learning across projects)"`
+	Languages   []string `json:"languages,omitempty" jsonschema:"Optional programming languages this rule applies to (for example [\"go\"] or [\"rust\", \"c\"]); omit for language-agnostic rules"`
+	Category    string   `json:"category" jsonschema:"Learning category (style, discussion, workflow, engineering, or communication)"`
+	Title       string   `json:"title" jsonschema:"Short human-readable title of the long-lived rule"`
+	Content     string   `json:"content" jsonschema:"Concise long-lived rule and how to apply it (keep under 600 chars; store longer procedures as a guide via save_document and link to it here)"`
+	Evidence    string   `json:"evidence,omitempty" jsonschema:"Optional verbatim user quote or session context proving this is a standing rule"`
+	SourceAgent string   `json:"source_agent,omitempty" jsonschema:"Agent name proposing the learning"`
 }
 
 type mcpGetResourcesInput struct {
@@ -350,9 +361,9 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_learning",
-		Description: "Create or update a concise collaboration learning entry (for example style, discussion, or workflow preferences; keep under 600 chars and store long procedures as guide documents via save_document). Call this immediately during the turn when the user corrects you or states a reusable preference.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveLearningRequest) (*mcp.CallToolResult, SaveLearningResponse, error) {
-		l, err := s.saveLearning(ctx, in)
+		Description: "Propose a concise, long-lived coding style, engineering, review, workflow, or collaboration learning as a candidate for human approval (keep under 600 chars; store long procedures as guide documents via save_document). Only save durable rules that stay valid across future tasks and releases (for example, preferring private named structs over multi-field tuples in Rust). Never save tasks, follow-up PRs, ticket or milestone triage, release holds, feature design choices, error-recovery notes, or anything that expires after a task, PR, or release; use save_document (decision, plan, spec, report) or save_note instead. Never duplicate one learning across multiple projects.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSaveLearningInput) (*mcp.CallToolResult, SaveLearningResponse, error) {
+		l, err := s.proposeLearning(ctx, &in)
 		return nil, l, err
 	})
 

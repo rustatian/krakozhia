@@ -44,13 +44,14 @@ Output format:
 Rules:
 - Most coding sessions contain NO new collaboration learnings. Return {"learnings": []} when none apply.
 - Extract ONLY from "User:" turns. Never extract from "Assistant:" turns, tool outputs, status updates, or automated prompts.
-- Extract ONLY when the user explicitly states a standing rule ("always", "never", "remember", "I prefer", "do not") or corrects default assistant behavior in a way that applies across future sessions.
-- Do NOT generalize a single-PR, single-dependency, single-file, or single-page choice into a universal rule. Examples to OMIT or label "situational_decision" + "single_task_or_pr": reverting PHP 8.6 in one PR because one SDK is not ready, adding a fix to one Dependabot PR, pausing after one chapter, UI layout or styling for one page, or refactoring one specific module.
+- A learning must be a LONG-LIVED coding style, engineering, review, workflow, or collaboration rule that stays valid across future tasks and releases (for example: "Prefer private named structs over multi-field tuples in Rust" or "Prefer switch case over if-else in Go").
+- Extract ONLY when the user explicitly states a standing rule ("always", "never", "remember", "I prefer", "do not") or corrects default assistant behavior in a way that stays true after the current task, PR, and release finish.
+- Do NOT extract tasks, follow-up PR instructions, ticket or milestone triage, release holds, feature design or codec/config choices, repo setup steps, session handoffs, or transient provider/error recovery. If a statement expires after one task, PR, or release, OMIT it or label "situational_decision"/"task_requirement" + "single_task_or_pr". Examples to OMIT: replacing gzip/zstd middleware and archiving repos, holding a docs PR until v3.5.0, removing an issue from a milestone, choosing Brotli quality 3 for one plugin, reverting PHP 8.6 in one PR, adding a fix to one Dependabot PR, pausing after one chapter, UI layout for one page, continuing a PR stack overnight, or retrying after a provider outage.
 - "trigger": classify honestly as one of "explicit_rule", "behavior_correction", "situational_decision", or "task_requirement".
-- "applies_to": classify honestly as "standing_policy" (reusable across future sessions) or "single_task_or_pr" (applies to the current task, PR, bug, or page only).
+- "applies_to": classify honestly as "standing_policy" (long-lived rule reusable across future tasks and releases) or "single_task_or_pr" (task, ticket, PR, feature spec, or release-bound instruction).
 - "user_quote": copy one exact contiguous verbatim substring directly from a "User:" turn that proves the rule. Do not paraphrase, translate, or insert ellipses.
-- "id": concise lowercase hyphenated slug of 2 to 6 words (for example "prefer-small-prs").
-- "scope": "project" when the rule applies specifically to the current project, or "general" when it applies across all projects.
+- "id": concise lowercase hyphenated slug of 2 to 6 words (for example "prefer-named-structs-in-rust").
+- "scope": "project" when the rule applies specifically to the current project, or "general" when it applies across multiple projects.
 - "languages": lowercase programming language slugs when the rule applies to specific languages (for example ["go"] or ["rust", "c"]), or [] when language-agnostic.
 - "category": one of "style", "discussion", "workflow", "engineering", "communication".
 - "title": short human-readable title (at most 10 words).
@@ -61,11 +62,12 @@ Rules:
 Output format:
 {"verdict": "KEEP|MERGE|DROP_TACTICAL|DROP_COVERED|DROP_REJECTED", "target_id": "<existing_id_or_empty>", "reason": "<one short sentence>"}
 Rules:
-- Base DROP_TACTICAL strictly on the verbatim user_quote (ignore overly general wording in title or content). Emit DROP_TACTICAL when user_quote describes a one-off PR, ticket, temporary dependency exception (even an exception to a global rule), pause-after-milestone instruction, single-page UI layout or styling request, or single-file refactor.
+- A learning must be a LONG-LIVED coding style, engineering, review, workflow, or collaboration rule that stays valid after the current task, PR, and release finish.
+- Base DROP_TACTICAL primarily on the verbatim user_quote (ignore overly general wording in title or content), and also reject any candidate that cites a specific ticket, PR, branch, or release version. Emit DROP_TACTICAL for any task, follow-up PR instruction, ticket or milestone triage, release hold, feature design or codec/config default, temporary dependency exception (even an exception to a global rule), session handoff, provider/error recovery, pause-after-milestone instruction, single-page UI layout request, or single-file refactor.
 - Emit DROP_COVERED ONLY when a listed active or promoted learning, or a listed Global Instruction, already states the same actionable rule. Do NOT emit DROP_COVERED if the candidate adds a concrete new boundary, constraint, or distinction not stated in the existing rule.
 - Emit DROP_REJECTED when the candidate expresses the same idea as a listed rejected or archived learning.
 - Emit MERGE with target_id ONLY when the candidate expresses the same rule as a listed candidate learning. Never emit MERGE for an active, promoted, rejected, or archived learning.
-- Emit KEEP ONLY when the candidate is a genuinely novel, durable, reusable rule clearly grounded in user_quote.`
+- Emit KEEP ONLY when the candidate is a genuinely novel, long-lived, reusable rule clearly grounded in user_quote.`
 
 	orgRoadmapSystemPrompt = `You synthesize an organization-wide GitHub roadmap and direction map in Markdown for AI coding assistants.
 Use these exact sections and omit any section that has no evidence in the input:

@@ -68,6 +68,7 @@ type SaveLearningInput struct {
 	Status      string    `json:"status,omitempty"`
 	SourceAgent string    `json:"source_agent,omitempty"`
 	Embedding   []float32 `json:"-"`
+	Deduplicate bool      `json:"-"`
 }
 
 // SimilarLearning pairs one stored learning with its cosine distance to a query vector.
@@ -238,6 +239,56 @@ func ValidateLearningInput(in SaveLearningInput) error {
 // to move detailed procedures into a guide document instead of inflating session startup context.
 const MaxRecommendedLearningRunes = 600
 
+// LearningDedupMaxDistance is the calibrated cosine-distance threshold used to reject
+// duplicate or near-duplicate learnings during write-time checks and background extraction.
+const LearningDedupMaxDistance = 0.14
+
+const learningsWriteLockKey = "krakozhia_learnings_write"
+
+// LearningEmbedText formats a learning title and body for semantic embedding.
+func LearningEmbedText(title, content string) string {
+	return strings.TrimSpace(title) + "\n" + strings.TrimSpace(content)
+}
+
+// LearningConflictError reports that a learning write conflicted with an existing row
+// (either a protected non-candidate status on the same ID, or an exact/semantic duplicate on another ID).
+type LearningConflictError struct {
+	Reason   string
+	Existing Learning
+	Distance *float64
+}
+
+func (e *LearningConflictError) Error() string {
+	scope := cmp.Or(e.Existing.Project, "general")
+	switch e.Reason {
+	case "protected_status":
+		switch e.Existing.Status {
+		case "rejected":
+			return fmt.Sprintf("learning %q was already rejected; do not recreate dismissed learnings", e.Existing.ID)
+		case "archived":
+			return fmt.Sprintf("learning %q is archived; do not recreate archived learnings", e.Existing.ID)
+		default:
+			return fmt.Sprintf("learning %q already exists with status %q (project=%s); MCP save_learning can only propose new or update pending candidate learnings", e.Existing.ID, e.Existing.Status, scope)
+		}
+	default:
+		distSuffix := ""
+		if e.Distance != nil {
+			distSuffix = fmt.Sprintf(", cosine_distance=%.3f", *e.Distance)
+		}
+		switch e.Existing.Status {
+		case "rejected":
+			return fmt.Sprintf("learning matches existing rejected learning %q (project=%s, title=%q%s); do not recreate dismissed learnings", e.Existing.ID, scope, e.Existing.Title, distSuffix)
+		case "archived":
+			return fmt.Sprintf("learning matches existing archived learning %q (project=%s, title=%q%s); do not recreate archived learnings", e.Existing.ID, scope, e.Existing.Title, distSuffix)
+		default:
+			return fmt.Sprintf("learning duplicates existing %s learning %q (project=%s, title=%q%s); do not duplicate learnings across projects (use project=\"general\" for cross-repo rules)", e.Existing.Status, e.Existing.ID, scope, e.Existing.Title, distSuffix)
+		}
+	}
+}
+
+// Unwrap allows errors.Is(err, ErrConflict) matching for HTTP 409 mapping.
+func (e *LearningConflictError) Unwrap() error { return ErrConflict }
+
 // LearningLengthWarning returns an advisory warning when trimmed learning content exceeds
 // MaxRecommendedLearningRunes, or an empty string when within budget.
 func LearningLengthWarning(content string) string {
@@ -356,6 +407,15 @@ func (s *Store) SaveLearning(ctx context.Context, in SaveLearningInput) (Learnin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if in.Deduplicate {
+		if err := lockLearningsWriteTx(ctx, tx); err != nil {
+			return Learning{}, err
+		}
+		if err := rejectDuplicateLearningTx(ctx, tx, id, title, in.Content, in.Embedding); err != nil {
+			return Learning{}, err
+		}
+	}
+
 	if project != "" {
 		project, err = resolveProjectForWriteTx(ctx, tx, project)
 		if err != nil {
@@ -411,26 +471,8 @@ func (s *Store) GetLearning(ctx context.Context, id string) (Learning, error) {
 // SaveCandidateLearning inserts a new candidate learning or updates an existing candidate without overwriting curated, rejected, or manually assigned rows.
 // It returns saved=false when a non-candidate row with the same ID already exists.
 func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput) (Learning, bool, error) {
-	in.Status = "candidate"
-	if err := ValidateLearningInput(in); err != nil {
-		return Learning{}, false, err
-	}
-	id := strings.TrimSpace(in.ID)
-	project, err := NormalizeLearningProject(in.Project)
+	cand, err := prepareCandidateLearningInput(&in)
 	if err != nil {
-		return Learning{}, false, err
-	}
-	languages, err := NormalizeLearningLanguages(in.Languages)
-	if err != nil {
-		return Learning{}, false, err
-	}
-	category := strings.ToLower(strings.TrimSpace(in.Category))
-	title := strings.TrimSpace(in.Title)
-	content := strings.TrimSpace(in.Content)
-	evidence := strings.TrimSpace(in.Evidence)
-	agent := strings.TrimSpace(in.SourceAgent)
-
-	if err := checkSecrets(id + "\n" + title + "\n" + content + "\n" + evidence); err != nil {
 		return Learning{}, false, err
 	}
 
@@ -440,15 +482,218 @@ func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if project != "" {
-		project, err = resolveProjectForWriteTx(ctx, tx, project)
+	if err := lockLearningsWriteTx(ctx, tx); err != nil {
+		return Learning{}, false, err
+	}
+	if cand.project != "" {
+		cand.project, err = resolveProjectForWriteTx(ctx, tx, cand.project)
 		if err != nil {
 			return Learning{}, false, err
 		}
 	}
 
+	l, saved, err := upsertCandidateLearningTx(ctx, tx, &cand)
+	if err != nil || !saved {
+		return Learning{}, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Learning{}, false, err
+	}
+	return l, true, nil
+}
+
+// ProposeLearning stores a new or updates a pending candidate learning while blocking overwrites of
+// curated/rejected rows and rejecting exact or semantic duplicates across all projects and statuses.
+func (s *Store) ProposeLearning(ctx context.Context, in *SaveLearningInput) (Learning, error) {
+	if in == nil {
+		return Learning{}, fmt.Errorf("%w: input is required", ErrInvalidInput)
+	}
+	cand, err := prepareCandidateLearningInput(in)
+	if err != nil {
+		return Learning{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Learning{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if err := lockLearningsWriteTx(ctx, tx); err != nil {
+		return Learning{}, err
+	}
+	existing, err := getLearningTx(ctx, tx, cand.id)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return Learning{}, err
+	}
+	if err == nil && existing.Status != "candidate" {
+		return Learning{}, &LearningConflictError{
+			Reason:   "protected_status",
+			Existing: existing,
+		}
+	}
+
+	if err := rejectDuplicateLearningTx(ctx, tx, cand.id, cand.title, cand.content, cand.embedding); err != nil {
+		return Learning{}, err
+	}
+
+	if cand.project != "" {
+		cand.project, err = resolveProjectForWriteTx(ctx, tx, cand.project)
+		if err != nil {
+			return Learning{}, err
+		}
+	}
+
+	l, saved, err := upsertCandidateLearningTx(ctx, tx, &cand)
+	if err != nil {
+		return Learning{}, err
+	}
+	if !saved {
+		return Learning{}, fmt.Errorf("%w: learning %q cannot be updated as candidate", ErrConflict, cand.id)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Learning{}, err
+	}
+	return l, nil
+}
+
+type preparedCandidateLearning struct {
+	id          string
+	project     string
+	languages   []string
+	category    string
+	title       string
+	content     string
+	evidence    string
+	sourceAgent string
+	embedding   []float32
+}
+
+func prepareCandidateLearningInput(in *SaveLearningInput) (preparedCandidateLearning, error) {
+	copyIn := *in
+	copyIn.Status = "candidate"
+	if err := ValidateLearningInput(copyIn); err != nil {
+		return preparedCandidateLearning{}, err
+	}
+	project, err := NormalizeLearningProject(copyIn.Project)
+	if err != nil {
+		return preparedCandidateLearning{}, err
+	}
+	languages, err := NormalizeLearningLanguages(copyIn.Languages)
+	if err != nil {
+		return preparedCandidateLearning{}, err
+	}
+	cand := preparedCandidateLearning{
+		id:          strings.TrimSpace(copyIn.ID),
+		project:     project,
+		languages:   languages,
+		category:    strings.ToLower(strings.TrimSpace(copyIn.Category)),
+		title:       strings.TrimSpace(copyIn.Title),
+		content:     strings.TrimSpace(copyIn.Content),
+		evidence:    strings.TrimSpace(copyIn.Evidence),
+		sourceAgent: strings.TrimSpace(copyIn.SourceAgent),
+		embedding:   copyIn.Embedding,
+	}
+	if err := checkSecrets(cand.id + "\n" + cand.title + "\n" + cand.content + "\n" + cand.evidence); err != nil {
+		return preparedCandidateLearning{}, err
+	}
+	return cand, nil
+}
+
+func lockLearningsWriteTx(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, learningsWriteLockKey)
+	return err
+}
+
+func getLearningTx(ctx context.Context, tx pgx.Tx, id string) (Learning, error) {
 	var l Learning
+	err := tx.QueryRow(ctx, `
+		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at
+		FROM learnings
+		WHERE id = $1`, id).Scan(
+		&l.ID, &l.Project, &l.Languages, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Learning{}, ErrNotFound
+	}
+	return normalizeScannedLearning(l), err
+}
+
+// NormalizeLearningMatchText lowercases s and collapses all whitespace runs to single ASCII spaces.
+func NormalizeLearningMatchText(s string) string {
+	var b strings.Builder
+	for word := range strings.FieldsSeq(strings.ToLower(s)) {
+		if b.Len() > 0 {
+			b.WriteByte(' ')
+		}
+		b.WriteString(word)
+	}
+	return b.String()
+}
+
+func rejectDuplicateLearningTx(ctx context.Context, tx pgx.Tx, excludeID, title, content string, vec []float32) error {
+	var exact Learning
+	err := tx.QueryRow(ctx, `
+		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at
+		FROM learnings
+		WHERE id <> $1
+		  AND (
+			btrim(regexp_replace(lower(title), '[[:space:]]+', ' ', 'g')) = $2
+			OR btrim(regexp_replace(lower(content), '[[:space:]]+', ' ', 'g')) = $3
+		  )
+		ORDER BY
+			CASE status
+				WHEN 'active' THEN 0
+				WHEN 'promoted' THEN 1
+				WHEN 'rejected' THEN 2
+				WHEN 'archived' THEN 3
+				ELSE 4
+			END,
+			updated_at DESC,
+			id ASC
+		LIMIT 1`, excludeID, NormalizeLearningMatchText(title), NormalizeLearningMatchText(content)).Scan(
+		&exact.ID, &exact.Project, &exact.Languages, &exact.Category, &exact.Title, &exact.Content, &exact.Evidence, &exact.Status, &exact.SourceAgent, &exact.CreatedAt, &exact.UpdatedAt)
+	if err == nil {
+		return &LearningConflictError{
+			Reason:   "duplicate",
+			Existing: normalizeScannedLearning(exact),
+		}
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+
+	if len(vec) == 0 {
+		return nil
+	}
+
+	var similar Learning
+	var dist float64
 	err = tx.QueryRow(ctx, `
+		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at,
+		       (embedding <=> $1) AS distance
+		FROM learnings
+		WHERE id <> $2
+		  AND embedding IS NOT NULL
+		  AND (embedding <=> $1) <= $3::double precision
+		ORDER BY distance ASC, id ASC
+		LIMIT 1`, pgvector.NewVector(vec), excludeID, LearningDedupMaxDistance).Scan(
+		&similar.ID, &similar.Project, &similar.Languages, &similar.Category, &similar.Title, &similar.Content, &similar.Evidence, &similar.Status, &similar.SourceAgent, &similar.CreatedAt, &similar.UpdatedAt, &dist)
+	if err == nil {
+		return &LearningConflictError{
+			Reason:   "duplicate",
+			Existing: normalizeScannedLearning(similar),
+			Distance: new(dist),
+		}
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	return err
+}
+
+func upsertCandidateLearningTx(ctx context.Context, tx pgx.Tx, cand *preparedCandidateLearning) (Learning, bool, error) {
+	var l Learning
+	err := tx.QueryRow(ctx, `
 		INSERT INTO learnings (id, project, languages, category, title, content, evidence, status, source_agent, embedding)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, 'candidate', $8, $9)
 		ON CONFLICT (id) DO UPDATE SET
@@ -474,15 +719,12 @@ func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput)
 			updated_at = NOW()
 		WHERE learnings.status = 'candidate'
 		RETURNING id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at`,
-		id, project, languages, category, title, content, evidence, agent, optionalVector(in.Embedding)).Scan(
+		cand.id, cand.project, cand.languages, cand.category, cand.title, cand.content, cand.evidence, cand.sourceAgent, optionalVector(cand.embedding)).Scan(
 		&l.ID, &l.Project, &l.Languages, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Learning{}, false, nil
 	}
 	if err != nil {
-		return Learning{}, false, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return Learning{}, false, err
 	}
 	return normalizeScannedLearning(l), true, nil

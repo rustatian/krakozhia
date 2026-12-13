@@ -24,8 +24,6 @@ const (
 	maxAssistantTurnRunes  = 300
 	excerptOmissionMarker  = "[... middle turns omitted ...]"
 
-	// LearningAutoMatchMaxDistance triggers deterministic dedup or candidate merge without an LLM judge call.
-	LearningAutoMatchMaxDistance = 0.14
 	// LearningSameSessionMaxDistance deduplicates re-extracted paraphrases from the same chat session.
 	LearningSameSessionMaxDistance = 0.24
 	// LearningVerifyMaxDistance bounds existing learning neighbors passed to the Stage 2 judge.
@@ -122,7 +120,7 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 			project = ""
 		}
 
-		vec, err := w.inf.EmbedDocument(ctx, LearningEmbedText(title, content))
+		vec, err := w.inf.EmbedDocument(ctx, store.LearningEmbedText(title, content))
 		if err != nil {
 			return err
 		}
@@ -201,7 +199,7 @@ func (w *Worker) ensureLearningEmbeddings(ctx context.Context) error {
 			return nil
 		}
 		for _, l := range rows {
-			vec, err := w.inf.EmbedDocument(ctx, LearningEmbedText(l.Title, l.Content))
+			vec, err := w.inf.EmbedDocument(ctx, store.LearningEmbedText(l.Title, l.Content))
 			if err != nil {
 				return err
 			}
@@ -295,11 +293,6 @@ func (w *Worker) embeddedGlobalRules(ctx context.Context, gi store.GlobalInstruc
 	w.giRules = embedded
 	w.giMu.Unlock()
 	return embedded, nil
-}
-
-// LearningEmbedText formats a learning title and body for semantic embedding.
-func LearningEmbedText(title, content string) string {
-	return strings.TrimSpace(title) + "\n" + strings.TrimSpace(content)
 }
 
 // ParseGlobalInstructionRules splits global instructions Markdown into atomic bullet-level rules.
@@ -440,8 +433,8 @@ func EvaluateLearningFastPath(candID, chatID string, neighbors []store.SimilarLe
 		}
 	}
 	for _, n := range neighbors {
-		if n.Distance <= LearningAutoMatchMaxDistance {
-			return verdictForExistingStatus(n.Status, n.ID, fmt.Sprintf("cosine distance %.3f <= %.2f", n.Distance, LearningAutoMatchMaxDistance)), true
+		if n.Distance <= store.LearningDedupMaxDistance {
+			return verdictForExistingStatus(n.Status, n.ID, fmt.Sprintf("cosine distance %.3f <= %.2f", n.Distance, store.LearningDedupMaxDistance)), true
 		}
 	}
 	if chatID != "" {
@@ -602,14 +595,14 @@ func normalizedUserTurnTexts(rawExcerpt string) []string {
 	var out []string
 	for _, t := range parseExcerptTurns(rawExcerpt) {
 		if t.role == "user" {
-			out = append(out, normalizeMatchText(t.text))
+			out = append(out, store.NormalizeLearningMatchText(t.text))
 		}
 	}
 	return out
 }
 
 func quoteMatchesNormalizedTurns(userTexts []string, quote string) bool {
-	normQuote := normalizeMatchText(stripOuterQuotes(quote))
+	normQuote := store.NormalizeLearningMatchText(stripOuterQuotes(quote))
 	if utf8.RuneCountInString(normQuote) < minUserQuoteRunes {
 		return false
 	}
@@ -730,17 +723,6 @@ func stripOuterQuotes(s string) string {
 			return s
 		}
 	}
-}
-
-func normalizeMatchText(s string) string {
-	var b strings.Builder
-	for word := range strings.FieldsSeq(strings.ToLower(s)) {
-		if b.Len() > 0 {
-			b.WriteByte(' ')
-		}
-		b.WriteString(word)
-	}
-	return b.String()
 }
 
 func sanitizeLearningID(raw string) string {

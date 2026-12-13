@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -31,6 +33,7 @@ import (
 type fakeInference struct {
 	healthErr      error
 	embedErr       error
+	embedFn        func(text string) []float32
 	rerankErr      error
 	rerankCalls    int
 	lastRerankDocs []string
@@ -70,12 +73,32 @@ func (f *fakeInference) Rerank(_ context.Context, query string, docs []string) (
 }
 
 func (f *fakeInference) vecFor(text string) []float32 {
+	if f.embedFn != nil {
+		return f.embedFn(text)
+	}
 	v := make([]float32, 1024)
 	lower := strings.ToLower(text)
 	if strings.Contains(lower, "pgvector") {
 		v[0] = 1.0
-	} else {
+		return v
+	}
+	var normSq float64
+	for tok := range strings.FieldsSeq(lower) {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(tok))
+		idx := 1 + int(h.Sum32()%1023)
+		v[idx] += 1.0
+	}
+	for _, x := range v {
+		normSq += float64(x) * float64(x)
+	}
+	if normSq == 0 {
 		v[1] = 1.0
+		return v
+	}
+	inv := float32(1.0 / math.Sqrt(normSq))
+	for i := range v {
+		v[i] *= inv
 	}
 	return v
 }
@@ -766,7 +789,8 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	if initRes == nil ||
 		!strings.Contains(initRes.Instructions, "get_global_instructions") ||
 		!strings.Contains(initRes.Instructions, "get_learnings") ||
-		!strings.Contains(initRes.Instructions, "immediately") {
+		!strings.Contains(initRes.Instructions, "long-lived") ||
+		!strings.Contains(initRes.Instructions, "candidate") {
 		t.Fatalf("MCP InitializeResult.Instructions = %+v", initRes)
 	}
 
@@ -809,6 +833,9 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP save_learning = %+v, err=%v", saveLearnRes, err)
 	}
 	rawConciseSave, _ := json.Marshal(saveLearnRes.StructuredContent)
+	if !strings.Contains(string(rawConciseSave), `"status":"candidate"`) {
+		t.Fatalf("MCP save_learning must save as candidate: %s", rawConciseSave)
+	}
 	if strings.Contains(string(rawConciseSave), `"warning"`) {
 		t.Fatalf("MCP save_learning concise unexpectedly warned: %s", rawConciseSave)
 	}
@@ -826,6 +853,30 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	})
 	if err != nil || saveProjLearnRes.IsError {
 		t.Fatalf("MCP save_learning project = %+v, err=%v", saveProjLearnRes, err)
+	}
+
+	// Unapproved MCP candidates must not appear in default active get_learnings until approved.
+	preApproveRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "get_learnings",
+		Arguments: map[string]any{"project": "krakozhia", "category": "discussion"},
+	})
+	if err != nil || preApproveRes.IsError {
+		t.Fatalf("MCP get_learnings pre-approve = %+v, err=%v", preApproveRes, err)
+	}
+	rawPreApprove, _ := json.Marshal(preApproveRes.StructuredContent)
+	if strings.Contains(string(rawPreApprove), "discuss-proposals-critically") || strings.Contains(string(rawPreApprove), "krakozhia-only-rule") {
+		t.Fatalf("MCP get_learnings unexpectedly exposed unapproved candidates: %s", rawPreApprove)
+	}
+
+	// Approve both candidates via REST so subsequent get_learnings checks verify active filtering.
+	for _, approveID := range []string{"discuss-proposals-critically", "krakozhia-only-rule"} {
+		code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
+			"id":     approveID,
+			"status": "active",
+		})
+		if code != http.StatusOK {
+			t.Fatalf("approve %s = %d (%s)", approveID, code, body)
+		}
 	}
 
 	// Omitting project in MCP get_learnings returns general learnings only.
@@ -950,6 +1001,15 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	if err != nil || saveRustLearnRes.IsError {
 		t.Fatalf("MCP save_learning rust = %+v, err=%v", saveRustLearnRes, err)
 	}
+	for _, approveID := range []string{"go-named-structs-mcp", "rust-no-unwrap-mcp"} {
+		code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
+			"id":     approveID,
+			"status": "active",
+		})
+		if code != http.StatusOK {
+			t.Fatalf("approve %s = %d (%s)", approveID, code, body)
+		}
+	}
 
 	goLangRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "get_learnings",
@@ -1000,7 +1060,7 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP get_learnings invalid language unexpectedly succeeded: %+v", badLangRes)
 	}
 
-	// Over-limit save_learning persists the learning and returns an advisory warning.
+	// Over-limit save_learning persists the candidate learning and returns an advisory warning.
 	longMCPLearnRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "save_learning",
 		Arguments: map[string]any{
@@ -1015,19 +1075,19 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP save_learning long = %+v, err=%v", longMCPLearnRes, err)
 	}
 	rawLongSave, _ := json.Marshal(longMCPLearnRes.StructuredContent)
-	if !strings.Contains(string(rawLongSave), `"warning"`) || !strings.Contains(string(rawLongSave), "601 chars") {
-		t.Fatalf("MCP save_learning long payload missing warning: %s", rawLongSave)
+	if !strings.Contains(string(rawLongSave), `"status":"candidate"`) || !strings.Contains(string(rawLongSave), `"warning"`) || !strings.Contains(string(rawLongSave), "601 chars") {
+		t.Fatalf("MCP save_learning long payload missing candidate status or warning: %s", rawLongSave)
 	}
 	longCheckRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "get_learnings",
-		Arguments: map[string]any{"category": "workflow"},
+		Arguments: map[string]any{"category": "workflow", "status": "candidate"},
 	})
 	if err != nil || longCheckRes.IsError {
 		t.Fatalf("MCP get_learnings after long save = %+v, err=%v", longCheckRes, err)
 	}
 	rawLongCheck, _ := json.Marshal(longCheckRes.StructuredContent)
 	if !strings.Contains(string(rawLongCheck), "long-mcp-rule") {
-		t.Fatalf("MCP get_learnings missing persisted long-mcp-rule: %s", rawLongCheck)
+		t.Fatalf("MCP get_learnings candidate missing persisted long-mcp-rule: %s", rawLongCheck)
 	}
 
 	callRes, err := session.CallTool(ctx, &mcp.CallToolParams{
@@ -1742,5 +1802,372 @@ func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {
 	mu.Unlock()
 	if reqsAfter != reqsBefore {
 		t.Fatalf("already-synced repo triggered extra GraphQL requests: before=%d after=%d", reqsBefore, reqsAfter)
+	}
+}
+
+func TestServerLearningCandidateGateAndDedup(t *testing.T) {
+	st := openServerTestStore(t)
+	ctx := t.Context()
+
+	unitBasis := func(idx int) []float32 {
+		v := make([]float32, 1024)
+		v[idx] = 1.0
+		return v
+	}
+	blendBasis := func(idxA int, a float32, idxB int, b float32) []float32 {
+		v := make([]float32, 1024)
+		v[idxA] = a
+		v[idxB] = b
+		return v
+	}
+
+	var embedCalls int
+	var embedMu sync.Mutex
+	inf := &fakeInference{
+		embedFn: func(text string) []float32 {
+			embedMu.Lock()
+			embedCalls++
+			embedMu.Unlock()
+			lower := strings.ToLower(text)
+			switch {
+			case strings.Contains(lower, "semantic near duplicate of named structs"):
+				return blendBasis(10, 0.99, 11, 0.141) // cosine dist ~0.01 <= 0.14
+			case strings.Contains(lower, "named structs"):
+				return unitBasis(10)
+			case strings.Contains(lower, "distinct rust rule beyond threshold"):
+				return blendBasis(10, 0.80, 12, 0.60) // cosine dist = 0.20 > 0.14
+			case strings.Contains(lower, "switch case"):
+				return unitBasis(20)
+			case strings.Contains(lower, "dismissed task"):
+				return unitBasis(30)
+			case strings.Contains(lower, "parallel race rule"):
+				return unitBasis(40)
+			default:
+				return unitBasis(60)
+			}
+		},
+	}
+
+	const token = "learning-gate-tok"
+	srv := server.New(server.Config{
+		Store:     st,
+		Inference: inf,
+		Token:     token,
+		Version:   "test",
+	})
+	defer srv.Close()
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Seed one active learning and one rejected learning via REST so embeddings are populated on write.
+	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":           "prefer-named-structs-rust",
+		"languages":    []string{"rust"},
+		"category":     "engineering",
+		"title":        "Prefer private named structs over tuples",
+		"content":      "Use private named structs for multi-field results in Rust.",
+		"source_agent": "cli",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"status":"active"`) {
+		t.Fatalf("REST seed active = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":           "dismissed-task-rule",
+		"project":      "roadrunner",
+		"category":     "workflow",
+		"title":        "Hold compression docs PR until release",
+		"content":      "Do not merge this dismissed task PR before v3.5.0.",
+		"status":       "rejected",
+		"source_agent": "cli",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"status":"rejected"`) {
+		t.Fatalf("REST seed rejected = %d (%s)", code, body)
+	}
+
+	// Both REST-saved learnings must already be embedded immediately on write.
+	unembedded, err := st.ListUnembeddedLearnings(ctx, 20)
+	if err != nil || len(unembedded) != 0 {
+		t.Fatalf("ListUnembeddedLearnings after REST save = %+v, err=%v; want 0", unembedded, err)
+	}
+
+	// REST secret scan must happen BEFORE calling EmbedDocument.
+	embedMu.Lock()
+	callsBeforeSecret := embedCalls
+	embedMu.Unlock()
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":       "secret-before-embed",
+		"category": "style",
+		"title":    "Secret check",
+		"content":  "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+	})
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("REST secret learning = %d, want 422", code)
+	}
+	embedMu.Lock()
+	callsAfterSecret := embedCalls
+	embedMu.Unlock()
+	if callsAfterSecret != callsBeforeSecret {
+		t.Fatalf("EmbedDocument called on secret learning: before=%d after=%d", callsBeforeSecret, callsAfterSecret)
+	}
+
+	// REST updating existing learning by its own ID succeeds (no self-conflict).
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":           "prefer-named-structs-rust",
+		"languages":    []string{"rust"},
+		"category":     "engineering",
+		"title":        "Prefer private named structs over tuples",
+		"content":      "Use private named structs for multi-field results in Rust; avoid opaque tuples.",
+		"source_agent": "cli",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("REST self-update = %d (%s), want 200", code, body)
+	}
+
+	// REST duplicate under a different ID returns 409 Conflict (exact normalized title and semantic near-duplicate).
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":       "rapira-named-structs-dup",
+		"project":  "rapira",
+		"category": "engineering",
+		"title":    "  PREFER   private named structs over tuples \n",
+		"content":  "Different body text but identical normalized title.",
+	})
+	if code != http.StatusConflict || !strings.Contains(string(body), "prefer-named-structs-rust") {
+		t.Fatalf("REST duplicate title = %d (%s), want 409 naming existing ID", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
+		"id":       "rapira-rest-semantic-dup",
+		"project":  "rapira",
+		"category": "engineering",
+		"title":    "Avoid anonymous tuples in Rust",
+		"content":  "REST semantic near duplicate of named structs rule.",
+	})
+	if code != http.StatusConflict || !strings.Contains(string(body), "prefer-named-structs-rust") || !strings.Contains(string(body), "cosine_distance=0.010") {
+		t.Fatalf("REST semantic duplicate = %d (%s), want 409 with cosine_distance=0.010", code, body)
+	}
+
+	// Connect MCP client and verify save_learning schema omits status and enforces candidate-only writes.
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
+	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp",
+		HTTPClient:           &http.Client{Transport: bearerTransport{token: token}},
+		DisableStandaloneSSE: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("MCP Connect: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	toolsRes, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("MCP ListTools: %v", err)
+	}
+	toolIdx := slices.IndexFunc(toolsRes.Tools, func(tool *mcp.Tool) bool {
+		return tool.Name == "save_learning"
+	})
+	if toolIdx < 0 {
+		t.Fatalf("save_learning tool missing")
+	}
+	rawSchema, _ := json.Marshal(toolsRes.Tools[toolIdx].InputSchema)
+	if strings.Contains(string(rawSchema), `"status"`) {
+		t.Fatalf("MCP save_learning schema must not expose status field: %s", rawSchema)
+	}
+
+	mcpCases := []struct {
+		name        string
+		args        map[string]any
+		wantErr     bool
+		wantContain string
+	}{
+		{
+			name: "new MCP learning always saves as candidate",
+			args: map[string]any{
+				"id":           "prefer-switch-case-go",
+				"languages":    []string{"go"},
+				"category":     "style",
+				"title":        "Prefer switch case over if-else",
+				"content":      "Use switch case with default instead of long if-else chains.",
+				"evidence":     "User correction",
+				"source_agent": "opencode",
+			},
+			wantErr:     false,
+			wantContain: `"status":"candidate"`,
+		},
+		{
+			name: "updating existing candidate by same id stays candidate and merges evidence",
+			args: map[string]any{
+				"id":           "prefer-switch-case-go",
+				"languages":    []string{"go"},
+				"category":     "style",
+				"title":        "Prefer switch case over if-else",
+				"content":      "Use switch case with default instead of long if-else chains.",
+				"evidence":     "Second confirmation",
+				"source_agent": "opencode",
+			},
+			wantErr:     false,
+			wantContain: "Second confirmation",
+		},
+		{
+			name: "cannot overwrite existing active learning by same id",
+			args: map[string]any{
+				"id":       "prefer-named-structs-rust",
+				"category": "engineering",
+				"title":    "Overwritten active",
+				"content":  "Attempted overwrite of active learning.",
+			},
+			wantErr:     true,
+			wantContain: "prefer-named-structs-rust",
+		},
+		{
+			name: "cannot overwrite existing rejected learning by same id",
+			args: map[string]any{
+				"id":       "dismissed-task-rule",
+				"category": "workflow",
+				"title":    "Overwritten rejected",
+				"content":  "Attempted overwrite of rejected learning.",
+			},
+			wantErr:     true,
+			wantContain: "rejected",
+		},
+		{
+			name: "cross-project exact duplicate of rejected learning blocked",
+			args: map[string]any{
+				"id":       "docs-hold-compression-copy",
+				"project":  "docs",
+				"category": "workflow",
+				"title":    "Hold compression docs PR until release",
+				"content":  "Different text matching rejected title.",
+			},
+			wantErr:     true,
+			wantContain: "dismissed-task-rule",
+		},
+		{
+			name: "passing disallowed status field to MCP save_learning rejected by schema",
+			args: map[string]any{
+				"id":       "attempted-active-mcp",
+				"category": "style",
+				"title":    "Attempted active status via MCP",
+				"content":  "Schema should reject status field.",
+				"status":   "active",
+			},
+			wantErr:     true,
+			wantContain: "status",
+		},
+		{
+			name: "semantic near duplicate within 0.14 blocked across projects",
+			args: map[string]any{
+				"id":       "rapira-semantic-dup",
+				"project":  "rapira",
+				"category": "engineering",
+				"title":    "Avoid multi-field tuples",
+				"content":  "This is a semantic near duplicate of named structs rule.",
+			},
+			wantErr:     true,
+			wantContain: "cosine_distance=0.010",
+		},
+		{
+			name: "distinct rule beyond 0.14 threshold succeeds as candidate",
+			args: map[string]any{
+				"id":       "rust-distinct-rule",
+				"category": "engineering",
+				"title":    "Keep FFI boundaries minimal",
+				"content":  "A distinct rust rule beyond threshold is accepted.",
+			},
+			wantErr:     false,
+			wantContain: `"status":"candidate"`,
+		},
+	}
+
+	for _, tc := range mcpCases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+				Name:      "save_learning",
+				Arguments: tc.args,
+			})
+			if tc.wantErr {
+				if callErr == nil && (res == nil || !res.IsError) {
+					t.Fatalf("expected MCP error, got res=%+v", res)
+				}
+				raw, _ := json.Marshal(res)
+				errText := string(raw)
+				if callErr != nil {
+					errText += callErr.Error()
+				}
+				if tc.wantContain != "" && !strings.Contains(errText, tc.wantContain) {
+					t.Fatalf("error %q missing %q", errText, tc.wantContain)
+				}
+				return
+			}
+			if callErr != nil || res.IsError {
+				t.Fatalf("unexpected MCP error: res=%+v err=%v", res, callErr)
+			}
+			raw, _ := json.Marshal(res.StructuredContent)
+			if tc.wantContain != "" && !strings.Contains(string(raw), tc.wantContain) {
+				t.Fatalf("response %s missing %q", raw, tc.wantContain)
+			}
+		})
+	}
+
+	// Parallel MCP save_learning calls across 3 projects with identical content create exactly 1 candidate.
+	projects := []string{"compression", "roadrunner", "docs"}
+	var (
+		wg        sync.WaitGroup
+		raceMu    sync.Mutex
+		succeeded int
+		rejected  int
+	)
+	for _, proj := range projects {
+		wg.Go(func() {
+			res, callErr := session.CallTool(ctx, &mcp.CallToolParams{
+				Name: "save_learning",
+				Arguments: map[string]any{
+					"id":       proj + "-parallel-race-rule",
+					"project":  proj,
+					"category": "engineering",
+					"title":    "Parallel race rule title",
+					"content":  "Parallel race rule content.",
+				},
+			})
+			raceMu.Lock()
+			defer raceMu.Unlock()
+			if callErr != nil || (res != nil && res.IsError) {
+				rejected++
+				return
+			}
+			succeeded++
+		})
+	}
+	wg.Wait()
+	if succeeded != 1 || rejected != 2 {
+		t.Fatalf("parallel cross-project save_learning: succeeded=%d rejected=%d, want 1 and 2", succeeded, rejected)
+	}
+
+	// When inference is offline, exact text dedup still blocks duplicates and unique writes still succeed.
+	inf.embedErr = errors.New("inference offline")
+	defer func() { inf.embedErr = nil }()
+
+	offlineRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_learning",
+		Arguments: map[string]any{
+			"id":       "offline-unique-rule",
+			"category": "workflow",
+			"title":    "Offline exact dedup test",
+			"content":  "Still works when embeddings are unavailable.",
+		},
+	})
+	if err != nil || offlineRes.IsError {
+		t.Fatalf("offline unique save_learning = %+v, err=%v", offlineRes, err)
+	}
+	offlineDupRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name: "save_learning",
+		Arguments: map[string]any{
+			"id":       "offline-dup-rule",
+			"project":  "rapira",
+			"category": "workflow",
+			"title":    "Different title offline",
+			"content":  "  still works when embeddings are unavailable. ",
+		},
+	})
+	if err == nil && (offlineDupRes == nil || !offlineDupRes.IsError) {
+		t.Fatalf("offline exact content duplicate unexpectedly succeeded: %+v", offlineDupRes)
 	}
 }
