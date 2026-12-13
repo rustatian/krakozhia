@@ -1448,8 +1448,8 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 		t.Fatalf("rerank saw %d candidates, want 3 (pre-limit overfetch)", len(inf.lastRerankDocs))
 	}
 	for _, p := range inf.lastRerankDocs {
-		if len([]rune(p)) > 2400 {
-			t.Fatalf("rerank passage rune length = %d, want <= 2400", len([]rune(p)))
+		if len([]rune(p)) > 2000 {
+			t.Fatalf("rerank passage rune length = %d, want <= 2000", len([]rune(p)))
 		}
 		if strings.Contains(p, "Alpha Rerank") && !strings.Contains(p, "Prefix alpha context.") {
 			t.Fatalf("rerank passage missing context prefix: %q", p)
@@ -1774,6 +1774,31 @@ func TestSearchRerankLogOddsGraphBoostAndPostDedupe(t *testing.T) {
 	}
 	if pos["krakozhia/linked-peer"] >= pos["krakozhia/unlinked-peer"] {
 		t.Fatalf("linked-peer (graph boosted) ranked behind unlinked-peer on equal logits: %+v", res.Hits)
+	}
+
+	// Check 3: Single-hit search with rerank=true still runs the cross-encoder so RerankScore is populated.
+	inf.rerankFn = func(_ string, docs []string) ([]inference.RerankResult, error) {
+		return []inference.RerankResult{{Index: 0, Score: -3.25}}, nil
+	}
+	callsBeforeSingle := inf.rerankCalls
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
+		"form":   "text",
+		"query":  "Strong Older",
+		"kind":   "doc",
+		"limit":  5,
+		"rerank": true,
+	})
+	if code != http.StatusOK {
+		t.Fatalf("single-hit rerank = %d (%s)", code, body)
+	}
+	if err := json.Unmarshal(body, &res); err != nil {
+		t.Fatalf("decode single-hit rerank: %v", err)
+	}
+	if inf.rerankCalls != callsBeforeSingle+1 {
+		t.Fatalf("single-hit rerank calls = %d, want %d", inf.rerankCalls, callsBeforeSingle+1)
+	}
+	if len(res.Hits) != 1 || res.Hits[0].RerankScore == nil || *res.Hits[0].RerankScore != -3.25 {
+		t.Fatalf("single-hit rerank Hits = %+v, want 1 hit with RerankScore -3.25", res.Hits)
 	}
 }
 

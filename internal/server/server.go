@@ -360,7 +360,7 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	}
 
 	var rerankMs float64
-	if willRerank && len(hits) > 1 {
+	if willRerank && len(hits) > 0 {
 		passages := make([]string, len(hits))
 		for i := range hits {
 			passages[i] = buildRerankPassage(&hits[i])
@@ -443,19 +443,19 @@ func buildRerankPassage(h *store.SearchHit) string {
 }
 
 func applyRerankScores(hits []store.SearchHit, ranked []inference.RerankResult, applyClosedPenalty bool, now time.Time) []store.SearchHit {
-	type scoredHit struct {
-		hit           store.SearchHit
+	type scoredEntry struct {
+		idx           int
 		adjustedLogit float64
+		rerankScore   float64
 	}
-	scored := make([]scoredHit, 0, len(hits))
+	scored := make([]scoredEntry, 0, len(hits))
 	seen := make([]bool, len(hits))
 	for _, item := range ranked {
 		if item.Index < 0 || item.Index >= len(hits) || seen[item.Index] {
 			continue
 		}
 		seen[item.Index] = true
-		h := hits[item.Index]
-		h.RerankScore = new(item.Score)
+		h := &hits[item.Index]
 		prior := store.ComputeRecencyWeight(h.UpdatedAt, now)
 		if h.Kind == "doc" && h.SupersededBy != "" {
 			if h.SupersededConfirmed {
@@ -470,27 +470,28 @@ func applyRerankScores(hits []store.SearchHit, ranked []inference.RerankResult, 
 		if h.GraphBoosted && h.SupersededBy == "" {
 			prior *= store.GraphLinkBoost
 		}
-		adj := item.Score + math.Log(prior)
-		h.Score = sigmoid(adj)
-		scored = append(scored, scoredHit{hit: h, adjustedLogit: adj})
+		scored = append(scored, scoredEntry{
+			idx:           item.Index,
+			adjustedLogit: item.Score + math.Log(prior),
+			rerankScore:   item.Score,
+		})
 	}
 	if len(scored) == 0 {
 		return hits
 	}
-	slices.SortFunc(scored, func(a, b scoredHit) int {
-		if c := cmp.Compare(b.adjustedLogit, a.adjustedLogit); c != 0 {
-			return c
-		}
-		if a.hit.RerankScore != nil && b.hit.RerankScore != nil {
-			if c := cmp.Compare(*b.hit.RerankScore, *a.hit.RerankScore); c != 0 {
-				return c
-			}
-		}
-		return strings.Compare(a.hit.ID, b.hit.ID)
+	slices.SortFunc(scored, func(a, b scoredEntry) int {
+		return cmp.Or(
+			cmp.Compare(b.adjustedLogit, a.adjustedLogit),
+			cmp.Compare(b.rerankScore, a.rerankScore),
+			strings.Compare(hits[a.idx].ID, hits[b.idx].ID),
+		)
 	})
 	reordered := make([]store.SearchHit, len(scored))
 	for i, s := range scored {
-		reordered[i] = s.hit
+		h := hits[s.idx]
+		h.RerankScore = new(s.rerankScore)
+		h.Score = sigmoid(s.adjustedLogit)
+		reordered[i] = h
 	}
 	return reordered
 }
