@@ -234,22 +234,33 @@ func splitByRunes(text string, limit, overlap int) []string {
 		return []string{text}
 	}
 	var (
-		out                []string
-		cur                strings.Builder
-		curRunes           int
-		curEndsWithFence   bool
-		lastEndedWithFence bool
+		out           []string
+		cur           strings.Builder
+		curRunes      int
+		curTailProse  strings.Builder
+		lastTailProse string
 	)
+
+	appendTailProse := func(blk textBlock) {
+		if blk.isFence {
+			curTailProse.Reset()
+			return
+		}
+		if curTailProse.Len() > 0 {
+			curTailProse.WriteString("\n\n")
+		}
+		curTailProse.WriteString(blk.text)
+	}
 
 	flushCur := func() {
 		if curRunes == 0 {
 			return
 		}
 		out = append(out, cur.String())
-		lastEndedWithFence = curEndsWithFence
+		lastTailProse = curTailProse.String()
 		cur.Reset()
 		curRunes = 0
-		curEndsWithFence = false
+		curTailProse.Reset()
 	}
 
 	for _, blk := range splitBlocks(text) {
@@ -258,14 +269,14 @@ func splitByRunes(text string, limit, overlap int) []string {
 			cur.WriteString("\n\n")
 			cur.WriteString(blk.text)
 			curRunes += 2 + blkRunes
-			curEndsWithFence = blk.isFence
+			appendTailProse(blk)
 			continue
 		}
 
 		flushCur()
 		var prefix string
-		if len(out) > 0 && overlap > 0 && !lastEndedWithFence {
-			prefix = tailOverlap(out[len(out)-1], overlap)
+		if len(out) > 0 && overlap > 0 && lastTailProse != "" {
+			prefix = tailOverlap(lastTailProse, overlap)
 		}
 
 		if blkRunes <= limit {
@@ -274,17 +285,18 @@ func splitByRunes(text string, limit, overlap int) []string {
 					cur.WriteString(prefix)
 					cur.WriteString("\n\n")
 					curRunes = pRunes + 2
+					curTailProse.WriteString(prefix)
 				}
 			}
 			cur.WriteString(blk.text)
 			curRunes += blkRunes
-			curEndsWithFence = blk.isFence
+			appendTailProse(blk)
 			continue
 		}
 
 		if blk.isFence {
 			out = append(out, splitOversizedFence(blk, limit)...)
-			lastEndedWithFence = true
+			lastTailProse = ""
 			continue
 		}
 
@@ -292,8 +304,13 @@ func splitByRunes(text string, limit, overlap int) []string {
 		if prefix != "" {
 			combined = prefix + "\n\n" + blk.text
 		}
-		out = append(out, splitOversizedParagraph(combined, limit, overlap)...)
-		lastEndedWithFence = false
+		parts := splitOversizedParagraph(combined, limit, overlap)
+		out = append(out, parts...)
+		if len(parts) > 0 {
+			lastTailProse = parts[len(parts)-1]
+		} else {
+			lastTailProse = ""
+		}
 	}
 	flushCur()
 	return out

@@ -147,6 +147,15 @@ func TestSplit(t *testing.T) {
 			},
 		},
 		{
+			name:          "short prose after fenced code block does not overlap past closing fence",
+			md:            "# CodeCaption\n\n```go\n" + strings.Repeat("var x = 1\n", 120) + "```\n\nShort caption after code.\n\n" + p2 + "\n",
+			fallbackTitle: "codecaption",
+			want: []chunk.Section{
+				{Index: 0, HeadingPath: "CodeCaption", Content: "```go\n" + strings.Repeat("var x = 1\n", 120) + "```\n\nShort caption after code."},
+				{Index: 1, HeadingPath: "CodeCaption", Content: "Short caption after code.\n\n" + p2},
+			},
+		},
+		{
 			name:          "oversized fenced code block splits on line boundaries with balanced fences",
 			md:            "# HugeCode\n\n```go\n" + strings.Repeat("fmt.Println(\"line\")\n", 110) + "```\n",
 			fallbackTitle: "hugecode",
