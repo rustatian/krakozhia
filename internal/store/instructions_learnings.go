@@ -669,12 +669,18 @@ func rejectDuplicateLearningTx(ctx context.Context, tx pgx.Tx, excludeID, title,
 	var similar Learning
 	var dist float64
 	err = tx.QueryRow(ctx, `
-		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at,
-		       (embedding <=> $1) AS distance
-		FROM learnings
-		WHERE id <> $2
-		  AND embedding IS NOT NULL
-		  AND (embedding <=> $1) <= $3::double precision
+		WITH nearest AS MATERIALIZED (
+			SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at,
+			       (embedding <=> $1) AS distance
+			FROM learnings
+			WHERE id <> $2
+			  AND embedding IS NOT NULL
+			ORDER BY (embedding <=> $1) ASC
+			LIMIT 4
+		)
+		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at, distance
+		FROM nearest
+		WHERE distance <= $3::double precision
 		ORDER BY distance ASC, id ASC
 		LIMIT 1`, pgvector.NewVector(vec), excludeID, LearningDedupMaxDistance).Scan(
 		&similar.ID, &similar.Project, &similar.Languages, &similar.Category, &similar.Title, &similar.Content, &similar.Evidence, &similar.Status, &similar.SourceAgent, &similar.CreatedAt, &similar.UpdatedAt, &dist)
@@ -818,13 +824,18 @@ func (s *Store) FindSimilarLearnings(ctx context.Context, vec []float32, maxDist
 		limit = 5
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at,
-		       (embedding <=> $1) AS distance
-		FROM learnings
-		WHERE embedding IS NOT NULL
-		  AND ($2::double precision <= 0 OR (embedding <=> $1) <= $2::double precision)
-		ORDER BY distance ASC, id ASC
-		LIMIT $3`, pgvector.NewVector(vec), maxDistance, limit)
+		WITH nearest AS MATERIALIZED (
+			SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at,
+			       (embedding <=> $1) AS distance
+			FROM learnings
+			WHERE embedding IS NOT NULL
+			ORDER BY (embedding <=> $1) ASC, id ASC
+			LIMIT $3
+		)
+		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at, distance
+		FROM nearest
+		WHERE ($2::double precision <= 0 OR distance <= $2::double precision)
+		ORDER BY distance ASC, id ASC`, pgvector.NewVector(vec), maxDistance, limit)
 	if err != nil {
 		return nil, err
 	}

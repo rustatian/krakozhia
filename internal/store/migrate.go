@@ -44,8 +44,16 @@ func OpenWithSearchPath(ctx context.Context, dsn, searchPath string) (*Store, er
 		if err := conn.QueryRow(ctx, "SELECT to_regtype('vector') IS NOT NULL").Scan(&hasVector); err != nil {
 			return err
 		}
-		if hasVector {
-			return pgxvec.RegisterTypes(ctx, conn)
+		if !hasVector {
+			return nil
+		}
+		if err := pgxvec.RegisterTypes(ctx, conn); err != nil {
+			return err
+		}
+		// Enable pgvector iterative HNSW scans so filtered vector queries expand until LIMIT is satisfied
+		// (https://github.com/pgvector/pgvector/tree/v0.8.7#iterative-index-scans).
+		if _, err := conn.Exec(ctx, "SET hnsw.iterative_scan = 'relaxed_order'"); err != nil {
+			return err
 		}
 		return nil
 	}
