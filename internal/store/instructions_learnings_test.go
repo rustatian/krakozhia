@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/rustatian/krakozhia/internal/secrets"
@@ -1537,5 +1538,360 @@ func TestStoreLearningLanguagesLifecycleAndFiltering(t *testing.T) {
 	}
 	if !slices.Equal(cand2.Languages, []string{"typescript"}) {
 		t.Fatalf("candidate languages overwritten on conflict: %v, want [typescript]", cand2.Languages)
+	}
+}
+
+func TestLearningConflictErrorFormatting(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		err         store.LearningConflictError
+		wantContain []string
+	}{
+		{
+			name: "protected rejected status",
+			err: store.LearningConflictError{
+				Reason:   "protected_status",
+				Existing: store.Learning{ID: "hold-docs", Status: "rejected"},
+			},
+			wantContain: []string{`"hold-docs"`, "already rejected"},
+		},
+		{
+			name: "protected archived status",
+			err: store.LearningConflictError{
+				Reason:   "protected_status",
+				Existing: store.Learning{ID: "old-rule", Status: "archived"},
+			},
+			wantContain: []string{`"old-rule"`, "is archived"},
+		},
+		{
+			name: "protected active status names project scope",
+			err: store.LearningConflictError{
+				Reason:   "protected_status",
+				Existing: store.Learning{ID: "active-rule", Project: "rapira", Status: "active"},
+			},
+			wantContain: []string{`"active-rule"`, `status "active"`, "project=rapira"},
+		},
+		{
+			name: "duplicate of active general rule includes distance when present",
+			err: store.LearningConflictError{
+				Reason:   "duplicate",
+				Existing: store.Learning{ID: "named-structs", Title: "Prefer named structs", Status: "active"},
+				Distance: new(0.042),
+			},
+			wantContain: []string{`"named-structs"`, "project=general", "cosine_distance=0.042", `project="general"`},
+		},
+		{
+			name: "duplicate of rejected rule warns not to recreate",
+			err: store.LearningConflictError{
+				Reason:   "duplicate",
+				Existing: store.Learning{ID: "bad-task", Project: "roadrunner", Title: "Replace gzip", Status: "rejected"},
+			},
+			wantContain: []string{"rejected learning", `"bad-task"`, "project=roadrunner", "do not recreate"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if !errors.Is(&tc.err, store.ErrConflict) {
+				t.Fatalf("LearningConflictError must unwrap to ErrConflict")
+			}
+			msg := tc.err.Error()
+			for _, sub := range tc.wantContain {
+				if !strings.Contains(msg, sub) {
+					t.Fatalf("Error() = %q, want substring %q", msg, sub)
+				}
+			}
+		})
+	}
+}
+
+func TestStoreProposeLearningAndDedup(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	vBase := unitVec(1024, 0, 1.0)
+	vNear := make([]float32, 1024)
+	vNear[0] = 0.98
+	vNear[1] = 0.199 // cosine dist ~0.02 <= 0.14
+	vDistinct := make([]float32, 1024)
+	vDistinct[0] = 0.80
+	vDistinct[2] = 0.60 // cosine dist = 0.20 > 0.14
+
+	// Seed one active, one promoted, one rejected, and one archived learning.
+	for _, seed := range []store.SaveLearningInput{
+		{
+			ID:        "active-rust-structs",
+			Languages: []string{"rust"},
+			Category:  "engineering",
+			Title:     "Prefer private named structs over tuples",
+			Content:   "Use named structs for multi-field Rust values.",
+			Status:    "active",
+			Embedding: vBase,
+		},
+		{
+			ID:       "promoted-ste",
+			Category: "style",
+			Title:    "Use Simplified Technical English",
+			Content:  "Write short active-voice sentences.",
+			Status:   "promoted",
+		},
+		{
+			ID:       "rejected-release-hold",
+			Project:  "roadrunner",
+			Category: "workflow",
+			Title:    "Hold docs PR until v3.5.0",
+			Content:  "Keep the compression docs PR open until the release.",
+			Status:   "rejected",
+		},
+		{
+			ID:       "archived-old-guide",
+			Category: "workflow",
+			Title:    "Archived legacy rule",
+			Content:  "Superseded by a concise guide pointer.",
+			Status:   "archived",
+		},
+	} {
+		if _, err := s.SaveLearning(ctx, seed); err != nil {
+			t.Fatalf("seed %s: %v", seed.ID, err)
+		}
+	}
+
+	// Nil input rejected.
+	if _, err := s.ProposeLearning(ctx, nil); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("ProposeLearning(nil) err = %v, want ErrInvalidInput", err)
+	}
+
+	// New proposal forces candidate status even when caller requests active.
+	cand, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
+		ID:          "prefer-switch-case",
+		Languages:   []string{"go"},
+		Category:    "style",
+		Title:       "Prefer switch case over if-else",
+		Content:     "Use switch case with default instead of if-else chains.",
+		Evidence:    "First user correction",
+		Status:      "active",
+		SourceAgent: "opencode",
+		Embedding:   unitVec(1024, 5, 1.0),
+	})
+	if err != nil {
+		t.Fatalf("ProposeLearning new: %v", err)
+	}
+	if cand.Status != "candidate" {
+		t.Fatalf("ProposeLearning status = %q, want candidate", cand.Status)
+	}
+
+	// Updating same candidate ID stays candidate and appends new evidence.
+	updatedCand, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
+		ID:          "prefer-switch-case",
+		Languages:   []string{"go"},
+		Category:    "style",
+		Title:       "Prefer switch case over if-else",
+		Content:     "Use switch case with default instead of long if-else chains.",
+		Evidence:    "Second user correction",
+		SourceAgent: "opencode",
+		Embedding:   unitVec(1024, 5, 1.0),
+	})
+	if err != nil {
+		t.Fatalf("ProposeLearning update candidate: %v", err)
+	}
+	if updatedCand.Status != "candidate" ||
+		!strings.Contains(updatedCand.Evidence, "First user correction") ||
+		!strings.Contains(updatedCand.Evidence, "Second user correction") {
+		t.Fatalf("updatedCand = %+v", updatedCand)
+	}
+
+	conflictCases := []struct {
+		name           string
+		in             store.SaveLearningInput
+		wantReason     string
+		wantExistingID string
+		wantDistance   bool
+	}{
+		{
+			name: "blocks overwrite of active row by same id",
+			in: store.SaveLearningInput{
+				ID:       "active-rust-structs",
+				Category: "engineering",
+				Title:    "Different title",
+				Content:  "Different content",
+			},
+			wantReason:     "protected_status",
+			wantExistingID: "active-rust-structs",
+		},
+		{
+			name: "blocks overwrite of promoted row by same id",
+			in: store.SaveLearningInput{
+				ID:       "promoted-ste",
+				Category: "style",
+				Title:    "Different title",
+				Content:  "Different content",
+			},
+			wantReason:     "protected_status",
+			wantExistingID: "promoted-ste",
+		},
+		{
+			name: "blocks overwrite of rejected row by same id",
+			in: store.SaveLearningInput{
+				ID:       "rejected-release-hold",
+				Category: "workflow",
+				Title:    "Different title",
+				Content:  "Different content",
+			},
+			wantReason:     "protected_status",
+			wantExistingID: "rejected-release-hold",
+		},
+		{
+			name: "blocks overwrite of archived row by same id",
+			in: store.SaveLearningInput{
+				ID:       "archived-old-guide",
+				Category: "workflow",
+				Title:    "Different title",
+				Content:  "Different content",
+			},
+			wantReason:     "protected_status",
+			wantExistingID: "archived-old-guide",
+		},
+		{
+			name: "blocks normalized title duplicate with tabs newlines and case differences",
+			in: store.SaveLearningInput{
+				ID:       "docs-release-hold-copy",
+				Project:  "docs",
+				Category: "workflow",
+				Title:    "\tHOLD   docs PR\nuntil v3.5.0  ",
+				Content:  "Unique body copy for another repo.",
+			},
+			wantReason:     "duplicate",
+			wantExistingID: "rejected-release-hold",
+		},
+		{
+			name: "blocks normalized content duplicate across projects",
+			in: store.SaveLearningInput{
+				ID:       "rapira-named-structs-copy",
+				Project:  "rapira",
+				Category: "engineering",
+				Title:    "Completely different title",
+				Content:  "  use  named structs\tfor multi-field rust values. ",
+			},
+			wantReason:     "duplicate",
+			wantExistingID: "active-rust-structs",
+		},
+		{
+			name: "blocks duplicate of pending candidate under another id",
+			in: store.SaveLearningInput{
+				ID:       "roadrunner-switch-copy",
+				Project:  "roadrunner",
+				Category: "style",
+				Title:    "Prefer switch case over if-else",
+				Content:  "Another copy in another project.",
+			},
+			wantReason:     "duplicate",
+			wantExistingID: "prefer-switch-case",
+		},
+		{
+			name: "blocks semantic near duplicate within 0.14",
+			in: store.SaveLearningInput{
+				ID:        "rust-tuples-semantic-dup",
+				Project:   "rapira",
+				Category:  "engineering",
+				Title:     "Avoid Rust tuples for multi-field state",
+				Content:   "Prefer explicit private structs over anonymous tuples.",
+				Embedding: vNear,
+			},
+			wantReason:     "duplicate",
+			wantExistingID: "active-rust-structs",
+			wantDistance:   true,
+		},
+	}
+
+	for _, tc := range conflictCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := s.ProposeLearning(ctx, &tc.in)
+			if !errors.Is(err, store.ErrConflict) {
+				t.Fatalf("ProposeLearning() err = %v, want ErrConflict", err)
+			}
+			ce, ok := errors.AsType[*store.LearningConflictError](err)
+			if !ok {
+				t.Fatalf("err type = %T, want *store.LearningConflictError", err)
+			}
+			if ce.Reason != tc.wantReason || ce.Existing.ID != tc.wantExistingID {
+				t.Fatalf("conflict = {reason:%q existing:%q}, want {reason:%q existing:%q}", ce.Reason, ce.Existing.ID, tc.wantReason, tc.wantExistingID)
+			}
+			if (ce.Distance != nil) != tc.wantDistance {
+				t.Fatalf("conflict distance = %v, wantDistance=%v", ce.Distance, tc.wantDistance)
+			}
+		})
+	}
+
+	// Distinct rule beyond 0.14 succeeds.
+	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
+		ID:        "rust-ffi-layout",
+		Category:  "engineering",
+		Title:     "Keep Rust FFI layouts explicit",
+		Content:   "Annotate FFI structs with repr(C).",
+		Embedding: vDistinct,
+	}); err != nil {
+		t.Fatalf("ProposeLearning distinct rule beyond 0.14: %v", err)
+	}
+
+	// SaveLearning with Deduplicate=true allows same-ID updates and blocks cross-ID duplicates.
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:          "active-rust-structs",
+		Languages:   []string{"rust"},
+		Category:    "engineering",
+		Title:       "Prefer private named structs over tuples",
+		Content:     "Use named structs for multi-field Rust values.",
+		Status:      "active",
+		Embedding:   vBase,
+		Deduplicate: true,
+	}); err != nil {
+		t.Fatalf("SaveLearning Deduplicate self-update: %v", err)
+	}
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:          "cli-dup-attempt",
+		Project:     "rapira",
+		Category:    "engineering",
+		Title:       "Prefer private named structs over tuples",
+		Content:     "Duplicate from CLI.",
+		Status:      "active",
+		Deduplicate: true,
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("SaveLearning Deduplicate cross-id err = %v, want ErrConflict", err)
+	}
+
+	// Concurrent ProposeLearning calls for 3 projects with identical content persist exactly 1 row.
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		savedCnt int
+		confCnt  int
+	)
+	for _, proj := range []string{"compression", "roadrunner", "docs"} {
+		wg.Go(func() {
+			_, pErr := s.ProposeLearning(ctx, &store.SaveLearningInput{
+				ID:        proj + "-concurrent-dup",
+				Project:   proj,
+				Category:  "engineering",
+				Title:     "Concurrent duplicate title",
+				Content:   "Concurrent duplicate content.",
+				Embedding: unitVec(1024, 9, 1.0),
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case pErr == nil:
+				savedCnt++
+			case errors.Is(pErr, store.ErrConflict):
+				confCnt++
+			default:
+				t.Errorf("unexpected error for %s: %v", proj, pErr)
+			}
+		})
+	}
+	wg.Wait()
+	if savedCnt != 1 || confCnt != 2 {
+		t.Fatalf("concurrent ProposeLearning: saved=%d conflicts=%d, want 1 and 2", savedCnt, confCnt)
 	}
 }

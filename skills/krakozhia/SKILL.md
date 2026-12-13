@@ -33,6 +33,14 @@ Write long-form documents as Markdown in the session scratch folder first, then 
 - **Manage curated resources:** `krakozhia resources save --id <slug> --title "<title>" --url "<https://...>" --when "<trigger>" [--project P|general] [--languages L1,L2] [--topics T1,T2] [--notes "<text>"|--notes-file PATH]` or `krakozhia resources delete <slug>`
 - **Record a benchmark:** `krakozhia bench record --project P --suite S --metric M --value <num> --unit <unit> [--baseline <id>] [--delta "<text>"] [--status baseline|kept|reverted|info] [--commit <sha>] [--branch <name>] [--doc <doc_id>] [--notes "<summary>"]`
 
+### Learnings Policy (Long-Lived Rules Only)
+
+- **What belongs in learnings:** Save only long-lived coding style, engineering, review, workflow, or collaboration rules that remain valid across future tasks and releases (for example, `Prefer private named structs over multi-field tuples in Rust` or `Prefer switch case over if-else in Go`).
+- **Reject tasks and release-bound items:** Never push tasks, follow-up PR instructions, ticket or milestone triage, release holds, feature design choices, codec or configuration defaults, repo setup steps, session handoffs, or error-recovery workarounds as learnings. If a statement expires after a task, PR, or release (for example, `Replace the standalone gzip and zstd HTTP middleware in RoadRunner` or `Hold docs PR until v3.5.0`), reject it as a learning.
+- **Route non-learnings to documents or notes:** Save feature design decisions, architecture choices, migration plans, and task reports via `save_document` (`doc_type: "decision"`, `"spec"`, `"plan"`, or `"report"`). Save stable operational or repository facts via `save_note`.
+- **Never duplicate across projects:** Never save copies of the same learning under multiple project slugs. Use `project: "general"` (with `languages` when language-specific) for rules that apply across multiple repositories.
+- **Candidate review gate:** MCP `save_learning` always stores entries with `status: "candidate"` for human approval in `/learnings` and rejects overwrites of `active`, `promoted`, `archived`, or `rejected` entries. When using the CLI fallback `krakozhia learnings save` as an agent, pass `--status candidate` unless the user explicitly asks to activate a learning directly.
+
 ## Code Reviews
 
 - **MCP tools:** `save_review_notes`, `get_review`, `get_review_comments`, `reply_review_comment`.

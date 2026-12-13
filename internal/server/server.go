@@ -662,15 +662,15 @@ func (s *Server) saveGlobalInstructions(ctx context.Context, req SaveGlobalInstr
 
 // SaveLearningRequest specifies a learning upsert payload.
 type SaveLearningRequest struct {
-	ID          string   `json:"id" jsonschema:"Unique learning slug without whitespace or slashes (for example prefer-proven-answers)"`
-	Project     string   `json:"project,omitempty" jsonschema:"Optional project name for repo-specific learnings; omit or pass general for learnings active across all projects"`
-	Languages   []string `json:"languages,omitempty" jsonschema:"Optional programming languages this learning applies to (for example [\"go\"] or [\"rust\", \"c\"]); omit for language-agnostic rules"`
-	Category    string   `json:"category" jsonschema:"Learning category (for example style, discussion, workflow, engineering, communication)"`
-	Title       string   `json:"title" jsonschema:"Short human-readable title"`
-	Content     string   `json:"content" jsonschema:"Concise rule and how to apply it (keep under 600 chars; store longer procedures as a guide via save_document and link to it here)"`
-	Evidence    string   `json:"evidence,omitempty" jsonschema:"Optional context or session source for the learning"`
-	Status      string   `json:"status,omitempty" jsonschema:"Lifecycle status: active (default), candidate, promoted, archived, or rejected"`
-	SourceAgent string   `json:"source_agent,omitempty" jsonschema:"Agent name writing the learning"`
+	ID          string   `json:"id"`
+	Project     string   `json:"project,omitempty"`
+	Languages   []string `json:"languages,omitempty"`
+	Category    string   `json:"category"`
+	Title       string   `json:"title"`
+	Content     string   `json:"content"`
+	Evidence    string   `json:"evidence,omitempty"`
+	Status      string   `json:"status,omitempty"`
+	SourceAgent string   `json:"source_agent,omitempty"`
 }
 
 // SaveLearningResponse wraps a persisted learning with an optional length warning.
@@ -720,6 +720,21 @@ func (s *Server) listLearnings(ctx context.Context, filter store.LearningFilter)
 	return rows, nil
 }
 
+func (s *Server) prepareLearningWrite(ctx context.Context, in *store.SaveLearningInput) error {
+	if err := store.ValidateLearningInput(*in); err != nil {
+		return badRequestError{msg: err.Error()}
+	}
+	if findings := secrets.Scan(in.ID + "\n" + in.Title + "\n" + in.Content + "\n" + in.Evidence); len(findings) > 0 {
+		return &secrets.FindingsError{Findings: findings}
+	}
+	if s.inf != nil {
+		if vec, err := s.inf.EmbedDocument(ctx, store.LearningEmbedText(in.Title, in.Content)); err == nil {
+			in.Embedding = vec
+		}
+	}
+	return nil
+}
+
 func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (SaveLearningResponse, error) {
 	in := store.SaveLearningInput{
 		ID:          req.ID,
@@ -731,11 +746,37 @@ func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (Sav
 		Evidence:    req.Evidence,
 		Status:      req.Status,
 		SourceAgent: req.SourceAgent,
+		Deduplicate: true,
 	}
-	if err := store.ValidateLearningInput(in); err != nil {
-		return SaveLearningResponse{}, badRequestError{msg: err.Error()}
+	if err := s.prepareLearningWrite(ctx, &in); err != nil {
+		return SaveLearningResponse{}, err
 	}
 	out, err := s.store.SaveLearning(ctx, in)
+	if err != nil {
+		return SaveLearningResponse{}, err
+	}
+	return SaveLearningResponse{
+		Learning: out,
+		Warning:  store.LearningLengthWarning(out.Content),
+	}, nil
+}
+
+func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput) (SaveLearningResponse, error) {
+	in := store.SaveLearningInput{
+		ID:          req.ID,
+		Project:     req.Project,
+		Languages:   req.Languages,
+		Category:    req.Category,
+		Title:       req.Title,
+		Content:     req.Content,
+		Evidence:    req.Evidence,
+		Status:      "candidate",
+		SourceAgent: req.SourceAgent,
+	}
+	if err := s.prepareLearningWrite(ctx, &in); err != nil {
+		return SaveLearningResponse{}, err
+	}
+	out, err := s.store.ProposeLearning(ctx, &in)
 	if err != nil {
 		return SaveLearningResponse{}, err
 	}
