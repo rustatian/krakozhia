@@ -2125,13 +2125,14 @@ export function shouldFoldCommentSectionByDefault(
   return threads.length > 0 && threads.every((t) => t.root.status === "resolved");
 }
 
-/** Returns true only when the displayed revision is ready and matches the review's latest revision. */
+/** Returns true only when the review is not approved or archived and the displayed revision is the ready latest revision. */
 export function canApproveReviewRevision(
   review: Pick<Review, "status" | "current_revision">,
   revision: Pick<ReviewRevisionInfo, "revision" | "status">,
 ): boolean {
   return (
     review.status !== "approved" &&
+    review.status !== "archived" &&
     revision.status === "ready" &&
     revision.revision === review.current_revision
   );

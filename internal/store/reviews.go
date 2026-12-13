@@ -1202,7 +1202,7 @@ func (s *Store) DeleteReview(ctx context.Context, id string) error {
 }
 
 // UpdateReviewStatus updates a review's overall decision status.
-// Approving a review requires expectedRevision > 0 matching the current ready revision.
+// Approving a review requires a non-archived review and expectedRevision > 0 matching the current ready revision.
 func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expectedRevision int) (Review, error) {
 	cleanID := strings.TrimSpace(id)
 	if cleanID == "" {
@@ -1227,6 +1227,7 @@ func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expec
 			UPDATE reviews
 			SET status = $2, updated_at = NOW()
 			WHERE id = $1
+			  AND status <> $5
 			  AND current_revision = $3
 			  AND EXISTS (
 				SELECT 1
@@ -1234,7 +1235,7 @@ func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expec
 				WHERE review_id = $1 AND revision = $3 AND status = $4
 			  )
 			RETURNING id, project, title, branch, base_ref, base_sha, status, current_revision, created_at, updated_at`,
-			cleanID, cleanStatus, expectedRevision, RevisionStatusReady).Scan(
+			cleanID, cleanStatus, expectedRevision, RevisionStatusReady, ReviewStatusArchived).Scan(
 			&r.ID, &r.Project, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
 			&r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
 		if err == nil {
@@ -1244,19 +1245,23 @@ func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expec
 			return Review{}, err
 		}
 
+		var curStatus string
 		var curRev int
 		var curRevStatus string
 		diagErr := s.pool.QueryRow(ctx, `
-			SELECT r.current_revision, COALESCE(rr.status, '')
+			SELECT r.status, r.current_revision, COALESCE(rr.status, '')
 			FROM reviews r
 			LEFT JOIN review_revisions rr
 			  ON rr.review_id = r.id AND rr.revision = r.current_revision
-			WHERE r.id = $1`, cleanID).Scan(&curRev, &curRevStatus)
+			WHERE r.id = $1`, cleanID).Scan(&curStatus, &curRev, &curRevStatus)
 		if errors.Is(diagErr, pgx.ErrNoRows) {
 			return Review{}, ErrNotFound
 		}
 		if diagErr != nil {
 			return Review{}, diagErr
+		}
+		if curStatus == ReviewStatusArchived {
+			return Review{}, fmt.Errorf("%w: review is archived, reopen it before approving", ErrConflict)
 		}
 		return Review{}, fmt.Errorf(
 			"%w: review is at revision %d (%s), cannot approve revision %d",

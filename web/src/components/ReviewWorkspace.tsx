@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
+  ArchiveRestore,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -538,7 +539,12 @@ export function ReviewWorkspace({
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         const latest = await silentRefresh();
-        if (latest) {
+        const archivedConflict =
+          latest?.review.status === "archived" ||
+          err.message.toLowerCase().includes("archived");
+        if (archivedConflict) {
+          setError("This review is archived. Reopen it before approving.");
+        } else if (latest) {
           const latestReady = getLatestOverviewRevision(
             latest.revisions,
             latest.review.current_revision,
@@ -558,13 +564,15 @@ export function ReviewWorkspace({
               );
             } else {
               setError(
-                "A newer revision is present. Load the latest ready revision before approving.",
+                err.message ||
+                  "A newer revision is present. Load the latest ready revision before approving.",
               );
             }
           }
         } else {
           setError(
-            "A newer revision is present. Load the latest ready revision before approving.",
+            err.message ||
+              "A newer revision is present. Load the latest ready revision before approving.",
           );
         }
       } else {
@@ -620,6 +628,7 @@ export function ReviewWorkspace({
     (r) => r.revision < rev.revision,
   );
   const compareMode = overviewMode.kind === "compare";
+  const isArchived = review.status === "archived";
   const canApprove = canApproveReviewRevision(review, rev);
   const latestRevInfo = detail.revisions.find(
     (r) => r.revision === review.current_revision,
@@ -808,30 +817,42 @@ export function ReviewWorkspace({
             >
               Tutorials
             </a>
-            <button
-              type="button"
-              className="btn-resolve btn-sm"
-              onClick={() => void handleReviewDecision("approved")}
-              disabled={statusBusy || !canApprove}
-              title={approveTitle}
-            >
-              <CheckCircle2 size={13} />
-              <span>Approve</span>
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              title={review.status === "archived" ? "Reopen review" : "Archive review"}
-              aria-label={review.status === "archived" ? "Reopen review" : "Archive review"}
-              onClick={() =>
-                void handleReviewDecision(
-                  review.status === "archived" ? "open" : "archived",
-                )
-              }
-              disabled={statusBusy}
-            >
-              <Archive size={14} />
-            </button>
+            {isArchived ? (
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                title="Reopen review"
+                aria-label="Reopen review"
+                onClick={() => void handleReviewDecision("open")}
+                disabled={statusBusy}
+              >
+                <ArchiveRestore size={13} />
+                <span>Reopen</span>
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn-resolve btn-sm"
+                  onClick={() => void handleReviewDecision("approved")}
+                  disabled={statusBusy || !canApprove}
+                  title={approveTitle}
+                >
+                  <CheckCircle2 size={13} />
+                  <span>Approve</span>
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  title="Archive review"
+                  aria-label="Archive review"
+                  onClick={() => void handleReviewDecision("archived")}
+                  disabled={statusBusy}
+                >
+                  <Archive size={14} />
+                </button>
+              </>
+            )}
           </div>
 
           <button
