@@ -1911,6 +1911,57 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 	if err != nil || !saved || mergedCand.ID != "prefer-switch-case" || !strings.Contains(mergedCand.Evidence, "merged from racing candidate save") {
 		t.Fatalf("SaveCandidateLearning semantic dup of candidate = (%+v, saved=%v, err=%v)", mergedCand, saved, err)
 	}
+	// SaveCandidateLearning must respect protected status on cand.id BEFORE cross-ID candidate merging.
+	if _, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:        "rejected-release-hold",
+		Category:  "style",
+		Title:     "Switch phrasing colliding with candidate",
+		Content:   "Should not merge into prefer-switch-case when own ID is rejected.",
+		Evidence:  "must not leak into prefer-switch-case",
+		Embedding: vCandNear,
+	}); err != nil || saved {
+		t.Fatalf("SaveCandidateLearning with rejected own ID = saved:%v err:%v; want false, nil", saved, err)
+	}
+	afterRejCheck, err := s.GetLearning(ctx, "prefer-switch-case")
+	if err != nil || strings.Contains(afterRejCheck.Evidence, "must not leak into prefer-switch-case") {
+		t.Fatalf("rejected own ID leaked evidence into candidate: %+v, err=%v", afterRejCheck, err)
+	}
+
+	// Prefixed worker evidence lines compare quote bodies across dates/sessions and ignore truncated prefixes.
+	vPref := unitVec(1024, 15, 1.0)
+	vPrefNear := make([]float32, 1024)
+	vPrefNear[15] = 0.80
+	vPrefNear[16] = 0.60 // dist = 0.20 <= 0.24
+	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
+		ID:        "prefixed-quote-seed",
+		Category:  "workflow",
+		Title:     "Seed prefixed worker quote",
+		Content:   "Keep pull requests narrowly scoped.",
+		Evidence:  "[2026-12-12 my-long-project-name antigravity:sess-1] Always keep pull requests focused on one single topic.\n[2026-12-12 my-long-project-name antigravity:",
+		Embedding: vPref,
+	}); err != nil {
+		t.Fatalf("ProposeLearning prefixed-quote-seed: %v", err)
+	}
+	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
+		ID:        "prefixed-quote-dup-other-day",
+		Category:  "workflow",
+		Title:     "Duplicate quote from later day",
+		Content:   "Keep each pull request limited to a single change.",
+		Evidence:  "[2026-12-13 my-long-project-name claude:sess-2] Always keep pull requests focused on one single topic.",
+		Embedding: vPrefNear,
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("cross-day prefixed quote dup err = %v, want ErrConflict", err)
+	}
+	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
+		ID:        "prefixed-quote-distinct-rule",
+		Category:  "workflow",
+		Title:     "Distinct rule with same prefix date/project",
+		Content:   "Include migration rollbacks in deployment plans.",
+		Evidence:  "[2026-12-12 my-long-project-name antigravity:sess-3] Always document rollback commands for schema changes.",
+		Embedding: vPrefNear,
+	}); err != nil {
+		t.Fatalf("distinct rule sharing only truncated prefix should succeed, got %v", err)
+	}
 
 	// SaveLearning with Deduplicate=true allows same-ID updates and blocks cross-ID duplicates.
 	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
