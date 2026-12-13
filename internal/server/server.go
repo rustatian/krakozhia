@@ -543,7 +543,16 @@ func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (sto
 		chunkInputs[i] = store.ChunkInput{Section: sec}
 		texts[i] = sec.EmbedText()
 	}
-	if s.inf != nil && len(texts) > 0 {
+
+	skipEmbed := false
+	if state, err := s.store.GetDocumentWriteState(ctx, project, name, req.Content); err == nil {
+		if req.ExpectedRevision != nil && *req.ExpectedRevision != state.CurrentRevision {
+			skipEmbed = true
+		} else if state.Exists && state.ContentMatch && state.ChunkCount > 0 && state.MissingEmbeddings == 0 {
+			skipEmbed = true
+		}
+	}
+	if !skipEmbed && s.inf != nil && len(texts) > 0 {
 		if vecs, err := s.inf.EmbedDocuments(ctx, texts); err == nil && len(vecs) == len(sections) {
 			for i, vec := range vecs {
 				chunkInputs[i].Embedding = vec
@@ -573,12 +582,47 @@ func (s *Server) getDocument(ctx context.Context, id string, revision int) (GetD
 	if strings.TrimSpace(id) == "" {
 		return GetDocumentResponse{}, badRequestError{msg: "id is required"}
 	}
-	if strings.Contains(id, "#") {
-		ch, err := s.store.GetChunk(ctx, id)
+	if docID, rawIdx, hasSection := strings.Cut(id, "#"); hasSection {
+		if revision <= 0 {
+			ch, err := s.store.GetChunk(ctx, id)
+			if err != nil {
+				return GetDocumentResponse{}, err
+			}
+			return GetDocumentResponse{Kind: "chunk", Chunk: &ch}, nil
+		}
+		secIdx, err := strconv.Atoi(strings.TrimSpace(rawIdx))
+		if err != nil || secIdx < 0 {
+			return GetDocumentResponse{}, store.ErrNotFound
+		}
+		doc, err := s.store.GetDocument(ctx, docID, revision)
 		if err != nil {
 			return GetDocumentResponse{}, err
 		}
-		return GetDocumentResponse{Kind: "chunk", Chunk: &ch}, nil
+		if doc.Revision == doc.CurrentRevision {
+			ch, err := s.store.GetChunkForRevision(ctx, fmt.Sprintf("%s#%d", doc.ID, secIdx), doc.Revision)
+			if err == nil {
+				return GetDocumentResponse{Kind: "chunk", Chunk: &ch}, nil
+			}
+			if !errors.Is(err, store.ErrNotFound) {
+				return GetDocumentResponse{}, err
+			}
+		}
+		sections := chunk.Split(doc.ContentMD, doc.Title)
+		if secIdx >= len(sections) {
+			return GetDocumentResponse{}, store.ErrNotFound
+		}
+		sec := sections[secIdx]
+		return GetDocumentResponse{
+			Kind: "chunk",
+			Chunk: &store.Chunk{
+				ID:           fmt.Sprintf("%s#%d", doc.ID, sec.Index),
+				DocumentID:   doc.ID,
+				SectionIndex: sec.Index,
+				HeadingPath:  sec.HeadingPath,
+				Content:      sec.Content,
+				UpdatedAt:    doc.UpdatedAt,
+			},
+		}, nil
 	}
 	doc, err := s.store.GetDocument(ctx, id, revision)
 	if err != nil {
@@ -609,7 +653,8 @@ func (s *Server) saveNote(ctx context.Context, req SaveNoteRequest) error {
 	}
 	var vec []float32
 	if s.inf != nil {
-		if emb, err := s.inf.EmbedDocument(ctx, req.Content); err == nil {
+		embedText := store.NoteEmbedText(req.Name, req.Description, "", nil, req.Content)
+		if emb, err := s.inf.EmbedDocument(ctx, embedText); err == nil {
 			vec = emb
 		}
 	}

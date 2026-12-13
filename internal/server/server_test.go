@@ -1376,8 +1376,8 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("SaveDocument %s: %v", item.name, err)
 		}
-		if err := st.UpdateChunkEnrichment(ctx, "krakozhia/"+item.name+"#0", item.prefix, vec); err != nil {
-			t.Fatalf("UpdateChunkEnrichment %s: %v", item.name, err)
+		if ok, err := st.UpdateChunkEnrichment(ctx, "krakozhia/"+item.name+"#0", 0, item.prefix, vec); err != nil || !ok {
+			t.Fatalf("UpdateChunkEnrichment %s: ok=%v err=%v", item.name, ok, err)
 		}
 	}
 	if err := st.AddRecordLink(ctx, store.RecordLink{
@@ -1799,6 +1799,113 @@ func TestSearchRerankLogOddsGraphBoostAndPostDedupe(t *testing.T) {
 	}
 	if len(res.Hits) != 1 || res.Hits[0].RerankScore == nil || *res.Hits[0].RerankScore != -3.25 {
 		t.Fatalf("single-hit rerank Hits = %+v, want 1 hit with RerankScore -3.25", res.Hits)
+	}
+}
+
+func TestDocumentHistoricalSectionReadAndUnchangedEmbedSkip(t *testing.T) {
+	st := openServerTestStore(t)
+	embedCalls := 0
+	inf := &fakeInference{
+		embedFn: func(text string) []float32 {
+			embedCalls++
+			v := make([]float32, 1024)
+			v[0] = 1.0
+			return v
+		},
+	}
+	const token = "hist-tok"
+	srv := server.New(server.Config{
+		Store:     st,
+		Inference: inf,
+		Token:     token,
+		Version:   "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// Save rev 1 and rev 2.
+	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
+		"project":  "krakozhia",
+		"name":     "hist-doc",
+		"doc_type": "spec",
+		"content":  "# History\n\n## Alpha\nRevision one body.\n",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("save rev1 = %d (%s)", code, body)
+	}
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
+		"project":  "krakozhia",
+		"name":     "hist-doc",
+		"doc_type": "spec",
+		"content":  "# History\n\n## Alpha\nRevision two replacement body.\n",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("save rev2 = %d (%s)", code, body)
+	}
+
+	// Unchanged repeat save skips redundant EmbedDocuments calls.
+	callsBeforeRepeat := embedCalls
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
+		"project":  "krakozhia",
+		"name":     "hist-doc",
+		"doc_type": "spec",
+		"content":  "# History\n\n## Alpha\nRevision two replacement body.\n",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"unchanged":true`) {
+		t.Fatalf("unchanged repeat save = %d (%s)", code, body)
+	}
+	if embedCalls != callsBeforeRepeat {
+		t.Fatalf("unchanged repeat save invoked embedder %d times, want 0", embedCalls-callsBeforeRepeat)
+	}
+
+	// Fetching section #0 at revision=1 returns rev 1 text (not rev 2).
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/documents/get?id=krakozhia/hist-doc%230&revision=1", nil)
+	if code != http.StatusOK || !strings.Contains(string(body), "Revision one body.") || strings.Contains(string(body), "Revision two") {
+		t.Fatalf("historical section rev1 = %d (%s)", code, body)
+	}
+
+	// Fetching section #0 at nonexistent revision=999 returns 404.
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/documents/get?id=krakozhia/hist-doc%230&revision=999", nil)
+	if code != http.StatusNotFound {
+		t.Fatalf("nonexistent historical section rev999 = %d (%s), want 404", code, body)
+	}
+
+	// Conflicting expected_revision skips redundant embedding calls and returns 409.
+	callsBeforeConflict := embedCalls
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
+		"project":           "krakozhia",
+		"name":              "hist-doc",
+		"doc_type":          "spec",
+		"content":           "# History\n\n## Alpha\nRevision three candidate.\n",
+		"expected_revision": 1,
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("conflicting expected_revision = %d, want 409", code)
+	}
+	if embedCalls != callsBeforeConflict {
+		t.Fatalf("conflicting save invoked embedder %d times, want 0", embedCalls-callsBeforeConflict)
+	}
+
+	// Unchanged repeat save repairs missing chunk embeddings after an earlier inference outage.
+	if err := st.Exec(t.Context(), `UPDATE chunks SET embedding = NULL WHERE document_id = 'krakozhia/hist-doc'`); err != nil {
+		t.Fatalf("clear chunk embedding: %v", err)
+	}
+	callsBeforeRepair := embedCalls
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
+		"project":  "krakozhia",
+		"name":     "hist-doc",
+		"doc_type": "spec",
+		"content":  "# History\n\n## Alpha\nRevision two replacement body.\n",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"unchanged":true`) {
+		t.Fatalf("repair repeat save = %d (%s)", code, body)
+	}
+	if embedCalls == callsBeforeRepair {
+		t.Fatalf("expected repeat save with missing embeddings to call embedder")
+	}
+	repairedChunks, err := st.ListChunks(t.Context(), "krakozhia/hist-doc")
+	if err != nil || len(repairedChunks) != 1 || !repairedChunks[0].HasEmbedding {
+		t.Fatalf("repaired chunks = %+v, err=%v", repairedChunks, err)
 	}
 }
 

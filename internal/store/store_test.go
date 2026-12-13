@@ -367,11 +367,11 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 	if err := s.CompleteJob(ctx, job.ID); err != nil {
 		t.Fatalf("CompleteJob: %v", err)
 	}
-	if err := s.UpdateDocumentEnrichment(ctx, "krakozhia/vector-design", "Summary text.", []string{"postgres", "pgvector"}); err != nil {
-		t.Fatalf("UpdateDocumentEnrichment: %v", err)
+	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/vector-design", 0, "Summary text.", []string{"postgres", "pgvector"}); err != nil || !ok {
+		t.Fatalf("UpdateDocumentEnrichment: ok=%v err=%v", ok, err)
 	}
-	if err := s.UpdateChunkEnrichment(ctx, "krakozhia/vector-design#0", "Context prefix.", v0); err != nil {
-		t.Fatalf("UpdateChunkEnrichment: %v", err)
+	if ok, err := s.UpdateChunkEnrichment(ctx, "krakozhia/vector-design#0", 0, "Context prefix.", v0); err != nil || !ok {
+		t.Fatalf("UpdateChunkEnrichment: ok=%v err=%v", ok, err)
 	}
 	if err := s.UpsertProjectBrief(ctx, "krakozhia", "# Brief\nUses pgvector.", "hash123"); err != nil {
 		t.Fatalf("UpsertProjectBrief: %v", err)
@@ -1023,14 +1023,14 @@ func TestWeightedFTSPgTrgmStateAndLearningSearch(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("SaveDocument body-hit: %v", err)
 	}
-	if err := s.UpdateDocumentEnrichment(ctx, "krakozhia/heading-hit", "Covers xylophone summary metadata.", []string{"search"}); err != nil {
-		t.Fatalf("UpdateDocumentEnrichment: %v", err)
+	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/heading-hit", 0, "Covers xylophone summary metadata.", []string{"search"}); err != nil || !ok {
+		t.Fatalf("UpdateDocumentEnrichment: ok=%v err=%v", ok, err)
 	}
-	if err := s.UpdateChunkEnrichment(ctx, "krakozhia/heading-hit#0", "Storage architecture prefix.", vMatch); err != nil {
-		t.Fatalf("UpdateChunkEnrichment heading-hit: %v", err)
+	if ok, err := s.UpdateChunkEnrichment(ctx, "krakozhia/heading-hit#0", 0, "Storage architecture prefix.", vMatch); err != nil || !ok {
+		t.Fatalf("UpdateChunkEnrichment heading-hit: ok=%v err=%v", ok, err)
 	}
-	if err := s.UpdateChunkEnrichment(ctx, "krakozhia/body-hit#0", "Storage architecture prefix.", vOrth); err != nil {
-		t.Fatalf("UpdateChunkEnrichment body-hit: %v", err)
+	if ok, err := s.UpdateChunkEnrichment(ctx, "krakozhia/body-hit#0", 0, "Storage architecture prefix.", vOrth); err != nil || !ok {
+		t.Fatalf("UpdateChunkEnrichment body-hit: ok=%v err=%v", ok, err)
 	}
 
 	// Note with compound identifier for pg_trgm substring and typo matching.
@@ -1505,5 +1505,210 @@ func TestMigrateNonSuperuserRole(t *testing.T) {
 
 	if err := appStore.Migrate(ctx); err != nil {
 		t.Fatalf("Migrate as non-superuser failed: %v", err)
+	}
+}
+
+func TestNoteEmbedText(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		noteName    string
+		description string
+		summary     string
+		tags        []string
+		content     string
+		want        string
+	}{
+		{
+			name:        "strips yaml frontmatter and prepends structured metadata",
+			noteName:    "GPU Passthrough",
+			description: "RX 9070 XT reset procedure",
+			summary:     "Use vfio-rx9070xt.sh on wodka-3.",
+			tags:        []string{"gpu", "vfio"},
+			content:     "---\nname: GPU Passthrough\ntype: reference\n---\n\nRun vfio-rx9070xt.sh before starting VM.",
+			want:        "GPU Passthrough\nRX 9070 XT reset procedure\nSummary: Use vfio-rx9070xt.sh on wodka-3.\nTags: gpu, vfio\n\nRun vfio-rx9070xt.sh before starting VM.",
+		},
+		{
+			name:        "keeps body without frontmatter and omits empty metadata",
+			noteName:    "Deploy Note",
+			description: "ArgoCD rollout",
+			content:     "Bump deployment manifest in infrastructure repo.",
+			want:        "Deploy Note\nArgoCD rollout\n\nBump deployment manifest in infrastructure repo.",
+		},
+		{
+			name:        "handles crlf frontmatter and deduplicates identical summary",
+			noteName:    "WinVM",
+			description: "SSH Windows test host",
+			summary:     "SSH Windows test host",
+			content:     "---\r\nname: WinVM\r\n---\r\nHost winvm runs Windows 11.",
+			want:        "WinVM\nSSH Windows test host\n\nHost winvm runs Windows 11.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := store.NoteEmbedText(tc.noteName, tc.description, tc.summary, tc.tags, tc.content); got != tc.want {
+				t.Fatalf("NoteEmbedText() =\n%q\nwant:\n%q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEnrichmentPreservesSourceUpdatedAt(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	oldTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	vec := unitVec(1024, 12, 1.0)
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:   "krakozhia",
+		Name:      "aged-doc",
+		DocType:   "spec",
+		Title:     "Aged Doc",
+		Content:   "# Aged Doc\n\nHistorical spec.\n",
+		UpdatedAt: new(oldTime),
+		Chunks: []store.ChunkInput{
+			{Section: chunk.Section{Index: 0, HeadingPath: "Aged Doc", Content: "Historical spec."}},
+		},
+	}); err != nil {
+		t.Fatalf("SaveDocument aged-doc: %v", err)
+	}
+	if err := s.UpsertNote(ctx, store.UpsertNoteInput{
+		ID:          "krakozhia/aged-note",
+		Project:     "krakozhia",
+		NoteType:    "reference",
+		Name:        "Aged Note",
+		Description: "Historical fact",
+		Content:     "Recorded six months ago.",
+		UpdatedAt:   new(oldTime),
+	}); err != nil {
+		t.Fatalf("UpsertNote aged-note: %v", err)
+	}
+
+	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/aged-doc", 0, "Derived summary.", []string{"history"}); err != nil || !ok {
+		t.Fatalf("UpdateDocumentEnrichment: ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.UpdateNoteEnrichment(ctx, "krakozhia/aged-note", "", "Derived note summary.", []string{"history"}); err != nil || !ok {
+		t.Fatalf("UpdateNoteEnrichment: ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.UpdateNoteEmbedding(ctx, "krakozhia/aged-note", "", vec); err != nil || !ok {
+		t.Fatalf("UpdateNoteEmbedding: ok=%v err=%v", ok, err)
+	}
+	// Stale content_hash guard blocks outdated enrichment writes.
+	if ok, err := s.UpdateNoteEnrichment(ctx, "krakozhia/aged-note", "stale-hash", "Wrong summary.", []string{"wrong"}); err != nil || ok {
+		t.Fatalf("stale UpdateNoteEnrichment = ok:%v err:%v, want false, nil", ok, err)
+	}
+
+	doc, err := s.GetDocument(ctx, "krakozhia/aged-doc", 0)
+	if err != nil {
+		t.Fatalf("GetDocument aged-doc: %v", err)
+	}
+	if !doc.UpdatedAt.Equal(oldTime) {
+		t.Fatalf("doc.UpdatedAt = %v after enrichment, want preserved %v", doc.UpdatedAt, oldTime)
+	}
+	n, err := s.GetNote(ctx, "krakozhia/aged-note")
+	if err != nil {
+		t.Fatalf("GetNote aged-note: %v", err)
+	}
+	if !n.UpdatedAt.Equal(oldTime) {
+		t.Fatalf("note.UpdatedAt = %v after enrichment, want preserved %v", n.UpdatedAt, oldTime)
+	}
+}
+
+func TestClaimNextJobPriorityOrder(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	// Enqueue lowest priority first to prove priority overrides FIFO insertion order.
+	enqueueOrder := [][3]string{
+		{"embed_github_item", "github", "rustatian/krakozhia#issue:1"},
+		{"extract_learnings", "chat", "claude:s1"},
+		{"refresh_brief", "project", "krakozhia"},
+		{"distill_project_roadmap", "project", "krakozhia"},
+		{"distill_org_roadmap", "org", "rustatian"},
+		{"distill_chat", "chat", "claude:s2"},
+		{"enrich_note", "note", "krakozhia/n1"},
+		{"enrich_doc", "doc", "krakozhia/d1"},
+	}
+	for _, spec := range enqueueOrder {
+		if err := s.EnqueueJob(ctx, spec[0], spec[1], spec[2]); err != nil {
+			t.Fatalf("EnqueueJob(%s): %v", spec[0], err)
+		}
+	}
+
+	wantOrder := []string{
+		"enrich_note",
+		"enrich_doc",
+		"distill_chat",
+		"distill_org_roadmap",
+		"distill_project_roadmap",
+		"refresh_brief",
+		"embed_github_item",
+		"extract_learnings",
+	}
+	var gotOrder []string
+	for range len(wantOrder) {
+		j, err := s.ClaimNextJob(ctx)
+		if err != nil || j == nil {
+			t.Fatalf("ClaimNextJob() = %+v, err=%v", j, err)
+		}
+		gotOrder = append(gotOrder, j.JobType)
+		if err := s.CompleteJob(ctx, j.ID); err != nil {
+			t.Fatalf("CompleteJob(%d): %v", j.ID, err)
+		}
+	}
+	if !slices.Equal(gotOrder, wantOrder) {
+		t.Fatalf("claim order = %v, want %v", gotOrder, wantOrder)
+	}
+}
+
+func TestDeleteOrgRoadmapRefreshesChildProjectsNotOwner(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	if _, err := s.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "claude",
+		ExternalID:  "org-del-chat",
+		Project:     "child-proj",
+		Title:       "Child session",
+		RawExcerpt:  "User: Track child-proj.\nAssistant: Done.",
+	}); err != nil {
+		t.Fatalf("UpsertChatSession: %v", err)
+	}
+	if err := s.UpsertGitHubRepo(ctx, store.GitHubRepo{
+		FullName: "my-org/child-repo",
+		Owner:    "my-org",
+		Name:     "child-repo",
+		Project:  "child-proj",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepo: %v", err)
+	}
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "my-org",
+		Name:             "org-roadmap",
+		DocType:          "roadmap",
+		Title:            "my-org Roadmap",
+		Content:          "# my-org Roadmap\n\nDirection.\n",
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+		Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Roadmap", Content: "Direction."}}},
+	}); err != nil {
+		t.Fatalf("SaveDocument org-roadmap: %v", err)
+	}
+	if err := s.Exec(ctx, `DELETE FROM enrichment_jobs`); err != nil {
+		t.Fatalf("clear jobs: %v", err)
+	}
+
+	if err := s.DeleteDocument(ctx, "my-org/org-roadmap"); err != nil {
+		t.Fatalf("DeleteDocument org-roadmap: %v", err)
+	}
+	jobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "pending", Limit: 10})
+	if err != nil {
+		t.Fatalf("ListEnrichmentJobs: %v", err)
+	}
+	if len(jobs) != 1 || jobs[0].JobType != "refresh_brief" || jobs[0].TargetID != "child-proj" {
+		t.Fatalf("pending jobs after deleting org-roadmap = %+v, want single refresh_brief for child-proj", jobs)
 	}
 }

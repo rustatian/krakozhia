@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/chunk"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -418,10 +419,26 @@ func (u *UI) handleDocument(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	chunks, err := u.store.ListChunks(ctx, doc.ID)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	var chunks []store.Chunk
+	if doc.Revision == doc.CurrentRevision {
+		chunks, err = u.store.ListChunks(ctx, doc.ID)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	} else {
+		sections := chunk.Split(doc.ContentMD, doc.Title)
+		chunks = make([]store.Chunk, len(sections))
+		for i, sec := range sections {
+			chunks[i] = store.Chunk{
+				ID:           fmt.Sprintf("%s#%d", doc.ID, sec.Index),
+				DocumentID:   doc.ID,
+				SectionIndex: sec.Index,
+				HeadingPath:  sec.HeadingPath,
+				Content:      sec.Content,
+				UpdatedAt:    doc.UpdatedAt,
+			}
+		}
 	}
 	links, err := u.store.ListRecordLinks(ctx, "doc", doc.ID)
 	if err != nil {

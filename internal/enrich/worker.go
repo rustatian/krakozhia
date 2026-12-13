@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -186,7 +187,8 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 		validIDs[p.ID] = true
 	}
 
-	rawMeta, err := w.inf.ChatJSON(ctx, docMetaSystemPrompt, buildDocMetaPrompt(doc, peers), 1024)
+	rev := doc.CurrentRevision
+	rawMeta, err := w.inf.ChatJSON(ctx, docMetaSystemPrompt, buildDocMetaPrompt(&doc, peers), 1024)
 	if err != nil {
 		return err
 	}
@@ -194,32 +196,15 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 	if err != nil {
 		return err
 	}
-	if err := w.store.UpdateDocumentEnrichment(ctx, doc.ID, meta.Summary, meta.Tags); err != nil {
+	updated, err := w.store.UpdateDocumentEnrichment(ctx, doc.ID, rev, meta.Summary, meta.Tags)
+	if err != nil || !updated {
 		return err
 	}
-	for _, link := range meta.PossibleSupersedes {
-		if err := w.store.AddRecordLink(ctx, store.RecordLink{
-			SourceKind: "doc",
-			SourceID:   doc.ID,
-			TargetKind: "doc",
-			TargetID:   link.ID,
-			Relation:   "possible_supersedes",
-			Note:       link.Reason,
-		}); err != nil {
-			return err
-		}
-	}
-	for _, link := range meta.RelatedDocs {
-		if err := w.store.AddRecordLink(ctx, store.RecordLink{
-			SourceKind: "doc",
-			SourceID:   doc.ID,
-			TargetKind: "doc",
-			TargetID:   link.ID,
-			Relation:   "related_to",
-			Note:       link.Reason,
-		}); err != nil {
-			return err
-		}
+
+	autoLinks := buildAutoDocLinks(doc.ID, meta.PossibleSupersedes, meta.RelatedDocs)
+	replaced, err := w.store.ReplaceAutoRecordLinks(ctx, "doc", doc.ID, rev, autoLinks)
+	if err != nil || !replaced {
+		return err
 	}
 
 	chunks, err := w.store.ListChunks(ctx, doc.ID)
@@ -238,7 +223,36 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 		if err != nil {
 			return err
 		}
-		if err := w.store.UpdateChunkEnrichment(ctx, ch.ID, prefix, vec); err != nil {
+		ok, err := w.store.UpdateChunkEnrichment(ctx, ch.ID, rev, prefix, vec)
+		if err != nil || !ok {
+			return err
+		}
+	}
+
+	// Recover base embeddings for any tail sections beyond MaxChunksPerDoc left unembedded by write-time outages.
+	var missingTail []store.Chunk
+	for _, ch := range chunks[limit:] {
+		if !ch.HasEmbedding {
+			missingTail = append(missingTail, ch)
+		}
+	}
+	if len(missingTail) == 0 {
+		return nil
+	}
+	texts := make([]string, len(missingTail))
+	for i, ch := range missingTail {
+		texts[i] = chunk.Section{HeadingPath: ch.HeadingPath, Content: ch.Content}.EmbedText()
+	}
+	vecs, err := w.inf.EmbedDocuments(ctx, texts)
+	if err != nil {
+		return err
+	}
+	if len(vecs) != len(missingTail) {
+		return fmt.Errorf("inference returned %d embeddings for %d tail chunks", len(vecs), len(missingTail))
+	}
+	for i, ch := range missingTail {
+		ok, err := w.store.UpdateChunkEmbedding(ctx, ch.ID, rev, vecs[i])
+		if err != nil || !ok {
 			return err
 		}
 	}
@@ -261,14 +275,17 @@ func (w *Worker) enrichNote(ctx context.Context, noteID string) error {
 	if err != nil {
 		return err
 	}
-	if err := w.store.UpdateNoteEnrichment(ctx, n.ID, meta.Summary, meta.Tags); err != nil {
+	updated, err := w.store.UpdateNoteEnrichment(ctx, n.ID, n.ContentHash, meta.Summary, meta.Tags)
+	if err != nil || !updated {
 		return err
 	}
-	vec, err := w.inf.EmbedDocument(ctx, n.Content)
+	embedText := store.NoteEmbedText(n.Name, n.Description, meta.Summary, meta.Tags, n.Content)
+	vec, err := w.inf.EmbedDocument(ctx, embedText)
 	if err != nil {
 		return err
 	}
-	return w.store.UpdateNoteEmbedding(ctx, n.ID, vec)
+	_, err = w.store.UpdateNoteEmbedding(ctx, n.ID, n.ContentHash, vec)
+	return err
 }
 
 func (w *Worker) distillChat(ctx context.Context, chatID string) error {
@@ -313,22 +330,89 @@ func (w *Worker) distillChat(ctx context.Context, chatID string) error {
 
 	docName := chatDocumentName(cs.SourceAgent, cs.ExternalID)
 	saved, err := w.store.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:       cs.Project,
-		Name:          docName,
-		DocType:       "chat",
-		Title:         title,
-		Summary:       summary,
-		Tags:          distilled.Tags,
-		Content:       content,
-		SourceAgent:   cs.SourceAgent,
-		UpdatedAt:     new(cs.UpdatedAt),
-		SkipEnrichDoc: true,
-		Chunks:        chunkInputs,
+		Project:          cs.Project,
+		Name:             docName,
+		DocType:          "chat",
+		Title:            title,
+		Summary:          summary,
+		Tags:             distilled.Tags,
+		Content:          content,
+		SourceAgent:      cs.SourceAgent,
+		UpdatedAt:        new(cs.UpdatedAt),
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+		Chunks:           chunkInputs,
 	})
 	if err != nil {
 		return err
 	}
+	canonicalProject := cs.Project
+	if proj, _, ok := strings.Cut(saved.ID, "/"); ok && proj != "" {
+		canonicalProject = proj
+	}
+	if err := w.linkDocumentPeers(ctx, &store.Document{
+		ID:              saved.ID,
+		Project:         canonicalProject,
+		DocType:         "chat",
+		Title:           title,
+		CurrentRevision: saved.Revision,
+		ContentMD:       content,
+	}); err != nil {
+		return err
+	}
+	if err := w.store.EnqueueJob(ctx, "refresh_brief", "project", canonicalProject); err != nil {
+		return err
+	}
 	return w.store.MarkChatDistilled(ctx, cs.ID, saved.ID, cs.TranscriptHash)
+}
+
+func (w *Worker) linkDocumentPeers(ctx context.Context, doc *store.Document) error {
+	peers, err := w.store.FindSimilarProjectDocuments(ctx, doc.ID, doc.Project, 12)
+	if err != nil || len(peers) == 0 {
+		return err
+	}
+	validIDs := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		validIDs[p.ID] = true
+	}
+	rawLinks, err := w.inf.ChatJSON(ctx, docLinksSystemPrompt, buildDocMetaPrompt(doc, peers), 512)
+	if err != nil {
+		return err
+	}
+	supersedes, related, err := ParseDocLinks(rawLinks, validIDs, doc.ID)
+	if err != nil {
+		return err
+	}
+	autoLinks := buildAutoDocLinks(doc.ID, supersedes, related)
+	_, err = w.store.ReplaceAutoRecordLinks(ctx, "doc", doc.ID, doc.CurrentRevision, autoLinks)
+	return err
+}
+
+func buildAutoDocLinks(docID string, supersedes, related []SupersedeHint) []store.RecordLink {
+	out := make([]store.RecordLink, 0, len(supersedes)+len(related))
+	for _, link := range supersedes {
+		out = append(out, store.RecordLink{
+			SourceKind: "doc",
+			SourceID:   docID,
+			TargetKind: "doc",
+			TargetID:   link.ID,
+			Relation:   "possible_supersedes",
+			Source:     "auto",
+			Note:       link.Reason,
+		})
+	}
+	for _, link := range related {
+		out = append(out, store.RecordLink{
+			SourceKind: "doc",
+			SourceID:   docID,
+			TargetKind: "doc",
+			TargetID:   link.ID,
+			Relation:   "related_to",
+			Source:     "auto",
+			Note:       link.Reason,
+		})
+	}
+	return out
 }
 
 func (w *Worker) embedGitHubItem(ctx context.Context, itemID string) error {
@@ -560,7 +644,7 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 	if resolved != "" {
 		project = resolved
 	}
-	docs, err := w.store.ListDocuments(ctx, project, "", 25)
+	foundationalDocs, activityDocs, err := w.store.ListBriefDocuments(ctx, project, 12, 12)
 	if err != nil {
 		return err
 	}
@@ -590,12 +674,15 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 	if err != nil {
 		return err
 	}
-	if len(docs) == 0 && len(notes) == 0 && len(benches) == 0 && projectRoadmap == nil && len(orgRoadmaps) == 0 {
-		return nil
+	if len(foundationalDocs) == 0 && len(activityDocs) == 0 && len(notes) == 0 && len(benches) == 0 && projectRoadmap == nil && len(orgRoadmaps) == 0 {
+		return w.store.DeleteProjectBrief(ctx, project)
 	}
 
-	docIDs := make([]string, 0, len(docs))
-	for _, d := range docs {
+	docIDs := make([]string, 0, len(foundationalDocs)+len(activityDocs))
+	for _, d := range foundationalDocs {
+		docIDs = append(docIDs, d.ID)
+	}
+	for _, d := range activityDocs {
 		docIDs = append(docIDs, d.ID)
 	}
 	superseded, err := w.store.ListSupersededDocs(ctx, docIDs)
@@ -603,7 +690,7 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 		return err
 	}
 
-	sourceHash := hashBriefInputs(docs, notes, benches, projectRoadmap, orgRoadmaps)
+	sourceHash := hashBriefInputs(foundationalDocs, activityDocs, superseded, notes, benches, repos, projectRoadmap, orgRoadmaps)
 	existing, err := w.store.GetProjectBrief(ctx, project)
 	if err == nil && existing.SourceHash == sourceHash {
 		return nil
@@ -612,7 +699,7 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 		return err
 	}
 
-	briefMD, err := w.inf.Chat(ctx, briefSystemPrompt, buildBriefPrompt(project, time.Now().UTC(), docs, superseded, notes, benches, repos, projectRoadmap, orgRoadmaps), 1280)
+	briefMD, err := w.inf.Chat(ctx, briefSystemPrompt, buildBriefPrompt(project, time.Now().UTC(), foundationalDocs, activityDocs, superseded, notes, benches, repos, projectRoadmap, orgRoadmaps), 1280)
 	if err != nil {
 		return err
 	}
@@ -643,9 +730,28 @@ func ParseDocMeta(raw string, validTargetIDs map[string]bool, selfID string) (Do
 		return DocMeta{}, errors.New("doc summary is empty")
 	}
 
+	meta.PossibleSupersedes, meta.RelatedDocs = filterDocLinkHints(wire.PossibleSupersedes, wire.RelatedDocs, validTargetIDs, selfID)
+	return meta, nil
+}
+
+// ParseDocLinks parses and validates JSON peer-linking output for distilled documents.
+func ParseDocLinks(raw string, validTargetIDs map[string]bool, selfID string) (supersedes, related []SupersedeHint, err error) {
+	cleaned := extractJSONObject(raw)
+	var wire struct {
+		PossibleSupersedes []SupersedeHint `json:"possible_supersedes"`
+		RelatedDocs        []SupersedeHint `json:"related_docs"`
+	}
+	if err := json.Unmarshal([]byte(cleaned), &wire); err != nil {
+		return nil, nil, fmt.Errorf("parse doc links: %w", err)
+	}
+	supersedes, related = filterDocLinkHints(wire.PossibleSupersedes, wire.RelatedDocs, validTargetIDs, selfID)
+	return supersedes, related, nil
+}
+
+func filterDocLinkHints(rawSupersedes, rawRelated []SupersedeHint, validTargetIDs map[string]bool, selfID string) ([]SupersedeHint, []SupersedeHint) {
 	seen := map[string]bool{selfID: true}
 	var supersedes []SupersedeHint
-	for _, s := range wire.PossibleSupersedes {
+	for _, s := range rawSupersedes {
 		id := strings.TrimSpace(s.ID)
 		if id == "" || seen[id] || !validTargetIDs[id] {
 			continue
@@ -653,10 +759,8 @@ func ParseDocMeta(raw string, validTargetIDs map[string]bool, selfID string) (Do
 		seen[id] = true
 		supersedes = append(supersedes, SupersedeHint{ID: id, Reason: strings.TrimSpace(s.Reason)})
 	}
-	meta.PossibleSupersedes = supersedes
-
 	var related []SupersedeHint
-	for _, r := range wire.RelatedDocs {
+	for _, r := range rawRelated {
 		id := strings.TrimSpace(r.ID)
 		if id == "" || seen[id] || !validTargetIDs[id] {
 			continue
@@ -667,8 +771,7 @@ func ParseDocMeta(raw string, validTargetIDs map[string]bool, selfID string) (Do
 			break
 		}
 	}
-	meta.RelatedDocs = related
-	return meta, nil
+	return supersedes, related
 }
 
 // ParseNoteMeta parses and validates JSON note enrichment output.
@@ -902,21 +1005,33 @@ func normalizeTags(tags []string) []string {
 }
 
 func hashBriefInputs(
-	docs []store.Document,
+	foundationalDocs []store.Document,
+	activityDocs []store.Document,
+	superseded map[string]string,
 	notes []store.Note,
 	benches []store.Benchmark,
+	repos []store.GitHubRepo,
 	projectRoadmap *store.Document,
 	orgRoadmaps []store.Document,
 ) string {
 	h := sha256.New()
+	for _, r := range repos {
+		_, _ = fmt.Fprintf(h, "r:%s:%s\n", r.FullName, strings.TrimSpace(r.Description))
+	}
 	if projectRoadmap != nil {
 		_, _ = fmt.Fprintf(h, "prm:%s:%d:%s\n", projectRoadmap.ID, projectRoadmap.CurrentRevision, projectRoadmap.Summary)
 	}
 	for _, orm := range orgRoadmaps {
 		_, _ = fmt.Fprintf(h, "orm:%s:%d:%s\n", orm.ID, orm.CurrentRevision, orm.Summary)
 	}
-	for _, d := range docs {
-		_, _ = fmt.Fprintf(h, "d:%s:%d:%s\n", d.ID, d.CurrentRevision, d.Summary)
+	for _, d := range foundationalDocs {
+		_, _ = fmt.Fprintf(h, "fd:%s:%d:%s\n", d.ID, d.CurrentRevision, d.Summary)
+	}
+	for _, d := range activityDocs {
+		_, _ = fmt.Fprintf(h, "ad:%s:%d:%s\n", d.ID, d.CurrentRevision, d.Summary)
+	}
+	for _, docID := range slices.Sorted(maps.Keys(superseded)) {
+		_, _ = fmt.Fprintf(h, "sup:%s:%s\n", docID, superseded[docID])
 	}
 	for _, n := range notes {
 		_, _ = fmt.Fprintf(h, "n:%s:%s:%s\n", n.ID, n.ContentHash, n.Summary)

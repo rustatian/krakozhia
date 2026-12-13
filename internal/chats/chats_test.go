@@ -191,8 +191,98 @@ func TestFormatTurnsRedactsAndTrims(t *testing.T) {
 	if len([]rune(truncated)) > 140 {
 		t.Fatalf("truncated rune length = %d, want <= 140", len([]rune(truncated)))
 	}
+	if !strings.Contains(truncated, "User: ") {
+		t.Fatalf("truncated excerpt dropped the User turn: %q", truncated)
+	}
 	if strings.Contains(truncated, "ghp_") || strings.Contains(truncated, "ABCDEFG") || len(secrets.Scan(truncated)) != 0 {
 		t.Fatalf("secret leaked across truncation boundary: %q", truncated)
+	}
+}
+
+func TestFormatTurnsTurnAwareBudgetPreservesMiddleUserTurns(t *testing.T) {
+	t.Parallel()
+
+	longReply := strings.Repeat("verbose assistant explanation line with tool output summary. ", 65) // ~3965 runes (>21k total across 5 replies)
+	turns := []chats.Turn{
+		{Role: "user", Text: "Opening request: configure PostgreSQL 18 on wodka."},
+		{Role: "assistant", Text: "Opening reply: " + longReply},
+		{Role: "user", Text: "Middle rule one: always use switch case over if-else in Go."},
+		{Role: "assistant", Text: "Middle reply 1: " + longReply},
+		{Role: "user", Text: "Middle rule two: never hard-wrap prose in documentation."},
+		{Role: "assistant", Text: "Middle reply 2: " + longReply},
+		{Role: "user", Text: "Middle rule three: keep disposable files in /tmp."},
+		{Role: "assistant", Text: "Middle reply 3: " + longReply},
+		{Role: "user", Text: "Middle rule four: verify every doc claim in isolation."},
+		{Role: "assistant", Text: "Middle reply 4: " + longReply},
+		{Role: "user", Text: "Final request: push the branch and summarize."},
+		{Role: "assistant", Text: "Final reply: pushed branch and verified all tests cleanly."},
+	}
+
+	out, ok := chats.FormatTurns(turns, 20000)
+	if !ok {
+		t.Fatalf("FormatTurns returned ok=false")
+	}
+	if n := len([]rune(out)); n > 20000 {
+		t.Fatalf("excerpt rune length = %d, want <= 20000", n)
+	}
+	for _, wantUser := range []string{
+		"Opening request: configure PostgreSQL 18 on wodka.",
+		"Middle rule one: always use switch case over if-else in Go.",
+		"Middle rule two: never hard-wrap prose in documentation.",
+		"Middle rule three: keep disposable files in /tmp.",
+		"Middle rule four: verify every doc claim in isolation.",
+		"Final request: push the branch and summarize.",
+		"Final reply: pushed branch and verified all tests cleanly.",
+	} {
+		if !strings.Contains(out, wantUser) {
+			t.Fatalf("turn-aware excerpt dropped %q (len=%d)", wantUser, len([]rune(out)))
+		}
+	}
+	// Every block must start cleanly with a role prefix or omission marker (never an orphaned mid-turn slice).
+	for block := range strings.SplitSeq(out, "\n\n") {
+		if !strings.HasPrefix(block, "User: ") && !strings.HasPrefix(block, "Assistant: ") && block != "[... middle turns omitted ...]" {
+			t.Fatalf("orphaned prefix-less block after truncation: %q", block[:min(len(block), 80)])
+		}
+	}
+
+	// Extreme user-heavy session exceeding budget drops middle turns on clean turn boundaries.
+	var manyUsers []chats.Turn
+	for i := range 30 {
+		manyUsers = append(manyUsers,
+			chats.Turn{Role: "user", Text: strings.Repeat("user decision paragraph ", 20) + "turn-" + string(rune('a'+(i%26)))},
+			chats.Turn{Role: "assistant", Text: strings.Repeat("assistant acknowledgement ", 15)},
+		)
+	}
+	tight, ok := chats.FormatTurns(manyUsers, 3000)
+	if !ok {
+		t.Fatalf("FormatTurns tight returned ok=false")
+	}
+	if n := len([]rune(tight)); n > 3000 {
+		t.Fatalf("tight excerpt rune length = %d, want <= 3000", n)
+	}
+	if !strings.Contains(tight, "[... middle turns omitted ...]") {
+		t.Fatalf("expected omission marker in tight excerpt")
+	}
+	for block := range strings.SplitSeq(tight, "\n\n") {
+		if !strings.HasPrefix(block, "User: ") && !strings.HasPrefix(block, "Assistant: ") && block != "[... middle turns omitted ...]" {
+			t.Fatalf("orphaned block in tight excerpt: %q", block[:min(len(block), 80)])
+		}
+	}
+
+	// Opening user turn exceeding headBudget with a short trailing assistant turn must still retain a User turn.
+	hugeOpening := []chats.Turn{
+		{Role: "user", Text: "Opening requirement: " + strings.Repeat("detailed specification sentence. ", 120)},
+		{Role: "assistant", Text: "Short closing confirmation."},
+	}
+	bounded, ok := chats.FormatTurns(hugeOpening, 1200)
+	if !ok {
+		t.Fatalf("FormatTurns bounded returned ok=false")
+	}
+	if n := len([]rune(bounded)); n > 1200 {
+		t.Fatalf("bounded rune length = %d, want <= 1200", n)
+	}
+	if !strings.Contains(bounded, "User: Opening requirement:") {
+		t.Fatalf("bounded excerpt dropped opening User turn: %q", bounded)
 	}
 }
 

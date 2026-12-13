@@ -409,7 +409,21 @@ func (*fakeStore) ListDocuments(_ context.Context, project, docType string, _ in
 	return out, nil
 }
 
-func (*fakeStore) GetDocument(_ context.Context, id string, _ int) (store.Document, error) {
+func (*fakeStore) GetDocument(_ context.Context, id string, rev int) (store.Document, error) {
+	if id == "alpha/hist" && rev == 1 {
+		return store.Document{
+			ID:              "alpha/hist",
+			Project:         "alpha",
+			Name:            "hist",
+			DocType:         "spec",
+			Title:           "Historical Spec",
+			Summary:         "Historical summary",
+			CurrentRevision: 2,
+			Revision:        1,
+			ContentMD:       "# Historical Spec\n\n## Rev One Only\nOriginal revision one section.\n",
+			UpdatedAt:       time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC),
+		}, nil
+	}
 	if id != "alpha/spec" {
 		return store.Document{}, store.ErrNotFound
 	}
@@ -1354,6 +1368,20 @@ func TestWebUIRoutesAndMethodEnforcement(t *testing.T) {
 			method:     http.MethodGet,
 			target:     "/learnings/languages",
 			wantStatus: http.StatusMethodNotAllowed,
+		},
+		{
+			name:       "historical document revision renders split sections not latest chunks",
+			method:     http.MethodGet,
+			target:     "/document?id=alpha/hist&revision=1",
+			wantStatus: http.StatusOK,
+			wantContains: []string{
+				"Rev One Only",
+				"Original revision one section.",
+			},
+			wantNotContain: []string{
+				"Context prefix",
+				"Chunk body",
+			},
 		},
 	}
 

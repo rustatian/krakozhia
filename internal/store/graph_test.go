@@ -59,6 +59,23 @@ func TestValidateRecordLink(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "valid auto source accepted",
+			link: store.RecordLink{
+				SourceKind: "doc", SourceID: "krakozhia/v2",
+				TargetKind: "doc", TargetID: "krakozhia/v1",
+				Relation: "related_to", Source: "auto",
+			},
+		},
+		{
+			name: "invalid source rejected",
+			link: store.RecordLink{
+				SourceKind: "doc", SourceID: "krakozhia/v2",
+				TargetKind: "doc", TargetID: "krakozhia/v1",
+				Relation: "related_to", Source: "bot",
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range cases {
@@ -537,5 +554,25 @@ func TestGraphSupersessionPrecedenceInjectionMaxSimAndLearnings(t *testing.T) {
 		if h.DocumentID == "krakozhia/cyc-inj-b" && (h.SupersededBy != "krakozhia/cyc-inj-a" || h.GraphBoosted) {
 			t.Fatalf("injected cycle partner cyc-inj-b was treated as active/boosted: %+v", h)
 		}
+	}
+
+	// 7. AddRecordLink with source="auto" preserves existing manual link source and note.
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "doc", SourceID: "krakozhia/confirmed-v2",
+		TargetKind: "doc", TargetID: "krakozhia/topic-b-peer",
+		Relation: "related_to", Source: "manual", Note: "human curated note",
+	}); err != nil {
+		t.Fatalf("AddRecordLink manual: %v", err)
+	}
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "doc", SourceID: "krakozhia/confirmed-v2",
+		TargetKind: "doc", TargetID: "krakozhia/topic-b-peer",
+		Relation: "related_to", Source: "auto", Note: "overwriting auto note",
+	}); err != nil {
+		t.Fatalf("AddRecordLink auto conflict: %v", err)
+	}
+	curatedLinks, err := s.ListRecordLinks(ctx, "doc", "krakozhia/topic-b-peer")
+	if err != nil || len(curatedLinks) != 1 || curatedLinks[0].Source != "manual" || curatedLinks[0].Note != "human curated note" {
+		t.Fatalf("manual link overwritten by auto conflict: %+v, err=%v", curatedLinks, err)
 	}
 }

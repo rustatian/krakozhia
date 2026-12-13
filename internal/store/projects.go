@@ -535,6 +535,19 @@ func repointDocRefsTx(ctx context.Context, tx pgx.Tx, oldID, newID, targetProjec
 		return 0, err
 	}
 
+	// Preserve manual provenance and notes on colliding links before deleting oldID duplicates.
+	if _, err := tx.Exec(ctx, `
+		UPDATE record_links e
+		SET source = 'manual',
+		    note = CASE WHEN rl.note <> '' THEN rl.note ELSE e.note END
+		FROM record_links rl
+		WHERE rl.source_kind = 'doc' AND rl.source_id = $1 AND rl.source = 'manual'
+		  AND e.source_kind = 'doc' AND e.source_id = $2 AND e.source <> 'manual'
+		  AND e.target_kind = rl.target_kind
+		  AND e.target_id = rl.target_id
+		  AND e.relation = rl.relation`, oldID, newID); err != nil {
+		return 0, err
+	}
 	if _, err := tx.Exec(ctx, `
 		DELETE FROM record_links rl
 		WHERE rl.source_kind = 'doc' AND rl.source_id = $1
@@ -554,6 +567,18 @@ func repointDocRefsTx(ctx context.Context, tx pgx.Tx, oldID, newID, targetProjec
 		return 0, err
 	}
 
+	if _, err := tx.Exec(ctx, `
+		UPDATE record_links e
+		SET source = 'manual',
+		    note = CASE WHEN rl.note <> '' THEN rl.note ELSE e.note END
+		FROM record_links rl
+		WHERE rl.target_kind = 'doc' AND rl.target_id = $1 AND rl.source = 'manual'
+		  AND e.target_kind = 'doc' AND e.target_id = $2 AND e.source <> 'manual'
+		  AND e.source_kind = rl.source_kind
+		  AND e.source_id = rl.source_id
+		  AND e.relation = rl.relation`, oldID, newID); err != nil {
+		return 0, err
+	}
 	if _, err := tx.Exec(ctx, `
 		DELETE FROM record_links rl
 		WHERE rl.target_kind = 'doc' AND rl.target_id = $1

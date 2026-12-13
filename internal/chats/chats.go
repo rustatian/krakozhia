@@ -19,9 +19,11 @@ import (
 )
 
 const (
-	defaultMaxExcerptRunes = 20000
-	maxTurnRunes           = 4000
-	minSessionRunes        = 80
+	defaultMaxExcerptRunes      = 20000
+	maxTurnRunes                = 4000
+	minSessionRunes             = 80
+	compactMiddleAssistantRunes = 400
+	omissionMarkerText          = "[... middle turns omitted ...]"
 )
 
 // Turn represents one visible user or assistant message in a conversation.
@@ -393,6 +395,8 @@ func cleanTurnText(raw string) string {
 }
 
 // FormatTurns builds a redacted, length-bounded conversation excerpt and reports whether it is substantial.
+// When a conversation exceeds maxRunes, it compacts middle assistant turns first and trims on turn boundaries
+// so user instructions and role prefixes stay intact.
 func FormatTurns(turns []Turn, maxRunes int) (string, bool) {
 	if maxRunes <= 0 {
 		maxRunes = defaultMaxExcerptRunes
@@ -419,30 +423,225 @@ func FormatTurns(turns []Turn, maxRunes int) (string, bool) {
 		return "", false
 	}
 
+	if rendered := renderFormattedTurns(cleaned); utf8.RuneCountInString(rendered) <= maxRunes {
+		return rendered, true
+	}
+
+	// Stage 1: preserve all User turns plus opening and closing Assistant turns; compact middle Assistant turns.
+	budgeted := compactAssistantTurns(cleaned, compactMiddleAssistantRunes, true)
+	if rendered := renderFormattedTurns(budgeted); utf8.RuneCountInString(rendered) <= maxRunes {
+		return rendered, true
+	}
+
+	// Stage 2: compact all Assistant turns from the original cleaned list while keeping all User turns intact.
+	for _, asstCap := range []int{240, 120} {
+		budgeted = compactAssistantTurns(cleaned, asstCap, false)
+		if rendered := renderFormattedTurns(budgeted); utf8.RuneCountInString(rendered) <= maxRunes {
+			return rendered, true
+		}
+	}
+
+	// Stage 3: drop middle Assistant turns (keeping User turns and final Assistant turn) on turn boundaries.
+	if userOnly := dropMiddleAssistantTurns(budgeted); len(userOnly) > 0 {
+		if rendered := renderFormattedTurns(userOnly); utf8.RuneCountInString(rendered) <= maxRunes {
+			return rendered, true
+		}
+		budgeted = userOnly
+	}
+
+	// Stage 4: keep head and tail turns on clean turn boundaries around the omission marker.
+	return strings.TrimSpace(fitTurnsHeadTail(budgeted, maxRunes)), true
+}
+
+func renderFormattedTurns(turns []Turn) string {
 	var b strings.Builder
-	for i, t := range cleaned {
+	for i, t := range turns {
 		if i > 0 {
 			b.WriteString("\n\n")
+		}
+		if t.Role == "" {
+			b.WriteString(t.Text)
+			continue
 		}
 		b.WriteString(t.Role)
 		b.WriteString(": ")
 		b.WriteString(t.Text)
 	}
-	const omissionMarker = "\n\n[... middle turns omitted ...]\n\n"
-	excerpt := b.String()
-	rs := []rune(excerpt)
-	if len(rs) > maxRunes {
-		markerLen := utf8.RuneCountInString(omissionMarker)
-		if maxRunes <= markerLen {
-			excerpt = string(rs[:maxRunes])
-		} else {
-			budget := maxRunes - markerLen
-			headLim := budget * 2 / 5
-			tailLim := budget - headLim
-			excerpt = string(rs[:headLim]) + omissionMarker + string(rs[len(rs)-tailLim:])
+	return strings.TrimSpace(b.String())
+}
+
+func turnRuneLen(t Turn) int {
+	n := utf8.RuneCountInString(t.Text)
+	if t.Role != "" {
+		n += len(t.Role) + 2 // "<Role>: "
+	}
+	return n
+}
+
+func compactAssistantTurns(turns []Turn, maxAsstRunes int, protectEdges bool) []Turn {
+	protected := map[int]bool{}
+	if protectEdges {
+		var asstIdxs []int
+		for i, t := range turns {
+			if t.Role == "Assistant" {
+				asstIdxs = append(asstIdxs, i)
+			}
+		}
+		if len(asstIdxs) > 0 {
+			protected[asstIdxs[0]] = true
+		}
+		for i := max(0, len(asstIdxs)-2); i < len(asstIdxs); i++ {
+			protected[asstIdxs[i]] = true
 		}
 	}
-	return strings.TrimSpace(excerpt), true
+
+	out := make([]Turn, len(turns))
+	for i, t := range turns {
+		if t.Role == "Assistant" && !protected[i] {
+			t.Text = compactMiddleText(t.Text, maxAsstRunes)
+		}
+		out[i] = t
+	}
+	return out
+}
+
+func compactMiddleText(s string, maxRunes int) string {
+	rs := []rune(s)
+	if len(rs) <= maxRunes {
+		return s
+	}
+	const sep = " ... "
+	if maxRunes <= len(sep)+2 {
+		return string(rs[:maxRunes])
+	}
+	keep := (maxRunes - len(sep)) / 2
+	return strings.TrimSpace(string(rs[:keep])) + sep + strings.TrimSpace(string(rs[len(rs)-keep:]))
+}
+
+func dropMiddleAssistantTurns(turns []Turn) []Turn {
+	lastAsst := -1
+	for i := len(turns) - 1; i >= 0; i-- {
+		if turns[i].Role == "Assistant" {
+			lastAsst = i
+			break
+		}
+	}
+	var out []Turn
+	omitted := false
+	for i, t := range turns {
+		if t.Role == "User" || i == lastAsst {
+			if omitted {
+				out = append(out, Turn{Text: omissionMarkerText})
+				omitted = false
+			}
+			out = append(out, t)
+			continue
+		}
+		omitted = true
+	}
+	return out
+}
+
+func fitTurnsHeadTail(turns []Turn, maxRunes int) string {
+	// Drop any synthetic omission markers before choosing a fresh head/tail split.
+	real := make([]Turn, 0, len(turns))
+	firstUserIdx := -1
+	for _, t := range turns {
+		if t.Role == "" {
+			continue
+		}
+		if t.Role == "User" && firstUserIdx < 0 {
+			firstUserIdx = len(real)
+		}
+		real = append(real, t)
+	}
+	if len(real) == 0 {
+		return ""
+	}
+	fallbackTurn := real[0]
+	if firstUserIdx >= 0 {
+		fallbackTurn = real[firstUserIdx]
+	}
+
+	markerRunes := utf8.RuneCountInString(omissionMarkerText)
+	if maxRunes <= markerRunes+16 || len(real) == 1 {
+		return truncateTurnPreservingRole(fallbackTurn, maxRunes)
+	}
+
+	budget := maxRunes - markerRunes - 4 // "\n\n" before and after omission marker
+	headBudget := budget * 2 / 5
+	tailBudget := budget - headBudget
+
+	var head []Turn
+	headUsed := 0
+	for _, t := range real {
+		cost := turnRuneLen(t)
+		sep := 0
+		if len(head) > 0 {
+			sep = 2
+		}
+		if headUsed+sep+cost > headBudget {
+			break
+		}
+		head = append(head, t)
+		headUsed += sep + cost
+	}
+
+	tailMinIdx := len(head)
+	// Always keep at least one User turn so an oversized opening user prompt never leaves an assistant-only excerpt.
+	hasHeadUser := slices.ContainsFunc(head, func(t Turn) bool { return t.Role == "User" })
+	if len(head) == 0 && firstUserIdx >= 0 {
+		if bodyBudget := headBudget - (len("User: ")); bodyBudget >= 8 {
+			head = append(head, Turn{Role: "User", Text: truncateRunes(real[firstUserIdx].Text, bodyBudget)})
+			headUsed = turnRuneLen(head[0])
+			tailMinIdx = firstUserIdx + 1
+			hasHeadUser = true
+		}
+	}
+
+	// Give unused head budget to tail so recent turns stay complete.
+	tailBudget += headBudget - headUsed
+	var tailRev []Turn
+	tailUsed := 0
+	for i := len(real) - 1; i >= tailMinIdx; i-- {
+		cost := turnRuneLen(real[i])
+		sep := 0
+		if len(tailRev) > 0 {
+			sep = 2
+		}
+		if tailUsed+sep+cost > tailBudget {
+			break
+		}
+		tailRev = append(tailRev, real[i])
+		tailUsed += sep + cost
+	}
+	slices.Reverse(tailRev)
+
+	hasAnyUser := hasHeadUser || slices.ContainsFunc(tailRev, func(t Turn) bool { return t.Role == "User" })
+	if !hasAnyUser {
+		return truncateTurnPreservingRole(fallbackTurn, maxRunes)
+	}
+
+	var assembled []Turn
+	assembled = append(assembled, head...)
+	if len(head)+len(tailRev) < len(real) {
+		assembled = append(assembled, Turn{Text: omissionMarkerText})
+	}
+	assembled = append(assembled, tailRev...)
+	rendered := renderFormattedTurns(assembled)
+	if utf8.RuneCountInString(rendered) <= maxRunes {
+		return rendered
+	}
+	return truncateTurnPreservingRole(fallbackTurn, maxRunes)
+}
+
+func truncateTurnPreservingRole(t Turn, maxRunes int) string {
+	prefix := t.Role + ": "
+	prefixRunes := utf8.RuneCountInString(prefix)
+	if maxRunes <= prefixRunes {
+		return truncateRunes(prefix+t.Text, maxRunes)
+	}
+	return prefix + truncateRunes(t.Text, maxRunes-prefixRunes)
 }
 
 func hashExcerpt(s string) string {
