@@ -13,6 +13,8 @@ import {
   GraduationCap,
   Map as MapIcon,
   MessageSquarePlus,
+  PanelRightClose,
+  PanelRightOpen,
   X,
 } from "lucide-react";
 import {
@@ -35,6 +37,7 @@ import {
   shouldFoldCommentSectionByDefault,
 } from "../lib/reviewUtils";
 import { isReviewTutorialEligible } from "../lib/tutorialUtils";
+import { useWalkthroughRailLayout } from "../lib/useWalkthroughRailLayout";
 import {
   buildWalkthroughModel,
   computeOrthogonalConnector,
@@ -141,6 +144,7 @@ export function ReviewWorkspace({
   const [fileQuery, setFileQuery] = useState("");
   const [activeFilePath, setActiveFilePath] = useState<string>("");
   const [activeItemId, setActiveItemId] = useState<string | null>(null);
+  const [activeItemScrollSeq, setActiveItemScrollSeq] = useState(0);
   const [peekActiveDiff, setPeekActiveDiff] = useState(false);
 
   const [activeDraft, setActiveDraft] = useState<DraftSelection | null>(null);
@@ -165,6 +169,25 @@ export function ReviewWorkspace({
   const detailReqSeqRef = useRef(0);
   const detailRef = useRef<ReviewDetailResponse | null>(null);
   detailRef.current = detail;
+
+  const {
+    railWidth,
+    railCollapsed,
+    resizingRail,
+    setRailCollapsed,
+    toggleRailCollapsed,
+    resizerProps,
+    scrollCardIntoView,
+  } = useWalkthroughRailLayout({
+    stageRef,
+    railRef: railScrollRef,
+    persistCollapsed: true,
+  });
+
+  const selectWalkthroughItem = useCallback((id: string) => {
+    setActiveItemId(id);
+    setActiveItemScrollSeq((n) => n + 1);
+  }, []);
 
   const setCodeMode = useCallback((mode: CodeCanvasMode) => {
     setPreferredCodeMode(mode);
@@ -235,6 +258,7 @@ export function ReviewWorkspace({
     setPendingNewRevision(null);
     setActiveFilePath("");
     setActiveItemId(null);
+    setActiveItemScrollSeq(0);
     setPeekActiveDiff(false);
     void loadDetail(0);
   }, [reviewID, loadDetail]);
@@ -481,6 +505,7 @@ export function ReviewWorkspace({
     const editorEl = editorPaneRef.current;
     const cardEl = activeCardElRef.current;
     if (
+      railCollapsed ||
       !stageEl ||
       !editorEl ||
       !cardEl ||
@@ -509,30 +534,62 @@ export function ReviewWorkspace({
       },
     );
     setConnector(next);
-  }, [anchorMetrics, effectiveCodeMode]);
+  }, [anchorMetrics, effectiveCodeMode, railCollapsed]);
+
+  useLayoutEffect(() => {
+    if (railCollapsed) {
+      return;
+    }
+    if (railScrollRef.current) {
+      railScrollRef.current.scrollTop = 0;
+    }
+    if (activeCardElRef.current) {
+      scrollCardIntoView(activeCardElRef.current, true);
+    }
+  }, [activeFilePath, railCollapsed, scrollCardIntoView]);
+
+  useLayoutEffect(() => {
+    if (railCollapsed || !activeItemId || activeItemScrollSeq === 0) {
+      return;
+    }
+    scrollCardIntoView(activeCardElRef.current);
+  }, [activeItemId, activeItemScrollSeq, railCollapsed, scrollCardIntoView]);
 
   useLayoutEffect(() => {
     recomputeConnector();
-  }, [recomputeConnector, activeItemId, peekActiveDiff, activeFilePath, overviewOpen]);
+  }, [
+    recomputeConnector,
+    activeItemId,
+    peekActiveDiff,
+    activeFilePath,
+    overviewOpen,
+    railWidth,
+    railCollapsed,
+  ]);
 
   useEffect(() => {
     const rail = railScrollRef.current;
     const onUpdate = () => recomputeConnector();
     rail?.addEventListener("scroll", onUpdate, { passive: true });
     window.addEventListener("resize", onUpdate);
-    const ro =
-      typeof ResizeObserver !== "undefined" && stageRef.current
-        ? new ResizeObserver(onUpdate)
-        : null;
-    if (ro && stageRef.current) {
-      ro.observe(stageRef.current);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onUpdate) : null;
+    if (ro) {
+      if (stageRef.current) {
+        ro.observe(stageRef.current);
+      }
+      if (editorPaneRef.current) {
+        ro.observe(editorPaneRef.current);
+      }
+      if (rail) {
+        ro.observe(rail);
+      }
     }
     return () => {
       rail?.removeEventListener("scroll", onUpdate);
       window.removeEventListener("resize", onUpdate);
       ro?.disconnect();
     };
-  }, [recomputeConnector]);
+  }, [recomputeConnector, activeFilePath, railCollapsed]);
 
   const stepActiveItem = useCallback(
     (delta: number) => {
@@ -543,9 +600,9 @@ export function ReviewWorkspace({
       const curIdx = list.findIndex((it) => it.id === activeItemId);
       const nextIdx =
         curIdx < 0 ? 0 : (curIdx + delta + list.length) % list.length;
-      setActiveItemId(list[nextIdx].id);
+      selectWalkthroughItem(list[nextIdx].id);
     },
-    [activeWalkthrough.items, activeItemId],
+    [activeWalkthrough.items, activeItemId, selectWalkthroughItem],
   );
 
   useEffect(() => {
@@ -567,7 +624,10 @@ export function ReviewWorkspace({
       if (e.key === "/") {
         e.preventDefault();
         fileSearchRef.current?.focus();
-      } else if (e.key === "n" || e.key === "]") {
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === "]") {
+        e.preventDefault();
+        toggleRailCollapsed();
+      } else if (e.key === "n") {
         e.preventDefault();
         stepActiveItem(1);
       } else if (e.key === "p") {
@@ -581,7 +641,7 @@ export function ReviewWorkspace({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [stepActiveItem]);
+  }, [stepActiveItem, toggleRailCollapsed]);
 
   const filteredChanged = useMemo(() => {
     const q = fileQuery.trim().toLowerCase();
@@ -1609,6 +1669,20 @@ export function ReviewWorkspace({
                   <span>Viewed</span>
                 </button>
               ) : null}
+
+              {!activeFile.isUnchangedInCompare && !activeFile.omittedReason ? (
+                <button
+                  type="button"
+                  className={!railCollapsed ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
+                  onClick={toggleRailCollapsed}
+                  aria-expanded={!railCollapsed}
+                  aria-label={railCollapsed ? "Show walkthrough panel" : "Hide walkthrough panel"}
+                  title={railCollapsed ? "Show walkthrough panel (])" : "Hide walkthrough panel (])"}
+                >
+                  {railCollapsed ? <PanelRightOpen size={13} /> : <PanelRightClose size={13} />}
+                  <span>Walkthrough ({activeWalkthrough.items.length})</span>
+                </button>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -1649,7 +1723,16 @@ export function ReviewWorkspace({
             File content omitted ({activeFile.omittedReason}).
           </div>
         ) : (
-          <div ref={stageRef} className="option-c-stage">
+          <div
+            ref={stageRef}
+            className={[
+              "option-c-stage",
+              resizingRail ? "option-c-stage--resizing" : "",
+              railCollapsed ? "option-c-stage--rail-hidden" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+          >
             {connector ? (
               <svg className="option-c-connector-svg" aria-hidden="true">
                 <path className="option-c-connector-path" d={connector.pathD} />
@@ -1681,9 +1764,10 @@ export function ReviewWorkspace({
                 activeItemId={activeItemId}
                 peekActiveDiff={peekActiveDiff}
                 compareMode={compareMode}
-                onSelectItem={setActiveItemId}
+                onSelectItem={selectWalkthroughItem}
                 onAskRange={(r) => {
                   setCommentError(null);
+                  setRailCollapsed(false);
                   setActiveDraft({
                     filePath: activeFile.path,
                     side: r.side,
@@ -1695,40 +1779,52 @@ export function ReviewWorkspace({
               />
             </div>
 
-            <div ref={railScrollRef} className="option-c-rail-pane">
-              <WalkthroughRail
-                filePath={activeFile.path}
-                revision={rev.revision}
-                codeMode={effectiveCodeMode}
-                items={activeWalkthrough.items}
-                fileWhyNotes={activeWalkthrough.fileWhyNotes}
-                topThreads={activeWalkthrough.topThreads}
-                activeItemId={activeItemId}
-                peekActiveDiff={peekActiveDiff}
-                compareMode={compareMode}
-                allFiles={detail.files}
-                symbolIndex={symbolIndex}
-                theme={theme}
-                replyingCommentID={agentStatus === "replying" ? replyingCommentID : 0}
-                activeDraft={activeDraft}
-                submittingComment={submittingComment}
-                commentError={commentError}
-                onSelectItem={setActiveItemId}
-                onTogglePeekDiff={() => setPeekActiveDiff((v) => !v)}
-                onSubmitAnchoredQuestion={handleSubmitAnchoredQuestion}
-                onCancelDraft={() => {
-                  setActiveDraft(null);
-                  setCommentError(null);
-                }}
-                onSubmitDraft={handleSubmitDraftComment}
-                onReply={handleReply}
-                onToggleCommentStatus={handleToggleCommentStatus}
-                onJumpToFile={jumpToFile}
-                activeCardRef={(el) => {
-                  activeCardElRef.current = el;
-                }}
-              />
-            </div>
+            {!railCollapsed ? (
+              <>
+                <div {...resizerProps} />
+
+                <div
+                  ref={railScrollRef}
+                  className="option-c-rail-pane"
+                  style={railWidth !== null ? { flexBasis: `${railWidth}px` } : undefined}
+                >
+                  <WalkthroughRail
+                    filePath={activeFile.path}
+                    revision={rev.revision}
+                    codeMode={effectiveCodeMode}
+                    items={activeWalkthrough.items}
+                    fileWhyNotes={activeWalkthrough.fileWhyNotes}
+                    topThreads={activeWalkthrough.topThreads}
+                    activeItemId={activeItemId}
+                    peekActiveDiff={peekActiveDiff}
+                    compareMode={compareMode}
+                    allFiles={detail.files}
+                    symbolIndex={symbolIndex}
+                    theme={theme}
+                    replyingCommentID={agentStatus === "replying" ? replyingCommentID : 0}
+                    activeDraft={activeDraft}
+                    submittingComment={submittingComment}
+                    commentError={commentError}
+                    onSelectItem={selectWalkthroughItem}
+                    onTogglePeekDiff={() => setPeekActiveDiff((v) => !v)}
+                    onSubmitAnchoredQuestion={handleSubmitAnchoredQuestion}
+                    onCancelDraft={() => {
+                      setActiveDraft(null);
+                      setCommentError(null);
+                    }}
+                    onSubmitDraft={handleSubmitDraftComment}
+                    onReply={handleReply}
+                    onToggleCommentStatus={handleToggleCommentStatus}
+                    onJumpToFile={jumpToFile}
+                    activeCardRef={(el) => {
+                      activeCardElRef.current = el;
+                    }}
+                    onHide={() => setRailCollapsed(true)}
+                    hideTitle="Hide walkthrough panel (])"
+                  />
+                </div>
+              </>
+            ) : null}
           </div>
         )}
       </div>

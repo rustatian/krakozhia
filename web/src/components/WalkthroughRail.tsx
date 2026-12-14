@@ -1,5 +1,12 @@
 import { useMemo, useState } from "react";
-import { ChevronDown, ChevronRight, Columns2, MessageSquarePlus, Send } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Columns2,
+  MessageSquarePlus,
+  PanelRightClose,
+  Send,
+} from "lucide-react";
 import type { UITheme } from "../lib/highlight";
 import {
   extractInlineCodeRefs,
@@ -62,6 +69,8 @@ interface WalkthroughRailProps {
   ) => Promise<void>;
   onJumpToFile?: (filePath: string) => void;
   activeCardRef?: (el: HTMLElement | null) => void;
+  onHide?: () => void;
+  hideTitle?: string;
 }
 
 function formatLineRange(start: number, end: number, anchorOnly: boolean): string {
@@ -158,6 +167,8 @@ export function WalkthroughRail({
   onToggleCommentStatus,
   onJumpToFile,
   activeCardRef,
+  onHide,
+  hideTitle,
 }: WalkthroughRailProps) {
   const [inlineDrafts, setInlineDrafts] = useState<Record<string, string>>({});
   const [inlineBusyId, setInlineBusyId] = useState<string | null>(null);
@@ -190,17 +201,31 @@ export function WalkthroughRail({
         <span className="wt-rail-title">
           Walkthrough ({items.length} {items.length === 1 ? "item" : "items"})
         </span>
-        {!compareMode && codeMode !== "diff" && activeItemId ? (
-          <button
-            type="button"
-            className={peekActiveDiff ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
-            onClick={onTogglePeekDiff}
-            title="Show or hide inline diff peek inside the editor"
-          >
-            <Columns2 size={12} />
-            <span>{peekActiveDiff ? "Hide peek" : "Peek diff"}</span>
-          </button>
-        ) : null}
+        <div className="wt-rail-header-actions">
+          {!compareMode && codeMode !== "diff" && activeItemId ? (
+            <button
+              type="button"
+              className={peekActiveDiff ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
+              onClick={onTogglePeekDiff}
+              title="Show or hide inline diff peek inside the editor"
+            >
+              <Columns2 size={12} />
+              <span>{peekActiveDiff ? "Hide peek" : "Peek diff"}</span>
+            </button>
+          ) : null}
+          {onHide ? (
+            <button
+              type="button"
+              className="sidebar-collapse-btn"
+              onClick={onHide}
+              aria-label="Hide walkthrough panel"
+              title={hideTitle ?? "Hide walkthrough panel"}
+            >
+              <PanelRightClose size={13} />
+              <span>Hide</span>
+            </button>
+          ) : null}
+        </div>
       </div>
 
       {fileWhyNotes.length > 0 ? (
