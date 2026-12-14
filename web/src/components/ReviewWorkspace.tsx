@@ -15,6 +15,7 @@ import {
   MessageSquarePlus,
   PanelRightClose,
   PanelRightOpen,
+  RefreshCw,
   X,
 } from "lucide-react";
 import {
@@ -22,6 +23,7 @@ import {
   createComment,
   getReview,
   setFileViewed,
+  syncReviewBranch,
   updateCommentStatus,
   updateReviewStatus,
 } from "../api";
@@ -29,6 +31,7 @@ import type { UITheme } from "../lib/highlight";
 import {
   buildCrossFileSymbolIndex,
   canApproveReviewRevision,
+  canSyncReviewBranch,
   countCommentsByFile,
   getLatestOverviewRevision,
   orderReviewFiles,
@@ -153,6 +156,12 @@ export function ReviewWorkspace({
   const [commentError, setCommentError] = useState<string | null>(null);
   const [statusBusy, setStatusBusy] = useState(false);
   const [viewedBusy, setViewedBusy] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<{
+    message: string;
+    fromRevision?: number;
+    toRevision?: number;
+  } | null>(null);
   const [agentStatus, setAgentStatus] = useState<AgentPresenceStatus>("offline");
   const [replyingCommentID, setReplyingCommentID] = useState(0);
   const [pendingNewRevision, setPendingNewRevision] = useState<number | null>(null);
@@ -167,6 +176,8 @@ export function ReviewWorkspace({
   const railScrollRef = useRef<HTMLDivElement>(null);
   const activeCardElRef = useRef<HTMLElement | null>(null);
   const detailReqSeqRef = useRef(0);
+  const syncSeqRef = useRef(0);
+  const syncingRef = useRef(false);
   const detailRef = useRef<ReviewDetailResponse | null>(null);
   detailRef.current = detail;
 
@@ -207,6 +218,7 @@ export function ReviewWorkspace({
         if (reqSeq !== detailReqSeqRef.current) {
           return;
         }
+        detailRef.current = next;
         setDetail(next);
         setSelectedRevision(next.revision.revision);
         setPendingNewRevision((prev) =>
@@ -238,6 +250,7 @@ export function ReviewWorkspace({
       if (reqSeq !== detailReqSeqRef.current) {
         return null;
       }
+      detailRef.current = next;
       setDetail(next);
       setSelectedRevision(next.revision.revision);
       return next;
@@ -256,6 +269,10 @@ export function ReviewWorkspace({
     setAgentStatus("offline");
     setReplyingCommentID(0);
     setPendingNewRevision(null);
+    syncSeqRef.current += 1;
+    syncingRef.current = false;
+    setSyncing(false);
+    setSyncNotice(null);
     setActiveFilePath("");
     setActiveItemId(null);
     setActiveItemScrollSeq(0);
@@ -287,11 +304,17 @@ export function ReviewWorkspace({
     };
 
     const handleRefresh = () => {
+      if (syncingRef.current) {
+        return;
+      }
       void silentRefresh();
     };
 
     const handleRevisionReady = (e: MessageEvent<string>) => {
       const ev = parseStreamEvent(e.data);
+      if (syncingRef.current) {
+        return;
+      }
       const currentRev = detailRef.current?.revision.revision ?? 0;
       void silentRefresh();
       if (ev?.revision && ev.revision > currentRev) {
@@ -853,6 +876,50 @@ export function ReviewWorkspace({
     }
   }
 
+  async function handleSyncBranch() {
+    if (syncingRef.current || !detail) {
+      return;
+    }
+    const prevRev = detail.revision.revision;
+    const reqSeq = ++syncSeqRef.current;
+    syncingRef.current = true;
+    setSyncing(true);
+    setError(null);
+    setSyncNotice(null);
+    try {
+      const res = await syncReviewBranch(reviewID);
+      if (reqSeq !== syncSeqRef.current) {
+        return;
+      }
+      if (res.synced) {
+        setPendingNewRevision(null);
+        setCompareRevision(0);
+        await loadDetail(res.revision);
+        if (reqSeq !== syncSeqRef.current) {
+          return;
+        }
+        if (detailRef.current?.revision.revision === res.revision) {
+          setSyncNotice({
+            message: res.message,
+            fromRevision: prevRev > 0 && prevRev < res.revision ? prevRev : undefined,
+            toRevision: res.revision,
+          });
+        }
+      } else {
+        setSyncNotice({ message: res.message });
+      }
+    } catch (err) {
+      if (reqSeq === syncSeqRef.current) {
+        setError(err instanceof Error ? err.message : "Failed to sync branch");
+      }
+    } finally {
+      if (reqSeq === syncSeqRef.current) {
+        syncingRef.current = false;
+        setSyncing(false);
+      }
+    }
+  }
+
   function jumpToFile(filePath: string) {
     setActiveFilePath(filePath);
     setOverviewOpen(false);
@@ -904,6 +971,13 @@ export function ReviewWorkspace({
   const compareBaseOptions = detail.revisions.filter((r) => r.revision < rev.revision);
   const isArchived = review.status === "archived";
   const canApprove = canApproveReviewRevision(review, rev);
+  const canSync = canSyncReviewBranch(review);
+  let syncTitle = `Sync latest commits from branch ${review.branch} on GitHub`;
+  if (isArchived) {
+    syncTitle = "Reopen this review before syncing with its branch";
+  } else if (!canSync) {
+    syncTitle = "Review must have a named branch to sync";
+  }
   const latestRevInfo = detail.revisions.find(
     (r) => r.revision === review.current_revision,
   );
@@ -1157,6 +1231,7 @@ export function ReviewWorkspace({
           onChange={(e) => {
             const nextRev = Number(e.target.value);
             setCompareRevision(0);
+            setSyncNotice(null);
             void loadDetail(nextRev);
           }}
         >
@@ -1169,6 +1244,17 @@ export function ReviewWorkspace({
       ) : (
         <span className="meta-chip">Rev {rev.revision}</span>
       )}
+
+      <button
+        type="button"
+        className="btn-ghost btn-sm"
+        onClick={() => void handleSyncBranch()}
+        disabled={syncing || !canSync}
+        title={syncTitle}
+      >
+        <RefreshCw size={13} className={syncing ? "spin" : undefined} />
+        <span>{syncing ? "Syncing..." : "Sync"}</span>
+      </button>
 
       {compareBaseOptions.length > 0 ? (
         <select
@@ -1312,15 +1398,47 @@ export function ReviewWorkspace({
           </div>
         ) : null}
 
+        {syncNotice ? (
+          <div className="banner-info review-banner">
+            <span>{syncNotice.message}</span>
+            <div className="banner-info-actions">
+              {syncNotice.fromRevision !== undefined && syncNotice.toRevision !== undefined ? (
+                <button
+                  type="button"
+                  className="btn-primary btn-sm"
+                  onClick={() => {
+                    const fromRev = syncNotice.fromRevision;
+                    if (fromRev !== undefined) {
+                      setCompareRevision(fromRev);
+                    }
+                    setSyncNotice(null);
+                  }}
+                >
+                  Compare Rev {syncNotice.fromRevision} -&gt; Rev {syncNotice.toRevision}
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="icon-btn"
+                aria-label="Dismiss sync message"
+                onClick={() => setSyncNotice(null)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {pendingNewRevision !== null ? (
           <div className="banner-info review-banner">
-            <span>Revision {pendingNewRevision} is ready from the agent.</span>
+            <span>Revision {pendingNewRevision} is ready.</span>
             <button
               type="button"
               className="btn-primary btn-sm"
               onClick={() => {
                 const target = pendingNewRevision;
                 setPendingNewRevision(null);
+                setSyncNotice(null);
                 setCompareRevision(0);
                 void loadDetail(target);
               }}

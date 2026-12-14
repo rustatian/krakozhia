@@ -524,6 +524,16 @@ button:disabled {
   .agent-pill--replying .agent-dot {
     animation: agent-pulse 2s ease-in-out infinite;
   }
+
+  .spin {
+    animation: spin 0.9s linear infinite;
+  }
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @keyframes agent-pulse {
@@ -755,6 +765,12 @@ button:disabled {
   background-color: var(--accent-bg);
   border: 1px solid var(--accent);
   color: var(--text);
+}
+
+.banner-info-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .inline-error {

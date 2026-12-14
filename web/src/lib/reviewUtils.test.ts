@@ -3,6 +3,7 @@ import {
   applyReviewListStatusUpdate,
   buildCrossFileSymbolIndex,
   canApproveReviewRevision,
+  canSyncReviewBranch,
   collectCompareStepSummaries,
   countCommentsByFile,
   extractInlineCodeRefs,
@@ -1696,5 +1697,42 @@ describe("canApproveReviewRevision", () => {
     },
   ])("canApproveReviewRevision/$name", ({ review, revision, want }) => {
     expect(canApproveReviewRevision(review, revision)).toBe(want);
+  });
+});
+
+describe("canSyncReviewBranch", () => {
+  it.each([
+    {
+      name: "allows_open_review_with_named_branch",
+      review: { status: "open" as const, branch: "feat/sync-branch" },
+      want: true,
+    },
+    {
+      name: "allows_approved_review_with_named_branch",
+      review: { status: "approved" as const, branch: "feat/sync-branch" },
+      want: true,
+    },
+    {
+      name: "allows_draft_review_with_named_branch",
+      review: { status: "draft" as const, branch: "main" },
+      want: true,
+    },
+    {
+      name: "blocks_archived_review",
+      review: { status: "archived" as const, branch: "feat/sync-branch" },
+      want: false,
+    },
+    {
+      name: "blocks_empty_branch",
+      review: { status: "open" as const, branch: "   " },
+      want: false,
+    },
+    {
+      name: "blocks_detached_head",
+      review: { status: "open" as const, branch: "HEAD" },
+      want: false,
+    },
+  ])("canSyncReviewBranch/$name", ({ review, want }) => {
+    expect(canSyncReviewBranch(review)).toBe(want);
   });
 });
