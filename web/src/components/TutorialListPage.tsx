@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { GraduationCap, Moon, RotateCw, Sun, XCircle } from "lucide-react";
+import { GraduationCap, RotateCw, XCircle } from "lucide-react";
 import { cancelTutorial, listTutorials, retryTutorial } from "../api";
+import type { UITheme } from "../lib/highlight";
 import type { TutorialSummaryResponse } from "../types";
+import { AppShell } from "./AppShell";
 
 interface TutorialListPageProps {
-  theme: "dark" | "light";
+  theme: UITheme;
   onToggleTheme: () => void;
+  onNavigate: (url: string) => void;
   onOpenTutorial: (id: string) => void;
-  onNavigateReviews: () => void;
 }
 
 const STATUS_OPTIONS = [
@@ -38,8 +40,8 @@ function formatDate(raw: string): string {
 export function TutorialListPage({
   theme,
   onToggleTheme,
+  onNavigate,
   onOpenTutorial,
-  onNavigateReviews,
 }: TutorialListPageProps) {
   const [tutorials, setTutorials] = useState<TutorialSummaryResponse[]>([]);
   const [loading, setLoading] = useState(true);
@@ -127,45 +129,19 @@ export function TutorialListPage({
   }
 
   return (
-    <div className="list-shell">
-      <header className="topbar">
-        <div className="topbar-left">
-          <a href="/" className="brand-link">
-            krakozhia
-          </a>
+    <AppShell
+      activeSite="tutorials"
+      theme={theme}
+      onToggleTheme={onToggleTheme}
+      onNavigate={onNavigate}
+      topbarLeft={
+        <>
           <span className="crumb-sep">/</span>
           <span className="topbar-title">Tutorials</span>
-        </div>
-        <div className="topbar-right">
-          <a
-            href="/reviews"
-            className="btn-ghost btn-sm"
-            onClick={(e) => {
-              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                return;
-              }
-              e.preventDefault();
-              onNavigateReviews();
-            }}
-          >
-            Reviews
-          </a>
-          <a href="/" className="btn-ghost btn-sm">
-            Knowledge base
-          </a>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onToggleTheme}
-            aria-label="Toggle color theme"
-            title="Toggle dark or light theme"
-          >
-            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-          </button>
-        </div>
-      </header>
-
-      <main className="list-main">
+        </>
+      }
+    >
+      <div className="page-container">
         <div className="list-header-row">
           <div>
             <h1 className="list-h1">Learn the PR tutorials</h1>
@@ -218,7 +194,7 @@ export function TutorialListPage({
           <div className="empty-state">
             <GraduationCap size={20} />
             <div>No tutorials match the active filters.</div>
-            <span>Open any ready code review and click Learn this PR to generate one.</span>
+            <span>Open any ready code review and click Learn to generate one.</span>
           </div>
         ) : (
           <div className="table-surface">
@@ -273,7 +249,14 @@ export function TutorialListPage({
                         <a
                           href={`/projects/${encodeURIComponent(t.project)}?tab=tutorials`}
                           className="project-link"
-                          onClick={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                              return;
+                            }
+                            e.preventDefault();
+                            onNavigate(`/projects/${encodeURIComponent(t.project)}?tab=tutorials`);
+                          }}
                         >
                           {t.project}
                         </a>
@@ -283,7 +266,14 @@ export function TutorialListPage({
                           <a
                             href={`/reviews/${encodeURIComponent(t.review_id)}`}
                             className="project-link"
-                            onClick={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                                return;
+                              }
+                              e.preventDefault();
+                              onNavigate(`/reviews/${encodeURIComponent(t.review_id!)}`);
+                            }}
                           >
                             {t.review_id}
                           </a>
@@ -344,7 +334,7 @@ export function TutorialListPage({
             </table>
           </div>
         )}
-      </main>
-    </div>
+      </div>
+    </AppShell>
   );
 }

@@ -1,4 +1,4 @@
-import { parseDiffFromFile, type FileContents } from "@pierre/diffs";
+import { structuredPatch } from "diff";
 import type {
   FileChangeType,
   Review,
@@ -213,18 +213,6 @@ export function orderReviewFiles(
   return { changedFiles: orderedChanged, contextFiles: orderedContext };
 }
 
-export function mapSideToPierre(
-  side: "after" | "before",
-): "additions" | "deletions" {
-  return side === "before" ? "deletions" : "additions";
-}
-
-export function mapPierreSideToStore(
-  side: "additions" | "deletions",
-): "after" | "before" {
-  return side === "deletions" ? "before" : "after";
-}
-
 function countInterRevisionLineDiff(
   path: string,
   oldPath: string | undefined,
@@ -235,21 +223,22 @@ function countInterRevisionLineDiff(
   if (beforeContent === afterContent) {
     return { added: 0, deleted: 0 };
   }
-  const oldFile: FileContents | null =
-    changeType === "added"
-      ? null
-      : { name: oldPath || path, contents: beforeContent };
-  const newFile: FileContents | null =
-    changeType === "deleted"
-      ? null
-      : { name: path, contents: afterContent };
+  const left = changeType === "added" ? "" : beforeContent;
+  const right = changeType === "deleted" ? "" : afterContent;
   try {
-    const meta = parseDiffFromFile(oldFile, newFile);
+    const patch = structuredPatch(oldPath || path, path, left, right, "", "", {
+      context: 0,
+    });
     let added = 0;
     let deleted = 0;
-    for (const hunk of meta.hunks) {
-      added += hunk.additionLines;
-      deleted += hunk.deletionLines;
+    for (const hunk of patch.hunks) {
+      for (const line of hunk.lines) {
+        if (line.startsWith("+")) {
+          added += 1;
+        } else if (line.startsWith("-")) {
+          deleted += 1;
+        }
+      }
     }
     return { added, deleted };
   } catch {
