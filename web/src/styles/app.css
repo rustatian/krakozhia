@@ -3766,6 +3766,21 @@ button:disabled {
   height: 100%;
 }
 
+/* Position Monaco HoverService tooltips against the viewport so Find widget hovers stay outside .option-c-stage clipping and width limits. */
+.monaco-host .context-view:has(.workbench-hover-container) {
+  position: fixed !important;
+}
+
+/* Disable pointer hits on unlocked HoverService tooltips so an overlapping tooltip cannot fire mouseleave on its target button. */
+.monaco-host .context-view:has(.workbench-hover-container:not(.locked)) {
+  pointer-events: none;
+}
+
+/* Restore Monaco content-box sizing for Find widget icon buttons that Tailwind Preflight overrides. */
+.monaco-host .monaco-editor .find-widget .button:not(.toggle) {
+  box-sizing: content-box;
+}
+
 .monaco-loading {
   position: absolute;
   inset: 0;
