@@ -27,6 +27,7 @@ interface CommentThreadCardProps {
   theme?: "dark" | "light";
   revisionLabelPrefix?: string;
   agentReplying?: boolean;
+  hideStatusAction?: boolean;
   onReply: (parentID: number, body: string) => Promise<void>;
   onToggleStatus: (commentID: number, nextStatus: "resolved" | "open") => Promise<void>;
   onJumpToFile?: (filePath: string) => void;
@@ -121,6 +122,7 @@ export function CommentThreadCard({
   theme = "dark",
   revisionLabelPrefix = "Rev",
   agentReplying = false,
+  hideStatusAction = false,
   onReply,
   onToggleStatus,
   onJumpToFile,
@@ -129,12 +131,14 @@ export function CommentThreadCard({
     shouldFoldThreadByDefault(thread.root.status),
   );
   const [prevStatus, setPrevStatus] = useState(thread.root.status);
+  const [replyOpen, setReplyOpen] = useState(false);
   if (thread.root.status !== prevStatus) {
     setPrevStatus(thread.root.status);
     setFolded(shouldFoldThreadByDefault(thread.root.status));
+    if (thread.root.status === "resolved") {
+      setReplyOpen(false);
+    }
   }
-
-  const [replyOpen, setReplyOpen] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showSnippet, setShowSnippet] = useState(
@@ -143,6 +147,7 @@ export function CommentThreadCard({
 
   const root = thread.root;
   const isResolved = root.status === "resolved";
+  const showHeaderReply = !isResolved && (thread.replies.length === 0 || folded);
   const replyComposerVisible = !isResolved && !folded && replyOpen;
   const replyCountLabel = formatThreadReplyCount(thread.replies.length);
   const lastAuthor =
@@ -260,28 +265,32 @@ export function CommentThreadCard({
               </button>
             ) : null}
           </div>
-          <div className="thread-actions">
-            {!isResolved && (thread.replies.length === 0 || folded) ? (
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                onClick={handleToggleReply}
-                disabled={submitting}
-              >
-                <MessageSquare size={13} />
-                <span>Reply</span>
-              </button>
-            ) : null}
-            <button
-              type="button"
-              className={isResolved ? "btn-ghost btn-sm" : "btn-resolve btn-sm"}
-              onClick={() => void handleStatusToggle()}
-              disabled={submitting}
-            >
-              {isResolved ? <RotateCcw size={13} /> : <CheckCircle2 size={13} />}
-              <span>{isResolved ? "Reopen" : "Resolve"}</span>
-            </button>
-          </div>
+          {showHeaderReply || !hideStatusAction ? (
+            <div className="thread-actions">
+              {showHeaderReply ? (
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={handleToggleReply}
+                  disabled={submitting}
+                >
+                  <MessageSquare size={13} />
+                  <span>Reply</span>
+                </button>
+              ) : null}
+              {!hideStatusAction ? (
+                <button
+                  type="button"
+                  className={isResolved ? "btn-ghost btn-sm" : "btn-resolve btn-sm"}
+                  onClick={() => void handleStatusToggle()}
+                  disabled={submitting}
+                >
+                  {isResolved ? <RotateCcw size={13} /> : <CheckCircle2 size={13} />}
+                  <span>{isResolved ? "Reopen" : "Resolve"}</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         {!folded && showSnippet && root.code_snippet ? (

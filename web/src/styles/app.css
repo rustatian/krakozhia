@@ -4085,6 +4085,14 @@ button:disabled {
   gap: 8px;
 }
 
+.wt-sec-head-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
 .wt-sec-label {
   font-size: 10px;
   font-weight: 700;

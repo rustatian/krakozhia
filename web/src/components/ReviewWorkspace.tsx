@@ -787,12 +787,39 @@ export function ReviewWorkspace({
     await refreshCurrent();
   }
 
+  async function handleToggleCommentsStatus(
+    commentIDs: number[],
+    nextStatus: "resolved" | "open",
+  ) {
+    if (commentIDs.length === 0) {
+      return;
+    }
+    const results = await Promise.allSettled(
+      commentIDs.map((id) => updateCommentStatus(reviewID, id, nextStatus)),
+    );
+    const firstRejected = results.find(
+      (r): r is PromiseRejectedResult => r.status === "rejected",
+    );
+    const anySucceeded = results.some((r) => r.status === "fulfilled");
+    if (anySucceeded) {
+      try {
+        await refreshCurrent();
+      } catch (refreshErr) {
+        if (!firstRejected) {
+          throw refreshErr;
+        }
+      }
+    }
+    if (firstRejected) {
+      throw firstRejected.reason;
+    }
+  }
+
   async function handleToggleCommentStatus(
     commentID: number,
     nextStatus: "resolved" | "open",
   ) {
-    await updateCommentStatus(reviewID, commentID, nextStatus);
-    await refreshCurrent();
+    await handleToggleCommentsStatus([commentID], nextStatus);
   }
 
   async function handleToggleViewed(fileID: number, viewed: boolean) {
@@ -1933,6 +1960,7 @@ export function ReviewWorkspace({
                     onSubmitDraft={handleSubmitDraftComment}
                     onReply={handleReply}
                     onToggleCommentStatus={handleToggleCommentStatus}
+                    onToggleCommentsStatus={handleToggleCommentsStatus}
                     onJumpToFile={jumpToFile}
                     activeCardRef={(el) => {
                       activeCardElRef.current = el;

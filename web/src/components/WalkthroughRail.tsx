@@ -1,10 +1,12 @@
 import { useMemo, useState } from "react";
 import {
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Columns2,
   MessageSquarePlus,
   PanelRightClose,
+  RotateCcw,
   Send,
 } from "lucide-react";
 import type { UITheme } from "../lib/highlight";
@@ -15,6 +17,8 @@ import {
 } from "../lib/reviewUtils";
 import {
   getActiveRangeForMode,
+  getCardThreadsStatusAction,
+  type CardThreadsStatusAction,
   type CodeCanvasMode,
   type WalkthroughItem,
 } from "../lib/walkthroughUtils";
@@ -65,6 +69,10 @@ interface WalkthroughRailProps {
   onReply: (parentID: number, body: string) => Promise<void>;
   onToggleCommentStatus: (
     commentID: number,
+    nextStatus: "resolved" | "open",
+  ) => Promise<void>;
+  onToggleCommentsStatus?: (
+    commentIDs: number[],
     nextStatus: "resolved" | "open",
   ) => Promise<void>;
   onJumpToFile?: (filePath: string) => void;
@@ -165,6 +173,7 @@ export function WalkthroughRail({
   onSubmitDraft,
   onReply,
   onToggleCommentStatus,
+  onToggleCommentsStatus,
   onJumpToFile,
   activeCardRef,
   onHide,
@@ -172,8 +181,36 @@ export function WalkthroughRail({
 }: WalkthroughRailProps) {
   const [inlineDrafts, setInlineDrafts] = useState<Record<string, string>>({});
   const [inlineBusyId, setInlineBusyId] = useState<string | null>(null);
-  const [inlineError, setInlineError] = useState<string | null>(null);
+  const [statusBusyItemId, setStatusBusyItemId] = useState<string | null>(null);
+  const [inlineError, setInlineError] = useState<{ itemId: string; message: string } | null>(null);
   const [topThreadsFolded, setTopThreadsFolded] = useState<boolean | null>(null);
+
+  async function handleCardThreadsStatus(
+    itemID: string,
+    action: CardThreadsStatusAction,
+  ) {
+    if (statusBusyItemId) {
+      return;
+    }
+    setStatusBusyItemId(itemID);
+    setInlineError(null);
+    try {
+      if (onToggleCommentsStatus) {
+        await onToggleCommentsStatus(action.targetCommentIDs, action.nextStatus);
+      } else {
+        for (const id of action.targetCommentIDs) {
+          await onToggleCommentStatus(id, action.nextStatus);
+        }
+      }
+    } catch (err) {
+      setInlineError({
+        itemId: itemID,
+        message: err instanceof Error ? err.message : "Failed to update comments",
+      });
+    } finally {
+      setStatusBusyItemId(null);
+    }
+  }
 
   async function submitCardQuestion(item: WalkthroughItem) {
     const raw = (inlineDrafts[item.id] ?? "").trim();
@@ -189,7 +226,10 @@ export function WalkthroughRail({
       await onSubmitAnchoredQuestion(side, range.start, range.end, raw);
       setInlineDrafts((prev) => ({ ...prev, [item.id]: "" }));
     } catch (err) {
-      setInlineError(err instanceof Error ? err.message : "Failed to save question");
+      setInlineError({
+        itemId: item.id,
+        message: err instanceof Error ? err.message : "Failed to save question",
+      });
     } finally {
       setInlineBusyId(null);
     }
@@ -414,76 +454,107 @@ export function WalkthroughRail({
                   </section>
                 ) : null}
 
-                {!compareMode ? (
-                  <section className="wt-section">
-                    <div className="wt-sec-head">
-                      <span className="wt-sec-label wt-sec-label--qa">
-                        Questions ({item.threads.length})
-                      </span>
-                      <span className="wt-sec-sub mono">Anchored to {loc}</span>
-                    </div>
+                {!compareMode
+                  ? (() => {
+                      const cardStatusAction = getCardThreadsStatusAction(item.threads);
+                      return (
+                        <section className="wt-section">
+                          <div className="wt-sec-head">
+                            <span className="wt-sec-label wt-sec-label--qa">
+                              Questions ({item.threads.length})
+                            </span>
+                            <div className="wt-sec-head-right">
+                              <span className="wt-sec-sub mono">Anchored to {loc}</span>
+                              {cardStatusAction ? (
+                                <button
+                                  type="button"
+                                  className={
+                                    cardStatusAction.nextStatus === "resolved"
+                                      ? "btn-resolve btn-sm"
+                                      : "btn-ghost btn-sm"
+                                  }
+                                  disabled={statusBusyItemId !== null}
+                                  onClick={() =>
+                                    void handleCardThreadsStatus(item.id, cardStatusAction)
+                                  }
+                                >
+                                  {cardStatusAction.nextStatus === "resolved" ? (
+                                    <CheckCircle2 size={12} />
+                                  ) : (
+                                    <RotateCcw size={12} />
+                                  )}
+                                  <span>{cardStatusAction.label}</span>
+                                </button>
+                              ) : null}
+                            </div>
+                          </div>
 
-                    {item.threads.length > 0 ? (
-                      <div className="wt-threads-stack">
-                        {item.threads.map((thread) => (
-                          <CommentThreadCard
-                            key={`${revision}-${thread.root.id}`}
-                            thread={thread}
-                            currentRevision={revision}
-                            revisionLabelPrefix={revisionLabelPrefix}
-                            allFiles={allFiles}
-                            symbolIndex={symbolIndex}
-                            theme={theme}
-                            agentReplying={replyingCommentID === thread.root.id}
-                            onReply={onReply}
-                            onToggleStatus={onToggleCommentStatus}
-                            onJumpToFile={onJumpToFile}
-                          />
-                        ))}
-                      </div>
-                    ) : null}
+                          {item.threads.length > 0 ? (
+                            <div className="wt-threads-stack">
+                              {item.threads.map((thread) => (
+                                <CommentThreadCard
+                                  key={`${revision}-${thread.root.id}`}
+                                  thread={thread}
+                                  currentRevision={revision}
+                                  revisionLabelPrefix={revisionLabelPrefix}
+                                  allFiles={allFiles}
+                                  symbolIndex={symbolIndex}
+                                  theme={theme}
+                                  agentReplying={replyingCommentID === thread.root.id}
+                                  hideStatusAction
+                                  onReply={onReply}
+                                  onToggleStatus={onToggleCommentStatus}
+                                  onJumpToFile={onJumpToFile}
+                                />
+                              ))}
+                            </div>
+                          ) : null}
 
-                    {inlineError ? <div className="inline-error">{inlineError}</div> : null}
+                          {inlineError?.itemId === item.id ? (
+                            <div className="inline-error">{inlineError.message}</div>
+                          ) : null}
 
-                    <form
-                      className="wt-qa-form"
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        void submitCardQuestion(item);
-                      }}
-                    >
-                      <input
-                        type="text"
-                        className="wt-qa-input"
-                        placeholder={`Ask a question about #${item.index}...`}
-                        value={inlineDrafts[item.id] ?? ""}
-                        onChange={(e) =>
-                          setInlineDrafts((prev) => ({
-                            ...prev,
-                            [item.id]: e.target.value,
-                          }))
-                        }
-                        disabled={inlineBusyId === item.id}
-                      />
-                      <button
-                        type="submit"
-                        className="btn-primary btn-sm"
-                        disabled={
-                          inlineBusyId === item.id || !(inlineDrafts[item.id] ?? "").trim()
-                        }
-                      >
-                        {inlineBusyId === item.id ? (
-                          <span>...</span>
-                        ) : (
-                          <>
-                            <Send size={12} />
-                            <span>Ask</span>
-                          </>
-                        )}
-                      </button>
-                    </form>
-                  </section>
-                ) : null}
+                          <form
+                            className="wt-qa-form"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void submitCardQuestion(item);
+                            }}
+                          >
+                            <input
+                              type="text"
+                              className="wt-qa-input"
+                              placeholder={`Ask a question about #${item.index}...`}
+                              value={inlineDrafts[item.id] ?? ""}
+                              onChange={(e) =>
+                                setInlineDrafts((prev) => ({
+                                  ...prev,
+                                  [item.id]: e.target.value,
+                                }))
+                              }
+                              disabled={inlineBusyId === item.id}
+                            />
+                            <button
+                              type="submit"
+                              className="btn-primary btn-sm"
+                              disabled={
+                                inlineBusyId === item.id || !(inlineDrafts[item.id] ?? "").trim()
+                              }
+                            >
+                              {inlineBusyId === item.id ? (
+                                <span>...</span>
+                              ) : (
+                                <>
+                                  <Send size={12} />
+                                  <span>Ask</span>
+                                </>
+                              )}
+                            </button>
+                          </form>
+                        </section>
+                      );
+                    })()
+                  : null}
               </article>
             );
           })}

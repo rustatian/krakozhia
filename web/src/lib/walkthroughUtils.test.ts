@@ -5,6 +5,7 @@ import {
   clampWalkthroughRailWidth,
   computeOrthogonalConnector,
   computeRailScrollTop,
+  getCardThreadsStatusAction,
   groupFilesByFolder,
   parseSavedWalkthroughRailWidth,
   resolveEffectiveCodeMode,
@@ -281,5 +282,44 @@ describe("computeRailScrollTop", () => {
     },
   ])("$name", ({ input, want }) => {
     expect(computeRailScrollTop(input)).toBe(want);
+  });
+});
+
+describe("getCardThreadsStatusAction", () => {
+  it.each([
+    {
+      name: "returns null when card has no threads",
+      threads: [],
+      want: null,
+    },
+    {
+      name: "resolves single open thread",
+      threads: [makeThread({ id: 10, status: "open" })],
+      want: { nextStatus: "resolved", targetCommentIDs: [10], label: "Resolve" },
+    },
+    {
+      name: "resolves single addressed thread",
+      threads: [makeThread({ id: 11, status: "addressed" })],
+      want: { nextStatus: "resolved", targetCommentIDs: [11], label: "Resolve" },
+    },
+    {
+      name: "resolves only unresolved threads when mixed with resolved threads",
+      threads: [
+        makeThread({ id: 1, status: "resolved" }),
+        makeThread({ id: 2, status: "open" }),
+        makeThread({ id: 3, status: "addressed" }),
+      ],
+      want: { nextStatus: "resolved", targetCommentIDs: [2, 3], label: "Resolve" },
+    },
+    {
+      name: "reopens all threads when every thread in the card is resolved",
+      threads: [
+        makeThread({ id: 4, status: "resolved" }),
+        makeThread({ id: 5, status: "resolved" }),
+      ],
+      want: { nextStatus: "open", targetCommentIDs: [4, 5], label: "Reopen" },
+    },
+  ])("$name", ({ threads, want }) => {
+    expect(getCardThreadsStatusAction(threads)).toEqual(want);
   });
 });
