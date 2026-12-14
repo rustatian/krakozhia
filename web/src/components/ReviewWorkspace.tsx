@@ -1,17 +1,18 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
+  Check,
   CheckCircle2,
-  ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Eye,
   EyeOff,
+  FileText,
+  Folder,
   GraduationCap,
-  Menu,
+  Map as MapIcon,
   MessageSquarePlus,
-  Moon,
-  Sun,
   X,
 } from "lucide-react";
 import {
@@ -22,6 +23,7 @@ import {
   updateCommentStatus,
   updateReviewStatus,
 } from "../api";
+import type { UITheme } from "../lib/highlight";
 import {
   buildCrossFileSymbolIndex,
   canApproveReviewRevision,
@@ -33,29 +35,54 @@ import {
   shouldFoldCommentSectionByDefault,
 } from "../lib/reviewUtils";
 import { isReviewTutorialEligible } from "../lib/tutorialUtils";
+import {
+  buildWalkthroughModel,
+  computeOrthogonalConnector,
+  groupFilesByFolder,
+  resolveEffectiveCodeMode,
+  type CodeCanvasMode,
+  type OrthogonalConnector,
+} from "../lib/walkthroughUtils";
 import type {
   AgentPresenceStatus,
+  FileChangeType,
   Review,
   ReviewCommentThread,
   ReviewDetailResponse,
+  ReviewFile,
   ReviewStreamEvent,
   ReviewWhyNote,
 } from "../types";
+import { AppShell } from "./AppShell";
 import { CommentComposer } from "./CommentComposer";
 import { CommentSection } from "./CommentSection";
 import { CommentThreadCard } from "./CommentThreadCard";
-import { FileReviewSection, type DraftSelection } from "./FileReviewSection";
 import { LearnPRModal } from "./LearnPRModal";
 import { MarkdownText } from "./MarkdownText";
+import { MonacoCodeStage, type EditorAnchorMetrics } from "./MonacoCodeStage";
 import { ReviewDiagram } from "./ReviewDiagram";
+import { WalkthroughRail, type DraftSelection } from "./WalkthroughRail";
 
 interface ReviewWorkspaceProps {
   reviewID: string;
-  theme: "dark" | "light";
+  theme: UITheme;
   onToggleTheme: () => void;
-  onNavigateList: () => void;
-  onNavigateTutorials?: () => void;
-  onOpenTutorial?: (id: string) => void;
+  onNavigate: (url: string) => void;
+  onOpenTutorial: (id: string) => void;
+}
+
+const CODE_MODE_STORAGE_KEY = "krakozhia.review.codeMode";
+
+function readInitialCodeMode(): CodeCanvasMode {
+  try {
+    const saved = localStorage.getItem(CODE_MODE_STORAGE_KEY);
+    if (saved === "original" || saved === "final" || saved === "diff") {
+      return saved;
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+  return "original";
 }
 
 const STATUS_LABEL: Record<Review["status"], string> = {
@@ -74,16 +101,25 @@ const CHANGE_LETTER: Record<string, string> = {
   context: "C",
 };
 
-function makeSectionId(filePath: string): string {
-  return "file-" + encodeURIComponent(filePath);
+interface ActiveFileDescriptor {
+  path: string;
+  oldPath?: string;
+  changeType: FileChangeType;
+  language?: string;
+  addedLines: number;
+  deletedLines: number;
+  beforeContent: string;
+  afterContent: string;
+  omittedReason?: string;
+  fileRecord: ReviewFile | null;
+  isUnchangedInCompare: boolean;
 }
 
 export function ReviewWorkspace({
   reviewID,
   theme,
   onToggleTheme,
-  onNavigateList,
-  onNavigateTutorials,
+  onNavigate,
   onOpenTutorial,
 }: ReviewWorkspaceProps) {
   const [learnModalOpen, setLearnModalOpen] = useState(false);
@@ -94,32 +130,50 @@ export function ReviewWorkspace({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [diffStyle, setDiffStyle] = useState<"unified" | "split">("unified");
-  const [globalFullFile, setGlobalFullFile] = useState(false);
+  const [preferredCodeMode, setPreferredCodeMode] = useState<CodeCanvasMode>(() =>
+    readInitialCodeMode(),
+  );
+  const [diffSplit, setDiffSplit] = useState(true);
+  const [diffShowFull, setDiffShowFull] = useState(false);
+  const [showMinimap, setShowMinimap] = useState(false);
   const [showWhy, setShowWhy] = useState(true);
-  const [overviewOpen, setOverviewOpen] = useState(true);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [sidebarWidth, setSidebarWidth] = useState(290);
+  const [overviewOpen, setOverviewOpen] = useState(false);
   const [fileQuery, setFileQuery] = useState("");
+  const [activeFilePath, setActiveFilePath] = useState<string>("");
+  const [activeItemId, setActiveItemId] = useState<string | null>(null);
+  const [peekActiveDiff, setPeekActiveDiff] = useState(false);
 
   const [activeDraft, setActiveDraft] = useState<DraftSelection | null>(null);
   const [generalComposerOpen, setGeneralComposerOpen] = useState(false);
   const [submittingComment, setSubmittingComment] = useState(false);
   const [commentError, setCommentError] = useState<string | null>(null);
   const [statusBusy, setStatusBusy] = useState(false);
+  const [viewedBusy, setViewedBusy] = useState(false);
   const [agentStatus, setAgentStatus] = useState<AgentPresenceStatus>("offline");
   const [replyingCommentID, setReplyingCommentID] = useState(0);
   const [pendingNewRevision, setPendingNewRevision] = useState<number | null>(null);
-  const [generalCommentsFolded, setGeneralCommentsFolded] = useState<boolean | null>(
-    null,
-  );
+  const [generalCommentsFolded, setGeneralCommentsFolded] = useState<boolean | null>(null);
+
+  const [anchorMetrics, setAnchorMetrics] = useState<EditorAnchorMetrics | null>(null);
+  const [connector, setConnector] = useState<OrthogonalConnector | null>(null);
 
   const fileSearchRef = useRef<HTMLInputElement>(null);
-  const shellRef = useRef<HTMLDivElement>(null);
-  const topbarRef = useRef<HTMLElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const editorPaneRef = useRef<HTMLDivElement>(null);
+  const railScrollRef = useRef<HTMLDivElement>(null);
+  const activeCardElRef = useRef<HTMLElement | null>(null);
   const detailReqSeqRef = useRef(0);
   const detailRef = useRef<ReviewDetailResponse | null>(null);
   detailRef.current = detail;
+
+  const setCodeMode = useCallback((mode: CodeCanvasMode) => {
+    setPreferredCodeMode(mode);
+    try {
+      localStorage.setItem(CODE_MODE_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage errors.
+    }
+  }, []);
 
   const loadDetail = useCallback(
     async (rev: number) => {
@@ -165,7 +219,6 @@ export function ReviewWorkspace({
       setSelectedRevision(next.revision.revision);
       return next;
     } catch {
-      // Keep the active view intact on transient SSE background refresh errors.
       return null;
     }
   }, [reviewID]);
@@ -180,6 +233,9 @@ export function ReviewWorkspace({
     setAgentStatus("offline");
     setReplyingCommentID(0);
     setPendingNewRevision(null);
+    setActiveFilePath("");
+    setActiveItemId(null);
+    setPeekActiveDiff(false);
     void loadDetail(0);
   }, [reviewID, loadDetail]);
 
@@ -245,7 +301,11 @@ export function ReviewWorkspace({
 
   useEffect(() => {
     setCompareDetail(null);
-    if (compareRevision <= 0 || headRevisionNumber <= 0 || compareRevision >= headRevisionNumber) {
+    if (
+      compareRevision <= 0 ||
+      headRevisionNumber <= 0 ||
+      compareRevision >= headRevisionNumber
+    ) {
       return;
     }
     let cancelled = false;
@@ -273,63 +333,6 @@ export function ReviewWorkspace({
     [detail],
   );
 
-  const allOrderedFiles = useMemo(
-    () => [...ordered.changedFiles, ...ordered.contextFiles],
-    [ordered],
-  );
-
-  useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
-      if (
-        tag === "INPUT" ||
-        tag === "TEXTAREA" ||
-        tag === "SELECT" ||
-        target?.isContentEditable
-      ) {
-        if (e.key === "Escape") {
-          setActiveDraft(null);
-          setGeneralComposerOpen(false);
-        }
-        return;
-      }
-      if (e.key === "/") {
-        e.preventDefault();
-        setSidebarOpen(true);
-        requestAnimationFrame(() => fileSearchRef.current?.focus());
-      } else if (e.key === "Escape") {
-        setActiveDraft(null);
-        setGeneralComposerOpen(false);
-      }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
-
-  const hasDetail = detail !== null;
-
-  useEffect(() => {
-    const shell = shellRef.current;
-    const topbar = topbarRef.current;
-    if (!shell || !topbar) {
-      return;
-    }
-    const syncStickyTop = () => {
-      const isSticky = window.getComputedStyle(topbar).position === "sticky";
-      const offset = isSticky ? Math.floor(topbar.getBoundingClientRect().height) : 0;
-      shell.style.setProperty("--sticky-topbar-offset", `${offset}px`);
-    };
-    syncStickyTop();
-    const ro = new ResizeObserver(syncStickyTop);
-    ro.observe(topbar);
-    window.addEventListener("resize", syncStickyTop);
-    return () => {
-      ro.disconnect();
-      window.removeEventListener("resize", syncStickyTop);
-    };
-  }, [hasDetail]);
-
   const comparePairs = useMemo(() => {
     if (!detail || !compareDetail || compareDetail.revision.revision !== compareRevision) {
       return null;
@@ -350,14 +353,62 @@ export function ReviewWorkspace({
     });
   }, [detail, compareRevision]);
 
+  const compareMode = overviewMode?.kind === "compare";
+
+  const availableFiles = useMemo<ActiveFileDescriptor[]>(() => {
+    if (compareMode) {
+      return (comparePairs ?? []).map((p) => ({
+        path: p.path,
+        oldPath: p.oldPath,
+        changeType: p.changeType,
+        language: p.language,
+        addedLines: p.addedLines,
+        deletedLines: p.deletedLines,
+        beforeContent: p.beforeContent,
+        afterContent: p.afterContent,
+        omittedReason: p.omittedReason,
+        fileRecord: p.headFile,
+        isUnchangedInCompare: p.isUnchangedBetweenRevisions,
+      }));
+    }
+    return [...ordered.changedFiles, ...ordered.contextFiles].map((f) => ({
+      path: f.path,
+      oldPath: f.old_path,
+      changeType: f.change_type,
+      language: f.language,
+      addedLines: f.added_lines,
+      deletedLines: f.deleted_lines,
+      beforeContent: f.before_content,
+      afterContent: f.after_content,
+      omittedReason: f.omitted_reason,
+      fileRecord: f,
+      isUnchangedInCompare: false,
+    }));
+  }, [compareMode, comparePairs, ordered.changedFiles, ordered.contextFiles]);
+
+  // Select first file automatically when detail loads or file set changes.
+  useEffect(() => {
+    if (availableFiles.length === 0) {
+      setActiveFilePath("");
+      return;
+    }
+    if (!availableFiles.some((f) => f.path === activeFilePath)) {
+      setActiveFilePath(availableFiles[0].path);
+    }
+  }, [availableFiles, activeFilePath]);
+
+  const activeFile = useMemo(
+    () => availableFiles.find((f) => f.path === activeFilePath) ?? availableFiles[0] ?? null,
+    [availableFiles, activeFilePath],
+  );
+
   const commentCounts = useMemo(
     () => (detail ? countCommentsByFile(detail.comments) : {}),
     [detail],
   );
 
   const generalThreads = useMemo(
-    () =>
-      detail ? detail.comments.filter((t) => t.root.side === "general") : [],
+    () => (detail ? detail.comments.filter((t) => t.root.side === "general") : []),
     [detail],
   );
 
@@ -395,6 +446,143 @@ export function ReviewWorkspace({
     [detail?.files],
   );
 
+  const activeWalkthrough = useMemo(() => {
+    if (!activeFile || !detail) {
+      return { items: [], fileWhyNotes: [], topThreads: [] };
+    }
+    return buildWalkthroughModel({
+      beforeContent: activeFile.beforeContent,
+      afterContent: activeFile.afterContent,
+      changeType: activeFile.changeType,
+      revision: detail.revision.revision,
+      whyNotes: !compareMode && showWhy ? (whyByFile.get(activeFile.path) ?? []) : [],
+      threads: compareMode ? [] : (threadsByFile.get(activeFile.path) ?? []),
+    });
+  }, [activeFile, detail, compareMode, showWhy, whyByFile, threadsByFile]);
+
+  useEffect(() => {
+    if (!activeWalkthrough.items.some((it) => it.id === activeItemId)) {
+      setActiveItemId(activeWalkthrough.items[0]?.id ?? null);
+      setPeekActiveDiff(false);
+    }
+  }, [activeWalkthrough.items, activeItemId]);
+
+  const effectiveCodeMode: CodeCanvasMode = activeFile
+    ? resolveEffectiveCodeMode(
+        preferredCodeMode,
+        activeFile.changeType,
+        activeFile.beforeContent,
+        activeFile.afterContent,
+      )
+    : preferredCodeMode;
+
+  const recomputeConnector = useCallback(() => {
+    const stageEl = stageRef.current;
+    const editorEl = editorPaneRef.current;
+    const cardEl = activeCardElRef.current;
+    if (
+      !stageEl ||
+      !editorEl ||
+      !cardEl ||
+      !anchorMetrics ||
+      !anchorMetrics.visible ||
+      effectiveCodeMode === "diff"
+    ) {
+      setConnector(null);
+      return;
+    }
+    const stageRect = stageEl.getBoundingClientRect();
+    const editorRect = editorEl.getBoundingClientRect();
+    const cardRect = cardEl.getBoundingClientRect();
+    if (cardRect.bottom < stageRect.top + 8 || cardRect.top > stageRect.bottom - 8) {
+      setConnector(null);
+      return;
+    }
+    const next = computeOrthogonalConnector(
+      {
+        right: editorRect.right - stageRect.left - 10,
+        midY: editorRect.top - stageRect.top + anchorMetrics.midY,
+      },
+      {
+        left: cardRect.left - stageRect.left,
+        anchorY: cardRect.top - stageRect.top + Math.min(24, cardRect.height / 2),
+      },
+    );
+    setConnector(next);
+  }, [anchorMetrics, effectiveCodeMode]);
+
+  useLayoutEffect(() => {
+    recomputeConnector();
+  }, [recomputeConnector, activeItemId, peekActiveDiff, activeFilePath, overviewOpen]);
+
+  useEffect(() => {
+    const rail = railScrollRef.current;
+    const onUpdate = () => recomputeConnector();
+    rail?.addEventListener("scroll", onUpdate, { passive: true });
+    window.addEventListener("resize", onUpdate);
+    const ro =
+      typeof ResizeObserver !== "undefined" && stageRef.current
+        ? new ResizeObserver(onUpdate)
+        : null;
+    if (ro && stageRef.current) {
+      ro.observe(stageRef.current);
+    }
+    return () => {
+      rail?.removeEventListener("scroll", onUpdate);
+      window.removeEventListener("resize", onUpdate);
+      ro?.disconnect();
+    };
+  }, [recomputeConnector]);
+
+  const stepActiveItem = useCallback(
+    (delta: number) => {
+      const list = activeWalkthrough.items;
+      if (list.length === 0) {
+        return;
+      }
+      const curIdx = list.findIndex((it) => it.id === activeItemId);
+      const nextIdx =
+        curIdx < 0 ? 0 : (curIdx + delta + list.length) % list.length;
+      setActiveItemId(list[nextIdx].id);
+    },
+    [activeWalkthrough.items, activeItemId],
+  );
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target?.isContentEditable
+      ) {
+        if (e.key === "Escape") {
+          setActiveDraft(null);
+          setGeneralComposerOpen(false);
+        }
+        return;
+      }
+      if (e.key === "/") {
+        e.preventDefault();
+        fileSearchRef.current?.focus();
+      } else if (e.key === "n" || e.key === "]") {
+        e.preventDefault();
+        stepActiveItem(1);
+      } else if (e.key === "p") {
+        e.preventDefault();
+        stepActiveItem(-1);
+      } else if (e.key === "Escape") {
+        setActiveDraft(null);
+        setGeneralComposerOpen(false);
+        setPeekActiveDiff(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [stepActiveItem]);
+
   const filteredChanged = useMemo(() => {
     const q = fileQuery.trim().toLowerCase();
     if (!q) {
@@ -422,6 +610,11 @@ export function ReviewWorkspace({
     return comparePairs.filter((p) => p.path.toLowerCase().includes(q));
   }, [comparePairs, fileQuery]);
 
+  const changedFolderGroups = useMemo(
+    () => groupFilesByFolder(filteredChanged),
+    [filteredChanged],
+  );
+
   const viewedCount = ordered.changedFiles.filter((f) => f.viewed).length;
   const openCommentCount = detail
     ? detail.comments.filter((t) => t.root.status === "open").length
@@ -438,7 +631,27 @@ export function ReviewWorkspace({
     }
   }
 
-  async function handleSubmitLineComment(body: string) {
+  async function handleSubmitAnchoredQuestion(
+    side: "after" | "before",
+    startLine: number,
+    endLine: number,
+    body: string,
+  ) {
+    if (!detail || !activeFile) {
+      return;
+    }
+    await createComment(reviewID, {
+      revision: detail.revision.revision,
+      file_path: activeFile.path,
+      side,
+      start_line: startLine,
+      end_line: endLine,
+      body,
+    });
+    await refreshCurrent();
+  }
+
+  async function handleSubmitDraftComment(body: string) {
     if (!detail || !activeDraft) {
       return;
     }
@@ -500,6 +713,7 @@ export function ReviewWorkspace({
   }
 
   async function handleToggleViewed(fileID: number, viewed: boolean) {
+    setViewedBusy(true);
     try {
       await setFileViewed(reviewID, fileID, viewed);
       detailReqSeqRef.current += 1;
@@ -515,12 +729,12 @@ export function ReviewWorkspace({
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update viewed state");
+    } finally {
+      setViewedBusy(false);
     }
   }
 
-  async function handleReviewDecision(
-    status: "open" | "approved" | "archived",
-  ) {
+  async function handleReviewDecision(status: "open" | "approved" | "archived") {
     if (statusBusy) {
       return;
     }
@@ -529,11 +743,7 @@ export function ReviewWorkspace({
     try {
       const expectedRevision =
         status === "approved" ? detail?.revision.revision : undefined;
-      const updated = await updateReviewStatus(
-        reviewID,
-        status,
-        expectedRevision,
-      );
+      const updated = await updateReviewStatus(reviewID, status, expectedRevision);
       detailReqSeqRef.current += 1;
       setDetail((prev) => (prev ? { ...prev, review: updated } : prev));
     } catch (err) {
@@ -583,38 +793,45 @@ export function ReviewWorkspace({
     }
   }
 
-  function startSidebarResize(startX: number) {
-    const baseWidth = sidebarWidth;
-    function onMouseMove(ev: MouseEvent) {
-      const next = Math.min(480, Math.max(220, baseWidth + (ev.clientX - startX)));
-      setSidebarWidth(next);
-    }
-    function onMouseUp() {
-      window.removeEventListener("mousemove", onMouseMove);
-      window.removeEventListener("mouseup", onMouseUp);
-    }
-    window.addEventListener("mousemove", onMouseMove);
-    window.addEventListener("mouseup", onMouseUp);
-  }
-
   function jumpToFile(filePath: string) {
-    document
-      .getElementById(makeSectionId(filePath))
-      ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    setActiveFilePath(filePath);
+    setOverviewOpen(false);
   }
 
   if (loading && !detail) {
-    return <div className="empty-state">Loading review...</div>;
+    return (
+      <AppShell
+        activeSite="reviews"
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        onNavigate={onNavigate}
+        sidebarTitle="Review"
+      >
+        <div className="empty-state">Loading review...</div>
+      </AppShell>
+    );
   }
 
   if (error && !detail) {
     return (
-      <div className="empty-state">
-        <div className="banner-error">{error}</div>
-        <button type="button" className="btn-ghost" onClick={onNavigateList}>
-          Back to reviews
-        </button>
-      </div>
+      <AppShell
+        activeSite="reviews"
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        onNavigate={onNavigate}
+        sidebarTitle="Review"
+      >
+        <div className="empty-state">
+          <div className="banner-error">{error}</div>
+          <button
+            type="button"
+            className="btn-ghost"
+            onClick={() => onNavigate("/reviews")}
+          >
+            Back to reviews
+          </button>
+        </div>
+      </AppShell>
     );
   }
 
@@ -624,10 +841,7 @@ export function ReviewWorkspace({
 
   const rev = detail.revision;
   const review = detail.review;
-  const compareBaseOptions = detail.revisions.filter(
-    (r) => r.revision < rev.revision,
-  );
-  const compareMode = overviewMode.kind === "compare";
+  const compareBaseOptions = detail.revisions.filter((r) => r.revision < rev.revision);
   const isArchived = review.status === "archived";
   const canApprove = canApproveReviewRevision(review, rev);
   const latestRevInfo = detail.revisions.find(
@@ -645,415 +859,422 @@ export function ReviewWorkspace({
         : `Switch to revision ${review.current_revision} before approving`;
   }
 
-  return (
-    <div ref={shellRef} className="ide-shell">
-      <header ref={topbarRef} className="topbar topbar--ide">
-        <div className="topbar-left">
+  const activeItemIndex = activeWalkthrough.items.findIndex(
+    (it) => it.id === activeItemId,
+  );
+
+  const sidebarContent = (
+    <>
+      <div className="sidebar-stats">
+        {compareMode ? (
+          <span>
+            {comparePairs ? `${comparePairs.length} compared` : "Loading comparison..."}
+          </span>
+        ) : (
+          <span>
+            {ordered.changedFiles.length} changed · {viewedCount}/{ordered.changedFiles.length} viewed
+          </span>
+        )}
+        {!compareMode && openCommentCount > 0 ? (
+          <span className="open-count">{openCommentCount} open</span>
+        ) : null}
+      </div>
+
+      <div className="sidebar-filter-wrap">
+        <input
+          ref={fileSearchRef}
+          type="search"
+          className="sidebar-search"
+          placeholder="Filter files ( / )"
+          value={fileQuery}
+          onChange={(e) => setFileQuery(e.target.value)}
+        />
+        {fileQuery ? (
           <button
             type="button"
             className="icon-btn"
-            aria-label="Toggle file explorer"
-            onClick={() => setSidebarOpen((v) => !v)}
+            aria-label="Clear file filter"
+            onClick={() => setFileQuery("")}
           >
-            <Menu size={15} />
+            <X size={13} />
           </button>
-          <a href="/" className="brand-link">
-            krakozhia
-          </a>
-          <span className="crumb-sep">/</span>
-          <a
-            href={`/projects/${encodeURIComponent(review.project)}?tab=reviews`}
-            className="crumb-link"
-          >
-            {review.project}
-          </a>
-          <span className="crumb-sep">/</span>
-          <a
-            href="/reviews"
-            className="crumb-link"
-            onClick={(e) => {
-              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                return;
-              }
-              e.preventDefault();
-              onNavigateList();
-            }}
-          >
-            Reviews
-          </a>
-          <span className="crumb-sep">/</span>
-          <span className="topbar-review-title" title={review.title}>
-            {review.title}
-          </span>
-          <span className={`status-pill status-pill--${review.status}`}>
-            {STATUS_LABEL[review.status]}
-          </span>
-          <span
-            className={`agent-pill agent-pill--${agentStatus}`}
-            title={
-              agentStatus === "listening"
-                ? "Agent watcher connected for live answers"
-                : agentStatus === "replying"
-                  ? "Agent is actively handling this review"
-                  : "No agent watcher connected"
-            }
-          >
-            <span className="agent-dot" aria-hidden="true" />
-            <span>
-              {agentStatus === "listening"
-                ? "Agent live"
-                : agentStatus === "replying"
-                  ? "Agent replying"
-                  : "Agent offline"}
-            </span>
-          </span>
-        </div>
+        ) : null}
+      </div>
 
-        <div className="topbar-right">
-          {detail.revisions.length > 1 ? (
-            <select
-              aria-label="Revision"
-              className="control-select control-select--compact"
-              value={selectedRevision}
-              onChange={(e) => {
-                const nextRev = Number(e.target.value);
-                setCompareRevision(0);
-                void loadDetail(nextRev);
-              }}
-            >
-              {detail.revisions.map((item) => (
-                <option key={item.revision} value={item.revision}>
-                  Rev {item.revision} ({item.status})
-                </option>
-              ))}
-            </select>
-          ) : (
-            <span className="meta-chip">Rev {rev.revision}</span>
-          )}
-
-          {compareBaseOptions.length > 0 ? (
-            <select
-              aria-label="Compare against revision"
-              className="control-select control-select--compact"
-              value={compareRevision}
-              onChange={(e) => setCompareRevision(Number(e.target.value))}
-            >
-              <option value={0}>Base -&gt; Rev {rev.revision}</option>
-              {compareBaseOptions.map((item) => (
-                <option key={item.revision} value={item.revision}>
-                  Compare Rev {item.revision} -&gt; Rev {rev.revision}
-                </option>
-              ))}
-            </select>
-          ) : null}
-
-          <div className="segmented" role="group" aria-label="Diff layout">
-            <button
-              type="button"
-              className={diffStyle === "unified" ? "segmented-item active" : "segmented-item"}
-              onClick={() => setDiffStyle("unified")}
-            >
-              Unified
-            </button>
-            <button
-              type="button"
-              className={diffStyle === "split" ? "segmented-item active" : "segmented-item"}
-              onClick={() => setDiffStyle("split")}
-            >
-              Split
-            </button>
-          </div>
-
-          <div className="segmented" role="group" aria-label="Context expansion">
-            <button
-              type="button"
-              className={!globalFullFile ? "segmented-item active" : "segmented-item"}
-              onClick={() => setGlobalFullFile(false)}
-            >
-              Diff
-            </button>
-            <button
-              type="button"
-              className={globalFullFile ? "segmented-item active" : "segmented-item"}
-              onClick={() => setGlobalFullFile(true)}
-            >
-              Full
-            </button>
-          </div>
-
-          <button
-            type="button"
-            className={showWhy ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
-            onClick={() => setShowWhy((v) => !v)}
-            disabled={compareMode}
-            title={compareMode ? "WHY notes are hidden in compare mode" : "Toggle WHY cards"}
-          >
-            {showWhy ? <Eye size={13} /> : <EyeOff size={13} />}
-            <span>WHY ({detail.why_notes.length})</span>
-          </button>
-
-          <div className="action-group">
-            {isReviewTutorialEligible(review.status, rev.status) ? (
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                onClick={() => setLearnModalOpen(true)}
-                title="Generate a standalone Learn this PR tutorial"
-              >
-                <GraduationCap size={13} />
-                <span>Learn this PR</span>
-              </button>
-            ) : null}
-            <a
-              href="/tutorials"
-              className="btn-ghost btn-sm"
-              onClick={(e) => {
-                if (!onNavigateTutorials || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                  return;
-                }
-                e.preventDefault();
-                onNavigateTutorials();
-              }}
-            >
-              Tutorials
-            </a>
-            {isArchived ? (
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                title="Reopen review"
-                aria-label="Reopen review"
-                onClick={() => void handleReviewDecision("open")}
-                disabled={statusBusy}
-              >
-                <ArchiveRestore size={13} />
-                <span>Reopen</span>
-              </button>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="btn-resolve btn-sm"
-                  onClick={() => void handleReviewDecision("approved")}
-                  disabled={statusBusy || !canApprove}
-                  title={approveTitle}
+      <div className="sidebar-file-list">
+        {compareMode ? (
+          comparePairs ? (
+            <>
+              <div className="sidebar-group-label">Compared files</div>
+              {filteredComparePairs.map((pair) => (
+                <div
+                  key={pair.path}
+                  className={
+                    activeFile?.path === pair.path
+                      ? "sidebar-file-row sidebar-file-row--active"
+                      : "sidebar-file-row"
+                  }
                 >
-                  <CheckCircle2 size={13} />
-                  <span>Approve</span>
-                </button>
-                <button
-                  type="button"
-                  className="icon-btn"
-                  title="Archive review"
-                  aria-label="Archive review"
-                  onClick={() => void handleReviewDecision("archived")}
-                  disabled={statusBusy}
-                >
-                  <Archive size={14} />
-                </button>
-              </>
-            )}
-          </div>
-
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onToggleTheme}
-            aria-label="Toggle color theme"
-          >
-            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
-          </button>
-        </div>
-      </header>
-
-      <div className="ide-body">
-        {sidebarOpen ? (
-          <>
-            <aside className="ide-sidebar" style={{ width: sidebarWidth }}>
-              <div className="sidebar-top">
-                <div className="sidebar-stats">
-                  {compareMode ? (
-                    <span>
-                      {comparePairs ? `${comparePairs.length} compared` : "Loading comparison..."}
+                  <button
+                    type="button"
+                    className="sidebar-file-btn"
+                    onClick={() => jumpToFile(pair.path)}
+                    title={pair.path}
+                  >
+                    <span className={`tree-letter tree-letter--${pair.changeType}`}>
+                      {CHANGE_LETTER[pair.changeType] ?? "M"}
                     </span>
-                  ) : (
-                    <span>
-                      {ordered.changedFiles.length} changed · {viewedCount}/{ordered.changedFiles.length} viewed
+                    <span className="tree-path">{pair.path}</span>
+                    <span className="tree-counts">
+                      {pair.isUnchangedBetweenRevisions ? (
+                        <span className="tree-same">same</span>
+                      ) : (
+                        <>
+                          <span className="tree-stat-add">+{pair.addedLines}</span>
+                          <span className="tree-stat-del">-{pair.deletedLines}</span>
+                        </>
+                      )}
                     </span>
-                  )}
-                  {!compareMode && openCommentCount > 0 ? (
-                    <span className="open-count">{openCommentCount} open</span>
-                  ) : null}
+                  </button>
                 </div>
-                <div className="sidebar-filter-wrap">
-                  <input
-                    ref={fileSearchRef}
-                    type="search"
-                    className="sidebar-search"
-                    placeholder="Filter files ( / )"
-                    value={fileQuery}
-                    onChange={(e) => setFileQuery(e.target.value)}
-                  />
-                  {fileQuery ? (
+              ))}
+            </>
+          ) : (
+            <div className="sidebar-group-label">Loading compared files...</div>
+          )
+        ) : (
+          <>
+            <div className="sidebar-group-label">Changed files</div>
+            {changedFolderGroups.map((group) => (
+              <div key={group.folder || "__root__"} className="tree-folder-group">
+                {group.folder ? (
+                  <div className="tree-folder-label">
+                    <Folder size={12} />
+                    <span>{group.folder}</span>
+                  </div>
+                ) : null}
+                {group.entries.map(({ file: f, baseName, orderIndex }) => {
+                  const counts = commentCounts[f.path];
+                  const whyCount = whyByFile.get(f.path)?.length ?? 0;
+                  const isActive = activeFile?.path === f.path;
+                  return (
+                    <div
+                      key={f.id}
+                      className={
+                        isActive
+                          ? "sidebar-file-row sidebar-file-row--active"
+                          : "sidebar-file-row"
+                      }
+                    >
+                      <input
+                        type="checkbox"
+                        className="tree-viewed-chk"
+                        checked={f.viewed}
+                        aria-label={`Mark ${f.path} viewed`}
+                        onChange={() => void handleToggleViewed(f.id, !f.viewed)}
+                      />
+                      <button
+                        type="button"
+                        className="sidebar-file-btn"
+                        onClick={() => jumpToFile(f.path)}
+                        title={f.path}
+                      >
+                        <span className="tree-order-num">{orderIndex}</span>
+                        <span className={`tree-letter tree-letter--${f.change_type}`}>
+                          {CHANGE_LETTER[f.change_type] ?? "M"}
+                        </span>
+                        <span className="tree-path">{baseName}</span>
+                        <span className="tree-counts">
+                          <span className="tree-stat-add">+{f.added_lines}</span>
+                          <span className="tree-stat-del">-{f.deleted_lines}</span>
+                          {whyCount > 0 ? <span className="tree-why">{whyCount}W</span> : null}
+                          {counts?.open ? <span className="tree-open">{counts.open}</span> : null}
+                        </span>
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+
+            {filteredContext.length > 0 ? (
+              <>
+                <div className="sidebar-group-label">Context files</div>
+                {filteredContext.map((f) => (
+                  <div
+                    key={f.id}
+                    className={
+                      activeFile?.path === f.path
+                        ? "sidebar-file-row sidebar-file-row--active"
+                        : "sidebar-file-row"
+                    }
+                  >
                     <button
                       type="button"
-                      className="icon-btn"
-                      aria-label="Clear file filter"
-                      onClick={() => setFileQuery("")}
+                      className="sidebar-file-btn"
+                      onClick={() => jumpToFile(f.path)}
+                      title={f.path}
                     >
-                      <X size={13} />
+                      <span className="tree-letter tree-letter--context">C</span>
+                      <span className="tree-path">{f.path}</span>
                     </button>
-                  ) : null}
-                </div>
-              </div>
-
-              <div className="sidebar-list">
-                {compareMode ? (
-                  comparePairs ? (
-                    <>
-                      <div className="sidebar-group-label">Compared files</div>
-                      {filteredComparePairs.map((pair) => (
-                        <div key={pair.path} className="sidebar-file-row">
-                          <button
-                            type="button"
-                            className="sidebar-file-btn"
-                            onClick={() => jumpToFile(pair.path)}
-                            title={pair.path}
-                          >
-                            <span className={`tree-letter tree-letter--${pair.changeType}`}>
-                              {CHANGE_LETTER[pair.changeType] ?? "M"}
-                            </span>
-                            <span className="tree-path">{pair.path}</span>
-                            <span className="tree-counts">
-                              {pair.isUnchangedBetweenRevisions ? (
-                                <span className="tree-same">same</span>
-                              ) : pair.omittedReason &&
-                                pair.addedLines === 0 &&
-                                pair.deletedLines === 0 ? (
-                                <span className="tree-same">{pair.omittedReason}</span>
-                              ) : (
-                                <>
-                                  <span className="tree-stat-add">+{pair.addedLines}</span>
-                                  <span className="tree-stat-del">-{pair.deletedLines}</span>
-                                </>
-                              )}
-                            </span>
-                          </button>
-                        </div>
-                      ))}
-                    </>
-                  ) : (
-                    <div className="sidebar-group-label">Loading compared files...</div>
-                  )
-                ) : (
-                  <>
-                    <div className="sidebar-group-label">Changed files</div>
-                    {filteredChanged.map((f) => {
-                      const counts = commentCounts[f.path];
-                      const whyCount = whyByFile.get(f.path)?.length ?? 0;
-                      return (
-                        <div key={f.id} className="sidebar-file-row">
-                          <input
-                            type="checkbox"
-                            className="tree-viewed-chk"
-                            checked={f.viewed}
-                            aria-label={`Mark ${f.path} viewed`}
-                            onChange={() => void handleToggleViewed(f.id, !f.viewed)}
-                          />
-                          <button
-                            type="button"
-                            className="sidebar-file-btn"
-                            onClick={() => jumpToFile(f.path)}
-                            title={f.path}
-                          >
-                            <span className={`tree-letter tree-letter--${f.change_type}`}>
-                              {CHANGE_LETTER[f.change_type] ?? "M"}
-                            </span>
-                            <span className="tree-path">{f.path}</span>
-                            <span className="tree-counts">
-                              <span className="tree-stat-add">+{f.added_lines}</span>
-                              <span className="tree-stat-del">-{f.deleted_lines}</span>
-                              {whyCount > 0 ? <span className="tree-why">{whyCount}W</span> : null}
-                              {counts?.open ? <span className="tree-open">{counts.open}</span> : null}
-                            </span>
-                          </button>
-                        </div>
-                      );
-                    })}
-
-                    {filteredContext.length > 0 ? (
-                      <>
-                        <div className="sidebar-group-label">Context files</div>
-                        {filteredContext.map((f) => (
-                          <div key={f.id} className="sidebar-file-row">
-                            <button
-                              type="button"
-                              className="sidebar-file-btn"
-                              onClick={() => jumpToFile(f.path)}
-                              title={f.path}
-                            >
-                              <span className="tree-letter tree-letter--context">C</span>
-                              <span className="tree-path">{f.path}</span>
-                            </button>
-                          </div>
-                        ))}
-                      </>
-                    ) : null}
-                  </>
-                )}
-              </div>
-            </aside>
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize file sidebar"
-              className="sidebar-resizer"
-              onMouseDown={(e) => {
-                e.preventDefault();
-                startSidebarResize(e.clientX);
-              }}
-            />
+                  </div>
+                ))}
+              </>
+            ) : null}
           </>
+        )}
+      </div>
+    </>
+  );
+
+  const topbarLeft = (
+    <>
+      <span className="crumb-sep">/</span>
+      <a
+        href={`/projects/${encodeURIComponent(review.project)}?tab=reviews`}
+        className="crumb-link"
+        onClick={(e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+            return;
+          }
+          e.preventDefault();
+          onNavigate(`/projects/${encodeURIComponent(review.project)}?tab=reviews`);
+        }}
+      >
+        {review.project}
+      </a>
+      <span className="crumb-sep">/</span>
+      <a
+        href="/reviews"
+        className="crumb-link"
+        onClick={(e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+            return;
+          }
+          e.preventDefault();
+          onNavigate("/reviews");
+        }}
+      >
+        Reviews
+      </a>
+      <span className="crumb-sep">/</span>
+      <span className="topbar-review-title" title={review.title}>
+        {review.title}
+      </span>
+      <span className={`status-pill status-pill--${review.status}`}>
+        {STATUS_LABEL[review.status]}
+      </span>
+      <span
+        className={`agent-pill agent-pill--${agentStatus}`}
+        title={
+          agentStatus === "listening"
+            ? "Agent watcher connected for live answers"
+            : agentStatus === "replying"
+              ? "Agent is actively handling this review"
+              : "No agent watcher connected"
+        }
+      >
+        <span className="agent-dot" aria-hidden="true" />
+        <span>
+          {agentStatus === "listening"
+            ? "Agent live"
+            : agentStatus === "replying"
+              ? "Agent replying"
+              : "Agent offline"}
+        </span>
+      </span>
+    </>
+  );
+
+  const topbarRight = (
+    <>
+      {detail.revisions.length > 1 ? (
+        <select
+          aria-label="Revision"
+          className="control-select control-select--compact"
+          value={selectedRevision}
+          onChange={(e) => {
+            const nextRev = Number(e.target.value);
+            setCompareRevision(0);
+            void loadDetail(nextRev);
+          }}
+        >
+          {detail.revisions.map((item) => (
+            <option key={item.revision} value={item.revision}>
+              Rev {item.revision} ({item.status})
+            </option>
+          ))}
+        </select>
+      ) : (
+        <span className="meta-chip">Rev {rev.revision}</span>
+      )}
+
+      {compareBaseOptions.length > 0 ? (
+        <select
+          aria-label="Compare against revision"
+          className="control-select control-select--compact"
+          value={compareRevision}
+          onChange={(e) => setCompareRevision(Number(e.target.value))}
+        >
+          <option value={0}>Base -&gt; Rev {rev.revision}</option>
+          {compareBaseOptions.map((item) => (
+            <option key={item.revision} value={item.revision}>
+              Rev {item.revision} -&gt; Rev {rev.revision}
+            </option>
+          ))}
+        </select>
+      ) : null}
+
+      <div className="segmented" role="group" aria-label="Code canvas mode">
+        {(["original", "final", "diff"] as const).map((m) => (
+          <button
+            key={m}
+            type="button"
+            className={
+              effectiveCodeMode === m ? "segmented-item active" : "segmented-item"
+            }
+            onClick={() => setCodeMode(m)}
+            title={
+              m === "original"
+                ? "Clean original code with changed regions bracketed"
+                : m === "final"
+                  ? "Clean final code with changed regions bracketed"
+                  : "VS Code diff view"
+            }
+          >
+            {m === "original" ? "Original" : m === "final" ? "Final" : "Diff"}
+          </button>
+        ))}
+      </div>
+
+      <button
+        type="button"
+        className={overviewOpen ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
+        onClick={() => setOverviewOpen((v) => !v)}
+        title="Show review summary, test results, diagram, and general comments"
+      >
+        <FileText size={13} />
+        <span>Overview</span>
+      </button>
+
+      <button
+        type="button"
+        className={showWhy ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
+        onClick={() => setShowWhy((v) => !v)}
+        disabled={compareMode}
+        title={compareMode ? "WHY notes are hidden in compare mode" : "Toggle WHY notes"}
+      >
+        {showWhy ? <Eye size={13} /> : <EyeOff size={13} />}
+        <span>WHY ({detail.why_notes.length})</span>
+      </button>
+
+      <button
+        type="button"
+        className={showMinimap ? "icon-btn active-toggle" : "icon-btn"}
+        onClick={() => setShowMinimap((v) => !v)}
+        aria-label="Toggle editor minimap"
+        title="Toggle Monaco minimap"
+      >
+        <MapIcon size={14} />
+      </button>
+
+      <div className="action-group">
+        {isReviewTutorialEligible(review.status, rev.status) ? (
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            onClick={() => setLearnModalOpen(true)}
+            title="Generate a standalone Learn this PR tutorial"
+          >
+            <GraduationCap size={13} />
+            <span>Learn</span>
+          </button>
         ) : null}
 
-        <main className="ide-main">
-          {error ? <div className="banner-error">{error}</div> : null}
+        {isArchived ? (
+          <button
+            type="button"
+            className="btn-ghost btn-sm"
+            onClick={() => void handleReviewDecision("open")}
+            disabled={statusBusy}
+          >
+            <ArchiveRestore size={13} />
+            <span>Reopen</span>
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="btn-resolve btn-sm"
+              onClick={() => void handleReviewDecision("approved")}
+              disabled={statusBusy || !canApprove}
+              title={approveTitle}
+            >
+              <CheckCircle2 size={13} />
+              <span>Approve</span>
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title="Archive review"
+              aria-label="Archive review"
+              onClick={() => void handleReviewDecision("archived")}
+              disabled={statusBusy}
+            >
+              <Archive size={14} />
+            </button>
+          </>
+        )}
+      </div>
+    </>
+  );
 
-          {rev.status === "draft" ? (
-            <div className="banner-warn">
-              Revision {rev.revision} is still a draft snapshot waiting for agent WHY annotations.
-            </div>
-          ) : null}
+  return (
+    <AppShell
+      activeSite="reviews"
+      theme={theme}
+      onToggleTheme={onToggleTheme}
+      onNavigate={onNavigate}
+      topbarLeft={topbarLeft}
+      topbarRight={topbarRight}
+      sidebarTitle="Sites & Files"
+      sidebarBadge={String(ordered.changedFiles.length)}
+      sidebarContent={sidebarContent}
+      fullHeight
+    >
+      <div className="review-workbench">
+        {error ? <div className="banner-error review-banner">{error}</div> : null}
 
-          {pendingNewRevision !== null ? (
-            <div className="banner-info">
-              <span>Revision {pendingNewRevision} is ready from the agent.</span>
-              <button
-                type="button"
-                className="btn-primary btn-sm"
-                onClick={() => {
-                  const target = pendingNewRevision;
-                  setPendingNewRevision(null);
-                  setCompareRevision(0);
-                  void loadDetail(target);
-                }}
-              >
-                Load Rev {pendingNewRevision}
-              </button>
-            </div>
-          ) : null}
+        {rev.status === "draft" ? (
+          <div className="banner-warn review-banner">
+            Revision {rev.revision} is still a draft snapshot waiting for agent WHY annotations.
+          </div>
+        ) : null}
 
-          <section className="overview-card">
+        {pendingNewRevision !== null ? (
+          <div className="banner-info review-banner">
+            <span>Revision {pendingNewRevision} is ready from the agent.</span>
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => {
+                const target = pendingNewRevision;
+                setPendingNewRevision(null);
+                setCompareRevision(0);
+                void loadDetail(target);
+              }}
+            >
+              Load Rev {pendingNewRevision}
+            </button>
+          </div>
+        ) : null}
+
+        {overviewOpen ? (
+          <section className="overview-drawer">
             <div className="overview-head">
-              <button
-                type="button"
-                className="overview-toggle"
-                onClick={() => setOverviewOpen((v) => !v)}
-              >
-                {overviewOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
-                <span>Review summary and verification</span>
-              </button>
-              <div className="overview-meta">
+              <div className="overview-head-left">
+                <strong>Review summary and verification</strong>
                 {overviewMode.kind === "compare" ? (
                   <span className="mono-chip">
                     Rev {overviewMode.fromRevision} -&gt; Rev {overviewMode.toRevision}
@@ -1067,6 +1288,8 @@ export function ReviewWorkspace({
                 {rev.head_sha ? (
                   <span className="mono-chip">{rev.head_sha.slice(0, 8)}</span>
                 ) : null}
+              </div>
+              <div className="overview-meta">
                 {!compareMode ? (
                   <button
                     type="button"
@@ -1080,280 +1303,434 @@ export function ReviewWorkspace({
                     <span>General comment</span>
                   </button>
                 ) : null}
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Close overview"
+                  onClick={() => setOverviewOpen(false)}
+                >
+                  <X size={14} />
+                </button>
               </div>
             </div>
 
-            {overviewOpen ? (
-              <div className="overview-body">
-                {overviewMode.kind === "compare" ? (
-                  overviewMode.steps.length === 0 ||
-                  overviewMode.steps.every((s) => !s.stepSummaryMD) ? (
-                    <p className="muted-copy">
-                      No step summary recorded for Rev {overviewMode.fromRevision} -&gt; Rev{" "}
-                      {overviewMode.toRevision}.
-                    </p>
-                  ) : overviewMode.steps.length === 1 &&
-                    overviewMode.steps[0].fromRevision === overviewMode.fromRevision &&
-                    overviewMode.steps[0].toRevision === overviewMode.toRevision ? (
-                    <MarkdownText text={overviewMode.steps[0].stepSummaryMD} />
-                  ) : (
-                    <div className="compare-step-list">
-                      {overviewMode.steps.map((step) => (
-                        <div
-                          key={`${step.fromRevision}-${step.toRevision}`}
-                          className="step-summary-card"
-                        >
-                          <div className="step-summary-head">
-                            <span className="mono-chip">
-                              Rev {step.fromRevision} -&gt; Rev {step.toRevision}
-                            </span>
-                            {step.headSHA ? (
-                              <span className="mono-chip">{step.headSHA.slice(0, 8)}</span>
-                            ) : null}
-                          </div>
-                          {step.stepSummaryMD ? (
-                            <MarkdownText text={step.stepSummaryMD} />
-                          ) : (
-                            <p className="muted-copy">No step summary recorded for this step.</p>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )
-                ) : overviewMode.kind === "base_historical" ? (
-                  <>
-                    <div className="historical-summary-notice">
-                      <span>
-                        Overall review summary is shown on Base -&gt; Rev{" "}
-                        {overviewMode.latestRevision}.
-                      </span>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-sm"
-                        onClick={() => {
-                          setCompareRevision(0);
-                          void loadDetail(overviewMode.latestRevision);
-                        }}
+            <div className="overview-body">
+              {overviewMode.kind === "compare" ? (
+                overviewMode.steps.length === 0 ||
+                overviewMode.steps.every((s) => !s.stepSummaryMD) ? (
+                  <p className="muted-copy">
+                    No step summary recorded for Rev {overviewMode.fromRevision} -&gt; Rev{" "}
+                    {overviewMode.toRevision}.
+                  </p>
+                ) : overviewMode.steps.length === 1 &&
+                  overviewMode.steps[0].fromRevision === overviewMode.fromRevision &&
+                  overviewMode.steps[0].toRevision === overviewMode.toRevision ? (
+                  <MarkdownText text={overviewMode.steps[0].stepSummaryMD} />
+                ) : (
+                  <div className="compare-step-list">
+                    {overviewMode.steps.map((step) => (
+                      <div
+                        key={`${step.fromRevision}-${step.toRevision}`}
+                        className="step-summary-card"
                       >
-                        View Base -&gt; Rev {overviewMode.latestRevision}
-                      </button>
-                    </div>
-                    {overviewMode.stepSummaryMD ? (
-                      <div className="step-summary-card">
                         <div className="step-summary-head">
                           <span className="mono-chip">
-                            {overviewMode.previousRevision > 0
-                              ? `Changes in Rev ${overviewMode.previousRevision} -> Rev ${rev.revision}`
-                              : `Changes in Rev ${rev.revision}`}
+                            Rev {step.fromRevision} -&gt; Rev {step.toRevision}
                           </span>
+                          {step.headSHA ? (
+                            <span className="mono-chip">{step.headSHA.slice(0, 8)}</span>
+                          ) : null}
                         </div>
-                        <MarkdownText text={overviewMode.stepSummaryMD} />
+                        {step.stepSummaryMD ? (
+                          <MarkdownText text={step.stepSummaryMD} />
+                        ) : (
+                          <p className="muted-copy">No step summary recorded for this step.</p>
+                        )}
                       </div>
-                    ) : null}
-                  </>
-                ) : rev.summary_md ? (
-                  <MarkdownText text={rev.summary_md} />
-                ) : (
-                  <p className="muted-copy">No summary attached to this revision yet.</p>
-                )}
-
-                {rev.tests.length > 0 ? (
-                  <div className="tests-wrap">
-                    <table className="tests-table">
-                      <thead>
-                        <tr>
-                          <th>Check</th>
-                          <th>Scope</th>
-                          <th>Result</th>
-                          <th>Summary</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {rev.tests.map((t, idx) => (
-                          <tr key={`${t.command}-${idx}`}>
-                            <td className="mono-cell">{t.command}</td>
-                            <td>{t.scope || "-"}</td>
-                            <td>
-                              <span
-                                className={
-                                  t.passed
-                                    ? "test-result test-result--pass"
-                                    : "test-result test-result--fail"
-                                }
-                              >
-                                {t.passed ? "Pass" : "Fail"}
-                              </span>
-                            </td>
-                            <td>{t.summary || "-"}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                    ))}
                   </div>
-                ) : null}
-
-                {overviewMode.kind === "base_latest" &&
-                ((rev.diagram && rev.diagram.nodes.length > 0) ||
-                  rev.diagram_mermaid?.trim()) ? (
-                  <div className="diagram-wrap">
-                    <ReviewDiagram
-                      key={`${reviewID}-${rev.revision}`}
-                      diagram={rev.diagram}
-                      mermaidFallback={rev.diagram_mermaid}
-                      allFiles={detail.files}
-                      whyNotes={detail.why_notes}
-                      symbolIndex={symbolIndex}
-                      theme={theme}
-                      onJumpToFile={jumpToFile}
-                    />
+                )
+              ) : overviewMode.kind === "base_historical" ? (
+                <>
+                  <div className="historical-summary-notice">
+                    <span>
+                      Overall review summary is shown on Base -&gt; Rev{" "}
+                      {overviewMode.latestRevision}.
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-ghost btn-sm"
+                      onClick={() => {
+                        setCompareRevision(0);
+                        void loadDetail(overviewMode.latestRevision);
+                      }}
+                    >
+                      View Base -&gt; Rev {overviewMode.latestRevision}
+                    </button>
                   </div>
-                ) : null}
-
-                {!compareMode && generalThreads.length > 0
-                  ? (() => {
-                      const effectiveGeneralFolded =
-                        generalCommentsFolded ??
-                        shouldFoldCommentSectionByDefault(generalThreads);
-                      return (
-                        <CommentSection
-                          title="General comments"
-                          threads={generalThreads}
-                          folded={effectiveGeneralFolded}
-                          onToggle={() =>
-                            setGeneralCommentsFolded(!effectiveGeneralFolded)
-                          }
-                        >
-                          <div className="general-threads">
-                            {generalThreads.map((thread) => (
-                              <CommentThreadCard
-                                key={`${rev.revision}-${thread.root.id}`}
-                                thread={thread}
-                                currentRevision={rev.revision}
-                                allFiles={detail.files}
-                                symbolIndex={symbolIndex}
-                                theme={theme}
-                                agentReplying={
-                                  agentStatus === "replying" &&
-                                  replyingCommentID === thread.root.id
-                                }
-                                onReply={handleReply}
-                                onToggleStatus={handleToggleCommentStatus}
-                                onJumpToFile={jumpToFile}
-                              />
-                            ))}
-                          </div>
-                        </CommentSection>
-                      );
-                    })()
-                  : null}
-
-                {!compareMode && generalComposerOpen ? (
-                  <CommentComposer
-                    label="General review comment"
-                    submitting={submittingComment}
-                    error={commentError}
-                    onSubmit={handleSubmitGeneralComment}
-                    onCancel={() => {
-                      setGeneralComposerOpen(false);
-                      setCommentError(null);
-                    }}
-                  />
-                ) : null}
-              </div>
-            ) : null}
-          </section>
-
-          <div className="files-stream">
-            {compareMode ? (
-              comparePairs ? (
-                comparePairs.map((pair) => (
-                  <FileReviewSection
-                    key={`cmp-${pair.path}`}
-                    sectionId={makeSectionId(pair.path)}
-                    path={pair.path}
-                    oldPath={pair.oldPath}
-                    changeType={pair.changeType}
-                    language={pair.language}
-                    addedLines={pair.addedLines}
-                    deletedLines={pair.deletedLines}
-                    beforeContent={pair.beforeContent}
-                    afterContent={pair.afterContent}
-                    omittedReason={pair.omittedReason}
-                    fileRecord={pair.headFile}
-                    allFiles={detail.files}
-                    revision={rev.revision}
-                    compareMode={true}
-                    isUnchangedInCompare={pair.isUnchangedBetweenRevisions}
-                    whyNotes={[]}
-                    threads={[]}
-                    replyingCommentID={0}
-                    showWhy={false}
-                    diffStyle={diffStyle}
-                    globalFullFile={globalFullFile}
-                    theme={theme}
-                    activeDraft={null}
-                    submittingComment={false}
-                    commentError={null}
-                    onStartComment={() => {}}
-                    onCancelComment={() => {}}
-                    onSubmitComment={async () => {}}
-                    onReply={handleReply}
-                    onToggleCommentStatus={handleToggleCommentStatus}
-                  />
-                ))
+                  {overviewMode.stepSummaryMD ? (
+                    <div className="step-summary-card">
+                      <div className="step-summary-head">
+                        <span className="mono-chip">
+                          {overviewMode.previousRevision > 0
+                            ? `Changes in Rev ${overviewMode.previousRevision} -> Rev ${rev.revision}`
+                            : `Changes in Rev ${rev.revision}`}
+                        </span>
+                      </div>
+                      <MarkdownText text={overviewMode.stepSummaryMD} />
+                    </div>
+                  ) : null}
+                </>
+              ) : rev.summary_md ? (
+                <MarkdownText text={rev.summary_md} />
               ) : (
-                <div className="empty-state">Loading revision comparison...</div>
-              )
-            ) : (
-              allOrderedFiles.map((file) => (
-                  <FileReviewSection
-                    key={file.id}
-                    sectionId={makeSectionId(file.path)}
-                    path={file.path}
-                    oldPath={file.old_path}
-                    changeType={file.change_type}
-                    language={file.language}
-                    addedLines={file.added_lines}
-                    deletedLines={file.deleted_lines}
-                    beforeContent={file.before_content}
-                    afterContent={file.after_content}
-                    omittedReason={file.omitted_reason}
-                    fileRecord={file}
+                <p className="muted-copy">No summary attached to this revision yet.</p>
+              )}
+
+              {rev.tests.length > 0 ? (
+                <div className="tests-wrap">
+                  <table className="tests-table">
+                    <thead>
+                      <tr>
+                        <th>Check</th>
+                        <th>Scope</th>
+                        <th>Result</th>
+                        <th>Summary</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {rev.tests.map((t, idx) => (
+                        <tr key={`${t.command}-${idx}`}>
+                          <td className="mono-cell">{t.command}</td>
+                          <td>{t.scope || "-"}</td>
+                          <td>
+                            <span
+                              className={
+                                t.passed
+                                  ? "test-result test-result--pass"
+                                  : "test-result test-result--fail"
+                              }
+                            >
+                              {t.passed ? "Pass" : "Fail"}
+                            </span>
+                          </td>
+                          <td>{t.summary || "-"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
+
+              {overviewMode.kind === "base_latest" &&
+              ((rev.diagram && rev.diagram.nodes.length > 0) ||
+                rev.diagram_mermaid?.trim()) ? (
+                <div className="diagram-wrap">
+                  <ReviewDiagram
+                    key={`${reviewID}-${rev.revision}`}
+                    diagram={rev.diagram}
+                    mermaidFallback={rev.diagram_mermaid}
                     allFiles={detail.files}
+                    whyNotes={detail.why_notes}
                     symbolIndex={symbolIndex}
-                    revision={rev.revision}
-                    compareMode={false}
-                    isUnchangedInCompare={false}
-                    whyNotes={whyByFile.get(file.path) ?? []}
-                    threads={threadsByFile.get(file.path) ?? []}
-                    replyingCommentID={agentStatus === "replying" ? replyingCommentID : 0}
-                    showWhy={showWhy}
-                    diffStyle={diffStyle}
-                    globalFullFile={globalFullFile}
                     theme={theme}
-                    activeDraft={activeDraft}
-                    submittingComment={submittingComment}
-                    commentError={commentError}
-                    onStartComment={(draft) => {
-                      setCommentError(null);
-                      setActiveDraft(draft);
-                    }}
-                    onCancelComment={() => {
-                      setActiveDraft(null);
-                      setCommentError(null);
-                    }}
-                    onSubmitComment={handleSubmitLineComment}
-                    onReply={handleReply}
-                    onToggleCommentStatus={handleToggleCommentStatus}
                     onJumpToFile={jumpToFile}
-                    onToggleViewed={
-                      file.change_type === "context" ? undefined : handleToggleViewed
-                    }
                   />
-                ))
-            )}
+                </div>
+              ) : null}
+
+              {!compareMode && generalThreads.length > 0
+                ? (() => {
+                    const effectiveGeneralFolded =
+                      generalCommentsFolded ??
+                      shouldFoldCommentSectionByDefault(generalThreads);
+                    return (
+                      <CommentSection
+                        title="General comments"
+                        threads={generalThreads}
+                        folded={effectiveGeneralFolded}
+                        onToggle={() =>
+                          setGeneralCommentsFolded(!effectiveGeneralFolded)
+                        }
+                      >
+                        <div className="general-threads">
+                          {generalThreads.map((thread) => (
+                            <CommentThreadCard
+                              key={`${rev.revision}-${thread.root.id}`}
+                              thread={thread}
+                              currentRevision={rev.revision}
+                              allFiles={detail.files}
+                              symbolIndex={symbolIndex}
+                              theme={theme}
+                              agentReplying={
+                                agentStatus === "replying" &&
+                                replyingCommentID === thread.root.id
+                              }
+                              onReply={handleReply}
+                              onToggleStatus={handleToggleCommentStatus}
+                              onJumpToFile={jumpToFile}
+                            />
+                          ))}
+                        </div>
+                      </CommentSection>
+                    );
+                  })()
+                : null}
+
+              {!compareMode && generalComposerOpen ? (
+                <CommentComposer
+                  label="General review comment"
+                  submitting={submittingComment}
+                  error={commentError}
+                  onSubmit={handleSubmitGeneralComment}
+                  onCancel={() => {
+                    setGeneralComposerOpen(false);
+                    setCommentError(null);
+                  }}
+                />
+              ) : null}
+            </div>
+          </section>
+        ) : null}
+
+        {/* VS Code-style file tabs + active file toolbar */}
+        <div className="editor-tabs-bar">
+          <div className="editor-tabs-strip" role="tablist" aria-label="Review files">
+            {availableFiles.map((file) => {
+              const isSelected = activeFile?.path === file.path;
+              const baseName = file.path.includes("/")
+                ? file.path.slice(file.path.lastIndexOf("/") + 1)
+                : file.path;
+              return (
+                <button
+                  key={file.path}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  className={isSelected ? "editor-tab editor-tab--active" : "editor-tab"}
+                  title={file.path}
+                  onClick={() => setActiveFilePath(file.path)}
+                >
+                  <span className={`tree-letter tree-letter--${file.changeType}`}>
+                    {CHANGE_LETTER[file.changeType] ?? "M"}
+                  </span>
+                  <span className="editor-tab-name">{baseName}</span>
+                  {file.fileRecord?.viewed ? (
+                    <Check size={11} className="editor-tab-viewed" />
+                  ) : null}
+                </button>
+              );
+            })}
           </div>
-        </main>
+
+          {activeFile ? (
+            <div className="editor-tabs-actions">
+              {effectiveCodeMode === "diff" ? (
+                <>
+                  <div className="segmented" role="group" aria-label="Diff split mode">
+                    <button
+                      type="button"
+                      className={diffSplit ? "segmented-item active" : "segmented-item"}
+                      onClick={() => setDiffSplit(true)}
+                    >
+                      Split
+                    </button>
+                    <button
+                      type="button"
+                      className={!diffSplit ? "segmented-item active" : "segmented-item"}
+                      onClick={() => setDiffSplit(false)}
+                    >
+                      Inline
+                    </button>
+                  </div>
+                  <div className="segmented" role="group" aria-label="Diff unchanged context">
+                    <button
+                      type="button"
+                      className={!diffShowFull ? "segmented-item active" : "segmented-item"}
+                      onClick={() => setDiffShowFull(false)}
+                    >
+                      Hunks
+                    </button>
+                    <button
+                      type="button"
+                      className={diffShowFull ? "segmented-item active" : "segmented-item"}
+                      onClick={() => setDiffShowFull(true)}
+                    >
+                      Full
+                    </button>
+                  </div>
+                </>
+              ) : activeWalkthrough.items.length > 0 ? (
+                <div className="hunk-stepper">
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="Previous change (p)"
+                    aria-label="Previous change"
+                    onClick={() => stepActiveItem(-1)}
+                  >
+                    <ChevronLeft size={14} />
+                  </button>
+                  <span className="hunk-stepper-label mono">
+                    {activeItemIndex >= 0 ? activeItemIndex + 1 : 1}/
+                    {activeWalkthrough.items.length}
+                  </span>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="Next change (n)"
+                    aria-label="Next change"
+                    onClick={() => stepActiveItem(1)}
+                  >
+                    <ChevronRight size={14} />
+                  </button>
+                </div>
+              ) : null}
+
+              {activeFile.fileRecord &&
+              activeFile.changeType !== "context" &&
+              !compareMode ? (
+                <button
+                  type="button"
+                  className={
+                    activeFile.fileRecord.viewed
+                      ? "viewed-btn viewed-btn--on"
+                      : "viewed-btn"
+                  }
+                  disabled={viewedBusy}
+                  onClick={() =>
+                    void handleToggleViewed(
+                      activeFile.fileRecord!.id,
+                      !activeFile.fileRecord!.viewed,
+                    )
+                  }
+                >
+                  <Check size={13} />
+                  <span>Viewed</span>
+                </button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        {/* Active file breadcrumb strip */}
+        {activeFile ? (
+          <div className="editor-file-subbar">
+            <span className="editor-file-fullpath mono">
+              {activeFile.changeType === "renamed" &&
+              activeFile.oldPath &&
+              activeFile.oldPath !== activeFile.path
+                ? `${activeFile.oldPath} -> ${activeFile.path}`
+                : activeFile.path}
+            </span>
+            <span className="editor-file-meta">
+              {activeFile.changeType !== "context" && !activeFile.isUnchangedInCompare ? (
+                <span className="file-diffstat">
+                  <span className="stat-add">+{activeFile.addedLines}</span>
+                  <span className="stat-del">-{activeFile.deletedLines}</span>
+                </span>
+              ) : null}
+              {preferredCodeMode !== effectiveCodeMode ? (
+                <span className="mono-chip">
+                  Showing {effectiveCodeMode} (other side empty)
+                </span>
+              ) : null}
+            </span>
+          </div>
+        ) : null}
+
+        {/* Option C Code + Active Dashed Connector + Structured Walkthrough Rail */}
+        {!activeFile ? (
+          <div className="empty-state">No files in this review revision.</div>
+        ) : activeFile.isUnchangedInCompare ? (
+          <div className="empty-state">No changes in {activeFile.path} between the compared revisions.</div>
+        ) : activeFile.omittedReason ? (
+          <div className="empty-state">
+            File content omitted ({activeFile.omittedReason}).
+          </div>
+        ) : (
+          <div ref={stageRef} className="option-c-stage">
+            {connector ? (
+              <svg className="option-c-connector-svg" aria-hidden="true">
+                <path className="option-c-connector-path" d={connector.pathD} />
+                <circle
+                  className="option-c-connector-dot"
+                  cx={connector.startX}
+                  cy={connector.startY}
+                  r={3.5}
+                />
+                <polygon
+                  className="option-c-connector-dot"
+                  points={`${connector.endX},${connector.endY} ${connector.endX - 7},${connector.endY - 4} ${connector.endX - 7},${connector.endY + 4}`}
+                />
+              </svg>
+            ) : null}
+
+            <div ref={editorPaneRef} className="option-c-editor-pane">
+              <MonacoCodeStage
+                filePath={activeFile.path}
+                language={activeFile.language}
+                beforeContent={activeFile.beforeContent}
+                afterContent={activeFile.afterContent}
+                codeMode={effectiveCodeMode}
+                diffSplit={diffSplit}
+                diffShowFull={diffShowFull}
+                showMinimap={showMinimap}
+                theme={theme}
+                items={activeWalkthrough.items}
+                activeItemId={activeItemId}
+                peekActiveDiff={peekActiveDiff}
+                compareMode={compareMode}
+                onSelectItem={setActiveItemId}
+                onAskRange={(r) => {
+                  setCommentError(null);
+                  setActiveDraft({
+                    filePath: activeFile.path,
+                    side: r.side,
+                    startLine: r.startLine,
+                    endLine: r.endLine,
+                  });
+                }}
+                onActiveAnchorChange={setAnchorMetrics}
+              />
+            </div>
+
+            <div ref={railScrollRef} className="option-c-rail-pane">
+              <WalkthroughRail
+                filePath={activeFile.path}
+                revision={rev.revision}
+                codeMode={effectiveCodeMode}
+                items={activeWalkthrough.items}
+                fileWhyNotes={activeWalkthrough.fileWhyNotes}
+                topThreads={activeWalkthrough.topThreads}
+                activeItemId={activeItemId}
+                peekActiveDiff={peekActiveDiff}
+                compareMode={compareMode}
+                allFiles={detail.files}
+                symbolIndex={symbolIndex}
+                theme={theme}
+                replyingCommentID={agentStatus === "replying" ? replyingCommentID : 0}
+                activeDraft={activeDraft}
+                submittingComment={submittingComment}
+                commentError={commentError}
+                onSelectItem={setActiveItemId}
+                onTogglePeekDiff={() => setPeekActiveDiff((v) => !v)}
+                onSubmitAnchoredQuestion={handleSubmitAnchoredQuestion}
+                onCancelDraft={() => {
+                  setActiveDraft(null);
+                  setCommentError(null);
+                }}
+                onSubmitDraft={handleSubmitDraftComment}
+                onReply={handleReply}
+                onToggleCommentStatus={handleToggleCommentStatus}
+                onJumpToFile={jumpToFile}
+                activeCardRef={(el) => {
+                  activeCardElRef.current = el;
+                }}
+              />
+            </div>
+          </div>
+        )}
       </div>
 
       {learnModalOpen ? (
@@ -1364,14 +1741,10 @@ export function ReviewWorkspace({
           onClose={() => setLearnModalOpen(false)}
           onCreated={(tutorialID) => {
             setLearnModalOpen(false);
-            if (onOpenTutorial) {
-              onOpenTutorial(tutorialID);
-            } else {
-              window.location.assign(`/tutorials/${encodeURIComponent(tutorialID)}`);
-            }
+            onOpenTutorial(tutorialID);
           }}
         />
       ) : null}
-    </div>
+    </AppShell>
   );
 }

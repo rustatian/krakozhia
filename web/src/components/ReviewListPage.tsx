@@ -1,17 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArchiveRestore, GitPullRequest, GraduationCap, Moon, Sun } from "lucide-react";
+import { Archive, ArchiveRestore, GitPullRequest, GraduationCap } from "lucide-react";
 import { listReviews, updateReviewStatus } from "../api";
+import type { UITheme } from "../lib/highlight";
 import { applyReviewListStatusUpdate } from "../lib/reviewUtils";
 import { isReviewTutorialEligible } from "../lib/tutorialUtils";
 import type { ReviewSummaryResponse } from "../types";
+import { AppShell } from "./AppShell";
 import { LearnPRModal } from "./LearnPRModal";
 
 interface ReviewListPageProps {
-  theme: "dark" | "light";
+  theme: UITheme;
   onToggleTheme: () => void;
+  onNavigate: (url: string) => void;
   onOpenReview: (id: string) => void;
-  onNavigateTutorials?: () => void;
-  onOpenTutorial?: (id: string) => void;
+  onOpenTutorial: (id: string) => void;
 }
 
 const STATUS_OPTIONS = [
@@ -42,8 +44,8 @@ function formatDate(raw: string): string {
 export function ReviewListPage({
   theme,
   onToggleTheme,
+  onNavigate,
   onOpenReview,
-  onNavigateTutorials,
   onOpenTutorial,
 }: ReviewListPageProps) {
   const [reviews, setReviews] = useState<ReviewSummaryResponse[]>([]);
@@ -135,50 +137,24 @@ export function ReviewListPage({
   }
 
   return (
-    <div className="list-shell">
-      <header className="topbar">
-        <div className="topbar-left">
-          <a href="/" className="brand-link">
-            krakozhia
-          </a>
+    <AppShell
+      activeSite="reviews"
+      theme={theme}
+      onToggleTheme={onToggleTheme}
+      onNavigate={onNavigate}
+      topbarLeft={
+        <>
           <span className="crumb-sep">/</span>
           <span className="topbar-title">Code reviews</span>
-        </div>
-        <div className="topbar-right">
-          <a
-            href="/tutorials"
-            className="btn-ghost btn-sm"
-            onClick={(e) => {
-              if (!onNavigateTutorials || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                return;
-              }
-              e.preventDefault();
-              onNavigateTutorials();
-            }}
-          >
-            Tutorials
-          </a>
-          <a href="/" className="btn-ghost btn-sm">
-            Knowledge base
-          </a>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onToggleTheme}
-            aria-label="Toggle color theme"
-            title="Toggle dark or light theme"
-          >
-            {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-          </button>
-        </div>
-      </header>
-
-      <main className="list-main">
+        </>
+      }
+    >
+      <div className="page-container">
         <div className="list-header-row">
           <div>
             <h1 className="list-h1">Code reviews</h1>
             <p className="list-subtitle">
-              Inspect pre-push changes with inline WHY notes and send comments back to the agent.
+              Inspect pre-push changes with Monaco Editor, structured Change + WHY walkthroughs, and live agent Q&amp;A.
             </p>
           </div>
 
@@ -274,7 +250,14 @@ export function ReviewListPage({
                         <a
                           href={`/projects/${encodeURIComponent(r.project)}?tab=reviews`}
                           className="project-link"
-                          onClick={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+                              return;
+                            }
+                            e.preventDefault();
+                            onNavigate(`/projects/${encodeURIComponent(r.project)}?tab=reviews`);
+                          }}
                         >
                           {r.project}
                         </a>
@@ -333,7 +316,7 @@ export function ReviewListPage({
             </table>
           </div>
         )}
-      </main>
+      </div>
 
       {learnTarget ? (
         <LearnPRModal
@@ -343,14 +326,10 @@ export function ReviewListPage({
           onClose={() => setLearnTarget(null)}
           onCreated={(tutorialID) => {
             setLearnTarget(null);
-            if (onOpenTutorial) {
-              onOpenTutorial(tutorialID);
-            } else {
-              window.location.assign(`/tutorials/${encodeURIComponent(tutorialID)}`);
-            }
+            onOpenTutorial(tutorialID);
           }}
         />
       ) : null}
-    </div>
+    </AppShell>
   );
 }

@@ -7,11 +7,7 @@ import {
   Download,
   ExternalLink,
   Hammer,
-  Moon,
-  PanelLeftClose,
-  PanelLeftOpen,
   RotateCw,
-  Sun,
   XCircle,
 } from "lucide-react";
 import {
@@ -22,6 +18,7 @@ import {
   setTutorialStepCompleted,
   updateTutorialCommentStatus,
 } from "../api";
+import type { UITheme } from "../lib/highlight";
 import { buildCrossFileSymbolIndex } from "../lib/reviewUtils";
 import {
   filterNotesForSlice,
@@ -40,6 +37,7 @@ import type {
   TutorialStreamEvent,
   WorkerPresenceStatus,
 } from "../types";
+import { AppShell } from "./AppShell";
 import { CodeReferenceChips } from "./CodeReferenceChips";
 import { CommentComposer } from "./CommentComposer";
 import { CommentThreadCard } from "./CommentThreadCard";
@@ -52,9 +50,9 @@ import { TutorialCodeSlice } from "./TutorialCodeSlice";
 
 interface TutorialWorkspaceProps {
   tutorialID: string;
-  theme: "dark" | "light";
+  theme: UITheme;
   onToggleTheme: () => void;
-  onNavigateList: () => void;
+  onNavigate: (url: string) => void;
   onOpenReview: (reviewID: string) => void;
 }
 
@@ -118,7 +116,7 @@ export function TutorialWorkspace({
   tutorialID,
   theme,
   onToggleTheme,
-  onNavigateList,
+  onNavigate,
   onOpenReview,
 }: TutorialWorkspaceProps) {
   const [detail, setDetail] = useState<TutorialDetailResponse | null>(null);
@@ -129,8 +127,6 @@ export function TutorialWorkspace({
   const [viewTarget, setViewTarget] = useState<ViewTarget>("overview");
   const [codeViewMode, setCodeViewMode] = useState<CodeViewMode>("guided");
   const [buildMode, setBuildMode] = useState(false);
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [sidebarWidth, setSidebarWidth] = useState(280);
   const [workerStatus, setWorkerStatus] = useState<WorkerPresenceStatus>("offline");
   const [replyingCommentID, setReplyingCommentID] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
@@ -143,9 +139,6 @@ export function TutorialWorkspace({
   const [submittingFileComment, setSubmittingFileComment] = useState(false);
   const [fileCommentError, setFileCommentError] = useState<string | null>(null);
 
-  const shellRef = useRef<HTMLDivElement>(null);
-  const topbarRef = useRef<HTMLElement>(null);
-  const draggingRef = useRef(false);
   const detailReqSeqRef = useRef(0);
 
   const loadDetail = useCallback(async () => {
@@ -186,27 +179,6 @@ export function TutorialWorkspace({
     setActiveFileDraft(null);
     setFileCommentError(null);
   }, [viewTarget]);
-
-  useEffect(() => {
-    const shell = shellRef.current;
-    const bar = topbarRef.current;
-    if (!shell || !bar) {
-      return;
-    }
-    const syncOffset = () => {
-      shell.style.setProperty(
-        "--sticky-topbar-offset",
-        `${Math.ceil(bar.getBoundingClientRect().height)}px`,
-      );
-    };
-    syncOffset();
-    if (typeof ResizeObserver === "undefined") {
-      return;
-    }
-    const observer = new ResizeObserver(syncOffset);
-    observer.observe(bar);
-    return () => observer.disconnect();
-  }, [detail]);
 
   useEffect(() => {
     const src = new EventSource(
@@ -310,24 +282,6 @@ export function TutorialWorkspace({
     };
   }, [tutorialID, loadDetail]);
 
-  useEffect(() => {
-    function handleMove(e: MouseEvent) {
-      if (!draggingRef.current) {
-        return;
-      }
-      setSidebarWidth(Math.min(Math.max(e.clientX, 220), 460));
-    }
-    function handleUp() {
-      draggingRef.current = false;
-    }
-    window.addEventListener("mousemove", handleMove);
-    window.addEventListener("mouseup", handleUp);
-    return () => {
-      window.removeEventListener("mousemove", handleMove);
-      window.removeEventListener("mouseup", handleUp);
-    };
-  }, []);
-
   const allReviewFiles = useMemo(
     () => (detail ? toReviewFiles(detail.files) : []),
     [detail],
@@ -355,30 +309,60 @@ export function TutorialWorkspace({
 
   if (deleted) {
     return (
-      <div className="list-shell">
+      <AppShell
+        activeSite="tutorials"
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        onNavigate={onNavigate}
+        sidebarTitle="Tutorial"
+      >
         <div className="empty-state">
           <AlertTriangle size={20} />
           <div>This tutorial was deleted.</div>
-          <button type="button" className="btn-primary" onClick={onNavigateList}>
+          <button
+            type="button"
+            className="btn-primary"
+            onClick={() => onNavigate("/tutorials")}
+          >
             Back to tutorials
           </button>
         </div>
-      </div>
+      </AppShell>
     );
   }
 
   if (loading && !detail) {
-    return <div className="empty-state">Loading tutorial...</div>;
+    return (
+      <AppShell
+        activeSite="tutorials"
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        onNavigate={onNavigate}
+        sidebarTitle="Tutorial"
+      >
+        <div className="empty-state">Loading tutorial...</div>
+      </AppShell>
+    );
   }
 
   if (!detail) {
     return (
-      <div className="list-shell">
+      <AppShell
+        activeSite="tutorials"
+        theme={theme}
+        onToggleTheme={onToggleTheme}
+        onNavigate={onNavigate}
+        sidebarTitle="Tutorial"
+      >
         <div className="banner-error">{error ?? "Tutorial not found"}</div>
-        <button type="button" className="btn-ghost" onClick={onNavigateList}>
+        <button
+          type="button"
+          className="btn-ghost"
+          onClick={() => onNavigate("/tutorials")}
+        >
           Back to tutorials
         </button>
-      </div>
+      </AppShell>
     );
   }
 
@@ -552,253 +536,236 @@ export function TutorialWorkspace({
     }
   }
 
-  return (
-    <div ref={shellRef} className="ide-shell">
-      <header ref={topbarRef} className="topbar topbar--ide">
-        <div className="topbar-left">
+  const tutorialTopbarLeft = (
+    <>
+      <span className="crumb-sep">/</span>
+      <a
+        href={`/projects/${encodeURIComponent(tut.project)}?tab=tutorials`}
+        className="crumb-link"
+        onClick={(e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+            return;
+          }
+          e.preventDefault();
+          onNavigate(`/projects/${encodeURIComponent(tut.project)}?tab=tutorials`);
+        }}
+      >
+        {tut.project}
+      </a>
+      <span className="crumb-sep">/</span>
+      <a
+        href="/tutorials"
+        className="crumb-link"
+        onClick={(e) => {
+          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+            return;
+          }
+          e.preventDefault();
+          onNavigate("/tutorials");
+        }}
+      >
+        Tutorials
+      </a>
+      <span className="crumb-sep">/</span>
+      <span className="topbar-review-title" title={tut.title}>
+        {tut.title}
+      </span>
+      <span className={`status-pill status-pill--tut-${tut.status}`}>
+        {STATUS_DISPLAY[tut.status] ?? tut.status}
+      </span>
+      <span
+        className={`agent-pill agent-pill--${workerStatus === "online" ? "listening" : workerStatus}`}
+        title={
+          workerStatus === "online"
+            ? "Workstation worker online for Q&A"
+            : workerStatus === "replying"
+              ? "Workstation worker is answering a question"
+              : "Workstation worker offline (questions queue until reconnect)"
+        }
+      >
+        <span className="agent-dot" aria-hidden="true" />
+        <span>
+          {workerStatus === "online"
+            ? "Worker online"
+            : workerStatus === "replying"
+              ? "Replying"
+              : "Worker offline"}
+        </span>
+      </span>
+    </>
+  );
+
+  const tutorialTopbarRight = (
+    <>
+      {tut.review_id ? (
+        <a
+          href={`/reviews/${encodeURIComponent(tut.review_id)}`}
+          className="btn-ghost btn-sm"
+          onClick={(e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+              return;
+            }
+            e.preventDefault();
+            onOpenReview(tut.review_id!);
+          }}
+        >
+          <ExternalLink size={13} />
+          <span>Source PR</span>
+        </a>
+      ) : null}
+
+      {steps.length > 0 ? (
+        <>
           <button
             type="button"
-            className="icon-btn"
-            onClick={() => setSidebarOpen((v) => !v)}
-            aria-label={sidebarOpen ? "Collapse sidebar" : "Expand sidebar"}
+            className={buildMode ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
+            onClick={() => setBuildMode((v) => !v)}
+            title="Hide implementations behind Reveal toggles so you can implement each step yourself first"
           >
-            {sidebarOpen ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
+            <Hammer size={13} />
+            <span>Build Mode</span>
           </button>
-          <a href="/" className="brand-link">
-            krakozhia
-          </a>
-          <span className="crumb-sep">/</span>
-          <a
-            href={`/projects/${encodeURIComponent(tut.project)}?tab=tutorials`}
-            className="crumb-link"
-          >
-            {tut.project}
-          </a>
-          <span className="crumb-sep">/</span>
-          <a
-            href="/tutorials"
-            className="crumb-link"
-            onClick={(e) => {
-              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                return;
-              }
-              e.preventDefault();
-              onNavigateList();
-            }}
-          >
-            Tutorials
-          </a>
-          <span className="crumb-sep">/</span>
-          <span className="topbar-review-title" title={tut.title}>
-            {tut.title}
-          </span>
-          <span className={`status-pill status-pill--tut-${tut.status}`}>
-            {STATUS_DISPLAY[tut.status] ?? tut.status}
-          </span>
-          <span
-            className={`agent-pill agent-pill--${workerStatus === "online" ? "listening" : workerStatus}`}
-            title={
-              workerStatus === "online"
-                ? "Workstation worker online for Q&A"
-                : workerStatus === "replying"
-                  ? "Workstation worker is answering a question"
-                  : "Workstation worker offline (questions queue until reconnect)"
-            }
-          >
-            <span className="agent-dot" aria-hidden="true" />
-            <span>
-              {workerStatus === "online"
-                ? "Worker online"
-                : workerStatus === "replying"
-                  ? "Replying"
-                  : "Worker offline"}
-            </span>
-          </span>
-        </div>
 
-        <div className="topbar-right">
-          {tut.review_id ? (
-            <a
-              href={`/reviews/${encodeURIComponent(tut.review_id)}`}
-              className="btn-ghost btn-sm"
-              onClick={(e) => {
-                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                  return;
+          <div className="segmented" role="group" aria-label="Step code view">
+            {(["guided", "diff", "full"] as const).map((mode) => (
+              <button
+                key={mode}
+                type="button"
+                className={
+                  codeViewMode === mode ? "segmented-item active" : "segmented-item"
                 }
-                e.preventDefault();
-                onOpenReview(tut.review_id!);
-              }}
-            >
-              <ExternalLink size={13} />
-              <span>Source PR</span>
-            </a>
-          ) : null}
+                onClick={() => setCodeViewMode(mode)}
+              >
+                {mode === "guided" ? "Guided" : mode === "diff" ? "Step Diff" : "Full File"}
+              </button>
+            ))}
+          </div>
 
-          {steps.length > 0 ? (
-            <>
+          <a
+            href={`/tutorials/api/tutorials/${encodeURIComponent(tut.id)}/archive.tar.gz?step=${activeArchiveStep}`}
+            download
+            className="btn-ghost btn-sm"
+            title="Download standalone project archive up to the active step"
+          >
+            <Download size={13} />
+            <span>.tar.gz</span>
+          </a>
+        </>
+      ) : null}
+    </>
+  );
+
+  const tutorialSidebarContent = (
+    <>
+      <div className="sidebar-stats">
+        <span>
+          {stats.completed}/{stats.total} steps done
+        </span>
+        {stats.total > 0 ? <span>{stats.percent}%</span> : null}
+      </div>
+      {stats.total > 0 ? (
+        <div className="tut-progress-bar">
+          <div className="tut-progress-fill" style={{ width: `${stats.percent}%` }} />
+        </div>
+      ) : null}
+
+      <nav className="tut-nav-list" aria-label="Tutorial curriculum">
+        <button
+          type="button"
+          className={
+            viewTarget === "overview"
+              ? "tut-nav-item tut-nav-item--active"
+              : "tut-nav-item"
+          }
+          onClick={() => {
+            setViewTarget("overview");
+            window.scrollTo({ top: 0 });
+          }}
+        >
+          <BookOpen size={14} />
+          <span>Overview &amp; Scope</span>
+        </button>
+
+        {steps.map((st) => {
+          const openQ = openQuestionsByStep.get(st.step_index) ?? 0;
+          const isActive = viewTarget === st.step_index;
+          return (
+            <div
+              key={st.step_index}
+              className={
+                isActive ? "tut-nav-step tut-nav-step--active" : "tut-nav-step"
+              }
+            >
               <button
                 type="button"
-                className={buildMode ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
-                onClick={() => setBuildMode((v) => !v)}
-                title="Hide implementations behind Reveal toggles so you can implement each step yourself first"
+                className={
+                  st.completed
+                    ? "tut-step-check tut-step-check--done"
+                    : "tut-step-check"
+                }
+                aria-label={
+                  st.completed
+                    ? `Mark step ${st.step_index} incomplete`
+                    : `Mark step ${st.step_index} complete`
+                }
+                onClick={() =>
+                  void handleToggleStepCompleted(st.step_index, !st.completed)
+                }
               >
-                <Hammer size={13} />
-                <span>Build Mode</span>
+                {st.completed ? <Check size={11} /> : null}
               </button>
-
-              <div className="segmented" role="group" aria-label="Step code view">
-                {(["guided", "diff", "full"] as const).map((mode) => (
-                  <button
-                    key={mode}
-                    type="button"
-                    className={
-                      codeViewMode === mode ? "segmented-item active" : "segmented-item"
-                    }
-                    onClick={() => setCodeViewMode(mode)}
-                  >
-                    {mode === "guided" ? "Guided" : mode === "diff" ? "Step Diff" : "Full File"}
-                  </button>
-                ))}
-              </div>
-
-              <a
-                href={`/tutorials/api/tutorials/${encodeURIComponent(tut.id)}/archive.tar.gz?step=${activeArchiveStep}`}
-                download
-                className="btn-ghost btn-sm"
-                title="Download standalone project archive up to the active step"
+              <button
+                type="button"
+                className="tut-nav-step-btn"
+                onClick={() => {
+                  setViewTarget(st.step_index);
+                  window.scrollTo({ top: 0 });
+                }}
               >
-                <Download size={13} />
-                <span>.tar.gz</span>
-              </a>
-            </>
-          ) : null}
+                <span className="tut-nav-step-idx">Step {st.step_index}</span>
+                <span className="tut-nav-step-title">
+                  <InlineCodeText text={st.title} />
+                </span>
+              </button>
+              {openQ > 0 ? <span className="open-count">{openQ}</span> : null}
+            </div>
+          );
+        })}
 
+        {tut.sources && tut.sources.length > 0 ? (
           <button
             type="button"
-            className="icon-btn"
-            onClick={onToggleTheme}
-            aria-label="Toggle color theme"
+            className={
+              viewTarget === "sources"
+                ? "tut-nav-item tut-nav-item--active"
+                : "tut-nav-item"
+            }
+            onClick={() => {
+              setViewTarget("sources");
+              window.scrollTo({ top: 0 });
+            }}
           >
-            {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
+            <ExternalLink size={14} />
+            <span>Primary Sources</span>
           </button>
-        </div>
-      </header>
-
-      <div className="ide-body">
-        {sidebarOpen ? (
-          <>
-            <aside className="ide-sidebar" style={{ width: sidebarWidth }}>
-              <div className="sidebar-top">
-                <div className="sidebar-stats">
-                  <span>
-                    {stats.completed}/{stats.total} steps done
-                  </span>
-                  {stats.total > 0 ? <span>{stats.percent}%</span> : null}
-                </div>
-                {stats.total > 0 ? (
-                  <div className="tut-progress-bar">
-                    <div
-                      className="tut-progress-fill"
-                      style={{ width: `${stats.percent}%` }}
-                    />
-                  </div>
-                ) : null}
-              </div>
-
-              <nav className="tut-nav-list" aria-label="Tutorial curriculum">
-                <button
-                  type="button"
-                  className={
-                    viewTarget === "overview"
-                      ? "tut-nav-item tut-nav-item--active"
-                      : "tut-nav-item"
-                  }
-                  onClick={() => {
-                    setViewTarget("overview");
-                    window.scrollTo({ top: 0 });
-                  }}
-                >
-                  <BookOpen size={14} />
-                  <span>Overview &amp; Scope</span>
-                </button>
-
-                {steps.map((st) => {
-                  const openQ = openQuestionsByStep.get(st.step_index) ?? 0;
-                  const isActive = viewTarget === st.step_index;
-                  return (
-                    <div
-                      key={st.step_index}
-                      className={
-                        isActive ? "tut-nav-step tut-nav-step--active" : "tut-nav-step"
-                      }
-                    >
-                      <button
-                        type="button"
-                        className={
-                          st.completed
-                            ? "tut-step-check tut-step-check--done"
-                            : "tut-step-check"
-                        }
-                        aria-label={
-                          st.completed
-                            ? `Mark step ${st.step_index} incomplete`
-                            : `Mark step ${st.step_index} complete`
-                        }
-                        onClick={() =>
-                          void handleToggleStepCompleted(st.step_index, !st.completed)
-                        }
-                      >
-                        {st.completed ? <Check size={11} /> : null}
-                      </button>
-                      <button
-                        type="button"
-                        className="tut-nav-step-btn"
-                        onClick={() => {
-                          setViewTarget(st.step_index);
-                          window.scrollTo({ top: 0 });
-                        }}
-                      >
-                        <span className="tut-nav-step-idx">Step {st.step_index}</span>
-                        <span className="tut-nav-step-title">
-                          <InlineCodeText text={st.title} />
-                        </span>
-                      </button>
-                      {openQ > 0 ? <span className="open-count">{openQ}</span> : null}
-                    </div>
-                  );
-                })}
-
-                {tut.sources && tut.sources.length > 0 ? (
-                  <button
-                    type="button"
-                    className={
-                      viewTarget === "sources"
-                        ? "tut-nav-item tut-nav-item--active"
-                        : "tut-nav-item"
-                    }
-                    onClick={() => {
-                      setViewTarget("sources");
-                      window.scrollTo({ top: 0 });
-                    }}
-                  >
-                    <ExternalLink size={14} />
-                    <span>Primary Sources</span>
-                  </button>
-                ) : null}
-              </nav>
-            </aside>
-            <div
-              className="sidebar-resizer"
-              onMouseDown={() => {
-                draggingRef.current = true;
-              }}
-              role="separator"
-              aria-orientation="vertical"
-            />
-          </>
         ) : null}
+      </nav>
+    </>
+  );
 
-        <main className="ide-main tut-main">
+  return (
+    <AppShell
+      activeSite="tutorials"
+      theme={theme}
+      onToggleTheme={onToggleTheme}
+      onNavigate={onNavigate}
+      topbarLeft={tutorialTopbarLeft}
+      topbarRight={tutorialTopbarRight}
+      sidebarTitle="Sites & Steps"
+      sidebarBadge={`${stats.completed}/${stats.total}`}
+      sidebarContent={tutorialSidebarContent}
+    >
+      <div className="tut-main">
           {error ? <div className="banner-error">{error}</div> : null}
 
           {tut.status !== "ready" ? (
@@ -1300,6 +1267,15 @@ export function TutorialWorkspace({
                               setSubmittingFileComment(false);
                             }
                           }}
+                          onSubmitAnchoredQuestion={async (fp, _side, start, end, body) => {
+                            await handleCreateFileQuestion(
+                              currentStep.step_index,
+                              fp,
+                              start,
+                              end,
+                              body,
+                            );
+                          }}
                           onReply={handleReply}
                           onToggleCommentStatus={handleToggleCommentStatus}
                         />
@@ -1452,8 +1428,7 @@ export function TutorialWorkspace({
               </div>
             </div>
           ) : null}
-        </main>
       </div>
-    </div>
+    </AppShell>
   );
 }

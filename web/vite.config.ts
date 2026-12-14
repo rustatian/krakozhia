@@ -16,7 +16,7 @@ function keepDistGitkeep() {
 }
 
 export default defineConfig({
-  base: "/reviews/",
+  base: "/",
   plugins: [react(), tailwindcss(), keepDistGitkeep()],
   build: {
     outDir: "dist",
@@ -24,6 +24,10 @@ export default defineConfig({
   },
   server: {
     proxy: {
+      "/ui/api": {
+        target: process.env.KRAKOZHIA_DEV_API || "http://127.0.0.1:8080",
+        changeOrigin: true,
+      },
       "/reviews/api": {
         target: process.env.KRAKOZHIA_DEV_API || "http://127.0.0.1:8080",
         changeOrigin: true,

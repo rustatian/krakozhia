@@ -1,56 +1,24 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Check, ChevronDown, ChevronRight, Eye, EyeOff } from "lucide-react";
+import type { UITheme } from "../lib/highlight";
+import type { SymbolDeclaration } from "../lib/reviewUtils";
 import {
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Eye,
-  EyeOff,
-  MessageSquarePlus,
-} from "lucide-react";
-import {
-  parseDiffFromFile,
-  type DiffLineAnnotation,
-  type FileContents,
-  type FileDiffMetadata,
-  type LineAnnotation,
-  type SelectedLineRange,
-} from "@pierre/diffs";
-import { File, FileDiff } from "@pierre/diffs/react";
+  buildWalkthroughModel,
+  computeOrthogonalConnector,
+  resolveEffectiveCodeMode,
+  type CodeCanvasMode,
+  type OrthogonalConnector,
+} from "../lib/walkthroughUtils";
 import type {
   FileChangeType,
   ReviewCommentThread,
   ReviewFile,
   ReviewWhyNote,
 } from "../types";
-import {
-  mapSideToPierre,
-  mapPierreSideToStore,
-  shouldFoldCommentSectionByDefault,
-  type SymbolDeclaration,
-} from "../lib/reviewUtils";
-import { WhyCard } from "./WhyCard";
-import { CommentSection } from "./CommentSection";
-import { CommentThreadCard } from "./CommentThreadCard";
-import { CommentComposer } from "./CommentComposer";
+import { MonacoCodeStage, type EditorAnchorMetrics } from "./MonacoCodeStage";
+import { WalkthroughRail, type DraftSelection } from "./WalkthroughRail";
 
-export interface DraftSelection {
-  filePath: string;
-  side: "after" | "before";
-  startLine: number;
-  endLine: number;
-}
-
-type AnnotationPayload =
-  | { kind: "why"; note: ReviewWhyNote }
-  | { kind: "thread"; thread: ReviewCommentThread }
-  | { kind: "composer"; draft: DraftSelection };
-
-const DIFFS_FONT_CSS = `
-pre, code, [data-error-wrapper] {
-  font-stretch: 100%;
-  font-weight: 400;
-}
-`;
+export type { DraftSelection };
 
 interface FileReviewSectionProps {
   sectionId: string;
@@ -75,7 +43,7 @@ interface FileReviewSectionProps {
   showWhy: boolean;
   diffStyle: "unified" | "split";
   globalFullFile: boolean;
-  theme: "dark" | "light";
+  theme: UITheme;
   buildMode?: boolean;
   revisionLabelPrefix?: string;
   whyTagLabel?: string;
@@ -85,6 +53,13 @@ interface FileReviewSectionProps {
   onStartComment: (draft: DraftSelection) => void;
   onCancelComment: () => void;
   onSubmitComment: (body: string) => Promise<void>;
+  onSubmitAnchoredQuestion?: (
+    filePath: string,
+    side: "after" | "before",
+    startLine: number,
+    endLine: number,
+    body: string,
+  ) => Promise<void>;
   onReply: (parentID: number, body: string) => Promise<void>;
   onToggleCommentStatus: (
     commentID: number,
@@ -101,63 +76,6 @@ const CHANGE_BADGE: Record<FileChangeType, { label: string; cls: string }> = {
   renamed: { label: "Renamed", cls: "chg-badge--renamed" },
   context: { label: "Context", cls: "chg-badge--context" },
 };
-
-function countContentLines(text: string): number {
-  if (!text) {
-    return 0;
-  }
-  const trimmed = text.endsWith("\n") ? text.slice(0, -1) : text;
-  return trimmed.split("\n").length;
-}
-
-function buildDiffMetadata(
-  path: string,
-  oldPath: string | undefined,
-  changeType: FileChangeType,
-  language: string | undefined,
-  beforeContent: string,
-  afterContent: string,
-  cachePrefix: string,
-): { metadata: FileDiffMetadata | null; error: string | null } {
-  if (changeType === "context") {
-    return { metadata: null, error: null };
-  }
-  if (beforeContent === afterContent) {
-    return { metadata: null, error: null };
-  }
-
-  const langOpt = language ? { lang: language } : {};
-  const oldFile: FileContents | null =
-    changeType === "added"
-      ? null
-      : {
-          name: oldPath || path,
-          contents: beforeContent,
-          cacheKey: `${cachePrefix}:old:${oldPath || path}`,
-          ...langOpt,
-        };
-  const newFile: FileContents | null =
-    changeType === "deleted"
-      ? null
-      : {
-          name: path,
-          contents: afterContent,
-          cacheKey: `${cachePrefix}:new:${path}`,
-          ...langOpt,
-        };
-
-  try {
-    return {
-      metadata: parseDiffFromFile(oldFile, newFile),
-      error: null,
-    };
-  } catch (err) {
-    return {
-      metadata: null,
-      error: err instanceof Error ? err.message : "Failed to parse diff",
-    };
-  }
-}
 
 export function FileReviewSection({
   sectionId,
@@ -192,224 +110,113 @@ export function FileReviewSection({
   onStartComment,
   onCancelComment,
   onSubmitComment,
+  onSubmitAnchoredQuestion,
   onReply,
   onToggleCommentStatus,
   onJumpToFile,
   onToggleViewed,
 }: FileReviewSectionProps) {
   const [collapsed, setCollapsed] = useState(false);
-  const [localFullFile, setLocalFullFile] = useState<boolean | null>(null);
+  const [localMode, setLocalMode] = useState<CodeCanvasMode>(
+    globalFullFile ? "final" : "original",
+  );
   const [viewedBusy, setViewedBusy] = useState(false);
   const [revealed, setRevealed] = useState(false);
-  const [topThreadsFolded, setTopThreadsFolded] = useState<boolean | null>(null);
+  const [peekActiveDiff, setPeekActiveDiff] = useState(false);
+  const [anchorMetrics, setAnchorMetrics] = useState<EditorAnchorMetrics | null>(null);
+  const [connector, setConnector] = useState<OrthogonalConnector | null>(null);
 
-  const isContext = changeType === "context";
-  const fullFile = isContext ? true : (localFullFile ?? globalFullFile);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const editorPaneRef = useRef<HTMLDivElement>(null);
+  const railScrollRef = useRef<HTMLDivElement>(null);
+  const activeCardElRef = useRef<HTMLElement | null>(null);
 
-  const afterLineCount = useMemo(() => countContentLines(afterContent), [afterContent]);
-  const beforeLineCount = useMemo(() => countContentLines(beforeContent), [beforeContent]);
+  useEffect(() => {
+    setLocalMode(globalFullFile ? "final" : "original");
+  }, [globalFullFile]);
 
-  const cachePrefix = `${revision}:${compareMode ? "cmp" : "base"}:${path}`;
-  const diffResult = useMemo(
+  const effectiveMode = resolveEffectiveCodeMode(
+    localMode,
+    changeType,
+    beforeContent,
+    afterContent,
+  );
+
+  const model = useMemo(
     () =>
-      buildDiffMetadata(
-        path,
-        oldPath,
-        changeType,
-        language,
+      buildWalkthroughModel({
         beforeContent,
         afterContent,
-        cachePrefix,
-      ),
-    [path, oldPath, changeType, language, beforeContent, afterContent, cachePrefix],
+        changeType,
+        revision,
+        whyNotes: showWhy ? whyNotes : [],
+        threads,
+      }),
+    [beforeContent, afterContent, changeType, revision, showWhy, whyNotes, threads],
   );
 
-  const hasInlineDiffSurface =
-    !omittedReason && (isContext || (diffResult.metadata !== null && !isUnchangedInCompare));
-
-  const fileWhyNotes = useMemo(() => {
-    if (!showWhy) {
-      return [];
-    }
-    return hasInlineDiffSurface
-      ? whyNotes.filter((n) => n.side === "file")
-      : whyNotes;
-  }, [showWhy, whyNotes, hasInlineDiffSurface]);
-
-  const lineWhyNotes = useMemo(() => {
-    if (!showWhy || !hasInlineDiffSurface) {
-      return [];
-    }
-    return whyNotes.filter((n) => n.side !== "file");
-  }, [showWhy, whyNotes, hasInlineDiffSurface]);
-
-  const { inlineThreads, topThreads } = useMemo(() => {
-    const inline: ReviewCommentThread[] = [];
-    const top: ReviewCommentThread[] = [];
-    for (const thread of threads) {
-      const r = thread.root;
-      if (r.side === "general" || r.revision !== revision || !hasInlineDiffSurface) {
-        top.push(thread);
-        continue;
-      }
-      if (isContext) {
-        if (r.side === "after" && r.end_line >= 1 && r.end_line <= afterLineCount) {
-          inline.push(thread);
-        } else {
-          top.push(thread);
-        }
-        continue;
-      }
-      const maxForSide = r.side === "before" ? beforeLineCount : afterLineCount;
-      if (r.end_line >= 1 && r.end_line <= maxForSide) {
-        inline.push(thread);
-      } else {
-        top.push(thread);
-      }
-    }
-    return { inlineThreads: inline, topThreads: top };
-  }, [threads, revision, hasInlineDiffSurface, isContext, afterLineCount, beforeLineCount]);
-
-  const diffAnnotations = useMemo<DiffLineAnnotation<AnnotationPayload>[]>(() => {
-    const list: DiffLineAnnotation<AnnotationPayload>[] = [];
-    for (const note of lineWhyNotes) {
-      list.push({
-        side: mapSideToPierre(note.side === "before" ? "before" : "after"),
-        lineNumber: note.end_line,
-        metadata: { kind: "why", note },
-      });
-    }
-    for (const thread of inlineThreads) {
-      list.push({
-        side: mapSideToPierre(thread.root.side === "before" ? "before" : "after"),
-        lineNumber: thread.root.end_line,
-        metadata: { kind: "thread", thread },
-      });
-    }
-    if (activeDraft && activeDraft.filePath === path) {
-      list.push({
-        side: mapSideToPierre(activeDraft.side),
-        lineNumber: activeDraft.endLine,
-        metadata: { kind: "composer", draft: activeDraft },
-      });
-    }
-    return list;
-  }, [lineWhyNotes, inlineThreads, activeDraft, path]);
-
-  const fileAnnotations = useMemo<LineAnnotation<AnnotationPayload>[]>(() => {
-    const list: LineAnnotation<AnnotationPayload>[] = [];
-    for (const note of lineWhyNotes) {
-      if (note.side === "after") {
-        list.push({ lineNumber: note.end_line, metadata: { kind: "why", note } });
-      }
-    }
-    for (const thread of inlineThreads) {
-      list.push({ lineNumber: thread.root.end_line, metadata: { kind: "thread", thread } });
-    }
-    if (activeDraft && activeDraft.filePath === path) {
-      list.push({
-        lineNumber: activeDraft.endLine,
-        metadata: { kind: "composer", draft: activeDraft },
-      });
-    }
-    return list;
-  }, [lineWhyNotes, inlineThreads, activeDraft, path]);
-
-  const fileContents = useMemo<FileContents>(
-    () => ({
-      name: path,
-      contents: afterContent,
-      cacheKey: `file:${cachePrefix}`,
-      ...(language ? { lang: language } : {}),
-    }),
-    [path, afterContent, cachePrefix, language],
+  const [activeItemId, setActiveItemId] = useState<string | null>(
+    () => model.items[0]?.id ?? null,
   );
 
-  const selectedRange = useMemo<SelectedLineRange | null>(() => {
-    if (!activeDraft || activeDraft.filePath !== path) {
-      return null;
+  useEffect(() => {
+    if (!model.items.some((it) => it.id === activeItemId)) {
+      setActiveItemId(model.items[0]?.id ?? null);
     }
-    return {
-      start: activeDraft.startLine,
-      end: activeDraft.endLine,
-      side: mapSideToPierre(activeDraft.side),
-    };
-  }, [activeDraft, path]);
+  }, [model.items, activeItemId]);
 
-  function handleSelectionEnd(range: SelectedLineRange | null, forceAfter: boolean) {
-    if (!range || compareMode || omittedReason) {
+  const recomputeConnector = useCallback(() => {
+    const stageEl = stageRef.current;
+    const editorEl = editorPaneRef.current;
+    const cardEl = activeCardElRef.current;
+    if (
+      !stageEl ||
+      !editorEl ||
+      !cardEl ||
+      !anchorMetrics ||
+      !anchorMetrics.visible ||
+      effectiveMode === "diff"
+    ) {
+      setConnector(null);
       return;
     }
-    const startLine = Math.min(range.start, range.end);
-    const endLine = Math.max(range.start, range.end);
-    const side = forceAfter
-      ? "after"
-      : mapPierreSideToStore(range.endSide ?? range.side ?? "additions");
-    onStartComment({
-      filePath: path,
-      side,
-      startLine,
-      endLine,
-    });
-  }
-
-  function renderAnnotationPayload(payload: AnnotationPayload) {
-    switch (payload.kind) {
-      case "why":
-        return (
-          <WhyCard
-            note={payload.note}
-            allFiles={allFiles}
-            symbolIndex={symbolIndex}
-            theme={theme}
-            tagLabel={whyTagLabel}
-            onJumpToFile={onJumpToFile}
-            onComment={
-              compareMode
-                ? undefined
-                : (n) =>
-                    onStartComment({
-                      filePath: n.file_path,
-                      side: n.side === "before" ? "before" : "after",
-                      startLine: n.start_line,
-                      endLine: n.end_line,
-                    })
-            }
-          />
-        );
-      case "thread":
-        return (
-          <CommentThreadCard
-            thread={payload.thread}
-            currentRevision={revision}
-            revisionLabelPrefix={revisionLabelPrefix}
-            allFiles={allFiles}
-            symbolIndex={symbolIndex}
-            theme={theme}
-            agentReplying={replyingCommentID === payload.thread.root.id}
-            onReply={onReply}
-            onToggleStatus={onToggleCommentStatus}
-            onJumpToFile={onJumpToFile}
-          />
-        );
-      case "composer": {
-        const d = payload.draft;
-        const label =
-          d.startLine === d.endLine
-            ? `Comment on ${d.filePath} L${d.startLine}`
-            : `Comment on ${d.filePath} L${d.startLine}-${d.endLine}`;
-        return (
-          <CommentComposer
-            label={label}
-            submitting={submittingComment}
-            error={commentError}
-            onSubmit={onSubmitComment}
-            onCancel={onCancelComment}
-          />
-        );
-      }
+    const stageRect = stageEl.getBoundingClientRect();
+    const editorRect = editorEl.getBoundingClientRect();
+    const cardRect = cardEl.getBoundingClientRect();
+    if (
+      cardRect.bottom < stageRect.top + 8 ||
+      cardRect.top > stageRect.bottom - 8
+    ) {
+      setConnector(null);
+      return;
     }
-  }
+    const next = computeOrthogonalConnector(
+      {
+        right: editorRect.right - stageRect.left - 8,
+        midY: editorRect.top - stageRect.top + anchorMetrics.midY,
+      },
+      {
+        left: cardRect.left - stageRect.left,
+        anchorY: cardRect.top - stageRect.top + Math.min(26, cardRect.height / 2),
+      },
+    );
+    setConnector(next);
+  }, [anchorMetrics, effectiveMode]);
+
+  useLayoutEffect(() => {
+    recomputeConnector();
+  }, [recomputeConnector, activeItemId, peekActiveDiff]);
+
+  useEffect(() => {
+    const rail = railScrollRef.current;
+    const onUpdate = () => recomputeConnector();
+    rail?.addEventListener("scroll", onUpdate, { passive: true });
+    window.addEventListener("resize", onUpdate);
+    return () => {
+      rail?.removeEventListener("scroll", onUpdate);
+      window.removeEventListener("resize", onUpdate);
+    };
+  }, [recomputeConnector]);
 
   async function handleViewedClick() {
     if (!fileRecord || !onToggleViewed || viewedBusy) {
@@ -425,9 +232,7 @@ export function FileReviewSection({
 
   const badge = CHANGE_BADGE[changeType];
   const displayTitle =
-    changeType === "renamed" && oldPath && oldPath !== path
-      ? `${oldPath} -> ${path}`
-      : path;
+    changeType === "renamed" && oldPath && oldPath !== path ? `${oldPath} -> ${path}` : path;
   const openCount = threads.filter((t) => t.root.status === "open").length;
 
   return (
@@ -447,21 +252,14 @@ export function FileReviewSection({
           </button>
           <span className={`chg-badge ${badge.cls}`}>{badge.label}</span>
           <span className="file-path-title">{displayTitle}</span>
-          {!isContext &&
-          !isUnchangedInCompare &&
-          !(compareMode && omittedReason && addedLines === 0 && deletedLines === 0) ? (
+          {changeType !== "context" && !isUnchangedInCompare ? (
             <span className="file-diffstat">
               <span className="stat-add">+{addedLines}</span>
               <span className="stat-del">-{deletedLines}</span>
             </span>
           ) : null}
-          {whyNotes.length > 0 ? (
-            <span className="file-meta-pill">{whyNotes.length} WHY</span>
-          ) : null}
           {openCount > 0 ? (
-            <span className="file-meta-pill file-meta-pill--warn">
-              {openCount} open
-            </span>
+            <span className="file-meta-pill file-meta-pill--warn">{openCount} open</span>
           ) : null}
         </div>
 
@@ -477,58 +275,21 @@ export function FileReviewSection({
             </button>
           ) : null}
 
-          {!isContext && !omittedReason && !compareMode && (!buildMode || revealed) ? (
-            <div className="segmented" role="group" aria-label={`View mode for ${path}`}>
-              <button
-                type="button"
-                className={!fullFile ? "segmented-item active" : "segmented-item"}
-                onClick={() => setLocalFullFile(false)}
-              >
-                Diff
-              </button>
-              <button
-                type="button"
-                className={fullFile ? "segmented-item active" : "segmented-item"}
-                onClick={() => setLocalFullFile(true)}
-              >
-                Full
-              </button>
+          {changeType !== "context" && !omittedReason && (!buildMode || revealed) ? (
+            <div className="segmented" role="group" aria-label={`Code mode for ${path}`}>
+              {(["original", "final", "diff"] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  className={
+                    effectiveMode === m ? "segmented-item active" : "segmented-item"
+                  }
+                  onClick={() => setLocalMode(m)}
+                >
+                  {m === "original" ? "Original" : m === "final" ? "Final" : "Diff"}
+                </button>
+              ))}
             </div>
-          ) : null}
-
-          {!compareMode && hasInlineDiffSurface && (afterLineCount > 0 || beforeLineCount > 0) ? (
-            <button
-              type="button"
-              className="btn-ghost btn-sm"
-              title="Comment on first visible line"
-              onClick={() => {
-                if (!isContext && !fullFile && diffResult.metadata?.hunks.length) {
-                  const h0 = diffResult.metadata.hunks[0];
-                  const side = h0.additionCount === 0 ? "before" : "after";
-                  const line = Math.max(
-                    1,
-                    side === "before" ? h0.deletionStart : h0.additionStart,
-                  );
-                  onStartComment({
-                    filePath: path,
-                    side,
-                    startLine: line,
-                    endLine: line,
-                  });
-                  return;
-                }
-                const side = afterLineCount > 0 ? "after" : "before";
-                onStartComment({
-                  filePath: path,
-                  side,
-                  startLine: 1,
-                  endLine: 1,
-                });
-              }}
-            >
-              <MessageSquarePlus size={13} />
-              <span>Comment</span>
-            </button>
           ) : null}
 
           {fileRecord && onToggleViewed && !compareMode ? (
@@ -547,117 +308,100 @@ export function FileReviewSection({
 
       {!collapsed ? (
         <div className="file-card-body">
-          {fileWhyNotes.length > 0 ? (
-            <div className="file-top-stack">
-              {fileWhyNotes.map((note) => (
-                <WhyCard
-                  key={note.id}
-                  note={note}
+          {isUnchangedInCompare ? (
+            <div className="file-empty-notice">No changes between the compared revisions.</div>
+          ) : omittedReason ? (
+            <div className="file-empty-notice">File content omitted ({omittedReason}).</div>
+          ) : buildMode && !revealed ? (
+            <div className="tut-build-placeholder">
+              Build Mode active: implement <code>{path}</code> using the step instructions and
+              hints above, then click Reveal to compare.
+            </div>
+          ) : (
+            <div ref={stageRef} className="option-c-stage option-c-stage--embedded">
+              {connector ? (
+                <svg className="option-c-connector-svg" aria-hidden="true">
+                  <path className="option-c-connector-path" d={connector.pathD} />
+                  <circle
+                    className="option-c-connector-dot"
+                    cx={connector.startX}
+                    cy={connector.startY}
+                    r={3.5}
+                  />
+                  <polygon
+                    className="option-c-connector-dot"
+                    points={`${connector.endX},${connector.endY} ${connector.endX - 7},${connector.endY - 4} ${connector.endX - 7},${connector.endY + 4}`}
+                  />
+                </svg>
+              ) : null}
+
+              <div ref={editorPaneRef} className="option-c-editor-pane">
+                <MonacoCodeStage
+                  filePath={path}
+                  language={language}
+                  beforeContent={beforeContent}
+                  afterContent={afterContent}
+                  codeMode={effectiveMode}
+                  diffSplit={diffStyle === "split"}
+                  diffShowFull={globalFullFile}
+                  showMinimap={false}
+                  theme={theme}
+                  items={model.items}
+                  activeItemId={activeItemId}
+                  peekActiveDiff={peekActiveDiff}
+                  compareMode={compareMode}
+                  onSelectItem={setActiveItemId}
+                  onAskRange={(r) =>
+                    onStartComment({
+                      filePath: path,
+                      side: r.side,
+                      startLine: r.startLine,
+                      endLine: r.endLine,
+                    })
+                  }
+                  onActiveAnchorChange={setAnchorMetrics}
+                />
+              </div>
+
+              <div ref={railScrollRef} className="option-c-rail-pane">
+                <WalkthroughRail
+                  filePath={path}
+                  revision={revision}
+                  revisionLabelPrefix={revisionLabelPrefix}
+                  whyTagLabel={whyTagLabel}
+                  codeMode={effectiveMode}
+                  items={model.items}
+                  fileWhyNotes={model.fileWhyNotes}
+                  topThreads={model.topThreads}
+                  activeItemId={activeItemId}
+                  peekActiveDiff={peekActiveDiff}
+                  compareMode={compareMode}
                   allFiles={allFiles}
                   symbolIndex={symbolIndex}
                   theme={theme}
-                  tagLabel={whyTagLabel}
+                  replyingCommentID={replyingCommentID}
+                  activeDraft={activeDraft}
+                  submittingComment={submittingComment}
+                  commentError={commentError}
+                  onSelectItem={setActiveItemId}
+                  onTogglePeekDiff={() => setPeekActiveDiff((v) => !v)}
+                  onSubmitAnchoredQuestion={async (side, startLine, endLine, body) => {
+                    if (onSubmitAnchoredQuestion) {
+                      await onSubmitAnchoredQuestion(path, side, startLine, endLine, body);
+                    } else {
+                      onStartComment({ filePath: path, side, startLine, endLine });
+                    }
+                  }}
+                  onCancelDraft={onCancelComment}
+                  onSubmitDraft={onSubmitComment}
+                  onReply={onReply}
+                  onToggleCommentStatus={onToggleCommentStatus}
                   onJumpToFile={onJumpToFile}
+                  activeCardRef={(el) => {
+                    activeCardElRef.current = el;
+                  }}
                 />
-              ))}
-            </div>
-          ) : null}
-
-          {topThreads.length > 0
-            ? (() => {
-                const effectiveTopThreadsFolded =
-                  topThreadsFolded ?? shouldFoldCommentSectionByDefault(topThreads);
-                return (
-                  <CommentSection
-                    title="File comments"
-                    variant="file"
-                    threads={topThreads}
-                    folded={effectiveTopThreadsFolded}
-                    onToggle={() => setTopThreadsFolded(!effectiveTopThreadsFolded)}
-                  >
-                    <div className="file-top-stack comment-section-file-body">
-                      {topThreads.map((thread) => (
-                        <CommentThreadCard
-                          key={`${revision}-${thread.root.id}`}
-                          thread={thread}
-                          currentRevision={revision}
-                          revisionLabelPrefix={revisionLabelPrefix}
-                          allFiles={allFiles}
-                          symbolIndex={symbolIndex}
-                          theme={theme}
-                          agentReplying={replyingCommentID === thread.root.id}
-                          onReply={onReply}
-                          onToggleStatus={onToggleCommentStatus}
-                          onJumpToFile={onJumpToFile}
-                        />
-                      ))}
-                    </div>
-                  </CommentSection>
-                );
-              })()
-            : null}
-
-          {isUnchangedInCompare ? (
-            <div className="file-empty-notice">
-              No changes between the compared revisions.
-            </div>
-          ) : omittedReason ? (
-            <div className="file-empty-notice">
-              File content omitted ({omittedReason}).
-            </div>
-          ) : buildMode && !revealed ? (
-            <div className="tut-build-placeholder">
-              Build Mode active: implement <code>{path}</code> using the step instructions and hints above, then click Reveal to compare.
-            </div>
-          ) : isContext ? (
-            <File<AnnotationPayload>
-              file={fileContents}
-              lineAnnotations={fileAnnotations}
-              selectedLines={selectedRange}
-              renderAnnotation={(annotation) =>
-                renderAnnotationPayload(annotation.metadata)
-              }
-              options={{
-                theme: { dark: "pierre-dark", light: "pierre-light" },
-                themeType: theme,
-                disableFileHeader: true,
-                overflow: "scroll",
-                unsafeCSS: DIFFS_FONT_CSS,
-                enableLineSelection: !compareMode,
-                onLineSelectionEnd: (range) => handleSelectionEnd(range, true),
-              }}
-            />
-          ) : diffResult.metadata ? (
-            <FileDiff<AnnotationPayload>
-              fileDiff={diffResult.metadata}
-              lineAnnotations={diffAnnotations}
-              selectedLines={selectedRange}
-              renderAnnotation={(annotation) =>
-                renderAnnotationPayload(annotation.metadata)
-              }
-              options={{
-                theme: { dark: "pierre-dark", light: "pierre-light" },
-                themeType: theme,
-                diffStyle,
-                expandUnchanged: fullFile,
-                hunkSeparators: "line-info",
-                diffIndicators: "bars",
-                disableFileHeader: true,
-                overflow: "scroll",
-                unsafeCSS: DIFFS_FONT_CSS,
-                enableLineSelection: !compareMode,
-                onLineSelectionEnd: (range) => handleSelectionEnd(range, false),
-              }}
-            />
-          ) : diffResult.error ? (
-            <div className="file-empty-notice">
-              Could not render diff: {diffResult.error}
-            </div>
-          ) : (
-            <div className="file-empty-notice">
-              {changeType === "renamed"
-                ? "File renamed without content changes."
-                : "Empty file without diff lines."}
+              </div>
             </div>
           )}
         </div>

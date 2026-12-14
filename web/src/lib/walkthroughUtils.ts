@@ -1,0 +1,463 @@
+import { structuredPatch } from "diff";
+import type {
+  FileChangeType,
+  ReviewCommentThread,
+  ReviewWhyNote,
+} from "../types";
+import { splitContentLines } from "./reviewUtils";
+
+export type CodeCanvasMode = "original" | "final" | "diff";
+
+export interface LineRangeAnchor {
+  start: number;
+  end: number;
+  anchorOnly: boolean;
+}
+
+export interface MiniDiffLine {
+  kind: "ctx" | "del" | "add";
+  text: string;
+}
+
+export interface WalkthroughItem {
+  id: string;
+  index: number;
+  kind: "change" | "annotation";
+  changeKind: "added" | "modified" | "deleted" | "note";
+  title: string;
+  originalRange: LineRangeAnchor;
+  finalRange: LineRangeAnchor;
+  addedCount: number;
+  deletedCount: number;
+  diffLines: MiniDiffLine[];
+  whyNotes: ReviewWhyNote[];
+  threads: ReviewCommentThread[];
+}
+
+export interface WalkthroughModel {
+  items: WalkthroughItem[];
+  fileWhyNotes: ReviewWhyNote[];
+  topThreads: ReviewCommentThread[];
+}
+
+export interface FileFolderGroup<T extends { path: string }> {
+  folder: string;
+  entries: Array<{
+    file: T;
+    baseName: string;
+    orderIndex: number;
+  }>;
+}
+
+export interface OrthogonalConnector {
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+  pathD: string;
+}
+
+export function resolveEffectiveCodeMode(
+  preferred: CodeCanvasMode,
+  changeType: FileChangeType,
+  beforeContent: string,
+  afterContent: string,
+): CodeCanvasMode {
+  if (changeType === "context") {
+    return "final";
+  }
+  if (preferred === "diff") {
+    return "diff";
+  }
+  if (preferred === "original" && changeType === "added" && !beforeContent) {
+    return "final";
+  }
+  if (preferred === "final" && changeType === "deleted" && !afterContent) {
+    return "original";
+  }
+  return preferred;
+}
+
+function clampLine(line: number, maxLine: number): number {
+  if (maxLine <= 0) {
+    return 1;
+  }
+  return Math.min(Math.max(1, line), maxLine);
+}
+
+function summarizeWhyTitle(notes: ReviewWhyNote[], fallback: string): string {
+  for (const note of notes) {
+    const cleaned = note.body_md
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/`([^`]+)`/g, "$1")
+      .replace(/^\s*[-*#>]+\s*/gm, "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!cleaned) {
+      continue;
+    }
+    const sentenceEnd = cleaned.search(/[.!?](?:\s|$)/);
+    const first = sentenceEnd >= 0 ? cleaned.slice(0, sentenceEnd + 1) : cleaned;
+    return first.length > 84 ? `${first.slice(0, 81).trimEnd()}...` : first;
+  }
+  return fallback;
+}
+
+function rangeDistance(aStart: number, aEnd: number, bStart: number, bEnd: number): number {
+  if (aEnd < bStart) {
+    return bStart - aEnd;
+  }
+  if (bEnd < aStart) {
+    return aStart - bEnd;
+  }
+  return 0;
+}
+
+interface RawHunk {
+  id: string;
+  changeKind: "added" | "modified" | "deleted";
+  originalRange: LineRangeAnchor;
+  finalRange: LineRangeAnchor;
+  addedCount: number;
+  deletedCount: number;
+  diffLines: MiniDiffLine[];
+  whyNotes: ReviewWhyNote[];
+  threads: ReviewCommentThread[];
+}
+
+function buildDiffHunks(
+  beforeContent: string,
+  afterContent: string,
+  changeType: FileChangeType,
+): RawHunk[] {
+  if (changeType === "context" || beforeContent === afterContent) {
+    return [];
+  }
+  const beforeLines = splitContentLines(beforeContent);
+  const afterLines = splitContentLines(afterContent);
+  const patch = structuredPatch("before", "after", beforeContent, afterContent, "", "", {
+    context: 0,
+  });
+
+  return patch.hunks.map((h, idx) => {
+    const delLines: string[] = [];
+    const addLines: string[] = [];
+    const diffLines: MiniDiffLine[] = [];
+
+    const preIdx = h.newLines > 0 ? h.newStart - 2 : h.oldStart - 2;
+    const preSource = h.newLines > 0 ? afterLines : beforeLines;
+    if (preIdx >= 0 && preIdx < preSource.length) {
+      diffLines.push({ kind: "ctx", text: preSource[preIdx] });
+    }
+
+    for (const rawLine of h.lines) {
+      if (rawLine.startsWith("\\ No newline")) {
+        continue;
+      }
+      if (rawLine.startsWith("-")) {
+        const text = rawLine.slice(1);
+        delLines.push(text);
+        diffLines.push({ kind: "del", text });
+      } else if (rawLine.startsWith("+")) {
+        const text = rawLine.slice(1);
+        addLines.push(text);
+        diffLines.push({ kind: "add", text });
+      }
+    }
+
+    const postIdx =
+      h.newLines > 0 ? h.newStart + h.newLines - 1 : h.oldStart + h.oldLines - 1;
+    const postSource = h.newLines > 0 ? afterLines : beforeLines;
+    if (postIdx >= 0 && postIdx < postSource.length) {
+      diffLines.push({ kind: "ctx", text: postSource[postIdx] });
+    }
+
+    const originalRange: LineRangeAnchor =
+      h.oldLines > 0
+        ? {
+            start: clampLine(h.oldStart, beforeLines.length),
+            end: clampLine(h.oldStart + h.oldLines - 1, beforeLines.length),
+            anchorOnly: false,
+          }
+        : {
+            start: clampLine(Math.max(1, h.oldStart - 1), beforeLines.length),
+            end: clampLine(Math.max(1, h.oldStart - 1), beforeLines.length),
+            anchorOnly: true,
+          };
+
+    const finalRange: LineRangeAnchor =
+      h.newLines > 0
+        ? {
+            start: clampLine(h.newStart, afterLines.length),
+            end: clampLine(h.newStart + h.newLines - 1, afterLines.length),
+            anchorOnly: false,
+          }
+        : {
+            start: clampLine(Math.max(1, h.newStart - 1), afterLines.length),
+            end: clampLine(Math.max(1, h.newStart - 1), afterLines.length),
+            anchorOnly: true,
+          };
+
+    let changeKind: RawHunk["changeKind"] = "modified";
+    if (delLines.length === 0 && addLines.length > 0) {
+      changeKind = "added";
+    } else if (addLines.length === 0 && delLines.length > 0) {
+      changeKind = "deleted";
+    }
+
+    return {
+      id: `hunk-${idx + 1}`,
+      changeKind,
+      originalRange,
+      finalRange,
+      addedCount: addLines.length,
+      deletedCount: delLines.length,
+      diffLines,
+      whyNotes: [],
+      threads: [],
+    };
+  });
+}
+
+function findMatchingHunk(
+  hunks: RawHunk[],
+  side: "after" | "before",
+  startLine: number,
+  endLine: number,
+): RawHunk | null {
+  const s = Math.min(startLine, endLine);
+  const e = Math.max(startLine, endLine);
+  let best: RawHunk | null = null;
+  let bestDist = Number.POSITIVE_INFINITY;
+
+  for (const hunk of hunks) {
+    const range = side === "before" ? hunk.originalRange : hunk.finalRange;
+    const dist = rangeDistance(s, e, range.start, range.end);
+    // Attach to overlapping hunks, or adjacent hunks within 1 line.
+    if (dist <= 1 && dist < bestDist) {
+      best = hunk;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
+export function buildWalkthroughModel(params: {
+  beforeContent: string;
+  afterContent: string;
+  changeType: FileChangeType;
+  revision: number;
+  whyNotes: ReviewWhyNote[];
+  threads: ReviewCommentThread[];
+}): WalkthroughModel {
+  const { beforeContent, afterContent, changeType, revision, whyNotes, threads } = params;
+  const beforeLineCount = splitContentLines(beforeContent).length;
+  const afterLineCount = splitContentLines(afterContent).length;
+
+  const hunks = buildDiffHunks(beforeContent, afterContent, changeType);
+  const fileWhyNotes: ReviewWhyNote[] = [];
+  const orphanWhyNotes: ReviewWhyNote[] = [];
+  const topThreads: ReviewCommentThread[] = [];
+  const orphanThreads: ReviewCommentThread[] = [];
+
+  for (const note of whyNotes) {
+    if (note.side === "file" || note.start_line <= 0) {
+      fileWhyNotes.push(note);
+      continue;
+    }
+    const targetSide = note.side === "before" ? "before" : "after";
+    const matched = findMatchingHunk(hunks, targetSide, note.start_line, note.end_line);
+    if (matched) {
+      matched.whyNotes.push(note);
+    } else {
+      orphanWhyNotes.push(note);
+    }
+  }
+
+  for (const thread of threads) {
+    const r = thread.root;
+    if (r.side === "general" || r.revision !== revision || r.start_line <= 0) {
+      topThreads.push(thread);
+      continue;
+    }
+    const maxLine = r.side === "before" ? beforeLineCount : afterLineCount;
+    if (r.end_line < 1 || (maxLine > 0 && r.end_line > maxLine)) {
+      topThreads.push(thread);
+      continue;
+    }
+    const matched = findMatchingHunk(hunks, r.side, r.start_line, r.end_line);
+    if (matched) {
+      matched.threads.push(thread);
+    } else {
+      orphanThreads.push(thread);
+    }
+  }
+
+  const standaloneAnnotations: Array<{
+    sortLine: number;
+    item: Omit<WalkthroughItem, "index">;
+  }> = [];
+
+  for (const note of orphanWhyNotes) {
+    const start = Math.max(1, note.start_line);
+    const end = Math.max(start, note.end_line);
+    const range: LineRangeAnchor = { start, end, anchorOnly: false };
+    standaloneAnnotations.push({
+      sortLine: start,
+      item: {
+        id: `why-${note.id}`,
+        kind: "annotation",
+        changeKind: "note",
+        title: summarizeWhyTitle([note], `Note L${start}`),
+        originalRange:
+          note.side === "before"
+            ? range
+            : { start: clampLine(start, beforeLineCount), end: clampLine(end, beforeLineCount), anchorOnly: beforeLineCount === 0 },
+        finalRange:
+          note.side === "after"
+            ? range
+            : { start: clampLine(start, afterLineCount), end: clampLine(end, afterLineCount), anchorOnly: afterLineCount === 0 },
+        addedCount: 0,
+        deletedCount: 0,
+        diffLines: [],
+        whyNotes: [note],
+        threads: [],
+      },
+    });
+  }
+
+  for (const thread of orphanThreads) {
+    const r = thread.root;
+    const start = Math.max(1, r.start_line);
+    const end = Math.max(start, r.end_line);
+    const existing = standaloneAnnotations.find(
+      (entry) =>
+        rangeDistance(start, end, entry.item.finalRange.start, entry.item.finalRange.end) === 0,
+    );
+    if (existing) {
+      existing.item.threads.push(thread);
+      continue;
+    }
+    const range: LineRangeAnchor = { start, end, anchorOnly: false };
+    const snippetTitle = r.body.replace(/\s+/g, " ").trim();
+    const shortTitle =
+      snippetTitle.length > 72 ? `${snippetTitle.slice(0, 69).trimEnd()}...` : snippetTitle;
+    standaloneAnnotations.push({
+      sortLine: start,
+      item: {
+        id: `thread-${r.id}`,
+        kind: "annotation",
+        changeKind: "note",
+        title: shortTitle || `Question on L${start}`,
+        originalRange:
+          r.side === "before"
+            ? range
+            : { start: clampLine(start, beforeLineCount), end: clampLine(end, beforeLineCount), anchorOnly: beforeLineCount === 0 },
+        finalRange:
+          r.side === "after"
+            ? range
+            : { start: clampLine(start, afterLineCount), end: clampLine(end, afterLineCount), anchorOnly: afterLineCount === 0 },
+        addedCount: 0,
+        deletedCount: 0,
+        diffLines: [],
+        whyNotes: [],
+        threads: [thread],
+      },
+    });
+  }
+
+  const combined: Array<{ sortLine: number; item: Omit<WalkthroughItem, "index"> }> = [
+    ...hunks.map((h) => {
+      const rangeLabel =
+        h.finalRange.start === h.finalRange.end
+          ? `Line ${h.finalRange.start}`
+          : `Lines ${h.finalRange.start}-${h.finalRange.end}`;
+      const statsLabel =
+        h.addedCount > 0 && h.deletedCount > 0
+          ? `(+${h.addedCount} -${h.deletedCount})`
+          : h.addedCount > 0
+            ? `(+${h.addedCount})`
+            : `(-${h.deletedCount})`;
+      return {
+        sortLine: h.finalRange.start,
+        item: {
+          id: h.id,
+          kind: "change" as const,
+          changeKind: h.changeKind,
+          title: summarizeWhyTitle(h.whyNotes, `${rangeLabel} ${statsLabel}`),
+          originalRange: h.originalRange,
+          finalRange: h.finalRange,
+          addedCount: h.addedCount,
+          deletedCount: h.deletedCount,
+          diffLines: h.diffLines,
+          whyNotes: h.whyNotes,
+          threads: h.threads,
+        },
+      };
+    }),
+    ...standaloneAnnotations,
+  ];
+
+  combined.sort((a, b) => a.sortLine - b.sortLine);
+
+  return {
+    items: combined.map((entry, idx) => ({
+      ...entry.item,
+      index: idx + 1,
+    })),
+    fileWhyNotes,
+    topThreads,
+  };
+}
+
+export function groupFilesByFolder<T extends { path: string }>(
+  files: T[],
+): FileFolderGroup<T>[] {
+  const byFolder = new Map<string, FileFolderGroup<T>>();
+  const ordered: FileFolderGroup<T>[] = [];
+
+  files.forEach((file, idx) => {
+    const slash = file.path.lastIndexOf("/");
+    const folder = slash >= 0 ? file.path.slice(0, slash) : "";
+    const baseName = slash >= 0 ? file.path.slice(slash + 1) : file.path;
+    let group = byFolder.get(folder);
+    if (!group) {
+      group = { folder, entries: [] };
+      byFolder.set(folder, group);
+      ordered.push(group);
+    }
+    group.entries.push({ file, baseName, orderIndex: idx + 1 });
+  });
+
+  return ordered;
+}
+
+export function computeOrthogonalConnector(
+  anchor: { right: number; midY: number },
+  card: { left: number; anchorY: number },
+): OrthogonalConnector | null {
+  const gap = card.left - anchor.right;
+  if (gap < 12) {
+    return null;
+  }
+  const startX = Math.round(anchor.right);
+  const startY = Math.round(anchor.midY);
+  const endX = Math.round(card.left);
+  const endY = Math.round(card.anchorY);
+  const midX = Math.round(startX + gap * 0.43);
+  const arrowTipX = endX - 6;
+  return {
+    startX,
+    startY,
+    endX,
+    endY,
+    pathD: `M ${startX} ${startY} L ${midX} ${startY} L ${midX} ${endY} L ${arrowTipX} ${endY}`,
+  };
+}
+
+export function getActiveRangeForMode(
+  item: WalkthroughItem,
+  mode: CodeCanvasMode,
+): LineRangeAnchor {
+  return mode === "original" ? item.originalRange : item.finalRange;
+}

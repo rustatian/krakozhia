@@ -8,8 +8,6 @@ import {
   extractInlineCodeRefs,
   formatThreadReplyCount,
   getLatestOverviewRevision,
-  mapPierreSideToStore,
-  mapSideToPierre,
   normalizeCodeReferenceSnippet,
   normalizeEscapedNamespaces,
   orderReviewFiles,
@@ -57,15 +55,6 @@ describe("orderReviewFiles", () => {
     const res = orderReviewFiles(files, ["b.go", "a.go", "missing.go"]);
     expect(res.changedFiles.map((f) => f.path)).toEqual(["b.go", "a.go", "c.go"]);
     expect(res.contextFiles.map((f) => f.path)).toEqual(["ctx.go"]);
-  });
-});
-
-describe("side mapping", () => {
-  it("maps store and @pierre/diffs sides cleanly", () => {
-    expect(mapSideToPierre("after")).toBe("additions");
-    expect(mapSideToPierre("before")).toBe("deletions");
-    expect(mapPierreSideToStore("additions")).toBe("after");
-    expect(mapPierreSideToStore("deletions")).toBe("before");
   });
 });
 

@@ -524,7 +524,7 @@ func TestReviewSPARoutes(t *testing.T) {
 	var builtAssetPath string
 	switch indexRec.Code {
 	case http.StatusOK:
-		assetMatch := regexp.MustCompile(`src="(/reviews/assets/[^"]+)"`).FindStringSubmatch(indexRec.Body.String())
+		assetMatch := regexp.MustCompile(`src="(/assets/[^"]+)"`).FindStringSubmatch(indexRec.Body.String())
 		if len(assetMatch) != 2 {
 			t.Fatalf("expected built script asset in /reviews HTML, got %q", indexRec.Body.String())
 		}
@@ -560,7 +560,7 @@ func TestReviewSPARoutes(t *testing.T) {
 		{
 			name:       "missing asset returns 404 instead of html",
 			method:     http.MethodGet,
-			target:     "/reviews/assets/nonexistent.js",
+			target:     "/assets/nonexistent.js",
 			wantStatus: http.StatusNotFound,
 		},
 		{

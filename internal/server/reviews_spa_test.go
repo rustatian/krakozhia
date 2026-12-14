@@ -8,14 +8,16 @@ import (
 	"testing/fstest"
 )
 
-func TestReviewSPAHandler(t *testing.T) {
+func TestSPAHandler(t *testing.T) {
 	t.Parallel()
 
 	builtFS := fstest.MapFS{
-		".gitkeep":         {Data: nil},
-		"index.html":       {Data: []byte("<!DOCTYPE html><div id=\"root\"></div>\n")},
-		"assets/app-1.js":  {Data: []byte("console.log('reviews');\n")},
-		"assets/app-1.css": {Data: []byte("body { color: black; }\n")},
+		".gitkeep":             {Data: nil},
+		"index.html":           {Data: []byte("<!DOCTYPE html><div id=\"root\"></div>\n")},
+		"assets/app-1.js":      {Data: []byte("console.log('krakozhia');\n")},
+		"assets/app-1.css":     {Data: []byte("body { color: #ebdbb2; }\n")},
+		"assets/font-1.woff2":  {Data: []byte("wOF2")},
+		"assets/worker-1.mjs":  {Data: []byte("export {};\n")},
 	}
 	emptyFS := fstest.MapFS{
 		".gitkeep": {Data: nil},
@@ -23,7 +25,6 @@ func TestReviewSPAHandler(t *testing.T) {
 
 	tests := []struct {
 		name         string
-		prefix       string
 		fs           fstest.MapFS
 		method       string
 		target       string
@@ -34,17 +35,27 @@ func TestReviewSPAHandler(t *testing.T) {
 		wantEmpty    bool
 	}{
 		{
-			name:         "built reviews root serves index html",
+			name:         "root serves index html",
 			fs:           builtFS,
 			method:       http.MethodGet,
-			target:       "/reviews",
+			target:       "/",
 			wantStatus:   http.StatusOK,
 			wantCTPrefix: "text/html",
 			wantCache:    "no-cache",
 			wantContains: `<div id="root"></div>`,
 		},
 		{
-			name:         "built reviews head returns headers without body",
+			name:         "projects route serves spa fallback",
+			fs:           builtFS,
+			method:       http.MethodGet,
+			target:       "/projects/krakozhia",
+			wantStatus:   http.StatusOK,
+			wantCTPrefix: "text/html",
+			wantCache:    "no-cache",
+			wantContains: `<div id="root"></div>`,
+		},
+		{
+			name:         "reviews detail head returns headers without body",
 			fs:           builtFS,
 			method:       http.MethodHead,
 			target:       "/reviews/rev_abc123",
@@ -54,10 +65,10 @@ func TestReviewSPAHandler(t *testing.T) {
 			wantEmpty:    true,
 		},
 		{
-			name:         "built detail route serves spa fallback",
+			name:         "tutorials detail serves index html",
 			fs:           builtFS,
 			method:       http.MethodGet,
-			target:       "/reviews/rev_abc123",
+			target:       "/tutorials/tut_1234",
 			wantStatus:   http.StatusOK,
 			wantCTPrefix: "text/html",
 			wantCache:    "no-cache",
@@ -67,62 +78,101 @@ func TestReviewSPAHandler(t *testing.T) {
 			name:         "built js asset uses immutable cache control",
 			fs:           builtFS,
 			method:       http.MethodGet,
-			target:       "/reviews/assets/app-1.js",
+			target:       "/assets/app-1.js",
 			wantStatus:   http.StatusOK,
 			wantCTPrefix: "text/javascript",
 			wantCache:    "immutable",
-			wantContains: "console.log('reviews')",
+			wantContains: "console.log('krakozhia')",
+		},
+		{
+			name:         "built mjs worker asset uses javascript content type",
+			fs:           builtFS,
+			method:       http.MethodGet,
+			target:       "/assets/worker-1.mjs",
+			wantStatus:   http.StatusOK,
+			wantCTPrefix: "text/javascript",
+			wantCache:    "immutable",
 		},
 		{
 			name:         "built css asset uses immutable cache control",
 			fs:           builtFS,
 			method:       http.MethodGet,
-			target:       "/reviews/assets/app-1.css",
+			target:       "/assets/app-1.css",
 			wantStatus:   http.StatusOK,
 			wantCTPrefix: "text/css",
 			wantCache:    "immutable",
-			wantContains: "color: black",
+			wantContains: "#ebdbb2",
+		},
+		{
+			name:         "built woff2 asset uses font content type",
+			fs:           builtFS,
+			method:       http.MethodGet,
+			target:       "/assets/font-1.woff2",
+			wantStatus:   http.StatusOK,
+			wantCTPrefix: "font/woff2",
+			wantCache:    "immutable",
 		},
 		{
 			name:       "assets directory itself returns 404",
 			fs:         builtFS,
 			method:     http.MethodGet,
-			target:     "/reviews/assets/",
+			target:     "/assets/",
 			wantStatus: http.StatusNotFound,
 		},
 		{
 			name:       "missing asset returns 404",
 			fs:         builtFS,
 			method:     http.MethodGet,
-			target:     "/reviews/assets/missing.js",
+			target:     "/assets/missing.js",
 			wantStatus: http.StatusNotFound,
 		},
 		{
 			name:       "dotfile blocked with 404",
 			fs:         builtFS,
 			method:     http.MethodGet,
-			target:     "/reviews/.gitkeep",
+			target:     "/.gitkeep",
 			wantStatus: http.StatusNotFound,
 		},
 		{
 			name:       "traversal to dotfile blocked with 404",
 			fs:         builtFS,
 			method:     http.MethodGet,
-			target:     "/reviews/assets/../.gitkeep",
+			target:     "/assets/../.gitkeep",
 			wantStatus: http.StatusNotFound,
 		},
 		{
 			name:       "unknown api path returns 404",
 			fs:         builtFS,
 			method:     http.MethodGet,
+			target:     "/api/v1/nonexistent",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "unknown ui api path returns 404",
+			fs:         builtFS,
+			method:     http.MethodGet,
+			target:     "/ui/api/nonexistent",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:       "unknown reviews api path returns 404",
+			fs:         builtFS,
+			method:     http.MethodGet,
 			target:     "/reviews/api/nonexistent",
 			wantStatus: http.StatusNotFound,
 		},
 		{
-			name:         "unbuilt reviews root returns 503",
+			name:       "unknown tutorials api path returns 404",
+			fs:         builtFS,
+			method:     http.MethodGet,
+			target:     "/tutorials/api/nonexistent",
+			wantStatus: http.StatusNotFound,
+		},
+		{
+			name:         "unbuilt root returns 503",
 			fs:           emptyFS,
 			method:       http.MethodGet,
-			target:       "/reviews",
+			target:       "/",
 			wantStatus:   http.StatusServiceUnavailable,
 			wantContains: "bun run --cwd web build",
 		},
@@ -130,37 +180,7 @@ func TestReviewSPAHandler(t *testing.T) {
 			name:       "unbuilt missing asset returns 404",
 			fs:         emptyFS,
 			method:     http.MethodGet,
-			target:     "/reviews/assets/app-1.js",
-			wantStatus: http.StatusNotFound,
-		},
-		{
-			name:         "built tutorials root serves index html",
-			prefix:       "/tutorials",
-			fs:           builtFS,
-			method:       http.MethodGet,
-			target:       "/tutorials",
-			wantStatus:   http.StatusOK,
-			wantCTPrefix: "text/html",
-			wantCache:    "no-cache",
-			wantContains: "<div id=\"root\"></div>",
-		},
-		{
-			name:         "built tutorials detail serves index html",
-			prefix:       "/tutorials",
-			fs:           builtFS,
-			method:       http.MethodGet,
-			target:       "/tutorials/tut_1234",
-			wantStatus:   http.StatusOK,
-			wantCTPrefix: "text/html",
-			wantCache:    "no-cache",
-			wantContains: "<div id=\"root\"></div>",
-		},
-		{
-			name:       "unknown tutorials api path returns 404",
-			prefix:     "/tutorials",
-			fs:         builtFS,
-			method:     http.MethodGet,
-			target:     "/tutorials/api/nonexistent",
+			target:     "/assets/app-1.js",
 			wantStatus: http.StatusNotFound,
 		},
 	}
@@ -169,11 +189,7 @@ func TestReviewSPAHandler(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			prefix := tc.prefix
-			if prefix == "" {
-				prefix = "/reviews"
-			}
-			h := newSPAHandler(prefix, tc.fs)
+			h := newRootSPAHandler(tc.fs)
 			req := httptest.NewRequest(tc.method, tc.target, nil)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)

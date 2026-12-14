@@ -16,14 +16,22 @@ import {
 
 describe("parseAppRoute", () => {
   it.each([
-    { pathname: "/", want: { kind: "reviews_list" } },
+    { pathname: "/", want: { kind: "projects_list" } },
+    { pathname: "/projects/krakozhia", want: { kind: "project_detail", project: "krakozhia" } },
+    { pathname: "/projects/my%20app", want: { kind: "project_detail", project: "my app" } },
+    { pathname: "/document", want: { kind: "document_detail" } },
+    { pathname: "/note", want: { kind: "note_detail" } },
+    { pathname: "/jobs", want: { kind: "jobs" } },
+    { pathname: "/instructions", want: { kind: "instructions" } },
+    { pathname: "/learnings", want: { kind: "learnings" } },
+    { pathname: "/resources", want: { kind: "resources" } },
     { pathname: "/reviews", want: { kind: "reviews_list" } },
     { pathname: "/reviews/", want: { kind: "reviews_list" } },
     { pathname: "/reviews/rev_123", want: { kind: "review_detail", id: "rev_123" } },
     { pathname: "/tutorials", want: { kind: "tutorials_list" } },
     { pathname: "/tutorials/", want: { kind: "tutorials_list" } },
     { pathname: "/tutorials/tut_abc%201", want: { kind: "tutorial_detail", id: "tut_abc 1" } },
-    { pathname: "/unknown", want: { kind: "reviews_list" } },
+    { pathname: "/unknown", want: { kind: "projects_list" } },
   ])("parses $pathname", ({ pathname, want }) => {
     expect(parseAppRoute(pathname)).toEqual(want);
   });

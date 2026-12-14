@@ -1,15 +1,27 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { ReviewListPage } from "./components/ReviewListPage";
-import { ReviewWorkspace } from "./components/ReviewWorkspace";
 import { TutorialListPage } from "./components/TutorialListPage";
-import { TutorialWorkspace } from "./components/TutorialWorkspace";
+import type { UITheme } from "./lib/highlight";
 import { parseAppRoute, type AppRoute } from "./lib/tutorialUtils";
+import { DocumentPage } from "./pages/DocumentPage";
+import { InstructionsPage } from "./pages/InstructionsPage";
+import { JobsPage } from "./pages/JobsPage";
+import { LearningsPage } from "./pages/LearningsPage";
+import { NotePage } from "./pages/NotePage";
+import { ProjectDetailPage } from "./pages/ProjectDetailPage";
+import { ProjectsPage } from "./pages/ProjectsPage";
+import { ResourcesPage } from "./pages/ResourcesPage";
 
-type Theme = "dark" | "light";
+const ReviewWorkspace = lazy(() =>
+  import("./components/ReviewWorkspace").then((m) => ({ default: m.ReviewWorkspace })),
+);
+const TutorialWorkspace = lazy(() =>
+  import("./components/TutorialWorkspace").then((m) => ({ default: m.TutorialWorkspace })),
+);
 
 const THEME_STORAGE_KEY = "krakozhia.review.theme";
 
-function readInitialTheme(): Theme {
+function readInitialTheme(): UITheme {
   const attr = document.documentElement.getAttribute("data-theme");
   if (attr === "light" || attr === "dark") {
     return attr;
@@ -25,11 +37,21 @@ function readInitialTheme(): Theme {
   return "dark";
 }
 
+interface LocationState {
+  route: AppRoute;
+  href: string;
+}
+
+function readLocation(): LocationState {
+  return {
+    route: parseAppRoute(window.location.pathname),
+    href: window.location.pathname + window.location.search,
+  };
+}
+
 export function App() {
-  const [route, setRoute] = useState<AppRoute>(() =>
-    parseAppRoute(window.location.pathname),
-  );
-  const [theme, setTheme] = useState<Theme>(() => readInitialTheme());
+  const [loc, setLoc] = useState<LocationState>(() => readLocation());
+  const [theme, setTheme] = useState<UITheme>(() => readInitialTheme());
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -42,7 +64,7 @@ export function App() {
 
   useEffect(() => {
     function handlePopState() {
-      setRoute(parseAppRoute(window.location.pathname));
+      setLoc(readLocation());
     }
     window.addEventListener("popstate", handlePopState);
     return () => window.removeEventListener("popstate", handlePopState);
@@ -52,83 +74,147 @@ export function App() {
     setTheme((prev) => (prev === "dark" ? "light" : "dark"));
   }, []);
 
-  const openReview = useCallback((id: string) => {
-    const target = `/reviews/${encodeURIComponent(id)}`;
-    if (window.location.pathname !== target) {
+  const navigate = useCallback((url: string) => {
+    const target = url.startsWith("/") ? url : `/${url}`;
+    const current = window.location.pathname + window.location.search;
+    if (current !== target) {
       window.history.pushState(null, "", target);
     }
-    setRoute({ kind: "review_detail", id });
+    setLoc(readLocation());
     window.scrollTo({ top: 0 });
   }, []);
 
-  const navigateReviewsList = useCallback(() => {
-    if (window.location.pathname !== "/reviews") {
-      window.history.pushState(null, "", "/reviews");
-    }
-    setRoute({ kind: "reviews_list" });
-    window.scrollTo({ top: 0 });
-  }, []);
-
-  const openTutorial = useCallback((id: string) => {
-    const target = `/tutorials/${encodeURIComponent(id)}`;
-    if (window.location.pathname !== target) {
-      window.history.pushState(null, "", target);
-    }
-    setRoute({ kind: "tutorial_detail", id });
-    window.scrollTo({ top: 0 });
-  }, []);
-
-  const navigateTutorialsList = useCallback(() => {
-    if (window.location.pathname !== "/tutorials") {
-      window.history.pushState(null, "", "/tutorials");
-    }
-    setRoute({ kind: "tutorials_list" });
-    window.scrollTo({ top: 0 });
-  }, []);
-
-  if (route.kind === "review_detail") {
-    return (
-      <ReviewWorkspace
-        reviewID={route.id}
-        theme={theme}
-        onToggleTheme={toggleTheme}
-        onNavigateList={navigateReviewsList}
-        onNavigateTutorials={navigateTutorialsList}
-        onOpenTutorial={openTutorial}
-      />
-    );
-  }
-
-  if (route.kind === "tutorials_list") {
-    return (
-      <TutorialListPage
-        theme={theme}
-        onToggleTheme={toggleTheme}
-        onOpenTutorial={openTutorial}
-        onNavigateReviews={navigateReviewsList}
-      />
-    );
-  }
-
-  if (route.kind === "tutorial_detail") {
-    return (
-      <TutorialWorkspace
-        tutorialID={route.id}
-        theme={theme}
-        onToggleTheme={toggleTheme}
-        onNavigateList={navigateTutorialsList}
-        onOpenReview={openReview}
-      />
-    );
-  }
-
-  return (
-    <ReviewListPage
-      theme={theme}
-      onToggleTheme={toggleTheme}
-      onOpenReview={openReview}
-      onNavigateTutorials={navigateTutorialsList}
-      onOpenTutorial={openTutorial}
-    />
+  const openReview = useCallback(
+    (id: string) => navigate(`/reviews/${encodeURIComponent(id)}`),
+    [navigate],
   );
+
+  const openTutorial = useCallback(
+    (id: string) => navigate(`/tutorials/${encodeURIComponent(id)}`),
+    [navigate],
+  );
+
+  const { route, href } = loc;
+
+  switch (route.kind) {
+    case "review_detail":
+      return (
+        <Suspense fallback={<div className="empty-state">Loading workspace...</div>}>
+          <ReviewWorkspace
+            reviewID={route.id}
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            onNavigate={navigate}
+            onOpenTutorial={openTutorial}
+          />
+        </Suspense>
+      );
+    case "reviews_list":
+      return (
+        <ReviewListPage
+          key={href}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onNavigate={navigate}
+          onOpenReview={openReview}
+          onOpenTutorial={openTutorial}
+        />
+      );
+    case "tutorial_detail":
+      return (
+        <Suspense fallback={<div className="empty-state">Loading workspace...</div>}>
+          <TutorialWorkspace
+            tutorialID={route.id}
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            onNavigate={navigate}
+            onOpenReview={openReview}
+          />
+        </Suspense>
+      );
+    case "tutorials_list":
+      return (
+        <TutorialListPage
+          key={href}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onNavigate={navigate}
+          onOpenTutorial={openTutorial}
+        />
+      );
+    case "project_detail":
+      return (
+        <ProjectDetailPage
+          key={href}
+          project={route.project}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onNavigate={navigate}
+        />
+      );
+    case "document_detail":
+      return (
+        <DocumentPage
+          key={href}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onNavigate={navigate}
+        />
+      );
+    case "note_detail":
+      return (
+        <NotePage
+          key={href}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onNavigate={navigate}
+        />
+      );
+    case "jobs":
+      return (
+        <JobsPage
+          key={href}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onNavigate={navigate}
+        />
+      );
+    case "instructions":
+      return (
+        <InstructionsPage
+          key={href}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onNavigate={navigate}
+        />
+      );
+    case "learnings":
+      return (
+        <LearningsPage
+          key={href}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onNavigate={navigate}
+        />
+      );
+    case "resources":
+      return (
+        <ResourcesPage
+          key={href}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onNavigate={navigate}
+        />
+      );
+    case "projects_list":
+    default:
+      return (
+        <ProjectsPage
+          key={href}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          onNavigate={navigate}
+        />
+      );
+  }
 }

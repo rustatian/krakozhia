@@ -13,6 +13,14 @@ import type {
 } from "../types";
 
 export type AppRoute =
+  | { kind: "projects_list" }
+  | { kind: "project_detail"; project: string }
+  | { kind: "document_detail" }
+  | { kind: "note_detail" }
+  | { kind: "jobs" }
+  | { kind: "instructions" }
+  | { kind: "learnings" }
+  | { kind: "resources" }
   | { kind: "reviews_list" }
   | { kind: "review_detail"; id: string }
   | { kind: "tutorials_list" }
@@ -20,11 +28,35 @@ export type AppRoute =
 
 export function parseAppRoute(pathname: string): AppRoute {
   const normalized = pathname.replace(/\/+$/, "") || "/";
-  if (normalized === "/reviews" || normalized === "/") {
-    return { kind: "reviews_list" };
+  switch (normalized) {
+    case "/":
+    case "/projects":
+      return { kind: "projects_list" };
+    case "/document":
+      return { kind: "document_detail" };
+    case "/note":
+      return { kind: "note_detail" };
+    case "/jobs":
+      return { kind: "jobs" };
+    case "/instructions":
+      return { kind: "instructions" };
+    case "/learnings":
+      return { kind: "learnings" };
+    case "/resources":
+      return { kind: "resources" };
+    case "/reviews":
+      return { kind: "reviews_list" };
+    case "/tutorials":
+      return { kind: "tutorials_list" };
+    default:
+      break;
   }
-  if (normalized === "/tutorials") {
-    return { kind: "tutorials_list" };
+  if (normalized.startsWith("/projects/")) {
+    const segment = normalized.slice("/projects/".length).split("/")[0] ?? "";
+    if (segment) {
+      return { kind: "project_detail", project: safeDecodeSegment(segment) };
+    }
+    return { kind: "projects_list" };
   }
   if (normalized.startsWith("/reviews/")) {
     const segment = normalized.slice("/reviews/".length).split("/")[0] ?? "";
@@ -40,7 +72,7 @@ export function parseAppRoute(pathname: string): AppRoute {
     }
     return { kind: "tutorials_list" };
   }
-  return { kind: "reviews_list" };
+  return { kind: "projects_list" };
 }
 
 function safeDecodeSegment(segment: string): string {
