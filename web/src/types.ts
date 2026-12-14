@@ -1,6 +1,7 @@
 export interface Review {
   id: string;
   project: string;
+  repo_full_name?: string;
   title: string;
   branch: string;
   base_ref: string;
@@ -169,6 +170,19 @@ export interface ReviewDetailResponse {
   files: ReviewFile[];
   why_notes: ReviewWhyNote[];
   comments: ReviewCommentThread[];
+}
+
+export interface SyncReviewResponse {
+  review_id: string;
+  revision: number;
+  head_sha: string;
+  base_sha: string;
+  status: Review["status"];
+  synced: boolean;
+  up_to_date: boolean;
+  commit_count: number;
+  message: string;
+  url: string;
 }
 
 export type AgentPresenceStatus = "listening" | "replying" | "offline";

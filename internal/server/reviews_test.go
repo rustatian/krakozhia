@@ -16,6 +16,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -116,6 +117,26 @@ func TestReviewsHTTPAuthValidationAndOrigin(t *testing.T) {
 			secFetch:   "cross-site",
 			body:       []byte(`{"status":"approved"}`),
 			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "agent sync POST requires bearer auth",
+			method:     http.MethodPost,
+			path:       "/api/v1/reviews/rev_abc/sync",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
+			name:       "cross-site browser sync POST rejected with 403",
+			method:     http.MethodPost,
+			path:       "/reviews/api/reviews/rev_abc/sync",
+			secFetch:   "cross-site",
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:        "browser sync POST returns 503 when syncer is not configured",
+			method:      http.MethodPost,
+			path:        "/reviews/api/reviews/rev_abc/sync",
+			wantStatus:  http.StatusServiceUnavailable,
+			wantContain: "branch sync is not configured",
 		},
 	}
 
@@ -1788,5 +1809,209 @@ func TestServerReviewApproveRequiresCurrentReadyRevision(t *testing.T) {
 	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
 		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved
 	}, "agent receives approved after reopen")
+	cancelWatch()
+}
+
+type fakeReviewBranchSyncer struct {
+	fn    func(ctx context.Context, req *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error)
+	calls int
+}
+
+func (f *fakeReviewBranchSyncer) FetchBranchSnapshot(ctx context.Context, req *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error) {
+	f.calls++
+	return f.fn(ctx, req)
+}
+
+func TestServerSyncReviewBranch(t *testing.T) {
+	s := openServerTestStore(t)
+	syncer := &fakeReviewBranchSyncer{}
+	srv := server.New(server.Config{
+		Store:              s,
+		Inference:          &fakeInference{},
+		ReviewBranchSyncer: syncer,
+		Token:              "secret-token-123",
+		PublicURL:          "https://kb.example.com",
+		Version:            "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project:      "krakozhia",
+		RepoFullName: "rustatian/krakozhia",
+		Title:        "Branch sync test",
+		Branch:       "feat/sync-me",
+		BaseRef:      "main",
+		BaseSHA:      "1111111111111111111111111111111111111111",
+		HeadSHA:      "2222222222222222222222222222222222222222",
+		SourceAgent:  "cli",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "a.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   1,
+				AfterContent: "package a\n",
+				AfterSHA:     "aaa1",
+				UnifiedDiff:  "--- /dev/null\n+++ b/a.go\n@@ -0,0 +1 @@\n+package a\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     rev.ID,
+		Revision:     1,
+		SummaryMD:    "Initial summary.",
+		ReadingOrder: []string{"a.go"},
+		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "a.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Keep a.go note."}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+	if _, err := s.UpdateReviewStatus(ctx, rev.ID, store.ReviewStatusApproved, 1); err != nil {
+		t.Fatalf("approve rev 1: %v", err)
+	}
+
+	watchCtx, cancelWatch := context.WithCancel(ctx)
+	defer cancelWatch()
+	browserCh := openSSEStream(t, watchCtx, ts.URL+"/reviews/api/reviews/"+rev.ID+"/events", "")
+
+	// 1. Syncing new commits creates Rev 2 ready, revokes approved -> open, and broadcasts revision.ready.
+	syncer.fn = func(_ context.Context, req *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error) {
+		if req.RepoFullName != "rustatian/krakozhia" || req.Branch != "feat/sync-me" || req.PrevHeadSHA != "2222222222222222222222222222222222222222" {
+			t.Fatalf("unexpected sync request: %+v", req)
+		}
+		return &githubsync.BranchSnapshot{
+			RepoFullName:  "rustatian/krakozhia",
+			BaseSHA:       "1111111111111111111111111111111111111111",
+			HeadSHA:       "3333333333333333333333333333333333333333",
+			CommitCount:   2,
+			StepSummaryMD: "Synced from branch `feat/sync-me`.",
+			Files: []store.ReviewFileInput{
+				{
+					Path:         "a.go",
+					ChangeType:   store.FileChangeAdded,
+					Language:     "go",
+					AddedLines:   1,
+					AfterContent: "package a\n",
+					AfterSHA:     "aaa1",
+					UnifiedDiff:  "--- /dev/null\n+++ b/a.go\n@@ -0,0 +1 @@\n+package a\n",
+				},
+				{
+					Path:         "b.go",
+					ChangeType:   store.FileChangeAdded,
+					Language:     "go",
+					AddedLines:   1,
+					AfterContent: "package b\n",
+					AfterSHA:     "bbb1",
+					UnifiedDiff:  "--- /dev/null\n+++ b/b.go\n@@ -0,0 +1 @@\n+package b\n",
+				},
+			},
+		}, nil
+	}
+
+	postSync := func(path, token string) (*http.Response, server.SyncReviewResponse) {
+		t.Helper()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+path, nil)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		} else {
+			req.Header.Set("Origin", ts.URL)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", path, err)
+		}
+		var out server.SyncReviewResponse
+		if resp.StatusCode == http.StatusOK {
+			if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+				_ = resp.Body.Close()
+				t.Fatalf("decode sync response: %v", err)
+			}
+		}
+		_ = resp.Body.Close()
+		return resp, out
+	}
+
+	resp, synced := postSync("/reviews/api/reviews/"+rev.ID+"/sync", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("sync status = %d, want 200", resp.StatusCode)
+	}
+	if !synced.Synced || synced.UpToDate || synced.Revision != 2 || synced.Status != store.ReviewStatusOpen || synced.CommitCount != 2 {
+		t.Fatalf("unexpected sync response: %+v", synced)
+	}
+	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "revision.ready" && ev.Revision == 2 && ev.Status == store.ReviewStatusOpen
+	}, "browser receives revision.ready for synced Rev 2")
+
+	// 2. Syncing again when remote tip matches returns up_to_date=true without creating a revision.
+	syncer.fn = func(_ context.Context, req *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error) {
+		return &githubsync.BranchSnapshot{
+			RepoFullName: req.RepoFullName,
+			BaseSHA:      req.BaseSHA,
+			HeadSHA:      req.PrevHeadSHA,
+			UpToDate:     true,
+		}, nil
+	}
+	resp, noop := postSync("/api/v1/reviews/"+rev.ID+"/sync", "secret-token-123")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("up-to-date sync status = %d, want 200", resp.StatusCode)
+	}
+	if noop.Synced || !noop.UpToDate || noop.Revision != 2 {
+		t.Fatalf("unexpected up-to-date response: %+v", noop)
+	}
+
+	// 3. BranchSyncError maps cleanly to its HTTP status code.
+	syncer.fn = func(_ context.Context, _ *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error) {
+		return nil, &githubsync.BranchSyncError{StatusCode: http.StatusNotFound, Message: "branch missing on GitHub"}
+	}
+	resp, _ = postSync("/reviews/api/reviews/"+rev.ID+"/sync", "")
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing branch status = %d, want 404", resp.StatusCode)
+	}
+
+	// 4. Archived review rejects sync with 409 before hitting GitHub.
+	if _, err := s.UpdateReviewStatus(ctx, rev.ID, store.ReviewStatusArchived, 0); err != nil {
+		t.Fatalf("archive review: %v", err)
+	}
+	callsBeforeArchive := syncer.calls
+	resp, _ = postSync("/reviews/api/reviews/"+rev.ID+"/sync", "")
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("archived sync status = %d, want 409", resp.StatusCode)
+	}
+	if syncer.calls != callsBeforeArchive {
+		t.Fatalf("expected archived sync not to invoke GitHub client")
+	}
+
+	// 5. Draft-only Rev 1 review promotes status draft -> open when synced to Rev 2.
+	draftRev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project:      "krakozhia",
+		RepoFullName: "rustatian/krakozhia",
+		Title:        "Draft sync test",
+		Branch:       "feat/draft-sync",
+		BaseRef:      "main",
+		BaseSHA:      "1111111111111111111111111111111111111111",
+		HeadSHA:      "2222222222222222222222222222222222222222",
+		Files:        []store.ReviewFileInput{{Path: "d.go", ChangeType: store.FileChangeAdded, AfterContent: "package d\n", AfterSHA: "d1"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview draft: %v", err)
+	}
+	syncer.fn = func(_ context.Context, _ *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error) {
+		return &githubsync.BranchSnapshot{
+			RepoFullName:  "rustatian/krakozhia",
+			BaseSHA:       "1111111111111111111111111111111111111111",
+			HeadSHA:       "4444444444444444444444444444444444444444",
+			CommitCount:   1,
+			StepSummaryMD: "Synced draft branch.",
+			Files:         []store.ReviewFileInput{{Path: "d.go", ChangeType: store.FileChangeAdded, AfterContent: "package d\n// v2\n", AfterSHA: "d2"}},
+		}, nil
+	}
+	resp, draftSynced := postSync("/reviews/api/reviews/"+draftRev.ID+"/sync", "")
+	if resp.StatusCode != http.StatusOK || !draftSynced.Synced || draftSynced.Revision != 2 || draftSynced.Status != store.ReviewStatusOpen {
+		t.Fatalf("unexpected draft sync result: status=%d body=%+v", resp.StatusCode, draftSynced)
+	}
 	cancelWatch()
 }

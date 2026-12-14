@@ -3,6 +3,7 @@ import type {
   ReviewComment,
   ReviewDetailResponse,
   ReviewSummaryResponse,
+  SyncReviewResponse,
   Tutorial,
   TutorialComment,
   TutorialDetailResponse,
@@ -142,6 +143,15 @@ export async function updateReviewStatus(
       method: "POST",
       body: JSON.stringify(body),
     },
+  );
+}
+
+export async function syncReviewBranch(
+  reviewID: string,
+): Promise<SyncReviewResponse> {
+  return requestJSON<SyncReviewResponse>(
+    `/reviews/api/reviews/${encodeURIComponent(reviewID)}/sync`,
+    { method: "POST" },
   );
 }
 

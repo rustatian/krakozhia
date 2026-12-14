@@ -2126,3 +2126,11 @@ export function canApproveReviewRevision(
     revision.revision === review.current_revision
   );
 }
+
+/** Returns true when the review is active and attached to a named branch that can be synced from GitHub. */
+export function canSyncReviewBranch(
+  review: Pick<Review, "status" | "branch">,
+): boolean {
+  const branch = review.branch.trim();
+  return review.status !== "archived" && branch !== "" && branch !== "HEAD";
+}

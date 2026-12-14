@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -26,22 +27,38 @@ type requestBaseURLKey struct{}
 
 // CreateReviewRequest uploads a new pre-push review snapshot and Revision 1.
 type CreateReviewRequest struct {
-	Project     string                  `json:"project"`
-	Title       string                  `json:"title"`
-	Branch      string                  `json:"branch,omitempty"`
-	BaseRef     string                  `json:"base_ref,omitempty"`
-	BaseSHA     string                  `json:"base_sha,omitempty"`
-	HeadSHA     string                  `json:"head_sha,omitempty"`
-	SourceAgent string                  `json:"source_agent,omitempty"`
-	Files       []store.ReviewFileInput `json:"files"`
+	Project      string                  `json:"project"`
+	RepoFullName string                  `json:"repo_full_name,omitempty"`
+	Title        string                  `json:"title"`
+	Branch       string                  `json:"branch,omitempty"`
+	BaseRef      string                  `json:"base_ref,omitempty"`
+	BaseSHA      string                  `json:"base_sha,omitempty"`
+	HeadSHA      string                  `json:"head_sha,omitempty"`
+	SourceAgent  string                  `json:"source_agent,omitempty"`
+	Files        []store.ReviewFileInput `json:"files"`
 }
 
 // AddReviewRevisionRequest uploads a new revision snapshot under an existing review.
 type AddReviewRevisionRequest struct {
-	Title       string                  `json:"title,omitempty"`
-	HeadSHA     string                  `json:"head_sha,omitempty"`
-	SourceAgent string                  `json:"source_agent,omitempty"`
-	Files       []store.ReviewFileInput `json:"files"`
+	RepoFullName string                  `json:"repo_full_name,omitempty"`
+	Title        string                  `json:"title,omitempty"`
+	HeadSHA      string                  `json:"head_sha,omitempty"`
+	SourceAgent  string                  `json:"source_agent,omitempty"`
+	Files        []store.ReviewFileInput `json:"files"`
+}
+
+// SyncReviewResponse reports the outcome of syncing a review with its remote GitHub branch.
+type SyncReviewResponse struct {
+	ReviewID    string `json:"review_id"`
+	Revision    int    `json:"revision"`
+	HeadSHA     string `json:"head_sha"`
+	BaseSHA     string `json:"base_sha"`
+	Status      string `json:"status"`
+	Synced      bool   `json:"synced"`
+	UpToDate    bool   `json:"up_to_date"`
+	CommitCount int    `json:"commit_count"`
+	Message     string `json:"message"`
+	URL         string `json:"url"`
 }
 
 // CreateReviewResponse returns the stored review metadata, clickable URL, and hunk manifest.
@@ -243,14 +260,15 @@ func (s *Server) handleCreateReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.store.CreateReview(r.Context(), &store.CreateReviewInput{
-		Project:     req.Project,
-		Title:       req.Title,
-		Branch:      req.Branch,
-		BaseRef:     req.BaseRef,
-		BaseSHA:     req.BaseSHA,
-		HeadSHA:     req.HeadSHA,
-		SourceAgent: req.SourceAgent,
-		Files:       req.Files,
+		Project:      req.Project,
+		RepoFullName: req.RepoFullName,
+		Title:        req.Title,
+		Branch:       req.Branch,
+		BaseRef:      req.BaseRef,
+		BaseSHA:      req.BaseSHA,
+		HeadSHA:      req.HeadSHA,
+		SourceAgent:  req.SourceAgent,
+		Files:        req.Files,
 	})
 	if err != nil {
 		writeError(w, err)
@@ -274,11 +292,12 @@ func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	res, err := s.store.AddReviewRevision(r.Context(), &store.AddReviewRevisionInput{
-		ReviewID:    reviewID,
-		Title:       req.Title,
-		HeadSHA:     req.HeadSHA,
-		SourceAgent: req.SourceAgent,
-		Files:       req.Files,
+		ReviewID:     reviewID,
+		RepoFullName: req.RepoFullName,
+		Title:        req.Title,
+		HeadSHA:      req.HeadSHA,
+		SourceAgent:  req.SourceAgent,
+		Files:        req.Files,
 	})
 	if err != nil {
 		writeError(w, err)
@@ -482,6 +501,112 @@ func (s *Server) handleBrowserUpdateReviewStatus(w http.ResponseWriter, r *http.
 		Status:   updated.Status,
 	})
 	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	if reviewID == "" {
+		writeError(w, badRequestError{msg: "review id is required"})
+		return
+	}
+	if s.store == nil || s.reviewBranchSyncer == nil {
+		writeError(w, serviceUnavailableError{msg: "branch sync is not configured"})
+		return
+	}
+
+	ctx := r.Context()
+	state, err := s.store.GetReviewSyncState(ctx, reviewID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if state.Review.Status == store.ReviewStatusArchived {
+		writeError(w, fmt.Errorf("%w: review is archived, reopen it before syncing", store.ErrConflict))
+		return
+	}
+
+	repoFullName, err := s.store.ResolveReviewRepo(ctx, state.Review.Project, state.Review.RepoFullName)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	snap, err := s.reviewBranchSyncer.FetchBranchSnapshot(ctx, &githubsync.BranchSnapshotRequest{
+		RepoFullName: repoFullName,
+		Branch:       state.Review.Branch,
+		BaseRef:      state.Review.BaseRef,
+		BaseSHA:      state.Review.BaseSHA,
+		PrevHeadSHA:  state.HeadSHA,
+		PrevFiles:    state.Files,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	reviewURL := s.reviewURL(ctx, r, reviewID)
+	if snap.UpToDate {
+		writeJSON(w, http.StatusOK, SyncReviewResponse{
+			ReviewID: reviewID,
+			Revision: state.Review.CurrentRevision,
+			HeadSHA:  snap.HeadSHA,
+			BaseSHA:  snap.BaseSHA,
+			Status:   state.Review.Status,
+			Synced:   false,
+			UpToDate: true,
+			Message:  fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(snap.HeadSHA)),
+			URL:      reviewURL,
+		})
+		return
+	}
+
+	res, err := s.store.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
+		ReviewID:      reviewID,
+		RepoFullName:  snap.RepoFullName,
+		BaseSHA:       snap.BaseSHA,
+		HeadSHA:       snap.HeadSHA,
+		StepSummaryMD: snap.StepSummaryMD,
+		SourceAgent:   "github-sync",
+		Files:         snap.Files,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	if res.Synced {
+		s.reviewHub.publish(&ReviewEvent{
+			Event:    "revision.ready",
+			ReviewID: res.ID,
+			Revision: res.Revision,
+			Status:   res.Status,
+		})
+		writeJSON(w, http.StatusOK, SyncReviewResponse{
+			ReviewID:    res.ID,
+			Revision:    res.Revision,
+			HeadSHA:     res.HeadSHA,
+			BaseSHA:     res.BaseSHA,
+			Status:      res.Status,
+			Synced:      true,
+			UpToDate:    false,
+			CommitCount: snap.CommitCount,
+			Message:     fmt.Sprintf("Synced Rev %d from branch %s (%s).", res.Revision, state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)),
+			URL:         reviewURL,
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, SyncReviewResponse{
+		ReviewID: res.ID,
+		Revision: res.Revision,
+		HeadSHA:  res.HeadSHA,
+		BaseSHA:  res.BaseSHA,
+		Status:   res.Status,
+		Synced:   false,
+		UpToDate: true,
+		Message:  fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)),
+		URL:      reviewURL,
+	})
 }
 
 func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesRequest) (SaveReviewNotesResponse, error) {

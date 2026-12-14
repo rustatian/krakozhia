@@ -37,30 +37,37 @@ type InferenceClient interface {
 	Rerank(ctx context.Context, query string, docs []string) ([]inference.RerankResult, error)
 }
 
+// ReviewBranchFetcher fetches updated branch snapshots from GitHub for existing reviews.
+type ReviewBranchFetcher interface {
+	FetchBranchSnapshot(ctx context.Context, req *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error)
+}
+
 // Config configures a krakozhia Server.
 type Config struct {
-	Store        *store.Store
-	Inference    InferenceClient
-	GitHubSyncer *githubsync.Syncer
-	GlobalRules  *store.GlobalRuleCache
-	Token        string
-	Version      string
-	PublicURL    string
+	Store              *store.Store
+	Inference          InferenceClient
+	GitHubSyncer       *githubsync.Syncer
+	ReviewBranchSyncer ReviewBranchFetcher
+	GlobalRules        *store.GlobalRuleCache
+	Token              string
+	Version            string
+	PublicURL          string
 }
 
 // Server serves REST, MCP, and unified Web UI endpoints.
 type Server struct {
-	store       *store.Store
-	inf         InferenceClient
-	ghSyncer    *githubsync.Syncer
-	globalRules *store.GlobalRuleCache
-	token       string
-	version     string
-	publicURL   string
-	mcpServer   *mcp.Server
-	metrics     *metricsRegistry
-	reviewHub   *reviewEventHub
-	tutorialHub *tutorialEventHub
+	store              *store.Store
+	inf                InferenceClient
+	ghSyncer           *githubsync.Syncer
+	reviewBranchSyncer ReviewBranchFetcher
+	globalRules        *store.GlobalRuleCache
+	token              string
+	version            string
+	publicURL          string
+	mcpServer          *mcp.Server
+	metrics            *metricsRegistry
+	reviewHub          *reviewEventHub
+	tutorialHub        *tutorialEventHub
 
 	bgMu     sync.Mutex
 	bgClosed bool
@@ -95,10 +102,11 @@ func New(cfg Config) *Server {
 		globalRules = store.NewGlobalRuleCache()
 	}
 	s := &Server{
-		store:       cfg.Store,
-		inf:         cfg.Inference,
-		ghSyncer:    cfg.GitHubSyncer,
-		globalRules: globalRules,
+		store:              cfg.Store,
+		inf:                cfg.Inference,
+		ghSyncer:           cfg.GitHubSyncer,
+		reviewBranchSyncer: cfg.ReviewBranchSyncer,
+		globalRules:        globalRules,
 		token:       cfg.Token,
 		version:     cmp.Or(cfg.Version, "dev"),
 		publicURL:   strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
@@ -199,6 +207,7 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "POST /api/v1/projects/merge", s.handleMergeProject)
 	s.handleAuthed(mux, "POST /api/v1/reviews", s.handleCreateReview)
 	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/revisions", s.handleAddReviewRevision)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/sync", s.handleSyncReviewBranch)
 	s.handleAuthed(mux, "GET /api/v1/reviews", s.handleListReviews)
 	s.handleAuthed(mux, "GET /api/v1/reviews/{id}", s.handleGetReview)
 	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/events", s.handleWatchReviewEvents)
@@ -225,6 +234,7 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser("POST /reviews/api/reviews/{id}/comments/{commentID}/status", s.handleBrowserUpdateCommentStatus)
 	handleBrowser("POST /reviews/api/reviews/{id}/files/{fileID}/viewed", s.handleBrowserSetFileViewed)
 	handleBrowser("POST /reviews/api/reviews/{id}/status", s.handleBrowserUpdateReviewStatus)
+	handleBrowser("POST /reviews/api/reviews/{id}/sync", s.handleSyncReviewBranch)
 	handleBrowser("GET /tutorials/api/tutorials", s.handleListTutorials)
 	handleBrowser("GET /tutorials/api/tutorials/{id}", s.handleGetTutorial)
 	handleBrowser("POST /tutorials/api/reviews/{reviewID}/tutorials", s.handleBrowserRequestTutorialFromReview)
@@ -1491,6 +1501,10 @@ func writeError(w http.ResponseWriter, err error) {
 	}
 	if tooLarge, ok := errors.AsType[payloadTooLargeError](err); ok {
 		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": tooLarge.Error()})
+		return
+	}
+	if syncErr, ok := errors.AsType[*githubsync.BranchSyncError](err); ok {
+		writeJSON(w, syncErr.StatusCode, map[string]string{"error": syncErr.Message})
 		return
 	}
 	if unavail, ok := errors.AsType[serviceUnavailableError](err); ok {

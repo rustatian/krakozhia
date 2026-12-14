@@ -1713,3 +1713,214 @@ func TestUpdateReviewStatusRequiresCurrentReadyRevision(t *testing.T) {
 		t.Fatalf("approve reopened review = %+v, err=%v", reapproved, err)
 	}
 }
+
+func TestNormalizeRepoFullName(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{name: "valid owner and repo", raw: "rustatian/krakozhia", want: "rustatian/krakozhia"},
+		{name: "trims spaces and git suffix", raw: "  rapira-rs/rapira-rs.github.io.git ", want: "rapira-rs/rapira-rs.github.io"},
+		{name: "rejects empty", raw: "", want: ""},
+		{name: "rejects missing slash", raw: "krakozhia", want: ""},
+		{name: "rejects extra path segment", raw: "owner/repo/extra", want: ""},
+		{name: "rejects parent traversal", raw: "owner/..", want: ""},
+		{name: "rejects query injection", raw: "owner/repo?foo=1", want: ""},
+		{name: "rejects whitespace inside segment", raw: "owner/my repo", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := store.NormalizeRepoFullName(tc.raw); got != tc.want {
+				t.Fatalf("NormalizeRepoFullName(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReviewFileHelpers(t *testing.T) {
+	t.Parallel()
+
+	if !store.IsReviewLockfile("web/bun.lock") || !store.IsReviewLockfile("go.sum") {
+		t.Fatal("expected bun.lock and go.sum to be classified as lockfiles")
+	}
+	if store.IsReviewLockfile("web/package.json") {
+		t.Fatal("package.json must not be classified as a lockfile")
+	}
+	if !store.IsBinaryReviewData([]byte{0x89, 0x50, 0x00, 0x47}) {
+		t.Fatal("expected NUL bytes to be detected as binary")
+	}
+	if store.IsBinaryReviewData([]byte("package main\n")) {
+		t.Fatal("expected valid UTF-8 text to be non-binary")
+	}
+	if got := store.InferReviewLanguage("Dockerfile.dev"); got != "docker" {
+		t.Fatalf("InferReviewLanguage(Dockerfile.dev) = %q, want docker", got)
+	}
+	if got := store.InferReviewLanguage("web/src/App.tsx"); got != "typescript" {
+		t.Fatalf("InferReviewLanguage(web/src/App.tsx) = %q, want typescript", got)
+	}
+}
+
+func TestStoreSyncReviewRevision(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	created, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project:      "krakozhia",
+		RepoFullName: "rustatian/krakozhia",
+		Title:        "feat: sync test",
+		Branch:       "feat/sync-test",
+		BaseRef:      "main",
+		BaseSHA:      "1111111111111111111111111111111111111111",
+		HeadSHA:      "2222222222222222222222222222222222222222",
+		SourceAgent:  "cli",
+		Files: []store.ReviewFileInput{
+			{
+				Path:          "keep.go",
+				ChangeType:    store.FileChangeModified,
+				Language:      "go",
+				AddedLines:    1,
+				BeforeContent: "package p\nvar a = 1\n",
+				AfterContent:  "package p\nvar a = 2\n",
+				BeforeSHA:     "aaaa000000000000000000000000000000000001",
+				AfterSHA:      "aaaa000000000000000000000000000000000002",
+				UnifiedDiff:   "--- a/keep.go\n+++ b/keep.go\n@@ -1,2 +1,2 @@\n package p\n-var a = 1\n+var a = 2\n",
+			},
+			{
+				Path:          "edit.go",
+				ChangeType:    store.FileChangeModified,
+				Language:      "go",
+				AddedLines:    1,
+				BeforeContent: "package p\nvar b = 1\n",
+				AfterContent:  "package p\nvar b = 2\n",
+				BeforeSHA:     "bbbb000000000000000000000000000000000001",
+				AfterSHA:      "bbbb000000000000000000000000000000000002",
+				UnifiedDiff:   "--- a/edit.go\n+++ b/edit.go\n@@ -1,2 +1,2 @@\n package p\n-var b = 1\n+var b = 2\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     created.ID,
+		Revision:     1,
+		SummaryMD:    "Original summary.",
+		ReadingOrder: []string{"keep.go", "edit.go"},
+		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+		WhyNotes: []store.ReviewWhyNoteInput{
+			{FilePath: "keep.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Keep note."},
+			{FilePath: "edit.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Old edit note."},
+		},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+	if _, err := s.SetReviewFileViewed(ctx, created.ID, created.Files[0].ID, true); err != nil {
+		t.Fatalf("SetReviewFileViewed: %v", err)
+	}
+	if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusApproved, 1); err != nil {
+		t.Fatalf("UpdateReviewStatus approved: %v", err)
+	}
+
+	// Same head and base SHA must be a no-op up-to-date result.
+	noop, err := s.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
+		ReviewID:      created.ID,
+		RepoFullName:  "rustatian/krakozhia",
+		BaseSHA:       "1111111111111111111111111111111111111111",
+		HeadSHA:       "2222222222222222222222222222222222222222",
+		StepSummaryMD: "Noop",
+		Files:         []store.ReviewFileInput{{Path: "keep.go", ChangeType: store.FileChangeAdded, AfterContent: "x\n"}},
+	})
+	if err != nil {
+		t.Fatalf("SyncReviewRevision noop: %v", err)
+	}
+	if noop.Synced || !noop.UpToDate || noop.Revision != 1 {
+		t.Fatalf("unexpected noop sync result: %+v", noop)
+	}
+
+	// New head SHA creates a ready revision, revokes approved -> open, preserves unchanged viewed & WHY notes.
+	synced, err := s.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
+		ReviewID:      created.ID,
+		RepoFullName:  "rustatian/krakozhia",
+		BaseSHA:       "1111111111111111111111111111111111111111",
+		HeadSHA:       "3333333333333333333333333333333333333333",
+		StepSummaryMD: "Synced from branch `feat/sync-test` (`2222222` -> `3333333`, 1 commit).",
+		SourceAgent:   "github-sync",
+		Files: []store.ReviewFileInput{
+			{
+				Path:          "keep.go",
+				ChangeType:    store.FileChangeModified,
+				Language:      "go",
+				AddedLines:    1,
+				BeforeContent: "package p\nvar a = 1\n",
+				AfterContent:  "package p\nvar a = 2\n",
+				BeforeSHA:     "aaaa000000000000000000000000000000000001",
+				AfterSHA:      "aaaa000000000000000000000000000000000002",
+				UnifiedDiff:   "--- a/keep.go\n+++ b/keep.go\n@@ -1,2 +1,2 @@\n package p\n-var a = 1\n+var a = 2\n",
+			},
+			{
+				Path:          "edit.go",
+				ChangeType:    store.FileChangeModified,
+				Language:      "go",
+				AddedLines:    1,
+				BeforeContent: "package p\nvar b = 1\n",
+				AfterContent:  "package p\nvar b = 3\n",
+				BeforeSHA:     "bbbb000000000000000000000000000000000001",
+				AfterSHA:      "bbbb000000000000000000000000000000000003",
+				UnifiedDiff:   "--- a/edit.go\n+++ b/edit.go\n@@ -1,2 +1,2 @@\n package p\n-var b = 1\n+var b = 3\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncReviewRevision: %v", err)
+	}
+	if !synced.Synced || synced.UpToDate || synced.Revision != 2 || synced.Status != store.ReviewStatusOpen {
+		t.Fatalf("unexpected synced result: %+v", synced)
+	}
+
+	detail, err := s.GetReview(ctx, created.ID, 0)
+	if err != nil {
+		t.Fatalf("GetReview: %v", err)
+	}
+	if detail.Revision.Revision != 2 || detail.Revision.Status != store.RevisionStatusReady {
+		t.Fatalf("expected rev 2 ready by default, got %+v", detail.Revision)
+	}
+	if detail.Review.RepoFullName != "rustatian/krakozhia" {
+		t.Fatalf("RepoFullName = %q, want rustatian/krakozhia", detail.Review.RepoFullName)
+	}
+	if detail.Revision.SummaryMD != "Original summary." || !strings.Contains(detail.Revision.StepSummaryMD, "3333333") {
+		t.Fatalf("unexpected summaries: summary=%q step=%q", detail.Revision.SummaryMD, detail.Revision.StepSummaryMD)
+	}
+	if len(detail.WhyNotes) != 1 || detail.WhyNotes[0].FilePath != "keep.go" {
+		t.Fatalf("expected only unchanged file WHY note carried forward, got %+v", detail.WhyNotes)
+	}
+	if !detail.Files[0].Viewed || detail.Files[1].Viewed {
+		t.Fatalf("expected keep.go viewed=true and edit.go viewed=false, got %+v", detail.Files)
+	}
+
+	// Archived review must reject sync with ErrConflict.
+	if _, err := s.UpdateReviewStatus(ctx, created.ID, store.ReviewStatusArchived, 0); err != nil {
+		t.Fatalf("archive: %v", err)
+	}
+	if _, err := s.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
+		ReviewID: created.ID,
+		HeadSHA:  "4444444444444444444444444444444444444444",
+		Files:    []store.ReviewFileInput{{Path: "keep.go", ChangeType: store.FileChangeAdded, AfterContent: "y\n"}},
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("archived sync err = %v, want ErrConflict", err)
+	}
+
+	// ResolveReviewRepo must reject ambiguous multi-owner mappings with identical repo names.
+	for _, fullName := range []string{"alice/ambigproj", "bob/ambigproj"} {
+		if err := s.UpsertProjectRepo(ctx, "ambigproj", fullName); err != nil {
+			t.Fatalf("UpsertProjectRepo(%s): %v", fullName, err)
+		}
+	}
+	if _, err := s.ResolveReviewRepo(ctx, "ambigproj", ""); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("ResolveReviewRepo ambiguous err = %v, want ErrInvalidInput", err)
+	}
+}

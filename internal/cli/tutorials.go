@@ -352,7 +352,7 @@ func collectCommitDiffFiles(ctx context.Context, repoRoot, fromRef, toRef string
 
 	files := make([]store.TutorialStepFileInput, 0, len(entries))
 	for _, entry := range entries {
-		if isLockfile(entry.Path) {
+		if store.IsReviewLockfile(entry.Path) {
 			continue
 		}
 		stat := numstats[entry.Path]
@@ -373,10 +373,10 @@ func collectCommitDiffFiles(ctx context.Context, repoRoot, fromRef, toRef string
 				return nil, fmt.Errorf("read %s at %s: %w", entry.Path, toRef, err)
 			}
 		}
-		if isBinaryData(beforeBytes) || isBinaryData(afterBytes) {
+		if store.IsBinaryReviewData(beforeBytes) || store.IsBinaryReviewData(afterBytes) {
 			continue
 		}
-		if len(beforeBytes) > maxReviewFileBytes || len(afterBytes) > maxReviewFileBytes {
+		if len(beforeBytes) > store.MaxReviewFileBytes || len(afterBytes) > store.MaxReviewFileBytes {
 			continue
 		}
 
@@ -389,14 +389,14 @@ func collectCommitDiffFiles(ctx context.Context, repoRoot, fromRef, toRef string
 		if err != nil {
 			return nil, fmt.Errorf("git diff for %s: %w", entry.Path, err)
 		}
-		if isBinaryData(diffRaw) {
+		if store.IsBinaryReviewData(diffRaw) {
 			continue
 		}
 
 		files = append(files, store.TutorialStepFileInput{
 			Path:          entry.Path,
 			ChangeType:    entry.ChangeType,
-			Language:      inferLanguageFromPath(entry.Path),
+			Language:      store.InferReviewLanguage(entry.Path),
 			AddedLines:    stat.Added,
 			DeletedLines:  stat.Deleted,
 			BeforeContent: string(beforeBytes),

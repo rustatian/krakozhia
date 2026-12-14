@@ -1,0 +1,2 @@
+ALTER TABLE reviews
+    ADD COLUMN IF NOT EXISTS repo_full_name TEXT NOT NULL DEFAULT '';
