@@ -86,21 +86,23 @@ func runReviewPush(client *Client, defaultAgent string, args []string, stdout io
 	existingID := strings.TrimSpace(*reviewID)
 	if existingID != "" {
 		res, err = client.AddReviewRevision(ctx, existingID, &server.AddReviewRevisionRequest{
-			Title:       strings.TrimSpace(*title),
-			HeadSHA:     snap.HeadSHA,
-			SourceAgent: cmp.Or(strings.TrimSpace(*agent), "cli"),
-			Files:       snap.Files,
+			RepoFullName: snap.RepoFullName,
+			Title:        strings.TrimSpace(*title),
+			HeadSHA:      snap.HeadSHA,
+			SourceAgent:  cmp.Or(strings.TrimSpace(*agent), "cli"),
+			Files:        snap.Files,
 		})
 	} else {
 		res, err = client.CreateReview(ctx, &server.CreateReviewRequest{
-			Project:     snap.Project,
-			Title:       snap.Title,
-			Branch:      snap.Branch,
-			BaseRef:     snap.BaseRef,
-			BaseSHA:     snap.BaseSHA,
-			HeadSHA:     snap.HeadSHA,
-			SourceAgent: cmp.Or(strings.TrimSpace(*agent), "cli"),
-			Files:       snap.Files,
+			Project:      snap.Project,
+			RepoFullName: snap.RepoFullName,
+			Title:        snap.Title,
+			Branch:       snap.Branch,
+			BaseRef:      snap.BaseRef,
+			BaseSHA:      snap.BaseSHA,
+			HeadSHA:      snap.HeadSHA,
+			SourceAgent:  cmp.Or(strings.TrimSpace(*agent), "cli"),
+			Files:        snap.Files,
 		})
 	}
 	if err != nil {

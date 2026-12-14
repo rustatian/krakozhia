@@ -102,17 +102,22 @@ func runServe() error {
 	if err != nil {
 		return err
 	}
+	ghBranchClient := githubsync.NewBranchClient(githubsync.BranchClientConfig{
+		DefaultToken: os.Getenv("KRAKOZHIA_GITHUB_TOKEN"),
+		OwnerTokens:  githubsync.ParseOwnerTokens(os.Getenv("KRAKOZHIA_GITHUB_TOKENS")),
+	})
 
 	globalRules := store.NewGlobalRuleCache()
 
 	srv := server.New(server.Config{
-		Store:        st,
-		Inference:    inf,
-		GitHubSyncer: ghSyncer,
-		GlobalRules:  globalRules,
-		Token:        token,
-		Version:      "0.1.0",
-		PublicURL:    publicURL,
+		Store:              st,
+		Inference:          inf,
+		GitHubSyncer:       ghSyncer,
+		ReviewBranchSyncer: ghBranchClient,
+		GlobalRules:        globalRules,
+		Token:              token,
+		Version:            "0.1.0",
+		PublicURL:          publicURL,
 	})
 	defer srv.Close()
 
