@@ -23,7 +23,6 @@ import (
 	"github.com/rustatian/krakozhia/internal/inference"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
-	"github.com/rustatian/krakozhia/internal/webui"
 )
 
 func main() {
@@ -114,7 +113,6 @@ func runServe() error {
 		Token:        token,
 		Version:      "0.1.0",
 		PublicURL:    publicURL,
-		WebUI:        webui.New(st, inf),
 	})
 	defer srv.Close()
 

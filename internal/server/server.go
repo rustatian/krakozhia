@@ -46,10 +46,9 @@ type Config struct {
 	Token        string
 	Version      string
 	PublicURL    string
-	WebUI        http.Handler
 }
 
-// Server serves REST, MCP, and optional Web UI endpoints.
+// Server serves REST, MCP, and unified Web UI endpoints.
 type Server struct {
 	store       *store.Store
 	inf         InferenceClient
@@ -58,7 +57,6 @@ type Server struct {
 	token       string
 	version     string
 	publicURL   string
-	webUI       http.Handler
 	mcpServer   *mcp.Server
 	metrics     *metricsRegistry
 	reviewHub   *reviewEventHub
@@ -104,7 +102,6 @@ func New(cfg Config) *Server {
 		token:       cfg.Token,
 		version:     cmp.Or(cfg.Version, "dev"),
 		publicURL:   strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		webUI:       cfg.WebUI,
 		metrics:     newMetricsRegistry(),
 		reviewHub:   newReviewEventHub(),
 		tutorialHub: newTutorialEventHub(),
@@ -239,16 +236,14 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser("GET /tutorials/api/tutorials/{id}/events", s.handleBrowserTutorialEvents)
 	handleBrowser("GET /tutorials/api/tutorials/{id}/archive.tar.gz", s.handleDownloadTutorialArchive)
 
-	reviewSPA := s.spaHandler("/reviews")
-	mux.Handle("GET /reviews", s.wrapRoute("GET /reviews", reviewSPA))
-	mux.Handle("GET /reviews/{path...}", s.wrapRoute("GET /reviews/{path...}", reviewSPA))
-	tutorialSPA := s.spaHandler("/tutorials")
-	mux.Handle("GET /tutorials", s.wrapRoute("GET /tutorials", tutorialSPA))
-	mux.Handle("GET /tutorials/{path...}", s.wrapRoute("GET /tutorials/{path...}", tutorialSPA))
-
-	if s.webUI != nil {
-		mux.Handle("/", s.wrapRoute("UI", s.webUI))
+	if s.store != nil {
+		var emb uiEmbedder
+		if s.inf != nil {
+			emb = s.inf
+		}
+		mux.Handle("/ui/api/", s.wrapRoute("/ui/api/", newUIAPI(s.store, emb)))
 	}
+	mux.Handle("/", s.wrapRoute("UI", s.rootSPAHandler()))
 	return mux
 }
 
