@@ -1,15 +1,120 @@
 package store
 
 import (
+	"bytes"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
-	maxSnippetLines = 30
-	maxSnippetBytes = 4096
+	// MaxReviewFileBytes caps stored before/after snapshot file contents per file.
+	MaxReviewFileBytes = 256 << 10
+	maxSnippetLines    = 30
+	maxSnippetBytes    = 4096
 )
+
+var reviewLockfiles = map[string]struct{}{
+	"Cargo.lock":        {},
+	"go.sum":            {},
+	"package-lock.json": {},
+	"pnpm-lock.yaml":    {},
+	"yarn.lock":         {},
+	"bun.lock":          {},
+	"bun.lockb":         {},
+	"composer.lock":     {},
+	"poetry.lock":       {},
+	"uv.lock":           {},
+	"Package.resolved":  {},
+}
+
+// IsReviewLockfile reports whether repoPath is a generated dependency lockfile omitted from diffs.
+func IsReviewLockfile(repoPath string) bool {
+	_, ok := reviewLockfiles[path.Base(repoPath)]
+	return ok
+}
+
+// IsBinaryReviewData reports whether data contains NUL bytes or invalid UTF-8.
+func IsBinaryReviewData(data []byte) bool {
+	if len(data) == 0 {
+		return false
+	}
+	return bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data)
+}
+
+// InferReviewLanguage returns the syntax highlight language ID inferred from repoPath.
+func InferReviewLanguage(repoPath string) string {
+	base := strings.ToLower(path.Base(repoPath))
+	if base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") {
+		return "docker"
+	}
+	switch strings.ToLower(path.Ext(base)) {
+	case ".go":
+		return "go"
+	case ".rs":
+		return "rust"
+	case ".c", ".h":
+		return "c"
+	case ".cc", ".cpp", ".cxx", ".hpp":
+		return "cpp"
+	case ".php":
+		return "php"
+	case ".ts", ".tsx":
+		return "typescript"
+	case ".js", ".jsx", ".mjs", ".cjs":
+		return "javascript"
+	case ".sql":
+		return "sql"
+	case ".yaml", ".yml":
+		return "yaml"
+	case ".json":
+		return "json"
+	case ".md":
+		return "markdown"
+	case ".sh", ".bash", ".zsh", ".fish":
+		return "shell"
+	case ".toml":
+		return "toml"
+	case ".html", ".htm":
+		return "html"
+	case ".css":
+		return "css"
+	case ".swift":
+		return "swift"
+	case ".py":
+		return "python"
+	default:
+		return ""
+	}
+}
+
+// NormalizeRepoFullName validates and cleans an "owner/repo" slug. Returns "" when invalid.
+func NormalizeRepoFullName(raw string) string {
+	clean := strings.TrimSpace(raw)
+	clean = strings.TrimSuffix(clean, ".git")
+	owner, repo, ok := strings.Cut(clean, "/")
+	if !ok || !isSafeRepoSegment(owner) || !isSafeRepoSegment(repo) {
+		return ""
+	}
+	return owner + "/" + repo
+}
+
+func isSafeRepoSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." {
+		return false
+	}
+	for i := range len(seg) {
+		ch := seg[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+			ch == '-' || ch == '_' || ch == '.' {
+			continue
+		}
+		return false
+	}
+	return true
+}
 
 // DiffHunk represents one contiguous changed range inside a unified diff hunk.
 type DiffHunk struct {

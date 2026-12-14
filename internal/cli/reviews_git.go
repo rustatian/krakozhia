@@ -8,33 +8,15 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 )
-
-const maxReviewFileBytes = 256 << 10
-
-var reviewLockfiles = map[string]struct{}{
-	"Cargo.lock":        {},
-	"go.sum":            {},
-	"package-lock.json": {},
-	"pnpm-lock.yaml":    {},
-	"yarn.lock":         {},
-	"bun.lock":          {},
-	"bun.lockb":         {},
-	"composer.lock":     {},
-	"poetry.lock":       {},
-	"uv.lock":           {},
-	"Package.resolved":  {},
-}
 
 type gitSnapshotOptions struct {
 	WorkDir     string
@@ -47,13 +29,14 @@ type gitSnapshotOptions struct {
 }
 
 type gitReviewSnapshot struct {
-	Project string
-	Title   string
-	Branch  string
-	BaseRef string
-	BaseSHA string
-	HeadSHA string
-	Files   []store.ReviewFileInput
+	Project      string
+	RepoFullName string
+	Title        string
+	Branch       string
+	BaseRef      string
+	BaseSHA      string
+	HeadSHA      string
+	Files        []store.ReviewFileInput
 }
 
 type gitDiffEntry struct {
@@ -103,11 +86,9 @@ func collectGitReviewSnapshot(ctx context.Context, opts *gitSnapshotOptions) (*g
 		branch = "HEAD"
 	}
 
-	project := strings.TrimSpace(opts.Project)
-	if project == "" {
-		homeDir, _ := os.UserHomeDir()
-		project, _ = chats.ResolveWorkspace(repoRoot, homeDir)
-	}
+	homeDir, _ := os.UserHomeDir()
+	detectedProject, repoFullName := chats.ResolveWorkspace(repoRoot, homeDir)
+	project := cmp.Or(strings.TrimSpace(opts.Project), detectedProject)
 
 	refs, err := resolveGitReviewRefs(ctx, repoRoot, opts)
 	if err != nil {
@@ -202,13 +183,14 @@ func collectGitReviewSnapshot(ctx context.Context, opts *gitSnapshotOptions) (*g
 	}
 
 	return &gitReviewSnapshot{
-		Project: project,
-		Title:   title,
-		Branch:  branch,
-		BaseRef: refs.BaseRef,
-		BaseSHA: refs.BaseSHA,
-		HeadSHA: refs.HeadSHA,
-		Files:   files,
+		Project:      project,
+		RepoFullName: store.NormalizeRepoFullName(repoFullName),
+		Title:        title,
+		Branch:       branch,
+		BaseRef:      refs.BaseRef,
+		BaseSHA:      refs.BaseSHA,
+		HeadSHA:      refs.HeadSHA,
+		Files:        files,
 	}, nil
 }
 
@@ -296,7 +278,7 @@ func buildChangedReviewFile(
 		Path:         entry.Path,
 		OldPath:      entry.OldPath,
 		ChangeType:   entry.ChangeType,
-		Language:     inferLanguageFromPath(entry.Path),
+		Language:     store.InferReviewLanguage(entry.Path),
 		AddedLines:   stat.Added,
 		DeletedLines: stat.Deleted,
 		BeforeSHA:    entry.BeforeSHA,
@@ -306,7 +288,7 @@ func buildChangedReviewFile(
 		rf.AfterSHA = hashWorkingTreeEntry(ctx, repoRoot, entry.Path)
 	}
 
-	if isLockfile(entry.Path) {
+	if store.IsReviewLockfile(entry.Path) {
 		rf.OmittedReason = "lockfile"
 		return rf, nil
 	}
@@ -348,11 +330,11 @@ func buildChangedReviewFile(
 		afterBytes = raw
 	}
 
-	if isBinaryData(beforeBytes) || isBinaryData(afterBytes) {
+	if store.IsBinaryReviewData(beforeBytes) || store.IsBinaryReviewData(afterBytes) {
 		rf.OmittedReason = "binary"
 		return rf, nil
 	}
-	if len(beforeBytes) > maxReviewFileBytes || len(afterBytes) > maxReviewFileBytes {
+	if len(beforeBytes) > store.MaxReviewFileBytes || len(afterBytes) > store.MaxReviewFileBytes {
 		rf.OmittedReason = "too_large"
 		return rf, nil
 	}
@@ -381,7 +363,7 @@ func buildChangedReviewFile(
 	if err != nil {
 		return store.ReviewFileInput{}, fmt.Errorf("git diff for %s: %w", entry.Path, err)
 	}
-	if isBinaryData(diffRaw) {
+	if store.IsBinaryReviewData(diffRaw) {
 		rf.OmittedReason = "binary"
 		return rf, nil
 	}
@@ -408,7 +390,7 @@ func readWorkingTreeEntry(repoRoot, relPath string) (raw []byte, omittedReason s
 		}
 		return []byte(target), "", nil
 	}
-	if info.Size() > maxReviewFileBytes {
+	if info.Size() > store.MaxReviewFileBytes {
 		return nil, "too_large", nil
 	}
 	data, err := os.ReadFile(fullPath)
@@ -422,10 +404,10 @@ func buildUntrackedReviewFile(ctx context.Context, repoRoot, relPath string) (st
 	rf := store.ReviewFileInput{
 		Path:       relPath,
 		ChangeType: store.FileChangeAdded,
-		Language:   inferLanguageFromPath(relPath),
+		Language:   store.InferReviewLanguage(relPath),
 		AfterSHA:   hashWorkingTreeEntry(ctx, repoRoot, relPath),
 	}
-	if isLockfile(relPath) {
+	if store.IsReviewLockfile(relPath) {
 		rf.OmittedReason = "lockfile"
 		return rf, nil
 	}
@@ -439,11 +421,11 @@ func buildUntrackedReviewFile(ctx context.Context, repoRoot, relPath string) (st
 		return rf, nil
 	}
 
-	if isBinaryData(raw) {
+	if store.IsBinaryReviewData(raw) {
 		rf.OmittedReason = "binary"
 		return rf, nil
 	}
-	if len(raw) > maxReviewFileBytes {
+	if len(raw) > store.MaxReviewFileBytes {
 		rf.OmittedReason = "too_large"
 		return rf, nil
 	}
@@ -523,9 +505,9 @@ func collectContextReviewFiles(repoRoot string, rawPaths []string, seen map[stri
 		rf := store.ReviewFileInput{
 			Path:       repoRel,
 			ChangeType: store.FileChangeContext,
-			Language:   inferLanguageFromPath(repoRel),
+			Language:   store.InferReviewLanguage(repoRel),
 		}
-		if info.Size() > maxReviewFileBytes {
+		if info.Size() > store.MaxReviewFileBytes {
 			rf.OmittedReason = "too_large"
 			out = append(out, rf)
 			continue
@@ -535,7 +517,7 @@ func collectContextReviewFiles(repoRoot string, rawPaths []string, seen map[stri
 		if err != nil {
 			return nil, fmt.Errorf("read context file %q: %w", raw, err)
 		}
-		if isBinaryData(rawBytes) {
+		if store.IsBinaryReviewData(rawBytes) {
 			rf.OmittedReason = "binary"
 			out = append(out, rf)
 			continue
@@ -745,63 +727,6 @@ func parseGitNullList(raw []byte) []string {
 		out = append(out, string(p))
 	}
 	return out
-}
-
-func isLockfile(repoPath string) bool {
-	_, ok := reviewLockfiles[path.Base(repoPath)]
-	return ok
-}
-
-func isBinaryData(data []byte) bool {
-	if len(data) == 0 {
-		return false
-	}
-	return bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data)
-}
-
-func inferLanguageFromPath(repoPath string) string {
-	base := strings.ToLower(path.Base(repoPath))
-	if base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") {
-		return "docker"
-	}
-	switch strings.ToLower(path.Ext(base)) {
-	case ".go":
-		return "go"
-	case ".rs":
-		return "rust"
-	case ".c", ".h":
-		return "c"
-	case ".cc", ".cpp", ".cxx", ".hpp":
-		return "cpp"
-	case ".php":
-		return "php"
-	case ".ts", ".tsx":
-		return "typescript"
-	case ".js", ".jsx", ".mjs", ".cjs":
-		return "javascript"
-	case ".sql":
-		return "sql"
-	case ".yaml", ".yml":
-		return "yaml"
-	case ".json":
-		return "json"
-	case ".md":
-		return "markdown"
-	case ".sh", ".bash", ".zsh", ".fish":
-		return "shell"
-	case ".toml":
-		return "toml"
-	case ".html", ".htm":
-		return "html"
-	case ".css":
-		return "css"
-	case ".swift":
-		return "swift"
-	case ".py":
-		return "python"
-	default:
-		return ""
-	}
 }
 
 func runGitTrimmed(ctx context.Context, dir string, args ...string) (string, error) {
