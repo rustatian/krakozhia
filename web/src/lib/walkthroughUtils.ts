@@ -525,3 +525,33 @@ export function computeRailScrollTop(params: {
   }
   return Math.max(0, Math.round(cardOffsetTop - padding));
 }
+
+export interface CardThreadsStatusAction {
+  nextStatus: "resolved" | "open";
+  targetCommentIDs: number[];
+  label: "Resolve" | "Reopen";
+}
+
+/** Returns the single header Resolve or Reopen action for threads anchored to one walkthrough card. */
+export function getCardThreadsStatusAction(
+  threads: Pick<ReviewCommentThread, "root">[],
+): CardThreadsStatusAction | null {
+  if (threads.length === 0) {
+    return null;
+  }
+  const unresolvedIDs = threads
+    .filter((t) => t.root.status !== "resolved")
+    .map((t) => t.root.id);
+  if (unresolvedIDs.length > 0) {
+    return {
+      nextStatus: "resolved",
+      targetCommentIDs: unresolvedIDs,
+      label: "Resolve",
+    };
+  }
+  return {
+    nextStatus: "open",
+    targetCommentIDs: threads.map((t) => t.root.id),
+    label: "Reopen",
+  };
+}
