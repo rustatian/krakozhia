@@ -92,6 +92,21 @@
           <button class="btn btn-icon btn-ok" type="submit" aria-label="Approve" title="Approve">&#10003;</button>
         </form>
         {{end}}
+        {{if eq .Status "active"}}
+        <form action="/learnings/status" method="post"
+              hx-post="/learnings/status"
+              hx-target="#learnings-live"
+              hx-swap="outerHTML">
+          <input type="hidden" name="id" value="{{.ID}}">
+          <input type="hidden" name="status" value="archived">
+          <input type="hidden" name="filter_status" value="{{$.Status}}">
+          <input type="hidden" name="filter_project" value="{{$.Project}}">
+          <input type="hidden" name="filter_language" value="{{$.Language}}">
+          <input type="hidden" name="category" value="{{$.Category}}">
+          <input type="hidden" name="q" value="{{$.Query}}">
+          <button class="btn btn-icon" type="submit" aria-label="Archive" title="Archive">&#8595;</button>
+        </form>
+        {{end}}
         {{if or (eq .Status "candidate") (eq .Status "active")}}
         <form action="/learnings/status" method="post"
               hx-post="/learnings/status"
@@ -171,6 +186,35 @@
         <div class="learning-evidence">
           <div class="learning-evidence-label">Evidence</div>
           <div class="learning-evidence-body">{{.Evidence}}</div>
+        </div>
+        {{end}}
+        {{$srcID := .ID}}
+        {{with index $.Overlaps .ID}}
+        <div class="learning-overlaps">
+          <div class="learning-overlaps-label">Similar existing learnings</div>
+          {{range .}}
+          <div class="learning-overlap-row">
+            <span class="badge st-{{.Status}}">{{.Status}}</span>
+            <span class="num muted">{{fmtSimPct .Distance}} similar</span>
+            <span class="mono learning-id">{{.ID}}</span>
+            <span class="learning-overlap-title">{{.Title}}</span>
+            {{if eq .Status "candidate"}}
+            <form class="learning-merge-form" action="/learnings/merge" method="post"
+                  hx-post="/learnings/merge"
+                  hx-target="#learnings-live"
+                  hx-swap="outerHTML">
+              <input type="hidden" name="source_id" value="{{$srcID}}">
+              <input type="hidden" name="target_id" value="{{.ID}}">
+              <input type="hidden" name="filter_status" value="{{$.Status}}">
+              <input type="hidden" name="filter_project" value="{{$.Project}}">
+              <input type="hidden" name="filter_language" value="{{$.Language}}">
+              <input type="hidden" name="category" value="{{$.Category}}">
+              <input type="hidden" name="q" value="{{$.Query}}">
+              <button class="btn btn-xs" type="submit" title="Merge this candidate into {{.ID}}">Merge into {{.ID}}</button>
+            </form>
+            {{end}}
+          </div>
+          {{end}}
         </div>
         {{end}}
       </div>

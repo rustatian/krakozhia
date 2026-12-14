@@ -13,7 +13,6 @@ import (
 	"maps"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/chunk"
@@ -33,6 +32,7 @@ type InferenceClient interface {
 type Config struct {
 	Store           *store.Store
 	Inference       InferenceClient
+	GlobalRules     *store.GlobalRuleCache
 	PollInterval    time.Duration
 	MaxChunksPerDoc int
 	Logger          *slog.Logger
@@ -42,13 +42,10 @@ type Config struct {
 type Worker struct {
 	store           *store.Store
 	inf             InferenceClient
+	globalRules     *store.GlobalRuleCache
 	pollInterval    time.Duration
 	maxChunksPerDoc int
 	log             *slog.Logger
-
-	giMu    sync.Mutex
-	giHash  string
-	giRules []embeddedGlobalRule
 }
 
 // DocMeta holds parsed document enrichment JSON.
@@ -93,9 +90,14 @@ func New(cfg Config) *Worker {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	globalRules := cfg.GlobalRules
+	if globalRules == nil {
+		globalRules = store.NewGlobalRuleCache()
+	}
 	return &Worker{
 		store:           cfg.Store,
 		inf:             cfg.Inference,
+		globalRules:     globalRules,
 		pollInterval:    poll,
 		maxChunksPerDoc: maxChunks,
 		log:             logger,

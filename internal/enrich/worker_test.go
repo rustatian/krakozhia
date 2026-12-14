@@ -769,6 +769,39 @@ func TestFormatUserFocusedExcerpt(t *testing.T) {
 			maxRunes:     16000,
 			wantContains: []string{"tail-rule-marker"},
 		},
+		{
+			name: "drops middle assistant turns before dropping user turns",
+			raw: "User: Opening goal.\n\n" +
+				"Assistant: " + strings.Repeat("middle-asst-1 ", 30) + "\n\n" +
+				"User: Middle standing preference: always use switch.\n\n" +
+				"Assistant: " + strings.Repeat("middle-asst-2 ", 30) + "\n\n" +
+				"User: Final closing rule.\n\n" +
+				"Assistant: Final confirmation.",
+			maxRunes: 260,
+			wantContains: []string{
+				"User: Opening goal.",
+				"User: Middle standing preference: always use switch.",
+				"User: Final closing rule.",
+			},
+			wantNotContain: []string{
+				"middle-asst-1",
+				"middle-asst-2",
+			},
+		},
+		{
+			name: "preserves opening and closing user corrections when user turns exceed maxRunes",
+			raw: "User: Opening project setup question.\n\n" +
+				"Assistant: Setup done.\n\n" +
+				"User: " + strings.Repeat("verbose middle prompt text ", 30) + "\n\n" +
+				"Assistant: Worked on it.\n\n" +
+				"User: Never hard-wrap Markdown prose in docs.",
+			maxRunes: 240,
+			wantContains: []string{
+				"User: Opening project setup question.",
+				"[... middle turns omitted ...]",
+				"User: Never hard-wrap Markdown prose in docs.",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -832,11 +865,11 @@ func TestParseExtractedLearnings(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:       "empty category defaults to workflow empty scope defaults to project and punctuation-only id dropped",
-			raw:        `{"learnings":[{"id":"!!!","category":"style","trigger":"explicit_rule","applies_to":"standing_policy","title":"Drop me","content":"Invalid slug.","user_quote":"Always drop punctuation."},{"id":"default-cat","category":"","trigger":"explicit_rule","applies_to":"standing_policy","title":"Default category","content":"Uses workflow.","user_quote":"Always use workflow."}]}`,
-			wantIDs:    []string{"default-cat"},
-			wantCats:   []string{"workflow"},
-			wantScopes: []string{"project"},
+			name:       "empty and non-canonical categories default to workflow empty scope defaults to project and punctuation-only id dropped",
+			raw:        `{"learnings":[{"id":"!!!","category":"style","trigger":"explicit_rule","applies_to":"standing_policy","title":"Drop me","content":"Invalid slug.","user_quote":"Always drop punctuation."},{"id":"default-cat","category":"","trigger":"explicit_rule","applies_to":"standing_policy","title":"Default category","content":"Uses workflow.","user_quote":"Always use workflow."},{"id":"non-canonical-cat","category":"collaboration","trigger":"explicit_rule","applies_to":"standing_policy","title":"Normalized category","content":"Maps unknown category to workflow.","user_quote":"Always normalize categories."}]}`,
+			wantIDs:    []string{"default-cat", "non-canonical-cat"},
+			wantCats:   []string{"workflow", "workflow"},
+			wantScopes: []string{"project", "project"},
 		},
 		{
 			name:    "null learnings field fails for retry",
@@ -1127,7 +1160,7 @@ func TestParseGlobalInstructionRules(t *testing.T) {
 		"Standalone rule under Git.",
 	}, "\n")
 
-	rules := enrich.ParseGlobalInstructionRules(md)
+	rules := store.ParseGlobalInstructionRules(md)
 	if len(rules) != 4 {
 		t.Fatalf("len(rules) = %d, want 4 (%+v)", len(rules), rules)
 	}
@@ -1165,7 +1198,7 @@ func TestCosineDistance(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := enrich.CosineDistance(tc.a, tc.b)
+			got := store.CosineDistance(tc.a, tc.b)
 			if math.Abs(got-tc.want) > 1e-6 {
 				t.Fatalf("CosineDistance(%v, %v) = %f, want %f", tc.a, tc.b, got, tc.want)
 			}
@@ -1621,6 +1654,41 @@ func TestWorkerExtractLearningsStage2Verification(t *testing.T) {
 		if got, err := st.GetLearning(ctx, absent); !errors.Is(err, store.ErrNotFound) {
 			t.Fatalf("expected %s to not be inserted, got %+v err=%v", absent, got, err)
 		}
+	}
+
+	// Session 3 tests global-instruction deterministic fast-path (cosine <= 0.14 -> DROP_COVERED without judge call).
+	inf.embedFn = func(text string) []float32 {
+		if strings.Contains(text, "Always GPG-sign commits") {
+			v := make([]float32, 1024)
+			v[4] = 0.99
+			v[14] = 0.14 // dist ~0.01 <= 0.14 to GI rule "sign commits"
+			return v
+		}
+		return vecFor(text)
+	}
+	inf.extractJSONReply = `{"learnings":[{"id":"gpg-sign-commits-gi","scope":"general","category":"workflow","trigger":"explicit_rule","applies_to":"standing_policy","title":"Always GPG-sign commits","content":"Sign every commit with git commit -s -S.","user_quote":"Always GPG-sign every commit."}]}`
+	if _, err := st.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "antigravity",
+		ExternalID:  "sess-s2-c",
+		Project:     "krakozhia",
+		Title:       "Global instruction fast-path",
+		RawExcerpt:  "User: Always GPG-sign every commit.\n\nAssistant: Done.",
+		UpdatedAt:   new(time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC)),
+	}); err != nil {
+		t.Fatalf("UpsertChatSession sess-s2-c: %v", err)
+	}
+	if err := st.Exec(ctx, `DELETE FROM enrichment_jobs WHERE job_type <> 'extract_learnings'`); err != nil {
+		t.Fatalf("prune jobs batch C: %v", err)
+	}
+	verifyCallsBeforeC := inf.verifyChatCalls
+	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
+		t.Fatalf("ProcessOnce batch C = worked:%v err:%v", worked, err)
+	}
+	if inf.verifyChatCalls != verifyCallsBeforeC {
+		t.Fatalf("global instruction fast-path called LLM judge: before=%d after=%d", verifyCallsBeforeC, inf.verifyChatCalls)
+	}
+	if got, err := st.GetLearning(ctx, "gpg-sign-commits-gi"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected GI-covered candidate dropped, got %+v err=%v", got, err)
 	}
 }
 

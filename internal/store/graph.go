@@ -146,6 +146,70 @@ func deleteRecordLinksTx(ctx context.Context, tx pgx.Tx, kind string, ids ...str
 	return err
 }
 
+// repointRecordLinksTx moves incoming and outgoing record_links from oldID to newID for kind,
+// preserving manual provenance and notes on colliding links and dropping self-links.
+func repointRecordLinksTx(ctx context.Context, tx pgx.Tx, kind, oldID, newID string) error {
+	if _, err := tx.Exec(ctx, `
+		UPDATE record_links e
+		SET source = 'manual',
+		    note = CASE WHEN rl.note <> '' THEN rl.note ELSE e.note END
+		FROM record_links rl
+		WHERE rl.source_kind = $1 AND rl.source_id = $2 AND rl.source = 'manual'
+		  AND e.source_kind = $1 AND e.source_id = $3 AND e.source <> 'manual'
+		  AND e.target_kind = rl.target_kind
+		  AND e.target_id = rl.target_id
+		  AND e.relation = rl.relation`, kind, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM record_links rl
+		WHERE rl.source_kind = $1 AND rl.source_id = $2
+		  AND (
+			(rl.target_kind = $1 AND rl.target_id = $3)
+			OR EXISTS (
+				SELECT 1 FROM record_links e
+				WHERE e.source_kind = $1 AND e.source_id = $3
+				  AND e.target_kind = rl.target_kind
+				  AND e.target_id = rl.target_id
+				  AND e.relation = rl.relation
+			)
+		  )`, kind, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE record_links SET source_id = $3 WHERE source_kind = $1 AND source_id = $2`, kind, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE record_links e
+		SET source = 'manual',
+		    note = CASE WHEN rl.note <> '' THEN rl.note ELSE e.note END
+		FROM record_links rl
+		WHERE rl.target_kind = $1 AND rl.target_id = $2 AND rl.source = 'manual'
+		  AND e.target_kind = $1 AND e.target_id = $3 AND e.source <> 'manual'
+		  AND e.source_kind = rl.source_kind
+		  AND e.source_id = rl.source_id
+		  AND e.relation = rl.relation`, kind, oldID, newID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM record_links rl
+		WHERE rl.target_kind = $1 AND rl.target_id = $2
+		  AND (
+			(rl.source_kind = $1 AND rl.source_id = $3)
+			OR EXISTS (
+				SELECT 1 FROM record_links e
+				WHERE e.target_kind = $1 AND e.target_id = $3
+				  AND e.source_kind = rl.source_kind
+				  AND e.source_id = rl.source_id
+				  AND e.relation = rl.relation
+			)
+		  )`, kind, oldID, newID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE record_links SET target_id = $3 WHERE target_kind = $1 AND target_id = $2`, kind, oldID, newID)
+	return err
+}
+
 // AddRecordLink validates and records a typed link between two knowledge records.
 // Manual links and their notes are never downgraded or overwritten by auto links on conflict.
 func (s *Store) AddRecordLink(ctx context.Context, link RecordLink) error {

@@ -1,18 +1,17 @@
 package enrich
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -22,10 +21,7 @@ const (
 	minUserQuoteRunes      = 6
 	maxUserTurnRunes       = 4000
 	maxAssistantTurnRunes  = 300
-	excerptOmissionMarker  = "[... middle turns omitted ...]"
 
-	// LearningSameSessionMaxDistance deduplicates re-extracted paraphrases from the same chat session.
-	LearningSameSessionMaxDistance = 0.24
 	// LearningVerifyMaxDistance bounds existing learning neighbors passed to the Stage 2 judge.
 	LearningVerifyMaxDistance = 0.42
 	// GlobalInstructionMaxDistance bounds global instruction rules passed to the Stage 2 judge.
@@ -46,23 +42,6 @@ type ExtractedLearning struct {
 	Title     string   `json:"title"`
 	Content   string   `json:"content"`
 	UserQuote string   `json:"user_quote"`
-}
-
-// GlobalRule holds one atomic bullet or rule parsed from GlobalInstructions Markdown.
-type GlobalRule struct {
-	ID      string
-	Section string
-	Text    string
-}
-
-type embeddedGlobalRule struct {
-	GlobalRule
-	vec []float32
-}
-
-type matchedGlobalRule struct {
-	GlobalRule
-	Distance float64
 }
 
 // LearningVerdict holds the Stage 2 verification and consolidation decision for one candidate learning.
@@ -133,31 +112,13 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 			return err
 		}
 
-		verdict, matched := EvaluateLearningFastPath(item.ID, cs.ID, neighbors)
-		if !matched {
-			globalMatches, err := w.matchGlobalInstructionRules(ctx, vec)
-			if err != nil {
-				return err
-			}
-			neighborStatus := make(map[string]string, len(neighbors)+len(globalMatches))
-			for _, n := range neighbors {
-				neighborStatus[n.ID] = n.Status
-			}
-			for _, g := range globalMatches {
-				neighborStatus[g.ID] = "active"
-			}
-			redactedCand := item
-			redactedCand.Title = title
-			redactedCand.Content = content
-			redactedCand.UserQuote = quote
-			rawVerdict, err := w.inf.ChatJSON(ctx, learningVerifySystemPrompt, buildLearningVerifyPrompt(redactedCand, project, neighbors, globalMatches), 256)
-			if err != nil {
-				return err
-			}
-			verdict, err = ParseLearningVerdict(rawVerdict, neighborStatus)
-			if err != nil {
-				return err
-			}
+		redactedCand := item
+		redactedCand.Title = title
+		redactedCand.Content = content
+		redactedCand.UserQuote = quote
+		verdict, err := w.verifyLearningCandidate(ctx, cs.ID, project, &redactedCand, vec, neighbors)
+		if err != nil {
+			return err
 		}
 
 		switch verdict.Verdict {
@@ -236,196 +197,39 @@ func (w *Worker) includeExactIDNeighbor(ctx context.Context, id string, neighbor
 	return append([]store.SimilarLearning{{Learning: existing, Distance: 1.0}}, neighbors...), nil
 }
 
-func (w *Worker) matchGlobalInstructionRules(ctx context.Context, vec []float32) ([]matchedGlobalRule, error) {
-	gi, err := w.store.GetGlobalInstructions(ctx, 0)
-	if errors.Is(err, store.ErrNotFound) || strings.TrimSpace(gi.ContentMD) == "" {
-		return nil, nil
+func (w *Worker) verifyLearningCandidate(
+	ctx context.Context,
+	chatID, project string,
+	cand *ExtractedLearning,
+	vec []float32,
+	neighbors []store.SimilarLearning,
+) (LearningVerdict, error) {
+	if verdict, matched := EvaluateLearningFastPath(cand.ID, chatID, neighbors); matched {
+		return verdict, nil
 	}
+	globalMatches, err := w.globalRules.Match(ctx, w.store, w.inf.EmbedDocuments, vec, GlobalInstructionMaxDistance, maxVerifyGlobalRules)
 	if err != nil {
-		return nil, err
+		return LearningVerdict{}, err
 	}
-
-	embedded, err := w.embeddedGlobalRules(ctx, gi)
+	if len(globalMatches) > 0 && globalMatches[0].Distance <= store.LearningDedupMaxDistance {
+		return LearningVerdict{
+			Verdict:  "DROP_COVERED",
+			TargetID: globalMatches[0].ID,
+			Reason:   fmt.Sprintf("global instruction match at cosine distance %.3f <= %.2f", globalMatches[0].Distance, store.LearningDedupMaxDistance),
+		}, nil
+	}
+	neighborStatus := make(map[string]string, len(neighbors)+len(globalMatches))
+	for _, n := range neighbors {
+		neighborStatus[n.ID] = n.Status
+	}
+	for _, g := range globalMatches {
+		neighborStatus[g.ID] = "active"
+	}
+	rawVerdict, err := w.inf.ChatJSON(ctx, learningVerifySystemPrompt, buildLearningVerifyPrompt(cand, project, neighbors, globalMatches), 256)
 	if err != nil {
-		return nil, err
+		return LearningVerdict{}, err
 	}
-
-	var matches []matchedGlobalRule
-	for _, r := range embedded {
-		dist := CosineDistance(vec, r.vec)
-		if dist <= GlobalInstructionMaxDistance {
-			matches = append(matches, matchedGlobalRule{
-				GlobalRule: r.GlobalRule,
-				Distance:   dist,
-			})
-		}
-	}
-	slices.SortFunc(matches, func(a, b matchedGlobalRule) int {
-		if c := cmp.Compare(a.Distance, b.Distance); c != 0 {
-			return c
-		}
-		return strings.Compare(a.ID, b.ID)
-	})
-	if len(matches) > maxVerifyGlobalRules {
-		matches = matches[:maxVerifyGlobalRules]
-	}
-	return matches, nil
-}
-
-func (w *Worker) embeddedGlobalRules(ctx context.Context, gi store.GlobalInstructions) ([]embeddedGlobalRule, error) {
-	w.giMu.Lock()
-	if w.giHash == gi.ContentHash && len(w.giRules) > 0 {
-		cached := w.giRules
-		w.giMu.Unlock()
-		return cached, nil
-	}
-	w.giMu.Unlock()
-
-	rules := ParseGlobalInstructionRules(gi.ContentMD)
-	texts := make([]string, len(rules))
-	for i, r := range rules {
-		text := r.Text
-		if r.Section != "" {
-			text = r.Section + ": " + r.Text
-		}
-		texts[i] = text
-	}
-	vecs, err := w.inf.EmbedDocuments(ctx, texts)
-	if err != nil {
-		return nil, err
-	}
-	if len(vecs) != len(rules) {
-		return nil, fmt.Errorf("inference returned %d embeddings for %d global rules", len(vecs), len(rules))
-	}
-	embedded := make([]embeddedGlobalRule, len(rules))
-	for i, r := range rules {
-		embedded[i] = embeddedGlobalRule{GlobalRule: r, vec: vecs[i]}
-	}
-
-	w.giMu.Lock()
-	w.giHash = gi.ContentHash
-	w.giRules = embedded
-	w.giMu.Unlock()
-	return embedded, nil
-}
-
-// ParseGlobalInstructionRules splits global instructions Markdown into atomic bullet-level rules.
-func ParseGlobalInstructionRules(contentMD string) []GlobalRule {
-	normalized := strings.ReplaceAll(contentMD, "\r\n", "\n")
-	var (
-		rules     []GlobalRule
-		section   string
-		cur       strings.Builder
-		fenceChar byte
-		fenceLen  int
-	)
-	flush := func() {
-		text := strings.TrimSpace(cur.String())
-		cur.Reset()
-		if text == "" {
-			return
-		}
-		rules = append(rules, GlobalRule{
-			ID:      fmt.Sprintf("G%02d", len(rules)+1),
-			Section: section,
-			Text:    text,
-		})
-	}
-
-	for line := range strings.SplitSeq(normalized, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if isFenceLine(trimmed, &fenceChar, &fenceLen) {
-			if cur.Len() > 0 {
-				cur.WriteByte(' ')
-			}
-			cur.WriteString(trimmed)
-			continue
-		}
-		if fenceLen > 0 {
-			if cur.Len() > 0 {
-				cur.WriteByte(' ')
-			}
-			if trimmed != "" {
-				cur.WriteString(trimmed)
-			}
-			continue
-		}
-		if trimmed == "" {
-			flush()
-			continue
-		}
-		if strings.HasPrefix(trimmed, "#") {
-			flush()
-			section = strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
-			continue
-		}
-		if rest, ok := strings.CutPrefix(trimmed, "- "); ok {
-			flush()
-			cur.WriteString(strings.TrimSpace(rest))
-			continue
-		}
-		if rest, ok := strings.CutPrefix(trimmed, "* "); ok {
-			flush()
-			cur.WriteString(strings.TrimSpace(rest))
-			continue
-		}
-		if cur.Len() > 0 {
-			cur.WriteByte(' ')
-		}
-		cur.WriteString(trimmed)
-	}
-	flush()
-	return rules
-}
-
-func isFenceLine(trimmed string, fenceChar *byte, fenceLen *int) bool {
-	if len(trimmed) < 3 {
-		return false
-	}
-	ch := trimmed[0]
-	if ch != '`' && ch != '~' {
-		return false
-	}
-	n := 0
-	for n < len(trimmed) && trimmed[n] == ch {
-		n++
-	}
-	if n < 3 {
-		return false
-	}
-	if *fenceLen == 0 {
-		if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
-			return false
-		}
-		*fenceChar = ch
-		*fenceLen = n
-		return true
-	}
-	if ch == *fenceChar && n >= *fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
-		*fenceChar = 0
-		*fenceLen = 0
-		return true
-	}
-	return false
-}
-
-// CosineDistance computes cosine distance (1 - cosine similarity) matching pgvector's <=> operator.
-func CosineDistance(a, b []float32) float64 {
-	if len(a) == 0 || len(a) != len(b) {
-		return 1.0
-	}
-	var dot, normA, normB float64
-	for i := range a {
-		fa := float64(a[i])
-		fb := float64(b[i])
-		dot += fa * fb
-		normA += fa * fa
-		normB += fb * fb
-	}
-	if normA == 0 || normB == 0 {
-		return 1.0
-	}
-	return 1.0 - dot/(math.Sqrt(normA)*math.Sqrt(normB))
+	return ParseLearningVerdict(rawVerdict, neighborStatus)
 }
 
 func verdictForExistingStatus(status, targetID, reason string) LearningVerdict {
@@ -453,7 +257,7 @@ func EvaluateLearningFastPath(candID, chatID string, neighbors []store.SimilarLe
 	}
 	if chatID != "" {
 		for _, n := range neighbors {
-			if n.Distance <= LearningSameSessionMaxDistance && evidenceMentionsChat(n.Evidence, chatID) {
+			if n.Distance <= store.LearningSameSessionMaxDistance && evidenceMentionsChat(n.Evidence, chatID) {
 				return verdictForExistingStatus(n.Status, n.ID, fmt.Sprintf("same session match at cosine distance %.3f", n.Distance)), true
 			}
 		}
@@ -539,7 +343,10 @@ func ParseExtractedLearnings(raw string) ([]ExtractedLearning, error) {
 		if id == "" || title == "" || content == "" || quote == "" || seen[id] {
 			continue
 		}
-		cat := cmp.Or(strings.ToLower(strings.TrimSpace(item.Category)), "workflow")
+		cat, err := store.NormalizeLearningCategory(item.Category)
+		if err != nil {
+			cat = "workflow"
+		}
 		scope := "project"
 		if strings.EqualFold(strings.TrimSpace(item.Scope), "general") {
 			scope = "general"
@@ -628,7 +435,8 @@ func quoteMatchesNormalizedTurns(userTexts []string, quote string) bool {
 	return false
 }
 
-// FormatUserFocusedExcerpt keeps User turns in full and compacts long Assistant turns so Stage 1 sees all user feedback.
+// FormatUserFocusedExcerpt keeps User turns on clean turn boundaries and compacts or drops Assistant turns first
+// so Stage 1 sees early and late user feedback without mid-turn head truncation.
 func FormatUserFocusedExcerpt(rawExcerpt string, maxRunes int) string {
 	if maxRunes <= 0 {
 		maxRunes = 16000
@@ -638,25 +446,18 @@ func FormatUserFocusedExcerpt(rawExcerpt string, maxRunes int) string {
 		return truncateRunes(rawExcerpt, maxRunes)
 	}
 
-	var b strings.Builder
+	cleaned := make([]chats.Turn, 0, len(turns))
 	for _, t := range turns {
-		var block string
 		switch t.role {
 		case "user":
-			block = "User: " + truncateRunes(strings.TrimSpace(t.text), maxUserTurnRunes)
+			cleaned = append(cleaned, chats.Turn{Role: "User", Text: truncateRunes(strings.TrimSpace(t.text), maxUserTurnRunes)})
 		case "assistant":
-			block = "Assistant: " + compactAssistantText(strings.TrimSpace(t.text), maxAssistantTurnRunes)
+			cleaned = append(cleaned, chats.Turn{Role: "Assistant", Text: strings.TrimSpace(t.text)})
 		case "omitted":
-			block = excerptOmissionMarker
-		default:
-			continue
+			cleaned = append(cleaned, chats.Turn{Text: chats.OmissionMarker})
 		}
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString(block)
 	}
-	return truncateRunes(b.String(), maxRunes)
+	return chats.FormatUserFocusedTurns(cleaned, maxRunes, maxAssistantTurnRunes, 140)
 }
 
 func parseExcerptTurns(rawExcerpt string) []excerptTurn {
@@ -680,9 +481,9 @@ func parseExcerptTurns(rawExcerpt string) []excerptTurn {
 
 	for line := range strings.SplitSeq(normalized, "\n") {
 		trimmed := strings.TrimSpace(line)
-		if trimmed == excerptOmissionMarker {
+		if trimmed == chats.OmissionMarker {
 			flush()
-			turns = append(turns, excerptTurn{role: "omitted", text: excerptOmissionMarker})
+			turns = append(turns, excerptTurn{role: "omitted", text: chats.OmissionMarker})
 			continue
 		}
 		if rest, ok := strings.CutPrefix(line, "User: "); ok {
@@ -704,16 +505,6 @@ func parseExcerptTurns(rawExcerpt string) []excerptTurn {
 	}
 	flush()
 	return turns
-}
-
-func compactAssistantText(s string, maxRunes int) string {
-	rs := []rune(s)
-	if len(rs) <= maxRunes {
-		return s
-	}
-	const sep = " ... "
-	keep := max((maxRunes-len(sep))/2, 1)
-	return string(rs[:keep]) + sep + string(rs[len(rs)-keep:])
 }
 
 func stripOuterQuotes(s string) string {

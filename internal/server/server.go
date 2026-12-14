@@ -42,6 +42,7 @@ type Config struct {
 	Store        *store.Store
 	Inference    InferenceClient
 	GitHubSyncer *githubsync.Syncer
+	GlobalRules  *store.GlobalRuleCache
 	Token        string
 	Version      string
 	PublicURL    string
@@ -50,13 +51,14 @@ type Config struct {
 
 // Server serves REST, MCP, and optional Web UI endpoints.
 type Server struct {
-	store     *store.Store
-	inf       InferenceClient
-	ghSyncer  *githubsync.Syncer
-	token     string
-	version   string
-	publicURL string
-	webUI     http.Handler
+	store       *store.Store
+	inf         InferenceClient
+	ghSyncer    *githubsync.Syncer
+	globalRules *store.GlobalRuleCache
+	token       string
+	version     string
+	publicURL   string
+	webUI       http.Handler
 	mcpServer   *mcp.Server
 	metrics     *metricsRegistry
 	reviewHub   *reviewEventHub
@@ -90,19 +92,24 @@ func (e payloadTooLargeError) Error() string { return e.msg }
 // New constructs a Server with its MCP tool registry.
 func New(cfg Config) *Server {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	globalRules := cfg.GlobalRules
+	if globalRules == nil {
+		globalRules = store.NewGlobalRuleCache()
+	}
 	s := &Server{
-		store:     cfg.Store,
-		inf:       cfg.Inference,
-		ghSyncer:  cfg.GitHubSyncer,
-		token:     cfg.Token,
-		version:   cmp.Or(cfg.Version, "dev"),
-		publicURL: strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		webUI:     cfg.WebUI,
+		store:       cfg.Store,
+		inf:         cfg.Inference,
+		ghSyncer:    cfg.GitHubSyncer,
+		globalRules: globalRules,
+		token:       cfg.Token,
+		version:     cmp.Or(cfg.Version, "dev"),
+		publicURL:   strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		webUI:       cfg.WebUI,
 		metrics:     newMetricsRegistry(),
 		reviewHub:   newReviewEventHub(),
 		tutorialHub: newTutorialEventHub(),
-		bgCtx:     bgCtx,
-		bgCancel:  bgCancel,
+		bgCtx:       bgCtx,
+		bgCancel:    bgCancel,
 	}
 	s.mcpServer = s.newMCPServer()
 	return s
@@ -183,6 +190,7 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "POST /api/v1/learnings/status", s.handleUpdateLearningStatus)
 	s.handleAuthed(mux, "POST /api/v1/learnings/project", s.handleUpdateLearningProject)
 	s.handleAuthed(mux, "POST /api/v1/learnings/languages", s.handleUpdateLearningLanguages)
+	s.handleAuthed(mux, "POST /api/v1/learnings/merge", s.handleMergeLearnings)
 	s.handleAuthed(mux, "DELETE /api/v1/learnings", s.handleDeleteLearning)
 	s.handleAuthed(mux, "GET /api/v1/resources", s.handleListResources)
 	s.handleAuthed(mux, "GET /api/v1/resources/get", s.handleGetResource)
@@ -744,10 +752,11 @@ type SaveLearningRequest struct {
 	SourceAgent string   `json:"source_agent,omitempty"`
 }
 
-// SaveLearningResponse wraps a persisted learning with an optional length warning.
+// SaveLearningResponse wraps a persisted learning with an optional length or overlap warning.
 type SaveLearningResponse struct {
 	store.Learning
-	Warning string `json:"warning,omitempty"`
+	Warning string                     `json:"warning,omitempty"`
+	Similar []store.SimilarLearningRef `json:"similar,omitempty"`
 }
 
 // UpdateLearningStatusRequest specifies a learning status transition payload.
@@ -766,6 +775,12 @@ type UpdateLearningProjectRequest struct {
 type UpdateLearningLanguagesRequest struct {
 	ID        string   `json:"id"`
 	Languages []string `json:"languages"`
+}
+
+// MergeLearningsRequest specifies a candidate-to-candidate learning merge payload.
+type MergeLearningsRequest struct {
+	SourceID string `json:"source_id"`
+	TargetID string `json:"target_id"`
 }
 
 func (s *Server) listLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error) {
@@ -826,10 +841,7 @@ func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (Sav
 	if err != nil {
 		return SaveLearningResponse{}, err
 	}
-	return SaveLearningResponse{
-		Learning: out,
-		Warning:  store.LearningLengthWarning(out.Content),
-	}, nil
+	return s.buildSaveLearningResponse(ctx, &out, in.Embedding), nil
 }
 
 func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput) (SaveLearningResponse, error) {
@@ -847,14 +859,69 @@ func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput)
 	if err := s.prepareLearningWrite(ctx, &in); err != nil {
 		return SaveLearningResponse{}, err
 	}
+	if s.inf != nil && len(in.Embedding) > 0 {
+		if matches, err := s.globalRules.Match(ctx, s.store, s.inf.EmbedDocuments, in.Embedding, store.LearningDedupMaxDistance, 1); err == nil && len(matches) > 0 {
+			rule := matches[0]
+			section := cmp.Or(rule.Section, "Global")
+			return SaveLearningResponse{}, fmt.Errorf("%w: learning is already covered by global instructions (%s in %s, cosine_distance=%.3f): %s",
+				store.ErrConflict, rule.ID, section, rule.Distance, rule.Text)
+		}
+	}
 	out, err := s.store.ProposeLearning(ctx, &in)
 	if err != nil {
 		return SaveLearningResponse{}, err
 	}
-	return SaveLearningResponse{
-		Learning: out,
+	return s.buildSaveLearningResponse(ctx, &out, in.Embedding), nil
+}
+
+func (s *Server) buildSaveLearningResponse(ctx context.Context, out *store.Learning, vec []float32) SaveLearningResponse {
+	resp := SaveLearningResponse{
+		Learning: *out,
 		Warning:  store.LearningLengthWarning(out.Content),
-	}, nil
+	}
+	similar := s.findSimilarLearningRefs(ctx, out.ID, vec)
+	if len(similar) == 0 {
+		return resp
+	}
+	resp.Similar = similar
+	parts := make([]string, len(similar))
+	for i, ref := range similar {
+		parts[i] = fmt.Sprintf("%s (%s, dist %.2f)", ref.ID, ref.Status, ref.Distance)
+	}
+	overlapMsg := "Similar existing learnings found: " + strings.Join(parts, ", ") + ". Review for overlap or consolidate instead of creating near-duplicates."
+	if resp.Warning == "" {
+		resp.Warning = overlapMsg
+	} else {
+		resp.Warning += " " + overlapMsg
+	}
+	return resp
+}
+
+func (s *Server) findSimilarLearningRefs(ctx context.Context, selfID string, vec []float32) []store.SimilarLearningRef {
+	if len(vec) == 0 {
+		return nil
+	}
+	matches, err := s.store.FindSimilarLearnings(ctx, vec, store.LearningOverlapMaxDistance, 4)
+	if err != nil || len(matches) == 0 {
+		return nil
+	}
+	out := make([]store.SimilarLearningRef, 0, min(len(matches), 3))
+	for _, m := range matches {
+		if m.ID == selfID {
+			continue
+		}
+		out = append(out, store.SimilarLearningRef{
+			ID:       m.ID,
+			Project:  m.Project,
+			Status:   m.Status,
+			Title:    m.Title,
+			Distance: m.Distance,
+		})
+		if len(out) == 3 {
+			break
+		}
+	}
+	return out
 }
 
 func (s *Server) deleteLearning(ctx context.Context, id string) error {
@@ -1298,6 +1365,20 @@ func (s *Server) handleUpdateLearningLanguages(w http.ResponseWriter, r *http.Re
 		return
 	}
 	l, err := s.updateLearningLanguages(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, l)
+}
+
+func (s *Server) handleMergeLearnings(w http.ResponseWriter, r *http.Request) {
+	var req MergeLearningsRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	l, err := s.store.MergeAndDeleteCandidateLearning(r.Context(), req.SourceID, req.TargetID)
 	if err != nil {
 		writeError(w, err)
 		return

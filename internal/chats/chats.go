@@ -23,7 +23,9 @@ const (
 	maxTurnRunes                = 4000
 	minSessionRunes             = 80
 	compactMiddleAssistantRunes = 400
-	omissionMarkerText          = "[... middle turns omitted ...]"
+
+	// OmissionMarker separates kept turns when middle turns are omitted to fit a rune budget.
+	OmissionMarker = "[... middle turns omitted ...]"
 )
 
 // Turn represents one visible user or assistant message in a conversation.
@@ -450,7 +452,32 @@ func FormatTurns(turns []Turn, maxRunes int) (string, bool) {
 	}
 
 	// Stage 4: keep head and tail turns on clean turn boundaries around the omission marker.
-	return strings.TrimSpace(fitTurnsHeadTail(budgeted, maxRunes)), true
+	return strings.TrimSpace(fitTurnsHeadTail(budgeted, maxRunes, false)), true
+}
+
+// FormatUserFocusedTurns budgets pre-cleaned turns on turn boundaries, compacting and dropping
+// Assistant turns before trimming User turns around OmissionMarker.
+func FormatUserFocusedTurns(turns []Turn, maxRunes int, assistantCaps ...int) string {
+	if len(turns) == 0 {
+		return ""
+	}
+	if len(assistantCaps) == 0 {
+		assistantCaps = []int{300, 140}
+	}
+	var budgeted []Turn
+	for _, asstCap := range assistantCaps {
+		budgeted = compactAssistantTurns(turns, asstCap, false)
+		if rendered := renderFormattedTurns(budgeted); utf8.RuneCountInString(rendered) <= maxRunes {
+			return rendered
+		}
+	}
+	if userOnly := dropMiddleAssistantTurns(budgeted); len(userOnly) > 0 {
+		if rendered := renderFormattedTurns(userOnly); utf8.RuneCountInString(rendered) <= maxRunes {
+			return rendered
+		}
+		budgeted = userOnly
+	}
+	return strings.TrimSpace(fitTurnsHeadTail(budgeted, maxRunes, true))
 }
 
 func renderFormattedTurns(turns []Turn) string {
@@ -531,7 +558,7 @@ func dropMiddleAssistantTurns(turns []Turn) []Turn {
 	for i, t := range turns {
 		if t.Role == "User" || i == lastAsst {
 			if omitted {
-				out = append(out, Turn{Text: omissionMarkerText})
+				out = append(out, Turn{Text: OmissionMarker})
 				omitted = false
 			}
 			out = append(out, t)
@@ -542,16 +569,20 @@ func dropMiddleAssistantTurns(turns []Turn) []Turn {
 	return out
 }
 
-func fitTurnsHeadTail(turns []Turn, maxRunes int) string {
+func fitTurnsHeadTail(turns []Turn, maxRunes int, preferLastUser bool) string {
 	// Drop any synthetic omission markers before choosing a fresh head/tail split.
 	real := make([]Turn, 0, len(turns))
 	firstUserIdx := -1
+	lastUserIdx := -1
 	for _, t := range turns {
 		if t.Role == "" {
 			continue
 		}
-		if t.Role == "User" && firstUserIdx < 0 {
-			firstUserIdx = len(real)
+		if t.Role == "User" {
+			if firstUserIdx < 0 {
+				firstUserIdx = len(real)
+			}
+			lastUserIdx = len(real)
 		}
 		real = append(real, t)
 	}
@@ -559,11 +590,13 @@ func fitTurnsHeadTail(turns []Turn, maxRunes int) string {
 		return ""
 	}
 	fallbackTurn := real[0]
-	if firstUserIdx >= 0 {
+	if preferLastUser && lastUserIdx >= 0 {
+		fallbackTurn = real[lastUserIdx]
+	} else if firstUserIdx >= 0 {
 		fallbackTurn = real[firstUserIdx]
 	}
 
-	markerRunes := utf8.RuneCountInString(omissionMarkerText)
+	markerRunes := utf8.RuneCountInString(OmissionMarker)
 	if maxRunes <= markerRunes+16 || len(real) == 1 {
 		return truncateTurnPreservingRole(fallbackTurn, maxRunes)
 	}
@@ -590,7 +623,7 @@ func fitTurnsHeadTail(turns []Turn, maxRunes int) string {
 	tailMinIdx := len(head)
 	// Always keep at least one User turn so an oversized opening user prompt never leaves an assistant-only excerpt.
 	hasHeadUser := slices.ContainsFunc(head, func(t Turn) bool { return t.Role == "User" })
-	if len(head) == 0 && firstUserIdx >= 0 {
+	if len(head) == 0 && !preferLastUser && firstUserIdx >= 0 {
 		if bodyBudget := headBudget - (len("User: ")); bodyBudget >= 8 {
 			head = append(head, Turn{Role: "User", Text: truncateRunes(real[firstUserIdx].Text, bodyBudget)})
 			headUsed = turnRuneLen(head[0])
@@ -625,7 +658,7 @@ func fitTurnsHeadTail(turns []Turn, maxRunes int) string {
 	var assembled []Turn
 	assembled = append(assembled, head...)
 	if len(head)+len(tailRev) < len(real) {
-		assembled = append(assembled, Turn{Text: omissionMarkerText})
+		assembled = append(assembled, Turn{Text: OmissionMarker})
 	}
 	assembled = append(assembled, tailRev...)
 	rendered := renderFormattedTurns(assembled)

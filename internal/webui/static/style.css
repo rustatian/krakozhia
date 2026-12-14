@@ -597,6 +597,38 @@ pre.prose-pre {
   white-space: pre-line;
   overflow-wrap: anywhere;
 }
+.learning-overlaps {
+  margin-top: 8px;
+  padding: 6px 8px;
+  background: var(--surface-2);
+  box-shadow: var(--sink-sm);
+  font-size: 13px;
+}
+.learning-overlaps-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+.learning-overlap-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 0;
+}
+.learning-overlap-title {
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.learning-merge-form {
+  margin: 0 0 0 auto;
+}
+.btn-xs {
+  padding: 1px 6px;
+  font-size: 12px;
+  line-height: 1.4;
+}
 .resource-url {
   font-size: 13px;
   margin-bottom: 4px;

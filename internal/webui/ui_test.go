@@ -18,12 +18,13 @@ import (
 )
 
 type fakeStore struct {
-	mu              sync.RWMutex
-	learnings       []store.Learning
-	resources       []store.Resource
-	reviews         []store.ReviewSummary
-	tutorials       []store.TutorialSummary
-	lastResEmbedLen int
+	mu               sync.RWMutex
+	learnings        []store.Learning
+	learningOverlaps map[string][]store.SimilarLearningRef
+	resources        []store.Resource
+	reviews          []store.ReviewSummary
+	tutorials        []store.TutorialSummary
+	lastResEmbedLen  int
 }
 
 func newFakeStore() *fakeStore {
@@ -355,6 +356,54 @@ func (f *fakeStore) ListLearningLanguages(_ context.Context) ([]string, error) {
 		return []string{}, nil
 	}
 	return slices.Sorted(maps.Keys(seen)), nil
+}
+
+func (f *fakeStore) FindSimilarLearningsBatch(_ context.Context, ids []string, _ float64, _ int) (map[string][]store.SimilarLearningRef, error) {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	out := make(map[string][]store.SimilarLearningRef, len(ids))
+	for _, id := range ids {
+		if refs, ok := f.learningOverlaps[id]; ok {
+			out[id] = slices.Clone(refs)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeStore) MergeAndDeleteCandidateLearning(_ context.Context, sourceID, targetID string) (store.Learning, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	srcID := strings.TrimSpace(sourceID)
+	dstID := strings.TrimSpace(targetID)
+	if srcID == "" || dstID == "" || srcID == dstID {
+		return store.Learning{}, store.ErrInvalidInput
+	}
+	srcIdx, dstIdx := -1, -1
+	for i := range f.learnings {
+		switch f.learnings[i].ID {
+		case srcID:
+			srcIdx = i
+		case dstID:
+			dstIdx = i
+		}
+	}
+	if srcIdx < 0 || dstIdx < 0 {
+		return store.Learning{}, store.ErrNotFound
+	}
+	if f.learnings[srcIdx].Status != "candidate" || f.learnings[dstIdx].Status != "candidate" {
+		return store.Learning{}, store.ErrConflict
+	}
+	src := f.learnings[srcIdx]
+	if src.Evidence != "" {
+		if f.learnings[dstIdx].Evidence == "" {
+			f.learnings[dstIdx].Evidence = src.Evidence
+		} else if !strings.Contains(f.learnings[dstIdx].Evidence, src.Evidence) {
+			f.learnings[dstIdx].Evidence += "\n" + src.Evidence
+		}
+	}
+	updated := f.learnings[dstIdx]
+	f.learnings = slices.Delete(f.learnings, srcIdx, srcIdx+1)
+	return updated, nil
 }
 
 func (*fakeStore) ListDocuments(_ context.Context, project, docType string, _ int) ([]store.Document, error) {
@@ -1647,15 +1696,33 @@ func TestWebUILearningActions(t *testing.T) {
 			},
 		},
 		{
-			name: "disallowed target status archived returns 400",
+			name: "candidate cannot be archived and returns 409",
 			form: url.Values{
 				"id":     {"pending-candidate"},
 				"status": {"archived"},
 			},
 			secFetchSite: "same-origin",
-			wantStatus:   http.StatusBadRequest,
+			wantStatus:   http.StatusConflict,
 			wantStoredStatus: map[string]string{
 				"pending-candidate": "candidate",
+			},
+		},
+		{
+			name: "archive active learning via HTMX updates status to archived and removes row from active list",
+			form: url.Values{
+				"id":            {"prefer-proven-answers"},
+				"status":        {"archived"},
+				"filter_status": {"active"},
+			},
+			hxRequest:    true,
+			secFetchSite: "same-origin",
+			wantStatus:   http.StatusOK,
+			wantContains: []string{
+				`id="learnings-live"`,
+				"No matching learnings.",
+			},
+			wantStoredStatus: map[string]string{
+				"prefer-proven-answers": "archived",
 			},
 		},
 		{
@@ -1801,6 +1868,91 @@ func TestWebUILearningActions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLearningsCandidateOverlapsAndMerge(t *testing.T) {
+	t.Parallel()
+
+	st := newFakeStore()
+	st.learnings = append(st.learnings, store.Learning{
+		ID:        "pending-candidate-dup",
+		Project:   "alpha",
+		Category:  "workflow",
+		Title:     "Duplicate candidate",
+		Content:   "Overlapping rule.",
+		Evidence:  "Second user quote",
+		Status:    "candidate",
+		UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+	})
+	st.learningOverlaps = map[string][]store.SimilarLearningRef{
+		"pending-candidate-dup": {
+			{ID: "pending-candidate", Status: "candidate", Title: "Pending candidate", Distance: 0.18},
+			{ID: "prefer-proven-answers", Status: "active", Title: "Prefer proven answers", Distance: 0.29},
+		},
+	}
+	ui := webui.New(st, nil)
+
+	// 1. Candidate list renders overlap hints and merge button only for candidate neighbors.
+	getReq := httptest.NewRequest(http.MethodGet, "/learnings?status=candidate", nil)
+	getRec := httptest.NewRecorder()
+	ui.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /learnings?status=candidate = %d", getRec.Code)
+	}
+	body := getRec.Body.String()
+	for _, want := range []string{
+		`class="learning-overlaps"`,
+		"82% similar",
+		"71% similar",
+		`action="/learnings/merge"`,
+		`name="source_id" value="pending-candidate-dup"`,
+		`name="target_id" value="pending-candidate"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("candidate page missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, `name="target_id" value="prefer-proven-answers"`) {
+		t.Fatalf("non-candidate overlap should not render merge button")
+	}
+
+	// 2. POST /learnings/merge merges duplicate candidate into target candidate via HTMX.
+	form := url.Values{
+		"source_id":     {"pending-candidate-dup"},
+		"target_id":     {"pending-candidate"},
+		"filter_status": {"candidate"},
+	}
+	mergeReq := httptest.NewRequest(http.MethodPost, "/learnings/merge", strings.NewReader(form.Encode()))
+	mergeReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	mergeReq.Header.Set("HX-Request", "true")
+	mergeReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	mergeRec := httptest.NewRecorder()
+	ui.ServeHTTP(mergeRec, mergeReq)
+	if mergeRec.Code != http.StatusOK {
+		t.Fatalf("POST /learnings/merge = %d (%s), want 200", mergeRec.Code, mergeRec.Body.String())
+	}
+	if strings.Contains(mergeRec.Body.String(), "pending-candidate-dup") {
+		t.Fatalf("merged duplicate candidate still shown:\n%s", mergeRec.Body.String())
+	}
+	gotTarget, err := st.GetLearning(t.Context(), "pending-candidate")
+	if err != nil || !strings.Contains(gotTarget.Evidence, "Second user quote") {
+		t.Fatalf("merged target = %+v, err=%v", gotTarget, err)
+	}
+
+	// 3. GET /learnings/merge returns 405 and cross-site POST /learnings/merge returns 403.
+	getMergeRec := httptest.NewRecorder()
+	ui.ServeHTTP(getMergeRec, httptest.NewRequest(http.MethodGet, "/learnings/merge", nil))
+	if getMergeRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET /learnings/merge = %d, want 405", getMergeRec.Code)
+	}
+	crossReq := httptest.NewRequest(http.MethodPost, "/learnings/merge", strings.NewReader(form.Encode()))
+	crossReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	crossReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	crossRec := httptest.NewRecorder()
+	ui.ServeHTTP(crossRec, crossReq)
+	if crossRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST /learnings/merge = %d, want 403", crossRec.Code)
 	}
 }
 

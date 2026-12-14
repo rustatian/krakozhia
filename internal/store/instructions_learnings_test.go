@@ -257,6 +257,25 @@ func TestValidateLearningInput(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "non-canonical category rejected",
+			in: store.SaveLearningInput{
+				ID:       "bad-cat-id",
+				Category: "collaboration",
+				Title:    "Title",
+				Content:  "Content",
+			},
+			wantErr: true,
+		},
+		{
+			name: "uppercase canonical category accepted",
+			in: store.SaveLearningInput{
+				ID:       "upper-cat-id",
+				Category: "Communication",
+				Title:    "Title",
+				Content:  "Content",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -1618,7 +1637,10 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 	vNear[1] = 0.199 // cosine dist ~0.02 <= 0.14
 	vDistinct := make([]float32, 1024)
 	vDistinct[0] = 0.80
-	vDistinct[2] = 0.60 // cosine dist = 0.20 > 0.14
+	vDistinct[2] = 0.60 // cosine dist = 0.20 > 0.14 and <= 0.24
+	vFar := make([]float32, 1024)
+	vFar[0] = 0.60
+	vFar[3] = 0.80 // cosine dist = 0.40 > 0.24
 
 	// Seed one active, one promoted, one rejected, and one archived learning.
 	for _, seed := range []store.SaveLearningInput{
@@ -1628,6 +1650,7 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 			Category:  "engineering",
 			Title:     "Prefer private named structs over tuples",
 			Content:   "Use named structs for multi-field Rust values.",
+			Evidence:  "Always use named structs in Rust; never return opaque multi-field tuples.",
 			Status:    "active",
 			Embedding: vBase,
 		},
@@ -1804,6 +1827,21 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 			wantExistingID: "active-rust-structs",
 			wantDistance:   true,
 		},
+		{
+			name: "blocks same-evidence paraphrase within 0.24",
+			in: store.SaveLearningInput{
+				ID:        "rust-tuples-same-quote-dup",
+				Project:   "rapira",
+				Category:  "engineering",
+				Title:     "Keep Rust return fields named",
+				Content:   "Create small structs when returning paired numbers in Rust.",
+				Evidence:  "never return opaque multi-field tuples.",
+				Embedding: vDistinct,
+			},
+			wantReason:     "duplicate",
+			wantExistingID: "active-rust-structs",
+			wantDistance:   true,
+		},
 	}
 
 	for _, tc := range conflictCases {
@@ -1825,7 +1863,7 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 		})
 	}
 
-	// Distinct rule beyond 0.14 succeeds.
+	// Distinct rule beyond 0.14 without overlapping evidence succeeds.
 	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
 		ID:        "rust-ffi-layout",
 		Category:  "engineering",
@@ -1834,6 +1872,95 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 		Embedding: vDistinct,
 	}); err != nil {
 		t.Fatalf("ProposeLearning distinct rule beyond 0.14: %v", err)
+	}
+	// Distinct rule beyond 0.24 even with shared evidence paragraph succeeds.
+	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
+		ID:        "rust-separate-rule-same-paragraph",
+		Category:  "engineering",
+		Title:     "Separate rule from same user message",
+		Content:   "Document safety preconditions on every unsafe Rust block.",
+		Evidence:  "never return opaque multi-field tuples.",
+		Embedding: vFar,
+	}); err != nil {
+		t.Fatalf("ProposeLearning distinct rule beyond 0.24 with shared evidence: %v", err)
+	}
+	// SaveCandidateLearning drops semantic duplicates of active rows and merges semantic duplicates of candidate rows.
+	if _, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:        "race-dup-active",
+		Category:  "engineering",
+		Title:     "Race dup active",
+		Content:   "Another wording of named structs.",
+		Embedding: vNear,
+	}); err != nil || saved {
+		t.Fatalf("SaveCandidateLearning semantic dup of active = saved:%v err:%v; want false, nil", saved, err)
+	}
+	if err := s.UpdateLearningEmbedding(ctx, "prefer-switch-case", unitVec(1024, 7, 1.0)); err != nil {
+		t.Fatalf("UpdateLearningEmbedding prefer-switch-case: %v", err)
+	}
+	vCandNear := make([]float32, 1024)
+	vCandNear[7] = 0.99
+	vCandNear[8] = 0.14
+	mergedCand, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:        "race-dup-cand",
+		Category:  "style",
+		Title:     "Use switch statements",
+		Content:   "Avoid chained if-else statements.",
+		Evidence:  "merged from racing candidate save",
+		Embedding: vCandNear,
+	})
+	if err != nil || !saved || mergedCand.ID != "prefer-switch-case" || !strings.Contains(mergedCand.Evidence, "merged from racing candidate save") {
+		t.Fatalf("SaveCandidateLearning semantic dup of candidate = (%+v, saved=%v, err=%v)", mergedCand, saved, err)
+	}
+	// SaveCandidateLearning must respect protected status on cand.id BEFORE cross-ID candidate merging.
+	if _, saved, err := s.SaveCandidateLearning(ctx, store.SaveLearningInput{
+		ID:        "rejected-release-hold",
+		Category:  "style",
+		Title:     "Switch phrasing colliding with candidate",
+		Content:   "Should not merge into prefer-switch-case when own ID is rejected.",
+		Evidence:  "must not leak into prefer-switch-case",
+		Embedding: vCandNear,
+	}); err != nil || saved {
+		t.Fatalf("SaveCandidateLearning with rejected own ID = saved:%v err:%v; want false, nil", saved, err)
+	}
+	afterRejCheck, err := s.GetLearning(ctx, "prefer-switch-case")
+	if err != nil || strings.Contains(afterRejCheck.Evidence, "must not leak into prefer-switch-case") {
+		t.Fatalf("rejected own ID leaked evidence into candidate: %+v, err=%v", afterRejCheck, err)
+	}
+
+	// Prefixed worker evidence lines compare quote bodies across dates/sessions and ignore truncated prefixes.
+	vPref := unitVec(1024, 15, 1.0)
+	vPrefNear := make([]float32, 1024)
+	vPrefNear[15] = 0.80
+	vPrefNear[16] = 0.60 // dist = 0.20 <= 0.24
+	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
+		ID:        "prefixed-quote-seed",
+		Category:  "workflow",
+		Title:     "Seed prefixed worker quote",
+		Content:   "Keep pull requests narrowly scoped.",
+		Evidence:  "[2026-12-12 my-long-project-name antigravity:sess-1] Always keep pull requests focused on one single topic.\n[2026-12-12 my-long-project-name antigravity:",
+		Embedding: vPref,
+	}); err != nil {
+		t.Fatalf("ProposeLearning prefixed-quote-seed: %v", err)
+	}
+	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
+		ID:        "prefixed-quote-dup-other-day",
+		Category:  "workflow",
+		Title:     "Duplicate quote from later day",
+		Content:   "Keep each pull request limited to a single change.",
+		Evidence:  "[2026-12-13 my-long-project-name claude:sess-2] Always keep pull requests focused on one single topic.",
+		Embedding: vPrefNear,
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("cross-day prefixed quote dup err = %v, want ErrConflict", err)
+	}
+	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
+		ID:        "prefixed-quote-distinct-rule",
+		Category:  "workflow",
+		Title:     "Distinct rule with same prefix date/project",
+		Content:   "Include migration rollbacks in deployment plans.",
+		Evidence:  "[2026-12-12 my-long-project-name antigravity:sess-3] Always document rollback commands for schema changes.",
+		Embedding: vPrefNear,
+	}); err != nil {
+		t.Fatalf("distinct rule sharing only truncated prefix should succeed, got %v", err)
 	}
 
 	// SaveLearning with Deduplicate=true allows same-ID updates and blocks cross-ID duplicates.
@@ -1893,5 +2020,133 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 	wg.Wait()
 	if savedCnt != 1 || confCnt != 2 {
 		t.Fatalf("concurrent ProposeLearning: saved=%d conflicts=%d, want 1 and 2", savedCnt, confCnt)
+	}
+}
+
+func TestStoreLearningBatchOverlapsAndCandidateMerge(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	vBase := unitVec(1024, 0, 1.0)
+	vClose := make([]float32, 1024)
+	vClose[0] = 0.85
+	vClose[1] = 0.5268 // cosine dist ~0.15
+	vMid := make([]float32, 1024)
+	vMid[0] = 0.72
+	vMid[2] = 0.6940 // cosine dist ~0.28
+	vFar := unitVec(1024, 5, 1.0)
+
+	for _, seed := range []store.SaveLearningInput{
+		{
+			ID:        "cand-primary",
+			Project:   "redlamp.me",
+			Category:  "style",
+			Title:     "Primary pixel art rule",
+			Content:   "Check faces and hands at play size.",
+			Evidence:  "Primary quote",
+			Status:    "candidate",
+			Embedding: vBase,
+		},
+		{
+			ID:        "cand-duplicate",
+			Project:   "redlamp.me",
+			Languages: []string{"typescript"},
+			Category:  "style",
+			Title:     "Secondary pixel art rule",
+			Content:   "Inspect sprites in enlarged crops.",
+			Evidence:  "Primary quote\nSecondary crop quote",
+			Status:    "candidate",
+			Embedding: vClose,
+		},
+		{
+			ID:        "active-neighbor",
+			Project:   "redlamp.me",
+			Category:  "style",
+			Title:     "Active visual consistency rule",
+			Content:   "Keep game scenes visually consistent.",
+			Status:    "active",
+			Embedding: vMid,
+		},
+		{
+			ID:        "far-active",
+			Category:  "workflow",
+			Title:     "Unrelated workflow rule",
+			Content:   "Completely unrelated rule.",
+			Status:    "active",
+			Embedding: vFar,
+		},
+		{
+			ID:       "cand-unembedded",
+			Category: "workflow",
+			Title:    "No vector candidate",
+			Content:  "Candidate without embedding.",
+			Status:   "candidate",
+		},
+	} {
+		if _, err := s.SaveLearning(ctx, seed); err != nil {
+			t.Fatalf("SaveLearning %s: %v", seed.ID, err)
+		}
+	}
+
+	// Add an outgoing and incoming manual link on cand-duplicate to verify repointing in both directions on merge.
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "learning", SourceID: "cand-duplicate",
+		TargetKind: "learning", TargetID: "active-neighbor",
+		Relation: "related_to", Source: "manual", Note: "kept outgoing on merge",
+	}); err != nil {
+		t.Fatalf("AddRecordLink outgoing: %v", err)
+	}
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "learning", SourceID: "far-active",
+		TargetKind: "learning", TargetID: "cand-duplicate",
+		Relation: "related_to", Source: "manual", Note: "kept incoming on merge",
+	}); err != nil {
+		t.Fatalf("AddRecordLink incoming: %v", err)
+	}
+
+	overlaps, err := s.FindSimilarLearningsBatch(ctx, []string{"cand-primary", "cand-unembedded"}, 0.35, 2)
+	if err != nil {
+		t.Fatalf("FindSimilarLearningsBatch: %v", err)
+	}
+	gotPrimary := overlaps["cand-primary"]
+	if len(gotPrimary) != 2 || gotPrimary[0].ID != "cand-duplicate" || gotPrimary[1].ID != "active-neighbor" {
+		t.Fatalf("overlaps[cand-primary] = %+v, want [cand-duplicate, active-neighbor]", gotPrimary)
+	}
+	if len(overlaps["cand-unembedded"]) != 0 {
+		t.Fatalf("overlaps[cand-unembedded] = %+v, want empty", overlaps["cand-unembedded"])
+	}
+
+	// Self merge rejected with ErrInvalidInput; non-candidate rejected with ErrConflict; missing rejected with ErrNotFound.
+	if _, err := s.MergeAndDeleteCandidateLearning(ctx, "cand-primary", "cand-primary"); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("self merge err = %v, want ErrInvalidInput", err)
+	}
+	if _, err := s.MergeAndDeleteCandidateLearning(ctx, "cand-duplicate", "active-neighbor"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("merge into active err = %v, want ErrConflict", err)
+	}
+	if _, err := s.MergeAndDeleteCandidateLearning(ctx, "active-neighbor", "cand-primary"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("merge from active err = %v, want ErrConflict", err)
+	}
+	if _, err := s.MergeAndDeleteCandidateLearning(ctx, "missing", "cand-primary"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("merge missing err = %v, want ErrNotFound", err)
+	}
+
+	// Merging cand-duplicate into cand-primary appends deduplicated evidence, adopts languages, repoints links, and deletes source.
+	merged, err := s.MergeAndDeleteCandidateLearning(ctx, "cand-duplicate", "cand-primary")
+	if err != nil {
+		t.Fatalf("MergeAndDeleteCandidateLearning: %v", err)
+	}
+	if merged.ID != "cand-primary" || merged.Evidence != "Primary quote\nSecondary crop quote" || !slices.Equal(merged.Languages, []string{"typescript"}) {
+		t.Fatalf("merged candidate = %+v", merged)
+	}
+	if _, err := s.GetLearning(ctx, "cand-duplicate"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("source candidate should be deleted, got err=%v", err)
+	}
+	incomingLinks, err := s.ListRecordLinks(ctx, "learning", "cand-primary")
+	if err != nil || len(incomingLinks) != 1 || incomingLinks[0].SourceID != "far-active" || incomingLinks[0].Source != "manual" || incomingLinks[0].Note != "kept incoming on merge" {
+		t.Fatalf("repointed incoming links = %+v, err=%v", incomingLinks, err)
+	}
+	outgoingLinks, err := s.ListRecordLinks(ctx, "learning", "active-neighbor")
+	if err != nil || len(outgoingLinks) != 1 || outgoingLinks[0].SourceID != "cand-primary" || outgoingLinks[0].Source != "manual" || outgoingLinks[0].Note != "kept outgoing on merge" {
+		t.Fatalf("repointed outgoing links = %+v, err=%v", outgoingLinks, err)
 	}
 }

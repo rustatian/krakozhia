@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -75,6 +77,149 @@ type SaveLearningInput struct {
 type SimilarLearning struct {
 	Learning
 	Distance float64
+}
+
+// SimilarLearningRef holds a compact overlap pointer for write warnings and UI candidate triage.
+type SimilarLearningRef struct {
+	ID       string  `json:"id"`
+	Project  string  `json:"project,omitempty"`
+	Status   string  `json:"status"`
+	Title    string  `json:"title"`
+	Distance float64 `json:"distance"`
+}
+
+// GlobalRule holds one atomic bullet or rule parsed from GlobalInstructions Markdown.
+type GlobalRule struct {
+	ID      string
+	Section string
+	Text    string
+}
+
+// MatchedGlobalRule pairs a parsed global instruction rule with its cosine distance to a candidate vector.
+type MatchedGlobalRule struct {
+	GlobalRule
+	Distance float64
+}
+
+type embeddedGlobalRule struct {
+	GlobalRule
+	vec []float32
+}
+
+// GlobalRuleCache caches embedded global instruction bullets keyed by content_hash
+// and serializes cold-start or revision-change embedding refreshes to prevent thundering herds.
+type GlobalRuleCache struct {
+	mu     sync.RWMutex
+	loadMu sync.Mutex
+	loaded bool
+	hash   string
+	rules  []embeddedGlobalRule
+}
+
+// NewGlobalRuleCache returns an empty GlobalRuleCache safe to share across Server and enrichment Workers.
+func NewGlobalRuleCache() *GlobalRuleCache {
+	return &GlobalRuleCache{}
+}
+
+// Match embeds global instructions on cache miss and returns up to limit rules within maxDistance ordered by distance.
+func (c *GlobalRuleCache) Match(
+	ctx context.Context,
+	st *Store,
+	embedFn func(context.Context, []string) ([][]float32, error),
+	vec []float32,
+	maxDistance float64,
+	limit int,
+) ([]MatchedGlobalRule, error) {
+	if c == nil || st == nil || embedFn == nil || len(vec) == 0 {
+		return nil, nil
+	}
+	gi, err := st.GetGlobalInstructions(ctx, 0)
+	if errors.Is(err, ErrNotFound) || strings.TrimSpace(gi.ContentMD) == "" {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	embedded, err := c.load(ctx, &gi, embedFn)
+	if err != nil || len(embedded) == 0 {
+		return nil, err
+	}
+
+	var matches []MatchedGlobalRule
+	for _, r := range embedded {
+		dist := CosineDistance(vec, r.vec)
+		if dist <= maxDistance {
+			matches = append(matches, MatchedGlobalRule{
+				GlobalRule: r.GlobalRule,
+				Distance:   dist,
+			})
+		}
+	}
+	slices.SortFunc(matches, func(a, b MatchedGlobalRule) int {
+		return cmp.Or(cmp.Compare(a.Distance, b.Distance), strings.Compare(a.ID, b.ID))
+	})
+	if limit > 0 && len(matches) > limit {
+		matches = matches[:limit]
+	}
+	return matches, nil
+}
+
+func (c *GlobalRuleCache) load(ctx context.Context, gi *GlobalInstructions, embedFn func(context.Context, []string) ([][]float32, error)) ([]embeddedGlobalRule, error) {
+	c.mu.RLock()
+	if c.loaded && c.hash == gi.ContentHash {
+		cached := c.rules
+		c.mu.RUnlock()
+		return cached, nil
+	}
+	c.mu.RUnlock()
+
+	c.loadMu.Lock()
+	defer c.loadMu.Unlock()
+
+	c.mu.RLock()
+	if c.loaded && c.hash == gi.ContentHash {
+		cached := c.rules
+		c.mu.RUnlock()
+		return cached, nil
+	}
+	c.mu.RUnlock()
+
+	rules := ParseGlobalInstructionRules(gi.ContentMD)
+	if len(rules) == 0 {
+		c.mu.Lock()
+		c.loaded = true
+		c.hash = gi.ContentHash
+		c.rules = nil
+		c.mu.Unlock()
+		return nil, nil
+	}
+
+	texts := make([]string, len(rules))
+	for i, r := range rules {
+		if r.Section != "" {
+			texts[i] = r.Section + ": " + r.Text
+		} else {
+			texts[i] = r.Text
+		}
+	}
+	vecs, err := embedFn(ctx, texts)
+	if err != nil {
+		return nil, err
+	}
+	if len(vecs) != len(rules) {
+		return nil, fmt.Errorf("inference returned %d embeddings for %d global rules", len(vecs), len(rules))
+	}
+	embedded := make([]embeddedGlobalRule, len(rules))
+	for i, r := range rules {
+		embedded[i] = embeddedGlobalRule{GlobalRule: r, vec: vecs[i]}
+	}
+
+	c.mu.Lock()
+	c.loaded = true
+	c.hash = gi.ContentHash
+	c.rules = embedded
+	c.mu.Unlock()
+	return embedded, nil
 }
 
 // LearningFilter narrows learning list queries.
@@ -202,6 +347,17 @@ func ValidateGlobalInstructionsInput(in SaveGlobalInstructionsInput) error {
 	return nil
 }
 
+var validLearningCategories = []string{"style", "discussion", "workflow", "engineering", "communication"}
+
+// NormalizeLearningCategory validates and canonicalizes a learning category.
+func NormalizeLearningCategory(raw string) (string, error) {
+	cat := strings.ToLower(strings.TrimSpace(raw))
+	if !slices.Contains(validLearningCategories, cat) {
+		return "", fmt.Errorf("%w: invalid learning category %q (want one of: %s)", ErrInvalidInput, raw, strings.Join(validLearningCategories, ", "))
+	}
+	return cat, nil
+}
+
 // ValidateLearningStatus verifies an optional learning status filter or value.
 func ValidateLearningStatus(status string) error {
 	if status == "" {
@@ -213,7 +369,7 @@ func ValidateLearningStatus(status string) error {
 	return nil
 }
 
-// ValidateLearningInput verifies required learning fields, ID format, project scope, and status.
+// ValidateLearningInput verifies required learning fields, ID format, project scope, category, and status.
 func ValidateLearningInput(in SaveLearningInput) error {
 	id := strings.TrimSpace(in.ID)
 	if id == "" {
@@ -231,6 +387,9 @@ func ValidateLearningInput(in SaveLearningInput) error {
 	if strings.TrimSpace(in.Category) == "" || strings.TrimSpace(in.Title) == "" || strings.TrimSpace(in.Content) == "" {
 		return fmt.Errorf("%w: category, title, and content are required", ErrInvalidInput)
 	}
+	if _, err := NormalizeLearningCategory(in.Category); err != nil {
+		return err
+	}
 	status := cmp.Or(strings.TrimSpace(in.Status), "active")
 	return ValidateLearningStatus(status)
 }
@@ -243,7 +402,135 @@ const MaxRecommendedLearningRunes = 600
 // duplicate or near-duplicate learnings during write-time checks and background extraction.
 const LearningDedupMaxDistance = 0.14
 
-const learningsWriteLockKey = "krakozhia_learnings_write"
+// LearningSameSessionMaxDistance bounds semantic distance for same-session or shared-evidence deduplication.
+const LearningSameSessionMaxDistance = 0.24
+
+// LearningOverlapMaxDistance bounds soft overlap warnings returned on write and candidate curation hints.
+const LearningOverlapMaxDistance = 0.32
+
+const (
+	learningsWriteLockKey   = "krakozhia_learnings_write"
+	minEvidenceOverlapRunes = 24
+)
+
+// ParseGlobalInstructionRules splits global instructions Markdown into atomic bullet-level rules.
+func ParseGlobalInstructionRules(contentMD string) []GlobalRule {
+	normalized := strings.ReplaceAll(contentMD, "\r\n", "\n")
+	var (
+		rules     []GlobalRule
+		section   string
+		cur       strings.Builder
+		fenceChar byte
+		fenceLen  int
+	)
+	flush := func() {
+		text := strings.TrimSpace(cur.String())
+		cur.Reset()
+		if text == "" {
+			return
+		}
+		rules = append(rules, GlobalRule{
+			ID:      fmt.Sprintf("G%02d", len(rules)+1),
+			Section: section,
+			Text:    text,
+		})
+	}
+
+	for line := range strings.SplitSeq(normalized, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if isGlobalRuleFenceLine(trimmed, &fenceChar, &fenceLen) {
+			if cur.Len() > 0 {
+				cur.WriteByte(' ')
+			}
+			cur.WriteString(trimmed)
+			continue
+		}
+		if fenceLen > 0 {
+			if cur.Len() > 0 {
+				cur.WriteByte(' ')
+			}
+			if trimmed != "" {
+				cur.WriteString(trimmed)
+			}
+			continue
+		}
+		if trimmed == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(trimmed, "#") {
+			flush()
+			section = strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
+			continue
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "- "); ok {
+			flush()
+			cur.WriteString(strings.TrimSpace(rest))
+			continue
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "* "); ok {
+			flush()
+			cur.WriteString(strings.TrimSpace(rest))
+			continue
+		}
+		if cur.Len() > 0 {
+			cur.WriteByte(' ')
+		}
+		cur.WriteString(trimmed)
+	}
+	flush()
+	return rules
+}
+
+func isGlobalRuleFenceLine(trimmed string, fenceChar *byte, fenceLen *int) bool {
+	if len(trimmed) < 3 {
+		return false
+	}
+	ch := trimmed[0]
+	if ch != '`' && ch != '~' {
+		return false
+	}
+	n := 0
+	for n < len(trimmed) && trimmed[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return false
+	}
+	if *fenceLen == 0 {
+		if ch == '`' && strings.ContainsRune(trimmed[n:], '`') {
+			return false
+		}
+		*fenceChar = ch
+		*fenceLen = n
+		return true
+	}
+	if ch == *fenceChar && n >= *fenceLen && strings.TrimSpace(trimmed[n:]) == "" {
+		*fenceChar = 0
+		*fenceLen = 0
+		return true
+	}
+	return false
+}
+
+// CosineDistance computes cosine distance (1 - cosine similarity) matching pgvector's <=> operator.
+func CosineDistance(a, b []float32) float64 {
+	if len(a) == 0 || len(a) != len(b) {
+		return 1.0
+	}
+	var dot, normA, normB float64
+	for i := range a {
+		fa := float64(a[i])
+		fb := float64(b[i])
+		dot += fa * fb
+		normA += fa * fa
+		normB += fb * fb
+	}
+	if normA == 0 || normB == 0 {
+		return 1.0
+	}
+	return 1.0 - dot/(math.Sqrt(normA)*math.Sqrt(normB))
+}
 
 // LearningEmbedText formats a learning title and body for semantic embedding.
 func LearningEmbedText(title, content string) string {
@@ -411,7 +698,7 @@ func (s *Store) SaveLearning(ctx context.Context, in SaveLearningInput) (Learnin
 		if err := lockLearningsWriteTx(ctx, tx); err != nil {
 			return Learning{}, err
 		}
-		if err := rejectDuplicateLearningTx(ctx, tx, id, title, in.Content, in.Embedding); err != nil {
+		if err := rejectDuplicateLearningTx(ctx, tx, id, title, in.Content, in.Evidence, in.Embedding); err != nil {
 			return Learning{}, err
 		}
 	}
@@ -469,7 +756,8 @@ func (s *Store) GetLearning(ctx context.Context, id string) (Learning, error) {
 }
 
 // SaveCandidateLearning inserts a new candidate learning or updates an existing candidate without overwriting curated, rejected, or manually assigned rows.
-// It returns saved=false when a non-candidate row with the same ID already exists.
+// Under the learnings write lock, exact or semantic duplicates of an existing candidate merge evidence into that candidate,
+// while duplicates of curated/rejected rows return saved=false without error.
 func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput) (Learning, bool, error) {
 	cand, err := prepareCandidateLearningInput(&in)
 	if err != nil {
@@ -484,6 +772,30 @@ func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput)
 
 	if err := lockLearningsWriteTx(ctx, tx); err != nil {
 		return Learning{}, false, err
+	}
+	existing, err := getLearningTx(ctx, tx, cand.id)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return Learning{}, false, err
+	}
+	if err == nil && existing.Status != "candidate" {
+		return Learning{}, false, nil
+	}
+	if dupErr := rejectDuplicateLearningTx(ctx, tx, cand.id, cand.title, cand.content, cand.evidence, cand.embedding); dupErr != nil {
+		ce, ok := errors.AsType[*LearningConflictError](dupErr)
+		if !ok {
+			return Learning{}, false, dupErr
+		}
+		if ce.Existing.Status != "candidate" {
+			return Learning{}, false, nil
+		}
+		merged, ok, mergeErr := mergeCandidateLearningTx(ctx, tx, ce.Existing.ID, cand.evidence, cand.sourceAgent)
+		if mergeErr != nil || !ok {
+			return Learning{}, false, mergeErr
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Learning{}, false, err
+		}
+		return merged, true, nil
 	}
 	if cand.project != "" {
 		cand.project, err = resolveProjectForWriteTx(ctx, tx, cand.project)
@@ -533,7 +845,7 @@ func (s *Store) ProposeLearning(ctx context.Context, in *SaveLearningInput) (Lea
 		}
 	}
 
-	if err := rejectDuplicateLearningTx(ctx, tx, cand.id, cand.title, cand.content, cand.embedding); err != nil {
+	if err := rejectDuplicateLearningTx(ctx, tx, cand.id, cand.title, cand.content, cand.evidence, cand.embedding); err != nil {
 		return Learning{}, err
 	}
 
@@ -630,7 +942,56 @@ func NormalizeLearningMatchText(s string) string {
 	return b.String()
 }
 
-func rejectDuplicateLearningTx(ctx context.Context, tx pgx.Tx, excludeID, title, content string, vec []float32) error {
+// stripEvidencePrefix removes a worker evidence metadata header ("[YYYY-MM-DD project chat_id] ")
+// so quote overlap compares actual user quotes and ignores session prefixes.
+func stripEvidencePrefix(line string) string {
+	trimmed := strings.TrimSpace(line)
+	if !strings.HasPrefix(trimmed, "[") {
+		return trimmed
+	}
+	end := strings.IndexByte(trimmed, ']')
+	if end < 0 {
+		// Drop truncated prefix-only lines (for example "[2026-12-13 proj agent:").
+		if len(trimmed) >= 11 && trimmed[5] == '-' && trimmed[8] == '-' {
+			return ""
+		}
+		return trimmed
+	}
+	header := trimmed[1:end]
+	if len(header) >= 10 && header[4] == '-' && header[7] == '-' {
+		return strings.TrimSpace(trimmed[end+1:])
+	}
+	return trimmed
+}
+
+func evidenceQuoteLines(raw string) []string {
+	var out []string
+	for line := range strings.SplitSeq(raw, "\n") {
+		quote := NormalizeLearningMatchText(stripEvidencePrefix(line))
+		if utf8.RuneCountInString(quote) >= minEvidenceOverlapRunes {
+			out = append(out, quote)
+		}
+	}
+	return out
+}
+
+func evidenceOverlaps(incoming, existing string) bool {
+	inQuotes := evidenceQuoteLines(incoming)
+	exQuotes := evidenceQuoteLines(existing)
+	if len(inQuotes) == 0 || len(exQuotes) == 0 {
+		return false
+	}
+	for _, inQ := range inQuotes {
+		for _, exQ := range exQuotes {
+			if strings.Contains(exQ, inQ) || strings.Contains(inQ, exQ) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func rejectDuplicateLearningTx(ctx context.Context, tx pgx.Tx, excludeID, title, content, evidence string, vec []float32) error {
 	var exact Learning
 	err := tx.QueryRow(ctx, `
 		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at
@@ -666,9 +1027,7 @@ func rejectDuplicateLearningTx(ctx context.Context, tx pgx.Tx, excludeID, title,
 		return nil
 	}
 
-	var similar Learning
-	var dist float64
-	err = tx.QueryRow(ctx, `
+	rows, err := tx.Query(ctx, `
 		WITH nearest AS MATERIALIZED (
 			SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at,
 			       (embedding <=> $1) AS distance
@@ -676,25 +1035,34 @@ func rejectDuplicateLearningTx(ctx context.Context, tx pgx.Tx, excludeID, title,
 			WHERE id <> $2
 			  AND embedding IS NOT NULL
 			ORDER BY (embedding <=> $1) ASC
-			LIMIT 4
+			LIMIT 5
 		)
 		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at, distance
 		FROM nearest
 		WHERE distance <= $3::double precision
-		ORDER BY distance + 0 ASC, id ASC
-		LIMIT 1`, pgvector.NewVector(vec), excludeID, LearningDedupMaxDistance).Scan(
-		&similar.ID, &similar.Project, &similar.Languages, &similar.Category, &similar.Title, &similar.Content, &similar.Evidence, &similar.Status, &similar.SourceAgent, &similar.CreatedAt, &similar.UpdatedAt, &dist)
-	if err == nil {
-		return &LearningConflictError{
-			Reason:   "duplicate",
-			Existing: normalizeScannedLearning(similar),
-			Distance: new(dist),
+		ORDER BY distance + 0 ASC, id ASC`, pgvector.NewVector(vec), excludeID, LearningSameSessionMaxDistance)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	// Rows are ordered by ascending distance, so any <= 0.14 match is visited before any (0.14, 0.24] evidence match.
+	for rows.Next() {
+		var sl SimilarLearning
+		if err := rows.Scan(
+			&sl.ID, &sl.Project, &sl.Languages, &sl.Category, &sl.Title, &sl.Content, &sl.Evidence, &sl.Status, &sl.SourceAgent, &sl.CreatedAt, &sl.UpdatedAt, &sl.Distance); err != nil {
+			return err
+		}
+		sl.Learning = normalizeScannedLearning(sl.Learning)
+		if sl.Distance <= LearningDedupMaxDistance || evidenceOverlaps(evidence, sl.Evidence) {
+			return &LearningConflictError{
+				Reason:   "duplicate",
+				Existing: sl.Learning,
+				Distance: new(sl.Distance),
+			}
 		}
 	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil
-	}
-	return err
+	return rows.Err()
 }
 
 func upsertCandidateLearningTx(ctx context.Context, tx pgx.Tx, cand *preparedCandidateLearning) (Learning, bool, error) {
@@ -739,6 +1107,10 @@ func upsertCandidateLearningTx(ctx context.Context, tx pgx.Tx, cand *preparedCan
 // MergeCandidateLearning appends deduplicated evidence to an existing candidate row without altering curated or rejected entries.
 // It returns merged=false when no candidate with targetID exists.
 func (s *Store) MergeCandidateLearning(ctx context.Context, targetID, evidence, sourceAgent string) (Learning, bool, error) {
+	return mergeCandidateLearningTx(ctx, s.pool, targetID, evidence, sourceAgent)
+}
+
+func mergeCandidateLearningTx(ctx context.Context, q queryRower, targetID, evidence, sourceAgent string) (Learning, bool, error) {
 	id := strings.TrimSpace(targetID)
 	if id == "" {
 		return Learning{}, false, nil
@@ -752,7 +1124,7 @@ func (s *Store) MergeCandidateLearning(ctx context.Context, targetID, evidence, 
 	}
 
 	var l Learning
-	err := s.pool.QueryRow(ctx, `
+	err := q.QueryRow(ctx, `
 		UPDATE learnings
 		SET evidence = CASE
 				WHEN $2 = '' THEN learnings.evidence
@@ -853,6 +1225,200 @@ func (s *Store) FindSimilarLearnings(ctx context.Context, vec []float32, maxDist
 		out = append(out, sl)
 	}
 	return out, rows.Err()
+}
+
+// FindSimilarLearningsBatch returns up to perIDLimit nearest embedded learnings (within maxDistance)
+// for each learning ID in ids, excluding self matches.
+func (s *Store) FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int) (map[string][]SimilarLearningRef, error) {
+	out := make(map[string][]SimilarLearningRef)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	if perIDLimit <= 0 {
+		perIDLimit = 2
+	}
+	unique := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT src.id, nb.id, nb.project, nb.status, nb.title, nb.distance
+		FROM unnest($1::text[]) AS req(id)
+		JOIN learnings src ON src.id = req.id AND src.embedding IS NOT NULL
+		CROSS JOIN LATERAL (
+			SELECT l.id, l.project, l.status, l.title, (l.embedding <=> src.embedding) AS distance
+			FROM learnings l
+			WHERE l.id <> src.id
+			  AND l.embedding IS NOT NULL
+			ORDER BY (l.embedding <=> src.embedding) ASC
+			LIMIT $3
+		) nb
+		WHERE ($2::double precision <= 0 OR nb.distance <= $2::double precision)
+		ORDER BY src.id ASC, nb.distance + 0 ASC, nb.id ASC`, unique, maxDistance, perIDLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var srcID string
+		var ref SimilarLearningRef
+		if err := rows.Scan(&srcID, &ref.ID, &ref.Project, &ref.Status, &ref.Title, &ref.Distance); err != nil {
+			return nil, err
+		}
+		out[srcID] = append(out[srcID], ref)
+	}
+	return out, rows.Err()
+}
+
+// MergeAndDeleteCandidateLearning folds a duplicate candidate's evidence, languages (when target has none),
+// and record_links into targetID, then deletes sourceID. Both records must have status="candidate".
+func (s *Store) MergeAndDeleteCandidateLearning(ctx context.Context, sourceID, targetID string) (Learning, error) {
+	srcID := strings.TrimSpace(sourceID)
+	dstID := strings.TrimSpace(targetID)
+	if srcID == "" || dstID == "" {
+		return Learning{}, fmt.Errorf("%w: source_id and target_id are required", ErrInvalidInput)
+	}
+	if srcID == dstID {
+		return Learning{}, fmt.Errorf("%w: cannot merge learning %q into itself", ErrInvalidInput, srcID)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return Learning{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Lock order matches SaveLearning, DeleteLearning, and MergeProject:
+	// krakozhia_learnings_write -> project_aliases (ROW EXCLUSIVE) -> learnings (ID ASC FOR UPDATE) -> record_links.
+	if err := lockLearningsWriteTx(ctx, tx); err != nil {
+		return Learning{}, err
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE project_aliases IN ROW EXCLUSIVE MODE`); err != nil {
+		return Learning{}, err
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at
+		FROM learnings
+		WHERE id = ANY($1::text[])
+		ORDER BY id ASC
+		FOR UPDATE`, []string{srcID, dstID})
+	if err != nil {
+		return Learning{}, err
+	}
+	locked := make(map[string]Learning, 2)
+	for rows.Next() {
+		var l Learning
+		if err := rows.Scan(
+			&l.ID, &l.Project, &l.Languages, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt); err != nil {
+			rows.Close()
+			return Learning{}, err
+		}
+		locked[l.ID] = normalizeScannedLearning(l)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Learning{}, err
+	}
+	rows.Close()
+
+	src, hasSrc := locked[srcID]
+	dst, hasDst := locked[dstID]
+	if !hasSrc || !hasDst {
+		return Learning{}, ErrNotFound
+	}
+	if src.Status != "candidate" || dst.Status != "candidate" {
+		return Learning{}, fmt.Errorf("%w: both %q (%s) and %q (%s) must be candidate learnings to merge",
+			ErrConflict, src.ID, src.Status, dst.ID, dst.Status)
+	}
+
+	mergedEvidence := mergeEvidenceLines(dst.Evidence, src.Evidence, 2000)
+	mergedLangs := dst.Languages
+	if len(mergedLangs) == 0 && len(src.Languages) > 0 {
+		mergedLangs = src.Languages
+	}
+
+	var updated Learning
+	err = tx.QueryRow(ctx, `
+		UPDATE learnings
+		SET evidence = $2,
+		    languages = $3,
+		    updated_at = NOW()
+		WHERE id = $1 AND status = 'candidate'
+		RETURNING id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at`,
+		dstID, mergedEvidence, mergedLangs).Scan(
+		&updated.ID, &updated.Project, &updated.Languages, &updated.Category, &updated.Title, &updated.Content, &updated.Evidence, &updated.Status, &updated.SourceAgent, &updated.CreatedAt, &updated.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Learning{}, fmt.Errorf("%w: target learning %q is no longer a candidate", ErrConflict, dstID)
+	}
+	if err != nil {
+		return Learning{}, err
+	}
+
+	tag, err := tx.Exec(ctx, `DELETE FROM learnings WHERE id = $1 AND status = 'candidate'`, srcID)
+	if err != nil {
+		return Learning{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return Learning{}, fmt.Errorf("%w: source learning %q is no longer a candidate", ErrConflict, srcID)
+	}
+	if err := repointRecordLinksTx(ctx, tx, "learning", srcID, dstID); err != nil {
+		return Learning{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Learning{}, err
+	}
+	return normalizeScannedLearning(updated), nil
+}
+
+func mergeEvidenceLines(dst, src string, maxRunes int) string {
+	var lines []string
+	seen := make(map[string]struct{})
+	totalRunes := 0
+	addLines := func(raw string) {
+		for line := range strings.SplitSeq(raw, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == "" {
+				continue
+			}
+			key := NormalizeLearningMatchText(trimmed)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			lineRunes := utf8.RuneCountInString(trimmed)
+			sep := 0
+			if len(lines) > 0 {
+				sep = 1
+			}
+			if maxRunes > 0 && totalRunes+sep+lineRunes > maxRunes {
+				if len(lines) == 0 {
+					lines = append(lines, string([]rune(trimmed)[:maxRunes]))
+					totalRunes = maxRunes
+				}
+				return
+			}
+			seen[key] = struct{}{}
+			lines = append(lines, trimmed)
+			totalRunes += sep + lineRunes
+		}
+	}
+	addLines(dst)
+	addLines(src)
+	return strings.Join(lines, "\n")
 }
 
 // UpdateLearningStatus updates the lifecycle status of an existing learning entry.

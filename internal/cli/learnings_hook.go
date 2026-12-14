@@ -42,10 +42,10 @@ type sessionHookInput struct {
 	ConversationID     string   `json:"conversationId"`
 	RootConversationID string   `json:"rootConversationId"`
 	Cwd                string   `json:"cwd"`
-	WorkspacePaths    []string `json:"workspacePaths"`
-	SessionID         string   `json:"session_id"`
-	TranscriptPath    string   `json:"transcript_path"`
-	AgyTranscriptPath string   `json:"transcriptPath"`
+	WorkspacePaths     []string `json:"workspacePaths"`
+	SessionID          string   `json:"session_id"`
+	TranscriptPath     string   `json:"transcript_path"`
+	AgyTranscriptPath  string   `json:"transcriptPath"`
 }
 
 func (in *sessionHookInput) transcriptPath() string {
@@ -105,6 +105,7 @@ var manifestLanguages = map[string]string{
 	"gemfile":          "ruby",
 	"makefile":         "shell",
 	"gnumakefile":      "shell",
+	"cmakelists.txt":   "c",
 }
 
 var extLanguages = map[string]string{
@@ -470,10 +471,24 @@ func formatSessionLearnings(project string, languages []string, rows []store.Lea
 		}
 	}
 
+	sortByID := func(items []store.Learning) {
+		slices.SortFunc(items, func(a, b store.Learning) int {
+			return strings.Compare(a.ID, b.ID)
+		})
+	}
+	sortByID(langRows)
+	sortByID(projRows)
+	sortByID(genRows)
+
+	sortedResources := slices.Clone(resources)
+	slices.SortFunc(sortedResources, func(a, b store.Resource) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+
 	writeSection("Language Engineering Learnings", langRows)
 	writeSection("Project Learnings", projRows)
 	writeSection("General Learnings", genRows)
-	writeSessionResources(&b, resources)
+	writeSessionResources(&b, sortedResources)
 	return b.String()
 }
 

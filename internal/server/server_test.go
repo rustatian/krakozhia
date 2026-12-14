@@ -2156,6 +2156,10 @@ func TestServerLearningCandidateGateAndDedup(t *testing.T) {
 				return unitBasis(30)
 			case strings.Contains(lower, "parallel race rule"):
 				return unitBasis(40)
+			case strings.Contains(lower, "gpg-sign git commits"):
+				return blendBasis(50, 0.99, 51, 0.141) // cosine dist ~0.01 <= 0.14 to GI rule
+			case strings.Contains(lower, "sign every git commit"):
+				return unitBasis(50)
 			default:
 				return unitBasis(60)
 			}
@@ -2172,6 +2176,14 @@ func TestServerLearningCandidateGateAndDedup(t *testing.T) {
 	defer srv.Close()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
+
+	// Seed global instructions so MCP save_learning blocks proposals already covered in global instructions.
+	if _, err := st.SaveGlobalInstructions(ctx, store.SaveGlobalInstructionsInput{
+		ContentMD:   "## Git\n- Always sign every git commit with -s -S.\n",
+		SourceAgent: "cli",
+	}); err != nil {
+		t.Fatalf("SaveGlobalInstructions: %v", err)
+	}
 
 	// Seed one active learning and one rejected learning via REST so embeddings are populated on write.
 	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
@@ -2379,7 +2391,7 @@ func TestServerLearningCandidateGateAndDedup(t *testing.T) {
 			wantContain: "cosine_distance=0.010",
 		},
 		{
-			name: "distinct rule beyond 0.14 threshold succeeds as candidate",
+			name: "distinct rule beyond 0.14 threshold succeeds as candidate and reports soft similar overlap",
 			args: map[string]any{
 				"id":       "rust-distinct-rule",
 				"category": "engineering",
@@ -2387,7 +2399,18 @@ func TestServerLearningCandidateGateAndDedup(t *testing.T) {
 				"content":  "A distinct rust rule beyond threshold is accepted.",
 			},
 			wantErr:     false,
-			wantContain: `"status":"candidate"`,
+			wantContain: `"prefer-named-structs-rust"`,
+		},
+		{
+			name: "rule already covered by global instructions within 0.14 is blocked",
+			args: map[string]any{
+				"id":       "gpg-sign-commits-mcp",
+				"category": "workflow",
+				"title":    "GPG-sign git commits",
+				"content":  "Always GPG-sign git commits using -s -S.",
+			},
+			wantErr:     true,
+			wantContain: "global instructions",
 		},
 	}
 
@@ -2483,5 +2506,24 @@ func TestServerLearningCandidateGateAndDedup(t *testing.T) {
 	})
 	if err == nil && (offlineDupRes == nil || !offlineDupRes.IsError) {
 		t.Fatalf("offline exact content duplicate unexpectedly succeeded: %+v", offlineDupRes)
+	}
+
+	// REST POST /api/v1/learnings/merge consolidates two candidates and blocks non-candidate merges.
+	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/merge", map[string]any{
+		"source_id": "offline-unique-rule",
+		"target_id": "rust-distinct-rule",
+	})
+	if code != http.StatusOK || !strings.Contains(string(body), `"id":"rust-distinct-rule"`) {
+		t.Fatalf("REST merge candidates = %d (%s), want 200 with target id", code, body)
+	}
+	if _, err := st.GetLearning(ctx, "offline-unique-rule"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("merged source learning should be deleted, got err=%v", err)
+	}
+	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/merge", map[string]any{
+		"source_id": "rust-distinct-rule",
+		"target_id": "prefer-named-structs-rust",
+	})
+	if code != http.StatusConflict {
+		t.Fatalf("REST merge into active = %d, want 409", code)
 	}
 }
