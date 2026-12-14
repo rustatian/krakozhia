@@ -628,7 +628,7 @@ func TestUIAPIMutationsAndValidation(t *testing.T) {
 				"title":        "Leaked token",
 				"url":          "https://example.com/docs",
 				"when_to_read": "Never",
-				"notes":        "ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+				"notes":        "ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz",
 			},
 			wantStatus: http.StatusUnprocessableEntity,
 		},
