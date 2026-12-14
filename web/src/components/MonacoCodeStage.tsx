@@ -305,7 +305,30 @@ export function MonacoCodeStage({
     lastFileKeyRef.current = "";
     onActiveAnchorChangeRef.current?.(null);
 
+    const bindDiffClick = (
+      targetEditor: MonacoNS.editor.IStandaloneCodeEditor,
+      side: "original" | "final",
+    ) =>
+      targetEditor.onMouseDown((e) => {
+        const line = e.target.position?.lineNumber;
+        if (!line) {
+          return;
+        }
+        const hit = itemsRef.current.find((it) => {
+          const r = side === "original" ? it.originalRange : it.finalRange;
+          return line >= r.start && line <= r.end;
+        });
+        if (hit) {
+          onSelectItemRef.current(hit.id);
+        }
+      });
+
+    const origMouseSub = bindDiffClick(diffEditor.getOriginalEditor(), "original");
+    const modMouseSub = bindDiffClick(diffEditor.getModifiedEditor(), "final");
+
     return () => {
+      origMouseSub.dispose();
+      modMouseSub.dispose();
       disposeCurrent();
     };
     // Only recreate editor widget when ready or switching code <-> diff mode.

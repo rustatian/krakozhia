@@ -461,3 +461,67 @@ export function getActiveRangeForMode(
 ): LineRangeAnchor {
   return mode === "original" ? item.originalRange : item.finalRange;
 }
+
+export const WALKTHROUGH_RAIL_MIN_WIDTH = 320;
+export const WALKTHROUGH_EDITOR_MIN_WIDTH = 320;
+
+export function clampWalkthroughRailWidth(width: number, stageWidth: number): number {
+  if (!Number.isFinite(width)) {
+    return WALKTHROUGH_RAIL_MIN_WIDTH;
+  }
+  const rounded = Math.round(width);
+  if (stageWidth <= 0) {
+    return Math.max(WALKTHROUGH_RAIL_MIN_WIDTH, rounded);
+  }
+  const maxWidth = Math.max(
+    WALKTHROUGH_RAIL_MIN_WIDTH,
+    Math.floor(stageWidth - WALKTHROUGH_EDITOR_MIN_WIDTH),
+  );
+  return Math.min(maxWidth, Math.max(WALKTHROUGH_RAIL_MIN_WIDTH, rounded));
+}
+
+export function parseSavedWalkthroughRailWidth(raw: string | null): number | null {
+  if (!raw) {
+    return null;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < WALKTHROUGH_RAIL_MIN_WIDTH) {
+    return null;
+  }
+  return Math.round(parsed);
+}
+
+export function computeRailScrollTop(params: {
+  railTop: number;
+  railHeight: number;
+  railScrollTop: number;
+  cardTop: number;
+  cardHeight: number;
+  padding?: number;
+}): number | null {
+  const { railTop, railHeight, railScrollTop, cardTop, cardHeight, padding = 12 } = params;
+  if (railHeight <= 0) {
+    return null;
+  }
+  const cardOffsetTop = railScrollTop + (cardTop - railTop);
+  const cardOffsetBottom = cardOffsetTop + cardHeight;
+  const visibleTop = railScrollTop + padding;
+  const visibleBottom = railScrollTop + railHeight - padding;
+
+  if (cardHeight <= railHeight - padding * 2) {
+    if (cardOffsetTop >= visibleTop && cardOffsetBottom <= visibleBottom) {
+      return null;
+    }
+    if (cardOffsetTop >= visibleTop && cardOffsetTop <= visibleBottom) {
+      return Math.max(0, Math.round(cardOffsetBottom - railHeight + padding));
+    }
+    const maxOffset = Math.max(padding, railHeight - cardHeight - padding);
+    const desiredOffset = Math.min(maxOffset, Math.max(padding, Math.round(railHeight * 0.16)));
+    return Math.max(0, Math.round(cardOffsetTop - desiredOffset));
+  }
+
+  if (cardOffsetTop >= railScrollTop && cardOffsetTop <= visibleTop + 24) {
+    return null;
+  }
+  return Math.max(0, Math.round(cardOffsetTop - padding));
+}

@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { ReviewCommentThread, ReviewFile, ReviewWhyNote } from "../types";
 import {
   buildWalkthroughModel,
+  clampWalkthroughRailWidth,
   computeOrthogonalConnector,
+  computeRailScrollTop,
   groupFilesByFolder,
+  parseSavedWalkthroughRailWidth,
   resolveEffectiveCodeMode,
 } from "./walkthroughUtils";
 
@@ -200,5 +203,83 @@ describe("computeOrthogonalConnector", () => {
     expect(
       computeOrthogonalConnector({ right: 600, midY: 120 }, { left: 590, anchorY: 200 }),
     ).toBeNull();
+  });
+});
+
+describe("clampWalkthroughRailWidth", () => {
+  it.each([
+    { name: "keeps width within stage bounds", width: 640, stageWidth: 1600, want: 640 },
+    { name: "clamps narrow width to minimum", width: 180, stageWidth: 1600, want: 320 },
+    { name: "preserves minimum editor width", width: 1400, stageWidth: 1600, want: 1280 },
+    { name: "allows widening past half stage width", width: 1100, stageWidth: 1600, want: 1100 },
+    { name: "clamps to minimum on tight stage", width: 450, stageWidth: 500, want: 320 },
+    { name: "rounds fractional pixel widths", width: 512.6, stageWidth: 1440, want: 513 },
+    { name: "falls back to minimum on non-finite input", width: Number.NaN, stageWidth: 1440, want: 320 },
+    { name: "keeps wide value when stage width is zero", width: 900, stageWidth: 0, want: 900 },
+    { name: "clamps small value when stage width is zero", width: 100, stageWidth: 0, want: 320 },
+  ])("$name", ({ width, stageWidth, want }) => {
+    expect(clampWalkthroughRailWidth(width, stageWidth)).toBe(want);
+  });
+});
+
+describe("parseSavedWalkthroughRailWidth", () => {
+  it.each([
+    { name: "rejects null", raw: null, want: null },
+    { name: "rejects empty string", raw: "", want: null },
+    { name: "rejects non-numeric text", raw: "wide", want: null },
+    { name: "rejects Infinity", raw: "Infinity", want: null },
+    { name: "rejects values below minimum", raw: "319", want: null },
+    { name: "accepts minimum width", raw: "320", want: 320 },
+    { name: "rounds valid decimal width", raw: "640.4", want: 640 },
+    { name: "accepts wide desktop width", raw: "920", want: 920 },
+  ])("$name", ({ raw, want }) => {
+    expect(parseSavedWalkthroughRailWidth(raw)).toBe(want);
+  });
+});
+
+describe("computeRailScrollTop", () => {
+  it.each([
+    {
+      name: "returns null when rail height is zero",
+      input: { railTop: 100, railHeight: 0, railScrollTop: 400, cardTop: 50, cardHeight: 200 },
+      want: null,
+    },
+    {
+      name: "returns null when card is already fully visible",
+      input: { railTop: 100, railHeight: 800, railScrollTop: 500, cardTop: 250, cardHeight: 260 },
+      want: null,
+    },
+    {
+      name: "scrolls up into upper band when card is above viewport",
+      input: { railTop: 100, railHeight: 800, railScrollTop: 1200, cardTop: -300, cardHeight: 260 },
+      want: 672,
+    },
+    {
+      name: "scrolls down into upper band when card is below viewport",
+      input: { railTop: 100, railHeight: 800, railScrollTop: 0, cardTop: 1100, cardHeight: 260 },
+      want: 872,
+    },
+    {
+      name: "nudges down minimally when visible card expands past bottom",
+      input: { railTop: 100, railHeight: 800, railScrollTop: 200, cardTop: 720, cardHeight: 300 },
+      want: 332,
+    },
+    {
+      name: "clamps scroll target at zero near top of rail",
+      input: { railTop: 100, railHeight: 800, railScrollTop: 600, cardTop: -460, cardHeight: 200 },
+      want: 0,
+    },
+    {
+      name: "aligns tall card header to top padding when taller than viewport",
+      input: { railTop: 100, railHeight: 500, railScrollTop: 800, cardTop: 400, cardHeight: 700 },
+      want: 1088,
+    },
+    {
+      name: "returns null when tall card header is already near top",
+      input: { railTop: 100, railHeight: 500, railScrollTop: 1088, cardTop: 112, cardHeight: 700 },
+      want: null,
+    },
+  ])("$name", ({ input, want }) => {
+    expect(computeRailScrollTop(input)).toBe(want);
   });
 });

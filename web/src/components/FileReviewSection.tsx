@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Eye, EyeOff } from "lucide-react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  EyeOff,
+  PanelRightClose,
+  PanelRightOpen,
+} from "lucide-react";
 import type { UITheme } from "../lib/highlight";
 import type { SymbolDeclaration } from "../lib/reviewUtils";
+import { useWalkthroughRailLayout } from "../lib/useWalkthroughRailLayout";
 import {
   buildWalkthroughModel,
   computeOrthogonalConnector,
@@ -131,6 +140,20 @@ export function FileReviewSection({
   const railScrollRef = useRef<HTMLDivElement>(null);
   const activeCardElRef = useRef<HTMLElement | null>(null);
 
+  const {
+    railWidth,
+    railCollapsed,
+    resizingRail,
+    setRailCollapsed,
+    toggleRailCollapsed,
+    resizerProps,
+    scrollCardIntoView,
+  } = useWalkthroughRailLayout({
+    stageRef,
+    railRef: railScrollRef,
+    persistCollapsed: false,
+  });
+
   useEffect(() => {
     setLocalMode(globalFullFile ? "final" : "original");
   }, [globalFullFile]);
@@ -158,6 +181,12 @@ export function FileReviewSection({
   const [activeItemId, setActiveItemId] = useState<string | null>(
     () => model.items[0]?.id ?? null,
   );
+  const [activeItemScrollSeq, setActiveItemScrollSeq] = useState(0);
+
+  const selectWalkthroughItem = useCallback((id: string) => {
+    setActiveItemId(id);
+    setActiveItemScrollSeq((n) => n + 1);
+  }, []);
 
   useEffect(() => {
     if (!model.items.some((it) => it.id === activeItemId)) {
@@ -170,6 +199,7 @@ export function FileReviewSection({
     const editorEl = editorPaneRef.current;
     const cardEl = activeCardElRef.current;
     if (
+      railCollapsed ||
       !stageEl ||
       !editorEl ||
       !cardEl ||
@@ -201,22 +231,42 @@ export function FileReviewSection({
       },
     );
     setConnector(next);
-  }, [anchorMetrics, effectiveMode]);
+  }, [anchorMetrics, effectiveMode, railCollapsed]);
+
+  useLayoutEffect(() => {
+    if (collapsed || railCollapsed || !activeItemId || activeItemScrollSeq === 0) {
+      return;
+    }
+    scrollCardIntoView(activeCardElRef.current);
+  }, [activeItemId, activeItemScrollSeq, collapsed, railCollapsed, scrollCardIntoView]);
 
   useLayoutEffect(() => {
     recomputeConnector();
-  }, [recomputeConnector, activeItemId, peekActiveDiff]);
+  }, [recomputeConnector, activeItemId, peekActiveDiff, railWidth, railCollapsed]);
 
   useEffect(() => {
     const rail = railScrollRef.current;
     const onUpdate = () => recomputeConnector();
     rail?.addEventListener("scroll", onUpdate, { passive: true });
     window.addEventListener("resize", onUpdate);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onUpdate) : null;
+    if (ro) {
+      if (stageRef.current) {
+        ro.observe(stageRef.current);
+      }
+      if (editorPaneRef.current) {
+        ro.observe(editorPaneRef.current);
+      }
+      if (rail) {
+        ro.observe(rail);
+      }
+    }
     return () => {
       rail?.removeEventListener("scroll", onUpdate);
       window.removeEventListener("resize", onUpdate);
+      ro?.disconnect();
     };
-  }, [recomputeConnector]);
+  }, [recomputeConnector, collapsed, railCollapsed]);
 
   async function handleViewedClick() {
     if (!fileRecord || !onToggleViewed || viewedBusy) {
@@ -292,6 +342,20 @@ export function FileReviewSection({
             </div>
           ) : null}
 
+          {!omittedReason && !isUnchangedInCompare && (!buildMode || revealed) ? (
+            <button
+              type="button"
+              className={!railCollapsed ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
+              onClick={toggleRailCollapsed}
+              aria-expanded={!railCollapsed}
+              aria-label={railCollapsed ? "Show walkthrough panel" : "Hide walkthrough panel"}
+              title={railCollapsed ? "Show walkthrough panel" : "Hide walkthrough panel"}
+            >
+              {railCollapsed ? <PanelRightOpen size={13} /> : <PanelRightClose size={13} />}
+              <span>Walkthrough ({model.items.length})</span>
+            </button>
+          ) : null}
+
           {fileRecord && onToggleViewed && !compareMode ? (
             <button
               type="button"
@@ -318,7 +382,16 @@ export function FileReviewSection({
               hints above, then click Reveal to compare.
             </div>
           ) : (
-            <div ref={stageRef} className="option-c-stage option-c-stage--embedded">
+            <div
+              ref={stageRef}
+              className={[
+                "option-c-stage option-c-stage--embedded",
+                resizingRail ? "option-c-stage--resizing" : "",
+                railCollapsed ? "option-c-stage--rail-hidden" : "",
+              ]
+                .filter(Boolean)
+                .join(" ")}
+            >
               {connector ? (
                 <svg className="option-c-connector-svg" aria-hidden="true">
                   <path className="option-c-connector-path" d={connector.pathD} />
@@ -350,58 +423,70 @@ export function FileReviewSection({
                   activeItemId={activeItemId}
                   peekActiveDiff={peekActiveDiff}
                   compareMode={compareMode}
-                  onSelectItem={setActiveItemId}
-                  onAskRange={(r) =>
+                  onSelectItem={selectWalkthroughItem}
+                  onAskRange={(r) => {
+                    setRailCollapsed(false);
                     onStartComment({
                       filePath: path,
                       side: r.side,
                       startLine: r.startLine,
                       endLine: r.endLine,
-                    })
-                  }
+                    });
+                  }}
                   onActiveAnchorChange={setAnchorMetrics}
                 />
               </div>
 
-              <div ref={railScrollRef} className="option-c-rail-pane">
-                <WalkthroughRail
-                  filePath={path}
-                  revision={revision}
-                  revisionLabelPrefix={revisionLabelPrefix}
-                  whyTagLabel={whyTagLabel}
-                  codeMode={effectiveMode}
-                  items={model.items}
-                  fileWhyNotes={model.fileWhyNotes}
-                  topThreads={model.topThreads}
-                  activeItemId={activeItemId}
-                  peekActiveDiff={peekActiveDiff}
-                  compareMode={compareMode}
-                  allFiles={allFiles}
-                  symbolIndex={symbolIndex}
-                  theme={theme}
-                  replyingCommentID={replyingCommentID}
-                  activeDraft={activeDraft}
-                  submittingComment={submittingComment}
-                  commentError={commentError}
-                  onSelectItem={setActiveItemId}
-                  onTogglePeekDiff={() => setPeekActiveDiff((v) => !v)}
-                  onSubmitAnchoredQuestion={async (side, startLine, endLine, body) => {
-                    if (onSubmitAnchoredQuestion) {
-                      await onSubmitAnchoredQuestion(path, side, startLine, endLine, body);
-                    } else {
-                      onStartComment({ filePath: path, side, startLine, endLine });
-                    }
-                  }}
-                  onCancelDraft={onCancelComment}
-                  onSubmitDraft={onSubmitComment}
-                  onReply={onReply}
-                  onToggleCommentStatus={onToggleCommentStatus}
-                  onJumpToFile={onJumpToFile}
-                  activeCardRef={(el) => {
-                    activeCardElRef.current = el;
-                  }}
-                />
-              </div>
+              {!railCollapsed ? (
+                <>
+                  <div {...resizerProps} />
+
+                  <div
+                    ref={railScrollRef}
+                    className="option-c-rail-pane"
+                    style={railWidth !== null ? { flexBasis: `${railWidth}px` } : undefined}
+                  >
+                    <WalkthroughRail
+                      filePath={path}
+                      revision={revision}
+                      revisionLabelPrefix={revisionLabelPrefix}
+                      whyTagLabel={whyTagLabel}
+                      codeMode={effectiveMode}
+                      items={model.items}
+                      fileWhyNotes={model.fileWhyNotes}
+                      topThreads={model.topThreads}
+                      activeItemId={activeItemId}
+                      peekActiveDiff={peekActiveDiff}
+                      compareMode={compareMode}
+                      allFiles={allFiles}
+                      symbolIndex={symbolIndex}
+                      theme={theme}
+                      replyingCommentID={replyingCommentID}
+                      activeDraft={activeDraft}
+                      submittingComment={submittingComment}
+                      commentError={commentError}
+                      onSelectItem={selectWalkthroughItem}
+                      onTogglePeekDiff={() => setPeekActiveDiff((v) => !v)}
+                      onSubmitAnchoredQuestion={async (side, startLine, endLine, body) => {
+                        if (onSubmitAnchoredQuestion) {
+                          await onSubmitAnchoredQuestion(path, side, startLine, endLine, body);
+                        } else {
+                          onStartComment({ filePath: path, side, startLine, endLine });
+                        }
+                      }}
+                      onCancelDraft={onCancelComment}
+                      onSubmitDraft={onSubmitComment}
+                      onReply={onReply}
+                      onToggleCommentStatus={onToggleCommentStatus}
+                      onJumpToFile={onJumpToFile}
+                      activeCardRef={(el) => {
+                        activeCardElRef.current = el;
+                      }}
+                      onHide={() => setRailCollapsed(true)}
+                    />
+                  </div>
+                </>
+              ) : null}
             </div>
           )}
         </div>
