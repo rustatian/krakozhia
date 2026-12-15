@@ -3,7 +3,7 @@ package server
 import (
 	"cmp"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/rustatian/krakozhia/internal/enrich"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -205,7 +206,7 @@ func buildLearningMergePrompt(sources []store.Learning, instructions string) str
 }
 
 func parseLearningMergeDraft(raw string, sources []store.Learning) (uiLearningMergeDraft, error) {
-	cleaned := extractMergeJSONObject(raw)
+	cleaned := enrich.ExtractJSONObject(raw)
 	if cleaned == "" {
 		return uiLearningMergeDraft{}, errors.New("empty merge draft response")
 	}
@@ -228,10 +229,7 @@ func parseLearningMergeDraft(raw string, sources []store.Learning) (uiLearningMe
 	}
 
 	primary := primaryMergeSource(sources)
-	id := sanitizeMergeLearningID(wire.ID)
-	if id == "" {
-		id = primary.ID
-	}
+	id := resolveDraftID(wire.ID, sources, primary.ID)
 
 	category, err := store.NormalizeLearningCategory(wire.Category)
 	if err != nil {
@@ -241,19 +239,14 @@ func parseLearningMergeDraft(raw string, sources []store.Learning) (uiLearningMe
 	project := resolveDraftProject(wire.Project, sources)
 	languages := resolveDraftLanguages(wire.Languages, sources)
 	status := "candidate"
-	if slices.ContainsFunc(sources, func(l store.Learning) bool { return l.Status == "active" }) {
+	if primary.Status == "active" {
 		status = "active"
 	}
 
 	evidenceParts := make([]string, 0, len(sources))
 	for _, l := range sources {
 		if l.ID == id {
-			evidenceParts = append(evidenceParts, l.Evidence)
-			break
-		}
-	}
-	for _, l := range sources {
-		if l.ID == id {
+			evidenceParts = slices.Insert(evidenceParts, 0, l.Evidence)
 			continue
 		}
 		evidenceParts = append(evidenceParts, l.Evidence)
@@ -271,13 +264,23 @@ func parseLearningMergeDraft(raw string, sources []store.Learning) (uiLearningMe
 	}, nil
 }
 
-func primaryMergeSource(sources []store.Learning) store.Learning {
-	for _, l := range sources {
-		if l.Status == "active" {
-			return l
+func resolveDraftID(raw string, sources []store.Learning, fallback string) string {
+	trimmed := strings.TrimSpace(raw)
+	for i := range sources {
+		if sources[i].ID == trimmed {
+			return trimmed
 		}
 	}
-	return sources[0]
+	return cmp.Or(store.SanitizeLearningID(trimmed), fallback)
+}
+
+func primaryMergeSource(sources []store.Learning) *store.Learning {
+	for i := range sources {
+		if sources[i].Status == "active" {
+			return &sources[i]
+		}
+	}
+	return &sources[0]
 }
 
 func resolveDraftProject(raw string, sources []store.Learning) string {
@@ -331,34 +334,4 @@ func resolveDraftLanguages(raw []string, sources []store.Learning) []string {
 		return []string{}
 	}
 	return slices.Sorted(maps.Keys(seen))
-}
-
-func extractMergeJSONObject(raw string) string {
-	start := strings.IndexByte(raw, '{')
-	end := strings.LastIndexByte(raw, '}')
-	if start < 0 || end <= start {
-		return ""
-	}
-	return strings.TrimSpace(raw[start : end+1])
-}
-
-func sanitizeMergeLearningID(raw string) string {
-	var b strings.Builder
-	prevDash := true
-	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
-		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
-			b.WriteRune(r)
-			prevDash = false
-		case r == '-' || r == '_' || r == '/' || r == '\\' || r == '.' || r == ':' || r == ' ' || r == '\t' || r == '\n':
-			if !prevDash {
-				b.WriteByte('-')
-				prevDash = true
-			}
-		}
-		if b.Len() >= 64 {
-			break
-		}
-	}
-	return strings.Trim(b.String(), "-")
 }

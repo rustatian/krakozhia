@@ -369,6 +369,28 @@ func ValidateLearningStatus(status string) error {
 	return nil
 }
 
+// SanitizeLearningID normalizes raw text into a lowercase hyphenated learning slug up to 64 bytes.
+func SanitizeLearningID(raw string) string {
+	var b strings.Builder
+	prevDash := true
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevDash = false
+		case r == '-' || r == '_' || r == '/' || r == '\\' || r == '.' || r == ':' || r == ' ' || r == '\t' || r == '\n':
+			if !prevDash {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
 // ValidateLearningInput verifies required learning fields, ID format, project scope, category, and status.
 func ValidateLearningInput(in SaveLearningInput) error {
 	id := strings.TrimSpace(in.ID)
@@ -1605,7 +1627,6 @@ func MergeEvidenceLines(parts []string, maxRunes int) string {
 			if maxRunes > 0 && totalRunes+sep+lineRunes > maxRunes {
 				if len(lines) == 0 {
 					lines = append(lines, string([]rune(trimmed)[:maxRunes]))
-					totalRunes = maxRunes
 				}
 				return strings.Join(lines, "\n")
 			}
@@ -1834,6 +1855,9 @@ func (s *Store) DeleteLearning(ctx context.Context, id string) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockLearningsWriteTx(ctx, tx); err != nil {
+		return err
+	}
 	tag, err := tx.Exec(ctx, `DELETE FROM learnings WHERE id = $1`, trimmed)
 	if err != nil {
 		return err

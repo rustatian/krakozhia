@@ -41,7 +41,6 @@ type uiStore interface {
 	UpdateLearningLanguages(ctx context.Context, id string, languages []string) (store.Learning, error)
 	ListLearningLanguages(ctx context.Context) ([]string, error)
 	FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int) (map[string][]store.SimilarLearningRef, error)
-	MergeAndDeleteCandidateLearning(ctx context.Context, sourceID, targetID string) (store.Learning, error)
 	ConsolidateLearnings(ctx context.Context, in *store.ConsolidateLearningsInput) (store.ConsolidateLearningsResult, error)
 	ListResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error)
 	GetResource(ctx context.Context, id string) (store.Resource, error)
@@ -81,7 +80,6 @@ func newUIAPI(st uiStore, inf uiInference) *uiAPI {
 	mux.HandleFunc("POST /ui/api/learnings/status", api.handleLearningStatus)
 	mux.HandleFunc("POST /ui/api/learnings/project", api.handleLearningProject)
 	mux.HandleFunc("POST /ui/api/learnings/languages", api.handleLearningLanguages)
-	mux.HandleFunc("POST /ui/api/learnings/merge", api.handleLearningMerge)
 	mux.HandleFunc("POST /ui/api/learnings/merge/draft", api.handleLearningMergeDraft)
 	mux.HandleFunc("POST /ui/api/learnings/merge/apply", api.handleLearningMergeApply)
 	mux.HandleFunc("GET /ui/api/resources", api.handleResources)
@@ -653,23 +651,6 @@ func (a *uiAPI) handleLearningLanguages(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, updated)
-}
-
-func (a *uiAPI) handleLearningMerge(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		SourceID string `json:"source_id"`
-		TargetID string `json:"target_id"`
-	}
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
-		return
-	}
-	merged, err := a.store.MergeAndDeleteCandidateLearning(r.Context(), strings.TrimSpace(req.SourceID), strings.TrimSpace(req.TargetID))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, merged)
 }
 
 func (a *uiAPI) handleResources(w http.ResponseWriter, r *http.Request) {

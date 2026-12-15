@@ -232,7 +232,7 @@ export function LearningsPage({
               <button
                 type="button"
                 className="btn-primary btn-sm"
-                disabled={selectedIds.length < 2}
+                disabled={selectedIds.length < 2 || busyId !== null}
                 onClick={() => setMergeModalIds(selectedIds)}
               >
                 <Sparkles size={13} />
@@ -428,7 +428,10 @@ export function LearningsPage({
                               <button
                                 type="button"
                                 className="btn-ghost btn-sm"
-                                disabled={isBusy}
+                                disabled={
+                                  isBusy ||
+                                  (!groupAllSelected && selectedIds.length >= MAX_MERGE_LEARNINGS)
+                                }
                                 onClick={() =>
                                   setSelectedIds((prev) =>
                                     toggleCardOverlapGroup(prev, l.id, mergeableOverlapIds),

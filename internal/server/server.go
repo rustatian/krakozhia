@@ -249,11 +249,7 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser("GET /tutorials/api/tutorials/{id}/archive.tar.gz", s.handleDownloadTutorialArchive)
 
 	if s.store != nil {
-		var uiInf uiInference
-		if s.inf != nil {
-			uiInf = s.inf
-		}
-		mux.Handle("/ui/api/", s.wrapRoute("/ui/api/", newUIAPI(s.store, uiInf)))
+		mux.Handle("/ui/api/", s.wrapRoute("/ui/api/", newUIAPI(s.store, s.inf)))
 	}
 	mux.Handle("/", s.wrapRoute("UI", s.rootSPAHandler()))
 	return mux

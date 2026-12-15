@@ -101,7 +101,7 @@ export function MergeLearningsModal({
 
   async function handleApply(e: FormEvent) {
     e.preventDefault();
-    if (!form || busy) {
+    if (!form || busy || !form.id.trim() || !form.title.trim() || !form.content.trim()) {
       return;
     }
     setApplying(true);
@@ -127,10 +127,16 @@ export function MergeLearningsModal({
   const charCount = form ? countUnicodeChars(form.content) : 0;
   const overBudget = charCount > MAX_RECOMMENDED_LEARNING_RUNES;
   const deletedIds = form ? deletedSourceIdsOnApply(sourceIds, form.id) : [];
-  const projectOptions =
-    form?.project && !projects.includes(form.project)
-      ? [form.project, ...projects]
-      : projects;
+  const projectOptionSet = new Set(projects);
+  for (const src of sources) {
+    if (src.project) {
+      projectOptionSet.add(src.project);
+    }
+  }
+  if (form?.project) {
+    projectOptionSet.add(form.project);
+  }
+  const projectOptions = Array.from(projectOptionSet).sort();
 
   return (
     <div
@@ -232,9 +238,12 @@ export function MergeLearningsModal({
           {form ? (
             <>
               <div className="kb-form-grid">
-                <label className="kb-field kb-field--wide">
-                  <span className="kb-field-label">ID (slug)</span>
+                <div className="kb-field kb-field--wide">
+                  <label htmlFor="merge-learning-id" className="kb-field-label">
+                    ID (slug)
+                  </label>
                   <input
+                    id="merge-learning-id"
                     type="text"
                     className="control-input mono"
                     required
@@ -260,7 +269,7 @@ export function MergeLearningsModal({
                       </button>
                     ))}
                   </div>
-                </label>
+                </div>
 
                 <label className="kb-field">
                   <span className="kb-field-label">Status</span>
@@ -377,6 +386,14 @@ export function MergeLearningsModal({
                   disabled={busy}
                   value={instructions}
                   onChange={(e) => setInstructions(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      if (!busy) {
+                        void requestDraft(instructions);
+                      }
+                    }
+                  }}
                 />
                 <button
                   type="button"

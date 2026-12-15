@@ -3,7 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -169,6 +169,21 @@ func TestParseLearningMergeDraft(t *testing.T) {
 			wantCategory: "engineering",
 			wantStatus:   "candidate",
 			wantEvidence: "Ev 1\nEv 2",
+		},
+		{
+			name: "preserves exact reused source ID containing underscores and strips thought blocks",
+			raw: `<think>draft {ignore me}</think>
+{"id":"go_early_returns","category":"engineering","project":"krakozhia","languages":["go"],"title":"Use early returns","content":"Invert nested if-else blocks."}`,
+			sources: []store.Learning{
+				{ID: "cand-1", Project: "krakozhia", Languages: []string{"go"}, Category: "style", Title: "Cand", Content: "Early returns", Evidence: "Cand ev", Status: "candidate"},
+				{ID: "go_early_returns", Project: "krakozhia", Languages: []string{"go"}, Category: "engineering", Title: "Early returns", Content: "Invert if-else", Evidence: "Active ev", Status: "active"},
+			},
+			wantID:       "go_early_returns",
+			wantProject:  "krakozhia",
+			wantLangs:    []string{"go"},
+			wantCategory: "engineering",
+			wantStatus:   "active",
+			wantEvidence: "Active ev\nCand ev",
 		},
 		{
 			name:    "empty response fails",
