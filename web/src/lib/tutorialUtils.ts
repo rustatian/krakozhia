@@ -1,3 +1,4 @@
+import type { CodeCanvasMode } from "./walkthroughUtils";
 import type {
   ReviewComment,
   ReviewCommentThread,
@@ -151,7 +152,12 @@ export function toReviewComment(comment: TutorialComment): ReviewComment {
     revision: comment.step_index,
     parent_id: comment.parent_id,
     file_path: comment.file_path,
-    side: comment.side === "general" ? "general" : "after",
+    side:
+      comment.side === "general"
+        ? "general"
+        : comment.side === "before"
+          ? "before"
+          : "after",
     start_line: comment.start_line ?? 0,
     end_line: comment.end_line ?? 0,
     code_snippet: comment.code_snippet,
@@ -216,7 +222,7 @@ export function filterThreadsForSlice(
 ): TutorialCommentThread[] {
   return threads.filter((t) => {
     const r = t.root;
-    if (r.side !== "file" || r.step_index !== stepIndex || r.file_path !== filePath) {
+    if ((r.side !== "file" && r.side !== "after") || r.step_index !== stepIndex || r.file_path !== filePath) {
       return false;
     }
     const rEnd = r.end_line ?? 0;
@@ -240,6 +246,12 @@ export function tutorialCompletionStats(steps: TutorialStep[]): {
     total,
     percent: Math.round((completed / total) * 100),
   };
+}
+
+export function tutorialFileCodeMode(
+  mode: "guided" | "diff" | "full",
+): CodeCanvasMode {
+  return mode === "diff" ? "diff" : "final";
 }
 
 export function isReviewTutorialEligible(

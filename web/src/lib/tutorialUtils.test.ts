@@ -11,7 +11,9 @@ import {
   normalizeTutorialNoteCategoryLabel,
   parseAppRoute,
   sliceFileLines,
+  toReviewComment,
   tutorialCompletionStats,
+  tutorialFileCodeMode,
 } from "./tutorialUtils";
 
 describe("parseAppRoute", () => {
@@ -178,5 +180,31 @@ describe("tutorial metadata helpers", () => {
     ];
     expect(tutorialCompletionStats(steps)).toEqual({ completed: 2, total: 3, percent: 67 });
     expect(tutorialCompletionStats([])).toEqual({ completed: 0, total: 0, percent: 0 });
+  });
+
+  it("maps tutorial step view mode to FileReviewSection canvas mode", () => {
+    expect(tutorialFileCodeMode("diff")).toBe("diff");
+    expect(tutorialFileCodeMode("full")).toBe("final");
+    expect(tutorialFileCodeMode("guided")).toBe("final");
+  });
+
+  it("preserves before and after sides when adapting tutorial comments", () => {
+    const base = {
+      id: 1,
+      tutorial_id: "tut_1",
+      step_index: 0,
+      file_path: "main.go",
+      start_line: 1,
+      end_line: 1,
+      author: "human" as const,
+      body: "Why removed?",
+      status: "open" as const,
+      created_at: "",
+      updated_at: "",
+    };
+    expect(toReviewComment({ ...base, side: "before" }).side).toBe("before");
+    expect(toReviewComment({ ...base, side: "after" }).side).toBe("after");
+    expect(toReviewComment({ ...base, side: "file" }).side).toBe("after");
+    expect(toReviewComment({ ...base, side: "general" }).side).toBe("general");
   });
 });

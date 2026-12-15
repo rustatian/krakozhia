@@ -51,7 +51,7 @@ interface FileReviewSectionProps {
   replyingCommentID: number;
   showWhy: boolean;
   diffStyle: "unified" | "split";
-  globalFullFile: boolean;
+  defaultCodeMode: CodeCanvasMode;
   theme: UITheme;
   buildMode?: boolean;
   revisionLabelPrefix?: string;
@@ -108,7 +108,7 @@ export function FileReviewSection({
   replyingCommentID,
   showWhy,
   diffStyle,
-  globalFullFile,
+  defaultCodeMode,
   theme,
   buildMode = false,
   revisionLabelPrefix,
@@ -126,9 +126,7 @@ export function FileReviewSection({
   onToggleViewed,
 }: FileReviewSectionProps) {
   const [collapsed, setCollapsed] = useState(false);
-  const [localMode, setLocalMode] = useState<CodeCanvasMode>(
-    globalFullFile ? "final" : "original",
-  );
+  const [localMode, setLocalMode] = useState<CodeCanvasMode>(defaultCodeMode);
   const [viewedBusy, setViewedBusy] = useState(false);
   const [revealed, setRevealed] = useState(false);
   const [peekActiveDiff, setPeekActiveDiff] = useState(false);
@@ -155,8 +153,8 @@ export function FileReviewSection({
   });
 
   useEffect(() => {
-    setLocalMode(globalFullFile ? "final" : "original");
-  }, [globalFullFile]);
+    setLocalMode(defaultCodeMode);
+  }, [defaultCodeMode]);
 
   const effectiveMode = resolveEffectiveCodeMode(
     localMode,
@@ -416,7 +414,7 @@ export function FileReviewSection({
                   afterContent={afterContent}
                   codeMode={effectiveMode}
                   diffSplit={diffStyle === "split"}
-                  diffShowFull={globalFullFile}
+                  diffShowFull={defaultCodeMode === "final"}
                   showMinimap={false}
                   theme={theme}
                   items={model.items}

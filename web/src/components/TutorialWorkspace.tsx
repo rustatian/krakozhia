@@ -28,6 +28,7 @@ import {
   toReviewFiles,
   toReviewWhyNote,
   tutorialCompletionStats,
+  tutorialFileCodeMode,
 } from "../lib/tutorialUtils";
 import type {
   TutorialComment,
@@ -431,6 +432,7 @@ export function TutorialWorkspace({
   async function handleCreateFileQuestion(
     stepIndex: number,
     filePath: string,
+    side: "before" | "after",
     startLine: number,
     endLine: number,
     body: string,
@@ -438,7 +440,7 @@ export function TutorialWorkspace({
     const created = await createTutorialComment(tut.id, {
       step_index: stepIndex,
       file_path: filePath,
-      side: "file",
+      side,
       start_line: startLine,
       end_line: endLine,
       body,
@@ -1154,6 +1156,7 @@ export function TutorialWorkspace({
                               handleCreateFileQuestion(
                                 currentStep.step_index,
                                 fp,
+                                "after",
                                 start,
                                 end,
                                 body,
@@ -1195,7 +1198,7 @@ export function TutorialWorkspace({
                       const fileThreads = stepThreads
                         .filter(
                           (t) =>
-                            t.root.side === "file" && t.root.file_path === tf.path,
+                            t.root.side !== "general" && t.root.file_path === tf.path,
                         )
                         .map(toReviewCommentThread);
                       return (
@@ -1220,7 +1223,7 @@ export function TutorialWorkspace({
                           replyingCommentID={activeReplyingCommentID}
                           showWhy
                           diffStyle="unified"
-                          globalFullFile={codeViewMode === "full"}
+                          defaultCodeMode={tutorialFileCodeMode(codeViewMode)}
                           theme={theme}
                           buildMode={buildMode}
                           revisionLabelPrefix="Step"
@@ -1251,6 +1254,7 @@ export function TutorialWorkspace({
                               await handleCreateFileQuestion(
                                 currentStep.step_index,
                                 activeFileDraft.filePath,
+                                activeFileDraft.side,
                                 activeFileDraft.startLine,
                                 activeFileDraft.endLine,
                                 body,
@@ -1267,10 +1271,11 @@ export function TutorialWorkspace({
                               setSubmittingFileComment(false);
                             }
                           }}
-                          onSubmitAnchoredQuestion={async (fp, _side, start, end, body) => {
+                          onSubmitAnchoredQuestion={async (fp, side, start, end, body) => {
                             await handleCreateFileQuestion(
                               currentStep.step_index,
                               fp,
+                              side,
                               start,
                               end,
                               body,

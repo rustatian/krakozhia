@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -227,6 +228,100 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 
 	if _, err := s.UpdateTutorialCommentStatus(ctx, tut.ID, q.ID, store.CommentStatusResolved); err != nil {
 		t.Fatalf("UpdateTutorialCommentStatus: %v", err)
+	}
+
+	// Deleted lines on modified and deleted files must preserve side and quote before_content.
+	sideTut, err := s.CreateTutorial(ctx, &store.CreateTutorialInput{
+		Project: "krakozhia",
+		Title:   "Comment Sides",
+	})
+	if err != nil {
+		t.Fatalf("CreateTutorial sideTut: %v", err)
+	}
+	if _, err := s.ReplaceTutorialSteps(ctx, sideTut.ID, []store.TutorialStepUploadInput{
+		{
+			StepIndex: 0,
+			Title:     "Remove dead code",
+			CommitSHA: "ccc333",
+			Files: []store.TutorialStepFileInput{
+				{
+					Path:          "main.go",
+					ChangeType:    store.FileChangeModified,
+					Language:      "go",
+					BeforeContent: "func run() {}\nfunc cleanup() {}\nfunc tail() {}\n",
+					AfterContent:  "func cleanup() {}\n",
+				},
+				{
+					Path:          "legacy.go",
+					ChangeType:    store.FileChangeDeleted,
+					Language:      "go",
+					BeforeContent: "package legacy\n",
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ReplaceTutorialSteps sideTut: %v", err)
+	}
+	sideCases := []struct {
+		name      string
+		filePath  string
+		side      string
+		startLine int
+		endLine   int
+		wantQuote string
+	}{
+		{
+			name:      "removed_first_line_on_modified_file",
+			filePath:  "main.go",
+			side:      store.TutorialCommentSideBefore,
+			startLine: 1,
+			endLine:   1,
+			wantQuote: "func run() {}",
+		},
+		{
+			name:      "removed_last_line_past_after_bounds",
+			filePath:  "main.go",
+			side:      store.TutorialCommentSideBefore,
+			startLine: 3,
+			endLine:   3,
+			wantQuote: "func tail() {}",
+		},
+		{
+			name:      "after_side_on_modified_file",
+			filePath:  "main.go",
+			side:      store.TutorialCommentSideAfter,
+			startLine: 1,
+			endLine:   1,
+			wantQuote: "func cleanup() {}",
+		},
+		{
+			name:      "deleted_file_before_side",
+			filePath:  "legacy.go",
+			side:      store.TutorialCommentSideBefore,
+			startLine: 1,
+			endLine:   1,
+			wantQuote: "package legacy",
+		},
+	}
+	for _, tc := range sideCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := s.AddTutorialComment(ctx, &store.AddTutorialCommentInput{
+				TutorialID: sideTut.ID,
+				StepIndex:  0,
+				FilePath:   tc.filePath,
+				Side:       tc.side,
+				StartLine:  tc.startLine,
+				EndLine:    tc.endLine,
+				Author:     store.CommentAuthorHuman,
+				Body:       "Question on " + tc.name,
+			})
+			if err != nil {
+				t.Fatalf("AddTutorialComment(%s): %v", tc.name, err)
+			}
+			if got.Side != tc.side || strings.TrimSpace(got.CodeSnippet) != tc.wantQuote {
+				t.Fatalf("got side=%q snippet=%q, want side=%q snippet=%q", got.Side, got.CodeSnippet, tc.side, tc.wantQuote)
+			}
+		})
 	}
 
 	detail, err := s.GetTutorial(ctx, tut.ID)

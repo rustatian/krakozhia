@@ -27,6 +27,8 @@ const (
 	TutorialNoteCategorySkipRisk  = "skip_risk"
 
 	TutorialCommentSideFile    = "file"
+	TutorialCommentSideBefore  = "before"
+	TutorialCommentSideAfter   = "after"
 	TutorialCommentSideGeneral = "general"
 
 	TutorialVisualKindDiagram    = "diagram"
@@ -1439,7 +1441,7 @@ func (s *Store) AddTutorialComment(ctx context.Context, in *AddTutorialCommentIn
 			}
 		}
 		snippet = strings.TrimSpace(in.CodeSnippet)
-	case TutorialCommentSideFile:
+	case TutorialCommentSideFile, TutorialCommentSideBefore, TutorialCommentSideAfter:
 		filePath, err = normalizeReviewPath(in.FilePath)
 		if err != nil {
 			return TutorialComment{}, err
@@ -1457,7 +1459,7 @@ func (s *Store) AddTutorialComment(ctx context.Context, in *AddTutorialCommentIn
 			return TutorialComment{}, err
 		}
 		content := afterContent
-		if changeType == FileChangeDeleted {
+		if side == TutorialCommentSideBefore || (side == TutorialCommentSideFile && changeType == FileChangeDeleted) {
 			content = beforeContent
 		}
 		lineCount := CountLines(content)
