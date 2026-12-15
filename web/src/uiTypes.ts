@@ -181,6 +181,40 @@ export interface SimilarLearningRef {
   distance: number;
 }
 
+export interface LearningMergeDraft {
+  id: string;
+  project: string;
+  languages: string[];
+  category: string;
+  title: string;
+  content: string;
+  evidence: string;
+  status: "candidate" | "active";
+}
+
+export interface UILearningMergeDraftResponse {
+  sources: KBLearning[];
+  draft: LearningMergeDraft;
+  warning?: string;
+}
+
+export interface UILearningMergeApplyPayload {
+  source_ids: string[];
+  id: string;
+  project: string;
+  languages: string[];
+  category: string;
+  title: string;
+  content: string;
+  status: "candidate" | "active";
+}
+
+export interface UILearningMergeApplyResponse {
+  learning: KBLearning;
+  deleted_ids: string[];
+  warning?: string;
+}
+
 export interface KBResource {
   id: string;
   project: string;

@@ -5,6 +5,9 @@ import type {
   UIDocumentResponse,
   UIInstructionsResponse,
   UIJobsResponse,
+  UILearningMergeApplyPayload,
+  UILearningMergeApplyResponse,
+  UILearningMergeDraftResponse,
   UILearningsResponse,
   UINoteResponse,
   UIProjectDetailResponse,
@@ -158,10 +161,24 @@ export function updateUILearningLanguages(
   });
 }
 
-export function mergeUILearnings(sourceID: string, targetID: string): Promise<KBLearning> {
-  return uiRequest<KBLearning>("/learnings/merge", {
+export function draftUILearningMerge(
+  ids: string[],
+  instructions = "",
+  signal?: AbortSignal,
+): Promise<UILearningMergeDraftResponse> {
+  return uiRequest<UILearningMergeDraftResponse>("/learnings/merge/draft", {
     method: "POST",
-    body: JSON.stringify({ source_id: sourceID, target_id: targetID }),
+    body: JSON.stringify({ ids, instructions }),
+    signal,
+  });
+}
+
+export function applyUILearningMerge(
+  payload: UILearningMergeApplyPayload,
+): Promise<UILearningMergeApplyResponse> {
+  return uiRequest<UILearningMergeApplyResponse>("/learnings/merge/apply", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }
 
