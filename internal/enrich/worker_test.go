@@ -190,6 +190,7 @@ type mockInference struct {
 	docMetaMaxTokens  int
 	docLinksMaxTokens int
 	briefPrompts      []string
+	briefMaxTokens    int
 	onDocMetaChat    func()
 	onDocLinksChat   func()
 	embedFn          func(text string) []float32
@@ -250,6 +251,7 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int)
 	}
 	if strings.Contains(sys, "project brief") {
 		m.briefPrompts = append(m.briefPrompts, user)
+		m.briefMaxTokens = maxTokens
 		if strings.Contains(user, "Project Roadmap") || strings.Contains(user, "Organization Direction Map") {
 			return "# core\n\nUses Rust ZTS runtime. Planned roadmap includes message brokers and streams (rapira-rs/rapira#37).", nil
 		}
@@ -2283,6 +2285,9 @@ func TestRefreshBriefStratificationHashAndDeletionCleanup(t *testing.T) {
 	})
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
 		t.Fatalf("ProcessOnce brief 1 = worked:%v err:%v", worked, err)
+	}
+	if inf.briefMaxTokens < 2048 {
+		t.Fatalf("brief maxTokens = %d, want >= 2048", inf.briefMaxTokens)
 	}
 	if len(inf.briefPrompts) != 1 || !strings.Contains(inf.briefPrompts[0], "strat-proj/core-arch-spec") {
 		t.Fatalf("stratified brief prompt dropped old foundational spec:\n%v", inf.briefPrompts)

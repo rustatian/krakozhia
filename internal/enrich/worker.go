@@ -698,7 +698,7 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 		return err
 	}
 
-	briefMD, err := w.inf.Chat(ctx, briefSystemPrompt, buildBriefPrompt(project, time.Now().UTC(), foundationalDocs, activityDocs, superseded, notes, benches, repos, projectRoadmap, orgRoadmaps), 1280)
+	briefMD, err := w.inf.Chat(ctx, briefSystemPrompt, buildBriefPrompt(project, time.Now().UTC(), foundationalDocs, activityDocs, superseded, notes, benches, repos, projectRoadmap, orgRoadmaps), 2048)
 	if err != nil {
 		return err
 	}
