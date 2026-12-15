@@ -655,6 +655,18 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 			wantOutAfter: 12,
 		},
 		{
+			name:               "ignore_approved_resets_after_revision_ready_and_wakes_on_new_approve",
+			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_sync"},
+			wantIgnoreApproved: "1",
+			wantAfterComment:   "12",
+			ssePayload: "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_sync\",\"revision\":1,\"status\":\"approved\",\"next_after_comment\":12}\n\n" +
+				"event: revision.ready\ndata: {\"event\":\"revision.ready\",\"review_id\":\"rev_sync\",\"revision\":2,\"status\":\"open\"}\n\n" +
+				"event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_sync\",\"revision\":2,\"status\":\"approved\",\"next_after_comment\":12}\n\n",
+			wantEvent:    "review.status",
+			wantStatus:   store.ReviewStatusApproved,
+			wantOutAfter: 12,
+		},
+		{
 			name:               "ignore_approved_resets_after_status_open_and_wakes_on_new_approve",
 			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_reopen"},
 			wantIgnoreApproved: "1",
@@ -754,6 +766,45 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		}
 		if ev.Event != "review.status" || ev.Status != store.ReviewStatusApproved || ev.AfterComment != 12 {
 			t.Fatalf("unexpected reconnect event: %+v", ev)
+		}
+	})
+
+	t.Run("ignore_approved_reconnect_scopes_to_original_revision", func(t *testing.T) {
+		var calls atomic.Int32
+		var secondIgnoreRev atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			if n == 1 {
+				w.Header().Set("X-Review-Status", store.ReviewStatusApproved)
+				w.Header().Set("X-Review-Revision", "1")
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(": connected\n\n"))
+				_ = http.NewResponseController(w).Flush()
+				return
+			}
+			secondIgnoreRev.Store(r.URL.Query().Get("ignore_approved_revision"))
+			w.Header().Set("X-Review-Status", store.ReviewStatusApproved)
+			w.Header().Set("X-Review-Revision", "2")
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_scope\",\"revision\":2,\"status\":\"approved\",\"next_after_comment\":12}\n\n"))
+			_ = http.NewResponseController(w).Flush()
+		}))
+		t.Cleanup(srv.Close)
+		setupCLIConfig(t, srv.URL)
+
+		var cmdOut, cmdErr bytes.Buffer
+		if err := cli.Run([]string{"review", "watch", "--after-comment", "12", "--timeout", "3s", "--ignore-approved", "rev_scope"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
+			t.Fatalf("watch scoped reconnect failed: %v (stderr=%s)", err, cmdErr.String())
+		}
+		if got := secondIgnoreRev.Load(); got != "1" {
+			t.Fatalf("second ignore_approved_revision = %v, want \"1\"", got)
+		}
+		var ev server.ReviewEvent
+		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
+			t.Fatalf("unmarshal output: %v", err)
+		}
+		if ev.Event != "review.status" || ev.Status != store.ReviewStatusApproved || ev.Revision != 2 {
+			t.Fatalf("unexpected scoped reconnect event: %+v", ev)
 		}
 	})
 }

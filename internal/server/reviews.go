@@ -498,6 +498,7 @@ func (s *Server) handleBrowserUpdateReviewStatus(w http.ResponseWriter, r *http.
 	s.reviewHub.publish(&ReviewEvent{
 		Event:    "review.status",
 		ReviewID: reviewID,
+		Revision: updated.CurrentRevision,
 		Status:   updated.Status,
 	})
 	writeJSON(w, http.StatusOK, updated)

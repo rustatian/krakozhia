@@ -2220,20 +2220,27 @@ func (s *Store) ReviewExists(ctx context.Context, reviewID string) (bool, error)
 	return exists, err
 }
 
-// ListHumanReviewCommentsAfter returns human comments with ID > afterID for reviewID and the review status.
-func (s *Store) ListHumanReviewCommentsAfter(ctx context.Context, reviewID string, afterID int64) ([]ReviewComment, string, error) {
+// ReviewWatchState holds human comments after a cursor along with the review's current status and revision.
+type ReviewWatchState struct {
+	Comments        []ReviewComment
+	Status          string
+	CurrentRevision int
+}
+
+// ListHumanReviewCommentsAfter returns human comments with ID > afterID for reviewID along with the review status and current revision.
+func (s *Store) ListHumanReviewCommentsAfter(ctx context.Context, reviewID string, afterID int64) (ReviewWatchState, error) {
 	cleanID := strings.TrimSpace(reviewID)
 	if cleanID == "" || afterID < 0 {
-		return nil, "", fmt.Errorf("%w: review_id is required and after_comment must be non-negative", ErrInvalidInput)
+		return ReviewWatchState{}, fmt.Errorf("%w: review_id is required and after_comment must be non-negative", ErrInvalidInput)
 	}
 
-	var reviewStatus string
-	err := s.pool.QueryRow(ctx, `SELECT status FROM reviews WHERE id = $1`, cleanID).Scan(&reviewStatus)
+	var state ReviewWatchState
+	err := s.pool.QueryRow(ctx, `SELECT status, current_revision FROM reviews WHERE id = $1`, cleanID).Scan(&state.Status, &state.CurrentRevision)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, "", ErrNotFound
+		return ReviewWatchState{}, ErrNotFound
 	}
 	if err != nil {
-		return nil, "", err
+		return ReviewWatchState{}, err
 	}
 
 	rows, err := s.pool.Query(ctx, `
@@ -2242,22 +2249,22 @@ func (s *Store) ListHumanReviewCommentsAfter(ctx context.Context, reviewID strin
 		WHERE review_id = $1 AND author = $2 AND id > $3
 		ORDER BY id ASC`, cleanID, CommentAuthorHuman, afterID)
 	if err != nil {
-		return nil, "", err
+		return ReviewWatchState{}, err
 	}
 	defer rows.Close()
 
-	comments := []ReviewComment{}
+	state.Comments = []ReviewComment{}
 	for rows.Next() {
 		c, err := scanReviewComment(rows)
 		if err != nil {
-			return nil, "", err
+			return ReviewWatchState{}, err
 		}
-		comments = append(comments, c)
+		state.Comments = append(state.Comments, c)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, "", err
+		return ReviewWatchState{}, err
 	}
-	return comments, reviewStatus, nil
+	return state, nil
 }
 
 func (s *Store) listReviewCommentReplies(ctx context.Context, rootIDs []int64) (map[int64][]ReviewComment, error) {

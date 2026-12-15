@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -396,6 +397,15 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 		}
 		ignoreApproved = parsed
 	}
+	var ignoreApprovedRev int
+	if raw := strings.TrimSpace(r.URL.Query().Get("ignore_approved_revision")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 0 {
+			writeError(w, badRequestError{msg: "ignore_approved_revision must be a non-negative integer"})
+			return
+		}
+		ignoreApprovedRev = parsed
+	}
 	if s.store == nil {
 		writeError(w, serviceUnavailableError{msg: "store unavailable"})
 		return
@@ -408,13 +418,28 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 	}
 	defer s.reviewHub.unsubscribe(sub)
 
-	missed, reviewStatus, err := s.store.ListHumanReviewCommentsAfter(r.Context(), reviewID, afterComment)
+	watchState, err := s.store.ListHumanReviewCommentsAfter(r.Context(), reviewID, afterComment)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+	missed := watchState.Comments
+	reviewStatus := watchState.Status
+	currentRevision := watchState.CurrentRevision
+
+	var suppressedRev int
+	if ignoreApproved && reviewStatus == store.ReviewStatusApproved {
+		if ignoreApprovedRev > 0 && currentRevision > ignoreApprovedRev {
+			ignoreApproved = false
+		} else {
+			suppressedRev = cmp.Or(ignoreApprovedRev, currentRevision)
+		}
+	} else {
+		ignoreApproved = false
+	}
 
 	w.Header().Set("X-Review-Status", reviewStatus)
+	w.Header().Set("X-Review-Revision", strconv.Itoa(currentRevision))
 	rc := beginReviewSSE(w)
 	if err := writeAndFlushSSE(rc, func() error {
 		_, err := fmt.Fprint(w, ": connected\n\n")
@@ -450,13 +475,11 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 		_ = writeReviewSSEEvent(w, rc, &ReviewEvent{
 			Event:        "review.status",
 			ReviewID:     reviewID,
+			Revision:     currentRevision,
 			Status:       reviewStatus,
 			AfterComment: afterComment,
 		})
 		return
-	}
-	if reviewStatus != store.ReviewStatusApproved {
-		ignoreApproved = false
 	}
 
 	keepalive := time.NewTicker(s.reviewHub.keepaliveDur)
@@ -469,8 +492,12 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 		case <-s.reviewHub.done:
 			return
 		case ev := <-sub.ch:
-			if ev.Event == "revision.created" || (ev.Event == "review.status" && ev.Status != store.ReviewStatusApproved) {
+			if ev.Event == "revision.created" ||
+				ev.Event == "revision.ready" ||
+				(ev.Event == "review.status" && ev.Status != store.ReviewStatusApproved) ||
+				(ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved && suppressedRev > 0 && ev.Revision > suppressedRev) {
 				ignoreApproved = false
+				suppressedRev = 0
 			}
 			if ignoreApproved && ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved {
 				continue

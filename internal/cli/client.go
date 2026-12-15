@@ -601,28 +601,30 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 	sseClient, closeSSE := c.newSSEClient()
 	defer closeSSE()
 
-	q := url.Values{}
+	baseQ := url.Values{}
 	if afterComment > 0 {
-		q.Set("after_comment", strconv.FormatInt(afterComment, 10))
+		baseQ.Set("after_comment", strconv.FormatInt(afterComment, 10))
 	}
 	baseTarget := c.baseURL + "/api/v1/reviews/" + url.PathEscape(cleanID) + "/events"
-	targetNoIgnore := baseTarget
-	if encoded := q.Encode(); encoded != "" {
-		targetNoIgnore += "?" + encoded
-	}
-	q.Set("ignore_approved", "1")
-	targetIgnore := baseTarget + "?" + q.Encode()
 
 	backoffs := []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second}
 	attempt := 0
+	ignoreApprovedRev := 0
 
 	for {
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
 		idleTimer := time.AfterFunc(sseIdleTimeout, attemptCancel)
 
-		target := targetNoIgnore
+		q := baseQ.Clone()
 		if ignoreApproved {
-			target = targetIgnore
+			q.Set("ignore_approved", "1")
+			if ignoreApprovedRev > 0 {
+				q.Set("ignore_approved_revision", strconv.Itoa(ignoreApprovedRev))
+			}
+		}
+		target := baseTarget
+		if encoded := q.Encode(); encoded != "" {
+			target += "?" + encoded
 		}
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, target, nil)
 		if err != nil {
@@ -668,13 +670,21 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 
 		if status := strings.TrimSpace(resp.Header.Get("X-Review-Status")); status != "" && status != store.ReviewStatusApproved {
 			ignoreApproved = false
+			ignoreApprovedRev = 0
+		} else if ignoreApproved && ignoreApprovedRev == 0 {
+			if rev, parseErr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-Review-Revision"))); parseErr == nil && rev > 0 {
+				ignoreApprovedRev = rev
+			}
 		}
 		// Reset the idle watchdog on response headers and every SSE line (including keepalives).
 		idleTimer.Reset(sseIdleTimeout)
-		res, readErr := readActionableWatchEvent(resp.Body, ignoreApproved, func() {
+		res, readErr := readActionableWatchEvent(resp.Body, ignoreApproved, ignoreApprovedRev, func() {
 			idleTimer.Reset(sseIdleTimeout)
 		})
 		ignoreApproved = res.ignoreApproved
+		if !ignoreApproved {
+			ignoreApprovedRev = 0
+		}
 		idleTimer.Stop()
 		_ = resp.Body.Close()
 		attemptCancel()
@@ -731,7 +741,7 @@ type watchStreamResult struct {
 	ignoreApproved bool
 }
 
-func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (watchStreamResult, error) {
+func readActionableWatchEvent(r io.Reader, ignoreApproved bool, ignoreApprovedRev int, onLine func()) (watchStreamResult, error) {
 	reader := bufio.NewReaderSize(r, 64<<10)
 
 	var (
@@ -762,7 +772,10 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (
 		if ev.Event == "" {
 			ev.Event = curName
 		}
-		if ev.Event == "revision.created" || (ev.Event == "review.status" && ev.Status != store.ReviewStatusApproved) {
+		if ev.Event == "revision.created" ||
+			ev.Event == "revision.ready" ||
+			(ev.Event == "review.status" && ev.Status != store.ReviewStatusApproved) ||
+			(ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved && ignoreApprovedRev > 0 && ev.Revision > ignoreApprovedRev) {
 			suppressApproved = false
 		}
 		if isAgentWakeupEvent(&ev, suppressApproved) {

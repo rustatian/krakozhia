@@ -1877,6 +1877,10 @@ func TestServerSyncReviewBranch(t *testing.T) {
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	defer cancelWatch()
 	browserCh := openSSEStream(t, watchCtx, ts.URL+"/reviews/api/reviews/"+rev.ID+"/events", "")
+	agentCh, agentHdr := openSSEStreamWithHeader(t, watchCtx, ts.URL+"/api/v1/reviews/"+rev.ID+"/events?ignore_approved=1", "secret-token-123")
+	if gotRevHdr := agentHdr.Get("X-Review-Revision"); gotRevHdr != "1" {
+		t.Fatalf("X-Review-Revision = %q, want \"1\"", gotRevHdr)
+	}
 
 	// 1. Syncing new commits creates Rev 2 ready, revokes approved -> open, and broadcasts revision.ready.
 	syncer.fn = func(_ context.Context, req *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error) {
@@ -1945,6 +1949,33 @@ func TestServerSyncReviewBranch(t *testing.T) {
 	waitSSEEvent(t, browserCh, func(ev server.ReviewEvent) bool {
 		return ev.Event == "revision.ready" && ev.Revision == 2 && ev.Status == store.ReviewStatusOpen
 	}, "browser receives revision.ready for synced Rev 2")
+	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "revision.ready" && ev.Revision == 2 && ev.Status == store.ReviewStatusOpen
+	}, "agent receives revision.ready for synced Rev 2")
+
+	// Approving synced Rev 2 must wake the still-connected ignore_approved watcher and a reconnecting watcher scoped to Rev 1.
+	approveBody, _ := json.Marshal(server.BrowserReviewStatusRequest{Status: store.ReviewStatusApproved, ExpectedRevision: 2})
+	approveReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/api/reviews/"+rev.ID+"/status", bytes.NewReader(approveBody))
+	approveReq.Header.Set("Content-Type", "application/json")
+	approveReq.Header.Set("Origin", ts.URL)
+	approveResp, err := http.DefaultClient.Do(approveReq)
+	if err != nil {
+		t.Fatalf("approve Rev 2: %v", err)
+	}
+	_ = approveResp.Body.Close()
+	if approveResp.StatusCode != http.StatusOK {
+		t.Fatalf("approve Rev 2 status = %d, want 200", approveResp.StatusCode)
+	}
+	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved && ev.Revision == 2
+	}, "agent ignore_approved watcher wakes on synced Rev 2 approval")
+
+	reconnCtx, cancelReconn := context.WithCancel(ctx)
+	reconnCh := openSSEStream(t, reconnCtx, ts.URL+"/api/v1/reviews/"+rev.ID+"/events?ignore_approved=1&ignore_approved_revision=1", "secret-token-123")
+	waitSSEEvent(t, reconnCh, func(ev server.ReviewEvent) bool {
+		return ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved && ev.Revision == 2
+	}, "reconnecting watcher scoped to Rev 1 wakes on approved Rev 2")
+	cancelReconn()
 
 	// 2. Syncing again when remote tip matches returns up_to_date=true without creating a revision.
 	syncer.fn = func(_ context.Context, req *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error) {
