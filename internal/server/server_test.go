@@ -34,6 +34,8 @@ type fakeInference struct {
 	healthErr      error
 	embedErr       error
 	embedFn        func(text string) []float32
+	chatJSONErr    error
+	chatJSONFn     func(systemPrompt, userPrompt string, maxTokens int) (string, error)
 	rerankErr      error
 	rerankCalls    int
 	lastRerankDocs []string
@@ -66,6 +68,16 @@ func (f *fakeInference) EmbedDocuments(ctx context.Context, texts []string) ([][
 		out[i] = vec
 	}
 	return out, nil
+}
+
+func (f *fakeInference) ChatJSON(_ context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error) {
+	if f.chatJSONErr != nil {
+		return "", f.chatJSONErr
+	}
+	if f.chatJSONFn != nil {
+		return f.chatJSONFn(systemPrompt, userPrompt, maxTokens)
+	}
+	return `{}`, nil
 }
 
 func (f *fakeInference) Rerank(_ context.Context, query string, docs []string) ([]inference.RerankResult, error) {

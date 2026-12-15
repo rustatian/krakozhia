@@ -28,12 +28,13 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-// InferenceClient abstracts embedding, reranking, and health checks.
+// InferenceClient abstracts embedding, chat, reranking, and health checks.
 type InferenceClient interface {
 	Health(ctx context.Context) error
 	EmbedQuery(ctx context.Context, text string) ([]float32, error)
 	EmbedDocument(ctx context.Context, text string) ([]float32, error)
 	EmbedDocuments(ctx context.Context, texts []string) ([][]float32, error)
+	ChatJSON(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error)
 	Rerank(ctx context.Context, query string, docs []string) ([]inference.RerankResult, error)
 }
 
@@ -248,11 +249,11 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser("GET /tutorials/api/tutorials/{id}/archive.tar.gz", s.handleDownloadTutorialArchive)
 
 	if s.store != nil {
-		var emb uiEmbedder
+		var uiInf uiInference
 		if s.inf != nil {
-			emb = s.inf
+			uiInf = s.inf
 		}
-		mux.Handle("/ui/api/", s.wrapRoute("/ui/api/", newUIAPI(s.store, emb)))
+		mux.Handle("/ui/api/", s.wrapRoute("/ui/api/", newUIAPI(s.store, uiInf)))
 	}
 	mux.Handle("/", s.wrapRoute("UI", s.rootSPAHandler()))
 	return mux
