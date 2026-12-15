@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pause, Play } from "lucide-react";
 import { AppShell } from "../components/AppShell";
 import type { UITheme } from "../lib/highlight";
+import { createLatestRequestGuard, type LatestRequestGuard } from "../lib/reviewUtils";
 import { fetchJobs } from "../uiApi";
 import type { KBEnrichmentJob, UIJobsResponse } from "../uiTypes";
 
@@ -28,22 +29,31 @@ export function JobsPage({
   const [data, setData] = useState<UIJobsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const reqGuardRef = useRef<LatestRequestGuard | null>(null);
+  reqGuardRef.current ??= createLatestRequestGuard();
 
   const load = useCallback(
     async (silent = false) => {
+      const req = reqGuardRef.current!.next();
       if (!silent) {
         setLoading(true);
       }
       try {
-        const res = await fetchJobs({ status });
+        const res = await fetchJobs({ status, signal: req.signal });
+        if (!req.isCurrent()) {
+          return;
+        }
         setData(res);
         setError(null);
       } catch (err) {
+        if (!req.isCurrent()) {
+          return;
+        }
         if (!silent) {
           setError(err instanceof Error ? err.message : "Failed to load jobs");
         }
       } finally {
-        if (!silent) {
+        if (!silent && req.isCurrent()) {
           setLoading(false);
         }
       }
@@ -52,7 +62,9 @@ export function JobsPage({
   );
 
   useEffect(() => {
+    const guard = reqGuardRef.current!;
     void load(false);
+    return () => guard.abort();
   }, [load]);
 
   useEffect(() => {

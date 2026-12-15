@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Archive, Check, GitMerge, X } from "lucide-react";
 import { AppShell } from "../components/AppShell";
 import type { UITheme } from "../lib/highlight";
+import { createLatestRequestGuard, type LatestRequestGuard } from "../lib/reviewUtils";
 import {
   fetchLearnings,
   mergeUILearnings,
@@ -51,11 +52,17 @@ export function LearningsPage({
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const reqGuardRef = useRef<LatestRequestGuard | null>(null);
+  reqGuardRef.current ??= createLatestRequestGuard();
 
   const load = useCallback(async () => {
+    const req = reqGuardRef.current!.next();
     setLoading(true);
     try {
-      const res = await fetchLearnings({ status, project, language, query });
+      const res = await fetchLearnings({ status, project, language, query, signal: req.signal });
+      if (!req.isCurrent()) {
+        return;
+      }
       setData(res);
       setLangDrafts(() => {
         const next: Record<string, string> = {};
@@ -66,17 +73,26 @@ export function LearningsPage({
       });
       setError(null);
     } catch (err) {
+      if (!req.isCurrent()) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load learnings");
     } finally {
-      setLoading(false);
+      if (req.isCurrent()) {
+        setLoading(false);
+      }
     }
   }, [status, project, language, query]);
 
   useEffect(() => {
+    const guard = reqGuardRef.current!;
     const timer = window.setTimeout(() => {
       void load();
     }, query ? 150 : 0);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      guard.abort();
+    };
   }, [load, query]);
 
   async function runAction(id: string, fn: () => Promise<unknown>) {

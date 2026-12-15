@@ -6,6 +6,7 @@ import {
   canSyncReviewBranch,
   collectCompareStepSummaries,
   countCommentsByFile,
+  createLatestRequestGuard,
   createReconnectRefreshTracker,
   extractInlineCodeRefs,
   findNewerReadyRevision,
@@ -1775,5 +1776,24 @@ describe("findNewerReadyRevision", () => {
     },
   ])("$name", ({ revisions, current, want }) => {
     expect(findNewerReadyRevision(revisions, current)).toBe(want);
+  });
+});
+
+describe("createLatestRequestGuard", () => {
+  it("aborts superseded requests and marks delayed earlier responses obsolete", () => {
+    const guard = createLatestRequestGuard();
+    const first = guard.next();
+    expect(first.isCurrent()).toBe(true);
+    expect(first.signal.aborted).toBe(false);
+
+    const second = guard.next();
+    expect(first.signal.aborted).toBe(true);
+    expect(first.isCurrent()).toBe(false);
+    expect(second.signal.aborted).toBe(false);
+    expect(second.isCurrent()).toBe(true);
+
+    guard.abort();
+    expect(second.signal.aborted).toBe(true);
+    expect(second.isCurrent()).toBe(false);
   });
 });

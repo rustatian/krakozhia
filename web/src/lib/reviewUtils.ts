@@ -2172,3 +2172,35 @@ export function findNewerReadyRevision(
   }
   return latest;
 }
+
+export interface LatestRequestToken {
+  signal: AbortSignal;
+  isCurrent: () => boolean;
+}
+
+export interface LatestRequestGuard {
+  next: () => LatestRequestToken;
+  abort: () => void;
+}
+
+/** Tracks in-flight UI list requests so newer filter selections abort and ignore delayed responses. */
+export function createLatestRequestGuard(): LatestRequestGuard {
+  let seq = 0;
+  let controller: AbortController | null = null;
+  return {
+    next() {
+      controller?.abort();
+      controller = new AbortController();
+      const mySeq = ++seq;
+      return {
+        signal: controller.signal,
+        isCurrent: () => mySeq === seq,
+      };
+    },
+    abort() {
+      seq += 1;
+      controller?.abort();
+      controller = null;
+    },
+  };
+}

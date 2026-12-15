@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import { AppShell } from "../components/AppShell";
 import type { UITheme } from "../lib/highlight";
+import { createLatestRequestGuard, type LatestRequestGuard } from "../lib/reviewUtils";
 import { deleteUIResource, fetchResources, saveUIResource } from "../uiApi";
 import type { KBResource, UIResourcesResponse } from "../uiTypes";
 
@@ -67,25 +68,40 @@ export function ResourcesPage({
   const [form, setForm] = useState<ResourceFormState>(EMPTY_FORM);
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const reqGuardRef = useRef<LatestRequestGuard | null>(null);
+  reqGuardRef.current ??= createLatestRequestGuard();
 
   const load = useCallback(async () => {
+    const req = reqGuardRef.current!.next();
     setLoading(true);
     try {
-      const res = await fetchResources({ project, language, topic, query });
+      const res = await fetchResources({ project, language, topic, query, signal: req.signal });
+      if (!req.isCurrent()) {
+        return;
+      }
       setData(res);
       setError(null);
     } catch (err) {
+      if (!req.isCurrent()) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load resources");
     } finally {
-      setLoading(false);
+      if (req.isCurrent()) {
+        setLoading(false);
+      }
     }
   }, [project, language, topic, query]);
 
   useEffect(() => {
+    const guard = reqGuardRef.current!;
     const timer = window.setTimeout(() => {
       void load();
     }, query ? 150 : 0);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      guard.abort();
+    };
   }, [load, query]);
 
   function startEdit(res: KBResource) {

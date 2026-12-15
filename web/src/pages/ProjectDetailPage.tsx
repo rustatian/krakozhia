@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pause, Play } from "lucide-react";
 import { AppShell } from "../components/AppShell";
 import { MarkdownText } from "../components/MarkdownText";
 import type { UITheme } from "../lib/highlight";
+import { createLatestRequestGuard, type LatestRequestGuard } from "../lib/reviewUtils";
 import { fetchJobs, fetchProjectDetail } from "../uiApi";
 import type { KBEnrichmentJob, UIProjectDetailResponse } from "../uiTypes";
 
@@ -84,11 +85,19 @@ export function ProjectDetailPage({
   const [data, setData] = useState<UIProjectDetailResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const detailGuardRef = useRef<LatestRequestGuard | null>(null);
+  detailGuardRef.current ??= createLatestRequestGuard();
+  const pollGuardRef = useRef<LatestRequestGuard | null>(null);
+  pollGuardRef.current ??= createLatestRequestGuard();
 
   const load = useCallback(async () => {
+    const req = detailGuardRef.current!.next();
     setLoading(true);
     try {
-      const res = await fetchProjectDetail(project, { docType, jobStatus });
+      const res = await fetchProjectDetail(project, { docType, jobStatus, signal: req.signal });
+      if (!req.isCurrent()) {
+        return;
+      }
       setData(res);
       setError(null);
       if (res.project && res.project !== project) {
@@ -98,14 +107,21 @@ export function ProjectDetailPage({
         window.history.replaceState(null, "", canonical);
       }
     } catch (err) {
+      if (!req.isCurrent()) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Failed to load project");
     } finally {
-      setLoading(false);
+      if (req.isCurrent()) {
+        setLoading(false);
+      }
     }
   }, [project, docType, jobStatus]);
 
   useEffect(() => {
+    const guard = detailGuardRef.current!;
     void load();
+    return () => guard.abort();
   }, [load]);
 
   // Live poll jobs every 3s while on the project Jobs tab.
@@ -113,14 +129,20 @@ export function ProjectDetailPage({
     if (tab !== "jobs" || jobsPaused || !data) {
       return;
     }
+    const pollGuard = pollGuardRef.current!;
+    const pollProject = data.project;
     const timer = window.setInterval(() => {
       if (document.hidden) {
         return;
       }
-      void fetchJobs({ project: data.project, status: jobStatus })
+      const req = pollGuard.next();
+      void fetchJobs({ project: pollProject, status: jobStatus, signal: req.signal })
         .then((res) => {
+          if (!req.isCurrent()) {
+            return;
+          }
           setData((prev) =>
-            prev
+            prev && prev.project === pollProject
               ? {
                   ...prev,
                   jobs: res.jobs,
@@ -134,7 +156,10 @@ export function ProjectDetailPage({
           // Keep current rows on transient poll failures.
         });
     }, 3000);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      pollGuard.abort();
+    };
   }, [tab, jobsPaused, data?.project, jobStatus]);
 
   function openLink(e: React.MouseEvent<HTMLAnchorElement>, href: string) {
