@@ -1718,7 +1718,7 @@ button:disabled {
 .why-tag {
   font-family: var(--font-mono);
   font-stretch: 100%;
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 700;
   letter-spacing: 0.05em;
   color: var(--accent);
@@ -1742,7 +1742,7 @@ button:disabled {
   font-family: var(--font-mono);
   font-stretch: 100%;
   font-weight: 500;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-muted);
 }
 
@@ -1751,7 +1751,7 @@ button:disabled {
   border-radius: 4px;
   background-color: var(--bg-surface);
   border: 1px solid var(--border);
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-muted);
   text-transform: lowercase;
 }
@@ -1766,7 +1766,7 @@ button:disabled {
   border: 1px solid var(--border);
   background-color: var(--bg-surface);
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 12px;
   cursor: pointer;
   transition: color 0.12s ease, border-color 0.12s ease;
 }
@@ -1991,7 +1991,7 @@ button:disabled {
   border: 1px solid var(--border);
   background-color: var(--bg-surface);
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 12px;
   cursor: pointer;
   transition: border-color 0.12s ease, background-color 0.12s ease, color 0.12s ease;
 }
@@ -2073,7 +2073,7 @@ button:disabled {
   padding: 5px 10px;
   border-bottom: 1px solid var(--border);
   background-color: var(--bg-elevated);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .code-ref-drawer-title {
@@ -2112,7 +2112,7 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .code-ref-code {
@@ -2123,7 +2123,7 @@ button:disabled {
   font-family: var(--font-mono);
   font-stretch: 100%;
   font-weight: 400;
-  font-size: 12px;
+  font-size: 13px;
   line-height: 1.5;
 }
 
@@ -2227,7 +2227,7 @@ button:disabled {
 /* Markdown content */
 
 .md-root {
-  font-size: 13px;
+  font-size: 14px;
   line-height: 1.55;
   color: var(--text);
 }
@@ -2249,15 +2249,15 @@ button:disabled {
 }
 
 .md-h1 {
-  font-size: 14.5px;
+  font-size: 16px;
 }
 
 .md-h2 {
-  font-size: 13.5px;
+  font-size: 15px;
 }
 
 .md-h3 {
-  font-size: 13px;
+  font-size: 14px;
 }
 
 .md-list {
@@ -2282,7 +2282,7 @@ button:disabled {
   font-family: var(--font-mono);
   font-stretch: 100%;
   font-weight: 400;
-  font-size: 12px;
+  font-size: 13px;
   overflow-wrap: anywhere;
 }
 
@@ -2295,7 +2295,7 @@ button:disabled {
   font-family: var(--font-mono);
   font-stretch: 100%;
   font-weight: 400;
-  font-size: 12px;
+  font-size: 13px;
   overflow-x: auto;
 }
 
@@ -3944,7 +3944,7 @@ button:disabled {
 }
 
 .wt-rail-title {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -4010,7 +4010,7 @@ button:disabled {
 .wt-index {
   flex: 0 0 auto;
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 700;
   padding: 1px 6px;
   border-radius: 4px;
@@ -4025,7 +4025,7 @@ button:disabled {
 .wt-index--note { background-color: var(--accent-bg); border-color: var(--accent); color: var(--accent); }
 
 .wt-card-title {
-  font-size: 12.5px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--text-bright);
   overflow: hidden;
@@ -4038,7 +4038,7 @@ button:disabled {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-faint);
 }
 
@@ -4048,7 +4048,7 @@ button:disabled {
   justify-content: space-between;
   gap: 8px;
   padding: 5px 10px 7px;
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-faint);
 }
 
@@ -4094,7 +4094,7 @@ button:disabled {
 }
 
 .wt-sec-label {
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.07em;
@@ -4105,7 +4105,7 @@ button:disabled {
 .wt-sec-label--qa { color: var(--orange); }
 
 .wt-sec-sub {
-  font-size: 11px;
+  font-size: 12px;
   color: var(--text-faint);
 }
 
@@ -4116,9 +4116,9 @@ button:disabled {
   border-radius: 6px;
   background-color: var(--bg-inset);
   overflow-x: auto;
-  font-size: 11.5px;
-  line-height: 1.5;
-  padding: 4px 0;
+  font-size: 13px;
+  line-height: 1.55;
+  padding: 6px 0;
 }
 
 .wt-diff-line {
@@ -4171,13 +4171,13 @@ button:disabled {
 .wt-qa-input {
   flex: 1 1 auto;
   min-width: 0;
-  height: 30px;
+  height: 34px;
   padding: 0 9px;
   border-radius: 6px;
   border: 1px solid var(--border-strong);
   background-color: var(--bg-inset);
   color: var(--text-bright);
-  font-size: 12px;
+  font-size: 13.5px;
 }
 
 .wt-qa-input:focus {
@@ -4190,7 +4190,7 @@ button:disabled {
   border: 1px dashed var(--border);
   border-radius: 8px;
   color: var(--text-faint);
-  font-size: 12.5px;
+  font-size: 13.5px;
   text-align: center;
 }
 
@@ -4198,7 +4198,7 @@ button:disabled {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--text-faint);
   padding: 4px 2px;
 }
