@@ -360,23 +360,54 @@ func (f *fakeUIStore) FindSimilarLearningsBatch(_ context.Context, ids []string,
 	}
 	return out, nil
 }
-func (f *fakeUIStore) MergeAndDeleteCandidateLearning(_ context.Context, sourceID, targetID string) (store.Learning, error) {
-	if sourceID == "" || targetID == "" || sourceID == targetID {
-		return store.Learning{}, store.ErrInvalidInput
+func (f *fakeUIStore) ConsolidateLearnings(_ context.Context, in *store.ConsolidateLearningsInput) (store.ConsolidateLearningsResult, error) {
+	sourceIDs, err := store.NormalizeMergeSourceIDs(in.SourceIDs)
+	if err != nil {
+		return store.ConsolidateLearningsResult{}, err
 	}
-	src, ok := f.learnings[sourceID]
-	if !ok {
-		return store.Learning{}, store.ErrNotFound
+	targetID := strings.TrimSpace(in.Target.ID)
+	for _, srcID := range sourceIDs {
+		src, ok := f.learnings[srcID]
+		if !ok {
+			return store.ConsolidateLearningsResult{}, store.ErrNotFound
+		}
+		if src.Status != "candidate" && src.Status != "active" {
+			return store.ConsolidateLearningsResult{}, store.ErrConflict
+		}
 	}
-	dst, ok := f.learnings[targetID]
-	if !ok {
-		return store.Learning{}, store.ErrNotFound
+	if !slices.Contains(sourceIDs, targetID) {
+		if _, exists := f.learnings[targetID]; exists {
+			return store.ConsolidateLearningsResult{}, store.ErrConflict
+		}
 	}
-	if src.Status != "candidate" || dst.Status != "candidate" {
-		return store.Learning{}, store.ErrConflict
+	project, err := store.NormalizeLearningProject(in.Target.Project)
+	if err != nil {
+		return store.ConsolidateLearningsResult{}, err
 	}
-	delete(f.learnings, sourceID)
-	return dst, nil
+	langs, err := store.NormalizeLearningLanguages(in.Target.Languages)
+	if err != nil {
+		return store.ConsolidateLearningsResult{}, err
+	}
+	saved := store.Learning{
+		ID:          targetID,
+		Project:     project,
+		Languages:   langs,
+		Category:    strings.ToLower(strings.TrimSpace(in.Target.Category)),
+		Title:       strings.TrimSpace(in.Target.Title),
+		Content:     strings.TrimSpace(in.Target.Content),
+		Status:      strings.TrimSpace(in.Target.Status),
+		SourceAgent: in.Target.SourceAgent,
+	}
+	f.learnings[targetID] = saved
+	var deletedIDs []string
+	for _, srcID := range sourceIDs {
+		if srcID == targetID {
+			continue
+		}
+		delete(f.learnings, srcID)
+		deletedIDs = append(deletedIDs, srcID)
+	}
+	return store.ConsolidateLearningsResult{Learning: saved, DeletedIDs: deletedIDs}, nil
 }
 func (f *fakeUIStore) ListResources(_ context.Context, filter *store.ResourceFilter) ([]store.Resource, error) {
 	var out []store.Resource
@@ -592,20 +623,6 @@ func TestUIAPIMutationsAndValidation(t *testing.T) {
 			target:     "/ui/api/learnings/languages",
 			body:       map[string]any{"id": "act-1", "languages": []string{"go", "rust"}},
 			wantStatus: http.StatusOK,
-		},
-		{
-			name:       "merge two candidate learnings succeeds",
-			method:     http.MethodPost,
-			target:     "/ui/api/learnings/merge",
-			body:       map[string]any{"source_id": "cand-1", "target_id": "cand-2"},
-			wantStatus: http.StatusOK,
-		},
-		{
-			name:       "merge non-candidate returns 409",
-			method:     http.MethodPost,
-			target:     "/ui/api/learnings/merge",
-			body:       map[string]any{"source_id": "act-1", "target_id": "cand-2"},
-			wantStatus: http.StatusConflict,
 		},
 		{
 			name:   "create resource auto-generates slug id",

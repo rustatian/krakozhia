@@ -1,11 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Archive, Check, GitMerge, X } from "lucide-react";
+import { Archive, Check, Sparkles, X } from "lucide-react";
 import { AppShell } from "../components/AppShell";
+import { MergeLearningsModal } from "../components/MergeLearningsModal";
 import type { UITheme } from "../lib/highlight";
+import {
+  MAX_MERGE_LEARNINGS,
+  isMergeableLearningStatus,
+  parseLanguageInput,
+  toggleCardOverlapGroup,
+  toggleMergeSelection,
+  toggleOverlapSelection,
+} from "../lib/learningMergeUtils";
 import { createLatestRequestGuard, type LatestRequestGuard } from "../lib/reviewUtils";
 import {
   fetchLearnings,
-  mergeUILearnings,
   updateUILearningLanguages,
   updateUILearningProject,
   updateUILearningStatus,
@@ -52,8 +60,11 @@ export function LearningsPage({
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [mergeModalIds, setMergeModalIds] = useState<string[] | null>(null);
   const reqGuardRef = useRef<LatestRequestGuard | null>(null);
   reqGuardRef.current ??= createLatestRequestGuard();
+  const selectedSet = new Set(selectedIds);
 
   const load = useCallback(async () => {
     const req = reqGuardRef.current!.next();
@@ -95,11 +106,14 @@ export function LearningsPage({
     };
   }, [load, query]);
 
-  async function runAction(id: string, fn: () => Promise<unknown>) {
+  async function runAction(id: string, fn: () => Promise<unknown>, dropSelection = false) {
     setBusyId(id);
     setError(null);
     try {
       await fn();
+      if (dropSelection) {
+        setSelectedIds((prev) => prev.filter((item) => item !== id));
+      }
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Action failed");
@@ -187,6 +201,47 @@ export function LearningsPage({
           </div>
         </div>
 
+        {selectedIds.length > 0 ? (
+          <div className="kb-selection-bar" role="region" aria-label="Selected learnings for AI merge">
+            <div className="kb-selection-chips">
+              <span className="kb-selection-count">
+                {selectedIds.length} selected
+                {selectedIds.length >= MAX_MERGE_LEARNINGS ? ` (max ${MAX_MERGE_LEARNINGS})` : ""}
+              </span>
+              {selectedIds.map((id) => (
+                <button
+                  key={id}
+                  type="button"
+                  className="kb-selection-chip mono"
+                  title={`Remove ${id} from selection`}
+                  onClick={() => setSelectedIds((prev) => prev.filter((item) => item !== id))}
+                >
+                  <span>{id}</span>
+                  <X size={11} />
+                </button>
+              ))}
+            </div>
+            <div className="action-group">
+              <button
+                type="button"
+                className="btn-ghost btn-sm"
+                onClick={() => setSelectedIds([])}
+              >
+                Clear
+              </button>
+              <button
+                type="button"
+                className="btn-primary btn-sm"
+                disabled={selectedIds.length < 2 || busyId !== null}
+                onClick={() => setMergeModalIds(selectedIds)}
+              >
+                <Sparkles size={13} />
+                <span>Merge {selectedIds.length} with AI</span>
+              </button>
+            </div>
+          </div>
+        ) : null}
+
         {error ? <div className="banner-error">{error}</div> : null}
 
         {loading && !data ? (
@@ -196,13 +251,43 @@ export function LearningsPage({
         ) : (
           <div className="kb-card-list">
             {data.learnings.map((l) => {
-              const editable = l.status === "candidate" || l.status === "active";
+              const editable = isMergeableLearningStatus(l.status);
               const overlaps = data.overlaps[l.id] ?? [];
+              const mergeableOverlapIds = overlaps
+                .filter((ov) => isMergeableLearningStatus(ov.status))
+                .map((ov) => ov.id);
+              const selectedOverlapIds = mergeableOverlapIds.filter((id) => selectedSet.has(id));
+              const groupAllSelected =
+                mergeableOverlapIds.length > 0 &&
+                selectedSet.has(l.id) &&
+                selectedOverlapIds.length === mergeableOverlapIds.length;
+              const isSelected = selectedSet.has(l.id);
               const isBusy = busyId === l.id;
               return (
-                <article key={l.id} className="kb-card kb-learning-card">
+                <article
+                  key={l.id}
+                  className={
+                    isSelected
+                      ? "kb-card kb-learning-card kb-learning-card--selected"
+                      : "kb-card kb-learning-card"
+                  }
+                >
                   {editable ? (
                     <div className="kb-learning-actions">
+                      <label className="kb-check-wrap" title="Select for AI merge">
+                        <input
+                          type="checkbox"
+                          className="kb-check"
+                          aria-label={`Select ${l.id} for merge`}
+                          checked={isSelected}
+                          disabled={
+                            isBusy || (!isSelected && selectedIds.length >= MAX_MERGE_LEARNINGS)
+                          }
+                          onChange={() =>
+                            setSelectedIds((prev) => toggleMergeSelection(prev, l.id))
+                          }
+                        />
+                      </label>
                       {l.status === "candidate" ? (
                         <button
                           type="button"
@@ -225,7 +310,11 @@ export function LearningsPage({
                           aria-label={`Archive ${l.id}`}
                           disabled={isBusy}
                           onClick={() =>
-                            void runAction(l.id, () => updateUILearningStatus(l.id, "archived"))
+                            void runAction(
+                              l.id,
+                              () => updateUILearningStatus(l.id, "archived"),
+                              true,
+                            )
                           }
                         >
                           <Archive size={14} />
@@ -238,7 +327,11 @@ export function LearningsPage({
                         aria-label={`Reject ${l.id}`}
                         disabled={isBusy}
                         onClick={() =>
-                          void runAction(l.id, () => updateUILearningStatus(l.id, "rejected"))
+                          void runAction(
+                            l.id,
+                            () => updateUILearningStatus(l.id, "rejected"),
+                            true,
+                          )
                         }
                       >
                         <X size={14} />
@@ -284,14 +377,7 @@ export function LearningsPage({
                               setLangDrafts((prev) => ({ ...prev, [l.id]: e.target.value }))
                             }
                             onBlur={() => {
-                              const raw = (langDrafts[l.id] ?? "").trim();
-                              const nextLangs =
-                                !raw || raw.toLowerCase() === "none"
-                                  ? []
-                                  : raw
-                                      .split(",")
-                                      .map((s) => s.trim())
-                                      .filter(Boolean);
+                              const nextLangs = parseLanguageInput(langDrafts[l.id] ?? "");
                               const cur = (l.languages ?? []).join(",");
                               if (nextLangs.join(",") !== cur) {
                                 void runAction(l.id, () =>
@@ -335,30 +421,78 @@ export function LearningsPage({
 
                     {overlaps.length > 0 ? (
                       <div className="kb-subbox kb-subbox--warn">
-                        <div className="kb-subbox-label">Similar existing learnings</div>
-                        {overlaps.map((ov) => (
-                          <div key={ov.id} className="kb-overlap-row">
-                            <span className={`status-pill status-pill--learn-${ov.status}`}>
-                              {ov.status}
-                            </span>
-                            <span className="muted-cell mono">{fmtSimPct(ov.distance)}</span>
-                            <span className="mono-cell">{ov.id}</span>
-                            <span className="kb-overlap-title">{ov.title}</span>
-                            {ov.status === "candidate" ? (
+                        <div className="kb-overlap-head">
+                          <div className="kb-subbox-label">Similar existing learnings</div>
+                          {editable && mergeableOverlapIds.length > 0 ? (
+                            <div className="action-group">
                               <button
                                 type="button"
                                 className="btn-ghost btn-sm"
-                                disabled={isBusy}
+                                disabled={
+                                  isBusy ||
+                                  (!groupAllSelected && selectedIds.length >= MAX_MERGE_LEARNINGS)
+                                }
                                 onClick={() =>
-                                  void runAction(l.id, () => mergeUILearnings(l.id, ov.id))
+                                  setSelectedIds((prev) =>
+                                    toggleCardOverlapGroup(prev, l.id, mergeableOverlapIds),
+                                  )
                                 }
                               >
-                                <GitMerge size={12} />
-                                <span>Merge into {ov.id}</span>
+                                {groupAllSelected
+                                  ? "Deselect group"
+                                  : `Select all (${mergeableOverlapIds.length + 1})`}
                               </button>
-                            ) : null}
-                          </div>
-                        ))}
+                              {isSelected && selectedOverlapIds.length > 0 ? (
+                                <button
+                                  type="button"
+                                  className="btn-primary btn-sm"
+                                  disabled={isBusy}
+                                  onClick={() => setMergeModalIds([l.id, ...selectedOverlapIds])}
+                                >
+                                  <Sparkles size={12} />
+                                  <span>Merge {selectedOverlapIds.length + 1} with AI</span>
+                                </button>
+                              ) : null}
+                            </div>
+                          ) : null}
+                        </div>
+                        {overlaps.map((ov) => {
+                          const canSelectOverlap = editable && isMergeableLearningStatus(ov.status);
+                          const ovChecked = selectedSet.has(ov.id);
+                          const neededSlots = (isSelected ? 0 : 1) + (ovChecked ? 0 : 1);
+                          const ovDisabled =
+                            isBusy ||
+                            (!ovChecked && selectedIds.length + neededSlots > MAX_MERGE_LEARNINGS);
+                          return canSelectOverlap ? (
+                            <label key={ov.id} className="kb-overlap-row kb-overlap-row--selectable">
+                              <input
+                                type="checkbox"
+                                className="kb-check"
+                                aria-label={`Select ${ov.id} to merge with ${l.id}`}
+                                checked={ovChecked}
+                                disabled={ovDisabled}
+                                onChange={() =>
+                                  setSelectedIds((prev) => toggleOverlapSelection(prev, l.id, ov.id))
+                                }
+                              />
+                              <span className={`status-pill status-pill--learn-${ov.status}`}>
+                                {ov.status}
+                              </span>
+                              <span className="muted-cell mono">{fmtSimPct(ov.distance)}</span>
+                              <span className="mono-cell">{ov.id}</span>
+                              <span className="kb-overlap-title">{ov.title}</span>
+                            </label>
+                          ) : (
+                            <div key={ov.id} className="kb-overlap-row">
+                              <span className={`status-pill status-pill--learn-${ov.status}`}>
+                                {ov.status}
+                              </span>
+                              <span className="muted-cell mono">{fmtSimPct(ov.distance)}</span>
+                              <span className="mono-cell">{ov.id}</span>
+                              <span className="kb-overlap-title">{ov.title}</span>
+                            </div>
+                          );
+                        })}
                       </div>
                     ) : null}
                   </div>
@@ -368,6 +502,20 @@ export function LearningsPage({
           </div>
         )}
       </div>
+
+      {mergeModalIds ? (
+        <MergeLearningsModal
+          sourceIds={mergeModalIds}
+          projects={data?.projects ?? []}
+          onClose={() => setMergeModalIds(null)}
+          onApplied={() => {
+            const mergedSet = new Set(mergeModalIds);
+            setMergeModalIds(null);
+            setSelectedIds((prev) => prev.filter((id) => !mergedSet.has(id)));
+            void load();
+          }}
+        />
+      ) : null}
     </AppShell>
   );
 }

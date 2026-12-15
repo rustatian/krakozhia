@@ -41,7 +41,7 @@ type uiStore interface {
 	UpdateLearningLanguages(ctx context.Context, id string, languages []string) (store.Learning, error)
 	ListLearningLanguages(ctx context.Context) ([]string, error)
 	FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int) (map[string][]store.SimilarLearningRef, error)
-	MergeAndDeleteCandidateLearning(ctx context.Context, sourceID, targetID string) (store.Learning, error)
+	ConsolidateLearnings(ctx context.Context, in *store.ConsolidateLearningsInput) (store.ConsolidateLearningsResult, error)
 	ListResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error)
 	GetResource(ctx context.Context, id string) (store.Resource, error)
 	SaveResource(ctx context.Context, in *store.SaveResourceInput) (store.Resource, error)
@@ -52,22 +52,23 @@ type uiStore interface {
 	ListTutorials(ctx context.Context, filter *store.TutorialFilter) ([]store.TutorialSummary, error)
 }
 
-type uiEmbedder interface {
+type uiInference interface {
 	EmbedDocument(ctx context.Context, text string) ([]float32, error)
+	ChatJSON(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error)
 }
 
 type uiAPI struct {
-	store    uiStore
-	embedder uiEmbedder
-	handler  http.Handler
+	store   uiStore
+	inf     uiInference
+	handler http.Handler
 }
 
-func newUIAPI(st uiStore, emb uiEmbedder) *uiAPI {
+func newUIAPI(st uiStore, inf uiInference) *uiAPI {
 	mux := http.NewServeMux()
 	api := &uiAPI{
-		store:    st,
-		embedder: emb,
-		handler:  http.NewCrossOriginProtection().Handler(mux),
+		store:   st,
+		inf:     inf,
+		handler: http.NewCrossOriginProtection().Handler(mux),
 	}
 	mux.HandleFunc("GET /ui/api/projects", api.handleProjects)
 	mux.HandleFunc("GET /ui/api/projects/{project}", api.handleProject)
@@ -79,7 +80,8 @@ func newUIAPI(st uiStore, emb uiEmbedder) *uiAPI {
 	mux.HandleFunc("POST /ui/api/learnings/status", api.handleLearningStatus)
 	mux.HandleFunc("POST /ui/api/learnings/project", api.handleLearningProject)
 	mux.HandleFunc("POST /ui/api/learnings/languages", api.handleLearningLanguages)
-	mux.HandleFunc("POST /ui/api/learnings/merge", api.handleLearningMerge)
+	mux.HandleFunc("POST /ui/api/learnings/merge/draft", api.handleLearningMergeDraft)
+	mux.HandleFunc("POST /ui/api/learnings/merge/apply", api.handleLearningMergeApply)
 	mux.HandleFunc("GET /ui/api/resources", api.handleResources)
 	mux.HandleFunc("POST /ui/api/resources", api.handleResourceSave)
 	mux.HandleFunc("DELETE /ui/api/resources/{id}", api.handleResourceDelete)
@@ -651,23 +653,6 @@ func (a *uiAPI) handleLearningLanguages(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, updated)
 }
 
-func (a *uiAPI) handleLearningMerge(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		SourceID string `json:"source_id"`
-		TargetID string `json:"target_id"`
-	}
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
-		return
-	}
-	merged, err := a.store.MergeAndDeleteCandidateLearning(r.Context(), strings.TrimSpace(req.SourceID), strings.TrimSpace(req.TargetID))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, merged)
-}
-
 func (a *uiAPI) handleResources(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := r.URL.Query()
@@ -827,10 +812,10 @@ func (a *uiAPI) handleResourceSave(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	if a.embedder != nil {
+	if a.inf != nil {
 		embedCtx, cancel := context.WithTimeout(r.Context(), uiResourceEmbedTimeout)
 		embedText := store.ResourceEmbedText(in.Title, langs, topics, in.WhenToRead, in.Notes)
-		if vec, embedErr := a.embedder.EmbedDocument(embedCtx, embedText); embedErr == nil {
+		if vec, embedErr := a.inf.EmbedDocument(embedCtx, embedText); embedErr == nil {
 			in.Embedding = vec
 		}
 		cancel()

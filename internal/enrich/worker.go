@@ -796,7 +796,7 @@ type docLinkWire struct {
 
 // ParseDocMeta parses and validates JSON document enrichment output.
 func ParseDocMeta(raw string, peerIDs []string, selfID string) (DocMeta, error) {
-	cleaned := extractJSONObject(raw)
+	cleaned := ExtractJSONObject(raw)
 	var wire struct {
 		Summary            string          `json:"summary"`
 		Tags               json.RawMessage `json:"tags"`
@@ -820,7 +820,7 @@ func ParseDocMeta(raw string, peerIDs []string, selfID string) (DocMeta, error) 
 
 // ParseDocLinks parses and validates JSON peer-linking output for distilled documents.
 func ParseDocLinks(raw string, peerIDs []string, selfID string) (supersedes, related []SupersedeHint, err error) {
-	cleaned := extractJSONObject(raw)
+	cleaned := ExtractJSONObject(raw)
 	var wire struct {
 		PossibleSupersedes []docLinkWire `json:"possible_supersedes"`
 		RelatedDocs        []docLinkWire `json:"related_docs"`
@@ -877,7 +877,7 @@ func parsePeerIndex(raw json.RawMessage) int {
 
 // ParseNoteMeta parses and validates JSON note enrichment output.
 func ParseNoteMeta(raw string) (NoteMeta, error) {
-	cleaned := extractJSONObject(raw)
+	cleaned := ExtractJSONObject(raw)
 	var wire struct {
 		Summary string          `json:"summary"`
 		Tags    json.RawMessage `json:"tags"`
@@ -1029,7 +1029,8 @@ func stripCodeFence(raw string) string {
 	return strings.TrimSpace(s)
 }
 
-func extractJSONObject(raw string) string {
+// ExtractJSONObject strips thought blocks and Markdown code fences and slices out the outermost JSON object.
+func ExtractJSONObject(raw string) string {
 	s := stripCodeFence(raw)
 	start := strings.IndexByte(s, '{')
 	end := strings.LastIndexByte(s, '}')

@@ -290,7 +290,7 @@ func isSessionIDByte(b byte) bool {
 
 // ParseLearningVerdict parses Stage 2 judge JSON and enforces candidate-only merge safety.
 func ParseLearningVerdict(raw string, neighborStatus map[string]string) (LearningVerdict, error) {
-	cleaned := extractJSONObject(raw)
+	cleaned := ExtractJSONObject(raw)
 	if cleaned == "" {
 		return LearningVerdict{}, errors.New("empty learning verdict response")
 	}
@@ -319,7 +319,7 @@ func ParseLearningVerdict(raw string, neighborStatus map[string]string) (Learnin
 
 // ParseExtractedLearnings parses structured JSON collaboration learning candidates from Stage 1 output.
 func ParseExtractedLearnings(raw string) ([]ExtractedLearning, error) {
-	cleaned := extractJSONObject(raw)
+	cleaned := ExtractJSONObject(raw)
 	if cleaned == "" {
 		return nil, errors.New("empty learning extraction response")
 	}
@@ -336,7 +336,7 @@ func ParseExtractedLearnings(raw string) ([]ExtractedLearning, error) {
 	seen := make(map[string]bool, len(*wire.Learnings))
 	var out []ExtractedLearning
 	for _, item := range *wire.Learnings {
-		id := sanitizeLearningID(item.ID)
+		id := store.SanitizeLearningID(item.ID)
 		title := strings.TrimSpace(item.Title)
 		content := strings.TrimSpace(item.Content)
 		quote := strings.TrimSpace(item.UserQuote)
@@ -528,25 +528,4 @@ func stripOuterQuotes(s string) string {
 			return s
 		}
 	}
-}
-
-func sanitizeLearningID(raw string) string {
-	var b strings.Builder
-	prevDash := true
-	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
-		switch {
-		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
-			b.WriteRune(r)
-			prevDash = false
-		case r == '-' || r == '_' || r == '/' || r == '\\' || r == '.' || r == ':' || r == ' ' || r == '\t' || r == '\n':
-			if !prevDash {
-				b.WriteByte('-')
-				prevDash = true
-			}
-		}
-		if b.Len() >= 64 {
-			break
-		}
-	}
-	return strings.Trim(b.String(), "-")
 }

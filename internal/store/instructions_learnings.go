@@ -369,6 +369,28 @@ func ValidateLearningStatus(status string) error {
 	return nil
 }
 
+// SanitizeLearningID normalizes raw text into a lowercase hyphenated learning slug up to 64 bytes.
+func SanitizeLearningID(raw string) string {
+	var b strings.Builder
+	prevDash := true
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevDash = false
+		case r == '-' || r == '_' || r == '/' || r == '\\' || r == '.' || r == ':' || r == ' ' || r == '\t' || r == '\n':
+			if !prevDash {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
 // ValidateLearningInput verifies required learning fields, ID format, project scope, category, and status.
 func ValidateLearningInput(in SaveLearningInput) error {
 	id := strings.TrimSpace(in.ID)
@@ -397,6 +419,21 @@ func ValidateLearningInput(in SaveLearningInput) error {
 // MaxRecommendedLearningRunes is the soft rune limit above which save_learning warns callers
 // to move detailed procedures into a guide document instead of inflating session startup context.
 const MaxRecommendedLearningRunes = 600
+
+// MaxMergeLearnings bounds the number of learnings consolidated in one merge operation.
+const MaxMergeLearnings = 6
+
+// ConsolidateLearningsInput describes an atomic multi-learning merge into one surviving learning.
+type ConsolidateLearningsInput struct {
+	SourceIDs []string
+	Target    SaveLearningInput
+}
+
+// ConsolidateLearningsResult reports the surviving learning and deleted superseded source IDs.
+type ConsolidateLearningsResult struct {
+	Learning   Learning `json:"learning"`
+	DeletedIDs []string `json:"deleted_ids"`
+}
 
 // LearningDedupMaxDistance is the calibrated cosine-distance threshold used to reject
 // duplicate or near-duplicate learnings during write-time checks and background extraction.
@@ -1284,6 +1321,208 @@ func (s *Store) FindSimilarLearningsBatch(ctx context.Context, ids []string, max
 	return out, rows.Err()
 }
 
+func lockLearningsByIDsTx(ctx context.Context, tx pgx.Tx, ids []string) (map[string]Learning, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at
+		FROM learnings
+		WHERE id = ANY($1::text[])
+		ORDER BY id ASC
+		FOR UPDATE`, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	locked := make(map[string]Learning, len(ids))
+	for rows.Next() {
+		var l Learning
+		if err := rows.Scan(
+			&l.ID, &l.Project, &l.Languages, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt); err != nil {
+			return nil, err
+		}
+		locked[l.ID] = normalizeScannedLearning(l)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return locked, nil
+}
+
+// NormalizeMergeSourceIDs trims and deduplicates learning IDs while preserving input order.
+func NormalizeMergeSourceIDs(raw []string) ([]string, error) {
+	unique := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, item := range raw {
+		id := strings.TrimSpace(item)
+		if id == "" {
+			return nil, fmt.Errorf("%w: source_ids cannot contain empty values", ErrInvalidInput)
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) < 2 {
+		return nil, fmt.Errorf("%w: at least 2 distinct learning IDs are required to merge", ErrInvalidInput)
+	}
+	if len(unique) > MaxMergeLearnings {
+		return nil, fmt.Errorf("%w: cannot merge more than %d learnings at once", ErrInvalidInput, MaxMergeLearnings)
+	}
+	return unique, nil
+}
+
+// ConsolidateLearnings atomically replaces 2..MaxMergeLearnings candidate or active learnings with one
+// merged learning, folding deduplicated evidence, repointing record_links, and deleting superseded rows.
+func (s *Store) ConsolidateLearnings(ctx context.Context, in *ConsolidateLearningsInput) (ConsolidateLearningsResult, error) {
+	if in == nil {
+		return ConsolidateLearningsResult{}, fmt.Errorf("%w: merge input is required", ErrInvalidInput)
+	}
+	sourceIDs, err := NormalizeMergeSourceIDs(in.SourceIDs)
+	if err != nil {
+		return ConsolidateLearningsResult{}, err
+	}
+
+	target := in.Target
+	target.Status = cmp.Or(strings.TrimSpace(target.Status), "active")
+	if err := ValidateLearningInput(target); err != nil {
+		return ConsolidateLearningsResult{}, err
+	}
+	if target.Status != "candidate" && target.Status != "active" {
+		return ConsolidateLearningsResult{}, fmt.Errorf("%w: merged learning status must be candidate or active", ErrInvalidInput)
+	}
+
+	targetID := strings.TrimSpace(target.ID)
+	project, err := NormalizeLearningProject(target.Project)
+	if err != nil {
+		return ConsolidateLearningsResult{}, err
+	}
+	languages, err := NormalizeLearningLanguages(target.Languages)
+	if err != nil {
+		return ConsolidateLearningsResult{}, err
+	}
+	category := strings.ToLower(strings.TrimSpace(target.Category))
+	title := strings.TrimSpace(target.Title)
+	content := strings.TrimSpace(target.Content)
+	extraEvidence := strings.TrimSpace(target.Evidence)
+	agent := strings.TrimSpace(target.SourceAgent)
+
+	if err := checkSecrets(targetID + "\n" + title + "\n" + content + "\n" + extraEvidence); err != nil {
+		return ConsolidateLearningsResult{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ConsolidateLearningsResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	// Lock order matches SaveLearning, DeleteLearning, and MergeProject:
+	// krakozhia_learnings_write -> project_aliases (ROW EXCLUSIVE) -> learnings (ID ASC FOR UPDATE) -> record_links.
+	if err := lockLearningsWriteTx(ctx, tx); err != nil {
+		return ConsolidateLearningsResult{}, err
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE project_aliases IN ROW EXCLUSIVE MODE`); err != nil {
+		return ConsolidateLearningsResult{}, err
+	}
+	if project != "" {
+		project, err = resolveProjectForWriteTx(ctx, tx, project)
+		if err != nil {
+			return ConsolidateLearningsResult{}, err
+		}
+	}
+
+	targetInSources := slices.Contains(sourceIDs, targetID)
+	lockIDs := slices.Clone(sourceIDs)
+	if !targetInSources {
+		lockIDs = append(lockIDs, targetID)
+	}
+	locked, err := lockLearningsByIDsTx(ctx, tx, lockIDs)
+	if err != nil {
+		return ConsolidateLearningsResult{}, err
+	}
+
+	for _, srcID := range sourceIDs {
+		src, ok := locked[srcID]
+		if !ok {
+			return ConsolidateLearningsResult{}, fmt.Errorf("%w: learning %q", ErrNotFound, srcID)
+		}
+		if src.Status != "candidate" && src.Status != "active" {
+			return ConsolidateLearningsResult{}, fmt.Errorf("%w: learning %q has status %q; only candidate or active learnings can be merged",
+				ErrConflict, src.ID, src.Status)
+		}
+	}
+	if !targetInSources {
+		if existing, exists := locked[targetID]; exists {
+			return ConsolidateLearningsResult{}, fmt.Errorf("%w: target learning %q already exists with status %q and is not part of this merge",
+				ErrConflict, existing.ID, existing.Status)
+		}
+	}
+
+	evidenceParts := make([]string, 0, len(sourceIDs)+1)
+	if targetInSources {
+		evidenceParts = append(evidenceParts, locked[targetID].Evidence)
+	}
+	for _, srcID := range sourceIDs {
+		if srcID == targetID {
+			continue
+		}
+		evidenceParts = append(evidenceParts, locked[srcID].Evidence)
+	}
+	if extraEvidence != "" {
+		evidenceParts = append(evidenceParts, extraEvidence)
+	}
+	mergedEvidence := MergeEvidenceLines(evidenceParts, 2000)
+
+	var saved Learning
+	err = tx.QueryRow(ctx, `
+		INSERT INTO learnings (id, project, languages, category, title, content, evidence, status, source_agent, embedding)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		ON CONFLICT (id) DO UPDATE SET
+			project = EXCLUDED.project,
+			languages = EXCLUDED.languages,
+			category = EXCLUDED.category,
+			title = EXCLUDED.title,
+			content = EXCLUDED.content,
+			evidence = EXCLUDED.evidence,
+			status = EXCLUDED.status,
+			source_agent = EXCLUDED.source_agent,
+			embedding = CASE
+				WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embedding
+				WHEN learnings.title = EXCLUDED.title AND learnings.content = EXCLUDED.content THEN learnings.embedding
+				ELSE NULL
+			END,
+			updated_at = NOW()
+		RETURNING id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at`,
+		targetID, project, languages, category, title, content, mergedEvidence, target.Status, agent, optionalVector(target.Embedding)).Scan(
+		&saved.ID, &saved.Project, &saved.Languages, &saved.Category, &saved.Title, &saved.Content, &saved.Evidence, &saved.Status, &saved.SourceAgent, &saved.CreatedAt, &saved.UpdatedAt)
+	if err != nil {
+		return ConsolidateLearningsResult{}, err
+	}
+
+	deletedIDs := make([]string, 0, len(sourceIDs))
+	for _, srcID := range sourceIDs {
+		if srcID == targetID {
+			continue
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM learnings WHERE id = $1`, srcID); err != nil {
+			return ConsolidateLearningsResult{}, err
+		}
+		if err := repointRecordLinksTx(ctx, tx, "learning", srcID, targetID); err != nil {
+			return ConsolidateLearningsResult{}, err
+		}
+		deletedIDs = append(deletedIDs, srcID)
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return ConsolidateLearningsResult{}, err
+	}
+	return ConsolidateLearningsResult{
+		Learning:   normalizeScannedLearning(saved),
+		DeletedIDs: deletedIDs,
+	}, nil
+}
+
 // MergeAndDeleteCandidateLearning folds a duplicate candidate's evidence, languages (when target has none),
 // and record_links into targetID, then deletes sourceID. Both records must have status="candidate".
 func (s *Store) MergeAndDeleteCandidateLearning(ctx context.Context, sourceID, targetID string) (Learning, error) {
@@ -1311,30 +1550,10 @@ func (s *Store) MergeAndDeleteCandidateLearning(ctx context.Context, sourceID, t
 		return Learning{}, err
 	}
 
-	rows, err := tx.Query(ctx, `
-		SELECT id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at
-		FROM learnings
-		WHERE id = ANY($1::text[])
-		ORDER BY id ASC
-		FOR UPDATE`, []string{srcID, dstID})
+	locked, err := lockLearningsByIDsTx(ctx, tx, []string{srcID, dstID})
 	if err != nil {
 		return Learning{}, err
 	}
-	locked := make(map[string]Learning, 2)
-	for rows.Next() {
-		var l Learning
-		if err := rows.Scan(
-			&l.ID, &l.Project, &l.Languages, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt); err != nil {
-			rows.Close()
-			return Learning{}, err
-		}
-		locked[l.ID] = normalizeScannedLearning(l)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return Learning{}, err
-	}
-	rows.Close()
 
 	src, hasSrc := locked[srcID]
 	dst, hasDst := locked[dstID]
@@ -1346,7 +1565,7 @@ func (s *Store) MergeAndDeleteCandidateLearning(ctx context.Context, sourceID, t
 			ErrConflict, src.ID, src.Status, dst.ID, dst.Status)
 	}
 
-	mergedEvidence := mergeEvidenceLines(dst.Evidence, src.Evidence, 2000)
+	mergedEvidence := MergeEvidenceLines([]string{dst.Evidence, src.Evidence}, 2000)
 	mergedLangs := dst.Languages
 	if len(mergedLangs) == 0 && len(src.Languages) > 0 {
 		mergedLangs = src.Languages
@@ -1385,11 +1604,12 @@ func (s *Store) MergeAndDeleteCandidateLearning(ctx context.Context, sourceID, t
 	return normalizeScannedLearning(updated), nil
 }
 
-func mergeEvidenceLines(dst, src string, maxRunes int) string {
+// MergeEvidenceLines combines non-empty lines from parts in order, deduplicating by normalized text up to maxRunes.
+func MergeEvidenceLines(parts []string, maxRunes int) string {
 	var lines []string
 	seen := make(map[string]struct{})
 	totalRunes := 0
-	addLines := func(raw string) {
+	for _, raw := range parts {
 		for line := range strings.SplitSeq(raw, "\n") {
 			trimmed := strings.TrimSpace(line)
 			if trimmed == "" {
@@ -1407,17 +1627,14 @@ func mergeEvidenceLines(dst, src string, maxRunes int) string {
 			if maxRunes > 0 && totalRunes+sep+lineRunes > maxRunes {
 				if len(lines) == 0 {
 					lines = append(lines, string([]rune(trimmed)[:maxRunes]))
-					totalRunes = maxRunes
 				}
-				return
+				return strings.Join(lines, "\n")
 			}
 			seen[key] = struct{}{}
 			lines = append(lines, trimmed)
 			totalRunes += sep + lineRunes
 		}
 	}
-	addLines(dst)
-	addLines(src)
 	return strings.Join(lines, "\n")
 }
 
@@ -1638,6 +1855,9 @@ func (s *Store) DeleteLearning(ctx context.Context, id string) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	if err := lockLearningsWriteTx(ctx, tx); err != nil {
+		return err
+	}
 	tag, err := tx.Exec(ctx, `DELETE FROM learnings WHERE id = $1`, trimmed)
 	if err != nil {
 		return err
