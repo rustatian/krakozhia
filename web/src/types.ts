@@ -89,6 +89,7 @@ export interface ReviewRevision {
   reading_order: string[];
   diagram?: ReviewDiagram;
   diagram_mermaid?: string;
+  guidance_from_revision?: number;
   status: "draft" | "ready";
   source_agent?: string;
   created_at: string;

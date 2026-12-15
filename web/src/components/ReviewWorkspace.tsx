@@ -1586,10 +1586,24 @@ export function ReviewWorkspace({
                     </div>
                   ) : null}
                 </>
-              ) : rev.summary_md ? (
-                <MarkdownText text={rev.summary_md} />
               ) : (
-                <p className="muted-copy">No summary attached to this revision yet.</p>
+                <>
+                  {rev.guidance_from_revision &&
+                  rev.guidance_from_revision > 0 &&
+                  rev.guidance_from_revision !== rev.revision ? (
+                    <div className="historical-summary-notice">
+                      <span>
+                        Summary and diagram carried forward from Rev {rev.guidance_from_revision}.
+                        {rev.tests.length === 0 ? " No test results recorded for this head." : ""}
+                      </span>
+                    </div>
+                  ) : null}
+                  {rev.summary_md ? (
+                    <MarkdownText text={rev.summary_md} />
+                  ) : (
+                    <p className="muted-copy">No summary attached to this revision yet.</p>
+                  )}
+                </>
               )}
 
               {rev.tests.length > 0 ? (

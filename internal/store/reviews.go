@@ -143,9 +143,10 @@ type ReviewRevision struct {
 	StepSummaryMD  string            `json:"step_summary_md,omitempty"`
 	Tests          []ReviewTestEntry `json:"tests"`
 	ReadingOrder   []string          `json:"reading_order"`
-	Diagram        *ReviewDiagram    `json:"diagram,omitempty"`
-	DiagramMermaid string            `json:"diagram_mermaid,omitempty"`
-	Status         string            `json:"status"`
+	Diagram              *ReviewDiagram    `json:"diagram,omitempty"`
+	DiagramMermaid       string            `json:"diagram_mermaid,omitempty"`
+	GuidanceFromRevision int               `json:"guidance_from_revision,omitzero"`
+	Status               string            `json:"status"`
 	SourceAgent    string            `json:"source_agent,omitempty"`
 	CreatedAt      time.Time         `json:"created_at"`
 }
@@ -958,16 +959,16 @@ func (s *Store) SyncReviewRevision(ctx context.Context, in *SyncReviewRevisionIn
 		}, nil
 	}
 
-	var metaRev int
+	var metaRev, prevGuidanceFromRev int
 	var summaryMD, diagramMermaid string
-	var testsRaw, orderRaw, diagramRaw []byte
+	var orderRaw, diagramRaw []byte
 	err = tx.QueryRow(ctx, `
-		SELECT revision, summary_md, tests_json, reading_order, diagram_mermaid, diagram_json
+		SELECT revision, summary_md, reading_order, diagram_mermaid, diagram_json, guidance_from_revision
 		FROM review_revisions
 		WHERE review_id = $1
 		ORDER BY (status = $2) DESC, revision DESC
 		LIMIT 1`, reviewID, RevisionStatusReady).Scan(
-		&metaRev, &summaryMD, &testsRaw, &orderRaw, &diagramMermaid, &diagramRaw)
+		&metaRev, &summaryMD, &orderRaw, &diagramMermaid, &diagramRaw, &prevGuidanceFromRev)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return SyncReviewRevisionResult{}, err
 	}
@@ -996,12 +997,14 @@ func (s *Store) SyncReviewRevision(ctx context.Context, in *SyncReviewRevisionIn
 	if err != nil {
 		return SyncReviewRevisionResult{}, err
 	}
-	if len(testsRaw) == 0 {
-		testsRaw = []byte("[]")
-	}
 	var diagramArg any
-	if len(diagramRaw) > 0 && string(diagramRaw) != "null" {
+	hasDiagram := len(diagramRaw) > 0 && string(diagramRaw) != "null"
+	if hasDiagram {
 		diagramArg = string(diagramRaw)
+	}
+	guidanceFromRev := 0
+	if summaryMD != "" || diagramMermaid != "" || hasDiagram {
+		guidanceFromRev = cmp.Or(prevGuidanceFromRev, metaRev)
 	}
 
 	nextRev := currentRev + 1
@@ -1009,11 +1012,11 @@ func (s *Store) SyncReviewRevision(ctx context.Context, in *SyncReviewRevisionIn
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO review_revisions (
 			review_id, revision, head_sha, summary_md, step_summary_md,
-			tests_json, reading_order, diagram_mermaid, diagram_json, status, source_agent
+			tests_json, reading_order, diagram_mermaid, diagram_json, guidance_from_revision, status, source_agent
 		)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10, $11)`,
+		VALUES ($1, $2, $3, $4, $5, '[]'::jsonb, $6, $7, $8::jsonb, $9, $10, $11)`,
 		reviewID, nextRev, headSHA, summaryMD, stepSummary,
-		testsRaw, filteredOrderJSON, diagramMermaid, diagramArg, RevisionStatusReady, sourceAgent); err != nil {
+		filteredOrderJSON, diagramMermaid, diagramArg, guidanceFromRev, RevisionStatusReady, sourceAgent); err != nil {
 		return SyncReviewRevisionResult{}, err
 	}
 
@@ -1214,6 +1217,7 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 		    reading_order = $6,
 		    diagram_mermaid = $7,
 		    diagram_json = $8::jsonb,
+		    guidance_from_revision = 0,
 		    source_agent = CASE WHEN $9 <> '' THEN $9 ELSE source_agent END,
 		    status = $10
 		WHERE review_id = $1 AND revision = $2`,
@@ -2072,11 +2076,11 @@ func (s *Store) getReviewRevision(ctx context.Context, reviewID string, revision
 	var rev ReviewRevision
 	var testsRaw, orderRaw, diagramRaw []byte
 	err := s.pool.QueryRow(ctx, `
-		SELECT review_id, revision, head_sha, summary_md, step_summary_md, tests_json, reading_order, diagram_mermaid, diagram_json, status, source_agent, created_at
+		SELECT review_id, revision, head_sha, summary_md, step_summary_md, tests_json, reading_order, diagram_mermaid, diagram_json, guidance_from_revision, status, source_agent, created_at
 		FROM review_revisions
 		WHERE review_id = $1 AND revision = $2`, reviewID, revision).Scan(
 		&rev.ReviewID, &rev.Revision, &rev.HeadSHA, &rev.SummaryMD, &rev.StepSummaryMD,
-		&testsRaw, &orderRaw, &rev.DiagramMermaid, &diagramRaw, &rev.Status, &rev.SourceAgent, &rev.CreatedAt)
+		&testsRaw, &orderRaw, &rev.DiagramMermaid, &diagramRaw, &rev.GuidanceFromRevision, &rev.Status, &rev.SourceAgent, &rev.CreatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ReviewRevision{}, ErrNotFound
 	}

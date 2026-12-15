@@ -1895,11 +1895,47 @@ func TestStoreSyncReviewRevision(t *testing.T) {
 	if detail.Revision.SummaryMD != "Original summary." || !strings.Contains(detail.Revision.StepSummaryMD, "3333333") {
 		t.Fatalf("unexpected summaries: summary=%q step=%q", detail.Revision.SummaryMD, detail.Revision.StepSummaryMD)
 	}
+	if len(detail.Revision.Tests) != 0 {
+		t.Fatalf("synced revision inherited stale tests = %+v, want empty", detail.Revision.Tests)
+	}
+	if detail.Revision.GuidanceFromRevision != 1 {
+		t.Fatalf("GuidanceFromRevision = %d, want 1", detail.Revision.GuidanceFromRevision)
+	}
+	rev1Detail, err := s.GetReview(ctx, created.ID, 1)
+	if err != nil {
+		t.Fatalf("GetReview rev1: %v", err)
+	}
+	if len(rev1Detail.Revision.Tests) != 1 || !rev1Detail.Revision.Tests[0].Passed {
+		t.Fatalf("rev1 tests = %+v, want original passing test preserved", rev1Detail.Revision.Tests)
+	}
+	if rev1Detail.Revision.GuidanceFromRevision != 0 {
+		t.Fatalf("rev1 GuidanceFromRevision = %d, want 0", rev1Detail.Revision.GuidanceFromRevision)
+	}
 	if len(detail.WhyNotes) != 1 || detail.WhyNotes[0].FilePath != "keep.go" {
 		t.Fatalf("expected only unchanged file WHY note carried forward, got %+v", detail.WhyNotes)
 	}
 	if !detail.Files[0].Viewed || detail.Files[1].Viewed {
 		t.Fatalf("expected keep.go viewed=true and edit.go viewed=false, got %+v", detail.Files)
+	}
+
+	// Calling SaveReviewNotes on a synced revision clears guidance_from_revision and records fresh tests.
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:      created.ID,
+		Revision:      2,
+		SummaryMD:     "Updated summary for rev 2.",
+		StepSummaryMD: "Re-annotated rev 2.",
+		ReadingOrder:  []string{"keep.go", "edit.go"},
+		Tests:         []store.ReviewTestEntry{{Command: "go test ./...", Passed: true, Summary: "rev 2 pass"}},
+		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "keep.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Keep note."}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev 2: %v", err)
+	}
+	refreshed, err := s.GetReview(ctx, created.ID, 2)
+	if err != nil {
+		t.Fatalf("GetReview rev 2 after notes: %v", err)
+	}
+	if refreshed.Revision.GuidanceFromRevision != 0 || len(refreshed.Revision.Tests) != 1 {
+		t.Fatalf("expected fresh guidance and tests on rev 2, got guidance=%d tests=%+v", refreshed.Revision.GuidanceFromRevision, refreshed.Revision.Tests)
 	}
 
 	// Archived review must reject sync with ErrConflict.
