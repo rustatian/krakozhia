@@ -184,17 +184,14 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 	if err != nil {
 		return err
 	}
-	validIDs := make(map[string]bool, len(peers))
-	for _, p := range peers {
-		validIDs[p.ID] = true
-	}
 
 	rev := doc.CurrentRevision
-	rawMeta, err := w.inf.ChatJSON(ctx, docMetaSystemPrompt, buildDocMetaPrompt(&doc, peers), 1024)
+	prompt, peerIDs := buildDocMetaPrompt(&doc, peers)
+	rawMeta, err := w.inf.ChatJSON(ctx, docMetaSystemPrompt, prompt, 1024)
 	if err != nil {
 		return err
 	}
-	meta, err := ParseDocMeta(rawMeta, validIDs, doc.ID)
+	meta, err := ParseDocMeta(rawMeta, peerIDs, doc.ID)
 	if err != nil {
 		return err
 	}
@@ -373,15 +370,15 @@ func (w *Worker) linkDocumentPeers(ctx context.Context, doc *store.Document) err
 	if err != nil || len(peers) == 0 {
 		return err
 	}
-	validIDs := make(map[string]bool, len(peers))
-	for _, p := range peers {
-		validIDs[p.ID] = true
+	prompt, peerIDs := buildDocMetaPrompt(doc, peers)
+	if len(peerIDs) == 0 {
+		return nil
 	}
-	rawLinks, err := w.inf.ChatJSON(ctx, docLinksSystemPrompt, buildDocMetaPrompt(doc, peers), 512)
+	rawLinks, err := w.inf.ChatJSON(ctx, docLinksSystemPrompt, prompt, 1024)
 	if err != nil {
 		return err
 	}
-	supersedes, related, err := ParseDocLinks(rawLinks, validIDs, doc.ID)
+	supersedes, related, err := ParseDocLinks(rawLinks, peerIDs, doc.ID)
 	if err != nil {
 		return err
 	}
@@ -712,14 +709,19 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 	return w.store.UpsertProjectBrief(ctx, project, briefMD, sourceHash)
 }
 
+type docLinkWire struct {
+	Index  int    `json:"index"`
+	Reason string `json:"reason"`
+}
+
 // ParseDocMeta parses and validates JSON document enrichment output.
-func ParseDocMeta(raw string, validTargetIDs map[string]bool, selfID string) (DocMeta, error) {
+func ParseDocMeta(raw string, peerIDs []string, selfID string) (DocMeta, error) {
 	cleaned := extractJSONObject(raw)
 	var wire struct {
 		Summary            string          `json:"summary"`
 		Tags               json.RawMessage `json:"tags"`
-		PossibleSupersedes []SupersedeHint `json:"possible_supersedes"`
-		RelatedDocs        []SupersedeHint `json:"related_docs"`
+		PossibleSupersedes []docLinkWire   `json:"possible_supersedes"`
+		RelatedDocs        []docLinkWire   `json:"related_docs"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &wire); err != nil {
 		return DocMeta{}, fmt.Errorf("parse doc meta: %w", err)
@@ -732,42 +734,51 @@ func ParseDocMeta(raw string, validTargetIDs map[string]bool, selfID string) (Do
 		return DocMeta{}, errors.New("doc summary is empty")
 	}
 
-	meta.PossibleSupersedes, meta.RelatedDocs = filterDocLinkHints(wire.PossibleSupersedes, wire.RelatedDocs, validTargetIDs, selfID)
+	meta.PossibleSupersedes, meta.RelatedDocs = filterDocLinkHints(wire.PossibleSupersedes, wire.RelatedDocs, peerIDs, selfID)
 	return meta, nil
 }
 
 // ParseDocLinks parses and validates JSON peer-linking output for distilled documents.
-func ParseDocLinks(raw string, validTargetIDs map[string]bool, selfID string) (supersedes, related []SupersedeHint, err error) {
+func ParseDocLinks(raw string, peerIDs []string, selfID string) (supersedes, related []SupersedeHint, err error) {
 	cleaned := extractJSONObject(raw)
 	var wire struct {
-		PossibleSupersedes []SupersedeHint `json:"possible_supersedes"`
-		RelatedDocs        []SupersedeHint `json:"related_docs"`
+		PossibleSupersedes []docLinkWire `json:"possible_supersedes"`
+		RelatedDocs        []docLinkWire `json:"related_docs"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &wire); err != nil {
 		return nil, nil, fmt.Errorf("parse doc links: %w", err)
 	}
-	supersedes, related = filterDocLinkHints(wire.PossibleSupersedes, wire.RelatedDocs, validTargetIDs, selfID)
+	supersedes, related = filterDocLinkHints(wire.PossibleSupersedes, wire.RelatedDocs, peerIDs, selfID)
 	return supersedes, related, nil
 }
 
-func filterDocLinkHints(rawSupersedes, rawRelated []SupersedeHint, validTargetIDs map[string]bool, selfID string) ([]SupersedeHint, []SupersedeHint) {
+func filterDocLinkHints(rawSupersedes, rawRelated []docLinkWire, peerIDs []string, selfID string) ([]SupersedeHint, []SupersedeHint) {
 	seen := map[string]bool{selfID: true}
-	var supersedes []SupersedeHint
-	for _, s := range rawSupersedes {
-		id := strings.TrimSpace(s.ID)
-		if id == "" || seen[id] || !validTargetIDs[id] {
-			continue
+	resolve := func(idx int) (string, bool) {
+		if idx < 1 || idx > len(peerIDs) {
+			return "", false
+		}
+		id := strings.TrimSpace(peerIDs[idx-1])
+		if id == "" || seen[id] {
+			return "", false
 		}
 		seen[id] = true
+		return id, true
+	}
+	var supersedes []SupersedeHint
+	for _, s := range rawSupersedes {
+		id, ok := resolve(s.Index)
+		if !ok {
+			continue
+		}
 		supersedes = append(supersedes, SupersedeHint{ID: id, Reason: strings.TrimSpace(s.Reason)})
 	}
 	var related []SupersedeHint
 	for _, r := range rawRelated {
-		id := strings.TrimSpace(r.ID)
-		if id == "" || seen[id] || !validTargetIDs[id] {
+		id, ok := resolve(r.Index)
+		if !ok {
 			continue
 		}
-		seen[id] = true
 		related = append(related, SupersedeHint{ID: id, Reason: strings.TrimSpace(r.Reason)})
 		if len(related) == 5 {
 			break
