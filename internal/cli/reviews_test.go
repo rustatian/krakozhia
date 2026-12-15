@@ -811,3 +811,63 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestReviewPushWorkingTreeVsCleanCheckoutOrigin(t *testing.T) {
+	repo := setupTempGitRepo(t)
+	runGitTest(t, repo, "checkout", "-b", "feat/origin-check")
+	writeTestRepoFile(t, repo, "app.go", []byte("package app\n\nfunc Published() {}\n"))
+	runGitTest(t, repo, "add", "app.go")
+	runGitTest(t, repo, "commit", "-m", "feat: published")
+
+	var lastReq server.CreateReviewRequest
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastReq = server.CreateReviewRequest{}
+		if !decodeGzipJSON(t, w, r, &lastReq) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(server.CreateReviewResponse{
+			ReviewID: "rev_origin",
+			Project:  lastReq.Project,
+			Revision: 1,
+			Status:   store.ReviewStatusDraft,
+			URL:      "https://kb.example.com/reviews/rev_origin",
+		})
+	}))
+	t.Cleanup(ts.Close)
+	setupCLIConfig(t, ts.URL)
+	t.Chdir(repo)
+
+	push := func(args ...string) server.CreateReviewRequest {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		if err := cli.Run(append([]string{"review", "push", "--json"}, args...), bytes.NewReader(nil), &out, &errBuf); err != nil {
+			t.Fatalf("review push %v: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		return lastReq
+	}
+
+	// 1. Clean checkout without --working-tree records snapshot_origin="commit".
+	cleanReq := push()
+	if cleanReq.SnapshotOrigin != store.SnapshotOriginCommit {
+		t.Fatalf("clean checkout SnapshotOrigin = %q, want %q", cleanReq.SnapshotOrigin, store.SnapshotOriginCommit)
+	}
+
+	// 2. Tracked edit with --working-tree records snapshot_origin="working_tree" with the same HEAD SHA.
+	writeTestRepoFile(t, repo, "app.go", []byte("package app\n\nfunc Dirty() {}\n"))
+	dirtyReq := push("--working-tree")
+	if dirtyReq.SnapshotOrigin != store.SnapshotOriginWorkingTree {
+		t.Fatalf("tracked edit SnapshotOrigin = %q, want %q", dirtyReq.SnapshotOrigin, store.SnapshotOriginWorkingTree)
+	}
+	if dirtyReq.HeadSHA != cleanReq.HeadSHA {
+		t.Fatalf("expected same HeadSHA %q, got %q", cleanReq.HeadSHA, dirtyReq.HeadSHA)
+	}
+
+	// 3. Untracked file on top of clean tracked files with --working-tree also records snapshot_origin="working_tree".
+	runGitTest(t, repo, "checkout", "--", "app.go")
+	writeTestRepoFile(t, repo, "untracked.go", []byte("package app\n\nfunc Untracked() {}\n"))
+	untrackedReq := push("--working-tree")
+	if untrackedReq.SnapshotOrigin != store.SnapshotOriginWorkingTree {
+		t.Fatalf("untracked file SnapshotOrigin = %q, want %q", untrackedReq.SnapshotOrigin, store.SnapshotOriginWorkingTree)
+	}
+}

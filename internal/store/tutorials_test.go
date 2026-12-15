@@ -111,6 +111,7 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 
 	res, err := s.SaveTutorialNotes(ctx, &store.SaveTutorialNotesInput{
 		TutorialID: tut.ID,
+		ClaimToken: claimedTut.ClaimToken,
 		Title:      "Build Mini VFS",
 		Subtitle:   "Standalone /app VFS",
 		Language:   "rust",
@@ -425,7 +426,8 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTutorial standalone: %v", err)
 	}
-	if _, ok, err := s.ClaimTutorial(ctx, standalone.ID, "worker-a", time.Minute); err != nil || !ok {
+	standaloneClaim, ok, err := s.ClaimTutorial(ctx, standalone.ID, "worker-a", time.Minute)
+	if err != nil || !ok {
 		t.Fatalf("ClaimTutorial standalone: ok=%v err=%v", ok, err)
 	}
 	if _, err := s.UpdateTutorialStatus(ctx, &store.UpdateTutorialStatusInput{
@@ -433,6 +435,7 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 		Status:        store.TutorialStatusFailed,
 		StatusMessage: "failed",
 		ErrorMessage:  "compile error",
+		ClaimToken:    standaloneClaim.ClaimToken,
 	}); err != nil {
 		t.Fatalf("UpdateTutorialStatus failed: %v", err)
 	}
@@ -493,6 +496,9 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 	if err := s.HeartbeatTutorial(ctx, staleTut.ID, "worker-a", claimA.ClaimToken, "late hb", ""); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("stale HeartbeatTutorial A: got %v, want ErrConflict", err)
 	}
+	if err := s.HeartbeatTutorial(ctx, staleTut.ID, "worker-b", "", "empty token hb", ""); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("empty-token HeartbeatTutorial B: got %v, want ErrConflict", err)
+	}
 	if _, err := s.UpdateTutorialStatus(ctx, &store.UpdateTutorialStatusInput{
 		TutorialID:           staleTut.ID,
 		Status:               store.TutorialStatusFailed,
@@ -502,10 +508,42 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 	}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("stale UpdateTutorialStatus A: got %v, want ErrConflict", err)
 	}
+	if _, err := s.UpdateTutorialStatus(ctx, &store.UpdateTutorialStatusInput{
+		TutorialID:   staleTut.ID,
+		Status:       store.TutorialStatusFailed,
+		ErrorMessage: "empty token failure",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("empty-token UpdateTutorialStatus: got %v, want ErrConflict", err)
+	}
 	if _, err := s.ReplaceTutorialSteps(ctx, staleTut.ID, claimA.ClaimToken, []store.TutorialStepUploadInput{
 		{StepIndex: 0, Title: "Stale step", Files: []store.TutorialStepFileInput{{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "package a\n"}}},
 	}); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("stale ReplaceTutorialSteps A: got %v, want ErrConflict", err)
+	}
+	if _, err := s.ReplaceTutorialSteps(ctx, staleTut.ID, "", []store.TutorialStepUploadInput{
+		{StepIndex: 0, Title: "Empty token step", Files: []store.TutorialStepFileInput{{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "package a\n"}}},
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("empty-token ReplaceTutorialSteps: got %v, want ErrConflict", err)
+	}
+	if _, err := s.ReplaceTutorialSteps(ctx, staleTut.ID, claimB.ClaimToken, []store.TutorialStepUploadInput{
+		{StepIndex: 0, Title: "Worker B step", Files: []store.TutorialStepFileInput{{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "package a\n"}}},
+	}); err != nil {
+		t.Fatalf("worker B ReplaceTutorialSteps: %v", err)
+	}
+	if _, err := s.SaveTutorialNotes(ctx, &store.SaveTutorialNotesInput{
+		TutorialID: staleTut.ID,
+		ClaimToken: claimA.ClaimToken,
+		OverviewMD: "Stale publish from A",
+		Steps:      []store.SaveTutorialNotesStepInput{{StepIndex: 0, Title: "Step 0"}},
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale SaveTutorialNotes A: got %v, want ErrConflict", err)
+	}
+	if _, err := s.SaveTutorialNotes(ctx, &store.SaveTutorialNotesInput{
+		TutorialID: staleTut.ID,
+		OverviewMD: "Empty-token publish",
+		Steps:      []store.SaveTutorialNotesStepInput{{StepIndex: 0, Title: "Step 0"}},
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("empty-token SaveTutorialNotes: got %v, want ErrConflict", err)
 	}
 	afterStale, err := s.GetTutorial(ctx, staleTut.ID)
 	if err != nil {
@@ -513,5 +551,13 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 	}
 	if afterStale.Tutorial.Status != store.TutorialStatusGenerating || afterStale.Tutorial.WorkerID != "worker-b" || afterStale.Tutorial.SourceConversationID != "" {
 		t.Fatalf("stale worker A mutated tutorial owned by B: %+v", afterStale.Tutorial)
+	}
+	if _, err := s.SaveTutorialNotes(ctx, &store.SaveTutorialNotesInput{
+		TutorialID: staleTut.ID,
+		ClaimToken: claimB.ClaimToken,
+		OverviewMD: "Winning publish from B",
+		Steps:      []store.SaveTutorialNotesStepInput{{StepIndex: 0, Title: "Step 0"}},
+	}); err != nil {
+		t.Fatalf("worker B SaveTutorialNotes: %v", err)
 	}
 }

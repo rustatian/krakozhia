@@ -341,6 +341,7 @@ type TutorialNoteInput struct {
 // SaveTutorialNotesInput attaches overview, scope, sources, step prose, and inline notes to promote a tutorial to ready.
 type SaveTutorialNotesInput struct {
 	TutorialID  string                       `json:"tutorial_id" jsonschema:"Tutorial ID (tut_...)"`
+	ClaimToken  string                       `json:"claim_token,omitempty" jsonschema:"Worker lease claim token required when publishing a claimed tutorial"`
 	Title       string                       `json:"title,omitempty" jsonschema:"Optional updated tutorial title"`
 	Subtitle    string                       `json:"subtitle,omitempty" jsonschema:"Optional concise subtitle"`
 	Language    string                       `json:"language,omitempty" jsonschema:"Primary programming language(s)"`
@@ -598,7 +599,8 @@ func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID, claimToken
 	if curStatus == TutorialStatusCancelled {
 		return nil, fmt.Errorf("%w: cannot upload steps to a cancelled tutorial", ErrConflict)
 	}
-	if tok := strings.TrimSpace(claimToken); tok != "" && curClaimToken != tok {
+	tok := strings.TrimSpace(claimToken)
+	if (tok != "" && curClaimToken != tok) || (tok == "" && curStatus == TutorialStatusGenerating && curClaimToken != "") {
 		return nil, fmt.Errorf("%w: tutorial %s claim token mismatch", ErrConflict, id)
 	}
 
@@ -682,10 +684,13 @@ func tutorialStepsMatchExisting(existingSteps []TutorialStep, existingFiles []Tu
 		if ex.StepIndex != st.StepIndex || ex.CommitSHA != st.CommitSHA {
 			return false
 		}
-		exFiles := filesByStep[st.StepIndex]
+		exFiles := slices.Clone(filesByStep[st.StepIndex])
 		if len(exFiles) != len(st.Files) {
 			return false
 		}
+		slices.SortFunc(exFiles, func(a, b TutorialFile) int {
+			return strings.Compare(a.Path, b.Path)
+		})
 		inFiles := slices.Clone(st.Files)
 		slices.SortFunc(inFiles, func(a, b TutorialStepFileInput) int {
 			return strings.Compare(a.Path, b.Path)
@@ -890,8 +895,8 @@ func (s *Store) SaveTutorialNotes(ctx context.Context, in *SaveTutorialNotesInpu
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var curStatus string
-	err = tx.QueryRow(ctx, `SELECT status FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus)
+	var curStatus, curClaimToken string
+	err = tx.QueryRow(ctx, `SELECT status, claim_token FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus, &curClaimToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SaveTutorialNotesResult{}, ErrNotFound
 	}
@@ -900,6 +905,10 @@ func (s *Store) SaveTutorialNotes(ctx context.Context, in *SaveTutorialNotesInpu
 	}
 	if curStatus == TutorialStatusCancelled {
 		return SaveTutorialNotesResult{}, fmt.Errorf("%w: cannot publish notes for a cancelled tutorial", ErrConflict)
+	}
+	tok := strings.TrimSpace(in.ClaimToken)
+	if (tok != "" && curClaimToken != tok) || (tok == "" && curStatus == TutorialStatusGenerating && curClaimToken != "") {
+		return SaveTutorialNotesResult{}, fmt.Errorf("%w: tutorial %s claim token mismatch", ErrConflict, id)
 	}
 
 	steps, files, err := loadTutorialStepsAndFilesQuerier(ctx, tx, id)
@@ -1089,7 +1098,7 @@ func (s *Store) HeartbeatTutorial(ctx context.Context, tutorialID, workerID, cla
 		WHERE id = $1
 		  AND status = $5
 		  AND worker_id = $2
-		  AND ($6 = '' OR claim_token = $6)`,
+		  AND (claim_token = '' OR claim_token = $6)`,
 		id, wID, cleanMsg, cleanConv, TutorialStatusGenerating, tok)
 	if err != nil {
 		return err
@@ -1171,6 +1180,9 @@ func (s *Store) UpdateTutorialStatus(ctx context.Context, in *UpdateTutorialStat
 		if cleanStatus == TutorialStatusFailed && curStatus != TutorialStatusGenerating {
 			return Tutorial{}, fmt.Errorf("%w: tutorial %s in status %q cannot transition to failed", ErrConflict, id, curStatus)
 		}
+	} else if curStatus == TutorialStatusGenerating && curClaimToken != "" &&
+		cleanStatus != TutorialStatusCancelled && cleanStatus != TutorialStatusRequested {
+		return Tutorial{}, fmt.Errorf("%w: tutorial %s requires matching claim token while generating", ErrConflict, id)
 	}
 
 	row := tx.QueryRow(ctx, `

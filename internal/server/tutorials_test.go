@@ -251,9 +251,15 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 	if err != nil || claimResp.StatusCode != http.StatusOK {
 		t.Fatalf("claim failed: status=%v err=%v", claimResp, err)
 	}
+	var claimed server.ClaimTutorialResponse
+	err = json.UnmarshalRead(claimResp.Body, &claimed)
 	_ = claimResp.Body.Close()
+	if err != nil || !claimed.Claimed || claimed.Tutorial.ClaimToken == "" {
+		t.Fatalf("unexpected claim response: err=%v out=%+v", err, claimed)
+	}
 
 	stepsPayload, _ := json.Marshal(server.PushTutorialStepsRequest{
+		ClaimToken: claimed.Tutorial.ClaimToken,
 		Steps: []store.TutorialStepUploadInput{
 			{
 				StepIndex: 0,
@@ -279,6 +285,7 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 		Name: "save_tutorial_notes",
 		Arguments: store.SaveTutorialNotesInput{
 			TutorialID: created.ID,
+			ClaimToken: claimed.Tutorial.ClaimToken,
 			OverviewMD: "Standalone demo",
 			Steps: []store.SaveTutorialNotesStepInput{
 				{

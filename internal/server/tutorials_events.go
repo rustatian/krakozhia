@@ -508,8 +508,8 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 	staleSec := defaultClaimStaleSeconds
 	if raw := strings.TrimSpace(r.URL.Query().Get("stale_after_seconds")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed < 1 {
-			writeError(w, badRequestError{msg: "stale_after_seconds must be a positive integer"})
+		if err != nil || parsed < 1 || parsed > maxClaimStaleSeconds {
+			writeError(w, badRequestError{msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)})
 			return
 		}
 		staleSec = parsed

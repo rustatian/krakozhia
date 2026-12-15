@@ -369,9 +369,10 @@ func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 		&store.Tutorial{ID: "tut_2", Project: "mini", Title: "Standalone"},
 		"/tmp/ref",
 		"",
+		"clm_standalone",
 	)
 	wantRequestPath := filepath.Join("/tmp/ref", "tutorial_request.json")
-	if !strings.Contains(standalonePrompt, wantRequestPath) || strings.Contains(standalonePrompt, filepath.Join("review", "manifest.md")) {
+	if !strings.Contains(standalonePrompt, wantRequestPath) || strings.Contains(standalonePrompt, filepath.Join("review", "manifest.md")) || !strings.Contains(standalonePrompt, `claim_token="clm_standalone"`) {
 		t.Fatalf("standalone prompt unexpected: %s", standalonePrompt)
 	}
 

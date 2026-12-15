@@ -346,9 +346,14 @@ export function ReviewWorkspace({
     source.addEventListener("revision.ready", handleRevisionReady);
     source.addEventListener("review.deleted", handleDeleted);
     source.onopen = () => {
-      if (reconnect.onOpen() && !syncingRef.current) {
-        void silentRefresh();
+      if (!reconnect.onOpen() || syncingRef.current) {
+        return;
       }
+      if (!detailRef.current) {
+        void loadDetail(0);
+        return;
+      }
+      void silentRefresh();
     };
     source.onerror = () => {
       reconnect.onError();
@@ -359,7 +364,7 @@ export function ReviewWorkspace({
     return () => {
       source.close();
     };
-  }, [reviewID, silentRefresh]);
+  }, [reviewID, loadDetail, silentRefresh]);
 
   const headRevisionNumber = detail?.revision.revision ?? 0;
 

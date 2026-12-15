@@ -242,6 +242,8 @@ func (s *Server) handlePushTutorialSteps(w http.ResponseWriter, r *http.Request)
 	})
 }
 
+const maxClaimStaleSeconds = 24 * 60 * 60
+
 func (s *Server) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	var req ClaimTutorialRequest
@@ -250,8 +252,8 @@ func (s *Server) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	staleSec := cmp.Or(req.StaleAfterSeconds, defaultClaimStaleSeconds)
-	if staleSec < 1 {
-		writeError(w, badRequestError{msg: "stale_after_seconds must be positive"})
+	if staleSec < 1 || staleSec > maxClaimStaleSeconds {
+		writeError(w, badRequestError{msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)})
 		return
 	}
 	tut, claimed, err := s.store.ClaimTutorial(r.Context(), tutorialID, req.WorkerID, time.Duration(staleSec)*time.Second)

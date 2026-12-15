@@ -1040,7 +1040,12 @@ func (s *Syncer) fetchRepoData(
 			res.closedPRsComplete = true
 			break
 		}
-		if pi.EndCursor == "" || page == maxSyncPages-1 {
+		if pi.EndCursor == "" {
+			res.errs = append(res.errs, fmt.Sprintf("%s closed prs: missing pagination cursor", fullName))
+			break
+		}
+		if page == maxSyncPages-1 {
+			res.errs = append(res.errs, fmt.Sprintf("%s closed prs: exceeded %d pages", fullName, maxSyncPages))
 			break
 		}
 		closedPRCursor = pi.EndCursor
@@ -1117,7 +1122,12 @@ func (s *Syncer) fetchRepoData(
 			res.closedIssuesComplete = true
 			break
 		}
-		if pi.EndCursor == "" || page == maxSyncPages-1 {
+		if pi.EndCursor == "" {
+			res.errs = append(res.errs, fmt.Sprintf("%s closed issues: missing pagination cursor", fullName))
+			break
+		}
+		if page == maxSyncPages-1 {
+			res.errs = append(res.errs, fmt.Sprintf("%s closed issues: exceeded %d pages", fullName, maxSyncPages))
 			break
 		}
 		closedIssueCursor = pi.EndCursor

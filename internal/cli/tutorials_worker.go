@@ -472,7 +472,7 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 		}
 	})
 
-	prompt := buildTutorialGenerationPrompt(&detail.Tutorial, ws.refDir, ws.repoMapDir)
+	prompt := buildTutorialGenerationPrompt(&detail.Tutorial, ws.refDir, ws.repoMapDir, claimToken)
 	runCtx, runCancel := context.WithTimeout(jobCtx, w.cfg.JobTimeout)
 	result, runErr := runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, ws.repoDir, ws.refDir, ws.repoMapDir, "", claimToken)
 	runCancel()
@@ -1060,10 +1060,13 @@ func findTutorialCommentThread(threads []store.TutorialCommentThread, commentID 
 	return store.TutorialCommentThread{}, false
 }
 
-func buildTutorialGenerationPrompt(tut *store.Tutorial, refDir, repoMapDir string) string {
+func buildTutorialGenerationPrompt(tut *store.Tutorial, refDir, repoMapDir, claimToken string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Generate an interactive Learn the PR tutorial in the current working directory for tutorial %q.\n\n", tut.ID)
 	fmt.Fprintf(&b, "Metadata:\n- Tutorial ID: %s\n- Project: %s\n- Title: %s\n", tut.ID, tut.Project, tut.Title)
+	if claimToken != "" {
+		fmt.Fprintf(&b, "- Claim Token: %s\n", claimToken)
+	}
 	if tut.ReviewID != nil {
 		fmt.Fprintf(&b, "- Source Review ID: %s\n", *tut.ReviewID)
 	}
@@ -1087,7 +1090,11 @@ func buildTutorialGenerationPrompt(tut *store.Tutorial, refDir, repoMapDir strin
 	b.WriteString("2. Build a standalone 20-30% scope implementation inside the current directory (do not copy reference files here; do not re-implement the full PR).\n")
 	b.WriteString("3. Initialize a git repository with `git init` and author 5 to 8 clean, compiling, tested commits. Run build and test commands at every step and save exact commands with short output excerpts.\n")
 	fmt.Fprintf(&b, "4. Run `krakozhia tutorial push --tutorial %s --repo .` inside this directory to upload the git commit steps.\n", tut.ID)
-	fmt.Fprintf(&b, "5. Call MCP `save_tutorial_notes` with `tutorial_id=%q`, `overview_md`, explicit `scope` (`included` and `omitted` citing PR file paths, lines, and snippets), verified https `sources`, per-step `visuals` (`diagram`, `comparison`, `explorer`), line-anchored `sections`, verified `checks`, and `notes` to publish and mark the tutorial ready.\n", tut.ID)
+	if claimToken != "" {
+		fmt.Fprintf(&b, "5. Call MCP `save_tutorial_notes` with `tutorial_id=%q`, `claim_token=%q`, `overview_md`, explicit `scope` (`included` and `omitted` citing PR file paths, lines, and snippets), verified https `sources`, per-step `visuals` (`diagram`, `comparison`, `explorer`), line-anchored `sections`, verified `checks`, and `notes` to publish and mark the tutorial ready.\n", tut.ID, claimToken)
+	} else {
+		fmt.Fprintf(&b, "5. Call MCP `save_tutorial_notes` with `tutorial_id=%q`, `overview_md`, explicit `scope` (`included` and `omitted` citing PR file paths, lines, and snippets), verified https `sources`, per-step `visuals` (`diagram`, `comparison`, `explorer`), line-anchored `sections`, verified `checks`, and `notes` to publish and mark the tutorial ready.\n", tut.ID)
+	}
 	b.WriteString("6. Write all English prose in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.\n")
 	return b.String()
 }
