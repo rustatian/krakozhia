@@ -373,7 +373,7 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 
 	// Seed target project "rapira".
 	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project: "rapira", Name: "roadmap", DocType: "roadmap", Title: "Rapira Roadmap",
+		Project: "rapira", Name: "roadmap", DocType: "roadmap", Title: "Rapira Roadmap", SourceAgent: "githubsync",
 		Content: "# Rapira Roadmap\n\nExisting roadmap.", Chunks: makeChunks("Rapira Roadmap", "# Rapira Roadmap\n\nExisting roadmap."),
 	}); err != nil {
 		t.Fatalf("seed rapira/roadmap: %v", err)
@@ -411,7 +411,7 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 		t.Fatalf("seed core/design rev2: %v", err)
 	}
 	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project: "core", Name: "roadmap", DocType: "roadmap", Title: "Core Roadmap",
+		Project: "core", Name: "roadmap", DocType: "roadmap", Title: "Core Roadmap", SourceAgent: "githubsync",
 		Content: "# Core Roadmap\n\nOld roadmap.", Chunks: makeChunks("Core Roadmap", "# Core Roadmap\n\nOld roadmap."),
 	}); err != nil {
 		t.Fatalf("seed core/roadmap: %v", err)
@@ -622,4 +622,142 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMergeProjectPreservesHistoryAuthorshipAndUserRoadmaps(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	t.Run("preserves_unique_revision_history_and_authorship_while_deduplicating_true_duplicate", func(t *testing.T) {
+		bodyA := "# Spec\n\nRevision A details."
+		bodyB := "# Spec\n\nRevision B details."
+
+		// Source doc has revisions A -> B; target has only B.
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "src-hist", Name: "design", DocType: "spec", Title: "Design", SourceAgent: "claude", Content: bodyA,
+		}); err != nil {
+			t.Fatalf("seed src design rev1: %v", err)
+		}
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "src-hist", Name: "design", DocType: "spec", Title: "Design", SourceAgent: "claude", Content: bodyB,
+		}); err != nil {
+			t.Fatalf("seed src design rev2: %v", err)
+		}
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "dst-hist", Name: "design", DocType: "spec", Title: "Design", SourceAgent: "claude", Content: bodyB,
+		}); err != nil {
+			t.Fatalf("seed dst design rev1: %v", err)
+		}
+
+		// Same content B, different authorship (claude vs codex) must rename instead of dropping.
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "src-hist", Name: "authored", DocType: "spec", Title: "Authored", SourceAgent: "claude", Content: bodyB,
+		}); err != nil {
+			t.Fatalf("seed src authored: %v", err)
+		}
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "dst-hist", Name: "authored", DocType: "spec", Title: "Authored", SourceAgent: "codex", Content: bodyB,
+		}); err != nil {
+			t.Fatalf("seed dst authored: %v", err)
+		}
+
+		// True duplicate control: identical single-revision history, type, title, and author.
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "src-hist", Name: "exact-dup", DocType: "spec", Title: "Exact Dup", SourceAgent: "claude", Content: bodyA,
+		}); err != nil {
+			t.Fatalf("seed src exact-dup: %v", err)
+		}
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "dst-hist", Name: "exact-dup", DocType: "spec", Title: "Exact Dup", SourceAgent: "claude", Content: bodyA,
+		}); err != nil {
+			t.Fatalf("seed dst exact-dup: %v", err)
+		}
+
+		res, err := s.MergeProject(ctx, "src-hist", "dst-hist")
+		if err != nil {
+			t.Fatalf("MergeProject: %v", err)
+		}
+		if res.DocumentsDeduplicated != 1 || res.DocumentsMoved != 2 || len(res.DocumentsRenamed) != 2 {
+			t.Fatalf("merge counts = dedup:%d moved:%d renamed:%+v, want dedup:1 moved:2 renamed:2",
+				res.DocumentsDeduplicated, res.DocumentsMoved, res.DocumentsRenamed)
+		}
+
+		// Both original revisions A and B of src-hist/design remain readable under the renamed ID.
+		rev1, err := s.GetDocument(ctx, "dst-hist/design-src-hist", 1)
+		if err != nil || rev1.ContentMD != bodyA {
+			t.Fatalf("renamed design rev1 = (%q, %v), want bodyA", rev1.ContentMD, err)
+		}
+		rev2, err := s.GetDocument(ctx, "dst-hist/design-src-hist", 2)
+		if err != nil || rev2.ContentMD != bodyB {
+			t.Fatalf("renamed design rev2 = (%q, %v), want bodyB", rev2.ContentMD, err)
+		}
+		dstDesign, err := s.GetDocument(ctx, "dst-hist/design", 1)
+		if err != nil || dstDesign.ContentMD != bodyB {
+			t.Fatalf("target design rev1 = (%q, %v), want bodyB", dstDesign.ContentMD, err)
+		}
+
+		// Authorship-differing document is renamed and retains its author.
+		renamedAuth, err := s.GetDocument(ctx, "dst-hist/authored-src-hist", 1)
+		if err != nil || renamedAuth.SourceAgent != "claude" {
+			t.Fatalf("renamed authored = (%+v, %v), want source_agent=claude", renamedAuth, err)
+		}
+		dstAuth, err := s.GetDocument(ctx, "dst-hist/authored", 1)
+		if err != nil || dstAuth.SourceAgent != "codex" {
+			t.Fatalf("target authored = (%+v, %v), want source_agent=codex", dstAuth, err)
+		}
+	})
+
+	t.Run("renames_user_plan_named_roadmap_instead_of_dropping", func(t *testing.T) {
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "src-plan", Name: "roadmap", DocType: "plan", Title: "Source Plan Roadmap",
+			SourceAgent: "claude", Content: "# Q1 Plan\n\nSource user plan.",
+		}); err != nil {
+			t.Fatalf("seed src plan roadmap: %v", err)
+		}
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "dst-plan", Name: "roadmap", DocType: "plan", Title: "Target Plan Roadmap",
+			SourceAgent: "claude", Content: "# Q2 Plan\n\nTarget user plan.",
+		}); err != nil {
+			t.Fatalf("seed dst plan roadmap: %v", err)
+		}
+
+		res, err := s.MergeProject(ctx, "src-plan", "dst-plan")
+		if err != nil {
+			t.Fatalf("MergeProject user roadmaps: %v", err)
+		}
+		if res.RoadmapsDropped != 0 || res.DocumentsMoved != 1 || len(res.DocumentsRenamed) != 1 {
+			t.Fatalf("user roadmap merge = %+v, want RoadmapsDropped=0 DocumentsMoved=1 Renamed=1", res)
+		}
+		srcSaved, err := s.GetDocument(ctx, "dst-plan/roadmap-src-plan", 1)
+		if err != nil || srcSaved.ContentMD != "# Q1 Plan\n\nSource user plan." {
+			t.Fatalf("renamed user roadmap = (%q, %v)", srcSaved.ContentMD, err)
+		}
+		dstSaved, err := s.GetDocument(ctx, "dst-plan/roadmap", 1)
+		if err != nil || dstSaved.ContentMD != "# Q2 Plan\n\nTarget user plan." {
+			t.Fatalf("target user roadmap = (%q, %v)", dstSaved.ContentMD, err)
+		}
+	})
+
+	t.Run("drops_colliding_generated_githubsync_roadmaps_control", func(t *testing.T) {
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "src-gen", Name: "roadmap", DocType: "roadmap", Title: "Generated Source Roadmap",
+			SourceAgent: "githubsync", Content: "# Generated\n\nOld roadmap.",
+		}); err != nil {
+			t.Fatalf("seed src generated roadmap: %v", err)
+		}
+		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+			Project: "dst-gen", Name: "roadmap", DocType: "roadmap", Title: "Generated Target Roadmap",
+			SourceAgent: "githubsync", Content: "# Generated\n\nTarget roadmap.",
+		}); err != nil {
+			t.Fatalf("seed dst generated roadmap: %v", err)
+		}
+
+		res, err := s.MergeProject(ctx, "src-gen", "dst-gen")
+		if err != nil {
+			t.Fatalf("MergeProject generated roadmaps: %v", err)
+		}
+		if res.RoadmapsDropped != 1 || res.DocumentsMoved != 0 {
+			t.Fatalf("generated roadmap merge = %+v, want RoadmapsDropped=1 DocumentsMoved=0", res)
+		}
+	})
 }
