@@ -578,3 +578,16 @@ export function shouldReplaceDiffModels(
     prev.afterContent !== next.afterContent
   );
 }
+
+/** Builds a collision-free draft key scoped to review/tutorial, revision, file, side, and anchor. */
+export function walkthroughDraftKey(
+  scopeKey: string,
+  revision: number,
+  filePath: string,
+  item: Pick<WalkthroughItem, "id" | "changeKind" | "originalRange" | "finalRange">,
+): string {
+  const useBefore = item.changeKind === "deleted" && !item.originalRange.anchorOnly;
+  const side = useBefore ? "before" : "after";
+  const range = useBefore ? item.originalRange : item.finalRange;
+  return `${scopeKey}:${revision}:${filePath}:${side}:${range.start}-${range.end}:${item.id}`;
+}

@@ -1948,6 +1948,7 @@ export function ReviewWorkspace({
                   style={railWidth !== null ? { flexBasis: `${railWidth}px` } : undefined}
                 >
                   <WalkthroughRail
+                    scopeKey={reviewID}
                     filePath={activeFile.path}
                     revision={rev.revision}
                     codeMode={effectiveCodeMode}

@@ -18,6 +18,7 @@ import {
 import {
   getActiveRangeForMode,
   getCardThreadsStatusAction,
+  walkthroughDraftKey,
   type CardThreadsStatusAction,
   type CodeCanvasMode,
   type WalkthroughItem,
@@ -38,6 +39,7 @@ export interface DraftSelection {
 }
 
 interface WalkthroughRailProps {
+  scopeKey?: string;
   filePath: string;
   revision: number;
   revisionLabelPrefix?: string;
@@ -148,6 +150,7 @@ function SingleWhyEntry({
 }
 
 export function WalkthroughRail({
+  scopeKey = "",
   filePath,
   revision,
   revisionLabelPrefix,
@@ -213,21 +216,22 @@ export function WalkthroughRail({
   }
 
   async function submitCardQuestion(item: WalkthroughItem) {
-    const raw = (inlineDrafts[item.id] ?? "").trim();
+    const draftKey = walkthroughDraftKey(scopeKey, revision, filePath, item);
+    const raw = (inlineDrafts[draftKey] ?? "").trim();
     if (!raw || inlineBusyId) {
       return;
     }
     const useBefore = item.changeKind === "deleted" && !item.originalRange.anchorOnly;
     const side: "after" | "before" = useBefore ? "before" : "after";
     const range = side === "before" ? item.originalRange : item.finalRange;
-    setInlineBusyId(item.id);
+    setInlineBusyId(draftKey);
     setInlineError(null);
     try {
       await onSubmitAnchoredQuestion(side, range.start, range.end, raw);
-      setInlineDrafts((prev) => ({ ...prev, [item.id]: "" }));
+      setInlineDrafts((prev) => ({ ...prev, [draftKey]: "" }));
     } catch (err) {
       setInlineError({
-        itemId: item.id,
+        itemId: draftKey,
         message: err instanceof Error ? err.message : "Failed to save question",
       });
     } finally {
@@ -456,6 +460,7 @@ export function WalkthroughRail({
 
                 {!compareMode
                   ? (() => {
+                      const draftKey = walkthroughDraftKey(scopeKey, revision, filePath, item);
                       const cardStatusAction = getCardThreadsStatusAction(item.threads);
                       return (
                         <section className="wt-section">
@@ -475,7 +480,7 @@ export function WalkthroughRail({
                                   }
                                   disabled={statusBusyItemId !== null}
                                   onClick={() =>
-                                    void handleCardThreadsStatus(item.id, cardStatusAction)
+                                    void handleCardThreadsStatus(draftKey, cardStatusAction)
                                   }
                                 >
                                   {cardStatusAction.nextStatus === "resolved" ? (
@@ -510,7 +515,7 @@ export function WalkthroughRail({
                             </div>
                           ) : null}
 
-                          {inlineError?.itemId === item.id ? (
+                          {inlineError?.itemId === draftKey ? (
                             <div className="inline-error">{inlineError.message}</div>
                           ) : null}
 
@@ -525,23 +530,23 @@ export function WalkthroughRail({
                               type="text"
                               className="wt-qa-input"
                               placeholder={`Ask a question about #${item.index}...`}
-                              value={inlineDrafts[item.id] ?? ""}
+                              value={inlineDrafts[draftKey] ?? ""}
                               onChange={(e) =>
                                 setInlineDrafts((prev) => ({
                                   ...prev,
-                                  [item.id]: e.target.value,
+                                  [draftKey]: e.target.value,
                                 }))
                               }
-                              disabled={inlineBusyId === item.id}
+                              disabled={inlineBusyId === draftKey}
                             />
                             <button
                               type="submit"
                               className="btn-primary btn-sm"
                               disabled={
-                                inlineBusyId === item.id || !(inlineDrafts[item.id] ?? "").trim()
+                                inlineBusyId === draftKey || !(inlineDrafts[draftKey] ?? "").trim()
                               }
                             >
-                              {inlineBusyId === item.id ? (
+                              {inlineBusyId === draftKey ? (
                                 <span>...</span>
                               ) : (
                                 <>

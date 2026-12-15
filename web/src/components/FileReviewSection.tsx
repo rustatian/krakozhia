@@ -447,6 +447,7 @@ export function FileReviewSection({
                     style={railWidth !== null ? { flexBasis: `${railWidth}px` } : undefined}
                   >
                     <WalkthroughRail
+                      scopeKey={sectionId}
                       filePath={path}
                       revision={revision}
                       revisionLabelPrefix={revisionLabelPrefix}

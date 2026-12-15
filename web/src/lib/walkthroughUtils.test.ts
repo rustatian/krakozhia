@@ -10,6 +10,7 @@ import {
   parseSavedWalkthroughRailWidth,
   resolveEffectiveCodeMode,
   shouldReplaceDiffModels,
+  walkthroughDraftKey,
 } from "./walkthroughUtils";
 
 function makeWhy(overrides: Partial<ReviewWhyNote>): ReviewWhyNote {
@@ -366,5 +367,30 @@ describe("shouldReplaceDiffModels", () => {
     },
   ])("$name", ({ prev, next, want }) => {
     expect(shouldReplaceDiffModels(prev, next)).toBe(want);
+  });
+});
+
+describe("walkthroughDraftKey", () => {
+  const modHunk = {
+    id: "hunk-1",
+    changeKind: "modified" as const,
+    originalRange: { start: 1, end: 2, anchorOnly: false },
+    finalRange: { start: 1, end: 3, anchorOnly: false },
+  };
+  const delHunk = {
+    id: "hunk-1",
+    changeKind: "deleted" as const,
+    originalRange: { start: 4, end: 5, anchorOnly: false },
+    finalRange: { start: 3, end: 3, anchorOnly: true },
+  };
+
+  it("distinguishes identical hunk IDs across files, revisions, scopes, and sides", () => {
+    const kFileA = walkthroughDraftKey("rev_1", 1, "a.go", modHunk);
+    const kFileB = walkthroughDraftKey("rev_1", 1, "b.go", modHunk);
+    const kRev2 = walkthroughDraftKey("rev_1", 2, "a.go", modHunk);
+    const kOtherReview = walkthroughDraftKey("rev_2", 1, "a.go", modHunk);
+    const kDeleted = walkthroughDraftKey("rev_1", 1, "a.go", delHunk);
+    expect(new Set([kFileA, kFileB, kRev2, kOtherReview, kDeleted]).size).toBe(5);
+    expect(kFileA).toBe(walkthroughDraftKey("rev_1", 1, "a.go", { ...modHunk }));
   });
 });
