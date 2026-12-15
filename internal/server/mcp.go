@@ -19,7 +19,7 @@ type mcpFindRelatedInput struct {
 
 type mcpSearchInput struct {
 	Query      string `json:"query" jsonschema:"Search query text"`
-	Kind       string `json:"kind,omitempty" jsonschema:"Filter by record kind: doc, note, github, learning, or resource"`
+	Kind       string `json:"kind,omitempty" jsonschema:"Filter by record kind: doc, note, github, resource, or learning (omitting kind searches docs, notes, GitHub items, and resources; pass kind=learning to search active learnings)"`
 	Project    string `json:"project,omitempty" jsonschema:"Filter to one project or GitHub owner name"`
 	Type       string `json:"type,omitempty" jsonschema:"Filter by document, note, learning category, GitHub item type (issue, pr, discussion), or resource"`
 	Tag        string `json:"tag,omitempty" jsonschema:"Filter by derived tag, learning language, resource language or topic, or GitHub label"`
@@ -178,7 +178,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search_knowledge",
-		Description: "Hybrid vector and full-text search across project documents, distilled chats, roadmaps, memory notes, synced GitHub items, curated reading resources, and active learnings.",
+		Description: "Hybrid vector and full-text search across project documents, distilled chats, roadmaps, memory notes, synced GitHub items, and curated reading resources by default. Pass kind=\"learning\" (or call get_learnings) to search active learnings.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSearchInput) (*mcp.CallToolResult, SearchResponse, error) {
 		rerank := true
 		if in.Rerank != nil {
