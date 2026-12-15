@@ -424,3 +424,73 @@ func TestBranchClientUpToDateAndErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestBranchClientWorkingTreeOriginBypassesUpToDateShortcut(t *testing.T) {
+	t.Parallel()
+
+	const (
+		baseSHA = "1111111111111111111111111111111111111111"
+		headSHA = "2222222222222222222222222222222222222222"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.EscapedPath() {
+		case "/repos/rustatian/krakozhia/commits/feat%2Fwt":
+			_ = json.MarshalWrite(w, map[string]any{"sha": headSHA})
+		case "/repos/rustatian/krakozhia/compare/main..." + headSHA:
+			_ = json.MarshalWrite(w, map[string]any{
+				"merge_base_commit": map[string]any{"sha": baseSHA},
+				"total_commits":     1,
+				"commits":           []map[string]any{{"sha": headSHA, "commit": map[string]any{"message": "feat: published"}}},
+				"files": []map[string]any{
+					{
+						"filename":  "a.go",
+						"status":    "added",
+						"sha":       "aaaa000000000000000000000000000000000001",
+						"additions": 1,
+						"deletions": 0,
+						"patch":     "@@ -0,0 +1 @@\n+func Published() {}",
+					},
+				},
+			})
+		case "/repos/rustatian/krakozhia/contents/a.go":
+			_ = json.MarshalWrite(w, map[string]any{
+				"type":     "file",
+				"sha":      "aaaa000000000000000000000000000000000001",
+				"size":     19,
+				"encoding": "base64",
+				"content":  base64.StdEncoding.EncodeToString([]byte("func Published() {}\n")),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := githubsync.NewBranchClient(githubsync.BranchClientConfig{
+		APIBaseURL: srv.URL,
+		HTTPClient: srv.Client(),
+	})
+
+	snap, err := client.FetchBranchSnapshot(t.Context(), &githubsync.BranchSnapshotRequest{
+		RepoFullName:       "rustatian/krakozhia",
+		Branch:             "feat/wt",
+		BaseRef:            "main",
+		BaseSHA:            baseSHA,
+		PrevHeadSHA:        headSHA,
+		PrevSnapshotOrigin: store.SnapshotOriginWorkingTree,
+		PrevFiles: []store.ReviewFile{
+			{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "func Dirty() {}\n", AfterSHA: "aaaa000000000000000000000000000000000001"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("FetchBranchSnapshot: %v", err)
+	}
+	if snap.UpToDate {
+		t.Fatalf("expected working-tree origin to bypass UpToDate shortcut")
+	}
+	if len(snap.Files) != 1 || snap.Files[0].AfterContent != "func Published() {}\n" {
+		t.Fatalf("expected published commit bytes, got %+v", snap.Files)
+	}
+}

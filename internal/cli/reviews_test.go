@@ -131,8 +131,8 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 	if gotEncoding != "gzip" {
 		t.Fatalf("Content-Encoding = %q, want gzip", gotEncoding)
 	}
-	if gotReq.Project != "sample-repo" || gotReq.Branch != "feat/review" || gotReq.BaseRef != "main" {
-		t.Fatalf("unexpected metadata: project=%q branch=%q base=%q", gotReq.Project, gotReq.Branch, gotReq.BaseRef)
+	if gotReq.Project != "sample-repo" || gotReq.Branch != "feat/review" || gotReq.BaseRef != "main" || gotReq.SnapshotOrigin != store.SnapshotOriginCommit {
+		t.Fatalf("unexpected metadata: project=%q branch=%q base=%q origin=%q", gotReq.Project, gotReq.Branch, gotReq.BaseRef, gotReq.SnapshotOrigin)
 	}
 
 	byPath := map[string]store.ReviewFileInput{}
@@ -291,6 +291,9 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	err = cli.Run([]string{"review", "push", "--working-tree", "--review", "rev_existing", "--json"}, bytes.NewReader(nil), &out, &errBuf)
 	if err != nil {
 		t.Fatalf("review push --working-tree --review: %v", err)
+	}
+	if gotRev2Req.SnapshotOrigin != store.SnapshotOriginWorkingTree {
+		t.Fatalf("working-tree SnapshotOrigin = %q, want %q", gotRev2Req.SnapshotOrigin, store.SnapshotOriginWorkingTree)
 	}
 	wantUntrackedSHA := runGitTest(t, repo, "hash-object", "--", "untracked.go")
 	wantCargoSHA := runGitTest(t, repo, "hash-object", "--", "Cargo.lock")

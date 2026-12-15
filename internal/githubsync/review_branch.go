@@ -35,12 +35,13 @@ type BranchClientConfig struct {
 
 // BranchSnapshotRequest specifies the GitHub repository, branch, and previous revision context to sync.
 type BranchSnapshotRequest struct {
-	RepoFullName string
-	Branch       string
-	BaseRef      string
-	BaseSHA      string
-	PrevHeadSHA  string
-	PrevFiles    []store.ReviewFile
+	RepoFullName       string
+	Branch             string
+	BaseRef            string
+	BaseSHA            string
+	PrevHeadSHA        string
+	PrevSnapshotOrigin string
+	PrevFiles          []store.ReviewFile
 }
 
 // BranchSnapshot holds a remote branch diff prepared for Store.SyncReviewRevision.
@@ -178,9 +179,10 @@ func (c *BranchClient) FetchBranchSnapshot(ctx context.Context, req *BranchSnaps
 
 	prevBaseSHA := strings.TrimSpace(req.BaseSHA)
 	prevHeadSHA := strings.TrimSpace(req.PrevHeadSHA)
+	prevOrigin := strings.TrimSpace(req.PrevSnapshotOrigin)
 	mergeBaseSHA := cmp.Or(strings.TrimSpace(compare.MergeBaseCommit.SHA), strings.TrimSpace(compare.BaseCommit.SHA), prevBaseSHA)
 
-	if headSHA == prevHeadSHA && (mergeBaseSHA == "" || mergeBaseSHA == prevBaseSHA) {
+	if prevOrigin != store.SnapshotOriginWorkingTree && headSHA == prevHeadSHA && (mergeBaseSHA == "" || mergeBaseSHA == prevBaseSHA) {
 		return &BranchSnapshot{
 			RepoFullName: repoFullName,
 			BaseSHA:      mergeBaseSHA,
@@ -196,7 +198,7 @@ func (c *BranchClient) FetchBranchSnapshot(ctx context.Context, req *BranchSnaps
 		}
 	}
 
-	files, err := c.buildReviewFiles(ctx, owner, repo, mergeBaseSHA, headSHA, prevBaseSHA, token, compare.Files, req.PrevFiles)
+	files, err := c.buildReviewFiles(ctx, owner, repo, mergeBaseSHA, headSHA, prevBaseSHA, prevOrigin, token, compare.Files, req.PrevFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +269,7 @@ type pendingFileFetch struct {
 
 func (c *BranchClient) buildReviewFiles(
 	ctx context.Context,
-	owner, repo, mergeBaseSHA, headSHA, prevBaseSHA, token string,
+	owner, repo, mergeBaseSHA, headSHA, prevBaseSHA, prevOrigin, token string,
 	ghFiles []ghCompareFile,
 	prevFiles []store.ReviewFile,
 ) ([]store.ReviewFileInput, error) {
@@ -279,7 +281,7 @@ func (c *BranchClient) buildReviewFiles(
 	results := make([]store.ReviewFileInput, 0, len(ghFiles))
 	changedPaths := make(map[string]struct{}, len(ghFiles))
 	var pending []pendingFileFetch
-	canReuseBase := mergeBaseSHA != "" && mergeBaseSHA == prevBaseSHA
+	canReuseBase := prevOrigin != store.SnapshotOriginWorkingTree && mergeBaseSHA != "" && mergeBaseSHA == prevBaseSHA
 
 	for _, gf := range ghFiles {
 		changeType, ok := mapGitHubFileStatus(gf.Status)

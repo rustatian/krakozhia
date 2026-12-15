@@ -33,18 +33,20 @@ type CreateReviewRequest struct {
 	Branch       string                  `json:"branch,omitempty"`
 	BaseRef      string                  `json:"base_ref,omitempty"`
 	BaseSHA      string                  `json:"base_sha,omitempty"`
-	HeadSHA      string                  `json:"head_sha,omitempty"`
-	SourceAgent  string                  `json:"source_agent,omitempty"`
-	Files        []store.ReviewFileInput `json:"files"`
+	HeadSHA        string                  `json:"head_sha,omitempty"`
+	SnapshotOrigin string                  `json:"snapshot_origin,omitempty"`
+	SourceAgent    string                  `json:"source_agent,omitempty"`
+	Files          []store.ReviewFileInput `json:"files"`
 }
 
 // AddReviewRevisionRequest uploads a new revision snapshot under an existing review.
 type AddReviewRevisionRequest struct {
-	RepoFullName string                  `json:"repo_full_name,omitempty"`
-	Title        string                  `json:"title,omitempty"`
-	HeadSHA      string                  `json:"head_sha,omitempty"`
-	SourceAgent  string                  `json:"source_agent,omitempty"`
-	Files        []store.ReviewFileInput `json:"files"`
+	RepoFullName   string                  `json:"repo_full_name,omitempty"`
+	Title          string                  `json:"title,omitempty"`
+	HeadSHA        string                  `json:"head_sha,omitempty"`
+	SnapshotOrigin string                  `json:"snapshot_origin,omitempty"`
+	SourceAgent    string                  `json:"source_agent,omitempty"`
+	Files          []store.ReviewFileInput `json:"files"`
 }
 
 // SyncReviewResponse reports the outcome of syncing a review with its remote GitHub branch.
@@ -265,10 +267,11 @@ func (s *Server) handleCreateReview(w http.ResponseWriter, r *http.Request) {
 		Title:        req.Title,
 		Branch:       req.Branch,
 		BaseRef:      req.BaseRef,
-		BaseSHA:      req.BaseSHA,
-		HeadSHA:      req.HeadSHA,
-		SourceAgent:  req.SourceAgent,
-		Files:        req.Files,
+		BaseSHA:        req.BaseSHA,
+		HeadSHA:        req.HeadSHA,
+		SnapshotOrigin: req.SnapshotOrigin,
+		SourceAgent:    req.SourceAgent,
+		Files:          req.Files,
 	})
 	if err != nil {
 		writeError(w, err)
@@ -294,10 +297,11 @@ func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request)
 	res, err := s.store.AddReviewRevision(r.Context(), &store.AddReviewRevisionInput{
 		ReviewID:     reviewID,
 		RepoFullName: req.RepoFullName,
-		Title:        req.Title,
-		HeadSHA:      req.HeadSHA,
-		SourceAgent:  req.SourceAgent,
-		Files:        req.Files,
+		Title:          req.Title,
+		HeadSHA:        req.HeadSHA,
+		SnapshotOrigin: req.SnapshotOrigin,
+		SourceAgent:    req.SourceAgent,
+		Files:          req.Files,
 	})
 	if err != nil {
 		writeError(w, err)
@@ -533,12 +537,13 @@ func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) 
 	}
 
 	snap, err := s.reviewBranchSyncer.FetchBranchSnapshot(ctx, &githubsync.BranchSnapshotRequest{
-		RepoFullName: repoFullName,
-		Branch:       state.Review.Branch,
-		BaseRef:      state.Review.BaseRef,
-		BaseSHA:      state.Review.BaseSHA,
-		PrevHeadSHA:  state.HeadSHA,
-		PrevFiles:    state.Files,
+		RepoFullName:       repoFullName,
+		Branch:             state.Review.Branch,
+		BaseRef:            state.Review.BaseRef,
+		BaseSHA:            state.Review.BaseSHA,
+		PrevHeadSHA:        state.HeadSHA,
+		PrevSnapshotOrigin: state.SnapshotOrigin,
+		PrevFiles:          state.Files,
 	})
 	if err != nil {
 		writeError(w, err)

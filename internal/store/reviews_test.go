@@ -1959,4 +1959,73 @@ func TestStoreSyncReviewRevision(t *testing.T) {
 	if _, err := s.ResolveReviewRepo(ctx, "ambigproj", ""); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("ResolveReviewRepo ambiguous err = %v, want ErrInvalidInput", err)
 	}
+
+	// Working-tree revision must bypass the SHA up-to-date shortcut when synced at the same HEAD SHA.
+	wtRev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project:        "krakozhia",
+		RepoFullName:   "rustatian/krakozhia",
+		Title:          "feat: working tree sync",
+		Branch:         "feat/wt-sync",
+		BaseRef:        "main",
+		BaseSHA:        "1111111111111111111111111111111111111111",
+		HeadSHA:        "2222222222222222222222222222222222222222",
+		SnapshotOrigin: store.SnapshotOriginWorkingTree,
+		SourceAgent:    "cli",
+		Files: []store.ReviewFileInput{
+			{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "func Dirty() {}\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview working tree: %v", err)
+	}
+	syncState, err := s.GetReviewSyncState(ctx, wtRev.ID)
+	if err != nil {
+		t.Fatalf("GetReviewSyncState: %v", err)
+	}
+	if syncState.SnapshotOrigin != store.SnapshotOriginWorkingTree {
+		t.Fatalf("syncState.SnapshotOrigin = %q, want %q", syncState.SnapshotOrigin, store.SnapshotOriginWorkingTree)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     wtRev.ID,
+		Revision:     1,
+		SummaryMD:    "Dirty summary.",
+		ReadingOrder: []string{"a.go"},
+		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "a.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Dirty code."}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes wt: %v", err)
+	}
+	if _, err := s.UpdateReviewStatus(ctx, wtRev.ID, store.ReviewStatusApproved, 1); err != nil {
+		t.Fatalf("approve wt rev 1: %v", err)
+	}
+	wtSynced, err := s.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
+		ReviewID:      wtRev.ID,
+		RepoFullName:  "rustatian/krakozhia",
+		BaseSHA:       "1111111111111111111111111111111111111111",
+		HeadSHA:       "2222222222222222222222222222222222222222",
+		StepSummaryMD: "Synced published commit.",
+		Files: []store.ReviewFileInput{
+			{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "func Published() {}\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncReviewRevision after working tree: %v", err)
+	}
+	if !wtSynced.Synced || wtSynced.UpToDate || wtSynced.Revision != 2 || wtSynced.Status != store.ReviewStatusOpen {
+		t.Fatalf("expected working-tree review to sync into rev 2 open, got %+v", wtSynced)
+	}
+	wtNoop, err := s.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
+		ReviewID:     wtRev.ID,
+		RepoFullName: "rustatian/krakozhia",
+		BaseSHA:      "1111111111111111111111111111111111111111",
+		HeadSHA:      "2222222222222222222222222222222222222222",
+		Files: []store.ReviewFileInput{
+			{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "func Published() {}\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncReviewRevision commit noop: %v", err)
+	}
+	if wtNoop.Synced || !wtNoop.UpToDate || wtNoop.Revision != 2 {
+		t.Fatalf("expected second sync after commit snapshot to be up to date, got %+v", wtNoop)
+	}
 }

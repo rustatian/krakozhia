@@ -34,9 +34,10 @@ type gitReviewSnapshot struct {
 	Title        string
 	Branch       string
 	BaseRef      string
-	BaseSHA      string
-	HeadSHA      string
-	Files        []store.ReviewFileInput
+	BaseSHA        string
+	HeadSHA        string
+	SnapshotOrigin string
+	Files          []store.ReviewFileInput
 }
 
 type gitDiffEntry struct {
@@ -182,15 +183,21 @@ func collectGitReviewSnapshot(ctx context.Context, opts *gitSnapshotOptions) (*g
 		return nil, err
 	}
 
+	snapshotOrigin := store.SnapshotOriginCommit
+	if opts.WorkingTree {
+		snapshotOrigin = store.SnapshotOriginWorkingTree
+	}
+
 	return &gitReviewSnapshot{
-		Project:      project,
-		RepoFullName: store.NormalizeRepoFullName(repoFullName),
-		Title:        title,
-		Branch:       branch,
-		BaseRef:      refs.BaseRef,
-		BaseSHA:      refs.BaseSHA,
-		HeadSHA:      refs.HeadSHA,
-		Files:        files,
+		Project:        project,
+		RepoFullName:   store.NormalizeRepoFullName(repoFullName),
+		Title:          title,
+		Branch:         branch,
+		BaseRef:        refs.BaseRef,
+		BaseSHA:        refs.BaseSHA,
+		HeadSHA:        refs.HeadSHA,
+		SnapshotOrigin: snapshotOrigin,
+		Files:          files,
 	}, nil
 }
 
