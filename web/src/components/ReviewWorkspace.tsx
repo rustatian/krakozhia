@@ -33,6 +33,8 @@ import {
   canApproveReviewRevision,
   canSyncReviewBranch,
   countCommentsByFile,
+  createReconnectRefreshTracker,
+  findNewerReadyRevision,
   getLatestOverviewRevision,
   orderReviewFiles,
   pairInterRevisionFiles,
@@ -253,6 +255,10 @@ export function ReviewWorkspace({
       detailRef.current = next;
       setDetail(next);
       setSelectedRevision(next.revision.revision);
+      const newerReady = findNewerReadyRevision(next.revisions, current.revision.revision);
+      if (newerReady !== null) {
+        setPendingNewRevision(newerReady);
+      }
       return next;
     } catch {
       return null;
@@ -284,6 +290,7 @@ export function ReviewWorkspace({
     const source = new EventSource(
       `/reviews/api/reviews/${encodeURIComponent(reviewID)}/events`,
     );
+    const reconnect = createReconnectRefreshTracker();
 
     const parseStreamEvent = (raw: string): ReviewStreamEvent | null => {
       try {
@@ -338,6 +345,16 @@ export function ReviewWorkspace({
     source.addEventListener("revision.created", handleRefresh);
     source.addEventListener("revision.ready", handleRevisionReady);
     source.addEventListener("review.deleted", handleDeleted);
+    source.onopen = () => {
+      if (reconnect.onOpen() && !syncingRef.current) {
+        void silentRefresh();
+      }
+    };
+    source.onerror = () => {
+      reconnect.onError();
+      setAgentStatus("offline");
+      setReplyingCommentID(0);
+    };
 
     return () => {
       source.close();

@@ -2134,3 +2134,41 @@ export function canSyncReviewBranch(
   const branch = review.branch.trim();
   return review.status !== "archived" && branch !== "" && branch !== "HEAD";
 }
+
+export interface ReconnectRefreshTracker {
+  onOpen: () => boolean;
+  onError: () => void;
+}
+
+/** Tracks EventSource lifecycle so reconnects trigger an authoritative state refresh while initial open stays quiet. */
+export function createReconnectRefreshTracker(): ReconnectRefreshTracker {
+  let opened = false;
+  let errored = false;
+  return {
+    onOpen() {
+      const shouldRefresh = opened || errored;
+      opened = true;
+      errored = false;
+      return shouldRefresh;
+    },
+    onError() {
+      errored = true;
+    },
+  };
+}
+
+/** Returns the highest ready revision strictly newer than currentRevision, or null if none exists. */
+export function findNewerReadyRevision(
+  revisions: Pick<ReviewRevisionInfo, "revision" | "status">[],
+  currentRevision: number,
+): number | null {
+  let latest: number | null = null;
+  for (const rev of revisions) {
+    if (rev.status === "ready" && rev.revision > currentRevision) {
+      if (latest === null || rev.revision > latest) {
+        latest = rev.revision;
+      }
+    }
+  }
+  return latest;
+}

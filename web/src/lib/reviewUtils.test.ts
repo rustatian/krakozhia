@@ -6,7 +6,9 @@ import {
   canSyncReviewBranch,
   collectCompareStepSummaries,
   countCommentsByFile,
+  createReconnectRefreshTracker,
   extractInlineCodeRefs,
+  findNewerReadyRevision,
   formatThreadReplyCount,
   getLatestOverviewRevision,
   normalizeCodeReferenceSnippet,
@@ -1734,5 +1736,44 @@ describe("canSyncReviewBranch", () => {
     },
   ])("canSyncReviewBranch/$name", ({ review, want }) => {
     expect(canSyncReviewBranch(review)).toBe(want);
+  });
+});
+
+describe("createReconnectRefreshTracker", () => {
+  it("skips initial clean open and triggers refresh after error or subsequent opens", () => {
+    const tracker = createReconnectRefreshTracker();
+    expect(tracker.onOpen()).toBe(false);
+    tracker.onError();
+    expect(tracker.onOpen()).toBe(true);
+    expect(tracker.onOpen()).toBe(true);
+
+    const erroredFirst = createReconnectRefreshTracker();
+    erroredFirst.onError();
+    expect(erroredFirst.onOpen()).toBe(true);
+  });
+});
+
+describe("findNewerReadyRevision", () => {
+  it.each([
+    {
+      name: "returns null when viewing latest ready revision",
+      revisions: [makeRevInfo(1, "ready"), makeRevInfo(2, "ready")],
+      current: 2,
+      want: null,
+    },
+    {
+      name: "ignores newer draft revisions",
+      revisions: [makeRevInfo(1, "ready"), makeRevInfo(2, "draft")],
+      current: 1,
+      want: null,
+    },
+    {
+      name: "returns highest ready revision above current",
+      revisions: [makeRevInfo(1, "ready"), makeRevInfo(2, "ready"), makeRevInfo(3, "ready"), makeRevInfo(4, "draft")],
+      current: 1,
+      want: 3,
+    },
+  ])("$name", ({ revisions, current, want }) => {
+    expect(findNewerReadyRevision(revisions, current)).toBe(want);
   });
 });

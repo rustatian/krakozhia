@@ -19,7 +19,10 @@ import {
   updateTutorialCommentStatus,
 } from "../api";
 import type { UITheme } from "../lib/highlight";
-import { buildCrossFileSymbolIndex } from "../lib/reviewUtils";
+import {
+  buildCrossFileSymbolIndex,
+  createReconnectRefreshTracker,
+} from "../lib/reviewUtils";
 import {
   filterNotesForSlice,
   filterThreadsForSlice,
@@ -142,27 +145,35 @@ export function TutorialWorkspace({
 
   const detailReqSeqRef = useRef(0);
 
-  const loadDetail = useCallback(async () => {
-    const reqSeq = ++detailReqSeqRef.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await getTutorial(tutorialID);
-      if (reqSeq !== detailReqSeqRef.current) {
-        return;
+  const loadDetail = useCallback(
+    async (silent = false) => {
+      const reqSeq = ++detailReqSeqRef.current;
+      if (!silent) {
+        setLoading(true);
+        setError(null);
       }
-      setDetail(data);
-    } catch (err) {
-      if (reqSeq !== detailReqSeqRef.current) {
-        return;
+      try {
+        const data = await getTutorial(tutorialID);
+        if (reqSeq !== detailReqSeqRef.current) {
+          return;
+        }
+        setDetail(data);
+        setError(null);
+      } catch (err) {
+        if (reqSeq !== detailReqSeqRef.current) {
+          return;
+        }
+        if (!silent) {
+          setError(err instanceof Error ? err.message : "Failed to load tutorial");
+        }
+      } finally {
+        if (!silent && reqSeq === detailReqSeqRef.current) {
+          setLoading(false);
+        }
       }
-      setError(err instanceof Error ? err.message : "Failed to load tutorial");
-    } finally {
-      if (reqSeq === detailReqSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, [tutorialID]);
+    },
+    [tutorialID],
+  );
 
   useEffect(() => {
     setViewTarget("overview");
@@ -185,6 +196,7 @@ export function TutorialWorkspace({
     const src = new EventSource(
       `/tutorials/api/tutorials/${encodeURIComponent(tutorialID)}/events`,
     );
+    const reconnect = createReconnectRefreshTracker();
 
     const onPresence = (ev: MessageEvent) => {
       const data = parseTutorialStreamEvent(ev.data);
@@ -220,7 +232,7 @@ export function TutorialWorkspace({
           : prev,
       );
       if (data.status === "ready") {
-        void loadDetail();
+        void loadDetail(true);
       }
     };
 
@@ -273,7 +285,13 @@ export function TutorialWorkspace({
     src.addEventListener("comment.replied", onCommentChange as EventListener);
     src.addEventListener("comment.status", onCommentChange as EventListener);
     src.addEventListener("tutorial.deleted", onDeleted as EventListener);
+    src.onopen = () => {
+      if (reconnect.onOpen()) {
+        void loadDetail(true);
+      }
+    };
     src.onerror = () => {
+      reconnect.onError();
       setWorkerStatus("offline");
       setReplyingCommentID(0);
     };
