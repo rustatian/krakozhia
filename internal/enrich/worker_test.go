@@ -119,6 +119,12 @@ func TestParseDocLinks(t *testing.T) {
 			wantRelated: []enrich.SupersedeHint{{ID: "krakozhia/doc-2", Reason: "r2"}, {ID: "krakozhia/doc-3", Reason: "r3"}, {ID: "krakozhia/doc-4", Reason: "r4"}, {ID: "krakozhia/doc-5", Reason: "r5"}, {ID: "krakozhia/doc-6", Reason: "r6"}},
 		},
 		{
+			name:        "accepts quoted or bracketed index strings and skips non-numeric indices",
+			raw:         `{"possible_supersedes":[{"index":"1","reason":"quoted"}],"related_docs":[{"index":"[2]","reason":"bracketed"},{"index":"abc","reason":"ignored"}]}`,
+			wantSup:     []enrich.SupersedeHint{{ID: "krakozhia/doc-1", Reason: "quoted"}},
+			wantRelated: []enrich.SupersedeHint{{ID: "krakozhia/doc-2", Reason: "bracketed"}},
+		},
+		{
 			name: "empty link arrays succeed",
 			raw:  `{"possible_supersedes":[],"related_docs":[]}`,
 		},

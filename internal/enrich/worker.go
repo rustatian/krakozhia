@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -371,9 +372,6 @@ func (w *Worker) linkDocumentPeers(ctx context.Context, doc *store.Document) err
 		return err
 	}
 	prompt, peerIDs := buildDocMetaPrompt(doc, peers)
-	if len(peerIDs) == 0 {
-		return nil
-	}
 	rawLinks, err := w.inf.ChatJSON(ctx, docLinksSystemPrompt, prompt, 1024)
 	if err != nil {
 		return err
@@ -710,8 +708,8 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 }
 
 type docLinkWire struct {
-	Index  int    `json:"index"`
-	Reason string `json:"reason"`
+	Index  json.RawMessage `json:"index"`
+	Reason string          `json:"reason"`
 }
 
 // ParseDocMeta parses and validates JSON document enrichment output.
@@ -754,37 +752,45 @@ func ParseDocLinks(raw string, peerIDs []string, selfID string) (supersedes, rel
 
 func filterDocLinkHints(rawSupersedes, rawRelated []docLinkWire, peerIDs []string, selfID string) ([]SupersedeHint, []SupersedeHint) {
 	seen := map[string]bool{selfID: true}
-	resolve := func(idx int) (string, bool) {
-		if idx < 1 || idx > len(peerIDs) {
-			return "", false
+	collect := func(items []docLinkWire, limit int) []SupersedeHint {
+		var out []SupersedeHint
+		for _, item := range items {
+			idx := parsePeerIndex(item.Index)
+			if idx < 1 || idx > len(peerIDs) {
+				continue
+			}
+			id := strings.TrimSpace(peerIDs[idx-1])
+			if id == "" || seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, SupersedeHint{ID: id, Reason: strings.TrimSpace(item.Reason)})
+			if limit > 0 && len(out) == limit {
+				break
+			}
 		}
-		id := strings.TrimSpace(peerIDs[idx-1])
-		if id == "" || seen[id] {
-			return "", false
-		}
-		seen[id] = true
-		return id, true
+		return out
 	}
-	var supersedes []SupersedeHint
-	for _, s := range rawSupersedes {
-		id, ok := resolve(s.Index)
-		if !ok {
-			continue
-		}
-		supersedes = append(supersedes, SupersedeHint{ID: id, Reason: strings.TrimSpace(s.Reason)})
+	return collect(rawSupersedes, 0), collect(rawRelated, 5)
+}
+
+func parsePeerIndex(raw json.RawMessage) int {
+	if len(raw) == 0 {
+		return 0
 	}
-	var related []SupersedeHint
-	for _, r := range rawRelated {
-		id, ok := resolve(r.Index)
-		if !ok {
-			continue
-		}
-		related = append(related, SupersedeHint{ID: id, Reason: strings.TrimSpace(r.Reason)})
-		if len(related) == 5 {
-			break
-		}
+	var n int
+	if err := json.Unmarshal(raw, &n); err == nil {
+		return n
 	}
-	return supersedes, related
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return 0
+	}
+	n, err := strconv.Atoi(strings.Trim(strings.TrimSpace(s), "[]"))
+	if err != nil {
+		return 0
+	}
+	return n
 }
 
 // ParseNoteMeta parses and validates JSON note enrichment output.

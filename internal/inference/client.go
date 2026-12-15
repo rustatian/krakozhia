@@ -285,20 +285,14 @@ func (c *Client) chat(ctx context.Context, systemPrompt, userPrompt string, maxT
 	}
 	content := strings.TrimSpace(resp.Choices[0].Message.Content)
 	if jsonObject {
-		content = stripJSONCodeFence(content)
+		if rest, ok := strings.CutPrefix(content, "```"); ok {
+			if _, after, ok := strings.Cut(rest, "\n"); ok {
+				rest = after
+			}
+			content = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), "```"))
+		}
 	}
 	return content, nil
-}
-
-func stripJSONCodeFence(s string) string {
-	rest, ok := strings.CutPrefix(s, "```")
-	if !ok {
-		return s
-	}
-	if _, after, ok := strings.Cut(rest, "\n"); ok {
-		rest = after
-	}
-	return strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), "```"))
 }
 
 // Rerank scores documents against query via POST /v1/rerank and sorts highest score first.

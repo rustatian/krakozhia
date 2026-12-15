@@ -160,21 +160,17 @@ func buildDocMetaPrompt(doc *store.Document, peers []store.Document) (string, []
 	var b strings.Builder
 	fmt.Fprintf(&b, "Target document ID: %s\nTitle: %s\nType: %s\n\nExisting documents in project %s:\n",
 		doc.ID, doc.Title, doc.DocType, doc.Project)
-	seen := map[string]bool{doc.ID: true}
 	peerIDs := make([]string, 0, len(peers))
 	for _, p := range peers {
-		id := strings.TrimSpace(p.ID)
-		if id == "" || seen[id] {
+		if p.ID == doc.ID {
 			continue
 		}
-		seen[id] = true
-		peerIDs = append(peerIDs, id)
-		idx := len(peerIDs)
+		peerIDs = append(peerIDs, p.ID)
+		fmt.Fprintf(&b, "- [%d] [%s] (%s): %s", len(peerIDs), p.UpdatedAt.UTC().Format(time.DateOnly), p.DocType, p.Title)
 		if sum := strings.TrimSpace(p.Summary); sum != "" {
-			fmt.Fprintf(&b, "- [%d] [%s] (%s): %s - %s\n", idx, p.UpdatedAt.UTC().Format(time.DateOnly), p.DocType, p.Title, truncateRunes(sum, 180))
-		} else {
-			fmt.Fprintf(&b, "- [%d] [%s] (%s): %s\n", idx, p.UpdatedAt.UTC().Format(time.DateOnly), p.DocType, p.Title)
+			fmt.Fprintf(&b, " - %s", truncateRunes(sum, 180))
 		}
+		b.WriteByte('\n')
 	}
 	if len(peerIDs) == 0 {
 		b.WriteString("- (none)\n")
