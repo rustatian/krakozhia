@@ -424,3 +424,152 @@ func TestBranchClientUpToDateAndErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestBranchClientWorkingTreeOriginBypassesUpToDateShortcut(t *testing.T) {
+	t.Parallel()
+
+	const (
+		baseSHA = "1111111111111111111111111111111111111111"
+		headSHA = "2222222222222222222222222222222222222222"
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.EscapedPath() {
+		case "/repos/rustatian/krakozhia/commits/feat%2Fwt":
+			_ = json.MarshalWrite(w, map[string]any{"sha": headSHA})
+		case "/repos/rustatian/krakozhia/compare/main..." + headSHA:
+			_ = json.MarshalWrite(w, map[string]any{
+				"merge_base_commit": map[string]any{"sha": baseSHA},
+				"total_commits":     1,
+				"commits":           []map[string]any{{"sha": headSHA, "commit": map[string]any{"message": "feat: published"}}},
+				"files": []map[string]any{
+					{
+						"filename":  "a.go",
+						"status":    "added",
+						"sha":       "aaaa000000000000000000000000000000000001",
+						"additions": 1,
+						"deletions": 0,
+						"patch":     "@@ -0,0 +1 @@\n+func Published() {}",
+					},
+				},
+			})
+		case "/repos/rustatian/krakozhia/contents/a.go":
+			_ = json.MarshalWrite(w, map[string]any{
+				"type":     "file",
+				"sha":      "aaaa000000000000000000000000000000000001",
+				"size":     19,
+				"encoding": "base64",
+				"content":  base64.StdEncoding.EncodeToString([]byte("func Published() {}\n")),
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	client := githubsync.NewBranchClient(githubsync.BranchClientConfig{
+		APIBaseURL: srv.URL,
+		HTTPClient: srv.Client(),
+	})
+
+	snap, err := client.FetchBranchSnapshot(t.Context(), &githubsync.BranchSnapshotRequest{
+		RepoFullName:       "rustatian/krakozhia",
+		Branch:             "feat/wt",
+		BaseRef:            "main",
+		BaseSHA:            baseSHA,
+		PrevHeadSHA:        headSHA,
+		PrevSnapshotOrigin: store.SnapshotOriginWorkingTree,
+		PrevFiles: []store.ReviewFile{
+			{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "func Dirty() {}\n", AfterSHA: "aaaa000000000000000000000000000000000001"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("FetchBranchSnapshot: %v", err)
+	}
+	if snap.UpToDate {
+		t.Fatalf("expected working-tree origin to bypass UpToDate shortcut")
+	}
+	if len(snap.Files) != 1 || snap.Files[0].AfterContent != "func Published() {}\n" {
+		t.Fatalf("expected published commit bytes, got %+v", snap.Files)
+	}
+}
+
+func TestBranchClientCompareFileLimit(t *testing.T) {
+	t.Parallel()
+
+	const (
+		baseSHA = "1111111111111111111111111111111111111111"
+		headSHA = "3333333333333333333333333333333333333333"
+	)
+
+	cases := []struct {
+		name       string
+		fileCount  int
+		wantStatus int
+	}{
+		{name: "allows_299_files", fileCount: 299},
+		{name: "rejects_300_files_at_github_cap", fileCount: 300, wantStatus: http.StatusUnprocessableEntity},
+		{name: "rejects_301_files_above_cap", fileCount: 301, wantStatus: http.StatusUnprocessableEntity},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.URL.EscapedPath() == "/repos/rustatian/krakozhia/commits/feat%2Flarge":
+					_ = json.MarshalWrite(w, map[string]any{"sha": headSHA})
+				case r.URL.EscapedPath() == "/repos/rustatian/krakozhia/compare/main..."+headSHA:
+					files := make([]map[string]any, tc.fileCount)
+					for i := range tc.fileCount {
+						// Use lockfile names so the 299-file control needs zero per-file content fetches.
+						files[i] = map[string]any{
+							"filename":  "pkg-" + base64.RawURLEncoding.EncodeToString([]byte{byte(i >> 8), byte(i)}) + "/go.sum",
+							"status":    "added",
+							"sha":       "aaaa000000000000000000000000000000000001",
+							"additions": 1,
+						}
+					}
+					_ = json.MarshalWrite(w, map[string]any{
+						"merge_base_commit": map[string]any{"sha": baseSHA},
+						"total_commits":     1,
+						"commits":           []map[string]any{{"sha": headSHA, "commit": map[string]any{"message": "feat: large"}}},
+						"files":             files,
+					})
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			t.Cleanup(srv.Close)
+
+			client := githubsync.NewBranchClient(githubsync.BranchClientConfig{
+				APIBaseURL: srv.URL,
+				HTTPClient: srv.Client(),
+			})
+			snap, err := client.FetchBranchSnapshot(t.Context(), &githubsync.BranchSnapshotRequest{
+				RepoFullName: "rustatian/krakozhia",
+				Branch:       "feat/large",
+				BaseRef:      "main",
+				BaseSHA:      baseSHA,
+			})
+			if tc.wantStatus == 0 {
+				if err != nil {
+					t.Fatalf("FetchBranchSnapshot(%d): %v", tc.fileCount, err)
+				}
+				if len(snap.Files) != tc.fileCount {
+					t.Fatalf("len(snap.Files) = %d, want %d", len(snap.Files), tc.fileCount)
+				}
+				return
+			}
+			syncErr, ok := errors.AsType[*githubsync.BranchSyncError](err)
+			if !ok {
+				t.Fatalf("expected *BranchSyncError, got %T (%v)", err, err)
+			}
+			if syncErr.StatusCode != tc.wantStatus || !strings.Contains(syncErr.Message, "krakozhia review push") {
+				t.Fatalf("got status=%d msg=%q, want status=%d mentioning krakozhia review push", syncErr.StatusCode, syncErr.Message, tc.wantStatus)
+			}
+		})
+	}
+}

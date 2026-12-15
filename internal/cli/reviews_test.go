@@ -131,8 +131,8 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 	if gotEncoding != "gzip" {
 		t.Fatalf("Content-Encoding = %q, want gzip", gotEncoding)
 	}
-	if gotReq.Project != "sample-repo" || gotReq.Branch != "feat/review" || gotReq.BaseRef != "main" {
-		t.Fatalf("unexpected metadata: project=%q branch=%q base=%q", gotReq.Project, gotReq.Branch, gotReq.BaseRef)
+	if gotReq.Project != "sample-repo" || gotReq.Branch != "feat/review" || gotReq.BaseRef != "main" || gotReq.SnapshotOrigin != store.SnapshotOriginCommit {
+		t.Fatalf("unexpected metadata: project=%q branch=%q base=%q origin=%q", gotReq.Project, gotReq.Branch, gotReq.BaseRef, gotReq.SnapshotOrigin)
 	}
 
 	byPath := map[string]store.ReviewFileInput{}
@@ -291,6 +291,9 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	err = cli.Run([]string{"review", "push", "--working-tree", "--review", "rev_existing", "--json"}, bytes.NewReader(nil), &out, &errBuf)
 	if err != nil {
 		t.Fatalf("review push --working-tree --review: %v", err)
+	}
+	if gotRev2Req.SnapshotOrigin != store.SnapshotOriginWorkingTree {
+		t.Fatalf("working-tree SnapshotOrigin = %q, want %q", gotRev2Req.SnapshotOrigin, store.SnapshotOriginWorkingTree)
 	}
 	wantUntrackedSHA := runGitTest(t, repo, "hash-object", "--", "untracked.go")
 	wantCargoSHA := runGitTest(t, repo, "hash-object", "--", "Cargo.lock")
@@ -655,6 +658,18 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 			wantOutAfter: 12,
 		},
 		{
+			name:               "ignore_approved_resets_after_revision_ready_and_wakes_on_new_approve",
+			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_sync"},
+			wantIgnoreApproved: "1",
+			wantAfterComment:   "12",
+			ssePayload: "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_sync\",\"revision\":1,\"status\":\"approved\",\"next_after_comment\":12}\n\n" +
+				"event: revision.ready\ndata: {\"event\":\"revision.ready\",\"review_id\":\"rev_sync\",\"revision\":2,\"status\":\"open\"}\n\n" +
+				"event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_sync\",\"revision\":2,\"status\":\"approved\",\"next_after_comment\":12}\n\n",
+			wantEvent:    "review.status",
+			wantStatus:   store.ReviewStatusApproved,
+			wantOutAfter: 12,
+		},
+		{
 			name:               "ignore_approved_resets_after_status_open_and_wakes_on_new_approve",
 			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_reopen"},
 			wantIgnoreApproved: "1",
@@ -756,4 +771,103 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 			t.Fatalf("unexpected reconnect event: %+v", ev)
 		}
 	})
+
+	t.Run("ignore_approved_reconnect_scopes_to_original_revision", func(t *testing.T) {
+		var calls atomic.Int32
+		var secondIgnoreRev atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			if n == 1 {
+				w.Header().Set("X-Review-Status", store.ReviewStatusApproved)
+				w.Header().Set("X-Review-Revision", "1")
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(": connected\n\n"))
+				_ = http.NewResponseController(w).Flush()
+				return
+			}
+			secondIgnoreRev.Store(r.URL.Query().Get("ignore_approved_revision"))
+			w.Header().Set("X-Review-Status", store.ReviewStatusApproved)
+			w.Header().Set("X-Review-Revision", "2")
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_scope\",\"revision\":2,\"status\":\"approved\",\"next_after_comment\":12}\n\n"))
+			_ = http.NewResponseController(w).Flush()
+		}))
+		t.Cleanup(srv.Close)
+		setupCLIConfig(t, srv.URL)
+
+		var cmdOut, cmdErr bytes.Buffer
+		if err := cli.Run([]string{"review", "watch", "--after-comment", "12", "--timeout", "3s", "--ignore-approved", "rev_scope"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
+			t.Fatalf("watch scoped reconnect failed: %v (stderr=%s)", err, cmdErr.String())
+		}
+		if got := secondIgnoreRev.Load(); got != "1" {
+			t.Fatalf("second ignore_approved_revision = %v, want \"1\"", got)
+		}
+		var ev server.ReviewEvent
+		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
+			t.Fatalf("unmarshal output: %v", err)
+		}
+		if ev.Event != "review.status" || ev.Status != store.ReviewStatusApproved || ev.Revision != 2 {
+			t.Fatalf("unexpected scoped reconnect event: %+v", ev)
+		}
+	})
+}
+
+func TestReviewPushWorkingTreeVsCleanCheckoutOrigin(t *testing.T) {
+	repo := setupTempGitRepo(t)
+	runGitTest(t, repo, "checkout", "-b", "feat/origin-check")
+	writeTestRepoFile(t, repo, "app.go", []byte("package app\n\nfunc Published() {}\n"))
+	runGitTest(t, repo, "add", "app.go")
+	runGitTest(t, repo, "commit", "-m", "feat: published")
+
+	var lastReq server.CreateReviewRequest
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lastReq = server.CreateReviewRequest{}
+		if !decodeGzipJSON(t, w, r, &lastReq) {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(server.CreateReviewResponse{
+			ReviewID: "rev_origin",
+			Project:  lastReq.Project,
+			Revision: 1,
+			Status:   store.ReviewStatusDraft,
+			URL:      "https://kb.example.com/reviews/rev_origin",
+		})
+	}))
+	t.Cleanup(ts.Close)
+	setupCLIConfig(t, ts.URL)
+	t.Chdir(repo)
+
+	push := func(args ...string) server.CreateReviewRequest {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		if err := cli.Run(append([]string{"review", "push", "--json"}, args...), bytes.NewReader(nil), &out, &errBuf); err != nil {
+			t.Fatalf("review push %v: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		return lastReq
+	}
+
+	// 1. Clean checkout without --working-tree records snapshot_origin="commit".
+	cleanReq := push()
+	if cleanReq.SnapshotOrigin != store.SnapshotOriginCommit {
+		t.Fatalf("clean checkout SnapshotOrigin = %q, want %q", cleanReq.SnapshotOrigin, store.SnapshotOriginCommit)
+	}
+
+	// 2. Tracked edit with --working-tree records snapshot_origin="working_tree" with the same HEAD SHA.
+	writeTestRepoFile(t, repo, "app.go", []byte("package app\n\nfunc Dirty() {}\n"))
+	dirtyReq := push("--working-tree")
+	if dirtyReq.SnapshotOrigin != store.SnapshotOriginWorkingTree {
+		t.Fatalf("tracked edit SnapshotOrigin = %q, want %q", dirtyReq.SnapshotOrigin, store.SnapshotOriginWorkingTree)
+	}
+	if dirtyReq.HeadSHA != cleanReq.HeadSHA {
+		t.Fatalf("expected same HeadSHA %q, got %q", cleanReq.HeadSHA, dirtyReq.HeadSHA)
+	}
+
+	// 3. Untracked file on top of clean tracked files with --working-tree also records snapshot_origin="working_tree".
+	runGitTest(t, repo, "checkout", "--", "app.go")
+	writeTestRepoFile(t, repo, "untracked.go", []byte("package app\n\nfunc Untracked() {}\n"))
+	untrackedReq := push("--working-tree")
+	if untrackedReq.SnapshotOrigin != store.SnapshotOriginWorkingTree {
+		t.Fatalf("untracked file SnapshotOrigin = %q, want %q", untrackedReq.SnapshotOrigin, store.SnapshotOriginWorkingTree)
+	}
 }

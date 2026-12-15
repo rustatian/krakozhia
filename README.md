@@ -30,7 +30,7 @@ The retrieval and storage pipeline implements five coordinated improvements:
 2. **Typed Multi-Hop Graph and MaxSim Semantic Neighbor Discovery**: `record_links` adds composite source and relation-target indexes with `ValidateRecordLink` and `source` provenance (`manual` or `auto`). The graph supports confirmed-first 6-hop supersede resolution (`0.65x` confirmed and `0.85x` speculative), terminal superseder injection, and `1.08x` 1-hop graph-boosted search with attached `RelatedRef` pointers. Multi-hop `find_related` uses MaxSim representative-chunk nearest neighbors across documents, notes, GitHub items, active learnings, and resources. In `enrich_doc` and `distill_chat`, HNSW nearest-neighbor peer selection supplies candidate documents for `possible_supersedes` and `related_to` edges.
 3. **Optimistic Revision Concurrency Control and Historical Section Reads**: `SaveDocument` supports an optional `expected_revision` precondition (`0` requires a new document; `N` requires `current_revision == N`) guarded by `FOR UPDATE` row locking and unique-constraint handling. Mismatches return `ErrConflict` (`HTTP 409`) across Store, REST, MCP `save_document`, and CLI `krakozhia save --expected-revision N`. Requesting `<doc_id>#<index>` with an explicit historical `revision` splits that stored revision on demand instead of returning the latest text. Repeat saves with unchanged content and complete vectors skip redundant embedding calls.
 4. **Transcript Budgeting, Revision-Safe Enrichment, and Stratified Briefs**: Chat transcript extraction (`internal/chats`) budgets excerpts on turn boundaries and compacts middle assistant replies first so middle user turns stay intact. Derived enrichment writes check `current_revision` on documents and `content_hash` on notes to block outdated updates from concurrent jobs. Enrichment updates keep source `updated_at` timestamps unchanged for recency scoring and delete outdated `auto` links while keeping `manual` links. Note embeddings strip YAML frontmatter and include structured metadata, while `enrich_doc` recovers missing vectors for sections beyond `MaxChunksPerDoc`. Project brief synthesis (`refresh_brief`) separates foundational documents (`spec`, `decision`, `guide`, `plan`) from recent chats and reports and cites `[doc_id@revN]`. Brief hashing covers supersede links and repository descriptions, and `refresh_brief` deletes the stored brief when a project has no remaining inputs. `ClaimNextJob` orders enrichment jobs in causal priority (`enrich_doc`/`enrich_note` -> `distill_chat` -> `distill_org_roadmap` -> `distill_project_roadmap` -> `refresh_brief` -> bulk background jobs).
-5. **Learning Verification, Write-Time Deduplication, and Curation**: `FormatUserFocusedExcerpt` trims chat transcripts on turn boundaries so late-session user corrections stay complete. Learning writes enforce the five canonical categories (`style`, `discussion`, `workflow`, `engineering`, `communication`). MCP `save_learning` and background `extract_learnings` block rules that match `global_instructions` (`cosine <= 0.14`). Deduplicated learning writes block or merge paraphrases that share user evidence (`cosine <= 0.24`). Write responses include non-blocking overlap warnings (`cosine <= 0.32`). `krakozhia learnings hook` sorts injected learnings and resources by ID for stable prompt-prefix caching. The `/learnings` UI shows similar existing learnings on candidate cards, merges overlapping candidates (`POST /learnings/merge`), and archives active learnings. REST callers can also merge candidates via `POST /api/v1/learnings/merge`.
+5. **Learning Verification, Write-Time Deduplication, and Curation**: `FormatUserFocusedExcerpt` trims chat transcripts on turn boundaries so late-session user corrections stay complete. Learning writes enforce the five canonical categories (`style`, `discussion`, `workflow`, `engineering`, `communication`). MCP `save_learning` and background `extract_learnings` block rules that match `global_instructions` (`cosine <= 0.14`). Deduplicated learning writes block or merge paraphrases that share user evidence (`cosine <= 0.24`). Write responses include non-blocking overlap warnings (`cosine <= 0.32`). `krakozhia learnings hook` sorts injected learnings and resources by ID for stable prompt-prefix caching. The `/learnings` UI shows similar existing learnings on candidate cards, merges overlapping candidates (`POST /ui/api/learnings/merge`), and archives active learnings. REST callers can also merge candidates via `POST /api/v1/learnings/merge`.
 
 ## How Decisions and Learnings Work
 
@@ -60,8 +60,8 @@ The interactive code-review workflow replaces standalone HTML walkthroughs insid
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
-| `/reviews`, `/reviews/{id}`, `/reviews/api/*` | Same-origin (`POST`) | Cursor-style React SPA for interactive pre-push code reviews with `@pierre/diffs`, inline `WHY` walkthroughs, and threaded comments |
-| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings`, `/resources` | Same-origin (`POST`) | Classic Windows 95 styled HTMX HTML browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks, resources, reviews), live jobs, global instructions, learnings (approve, archive, reject, merge duplicate candidates with overlap hints, and assign project or programming languages), and curated reading resources |
+| `/reviews`, `/reviews/{id}`, `/reviews/api/*`, `/tutorials`, `/tutorials/{id}`, `/tutorials/api/*` | Same-origin (`POST`, `DELETE`) | React and Monaco Editor SPA for interactive pre-push code reviews and Learn the PR tutorials with inline `WHY` walkthroughs and threaded comments |
+| `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings`, `/resources`, `/ui/api/*` | Same-origin (`POST`, `DELETE`) | React SPA browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks, resources, reviews, and tutorials), live jobs, global instructions, learnings (approve, archive, reject, merge duplicate candidates with overlap hints, and assign project or programming languages), and curated reading resources |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 
 ## Quick Start
@@ -84,7 +84,7 @@ bun install --cwd web --frozen-lockfile && bun run --cwd web build
 GOBIN=$HOME/.local/bin go install .
 ```
 
-Building the Go binary with the embedded `/reviews` UI requires Bun (`bun install --cwd web --frozen-lockfile && bun run --cwd web build` before `go build` or `go install`). Plain `go test ./...` passes without Bun installed.
+Building the Go binary with the embedded web UI requires Bun (`bun install --cwd web --frozen-lockfile && bun run --cwd web build` before `go build` or `go install`). Plain `go test ./...` passes without Bun installed.
 
 Create `~/.config/krakozhia/config.json` with mode `0600` (or set `KRAKOZHIA_API_TOKEN` in your environment):
 
@@ -144,8 +144,10 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `krakozhia resources <list\|get\|save\|delete> [options]` | List, show, save, or delete curated reading resources scoped by project, languages, and topics |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
 | `krakozhia review <push\|list\|watch\|delete> [options]` | Push pre-push code snapshots, list reviews, wait for live SSE review events, or delete a review |
+| `krakozhia tutorial <push\|list\|watch\|delete\|worker> [options]` | Push commit tutorials, list or delete tutorials, wait for live tutorial comment events, or run the local tutorial worker |
+| `krakozhia project <merge\|aliases\|alias\|unalias> [args]` | Merge duplicate projects and manage canonical project aliases |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
-| `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--id ID] [--limit N] [--dry-run]` | Redact and ingest finished (or `--id` targeted) chat transcripts for async GPU distillation |
+| `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--id ID] [--limit N] [--retry-failed] [--dry-run]` | Redact and ingest finished (or `--id` targeted) chat transcripts for async GPU distillation |
 | `krakozhia sync-github` | Trigger an immediate GitHub roadmap sync pass |
 | `krakozhia recall` | Claude Code `UserPromptSubmit` hook that prints up to 3 non-superseded gated pointers |
 | `krakozhia eval [--rerank] [--kind note\|doc\|github\|learning\|resource\|""] [-k N] [--max-distance F] [--min-text-score F] [--min-rerank-score F] <testset.jsonl>` | Measure recall@K, MRR, NDCG@K, false-injection rate, degraded fallback counts, and latency across search forms |
@@ -170,7 +172,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `KRAKOZHIA_GITHUB_TOKEN` | empty | Default GitHub read-only token |
 | `KRAKOZHIA_GITHUB_TOKENS` | empty | Per-owner `owner=token` overrides |
 | `KRAKOZHIA_GITHUB_SYNC_INTERVAL` | `2h` | GitHub polling interval |
-| `KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS` | `90` | Days of closed issues and PRs to retain |
+| `KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS` | `90` | Days of recently closed issues and PRs to ingest |
 
 </details>
 

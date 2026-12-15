@@ -99,7 +99,7 @@ func TestBuildTutorialArchiveTarGzRejectsTraversal(t *testing.T) {
 func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 	t.Parallel()
 
-	hub := newTutorialEventHub()
+	hub := newTutorialEventHub(0)
 	t.Cleanup(hub.close)
 
 	browserSub, initial := hub.subscribeTutorial("tut_1", false)

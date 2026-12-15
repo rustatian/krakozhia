@@ -51,7 +51,7 @@ export function fetchProjects(query = ""): Promise<UIProjectsResponse> {
 
 export function fetchProjectDetail(
   project: string,
-  opts?: { docType?: string; jobStatus?: string },
+  opts?: { docType?: string; jobStatus?: string; signal?: AbortSignal },
 ): Promise<UIProjectDetailResponse> {
   const params = new URLSearchParams();
   if (opts?.docType) {
@@ -63,6 +63,7 @@ export function fetchProjectDetail(
   const qs = params.toString();
   return uiRequest<UIProjectDetailResponse>(
     `/projects/${encodeURIComponent(project)}${qs ? `?${qs}` : ""}`,
+    { signal: opts?.signal },
   );
 }
 
@@ -79,7 +80,11 @@ export function fetchNote(id: string): Promise<UINoteResponse> {
   return uiRequest<UINoteResponse>(`/note?${params.toString()}`);
 }
 
-export function fetchJobs(opts?: { status?: string; project?: string }): Promise<UIJobsResponse> {
+export function fetchJobs(opts?: {
+  status?: string;
+  project?: string;
+  signal?: AbortSignal;
+}): Promise<UIJobsResponse> {
   const params = new URLSearchParams();
   if (opts?.status) {
     params.set("status", opts.status);
@@ -88,7 +93,7 @@ export function fetchJobs(opts?: { status?: string; project?: string }): Promise
     params.set("project", opts.project);
   }
   const qs = params.toString();
-  return uiRequest<UIJobsResponse>(`/jobs${qs ? `?${qs}` : ""}`);
+  return uiRequest<UIJobsResponse>(`/jobs${qs ? `?${qs}` : ""}`, { signal: opts?.signal });
 }
 
 export function fetchInstructions(revision = 0): Promise<UIInstructionsResponse> {
@@ -102,6 +107,7 @@ export function fetchLearnings(opts?: {
   language?: string;
   category?: string;
   query?: string;
+  signal?: AbortSignal;
 }): Promise<UILearningsResponse> {
   const params = new URLSearchParams();
   if (opts?.status) {
@@ -120,7 +126,9 @@ export function fetchLearnings(opts?: {
     params.set("q", opts.query);
   }
   const qs = params.toString();
-  return uiRequest<UILearningsResponse>(`/learnings${qs ? `?${qs}` : ""}`);
+  return uiRequest<UILearningsResponse>(`/learnings${qs ? `?${qs}` : ""}`, {
+    signal: opts?.signal,
+  });
 }
 
 export function updateUILearningStatus(
@@ -162,6 +170,7 @@ export function fetchResources(opts?: {
   language?: string;
   topic?: string;
   query?: string;
+  signal?: AbortSignal;
 }): Promise<UIResourcesResponse> {
   const params = new URLSearchParams();
   if (opts?.project) {
@@ -177,7 +186,9 @@ export function fetchResources(opts?: {
     params.set("q", opts.query);
   }
   const qs = params.toString();
-  return uiRequest<UIResourcesResponse>(`/resources${qs ? `?${qs}` : ""}`);
+  return uiRequest<UIResourcesResponse>(`/resources${qs ? `?${qs}` : ""}`, {
+    signal: opts?.signal,
+  });
 }
 
 export function saveUIResource(payload: {

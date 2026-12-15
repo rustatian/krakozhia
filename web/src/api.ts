@@ -234,7 +234,7 @@ export interface CreateTutorialCommentPayload {
   step_index: number;
   parent_id?: number;
   file_path?: string;
-  side?: "file" | "general";
+  side?: "file" | "before" | "after" | "general";
   start_line?: number;
   end_line?: number;
   body: string;

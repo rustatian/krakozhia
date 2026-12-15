@@ -33,6 +33,8 @@ import {
   canApproveReviewRevision,
   canSyncReviewBranch,
   countCommentsByFile,
+  createReconnectRefreshTracker,
+  findNewerReadyRevision,
   getLatestOverviewRevision,
   orderReviewFiles,
   pairInterRevisionFiles,
@@ -253,6 +255,10 @@ export function ReviewWorkspace({
       detailRef.current = next;
       setDetail(next);
       setSelectedRevision(next.revision.revision);
+      const newerReady = findNewerReadyRevision(next.revisions, current.revision.revision);
+      if (newerReady !== null) {
+        setPendingNewRevision(newerReady);
+      }
       return next;
     } catch {
       return null;
@@ -284,6 +290,7 @@ export function ReviewWorkspace({
     const source = new EventSource(
       `/reviews/api/reviews/${encodeURIComponent(reviewID)}/events`,
     );
+    const reconnect = createReconnectRefreshTracker();
 
     const parseStreamEvent = (raw: string): ReviewStreamEvent | null => {
       try {
@@ -338,11 +345,26 @@ export function ReviewWorkspace({
     source.addEventListener("revision.created", handleRefresh);
     source.addEventListener("revision.ready", handleRevisionReady);
     source.addEventListener("review.deleted", handleDeleted);
+    source.onopen = () => {
+      if (!reconnect.onOpen() || syncingRef.current) {
+        return;
+      }
+      if (!detailRef.current) {
+        void loadDetail(0);
+        return;
+      }
+      void silentRefresh();
+    };
+    source.onerror = () => {
+      reconnect.onError();
+      setAgentStatus("offline");
+      setReplyingCommentID(0);
+    };
 
     return () => {
       source.close();
     };
-  }, [reviewID, silentRefresh]);
+  }, [reviewID, loadDetail, silentRefresh]);
 
   const headRevisionNumber = detail?.revision.revision ?? 0;
 
@@ -1586,10 +1608,24 @@ export function ReviewWorkspace({
                     </div>
                   ) : null}
                 </>
-              ) : rev.summary_md ? (
-                <MarkdownText text={rev.summary_md} />
               ) : (
-                <p className="muted-copy">No summary attached to this revision yet.</p>
+                <>
+                  {rev.guidance_from_revision &&
+                  rev.guidance_from_revision > 0 &&
+                  rev.guidance_from_revision !== rev.revision ? (
+                    <div className="historical-summary-notice">
+                      <span>
+                        Summary and diagram carried forward from Rev {rev.guidance_from_revision}.
+                        {rev.tests.length === 0 ? " No test results recorded for this head." : ""}
+                      </span>
+                    </div>
+                  ) : null}
+                  {rev.summary_md ? (
+                    <MarkdownText text={rev.summary_md} />
+                  ) : (
+                    <p className="muted-copy">No summary attached to this revision yet.</p>
+                  )}
+                </>
               )}
 
               {rev.tests.length > 0 ? (
@@ -1934,6 +1970,7 @@ export function ReviewWorkspace({
                   style={railWidth !== null ? { flexBasis: `${railWidth}px` } : undefined}
                 >
                   <WalkthroughRail
+                    scopeKey={reviewID}
                     filePath={activeFile.path}
                     revision={rev.revision}
                     codeMode={effectiveCodeMode}

@@ -1,0 +1,2 @@
+ALTER TABLE tutorials
+    ADD COLUMN IF NOT EXISTS claim_token TEXT NOT NULL DEFAULT '';

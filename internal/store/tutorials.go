@@ -27,6 +27,8 @@ const (
 	TutorialNoteCategorySkipRisk  = "skip_risk"
 
 	TutorialCommentSideFile    = "file"
+	TutorialCommentSideBefore  = "before"
+	TutorialCommentSideAfter   = "after"
 	TutorialCommentSideGeneral = "general"
 
 	TutorialVisualKindDiagram    = "diagram"
@@ -50,7 +52,7 @@ const (
 	maxTutorialCards          = 8
 	maxTutorialExplorerItems  = 32
 	maxTutorialSources        = 64
-	tutorialColumns           = `id, review_id, project, title, subtitle, language, focus_prompt, status, status_message, error_message, overview_md, scope_json, diagram_json, sources_json, source_agent, source_conversation_id, worker_id, heartbeat_at, created_at, updated_at`
+	tutorialColumns           = `id, review_id, project, title, subtitle, language, focus_prompt, status, status_message, error_message, overview_md, scope_json, diagram_json, sources_json, source_agent, source_conversation_id, worker_id, claim_token, heartbeat_at, created_at, updated_at`
 )
 
 // Tutorial holds top-level metadata and overview fields for an interactive standalone tutorial.
@@ -72,6 +74,7 @@ type Tutorial struct {
 	SourceAgent          string                `json:"source_agent,omitempty"`
 	SourceConversationID string                `json:"source_conversation_id,omitempty"`
 	WorkerID             string                `json:"worker_id,omitempty"`
+	ClaimToken           string                `json:"claim_token,omitempty"`
 	HeartbeatAt          *time.Time            `json:"heartbeat_at,omitzero"`
 	CreatedAt            time.Time             `json:"created_at"`
 	UpdatedAt            time.Time             `json:"updated_at"`
@@ -338,6 +341,7 @@ type TutorialNoteInput struct {
 // SaveTutorialNotesInput attaches overview, scope, sources, step prose, and inline notes to promote a tutorial to ready.
 type SaveTutorialNotesInput struct {
 	TutorialID  string                       `json:"tutorial_id" jsonschema:"Tutorial ID (tut_...)"`
+	ClaimToken  string                       `json:"claim_token,omitempty" jsonschema:"Worker lease claim token required when publishing a claimed tutorial"`
 	Title       string                       `json:"title,omitempty" jsonschema:"Optional updated tutorial title"`
 	Subtitle    string                       `json:"subtitle,omitempty" jsonschema:"Optional concise subtitle"`
 	Language    string                       `json:"language,omitempty" jsonschema:"Primary programming language(s)"`
@@ -567,7 +571,8 @@ func checkReviewReadyForTutorialTx(ctx context.Context, tx pgx.Tx, reviewID, rev
 }
 
 // ReplaceTutorialSteps uploads deterministic commit-backed steps and file snapshots for a tutorial.
-func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID string, rawSteps []TutorialStepUploadInput) ([]TutorialStepManifest, error) {
+// When claimToken is non-empty, it must match the tutorial's active lease token.
+func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID, claimToken string, rawSteps []TutorialStepUploadInput) ([]TutorialStepManifest, error) {
 	id := strings.TrimSpace(tutorialID)
 	if id == "" {
 		return nil, fmt.Errorf("%w: tutorial_id is required", ErrInvalidInput)
@@ -583,8 +588,8 @@ func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID string, raw
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var curStatus string
-	err = tx.QueryRow(ctx, `SELECT status FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus)
+	var curStatus, curClaimToken string
+	err = tx.QueryRow(ctx, `SELECT status, claim_token FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus, &curClaimToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -593,6 +598,21 @@ func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID string, raw
 	}
 	if curStatus == TutorialStatusCancelled {
 		return nil, fmt.Errorf("%w: cannot upload steps to a cancelled tutorial", ErrConflict)
+	}
+	tok := strings.TrimSpace(claimToken)
+	if (tok != "" && curClaimToken != tok) || (tok == "" && curStatus == TutorialStatusGenerating && curClaimToken != "") {
+		return nil, fmt.Errorf("%w: tutorial %s claim token mismatch", ErrConflict, id)
+	}
+
+	existingSteps, existingFiles, err := loadTutorialStepsAndFilesQuerier(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(existingSteps) > 0 && tutorialStepsMatchExisting(existingSteps, existingFiles, steps) {
+		return buildTutorialStepManifestsFromStored(existingSteps, existingFiles), nil
+	}
+	if curStatus == TutorialStatusReady {
+		return nil, fmt.Errorf("%w: ready tutorial steps cannot be replaced with different content; create a new tutorial instead", ErrConflict)
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM tutorial_steps WHERE tutorial_id = $1`, id); err != nil {
@@ -619,18 +639,7 @@ func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID string, raw
 				f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent, f.UnifiedDiff); err != nil {
 				return nil, err
 			}
-			lineCount := CountLines(f.AfterContent)
-			if f.ChangeType == FileChangeDeleted {
-				lineCount = CountLines(f.BeforeContent)
-			}
-			fileManifests = append(fileManifests, TutorialFileManifest{
-				Path:         f.Path,
-				ChangeType:   f.ChangeType,
-				Language:     f.Language,
-				LineCount:    lineCount,
-				AddedLines:   f.AddedLines,
-				DeletedLines: f.DeletedLines,
-			})
+			fileManifests = append(fileManifests, makeTutorialFileManifest(f.Path, f.ChangeType, f.Language, f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent))
 		}
 
 		manifests = append(manifests, TutorialStepManifest{
@@ -649,6 +658,83 @@ func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID string, raw
 		return nil, err
 	}
 	return manifests, nil
+}
+
+func tutorialStepsMatchExisting(existingSteps []TutorialStep, existingFiles []TutorialFile, incoming []TutorialStepUploadInput) bool {
+	if len(existingSteps) != len(incoming) {
+		return false
+	}
+	filesByStep := make(map[int][]TutorialFile, len(existingSteps))
+	for _, f := range existingFiles {
+		filesByStep[f.StepIndex] = append(filesByStep[f.StepIndex], f)
+	}
+	for i, st := range incoming {
+		ex := existingSteps[i]
+		if ex.StepIndex != st.StepIndex || ex.CommitSHA != st.CommitSHA {
+			return false
+		}
+		exFiles := slices.Clone(filesByStep[st.StepIndex])
+		if len(exFiles) != len(st.Files) {
+			return false
+		}
+		slices.SortFunc(exFiles, func(a, b TutorialFile) int {
+			return strings.Compare(a.Path, b.Path)
+		})
+		inFiles := slices.Clone(st.Files)
+		slices.SortFunc(inFiles, func(a, b TutorialStepFileInput) int {
+			return strings.Compare(a.Path, b.Path)
+		})
+		for j, inf := range inFiles {
+			exf := exFiles[j]
+			if exf.Path != inf.Path ||
+				exf.ChangeType != inf.ChangeType ||
+				exf.Language != inf.Language ||
+				exf.AddedLines != inf.AddedLines ||
+				exf.DeletedLines != inf.DeletedLines ||
+				exf.BeforeContent != inf.BeforeContent ||
+				exf.AfterContent != inf.AfterContent ||
+				exf.UnifiedDiff != inf.UnifiedDiff {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func makeTutorialFileManifest(path, changeType, language string, added, deleted int, beforeContent, afterContent string) TutorialFileManifest {
+	lineCount := CountLines(afterContent)
+	if changeType == FileChangeDeleted {
+		lineCount = CountLines(beforeContent)
+	}
+	return TutorialFileManifest{
+		Path:         path,
+		ChangeType:   changeType,
+		Language:     language,
+		LineCount:    lineCount,
+		AddedLines:   added,
+		DeletedLines: deleted,
+	}
+}
+
+func buildTutorialStepManifestsFromStored(steps []TutorialStep, files []TutorialFile) []TutorialStepManifest {
+	filesByStep := make(map[int][]TutorialFileManifest, len(steps))
+	for _, f := range files {
+		filesByStep[f.StepIndex] = append(filesByStep[f.StepIndex], makeTutorialFileManifest(f.Path, f.ChangeType, f.Language, f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent))
+	}
+	manifests := make([]TutorialStepManifest, 0, len(steps))
+	for _, st := range steps {
+		fm := filesByStep[st.StepIndex]
+		if fm == nil {
+			fm = []TutorialFileManifest{}
+		}
+		manifests = append(manifests, TutorialStepManifest{
+			StepIndex: st.StepIndex,
+			Title:     st.Title,
+			CommitSHA: st.CommitSHA,
+			Files:     fm,
+		})
+	}
+	return manifests
 }
 
 func validateAndNormalizeTutorialSteps(rawSteps []TutorialStepUploadInput) ([]TutorialStepUploadInput, error) {
@@ -802,8 +888,8 @@ func (s *Store) SaveTutorialNotes(ctx context.Context, in *SaveTutorialNotesInpu
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var curStatus string
-	err = tx.QueryRow(ctx, `SELECT status FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus)
+	var curStatus, curClaimToken string
+	err = tx.QueryRow(ctx, `SELECT status, claim_token FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus, &curClaimToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SaveTutorialNotesResult{}, ErrNotFound
 	}
@@ -812,6 +898,10 @@ func (s *Store) SaveTutorialNotes(ctx context.Context, in *SaveTutorialNotesInpu
 	}
 	if curStatus == TutorialStatusCancelled {
 		return SaveTutorialNotesResult{}, fmt.Errorf("%w: cannot publish notes for a cancelled tutorial", ErrConflict)
+	}
+	tok := strings.TrimSpace(in.ClaimToken)
+	if (tok != "" && curClaimToken != tok) || (tok == "" && curStatus == TutorialStatusGenerating && curClaimToken != "") {
+		return SaveTutorialNotesResult{}, fmt.Errorf("%w: tutorial %s claim token mismatch", ErrConflict, id)
 	}
 
 	steps, files, err := loadTutorialStepsAndFilesQuerier(ctx, tx, id)
@@ -936,11 +1026,16 @@ func (s *Store) ClaimTutorial(ctx context.Context, tutorialID, workerID string, 
 		staleAfter = defaultTutorialClaimStale
 	}
 	staleMillis := staleAfter.Milliseconds()
+	claimToken, err := generatePrefixedID("clm_")
+	if err != nil {
+		return Tutorial{}, false, err
+	}
 
 	row := s.pool.QueryRow(ctx, `
 		UPDATE tutorials
 		SET status = $3,
 		    worker_id = $2,
+		    claim_token = $7,
 		    status_message = 'claimed by worker',
 		    error_message = '',
 		    heartbeat_at = NOW(),
@@ -951,7 +1046,7 @@ func (s *Store) ClaimTutorial(ctx context.Context, tutorialID, workerID string, 
 		      OR (status = $3 AND worker_id <> $5 AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - ($6 * INTERVAL '1 millisecond')))
 		  )
 		RETURNING `+tutorialColumns,
-		id, wID, TutorialStatusGenerating, TutorialStatusRequested, manualWorkerID, staleMillis)
+		id, wID, TutorialStatusGenerating, TutorialStatusRequested, manualWorkerID, staleMillis, claimToken)
 	tut, err := scanTutorialRow(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		var exists bool
@@ -970,9 +1065,11 @@ func (s *Store) ClaimTutorial(ctx context.Context, tutorialID, workerID string, 
 }
 
 // HeartbeatTutorial refreshes the worker lease timestamp and optional progress message on a generating tutorial.
-func (s *Store) HeartbeatTutorial(ctx context.Context, tutorialID, workerID, statusMessage, conversationID string) error {
+// When claimToken is non-empty, it must match the active claim token.
+func (s *Store) HeartbeatTutorial(ctx context.Context, tutorialID, workerID, claimToken, statusMessage, conversationID string) error {
 	id := strings.TrimSpace(tutorialID)
 	wID := strings.TrimSpace(workerID)
+	tok := strings.TrimSpace(claimToken)
 	if id == "" || wID == "" {
 		return fmt.Errorf("%w: tutorial_id and worker_id are required", ErrInvalidInput)
 	}
@@ -991,8 +1088,11 @@ func (s *Store) HeartbeatTutorial(ctx context.Context, tutorialID, workerID, sta
 		    status_message = CASE WHEN $3 <> '' THEN $3 ELSE status_message END,
 		    source_conversation_id = CASE WHEN $4 <> '' THEN $4 ELSE source_conversation_id END,
 		    updated_at = NOW()
-		WHERE id = $1 AND status = $5 AND worker_id = $2`,
-		id, wID, cleanMsg, cleanConv, TutorialStatusGenerating)
+		WHERE id = $1
+		  AND status = $5
+		  AND worker_id = $2
+		  AND (claim_token = '' OR claim_token = $6)`,
+		id, wID, cleanMsg, cleanConv, TutorialStatusGenerating, tok)
 	if err != nil {
 		return err
 	}
@@ -1011,28 +1111,43 @@ func (s *Store) HeartbeatTutorial(ctx context.Context, tutorialID, workerID, sta
 	return fmt.Errorf("%w: tutorial %s lease held by %q in status %q", ErrConflict, id, curWorker, curStatus)
 }
 
+// UpdateTutorialStatusInput specifies generation progress, failure state, or conversation ID updates.
+type UpdateTutorialStatusInput struct {
+	TutorialID           string
+	Status               string
+	StatusMessage        string
+	ErrorMessage         string
+	SourceConversationID string
+	ClaimToken           string
+}
+
 // UpdateTutorialStatus updates generation progress, failure state, or agent conversation ID on a tutorial.
-func (s *Store) UpdateTutorialStatus(ctx context.Context, tutorialID, status, statusMessage, errorMessage, conversationID string) (Tutorial, error) {
-	id := strings.TrimSpace(tutorialID)
+// When ClaimToken is non-empty, the update requires matching lease ownership.
+func (s *Store) UpdateTutorialStatus(ctx context.Context, in *UpdateTutorialStatusInput) (Tutorial, error) {
+	if in == nil {
+		return Tutorial{}, fmt.Errorf("%w: status input is required", ErrInvalidInput)
+	}
+	id := strings.TrimSpace(in.TutorialID)
 	if id == "" {
 		return Tutorial{}, fmt.Errorf("%w: tutorial_id is required", ErrInvalidInput)
 	}
-	cleanStatus, err := validateTutorialStatus(status)
+	cleanStatus, err := validateTutorialStatus(in.Status)
 	if err != nil {
 		return Tutorial{}, err
 	}
-	cleanMsg, err := cleanTutorialText("status_message", statusMessage, false)
+	cleanMsg, err := cleanTutorialText("status_message", in.StatusMessage, false)
 	if err != nil {
 		return Tutorial{}, err
 	}
-	cleanErr, err := cleanTutorialText("error_message", errorMessage, false)
+	cleanErr, err := cleanTutorialText("error_message", in.ErrorMessage, false)
 	if err != nil {
 		return Tutorial{}, err
 	}
-	cleanConv, err := cleanTutorialText("source_conversation_id", conversationID, false)
+	cleanConv, err := cleanTutorialText("source_conversation_id", in.SourceConversationID, false)
 	if err != nil {
 		return Tutorial{}, err
 	}
+	claimToken := strings.TrimSpace(in.ClaimToken)
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -1040,8 +1155,8 @@ func (s *Store) UpdateTutorialStatus(ctx context.Context, tutorialID, status, st
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var curStatus string
-	err = tx.QueryRow(ctx, `SELECT status FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus)
+	var curStatus, curClaimToken string
+	err = tx.QueryRow(ctx, `SELECT status, claim_token FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus, &curClaimToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Tutorial{}, ErrNotFound
 	}
@@ -1050,6 +1165,17 @@ func (s *Store) UpdateTutorialStatus(ctx context.Context, tutorialID, status, st
 	}
 	if curStatus == TutorialStatusCancelled && cleanStatus != TutorialStatusRequested && cleanStatus != TutorialStatusCancelled {
 		return Tutorial{}, fmt.Errorf("%w: cancelled tutorial cannot transition to %q", ErrConflict, cleanStatus)
+	}
+	if claimToken != "" {
+		if curClaimToken != claimToken {
+			return Tutorial{}, fmt.Errorf("%w: tutorial %s claim token mismatch", ErrConflict, id)
+		}
+		if cleanStatus == TutorialStatusFailed && curStatus != TutorialStatusGenerating {
+			return Tutorial{}, fmt.Errorf("%w: tutorial %s in status %q cannot transition to failed", ErrConflict, id, curStatus)
+		}
+	} else if curStatus == TutorialStatusGenerating && curClaimToken != "" &&
+		cleanStatus != TutorialStatusCancelled && cleanStatus != TutorialStatusRequested {
+		return Tutorial{}, fmt.Errorf("%w: tutorial %s requires matching claim token while generating", ErrConflict, id)
 	}
 
 	row := tx.QueryRow(ctx, `
@@ -1104,6 +1230,7 @@ func (s *Store) RetryTutorial(ctx context.Context, tutorialID string) (Tutorial,
 		    status_message = 'queued for retry',
 		    error_message = '',
 		    worker_id = '',
+		    claim_token = '',
 		    heartbeat_at = NULL,
 		    updated_at = NOW()
 		WHERE id = $1
@@ -1147,6 +1274,7 @@ func (s *Store) CancelTutorial(ctx context.Context, tutorialID string) (Tutorial
 		UPDATE tutorials
 		SET status = $2,
 		    status_message = 'cancelled by user',
+		    claim_token = '',
 		    updated_at = NOW()
 		WHERE id = $1
 		RETURNING `+tutorialColumns, id, TutorialStatusCancelled)
@@ -1439,7 +1567,7 @@ func (s *Store) AddTutorialComment(ctx context.Context, in *AddTutorialCommentIn
 			}
 		}
 		snippet = strings.TrimSpace(in.CodeSnippet)
-	case TutorialCommentSideFile:
+	case TutorialCommentSideFile, TutorialCommentSideBefore, TutorialCommentSideAfter:
 		filePath, err = normalizeReviewPath(in.FilePath)
 		if err != nil {
 			return TutorialComment{}, err
@@ -1457,7 +1585,7 @@ func (s *Store) AddTutorialComment(ctx context.Context, in *AddTutorialCommentIn
 			return TutorialComment{}, err
 		}
 		content := afterContent
-		if changeType == FileChangeDeleted {
+		if side == TutorialCommentSideBefore || (side == TutorialCommentSideFile && changeType == FileChangeDeleted) {
 			content = beforeContent
 		}
 		lineCount := CountLines(content)
@@ -1692,14 +1820,17 @@ func (s *Store) ListTutorialComments(ctx context.Context, filter *TutorialCommen
 }
 
 // ListPendingTutorials returns queued or stale-generating tutorials ordered oldest-first for worker catch-up replay.
-func (s *Store) ListPendingTutorials(ctx context.Context) ([]Tutorial, error) {
+func (s *Store) ListPendingTutorials(ctx context.Context, staleAfter time.Duration) ([]Tutorial, error) {
+	if staleAfter <= 0 {
+		staleAfter = defaultTutorialClaimStale
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+tutorialColumns+`
 		FROM tutorials
 		WHERE status = $1
 		   OR (status = $2 AND worker_id <> $3 AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - ($4 * INTERVAL '1 millisecond')))
 		ORDER BY created_at ASC, id ASC`,
-		TutorialStatusRequested, TutorialStatusGenerating, manualWorkerID, defaultTutorialClaimStale.Milliseconds())
+		TutorialStatusRequested, TutorialStatusGenerating, manualWorkerID, staleAfter.Milliseconds())
 	if err != nil {
 		return nil, err
 	}
@@ -2416,7 +2547,7 @@ func scanTutorialRow(row pgx.Row) (Tutorial, error) {
 	if err := row.Scan(
 		&t.ID, &t.ReviewID, &t.Project, &t.Title, &t.Subtitle, &t.Language, &t.FocusPrompt,
 		&t.Status, &t.StatusMessage, &t.ErrorMessage, &t.OverviewMD, &scopeRaw, &diagRaw,
-		&sourceRaw, &t.SourceAgent, &t.SourceConversationID, &t.WorkerID, &t.HeartbeatAt,
+		&sourceRaw, &t.SourceAgent, &t.SourceConversationID, &t.WorkerID, &t.ClaimToken, &t.HeartbeatAt,
 		&t.CreatedAt, &t.UpdatedAt,
 	); err != nil {
 		return Tutorial{}, err

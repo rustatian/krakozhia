@@ -89,6 +89,7 @@ export interface ReviewRevision {
   reading_order: string[];
   diagram?: ReviewDiagram;
   diagram_mermaid?: string;
+  guidance_from_revision?: number;
   status: "draft" | "ready";
   source_agent?: string;
   created_at: string;
@@ -384,7 +385,7 @@ export interface TutorialComment {
   step_index: number;
   parent_id?: number;
   file_path?: string;
-  side: "file" | "general";
+  side: "file" | "before" | "after" | "general";
   start_line?: number;
   end_line?: number;
   code_snippet?: string;

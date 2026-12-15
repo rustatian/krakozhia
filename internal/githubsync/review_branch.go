@@ -20,6 +20,7 @@ import (
 const (
 	defaultRESTBaseURL          = "https://api.github.com"
 	maxCompareResponseBytes     = 8 << 20
+	maxGitHubCompareFiles       = 300
 	maxContentResponseBytes     = 2 << 20
 	maxSyncFileFetchConcurrency = 6
 	maxStepSummaryCommits       = 10
@@ -35,12 +36,13 @@ type BranchClientConfig struct {
 
 // BranchSnapshotRequest specifies the GitHub repository, branch, and previous revision context to sync.
 type BranchSnapshotRequest struct {
-	RepoFullName string
-	Branch       string
-	BaseRef      string
-	BaseSHA      string
-	PrevHeadSHA  string
-	PrevFiles    []store.ReviewFile
+	RepoFullName       string
+	Branch             string
+	BaseRef            string
+	BaseSHA            string
+	PrevHeadSHA        string
+	PrevSnapshotOrigin string
+	PrevFiles          []store.ReviewFile
 }
 
 // BranchSnapshot holds a remote branch diff prepared for Store.SyncReviewRevision.
@@ -178,9 +180,10 @@ func (c *BranchClient) FetchBranchSnapshot(ctx context.Context, req *BranchSnaps
 
 	prevBaseSHA := strings.TrimSpace(req.BaseSHA)
 	prevHeadSHA := strings.TrimSpace(req.PrevHeadSHA)
+	prevOrigin := strings.TrimSpace(req.PrevSnapshotOrigin)
 	mergeBaseSHA := cmp.Or(strings.TrimSpace(compare.MergeBaseCommit.SHA), strings.TrimSpace(compare.BaseCommit.SHA), prevBaseSHA)
 
-	if headSHA == prevHeadSHA && (mergeBaseSHA == "" || mergeBaseSHA == prevBaseSHA) {
+	if prevOrigin != store.SnapshotOriginWorkingTree && headSHA == prevHeadSHA && (mergeBaseSHA == "" || mergeBaseSHA == prevBaseSHA) {
 		return &BranchSnapshot{
 			RepoFullName: repoFullName,
 			BaseSHA:      mergeBaseSHA,
@@ -195,8 +198,19 @@ func (c *BranchClient) FetchBranchSnapshot(ctx context.Context, req *BranchSnaps
 			Message:    fmt.Sprintf("branch %q has no changes ahead of %s", branch, baseRef),
 		}
 	}
+	// GitHub's compare endpoint caps the files array at 300 entries without indicating truncation.
+	// See https://docs.github.com/en/rest/commits/commits?apiVersion=2022-11-28#compare-two-commits
+	if len(compare.Files) >= maxGitHubCompareFiles {
+		return nil, &BranchSyncError{
+			StatusCode: http.StatusUnprocessableEntity,
+			Message: fmt.Sprintf(
+				"GitHub compare returned %d files (API limit %d) and may be truncated; push the complete local snapshot with `krakozhia review push --review <id>` instead",
+				len(compare.Files), maxGitHubCompareFiles,
+			),
+		}
+	}
 
-	files, err := c.buildReviewFiles(ctx, owner, repo, mergeBaseSHA, headSHA, prevBaseSHA, token, compare.Files, req.PrevFiles)
+	files, err := c.buildReviewFiles(ctx, owner, repo, mergeBaseSHA, headSHA, prevBaseSHA, prevOrigin, token, compare.Files, req.PrevFiles)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +281,7 @@ type pendingFileFetch struct {
 
 func (c *BranchClient) buildReviewFiles(
 	ctx context.Context,
-	owner, repo, mergeBaseSHA, headSHA, prevBaseSHA, token string,
+	owner, repo, mergeBaseSHA, headSHA, prevBaseSHA, prevOrigin, token string,
 	ghFiles []ghCompareFile,
 	prevFiles []store.ReviewFile,
 ) ([]store.ReviewFileInput, error) {
@@ -279,7 +293,7 @@ func (c *BranchClient) buildReviewFiles(
 	results := make([]store.ReviewFileInput, 0, len(ghFiles))
 	changedPaths := make(map[string]struct{}, len(ghFiles))
 	var pending []pendingFileFetch
-	canReuseBase := mergeBaseSHA != "" && mergeBaseSHA == prevBaseSHA
+	canReuseBase := prevOrigin != store.SnapshotOriginWorkingTree && mergeBaseSHA != "" && mergeBaseSHA == prevBaseSHA
 
 	for _, gf := range ghFiles {
 		changeType, ok := mapGitHubFileStatus(gf.Status)

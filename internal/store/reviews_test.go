@@ -775,18 +775,18 @@ func TestStoreReviewsLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrInvalidInput for nested reply, got %v", err)
 	}
 
-	humanAfter0, statusAfter0, err := s.ListHumanReviewCommentsAfter(ctx, created.ID, 0)
-	if err != nil || statusAfter0 != store.ReviewStatusOpen || len(humanAfter0) != 1 || humanAfter0[0].ID != c1.ID {
-		t.Fatalf("ListHumanReviewCommentsAfter(0) = (%+v, %q, %v)", humanAfter0, statusAfter0, err)
+	watchState0, err := s.ListHumanReviewCommentsAfter(ctx, created.ID, 0)
+	if err != nil || watchState0.Status != store.ReviewStatusOpen || watchState0.CurrentRevision != 2 || len(watchState0.Comments) != 1 || watchState0.Comments[0].ID != c1.ID {
+		t.Fatalf("ListHumanReviewCommentsAfter(0) = (%+v, %v)", watchState0, err)
 	}
-	humanAfterC1, _, err := s.ListHumanReviewCommentsAfter(ctx, created.ID, c1.ID)
-	if err != nil || len(humanAfterC1) != 0 {
-		t.Fatalf("ListHumanReviewCommentsAfter(%d) = (%+v, %v), want empty", c1.ID, humanAfterC1, err)
+	watchStateC1, err := s.ListHumanReviewCommentsAfter(ctx, created.ID, c1.ID)
+	if err != nil || len(watchStateC1.Comments) != 0 {
+		t.Fatalf("ListHumanReviewCommentsAfter(%d) = (%+v, %v), want empty", c1.ID, watchStateC1, err)
 	}
-	if _, _, err := s.ListHumanReviewCommentsAfter(ctx, created.ID, -1); !errors.Is(err, store.ErrInvalidInput) {
+	if _, err := s.ListHumanReviewCommentsAfter(ctx, created.ID, -1); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("expected ErrInvalidInput for negative afterID, got %v", err)
 	}
-	if _, _, err := s.ListHumanReviewCommentsAfter(ctx, "rev_missing", 0); !errors.Is(err, store.ErrNotFound) {
+	if _, err := s.ListHumanReviewCommentsAfter(ctx, "rev_missing", 0); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound for missing review, got %v", err)
 	}
 	if exists, err := s.ReviewExists(ctx, created.ID); err != nil || !exists {
@@ -1895,11 +1895,47 @@ func TestStoreSyncReviewRevision(t *testing.T) {
 	if detail.Revision.SummaryMD != "Original summary." || !strings.Contains(detail.Revision.StepSummaryMD, "3333333") {
 		t.Fatalf("unexpected summaries: summary=%q step=%q", detail.Revision.SummaryMD, detail.Revision.StepSummaryMD)
 	}
+	if len(detail.Revision.Tests) != 0 {
+		t.Fatalf("synced revision inherited stale tests = %+v, want empty", detail.Revision.Tests)
+	}
+	if detail.Revision.GuidanceFromRevision != 1 {
+		t.Fatalf("GuidanceFromRevision = %d, want 1", detail.Revision.GuidanceFromRevision)
+	}
+	rev1Detail, err := s.GetReview(ctx, created.ID, 1)
+	if err != nil {
+		t.Fatalf("GetReview rev1: %v", err)
+	}
+	if len(rev1Detail.Revision.Tests) != 1 || !rev1Detail.Revision.Tests[0].Passed {
+		t.Fatalf("rev1 tests = %+v, want original passing test preserved", rev1Detail.Revision.Tests)
+	}
+	if rev1Detail.Revision.GuidanceFromRevision != 0 {
+		t.Fatalf("rev1 GuidanceFromRevision = %d, want 0", rev1Detail.Revision.GuidanceFromRevision)
+	}
 	if len(detail.WhyNotes) != 1 || detail.WhyNotes[0].FilePath != "keep.go" {
 		t.Fatalf("expected only unchanged file WHY note carried forward, got %+v", detail.WhyNotes)
 	}
 	if !detail.Files[0].Viewed || detail.Files[1].Viewed {
 		t.Fatalf("expected keep.go viewed=true and edit.go viewed=false, got %+v", detail.Files)
+	}
+
+	// Calling SaveReviewNotes on a synced revision clears guidance_from_revision and records fresh tests.
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:      created.ID,
+		Revision:      2,
+		SummaryMD:     "Updated summary for rev 2.",
+		StepSummaryMD: "Re-annotated rev 2.",
+		ReadingOrder:  []string{"keep.go", "edit.go"},
+		Tests:         []store.ReviewTestEntry{{Command: "go test ./...", Passed: true, Summary: "rev 2 pass"}},
+		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "keep.go", Side: store.SideAfter, StartLine: 2, EndLine: 2, BodyMD: "Keep note."}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes rev 2: %v", err)
+	}
+	refreshed, err := s.GetReview(ctx, created.ID, 2)
+	if err != nil {
+		t.Fatalf("GetReview rev 2 after notes: %v", err)
+	}
+	if refreshed.Revision.GuidanceFromRevision != 0 || len(refreshed.Revision.Tests) != 1 {
+		t.Fatalf("expected fresh guidance and tests on rev 2, got guidance=%d tests=%+v", refreshed.Revision.GuidanceFromRevision, refreshed.Revision.Tests)
 	}
 
 	// Archived review must reject sync with ErrConflict.
@@ -1922,5 +1958,74 @@ func TestStoreSyncReviewRevision(t *testing.T) {
 	}
 	if _, err := s.ResolveReviewRepo(ctx, "ambigproj", ""); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("ResolveReviewRepo ambiguous err = %v, want ErrInvalidInput", err)
+	}
+
+	// Working-tree revision must bypass the SHA up-to-date shortcut when synced at the same HEAD SHA.
+	wtRev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project:        "krakozhia",
+		RepoFullName:   "rustatian/krakozhia",
+		Title:          "feat: working tree sync",
+		Branch:         "feat/wt-sync",
+		BaseRef:        "main",
+		BaseSHA:        "1111111111111111111111111111111111111111",
+		HeadSHA:        "2222222222222222222222222222222222222222",
+		SnapshotOrigin: store.SnapshotOriginWorkingTree,
+		SourceAgent:    "cli",
+		Files: []store.ReviewFileInput{
+			{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "func Dirty() {}\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview working tree: %v", err)
+	}
+	syncState, err := s.GetReviewSyncState(ctx, wtRev.ID)
+	if err != nil {
+		t.Fatalf("GetReviewSyncState: %v", err)
+	}
+	if syncState.SnapshotOrigin != store.SnapshotOriginWorkingTree {
+		t.Fatalf("syncState.SnapshotOrigin = %q, want %q", syncState.SnapshotOrigin, store.SnapshotOriginWorkingTree)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     wtRev.ID,
+		Revision:     1,
+		SummaryMD:    "Dirty summary.",
+		ReadingOrder: []string{"a.go"},
+		WhyNotes:     []store.ReviewWhyNoteInput{{FilePath: "a.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "Dirty code."}},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes wt: %v", err)
+	}
+	if _, err := s.UpdateReviewStatus(ctx, wtRev.ID, store.ReviewStatusApproved, 1); err != nil {
+		t.Fatalf("approve wt rev 1: %v", err)
+	}
+	wtSynced, err := s.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
+		ReviewID:      wtRev.ID,
+		RepoFullName:  "rustatian/krakozhia",
+		BaseSHA:       "1111111111111111111111111111111111111111",
+		HeadSHA:       "2222222222222222222222222222222222222222",
+		StepSummaryMD: "Synced published commit.",
+		Files: []store.ReviewFileInput{
+			{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "func Published() {}\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncReviewRevision after working tree: %v", err)
+	}
+	if !wtSynced.Synced || wtSynced.UpToDate || wtSynced.Revision != 2 || wtSynced.Status != store.ReviewStatusOpen {
+		t.Fatalf("expected working-tree review to sync into rev 2 open, got %+v", wtSynced)
+	}
+	wtNoop, err := s.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
+		ReviewID:     wtRev.ID,
+		RepoFullName: "rustatian/krakozhia",
+		BaseSHA:      "1111111111111111111111111111111111111111",
+		HeadSHA:      "2222222222222222222222222222222222222222",
+		Files: []store.ReviewFileInput{
+			{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "func Published() {}\n"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SyncReviewRevision commit noop: %v", err)
+	}
+	if wtNoop.Synced || !wtNoop.UpToDate || wtNoop.Revision != 2 {
+		t.Fatalf("expected second sync after commit snapshot to be up to date, got %+v", wtNoop)
 	}
 }

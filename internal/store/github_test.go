@@ -88,7 +88,7 @@ func TestGitHubRoadmapStoreLifecycle(t *testing.T) {
 		if j == nil {
 			break
 		}
-		if err := s.CompleteJob(ctx, j.ID); err != nil {
+		if err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
 			t.Fatalf("drain chat CompleteJob: %v", err)
 		}
 	}
@@ -102,7 +102,7 @@ func TestGitHubRoadmapStoreLifecycle(t *testing.T) {
 	if err != nil || aliasJob == nil || aliasJob.JobType != "distill_project_roadmap" || aliasJob.TargetID != "core" {
 		t.Fatalf("expected distill_project_roadmap for core, got %+v, err=%v", aliasJob, err)
 	}
-	if err := s.CompleteJob(ctx, aliasJob.ID); err != nil {
+	if err := s.CompleteJob(ctx, aliasJob.ID, aliasJob.LeaseOwner, aliasJob.Attempts); err != nil {
 		t.Fatalf("CompleteJob aliasJob: %v", err)
 	}
 
@@ -177,10 +177,10 @@ func TestGitHubRoadmapStoreLifecycle(t *testing.T) {
 	if err != nil || job == nil || job.JobType != "embed_github_item" || job.TargetID != item.ID {
 		t.Fatalf("ClaimNextJob = %+v, err=%v", job, err)
 	}
-	if err := s.UpdateGitHubItemEmbedding(ctx, item.ID, unitVec(1024, 3, 1.0)); err != nil {
-		t.Fatalf("UpdateGitHubItemEmbedding: %v", err)
+	if updated, err := s.UpdateGitHubItemEmbedding(ctx, item.ID, "", unitVec(1024, 3, 1.0)); err != nil || !updated {
+		t.Fatalf("UpdateGitHubItemEmbedding = (%v, %v)", updated, err)
 	}
-	if err := s.CompleteJob(ctx, job.ID); err != nil {
+	if err := s.CompleteJob(ctx, job.ID, job.LeaseOwner, job.Attempts); err != nil {
 		t.Fatalf("CompleteJob: %v", err)
 	}
 
@@ -241,5 +241,198 @@ func TestGitHubRoadmapStoreLifecycle(t *testing.T) {
 	wtRepos, err := s.ListReposForProject(ctx, "core-wt")
 	if err != nil || len(wtRepos) != 1 || wtRepos[0].FullName != "rapira-rs/rapira" {
 		t.Fatalf("ListReposForProject(core-wt) = %+v, err=%v", wtRepos, err)
+	}
+}
+
+func TestUpsertGitHubItemClearsStaleEmbedding(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	if err := s.UpsertGitHubRepo(ctx, store.GitHubRepo{
+		FullName: "rustatian/krakozhia",
+		Owner:    "rustatian",
+		Name:     "krakozhia",
+		Project:  "krakozhia",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepo: %v", err)
+	}
+
+	item := store.GitHubItem{
+		ID:              "rustatian/krakozhia#issue:55",
+		RepoFullName:    "rustatian/krakozhia",
+		Owner:           "rustatian",
+		Project:         "krakozhia",
+		Kind:            "issue",
+		Number:          55,
+		State:           "open",
+		Title:           "Original alpha transport title",
+		Body:            "Original alpha body.",
+		URL:             "https://github.com/rustatian/krakozhia/issues/55",
+		GitHubCreatedAt: now.Add(-time.Hour),
+		GitHubUpdatedAt: now,
+	}
+	if changed, err := s.UpsertGitHubItem(ctx, item); err != nil || !changed {
+		t.Fatalf("UpsertGitHubItem v1 = (%v, %v)", changed, err)
+	}
+	v1Stored, err := s.GetGitHubItem(ctx, item.ID)
+	if err != nil {
+		t.Fatalf("GetGitHubItem v1: %v", err)
+	}
+	vec1 := unitVec(1024, 5, 1.0)
+	if updated, err := s.UpdateGitHubItemEmbedding(ctx, item.ID, v1Stored.ContentHash, vec1); err != nil || !updated {
+		t.Fatalf("UpdateGitHubItemEmbedding v1 = (%v, %v)", updated, err)
+	}
+	// Complete initial embed job so we can observe re-queuing after edit and failed refresh.
+	if j, err := s.ClaimNextJob(ctx); err != nil || j == nil {
+		t.Fatalf("ClaimNextJob v1 = (%+v, %v)", j, err)
+	} else if err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
+		t.Fatalf("CompleteJob v1: %v", err)
+	}
+
+	// Edit title/body; embedding must be cleared until a fresh vector is computed.
+	item.Title = "Completely renamed beta billing title"
+	item.Body = "Completely different beta billing body."
+	item.GitHubUpdatedAt = now.Add(time.Minute)
+	if changed, err := s.UpsertGitHubItem(ctx, item); err != nil || !changed {
+		t.Fatalf("UpsertGitHubItem v2 = (%v, %v)", changed, err)
+	}
+	v2Stored, err := s.GetGitHubItem(ctx, item.ID)
+	if err != nil {
+		t.Fatalf("GetGitHubItem v2: %v", err)
+	}
+
+	hits, err := s.SearchKnowledge(ctx, store.SearchQuery{
+		Form:        store.FormVector,
+		QueryVector: vec1,
+		Kind:        "github",
+		Project:     "krakozhia",
+		Limit:       5,
+	})
+	if err != nil {
+		t.Fatalf("SearchKnowledge semantic after edit: %v", err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("edited item still matched stale v1 embedding: %+v", hits)
+	}
+
+	// Exhaust the v2 embed_github_item job; unchanged re-upsert must re-queue because embedding is NULL.
+	for range 5 {
+		j, err := s.ClaimNextJob(ctx)
+		if err != nil || j == nil || j.JobType != "embed_github_item" {
+			t.Fatalf("ClaimNextJob v2 fail = (%+v, %v)", j, err)
+		}
+		if err := s.FailJob(ctx, j.ID, j.LeaseOwner, j.Attempts, "embed outage", 0); err != nil {
+			t.Fatalf("FailJob v2: %v", err)
+		}
+	}
+	if changed, err := s.UpsertGitHubItem(ctx, item); err != nil || changed {
+		t.Fatalf("unchanged UpsertGitHubItem after failed refresh = (%v, %v)", changed, err)
+	}
+	pendingJobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "pending", Limit: 10})
+	if err != nil || len(pendingJobs) != 1 || pendingJobs[0].JobType != "embed_github_item" {
+		t.Fatalf("expected re-queued embed_github_item after failed refresh, got %+v, err=%v", pendingJobs, err)
+	}
+
+	// Reverse-order embedding completion: v2 writes first, then late v1 write must be rejected.
+	vec2 := unitVec(1024, 9, 1.0)
+	if updated, err := s.UpdateGitHubItemEmbedding(ctx, item.ID, v2Stored.ContentHash, vec2); err != nil || !updated {
+		t.Fatalf("UpdateGitHubItemEmbedding v2 = (%v, %v)", updated, err)
+	}
+	if updated, err := s.UpdateGitHubItemEmbedding(ctx, item.ID, v1Stored.ContentHash, vec1); err != nil || updated {
+		t.Fatalf("stale UpdateGitHubItemEmbedding v1 = (%v, %v), want (false, nil)", updated, err)
+	}
+
+	hitsV2, err := s.SearchKnowledge(ctx, store.SearchQuery{
+		Form:        store.FormVector,
+		QueryVector: vec2,
+		Kind:        "github",
+		Project:     "krakozhia",
+		Limit:       5,
+	})
+	if err != nil || len(hitsV2) != 1 || hitsV2[0].ID != item.ID {
+		t.Fatalf("SearchKnowledge v2 = (%+v, %v), want %q", hitsV2, err, item.ID)
+	}
+	hitsOld, err := s.SearchKnowledge(ctx, store.SearchQuery{
+		Form:        store.FormVector,
+		QueryVector: vec1,
+		Kind:        "github",
+		Project:     "krakozhia",
+		Limit:       5,
+	})
+	if err != nil {
+		t.Fatalf("SearchKnowledge old vec after v2: %v", err)
+	}
+	for _, h := range hitsOld {
+		if h.ID == item.ID && h.Distance != nil && *h.Distance < 0.5 {
+			t.Fatalf("stale v1 vector overwrote v2 embedding: %+v", h)
+		}
+	}
+}
+
+func TestCloseMissingOpenGitHubItems(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	now := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
+	if err := s.UpsertGitHubRepo(ctx, store.GitHubRepo{
+		FullName: "rustatian/krakozhia",
+		Owner:    "rustatian",
+		Name:     "krakozhia",
+		Project:  "krakozhia",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepo: %v", err)
+	}
+
+	seed := []store.GitHubItem{
+		{ID: "rustatian/krakozhia#pr:1", RepoFullName: "rustatian/krakozhia", Owner: "rustatian", Project: "krakozhia", Kind: "pr", Number: 1, State: "open", Title: "Still open PR", Body: "Open.", URL: "https://example.com/1", GitHubCreatedAt: now, GitHubUpdatedAt: now},
+		{ID: "rustatian/krakozhia#pr:2", RepoFullName: "rustatian/krakozhia", Owner: "rustatian", Project: "krakozhia", Kind: "pr", Number: 2, State: "draft", Title: "Vanished draft PR", Body: "Draft.", URL: "https://example.com/2", GitHubCreatedAt: now, GitHubUpdatedAt: now},
+		{ID: "rustatian/krakozhia#pr:3", RepoFullName: "rustatian/krakozhia", Owner: "rustatian", Project: "krakozhia", Kind: "pr", Number: 3, State: "merged", Title: "Already merged PR", Body: "Merged.", URL: "https://example.com/3", GitHubCreatedAt: now, GitHubUpdatedAt: now},
+		{ID: "rustatian/krakozhia#issue:4", RepoFullName: "rustatian/krakozhia", Owner: "rustatian", Project: "krakozhia", Kind: "issue", Number: 4, State: "open", Title: "Open issue untouched by PR reconcile", Body: "Issue.", URL: "https://example.com/4", GitHubCreatedAt: now, GitHubUpdatedAt: now},
+	}
+	for _, it := range seed {
+		if _, err := s.UpsertGitHubItem(ctx, it); err != nil {
+			t.Fatalf("UpsertGitHubItem %s: %v", it.ID, err)
+		}
+		if ok, err := s.UpdateGitHubItemEmbedding(ctx, it.ID, "", unitVec(1024, 2, 1.0)); err != nil || !ok {
+			t.Fatalf("UpdateGitHubItemEmbedding %s = (%v, %v)", it.ID, ok, err)
+		}
+	}
+
+	closed, err := s.CloseMissingOpenGitHubItems(ctx, "rustatian/krakozhia", "pr", []string{"rustatian/krakozhia#pr:1"})
+	if err != nil || closed != 1 {
+		t.Fatalf("CloseMissingOpenGitHubItems = (%d, %v), want (1, nil)", closed, err)
+	}
+
+	for _, want := range []struct {
+		id    string
+		state string
+	}{
+		{"rustatian/krakozhia#pr:1", "open"},
+		{"rustatian/krakozhia#pr:2", "closed"},
+		{"rustatian/krakozhia#pr:3", "merged"},
+		{"rustatian/krakozhia#issue:4", "open"},
+	} {
+		got, err := s.GetGitHubItem(ctx, want.id)
+		if err != nil || got.State != want.state {
+			t.Fatalf("item %s = (%q, %v), want %q", want.id, got.State, err, want.state)
+		}
+	}
+
+	// Reconciled PR #2 must have its stale embedding cleared.
+	hits, err := s.SearchKnowledge(ctx, store.SearchQuery{
+		Form:        store.FormVector,
+		QueryVector: unitVec(1024, 2, 1.0),
+		Kind:        "github",
+		Project:     "krakozhia",
+		Limit:       10,
+	})
+	if err != nil {
+		t.Fatalf("SearchKnowledge: %v", err)
+	}
+	for _, h := range hits {
+		if h.ID == "rustatian/krakozhia#pr:2" {
+			t.Fatalf("reconciled PR #2 still retained stale embedding in vector search")
+		}
 	}
 }

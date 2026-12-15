@@ -20,19 +20,23 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
+const maxCLIResponseBytes int64 = 64 << 20
+
 // Client calls the krakozhia REST API with bearer authentication.
 type Client struct {
-	baseURL string
-	token   string
-	http    *http.Client
+	baseURL          string
+	token            string
+	http             *http.Client
+	maxResponseBytes int64
 }
 
 // NewClient constructs a REST API client for baseURL and bearer token.
 func NewClient(baseURL, token string) *Client {
 	return &Client{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		token:   token,
-		http:    &http.Client{Timeout: 120 * time.Second},
+		baseURL:          strings.TrimRight(baseURL, "/"),
+		token:            token,
+		http:             &http.Client{Timeout: 120 * time.Second},
+		maxResponseBytes: maxCLIResponseBytes,
 	}
 }
 
@@ -82,9 +86,16 @@ func (c *Client) doRequest(ctx context.Context, method, path string, reqBody any
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	limit := c.maxResponseBytes
+	if limit <= 0 {
+		limit = maxCLIResponseBytes
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(raw)) > limit {
+		return fmt.Errorf("response body exceeds %d byte limit", limit)
 	}
 	if resp.StatusCode >= 300 {
 		return formatAPIError(resp.StatusCode, raw)
@@ -97,18 +108,25 @@ func (c *Client) doRequest(ctx context.Context, method, path string, reqBody any
 	return nil
 }
 
+type apiHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *apiHTTPError) Error() string { return e.Message }
+
 func formatAPIError(statusCode int, raw []byte) error {
 	var apiErr struct {
 		Error    string `json:"error"`
 		Findings []any  `json:"findings"`
 	}
-	if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != "" {
-		if len(apiErr.Findings) > 0 {
-			return fmt.Errorf("http %d: %s (%v)", statusCode, apiErr.Error, apiErr.Findings)
-		}
-		return fmt.Errorf("http %d: %s", statusCode, apiErr.Error)
+	if json.Unmarshal(raw, &apiErr) != nil || apiErr.Error == "" {
+		return &apiHTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s", statusCode, strings.TrimSpace(string(raw)))}
 	}
-	return fmt.Errorf("http %d: %s", statusCode, strings.TrimSpace(string(raw)))
+	if len(apiErr.Findings) > 0 {
+		return &apiHTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s (%v)", statusCode, apiErr.Error, apiErr.Findings)}
+	}
+	return &apiHTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s", statusCode, apiErr.Error)}
 }
 
 // Search queries /api/v1/search.
@@ -601,28 +619,30 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 	sseClient, closeSSE := c.newSSEClient()
 	defer closeSSE()
 
-	q := url.Values{}
+	baseQ := url.Values{}
 	if afterComment > 0 {
-		q.Set("after_comment", strconv.FormatInt(afterComment, 10))
+		baseQ.Set("after_comment", strconv.FormatInt(afterComment, 10))
 	}
 	baseTarget := c.baseURL + "/api/v1/reviews/" + url.PathEscape(cleanID) + "/events"
-	targetNoIgnore := baseTarget
-	if encoded := q.Encode(); encoded != "" {
-		targetNoIgnore += "?" + encoded
-	}
-	q.Set("ignore_approved", "1")
-	targetIgnore := baseTarget + "?" + q.Encode()
 
 	backoffs := []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second}
 	attempt := 0
+	ignoreApprovedRev := 0
 
 	for {
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
 		idleTimer := time.AfterFunc(sseIdleTimeout, attemptCancel)
 
-		target := targetNoIgnore
+		q := baseQ.Clone()
 		if ignoreApproved {
-			target = targetIgnore
+			q.Set("ignore_approved", "1")
+			if ignoreApprovedRev > 0 {
+				q.Set("ignore_approved_revision", strconv.Itoa(ignoreApprovedRev))
+			}
+		}
+		target := baseTarget
+		if encoded := q.Encode(); encoded != "" {
+			target += "?" + encoded
 		}
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, target, nil)
 		if err != nil {
@@ -668,13 +688,22 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 
 		if status := strings.TrimSpace(resp.Header.Get("X-Review-Status")); status != "" && status != store.ReviewStatusApproved {
 			ignoreApproved = false
+			ignoreApprovedRev = 0
+		}
+		if ignoreApproved && ignoreApprovedRev == 0 {
+			if rev, parseErr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-Review-Revision"))); parseErr == nil && rev > 0 {
+				ignoreApprovedRev = rev
+			}
 		}
 		// Reset the idle watchdog on response headers and every SSE line (including keepalives).
 		idleTimer.Reset(sseIdleTimeout)
-		res, readErr := readActionableWatchEvent(resp.Body, ignoreApproved, func() {
+		res, readErr := readActionableWatchEvent(resp.Body, ignoreApproved, ignoreApprovedRev, func() {
 			idleTimer.Reset(sseIdleTimeout)
 		})
 		ignoreApproved = res.ignoreApproved
+		if !ignoreApproved {
+			ignoreApprovedRev = 0
+		}
 		idleTimer.Stop()
 		_ = resp.Body.Close()
 		attemptCancel()
@@ -731,7 +760,7 @@ type watchStreamResult struct {
 	ignoreApproved bool
 }
 
-func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (watchStreamResult, error) {
+func readActionableWatchEvent(r io.Reader, ignoreApproved bool, ignoreApprovedRev int, onLine func()) (watchStreamResult, error) {
 	reader := bufio.NewReaderSize(r, 64<<10)
 
 	var (
@@ -762,7 +791,10 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, onLine func()) (
 		if ev.Event == "" {
 			ev.Event = curName
 		}
-		if ev.Event == "revision.created" || (ev.Event == "review.status" && ev.Status != store.ReviewStatusApproved) {
+		if ev.Event == "revision.created" ||
+			ev.Event == "revision.ready" ||
+			(ev.Event == "review.status" && ev.Status != store.ReviewStatusApproved) ||
+			(ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved && ignoreApprovedRev > 0 && ev.Revision > ignoreApprovedRev) {
 			suppressApproved = false
 		}
 		if isAgentWakeupEvent(&ev, suppressApproved) {

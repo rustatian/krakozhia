@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/chunk"
@@ -135,39 +136,64 @@ func (w *Worker) ProcessOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
+	jobCtx, jobCancel := context.WithCancel(ctx)
+	defer jobCancel()
+
+	hbCtx, hbCancel := context.WithCancel(jobCtx)
+	var hbWG sync.WaitGroup
+	hbWG.Go(func() {
+		ticker := time.NewTicker(store.DefaultJobLease / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				ok, rErr := w.store.RenewJobLease(hbCtx, job.ID, job.LeaseOwner, job.Attempts, store.DefaultJobLease)
+				if rErr == nil && !ok {
+					w.log.Warn("enrichment job lease lost", "job_id", job.ID, "attempts", job.Attempts)
+					jobCancel()
+					return
+				}
+			}
+		}
+	})
+
 	var runErr error
 	switch job.JobType {
 	case "enrich_doc":
-		runErr = w.enrichDoc(ctx, job.TargetID)
+		runErr = w.enrichDoc(jobCtx, job.TargetID)
 	case "enrich_note":
-		runErr = w.enrichNote(ctx, job.TargetID)
+		runErr = w.enrichNote(jobCtx, job.TargetID)
 	case "distill_chat":
-		runErr = w.distillChat(ctx, job.TargetID)
+		runErr = w.distillChat(jobCtx, job.TargetID)
 	case "extract_learnings":
-		runErr = w.extractLearnings(ctx, job.TargetID)
+		runErr = w.extractLearnings(jobCtx, job.TargetID)
 	case "embed_github_item":
-		runErr = w.embedGitHubItem(ctx, job.TargetID)
+		runErr = w.embedGitHubItem(jobCtx, job.TargetID)
 	case "distill_org_roadmap":
-		runErr = w.distillOrgRoadmap(ctx, job.TargetID)
+		runErr = w.distillOrgRoadmap(jobCtx, job.TargetID)
 	case "distill_project_roadmap":
-		runErr = w.distillProjectRoadmap(ctx, job.TargetID)
+		runErr = w.distillProjectRoadmap(jobCtx, job.TargetID)
 	case "refresh_brief":
-		runErr = w.refreshBrief(ctx, job.TargetID)
+		runErr = w.refreshBrief(jobCtx, job.TargetID)
 	default:
 		runErr = fmt.Errorf("unknown job_type %q", job.JobType)
 	}
+	hbCancel()
+	hbWG.Wait()
 
 	if runErr != nil {
 		finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if fErr := w.store.FailJob(finCtx, job.ID, runErr.Error(), Backoff(job.Attempts)); fErr != nil {
+		if fErr := w.store.FailJob(finCtx, job.ID, job.LeaseOwner, job.Attempts, runErr.Error(), Backoff(job.Attempts)); fErr != nil {
 			w.log.Error("failed to record job error", "job_id", job.ID, "err", fErr)
 		}
 		return true, runErr
 	}
 	finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := w.store.CompleteJob(finCtx, job.ID); err != nil {
+	if err := w.store.CompleteJob(finCtx, job.ID, job.LeaseOwner, job.Attempts); err != nil {
 		return true, err
 	}
 	return true, nil
@@ -205,6 +231,11 @@ func (w *Worker) enrichDoc(ctx context.Context, docID string) error {
 	replaced, err := w.store.ReplaceAutoRecordLinks(ctx, "doc", doc.ID, rev, autoLinks)
 	if err != nil || !replaced {
 		return err
+	}
+	if doc.Project != "" {
+		if err := w.store.EnqueueJob(ctx, "refresh_brief", "project", doc.Project); err != nil {
+			return err
+		}
 	}
 
 	chunks, err := w.store.ListChunks(ctx, doc.ID)
@@ -278,6 +309,11 @@ func (w *Worker) enrichNote(ctx context.Context, noteID string) error {
 	updated, err := w.store.UpdateNoteEnrichment(ctx, n.ID, n.ContentHash, meta.Summary, meta.Tags)
 	if err != nil || !updated {
 		return err
+	}
+	if n.Project != "" {
+		if err := w.store.EnqueueJob(ctx, "refresh_brief", "project", n.Project); err != nil {
+			return err
+		}
 	}
 	embedText := store.NoteEmbedText(n.Name, n.Description, meta.Summary, meta.Tags, n.Content)
 	vec, err := w.inf.EmbedDocument(ctx, embedText)
@@ -424,7 +460,8 @@ func (w *Worker) embedGitHubItem(ctx context.Context, itemID string) error {
 	if err != nil {
 		return err
 	}
-	return w.store.UpdateGitHubItemEmbedding(ctx, item.ID, vec)
+	_, err = w.store.UpdateGitHubItemEmbedding(ctx, item.ID, item.ContentHash, vec)
+	return err
 }
 
 func (w *Worker) distillOrgRoadmap(ctx context.Context, owner string) error {
@@ -633,21 +670,27 @@ func firstSummaryLine(md, fallback string) string {
 	return fallback
 }
 
-func (w *Worker) refreshBrief(ctx context.Context, project string) error {
-	resolved, err := w.store.ResolveProjectAlias(ctx, project)
-	if err != nil {
-		return err
-	}
-	if resolved != "" {
-		project = resolved
-	}
+type briefSnapshot struct {
+	foundationalDocs []store.Document
+	activityDocs     []store.Document
+	superseded       map[string]string
+	notes            []store.Note
+	benches          []store.Benchmark
+	repos            []store.GitHubRepo
+	projectRoadmap   *store.Document
+	orgRoadmaps      []store.Document
+	sourceHash       string
+	empty            bool
+}
+
+func (w *Worker) loadBriefSnapshot(ctx context.Context, project string) (briefSnapshot, error) {
 	foundationalDocs, activityDocs, err := w.store.ListBriefDocuments(ctx, project, 12, 12)
 	if err != nil {
-		return err
+		return briefSnapshot{}, err
 	}
 	notes, err := w.store.ListNotes(ctx, project, "", 20)
 	if err != nil {
-		return err
+		return briefSnapshot{}, err
 	}
 	benches, err := w.store.QueryBenchmarks(ctx, store.BenchmarkFilter{
 		Project:    project,
@@ -655,24 +698,24 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 		Limit:      30,
 	})
 	if err != nil {
-		return err
+		return briefSnapshot{}, err
 	}
 	repos, err := w.store.ListReposForProject(ctx, project)
 	if err != nil {
-		return err
+		return briefSnapshot{}, err
 	}
 	var projectRoadmap *store.Document
 	if doc, err := w.store.GetDocument(ctx, project+"/roadmap", 0); err == nil {
-		projectRoadmap = &doc
+		projectRoadmap = new(doc)
 	} else if !errors.Is(err, store.ErrNotFound) {
-		return err
+		return briefSnapshot{}, err
 	}
 	orgRoadmaps, err := w.loadOrgRoadmapsForProject(ctx, project)
 	if err != nil {
-		return err
+		return briefSnapshot{}, err
 	}
 	if len(foundationalDocs) == 0 && len(activityDocs) == 0 && len(notes) == 0 && len(benches) == 0 && projectRoadmap == nil && len(orgRoadmaps) == 0 {
-		return w.store.DeleteProjectBrief(ctx, project)
+		return briefSnapshot{empty: true}, nil
 	}
 
 	docIDs := make([]string, 0, len(foundationalDocs)+len(activityDocs))
@@ -684,19 +727,47 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 	}
 	superseded, err := w.store.ListSupersededDocs(ctx, docIDs)
 	if err != nil {
-		return err
+		return briefSnapshot{}, err
 	}
 
-	sourceHash := hashBriefInputs(foundationalDocs, activityDocs, superseded, notes, benches, repos, projectRoadmap, orgRoadmaps)
+	return briefSnapshot{
+		foundationalDocs: foundationalDocs,
+		activityDocs:     activityDocs,
+		superseded:       superseded,
+		notes:            notes,
+		benches:          benches,
+		repos:            repos,
+		projectRoadmap:   projectRoadmap,
+		orgRoadmaps:      orgRoadmaps,
+		sourceHash:       hashBriefInputs(foundationalDocs, activityDocs, superseded, notes, benches, repos, projectRoadmap, orgRoadmaps),
+	}, nil
+}
+
+func (w *Worker) refreshBrief(ctx context.Context, project string) error {
+	resolved, err := w.store.ResolveProjectAlias(ctx, project)
+	if err != nil {
+		return err
+	}
+	if resolved != "" {
+		project = resolved
+	}
+	snap, err := w.loadBriefSnapshot(ctx, project)
+	if err != nil {
+		return err
+	}
+	if snap.empty {
+		return w.store.DeleteProjectBrief(ctx, project)
+	}
+
 	existing, err := w.store.GetProjectBrief(ctx, project)
-	if err == nil && existing.SourceHash == sourceHash {
+	if err == nil && existing.SourceHash == snap.sourceHash {
 		return nil
 	}
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return err
 	}
 
-	briefMD, err := w.inf.Chat(ctx, briefSystemPrompt, buildBriefPrompt(project, time.Now().UTC(), foundationalDocs, activityDocs, superseded, notes, benches, repos, projectRoadmap, orgRoadmaps), 2048)
+	briefMD, err := w.inf.Chat(ctx, briefSystemPrompt, buildBriefPrompt(project, time.Now().UTC(), snap.foundationalDocs, snap.activityDocs, snap.superseded, snap.notes, snap.benches, snap.repos, snap.projectRoadmap, snap.orgRoadmaps), 2048)
 	if err != nil {
 		return err
 	}
@@ -704,7 +775,18 @@ func (w *Worker) refreshBrief(ctx context.Context, project string) error {
 	if briefMD == "" {
 		return errors.New("empty project brief response")
 	}
-	return w.store.UpsertProjectBrief(ctx, project, briefMD, sourceHash)
+
+	latest, err := w.loadBriefSnapshot(ctx, project)
+	if err != nil {
+		return err
+	}
+	if latest.empty {
+		return w.store.DeleteProjectBrief(ctx, project)
+	}
+	if latest.sourceHash != snap.sourceHash {
+		return w.store.EnqueueJob(ctx, "refresh_brief", "project", project)
+	}
+	return w.store.UpsertProjectBrief(ctx, project, briefMD, snap.sourceHash)
 }
 
 type docLinkWire struct {

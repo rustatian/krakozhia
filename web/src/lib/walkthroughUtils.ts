@@ -555,3 +555,47 @@ export function getCardThreadsStatusAction(
     label: "Reopen",
   };
 }
+
+export interface DiffModelSnapshot {
+  filePath: string;
+  langId: string;
+  beforeContent: string;
+  afterContent: string;
+}
+
+/** Returns true when Monaco diff models must be replaced for the next snapshot. */
+export function shouldReplaceDiffModels(
+  prev: DiffModelSnapshot | null,
+  next: DiffModelSnapshot,
+): boolean {
+  if (!prev) {
+    return true;
+  }
+  return (
+    prev.filePath !== next.filePath ||
+    prev.langId !== next.langId ||
+    prev.beforeContent !== next.beforeContent ||
+    prev.afterContent !== next.afterContent
+  );
+}
+
+/** Resolves the comment anchor side and line range for a walkthrough item. */
+export function walkthroughItemAnchor(
+  item: Pick<WalkthroughItem, "changeKind" | "originalRange" | "finalRange">,
+): { side: "after" | "before"; range: LineRangeAnchor } {
+  if (item.changeKind === "deleted" && !item.originalRange.anchorOnly) {
+    return { side: "before", range: item.originalRange };
+  }
+  return { side: "after", range: item.finalRange };
+}
+
+/** Builds a collision-free draft key scoped to review/tutorial, revision, file, side, and anchor. */
+export function walkthroughDraftKey(
+  scopeKey: string,
+  revision: number,
+  filePath: string,
+  item: Pick<WalkthroughItem, "id" | "changeKind" | "originalRange" | "finalRange">,
+): string {
+  const { side, range } = walkthroughItemAnchor(item);
+  return `${scopeKey}:${revision}:${filePath}:${side}:${range.start}-${range.end}:${item.id}`;
+}

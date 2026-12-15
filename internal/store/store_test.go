@@ -364,7 +364,7 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 	if err != nil || job == nil {
 		t.Fatalf("ClaimNextJob = %+v, %v", job, err)
 	}
-	if err := s.CompleteJob(ctx, job.ID); err != nil {
+	if err := s.CompleteJob(ctx, job.ID, job.LeaseOwner, job.Attempts); err != nil {
 		t.Fatalf("CompleteJob: %v", err)
 	}
 	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/vector-design", 0, "Summary text.", []string{"postgres", "pgvector"}); err != nil || !ok {
@@ -781,7 +781,7 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 		if j == nil {
 			break
 		}
-		if err := s.CompleteJob(ctx, j.ID); err != nil {
+		if err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
 			t.Fatalf("drain CompleteJob: %v", err)
 		}
 	}
@@ -789,28 +789,42 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 		t.Fatalf("EnqueueJob #1: %v", err)
 	}
 	j1, err := s.ClaimNextJob(ctx)
-	if err != nil || j1 == nil || j1.JobType != "refresh_brief" {
+	if err != nil || j1 == nil || j1.JobType != "refresh_brief" || j1.LeaseOwner == "" || j1.LeaseExpiresAt == nil {
 		t.Fatalf("ClaimNextJob #1 = %+v, err=%v", j1, err)
 	}
 	// Enqueue follow-up while j1 is running; 004_job_queue.sql allows one pending row alongside running.
 	if err := s.EnqueueJob(ctx, "refresh_brief", "project", "krakozhia"); err != nil {
 		t.Fatalf("EnqueueJob while running: %v", err)
 	}
-	// Startup reclaim must resolve running+pending cleanly without unique constraint violation.
+	// Concurrent startup reclaim must NOT steal an unexpired running job.
 	if err := s.ReclaimRunningJobs(ctx); err != nil {
-		t.Fatalf("ReclaimRunningJobs: %v", err)
+		t.Fatalf("ReclaimRunningJobs while live: %v", err)
 	}
 	j2, err := s.ClaimNextJob(ctx)
 	if err != nil || j2 == nil || j2.ID == j1.ID {
-		t.Fatalf("expected follow-up pending job after reclaim, got %+v (j1=%+v) err=%v", j2, j1, err)
+		t.Fatalf("expected follow-up pending job while j1 is live, got %+v (j1=%+v) err=%v", j2, j1, err)
 	}
-	// Reclaim a lone orphaned running job back to pending.
+	// Expiring j1 and j2 lets startup reclaim mark stale j1 done and return lone expired j2 to pending.
+	if err := s.Exec(ctx, `UPDATE enrichment_jobs SET lease_expires_at = NOW() - INTERVAL '1 minute' WHERE id IN ($1, $2)`, j1.ID, j2.ID); err != nil {
+		t.Fatalf("expire leases: %v", err)
+	}
 	if err := s.ReclaimRunningJobs(ctx); err != nil {
-		t.Fatalf("ReclaimRunningJobs lone running: %v", err)
+		t.Fatalf("ReclaimRunningJobs expired: %v", err)
 	}
 	j3, err := s.ClaimNextJob(ctx)
-	if err != nil || j3 == nil || j3.ID != j2.ID {
-		t.Fatalf("expected reclaimed job %d, got %+v err=%v", j2.ID, j3, err)
+	if err != nil || j3 == nil || j3.ID != j2.ID || j3.Attempts != 2 || j3.LeaseOwner == j2.LeaseOwner {
+		t.Fatalf("expected reclaimed job %d at attempt 2 with new owner, got %+v err=%v", j2.ID, j3, err)
+	}
+	// Late CompleteJob or FailJob from attempt 1 must not overwrite attempt 2.
+	if err := s.CompleteJob(ctx, j2.ID, j2.LeaseOwner, j2.Attempts); err != nil {
+		t.Fatalf("stale CompleteJob: %v", err)
+	}
+	if err := s.FailJob(ctx, j2.ID, j2.LeaseOwner, j2.Attempts, "stale error", time.Second); err != nil {
+		t.Fatalf("stale FailJob: %v", err)
+	}
+	runningAfterStale, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "running", Limit: 10})
+	if err != nil || len(runningAfterStale) != 1 || runningAfterStale[0].ID != j3.ID || runningAfterStale[0].Attempts != 2 {
+		t.Fatalf("stale completion/failure altered running claim: %+v, err=%v", runningAfterStale, err)
 	}
 
 	// Verify ListEnrichmentJobs orders running -> pending -> failed -> done and supports status and project filters.
@@ -1085,8 +1099,8 @@ func TestWeightedFTSPgTrgmStateAndLearningSearch(t *testing.T) {
 		if _, err := s.UpsertGitHubItem(ctx, item); err != nil {
 			t.Fatalf("UpsertGitHubItem %s: %v", item.ID, err)
 		}
-		if err := s.UpdateGitHubItemEmbedding(ctx, item.ID, vMatch); err != nil {
-			t.Fatalf("UpdateGitHubItemEmbedding %s: %v", item.ID, err)
+		if updated, err := s.UpdateGitHubItemEmbedding(ctx, item.ID, "", vMatch); err != nil || !updated {
+			t.Fatalf("UpdateGitHubItemEmbedding %s = (%v, %v)", item.ID, updated, err)
 		}
 	}
 
@@ -1655,7 +1669,7 @@ func TestClaimNextJobPriorityOrder(t *testing.T) {
 			t.Fatalf("ClaimNextJob() = %+v, err=%v", j, err)
 		}
 		gotOrder = append(gotOrder, j.JobType)
-		if err := s.CompleteJob(ctx, j.ID); err != nil {
+		if err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
 			t.Fatalf("CompleteJob(%d): %v", j.ID, err)
 		}
 	}
@@ -1710,5 +1724,85 @@ func TestDeleteOrgRoadmapRefreshesChildProjectsNotOwner(t *testing.T) {
 	}
 	if len(jobs) != 1 || jobs[0].JobType != "refresh_brief" || jobs[0].TargetID != "child-proj" {
 		t.Fatalf("pending jobs after deleting org-roadmap = %+v, want single refresh_brief for child-proj", jobs)
+	}
+}
+
+func TestUpsertChatSessionRetryFailedStages(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	in := store.IngestChatInput{
+		SourceAgent: "codex",
+		ExternalID:  "retry-exhausted",
+		Project:     "krakozhia",
+		Title:       "Exhausted chat",
+		RawExcerpt:  "User: Fix retries.\nAssistant: Checking.",
+	}
+	queued, err := s.UpsertChatSession(ctx, in)
+	if err != nil || !queued {
+		t.Fatalf("initial UpsertChatSession = (%v, %v), want (true, nil)", queued, err)
+	}
+
+	// Exhaust distill_chat after 5 attempts while leaving extract_learnings pending.
+	for range 5 {
+		j, err := s.ClaimNextJob(ctx)
+		if err != nil || j == nil || j.JobType != "distill_chat" {
+			t.Fatalf("ClaimNextJob distill_chat = (%+v, %v)", j, err)
+		}
+		if err := s.FailJob(ctx, j.ID, j.LeaseOwner, j.Attempts, "gpu outage", 0); err != nil {
+			t.Fatalf("FailJob: %v", err)
+		}
+	}
+	failedJobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "failed", Limit: 10})
+	if err != nil || len(failedJobs) != 1 || failedJobs[0].JobType != "distill_chat" {
+		t.Fatalf("expected 1 failed distill_chat job, got %+v, err=%v", failedJobs, err)
+	}
+
+	// Duplicate normal sync remains unchanged.
+	queued, err = s.UpsertChatSession(ctx, in)
+	if err != nil || queued {
+		t.Fatalf("normal re-upsert = (%v, %v), want (false, nil)", queued, err)
+	}
+
+	// RetryFailed re-queues only the exhausted distill_chat stage.
+	retryIn := in
+	retryIn.RetryFailed = true
+	queued, err = s.UpsertChatSession(ctx, retryIn)
+	if err != nil || !queued {
+		t.Fatalf("RetryFailed UpsertChatSession = (%v, %v), want (true, nil)", queued, err)
+	}
+	// Duplicate retry while distill_chat is already pending must be a no-op.
+	queued, err = s.UpsertChatSession(ctx, retryIn)
+	if err != nil || queued {
+		t.Fatalf("duplicate RetryFailed while pending = (%v, %v), want (false, nil)", queued, err)
+	}
+
+	// Mark both stages completed and confirm RetryFailed does not re-queue finished transcripts.
+	cs, err := s.GetChatSession(ctx, "codex:retry-exhausted")
+	if err != nil {
+		t.Fatalf("GetChatSession: %v", err)
+	}
+	savedDoc, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "krakozhia",
+		Name:             "chat-codex-retry-exhausted",
+		DocType:          "chat",
+		Title:            "Exhausted chat",
+		Content:          "# Exhausted chat\n\nDistilled summary.\n",
+		SourceAgent:      "codex",
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveDocument: %v", err)
+	}
+	if err := s.MarkChatDistilled(ctx, cs.ID, savedDoc.ID, cs.TranscriptHash); err != nil {
+		t.Fatalf("MarkChatDistilled: %v", err)
+	}
+	if err := s.MarkChatLearningsExtracted(ctx, cs.ID, cs.TranscriptHash); err != nil {
+		t.Fatalf("MarkChatLearningsExtracted: %v", err)
+	}
+	queued, err = s.UpsertChatSession(ctx, retryIn)
+	if err != nil || queued {
+		t.Fatalf("RetryFailed on already distilled transcript = (%v, %v), want (false, nil)", queued, err)
 	}
 }

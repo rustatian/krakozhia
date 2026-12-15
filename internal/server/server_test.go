@@ -1547,6 +1547,52 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 		t.Fatalf("MCP search rerank=false unexpectedly called Rerank")
 	}
 
+	// Verify search_knowledge documents and enforces kind="learning" opt-in for active learnings.
+	toolsResp, err := session.ListTools(ctx, &mcp.ListToolsParams{})
+	if err != nil {
+		t.Fatalf("MCP ListTools: %v", err)
+	}
+	foundSearchDesc := ""
+	for _, tool := range toolsResp.Tools {
+		if tool.Name == "search_knowledge" {
+			foundSearchDesc = tool.Description
+			break
+		}
+	}
+	if !strings.Contains(foundSearchDesc, `kind="learning"`) {
+		t.Fatalf("search_knowledge description = %q, want kind=\"learning\" opt-in documented", foundSearchDesc)
+	}
+	if _, err := st.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "mcp-search-optin-learning",
+		Project:  "krakozhia",
+		Category: "workflow",
+		Title:    "UniqueZephyrRule",
+		Content:  "Always verify UniqueZephyrRule via explicit learning search.",
+		Status:   "active",
+	}); err != nil {
+		t.Fatalf("SaveLearning opt-in fixture: %v", err)
+	}
+	defaultLearningRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search_knowledge",
+		Arguments: map[string]any{"query": "UniqueZephyrRule", "rerank": false},
+	})
+	if err != nil {
+		t.Fatalf("MCP search default kind: %v", err)
+	}
+	if raw, _ := json.Marshal(defaultLearningRes.StructuredContent); strings.Contains(string(raw), "mcp-search-optin-learning") {
+		t.Fatalf("default MCP search_knowledge unexpectedly returned learning: %s", string(raw))
+	}
+	explicitLearningRes, err := session.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "search_knowledge",
+		Arguments: map[string]any{"query": "UniqueZephyrRule", "kind": "learning", "rerank": false},
+	})
+	if err != nil {
+		t.Fatalf("MCP search kind=learning: %v", err)
+	}
+	if raw, _ := json.Marshal(explicitLearningRes.StructuredContent); !strings.Contains(string(raw), "mcp-search-optin-learning") {
+		t.Fatalf("explicit kind=learning MCP search missed active learning: %s", string(raw))
+	}
+
 	// 5. form="vector" with nil or failing inference returns 503, and invalid search form returns 400.
 	nilInfSrv := server.New(server.Config{Store: st, Token: token, Version: "test"})
 	nilTS := httptest.NewServer(nilInfSrv.Handler())
@@ -1956,8 +2002,21 @@ func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{
 					"repository": map[string]any{
-						"milestones":   map[string]any{"nodes": []map[string]any{}},
-						"pullRequests": map[string]any{"nodes": []map[string]any{}},
+						"milestones": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "pullRequests(states:"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
 					},
 				},
 			})

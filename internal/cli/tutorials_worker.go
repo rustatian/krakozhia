@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -19,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -247,7 +249,7 @@ func runWorkerLoop(ctx context.Context, client *Client, cfg *workerConfig) error
 
 	wg.Go(func() {
 		defer w.closeQueue()
-		err := client.StreamTutorialEvents(streamCtx, cfg.AfterComment, w.handleEvent)
+		err := client.StreamTutorialEvents(streamCtx, cfg.AfterComment, cfg.StaleAfter, w.handleEvent)
 		if err != nil && !errors.Is(err, context.Canceled) {
 			streamErr = err
 			streamCancel()
@@ -419,10 +421,11 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 	if !claimResp.Claimed {
 		return
 	}
+	claimToken := strings.TrimSpace(claimResp.Tutorial.ClaimToken)
 
 	detail, err := w.client.GetTutorial(ctx, tutorialID)
 	if err != nil {
-		w.reportFailure(ctx, tutorialID, "", fmt.Sprintf("load tutorial: %v", err))
+		w.reportFailure(ctx, tutorialID, claimToken, "", fmt.Sprintf("load tutorial: %v", err))
 		return
 	}
 	if detail.Tutorial.Status == store.TutorialStatusCancelled {
@@ -431,7 +434,7 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 
 	ws, err := w.materializeGenerationWorkspace(ctx, &detail.Tutorial)
 	if err != nil {
-		w.reportFailure(ctx, tutorialID, "", fmt.Sprintf("materialize context: %v", err))
+		w.reportFailure(ctx, tutorialID, claimToken, "", fmt.Sprintf("materialize context: %v", err))
 		return
 	}
 	defer func() { _ = ws.Close() }()
@@ -443,6 +446,7 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 		jobCancel()
 	}()
 
+	var leaseLost atomic.Bool
 	hbCtx, hbCancel := context.WithCancel(jobCtx)
 	var hbWG sync.WaitGroup
 	hbWG.Go(func() {
@@ -453,24 +457,36 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
-				_ = w.client.HeartbeatTutorial(hbCtx, tutorialID, &server.HeartbeatTutorialRequest{
-					WorkerID: w.cfg.WorkerID,
-				})
+				if hbErr := w.client.HeartbeatTutorial(hbCtx, tutorialID, &server.HeartbeatTutorialRequest{
+					WorkerID:   w.cfg.WorkerID,
+					ClaimToken: claimToken,
+				}); hbErr != nil {
+					if apiErr, ok := errors.AsType[*apiHTTPError](hbErr); ok && (apiErr.StatusCode == http.StatusConflict || apiErr.StatusCode == http.StatusNotFound) {
+						leaseLost.Store(true)
+						w.logf("worker: lost lease for tutorial %s (%v); cancelling run", tutorialID, hbErr)
+						jobCancel()
+						return
+					}
+				}
 			}
 		}
 	})
 
-	prompt := buildTutorialGenerationPrompt(&detail.Tutorial, ws.refDir, ws.repoMapDir)
+	prompt := buildTutorialGenerationPrompt(&detail.Tutorial, ws.refDir, ws.repoMapDir, claimToken)
 	runCtx, runCancel := context.WithTimeout(jobCtx, w.cfg.JobTimeout)
-	result, runErr := runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, ws.repoDir, ws.refDir, ws.repoMapDir, "")
+	result, runErr := runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, ws.repoDir, ws.refDir, ws.repoMapDir, "", claimToken)
 	runCancel()
 	hbCancel()
 	hbWG.Wait()
 
+	if leaseLost.Load() {
+		return
+	}
+
 	after, getErr := w.client.GetTutorial(ctx, tutorialID)
 	if getErr != nil {
 		if runErr != nil {
-			w.reportFailure(ctx, tutorialID, result.conversationID, formatAgentError(runErr, result.output))
+			w.reportFailure(ctx, tutorialID, claimToken, result.conversationID, formatAgentError(runErr, result.output))
 			return
 		}
 		w.logf("worker: reload tutorial %s after agent run: %v", tutorialID, getErr)
@@ -479,13 +495,17 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 	if after.Tutorial.Status == store.TutorialStatusCancelled {
 		return
 	}
+	if claimToken != "" && after.Tutorial.ClaimToken != "" && after.Tutorial.ClaimToken != claimToken {
+		w.logf("worker: tutorial %s lease changed during run; skipping final status write", tutorialID)
+		return
+	}
 
 	if runErr != nil {
-		w.reportFailure(ctx, tutorialID, result.conversationID, formatAgentError(runErr, result.output))
+		w.reportFailure(ctx, tutorialID, claimToken, result.conversationID, formatAgentError(runErr, result.output))
 		return
 	}
 	if after.Tutorial.Status != store.TutorialStatusReady {
-		w.reportFailure(ctx, tutorialID, result.conversationID, "agent completed without calling save_tutorial_notes to mark tutorial ready")
+		w.reportFailure(ctx, tutorialID, claimToken, result.conversationID, "agent completed without calling save_tutorial_notes to mark tutorial ready")
 		return
 	}
 	if result.conversationID != "" && after.Tutorial.SourceConversationID != result.conversationID {
@@ -493,6 +513,7 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 			TutorialID:           tutorialID,
 			Status:               store.TutorialStatusReady,
 			SourceConversationID: result.conversationID,
+			ClaimToken:           claimToken,
 		})
 		if err != nil {
 			w.logf("worker: record conversation id for %s: %v", tutorialID, err)
@@ -536,13 +557,13 @@ func (w *tutorialWorker) processQAJob(ctx context.Context, tutorialID string, co
 		runErr error
 	)
 	if convID != "" {
-		result, runErr = runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, ws.repoDir, ws.refDir, ws.repoMapDir, convID)
+		result, runErr = runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, ws.repoDir, ws.refDir, ws.repoMapDir, convID, "")
 		if runErr == nil || jobCtx.Err() != nil {
 			goto afterQA
 		}
 		w.logf("worker: resume conversation %s failed for %s, starting fresh session", convID, tutorialID)
 	}
-	result, runErr = runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, ws.repoDir, ws.refDir, ws.repoMapDir, "")
+	result, runErr = runExternalAgent(runCtx, w.cfg.AgentCmd, prompt, ws.repoDir, ws.refDir, ws.repoMapDir, "", "")
 
 afterQA:
 	if runErr != nil {
@@ -561,7 +582,7 @@ afterQA:
 	w.logf("worker: answered question %d on tutorial %s", thread.Root.ID, tutorialID)
 }
 
-func (w *tutorialWorker) reportFailure(ctx context.Context, tutorialID, convID, errMsg string) {
+func (w *tutorialWorker) reportFailure(ctx context.Context, tutorialID, claimToken, convID, errMsg string) {
 	if ctx.Err() != nil {
 		return
 	}
@@ -571,6 +592,7 @@ func (w *tutorialWorker) reportFailure(ctx context.Context, tutorialID, convID, 
 		StatusMessage:        "Tutorial generation failed",
 		ErrorMessage:         errMsg,
 		SourceConversationID: convID,
+		ClaimToken:           claimToken,
 	})
 	if err != nil {
 		w.logf("worker: update failed status for %s: %v", tutorialID, err)
@@ -912,7 +934,14 @@ func buildAgentArgs(agentBin, prompt, workDir, refDir, repoMapDir, resumeConvID 
 		}
 		return args
 	case "codex":
-		return []string{"exec", "--full-auto", "--json", "-C", workDir, prompt}
+		if resumeConvID != "" {
+			return []string{"exec", "resume", "--json", resumeConvID, prompt}
+		}
+		args := []string{"exec", "--sandbox", "workspace-write", "--json", "-C", workDir, "--add-dir", refDir}
+		if repoMapDir != "" {
+			args = append(args, "--add-dir", repoMapDir)
+		}
+		return append(args, prompt)
 	default:
 		args := []string{"-p", prompt, "--output-format", "json", "--mode", "auto", "--add-dir", refDir}
 		if repoMapDir != "" {
@@ -933,10 +962,14 @@ func runExternalAgent(
 	refDir string,
 	repoMapDir string,
 	resumeConvID string,
+	claimToken string,
 ) (agentRunResult, error) {
 	args := buildAgentArgs(agentBin, prompt, workDir, refDir, repoMapDir, resumeConvID)
 	cmd := exec.CommandContext(ctx, agentBin, args...)
 	cmd.Dir = workDir
+	if claimToken != "" {
+		cmd.Env = append(os.Environ(), "KRAKOZHIA_TUTORIAL_CLAIM_TOKEN="+claimToken)
+	}
 
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -1027,10 +1060,13 @@ func findTutorialCommentThread(threads []store.TutorialCommentThread, commentID 
 	return store.TutorialCommentThread{}, false
 }
 
-func buildTutorialGenerationPrompt(tut *store.Tutorial, refDir, repoMapDir string) string {
+func buildTutorialGenerationPrompt(tut *store.Tutorial, refDir, repoMapDir, claimToken string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Generate an interactive Learn the PR tutorial in the current working directory for tutorial %q.\n\n", tut.ID)
 	fmt.Fprintf(&b, "Metadata:\n- Tutorial ID: %s\n- Project: %s\n- Title: %s\n", tut.ID, tut.Project, tut.Title)
+	if claimToken != "" {
+		fmt.Fprintf(&b, "- Claim Token: %s\n", claimToken)
+	}
 	if tut.ReviewID != nil {
 		fmt.Fprintf(&b, "- Source Review ID: %s\n", *tut.ReviewID)
 	}
@@ -1054,7 +1090,11 @@ func buildTutorialGenerationPrompt(tut *store.Tutorial, refDir, repoMapDir strin
 	b.WriteString("2. Build a standalone 20-30% scope implementation inside the current directory (do not copy reference files here; do not re-implement the full PR).\n")
 	b.WriteString("3. Initialize a git repository with `git init` and author 5 to 8 clean, compiling, tested commits. Run build and test commands at every step and save exact commands with short output excerpts.\n")
 	fmt.Fprintf(&b, "4. Run `krakozhia tutorial push --tutorial %s --repo .` inside this directory to upload the git commit steps.\n", tut.ID)
-	fmt.Fprintf(&b, "5. Call MCP `save_tutorial_notes` with `tutorial_id=%q`, `overview_md`, explicit `scope` (`included` and `omitted` citing PR file paths, lines, and snippets), verified https `sources`, per-step `visuals` (`diagram`, `comparison`, `explorer`), line-anchored `sections`, verified `checks`, and `notes` to publish and mark the tutorial ready.\n", tut.ID)
+	if claimToken != "" {
+		fmt.Fprintf(&b, "5. Call MCP `save_tutorial_notes` with `tutorial_id=%q`, `claim_token=%q`, `overview_md`, explicit `scope` (`included` and `omitted` citing PR file paths, lines, and snippets), verified https `sources`, per-step `visuals` (`diagram`, `comparison`, `explorer`), line-anchored `sections`, verified `checks`, and `notes` to publish and mark the tutorial ready.\n", tut.ID, claimToken)
+	} else {
+		fmt.Fprintf(&b, "5. Call MCP `save_tutorial_notes` with `tutorial_id=%q`, `overview_md`, explicit `scope` (`included` and `omitted` citing PR file paths, lines, and snippets), verified https `sources`, per-step `visuals` (`diagram`, `comparison`, `explorer`), line-anchored `sections`, verified `checks`, and `notes` to publish and mark the tutorial ready.\n", tut.ID)
+	}
 	b.WriteString("6. Write all English prose in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.\n")
 	return b.String()
 }

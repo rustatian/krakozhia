@@ -25,9 +25,12 @@ func (c *Client) CreateTutorial(ctx context.Context, req *store.CreateTutorialIn
 }
 
 // PushTutorialSteps calls gzip-compressed POST /api/v1/tutorials/{id}/steps.
-func (c *Client) PushTutorialSteps(ctx context.Context, tutorialID string, steps []store.TutorialStepUploadInput) (server.PushTutorialStepsResponse, error) {
+func (c *Client) PushTutorialSteps(ctx context.Context, tutorialID, claimToken string, steps []store.TutorialStepUploadInput) (server.PushTutorialStepsResponse, error) {
 	var out server.PushTutorialStepsResponse
-	err := c.doGzipJSON(ctx, http.MethodPost, "/api/v1/tutorials/"+url.PathEscape(tutorialID)+"/steps", server.PushTutorialStepsRequest{Steps: steps}, &out)
+	err := c.doGzipJSON(ctx, http.MethodPost, "/api/v1/tutorials/"+url.PathEscape(tutorialID)+"/steps", server.PushTutorialStepsRequest{
+		ClaimToken: strings.TrimSpace(claimToken),
+		Steps:      steps,
+	}, &out)
 	return out, err
 }
 
@@ -133,14 +136,22 @@ func (c *Client) WatchTutorial(ctx context.Context, tutorialID string, afterComm
 }
 
 // StreamTutorialEvents connects to GET /api/v1/tutorials/events and delivers events to onEvent across reconnects.
-func (c *Client) StreamTutorialEvents(ctx context.Context, afterComment int64, onEvent func(*server.TutorialEvent) error) error {
+func (c *Client) StreamTutorialEvents(ctx context.Context, afterComment int64, staleAfter time.Duration, onEvent func(*server.TutorialEvent) error) error {
 	if afterComment < 0 {
 		return errors.New("after_comment must be non-negative")
 	}
+	staleSec := int(staleAfter.Seconds())
 	targetURL := func(cursor int64) string {
-		target := c.baseURL + "/api/v1/tutorials/events"
+		q := url.Values{}
 		if cursor > 0 {
-			target += "?after_comment=" + strconv.FormatInt(cursor, 10)
+			q.Set("after_comment", strconv.FormatInt(cursor, 10))
+		}
+		if staleSec > 0 {
+			q.Set("stale_after_seconds", strconv.Itoa(staleSec))
+		}
+		target := c.baseURL + "/api/v1/tutorials/events"
+		if encoded := q.Encode(); encoded != "" {
+			target += "?" + encoded
 		}
 		return target
 	}

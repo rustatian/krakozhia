@@ -33,6 +33,7 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 	agent := fs.String("agent", "", "limit to one client: claude, antigravity, codex, or opencode")
 	limit := fs.Int("limit", 0, "maximum new or changed chats to ingest (0 for unlimited)")
 	dryRun := fs.Bool("dry-run", false, "list sessions that would be ingested without uploading")
+	retryFailed := fs.Bool("retry-failed", false, "re-queue exhausted distillation or learning jobs for matching unchanged sessions")
 	ids := map[string]struct{}{}
 	fs.Func("id", "sync only the specified session ID (repeatable; raw external ID or <agent>:<id>)", func(val string) error {
 		clean := strings.TrimSpace(val)
@@ -46,7 +47,7 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if fs.NArg() != 0 {
-		return errors.New("usage: krakozhia sync-chats [--since D] [--all] [--agent A] [--id ID] [--limit N] [--dry-run]")
+		return errors.New("usage: krakozhia sync-chats [--since D] [--all] [--agent A] [--id ID] [--limit N] [--retry-failed] [--dry-run]")
 	}
 	if *limit < 0 {
 		return fmt.Errorf("invalid --limit %d: must be non-negative", *limit)
@@ -141,6 +142,7 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 	var pending []store.IngestChatInput
 	seenRepos := map[string]bool{}
 	var projectRepos []store.ProjectRepoInput
+	retryOnMatch := *retryFailed || len(ids) > 0
 	for _, s := range discovered {
 		if s.RepoFullName != "" {
 			key := s.Project + "|" + s.RepoFullName
@@ -152,7 +154,7 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 				})
 			}
 		}
-		if serverHashes[s.ID] == s.TranscriptHash {
+		if !retryOnMatch && serverHashes[s.ID] == s.TranscriptHash {
 			continue
 		}
 		if *limit > 0 && len(pending) >= *limit {
@@ -170,6 +172,7 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 			RawExcerpt:     s.RawExcerpt,
 			StartedAt:      new(s.StartedAt),
 			UpdatedAt:      new(s.UpdatedAt),
+			RetryFailed:    retryOnMatch,
 		})
 	}
 

@@ -19,7 +19,10 @@ import {
   updateTutorialCommentStatus,
 } from "../api";
 import type { UITheme } from "../lib/highlight";
-import { buildCrossFileSymbolIndex } from "../lib/reviewUtils";
+import {
+  buildCrossFileSymbolIndex,
+  createReconnectRefreshTracker,
+} from "../lib/reviewUtils";
 import {
   filterNotesForSlice,
   filterThreadsForSlice,
@@ -28,6 +31,7 @@ import {
   toReviewFiles,
   toReviewWhyNote,
   tutorialCompletionStats,
+  tutorialFileCodeMode,
 } from "../lib/tutorialUtils";
 import type {
   TutorialComment,
@@ -141,27 +145,35 @@ export function TutorialWorkspace({
 
   const detailReqSeqRef = useRef(0);
 
-  const loadDetail = useCallback(async () => {
-    const reqSeq = ++detailReqSeqRef.current;
-    setLoading(true);
-    setError(null);
-    try {
-      const data = await getTutorial(tutorialID);
-      if (reqSeq !== detailReqSeqRef.current) {
-        return;
+  const loadDetail = useCallback(
+    async (silent = false) => {
+      const reqSeq = ++detailReqSeqRef.current;
+      if (!silent) {
+        setLoading(true);
+        setError(null);
       }
-      setDetail(data);
-    } catch (err) {
-      if (reqSeq !== detailReqSeqRef.current) {
-        return;
+      try {
+        const data = await getTutorial(tutorialID);
+        if (reqSeq !== detailReqSeqRef.current) {
+          return;
+        }
+        setDetail(data);
+        setError(null);
+      } catch (err) {
+        if (reqSeq !== detailReqSeqRef.current) {
+          return;
+        }
+        if (!silent) {
+          setError(err instanceof Error ? err.message : "Failed to load tutorial");
+        }
+      } finally {
+        if (!silent && reqSeq === detailReqSeqRef.current) {
+          setLoading(false);
+        }
       }
-      setError(err instanceof Error ? err.message : "Failed to load tutorial");
-    } finally {
-      if (reqSeq === detailReqSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, [tutorialID]);
+    },
+    [tutorialID],
+  );
 
   useEffect(() => {
     setViewTarget("overview");
@@ -184,6 +196,7 @@ export function TutorialWorkspace({
     const src = new EventSource(
       `/tutorials/api/tutorials/${encodeURIComponent(tutorialID)}/events`,
     );
+    const reconnect = createReconnectRefreshTracker();
 
     const onPresence = (ev: MessageEvent) => {
       const data = parseTutorialStreamEvent(ev.data);
@@ -219,7 +232,7 @@ export function TutorialWorkspace({
           : prev,
       );
       if (data.status === "ready") {
-        void loadDetail();
+        void loadDetail(true);
       }
     };
 
@@ -272,7 +285,13 @@ export function TutorialWorkspace({
     src.addEventListener("comment.replied", onCommentChange as EventListener);
     src.addEventListener("comment.status", onCommentChange as EventListener);
     src.addEventListener("tutorial.deleted", onDeleted as EventListener);
+    src.onopen = () => {
+      if (reconnect.onOpen()) {
+        void loadDetail(true);
+      }
+    };
     src.onerror = () => {
+      reconnect.onError();
       setWorkerStatus("offline");
       setReplyingCommentID(0);
     };
@@ -431,6 +450,7 @@ export function TutorialWorkspace({
   async function handleCreateFileQuestion(
     stepIndex: number,
     filePath: string,
+    side: "before" | "after",
     startLine: number,
     endLine: number,
     body: string,
@@ -438,7 +458,7 @@ export function TutorialWorkspace({
     const created = await createTutorialComment(tut.id, {
       step_index: stepIndex,
       file_path: filePath,
-      side: "file",
+      side,
       start_line: startLine,
       end_line: endLine,
       body,
@@ -1154,6 +1174,7 @@ export function TutorialWorkspace({
                               handleCreateFileQuestion(
                                 currentStep.step_index,
                                 fp,
+                                "after",
                                 start,
                                 end,
                                 body,
@@ -1195,7 +1216,7 @@ export function TutorialWorkspace({
                       const fileThreads = stepThreads
                         .filter(
                           (t) =>
-                            t.root.side === "file" && t.root.file_path === tf.path,
+                            t.root.side !== "general" && t.root.file_path === tf.path,
                         )
                         .map(toReviewCommentThread);
                       return (
@@ -1220,7 +1241,7 @@ export function TutorialWorkspace({
                           replyingCommentID={activeReplyingCommentID}
                           showWhy
                           diffStyle="unified"
-                          globalFullFile={codeViewMode === "full"}
+                          defaultCodeMode={tutorialFileCodeMode(codeViewMode)}
                           theme={theme}
                           buildMode={buildMode}
                           revisionLabelPrefix="Step"
@@ -1251,6 +1272,7 @@ export function TutorialWorkspace({
                               await handleCreateFileQuestion(
                                 currentStep.step_index,
                                 activeFileDraft.filePath,
+                                activeFileDraft.side,
                                 activeFileDraft.startLine,
                                 activeFileDraft.endLine,
                                 body,
@@ -1267,10 +1289,11 @@ export function TutorialWorkspace({
                               setSubmittingFileComment(false);
                             }
                           }}
-                          onSubmitAnchoredQuestion={async (fp, _side, start, end, body) => {
+                          onSubmitAnchoredQuestion={async (fp, side, start, end, body) => {
                             await handleCreateFileQuestion(
                               currentStep.step_index,
                               fp,
+                              side,
                               start,
                               end,
                               body,

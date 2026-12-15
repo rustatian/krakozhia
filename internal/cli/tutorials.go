@@ -113,7 +113,7 @@ func runTutorialPush(client *Client, defaultAgent string, args []string, stdout 
 		targetID = created.ID
 	}
 
-	res, err := client.PushTutorialSteps(ctx, targetID, snap.Steps)
+	res, err := client.PushTutorialSteps(ctx, targetID, os.Getenv("KRAKOZHIA_TUTORIAL_CLAIM_TOKEN"), snap.Steps)
 	if err != nil {
 		return err
 	}

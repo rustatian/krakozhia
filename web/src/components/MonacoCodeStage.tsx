@@ -4,7 +4,9 @@ import { resolveLanguageId, shikiThemeName, type UITheme } from "../lib/highligh
 import { applyMonacoTheme, ensureMonacoReady, type monaco as MonacoNS } from "../lib/monacoSetup";
 import {
   getActiveRangeForMode,
+  shouldReplaceDiffModels,
   type CodeCanvasMode,
+  type DiffModelSnapshot,
   type WalkthroughItem,
 } from "../lib/walkthroughUtils";
 
@@ -92,6 +94,7 @@ export function MonacoCodeStage({
   const peekZoneIdRef = useRef<string | null>(null);
   const mountedKindRef = useRef<"code" | "diff" | null>(null);
   const lastFileKeyRef = useRef<string>("");
+  const lastDiffSnapshotRef = useRef<DiffModelSnapshot | null>(null);
 
   const [ready, setReady] = useState(false);
   const [selectedLines, setSelectedLines] = useState<{ startLine: number; endLine: number } | null>(
@@ -192,6 +195,7 @@ export function MonacoCodeStage({
         diffModel?.original?.dispose();
         diffModel?.modified?.dispose();
       }
+      lastDiffSnapshotRef.current = null;
       mountedKindRef.current = null;
     };
 
@@ -303,6 +307,7 @@ export function MonacoCodeStage({
     diffEditorRef.current = diffEditor;
     mountedKindRef.current = "diff";
     lastFileKeyRef.current = "";
+    lastDiffSnapshotRef.current = null;
     onActiveAnchorChangeRef.current?.(null);
 
     const bindDiffClick = (
@@ -362,8 +367,13 @@ export function MonacoCodeStage({
       if (!diffEditor) {
         return;
       }
-      const key = `diff:${filePath}:${langId}:${beforeContent.length}:${afterContent.length}`;
-      if (lastFileKeyRef.current === key) {
+      const nextSnapshot: DiffModelSnapshot = {
+        filePath,
+        langId,
+        beforeContent,
+        afterContent,
+      };
+      if (!shouldReplaceDiffModels(lastDiffSnapshotRef.current, nextSnapshot)) {
         return;
       }
       const prev = diffEditor.getModel();
@@ -372,7 +382,7 @@ export function MonacoCodeStage({
       diffEditor.setModel({ original: origModel, modified: modModel });
       prev?.original?.dispose();
       prev?.modified?.dispose();
-      lastFileKeyRef.current = key;
+      lastDiffSnapshotRef.current = nextSnapshot;
       return;
     }
 

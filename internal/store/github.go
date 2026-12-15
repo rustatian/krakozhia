@@ -467,6 +467,7 @@ func (s *Store) UpsertGitHubItem(ctx context.Context, item GitHubItem) (bool, er
 			sub_issues_completed = EXCLUDED.sub_issues_completed,
 			url = EXCLUDED.url,
 			content_hash = EXCLUDED.content_hash,
+			embedding = NULL,
 			github_updated_at = EXCLUDED.github_updated_at,
 			synced_at = NOW()`,
 		id, full, owner, project, kind, item.Number, item.State, item.IssueType,
@@ -505,15 +506,95 @@ func (s *Store) GetGitHubItem(ctx context.Context, id string) (GitHubItem, error
 }
 
 // UpdateGitHubItemEmbedding stores the 1024-dim vector embedding for one GitHub item.
-func (s *Store) UpdateGitHubItemEmbedding(ctx context.Context, id string, vec []float32) error {
+// When expectedHash is non-empty, the update runs only while content_hash still matches expectedHash.
+func (s *Store) UpdateGitHubItemEmbedding(ctx context.Context, id, expectedHash string, vec []float32) (bool, error) {
 	if len(vec) == 0 {
-		return nil
+		return false, nil
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE github_items
 		SET embedding = $2
-		WHERE id = $1`, id, pgvector.NewVector(vec))
-	return err
+		WHERE id = $1
+		  AND ($3 = '' OR content_hash = $3)`, id, pgvector.NewVector(vec), expectedHash)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// CloseMissingOpenGitHubItems marks stored open or draft items of kind ("issue" or "pr")
+// in repoFullName as closed when they are absent from openIDs, clearing stale embeddings
+// and queueing embedding refreshes for transitioned rows.
+func (s *Store) CloseMissingOpenGitHubItems(ctx context.Context, repoFullName, kind string, openIDs []string) (int, error) {
+	owner, name, ok := ParseGitHubRepo(repoFullName)
+	if !ok || (kind != "issue" && kind != "pr") {
+		return 0, fmt.Errorf("%w: valid repoFullName and kind (issue or pr) are required", ErrInvalidInput)
+	}
+	full := owner + "/" + name
+	if openIDs == nil {
+		openIDs = []string{}
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		SELECT id, repo_full_name, owner, project, kind, number, state, issue_type,
+		       title, body, labels, milestone_title, parent_number,
+		       sub_issues_total, sub_issues_completed, url, content_hash,
+		       github_created_at, github_updated_at, synced_at
+		FROM github_items
+		WHERE repo_full_name = $1
+		  AND kind = $2
+		  AND state IN ('open', 'draft')
+		  AND NOT (id = ANY($3))
+		ORDER BY id ASC
+		FOR UPDATE`, full, kind, openIDs)
+	if err != nil {
+		return 0, err
+	}
+	var stale []GitHubItem
+	for rows.Next() {
+		var it GitHubItem
+		if err := rows.Scan(
+			&it.ID, &it.RepoFullName, &it.Owner, &it.Project, &it.Kind, &it.Number, &it.State, &it.IssueType,
+			&it.Title, &it.Body, &it.Labels, &it.MilestoneTitle, &it.ParentNumber,
+			&it.SubIssuesTotal, &it.SubIssuesCompleted, &it.URL, &it.ContentHash,
+			&it.GitHubCreatedAt, &it.GitHubUpdatedAt, &it.SyncedAt); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		stale = append(stale, it)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+
+	for _, it := range stale {
+		it.State = "closed"
+		hash := HashGitHubItem(it)
+		if _, err := tx.Exec(ctx, `
+			UPDATE github_items
+			SET state = 'closed',
+			    content_hash = $2,
+			    embedding = NULL,
+			    synced_at = NOW()
+			WHERE id = $1`, it.ID, hash); err != nil {
+			return 0, err
+		}
+		if err := enqueueJobTx(ctx, tx, "embed_github_item", "github", it.ID, it.Project); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return len(stale), nil
 }
 
 // ListGitHubItems returns filtered GitHub items ordered by recency.

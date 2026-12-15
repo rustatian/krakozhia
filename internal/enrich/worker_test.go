@@ -191,15 +191,19 @@ type mockInference struct {
 	verifyChatCalls  int
 	docMetaPrompt     string
 	docMetaReply      string
+	docMetaErr        func() error
+	noteMetaReply     string
+	noteMetaErr       func() error
 	docLinksPrompt    string
 	docLinksReply     string
 	docMetaMaxTokens  int
 	docLinksMaxTokens int
 	briefPrompts      []string
+	briefReplyFn      func(userPrompt string) string
 	briefMaxTokens    int
-	onDocMetaChat    func()
-	onDocLinksChat   func()
-	embedFn          func(text string) []float32
+	onDocMetaChat     func()
+	onDocLinksChat    func()
+	embedFn           func(text string) []float32
 }
 
 func (m *mockInference) EmbedDocument(_ context.Context, text string) ([]float32, error) {
@@ -258,6 +262,9 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int)
 	if strings.Contains(sys, "project brief") {
 		m.briefPrompts = append(m.briefPrompts, user)
 		m.briefMaxTokens = maxTokens
+		if m.briefReplyFn != nil {
+			return m.briefReplyFn(user), nil
+		}
 		if strings.Contains(user, "Project Roadmap") || strings.Contains(user, "Organization Direction Map") {
 			return "# core\n\nUses Rust ZTS runtime. Planned roadmap includes message brokers and streams (rapira-rs/rapira#37).", nil
 		}
@@ -289,10 +296,23 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int)
 		if m.onDocMetaChat != nil {
 			m.onDocMetaChat()
 		}
+		if m.docMetaErr != nil {
+			if err := m.docMetaErr(); err != nil {
+				return "", err
+			}
+		}
 		if m.docMetaReply != "" {
 			return m.docMetaReply, nil
 		}
 		return `{"summary":"Vector storage architecture.","tags":["PostgreSQL","pgvector"],"possible_supersedes":[{"index":1,"reason":"replaces old spec"}]}`, nil
+	}
+	if m.noteMetaErr != nil {
+		if err := m.noteMetaErr(); err != nil {
+			return "", err
+		}
+	}
+	if m.noteMetaReply != "" {
+		return m.noteMetaReply, nil
 	}
 	return `{"summary":"GPU note summary.","tags":["gpu","vulkan"]}`, nil
 }
@@ -2351,5 +2371,267 @@ func TestRefreshBriefStratificationHashAndDeletionCleanup(t *testing.T) {
 	}
 	if _, err := st.GetProjectBrief(ctx, "ephemeral"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected stale brief deleted when all inputs disappear, got err=%v", err)
+	}
+}
+
+func TestEnrichmentRetryRefreshesProjectBrief(t *testing.T) {
+	st := openEnrichTestStore(t)
+	ctx := t.Context()
+
+	// Seed revision 1 with an initial summary so revision 2 inherits it until enrich_doc succeeds.
+	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "brief-retry",
+		Name:             "spec",
+		DocType:          "spec",
+		Title:            "Storage Spec",
+		Summary:          "Old v1 summary.",
+		Content:          "# Storage Spec\n\nVersion 1.\n",
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+		Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Storage Spec", Content: "Version 1."}}},
+	}); err != nil {
+		t.Fatalf("SaveDocument rev 1: %v", err)
+	}
+
+	// Save revision 2 without explicit summary; queues enrich_doc and refresh_brief.
+	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "brief-retry",
+		Name:    "spec",
+		DocType: "spec",
+		Title:   "Storage Spec",
+		Content: "# Storage Spec\n\nVersion 2 replaces storage engine.\n",
+		Chunks:  []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Storage Spec", Content: "Version 2 replaces storage engine."}}},
+	}); err != nil {
+		t.Fatalf("SaveDocument rev 2: %v", err)
+	}
+
+	failDocOnce := true
+	inf := &mockInference{
+		docMetaReply: `{"summary":"Updated v2 architecture summary.","tags":["storage"]}`,
+		docMetaErr: func() error {
+			if failDocOnce {
+				failDocOnce = false
+				return errors.New("temporary gpu timeout")
+			}
+			return nil
+		},
+		briefReplyFn: func(userPrompt string) string {
+			switch {
+			case strings.Contains(userPrompt, "Concurrent v3 summary."):
+				return "# brief-retry\n\nReflects Concurrent v3 summary."
+			case strings.Contains(userPrompt, "Updated v2 architecture summary."):
+				return "# brief-retry\n\nReflects Updated v2 architecture summary."
+			default:
+				return "# brief-retry\n\nReflects Old v1 summary."
+			}
+		},
+	}
+	w := enrich.New(enrich.Config{
+		Store:        st,
+		Inference:    inf,
+		PollInterval: 10 * time.Millisecond,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	// 1. First enrich_doc fails and enters retry backoff.
+	worked, err := w.ProcessOnce(ctx)
+	if !worked || err == nil {
+		t.Fatalf("expected failed enrich_doc attempt, got worked=%v err=%v", worked, err)
+	}
+
+	// 2. refresh_brief runs during the retry delay using the inherited v1 summary.
+	worked, err = w.ProcessOnce(ctx)
+	if !worked || err != nil {
+		t.Fatalf("ProcessOnce refresh_brief during backoff = (%v, %v)", worked, err)
+	}
+	earlyBrief, err := st.GetProjectBrief(ctx, "brief-retry")
+	if err != nil || !strings.Contains(earlyBrief.BriefMD, "Old v1 summary.") {
+		t.Fatalf("early brief = %+v, err=%v", earlyBrief, err)
+	}
+
+	// 3. Make the delayed enrich_doc ready, then drain the queue.
+	if err := st.Exec(ctx, `UPDATE enrichment_jobs SET run_after = NOW() - INTERVAL '1 second' WHERE status = 'pending'`); err != nil {
+		t.Fatalf("make retry runnable: %v", err)
+	}
+	for range 10 {
+		worked, err = w.ProcessOnce(ctx)
+		if err != nil {
+			t.Fatalf("drain after retry: %v", err)
+		}
+		if !worked {
+			break
+		}
+	}
+	finalBrief, err := st.GetProjectBrief(ctx, "brief-retry")
+	if err != nil {
+		t.Fatalf("GetProjectBrief final: %v", err)
+	}
+	if !strings.Contains(finalBrief.BriefMD, "Updated v2 architecture summary.") {
+		t.Fatalf("brief after enrich_doc retry stayed stale: %q", finalBrief.BriefMD)
+	}
+
+	// 4. Verify refreshBrief discards stale output when enrichment commits concurrently mid-synthesis.
+	if err := st.EnqueueJob(ctx, "refresh_brief", "project", "brief-retry"); err != nil {
+		t.Fatalf("EnqueueJob refresh_brief: %v", err)
+	}
+	// Trigger a real source hash change before calling refreshBrief by updating a note summary concurrently during synthesis.
+	if err := st.UpsertNote(ctx, store.UpsertNoteInput{
+		ID:          "brief-retry/note",
+		Project:     "brief-retry",
+		NoteType:    "reference",
+		Name:        "Storage Note",
+		Description: "Initial note",
+		Content:     "Initial note content.",
+	}); err != nil {
+		t.Fatalf("UpsertNote: %v", err)
+	}
+	// Fail enrich_note once so refresh_brief runs while note enrichment is in backoff.
+	failNoteOnce := true
+	inf.noteMetaReply = `{"summary":"Fresh note summary.","tags":["storage"]}`
+	inf.noteMetaErr = func() error {
+		if failNoteOnce {
+			failNoteOnce = false
+			return errors.New("temporary note gpu timeout")
+		}
+		return nil
+	}
+	worked, err = w.ProcessOnce(ctx)
+	if !worked || err == nil {
+		t.Fatalf("expected failed enrich_note attempt, got worked=%v err=%v", worked, err)
+	}
+
+	mutatedOnce := false
+	inf.briefReplyFn = func(userPrompt string) string {
+		if !mutatedOnce {
+			mutatedOnce = true
+			if _, uErr := st.UpdateDocumentEnrichment(ctx, "brief-retry/spec", 2, "Concurrent v3 summary.", []string{"storage"}); uErr != nil {
+				t.Errorf("concurrent UpdateDocumentEnrichment: %v", uErr)
+			}
+			return "# brief-retry\n\nStale pre-v3 brief."
+		}
+		if strings.Contains(userPrompt, "Concurrent v3 summary.") && strings.Contains(userPrompt, "Fresh note summary.") {
+			return "# brief-retry\n\nReflects Concurrent v3 summary and Fresh note summary."
+		}
+		if strings.Contains(userPrompt, "Concurrent v3 summary.") {
+			return "# brief-retry\n\nReflects Concurrent v3 summary."
+		}
+		return "# brief-retry\n\nUnexpected prompt."
+	}
+
+	// Run the interrupted refresh_brief first: it must NOT overwrite the brief with "Stale pre-v3 brief.".
+	worked, err = w.ProcessOnce(ctx)
+	if !worked || err != nil {
+		t.Fatalf("ProcessOnce interrupted refresh_brief = (%v, %v)", worked, err)
+	}
+	midBrief, err := st.GetProjectBrief(ctx, "brief-retry")
+	if err != nil {
+		t.Fatalf("GetProjectBrief mid: %v", err)
+	}
+	if strings.Contains(midBrief.BriefMD, "Stale pre-v3 brief.") {
+		t.Fatalf("refreshBrief published stale brief despite concurrent input change: %q", midBrief.BriefMD)
+	}
+
+	// Now make enrich_note retry runnable and drain queue; final brief must reflect both v3 and Fresh note summary.
+	if err := st.Exec(ctx, `UPDATE enrichment_jobs SET run_after = NOW() - INTERVAL '1 second' WHERE status = 'pending'`); err != nil {
+		t.Fatalf("make note retry runnable: %v", err)
+	}
+	for range 10 {
+		worked, err = w.ProcessOnce(ctx)
+		if err != nil {
+			t.Fatalf("drain after note retry: %v", err)
+		}
+		if !worked {
+			break
+		}
+	}
+	afterNoteBrief, err := st.GetProjectBrief(ctx, "brief-retry")
+	if err != nil {
+		t.Fatalf("GetProjectBrief after note retry: %v", err)
+	}
+	if !strings.Contains(afterNoteBrief.BriefMD, "Concurrent v3 summary") || !strings.Contains(afterNoteBrief.BriefMD, "Fresh note summary.") {
+		t.Fatalf("final brief = %q, want both Concurrent v3 summary and Fresh note summary", afterNoteBrief.BriefMD)
+	}
+}
+
+func TestEmbedGitHubItemRejectsStaleHashOnConcurrentEdit(t *testing.T) {
+	st := openEnrichTestStore(t)
+	ctx := t.Context()
+
+	now := time.Date(2026, 12, 12, 13, 0, 0, 0, time.UTC)
+	if err := st.UpsertGitHubRepo(ctx, store.GitHubRepo{
+		FullName: "rustatian/krakozhia",
+		Owner:    "rustatian",
+		Name:     "krakozhia",
+		Project:  "krakozhia",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepo: %v", err)
+	}
+
+	item := store.GitHubItem{
+		ID:              "rustatian/krakozhia#issue:77",
+		RepoFullName:    "rustatian/krakozhia",
+		Owner:           "rustatian",
+		Project:         "krakozhia",
+		Kind:            "issue",
+		Number:          77,
+		State:           "open",
+		Title:           "V1 alpha issue",
+		Body:            "Alpha body.",
+		URL:             "https://github.com/rustatian/krakozhia/issues/77",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now,
+	}
+	if _, err := st.UpsertGitHubItem(ctx, item); err != nil {
+		t.Fatalf("UpsertGitHubItem v1: %v", err)
+	}
+
+	vec1 := make([]float32, 1024)
+	vec1[4] = 1.0
+	vec2 := make([]float32, 1024)
+	vec2[8] = 1.0
+
+	mutated := false
+	inf := &mockInference{
+		embedFn: func(text string) []float32 {
+			if strings.Contains(text, "V1 alpha issue") && !mutated {
+				mutated = true
+				updated := item
+				updated.Title = "V2 beta issue"
+				updated.Body = "Beta body."
+				updated.GitHubUpdatedAt = now.Add(time.Minute)
+				if _, err := st.UpsertGitHubItem(ctx, updated); err != nil {
+					t.Errorf("concurrent UpsertGitHubItem v2: %v", err)
+				}
+				v2, err := st.GetGitHubItem(ctx, item.ID)
+				if err != nil {
+					t.Errorf("GetGitHubItem v2: %v", err)
+				} else if ok, err := st.UpdateGitHubItemEmbedding(ctx, v2.ID, v2.ContentHash, vec2); err != nil || !ok {
+					t.Errorf("concurrent UpdateGitHubItemEmbedding v2 = (%v, %v)", ok, err)
+				}
+				return vec1
+			}
+			return vec2
+		},
+	}
+	w := enrich.New(enrich.Config{
+		Store:        st,
+		Inference:    inf,
+		PollInterval: 10 * time.Millisecond,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
+		t.Fatalf("ProcessOnce stale embed_github_item = (%v, %v)", worked, err)
+	}
+
+	hits, err := st.SearchKnowledge(ctx, store.SearchQuery{
+		Form:        store.FormVector,
+		QueryVector: vec2,
+		Kind:        "github",
+		Project:     "krakozhia",
+		Limit:       5,
+	})
+	if err != nil || len(hits) != 1 || hits[0].ID != item.ID || hits[0].Distance == nil || *hits[0].Distance > 0.01 {
+		t.Fatalf("expected v2 embedding preserved (dist ~0), got %+v, err=%v", hits, err)
 	}
 }

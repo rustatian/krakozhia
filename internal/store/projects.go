@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -254,12 +255,15 @@ func (s *Store) MergeProject(ctx context.Context, from, to string) (MergeProject
 	}
 
 	type docRow struct {
-		id   string
-		name string
-		hash string
+		id          string
+		name        string
+		docType     string
+		title       string
+		sourceAgent string
+		hash        string
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT d.id, d.name, coalesce(r.content_hash, '')
+		SELECT d.id, d.name, d.doc_type, d.title, d.source_agent, coalesce(r.content_hash, '')
 		FROM documents d
 		LEFT JOIN document_revisions r
 		  ON r.document_id = d.id AND r.revision = d.current_revision
@@ -272,7 +276,7 @@ func (s *Store) MergeProject(ctx context.Context, from, to string) (MergeProject
 	var srcDocs []docRow
 	for rows.Next() {
 		var d docRow
-		if err := rows.Scan(&d.id, &d.name, &d.hash); err != nil {
+		if err := rows.Scan(&d.id, &d.name, &d.docType, &d.title, &d.sourceAgent, &d.hash); err != nil {
 			rows.Close()
 			return MergeProjectResult{}, err
 		}
@@ -286,14 +290,15 @@ func (s *Store) MergeProject(ctx context.Context, from, to string) (MergeProject
 
 	needRoadmapRefresh := false
 	for _, d := range srcDocs {
-		var existingID, existingHash string
+		var existing docRow
 		err := tx.QueryRow(ctx, `
-			SELECT d.id, coalesce(r.content_hash, '')
+			SELECT d.id, d.name, d.doc_type, d.title, d.source_agent, coalesce(r.content_hash, '')
 			FROM documents d
 			LEFT JOIN document_revisions r
 			  ON r.document_id = d.id AND r.revision = d.current_revision
 			WHERE d.project = $1 AND d.name = $2
-			FOR UPDATE OF d`, target, d.name).Scan(&existingID, &existingHash)
+			FOR UPDATE OF d`, target, d.name).Scan(
+			&existing.id, &existing.name, &existing.docType, &existing.title, &existing.sourceAgent, &existing.hash)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return MergeProjectResult{}, err
 		}
@@ -309,8 +314,9 @@ func (s *Store) MergeProject(ctx context.Context, from, to string) (MergeProject
 			continue
 		}
 
-		if d.name == "roadmap" {
-			jobsMoved, err := dropDuplicateDocumentTx(ctx, tx, d.id, existingID, target)
+		if isGeneratedRoadmap(d.name, d.docType, d.sourceAgent) &&
+			isGeneratedRoadmap(existing.name, existing.docType, existing.sourceAgent) {
+			jobsMoved, err := dropDuplicateDocumentTx(ctx, tx, d.id, existing.id, target)
 			if err != nil {
 				return MergeProjectResult{}, err
 			}
@@ -320,14 +326,24 @@ func (s *Store) MergeProject(ctx context.Context, from, to string) (MergeProject
 			continue
 		}
 
-		if d.hash != "" && d.hash == existingHash {
-			jobsMoved, err := dropDuplicateDocumentTx(ctx, tx, d.id, existingID, target)
+		if d.hash != "" &&
+			d.hash == existing.hash &&
+			d.docType == existing.docType &&
+			d.title == existing.title &&
+			d.sourceAgent == existing.sourceAgent {
+			sameHistory, err := documentHistoriesMatchTx(ctx, tx, d.id, existing.id)
 			if err != nil {
 				return MergeProjectResult{}, err
 			}
-			res.DocumentsDeduplicated++
-			res.JobsMoved += jobsMoved
-			continue
+			if sameHistory {
+				jobsMoved, err := dropDuplicateDocumentTx(ctx, tx, d.id, existing.id, target)
+				if err != nil {
+					return MergeProjectResult{}, err
+				}
+				res.DocumentsDeduplicated++
+				res.JobsMoved += jobsMoved
+				continue
+			}
 		}
 
 		newName, err := pickUniqueDocNameTx(ctx, tx, target, d.name, src)
@@ -514,6 +530,50 @@ func moveDocumentTx(ctx context.Context, tx pgx.Tx, oldID, newID, targetProject,
 		return 0, err
 	}
 	return jobsMoved, nil
+}
+
+func isGeneratedRoadmap(name, docType, sourceAgent string) bool {
+	return name == "roadmap" && docType == "roadmap" && sourceAgent == "githubsync"
+}
+
+type docRevisionSig struct {
+	revision    int
+	contentHash string
+	sourceAgent string
+}
+
+func loadDocumentRevisionSigsTx(ctx context.Context, tx pgx.Tx, docID string) ([]docRevisionSig, error) {
+	rows, err := tx.Query(ctx, `
+		SELECT revision, content_hash, source_agent
+		FROM document_revisions
+		WHERE document_id = $1
+		ORDER BY revision ASC`, docID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []docRevisionSig
+	for rows.Next() {
+		var sig docRevisionSig
+		if err := rows.Scan(&sig.revision, &sig.contentHash, &sig.sourceAgent); err != nil {
+			return nil, err
+		}
+		out = append(out, sig)
+	}
+	return out, rows.Err()
+}
+
+func documentHistoriesMatchTx(ctx context.Context, tx pgx.Tx, srcDocID, dstDocID string) (bool, error) {
+	srcRevs, err := loadDocumentRevisionSigsTx(ctx, tx, srcDocID)
+	if err != nil {
+		return false, err
+	}
+	dstRevs, err := loadDocumentRevisionSigsTx(ctx, tx, dstDocID)
+	if err != nil {
+		return false, err
+	}
+	return len(srcRevs) > 0 && slices.Equal(srcRevs, dstRevs), nil
 }
 
 func dropDuplicateDocumentTx(ctx context.Context, tx pgx.Tx, oldID, keepID, targetProject string) (int64, error) {
