@@ -228,7 +228,8 @@ func TestBuildAgentArgs(t *testing.T) {
 		{
 			name:       "codex_windows_cmd",
 			agentBin:   `C:\npm\codex.cmd`,
-			wantPrefix: []string{"exec", "--full-auto", "--json", "-C", "/tmp/repo", "do work"},
+			wantPrefix: []string{"exec", "--sandbox", "workspace-write", "--json", "-C", "/tmp/repo", "--add-dir", "/tmp/ref", "do work"},
+			omitArgs:   []string{"--full-auto"},
 		},
 		{
 			name:       "claude_windows_bat",
@@ -239,7 +240,16 @@ func TestBuildAgentArgs(t *testing.T) {
 		{
 			name:       "codex_exec",
 			agentBin:   "/usr/local/bin/codex",
-			wantPrefix: []string{"exec", "--full-auto", "--json", "-C", "/tmp/repo", "do work"},
+			repoMapDir: "/tmp/local-repo",
+			wantPrefix: []string{"exec", "--sandbox", "workspace-write", "--json", "-C", "/tmp/repo", "--add-dir", "/tmp/ref", "--add-dir", "/tmp/local-repo", "do work"},
+			omitArgs:   []string{"--full-auto"},
+		},
+		{
+			name:       "codex_resume",
+			agentBin:   "codex",
+			resumeID:   "sess-99",
+			wantPrefix: []string{"exec", "resume", "--json", "sess-99", "do work"},
+			omitArgs:   []string{"--full-auto", "--sandbox", "--add-dir"},
 		},
 	}
 

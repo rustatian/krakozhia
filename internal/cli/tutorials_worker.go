@@ -934,7 +934,14 @@ func buildAgentArgs(agentBin, prompt, workDir, refDir, repoMapDir, resumeConvID 
 		}
 		return args
 	case "codex":
-		return []string{"exec", "--full-auto", "--json", "-C", workDir, prompt}
+		if resumeConvID != "" {
+			return []string{"exec", "resume", "--json", resumeConvID, prompt}
+		}
+		args := []string{"exec", "--sandbox", "workspace-write", "--json", "-C", workDir, "--add-dir", refDir}
+		if repoMapDir != "" {
+			args = append(args, "--add-dir", repoMapDir)
+		}
+		return append(args, prompt)
 	default:
 		args := []string{"-p", prompt, "--output-format", "json", "--mode", "auto", "--add-dir", refDir}
 		if repoMapDir != "" {
