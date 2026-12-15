@@ -467,6 +467,7 @@ func (s *Store) UpsertGitHubItem(ctx context.Context, item GitHubItem) (bool, er
 			sub_issues_completed = EXCLUDED.sub_issues_completed,
 			url = EXCLUDED.url,
 			content_hash = EXCLUDED.content_hash,
+			embedding = NULL,
 			github_updated_at = EXCLUDED.github_updated_at,
 			synced_at = NOW()`,
 		id, full, owner, project, kind, item.Number, item.State, item.IssueType,
@@ -505,15 +506,20 @@ func (s *Store) GetGitHubItem(ctx context.Context, id string) (GitHubItem, error
 }
 
 // UpdateGitHubItemEmbedding stores the 1024-dim vector embedding for one GitHub item.
-func (s *Store) UpdateGitHubItemEmbedding(ctx context.Context, id string, vec []float32) error {
+// When expectedHash is non-empty, the update runs only while content_hash still matches expectedHash.
+func (s *Store) UpdateGitHubItemEmbedding(ctx context.Context, id, expectedHash string, vec []float32) (bool, error) {
 	if len(vec) == 0 {
-		return nil
+		return false, nil
 	}
-	_, err := s.pool.Exec(ctx, `
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE github_items
 		SET embedding = $2
-		WHERE id = $1`, id, pgvector.NewVector(vec))
-	return err
+		WHERE id = $1
+		  AND ($3 = '' OR content_hash = $3)`, id, pgvector.NewVector(vec), expectedHash)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // ListGitHubItems returns filtered GitHub items ordered by recency.

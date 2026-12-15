@@ -2552,3 +2552,86 @@ func TestEnrichmentRetryRefreshesProjectBrief(t *testing.T) {
 		t.Fatalf("final brief = %q, want both Concurrent v3 summary and Fresh note summary", afterNoteBrief.BriefMD)
 	}
 }
+
+func TestEmbedGitHubItemRejectsStaleHashOnConcurrentEdit(t *testing.T) {
+	st := openEnrichTestStore(t)
+	ctx := t.Context()
+
+	now := time.Date(2026, 12, 12, 13, 0, 0, 0, time.UTC)
+	if err := st.UpsertGitHubRepo(ctx, store.GitHubRepo{
+		FullName: "rustatian/krakozhia",
+		Owner:    "rustatian",
+		Name:     "krakozhia",
+		Project:  "krakozhia",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepo: %v", err)
+	}
+
+	item := store.GitHubItem{
+		ID:              "rustatian/krakozhia#issue:77",
+		RepoFullName:    "rustatian/krakozhia",
+		Owner:           "rustatian",
+		Project:         "krakozhia",
+		Kind:            "issue",
+		Number:          77,
+		State:           "open",
+		Title:           "V1 alpha issue",
+		Body:            "Alpha body.",
+		URL:             "https://github.com/rustatian/krakozhia/issues/77",
+		GitHubCreatedAt: now,
+		GitHubUpdatedAt: now,
+	}
+	if _, err := st.UpsertGitHubItem(ctx, item); err != nil {
+		t.Fatalf("UpsertGitHubItem v1: %v", err)
+	}
+
+	vec1 := make([]float32, 1024)
+	vec1[4] = 1.0
+	vec2 := make([]float32, 1024)
+	vec2[8] = 1.0
+
+	mutated := false
+	inf := &mockInference{
+		embedFn: func(text string) []float32 {
+			if strings.Contains(text, "V1 alpha issue") && !mutated {
+				mutated = true
+				updated := item
+				updated.Title = "V2 beta issue"
+				updated.Body = "Beta body."
+				updated.GitHubUpdatedAt = now.Add(time.Minute)
+				if _, err := st.UpsertGitHubItem(ctx, updated); err != nil {
+					t.Errorf("concurrent UpsertGitHubItem v2: %v", err)
+				}
+				v2, err := st.GetGitHubItem(ctx, item.ID)
+				if err != nil {
+					t.Errorf("GetGitHubItem v2: %v", err)
+				} else if ok, err := st.UpdateGitHubItemEmbedding(ctx, v2.ID, v2.ContentHash, vec2); err != nil || !ok {
+					t.Errorf("concurrent UpdateGitHubItemEmbedding v2 = (%v, %v)", ok, err)
+				}
+				return vec1
+			}
+			return vec2
+		},
+	}
+	w := enrich.New(enrich.Config{
+		Store:        st,
+		Inference:    inf,
+		PollInterval: 10 * time.Millisecond,
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
+		t.Fatalf("ProcessOnce stale embed_github_item = (%v, %v)", worked, err)
+	}
+
+	hits, err := st.SearchKnowledge(ctx, store.SearchQuery{
+		Form:        store.FormVector,
+		QueryVector: vec2,
+		Kind:        "github",
+		Project:     "krakozhia",
+		Limit:       5,
+	})
+	if err != nil || len(hits) != 1 || hits[0].ID != item.ID || hits[0].Distance == nil || *hits[0].Distance > 0.01 {
+		t.Fatalf("expected v2 embedding preserved (dist ~0), got %+v, err=%v", hits, err)
+	}
+}

@@ -460,7 +460,8 @@ func (w *Worker) embedGitHubItem(ctx context.Context, itemID string) error {
 	if err != nil {
 		return err
 	}
-	return w.store.UpdateGitHubItemEmbedding(ctx, item.ID, vec)
+	_, err = w.store.UpdateGitHubItemEmbedding(ctx, item.ID, item.ContentHash, vec)
+	return err
 }
 
 func (w *Worker) distillOrgRoadmap(ctx context.Context, owner string) error {

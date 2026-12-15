@@ -1099,8 +1099,8 @@ func TestWeightedFTSPgTrgmStateAndLearningSearch(t *testing.T) {
 		if _, err := s.UpsertGitHubItem(ctx, item); err != nil {
 			t.Fatalf("UpsertGitHubItem %s: %v", item.ID, err)
 		}
-		if err := s.UpdateGitHubItemEmbedding(ctx, item.ID, vMatch); err != nil {
-			t.Fatalf("UpdateGitHubItemEmbedding %s: %v", item.ID, err)
+		if updated, err := s.UpdateGitHubItemEmbedding(ctx, item.ID, "", vMatch); err != nil || !updated {
+			t.Fatalf("UpdateGitHubItemEmbedding %s = (%v, %v)", item.ID, updated, err)
 		}
 	}
 

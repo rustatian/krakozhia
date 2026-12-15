@@ -268,8 +268,8 @@ func TestAliasResolutionAcrossReadsAndWrites(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertGitHubItem: %v", err)
 	}
-	if err := s.UpdateGitHubItemEmbedding(ctx, "rapira-rs/rapira#issue:42", vec); err != nil {
-		t.Fatalf("UpdateGitHubItemEmbedding: %v", err)
+	if updated, err := s.UpdateGitHubItemEmbedding(ctx, "rapira-rs/rapira#issue:42", "", vec); err != nil || !updated {
+		t.Fatalf("UpdateGitHubItemEmbedding = (%v, %v)", updated, err)
 	}
 
 	if err := s.UpsertProjectBrief(ctx, "core", "# Rapira Brief", "briefhash"); err != nil {
