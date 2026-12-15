@@ -343,6 +343,80 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 		t.Fatalf("CancelTutorial on ready: got %v, want ErrConflict", err)
 	}
 
+	// Repeating an identical step upload on a ready tutorial must be a no-op preserving notes, sections, and completion.
+	origSteps := []store.TutorialStepUploadInput{
+		{
+			StepIndex: 0,
+			Title:     "Project setup",
+			CommitSHA: "aaa111",
+			Files: []store.TutorialStepFileInput{
+				{
+					Path:         "Cargo.toml",
+					ChangeType:   store.FileChangeAdded,
+					Language:     "toml",
+					AddedLines:   2,
+					AfterContent: "[package]\nname = \"mini-vfs\"\n",
+				},
+			},
+		},
+		{
+			StepIndex: 1,
+			Title:     "VFS lookup",
+			CommitSHA: "bbb222",
+			Files: []store.TutorialStepFileInput{
+				{
+					Path:         "src/vfs.rs",
+					ChangeType:   store.FileChangeAdded,
+					Language:     "rust",
+					AddedLines:   3,
+					AfterContent: "pub fn lookup(path: &str) -> bool {\n    path.starts_with(\"/app\")\n}\n",
+				},
+			},
+		},
+	}
+	retryManifests, err := s.ReplaceTutorialSteps(ctx, tut.ID, claimedTut.ClaimToken, origSteps)
+	if err != nil {
+		t.Fatalf("identical ReplaceTutorialSteps retry: %v", err)
+	}
+	if len(retryManifests) != 2 {
+		t.Fatalf("retry manifests count = %d, want 2", len(retryManifests))
+	}
+	afterRetry, err := s.GetTutorial(ctx, tut.ID)
+	if err != nil {
+		t.Fatalf("GetTutorial after identical retry: %v", err)
+	}
+	if !afterRetry.Steps[1].Completed || len(afterRetry.Notes) != 1 || len(afterRetry.Steps[0].Sections) == 0 {
+		t.Fatalf("identical retry erased progress or notes: steps=%+v notes=%d", afterRetry.Steps, len(afterRetry.Notes))
+	}
+
+	// Replacing a ready tutorial with changed steps must be rejected with ErrConflict without erasing state.
+	changedSteps := []store.TutorialStepUploadInput{
+		{
+			StepIndex: 0,
+			Title:     "Changed step",
+			CommitSHA: "ddd444",
+			Files: []store.TutorialStepFileInput{
+				{
+					Path:         "Cargo.toml",
+					ChangeType:   store.FileChangeAdded,
+					Language:     "toml",
+					AddedLines:   2,
+					AfterContent: "[package]\nname = \"changed\"\n",
+				},
+			},
+		},
+	}
+	if _, err := s.ReplaceTutorialSteps(ctx, tut.ID, claimedTut.ClaimToken, changedSteps); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("changed ReplaceTutorialSteps on ready: got %v, want ErrConflict", err)
+	}
+	afterRejected, err := s.GetTutorial(ctx, tut.ID)
+	if err != nil {
+		t.Fatalf("GetTutorial after rejected replace: %v", err)
+	}
+	if !afterRejected.Steps[1].Completed || len(afterRejected.Notes) != 1 || len(afterRejected.Steps) != 2 {
+		t.Fatalf("rejected replace mutated ready tutorial: steps=%+v notes=%d", afterRejected.Steps, len(afterRejected.Notes))
+	}
+
 	// Standalone tutorial -> fail -> retry -> cancel -> delete.
 	standalone, err := s.CreateTutorial(ctx, &store.CreateTutorialInput{
 		Project: "rapira",

@@ -602,6 +602,17 @@ func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID, claimToken
 		return nil, fmt.Errorf("%w: tutorial %s claim token mismatch", ErrConflict, id)
 	}
 
+	existingSteps, existingFiles, err := loadTutorialStepsAndFilesQuerier(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(existingSteps) > 0 && tutorialStepsMatchExisting(existingSteps, existingFiles, steps) {
+		return buildTutorialStepManifestsFromStored(existingSteps, existingFiles), nil
+	}
+	if curStatus == TutorialStatusReady {
+		return nil, fmt.Errorf("%w: ready tutorial steps cannot be replaced with different content; create a new tutorial instead", ErrConflict)
+	}
+
 	if _, err := tx.Exec(ctx, `DELETE FROM tutorial_steps WHERE tutorial_id = $1`, id); err != nil {
 		return nil, err
 	}
@@ -656,6 +667,76 @@ func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID, claimToken
 		return nil, err
 	}
 	return manifests, nil
+}
+
+func tutorialStepsMatchExisting(existingSteps []TutorialStep, existingFiles []TutorialFile, incoming []TutorialStepUploadInput) bool {
+	if len(existingSteps) != len(incoming) {
+		return false
+	}
+	filesByStep := make(map[int][]TutorialFile, len(existingSteps))
+	for _, f := range existingFiles {
+		filesByStep[f.StepIndex] = append(filesByStep[f.StepIndex], f)
+	}
+	for i, st := range incoming {
+		ex := existingSteps[i]
+		if ex.StepIndex != st.StepIndex || ex.CommitSHA != st.CommitSHA {
+			return false
+		}
+		exFiles := filesByStep[st.StepIndex]
+		if len(exFiles) != len(st.Files) {
+			return false
+		}
+		inFiles := slices.Clone(st.Files)
+		slices.SortFunc(inFiles, func(a, b TutorialStepFileInput) int {
+			return strings.Compare(a.Path, b.Path)
+		})
+		for j, inf := range inFiles {
+			exf := exFiles[j]
+			if exf.Path != inf.Path ||
+				exf.ChangeType != inf.ChangeType ||
+				exf.Language != inf.Language ||
+				exf.AddedLines != inf.AddedLines ||
+				exf.DeletedLines != inf.DeletedLines ||
+				exf.BeforeContent != inf.BeforeContent ||
+				exf.AfterContent != inf.AfterContent ||
+				exf.UnifiedDiff != inf.UnifiedDiff {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func buildTutorialStepManifestsFromStored(steps []TutorialStep, files []TutorialFile) []TutorialStepManifest {
+	filesByStep := make(map[int][]TutorialFileManifest, len(steps))
+	for _, f := range files {
+		lineCount := CountLines(f.AfterContent)
+		if f.ChangeType == FileChangeDeleted {
+			lineCount = CountLines(f.BeforeContent)
+		}
+		filesByStep[f.StepIndex] = append(filesByStep[f.StepIndex], TutorialFileManifest{
+			Path:         f.Path,
+			ChangeType:   f.ChangeType,
+			Language:     f.Language,
+			LineCount:    lineCount,
+			AddedLines:   f.AddedLines,
+			DeletedLines: f.DeletedLines,
+		})
+	}
+	manifests := make([]TutorialStepManifest, 0, len(steps))
+	for _, st := range steps {
+		fm := filesByStep[st.StepIndex]
+		if fm == nil {
+			fm = []TutorialFileManifest{}
+		}
+		manifests = append(manifests, TutorialStepManifest{
+			StepIndex: st.StepIndex,
+			Title:     st.Title,
+			CommitSHA: st.CommitSHA,
+			Files:     fm,
+		})
+	}
+	return manifests
 }
 
 func validateAndNormalizeTutorialSteps(rawSteps []TutorialStepUploadInput) ([]TutorialStepUploadInput, error) {
