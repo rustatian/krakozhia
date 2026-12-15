@@ -32,6 +32,7 @@ data:
     flash-attn = on
     jinja = true
     reasoning = off
+    top-k = 64
     load-on-startup = true
 
     [bge-reranker-v2-m3]
