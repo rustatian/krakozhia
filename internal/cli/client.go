@@ -20,19 +20,23 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
+const maxCLIResponseBytes int64 = 64 << 20
+
 // Client calls the krakozhia REST API with bearer authentication.
 type Client struct {
-	baseURL string
-	token   string
-	http    *http.Client
+	baseURL          string
+	token            string
+	http             *http.Client
+	maxResponseBytes int64
 }
 
 // NewClient constructs a REST API client for baseURL and bearer token.
 func NewClient(baseURL, token string) *Client {
 	return &Client{
-		baseURL: strings.TrimRight(baseURL, "/"),
-		token:   token,
-		http:    &http.Client{Timeout: 120 * time.Second},
+		baseURL:          strings.TrimRight(baseURL, "/"),
+		token:            token,
+		http:             &http.Client{Timeout: 120 * time.Second},
+		maxResponseBytes: maxCLIResponseBytes,
 	}
 }
 
@@ -82,9 +86,16 @@ func (c *Client) doRequest(ctx context.Context, method, path string, reqBody any
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	limit := c.maxResponseBytes
+	if limit <= 0 {
+		limit = maxCLIResponseBytes
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
 		return err
+	}
+	if int64(len(raw)) > limit {
+		return fmt.Errorf("response body exceeds %d byte limit", limit)
 	}
 	if resp.StatusCode >= 300 {
 		return formatAPIError(resp.StatusCode, raw)
