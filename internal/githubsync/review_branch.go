@@ -20,6 +20,7 @@ import (
 const (
 	defaultRESTBaseURL          = "https://api.github.com"
 	maxCompareResponseBytes     = 8 << 20
+	maxGitHubCompareFiles       = 300
 	maxContentResponseBytes     = 2 << 20
 	maxSyncFileFetchConcurrency = 6
 	maxStepSummaryCommits       = 10
@@ -195,6 +196,17 @@ func (c *BranchClient) FetchBranchSnapshot(ctx context.Context, req *BranchSnaps
 		return nil, &BranchSyncError{
 			StatusCode: http.StatusBadRequest,
 			Message:    fmt.Sprintf("branch %q has no changes ahead of %s", branch, baseRef),
+		}
+	}
+	// GitHub's compare endpoint caps the files array at 300 entries without indicating truncation.
+	// See https://docs.github.com/en/rest/commits/commits?apiVersion=2022-11-28#compare-two-commits
+	if len(compare.Files) >= maxGitHubCompareFiles {
+		return nil, &BranchSyncError{
+			StatusCode: http.StatusUnprocessableEntity,
+			Message: fmt.Sprintf(
+				"GitHub compare returned %d files (API limit %d) and may be truncated; push the complete local snapshot with `krakozhia review push --review <id>` instead",
+				len(compare.Files), maxGitHubCompareFiles,
+			),
 		}
 	}
 
