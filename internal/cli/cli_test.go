@@ -878,6 +878,86 @@ func TestSyncChatsByID(t *testing.T) {
 	}
 }
 
+func TestSyncChatsRetryFailed(t *testing.T) {
+	tests := []struct {
+		name            string
+		args            []string
+		wantIngested    int
+		wantRetryFailed bool
+	}{
+		{
+			name:         "default_skips_matching_server_hash",
+			args:         []string{"sync-chats", "--agent", "claude", "--all"},
+			wantIngested: 0,
+		},
+		{
+			name:            "retry_failed_resubmits_matching_hash",
+			args:            []string{"sync-chats", "--agent", "claude", "--all", "--retry-failed"},
+			wantIngested:    1,
+			wantRetryFailed: true,
+		},
+		{
+			name:            "targeted_id_resubmits_matching_hash",
+			args:            []string{"sync-chats", "--agent", "claude", "--id", "chat-99"},
+			wantIngested:    1,
+			wantRetryFailed: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := &fakeServerState{
+				chatHashes: map[string]string{},
+			}
+			srv := newTestAPIServer(t, "secret-tok", st)
+			defer srv.Close()
+
+			_, _, projectsDir := setupTestEnv(t, srv.URL, "secret-tok")
+			fakeHome := t.TempDir()
+			setTestHomeDir(t, fakeHome)
+			t.Setenv("KRAKOZHIA_PROJECTS_DIR", projectsDir)
+			repo := filepath.Join(fakeHome, "projects", "krakozhia")
+			_ = os.MkdirAll(filepath.Join(repo, ".git"), 0o755)
+			projDir := filepath.Join(projectsDir, "-krakozhia")
+			_ = os.MkdirAll(projDir, 0o755)
+
+			chatFile := filepath.Join(projDir, "chat-99.jsonl")
+			repoJSON := mustJSONQuote(t, repo)
+			raw := `{"type":"user","sessionId":"chat-99","cwd":` + repoJSON + `,"timestamp":"2026-11-27T10:00:00Z","message":{"role":"user","content":"Retry exhausted distillation jobs for unchanged chat transcripts."}}` + "\n" +
+				`{"type":"assistant","sessionId":"chat-99","cwd":` + repoJSON + `,"timestamp":"2026-11-27T10:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Added retry-failed flag and store re-queue logic."}]}}` + "\n"
+			_ = os.WriteFile(chatFile, []byte(raw), 0o600)
+			oldTime := time.Now().Add(-15 * time.Minute)
+			_ = os.Chtimes(chatFile, oldTime, oldTime)
+
+			var seedOut, seedErr bytes.Buffer
+			if err := cli.Run([]string{"sync-chats", "--agent", "claude", "--all"}, nil, &seedOut, &seedErr); err != nil {
+				t.Fatalf("seed sync-chats err = %v (stderr=%s)", err, seedErr.String())
+			}
+			if len(st.ingestedChats) != 1 || len(st.ingestedChats[0].Chats) != 1 {
+				t.Fatalf("seed expected 1 ingested chat, got %+v", st.ingestedChats)
+			}
+			seeded := st.ingestedChats[0].Chats[0]
+			st.chatHashes[seeded.ID] = seeded.TranscriptHash
+			st.ingestedChats = nil
+
+			var out, errBuf bytes.Buffer
+			if err := cli.Run(tc.args, nil, &out, &errBuf); err != nil {
+				t.Fatalf("sync-chats err = %v (stderr=%s)", err, errBuf.String())
+			}
+			var got []store.IngestChatInput
+			for _, batch := range st.ingestedChats {
+				got = append(got, batch.Chats...)
+			}
+			if len(got) != tc.wantIngested {
+				t.Fatalf("ingested chats = %d, want %d (stdout=%q)", len(got), tc.wantIngested, out.String())
+			}
+			if tc.wantIngested > 0 && got[0].RetryFailed != tc.wantRetryFailed {
+				t.Fatalf("RetryFailed = %v, want %v", got[0].RetryFailed, tc.wantRetryFailed)
+			}
+		})
+	}
+}
+
 func TestSyncGitHubCommand(t *testing.T) {
 	st := &fakeServerState{
 		ghSyncResp: githubsync.SyncSummary{

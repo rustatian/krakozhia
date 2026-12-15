@@ -1726,3 +1726,83 @@ func TestDeleteOrgRoadmapRefreshesChildProjectsNotOwner(t *testing.T) {
 		t.Fatalf("pending jobs after deleting org-roadmap = %+v, want single refresh_brief for child-proj", jobs)
 	}
 }
+
+func TestUpsertChatSessionRetryFailedStages(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	in := store.IngestChatInput{
+		SourceAgent: "codex",
+		ExternalID:  "retry-exhausted",
+		Project:     "krakozhia",
+		Title:       "Exhausted chat",
+		RawExcerpt:  "User: Fix retries.\nAssistant: Checking.",
+	}
+	queued, err := s.UpsertChatSession(ctx, in)
+	if err != nil || !queued {
+		t.Fatalf("initial UpsertChatSession = (%v, %v), want (true, nil)", queued, err)
+	}
+
+	// Exhaust distill_chat after 5 attempts while leaving extract_learnings pending.
+	for range 5 {
+		j, err := s.ClaimNextJob(ctx)
+		if err != nil || j == nil || j.JobType != "distill_chat" {
+			t.Fatalf("ClaimNextJob distill_chat = (%+v, %v)", j, err)
+		}
+		if err := s.FailJob(ctx, j.ID, j.LeaseOwner, j.Attempts, "gpu outage", 0); err != nil {
+			t.Fatalf("FailJob: %v", err)
+		}
+	}
+	failedJobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "failed", Limit: 10})
+	if err != nil || len(failedJobs) != 1 || failedJobs[0].JobType != "distill_chat" {
+		t.Fatalf("expected 1 failed distill_chat job, got %+v, err=%v", failedJobs, err)
+	}
+
+	// Duplicate normal sync remains unchanged.
+	queued, err = s.UpsertChatSession(ctx, in)
+	if err != nil || queued {
+		t.Fatalf("normal re-upsert = (%v, %v), want (false, nil)", queued, err)
+	}
+
+	// RetryFailed re-queues only the exhausted distill_chat stage.
+	retryIn := in
+	retryIn.RetryFailed = true
+	queued, err = s.UpsertChatSession(ctx, retryIn)
+	if err != nil || !queued {
+		t.Fatalf("RetryFailed UpsertChatSession = (%v, %v), want (true, nil)", queued, err)
+	}
+	// Duplicate retry while distill_chat is already pending must be a no-op.
+	queued, err = s.UpsertChatSession(ctx, retryIn)
+	if err != nil || queued {
+		t.Fatalf("duplicate RetryFailed while pending = (%v, %v), want (false, nil)", queued, err)
+	}
+
+	// Mark both stages completed and confirm RetryFailed does not re-queue finished transcripts.
+	cs, err := s.GetChatSession(ctx, "codex:retry-exhausted")
+	if err != nil {
+		t.Fatalf("GetChatSession: %v", err)
+	}
+	savedDoc, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "krakozhia",
+		Name:             "chat-codex-retry-exhausted",
+		DocType:          "chat",
+		Title:            "Exhausted chat",
+		Content:          "# Exhausted chat\n\nDistilled summary.\n",
+		SourceAgent:      "codex",
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveDocument: %v", err)
+	}
+	if err := s.MarkChatDistilled(ctx, cs.ID, savedDoc.ID, cs.TranscriptHash); err != nil {
+		t.Fatalf("MarkChatDistilled: %v", err)
+	}
+	if err := s.MarkChatLearningsExtracted(ctx, cs.ID, cs.TranscriptHash); err != nil {
+		t.Fatalf("MarkChatLearningsExtracted: %v", err)
+	}
+	queued, err = s.UpsertChatSession(ctx, retryIn)
+	if err != nil || queued {
+		t.Fatalf("RetryFailed on already distilled transcript = (%v, %v), want (false, nil)", queued, err)
+	}
+}

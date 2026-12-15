@@ -39,6 +39,7 @@ type IngestChatInput struct {
 	RawExcerpt     string     `json:"raw_excerpt"`
 	StartedAt      *time.Time `json:"started_at,omitempty"`
 	UpdatedAt      *time.Time `json:"updated_at,omitempty"`
+	RetryFailed    bool       `json:"retry_failed,omitzero"`
 }
 
 // ExtractLearningsCooldown defers learning extraction after the last chat turn so active sessions are not re-extracted repeatedly.
@@ -94,14 +95,70 @@ func (s *Store) UpsertChatSession(ctx context.Context, in IngestChatInput) (bool
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, err
 	}
-	if err == nil && prevHash == hash && ((prevDistilled == hash && prevLearnings == hash) || prevExcerpt != "") {
+	if err == nil && prevHash == hash {
+		if prevDistilled == hash && prevLearnings == hash {
+			if err := upsertProjectRepoTx(ctx, tx, project, in.RepoFullName); err != nil {
+				return false, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		if !in.RetryFailed && prevExcerpt != "" {
+			if err := upsertProjectRepoTx(ctx, tx, project, in.RepoFullName); err != nil {
+				return false, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		needDistill := prevDistilled != hash
+		if needDistill {
+			active, aErr := hasActiveEnrichmentJobTx(ctx, tx, "distill_chat", "chat", id)
+			if aErr != nil {
+				return false, aErr
+			}
+			needDistill = !active
+		}
+		needLearnings := prevLearnings != hash
+		if needLearnings {
+			active, aErr := hasActiveEnrichmentJobTx(ctx, tx, "extract_learnings", "chat", id)
+			if aErr != nil {
+				return false, aErr
+			}
+			needLearnings = !active
+		}
 		if err := upsertProjectRepoTx(ctx, tx, project, in.RepoFullName); err != nil {
 			return false, err
+		}
+		if !needDistill && !needLearnings {
+			if err := tx.Commit(ctx); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		if prevExcerpt == "" {
+			if _, err := tx.Exec(ctx, `UPDATE chat_sessions SET raw_excerpt = $2 WHERE id = $1`, id, in.RawExcerpt); err != nil {
+				return false, err
+			}
+		}
+		if needDistill {
+			if err := enqueueJobTx(ctx, tx, "distill_chat", "chat", id, project); err != nil {
+				return false, err
+			}
+		}
+		if needLearnings {
+			runAfter := updatedAt.Add(ExtractLearningsCooldown)
+			if err := enqueueJobAtTx(ctx, tx, "extract_learnings", "chat", id, project, runAfter, ExtractLearningsCooldown); err != nil {
+				return false, err
+			}
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return false, err
 		}
-		return false, nil
+		return true, nil
 	}
 
 	needDistill := errors.Is(err, pgx.ErrNoRows) || prevHash != hash || prevDistilled != hash
@@ -196,6 +253,20 @@ func (s *Store) MarkChatLearningsExtracted(ctx context.Context, id, learningsHas
 		    raw_excerpt = CASE WHEN distilled_hash = $2 THEN '' ELSE raw_excerpt END
 		WHERE id = $1 AND transcript_hash = $2`, id, learningsHash)
 	return err
+}
+
+func hasActiveEnrichmentJobTx(ctx context.Context, tx pgx.Tx, jobType, targetKind, targetID string) (bool, error) {
+	var exists bool
+	err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1
+			FROM enrichment_jobs
+			WHERE job_type = $1
+			  AND target_kind = $2
+			  AND target_id = $3
+			  AND status IN ('pending', 'running')
+		)`, jobType, targetKind, targetID).Scan(&exists)
+	return exists, err
 }
 
 // ListChatProjects returns the set of non-empty canonical project names with at least one chat session.
