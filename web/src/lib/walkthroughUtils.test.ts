@@ -9,6 +9,7 @@ import {
   groupFilesByFolder,
   parseSavedWalkthroughRailWidth,
   resolveEffectiveCodeMode,
+  shouldReplaceDiffModels,
 } from "./walkthroughUtils";
 
 function makeWhy(overrides: Partial<ReviewWhyNote>): ReviewWhyNote {
@@ -321,5 +322,49 @@ describe("getCardThreadsStatusAction", () => {
     },
   ])("$name", ({ threads, want }) => {
     expect(getCardThreadsStatusAction(threads)).toEqual(want);
+  });
+});
+
+describe("shouldReplaceDiffModels", () => {
+  const base = {
+    filePath: "a.go",
+    langId: "go",
+    beforeContent: "func f() int { return 0 }",
+    afterContent: "func f() int { return 1 }",
+  };
+
+  it.each([
+    {
+      name: "replaces when no previous snapshot exists",
+      prev: null,
+      next: base,
+      want: true,
+    },
+    {
+      name: "skips replacement when path, language, and both contents match",
+      prev: base,
+      next: { ...base },
+      want: false,
+    },
+    {
+      name: "replaces when afterContent changes with identical length",
+      prev: base,
+      next: { ...base, afterContent: "func f() int { return 2 }" },
+      want: true,
+    },
+    {
+      name: "replaces when beforeContent changes with identical length",
+      prev: base,
+      next: { ...base, beforeContent: "func f() int { return 9 }" },
+      want: true,
+    },
+    {
+      name: "replaces when filePath or langId changes",
+      prev: base,
+      next: { ...base, filePath: "b.go" },
+      want: true,
+    },
+  ])("$name", ({ prev, next, want }) => {
+    expect(shouldReplaceDiffModels(prev, next)).toBe(want);
   });
 });

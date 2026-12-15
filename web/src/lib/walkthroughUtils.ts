@@ -555,3 +555,26 @@ export function getCardThreadsStatusAction(
     label: "Reopen",
   };
 }
+
+export interface DiffModelSnapshot {
+  filePath: string;
+  langId: string;
+  beforeContent: string;
+  afterContent: string;
+}
+
+/** Returns true when Monaco diff models must be replaced for the next snapshot. */
+export function shouldReplaceDiffModels(
+  prev: DiffModelSnapshot | null,
+  next: DiffModelSnapshot,
+): boolean {
+  if (!prev) {
+    return true;
+  }
+  return (
+    prev.filePath !== next.filePath ||
+    prev.langId !== next.langId ||
+    prev.beforeContent !== next.beforeContent ||
+    prev.afterContent !== next.afterContent
+  );
+}
