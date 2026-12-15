@@ -561,11 +561,11 @@ func (s *Syncer) syncRepoNode(
 		return sum, nil
 	}
 
-	milestones, items, warnErrs := s.fetchRepoData(ctx, owner, r.Name, r.NameWithOwner, r.HasDiscussionsEnabled, cutoff, token)
-	sum.Errors = append(sum.Errors, warnErrs...)
+	fetched := s.fetchRepoData(ctx, owner, r.Name, r.NameWithOwner, r.HasDiscussionsEnabled, cutoff, token)
+	sum.Errors = append(sum.Errors, fetched.errs...)
 
-	syncHash := computeRepoSyncHash(r.Description, milestones, items)
-	if len(warnErrs) == 0 && !errors.Is(getErr, store.ErrNotFound) && existing.SyncHash == syncHash {
+	syncHash := computeRepoSyncHash(r.Description, fetched.milestones, fetched.items)
+	if len(fetched.errs) == 0 && !errors.Is(getErr, store.ErrNotFound) && existing.SyncHash == syncHash {
 		// Refresh last_synced_at while keeping existing sync_hash untouched.
 		if err := s.store.UpsertGitHubRepo(ctx, repoRecord); err != nil {
 			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: refresh repo: %v", r.NameWithOwner, err))
@@ -574,30 +574,33 @@ func (s *Syncer) syncRepoNode(
 	}
 
 	writeFailed := false
-	if err := s.store.UpsertGitHubMilestones(ctx, r.NameWithOwner, milestones); err != nil {
-		writeFailed = true
-		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: milestones: %v", r.NameWithOwner, err))
+	if fetched.milestonesComplete {
+		if err := s.store.UpsertGitHubMilestones(ctx, r.NameWithOwner, fetched.milestones); err != nil {
+			writeFailed = true
+			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: milestones: %v", r.NameWithOwner, err))
+		}
 	}
-	for i := range items {
+	for i := range fetched.items {
 		sum.ItemsUpserted++
-		changed, err := s.store.UpsertGitHubItem(ctx, items[i])
+		changed, err := s.store.UpsertGitHubItem(ctx, fetched.items[i])
 		if err != nil {
 			writeFailed = true
-			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: upsert %s: %v", r.NameWithOwner, items[i].ID, err))
+			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: upsert %s: %v", r.NameWithOwner, fetched.items[i].ID, err))
 			continue
 		}
 		if changed {
 			sum.ItemsChanged++
 		}
 	}
-	if len(warnErrs) == 0 && !writeFailed {
+	if len(fetched.errs) == 0 && !writeFailed {
 		repoRecord.SyncHash = syncHash
 	}
 	if err := s.store.UpsertGitHubRepo(ctx, repoRecord); err != nil {
 		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: save sync hash: %v", r.NameWithOwner, err))
 	}
 
-	if len(items) > 0 || len(milestones) > 0 {
+	hasStoredChange := sum.ItemsChanged > 0 || (len(fetched.errs) == 0 && (len(fetched.items) > 0 || len(fetched.milestones) > 0 || existing.SyncHash != ""))
+	if hasStoredChange {
 		for _, proj := range eligible {
 			if !seenProj[proj] {
 				seenProj[proj] = true
@@ -811,18 +814,21 @@ type gqlIssueNode struct {
 	} `json:"subIssuesSummary"`
 }
 
+type repoFetchResult struct {
+	milestones         []store.GitHubMilestone
+	milestonesComplete bool
+	items              []store.GitHubItem
+	errs               []string
+}
+
 func (s *Syncer) fetchRepoData(
 	ctx context.Context,
 	owner, name, fullName string,
 	hasDiscussions bool,
 	closedCutoff time.Time,
 	token string,
-) ([]store.GitHubMilestone, []store.GitHubItem, []string) {
-	var (
-		milestones []store.GitHubMilestone
-		items      []store.GitHubItem
-		errs       []string
-	)
+) repoFetchResult {
+	var res repoFetchResult
 
 	// 1. Milestones and open/draft PRs.
 	var mpResp struct {
@@ -862,11 +868,12 @@ func (s *Syncer) fetchRepoData(
 		} `json:"repository"`
 	}
 	if err := s.doGraphQL(ctx, token, repoMilestonesAndPRsQuery, map[string]any{"owner": owner, "name": name}, &mpResp); err != nil {
-		errs = append(errs, fmt.Sprintf("%s milestones/prs: %v", fullName, err))
+		res.errs = append(res.errs, fmt.Sprintf("%s milestones/prs: %v", fullName, err))
 	} else if mpResp.Repository != nil {
+		res.milestonesComplete = true
 		for _, m := range mpResp.Repository.Milestones.Nodes {
 			desc, _ := secrets.Redact(truncateRunes(strings.TrimSpace(m.Description), 2000))
-			milestones = append(milestones, store.GitHubMilestone{
+			res.milestones = append(res.milestones, store.GitHubMilestone{
 				RepoFullName: fullName,
 				Number:       m.Number,
 				Title:        strings.TrimSpace(m.Title),
@@ -898,7 +905,7 @@ func (s *Syncer) fetchRepoData(
 			if pr.Milestone != nil {
 				msTitle = pr.Milestone.Title
 			}
-			items = append(items, sanitizeItem(store.GitHubItem{
+			res.items = append(res.items, sanitizeItem(store.GitHubItem{
 				ID:              fmt.Sprintf("%s#pr:%d", fullName, pr.Number),
 				RepoFullName:    fullName,
 				Owner:           owner,
@@ -932,14 +939,14 @@ func (s *Syncer) fetchRepoData(
 			} `json:"repository"`
 		}
 		if err := s.doGraphQL(ctx, token, repoOpenIssuesQuery, map[string]any{"owner": owner, "name": name, "cursor": cursor}, &openResp); err != nil {
-			errs = append(errs, fmt.Sprintf("%s open issues: %v", fullName, err))
+			res.errs = append(res.errs, fmt.Sprintf("%s open issues: %v", fullName, err))
 			break
 		}
 		if openResp.Repository == nil {
 			break
 		}
 		for _, is := range openResp.Repository.Issues.Nodes {
-			items = append(items, issueNodeToItem(owner, name, fullName, is, s.now()))
+			res.items = append(res.items, issueNodeToItem(owner, name, fullName, is, s.now()))
 		}
 		if !openResp.Repository.Issues.PageInfo.HasNextPage || openResp.Repository.Issues.PageInfo.EndCursor == "" {
 			break
@@ -956,14 +963,14 @@ func (s *Syncer) fetchRepoData(
 		} `json:"repository"`
 	}
 	if err := s.doGraphQL(ctx, token, repoClosedIssuesQuery, map[string]any{"owner": owner, "name": name}, &closedResp); err != nil {
-		errs = append(errs, fmt.Sprintf("%s closed issues: %v", fullName, err))
+		res.errs = append(res.errs, fmt.Sprintf("%s closed issues: %v", fullName, err))
 	} else if closedResp.Repository != nil {
 		for _, is := range closedResp.Repository.Issues.Nodes {
 			updated := parseTimeOrNow(is.UpdatedAt, s.now())
 			if updated.Before(closedCutoff) {
 				continue
 			}
-			items = append(items, issueNodeToItem(owner, name, fullName, is, s.now()))
+			res.items = append(res.items, issueNodeToItem(owner, name, fullName, is, s.now()))
 		}
 	}
 
@@ -1009,7 +1016,7 @@ func (s *Syncer) fetchRepoData(
 				for _, l := range d.Labels.Nodes {
 					labels = append(labels, l.Name)
 				}
-				items = append(items, sanitizeItem(store.GitHubItem{
+				res.items = append(res.items, sanitizeItem(store.GitHubItem{
 					ID:              fmt.Sprintf("%s#discussion:%d", fullName, d.Number),
 					RepoFullName:    fullName,
 					Owner:           owner,
@@ -1029,7 +1036,7 @@ func (s *Syncer) fetchRepoData(
 		}
 	}
 
-	return milestones, items, errs
+	return res
 }
 
 func issueNodeToItem(owner, name, fullName string, is gqlIssueNode, now time.Time) store.GitHubItem {
@@ -1088,6 +1095,7 @@ func sanitizeItem(it store.GitHubItem) store.GitHubItem {
 
 func computeRepoSyncHash(desc string, milestones []store.GitHubMilestone, items []store.GitHubItem) string {
 	h := sha256.New()
+	_, _ = h.Write([]byte("sync:v2\n"))
 	_, _ = fmt.Fprintf(h, "desc:%s\n", strings.TrimSpace(desc))
 	msSorted := slices.Clone(milestones)
 	slices.SortFunc(msSorted, func(a, b store.GitHubMilestone) int { return cmp.Compare(a.Number, b.Number) })

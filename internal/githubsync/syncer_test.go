@@ -2,13 +2,17 @@ package githubsync_test
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -135,6 +139,9 @@ func (f *fakeSyncStore) GetGitHubRepo(_ context.Context, fullName string) (store
 }
 
 func (f *fakeSyncStore) UpsertGitHubRepo(_ context.Context, repo store.GitHubRepo) error {
+	if prev, ok := f.repos[repo.FullName]; ok && repo.SyncHash == "" {
+		repo.SyncHash = prev.SyncHash
+	}
 	f.repos[repo.FullName] = repo
 	return nil
 }
@@ -1116,5 +1123,248 @@ func TestSyncChatsGatingAndSyncRepo(t *testing.T) {
 				t.Fatalf("jobs = %v, want %v", st.jobs, tc.wantJobs)
 			}
 		})
+	}
+}
+
+func openGitHubSyncTestStore(t *testing.T) *store.Store {
+	t.Helper()
+	dsn := os.Getenv("KRAKOZHIA_TEST_DSN")
+	if dsn == "" {
+		t.Skip("KRAKOZHIA_TEST_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	var raw [6]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		t.Fatalf("rand: %v", err)
+	}
+	schema := "krakozhia_gh_" + hex.EncodeToString(raw[:])
+
+	adminStore, err := store.Open(ctx, dsn)
+	if err != nil {
+		t.Fatalf("Open admin: %v", err)
+	}
+	if err := adminStore.Exec(ctx, fmt.Sprintf("CREATE SCHEMA %s", schema)); err != nil {
+		adminStore.Close()
+		t.Fatalf("CREATE SCHEMA: %v", err)
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	testDSN := dsn + sep + "search_path=" + schema + ",public"
+	st, err := store.Open(ctx, testDSN)
+	if err != nil {
+		_ = adminStore.Exec(ctx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
+		adminStore.Close()
+		t.Fatalf("Open test store: %v", err)
+	}
+	if err := st.Migrate(ctx); err != nil {
+		st.Close()
+		_ = adminStore.Exec(ctx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
+		adminStore.Close()
+		t.Fatalf("Migrate: %v", err)
+	}
+	t.Cleanup(func() {
+		st.Close()
+		dropCtx, dropCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer dropCancel()
+		_ = adminStore.Exec(dropCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
+		adminStore.Close()
+	})
+	return st
+}
+
+func TestSyncTransientFailurePreservesMilestonesPostgres(t *testing.T) {
+	st := openGitHubSyncTestStore(t)
+	ctx := t.Context()
+
+	if _, err := st.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "codex",
+		ExternalID:  "milestone-chat",
+		Project:     "krakozhia",
+		Title:       "Milestone chat",
+		RawExcerpt:  "User: Track milestones.\nAssistant: Syncing GitHub milestones.",
+	}); err != nil {
+		t.Fatalf("UpsertChatSession: %v", err)
+	}
+
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	recentOpen := now.Add(-1 * time.Hour).Format(time.RFC3339)
+
+	var (
+		mu             sync.Mutex
+		failMilestones bool
+		milestoneNodes = []map[string]any{{
+			"number":       1,
+			"title":        "v1.0",
+			"description":  "Initial release",
+			"state":        "OPEN",
+			"dueOn":        "2027-01-01T00:00:00Z",
+			"updatedAt":    recentOpen,
+			"openIssues":   map[string]any{"totalCount": 1},
+			"closedIssues": map[string]any{"totalCount": 0},
+		}}
+	)
+
+	gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query string `json:"query"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(req.Query, "hasDiscussionsEnabled"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"name":                  "krakozhia",
+						"nameWithOwner":         "rustatian/krakozhia",
+						"description":           "Knowledge base",
+						"isPrivate":             false,
+						"isArchived":            false,
+						"hasDiscussionsEnabled": false,
+						"pushedAt":              recentOpen,
+						"issues":                map[string]any{"totalCount": 1},
+						"pullRequests":          map[string]any{"totalCount": 0},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "milestones("):
+			mu.Lock()
+			fail := failMilestones
+			nodes := milestoneNodes
+			mu.Unlock()
+			if fail {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("upstream unavailable"))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"milestones":   map[string]any{"nodes": nodes},
+						"pullRequests": map[string]any{"nodes": []map[string]any{}},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "issues(states: [OPEN]"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"issues": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{{
+								"number":           10,
+								"state":            "OPEN",
+								"title":            "Milestone issue",
+								"body":             "Body.",
+								"url":              "https://github.com/rustatian/krakozhia/issues/10",
+								"createdAt":        recentOpen,
+								"updatedAt":        recentOpen,
+								"labels":           map[string]any{"nodes": []map[string]any{}},
+								"subIssuesSummary": map[string]any{"total": 0, "completed": 0},
+							}},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "issues(states: [CLOSED]"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"issues": map[string]any{"nodes": []map[string]any{}},
+					},
+				},
+			})
+		}
+	}))
+	defer gqlSrv.Close()
+
+	syncer := githubsync.New(githubsync.Config{
+		Store:        st,
+		Repos:        []string{"rustatian/krakozhia"},
+		DefaultToken: "tok",
+		GraphQLURL:   gqlSrv.URL,
+		Now:          func() time.Time { return now },
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	// Pass 1: successful sync stores 1 milestone.
+	sum1, err := syncer.SyncAll(ctx)
+	if err != nil || len(sum1.Errors) != 0 {
+		t.Fatalf("SyncAll pass 1 = (%+v, %v)", sum1, err)
+	}
+	ms1, err := st.ListGitHubMilestones(ctx, "rustatian/krakozhia")
+	if err != nil || len(ms1) != 1 {
+		t.Fatalf("pass 1 milestones = %+v, err=%v (want 1)", ms1, err)
+	}
+
+	// Pass 2: transient 503 on milestones/PRs must NOT wipe stored milestones.
+	mu.Lock()
+	failMilestones = true
+	mu.Unlock()
+	sum2, err := syncer.SyncAll(ctx)
+	if err != nil || len(sum2.Errors) == 0 {
+		t.Fatalf("SyncAll pass 2 = (%+v, %v), want transient error", sum2, err)
+	}
+	ms2, err := st.ListGitHubMilestones(ctx, "rustatian/krakozhia")
+	if err != nil || len(ms2) != 1 {
+		t.Fatalf("pass 2 milestones after 503 = %d, want 1", len(ms2))
+	}
+
+	// Pass 3: recovery with original response keeps the milestone intact.
+	mu.Lock()
+	failMilestones = false
+	mu.Unlock()
+	sum3, err := syncer.SyncAll(ctx)
+	if err != nil || len(sum3.Errors) != 0 {
+		t.Fatalf("SyncAll pass 3 = (%+v, %v)", sum3, err)
+	}
+	ms3, err := st.ListGitHubMilestones(ctx, "rustatian/krakozhia")
+	if err != nil || len(ms3) != 1 {
+		t.Fatalf("pass 3 milestones after recovery = %d, want 1", len(ms3))
+	}
+
+	// Pass 4: genuine empty milestones response clears stored milestones.
+	mu.Lock()
+	milestoneNodes = []map[string]any{}
+	mu.Unlock()
+	sum4, err := syncer.SyncAll(ctx)
+	if err != nil || len(sum4.Errors) != 0 {
+		t.Fatalf("SyncAll pass 4 = (%+v, %v)", sum4, err)
+	}
+	ms4, err := st.ListGitHubMilestones(ctx, "rustatian/krakozhia")
+	if err != nil || len(ms4) != 0 {
+		t.Fatalf("pass 4 milestones after genuine empty response = %d, want 0", len(ms4))
+	}
+
+	// Pass 5: a repo with a legacy pre-v2 sync_hash and wiped milestones reconciles on the first sync.
+	mu.Lock()
+	milestoneNodes = []map[string]any{{
+		"number":       1,
+		"title":        "v1.0",
+		"description":  "Initial release",
+		"state":        "OPEN",
+		"dueOn":        "2027-01-01T00:00:00Z",
+		"updatedAt":    recentOpen,
+		"openIssues":   map[string]any{"totalCount": 1},
+		"closedIssues": map[string]any{"totalCount": 0},
+	}}
+	mu.Unlock()
+	if err := st.Exec(ctx, `UPDATE github_repos SET sync_hash = 'legacy-v1-hash' WHERE full_name = 'rustatian/krakozhia'`); err != nil {
+		t.Fatalf("set legacy sync_hash: %v", err)
+	}
+	sum5, err := syncer.SyncAll(ctx)
+	if err != nil || len(sum5.Errors) != 0 {
+		t.Fatalf("SyncAll pass 5 = (%+v, %v)", sum5, err)
+	}
+	ms5, err := st.ListGitHubMilestones(ctx, "rustatian/krakozhia")
+	if err != nil || len(ms5) != 1 {
+		t.Fatalf("pass 5 milestones after legacy hash reconciliation = %d, want 1", len(ms5))
 	}
 }
