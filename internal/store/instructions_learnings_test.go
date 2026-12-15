@@ -2150,3 +2150,354 @@ func TestStoreLearningBatchOverlapsAndCandidateMerge(t *testing.T) {
 		t.Fatalf("repointed outgoing links = %+v, err=%v", outgoingLinks, err)
 	}
 }
+
+func TestMergeEvidenceLines(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		parts    []string
+		maxRunes int
+		want     string
+	}{
+		{
+			name:     "deduplicates normalized lines in order",
+			parts:    []string{"First quote\nSecond quote", "  first   quote  \nThird quote"},
+			maxRunes: 2000,
+			want:     "First quote\nSecond quote\nThird quote",
+		},
+		{
+			name:     "ignores blank lines and empty parts",
+			parts:    []string{"", " \n  ", "Only quote\n\n"},
+			maxRunes: 2000,
+			want:     "Only quote",
+		},
+		{
+			name:     "truncates single oversize first line",
+			parts:    []string{"abcdefghij", "later"},
+			maxRunes: 5,
+			want:     "abcde",
+		},
+		{
+			name:     "stops appending when next line exceeds cap",
+			parts:    []string{"abcde", "fghij"},
+			maxRunes: 8,
+			want:     "abcde",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := store.MergeEvidenceLines(tc.parts, tc.maxRunes)
+			if got != tc.want {
+				t.Fatalf("MergeEvidenceLines() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStoreConsolidateLearningsValidationAndErrors(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	for _, seed := range []store.SaveLearningInput{
+		{ID: "cand-a", Category: "workflow", Title: "Cand A", Content: "Rule A", Status: "candidate"},
+		{ID: "act-a", Category: "workflow", Title: "Act A", Content: "Rule Act A", Status: "active"},
+		{ID: "rej-a", Category: "workflow", Title: "Rej A", Content: "Rule Rej A", Status: "rejected"},
+		{ID: "arch-a", Category: "workflow", Title: "Arch A", Content: "Rule Arch A", Status: "archived"},
+		{ID: "other-active", Category: "workflow", Title: "Other", Content: "Unrelated rule", Status: "active"},
+	} {
+		if _, err := s.SaveLearning(ctx, seed); err != nil {
+			t.Fatalf("SaveLearning %s: %v", seed.ID, err)
+		}
+	}
+
+	validTarget := store.SaveLearningInput{
+		ID:       "act-a",
+		Category: "workflow",
+		Title:    "Merged rule",
+		Content:  "Combined content.",
+		Status:   "active",
+	}
+
+	tests := []struct {
+		name      string
+		in        *store.ConsolidateLearningsInput
+		wantErr   error
+		wantSecFn bool
+	}{
+		{
+			name:    "nil input rejected",
+			in:      nil,
+			wantErr: store.ErrInvalidInput,
+		},
+		{
+			name: "fewer than two distinct source IDs rejected",
+			in: &store.ConsolidateLearningsInput{
+				SourceIDs: []string{"cand-a", " cand-a "},
+				Target:    validTarget,
+			},
+			wantErr: store.ErrInvalidInput,
+		},
+		{
+			name: "more than max source IDs rejected",
+			in: &store.ConsolidateLearningsInput{
+				SourceIDs: []string{"a", "b", "c", "d", "e", "f", "g"},
+				Target:    validTarget,
+			},
+			wantErr: store.ErrInvalidInput,
+		},
+		{
+			name: "non-mergeable target status rejected",
+			in: &store.ConsolidateLearningsInput{
+				SourceIDs: []string{"cand-a", "act-a"},
+				Target: store.SaveLearningInput{
+					ID:       "act-a",
+					Category: "workflow",
+					Title:    "Merged",
+					Content:  "Combined.",
+					Status:   "archived",
+				},
+			},
+			wantErr: store.ErrInvalidInput,
+		},
+		{
+			name: "secret in merged content rejected",
+			in: &store.ConsolidateLearningsInput{
+				SourceIDs: []string{"cand-a", "act-a"},
+				Target: store.SaveLearningInput{
+					ID:       "act-a",
+					Category: "workflow",
+					Title:    "Merged",
+					Content:  "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+					Status:   "active",
+				},
+			},
+			wantSecFn: true,
+		},
+		{
+			name: "missing source ID returns ErrNotFound",
+			in: &store.ConsolidateLearningsInput{
+				SourceIDs: []string{"cand-a", "missing-id"},
+				Target:    validTarget,
+			},
+			wantErr: store.ErrNotFound,
+		},
+		{
+			name: "rejected source learning returns ErrConflict",
+			in: &store.ConsolidateLearningsInput{
+				SourceIDs: []string{"cand-a", "rej-a"},
+				Target:    validTarget,
+			},
+			wantErr: store.ErrConflict,
+		},
+		{
+			name: "archived source learning returns ErrConflict",
+			in: &store.ConsolidateLearningsInput{
+				SourceIDs: []string{"cand-a", "arch-a"},
+				Target:    validTarget,
+			},
+			wantErr: store.ErrConflict,
+		},
+		{
+			name: "colliding unrelated target ID returns ErrConflict",
+			in: &store.ConsolidateLearningsInput{
+				SourceIDs: []string{"cand-a", "act-a"},
+				Target: store.SaveLearningInput{
+					ID:       "other-active",
+					Category: "workflow",
+					Title:    "Overwrite attempt",
+					Content:  "Should conflict.",
+					Status:   "active",
+				},
+			},
+			wantErr: store.ErrConflict,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := s.ConsolidateLearnings(ctx, tc.in)
+			if tc.wantSecFn {
+				if secErr, ok := errors.AsType[*secrets.FindingsError](err); !ok || len(secErr.Findings) == 0 {
+					t.Fatalf("ConsolidateLearnings() err = %v, want *secrets.FindingsError", err)
+				}
+				return
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("ConsolidateLearnings() err = %v, want %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestStoreConsolidateLearningsReuseAndNewID(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	if _, err := s.SetProjectAlias(ctx, "krak-old", "krakozhia"); err != nil {
+		t.Fatalf("SetProjectAlias: %v", err)
+	}
+
+	vOld := unitVec(1024, 1, 1.0)
+	vNew := unitVec(1024, 2, 1.0)
+
+	act1, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:        "push-draft-pr",
+		Project:   "",
+		Category:  "workflow",
+		Title:     "Push draft PRs",
+		Content:   "Open draft PRs for CI.",
+		Evidence:  "Quote 1",
+		Status:    "active",
+		Embedding: vOld,
+	})
+	if err != nil {
+		t.Fatalf("SaveLearning push-draft-pr: %v", err)
+	}
+	for _, seed := range []store.SaveLearningInput{
+		{
+			ID:        "why-review",
+			Project:   "",
+			Category:  "workflow",
+			Title:     "Publish WHY review",
+			Content:   "Publish krakozhia review before PR.",
+			Evidence:  "Quote 1\nQuote 2",
+			Status:    "active",
+			Embedding: vOld,
+		},
+		{
+			ID:        "cand-draft-review",
+			Project:   "krakozhia",
+			Languages: []string{"go"},
+			Category:  "workflow",
+			Title:     "Open draft PR with review",
+			Content:   "Open draft PR alongside krakozhia review.",
+			Evidence:  "Quote 3",
+			Status:    "candidate",
+			Embedding: vOld,
+		},
+		{
+			ID:        "external-peer",
+			Category:  "workflow",
+			Title:     "External peer",
+			Content:   "Kept outside merge.",
+			Status:    "active",
+			Embedding: unitVec(1024, 9, 1.0),
+		},
+	} {
+		if _, err := s.SaveLearning(ctx, seed); err != nil {
+			t.Fatalf("SaveLearning %s: %v", seed.ID, err)
+		}
+	}
+
+	// Internal link between merged sources must be dropped; colliding links to external-peer preserve manual provenance.
+	for _, link := range []store.RecordLink{
+		{SourceKind: "learning", SourceID: "cand-draft-review", TargetKind: "learning", TargetID: "why-review", Relation: "related_to", Source: "manual", Note: "internal"},
+		{SourceKind: "learning", SourceID: "why-review", TargetKind: "learning", TargetID: "external-peer", Relation: "related_to", Source: "auto", Note: "auto note"},
+		{SourceKind: "learning", SourceID: "cand-draft-review", TargetKind: "learning", TargetID: "external-peer", Relation: "related_to", Source: "manual", Note: "manual wins"},
+		{SourceKind: "learning", SourceID: "external-peer", TargetKind: "learning", TargetID: "cand-draft-review", Relation: "related_to", Source: "manual", Note: "incoming kept"},
+	} {
+		if err := s.AddRecordLink(ctx, link); err != nil {
+			t.Fatalf("AddRecordLink %+v: %v", link, err)
+		}
+	}
+
+	// Case 1: Reuse existing active ID push-draft-pr across 3 mixed learnings (2 active + 1 candidate).
+	res, err := s.ConsolidateLearnings(ctx, &store.ConsolidateLearningsInput{
+		SourceIDs: []string{"cand-draft-review", "push-draft-pr", "why-review"},
+		Target: store.SaveLearningInput{
+			ID:          "push-draft-pr",
+			Project:     "krak-old",
+			Languages:   []string{"Go", "rust"},
+			Category:    "Workflow",
+			Title:       "Publish krakozhia review and draft PR together",
+			Content:     "Publish the krakozhia WHY review and open a draft PR in parallel, then mark ready after approval.",
+			Status:      "active",
+			SourceAgent: "webui",
+			Embedding:   vNew,
+		},
+	})
+	if err != nil {
+		t.Fatalf("ConsolidateLearnings reuse: %v", err)
+	}
+	if res.Learning.ID != "push-draft-pr" || res.Learning.Project != "krakozhia" || res.Learning.Status != "active" {
+		t.Fatalf("reused learning = %+v", res.Learning)
+	}
+	if !res.Learning.CreatedAt.Equal(act1.CreatedAt) {
+		t.Fatalf("CreatedAt = %v, want preserved %v", res.Learning.CreatedAt, act1.CreatedAt)
+	}
+	if !slices.Equal(res.Learning.Languages, []string{"go", "rust"}) {
+		t.Fatalf("Languages = %v, want [go rust]", res.Learning.Languages)
+	}
+	if res.Learning.Evidence != "Quote 1\nQuote 3\nQuote 2" {
+		t.Fatalf("Evidence = %q, want target-first deduplicated evidence", res.Learning.Evidence)
+	}
+	if !slices.Equal(res.DeletedIDs, []string{"cand-draft-review", "why-review"}) {
+		t.Fatalf("DeletedIDs = %v, want [cand-draft-review why-review]", res.DeletedIDs)
+	}
+	for _, delID := range res.DeletedIDs {
+		if _, err := s.GetLearning(ctx, delID); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("deleted source %s still exists: err=%v", delID, err)
+		}
+	}
+	incoming, err := s.ListRecordLinks(ctx, "learning", "push-draft-pr")
+	if err != nil || len(incoming) != 1 || incoming[0].SourceID != "external-peer" || incoming[0].Note != "incoming kept" {
+		t.Fatalf("incoming links on push-draft-pr = %+v, err=%v", incoming, err)
+	}
+	outgoing, err := s.ListRecordLinks(ctx, "learning", "external-peer")
+	if err != nil || len(outgoing) != 1 || outgoing[0].SourceID != "push-draft-pr" || outgoing[0].Source != "manual" || outgoing[0].Note != "manual wins" {
+		t.Fatalf("outgoing links to external-peer = %+v, err=%v", outgoing, err)
+	}
+
+	// Verify new embedding replaced old vector.
+	sim, err := s.FindSimilarLearnings(ctx, vNew, 0.05, 5)
+	if err != nil || len(sim) != 1 || sim[0].ID != "push-draft-pr" {
+		t.Fatalf("FindSimilarLearnings(vNew) = %+v, err=%v; want [push-draft-pr]", sim, err)
+	}
+
+	// Case 2: Merge into a brand-new ID without passing an embedding (clears embedding for backfill) and delete all sources.
+	if _, err := s.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "cand-extra",
+		Category: "workflow",
+		Title:    "Extra candidate",
+		Content:  "Extra workflow rule.",
+		Evidence: "Quote 4",
+		Status:   "candidate",
+	}); err != nil {
+		t.Fatalf("SaveLearning cand-extra: %v", err)
+	}
+	resNew, err := s.ConsolidateLearnings(ctx, &store.ConsolidateLearningsInput{
+		SourceIDs: []string{"push-draft-pr", "cand-extra"},
+		Target: store.SaveLearningInput{
+			ID:          "unified-pr-review-workflow",
+			Project:     "general",
+			Category:    "workflow",
+			Title:       "Unified PR and review workflow",
+			Content:     "Run krakozhia review and draft PR together.",
+			Status:      "candidate",
+			SourceAgent: "webui",
+		},
+	})
+	if err != nil {
+		t.Fatalf("ConsolidateLearnings new ID: %v", err)
+	}
+	if resNew.Learning.ID != "unified-pr-review-workflow" || resNew.Learning.Project != "" || resNew.Learning.Status != "candidate" {
+		t.Fatalf("new ID learning = %+v", resNew.Learning)
+	}
+	if !slices.Equal(resNew.DeletedIDs, []string{"push-draft-pr", "cand-extra"}) {
+		t.Fatalf("DeletedIDs = %v, want [push-draft-pr cand-extra]", resNew.DeletedIDs)
+	}
+	if resNew.Learning.Evidence != "Quote 1\nQuote 3\nQuote 2\nQuote 4" {
+		t.Fatalf("new ID evidence = %q", resNew.Learning.Evidence)
+	}
+	unembedded, err := s.ListUnembeddedLearnings(ctx, 10)
+	if err != nil || len(unembedded) != 1 || unembedded[0].ID != "unified-pr-review-workflow" {
+		t.Fatalf("ListUnembeddedLearnings = %+v, err=%v; want [unified-pr-review-workflow]", unembedded, err)
+	}
+	repointedOut, err := s.ListRecordLinks(ctx, "learning", "external-peer")
+	if err != nil || len(repointedOut) != 1 || repointedOut[0].SourceID != "unified-pr-review-workflow" {
+		t.Fatalf("repointed outgoing links = %+v, err=%v", repointedOut, err)
+	}
+}
