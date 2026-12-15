@@ -65,14 +65,14 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 		t.Fatalf("second ClaimTutorial: claimed=%v err=%v", secondClaimed, err)
 	}
 
-	if err := s.HeartbeatTutorial(ctx, tut.ID, "worker-a", "building steps", "conv_123"); err != nil {
+	if err := s.HeartbeatTutorial(ctx, tut.ID, "worker-a", claimedTut.ClaimToken, "building steps", "conv_123"); err != nil {
 		t.Fatalf("HeartbeatTutorial: %v", err)
 	}
-	if err := s.HeartbeatTutorial(ctx, tut.ID, "worker-b", "wrong worker", ""); !errors.Is(err, store.ErrConflict) {
+	if err := s.HeartbeatTutorial(ctx, tut.ID, "worker-b", claimedTut.ClaimToken, "wrong worker", ""); !errors.Is(err, store.ErrConflict) {
 		t.Fatalf("HeartbeatTutorial wrong worker: got %v, want ErrConflict", err)
 	}
 
-	manifests, err := s.ReplaceTutorialSteps(ctx, tut.ID, []store.TutorialStepUploadInput{
+	manifests, err := s.ReplaceTutorialSteps(ctx, tut.ID, claimedTut.ClaimToken, []store.TutorialStepUploadInput{
 		{
 			StepIndex: 0,
 			Title:     "Project setup",
@@ -238,7 +238,7 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateTutorial sideTut: %v", err)
 	}
-	if _, err := s.ReplaceTutorialSteps(ctx, sideTut.ID, []store.TutorialStepUploadInput{
+	if _, err := s.ReplaceTutorialSteps(ctx, sideTut.ID, "", []store.TutorialStepUploadInput{
 		{
 			StepIndex: 0,
 			Title:     "Remove dead code",
@@ -354,7 +354,12 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 	if _, ok, err := s.ClaimTutorial(ctx, standalone.ID, "worker-a", time.Minute); err != nil || !ok {
 		t.Fatalf("ClaimTutorial standalone: ok=%v err=%v", ok, err)
 	}
-	if _, err := s.UpdateTutorialStatus(ctx, standalone.ID, store.TutorialStatusFailed, "failed", "compile error", ""); err != nil {
+	if _, err := s.UpdateTutorialStatus(ctx, &store.UpdateTutorialStatusInput{
+		TutorialID:    standalone.ID,
+		Status:        store.TutorialStatusFailed,
+		StatusMessage: "failed",
+		ErrorMessage:  "compile error",
+	}); err != nil {
 		t.Fatalf("UpdateTutorialStatus failed: %v", err)
 	}
 	retried, err := s.RetryTutorial(ctx, standalone.ID)
@@ -367,5 +372,72 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 	}
 	if err := s.DeleteTutorial(ctx, standalone.ID); err != nil {
 		t.Fatalf("DeleteTutorial: %v", err)
+	}
+
+	// Mark generating tutorial stale and verify worker B takeover + claim token fencing.
+	staleTut, err := s.CreateTutorial(ctx, &store.CreateTutorialInput{
+		Project: "krakozhia",
+		Title:   "Lease Takeover",
+	})
+	if err != nil {
+		t.Fatalf("CreateTutorial staleTut: %v", err)
+	}
+	claimA, ok, err := s.ClaimTutorial(ctx, staleTut.ID, "worker-a", time.Minute)
+	if err != nil || !ok || claimA.ClaimToken == "" {
+		t.Fatalf("ClaimTutorial A: tut=%+v ok=%v err=%v", claimA, ok, err)
+	}
+	if err := s.Exec(ctx, `UPDATE tutorials SET heartbeat_at = NOW() - INTERVAL '90 seconds' WHERE id = $1`, staleTut.ID); err != nil {
+		t.Fatalf("age heartbeat_at: %v", err)
+	}
+	pending5m, err := s.ListPendingTutorials(ctx, 5*time.Minute)
+	if err != nil {
+		t.Fatalf("ListPendingTutorials 5m: %v", err)
+	}
+	for _, p := range pending5m {
+		if p.ID == staleTut.ID {
+			t.Fatalf("90s-old lease should not appear under 5m stale threshold")
+		}
+	}
+	pending60s, err := s.ListPendingTutorials(ctx, time.Minute)
+	if err != nil {
+		t.Fatalf("ListPendingTutorials 60s: %v", err)
+	}
+	foundStale := false
+	for _, p := range pending60s {
+		if p.ID == staleTut.ID {
+			foundStale = true
+		}
+	}
+	if !foundStale {
+		t.Fatalf("expected 90s-old lease under 60s stale threshold, got %+v", pending60s)
+	}
+
+	claimB, ok, err := s.ClaimTutorial(ctx, staleTut.ID, "worker-b", time.Minute)
+	if err != nil || !ok || claimB.ClaimToken == "" || claimB.ClaimToken == claimA.ClaimToken {
+		t.Fatalf("ClaimTutorial B takeover: tut=%+v ok=%v err=%v (tokenA=%q)", claimB, ok, err, claimA.ClaimToken)
+	}
+	if err := s.HeartbeatTutorial(ctx, staleTut.ID, "worker-a", claimA.ClaimToken, "late hb", ""); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale HeartbeatTutorial A: got %v, want ErrConflict", err)
+	}
+	if _, err := s.UpdateTutorialStatus(ctx, &store.UpdateTutorialStatusInput{
+		TutorialID:           staleTut.ID,
+		Status:               store.TutorialStatusFailed,
+		ErrorMessage:         "late failure from A",
+		SourceConversationID: "conv-a",
+		ClaimToken:           claimA.ClaimToken,
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale UpdateTutorialStatus A: got %v, want ErrConflict", err)
+	}
+	if _, err := s.ReplaceTutorialSteps(ctx, staleTut.ID, claimA.ClaimToken, []store.TutorialStepUploadInput{
+		{StepIndex: 0, Title: "Stale step", Files: []store.TutorialStepFileInput{{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "package a\n"}}},
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("stale ReplaceTutorialSteps A: got %v, want ErrConflict", err)
+	}
+	afterStale, err := s.GetTutorial(ctx, staleTut.ID)
+	if err != nil {
+		t.Fatalf("GetTutorial after stale writes: %v", err)
+	}
+	if afterStale.Tutorial.Status != store.TutorialStatusGenerating || afterStale.Tutorial.WorkerID != "worker-b" || afterStale.Tutorial.SourceConversationID != "" {
+		t.Fatalf("stale worker A mutated tutorial owned by B: %+v", afterStale.Tutorial)
 	}
 }

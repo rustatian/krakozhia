@@ -574,6 +574,92 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 		}
 	})
 
+	t.Run("heartbeat_conflict_cancels_agent_and_skips_late_status_write", func(t *testing.T) {
+		t.Parallel()
+
+		tutID := "tut_lease_lost"
+		var gotStaleQuery atomic.Value
+		var statusWrites atomic.Int32
+		var hbCalls atomic.Int32
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/events":
+				gotStaleQuery.Store(r.URL.Query().Get("stale_after_seconds"))
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(": connected\n\nevent: tutorial.requested\ndata: {\"event\":\"tutorial.requested\",\"tutorial_id\":\"tut_lease_lost\",\"project\":\"krakozhia\",\"status\":\"requested\"}\n\n"))
+				if f, ok := w.(http.Flusher); ok {
+					f.Flush()
+				}
+				<-r.Context().Done()
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/claim":
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.MarshalWrite(w, server.ClaimTutorialResponse{
+					Claimed: true,
+					Tutorial: store.Tutorial{
+						ID:         tutID,
+						Project:    "krakozhia",
+						Status:     store.TutorialStatusGenerating,
+						ClaimToken: "clm_old_a",
+					},
+				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/"+tutID:
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.MarshalWrite(w, server.TutorialDetailResponse{
+					TutorialDetail: store.TutorialDetail{
+						Tutorial: store.Tutorial{
+							ID:         tutID,
+							Project:    "krakozhia",
+							Title:      "Lease Lost",
+							Status:     store.TutorialStatusGenerating,
+							ClaimToken: "clm_old_a",
+						},
+					},
+				})
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/heartbeat":
+				hbCalls.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":"lease held by worker-b"}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/status":
+				statusWrites.Add(1)
+				w.WriteHeader(http.StatusConflict)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		scriptPath := writeHelperAgentScript(t, map[string]string{
+			"KRK_HELPER_MODE": "gen_sleep",
+		})
+		cfg := workerConfig{
+			WorkerID:        "worker-a",
+			AgentCmd:        scriptPath,
+			Heartbeat:       30 * time.Millisecond,
+			StaleAfter:      90 * time.Second,
+			JobTimeout:      10 * time.Second,
+			Once:            true,
+			OnceQuietWindow: 150 * time.Millisecond,
+		}
+		start := time.Now()
+		if err := runWorkerLoop(t.Context(), NewClient(srv.URL, "tok"), &cfg); err != nil {
+			t.Fatalf("runWorkerLoop: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("worker did not cancel agent promptly after heartbeat conflict (%v)", elapsed)
+		}
+		if got := gotStaleQuery.Load(); got != "90" {
+			t.Fatalf("stale_after_seconds query = %v, want \"90\"", got)
+		}
+		if hbCalls.Load() == 0 {
+			t.Fatalf("expected heartbeat attempt")
+		}
+		if statusWrites.Load() != 0 {
+			t.Fatalf("expected 0 late status writes after losing lease, got %d", statusWrites.Load())
+		}
+	})
+
 	t.Run("qa_falls_back_from_expired_resume_and_materializes_repo", func(t *testing.T) {
 		t.Parallel()
 
@@ -732,6 +818,9 @@ func TestWorkerHelperProcess(t *testing.T) {
 	case "gen_fail":
 		_, _ = os.Stderr.WriteString("Bearer " + fakeTestSecret() + " failed\n")
 		os.Exit(2)
+	case "gen_sleep":
+		time.Sleep(5 * time.Second)
+		os.Exit(0)
 	case "qa_fallback":
 		f, err := os.OpenFile(os.Getenv("KRK_HELPER_LOG"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {

@@ -97,18 +97,27 @@ func (c *Client) doRequest(ctx context.Context, method, path string, reqBody any
 	return nil
 }
 
+type apiHTTPError struct {
+	StatusCode int
+	Message    string
+}
+
+func (e *apiHTTPError) Error() string { return e.Message }
+
 func formatAPIError(statusCode int, raw []byte) error {
 	var apiErr struct {
 		Error    string `json:"error"`
 		Findings []any  `json:"findings"`
 	}
+	msg := fmt.Sprintf("http %d: %s", statusCode, strings.TrimSpace(string(raw)))
 	if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != "" {
 		if len(apiErr.Findings) > 0 {
-			return fmt.Errorf("http %d: %s (%v)", statusCode, apiErr.Error, apiErr.Findings)
+			msg = fmt.Sprintf("http %d: %s (%v)", statusCode, apiErr.Error, apiErr.Findings)
+		} else {
+			msg = fmt.Sprintf("http %d: %s", statusCode, apiErr.Error)
 		}
-		return fmt.Errorf("http %d: %s", statusCode, apiErr.Error)
 	}
-	return fmt.Errorf("http %d: %s", statusCode, strings.TrimSpace(string(raw)))
+	return &apiHTTPError{StatusCode: statusCode, Message: msg}
 }
 
 // Search queries /api/v1/search.

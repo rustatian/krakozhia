@@ -52,6 +52,7 @@ type Config struct {
 	Token              string
 	Version            string
 	PublicURL          string
+	TutorialKeepalive  time.Duration
 }
 
 // Server serves REST, MCP, and unified Web UI endpoints.
@@ -112,7 +113,7 @@ func New(cfg Config) *Server {
 		publicURL:   strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
 		metrics:     newMetricsRegistry(),
 		reviewHub:   newReviewEventHub(),
-		tutorialHub: newTutorialEventHub(),
+		tutorialHub: newTutorialEventHub(cfg.TutorialKeepalive),
 		bgCtx:       bgCtx,
 		bgCancel:    bgCancel,
 	}

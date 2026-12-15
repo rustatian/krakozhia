@@ -2,12 +2,14 @@ package server_test
 
 import (
 	"bytes"
+	"context"
 	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -300,4 +302,64 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 		t.Fatalf("archive download failed: err=%v resp=%+v", err, dlResp)
 	}
 	_ = dlResp.Body.Close()
+}
+
+func TestServerGlobalTutorialEventsRedeliversExpiredLeaseWithoutReconnect(t *testing.T) {
+	s := openServerTestStore(t)
+	srv := server.New(server.Config{
+		Store:             s,
+		Inference:         &fakeInference{},
+		Token:             "secret-token-123",
+		PublicURL:         "https://kb.example.com",
+		Version:           "test",
+		TutorialKeepalive: 30 * time.Millisecond,
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(ts.Close)
+	ctx := t.Context()
+
+	tut, err := s.CreateTutorial(ctx, &store.CreateTutorialInput{
+		Project: "krakozhia",
+		Title:   "Expired Lease",
+	})
+	if err != nil {
+		t.Fatalf("CreateTutorial: %v", err)
+	}
+	if _, claimed, err := s.ClaimTutorial(ctx, tut.ID, "worker-a", time.Minute); err != nil || !claimed {
+		t.Fatalf("ClaimTutorial: claimed=%v err=%v", claimed, err)
+	}
+
+	// Connect worker B while lease is fresh; it must receive tutorial.requested once the lease expires without reconnecting.
+	watchCtx, cancelWatch := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelWatch()
+	req, _ := http.NewRequestWithContext(watchCtx, http.MethodGet, ts.URL+"/api/v1/tutorials/events?stale_after_seconds=60", nil)
+	req.Header.Set("Authorization", "Bearer secret-token-123")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET /api/v1/tutorials/events: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("events status = %d, want 200", resp.StatusCode)
+	}
+
+	// Age heartbeat past the 60s window after subscriber B is already connected.
+	if err := s.Exec(ctx, `UPDATE tutorials SET heartbeat_at = NOW() - INTERVAL '120 seconds' WHERE id = $1`, tut.ID); err != nil {
+		t.Fatalf("age heartbeat: %v", err)
+	}
+
+	buf := make([]byte, 4096)
+	var seen strings.Builder
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			seen.Write(buf[:n])
+			if strings.Contains(seen.String(), "event: tutorial.requested") && strings.Contains(seen.String(), tut.ID) {
+				break
+			}
+		}
+		if readErr != nil {
+			t.Fatalf("did not receive stale tutorial.requested before stream ended (%v); got:\n%s", readErr, seen.String())
+		}
+	}
 }

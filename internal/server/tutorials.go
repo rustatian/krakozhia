@@ -37,7 +37,8 @@ type TutorialDetailResponse struct {
 
 // PushTutorialStepsRequest uploads deterministic git-commit steps for a tutorial.
 type PushTutorialStepsRequest struct {
-	Steps []store.TutorialStepUploadInput `json:"steps"`
+	ClaimToken string                          `json:"claim_token,omitempty"`
+	Steps      []store.TutorialStepUploadInput `json:"steps"`
 }
 
 // PushTutorialStepsResponse returns the uploaded step manifests and tutorial URL.
@@ -62,6 +63,7 @@ type ClaimTutorialResponse struct {
 // HeartbeatTutorialRequest refreshes a worker's active lease on a tutorial.
 type HeartbeatTutorialRequest struct {
 	WorkerID             string `json:"worker_id"`
+	ClaimToken           string `json:"claim_token,omitempty"`
 	StatusMessage        string `json:"status_message,omitempty"`
 	SourceConversationID string `json:"source_conversation_id,omitempty"`
 }
@@ -73,6 +75,7 @@ type UpdateTutorialStatusRequest struct {
 	StatusMessage        string `json:"status_message,omitempty"`
 	ErrorMessage         string `json:"error_message,omitempty"`
 	SourceConversationID string `json:"source_conversation_id,omitempty"`
+	ClaimToken           string `json:"claim_token,omitempty"`
 }
 
 // SaveTutorialNotesResponse returns the promoted tutorial URL and counts.
@@ -226,7 +229,7 @@ func (s *Server) handlePushTutorialSteps(w http.ResponseWriter, r *http.Request)
 		writeError(w, err)
 		return
 	}
-	manifests, err := s.store.ReplaceTutorialSteps(r.Context(), tutorialID, req.Steps)
+	manifests, err := s.store.ReplaceTutorialSteps(r.Context(), tutorialID, req.ClaimToken, req.Steps)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -279,7 +282,7 @@ func (s *Server) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request)
 		writeError(w, err)
 		return
 	}
-	if err := s.store.HeartbeatTutorial(r.Context(), tutorialID, req.WorkerID, req.StatusMessage, req.SourceConversationID); err != nil {
+	if err := s.store.HeartbeatTutorial(r.Context(), tutorialID, req.WorkerID, req.ClaimToken, req.StatusMessage, req.SourceConversationID); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -667,14 +670,14 @@ func (s *Server) updateTutorialStatus(ctx context.Context, req *UpdateTutorialSt
 	if req == nil {
 		return store.Tutorial{}, badRequestError{msg: "request is required"}
 	}
-	updated, err := s.store.UpdateTutorialStatus(
-		ctx,
-		req.TutorialID,
-		req.Status,
-		req.StatusMessage,
-		req.ErrorMessage,
-		req.SourceConversationID,
-	)
+	updated, err := s.store.UpdateTutorialStatus(ctx, &store.UpdateTutorialStatusInput{
+		TutorialID:           req.TutorialID,
+		Status:               req.Status,
+		StatusMessage:        req.StatusMessage,
+		ErrorMessage:         req.ErrorMessage,
+		SourceConversationID: req.SourceConversationID,
+		ClaimToken:           req.ClaimToken,
+	})
 	if err != nil {
 		return store.Tutorial{}, err
 	}

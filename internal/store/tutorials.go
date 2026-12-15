@@ -52,7 +52,7 @@ const (
 	maxTutorialCards          = 8
 	maxTutorialExplorerItems  = 32
 	maxTutorialSources        = 64
-	tutorialColumns           = `id, review_id, project, title, subtitle, language, focus_prompt, status, status_message, error_message, overview_md, scope_json, diagram_json, sources_json, source_agent, source_conversation_id, worker_id, heartbeat_at, created_at, updated_at`
+	tutorialColumns           = `id, review_id, project, title, subtitle, language, focus_prompt, status, status_message, error_message, overview_md, scope_json, diagram_json, sources_json, source_agent, source_conversation_id, worker_id, claim_token, heartbeat_at, created_at, updated_at`
 )
 
 // Tutorial holds top-level metadata and overview fields for an interactive standalone tutorial.
@@ -74,6 +74,7 @@ type Tutorial struct {
 	SourceAgent          string                `json:"source_agent,omitempty"`
 	SourceConversationID string                `json:"source_conversation_id,omitempty"`
 	WorkerID             string                `json:"worker_id,omitempty"`
+	ClaimToken           string                `json:"claim_token,omitempty"`
 	HeartbeatAt          *time.Time            `json:"heartbeat_at,omitzero"`
 	CreatedAt            time.Time             `json:"created_at"`
 	UpdatedAt            time.Time             `json:"updated_at"`
@@ -569,7 +570,8 @@ func checkReviewReadyForTutorialTx(ctx context.Context, tx pgx.Tx, reviewID, rev
 }
 
 // ReplaceTutorialSteps uploads deterministic commit-backed steps and file snapshots for a tutorial.
-func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID string, rawSteps []TutorialStepUploadInput) ([]TutorialStepManifest, error) {
+// When claimToken is non-empty, it must match the tutorial's active lease token.
+func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID, claimToken string, rawSteps []TutorialStepUploadInput) ([]TutorialStepManifest, error) {
 	id := strings.TrimSpace(tutorialID)
 	if id == "" {
 		return nil, fmt.Errorf("%w: tutorial_id is required", ErrInvalidInput)
@@ -585,8 +587,8 @@ func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID string, raw
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var curStatus string
-	err = tx.QueryRow(ctx, `SELECT status FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus)
+	var curStatus, curClaimToken string
+	err = tx.QueryRow(ctx, `SELECT status, claim_token FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus, &curClaimToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -595,6 +597,9 @@ func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID string, raw
 	}
 	if curStatus == TutorialStatusCancelled {
 		return nil, fmt.Errorf("%w: cannot upload steps to a cancelled tutorial", ErrConflict)
+	}
+	if tok := strings.TrimSpace(claimToken); tok != "" && curClaimToken != tok {
+		return nil, fmt.Errorf("%w: tutorial %s claim token mismatch", ErrConflict, id)
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM tutorial_steps WHERE tutorial_id = $1`, id); err != nil {
@@ -938,11 +943,16 @@ func (s *Store) ClaimTutorial(ctx context.Context, tutorialID, workerID string, 
 		staleAfter = defaultTutorialClaimStale
 	}
 	staleMillis := staleAfter.Milliseconds()
+	claimToken, err := generatePrefixedID("clm_")
+	if err != nil {
+		return Tutorial{}, false, err
+	}
 
 	row := s.pool.QueryRow(ctx, `
 		UPDATE tutorials
 		SET status = $3,
 		    worker_id = $2,
+		    claim_token = $7,
 		    status_message = 'claimed by worker',
 		    error_message = '',
 		    heartbeat_at = NOW(),
@@ -953,7 +963,7 @@ func (s *Store) ClaimTutorial(ctx context.Context, tutorialID, workerID string, 
 		      OR (status = $3 AND worker_id <> $5 AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - ($6 * INTERVAL '1 millisecond')))
 		  )
 		RETURNING `+tutorialColumns,
-		id, wID, TutorialStatusGenerating, TutorialStatusRequested, manualWorkerID, staleMillis)
+		id, wID, TutorialStatusGenerating, TutorialStatusRequested, manualWorkerID, staleMillis, claimToken)
 	tut, err := scanTutorialRow(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		var exists bool
@@ -972,9 +982,11 @@ func (s *Store) ClaimTutorial(ctx context.Context, tutorialID, workerID string, 
 }
 
 // HeartbeatTutorial refreshes the worker lease timestamp and optional progress message on a generating tutorial.
-func (s *Store) HeartbeatTutorial(ctx context.Context, tutorialID, workerID, statusMessage, conversationID string) error {
+// When claimToken is non-empty, it must match the active claim token.
+func (s *Store) HeartbeatTutorial(ctx context.Context, tutorialID, workerID, claimToken, statusMessage, conversationID string) error {
 	id := strings.TrimSpace(tutorialID)
 	wID := strings.TrimSpace(workerID)
+	tok := strings.TrimSpace(claimToken)
 	if id == "" || wID == "" {
 		return fmt.Errorf("%w: tutorial_id and worker_id are required", ErrInvalidInput)
 	}
@@ -993,8 +1005,11 @@ func (s *Store) HeartbeatTutorial(ctx context.Context, tutorialID, workerID, sta
 		    status_message = CASE WHEN $3 <> '' THEN $3 ELSE status_message END,
 		    source_conversation_id = CASE WHEN $4 <> '' THEN $4 ELSE source_conversation_id END,
 		    updated_at = NOW()
-		WHERE id = $1 AND status = $5 AND worker_id = $2`,
-		id, wID, cleanMsg, cleanConv, TutorialStatusGenerating)
+		WHERE id = $1
+		  AND status = $5
+		  AND worker_id = $2
+		  AND ($6 = '' OR claim_token = $6)`,
+		id, wID, cleanMsg, cleanConv, TutorialStatusGenerating, tok)
 	if err != nil {
 		return err
 	}
@@ -1013,28 +1028,43 @@ func (s *Store) HeartbeatTutorial(ctx context.Context, tutorialID, workerID, sta
 	return fmt.Errorf("%w: tutorial %s lease held by %q in status %q", ErrConflict, id, curWorker, curStatus)
 }
 
+// UpdateTutorialStatusInput specifies generation progress, failure state, or conversation ID updates.
+type UpdateTutorialStatusInput struct {
+	TutorialID           string
+	Status               string
+	StatusMessage        string
+	ErrorMessage         string
+	SourceConversationID string
+	ClaimToken           string
+}
+
 // UpdateTutorialStatus updates generation progress, failure state, or agent conversation ID on a tutorial.
-func (s *Store) UpdateTutorialStatus(ctx context.Context, tutorialID, status, statusMessage, errorMessage, conversationID string) (Tutorial, error) {
-	id := strings.TrimSpace(tutorialID)
+// When ClaimToken is non-empty, the update requires matching lease ownership.
+func (s *Store) UpdateTutorialStatus(ctx context.Context, in *UpdateTutorialStatusInput) (Tutorial, error) {
+	if in == nil {
+		return Tutorial{}, fmt.Errorf("%w: status input is required", ErrInvalidInput)
+	}
+	id := strings.TrimSpace(in.TutorialID)
 	if id == "" {
 		return Tutorial{}, fmt.Errorf("%w: tutorial_id is required", ErrInvalidInput)
 	}
-	cleanStatus, err := validateTutorialStatus(status)
+	cleanStatus, err := validateTutorialStatus(in.Status)
 	if err != nil {
 		return Tutorial{}, err
 	}
-	cleanMsg, err := cleanTutorialText("status_message", statusMessage, false)
+	cleanMsg, err := cleanTutorialText("status_message", in.StatusMessage, false)
 	if err != nil {
 		return Tutorial{}, err
 	}
-	cleanErr, err := cleanTutorialText("error_message", errorMessage, false)
+	cleanErr, err := cleanTutorialText("error_message", in.ErrorMessage, false)
 	if err != nil {
 		return Tutorial{}, err
 	}
-	cleanConv, err := cleanTutorialText("source_conversation_id", conversationID, false)
+	cleanConv, err := cleanTutorialText("source_conversation_id", in.SourceConversationID, false)
 	if err != nil {
 		return Tutorial{}, err
 	}
+	claimToken := strings.TrimSpace(in.ClaimToken)
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -1042,8 +1072,8 @@ func (s *Store) UpdateTutorialStatus(ctx context.Context, tutorialID, status, st
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var curStatus string
-	err = tx.QueryRow(ctx, `SELECT status FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus)
+	var curStatus, curClaimToken string
+	err = tx.QueryRow(ctx, `SELECT status, claim_token FROM tutorials WHERE id = $1 FOR UPDATE`, id).Scan(&curStatus, &curClaimToken)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Tutorial{}, ErrNotFound
 	}
@@ -1052,6 +1082,14 @@ func (s *Store) UpdateTutorialStatus(ctx context.Context, tutorialID, status, st
 	}
 	if curStatus == TutorialStatusCancelled && cleanStatus != TutorialStatusRequested && cleanStatus != TutorialStatusCancelled {
 		return Tutorial{}, fmt.Errorf("%w: cancelled tutorial cannot transition to %q", ErrConflict, cleanStatus)
+	}
+	if claimToken != "" {
+		if curClaimToken != claimToken {
+			return Tutorial{}, fmt.Errorf("%w: tutorial %s claim token mismatch", ErrConflict, id)
+		}
+		if cleanStatus == TutorialStatusFailed && curStatus != TutorialStatusGenerating {
+			return Tutorial{}, fmt.Errorf("%w: tutorial %s in status %q cannot transition to failed", ErrConflict, id, curStatus)
+		}
 	}
 
 	row := tx.QueryRow(ctx, `
@@ -1106,6 +1144,7 @@ func (s *Store) RetryTutorial(ctx context.Context, tutorialID string) (Tutorial,
 		    status_message = 'queued for retry',
 		    error_message = '',
 		    worker_id = '',
+		    claim_token = '',
 		    heartbeat_at = NULL,
 		    updated_at = NOW()
 		WHERE id = $1
@@ -1149,6 +1188,7 @@ func (s *Store) CancelTutorial(ctx context.Context, tutorialID string) (Tutorial
 		UPDATE tutorials
 		SET status = $2,
 		    status_message = 'cancelled by user',
+		    claim_token = '',
 		    updated_at = NOW()
 		WHERE id = $1
 		RETURNING `+tutorialColumns, id, TutorialStatusCancelled)
@@ -1694,14 +1734,17 @@ func (s *Store) ListTutorialComments(ctx context.Context, filter *TutorialCommen
 }
 
 // ListPendingTutorials returns queued or stale-generating tutorials ordered oldest-first for worker catch-up replay.
-func (s *Store) ListPendingTutorials(ctx context.Context) ([]Tutorial, error) {
+func (s *Store) ListPendingTutorials(ctx context.Context, staleAfter time.Duration) ([]Tutorial, error) {
+	if staleAfter <= 0 {
+		staleAfter = defaultTutorialClaimStale
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+tutorialColumns+`
 		FROM tutorials
 		WHERE status = $1
 		   OR (status = $2 AND worker_id <> $3 AND (heartbeat_at IS NULL OR heartbeat_at < NOW() - ($4 * INTERVAL '1 millisecond')))
 		ORDER BY created_at ASC, id ASC`,
-		TutorialStatusRequested, TutorialStatusGenerating, manualWorkerID, defaultTutorialClaimStale.Milliseconds())
+		TutorialStatusRequested, TutorialStatusGenerating, manualWorkerID, staleAfter.Milliseconds())
 	if err != nil {
 		return nil, err
 	}
@@ -2418,7 +2461,7 @@ func scanTutorialRow(row pgx.Row) (Tutorial, error) {
 	if err := row.Scan(
 		&t.ID, &t.ReviewID, &t.Project, &t.Title, &t.Subtitle, &t.Language, &t.FocusPrompt,
 		&t.Status, &t.StatusMessage, &t.ErrorMessage, &t.OverviewMD, &scopeRaw, &diagRaw,
-		&sourceRaw, &t.SourceAgent, &t.SourceConversationID, &t.WorkerID, &t.HeartbeatAt,
+		&sourceRaw, &t.SourceAgent, &t.SourceConversationID, &t.WorkerID, &t.ClaimToken, &t.HeartbeatAt,
 		&t.CreatedAt, &t.UpdatedAt,
 	); err != nil {
 		return Tutorial{}, err

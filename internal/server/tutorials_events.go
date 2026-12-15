@@ -85,13 +85,16 @@ type tutorialEventHub struct {
 	closed        bool
 }
 
-func newTutorialEventHub() *tutorialEventHub {
+func newTutorialEventHub(keepalive time.Duration) *tutorialEventHub {
+	if keepalive <= 0 {
+		keepalive = sseKeepaliveInterval
+	}
 	return &tutorialEventHub{
 		globalWorkers: map[*tutorialSubscriber]struct{}{},
 		rooms:         map[string]*tutorialRoom{},
 		humanGrace:    humanCommentReplyGrace,
 		activityTTL:   agentActivityGrace,
-		keepaliveDur:  sseKeepaliveInterval,
+		keepaliveDur:  keepalive,
 		done:          make(chan struct{}),
 	}
 }
@@ -502,6 +505,16 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 	if !ok {
 		return
 	}
+	staleSec := defaultClaimStaleSeconds
+	if raw := strings.TrimSpace(r.URL.Query().Get("stale_after_seconds")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			writeError(w, badRequestError{msg: "stale_after_seconds must be a positive integer"})
+			return
+		}
+		staleSec = parsed
+	}
+	staleAfter := time.Duration(staleSec) * time.Second
 	if s.store == nil {
 		writeError(w, serviceUnavailableError{msg: "store unavailable"})
 		return
@@ -513,7 +526,7 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 	}
 	defer s.tutorialHub.unsubscribeGlobalWorker(sub)
 
-	pending, err := s.store.ListPendingTutorials(r.Context())
+	pending, err := s.store.ListPendingTutorials(r.Context(), staleAfter)
 	if err != nil {
 		writeError(w, err)
 		return
@@ -599,6 +612,24 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 				return err
 			}); err != nil {
 				return
+			}
+			// Re-check for stale generating leases so already-connected workers reclaim expired jobs without reconnecting.
+			stalePending, err := s.store.ListPendingTutorials(r.Context(), staleAfter)
+			if err != nil {
+				continue
+			}
+			for i := range stalePending {
+				t := &stalePending[i]
+				if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
+					Event:         "tutorial.requested",
+					TutorialID:    t.ID,
+					ReviewID:      t.ReviewID,
+					Project:       t.Project,
+					Status:        t.Status,
+					StatusMessage: t.StatusMessage,
+				}); err != nil {
+					return
+				}
 			}
 		}
 	}
