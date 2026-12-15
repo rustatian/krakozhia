@@ -308,7 +308,7 @@ func ParseLearningVerdict(raw string, neighborStatus map[string]string) (Learnin
 	case "MERGE":
 		status, ok := neighborStatus[v.TargetID]
 		if !ok {
-			// Keep the candidate for human review when a deterministic temperature=0 response names an unknown target.
+			// Keep the candidate for human review when the judge names an unknown target.
 			return LearningVerdict{Verdict: "KEEP", Reason: "fallback: unknown merge target"}, nil
 		}
 		return verdictForExistingStatus(status, v.TargetID, v.Reason), nil

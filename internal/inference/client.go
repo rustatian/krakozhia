@@ -18,8 +18,10 @@ import (
 )
 
 const (
-	maxEmbedBatchItems = 8
-	maxEmbedBatchRunes = 4000
+	maxEmbedBatchItems     = 8
+	maxEmbedBatchRunes     = 4000
+	defaultChatTemperature = 0.2
+	defaultChatTopP        = 0.95
 )
 
 // QueryInstruction is prepended to search queries for Qwen3-Embedding models.
@@ -27,8 +29,9 @@ const QueryInstruction = "Instruct: Given a search query, retrieve relevant tech
 
 // jsonObjectGrammar enforces a UTF-8 JSON object in llama-server GBNF
 // (https://github.com/ggml-org/llama.cpp/blob/master/grammars/README.md#gbnf-guide).
-// String escapes allow only \", \\, \n, and \t so text such as LaTeX escapes backslashes as \\ and remains valid UTF-8.
-const jsonObjectGrammar = `root   ::= object
+// The root allows an optional ```json fence so instruction-tuned models keep their trained JSON formatting,
+// and string escapes allow only \", \\, \n, and \t so backslash-heavy text such as LaTeX stays valid UTF-8.
+const jsonObjectGrammar = `root   ::= ("` + "```json\\n" + `" object "` + "```" + `" ws) | object
 value  ::= object | array | string | number | ("true" | "false" | "null") ws
 object ::= "{" ws ( string ":" ws value ("," ws string ":" ws value)* )? "}" ws
 array  ::= "[" ws ( value ("," ws value)* )? "]" ws
@@ -222,12 +225,12 @@ func (c *Client) embed(ctx context.Context, input string) ([]float32, error) {
 	return resp.Data[0].Embedding, nil
 }
 
-// Chat sends a deterministic chat completion request and returns the trimmed reply text.
+// Chat sends a low-temperature chat completion request with reasoning disabled and returns the trimmed reply text.
 func (c *Client) Chat(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error) {
 	return c.chat(ctx, systemPrompt, userPrompt, maxTokens, false)
 }
 
-// ChatJSON sends a deterministic chat completion request with JSON object grammar enforcement.
+// ChatJSON sends a low-temperature chat completion request with UTF-8 JSON object grammar enforcement.
 func (c *Client) ChatJSON(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error) {
 	return c.chat(ctx, systemPrompt, userPrompt, maxTokens, true)
 }
@@ -241,15 +244,19 @@ func (c *Client) chat(ctx context.Context, systemPrompt, userPrompt string, maxT
 		Content string `json:"content"`
 	}
 	req := struct {
-		Model       string  `json:"model"`
-		Temperature float64 `json:"temperature"`
-		MaxTokens   int     `json:"max_tokens,omitzero"`
-		Grammar     string  `json:"grammar,omitempty"`
-		Messages    []msg   `json:"messages"`
+		Model           string  `json:"model"`
+		Temperature     float64 `json:"temperature"`
+		TopP            float64 `json:"top_p,omitzero"`
+		MaxTokens       int     `json:"max_tokens,omitzero"`
+		ReasoningEffort string  `json:"reasoning_effort,omitempty"`
+		Grammar         string  `json:"grammar,omitempty"`
+		Messages        []msg   `json:"messages"`
 	}{
-		Model:       c.chatModel,
-		Temperature: 0,
-		MaxTokens:   maxTokens,
+		Model:           c.chatModel,
+		Temperature:     defaultChatTemperature,
+		TopP:            defaultChatTopP,
+		MaxTokens:       maxTokens,
+		ReasoningEffort: "none",
 		Messages: []msg{
 			{Role: "system", Content: systemPrompt},
 			{Role: "user", Content: userPrompt},
@@ -276,7 +283,16 @@ func (c *Client) chat(ctx context.Context, systemPrompt, userPrompt string, maxT
 	if jsonObject && resp.Choices[0].FinishReason == "length" {
 		return "", errors.New("inference truncated JSON response at max_tokens")
 	}
-	return strings.TrimSpace(resp.Choices[0].Message.Content), nil
+	content := strings.TrimSpace(resp.Choices[0].Message.Content)
+	if jsonObject {
+		if rest, ok := strings.CutPrefix(content, "```"); ok {
+			if _, after, ok := strings.Cut(rest, "\n"); ok {
+				rest = after
+			}
+			content = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(rest), "```"))
+		}
+	}
+	return content, nil
 }
 
 // Rerank scores documents against query via POST /v1/rerank and sorts highest score first.

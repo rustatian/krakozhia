@@ -324,11 +324,13 @@ func TestChatAndRerankAndHealth(t *testing.T) {
 			_, _ = w.Write([]byte(`{"status":"ok"}`))
 		case "/v1/chat/completions":
 			var req struct {
-				Model          string  `json:"model"`
-				Temperature    float64 `json:"temperature"`
-				MaxTokens      int     `json:"max_tokens"`
-				Grammar        string  `json:"grammar"`
-				ResponseFormat *struct {
+				Model           string  `json:"model"`
+				Temperature     float64 `json:"temperature"`
+				TopP            float64 `json:"top_p"`
+				MaxTokens       int     `json:"max_tokens"`
+				ReasoningEffort string  `json:"reasoning_effort"`
+				Grammar         string  `json:"grammar"`
+				ResponseFormat  *struct {
 					Type string `json:"type"`
 				} `json:"response_format"`
 				Messages []struct {
@@ -339,7 +341,7 @@ func TestChatAndRerankAndHealth(t *testing.T) {
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				t.Fatalf("decode chat: %v", err)
 			}
-			if req.Model != "qwen3-4b-instruct" || req.MaxTokens != 64 || req.Temperature != 0 || len(req.Messages) != 2 {
+			if req.Model != "qwen3-4b-instruct" || req.MaxTokens != 64 || req.Temperature != 0.2 || req.TopP != 0.95 || req.ReasoningEffort != "none" || len(req.Messages) != 2 {
 				t.Fatalf("unexpected chat payload: %+v", req)
 			}
 			if req.ResponseFormat != nil {
@@ -377,24 +379,24 @@ func TestChatAndRerankAndHealth(t *testing.T) {
 		Timeout:     2 * time.Second,
 	})
 
-	if err := c.Health(context.Background()); err != nil {
+	if err := c.Health(t.Context()); err != nil {
 		t.Fatalf("Health() = %v", err)
 	}
-	reply, err := c.Chat(context.Background(), "sys", "usr", 64)
+	reply, err := c.Chat(t.Context(), "sys", "usr", 64)
 	if err != nil {
 		t.Fatalf("Chat() = %v", err)
 	}
 	if reply != "Summary line." {
 		t.Fatalf("Chat() = %q, want %q", reply, "Summary line.")
 	}
-	jsonReply, err := c.ChatJSON(context.Background(), "sys", "usr", 64)
+	jsonReply, err := c.ChatJSON(t.Context(), "sys", "usr", 64)
 	if err != nil {
 		t.Fatalf("ChatJSON() = %v", err)
 	}
 	if jsonReply != `{"ok":true}` {
 		t.Fatalf("ChatJSON() = %q, want %q", jsonReply, `{"ok":true}`)
 	}
-	ranked, err := c.Rerank(context.Background(), "pgvector", []string{"doc a", "doc b"})
+	ranked, err := c.Rerank(t.Context(), "pgvector", []string{"doc a", "doc b"})
 	if err != nil {
 		t.Fatalf("Rerank() = %v", err)
 	}
@@ -444,6 +446,14 @@ func TestChatJSONGrammarAndTruncation(t *testing.T) {
 			wantReply:    `{"summary":"bound \\(\\lfloor \\log_2 h \\rfloor\\)"}`,
 		},
 		{
+			name:         "ChatJSON unwraps optional json code fence",
+			jsonMode:     true,
+			finishReason: "stop",
+			content:      "```json\n{\n  \"ok\": true\n}\n```",
+			wantGrammar:  true,
+			wantReply:    "{\n  \"ok\": true\n}",
+		},
+		{
 			name:         "ChatJSON succeeds when finish_reason is omitted",
 			jsonMode:     true,
 			finishReason: "",
@@ -474,13 +484,19 @@ func TestChatJSONGrammarAndTruncation(t *testing.T) {
 			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var req struct {
-					Grammar        string `json:"grammar"`
-					ResponseFormat any    `json:"response_format"`
+					Temperature     float64 `json:"temperature"`
+					TopP            float64 `json:"top_p"`
+					ReasoningEffort string  `json:"reasoning_effort"`
+					Grammar         string  `json:"grammar"`
+					ResponseFormat  any     `json:"response_format"`
 				}
 				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 					t.Errorf("decode request: %v", err)
 					http.Error(w, err.Error(), http.StatusBadRequest)
 					return
+				}
+				if req.Temperature != 0.2 || req.TopP != 0.95 || req.ReasoningEffort != "none" {
+					t.Errorf("sampling/reasoning = (temp=%v top_p=%v reasoning_effort=%q), want (0.2, 0.95, none)", req.Temperature, req.TopP, req.ReasoningEffort)
 				}
 				if req.ResponseFormat != nil {
 					t.Errorf("response_format = %#v, want nil", req.ResponseFormat)
@@ -489,8 +505,9 @@ func TestChatJSONGrammarAndTruncation(t *testing.T) {
 					if req.Grammar == "" {
 						t.Errorf("expected non-empty grammar")
 					}
-					if !strings.Contains(req.Grammar, "root   ::= object") {
-						t.Errorf("grammar missing object root: %s", req.Grammar)
+					wantRoot := `root   ::= ("` + "```json\\n" + `" object "` + "```" + `" ws) | object`
+					if !strings.Contains(req.Grammar, wantRoot) {
+						t.Errorf("grammar missing fence-optional object root %q: %s", wantRoot, req.Grammar)
 					}
 					if !strings.Contains(req.Grammar, `["\\nt]`) {
 						t.Errorf("grammar missing restricted escape class: %s", req.Grammar)

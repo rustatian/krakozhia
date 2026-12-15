@@ -14,13 +14,13 @@ const (
 Keys:
 - "summary": 1 to 2 concise sentences stating the purpose and main decision or finding.
 - "tags": JSON array of up to 8 lowercase hyphenated strings (for example ["go", "postgres"]).
-- "possible_supersedes": list of {"id": "<doc_id>", "reason": "<short reason>"} ONLY for listed existing documents that this document clearly replaces or updates. Return [] if none.
-- "related_docs": list of {"id": "<doc_id>", "reason": "<short reason>"} for up to 5 listed existing documents that are closely related but not superseded by this document. Return [] if none.`
+- "possible_supersedes": list of {"index": <number>, "reason": "<short reason>"} ONLY for listed existing documents [1]..[N] that this document clearly replaces or updates. Return [] if none.
+- "related_docs": list of {"index": <number>, "reason": "<short reason>"} for up to 5 listed existing documents [1]..[N] that are closely related but not superseded by this document. Return [] if none.`
 
 	docLinksSystemPrompt = `You identify graph links between a knowledge document and listed existing documents in the same project. Output one raw JSON object with no extra commentary.
 Keys:
-- "possible_supersedes": list of {"id": "<doc_id>", "reason": "<short reason>"} ONLY for listed existing documents that this document clearly replaces or updates. Return [] if none.
-- "related_docs": list of {"id": "<doc_id>", "reason": "<short reason>"} for up to 5 listed existing documents that are closely related but not superseded by this document. Return [] if none.`
+- "possible_supersedes": list of {"index": <number>, "reason": "<short reason>"} ONLY for listed existing documents [1]..[N] that this document clearly replaces or updates. Return [] if none.
+- "related_docs": list of {"index": <number>, "reason": "<short reason>"} for up to 5 listed existing documents [1]..[N] that are closely related but not superseded by this document. Return [] if none.`
 
 	chunkPrefixSystemPrompt = `You write a short contextual retrieval prefix for a document section.
 Write 1 to 2 short sentences explaining what this section covers within the full document, naming the key system, tool, or decision. Output plain text only.`
@@ -156,28 +156,28 @@ func buildLearningVerifyPrompt(cand *ExtractedLearning, project string, neighbor
 	return b.String()
 }
 
-func buildDocMetaPrompt(doc *store.Document, peers []store.Document) string {
+func buildDocMetaPrompt(doc *store.Document, peers []store.Document) (string, []string) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Target document ID: %s\nTitle: %s\nType: %s\n\nExisting documents in project %s:\n",
 		doc.ID, doc.Title, doc.DocType, doc.Project)
-	count := 0
+	peerIDs := make([]string, 0, len(peers))
 	for _, p := range peers {
 		if p.ID == doc.ID {
 			continue
 		}
-		count++
+		peerIDs = append(peerIDs, p.ID)
+		fmt.Fprintf(&b, "- [%d] [%s] (%s): %s", len(peerIDs), p.UpdatedAt.UTC().Format(time.DateOnly), p.DocType, p.Title)
 		if sum := strings.TrimSpace(p.Summary); sum != "" {
-			fmt.Fprintf(&b, "- [%s] %s (%s): %s - %s\n", p.UpdatedAt.UTC().Format(time.DateOnly), p.ID, p.DocType, p.Title, truncateRunes(sum, 180))
-		} else {
-			fmt.Fprintf(&b, "- [%s] %s (%s): %s\n", p.UpdatedAt.UTC().Format(time.DateOnly), p.ID, p.DocType, p.Title)
+			fmt.Fprintf(&b, " - %s", truncateRunes(sum, 180))
 		}
+		b.WriteByte('\n')
 	}
-	if count == 0 {
+	if len(peerIDs) == 0 {
 		b.WriteString("- (none)\n")
 	}
 	b.WriteString("\nDocument content:\n")
 	b.WriteString(truncateRunes(doc.ContentMD, 12000))
-	return b.String()
+	return b.String(), peerIDs
 }
 
 func buildChunkPrefixPrompt(doc store.Document, ch store.Chunk) string {

@@ -24,10 +24,10 @@ import (
 func TestParseDocMeta(t *testing.T) {
 	t.Parallel()
 
-	valid := map[string]bool{
-		"krakozhia/old-spec":    true,
-		"krakozhia/related-doc": true,
-		"krakozhia/self-doc":    true,
+	peers := []string{
+		"krakozhia/old-spec",
+		"krakozhia/related-doc",
+		"krakozhia/self-doc",
 	}
 
 	cases := []struct {
@@ -35,31 +35,29 @@ func TestParseDocMeta(t *testing.T) {
 		raw         string
 		wantSum     string
 		wantTags    []string
-		wantLinks   int
-		wantRelated int
+		wantLinks   []enrich.SupersedeHint
+		wantRelated []enrich.SupersedeHint
 		wantErr     bool
 	}{
 		{
-			name:        "raw json normalizes tags and filters hallucinated supersedes and related docs",
-			raw:         `{"summary":"  pgvector design  ","tags":["Postgres","pgvector","postgres","  Go "],"possible_supersedes":[{"id":"krakozhia/old-spec","reason":"replaces S3 Vectors"},{"id":"krakozhia/self-doc","reason":"self"},{"id":"krakozhia/invented","reason":"fake"}],"related_docs":[{"id":"krakozhia/related-doc","reason":"shares vector index"},{"id":"krakozhia/old-spec","reason":"duplicate of supersede"},{"id":"krakozhia/self-doc","reason":"self"},{"id":"krakozhia/invented","reason":"fake"}]}`,
+			name:        "raw json normalizes tags and resolves 1-based peer indices while filtering invalid self and duplicates",
+			raw:         `{"summary":"  pgvector design  ","tags":["Postgres","pgvector","postgres","  Go "],"possible_supersedes":[{"index":1,"reason":"replaces S3 Vectors"},{"index":3,"reason":"self"},{"index":0,"reason":"zero"},{"index":99,"reason":"out of range"}],"related_docs":[{"index":2,"reason":"shares vector index"},{"index":1,"reason":"duplicate of supersede"},{"index":3,"reason":"self"},{"index":-1,"reason":"negative"}]}`,
 			wantSum:     "pgvector design",
 			wantTags:    []string{"postgres", "pgvector", "go"},
-			wantLinks:   1,
-			wantRelated: 1,
+			wantLinks:   []enrich.SupersedeHint{{ID: "krakozhia/old-spec", Reason: "replaces S3 Vectors"}},
+			wantRelated: []enrich.SupersedeHint{{ID: "krakozhia/related-doc", Reason: "shares vector index"}},
 		},
 		{
-			name:      "fenced json block accepted",
-			raw:       "```json\n{\"summary\":\"Brief summary.\",\"tags\":[\"k8s\"]}\n```",
-			wantSum:   "Brief summary.",
-			wantTags:  []string{"k8s"},
-			wantLinks: 0,
+			name:     "fenced json block accepted",
+			raw:      "```json\n{\"summary\":\"Brief summary.\",\"tags\":[\"k8s\"]}\n```",
+			wantSum:  "Brief summary.",
+			wantTags: []string{"k8s"},
 		},
 		{
-			name:      "string tags normalized",
-			raw:       `{"summary":"String tags summary.","tags":"Go, Postgres - pgvector"}`,
-			wantSum:   "String tags summary.",
-			wantTags:  []string{"go", "postgres", "pgvector"},
-			wantLinks: 0,
+			name:     "string tags normalized",
+			raw:      `{"summary":"String tags summary.","tags":"Go, Postgres - pgvector"}`,
+			wantSum:  "String tags summary.",
+			wantTags: []string{"go", "postgres", "pgvector"},
 		},
 		{
 			name:    "invalid json fails",
@@ -76,7 +74,7 @@ func TestParseDocMeta(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got, err := enrich.ParseDocMeta(tc.raw, valid, "krakozhia/self-doc")
+			got, err := enrich.ParseDocMeta(tc.raw, peers, "krakozhia/self-doc")
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got %+v", got)
@@ -86,8 +84,72 @@ func TestParseDocMeta(t *testing.T) {
 			if err != nil {
 				t.Fatalf("ParseDocMeta() = %v", err)
 			}
-			if got.Summary != tc.wantSum || !slices.Equal(got.Tags, tc.wantTags) || len(got.PossibleSupersedes) != tc.wantLinks || len(got.RelatedDocs) != tc.wantRelated {
-				t.Fatalf("got %+v, want sum=%q tags=%v links=%d related=%d", got, tc.wantSum, tc.wantTags, tc.wantLinks, tc.wantRelated)
+			if got.Summary != tc.wantSum || !slices.Equal(got.Tags, tc.wantTags) || !slices.Equal(got.PossibleSupersedes, tc.wantLinks) || !slices.Equal(got.RelatedDocs, tc.wantRelated) {
+				t.Fatalf("got %+v, want sum=%q tags=%v links=%+v related=%+v", got, tc.wantSum, tc.wantTags, tc.wantLinks, tc.wantRelated)
+			}
+		})
+	}
+}
+
+func TestParseDocLinks(t *testing.T) {
+	t.Parallel()
+
+	peers := []string{
+		"krakozhia/doc-1",
+		"krakozhia/doc-2",
+		"krakozhia/doc-3",
+		"krakozhia/doc-4",
+		"krakozhia/doc-5",
+		"krakozhia/doc-6",
+		"krakozhia/doc-7",
+		"krakozhia/self-doc",
+	}
+
+	cases := []struct {
+		name        string
+		raw         string
+		wantSup     []enrich.SupersedeHint
+		wantRelated []enrich.SupersedeHint
+		wantErr     bool
+	}{
+		{
+			name:        "resolves indices enforces supersede precedence and caps related at five",
+			raw:         `{"possible_supersedes":[{"index":1,"reason":" replaces doc 1 "},{"index":1,"reason":"dup"},{"index":8,"reason":"self"},{"index":0,"reason":"zero"}],"related_docs":[{"index":1,"reason":"already superseded"},{"index":2,"reason":"r2"},{"index":3,"reason":"r3"},{"index":4,"reason":"r4"},{"index":5,"reason":"r5"},{"index":6,"reason":"r6"},{"index":7,"reason":"over cap"},{"index":99,"reason":"oob"}]}`,
+			wantSup:     []enrich.SupersedeHint{{ID: "krakozhia/doc-1", Reason: "replaces doc 1"}},
+			wantRelated: []enrich.SupersedeHint{{ID: "krakozhia/doc-2", Reason: "r2"}, {ID: "krakozhia/doc-3", Reason: "r3"}, {ID: "krakozhia/doc-4", Reason: "r4"}, {ID: "krakozhia/doc-5", Reason: "r5"}, {ID: "krakozhia/doc-6", Reason: "r6"}},
+		},
+		{
+			name:        "accepts quoted or bracketed index strings and skips non-numeric indices",
+			raw:         `{"possible_supersedes":[{"index":"1","reason":"quoted"}],"related_docs":[{"index":"[2]","reason":"bracketed"},{"index":"abc","reason":"ignored"}]}`,
+			wantSup:     []enrich.SupersedeHint{{ID: "krakozhia/doc-1", Reason: "quoted"}},
+			wantRelated: []enrich.SupersedeHint{{ID: "krakozhia/doc-2", Reason: "bracketed"}},
+		},
+		{
+			name: "empty link arrays succeed",
+			raw:  `{"possible_supersedes":[],"related_docs":[]}`,
+		},
+		{
+			name:    "invalid json fails",
+			raw:     `{not json`,
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			sup, rel, err := enrich.ParseDocLinks(tc.raw, peers, "krakozhia/self-doc")
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got sup=%+v rel=%+v", sup, rel)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ParseDocLinks() = %v", err)
+			}
+			if !slices.Equal(sup, tc.wantSup) || !slices.Equal(rel, tc.wantRelated) {
+				t.Fatalf("got sup=%+v rel=%+v, want sup=%+v rel=%+v", sup, rel, tc.wantSup, tc.wantRelated)
 			}
 		})
 	}
@@ -127,11 +189,14 @@ type mockInference struct {
 	verifyPrompts    []string
 	verifyReplyFn    func(userPrompt string) string
 	verifyChatCalls  int
-	docMetaPrompt    string
-	docMetaReply     string
-	docLinksReply    string
-	docMetaMaxTokens int
-	briefPrompts     []string
+	docMetaPrompt     string
+	docMetaReply      string
+	docLinksPrompt    string
+	docLinksReply     string
+	docMetaMaxTokens  int
+	docLinksMaxTokens int
+	briefPrompts      []string
+	briefMaxTokens    int
 	onDocMetaChat    func()
 	onDocLinksChat   func()
 	embedFn          func(text string) []float32
@@ -192,6 +257,7 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int)
 	}
 	if strings.Contains(sys, "project brief") {
 		m.briefPrompts = append(m.briefPrompts, user)
+		m.briefMaxTokens = maxTokens
 		if strings.Contains(user, "Project Roadmap") || strings.Contains(user, "Organization Direction Map") {
 			return "# core\n\nUses Rust ZTS runtime. Planned roadmap includes message brokers and streams (rapira-rs/rapira#37).", nil
 		}
@@ -207,6 +273,8 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int)
 		return "Title: Chat History Design\nSummary: Decided to distill transcripts asynchronously on RX 9070 XT.\nTags: chat, gpu, postgres\n\n---\n## Context and Goal\nStore cross-model chat history.\n\n## Decisions Made\nDistill transcripts into versioned chat documents.\n\n## Changes and Outcomes\nAdded chat_sessions table.\n\n## Open Questions\nNone.", nil
 	}
 	if strings.Contains(sys, "graph links between a knowledge document") {
+		m.docLinksPrompt = user
+		m.docLinksMaxTokens = maxTokens
 		if m.onDocLinksChat != nil {
 			m.onDocLinksChat()
 		}
@@ -224,7 +292,7 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int)
 		if m.docMetaReply != "" {
 			return m.docMetaReply, nil
 		}
-		return `{"summary":"Vector storage architecture.","tags":["PostgreSQL","pgvector"],"possible_supersedes":[{"id":"krakozhia/old-spec","reason":"replaces old spec"}]}`, nil
+		return `{"summary":"Vector storage architecture.","tags":["PostgreSQL","pgvector"],"possible_supersedes":[{"index":1,"reason":"replaces old spec"}]}`, nil
 	}
 	return `{"summary":"GPU note summary.","tags":["gpu","vulkan"]}`, nil
 }
@@ -1836,7 +1904,7 @@ func TestEnrichDocUsesNearestNeighborPeersAndWritesRelatedLinks(t *testing.T) {
 	}
 
 	inf := &mockInference{
-		docMetaReply: `{"summary":"PostgreSQL pgvector storage spec.","tags":["postgres","pgvector"],"possible_supersedes":[{"id":"krakozhia/old-vector-spec","reason":"replaces S3 Vectors"}],"related_docs":[{"id":"krakozhia/related-vector-guide","reason":"benchmark guide for retrieval"}]}`,
+		docMetaReply: `{"summary":"PostgreSQL pgvector storage spec.","tags":["postgres","pgvector"],"possible_supersedes":[{"index":1,"reason":"replaces S3 Vectors"}],"related_docs":[{"index":2,"reason":"benchmark guide for retrieval"}]}`,
 	}
 	w := enrich.New(enrich.Config{
 		Store:        st,
@@ -1853,11 +1921,14 @@ func TestEnrichDocUsesNearestNeighborPeersAndWritesRelatedLinks(t *testing.T) {
 	if inf.docMetaMaxTokens < 1024 {
 		t.Fatalf("docMeta maxTokens = %d, want >= 1024", inf.docMetaMaxTokens)
 	}
-	if !strings.Contains(inf.docMetaPrompt, "krakozhia/old-vector-spec") || !strings.Contains(inf.docMetaPrompt, "Original S3 Vectors storage architecture.") {
-		t.Fatalf("docMeta prompt missed nearest-neighbor old doc or its summary:\n%s", inf.docMetaPrompt)
+	if !strings.Contains(inf.docMetaPrompt, "- [1] ") || !strings.Contains(inf.docMetaPrompt, "Old S3 Vector Spec") || !strings.Contains(inf.docMetaPrompt, "Original S3 Vectors storage architecture.") {
+		t.Fatalf("docMeta prompt missed numbered nearest-neighbor old doc or its summary:\n%s", inf.docMetaPrompt)
 	}
-	if !strings.Contains(inf.docMetaPrompt, "krakozhia/related-vector-guide") {
-		t.Fatalf("docMeta prompt missed nearest-neighbor related doc:\n%s", inf.docMetaPrompt)
+	if !strings.Contains(inf.docMetaPrompt, "- [2] ") || !strings.Contains(inf.docMetaPrompt, "Vector Benchmark Guide") {
+		t.Fatalf("docMeta prompt missed numbered nearest-neighbor related doc:\n%s", inf.docMetaPrompt)
+	}
+	if strings.Contains(inf.docMetaPrompt, "krakozhia/old-vector-spec") || strings.Contains(inf.docMetaPrompt, "krakozhia/related-vector-guide") {
+		t.Fatalf("docMeta prompt should list peer indices instead of raw peer IDs:\n%s", inf.docMetaPrompt)
 	}
 
 	supLinks, err := st.ListRecordLinks(ctx, "doc", "krakozhia/old-vector-spec")
@@ -1874,14 +1945,16 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 	st := openEnrichTestStore(t)
 	ctx := t.Context()
 
-	// Seed peer docs for link pruning test.
-	for _, name := range []string{"peer-a", "peer-b", "peer-manual"} {
+	// Seed peer docs with deterministic recency order: [1]=peer-a, [2]=peer-b, [3]=peer-manual.
+	baseTime := time.Now().UTC().Truncate(time.Second)
+	for i, name := range []string{"peer-a", "peer-b", "peer-manual"} {
 		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
 			Project:          "krakozhia",
 			Name:             name,
 			DocType:          "spec",
 			Title:            name,
 			Content:          "# " + name + "\n\nPeer body.\n",
+			UpdatedAt:        new(baseTime.Add(-time.Duration(i+1) * time.Minute)),
 			SkipEnrichDoc:    true,
 			SkipRefreshBrief: true,
 			Chunks: []store.ChunkInput{
@@ -1899,6 +1972,7 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 		DocType:          "spec",
 		Title:            "Evolving Doc",
 		Content:          "# Evolving Doc\n\nRevision one references peer-a.\n",
+		UpdatedAt:        new(baseTime.Add(-10 * time.Minute)),
 		SkipRefreshBrief: true,
 		Chunks: []store.ChunkInput{
 			{Section: chunk.Section{Index: 0, HeadingPath: "Evolving Doc", Content: "Revision one references peer-a."}},
@@ -1918,7 +1992,7 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 	}
 
 	inf := &mockInference{
-		docMetaReply: `{"summary":"Rev 1 summary.","tags":["v1"],"possible_supersedes":[],"related_docs":[{"id":"krakozhia/peer-a","reason":"rev1 peer"}]}`,
+		docMetaReply: `{"summary":"Rev 1 summary.","tags":["v1"],"possible_supersedes":[],"related_docs":[{"index":1,"reason":"rev1 peer"}]}`,
 	}
 	w := enrich.New(enrich.Config{
 		Store:           st,
@@ -1941,6 +2015,7 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 		DocType:          "spec",
 		Title:            "Evolving Doc",
 		Content:          "# Evolving Doc\n\nRevision two references peer-b.\n",
+		UpdatedAt:        new(baseTime.Add(-10 * time.Minute)),
 		SkipRefreshBrief: true,
 		Chunks: []store.ChunkInput{
 			{Section: chunk.Section{Index: 0, HeadingPath: "Evolving Doc", Content: "Revision two references peer-b."}},
@@ -1948,7 +2023,7 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 	}); err != nil {
 		t.Fatalf("SaveDocument rev2: %v", err)
 	}
-	inf.docMetaReply = `{"summary":"Rev 2 summary.","tags":["v2"],"possible_supersedes":[],"related_docs":[{"id":"krakozhia/peer-b","reason":"rev2 peer"}]}`
+	inf.docMetaReply = `{"summary":"Rev 2 summary.","tags":["v2"],"possible_supersedes":[],"related_docs":[{"index":2,"reason":"rev2 peer"}]}`
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
 		t.Fatalf("ProcessOnce rev2 = worked:%v err:%v", worked, err)
 	}
@@ -1975,6 +2050,7 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 		DocType:          "spec",
 		Title:            "Tail Recovery",
 		Content:          "# Tail Recovery\n\nSix sections saved during inference outage.\n",
+		UpdatedAt:        new(baseTime.Add(-20 * time.Minute)),
 		SkipRefreshBrief: true,
 		Chunks:           sixChunks,
 	}); err != nil {
@@ -2034,7 +2110,7 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 			},
 		})
 	}
-	inf.docMetaReply = `{"summary":"Stale rev 1 summary.","tags":["stale"],"possible_supersedes":[],"related_docs":[{"id":"krakozhia/peer-a","reason":"stale rev1"}]}`
+	inf.docMetaReply = `{"summary":"Stale rev 1 summary.","tags":["stale"],"possible_supersedes":[],"related_docs":[{"index":1,"reason":"stale rev1"}]}`
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
 		t.Fatalf("ProcessOnce race-doc = worked:%v err:%v", worked, err)
 	}
@@ -2093,7 +2169,7 @@ func TestDistillChatLinksToProjectPeers(t *testing.T) {
 
 	var briefPendingDuringLinks int
 	inf := &mockInference{
-		docLinksReply: `{"possible_supersedes":[{"id":"krakozhia/legacy-cache-spec","reason":"chat decides to replace legacy cache"}],"related_docs":[]}`,
+		docLinksReply: `{"possible_supersedes":[{"index":1,"reason":"chat decides to replace legacy cache"}],"related_docs":[]}`,
 		onDocLinksChat: func() {
 			jobs, err := st.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: "krakozhia", Status: "pending", Limit: 10})
 			if err != nil {
@@ -2114,6 +2190,15 @@ func TestDistillChatLinksToProjectPeers(t *testing.T) {
 	})
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
 		t.Fatalf("ProcessOnce distill_chat = worked:%v err:%v", worked, err)
+	}
+	if inf.docLinksMaxTokens < 1024 {
+		t.Fatalf("docLinks maxTokens = %d, want >= 1024", inf.docLinksMaxTokens)
+	}
+	if !strings.Contains(inf.docLinksPrompt, "- [1] ") || !strings.Contains(inf.docLinksPrompt, "Legacy Cache Spec") {
+		t.Fatalf("docLinks prompt missed numbered peer entry:\n%s", inf.docLinksPrompt)
+	}
+	if strings.Contains(inf.docLinksPrompt, "krakozhia/legacy-cache-spec") {
+		t.Fatalf("docLinks prompt should omit raw peer IDs:\n%s", inf.docLinksPrompt)
 	}
 	if briefPendingDuringLinks != 0 {
 		t.Fatalf("refresh_brief was enqueued before linkDocumentPeers finished (count=%d)", briefPendingDuringLinks)
@@ -2206,6 +2291,9 @@ func TestRefreshBriefStratificationHashAndDeletionCleanup(t *testing.T) {
 	})
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
 		t.Fatalf("ProcessOnce brief 1 = worked:%v err:%v", worked, err)
+	}
+	if inf.briefMaxTokens < 2048 {
+		t.Fatalf("brief maxTokens = %d, want >= 2048", inf.briefMaxTokens)
 	}
 	if len(inf.briefPrompts) != 1 || !strings.Contains(inf.briefPrompts[0], "strat-proj/core-arch-spec") {
 		t.Fatalf("stratified brief prompt dropped old foundational spec:\n%v", inf.briefPrompts)
