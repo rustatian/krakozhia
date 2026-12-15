@@ -1956,8 +1956,21 @@ func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{
 					"repository": map[string]any{
-						"milestones":   map[string]any{"nodes": []map[string]any{}},
-						"pullRequests": map[string]any{"nodes": []map[string]any{}},
+						"milestones": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "pullRequests(states:"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
 					},
 				},
 			})

@@ -369,3 +369,70 @@ func TestUpsertGitHubItemClearsStaleEmbedding(t *testing.T) {
 		}
 	}
 }
+
+func TestCloseMissingOpenGitHubItems(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	now := time.Date(2026, 12, 12, 15, 0, 0, 0, time.UTC)
+	if err := s.UpsertGitHubRepo(ctx, store.GitHubRepo{
+		FullName: "rustatian/krakozhia",
+		Owner:    "rustatian",
+		Name:     "krakozhia",
+		Project:  "krakozhia",
+	}); err != nil {
+		t.Fatalf("UpsertGitHubRepo: %v", err)
+	}
+
+	seed := []store.GitHubItem{
+		{ID: "rustatian/krakozhia#pr:1", RepoFullName: "rustatian/krakozhia", Owner: "rustatian", Project: "krakozhia", Kind: "pr", Number: 1, State: "open", Title: "Still open PR", Body: "Open.", URL: "https://example.com/1", GitHubCreatedAt: now, GitHubUpdatedAt: now},
+		{ID: "rustatian/krakozhia#pr:2", RepoFullName: "rustatian/krakozhia", Owner: "rustatian", Project: "krakozhia", Kind: "pr", Number: 2, State: "draft", Title: "Vanished draft PR", Body: "Draft.", URL: "https://example.com/2", GitHubCreatedAt: now, GitHubUpdatedAt: now},
+		{ID: "rustatian/krakozhia#pr:3", RepoFullName: "rustatian/krakozhia", Owner: "rustatian", Project: "krakozhia", Kind: "pr", Number: 3, State: "merged", Title: "Already merged PR", Body: "Merged.", URL: "https://example.com/3", GitHubCreatedAt: now, GitHubUpdatedAt: now},
+		{ID: "rustatian/krakozhia#issue:4", RepoFullName: "rustatian/krakozhia", Owner: "rustatian", Project: "krakozhia", Kind: "issue", Number: 4, State: "open", Title: "Open issue untouched by PR reconcile", Body: "Issue.", URL: "https://example.com/4", GitHubCreatedAt: now, GitHubUpdatedAt: now},
+	}
+	for _, it := range seed {
+		if _, err := s.UpsertGitHubItem(ctx, it); err != nil {
+			t.Fatalf("UpsertGitHubItem %s: %v", it.ID, err)
+		}
+		if ok, err := s.UpdateGitHubItemEmbedding(ctx, it.ID, "", unitVec(1024, 2, 1.0)); err != nil || !ok {
+			t.Fatalf("UpdateGitHubItemEmbedding %s = (%v, %v)", it.ID, ok, err)
+		}
+	}
+
+	closed, err := s.CloseMissingOpenGitHubItems(ctx, "rustatian/krakozhia", "pr", []string{"rustatian/krakozhia#pr:1"})
+	if err != nil || closed != 1 {
+		t.Fatalf("CloseMissingOpenGitHubItems = (%d, %v), want (1, nil)", closed, err)
+	}
+
+	for _, want := range []struct {
+		id    string
+		state string
+	}{
+		{"rustatian/krakozhia#pr:1", "open"},
+		{"rustatian/krakozhia#pr:2", "closed"},
+		{"rustatian/krakozhia#pr:3", "merged"},
+		{"rustatian/krakozhia#issue:4", "open"},
+	} {
+		got, err := s.GetGitHubItem(ctx, want.id)
+		if err != nil || got.State != want.state {
+			t.Fatalf("item %s = (%q, %v), want %q", want.id, got.State, err, want.state)
+		}
+	}
+
+	// Reconciled PR #2 must have its stale embedding cleared.
+	hits, err := s.SearchKnowledge(ctx, store.SearchQuery{
+		Form:        store.FormVector,
+		QueryVector: unitVec(1024, 2, 1.0),
+		Kind:        "github",
+		Project:     "krakozhia",
+		Limit:       10,
+	})
+	if err != nil {
+		t.Fatalf("SearchKnowledge: %v", err)
+	}
+	for _, h := range hits {
+		if h.ID == "rustatian/krakozhia#pr:2" {
+			t.Fatalf("reconciled PR #2 still retained stale embedding in vector search")
+		}
+	}
+}

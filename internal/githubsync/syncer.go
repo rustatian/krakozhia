@@ -28,6 +28,7 @@ const (
 	defaultSyncInterval   = 2 * time.Hour
 	defaultClosedLookback = 90 * 24 * time.Hour
 	maxItemBodyRunes      = 6000
+	maxSyncPages          = 50
 	startupSyncDelay      = 15 * time.Second
 )
 
@@ -37,6 +38,7 @@ type Store interface {
 	UpsertGitHubRepo(ctx context.Context, repo store.GitHubRepo) error
 	UpsertGitHubMilestones(ctx context.Context, repoFullName string, milestones []store.GitHubMilestone) error
 	UpsertGitHubItem(ctx context.Context, item store.GitHubItem) (bool, error)
+	CloseMissingOpenGitHubItems(ctx context.Context, repoFullName, kind string, openIDs []string) (int, error)
 	ListProjectsForRepo(ctx context.Context, repoFullName string) ([]string, error)
 	ListChatProjects(ctx context.Context) (map[string]bool, error)
 	ResolveProjectAlias(ctx context.Context, project string) (string, error)
@@ -592,6 +594,26 @@ func (s *Syncer) syncRepoNode(
 			sum.ItemsChanged++
 		}
 	}
+	if !writeFailed {
+		if fetched.openIssuesComplete && fetched.closedIssuesComplete {
+			closed, err := s.store.CloseMissingOpenGitHubItems(ctx, r.NameWithOwner, "issue", fetched.openIssueIDs)
+			if err != nil {
+				writeFailed = true
+				sum.Errors = append(sum.Errors, fmt.Sprintf("%s: reconcile open issues: %v", r.NameWithOwner, err))
+			} else {
+				sum.ItemsChanged += closed
+			}
+		}
+		if fetched.openPRsComplete && fetched.closedPRsComplete {
+			closed, err := s.store.CloseMissingOpenGitHubItems(ctx, r.NameWithOwner, "pr", fetched.openPRIDs)
+			if err != nil {
+				writeFailed = true
+				sum.Errors = append(sum.Errors, fmt.Sprintf("%s: reconcile open prs: %v", r.NameWithOwner, err))
+			} else {
+				sum.ItemsChanged += closed
+			}
+		}
+	}
 	if len(fetched.errs) == 0 && !writeFailed {
 		repoRecord.SyncHash = syncHash
 	}
@@ -690,10 +712,11 @@ func (s *Syncer) listOwnerRepos(ctx context.Context, owner, token string) ([]gql
 	return all, nil
 }
 
-const repoMilestonesAndPRsQuery = `
-query($owner: String!, $name: String!) {
+const repoMilestonesQuery = `
+query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    milestones(first: 30, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    milestones(first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
       nodes {
         number
         title
@@ -705,7 +728,35 @@ query($owner: String!, $name: String!) {
         closedIssues: issues(states: [CLOSED]) { totalCount }
       }
     }
-    pullRequests(first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+  }
+}`
+
+const repoOpenPRsQuery = `
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: [OPEN], first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        state
+        title
+        body
+        isDraft
+        url
+        createdAt
+        updatedAt
+        labels(first: 15) { nodes { name } }
+        milestone { title }
+      }
+    }
+  }
+}`
+
+const repoClosedPRsQuery = `
+query($owner: String!, $name: String!, $cursor: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: [CLOSED, MERGED], first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
       nodes {
         number
         state
@@ -746,9 +797,10 @@ query($owner: String!, $name: String!, $cursor: String) {
 }`
 
 const repoClosedIssuesQuery = `
-query($owner: String!, $name: String!) {
+query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
-    issues(states: [CLOSED], first: 50, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    issues(states: [CLOSED], first: 50, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage endCursor }
       nodes {
         number
         state
@@ -814,11 +866,41 @@ type gqlIssueNode struct {
 	} `json:"subIssuesSummary"`
 }
 
+type gqlPageInfo struct {
+	HasNextPage bool   `json:"hasNextPage"`
+	EndCursor   string `json:"endCursor"`
+}
+
+type gqlPRNode struct {
+	Number    int    `json:"number"`
+	State     string `json:"state"`
+	Title     string `json:"title"`
+	Body      string `json:"body"`
+	IsDraft   bool   `json:"isDraft"`
+	URL       string `json:"url"`
+	CreatedAt string `json:"createdAt"`
+	UpdatedAt string `json:"updatedAt"`
+	Labels    struct {
+		Nodes []struct {
+			Name string `json:"name"`
+		} `json:"nodes"`
+	} `json:"labels"`
+	Milestone *struct {
+		Title string `json:"title"`
+	} `json:"milestone"`
+}
+
 type repoFetchResult struct {
-	milestones         []store.GitHubMilestone
-	milestonesComplete bool
-	items              []store.GitHubItem
-	errs               []string
+	milestones           []store.GitHubMilestone
+	milestonesComplete   bool
+	items                []store.GitHubItem
+	openIssueIDs         []string
+	openIssuesComplete   bool
+	closedIssuesComplete bool
+	openPRIDs            []string
+	openPRsComplete      bool
+	closedPRsComplete    bool
+	errs                 []string
 }
 
 func (s *Syncer) fetchRepoData(
@@ -830,48 +912,34 @@ func (s *Syncer) fetchRepoData(
 ) repoFetchResult {
 	var res repoFetchResult
 
-	// 1. Milestones and open/draft PRs.
-	var mpResp struct {
-		Repository *struct {
-			Milestones struct {
-				Nodes []struct {
-					Number       int                      `json:"number"`
-					Title        string                   `json:"title"`
-					Description  string                   `json:"description"`
-					State        string                   `json:"state"`
-					DueOn        string                   `json:"dueOn"`
-					UpdatedAt    string                   `json:"updatedAt"`
-					OpenIssues   struct{ TotalCount int } `json:"openIssues"`
-					ClosedIssues struct{ TotalCount int } `json:"closedIssues"`
-				} `json:"nodes"`
-			} `json:"milestones"`
-			PullRequests struct {
-				Nodes []struct {
-					Number    int    `json:"number"`
-					State     string `json:"state"`
-					Title     string `json:"title"`
-					Body      string `json:"body"`
-					IsDraft   bool   `json:"isDraft"`
-					URL       string `json:"url"`
-					CreatedAt string `json:"createdAt"`
-					UpdatedAt string `json:"updatedAt"`
-					Labels    struct {
-						Nodes []struct {
-							Name string `json:"name"`
-						} `json:"nodes"`
-					} `json:"labels"`
-					Milestone *struct {
-						Title string `json:"title"`
-					} `json:"milestone"`
-				} `json:"nodes"`
-			} `json:"pullRequests"`
-		} `json:"repository"`
-	}
-	if err := s.doGraphQL(ctx, token, repoMilestonesAndPRsQuery, map[string]any{"owner": owner, "name": name}, &mpResp); err != nil {
-		res.errs = append(res.errs, fmt.Sprintf("%s milestones/prs: %v", fullName, err))
-	} else if mpResp.Repository != nil {
-		res.milestonesComplete = true
-		for _, m := range mpResp.Repository.Milestones.Nodes {
+	// 1. Milestones (paginated completely).
+	var msCursor any
+	for page := range maxSyncPages {
+		var msResp struct {
+			Repository *struct {
+				Milestones struct {
+					PageInfo gqlPageInfo `json:"pageInfo"`
+					Nodes    []struct {
+						Number       int                      `json:"number"`
+						Title        string                   `json:"title"`
+						Description  string                   `json:"description"`
+						State        string                   `json:"state"`
+						DueOn        string                   `json:"dueOn"`
+						UpdatedAt    string                   `json:"updatedAt"`
+						OpenIssues   struct{ TotalCount int } `json:"openIssues"`
+						ClosedIssues struct{ TotalCount int } `json:"closedIssues"`
+					} `json:"nodes"`
+				} `json:"milestones"`
+			} `json:"repository"`
+		}
+		if err := s.doGraphQL(ctx, token, repoMilestonesQuery, map[string]any{"owner": owner, "name": name, "cursor": msCursor}, &msResp); err != nil {
+			res.errs = append(res.errs, fmt.Sprintf("%s milestones: %v", fullName, err))
+			break
+		}
+		if msResp.Repository == nil {
+			break
+		}
+		for _, m := range msResp.Repository.Milestones.Nodes {
 			desc, _ := secrets.Redact(truncateRunes(strings.TrimSpace(m.Description), 2000))
 			res.milestones = append(res.milestones, store.GitHubMilestone{
 				RepoFullName: fullName,
@@ -885,60 +953,111 @@ func (s *Syncer) fetchRepoData(
 				UpdatedAt:    parseTimeOrNow(m.UpdatedAt, s.now()),
 			})
 		}
-		for _, pr := range mpResp.Repository.PullRequests.Nodes {
-			updated := parseTimeOrNow(pr.UpdatedAt, s.now())
-			state := strings.ToLower(strings.TrimSpace(pr.State))
-			if state == "" || state == "open" {
-				if pr.IsDraft {
-					state = "draft"
-				} else {
-					state = "open"
-				}
-			} else if updated.Before(closedCutoff) {
-				continue
-			}
-			var labels []string
-			for _, l := range pr.Labels.Nodes {
-				labels = append(labels, l.Name)
-			}
-			msTitle := ""
-			if pr.Milestone != nil {
-				msTitle = pr.Milestone.Title
-			}
-			res.items = append(res.items, sanitizeItem(store.GitHubItem{
-				ID:              fmt.Sprintf("%s#pr:%d", fullName, pr.Number),
-				RepoFullName:    fullName,
-				Owner:           owner,
-				Project:         name,
-				Kind:            "pr",
-				Number:          pr.Number,
-				State:           state,
-				Title:           pr.Title,
-				Body:            pr.Body,
-				Labels:          labels,
-				MilestoneTitle:  msTitle,
-				URL:             pr.URL,
-				GitHubCreatedAt: parseTimeOrNow(pr.CreatedAt, s.now()),
-				GitHubUpdatedAt: updated,
-			}))
+		pi := msResp.Repository.Milestones.PageInfo
+		if !pi.HasNextPage {
+			res.milestonesComplete = true
+			break
 		}
+		if pi.EndCursor == "" {
+			res.errs = append(res.errs, fmt.Sprintf("%s milestones: missing pagination cursor", fullName))
+			break
+		}
+		if page == maxSyncPages-1 {
+			res.errs = append(res.errs, fmt.Sprintf("%s milestones: exceeded %d pages", fullName, maxSyncPages))
+			break
+		}
+		msCursor = pi.EndCursor
 	}
 
-	// 2. Open issues (paginated completely).
-	var cursor any
-	for page := 0; page < 20; page++ {
+	// 2. Open and draft PRs (paginated completely).
+	var openPRCursor any
+	for page := range maxSyncPages {
+		var prResp struct {
+			Repository *struct {
+				PullRequests struct {
+					PageInfo gqlPageInfo `json:"pageInfo"`
+					Nodes    []gqlPRNode `json:"nodes"`
+				} `json:"pullRequests"`
+			} `json:"repository"`
+		}
+		if err := s.doGraphQL(ctx, token, repoOpenPRsQuery, map[string]any{"owner": owner, "name": name, "cursor": openPRCursor}, &prResp); err != nil {
+			res.errs = append(res.errs, fmt.Sprintf("%s open prs: %v", fullName, err))
+			break
+		}
+		if prResp.Repository == nil {
+			break
+		}
+		for _, pr := range prResp.Repository.PullRequests.Nodes {
+			item := prNodeToItem(owner, name, fullName, pr, s.now())
+			res.items = append(res.items, item)
+			res.openPRIDs = append(res.openPRIDs, item.ID)
+		}
+		pi := prResp.Repository.PullRequests.PageInfo
+		if !pi.HasNextPage {
+			res.openPRsComplete = true
+			break
+		}
+		if pi.EndCursor == "" {
+			res.errs = append(res.errs, fmt.Sprintf("%s open prs: missing pagination cursor", fullName))
+			break
+		}
+		if page == maxSyncPages-1 {
+			res.errs = append(res.errs, fmt.Sprintf("%s open prs: exceeded %d pages", fullName, maxSyncPages))
+			break
+		}
+		openPRCursor = pi.EndCursor
+	}
+
+	// 3. Recently closed and merged PRs within ClosedLookback (paginated until cutoff).
+	var closedPRCursor any
+	for page := range maxSyncPages {
+		var prResp struct {
+			Repository *struct {
+				PullRequests struct {
+					PageInfo gqlPageInfo `json:"pageInfo"`
+					Nodes    []gqlPRNode `json:"nodes"`
+				} `json:"pullRequests"`
+			} `json:"repository"`
+		}
+		if err := s.doGraphQL(ctx, token, repoClosedPRsQuery, map[string]any{"owner": owner, "name": name, "cursor": closedPRCursor}, &prResp); err != nil {
+			res.errs = append(res.errs, fmt.Sprintf("%s closed prs: %v", fullName, err))
+			break
+		}
+		if prResp.Repository == nil {
+			break
+		}
+		reachedCutoff := false
+		for _, pr := range prResp.Repository.PullRequests.Nodes {
+			updated := parseTimeOrNow(pr.UpdatedAt, s.now())
+			if updated.Before(closedCutoff) {
+				reachedCutoff = true
+				break
+			}
+			res.items = append(res.items, prNodeToItem(owner, name, fullName, pr, s.now()))
+		}
+		pi := prResp.Repository.PullRequests.PageInfo
+		if reachedCutoff || !pi.HasNextPage {
+			res.closedPRsComplete = true
+			break
+		}
+		if pi.EndCursor == "" || page == maxSyncPages-1 {
+			break
+		}
+		closedPRCursor = pi.EndCursor
+	}
+
+	// 4. Open issues (paginated completely).
+	var openIssueCursor any
+	for page := range maxSyncPages {
 		var openResp struct {
 			Repository *struct {
 				Issues struct {
-					PageInfo struct {
-						HasNextPage bool   `json:"hasNextPage"`
-						EndCursor   string `json:"endCursor"`
-					} `json:"pageInfo"`
-					Nodes []gqlIssueNode `json:"nodes"`
+					PageInfo gqlPageInfo    `json:"pageInfo"`
+					Nodes    []gqlIssueNode `json:"nodes"`
 				} `json:"issues"`
 			} `json:"repository"`
 		}
-		if err := s.doGraphQL(ctx, token, repoOpenIssuesQuery, map[string]any{"owner": owner, "name": name, "cursor": cursor}, &openResp); err != nil {
+		if err := s.doGraphQL(ctx, token, repoOpenIssuesQuery, map[string]any{"owner": owner, "name": name, "cursor": openIssueCursor}, &openResp); err != nil {
 			res.errs = append(res.errs, fmt.Sprintf("%s open issues: %v", fullName, err))
 			break
 		}
@@ -946,35 +1065,65 @@ func (s *Syncer) fetchRepoData(
 			break
 		}
 		for _, is := range openResp.Repository.Issues.Nodes {
-			res.items = append(res.items, issueNodeToItem(owner, name, fullName, is, s.now()))
+			item := issueNodeToItem(owner, name, fullName, is, s.now())
+			res.items = append(res.items, item)
+			res.openIssueIDs = append(res.openIssueIDs, item.ID)
 		}
-		if !openResp.Repository.Issues.PageInfo.HasNextPage || openResp.Repository.Issues.PageInfo.EndCursor == "" {
+		pi := openResp.Repository.Issues.PageInfo
+		if !pi.HasNextPage {
+			res.openIssuesComplete = true
 			break
 		}
-		cursor = openResp.Repository.Issues.PageInfo.EndCursor
+		if pi.EndCursor == "" {
+			res.errs = append(res.errs, fmt.Sprintf("%s open issues: missing pagination cursor", fullName))
+			break
+		}
+		if page == maxSyncPages-1 {
+			res.errs = append(res.errs, fmt.Sprintf("%s open issues: exceeded %d pages", fullName, maxSyncPages))
+			break
+		}
+		openIssueCursor = pi.EndCursor
 	}
 
-	// 3. Recently closed issues within ClosedLookback (single recent page).
-	var closedResp struct {
-		Repository *struct {
-			Issues struct {
-				Nodes []gqlIssueNode `json:"nodes"`
-			} `json:"issues"`
-		} `json:"repository"`
-	}
-	if err := s.doGraphQL(ctx, token, repoClosedIssuesQuery, map[string]any{"owner": owner, "name": name}, &closedResp); err != nil {
-		res.errs = append(res.errs, fmt.Sprintf("%s closed issues: %v", fullName, err))
-	} else if closedResp.Repository != nil {
+	// 5. Recently closed issues within ClosedLookback (paginated until cutoff).
+	var closedIssueCursor any
+	for page := range maxSyncPages {
+		var closedResp struct {
+			Repository *struct {
+				Issues struct {
+					PageInfo gqlPageInfo    `json:"pageInfo"`
+					Nodes    []gqlIssueNode `json:"nodes"`
+				} `json:"issues"`
+			} `json:"repository"`
+		}
+		if err := s.doGraphQL(ctx, token, repoClosedIssuesQuery, map[string]any{"owner": owner, "name": name, "cursor": closedIssueCursor}, &closedResp); err != nil {
+			res.errs = append(res.errs, fmt.Sprintf("%s closed issues: %v", fullName, err))
+			break
+		}
+		if closedResp.Repository == nil {
+			break
+		}
+		reachedCutoff := false
 		for _, is := range closedResp.Repository.Issues.Nodes {
 			updated := parseTimeOrNow(is.UpdatedAt, s.now())
 			if updated.Before(closedCutoff) {
-				continue
+				reachedCutoff = true
+				break
 			}
 			res.items = append(res.items, issueNodeToItem(owner, name, fullName, is, s.now()))
 		}
+		pi := closedResp.Repository.Issues.PageInfo
+		if reachedCutoff || !pi.HasNextPage {
+			res.closedIssuesComplete = true
+			break
+		}
+		if pi.EndCursor == "" || page == maxSyncPages-1 {
+			break
+		}
+		closedIssueCursor = pi.EndCursor
 	}
 
-	// 4. Discussions when enabled on the repository.
+	// 6. Discussions when enabled on the repository.
 	if hasDiscussions {
 		var discResp struct {
 			Repository *struct {
@@ -1037,6 +1186,41 @@ func (s *Syncer) fetchRepoData(
 	}
 
 	return res
+}
+
+func prNodeToItem(owner, name, fullName string, pr gqlPRNode, now time.Time) store.GitHubItem {
+	state := strings.ToLower(strings.TrimSpace(pr.State))
+	if state == "" || state == "open" {
+		if pr.IsDraft {
+			state = "draft"
+		} else {
+			state = "open"
+		}
+	}
+	var labels []string
+	for _, l := range pr.Labels.Nodes {
+		labels = append(labels, l.Name)
+	}
+	msTitle := ""
+	if pr.Milestone != nil {
+		msTitle = pr.Milestone.Title
+	}
+	return sanitizeItem(store.GitHubItem{
+		ID:              fmt.Sprintf("%s#pr:%d", fullName, pr.Number),
+		RepoFullName:    fullName,
+		Owner:           owner,
+		Project:         name,
+		Kind:            "pr",
+		Number:          pr.Number,
+		State:           state,
+		Title:           pr.Title,
+		Body:            pr.Body,
+		Labels:          labels,
+		MilestoneTitle:  msTitle,
+		URL:             pr.URL,
+		GitHubCreatedAt: parseTimeOrNow(pr.CreatedAt, now),
+		GitHubUpdatedAt: parseTimeOrNow(pr.UpdatedAt, now),
+	})
 }
 
 func issueNodeToItem(owner, name, fullName string, is gqlIssueNode, now time.Time) store.GitHubItem {

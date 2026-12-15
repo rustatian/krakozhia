@@ -170,7 +170,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `KRAKOZHIA_GITHUB_TOKEN` | empty | Default GitHub read-only token |
 | `KRAKOZHIA_GITHUB_TOKENS` | empty | Per-owner `owner=token` overrides |
 | `KRAKOZHIA_GITHUB_SYNC_INTERVAL` | `2h` | GitHub polling interval |
-| `KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS` | `90` | Days of closed issues and PRs to retain |
+| `KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS` | `90` | Days of recently closed issues and PRs to ingest |
 
 </details>
 

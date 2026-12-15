@@ -160,6 +160,23 @@ func (f *fakeSyncStore) UpsertGitHubItem(_ context.Context, item store.GitHubIte
 	return !exists || prev.ContentHash != item.ContentHash, nil
 }
 
+func (f *fakeSyncStore) CloseMissingOpenGitHubItems(_ context.Context, repoFullName, kind string, openIDs []string) (int, error) {
+	openSet := make(map[string]bool, len(openIDs))
+	for _, id := range openIDs {
+		openSet[id] = true
+	}
+	closed := 0
+	for id, it := range f.items {
+		if it.RepoFullName == repoFullName && it.Kind == kind && (it.State == "open" || it.State == "draft") && !openSet[id] {
+			it.State = "closed"
+			it.ContentHash = store.HashGitHubItem(it)
+			f.items[id] = it
+			closed++
+		}
+	}
+	return closed, nil
+}
+
 func (f *fakeSyncStore) ListProjectsForRepo(_ context.Context, repoFullName string) ([]string, error) {
 	if list, ok := f.projByRepo[repoFullName]; ok {
 		return list, nil
@@ -289,8 +306,10 @@ func TestSyncAllGraphQLAndIdempotency(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"data": map[string]any{
 						"repository": map[string]any{
-							"milestones":   map[string]any{"nodes": []map[string]any{}},
-							"pullRequests": map[string]any{"nodes": []map[string]any{}},
+							"milestones": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+								"nodes":    []map[string]any{},
+							},
 						},
 					},
 				})
@@ -300,6 +319,7 @@ func TestSyncAllGraphQLAndIdempotency(t *testing.T) {
 				"data": map[string]any{
 					"repository": map[string]any{
 						"milestones": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
 							"nodes": []map[string]any{
 								{
 									"number":       1,
@@ -313,7 +333,29 @@ func TestSyncAllGraphQLAndIdempotency(t *testing.T) {
 								},
 							},
 						},
+					},
+				},
+			})
+
+		case strings.Contains(req.Query, "pullRequests(states: [OPEN]"):
+			if owner != "rapira-rs" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"pullRequests": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+								"nodes":    []map[string]any{},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
 						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
 							"nodes": []map[string]any{
 								{
 									"number":    401,
@@ -327,6 +369,32 @@ func TestSyncAllGraphQLAndIdempotency(t *testing.T) {
 									"labels":    map[string]any{"nodes": []map[string]any{{"name": "enhancement"}}},
 									"milestone": map[string]any{"title": "v1.0"},
 								},
+							},
+						},
+					},
+				},
+			})
+
+		case strings.Contains(req.Query, "pullRequests(states: [CLOSED, MERGED]"):
+			if owner != "rapira-rs" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"pullRequests": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+								"nodes":    []map[string]any{},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{
 								{
 									"number":    402,
 									"state":     "MERGED",
@@ -592,8 +660,21 @@ func TestSyncStandaloneReposSkipsOrgRoadmap(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{
 					"repository": map[string]any{
-						"milestones":   map[string]any{"nodes": []map[string]any{}},
-						"pullRequests": map[string]any{"nodes": []map[string]any{}},
+						"milestones": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "pullRequests(states:"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
 					},
 				},
 			})
@@ -695,6 +776,7 @@ func TestSyncRepoRetriesAfterPartialFailureAndMilestoneEdits(t *testing.T) {
 				"data": map[string]any{
 					"repository": map[string]any{
 						"milestones": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
 							"nodes": []map[string]any{{
 								"number":       1,
 								"title":        "v1.0",
@@ -706,7 +788,17 @@ func TestSyncRepoRetriesAfterPartialFailureAndMilestoneEdits(t *testing.T) {
 								"closedIssues": map[string]any{"totalCount": 0},
 							}},
 						},
-						"pullRequests": map[string]any{"nodes": []map[string]any{}},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "pullRequests(states:"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
 					},
 				},
 			})
@@ -1019,8 +1111,21 @@ func TestSyncChatsGatingAndSyncRepo(t *testing.T) {
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"data": map[string]any{
 							"repository": map[string]any{
-								"milestones":   map[string]any{"nodes": []map[string]any{}},
-								"pullRequests": map[string]any{"nodes": []map[string]any{}},
+								"milestones": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+									"nodes":    []map[string]any{},
+								},
+							},
+						},
+					})
+				case strings.Contains(req.Query, "pullRequests(states:"):
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"pullRequests": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+									"nodes":    []map[string]any{},
+								},
 							},
 						},
 					})
@@ -1247,8 +1352,21 @@ func TestSyncTransientFailurePreservesMilestonesPostgres(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"data": map[string]any{
 					"repository": map[string]any{
-						"milestones":   map[string]any{"nodes": nodes},
-						"pullRequests": map[string]any{"nodes": []map[string]any{}},
+						"milestones": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    nodes,
+						},
+					},
+				},
+			})
+		case strings.Contains(req.Query, "pullRequests(states:"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
 					},
 				},
 			})
@@ -1366,5 +1484,442 @@ func TestSyncTransientFailurePreservesMilestonesPostgres(t *testing.T) {
 	ms5, err := st.ListGitHubMilestones(ctx, "rustatian/krakozhia")
 	if err != nil || len(ms5) != 1 {
 		t.Fatalf("pass 5 milestones after legacy hash reconciliation = %d, want 1", len(ms5))
+	}
+}
+
+func TestSyncPaginationAndStaleOpenReconciliationPostgres(t *testing.T) {
+	st := openGitHubSyncTestStore(t)
+	ctx := t.Context()
+
+	if _, err := st.UpsertChatSession(ctx, store.IngestChatInput{
+		SourceAgent: "codex",
+		ExternalID:  "m11-chat",
+		Project:     "krakozhia",
+		Title:       "Pagination chat",
+		RawExcerpt:  "User: Paginate PRs and reconcile stale open items.\nAssistant: Checking.",
+	}); err != nil {
+		t.Fatalf("UpsertChatSession: %v", err)
+	}
+
+	now := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
+	recentOpen := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	recentClosed := now.Add(-24 * time.Hour).Format(time.RFC3339)
+	ancientClosed := now.Add(-200 * 24 * time.Hour).Format(time.RFC3339)
+
+	var (
+		mu            sync.Mutex
+		pass          = 1
+		failOpenPage2 bool
+	)
+
+	gqlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Query     string         `json:"query"`
+			Variables map[string]any `json:"variables"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		cursor, _ := req.Variables["cursor"].(string)
+		mu.Lock()
+		curPass := pass
+		failPage2 := failOpenPage2
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(req.Query, "hasDiscussionsEnabled"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"name":                  "krakozhia",
+						"nameWithOwner":         "rustatian/krakozhia",
+						"description":           "Knowledge base",
+						"isPrivate":             false,
+						"isArchived":            false,
+						"hasDiscussionsEnabled": false,
+						"pushedAt":              recentOpen,
+						"issues":                map[string]any{"totalCount": 2},
+						"pullRequests":          map[string]any{"totalCount": 2},
+					},
+				},
+			})
+
+		case strings.Contains(req.Query, "milestones("):
+			if cursor == "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"milestones": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "ms-p2"},
+								"nodes": []map[string]any{{
+									"number":       1,
+									"title":        "v1.0",
+									"description":  "First page milestone",
+									"state":        "OPEN",
+									"updatedAt":    recentOpen,
+									"openIssues":   map[string]any{"totalCount": 1},
+									"closedIssues": map[string]any{"totalCount": 0},
+								}},
+							},
+							"pullRequests": map[string]any{"nodes": []map[string]any{}},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"milestones": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{{
+								"number":       2,
+								"title":        "v2.0",
+								"description":  "Second page milestone",
+								"state":        "OPEN",
+								"updatedAt":    recentOpen,
+								"openIssues":   map[string]any{"totalCount": 1},
+								"closedIssues": map[string]any{"totalCount": 0},
+							}},
+						},
+					},
+				},
+			})
+
+		case strings.Contains(req.Query, "pullRequests(states: [OPEN]"):
+			if curPass >= 2 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"pullRequests": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+								"nodes":    []map[string]any{},
+							},
+						},
+					},
+				})
+				return
+			}
+			if cursor == "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"pullRequests": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "pr-open-p2"},
+								"nodes": []map[string]any{{
+									"number":    101,
+									"state":     "OPEN",
+									"title":     "Open PR page 1",
+									"body":      "Body 101.",
+									"isDraft":   false,
+									"url":       "https://github.com/rustatian/krakozhia/pull/101",
+									"createdAt": recentOpen,
+									"updatedAt": recentOpen,
+									"labels":    map[string]any{"nodes": []map[string]any{}},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{{
+								"number":    102,
+								"state":     "OPEN",
+								"title":     "Draft PR page 2",
+								"body":      "Body 102.",
+								"isDraft":   true,
+								"url":       "https://github.com/rustatian/krakozhia/pull/102",
+								"createdAt": recentOpen,
+								"updatedAt": recentOpen,
+								"labels":    map[string]any{"nodes": []map[string]any{}},
+							}},
+						},
+					},
+				},
+			})
+
+		case strings.Contains(req.Query, "pullRequests(states: [CLOSED, MERGED]"):
+			if curPass == 1 {
+				if cursor == "" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"pullRequests": map[string]any{
+									"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "pr-closed-p2"},
+									"nodes": []map[string]any{{
+										"number":    201,
+										"state":     "MERGED",
+										"title":     "Recent merged PR page 1",
+										"body":      "Body 201.",
+										"isDraft":   false,
+										"url":       "https://github.com/rustatian/krakozhia/pull/201",
+										"createdAt": recentClosed,
+										"updatedAt": recentClosed,
+										"labels":    map[string]any{"nodes": []map[string]any{}},
+									}},
+								},
+							},
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"pullRequests": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "pr-closed-p3-should-not-fetch"},
+								"nodes": []map[string]any{
+									{
+										"number":    202,
+										"state":     "CLOSED",
+										"title":     "Recent closed PR page 2",
+										"body":      "Body 202.",
+										"isDraft":   false,
+										"url":       "https://github.com/rustatian/krakozhia/pull/202",
+										"createdAt": recentClosed,
+										"updatedAt": recentClosed,
+										"labels":    map[string]any{"nodes": []map[string]any{}},
+									},
+									{
+										"number":    203,
+										"state":     "CLOSED",
+										"title":     "Ancient closed PR",
+										"body":      "Body 203.",
+										"isDraft":   false,
+										"url":       "https://github.com/rustatian/krakozhia/pull/203",
+										"createdAt": ancientClosed,
+										"updatedAt": ancientClosed,
+										"labels":    map[string]any{"nodes": []map[string]any{}},
+									},
+								},
+							},
+						},
+					},
+				})
+				return
+			}
+			// Pass 2+: PR #101 was merged recently; PR #102 disappeared beyond closed window.
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"pullRequests": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes": []map[string]any{{
+								"number":    101,
+								"state":     "MERGED",
+								"title":     "Open PR page 1",
+								"body":      "Body 101.",
+								"isDraft":   false,
+								"url":       "https://github.com/rustatian/krakozhia/pull/101",
+								"createdAt": recentOpen,
+								"updatedAt": recentOpen,
+								"labels":    map[string]any{"nodes": []map[string]any{}},
+							}},
+						},
+					},
+				},
+			})
+
+		case strings.Contains(req.Query, "issues(states: [OPEN]"):
+			if curPass == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+								"nodes": []map[string]any{
+									{
+										"number":           10,
+										"state":            "OPEN",
+										"title":            "Still open issue",
+										"body":             "Body 10.",
+										"url":              "https://github.com/rustatian/krakozhia/issues/10",
+										"createdAt":        recentOpen,
+										"updatedAt":        recentOpen,
+										"labels":           map[string]any{"nodes": []map[string]any{}},
+										"subIssuesSummary": map[string]any{"total": 0, "completed": 0},
+									},
+									{
+										"number":           11,
+										"state":            "OPEN",
+										"title":            "Soon closed beyond window",
+										"body":             "Body 11.",
+										"url":              "https://github.com/rustatian/krakozhia/issues/11",
+										"createdAt":        recentOpen,
+										"updatedAt":        recentOpen,
+										"labels":           map[string]any{"nodes": []map[string]any{}},
+										"subIssuesSummary": map[string]any{"total": 0, "completed": 0},
+									},
+								},
+							},
+						},
+					},
+				})
+				return
+			}
+			if curPass == 2 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+								"nodes": []map[string]any{
+									{
+										"number":           10,
+										"state":            "OPEN",
+										"title":            "Still open issue",
+										"body":             "Body 10.",
+										"url":              "https://github.com/rustatian/krakozhia/issues/10",
+										"createdAt":        recentOpen,
+										"updatedAt":        recentOpen,
+										"labels":           map[string]any{"nodes": []map[string]any{}},
+										"subIssuesSummary": map[string]any{"total": 0, "completed": 0},
+									},
+									{
+										"number":           12,
+										"state":            "OPEN",
+										"title":            "Second page open issue",
+										"body":             "Body 12.",
+										"url":              "https://github.com/rustatian/krakozhia/issues/12",
+										"createdAt":        recentOpen,
+										"updatedAt":        recentOpen,
+										"labels":           map[string]any{"nodes": []map[string]any{}},
+										"subIssuesSummary": map[string]any{"total": 0, "completed": 0},
+									},
+								},
+							},
+						},
+					},
+				})
+				return
+			}
+			// Pass 3: interrupted second page must NOT falsely close issue #12.
+			if cursor == "" {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "issues-p2"},
+								"nodes": []map[string]any{{
+									"number":           10,
+									"state":            "OPEN",
+									"title":            "Still open issue",
+									"body":             "Body 10.",
+									"url":              "https://github.com/rustatian/krakozhia/issues/10",
+									"createdAt":        recentOpen,
+									"updatedAt":        recentOpen,
+									"labels":           map[string]any{"nodes": []map[string]any{}},
+									"subIssuesSummary": map[string]any{"total": 0, "completed": 0},
+								}},
+							},
+						},
+					},
+				})
+				return
+			}
+			if failPage2 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte("interrupted page 2"))
+				return
+			}
+
+		case strings.Contains(req.Query, "issues(states: [CLOSED]"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"data": map[string]any{
+					"repository": map[string]any{
+						"issues": map[string]any{
+							"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+							"nodes":    []map[string]any{},
+						},
+					},
+				},
+			})
+		}
+	}))
+	defer gqlSrv.Close()
+
+	syncer := githubsync.New(githubsync.Config{
+		Store:        st,
+		Repos:        []string{"rustatian/krakozhia"},
+		DefaultToken: "tok",
+		GraphQLURL:   gqlSrv.URL,
+		Now:          func() time.Time { return now },
+		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+	})
+
+	// Pass 1: paginated milestones (2), paginated open PRs (101, 102), paginated recent closed PRs (201, 202), open issues (10, 11).
+	sum1, err := syncer.SyncAll(ctx)
+	if err != nil || len(sum1.Errors) != 0 {
+		t.Fatalf("SyncAll pass 1 = (%+v, %v)", sum1, err)
+	}
+	ms, err := st.ListGitHubMilestones(ctx, "rustatian/krakozhia")
+	if err != nil || len(ms) != 2 {
+		t.Fatalf("pass 1 milestones = %d, want 2 (paginated)", len(ms))
+	}
+	for _, tc := range []struct {
+		id    string
+		state string
+	}{
+		{"rustatian/krakozhia#pr:101", "open"},
+		{"rustatian/krakozhia#pr:102", "draft"},
+		{"rustatian/krakozhia#pr:201", "merged"},
+		{"rustatian/krakozhia#pr:202", "closed"},
+		{"rustatian/krakozhia#issue:10", "open"},
+		{"rustatian/krakozhia#issue:11", "open"},
+	} {
+		it, err := st.GetGitHubItem(ctx, tc.id)
+		if err != nil || it.State != tc.state {
+			t.Fatalf("pass 1 item %s = (%q, %v), want %q", tc.id, it.State, err, tc.state)
+		}
+	}
+	if _, err := st.GetGitHubItem(ctx, "rustatian/krakozhia#pr:203"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("ancient closed PR #203 should not be ingested, err=%v", err)
+	}
+
+	// Pass 2: issue #11 and PR #102 vanished from open lists (closed beyond lookback); PR #101 merged; historical PR #202 retained.
+	mu.Lock()
+	pass = 2
+	mu.Unlock()
+	sum2, err := syncer.SyncAll(ctx)
+	if err != nil || len(sum2.Errors) != 0 {
+		t.Fatalf("SyncAll pass 2 = (%+v, %v)", sum2, err)
+	}
+	for _, tc := range []struct {
+		id    string
+		state string
+	}{
+		{"rustatian/krakozhia#issue:10", "open"},
+		{"rustatian/krakozhia#issue:11", "closed"},
+		{"rustatian/krakozhia#issue:12", "open"},
+		{"rustatian/krakozhia#pr:101", "merged"},
+		{"rustatian/krakozhia#pr:102", "closed"},
+		{"rustatian/krakozhia#pr:202", "closed"},
+	} {
+		it, err := st.GetGitHubItem(ctx, tc.id)
+		if err != nil || it.State != tc.state {
+			t.Fatalf("pass 2 item %s = (%q, %v), want %q", tc.id, it.State, err, tc.state)
+		}
+	}
+
+	// Pass 3: interrupted open-issues final page must NOT close issue #12.
+	mu.Lock()
+	pass = 3
+	failOpenPage2 = true
+	mu.Unlock()
+	sum3, err := syncer.SyncAll(ctx)
+	if err != nil || len(sum3.Errors) == 0 {
+		t.Fatalf("SyncAll pass 3 = (%+v, %v), want interrupted page error", sum3, err)
+	}
+	it12, err := st.GetGitHubItem(ctx, "rustatian/krakozhia#issue:12")
+	if err != nil || it12.State != "open" {
+		t.Fatalf("pass 3 interrupted fetch altered issue #12 = (%q, %v), want open", it12.State, err)
 	}
 }
