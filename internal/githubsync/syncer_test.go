@@ -1237,7 +1237,7 @@ func openGitHubSyncTestStore(t *testing.T) *store.Store {
 	if dsn == "" {
 		t.Skip("KRAKOZHIA_TEST_DSN is not set")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	var raw [6]byte

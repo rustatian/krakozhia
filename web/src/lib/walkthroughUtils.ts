@@ -579,6 +579,16 @@ export function shouldReplaceDiffModels(
   );
 }
 
+/** Resolves the comment anchor side and line range for a walkthrough item. */
+export function walkthroughItemAnchor(
+  item: Pick<WalkthroughItem, "changeKind" | "originalRange" | "finalRange">,
+): { side: "after" | "before"; range: LineRangeAnchor } {
+  if (item.changeKind === "deleted" && !item.originalRange.anchorOnly) {
+    return { side: "before", range: item.originalRange };
+  }
+  return { side: "after", range: item.finalRange };
+}
+
 /** Builds a collision-free draft key scoped to review/tutorial, revision, file, side, and anchor. */
 export function walkthroughDraftKey(
   scopeKey: string,
@@ -586,8 +596,6 @@ export function walkthroughDraftKey(
   filePath: string,
   item: Pick<WalkthroughItem, "id" | "changeKind" | "originalRange" | "finalRange">,
 ): string {
-  const useBefore = item.changeKind === "deleted" && !item.originalRange.anchorOnly;
-  const side = useBefore ? "before" : "after";
-  const range = useBefore ? item.originalRange : item.finalRange;
+  const { side, range } = walkthroughItemAnchor(item);
   return `${scopeKey}:${revision}:${filePath}:${side}:${range.start}-${range.end}:${item.id}`;
 }

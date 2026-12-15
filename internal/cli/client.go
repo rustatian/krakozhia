@@ -120,15 +120,13 @@ func formatAPIError(statusCode int, raw []byte) error {
 		Error    string `json:"error"`
 		Findings []any  `json:"findings"`
 	}
-	msg := fmt.Sprintf("http %d: %s", statusCode, strings.TrimSpace(string(raw)))
-	if json.Unmarshal(raw, &apiErr) == nil && apiErr.Error != "" {
-		if len(apiErr.Findings) > 0 {
-			msg = fmt.Sprintf("http %d: %s (%v)", statusCode, apiErr.Error, apiErr.Findings)
-		} else {
-			msg = fmt.Sprintf("http %d: %s", statusCode, apiErr.Error)
-		}
+	if json.Unmarshal(raw, &apiErr) != nil || apiErr.Error == "" {
+		return &apiHTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s", statusCode, strings.TrimSpace(string(raw)))}
 	}
-	return &apiHTTPError{StatusCode: statusCode, Message: msg}
+	if len(apiErr.Findings) > 0 {
+		return &apiHTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s (%v)", statusCode, apiErr.Error, apiErr.Findings)}
+	}
+	return &apiHTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s", statusCode, apiErr.Error)}
 }
 
 // Search queries /api/v1/search.
@@ -691,7 +689,8 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 		if status := strings.TrimSpace(resp.Header.Get("X-Review-Status")); status != "" && status != store.ReviewStatusApproved {
 			ignoreApproved = false
 			ignoreApprovedRev = 0
-		} else if ignoreApproved && ignoreApprovedRev == 0 {
+		}
+		if ignoreApproved && ignoreApprovedRev == 0 {
 			if rev, parseErr := strconv.Atoi(strings.TrimSpace(resp.Header.Get("X-Review-Revision"))); parseErr == nil && rev > 0 {
 				ignoreApprovedRev = rev
 			}

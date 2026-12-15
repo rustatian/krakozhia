@@ -545,18 +545,8 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 		return
 	}
 
-	for i := range pending {
-		t := &pending[i]
-		if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
-			Event:         "tutorial.requested",
-			TutorialID:    t.ID,
-			ReviewID:      t.ReviewID,
-			Project:       t.Project,
-			Status:        t.Status,
-			StatusMessage: t.StatusMessage,
-		}); err != nil {
-			return
-		}
+	if err := writePendingTutorialsSSE(w, rc, pending); err != nil {
+		return
 	}
 
 	replayMaxID := afterComment
@@ -618,21 +608,28 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 			if err != nil {
 				continue
 			}
-			for i := range stalePending {
-				t := &stalePending[i]
-				if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
-					Event:         "tutorial.requested",
-					TutorialID:    t.ID,
-					ReviewID:      t.ReviewID,
-					Project:       t.Project,
-					Status:        t.Status,
-					StatusMessage: t.StatusMessage,
-				}); err != nil {
-					return
-				}
+			if err := writePendingTutorialsSSE(w, rc, stalePending); err != nil {
+				return
 			}
 		}
 	}
+}
+
+func writePendingTutorialsSSE(w http.ResponseWriter, rc *http.ResponseController, pending []store.Tutorial) error {
+	for i := range pending {
+		t := &pending[i]
+		if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
+			Event:         "tutorial.requested",
+			TutorialID:    t.ID,
+			ReviewID:      t.ReviewID,
+			Project:       t.Project,
+			Status:        t.Status,
+			StatusMessage: t.StatusMessage,
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.Request) {

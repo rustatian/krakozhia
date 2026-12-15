@@ -706,7 +706,7 @@ func (w *Worker) loadBriefSnapshot(ctx context.Context, project string) (briefSn
 	}
 	var projectRoadmap *store.Document
 	if doc, err := w.store.GetDocument(ctx, project+"/roadmap", 0); err == nil {
-		projectRoadmap = &doc
+		projectRoadmap = new(doc)
 	} else if !errors.Is(err, store.ErrNotFound) {
 		return briefSnapshot{}, err
 	}

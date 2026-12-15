@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -470,22 +471,14 @@ func TestTutorialLifecycleAndComments(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListPendingTutorials 5m: %v", err)
 	}
-	for _, p := range pending5m {
-		if p.ID == staleTut.ID {
-			t.Fatalf("90s-old lease should not appear under 5m stale threshold")
-		}
+	if slices.ContainsFunc(pending5m, func(p store.Tutorial) bool { return p.ID == staleTut.ID }) {
+		t.Fatalf("90s-old lease should not appear under 5m stale threshold")
 	}
 	pending60s, err := s.ListPendingTutorials(ctx, time.Minute)
 	if err != nil {
 		t.Fatalf("ListPendingTutorials 60s: %v", err)
 	}
-	foundStale := false
-	for _, p := range pending60s {
-		if p.ID == staleTut.ID {
-			foundStale = true
-		}
-	}
-	if !foundStale {
+	if !slices.ContainsFunc(pending60s, func(p store.Tutorial) bool { return p.ID == staleTut.ID }) {
 		t.Fatalf("expected 90s-old lease under 60s stale threshold, got %+v", pending60s)
 	}
 

@@ -95,90 +95,58 @@ func (s *Store) UpsertChatSession(ctx context.Context, in IngestChatInput) (bool
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, err
 	}
-	if err == nil && prevHash == hash {
-		if prevDistilled == hash && prevLearnings == hash {
+	var (
+		needDistill   bool
+		needLearnings bool
+		unchanged     = err == nil && prevHash == hash
+	)
+	if unchanged {
+		if (prevDistilled == hash && prevLearnings == hash) || (!in.RetryFailed && prevExcerpt != "") {
 			if err := upsertProjectRepoTx(ctx, tx, project, in.RepoFullName); err != nil {
 				return false, err
 			}
-			if err := tx.Commit(ctx); err != nil {
-				return false, err
-			}
-			return false, nil
+			return false, tx.Commit(ctx)
 		}
-		if !in.RetryFailed && prevExcerpt != "" {
-			if err := upsertProjectRepoTx(ctx, tx, project, in.RepoFullName); err != nil {
-				return false, err
-			}
-			if err := tx.Commit(ctx); err != nil {
-				return false, err
-			}
-			return false, nil
+		var errActive error
+		needDistill, errActive = needsChatStageRetryTx(ctx, tx, prevDistilled != hash, "distill_chat", id)
+		if errActive != nil {
+			return false, errActive
 		}
-		needDistill := prevDistilled != hash
-		if needDistill {
-			active, aErr := hasActiveEnrichmentJobTx(ctx, tx, "distill_chat", "chat", id)
-			if aErr != nil {
-				return false, aErr
-			}
-			needDistill = !active
-		}
-		needLearnings := prevLearnings != hash
-		if needLearnings {
-			active, aErr := hasActiveEnrichmentJobTx(ctx, tx, "extract_learnings", "chat", id)
-			if aErr != nil {
-				return false, aErr
-			}
-			needLearnings = !active
-		}
-		if err := upsertProjectRepoTx(ctx, tx, project, in.RepoFullName); err != nil {
-			return false, err
+		needLearnings, errActive = needsChatStageRetryTx(ctx, tx, prevLearnings != hash, "extract_learnings", id)
+		if errActive != nil {
+			return false, errActive
 		}
 		if !needDistill && !needLearnings {
-			if err := tx.Commit(ctx); err != nil {
+			if err := upsertProjectRepoTx(ctx, tx, project, in.RepoFullName); err != nil {
 				return false, err
 			}
-			return false, nil
+			return false, tx.Commit(ctx)
 		}
 		if prevExcerpt == "" {
 			if _, err := tx.Exec(ctx, `UPDATE chat_sessions SET raw_excerpt = $2 WHERE id = $1`, id, in.RawExcerpt); err != nil {
 				return false, err
 			}
 		}
-		if needDistill {
-			if err := enqueueJobTx(ctx, tx, "distill_chat", "chat", id, project); err != nil {
-				return false, err
-			}
-		}
-		if needLearnings {
-			runAfter := updatedAt.Add(ExtractLearningsCooldown)
-			if err := enqueueJobAtTx(ctx, tx, "extract_learnings", "chat", id, project, runAfter, ExtractLearningsCooldown); err != nil {
-				return false, err
-			}
-		}
-		if err := tx.Commit(ctx); err != nil {
+	} else {
+		needDistill = errors.Is(err, pgx.ErrNoRows) || prevHash != hash || prevDistilled != hash
+		needLearnings = errors.Is(err, pgx.ErrNoRows) || prevHash != hash || prevLearnings != hash
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO chat_sessions (
+				id, source_agent, external_id, project, workspace_path, title,
+				transcript_hash, raw_excerpt, started_at, updated_at
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			ON CONFLICT (id) DO UPDATE SET
+				project = EXCLUDED.project,
+				workspace_path = EXCLUDED.workspace_path,
+				title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE chat_sessions.title END,
+				transcript_hash = EXCLUDED.transcript_hash,
+				raw_excerpt = EXCLUDED.raw_excerpt,
+				updated_at = EXCLUDED.updated_at`,
+			id, agent, extID, project, in.WorkspacePath, in.Title, hash, in.RawExcerpt, startedAt, updatedAt); err != nil {
 			return false, err
 		}
-		return true, nil
 	}
 
-	needDistill := errors.Is(err, pgx.ErrNoRows) || prevHash != hash || prevDistilled != hash
-	needLearnings := errors.Is(err, pgx.ErrNoRows) || prevHash != hash || prevLearnings != hash
-
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO chat_sessions (
-			id, source_agent, external_id, project, workspace_path, title,
-			transcript_hash, raw_excerpt, started_at, updated_at
-		) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		ON CONFLICT (id) DO UPDATE SET
-			project = EXCLUDED.project,
-			workspace_path = EXCLUDED.workspace_path,
-			title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE chat_sessions.title END,
-			transcript_hash = EXCLUDED.transcript_hash,
-			raw_excerpt = EXCLUDED.raw_excerpt,
-			updated_at = EXCLUDED.updated_at`,
-		id, agent, extID, project, in.WorkspacePath, in.Title, hash, in.RawExcerpt, startedAt, updatedAt); err != nil {
-		return false, err
-	}
 	if err := upsertProjectRepoTx(ctx, tx, project, in.RepoFullName); err != nil {
 		return false, err
 	}
@@ -255,18 +223,21 @@ func (s *Store) MarkChatLearningsExtracted(ctx context.Context, id, learningsHas
 	return err
 }
 
-func hasActiveEnrichmentJobTx(ctx context.Context, tx pgx.Tx, jobType, targetKind, targetID string) (bool, error) {
+func needsChatStageRetryTx(ctx context.Context, tx pgx.Tx, stageIncomplete bool, jobType, targetID string) (bool, error) {
+	if !stageIncomplete {
+		return false, nil
+	}
 	var exists bool
 	err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1
 			FROM enrichment_jobs
 			WHERE job_type = $1
-			  AND target_kind = $2
-			  AND target_id = $3
+			  AND target_kind = 'chat'
+			  AND target_id = $2
 			  AND status IN ('pending', 'running')
-		)`, jobType, targetKind, targetID).Scan(&exists)
-	return exists, err
+		)`, jobType, targetID).Scan(&exists)
+	return !exists, err
 }
 
 // ListChatProjects returns the set of non-empty canonical project names with at least one chat session.

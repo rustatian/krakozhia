@@ -428,14 +428,10 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 	currentRevision := watchState.CurrentRevision
 
 	var suppressedRev int
-	if ignoreApproved && reviewStatus == store.ReviewStatusApproved {
-		if ignoreApprovedRev > 0 && currentRevision > ignoreApprovedRev {
-			ignoreApproved = false
-		} else {
-			suppressedRev = cmp.Or(ignoreApprovedRev, currentRevision)
-		}
-	} else {
+	if !ignoreApproved || reviewStatus != store.ReviewStatusApproved || (ignoreApprovedRev > 0 && currentRevision > ignoreApprovedRev) {
 		ignoreApproved = false
+	} else {
+		suppressedRev = cmp.Or(ignoreApprovedRev, currentRevision)
 	}
 
 	w.Header().Set("X-Review-Status", reviewStatus)

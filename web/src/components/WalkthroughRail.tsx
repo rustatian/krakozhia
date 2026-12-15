@@ -19,6 +19,7 @@ import {
   getActiveRangeForMode,
   getCardThreadsStatusAction,
   walkthroughDraftKey,
+  walkthroughItemAnchor,
   type CardThreadsStatusAction,
   type CodeCanvasMode,
   type WalkthroughItem,
@@ -221,9 +222,7 @@ export function WalkthroughRail({
     if (!raw || inlineBusyId) {
       return;
     }
-    const useBefore = item.changeKind === "deleted" && !item.originalRange.anchorOnly;
-    const side: "after" | "before" = useBefore ? "before" : "after";
-    const range = side === "before" ? item.originalRange : item.finalRange;
+    const { side, range } = walkthroughItemAnchor(item);
     setInlineBusyId(draftKey);
     setInlineError(null);
     try {

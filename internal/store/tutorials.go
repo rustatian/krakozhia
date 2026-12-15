@@ -639,18 +639,7 @@ func (s *Store) ReplaceTutorialSteps(ctx context.Context, tutorialID, claimToken
 				f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent, f.UnifiedDiff); err != nil {
 				return nil, err
 			}
-			lineCount := CountLines(f.AfterContent)
-			if f.ChangeType == FileChangeDeleted {
-				lineCount = CountLines(f.BeforeContent)
-			}
-			fileManifests = append(fileManifests, TutorialFileManifest{
-				Path:         f.Path,
-				ChangeType:   f.ChangeType,
-				Language:     f.Language,
-				LineCount:    lineCount,
-				AddedLines:   f.AddedLines,
-				DeletedLines: f.DeletedLines,
-			})
+			fileManifests = append(fileManifests, makeTutorialFileManifest(f.Path, f.ChangeType, f.Language, f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent))
 		}
 
 		manifests = append(manifests, TutorialStepManifest{
@@ -712,21 +701,25 @@ func tutorialStepsMatchExisting(existingSteps []TutorialStep, existingFiles []Tu
 	return true
 }
 
+func makeTutorialFileManifest(path, changeType, language string, added, deleted int, beforeContent, afterContent string) TutorialFileManifest {
+	lineCount := CountLines(afterContent)
+	if changeType == FileChangeDeleted {
+		lineCount = CountLines(beforeContent)
+	}
+	return TutorialFileManifest{
+		Path:         path,
+		ChangeType:   changeType,
+		Language:     language,
+		LineCount:    lineCount,
+		AddedLines:   added,
+		DeletedLines: deleted,
+	}
+}
+
 func buildTutorialStepManifestsFromStored(steps []TutorialStep, files []TutorialFile) []TutorialStepManifest {
 	filesByStep := make(map[int][]TutorialFileManifest, len(steps))
 	for _, f := range files {
-		lineCount := CountLines(f.AfterContent)
-		if f.ChangeType == FileChangeDeleted {
-			lineCount = CountLines(f.BeforeContent)
-		}
-		filesByStep[f.StepIndex] = append(filesByStep[f.StepIndex], TutorialFileManifest{
-			Path:         f.Path,
-			ChangeType:   f.ChangeType,
-			Language:     f.Language,
-			LineCount:    lineCount,
-			AddedLines:   f.AddedLines,
-			DeletedLines: f.DeletedLines,
-		})
+		filesByStep[f.StepIndex] = append(filesByStep[f.StepIndex], makeTutorialFileManifest(f.Path, f.ChangeType, f.Language, f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent))
 	}
 	manifests := make([]TutorialStepManifest, 0, len(steps))
 	for _, st := range steps {
