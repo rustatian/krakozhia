@@ -364,7 +364,7 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 	if err != nil || job == nil {
 		t.Fatalf("ClaimNextJob = %+v, %v", job, err)
 	}
-	if err := s.CompleteJob(ctx, job.ID); err != nil {
+	if err := s.CompleteJob(ctx, job.ID, job.LeaseOwner, job.Attempts); err != nil {
 		t.Fatalf("CompleteJob: %v", err)
 	}
 	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/vector-design", 0, "Summary text.", []string{"postgres", "pgvector"}); err != nil || !ok {
@@ -781,7 +781,7 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 		if j == nil {
 			break
 		}
-		if err := s.CompleteJob(ctx, j.ID); err != nil {
+		if err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
 			t.Fatalf("drain CompleteJob: %v", err)
 		}
 	}
@@ -789,28 +789,42 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 		t.Fatalf("EnqueueJob #1: %v", err)
 	}
 	j1, err := s.ClaimNextJob(ctx)
-	if err != nil || j1 == nil || j1.JobType != "refresh_brief" {
+	if err != nil || j1 == nil || j1.JobType != "refresh_brief" || j1.LeaseOwner == "" || j1.LeaseExpiresAt == nil {
 		t.Fatalf("ClaimNextJob #1 = %+v, err=%v", j1, err)
 	}
 	// Enqueue follow-up while j1 is running; 004_job_queue.sql allows one pending row alongside running.
 	if err := s.EnqueueJob(ctx, "refresh_brief", "project", "krakozhia"); err != nil {
 		t.Fatalf("EnqueueJob while running: %v", err)
 	}
-	// Startup reclaim must resolve running+pending cleanly without unique constraint violation.
+	// Concurrent startup reclaim must NOT steal an unexpired running job.
 	if err := s.ReclaimRunningJobs(ctx); err != nil {
-		t.Fatalf("ReclaimRunningJobs: %v", err)
+		t.Fatalf("ReclaimRunningJobs while live: %v", err)
 	}
 	j2, err := s.ClaimNextJob(ctx)
 	if err != nil || j2 == nil || j2.ID == j1.ID {
-		t.Fatalf("expected follow-up pending job after reclaim, got %+v (j1=%+v) err=%v", j2, j1, err)
+		t.Fatalf("expected follow-up pending job while j1 is live, got %+v (j1=%+v) err=%v", j2, j1, err)
 	}
-	// Reclaim a lone orphaned running job back to pending.
+	// Expiring j1 and j2 lets startup reclaim mark stale j1 done and return lone expired j2 to pending.
+	if err := s.Exec(ctx, `UPDATE enrichment_jobs SET lease_expires_at = NOW() - INTERVAL '1 minute' WHERE id IN ($1, $2)`, j1.ID, j2.ID); err != nil {
+		t.Fatalf("expire leases: %v", err)
+	}
 	if err := s.ReclaimRunningJobs(ctx); err != nil {
-		t.Fatalf("ReclaimRunningJobs lone running: %v", err)
+		t.Fatalf("ReclaimRunningJobs expired: %v", err)
 	}
 	j3, err := s.ClaimNextJob(ctx)
-	if err != nil || j3 == nil || j3.ID != j2.ID {
-		t.Fatalf("expected reclaimed job %d, got %+v err=%v", j2.ID, j3, err)
+	if err != nil || j3 == nil || j3.ID != j2.ID || j3.Attempts != 2 || j3.LeaseOwner == j2.LeaseOwner {
+		t.Fatalf("expected reclaimed job %d at attempt 2 with new owner, got %+v err=%v", j2.ID, j3, err)
+	}
+	// Late CompleteJob or FailJob from attempt 1 must not overwrite attempt 2.
+	if err := s.CompleteJob(ctx, j2.ID, j2.LeaseOwner, j2.Attempts); err != nil {
+		t.Fatalf("stale CompleteJob: %v", err)
+	}
+	if err := s.FailJob(ctx, j2.ID, j2.LeaseOwner, j2.Attempts, "stale error", time.Second); err != nil {
+		t.Fatalf("stale FailJob: %v", err)
+	}
+	runningAfterStale, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "running", Limit: 10})
+	if err != nil || len(runningAfterStale) != 1 || runningAfterStale[0].ID != j3.ID || runningAfterStale[0].Attempts != 2 {
+		t.Fatalf("stale completion/failure altered running claim: %+v, err=%v", runningAfterStale, err)
 	}
 
 	// Verify ListEnrichmentJobs orders running -> pending -> failed -> done and supports status and project filters.
@@ -1655,7 +1669,7 @@ func TestClaimNextJobPriorityOrder(t *testing.T) {
 			t.Fatalf("ClaimNextJob() = %+v, err=%v", j, err)
 		}
 		gotOrder = append(gotOrder, j.JobType)
-		if err := s.CompleteJob(ctx, j.ID); err != nil {
+		if err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
 			t.Fatalf("CompleteJob(%d): %v", j.ID, err)
 		}
 	}

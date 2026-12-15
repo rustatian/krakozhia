@@ -88,7 +88,7 @@ func TestGitHubRoadmapStoreLifecycle(t *testing.T) {
 		if j == nil {
 			break
 		}
-		if err := s.CompleteJob(ctx, j.ID); err != nil {
+		if err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
 			t.Fatalf("drain chat CompleteJob: %v", err)
 		}
 	}
@@ -102,7 +102,7 @@ func TestGitHubRoadmapStoreLifecycle(t *testing.T) {
 	if err != nil || aliasJob == nil || aliasJob.JobType != "distill_project_roadmap" || aliasJob.TargetID != "core" {
 		t.Fatalf("expected distill_project_roadmap for core, got %+v, err=%v", aliasJob, err)
 	}
-	if err := s.CompleteJob(ctx, aliasJob.ID); err != nil {
+	if err := s.CompleteJob(ctx, aliasJob.ID, aliasJob.LeaseOwner, aliasJob.Attempts); err != nil {
 		t.Fatalf("CompleteJob aliasJob: %v", err)
 	}
 
@@ -180,7 +180,7 @@ func TestGitHubRoadmapStoreLifecycle(t *testing.T) {
 	if err := s.UpdateGitHubItemEmbedding(ctx, item.ID, unitVec(1024, 3, 1.0)); err != nil {
 		t.Fatalf("UpdateGitHubItemEmbedding: %v", err)
 	}
-	if err := s.CompleteJob(ctx, job.ID); err != nil {
+	if err := s.CompleteJob(ctx, job.ID, job.LeaseOwner, job.Attempts); err != nil {
 		t.Fatalf("CompleteJob: %v", err)
 	}
 

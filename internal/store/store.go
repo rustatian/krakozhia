@@ -198,19 +198,24 @@ type RecordLink struct {
 	CreatedAt  time.Time `json:"created_at"`
 }
 
+// DefaultJobLease is the lease duration granted on each enrichment job claim.
+const DefaultJobLease = 2 * time.Minute
+
 // EnrichmentJob represents one queued GPU enrichment task.
 type EnrichmentJob struct {
-	ID         int64     `json:"id"`
-	JobType    string    `json:"job_type"`
-	TargetKind string    `json:"target_kind"`
-	TargetID   string    `json:"target_id"`
-	Project    string    `json:"project"`
-	Status     string    `json:"status"`
-	Attempts   int       `json:"attempts"`
-	LastError  string    `json:"last_error"`
-	CreatedAt  time.Time `json:"created_at"`
-	RunAfter   time.Time `json:"run_after"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID             int64      `json:"id"`
+	JobType        string     `json:"job_type"`
+	TargetKind     string     `json:"target_kind"`
+	TargetID       string     `json:"target_id"`
+	Project        string     `json:"project"`
+	Status         string     `json:"status"`
+	Attempts       int        `json:"attempts"`
+	LastError      string     `json:"last_error"`
+	LeaseOwner     string     `json:"lease_owner,omitempty"`
+	LeaseExpiresAt *time.Time `json:"lease_expires_at,omitzero"`
+	CreatedAt      time.Time  `json:"created_at"`
+	RunAfter       time.Time  `json:"run_after"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 // EnrichmentJobFilter narrows enrichment job list queries.
@@ -1100,7 +1105,7 @@ func (s *Store) UpsertProjectBrief(ctx context.Context, project, briefMD, source
 	return tx.Commit(ctx)
 }
 
-// ReclaimRunningJobs resets orphaned running jobs left behind by a prior server shutdown or crash.
+// ReclaimRunningJobs resets expired running jobs left behind by a prior server crash without disturbing live claims.
 func (s *Store) ReclaimRunningJobs(ctx context.Context) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -1108,11 +1113,12 @@ func (s *Store) ReclaimRunningJobs(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// Mark obsolete running rows done when a newer pending or running job exists for the same target.
+	// Mark expired running rows done when a newer pending or running job exists for the same target.
 	if _, err := tx.Exec(ctx, `
 		UPDATE enrichment_jobs r
-		SET status = 'done', updated_at = NOW()
+		SET status = 'done', lease_owner = '', lease_expires_at = NULL, updated_at = NOW()
 		WHERE r.status = 'running'
+		  AND (r.lease_expires_at IS NULL OR r.lease_expires_at <= NOW())
 		  AND EXISTS (
 			SELECT 1 FROM enrichment_jobs p
 			WHERE p.id <> r.id
@@ -1125,23 +1131,31 @@ func (s *Store) ReclaimRunningJobs(ctx context.Context) error {
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE enrichment_jobs
-		SET status = 'pending', run_after = NOW(), updated_at = NOW()
-		WHERE status = 'running'`); err != nil {
+		SET status = 'pending', lease_owner = '', lease_expires_at = NULL, run_after = NOW(), updated_at = NOW()
+		WHERE status = 'running'
+		  AND (lease_expires_at IS NULL OR lease_expires_at <= NOW())`); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
-// ClaimNextJob claims one ready pending enrichment job (or stale running job >15m) using SKIP LOCKED,
+// ClaimNextJob claims one ready pending enrichment job (or expired running job) using SKIP LOCKED,
 // ordering interactive enrichment ahead of downstream roadmaps, briefs, and bulk background jobs.
 func (s *Store) ClaimNextJob(ctx context.Context) (*EnrichmentJob, error) {
+	owner, err := generatePrefixedID("wrk_")
+	if err != nil {
+		return nil, err
+	}
 	var j EnrichmentJob
-	err := s.pool.QueryRow(ctx, `
+	err = s.pool.QueryRow(ctx, `
 		WITH next_job AS (
 			SELECT id
 			FROM enrichment_jobs
 			WHERE (status = 'pending' AND run_after <= NOW())
-			   OR (status = 'running' AND updated_at < NOW() - INTERVAL '15 minutes')
+			   OR (status = 'running' AND (
+					(lease_expires_at IS NOT NULL AND lease_expires_at <= NOW())
+					OR (lease_expires_at IS NULL AND updated_at < NOW() - INTERVAL '15 minutes')
+			      ))
 			ORDER BY
 				CASE job_type
 					WHEN 'enrich_doc' THEN 0
@@ -1158,11 +1172,17 @@ func (s *Store) ClaimNextJob(ctx context.Context) (*EnrichmentJob, error) {
 			LIMIT 1
 		)
 		UPDATE enrichment_jobs e
-		SET status = 'running', attempts = e.attempts + 1, updated_at = NOW()
+		SET status = 'running',
+		    attempts = e.attempts + 1,
+		    lease_owner = $1,
+		    lease_expires_at = NOW() + ($2 * INTERVAL '1 millisecond'),
+		    updated_at = NOW()
 		FROM next_job
 		WHERE e.id = next_job.id
-		RETURNING e.id, e.job_type, e.target_kind, e.target_id, e.project, e.status, e.attempts, e.last_error, e.created_at, e.run_after, e.updated_at`).Scan(
-		&j.ID, &j.JobType, &j.TargetKind, &j.TargetID, &j.Project, &j.Status, &j.Attempts, &j.LastError, &j.CreatedAt, &j.RunAfter, &j.UpdatedAt)
+		RETURNING e.id, e.job_type, e.target_kind, e.target_id, e.project, e.status, e.attempts, e.last_error, e.lease_owner, e.lease_expires_at, e.created_at, e.run_after, e.updated_at`,
+		owner, DefaultJobLease.Milliseconds()).Scan(
+		&j.ID, &j.JobType, &j.TargetKind, &j.TargetID, &j.Project, &j.Status, &j.Attempts, &j.LastError,
+		&j.LeaseOwner, &j.LeaseExpiresAt, &j.CreatedAt, &j.RunAfter, &j.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -1172,15 +1192,35 @@ func (s *Store) ClaimNextJob(ctx context.Context) (*EnrichmentJob, error) {
 	return &j, nil
 }
 
-// CompleteJob marks an enrichment job done.
-func (s *Store) CompleteJob(ctx context.Context, id int64) error {
+// RenewJobLease extends lease_expires_at while the caller still owns the running claim.
+func (s *Store) RenewJobLease(ctx context.Context, id int64, owner string, attempts int, lease time.Duration) (bool, error) {
+	if lease <= 0 {
+		lease = DefaultJobLease
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE enrichment_jobs
+		SET lease_expires_at = NOW() + ($4 * INTERVAL '1 millisecond'),
+		    updated_at = NOW()
+		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND attempts = $3`,
+		id, owner, attempts, lease.Milliseconds())
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
+// CompleteJob marks an enrichment job done only if the caller still holds the active claim.
+func (s *Store) CompleteJob(ctx context.Context, id int64, owner string, attempts int) error {
 	_, err := s.pool.Exec(ctx, `
-		UPDATE enrichment_jobs SET status = 'done', last_error = '', updated_at = NOW() WHERE id = $1`, id)
+		UPDATE enrichment_jobs
+		SET status = 'done', last_error = '', lease_owner = '', lease_expires_at = NULL, updated_at = NOW()
+		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND attempts = $3`,
+		id, owner, attempts)
 	return err
 }
 
-// FailJob schedules a retry or marks a job failed when maxAttempts is reached.
-func (s *Store) FailJob(ctx context.Context, id int64, errMsg string, retryDelay time.Duration) error {
+// FailJob schedules a retry or marks a job failed only if the caller still holds the active claim.
+func (s *Store) FailJob(ctx context.Context, id int64, owner string, attempts int, errMsg string, retryDelay time.Duration) error {
 	const maxAttempts = 5
 	_, err := s.pool.Exec(ctx, `
 		UPDATE enrichment_jobs e
@@ -1197,9 +1237,12 @@ func (s *Store) FailJob(ctx context.Context, id int64, errMsg string, retryDelay
 				ELSE 'pending'
 			END,
 		    last_error = $2,
+		    lease_owner = '',
+		    lease_expires_at = NULL,
 		    run_after = NOW() + ($3 * INTERVAL '1 millisecond'),
 		    updated_at = NOW()
-		WHERE e.id = $1`, id, errMsg, retryDelay.Milliseconds(), maxAttempts)
+		WHERE e.id = $1 AND e.status = 'running' AND e.lease_owner = $5 AND e.attempts = $6`,
+		id, errMsg, retryDelay.Milliseconds(), maxAttempts, owner, attempts)
 	return err
 }
 
@@ -1215,7 +1258,7 @@ func (s *Store) ListEnrichmentJobs(ctx context.Context, filter EnrichmentJobFilt
 		return nil, err
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT j.id, j.job_type, j.target_kind, j.target_id, j.project, j.status, j.attempts, j.last_error, j.created_at, j.run_after, j.updated_at
+		SELECT j.id, j.job_type, j.target_kind, j.target_id, j.project, j.status, j.attempts, j.last_error, j.lease_owner, j.lease_expires_at, j.created_at, j.run_after, j.updated_at
 		FROM enrichment_jobs j
 		WHERE ($1 = '' OR j.status = $1)
 		  AND ($2 = '' OR j.project = $2 OR (
@@ -1246,7 +1289,7 @@ func (s *Store) ListEnrichmentJobs(ctx context.Context, filter EnrichmentJobFilt
 		var j EnrichmentJob
 		if err := rows.Scan(
 			&j.ID, &j.JobType, &j.TargetKind, &j.TargetID, &j.Project, &j.Status,
-			&j.Attempts, &j.LastError, &j.CreatedAt, &j.RunAfter, &j.UpdatedAt); err != nil {
+			&j.Attempts, &j.LastError, &j.LeaseOwner, &j.LeaseExpiresAt, &j.CreatedAt, &j.RunAfter, &j.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, j)

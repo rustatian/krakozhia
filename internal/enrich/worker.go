@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/chunk"
@@ -135,39 +136,64 @@ func (w *Worker) ProcessOnce(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
+	jobCtx, jobCancel := context.WithCancel(ctx)
+	defer jobCancel()
+
+	hbCtx, hbCancel := context.WithCancel(jobCtx)
+	var hbWG sync.WaitGroup
+	hbWG.Go(func() {
+		ticker := time.NewTicker(store.DefaultJobLease / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				ok, rErr := w.store.RenewJobLease(hbCtx, job.ID, job.LeaseOwner, job.Attempts, store.DefaultJobLease)
+				if rErr == nil && !ok {
+					w.log.Warn("enrichment job lease lost", "job_id", job.ID, "attempts", job.Attempts)
+					jobCancel()
+					return
+				}
+			}
+		}
+	})
+
 	var runErr error
 	switch job.JobType {
 	case "enrich_doc":
-		runErr = w.enrichDoc(ctx, job.TargetID)
+		runErr = w.enrichDoc(jobCtx, job.TargetID)
 	case "enrich_note":
-		runErr = w.enrichNote(ctx, job.TargetID)
+		runErr = w.enrichNote(jobCtx, job.TargetID)
 	case "distill_chat":
-		runErr = w.distillChat(ctx, job.TargetID)
+		runErr = w.distillChat(jobCtx, job.TargetID)
 	case "extract_learnings":
-		runErr = w.extractLearnings(ctx, job.TargetID)
+		runErr = w.extractLearnings(jobCtx, job.TargetID)
 	case "embed_github_item":
-		runErr = w.embedGitHubItem(ctx, job.TargetID)
+		runErr = w.embedGitHubItem(jobCtx, job.TargetID)
 	case "distill_org_roadmap":
-		runErr = w.distillOrgRoadmap(ctx, job.TargetID)
+		runErr = w.distillOrgRoadmap(jobCtx, job.TargetID)
 	case "distill_project_roadmap":
-		runErr = w.distillProjectRoadmap(ctx, job.TargetID)
+		runErr = w.distillProjectRoadmap(jobCtx, job.TargetID)
 	case "refresh_brief":
-		runErr = w.refreshBrief(ctx, job.TargetID)
+		runErr = w.refreshBrief(jobCtx, job.TargetID)
 	default:
 		runErr = fmt.Errorf("unknown job_type %q", job.JobType)
 	}
+	hbCancel()
+	hbWG.Wait()
 
 	if runErr != nil {
 		finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if fErr := w.store.FailJob(finCtx, job.ID, runErr.Error(), Backoff(job.Attempts)); fErr != nil {
+		if fErr := w.store.FailJob(finCtx, job.ID, job.LeaseOwner, job.Attempts, runErr.Error(), Backoff(job.Attempts)); fErr != nil {
 			w.log.Error("failed to record job error", "job_id", job.ID, "err", fErr)
 		}
 		return true, runErr
 	}
 	finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := w.store.CompleteJob(finCtx, job.ID); err != nil {
+	if err := w.store.CompleteJob(finCtx, job.ID, job.LeaseOwner, job.Attempts); err != nil {
 		return true, err
 	}
 	return true, nil
