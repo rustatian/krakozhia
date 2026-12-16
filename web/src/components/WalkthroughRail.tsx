@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -16,6 +16,8 @@ import {
   type SymbolDeclaration,
 } from "../lib/reviewUtils";
 import {
+  WALKTHROUGH_CHANGE_COLLAPSED_LINES,
+  WALKTHROUGH_CHANGE_COLLAPSE_THRESHOLD,
   getActiveRangeForMode,
   getCardThreadsStatusAction,
   getWalkthroughCardChangeView,
@@ -195,6 +197,7 @@ export function WalkthroughRail({
   hideTitle,
 }: WalkthroughRailProps) {
   const [inlineDrafts, setInlineDrafts] = useState<Record<string, string>>({});
+  const [expandedChanges, setExpandedChanges] = useState<Record<string, boolean>>({});
   const [inlineBusyId, setInlineBusyId] = useState<string | null>(null);
   const [statusBusyItemId, setStatusBusyItemId] = useState<string | null>(null);
   const [inlineError, setInlineError] = useState<{ itemId: string; message: string } | null>(null);
@@ -400,6 +403,7 @@ export function WalkthroughRail({
             }
 
             const changeView = getWalkthroughCardChangeView(item, codeMode);
+            const itemKey = walkthroughDraftKey(scopeKey, revision, filePath, item);
 
             return (
               <article
@@ -435,17 +439,66 @@ export function WalkthroughRail({
                       </span>
                     </div>
                     {changeView.kind === "lines" ? (
-                      <div className="wt-mini-diff mono">
-                        {changeView.lines.map((d, idx) => (
-                          <span
-                            key={idx}
-                            className={`wt-diff-line wt-diff-line--${d.kind}`}
-                          >
-                            {d.kind === "del" ? "- " : "+ "}
-                            {d.text}
-                          </span>
-                        ))}
-                      </div>
+                      (() => {
+                        const collapsible =
+                          changeView.lines.length > WALKTHROUGH_CHANGE_COLLAPSE_THRESHOLD;
+                        const expanded = Boolean(expandedChanges[itemKey]);
+                        const visibleLines =
+                          collapsible && !expanded
+                            ? changeView.lines.slice(0, WALKTHROUGH_CHANGE_COLLAPSED_LINES)
+                            : changeView.lines;
+                        return (
+                          <div className="wt-mini-diff mono">
+                            <div className="wt-diff-grid">
+                              {visibleLines.map((line) => (
+                                <Fragment key={`${line.kind}-${line.lineNumber}`}>
+                                  <span
+                                    className={`wt-diff-gutter wt-diff-cell--${line.kind}`}
+                                    aria-hidden="true"
+                                  >
+                                    <span>{line.lineNumber}</span>
+                                    <span className="wt-diff-sign">
+                                      {line.kind === "del" ? "-" : "+"}
+                                    </span>
+                                  </span>
+                                  <span className={`wt-diff-code wt-diff-cell--${line.kind}`}>
+                                    {line.segments.length > 0
+                                      ? line.segments.map((seg, idx) =>
+                                          seg.changed ? (
+                                            <mark
+                                              key={idx}
+                                              className={`wt-diff-tok wt-diff-tok--${line.kind}`}
+                                            >
+                                              {seg.text}
+                                            </mark>
+                                          ) : (
+                                            <span key={idx}>{seg.text}</span>
+                                          ),
+                                        )
+                                      : "\u00a0"}
+                                  </span>
+                                </Fragment>
+                              ))}
+                            </div>
+                            {collapsible ? (
+                              <button
+                                type="button"
+                                className="wt-diff-expand-btn"
+                                onClick={() =>
+                                  setExpandedChanges((prev) => ({
+                                    ...prev,
+                                    [itemKey]: !prev[itemKey],
+                                  }))
+                                }
+                              >
+                                {expanded
+                                  ? "Show fewer lines"
+                                  : `Show all ${changeView.lines.length} lines (${changeView.lines.length - visibleLines.length} more)`}
+                              </button>
+                            ) : null}
+                          </div>
+                        );
+                      })()
                     ) : (
                       <div className="wt-change-notice mono">{changeView.notice}</div>
                     )}
@@ -471,7 +524,6 @@ export function WalkthroughRail({
 
                 {!compareMode
                   ? (() => {
-                      const draftKey = walkthroughDraftKey(scopeKey, revision, filePath, item);
                       const cardStatusAction = getCardThreadsStatusAction(item.threads);
                       return (
                         <section className="wt-section">
@@ -491,7 +543,7 @@ export function WalkthroughRail({
                                   }
                                   disabled={statusBusyItemId !== null}
                                   onClick={() =>
-                                    void handleCardThreadsStatus(draftKey, cardStatusAction)
+                                    void handleCardThreadsStatus(itemKey, cardStatusAction)
                                   }
                                 >
                                   {cardStatusAction.nextStatus === "resolved" ? (
@@ -526,7 +578,7 @@ export function WalkthroughRail({
                             </div>
                           ) : null}
 
-                          {inlineError?.itemId === draftKey ? (
+                          {inlineError?.itemId === itemKey ? (
                             <div className="inline-error">{inlineError.message}</div>
                           ) : null}
 
@@ -541,23 +593,23 @@ export function WalkthroughRail({
                               type="text"
                               className="wt-qa-input"
                               placeholder={`Ask a question about #${item.index}...`}
-                              value={inlineDrafts[draftKey] ?? ""}
+                              value={inlineDrafts[itemKey] ?? ""}
                               onChange={(e) =>
                                 setInlineDrafts((prev) => ({
                                   ...prev,
-                                  [draftKey]: e.target.value,
+                                  [itemKey]: e.target.value,
                                 }))
                               }
-                              disabled={inlineBusyId === draftKey}
+                              disabled={inlineBusyId === itemKey}
                             />
                             <button
                               type="submit"
                               className="btn-primary btn-sm"
                               disabled={
-                                inlineBusyId === draftKey || !(inlineDrafts[draftKey] ?? "").trim()
+                                inlineBusyId === itemKey || !(inlineDrafts[itemKey] ?? "").trim()
                               }
                             >
-                              {inlineBusyId === draftKey ? (
+                              {inlineBusyId === itemKey ? (
                                 <span>...</span>
                               ) : (
                                 <>

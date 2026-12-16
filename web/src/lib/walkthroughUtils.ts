@@ -1,4 +1,4 @@
-import { structuredPatch } from "diff";
+import { diffWordsWithSpace, structuredPatch } from "diff";
 import type {
   FileChangeType,
   ReviewCommentThread,
@@ -462,9 +462,21 @@ export function getActiveRangeForMode(
   return mode === "original" ? item.originalRange : item.finalRange;
 }
 
+export const WALKTHROUGH_CHANGE_COLLAPSE_THRESHOLD = 16;
+export const WALKTHROUGH_CHANGE_COLLAPSED_LINES = 12;
+
+const MAX_INLINE_DIFF_LINES = 80;
+const MAX_INLINE_DIFF_CHARS = 16_000;
+
+export interface WalkthroughCardDiffSegment {
+  text: string;
+  changed: boolean;
+}
+
 export interface WalkthroughCardDiffLine {
   kind: "del" | "add";
-  text: string;
+  lineNumber: number;
+  segments: WalkthroughCardDiffSegment[];
 }
 
 export type WalkthroughCardChangeView =
@@ -479,26 +491,144 @@ export type WalkthroughCardChangeView =
       notice: string;
     };
 
-/** Selects the complementary change lines or summary notice for an active walkthrough card. */
+function commonLeadingIndent(lines: string[]): string {
+  let prefix: string | null = null;
+  for (const line of lines) {
+    if (line.trim().length === 0) {
+      continue;
+    }
+    const indent = line.slice(0, line.search(/[^ \t]|$/));
+    if (prefix === null) {
+      prefix = indent;
+    } else {
+      let i = 0;
+      const limit = Math.min(prefix.length, indent.length);
+      while (i < limit && prefix[i] === indent[i]) {
+        i += 1;
+      }
+      prefix = prefix.slice(0, i);
+    }
+    if (prefix.length === 0) {
+      return "";
+    }
+  }
+  return prefix ?? "";
+}
+
+function stripIndentPrefix(lines: string[], prefix: string): string[] {
+  if (!prefix) {
+    return lines;
+  }
+  return lines.map((line) => {
+    if (line.startsWith(prefix)) {
+      return line.slice(prefix.length);
+    }
+    return line.trim().length === 0 ? "" : line;
+  });
+}
+
+function plainLineSegments(lines: string[]): WalkthroughCardDiffSegment[][] {
+  return lines.map((line) => (line ? [{ text: line, changed: false }] : []));
+}
+
+function computeInlineDiffSegments(
+  shownLines: string[],
+  oppositeLines: string[],
+  targetKind: "add" | "del",
+): WalkthroughCardDiffSegment[][] {
+  if (
+    oppositeLines.length === 0 ||
+    shownLines.length + oppositeLines.length > MAX_INLINE_DIFF_LINES
+  ) {
+    return plainLineSegments(shownLines);
+  }
+  const shownText = shownLines.join("\n");
+  const oppositeText = oppositeLines.join("\n");
+  if (shownText.length + oppositeText.length > MAX_INLINE_DIFF_CHARS) {
+    return plainLineSegments(shownLines);
+  }
+
+  const isAdd = targetKind === "add";
+  const parts = diffWordsWithSpace(
+    isAdd ? oppositeText : shownText,
+    isAdd ? shownText : oppositeText,
+  );
+
+  const perLine: WalkthroughCardDiffSegment[][] = [[]];
+  for (const part of parts) {
+    if (isAdd ? part.removed : part.added) {
+      continue;
+    }
+    const changed = Boolean(isAdd ? part.added : part.removed);
+    const pieces = part.value.split("\n");
+    for (let i = 0; i < pieces.length; i += 1) {
+      if (i > 0) {
+        perLine.push([]);
+      }
+      const piece = pieces[i];
+      if (!piece) {
+        continue;
+      }
+      const row = perLine[perLine.length - 1];
+      const prev = row[row.length - 1];
+      if (prev && prev.changed === changed) {
+        prev.text += piece;
+      } else {
+        row.push({ text: piece, changed });
+      }
+    }
+  }
+  return perLine;
+}
+
+/** Selects dedented, numbered complementary lines with inline changed-token highlights or a notice for an active walkthrough card. */
 export function getWalkthroughCardChangeView(
-  item: Pick<WalkthroughItem, "diffLines" | "addedCount" | "deletedCount">,
+  item: Pick<
+    WalkthroughItem,
+    "diffLines" | "addedCount" | "deletedCount" | "originalRange" | "finalRange"
+  >,
   codeMode: CodeCanvasMode,
 ): WalkthroughCardChangeView | null {
   if (codeMode === "diff" || item.diffLines.length === 0) {
     return null;
   }
   const isOriginal = codeMode === "original";
-  const targetKind = isOriginal ? "add" : "del";
-  const lines = item.diffLines.filter(
-    (d): d is WalkthroughCardDiffLine => d.kind === targetKind,
-  );
-  if (lines.length > 0) {
+  const targetKind: "add" | "del" = isOriginal ? "add" : "del";
+  const oppositeKind: "add" | "del" = isOriginal ? "del" : "add";
+
+  const shownRaw: string[] = [];
+  const oppositeRaw: string[] = [];
+  for (const d of item.diffLines) {
+    if (d.kind === targetKind) {
+      shownRaw.push(d.text);
+    } else if (d.kind === oppositeKind) {
+      oppositeRaw.push(d.text);
+    }
+  }
+
+  if (shownRaw.length > 0) {
+    const indent = commonLeadingIndent(
+      oppositeRaw.length > 0 ? [...shownRaw, ...oppositeRaw] : shownRaw,
+    );
+    const shownLines = stripIndentPrefix(shownRaw, indent);
+    const oppositeLines = stripIndentPrefix(oppositeRaw, indent);
+    const segmentsByLine = computeInlineDiffSegments(
+      shownLines,
+      oppositeLines,
+      targetKind,
+    );
+    const startLine = isOriginal ? item.finalRange.start : item.originalRange.start;
     return {
       kind: "lines",
       label: isOriginal ? "Change" : "Previous",
-      lines,
+      lines: segmentsByLine.map((segments, idx) => ({
+        kind: targetKind,
+        lineNumber: startLine + idx,
+        segments,
+      })),
     };
   }
+
   const oppositeCount = isOriginal ? item.deletedCount : item.addedCount;
   if (oppositeCount <= 0) {
     return null;
