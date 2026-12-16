@@ -422,7 +422,7 @@ export function LearningsPage({
                     {overlaps.length > 0 ? (
                       <div className="kb-subbox kb-subbox--warn">
                         <div className="kb-overlap-head">
-                          <div className="kb-subbox-label">Similar existing learnings</div>
+                          <div className="kb-subbox-label">Similar learnings</div>
                           {editable && mergeableOverlapIds.length > 0 ? (
                             <div className="action-group">
                               <button

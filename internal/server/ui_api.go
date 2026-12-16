@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -40,7 +41,7 @@ type uiStore interface {
 	UpdateLearningProject(ctx context.Context, id, project string) (store.Learning, error)
 	UpdateLearningLanguages(ctx context.Context, id string, languages []string) (store.Learning, error)
 	ListLearningLanguages(ctx context.Context) ([]string, error)
-	FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int) (map[string][]store.SimilarLearningRef, error)
+	FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int, targetStatuses ...string) (map[string][]store.SimilarLearningRef, error)
 	ConsolidateLearnings(ctx context.Context, in *store.ConsolidateLearningsInput) (store.ConsolidateLearningsResult, error)
 	ListResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error)
 	GetResource(ctx context.Context, id string) (store.Resource, error)
@@ -513,10 +514,13 @@ func (a *uiAPI) handleLearnings(w http.ResponseWriter, r *http.Request) {
 	slices.Sort(languages)
 	languages = slices.Compact(languages)
 
-	var candIDs []string
+	var candIDs, activeIDs []string
 	for _, l := range rows {
-		if l.Status == "candidate" {
+		switch l.Status {
+		case "candidate":
 			candIDs = append(candIDs, l.ID)
+		case "active":
+			activeIDs = append(activeIDs, l.ID)
 		}
 	}
 	overlaps := map[string][]store.SimilarLearningRef{}
@@ -526,9 +530,15 @@ func (a *uiAPI) handleLearnings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
-		if found != nil {
-			overlaps = found
+		maps.Copy(overlaps, found)
+	}
+	if len(activeIDs) > 0 {
+		found, err := a.store.FindSimilarLearningsBatch(ctx, activeIDs, store.LearningOverlapMaxDistance, 2, "active", "candidate")
+		if err != nil {
+			writeError(w, err)
+			return
 		}
+		maps.Copy(overlaps, found)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{

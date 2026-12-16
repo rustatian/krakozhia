@@ -1265,8 +1265,9 @@ func (s *Store) FindSimilarLearnings(ctx context.Context, vec []float32, maxDist
 }
 
 // FindSimilarLearningsBatch returns up to perIDLimit nearest embedded learnings (within maxDistance)
-// for each learning ID in ids, excluding self matches.
-func (s *Store) FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int) (map[string][]SimilarLearningRef, error) {
+// for each learning ID in ids, excluding self matches. When targetStatuses is non-empty, only
+// neighbors with one of those statuses are considered before applying perIDLimit.
+func (s *Store) FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int, targetStatuses ...string) (map[string][]SimilarLearningRef, error) {
 	out := make(map[string][]SimilarLearningRef)
 	if len(ids) == 0 {
 		return out, nil
@@ -1290,6 +1291,12 @@ func (s *Store) FindSimilarLearningsBatch(ctx context.Context, ids []string, max
 	if len(unique) == 0 {
 		return out, nil
 	}
+	statuses := make([]string, 0, len(targetStatuses))
+	for _, raw := range targetStatuses {
+		if status := strings.TrimSpace(raw); status != "" && !slices.Contains(statuses, status) {
+			statuses = append(statuses, status)
+		}
+	}
 
 	rows, err := s.pool.Query(ctx, `
 		SELECT src.id, nb.id, nb.project, nb.status, nb.title, nb.distance
@@ -1300,11 +1307,12 @@ func (s *Store) FindSimilarLearningsBatch(ctx context.Context, ids []string, max
 			FROM learnings l
 			WHERE l.id <> src.id
 			  AND l.embedding IS NOT NULL
+			  AND (coalesce(cardinality($4::text[]), 0) = 0 OR l.status = ANY($4::text[]))
 			ORDER BY (l.embedding <=> src.embedding) ASC
 			LIMIT $3
 		) nb
 		WHERE ($2::double precision <= 0 OR nb.distance <= $2::double precision)
-		ORDER BY src.id ASC, nb.distance + 0 ASC, nb.id ASC`, unique, maxDistance, perIDLimit)
+		ORDER BY src.id ASC, nb.distance + 0 ASC, nb.id ASC`, unique, maxDistance, perIDLimit, statuses)
 	if err != nil {
 		return nil, err
 	}
