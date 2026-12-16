@@ -462,6 +462,58 @@ export function getActiveRangeForMode(
   return mode === "original" ? item.originalRange : item.finalRange;
 }
 
+export interface WalkthroughCardDiffLine {
+  kind: "del" | "add";
+  text: string;
+}
+
+export type WalkthroughCardChangeView =
+  | {
+      kind: "lines";
+      label: "Change" | "Previous";
+      lines: WalkthroughCardDiffLine[];
+    }
+  | {
+      kind: "notice";
+      label: "Change";
+      notice: string;
+    };
+
+/** Selects the complementary change lines or summary notice for an active walkthrough card. */
+export function getWalkthroughCardChangeView(
+  item: Pick<WalkthroughItem, "diffLines" | "addedCount" | "deletedCount">,
+  codeMode: CodeCanvasMode,
+): WalkthroughCardChangeView | null {
+  if (codeMode === "diff" || item.diffLines.length === 0) {
+    return null;
+  }
+  const isOriginal = codeMode === "original";
+  const targetKind = isOriginal ? "add" : "del";
+  const lines = item.diffLines.filter(
+    (d): d is WalkthroughCardDiffLine => d.kind === targetKind,
+  );
+  if (lines.length > 0) {
+    return {
+      kind: "lines",
+      label: isOriginal ? "Change" : "Previous",
+      lines,
+    };
+  }
+  const oppositeCount = isOriginal ? item.deletedCount : item.addedCount;
+  if (oppositeCount <= 0) {
+    return null;
+  }
+  const verb = isOriginal ? "removed" : "added";
+  return {
+    kind: "notice",
+    label: "Change",
+    notice:
+      oppositeCount === 1
+        ? `1 line ${verb}`
+        : `${oppositeCount} lines ${verb}`,
+  };
+}
+
 export const WALKTHROUGH_RAIL_MIN_WIDTH = 320;
 export const WALKTHROUGH_EDITOR_MIN_WIDTH = 320;
 

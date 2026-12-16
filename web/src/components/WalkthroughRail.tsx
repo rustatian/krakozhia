@@ -18,6 +18,7 @@ import {
 import {
   getActiveRangeForMode,
   getCardThreadsStatusAction,
+  getWalkthroughCardChangeView,
   walkthroughDraftKey,
   walkthroughItemAnchor,
   type CardThreadsStatusAction,
@@ -89,6 +90,16 @@ function formatLineRange(start: number, end: number, anchorOnly: boolean): strin
     return `~L${start}`;
   }
   return start === end ? `L${start}` : `L${start}-${end}`;
+}
+
+function DiffStatCounts({ added, deleted }: { added: number; deleted: number }) {
+  return (
+    <>
+      {added > 0 ? <span className="stat-add">+{added}</span> : null}
+      {added > 0 && deleted > 0 ? " " : null}
+      {deleted > 0 ? <span className="stat-del">-{deleted}</span> : null}
+    </>
+  );
 }
 
 function ActiveWhyBlock({
@@ -377,12 +388,7 @@ export function WalkthroughRail({
                   </div>
                   <div className="wt-card-summary-row">
                     <span className="wt-summary-stats mono">
-                      {item.addedCount > 0 ? (
-                        <span className="stat-add">+{item.addedCount}</span>
-                      ) : null}
-                      {item.deletedCount > 0 ? (
-                        <span className="stat-del">-{item.deletedCount}</span>
-                      ) : null}
+                      <DiffStatCounts added={item.addedCount} deleted={item.deletedCount} />
                       {item.whyNotes.length > 0 ? (
                         <span className="wt-why-pill">{item.whyNotes.length} WHY</span>
                       ) : null}
@@ -392,6 +398,8 @@ export function WalkthroughRail({
                 </button>
               );
             }
+
+            const changeView = getWalkthroughCardChangeView(item, codeMode);
 
             return (
               <article
@@ -408,35 +416,39 @@ export function WalkthroughRail({
                     <span className="wt-card-title">{item.title}</span>
                   </div>
                   <span className="wt-card-meta mono">
+                    {!changeView ? (
+                      <DiffStatCounts added={item.addedCount} deleted={item.deletedCount} />
+                    ) : null}
                     <span>{loc}</span>
                     {category ? <span className="why-category">{category}</span> : null}
                   </span>
                 </header>
 
-                {item.diffLines.length > 0 ? (
+                {changeView ? (
                   <section className="wt-section">
                     <div className="wt-sec-head">
-                      <span className="wt-sec-label wt-sec-label--change">Change</span>
+                      <span className="wt-sec-label wt-sec-label--change">
+                        {changeView.label}
+                      </span>
                       <span className="wt-sec-sub mono">
-                        {item.addedCount > 0 ? (
-                          <span className="stat-add">+{item.addedCount}</span>
-                        ) : null}{" "}
-                        {item.deletedCount > 0 ? (
-                          <span className="stat-del">-{item.deletedCount}</span>
-                        ) : null}
+                        <DiffStatCounts added={item.addedCount} deleted={item.deletedCount} />
                       </span>
                     </div>
-                    <div className="wt-mini-diff mono">
-                      {item.diffLines.map((d, idx) => (
-                        <span
-                          key={idx}
-                          className={`wt-diff-line wt-diff-line--${d.kind}`}
-                        >
-                          {d.kind === "del" ? "- " : d.kind === "add" ? "+ " : "  "}
-                          {d.text}
-                        </span>
-                      ))}
-                    </div>
+                    {changeView.kind === "lines" ? (
+                      <div className="wt-mini-diff mono">
+                        {changeView.lines.map((d, idx) => (
+                          <span
+                            key={idx}
+                            className={`wt-diff-line wt-diff-line--${d.kind}`}
+                          >
+                            {d.kind === "del" ? "- " : "+ "}
+                            {d.text}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="wt-change-notice mono">{changeView.notice}</div>
+                    )}
                   </section>
                 ) : null}
 
