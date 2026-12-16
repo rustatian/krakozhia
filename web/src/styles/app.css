@@ -67,7 +67,7 @@
   --bg-surface: #282828;
   --bg-card: #3c3836;
   --bg-surface-hover: #504945;
-  --bg-inset: #32302f;
+  --bg-inset: #1d2021;
   --bg-why: rgba(131, 165, 152, 0.11);
   --bg-comment: #32302f;
   --bg-turn-human: rgba(254, 128, 25, 0.09);
@@ -80,13 +80,13 @@
   --focus-border: #689d6a;
   --text: #ebdbb2;
   --text-bright: #fbf1c7;
-  --text-muted: #a89984;
-  --text-faint: #928374;
+  --text-muted: #d5c4a1;
+  --text-faint: #bdae93;
 
   --accent: #83a598;
   --accent-strong: #83a598;
   --accent-hover: #8ec07c;
-  --accent-bg: rgba(131, 165, 152, 0.16);
+  --accent-bg: rgba(69, 133, 136, 0.20);
   --on-accent: #282828;
 
   --yellow: #fabd2f;
@@ -95,21 +95,24 @@
   --aqua: #8ec07c;
   --aqua-bg: rgba(142, 192, 124, 0.15);
   --orange: #fe8019;
-  --orange-bg: rgba(254, 128, 25, 0.15);
+  --orange-bg: rgba(214, 93, 14, 0.18);
 
   --green: #b8bb26;
   --green-hover: #b8bb26;
   --green-bg: rgba(184, 187, 38, 0.15);
   --diff-add-row-bg: rgba(184, 187, 38, 0.11);
-  --diff-add-tok-bg: rgba(184, 187, 38, 0.31);
+  --diff-add-tok-bg: rgba(152, 151, 26, 0.36);
   --amber: #d79921;
   --amber-bg: rgba(215, 153, 33, 0.16);
-  --red: #fb4934;
-  --red-bg: rgba(251, 73, 52, 0.15);
+  --red: #fe8676;
+  --red-bg: rgba(204, 36, 29, 0.18);
   --critical-bg: #cc241d;
   --critical-text: #fbf1c7;
+  --sev-high-text: #fe8676;
+  --sev-medium-text: #ff9c47;
+  --sev-low-text: #a5c4b8;
   --diff-del-row-bg: rgba(251, 73, 52, 0.11);
-  --diff-del-tok-bg: rgba(251, 73, 52, 0.31);
+  --diff-del-tok-bg: rgba(204, 36, 29, 0.38);
   --purple: #d3869b;
   --purple-bg: rgba(211, 134, 155, 0.15);
 
@@ -140,7 +143,7 @@
   --text: #3c3836;
   --text-bright: #282828;
   --text-muted: #504945;
-  --text-faint: #7c6f64;
+  --text-faint: #665c54;
 
   --accent: #076678;
   --accent-strong: #076678;
@@ -148,7 +151,7 @@
   --accent-bg: rgba(7, 102, 120, 0.11);
   --on-accent: #fbf1c7;
 
-  --yellow: #b57614;
+  --yellow: #7c4b00;
   --yellow-bg: rgba(181, 118, 20, 0.14);
   --yellow-border: rgba(181, 118, 20, 0.45);
   --aqua: #427b58;
@@ -161,12 +164,15 @@
   --green-bg: rgba(121, 116, 14, 0.13);
   --diff-add-row-bg: rgba(121, 116, 14, 0.08);
   --diff-add-tok-bg: rgba(121, 116, 14, 0.24);
-  --amber: #b57614;
+  --amber: #7c4b00;
   --amber-bg: rgba(181, 118, 20, 0.14);
   --red: #9d0006;
   --red-bg: rgba(157, 0, 6, 0.11);
   --critical-bg: #9d0006;
   --critical-text: #fbf1c7;
+  --sev-high-text: #9d0006;
+  --sev-medium-text: #8c2e02;
+  --sev-low-text: #065766;
   --diff-del-row-bg: rgba(157, 0, 6, 0.07);
   --diff-del-tok-bg: rgba(157, 0, 6, 0.22);
   --purple: #8f3f71;
@@ -358,6 +364,11 @@
   border-color: var(--accent);
   background-color: var(--accent-bg);
   color: var(--accent);
+}
+
+.btn-ghost.active-toggle:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--text-bright);
 }
 
 .btn-primary {
@@ -1724,6 +1735,7 @@ button:disabled {
   background-color: var(--bg-why);
   overflow: hidden;
   font-family: var(--font-sans);
+  font-weight: 400;
   white-space: normal;
 }
 
@@ -1809,6 +1821,7 @@ button:disabled {
   border-radius: 7px;
   background-color: var(--bg-comment);
   font-family: var(--font-sans);
+  font-weight: 400;
   white-space: normal;
 }
 
@@ -2129,7 +2142,7 @@ button:disabled {
   padding: 1px 6px;
   border-radius: 999px;
   background-color: var(--bg-surface-hover);
-  color: var(--text-faint);
+  color: var(--text-muted);
   font-size: 10.5px;
 }
 
@@ -2968,6 +2981,8 @@ button:disabled {
   border-bottom: 1px solid var(--border);
   padding: 8px 12px;
   background-color: var(--bg-canvas);
+  font-family: var(--font-sans);
+  font-weight: 400;
 }
 
 .tut-command-box,
@@ -3402,7 +3417,7 @@ button:disabled {
 .sidebar-collapse-btn:hover {
   background-color: var(--bg-surface-hover);
   border-color: var(--yellow);
-  color: var(--yellow);
+  color: var(--text-bright);
 }
 
 .ide-sidebar--collapsed .sidebar-collapse-btn {
@@ -4947,6 +4962,7 @@ button:disabled {
   gap: 8px;
   flex-wrap: wrap;
   font-family: var(--font-sans);
+  font-weight: 400;
   font-size: 12px;
   color: var(--text-faint);
 }
@@ -5044,11 +5060,13 @@ button:disabled {
 
 .gh-diff-tok-add {
   background-color: var(--diff-add-tok-bg);
+  color: var(--text-bright);
   border-radius: 2px;
 }
 
 .gh-diff-tok-del {
   background-color: var(--diff-del-tok-bg);
+  color: var(--text-bright);
   border-radius: 2px;
 }
 
@@ -5090,6 +5108,7 @@ button:disabled {
 .gh-diff-inline-cell {
   padding: 10px 14px;
   font-family: var(--font-sans);
+  font-weight: 400;
   line-height: 1.5;
 }
 
@@ -5191,6 +5210,7 @@ button:disabled {
 
 .audit-trigger-pill:hover {
   background-color: var(--bg-surface-hover);
+  color: var(--text-bright);
 }
 
 .audit-list-pill {
@@ -5578,17 +5598,17 @@ button:disabled {
 
 .audit-sev-pill--high {
   background-color: var(--red-bg);
-  color: var(--red);
+  color: var(--sev-high-text);
 }
 
 .audit-sev-pill--medium {
   background-color: var(--orange-bg);
-  color: var(--orange);
+  color: var(--sev-medium-text);
 }
 
 .audit-sev-pill--low {
   background-color: var(--accent-bg);
-  color: var(--accent);
+  color: var(--sev-low-text);
 }
 
 .audit-meta-pill {
