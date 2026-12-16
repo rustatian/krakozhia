@@ -93,6 +93,7 @@ CREATE INDEX IF NOT EXISTS review_findings_review_rev_idx
 CREATE TABLE IF NOT EXISTS review_finding_messages (
     id BIGSERIAL PRIMARY KEY,
     finding_id BIGINT NOT NULL REFERENCES review_findings(id) ON DELETE CASCADE,
+    reply_to_message_id BIGINT REFERENCES review_finding_messages(id) ON DELETE SET NULL,
     author TEXT NOT NULL CHECK (author IN ('main_agent', 'human', 'reviewer')),
     reviewer TEXT NOT NULL DEFAULT '',
     stance TEXT NOT NULL DEFAULT '' CHECK (stance IN ('', 'challenge', 'question', 'maintained', 'revised', 'withdrawn')),
@@ -102,3 +103,6 @@ CREATE TABLE IF NOT EXISTS review_finding_messages (
 );
 
 CREATE INDEX IF NOT EXISTS review_finding_messages_finding_idx ON review_finding_messages (finding_id, id);
+CREATE UNIQUE INDEX IF NOT EXISTS review_finding_messages_reply_unique_idx
+    ON review_finding_messages (finding_id, reply_to_message_id)
+    WHERE author = 'reviewer' AND reply_to_message_id IS NOT NULL;

@@ -4,13 +4,15 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"log/slog"
 	"net/url"
 	"strings"
 
 	"go.temporal.io/sdk/client"
+	temporallog "go.temporal.io/sdk/log"
 )
 
-// ClientConfig configures a Temporal client connection for starting and signaling review audits.
+// ClientConfig configures a Temporal client connection for starting and updating review audits.
 type ClientConfig struct {
 	Address             string
 	Namespace           string
@@ -20,7 +22,7 @@ type ClientConfig struct {
 	Lazy                bool
 }
 
-// Client wraps go.temporal.io/sdk/client for starting, signaling, querying, and cancelling review audits.
+// Client wraps go.temporal.io/sdk/client for starting, updating, signaling, and cancelling review audits.
 type Client struct {
 	tc                  client.Client
 	namespace           string
@@ -39,6 +41,7 @@ func Dial(cfg ClientConfig) (*Client, error) {
 	opts := client.Options{
 		HostPort:  addr,
 		Namespace: ns,
+		Logger:    temporallog.NewStructuredLogger(slog.Default()),
 	}
 	var (
 		tc  client.Client
@@ -115,22 +118,42 @@ func (c *Client) StartAudit(ctx context.Context, workflowID string, in ReviewAud
 	return run.GetID(), run.GetFirstExecutionRunID(), nil
 }
 
-// SignalFollowup delivers a rebuttal or human question Signal to the active run of an audit workflow.
-func (c *Client) SignalFollowup(ctx context.Context, workflowID, _ string, sig FollowupSignal) error {
+// RequestFollowup delivers a validated rebuttal or human question Update to the active run of an audit workflow chain.
+// It returns once the workflow Validator accepts the Update rather than blocking until the CLI activity completes.
+func (c *Client) RequestFollowup(ctx context.Context, workflowID, firstExecutionRunID string, req FollowupRequest) error {
 	if c == nil || c.tc == nil {
 		return fmt.Errorf("temporal client is not configured")
 	}
-	return c.tc.SignalWorkflow(ctx, strings.TrimSpace(workflowID), "", SignalFollowupRequest, sig)
+	opts := client.UpdateWorkflowOptions{
+		UpdateID:     fmt.Sprintf("followup-%d-%d", req.FindingID, req.MessageID),
+		WorkflowID:   strings.TrimSpace(workflowID),
+		UpdateName:   UpdateFollowupRequest,
+		Args:         []any{req},
+		WaitForStage: client.WorkflowUpdateStageAccepted,
+	}
+	if rid := strings.TrimSpace(firstExecutionRunID); rid != "" {
+		opts.FirstExecutionRunID = rid
+	}
+	_, err := c.tc.UpdateWorkflow(ctx, opts)
+	return err
 }
 
-// SignalRetryReviewer asks the active run of an audit workflow to retry one failed reviewer.
-func (c *Client) SignalRetryReviewer(ctx context.Context, workflowID, _, reviewer string) error {
+// RequestRetryReviewer delivers a validated retry Update for one failed reviewer to the active run of an audit workflow chain.
+func (c *Client) RequestRetryReviewer(ctx context.Context, workflowID, firstExecutionRunID string, reviewer Reviewer) error {
 	if c == nil || c.tc == nil {
 		return fmt.Errorf("temporal client is not configured")
 	}
-	return c.tc.SignalWorkflow(ctx, strings.TrimSpace(workflowID), "", SignalRetryReviewer, RetryReviewerSignal{
-		Reviewer: reviewer,
-	})
+	opts := client.UpdateWorkflowOptions{
+		WorkflowID:   strings.TrimSpace(workflowID),
+		UpdateName:   UpdateRetryReviewer,
+		Args:         []any{RetryReviewerRequest{Reviewer: Reviewer(strings.TrimSpace(string(reviewer)))}},
+		WaitForStage: client.WorkflowUpdateStageAccepted,
+	}
+	if rid := strings.TrimSpace(firstExecutionRunID); rid != "" {
+		opts.FirstExecutionRunID = rid
+	}
+	_, err := c.tc.UpdateWorkflow(ctx, opts)
+	return err
 }
 
 // SignalComplete closes the active run of an audit workflow cleanly.

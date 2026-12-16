@@ -268,17 +268,54 @@ func TestStoreReviewAuditLifecycle(t *testing.T) {
 		t.Fatalf("expected ErrConflict on 2nd main-agent rebuttal, got %v", err)
 	}
 
-	// Reviewer withdraws finding; audit automatically returns to awaiting_triage.
-	detail, err = s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
-		ReviewID: rev.ID,
-		AuditID:  auditID,
+	// Human question rollback removes the unanswered message without altering triage state.
+	humanAsk, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
 		FindingID: agySpeculativeID,
-		Reviewer: store.ReviewerAgy,
-		Stance:   store.FindingStanceWithdrawn,
-		BodyMD:   "Verified callers clamp inputs; withdrawing.",
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Temporary question to revert.",
 	})
 	if err != nil {
-		t.Fatalf("RecordReviewFindingReply: %v", err)
+		t.Fatalf("ChallengeReviewFinding(human): %v", err)
+	}
+	if err := s.RevertReviewFindingChallenge(ctx, rev.ID, auditID, agySpeculativeID, humanAsk.Message.ID, store.FindingMessageAuthorHuman); err != nil {
+		t.Fatalf("RevertReviewFindingChallenge(human): %v", err)
+	}
+
+	// Reviewer withdraws finding; duplicate reply with same ReplyToMessageID is idempotent.
+	detail, err = s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:         rev.ID,
+		AuditID:          auditID,
+		FindingID:        agySpeculativeID,
+		ReplyToMessageID: ch.Message.ID,
+		Reviewer:         store.ReviewerAgy,
+		Stance:           store.FindingStanceWithdrawn,
+		BodyMD:           "Verified callers clamp inputs; withdrawing.",
+	})
+	if err != nil {
+		t.Fatalf("RecordReviewFindingReply(first): %v", err)
+	}
+	detailDup, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:         rev.ID,
+		AuditID:          auditID,
+		FindingID:        agySpeculativeID,
+		ReplyToMessageID: ch.Message.ID,
+		Reviewer:         store.ReviewerAgy,
+		Stance:           store.FindingStanceWithdrawn,
+		BodyMD:           "Duplicate retry payload that must be ignored.",
+	})
+	if err != nil {
+		t.Fatalf("RecordReviewFindingReply(duplicate): %v", err)
+	}
+	reviewerReplies := 0
+	for _, m := range detailDup.Findings[1].Messages {
+		if m.Author == store.FindingMessageAuthorReviewer && m.ReplyToMessageID == ch.Message.ID {
+			reviewerReplies++
+		}
+	}
+	if reviewerReplies != 1 {
+		t.Fatalf("expected 1 idempotent reviewer reply for message %d, got %d", ch.Message.ID, reviewerReplies)
 	}
 	if detail.Audit.Status != store.AuditStatusAwaitingTriage {
 		t.Fatalf("status after withdrawal = %q, want awaiting_triage", detail.Audit.Status)
@@ -488,9 +525,20 @@ func TestStoreReviewAuditDeltaRetryAndCompleteOnApprove(t *testing.T) {
 	if deltaDetail.Audit.Status != store.AuditStatusAwaitingHuman {
 		t.Fatalf("partial failure with 0 findings status = %q, want awaiting_human", deltaDetail.Audit.Status)
 	}
-	deltaDetail, err = s.ResetReviewAuditRunForRetry(ctx, rev.ID, delta.Detail.Audit.ID, store.ReviewerCodex)
-	if err != nil || deltaDetail.Audit.Status != store.AuditStatusReviewing {
-		t.Fatalf("ResetReviewAuditRunForRetry = %+v err=%v", deltaDetail.Audit, err)
+	resetRes, err := s.ResetReviewAuditRunForRetry(ctx, rev.ID, delta.Detail.Audit.ID, store.ReviewerCodex)
+	if err != nil || resetRes.Detail.Audit.Status != store.AuditStatusReviewing || resetRes.PreviousAuditStatus != store.AuditStatusAwaitingHuman {
+		t.Fatalf("ResetReviewAuditRunForRetry = %+v err=%v", resetRes, err)
+	}
+	if err := s.RevertReviewAuditRunRetry(ctx, rev.ID, delta.Detail.Audit.ID, store.ReviewerCodex, resetRes.PreviousAuditStatus, resetRes.PreviousRunError); err != nil {
+		t.Fatalf("RevertReviewAuditRunRetry: %v", err)
+	}
+	reverted, err := s.GetReviewAudit(ctx, rev.ID, delta.Detail.Audit.ID)
+	if err != nil || reverted.Audit.Status != store.AuditStatusAwaitingHuman {
+		t.Fatalf("after RevertReviewAuditRunRetry status = %q err=%v, want awaiting_human", reverted.Audit.Status, err)
+	}
+	resetRes, err = s.ResetReviewAuditRunForRetry(ctx, rev.ID, delta.Detail.Audit.ID, store.ReviewerCodex)
+	if err != nil || resetRes.Detail.Audit.Status != store.AuditStatusReviewing {
+		t.Fatalf("second ResetReviewAuditRunForRetry = %+v err=%v", resetRes.Detail.Audit, err)
 	}
 	completed, err := s.CompleteActiveReviewAudits(ctx, rev.ID)
 	if err != nil || len(completed) != 1 || completed[0].Status != store.AuditStatusCompleted {

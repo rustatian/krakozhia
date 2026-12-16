@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,10 +29,13 @@ import (
 )
 
 const (
-	defaultReviewTemporalAddr = "127.0.0.1:7233"
-	defaultAgyReviewMode      = "plan"
-	reviewHeartbeatInterval   = 15 * time.Second
-	reviewStatusPushMinGap    = 5 * time.Second
+	defaultReviewTemporalAddr  = "127.0.0.1:7233"
+	defaultAgyReviewMode       = "plan"
+	reviewHeartbeatInterval    = 15 * time.Second
+	reviewStatusPushMinGap     = 5 * time.Second
+	reviewStatusPushTimeout    = 3 * time.Second
+	reviewWorkerStopTimeout    = 15 * time.Second
+	defaultReviewerMaxAttempts = int32(3)
 )
 
 type reviewWorkerConfig struct {
@@ -276,7 +280,10 @@ func runReviewTemporalWorker(ctx context.Context, apiClient *Client, cfg *review
 		resolvedBins: resolvedBins,
 	}
 
-	wfWorker := worker.New(wfClient.Raw(), cfg.WorkflowTaskQueue, worker.Options{})
+	wfWorker := worker.New(wfClient.Raw(), cfg.WorkflowTaskQueue, worker.Options{
+		WorkerStopTimeout:           reviewWorkerStopTimeout,
+		DisableRegistrationAliasing: true,
+	})
 	wfWorker.RegisterWorkflow(reviewwf.ReviewAuditWorkflow)
 	wfWorker.RegisterActivityWithOptions(acts.FinalizeAudit, activity.RegisterOptions{Name: reviewwf.ActivityFinalizeAudit})
 	wfWorker.RegisterActivityWithOptions(acts.CancelAudit, activity.RegisterOptions{Name: reviewwf.ActivityCancelAudit})
@@ -287,9 +294,12 @@ func runReviewTemporalWorker(ctx context.Context, apiClient *Client, cfg *review
 		if reviewer == store.ReviewerCodex {
 			conc = cfg.CodexConcurrency
 		}
-		q := reviewwf.ReviewerTaskQueue(cfg.ReviewerQueuePrefix, reviewer)
+		q := reviewwf.ReviewerTaskQueue(cfg.ReviewerQueuePrefix, reviewwf.Reviewer(reviewer))
 		rw := worker.New(wfClient.Raw(), q, worker.Options{
 			MaxConcurrentActivityExecutionSize: conc,
+			DisableWorkflowWorker:              true,
+			WorkerStopTimeout:                  reviewWorkerStopTimeout,
+			DisableRegistrationAliasing:        true,
 		})
 		rw.RegisterActivityWithOptions(acts.RunReviewer, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewer})
 		rw.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
@@ -335,44 +345,37 @@ type reviewWorkerActivities struct {
 }
 
 func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.ReviewerTaskInput) (reviewwf.ReviewerTaskResult, error) {
-	bin, ok := a.resolvedBins[in.Reviewer]
+	reviewer := string(in.Reviewer)
+	bin, ok := a.resolvedBins[reviewer]
 	if !ok {
 		return reviewwf.ReviewerTaskResult{}, temporal.NewNonRetryableApplicationError(
-			fmt.Sprintf("reviewer %q is not configured on this worker", in.Reviewer),
+			fmt.Sprintf("reviewer %q is not configured on this worker", reviewer),
 			reviewwf.ErrTypeInvalidInput,
 			nil,
 		)
 	}
 
-	resumeSession := strings.TrimSpace(in.PriorSessionID)
-	if activity.HasHeartbeatDetails(ctx) {
-		var prev reviewwf.ReviewerHeartbeat
-		if err := activity.GetHeartbeatDetails(ctx, &prev); err == nil && prev.SessionID != "" {
-			resumeSession = prev.SessionID
-		}
-	}
+	resumeSession := loadHeartbeatSession(ctx, in.PriorSessionID)
+	hb := startActivityHeartbeater(ctx, a.client, in.ReviewID, in.AuditID, reviewer, resumeSession, "Fetching review snapshot")
+	defer hb.Close()
+	hb.PushStatus(resumeSession, "Fetching review snapshot")
 
-	_, _ = a.client.UpdateReviewAuditRunStatus(ctx, in.ReviewID, in.AuditID, in.Reviewer, &server.UpdateReviewAuditRunRequest{
-		Status:       store.AuditRunStatusRunning,
-		StageMessage: "Fetching review snapshot",
-		SessionID:    resumeSession,
-	})
-
-	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, in.ReviewID, in.Revision, in.Mode, in.BaseRevision)
+	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, in.ReviewID, in.Revision, string(in.Mode), in.BaseRevision)
 	if err != nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, in.Reviewer, resumeSession, err, false)
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, resumeSession, err, reviewerErrorHints{})
 	}
 	defer func() { _ = ws.Close() }()
 
 	schemaPath := filepath.Join(ws.jobDir, "audit_schema.json")
 	if err := os.WriteFile(schemaPath, []byte(reviewAuditOutputSchemaJSON), 0o600); err != nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, in.Reviewer, resumeSession, err, false)
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, resumeSession, err, reviewerErrorHints{})
 	}
 	outFile := filepath.Join(ws.jobDir, "audit_output.json")
 
-	prompt := buildReviewerAuditPrompt(&detail, in.Mode, in.BaseRevision, ws.refDir, ws.repoMapDir)
-	cliRes, runErr := a.executeCLIWithHeartbeats(ctx, in.ReviewID, in.AuditID, in.Reviewer, &reviewerRunOptions{
-		Reviewer:        in.Reviewer,
+	prompt := buildReviewerAuditPrompt(&detail, string(in.Mode), in.BaseRevision, ws.refDir, ws.repoMapDir)
+	hb.Update(resumeSession, "Running "+reviewer)
+	cliRes, stopRequested, runErr := executeCLIWithWorkerStop(ctx, hb, &reviewerRunOptions{
+		Reviewer:        reviewer,
 		Binary:          bin,
 		AgyMode:         a.cfg.AgyMode,
 		Prompt:          prompt,
@@ -383,17 +386,17 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		OutFile:         outFile,
 		ResumeSessionID: resumeSession,
 	})
+	if stopRequested {
+		return reviewwf.ReviewerTaskResult{}, worker.ErrWorkerShutdown
+	}
 	sessionID := cmp.Or(cliRes.SessionID, resumeSession)
 
 	// If a delta/retry resume failed because the local session no longer exists, retry once fresh inside this attempt.
-	if runErr != nil && resumeSession != "" && ctx.Err() == nil && !isAuthExpiredOutput(runErr, cliRes.Stderr, cliRes.FinalText) {
+	if runErr != nil && resumeSession != "" && ctx.Err() == nil && canFallbackToFreshSession(runErr, cliRes.Stderr, cliRes.FinalText) {
 		_ = os.Remove(outFile)
-		_, _ = a.client.UpdateReviewAuditRunStatus(ctx, in.ReviewID, in.AuditID, in.Reviewer, &server.UpdateReviewAuditRunRequest{
-			Status:       store.AuditRunStatusRunning,
-			StageMessage: "Previous session unavailable; starting fresh review session",
-		})
-		cliRes, runErr = a.executeCLIWithHeartbeats(ctx, in.ReviewID, in.AuditID, in.Reviewer, &reviewerRunOptions{
-			Reviewer:   in.Reviewer,
+		hb.ResetSession("Previous session unavailable; starting fresh review session")
+		cliRes, stopRequested, runErr = executeCLIWithWorkerStop(ctx, hb, &reviewerRunOptions{
+			Reviewer:   reviewer,
 			Binary:     bin,
 			AgyMode:    a.cfg.AgyMode,
 			Prompt:     prompt,
@@ -403,6 +406,9 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 			SchemaPath: schemaPath,
 			OutFile:    outFile,
 		})
+		if stopRequested {
+			return reviewwf.ReviewerTaskResult{}, worker.ErrWorkerShutdown
+		}
 		sessionID = cmp.Or(cliRes.SessionID, sessionID)
 	}
 
@@ -410,45 +416,49 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		if ctx.Err() != nil {
 			return reviewwf.ReviewerTaskResult{}, ctx.Err()
 		}
-		authExpired := isAuthExpiredOutput(runErr, cliRes.Stderr, cliRes.FinalText)
+		hints := classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText)
 		errText := formatAgentError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText))
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, in.Reviewer, sessionID, errors.New(errText), authExpired)
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, errors.New(errText), hints)
 	}
 
 	payload, err := decodeStructuredJSON[reviewerAuditPayload](cliRes.FinalText)
 	if err != nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, in.Reviewer, sessionID, errors.New(formatAgentError(err, cliRes.FinalText)), false)
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, errors.New(formatAgentError(err, cliRes.FinalText)), reviewerErrorHints{})
 	}
 
-	if _, err := a.client.CompleteReviewAuditRun(ctx, in.ReviewID, in.AuditID, in.Reviewer, &server.CompleteReviewAuditRunRequest{
+	hb.Update(sessionID, "Uploading findings")
+	if _, err := a.client.CompleteReviewAuditRun(ctx, in.ReviewID, in.AuditID, reviewer, &server.CompleteReviewAuditRunRequest{
 		SessionID: sessionID,
 		SummaryMD: cmp.Or(strings.TrimSpace(payload.SummaryMD), "Review completed."),
 		Findings:  payload.Findings,
 	}); err != nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, in.Reviewer, sessionID, err, false)
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, err, reviewerErrorHints{})
 	}
 
 	return reviewwf.ReviewerTaskResult{
-		Reviewer:     in.Reviewer,
-		SessionID:    sessionID,
-		SummaryMD:    strings.TrimSpace(payload.SummaryMD),
-		FindingCount: len(payload.Findings),
+		Reviewer:  in.Reviewer,
+		SessionID: sessionID,
 	}, nil
 }
 
 func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in reviewwf.FollowupTaskInput) (reviewwf.FollowupTaskResult, error) {
-	bin, ok := a.resolvedBins[in.Reviewer]
+	reviewer := string(in.Reviewer)
+	bin, ok := a.resolvedBins[reviewer]
 	if !ok {
 		return reviewwf.FollowupTaskResult{}, temporal.NewNonRetryableApplicationError(
-			fmt.Sprintf("reviewer %q is not configured on this worker", in.Reviewer),
+			fmt.Sprintf("reviewer %q is not configured on this worker", reviewer),
 			reviewwf.ErrTypeInvalidInput,
 			nil,
 		)
 	}
 
+	resumeSession := loadHeartbeatSession(ctx, in.SessionID)
+	hb := startActivityHeartbeater(ctx, nil, in.ReviewID, in.AuditID, reviewer, resumeSession, "Loading follow-up context")
+	defer hb.Close()
+
 	auditDetail, err := a.client.GetReviewAudit(ctx, in.ReviewID, in.AuditID)
 	if err != nil {
-		return reviewwf.FollowupTaskResult{}, err
+		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, err)
 	}
 	var targetFinding *store.ReviewFinding
 	for i := range auditDetail.Findings {
@@ -465,9 +475,42 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		)
 	}
 
+	// Idempotency fast-path: if a previous attempt already persisted a reply for this prompt message, return immediately.
+	for i := range targetFinding.Messages {
+		m := &targetFinding.Messages[i]
+		if m.Author == store.FindingMessageAuthorReviewer && in.MessageID > 0 && m.ReplyToMessageID == in.MessageID {
+			persistedSession := ""
+			for j := range auditDetail.Runs {
+				if auditDetail.Runs[j].Reviewer == reviewer {
+					persistedSession = strings.TrimSpace(auditDetail.Runs[j].SessionID)
+					break
+				}
+			}
+			return reviewwf.FollowupTaskResult{
+				Reviewer:  in.Reviewer,
+				SessionID: cmp.Or(persistedSession, resumeSession),
+			}, nil
+		}
+	}
+
+	promptText := ""
+	for i := range targetFinding.Messages {
+		if targetFinding.Messages[i].ID == in.MessageID {
+			promptText = strings.TrimSpace(targetFinding.Messages[i].BodyMD)
+			break
+		}
+	}
+	if promptText == "" {
+		return reviewwf.FollowupTaskResult{}, temporal.NewNonRetryableApplicationError(
+			fmt.Sprintf("follow-up message %d not found on finding %d", in.MessageID, in.FindingID),
+			reviewwf.ErrTypeInvalidInput,
+			nil,
+		)
+	}
+
 	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, in.ReviewID, in.Revision, store.AuditModeFull, 0)
 	if err != nil {
-		return reviewwf.FollowupTaskResult{}, err
+		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, err)
 	}
 	defer func() { _ = ws.Close() }()
 
@@ -477,10 +520,10 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	}
 	outFile := filepath.Join(ws.jobDir, "followup_output.json")
 
-	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, in.Author, in.Prompt, ws.refDir, ws.repoMapDir)
-	resumeSession := strings.TrimSpace(in.SessionID)
-	cliRes, runErr := a.executeCLIWithHeartbeats(ctx, in.ReviewID, in.AuditID, in.Reviewer, &reviewerRunOptions{
-		Reviewer:        in.Reviewer,
+	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws.refDir, ws.repoMapDir)
+	hb.Update(resumeSession, "Running follow-up on "+reviewer)
+	cliRes, stopRequested, runErr := executeCLIWithWorkerStop(ctx, hb, &reviewerRunOptions{
+		Reviewer:        reviewer,
 		Binary:          bin,
 		AgyMode:         a.cfg.AgyMode,
 		Prompt:          prompt,
@@ -491,10 +534,14 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		OutFile:         outFile,
 		ResumeSessionID: resumeSession,
 	})
-	if runErr != nil && resumeSession != "" && ctx.Err() == nil && !isAuthExpiredOutput(runErr, cliRes.Stderr, cliRes.FinalText) {
+	if stopRequested {
+		return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
+	}
+	if runErr != nil && resumeSession != "" && ctx.Err() == nil && canFallbackToFreshSession(runErr, cliRes.Stderr, cliRes.FinalText) {
 		_ = os.Remove(outFile)
-		cliRes, runErr = a.executeCLIWithHeartbeats(ctx, in.ReviewID, in.AuditID, in.Reviewer, &reviewerRunOptions{
-			Reviewer:   in.Reviewer,
+		hb.ResetSession("Starting fresh follow-up session")
+		cliRes, stopRequested, runErr = executeCLIWithWorkerStop(ctx, hb, &reviewerRunOptions{
+			Reviewer:   reviewer,
 			Binary:     bin,
 			AgyMode:    a.cfg.AgyMode,
 			Prompt:     prompt,
@@ -504,6 +551,9 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 			SchemaPath: schemaPath,
 			OutFile:    outFile,
 		})
+		if stopRequested {
+			return reviewwf.FollowupTaskResult{}, worker.ErrWorkerShutdown
+		}
 	}
 	sessionID := cmp.Or(cliRes.SessionID, resumeSession)
 	if runErr != nil {
@@ -511,10 +561,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 			return reviewwf.FollowupTaskResult{}, ctx.Err()
 		}
 		errText := formatAgentError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText))
-		if isAuthExpiredOutput(runErr, cliRes.Stderr, cliRes.FinalText) {
-			return reviewwf.FollowupTaskResult{}, temporal.NewNonRetryableApplicationError(errText, reviewwf.ErrTypeAuthExpired, runErr)
-		}
-		return reviewwf.FollowupTaskResult{}, errors.New(errText)
+		return reviewwf.FollowupTaskResult{}, wrapCLIFailureError(errText, runErr, classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText))
 	}
 
 	payload, err := decodeStructuredJSON[reviewerFollowupPayload](cliRes.FinalText)
@@ -522,8 +569,10 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		return reviewwf.FollowupTaskResult{}, errors.New(formatAgentError(err, cliRes.FinalText))
 	}
 	stance := cmp.Or(strings.ToLower(strings.TrimSpace(payload.Stance)), store.FindingStanceMaintained)
+	hb.Update(sessionID, "Uploading follow-up reply")
 	if _, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &server.ReplyReviewFindingRequest{
-		Reviewer:          in.Reviewer,
+		ReplyToMessageID:  in.MessageID,
+		Reviewer:          reviewer,
 		SessionID:         sessionID,
 		Stance:            stance,
 		BodyMD:            strings.TrimSpace(payload.BodyMD),
@@ -531,17 +580,12 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		UpdatedLikelihood: strings.TrimSpace(payload.UpdatedLikelihood),
 		References:        payload.References,
 	}); err != nil {
-		if isNonRetryableAPIError(err) {
-			return reviewwf.FollowupTaskResult{}, temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
-		}
-		return reviewwf.FollowupTaskResult{}, err
+		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, err)
 	}
 
 	return reviewwf.FollowupTaskResult{
 		Reviewer:  in.Reviewer,
 		SessionID: sessionID,
-		Stance:    stance,
-		BodyMD:    strings.TrimSpace(payload.BodyMD),
 	}, nil
 }
 
@@ -549,7 +593,7 @@ func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.
 	failed := make([]store.FailedReviewerRun, 0, len(in.FailedReviewers))
 	for _, fr := range in.FailedReviewers {
 		failed = append(failed, store.FailedReviewerRun{
-			Reviewer: fr.Reviewer,
+			Reviewer: string(fr.Reviewer),
 			Error:    fr.Error,
 		})
 	}
@@ -557,35 +601,46 @@ func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.
 		FailedReviewers: failed,
 		RebuttalFailure: in.RebuttalFailure,
 	})
-	return err
+	return classifyAPIError(ctx, err)
 }
 
 func (a *reviewWorkerActivities) CancelAudit(ctx context.Context, in reviewwf.CancelAuditInput) error {
 	_, err := a.client.CancelReviewAudit(ctx, in.ReviewID, in.AuditID, in.Reason)
-	return err
+	return classifyAPIError(ctx, err)
 }
 
-func (a *reviewWorkerActivities) executeCLIWithHeartbeats(
+type activityHeartbeater struct {
+	ctx          context.Context
+	client       *Client
+	reviewID     string
+	auditID      string
+	reviewer     string
+	mu           sync.Mutex
+	latestHB     reviewwf.ReviewerHeartbeat
+	lastPushTime time.Time
+	lastSentSid  string
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+}
+
+func startActivityHeartbeater(
 	ctx context.Context,
-	reviewID, auditID, reviewer string,
-	opts *reviewerRunOptions,
-) (reviewerCLIResult, error) {
-	var (
-		mu           sync.Mutex
-		latestHB     = reviewwf.ReviewerHeartbeat{SessionID: opts.ResumeSessionID, Stage: "Running " + reviewer}
-		lastPushTime time.Time
-		lastSentSid  = opts.ResumeSessionID
-	)
-
-	recordHB := func(hb reviewwf.ReviewerHeartbeat) {
-		// Safe outside Temporal activity context during direct unit tests.
-		defer func() { _ = recover() }()
-		activity.RecordHeartbeat(ctx, hb)
+	apiClient *Client,
+	reviewID, auditID, reviewer, sessionID, stage string,
+) *activityHeartbeater {
+	hbCtx, cancel := context.WithCancel(ctx)
+	hb := &activityHeartbeater{
+		ctx:         ctx,
+		client:      apiClient,
+		reviewID:    reviewID,
+		auditID:     auditID,
+		reviewer:    reviewer,
+		latestHB:    reviewwf.ReviewerHeartbeat{SessionID: sessionID, Stage: stage},
+		lastSentSid: sessionID,
+		cancel:      cancel,
 	}
-
-	hbCtx, stopHB := context.WithCancel(ctx)
-	var hbWG sync.WaitGroup
-	hbWG.Go(func() {
+	recordActivityHeartbeat(ctx, hb.latestHB)
+	hb.wg.Go(func() {
 		ticker := time.NewTicker(reviewHeartbeatInterval)
 		defer ticker.Stop()
 		for {
@@ -593,90 +648,264 @@ func (a *reviewWorkerActivities) executeCLIWithHeartbeats(
 			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
-				mu.Lock()
-				hb := latestHB
-				mu.Unlock()
-				recordHB(hb)
+				hb.mu.Lock()
+				snap := hb.latestHB
+				hb.mu.Unlock()
+				recordActivityHeartbeat(ctx, snap)
 			}
 		}
 	})
-
-	onProgress := func(sessionID, stage string) {
-		mu.Lock()
-		if sessionID != "" {
-			latestHB.SessionID = sessionID
-		}
-		if stage != "" {
-			latestHB.Stage = stage
-		}
-		hb := latestHB
-		now := time.Now()
-		shouldPush := (hb.SessionID != "" && hb.SessionID != lastSentSid) || now.Sub(lastPushTime) >= reviewStatusPushMinGap
-		if shouldPush {
-			lastPushTime = now
-			lastSentSid = hb.SessionID
-		}
-		mu.Unlock()
-
-		recordHB(hb)
-		if shouldPush {
-			_, _ = a.client.UpdateReviewAuditRunStatus(ctx, reviewID, auditID, reviewer, &server.UpdateReviewAuditRunRequest{
-				Status:       store.AuditRunStatusRunning,
-				StageMessage: hb.Stage,
-				SessionID:    hb.SessionID,
-			})
-		}
-	}
-
-	res, err := runReviewerCLI(ctx, opts, onProgress)
-	stopHB()
-	hbWG.Wait()
-	return res, err
+	return hb
 }
 
-func isNonRetryableAPIError(err error) bool {
+func (hb *activityHeartbeater) Update(sessionID, stage string) {
+	hb.mu.Lock()
+	if sessionID != "" {
+		hb.latestHB.SessionID = sessionID
+	}
+	if stage != "" {
+		hb.latestHB.Stage = stage
+	}
+	snap := hb.latestHB
+	now := time.Now()
+	shouldPush := hb.client != nil && ((snap.SessionID != "" && snap.SessionID != hb.lastSentSid) || now.Sub(hb.lastPushTime) >= reviewStatusPushMinGap)
+	if shouldPush {
+		hb.lastPushTime = now
+		hb.lastSentSid = snap.SessionID
+	}
+	hb.mu.Unlock()
+
+	recordActivityHeartbeat(hb.ctx, snap)
+	if shouldPush {
+		hb.pushStatusBounded(snap)
+	}
+}
+
+func (hb *activityHeartbeater) ResetSession(stage string) {
+	hb.mu.Lock()
+	hb.latestHB.SessionID = ""
+	if stage != "" {
+		hb.latestHB.Stage = stage
+	}
+	snap := hb.latestHB
+	hb.lastPushTime = time.Now()
+	hb.lastSentSid = ""
+	hb.mu.Unlock()
+
+	recordActivityHeartbeat(hb.ctx, snap)
+	if hb.client != nil {
+		hb.pushStatusBounded(snap)
+	}
+}
+
+func (hb *activityHeartbeater) PushStatus(sessionID, stage string) {
+	hb.mu.Lock()
+	hb.latestHB.SessionID = cmp.Or(sessionID, hb.latestHB.SessionID)
+	if stage != "" {
+		hb.latestHB.Stage = stage
+	}
+	snap := hb.latestHB
+	hb.lastPushTime = time.Now()
+	hb.lastSentSid = snap.SessionID
+	hb.mu.Unlock()
+
+	recordActivityHeartbeat(hb.ctx, snap)
+	if hb.client != nil {
+		hb.pushStatusBounded(snap)
+	}
+}
+
+func (hb *activityHeartbeater) pushStatusBounded(snap reviewwf.ReviewerHeartbeat) {
+	statusCtx, cancel := context.WithTimeout(hb.ctx, reviewStatusPushTimeout)
+	defer cancel()
+	_, _ = hb.client.UpdateReviewAuditRunStatus(statusCtx, hb.reviewID, hb.auditID, hb.reviewer, &server.UpdateReviewAuditRunRequest{
+		Status:       store.AuditRunStatusRunning,
+		StageMessage: snap.Stage,
+		SessionID:    snap.SessionID,
+	})
+}
+
+func (hb *activityHeartbeater) Close() {
+	if hb == nil {
+		return
+	}
+	hb.cancel()
+	hb.wg.Wait()
+}
+
+func recordActivityHeartbeat(ctx context.Context, hb reviewwf.ReviewerHeartbeat) {
+	// Safe outside Temporal activity context during direct unit tests.
+	defer func() { _ = recover() }()
+	activity.RecordHeartbeat(ctx, hb)
+}
+
+func loadHeartbeatSession(ctx context.Context, fallback string) string {
+	session := strings.TrimSpace(fallback)
+	func() {
+		defer func() { _ = recover() }()
+		if activity.HasHeartbeatDetails(ctx) {
+			var prev reviewwf.ReviewerHeartbeat
+			if err := activity.GetHeartbeatDetails(ctx, &prev); err == nil {
+				session = strings.TrimSpace(prev.SessionID)
+			}
+		}
+	}()
+	return session
+}
+
+func getActivityWorkerStopChannel(ctx context.Context) <-chan struct{} {
+	var ch <-chan struct{}
+	func() {
+		defer func() { _ = recover() }()
+		ch = activity.GetWorkerStopChannel(ctx)
+	}()
+	return ch
+}
+
+func executeCLIWithWorkerStop(
+	ctx context.Context,
+	hb *activityHeartbeater,
+	opts *reviewerRunOptions,
+) (reviewerCLIResult, bool, error) {
+	cliCtx, cancelCLI := context.WithCancel(ctx)
+	defer cancelCLI()
+
+	var (
+		stopRequested atomic.Bool
+		stopWG        sync.WaitGroup
+	)
+	if workerStopCh := getActivityWorkerStopChannel(ctx); workerStopCh != nil {
+		stopWG.Go(func() {
+			select {
+			case <-workerStopCh:
+				stopRequested.Store(true)
+				cancelCLI()
+			case <-cliCtx.Done():
+			}
+		})
+	}
+
+	res, err := runReviewerCLI(cliCtx, opts, hb.Update)
+	cancelCLI()
+	stopWG.Wait()
+	return res, stopRequested.Load(), err
+}
+
+type reviewerErrorHints struct {
+	authExpired    bool
+	invalidInput   bool
+	rateLimitDelay time.Duration
+}
+
+func classifyCLIFailureHints(err error, stderr, output string) reviewerErrorHints {
+	if isAuthExpiredOutput(err, stderr, output) {
+		return reviewerErrorHints{authExpired: true}
+	}
+	if isDeterministicCLIError(err, stderr, output) {
+		return reviewerErrorHints{invalidInput: true}
+	}
+	if delay, ok := parseRateLimitRetryDelay(err, stderr, output); ok {
+		return reviewerErrorHints{rateLimitDelay: delay}
+	}
+	return reviewerErrorHints{}
+}
+
+func canFallbackToFreshSession(err error, stderr, output string) bool {
+	hints := classifyCLIFailureHints(err, stderr, output)
+	return !hints.authExpired && !hints.invalidInput && hints.rateLimitDelay == 0
+}
+
+func wrapCLIFailureError(errText string, cause error, hints reviewerErrorHints) error {
+	switch {
+	case hints.authExpired:
+		return temporal.NewNonRetryableApplicationError(errText, reviewwf.ErrTypeAuthExpired, cause)
+	case hints.invalidInput:
+		return temporal.NewNonRetryableApplicationError(errText, reviewwf.ErrTypeInvalidInput, cause)
+	case hints.rateLimitDelay > 0:
+		return temporal.NewApplicationErrorWithOptions(errText, reviewwf.ErrTypeRateLimited, temporal.ApplicationErrorOptions{
+			Cause:          cause,
+			NextRetryDelay: hints.rateLimitDelay,
+		})
+	default:
+		return errors.New(errText)
+	}
+}
+
+func classifyAPIError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	httpErr, ok := errors.AsType[*apiHTTPError](err)
 	if !ok {
-		return false
+		return err
 	}
-	return httpErr.StatusCode == http.StatusBadRequest ||
-		httpErr.StatusCode == http.StatusNotFound ||
-		httpErr.StatusCode == http.StatusConflict ||
-		httpErr.StatusCode == http.StatusUnprocessableEntity
+	switch httpErr.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeAuthExpired, err)
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusUnprocessableEntity:
+		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
+	default:
+		return err
+	}
+}
+
+func activityAttemptInfo(ctx context.Context) (attempt, maxAttempts int32) {
+	attempt = 1
+	maxAttempts = defaultReviewerMaxAttempts
+	func() {
+		defer func() { _ = recover() }()
+		info := activity.GetInfo(ctx)
+		if info.Attempt > 0 {
+			attempt = info.Attempt
+		}
+		if info.RetryPolicy != nil {
+			maxAttempts = info.RetryPolicy.MaximumAttempts
+		}
+	}()
+	return attempt, maxAttempts
 }
 
 func (a *reviewWorkerActivities) handleReviewerError(
 	ctx context.Context,
 	reviewID, auditID, reviewer, sessionID string,
 	err error,
-	authExpired bool,
+	hints reviewerErrorHints,
 ) (reviewwf.ReviewerTaskResult, error) {
-	if isNonRetryableAPIError(err) {
-		return reviewwf.ReviewerTaskResult{}, temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
+	if ctx.Err() != nil {
+		return reviewwf.ReviewerTaskResult{}, ctx.Err()
 	}
-	attempt := int32(1)
-	func() {
-		defer func() { _ = recover() }()
-		attempt = activity.GetInfo(ctx).Attempt
-	}()
+	if httpErr, ok := errors.AsType[*apiHTTPError](err); ok {
+		switch httpErr.StatusCode {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			hints.authExpired = true
+		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusUnprocessableEntity:
+			hints.invalidInput = true
+		}
+	}
 
-	isFinal := authExpired || attempt >= 3
+	attempt, maxAttempts := activityAttemptInfo(ctx)
+	isFinal := hints.authExpired || hints.invalidInput || (maxAttempts > 0 && attempt >= maxAttempts)
 	if isFinal {
-		_, _ = a.client.FailReviewAuditRun(ctx, reviewID, auditID, reviewer, &server.FailReviewAuditRunRequest{
+		failCtx, cancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
+		_, _ = a.client.FailReviewAuditRun(failCtx, reviewID, auditID, reviewer, &server.FailReviewAuditRunRequest{
 			SessionID:    sessionID,
 			ErrorMessage: err.Error(),
 		})
+		cancel()
 	} else {
-		_, _ = a.client.UpdateReviewAuditRunStatus(ctx, reviewID, auditID, reviewer, &server.UpdateReviewAuditRunRequest{
+		statusCtx, cancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
+		_, _ = a.client.UpdateReviewAuditRunStatus(statusCtx, reviewID, auditID, reviewer, &server.UpdateReviewAuditRunRequest{
 			Status:       store.AuditRunStatusRunning,
 			StageMessage: fmt.Sprintf("Attempt %d failed; retrying", attempt),
 			SessionID:    sessionID,
 		})
+		cancel()
 	}
-	if authExpired {
-		return reviewwf.ReviewerTaskResult{}, temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeAuthExpired, err)
-	}
-	return reviewwf.ReviewerTaskResult{}, err
+
+	return reviewwf.ReviewerTaskResult{}, wrapCLIFailureError(err.Error(), err, hints)
 }
 
 type auditWorkspace struct {

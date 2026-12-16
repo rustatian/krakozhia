@@ -82,7 +82,7 @@ const (
 	reviewAuditColumns = `id, review_id, revision, mode, base_revision, workflow_id, workflow_run_id, status, triage_summary_md, error_message, created_at, updated_at`
 	reviewRunColumns   = `id, audit_id, reviewer, status, stage_message, session_id, summary_md, error_message, started_at, finished_at, updated_at`
 	reviewFindColumns  = `id, audit_id, review_id, revision, reviewer, duplicate_of_id, severity, likelihood, category, file_path, side, start_line, end_line, code_snippet, title, body_md, trigger_md, suggested_fix_md, references_json, triage_status, main_agent_note, main_agent_rebuttals, human_decision, fixed_in_revision, created_at, updated_at`
-	reviewMsgColumns   = `id, finding_id, author, reviewer, stance, body_md, references_json, created_at`
+	reviewMsgColumns   = `id, finding_id, COALESCE(reply_to_message_id, 0), author, reviewer, stance, body_md, references_json, created_at`
 )
 
 // DefaultReviewers lists the independent CLI reviewers run on each code review audit.
@@ -136,14 +136,15 @@ type ReviewAuditRun struct {
 
 // ReviewFindingMessage stores one rebuttal challenge, human question, or reviewer response on a finding.
 type ReviewFindingMessage struct {
-	ID         int64                 `json:"id"`
-	FindingID  int64                 `json:"finding_id"`
-	Author     string                `json:"author"`
-	Reviewer   string                `json:"reviewer,omitempty"`
-	Stance     string                `json:"stance,omitempty"`
-	BodyMD     string                `json:"body_md"`
-	References []ReviewCodeReference `json:"references,omitempty"`
-	CreatedAt  time.Time             `json:"created_at"`
+	ID               int64                 `json:"id"`
+	FindingID        int64                 `json:"finding_id"`
+	ReplyToMessageID int64                 `json:"reply_to_message_id,omitzero"`
+	Author           string                `json:"author"`
+	Reviewer         string                `json:"reviewer,omitempty"`
+	Stance           string                `json:"stance,omitempty"`
+	BodyMD           string                `json:"body_md"`
+	References       []ReviewCodeReference `json:"references,omitempty"`
+	CreatedAt        time.Time             `json:"created_at"`
 }
 
 // ReviewFinding represents one structured finding emitted by a reviewer agent plus triage and human fix state.
@@ -944,21 +945,28 @@ func (s *Store) FinalizeReviewAuditPassWithFailures(ctx context.Context, in *Fin
 	return detail, nil
 }
 
+// ResetReviewAuditRunResult returns the re-queued audit detail along with prior values for rollback if dispatch fails.
+type ResetReviewAuditRunResult struct {
+	Detail              ReviewAuditDetail
+	PreviousAuditStatus string
+	PreviousRunError    string
+}
+
 // ResetReviewAuditRunForRetry re-queues a failed reviewer run on an existing audit.
-func (s *Store) ResetReviewAuditRunForRetry(ctx context.Context, reviewID, auditID, reviewer string) (ReviewAuditDetail, error) {
+func (s *Store) ResetReviewAuditRunForRetry(ctx context.Context, reviewID, auditID, reviewer string) (ResetReviewAuditRunResult, error) {
 	cleanReview := strings.TrimSpace(reviewID)
 	cleanAudit := strings.TrimSpace(auditID)
 	cleanReviewer, err := NormalizeReviewerName(reviewer)
 	if err != nil {
-		return ReviewAuditDetail{}, err
+		return ResetReviewAuditRunResult{}, err
 	}
 	if cleanReview == "" || cleanAudit == "" {
-		return ReviewAuditDetail{}, fmt.Errorf("%w: review_id and audit_id are required", ErrInvalidInput)
+		return ResetReviewAuditRunResult{}, fmt.Errorf("%w: review_id and audit_id are required", ErrInvalidInput)
 	}
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return ReviewAuditDetail{}, err
+		return ResetReviewAuditRunResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -967,27 +975,27 @@ func (s *Store) ResetReviewAuditRunForRetry(ctx context.Context, reviewID, audit
 		SELECT status FROM review_audits WHERE id = $1 AND review_id = $2 FOR UPDATE`,
 		cleanAudit, cleanReview).Scan(&auditStatus)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ReviewAuditDetail{}, ErrNotFound
+		return ResetReviewAuditRunResult{}, ErrNotFound
 	}
 	if err != nil {
-		return ReviewAuditDetail{}, err
+		return ResetReviewAuditRunResult{}, err
 	}
 	if auditStatus == AuditStatusCancelled {
-		return ReviewAuditDetail{}, fmt.Errorf("%w: cannot retry a cancelled audit", ErrConflict)
+		return ResetReviewAuditRunResult{}, fmt.Errorf("%w: cannot retry a cancelled audit", ErrConflict)
 	}
 
-	var runStatus string
+	var runStatus, runError string
 	err = tx.QueryRow(ctx, `
-		SELECT status FROM review_audit_runs WHERE audit_id = $1 AND reviewer = $2 FOR UPDATE`,
-		cleanAudit, cleanReviewer).Scan(&runStatus)
+		SELECT status, error_message FROM review_audit_runs WHERE audit_id = $1 AND reviewer = $2 FOR UPDATE`,
+		cleanAudit, cleanReviewer).Scan(&runStatus, &runError)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ReviewAuditDetail{}, ErrNotFound
+		return ResetReviewAuditRunResult{}, ErrNotFound
 	}
 	if err != nil {
-		return ReviewAuditDetail{}, err
+		return ResetReviewAuditRunResult{}, err
 	}
 	if runStatus != AuditRunStatusFailed {
-		return ReviewAuditDetail{}, fmt.Errorf("%w: reviewer %q is %s, only failed runs can be retried", ErrConflict, cleanReviewer, runStatus)
+		return ResetReviewAuditRunResult{}, fmt.Errorf("%w: reviewer %q is %s, only failed runs can be retried", ErrConflict, cleanReviewer, runStatus)
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -995,24 +1003,69 @@ func (s *Store) ResetReviewAuditRunForRetry(ctx context.Context, reviewID, audit
 		SET status = $3, stage_message = 'Retrying', error_message = '', finished_at = NULL, updated_at = NOW()
 		WHERE audit_id = $1 AND reviewer = $2`,
 		cleanAudit, cleanReviewer, AuditRunStatusQueued); err != nil {
-		return ReviewAuditDetail{}, err
+		return ResetReviewAuditRunResult{}, err
 	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE review_audits
 		SET status = $2, error_message = '', updated_at = NOW()
 		WHERE id = $1`,
 		cleanAudit, AuditStatusReviewing); err != nil {
-		return ReviewAuditDetail{}, err
+		return ResetReviewAuditRunResult{}, err
 	}
 
 	detail, err := loadReviewAuditDetailTx(ctx, tx, cleanAudit)
 	if err != nil {
-		return ReviewAuditDetail{}, err
+		return ResetReviewAuditRunResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return ReviewAuditDetail{}, err
+		return ResetReviewAuditRunResult{}, err
 	}
-	return detail, nil
+	return ResetReviewAuditRunResult{
+		Detail:              detail,
+		PreviousAuditStatus: auditStatus,
+		PreviousRunError:    runError,
+	}, nil
+}
+
+// RevertReviewAuditRunRetry restores run and audit status when dispatching a retry Update to Temporal fails.
+func (s *Store) RevertReviewAuditRunRetry(ctx context.Context, reviewID, auditID, reviewer, prevAuditStatus, prevRunError string) error {
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	cleanReviewer, err := NormalizeReviewerName(reviewer)
+	if err != nil {
+		return err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var currentAuditStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT status FROM review_audits WHERE id = $1 AND review_id = $2 FOR UPDATE`,
+		cleanAudit, cleanReview).Scan(&currentAuditStatus)
+	if err != nil {
+		return err
+	}
+
+	cleanErr := cmp.Or(sanitizeAuditError(prevRunError), "reviewer run failed")
+	tag, err := tx.Exec(ctx, `
+		UPDATE review_audit_runs
+		SET status = $3, stage_message = 'Failed', error_message = $4, finished_at = COALESCE(finished_at, NOW()), updated_at = NOW()
+		WHERE audit_id = $1 AND reviewer = $2 AND status = $5`,
+		cleanAudit, cleanReviewer, AuditRunStatusFailed, cleanErr, AuditRunStatusQueued)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() > 0 && currentAuditStatus == AuditStatusReviewing && strings.TrimSpace(prevAuditStatus) != "" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
+			cleanAudit, strings.TrimSpace(prevAuditStatus)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // CancelReviewAudit marks one active audit and its unfinished runs cancelled.
@@ -1574,7 +1627,7 @@ func scanReviewFindingMessage(row pgx.Row) (ReviewFindingMessage, error) {
 	var m ReviewFindingMessage
 	var refsRaw []byte
 	err := row.Scan(
-		&m.ID, &m.FindingID, &m.Author, &m.Reviewer, &m.Stance, &m.BodyMD, &refsRaw, &m.CreatedAt,
+		&m.ID, &m.FindingID, &m.ReplyToMessageID, &m.Author, &m.Reviewer, &m.Stance, &m.BodyMD, &refsRaw, &m.CreatedAt,
 	)
 	if err != nil {
 		return ReviewFindingMessage{}, err

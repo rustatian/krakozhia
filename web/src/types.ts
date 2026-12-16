@@ -258,6 +258,7 @@ export interface ReviewAuditRun {
 export interface ReviewFindingMessage {
   id: number;
   finding_id: number;
+  reply_to_message_id?: number;
   author: ReviewFindingMessageAuthor;
   reviewer?: string;
   stance?: ReviewFindingStance;

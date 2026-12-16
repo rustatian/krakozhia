@@ -34,6 +34,7 @@ type RecordReviewFindingReplyInput struct {
 	ReviewID          string
 	AuditID           string
 	FindingID         int64
+	ReplyToMessageID  int64
 	Reviewer          string
 	SessionID         string
 	Stance            string
@@ -206,8 +207,8 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 	}, nil
 }
 
-// RevertMainAgentChallenge rolls back a recorded main-agent rebuttal if delivering the Temporal follow-up signal fails.
-func (s *Store) RevertMainAgentChallenge(ctx context.Context, reviewID, auditID string, findingID, messageID int64) error {
+// RevertReviewFindingChallenge rolls back a recorded main-agent rebuttal or human question if delivering the Temporal Update fails.
+func (s *Store) RevertReviewFindingChallenge(ctx context.Context, reviewID, auditID string, findingID, messageID int64, author string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -226,27 +227,29 @@ func (s *Store) RevertMainAgentChallenge(ctx context.Context, reviewID, auditID 
 		messageID, findingID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(ctx, `
-		UPDATE review_findings
-		SET triage_status = $2,
-		    main_agent_rebuttals = GREATEST(0, main_agent_rebuttals - 1),
-		    updated_at = NOW()
-		WHERE id = $1 AND audit_id = $3`,
-		findingID, FindingTriagePending, auditID); err != nil {
-		return err
-	}
-	if auditStatus == AuditStatusRebuttalRunning {
-		var disputedCount int
-		if err := tx.QueryRow(ctx, `
-			SELECT count(*) FROM review_findings WHERE audit_id = $1 AND triage_status = $2`,
-			auditID, FindingTriageDisputed).Scan(&disputedCount); err != nil {
+	if strings.TrimSpace(author) == FindingMessageAuthorMainAgent {
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_findings
+			SET triage_status = $2,
+			    main_agent_rebuttals = GREATEST(0, main_agent_rebuttals - 1),
+			    updated_at = NOW()
+			WHERE id = $1 AND audit_id = $3`,
+			findingID, FindingTriagePending, auditID); err != nil {
 			return err
 		}
-		if disputedCount == 0 {
-			if _, err := tx.Exec(ctx, `
-				UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
-				auditID, AuditStatusAwaitingTriage); err != nil {
+		if auditStatus == AuditStatusRebuttalRunning {
+			var disputedCount int
+			if err := tx.QueryRow(ctx, `
+				SELECT count(*) FROM review_findings WHERE audit_id = $1 AND triage_status = $2`,
+				auditID, FindingTriageDisputed).Scan(&disputedCount); err != nil {
 				return err
+			}
+			if disputedCount == 0 {
+				if _, err := tx.Exec(ctx, `
+					UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
+					auditID, AuditStatusAwaitingTriage); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -323,10 +326,31 @@ func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFi
 		return ReviewAuditDetail{}, err
 	}
 
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO review_finding_messages (finding_id, author, reviewer, stance, body_md, references_json)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
-		in.FindingID, FindingMessageAuthorReviewer, reviewer, stance, body, refsJSON); err != nil {
+	var replyTo *int64
+	if in.ReplyToMessageID > 0 {
+		replyTo = new(in.ReplyToMessageID)
+	}
+
+	var insertedID int64
+	err = tx.QueryRow(ctx, `
+		INSERT INTO review_finding_messages (finding_id, reply_to_message_id, author, reviewer, stance, body_md, references_json)
+		VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
+		ON CONFLICT (finding_id, reply_to_message_id)
+		WHERE author = 'reviewer' AND reply_to_message_id IS NOT NULL
+		DO NOTHING
+		RETURNING id`,
+		in.FindingID, replyTo, FindingMessageAuthorReviewer, reviewer, stance, body, refsJSON).Scan(&insertedID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		detail, loadErr := loadReviewAuditDetailTx(ctx, tx, auditID)
+		if loadErr != nil {
+			return ReviewAuditDetail{}, loadErr
+		}
+		if commitErr := tx.Commit(ctx); commitErr != nil {
+			return ReviewAuditDetail{}, commitErr
+		}
+		return detail, nil
+	}
+	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
 

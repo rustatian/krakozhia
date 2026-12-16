@@ -14,7 +14,11 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -509,12 +513,9 @@ func isAuthExpiredOutput(err error, stderr, output string) bool {
 		"login required",
 		"invalid api key",
 	}
-	for _, m := range markers {
-		if strings.Contains(combined, m) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(markers, func(m string) bool {
+		return strings.Contains(combined, m)
+	})
 }
 
 func buildReviewerAuditPrompt(
@@ -553,10 +554,65 @@ func buildReviewerAuditPrompt(
 	return b.String()
 }
 
+var retryAfterSecondsRE = regexp.MustCompile(`(?i)(?:retry[- ]after[:=\s]+|try again in\s+)(\d+)\s*(?:s|sec|seconds)?`)
+
+func parseRateLimitRetryDelay(err error, stderr, output string) (time.Duration, bool) {
+	combined := strings.ToLower(strings.Join([]string{
+		fmt.Sprint(err),
+		stderr,
+		output,
+	}, " "))
+	rateLimitMarkers := []string{
+		"429 too many requests",
+		"status 429",
+		"http 429",
+		"rate limit",
+		"rate_limit",
+		"too many requests",
+		"resource_exhausted",
+		"quota exceeded",
+	}
+	if !slices.ContainsFunc(rateLimitMarkers, func(m string) bool {
+		return strings.Contains(combined, m)
+	}) {
+		return 0, false
+	}
+	delay := time.Minute
+	if sub := retryAfterSecondsRE.FindStringSubmatch(combined); len(sub) == 2 {
+		if secs, convErr := strconv.Atoi(sub[1]); convErr == nil && secs > 0 {
+			delay = min(max(time.Duration(secs)*time.Second, 5*time.Second), 5*time.Minute)
+		}
+	}
+	return delay, true
+}
+
+func isDeterministicCLIError(err error, stderr, output string) bool {
+	combined := strings.ToLower(strings.Join([]string{
+		fmt.Sprint(err),
+		stderr,
+		output,
+	}, " "))
+	markers := []string{
+		"unknown flag",
+		"unexpected argument",
+		"unrecognized option",
+		"invalid json schema",
+		"invalid_json_schema",
+		"model_not_found",
+		"model not found",
+		"content policy",
+		"safety filter",
+	}
+	return slices.ContainsFunc(markers, func(m string) bool {
+		return strings.Contains(combined, m)
+	})
+}
+
 func buildReviewerFollowupPrompt(
 	detail *server.ReviewDetailResponse,
 	finding *store.ReviewFinding,
 	author string,
+	messageID int64,
 	question string,
 	refDir string,
 	repoMapDir string,
@@ -571,11 +627,16 @@ func buildReviewerFollowupPrompt(
 	if finding.TriggerMD != "" {
 		fmt.Fprintf(&b, "\nOriginal Trigger:\n%s\n", finding.TriggerMD)
 	}
-	if len(finding.Messages) > 0 {
-		b.WriteString("\nPrior Discussion:\n")
-		for _, m := range finding.Messages {
-			fmt.Fprintf(&b, "- [%s %s] %s\n", m.Author, m.Stance, m.BodyMD)
+	priorCount := 0
+	for _, m := range finding.Messages {
+		if messageID > 0 && m.ID == messageID {
+			continue
 		}
+		if priorCount == 0 {
+			b.WriteString("\nPrior Discussion:\n")
+		}
+		priorCount++
+		fmt.Fprintf(&b, "- [%s %s] %s\n", m.Author, m.Stance, m.BodyMD)
 	}
 	fmt.Fprintf(&b, "\nNew %s Message:\n%s\n", author, question)
 	fmt.Fprintf(&b, "\nRead-only snapshot: %s\n", filepath.Join(refDir, "review"))

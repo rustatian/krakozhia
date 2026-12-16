@@ -49,6 +49,7 @@ type AskReviewFindingRequest struct {
 
 // ReplyReviewFindingRequest persists one reviewer's response to a main-agent rebuttal or human question.
 type ReplyReviewFindingRequest struct {
+	ReplyToMessageID  int64                       `json:"reply_to_message_id,omitzero"`
 	Reviewer          string                      `json:"reviewer"`
 	SessionID         string                      `json:"session_id,omitempty"`
 	Stance            string                      `json:"stance"`

@@ -21,8 +21,8 @@ import (
 // AuditWorkflowClient abstracts Temporal workflow orchestration so server handlers stay testable without a cluster.
 type AuditWorkflowClient interface {
 	StartAudit(ctx context.Context, workflowID string, in reviewwf.ReviewAuditInput) (string, string, error)
-	SignalFollowup(ctx context.Context, workflowID, runID string, sig reviewwf.FollowupSignal) error
-	SignalRetryReviewer(ctx context.Context, workflowID, runID, reviewer string) error
+	RequestFollowup(ctx context.Context, workflowID, firstExecutionRunID string, req reviewwf.FollowupRequest) error
+	RequestRetryReviewer(ctx context.Context, workflowID, firstExecutionRunID string, reviewer reviewwf.Reviewer) error
 	SignalComplete(ctx context.Context, workflowID, runID, reason string) error
 	CancelAudit(ctx context.Context, workflowID, firstExecutionRunID string) error
 	WorkflowURL(workflowID, runID string) string
@@ -121,22 +121,33 @@ func (s *Server) startReviewAudit(
 		return ReviewAuditDetailResponse{}, false, nil
 	}
 
-	reviewers := make([]string, 0, len(created.Detail.Runs))
+	reviewers := make([]reviewwf.Reviewer, 0, len(created.Detail.Runs))
 	for i := range created.Detail.Runs {
-		reviewers = append(reviewers, created.Detail.Runs[i].Reviewer)
+		reviewers = append(reviewers, reviewwf.Reviewer(created.Detail.Runs[i].Reviewer))
+	}
+	var priorSessions map[reviewwf.Reviewer]string
+	if len(created.PriorSessions) > 0 {
+		priorSessions = make(map[reviewwf.Reviewer]string, len(created.PriorSessions))
+		for k, v := range created.PriorSessions {
+			priorSessions[reviewwf.Reviewer(k)] = v
+		}
 	}
 
 	wfID, runID, err := s.auditWF.StartAudit(ctx, created.Detail.Audit.WorkflowID, reviewwf.ReviewAuditInput{
 		AuditID:       created.Detail.Audit.ID,
 		ReviewID:      created.Detail.Audit.ReviewID,
 		Revision:      created.Detail.Audit.Revision,
-		Mode:          created.Detail.Audit.Mode,
+		Mode:          reviewwf.AuditMode(created.Detail.Audit.Mode),
 		BaseRevision:  created.Detail.Audit.BaseRevision,
 		Reviewers:     reviewers,
-		PriorSessions: created.PriorSessions,
+		PriorSessions: priorSessions,
 	})
 	if err != nil {
-		_, _ = s.store.CancelReviewAudit(ctx, created.Detail.Audit.ReviewID, created.Detail.Audit.ID, "failed to start workflow: "+err.Error())
+		cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if _, cancelErr := s.store.CancelReviewAudit(cancelCtx, created.Detail.Audit.ReviewID, created.Detail.Audit.ID, "failed to start workflow: "+err.Error()); cancelErr != nil {
+			slog.Warn("cancel audit in store after temporal start failure", "audit_id", created.Detail.Audit.ID, "error", cancelErr)
+		}
 		return ReviewAuditDetailResponse{}, false, fmt.Errorf("start temporal audit workflow: %w", err)
 	}
 
@@ -203,7 +214,9 @@ func (s *Server) completeActiveAuditsForReview(ctx context.Context, reviewID, re
 		a := &completed[i]
 		if s.auditWF != nil && a.WorkflowID != "" {
 			sigCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			_ = s.auditWF.SignalComplete(sigCtx, a.WorkflowID, a.WorkflowRunID, reason)
+			if sigErr := s.auditWF.SignalComplete(sigCtx, a.WorkflowID, a.WorkflowRunID, reason); sigErr != nil {
+				slog.Warn("signal temporal audit complete", "audit_id", a.ID, "workflow_id", a.WorkflowID, "reason", reason, "error", sigErr)
+			}
 			cancel()
 		}
 		s.publishAuditEvent("audit.updated", a.ReviewID, a.Revision, a.ID, a.Status, 0)
@@ -403,14 +416,19 @@ func (s *Server) handleRetryReviewAuditRun(w http.ResponseWriter, r *http.Reques
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
 	reviewer := strings.TrimSpace(r.PathValue("reviewer"))
-	detail, err := s.store.ResetReviewAuditRunForRetry(r.Context(), reviewID, auditID, reviewer)
+	resetRes, err := s.store.ResetReviewAuditRunForRetry(r.Context(), reviewID, auditID, reviewer)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	if err := s.auditWF.SignalRetryReviewer(r.Context(), detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, reviewer); err != nil {
-		_, _ = s.store.FailReviewAuditRun(context.WithoutCancel(r.Context()), reviewID, auditID, reviewer, "", "failed to signal retry: "+err.Error())
-		writeError(w, fmt.Errorf("signal temporal retry_reviewer: %w", err))
+	detail := resetRes.Detail
+	if err := s.auditWF.RequestRetryReviewer(r.Context(), detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, reviewwf.Reviewer(reviewer)); err != nil {
+		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+		defer cancel()
+		if revErr := s.store.RevertReviewAuditRunRetry(revertCtx, reviewID, auditID, reviewer, resetRes.PreviousAuditStatus, resetRes.PreviousRunError); revErr != nil {
+			slog.Warn("revert reviewer retry state after temporal update failure", "audit_id", auditID, "reviewer", reviewer, "error", revErr)
+		}
+		writeError(w, fmt.Errorf("request temporal retry_reviewer: %w", err))
 		return
 	}
 	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
@@ -445,15 +463,19 @@ func (s *Server) handleAskReviewFinding(w http.ResponseWriter, r *http.Request) 
 		writeError(w, err)
 		return
 	}
-	if err := s.auditWF.SignalFollowup(r.Context(), res.Audit.WorkflowID, res.Audit.WorkflowRunID, reviewwf.FollowupSignal{
+	if err := s.auditWF.RequestFollowup(r.Context(), res.Audit.WorkflowID, res.Audit.WorkflowRunID, reviewwf.FollowupRequest{
 		FindingID: res.Finding.ID,
-		Reviewer:  res.Finding.Reviewer,
-		Author:    store.FindingMessageAuthorHuman,
+		Reviewer:  reviewwf.Reviewer(res.Finding.Reviewer),
+		Author:    reviewwf.FollowupAuthorHuman,
 		MessageID: res.Message.ID,
-		Prompt:    res.Message.BodyMD,
 		SessionID: res.SessionID,
 	}); err != nil {
-		writeError(w, fmt.Errorf("signal temporal followup: %w", err))
+		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+		defer cancel()
+		if revErr := s.store.RevertReviewFindingChallenge(revertCtx, res.Audit.ReviewID, res.Audit.ID, res.Finding.ID, res.Message.ID, store.FindingMessageAuthorHuman); revErr != nil {
+			slog.Warn("revert human question after temporal update failure", "audit_id", res.Audit.ID, "finding_id", res.Finding.ID, "error", revErr)
+		}
+		writeError(w, fmt.Errorf("request temporal followup: %w", err))
 		return
 	}
 	s.publishAuditEvent("audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID)
@@ -482,6 +504,7 @@ func (s *Server) handleReplyReviewFinding(w http.ResponseWriter, r *http.Request
 		ReviewID:          reviewID,
 		AuditID:           auditID,
 		FindingID:         findingID,
+		ReplyToMessageID:  req.ReplyToMessageID,
 		Reviewer:          req.Reviewer,
 		SessionID:         req.SessionID,
 		Stance:            req.Stance,
@@ -524,7 +547,11 @@ func (s *Server) handleSubmitReviewFixPlan(w http.ResponseWriter, r *http.Reques
 		s.publishAuditEvent("findings.fix_approved", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
 	case store.AuditStatusCompleted:
 		if s.auditWF != nil && detail.Audit.WorkflowID != "" {
-			_ = s.auditWF.SignalComplete(r.Context(), detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, "no_fixes_needed")
+			sigCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			if sigErr := s.auditWF.SignalComplete(sigCtx, detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, "no_fixes_needed"); sigErr != nil {
+				slog.Warn("signal temporal audit complete", "audit_id", detail.Audit.ID, "workflow_id", detail.Audit.WorkflowID, "reason", "no_fixes_needed", "error", sigErr)
+			}
+			cancel()
 		}
 	}
 	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
@@ -569,16 +596,19 @@ func (s *Server) challengeReviewFindingMCP(ctx context.Context, in *mcpChallenge
 	if err != nil {
 		return mcpChallengeReviewFindingOutput{}, err
 	}
-	if err := s.auditWF.SignalFollowup(ctx, res.Audit.WorkflowID, res.Audit.WorkflowRunID, reviewwf.FollowupSignal{
+	if err := s.auditWF.RequestFollowup(ctx, res.Audit.WorkflowID, res.Audit.WorkflowRunID, reviewwf.FollowupRequest{
 		FindingID: res.Finding.ID,
-		Reviewer:  res.Finding.Reviewer,
-		Author:    store.FindingMessageAuthorMainAgent,
+		Reviewer:  reviewwf.Reviewer(res.Finding.Reviewer),
+		Author:    reviewwf.FollowupAuthorMainAgent,
 		MessageID: res.Message.ID,
-		Prompt:    res.Message.BodyMD,
 		SessionID: res.SessionID,
 	}); err != nil {
-		_ = s.store.RevertMainAgentChallenge(context.WithoutCancel(ctx), res.Audit.ReviewID, res.Audit.ID, res.Finding.ID, res.Message.ID)
-		return mcpChallengeReviewFindingOutput{}, fmt.Errorf("signal temporal followup: %w", err)
+		revertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		if revErr := s.store.RevertReviewFindingChallenge(revertCtx, res.Audit.ReviewID, res.Audit.ID, res.Finding.ID, res.Message.ID, store.FindingMessageAuthorMainAgent); revErr != nil {
+			slog.Warn("revert main agent challenge after temporal update failure", "audit_id", res.Audit.ID, "finding_id", res.Finding.ID, "error", revErr)
+		}
+		return mcpChallengeReviewFindingOutput{}, fmt.Errorf("request temporal followup: %w", err)
 	}
 	s.reviewHub.noteAgentActivity(res.Audit.ReviewID)
 	s.publishAuditEvent("audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID)
@@ -618,7 +648,11 @@ func (s *Server) markFindingsFixedMCP(ctx context.Context, in *mcpMarkFindingsFi
 	s.reviewHub.noteAgentActivity(detail.Audit.ReviewID)
 	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
 	if detail.Audit.Status == store.AuditStatusCompleted && s.auditWF != nil && detail.Audit.WorkflowID != "" {
-		_ = s.auditWF.SignalComplete(ctx, detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, "fixes_verified")
+		sigCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if sigErr := s.auditWF.SignalComplete(sigCtx, detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, "fixes_verified"); sigErr != nil {
+			slog.Warn("signal temporal audit complete", "audit_id", detail.Audit.ID, "workflow_id", detail.Audit.WorkflowID, "reason", "fixes_verified", "error", sigErr)
+		}
+		cancel()
 	}
 	return s.auditDetailResponse(&detail), nil
 }

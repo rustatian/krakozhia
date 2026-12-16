@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -28,10 +29,12 @@ type startedAuditCall struct {
 type fakeAuditWorkflowClient struct {
 	mu          sync.Mutex
 	started     []startedAuditCall
-	followups   []reviewwf.FollowupSignal
+	followups   []reviewwf.FollowupRequest
 	retries     []string
 	completes   []string
 	cancelled   []string
+	followupErr error
+	retryErr    error
 	startNotify chan startedAuditCall
 	uiURL       string
 }
@@ -56,17 +59,23 @@ func (f *fakeAuditWorkflowClient) StartAudit(_ context.Context, workflowID strin
 	return workflowID, runID, nil
 }
 
-func (f *fakeAuditWorkflowClient) SignalFollowup(_ context.Context, _, _ string, sig reviewwf.FollowupSignal) error {
+func (f *fakeAuditWorkflowClient) RequestFollowup(_ context.Context, _, _ string, req reviewwf.FollowupRequest) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.followups = append(f.followups, sig)
+	if f.followupErr != nil {
+		return f.followupErr
+	}
+	f.followups = append(f.followups, req)
 	return nil
 }
 
-func (f *fakeAuditWorkflowClient) SignalRetryReviewer(_ context.Context, _, _, reviewer string) error {
+func (f *fakeAuditWorkflowClient) RequestRetryReviewer(_ context.Context, _, _ string, reviewer reviewwf.Reviewer) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.retries = append(f.retries, reviewer)
+	if f.retryErr != nil {
+		return f.retryErr
+	}
+	f.retries = append(f.retries, string(reviewer))
 	return nil
 }
 
@@ -324,7 +333,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for Rev 1 auto-audit start")
 	}
-	if autoAudit.input.Revision != 1 || autoAudit.input.Mode != store.AuditModeFull {
+	if autoAudit.input.Revision != 1 || autoAudit.input.Mode != reviewwf.AuditModeFull {
 		t.Fatalf("unexpected auto-audit input: %+v", autoAudit.input)
 	}
 
@@ -474,6 +483,29 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("ask with mismatched auditID status = %d, want 404", resp.StatusCode)
 	}
+	// Human ask rolls back its message cleanly when Temporal rejects the Update.
+	h.wf.mu.Lock()
+	h.wf.followupErr = errors.New("audit workflow is closing")
+	h.wf.mu.Unlock()
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
+		BodyMD: "Transient failed question.",
+	}, nil)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("human ask on update error status = %d, want 500", resp.StatusCode)
+	}
+	h.wf.mu.Lock()
+	h.wf.followupErr = nil
+	h.wf.mu.Unlock()
+	afterFailedAsk, err := h.store.GetReviewAudit(ctx, created.ReviewID, auditID)
+	if err != nil {
+		t.Fatalf("GetReviewAudit after failed ask: %v", err)
+	}
+	for _, m := range afterFailedAsk.Findings[0].Messages {
+		if m.BodyMD == "Transient failed question." {
+			t.Fatalf("expected failed human question to roll back, found %+v", m)
+		}
+	}
+
 	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
 		BodyMD: "Should we return an error or saturate?",
 	}, nil)
@@ -607,6 +639,22 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	}, &finResp)
 	if resp.StatusCode != http.StatusOK || finResp.Audit.Status != store.AuditStatusAwaitingHuman {
 		t.Fatalf("finalize with timed-out codex status=%d audit=%+v", resp.StatusCode, finResp.Audit)
+	}
+
+	// Failed retry Update rolls back both review_audit_runs and review_audits.status.
+	h.wf.mu.Lock()
+	h.wf.retryErr = errors.New("workflow closed")
+	h.wf.mu.Unlock()
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "", nil, nil)
+	if resp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("retry codex on update error status = %d, want 500", resp.StatusCode)
+	}
+	h.wf.mu.Lock()
+	h.wf.retryErr = nil
+	h.wf.mu.Unlock()
+	revertedAudit, err := h.store.GetReviewAudit(t.Context(), created.ReviewID, deltaResp.Audit.ID)
+	if err != nil || revertedAudit.Audit.Status != store.AuditStatusAwaitingHuman {
+		t.Fatalf("expected audit status rolled back to awaiting_human, got %q err=%v", revertedAudit.Audit.Status, err)
 	}
 
 	// Retry failed codex run, then push Rev 3 to cancel the active delta audit.
