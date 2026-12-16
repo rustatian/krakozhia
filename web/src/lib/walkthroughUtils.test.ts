@@ -6,6 +6,7 @@ import {
   computeOrthogonalConnector,
   computeRailScrollTop,
   getCardThreadsStatusAction,
+  getWalkthroughCardChangeView,
   groupFilesByFolder,
   parseSavedWalkthroughRailWidth,
   resolveEffectiveCodeMode,
@@ -392,5 +393,168 @@ describe("walkthroughDraftKey", () => {
     const kDeleted = walkthroughDraftKey("rev_1", 1, "a.go", delHunk);
     expect(new Set([kFileA, kFileB, kRev2, kOtherReview, kDeleted]).size).toBe(5);
     expect(kFileA).toBe(walkthroughDraftKey("rev_1", 1, "a.go", { ...modHunk }));
+  });
+});
+
+describe("getWalkthroughCardChangeView", () => {
+  const modifiedHunk = {
+    addedCount: 2,
+    deletedCount: 2,
+    diffLines: [
+      { kind: "ctx" as const, text: "[" },
+      { kind: "del" as const, text: '  {target: "linux-x86_64"}' },
+      { kind: "del" as const, text: '  {target: "linux-aarch64"}' },
+      { kind: "add" as const, text: '  {target: "linux-x86_64", rust_target: "x86_64-unknown-linux-gnu"}' },
+      { kind: "add" as const, text: '  {target: "linux-aarch64", rust_target: "aarch64-unknown-linux-gnu"}' },
+      { kind: "ctx" as const, text: "]" },
+    ],
+  };
+  const addedSingle = {
+    addedCount: 1,
+    deletedCount: 0,
+    diffLines: [
+      { kind: "ctx" as const, text: "line1" },
+      { kind: "add" as const, text: "inserted" },
+      { kind: "ctx" as const, text: "line2" },
+    ],
+  };
+  const addedMulti = {
+    addedCount: 3,
+    deletedCount: 0,
+    diffLines: [
+      { kind: "ctx" as const, text: "line1" },
+      { kind: "add" as const, text: "a" },
+      { kind: "add" as const, text: "b" },
+      { kind: "add" as const, text: "c" },
+      { kind: "ctx" as const, text: "line2" },
+    ],
+  };
+  const deletedSingle = {
+    addedCount: 0,
+    deletedCount: 1,
+    diffLines: [
+      { kind: "ctx" as const, text: "line1" },
+      { kind: "del" as const, text: "removed" },
+      { kind: "ctx" as const, text: "line2" },
+    ],
+  };
+  const deletedMulti = {
+    addedCount: 0,
+    deletedCount: 2,
+    diffLines: [
+      { kind: "ctx" as const, text: "line1" },
+      { kind: "del" as const, text: "old1" },
+      { kind: "del" as const, text: "old2" },
+      { kind: "ctx" as const, text: "line2" },
+    ],
+  };
+  const annotationItem = {
+    addedCount: 0,
+    deletedCount: 0,
+    diffLines: [],
+  };
+
+  it.each([
+    {
+      name: "original mode shows only added lines for modified hunk",
+      item: modifiedHunk,
+      mode: "original" as const,
+      want: {
+        kind: "lines",
+        label: "Change",
+        lines: [
+          { kind: "add", text: '  {target: "linux-x86_64", rust_target: "x86_64-unknown-linux-gnu"}' },
+          { kind: "add", text: '  {target: "linux-aarch64", rust_target: "aarch64-unknown-linux-gnu"}' },
+        ],
+      },
+    },
+    {
+      name: "original mode shows only added lines for pure addition without context",
+      item: addedMulti,
+      mode: "original" as const,
+      want: {
+        kind: "lines",
+        label: "Change",
+        lines: [
+          { kind: "add", text: "a" },
+          { kind: "add", text: "b" },
+          { kind: "add", text: "c" },
+        ],
+      },
+    },
+    {
+      name: "original mode shows singular removal notice for single-line deletion",
+      item: deletedSingle,
+      mode: "original" as const,
+      want: { kind: "notice", label: "Change", notice: "1 line removed" },
+    },
+    {
+      name: "original mode shows plural removal notice for multi-line deletion",
+      item: deletedMulti,
+      mode: "original" as const,
+      want: { kind: "notice", label: "Change", notice: "2 lines removed" },
+    },
+    {
+      name: "final mode shows only deleted lines labeled Previous for modified hunk",
+      item: modifiedHunk,
+      mode: "final" as const,
+      want: {
+        kind: "lines",
+        label: "Previous",
+        lines: [
+          { kind: "del", text: '  {target: "linux-x86_64"}' },
+          { kind: "del", text: '  {target: "linux-aarch64"}' },
+        ],
+      },
+    },
+    {
+      name: "final mode shows only deleted lines labeled Previous for pure deletion without context",
+      item: deletedMulti,
+      mode: "final" as const,
+      want: {
+        kind: "lines",
+        label: "Previous",
+        lines: [
+          { kind: "del", text: "old1" },
+          { kind: "del", text: "old2" },
+        ],
+      },
+    },
+    {
+      name: "final mode shows singular addition notice for single-line addition",
+      item: addedSingle,
+      mode: "final" as const,
+      want: { kind: "notice", label: "Change", notice: "1 line added" },
+    },
+    {
+      name: "final mode shows plural addition notice for multi-line addition",
+      item: addedMulti,
+      mode: "final" as const,
+      want: { kind: "notice", label: "Change", notice: "3 lines added" },
+    },
+    {
+      name: "diff mode hides change view",
+      item: modifiedHunk,
+      mode: "diff" as const,
+      want: null,
+    },
+    {
+      name: "standalone annotation with empty diffLines hides change view",
+      item: annotationItem,
+      mode: "original" as const,
+      want: null,
+    },
+    {
+      name: "context-only diffLines with zero opposite count hides change view",
+      item: {
+        addedCount: 0,
+        deletedCount: 0,
+        diffLines: [{ kind: "ctx" as const, text: "unchanged" }],
+      },
+      mode: "original" as const,
+      want: null,
+    },
+  ])("$name", ({ item, mode, want }) => {
+    expect(getWalkthroughCardChangeView(item, mode)).toEqual(want);
   });
 });

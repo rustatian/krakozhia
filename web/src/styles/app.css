@@ -4003,7 +4003,7 @@ button:disabled {
   background-color: var(--bg-elevated);
 }
 
-.wt-card-head--active {
+.wt-card-head--active:not(:last-child) {
   border-bottom: 1px solid var(--border);
 }
 
@@ -4149,7 +4149,12 @@ button:disabled {
   color: var(--green);
 }
 
-.wt-diff-line--ctx {
+.wt-change-notice {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background-color: var(--bg-inset);
+  padding: 6px 10px;
+  font-size: 12.5px;
   color: var(--text-faint);
 }
 
