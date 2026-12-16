@@ -90,12 +90,12 @@ func (s *Server) startReviewAudit(
 	reviewID string,
 	req *StartReviewAuditRequest,
 	onlyIfFirst bool,
-) (ReviewAuditDetailResponse, bool, error) {
+) (ReviewAuditDetailResponse, error) {
 	if s.store == nil {
-		return ReviewAuditDetailResponse{}, false, serviceUnavailableError{msg: "store unavailable"}
+		return ReviewAuditDetailResponse{}, serviceUnavailableError{msg: "store unavailable"}
 	}
 	if s.auditWF == nil {
-		return ReviewAuditDetailResponse{}, false, serviceUnavailableError{msg: "temporal audit workflow is not configured"}
+		return ReviewAuditDetailResponse{}, serviceUnavailableError{msg: "temporal audit workflow is not configured"}
 	}
 	if req == nil {
 		req = &StartReviewAuditRequest{}
@@ -115,10 +115,10 @@ func (s *Server) startReviewAudit(
 		OnlyIfFirstForRevision: onlyIfFirst,
 	})
 	if err != nil {
-		return ReviewAuditDetailResponse{}, false, err
+		return ReviewAuditDetailResponse{}, err
 	}
 	if !created.Created {
-		return ReviewAuditDetailResponse{}, false, nil
+		return ReviewAuditDetailResponse{}, nil
 	}
 
 	reviewers := make([]reviewwf.Reviewer, 0, len(created.Detail.Runs))
@@ -148,7 +148,7 @@ func (s *Server) startReviewAudit(
 		if _, cancelErr := s.store.CancelReviewAudit(cancelCtx, created.Detail.Audit.ReviewID, created.Detail.Audit.ID, "failed to start workflow: "+err.Error()); cancelErr != nil {
 			slog.Warn("cancel audit in store after temporal start failure", "audit_id", created.Detail.Audit.ID, "error", cancelErr)
 		}
-		return ReviewAuditDetailResponse{}, false, fmt.Errorf("start temporal audit workflow: %w", err)
+		return ReviewAuditDetailResponse{}, fmt.Errorf("start temporal audit workflow: %w", err)
 	}
 
 	if err := s.store.SetReviewAuditWorkflowRun(ctx, created.Detail.Audit.ID, wfID, runID); err != nil {
@@ -159,7 +159,7 @@ func (s *Server) startReviewAudit(
 	}
 
 	s.publishAuditEvent("audit.updated", created.Detail.Audit.ReviewID, created.Detail.Audit.Revision, created.Detail.Audit.ID, created.Detail.Audit.Status, 0)
-	return s.auditDetailResponse(&created.Detail), true, nil
+	return s.auditDetailResponse(&created.Detail), nil
 }
 
 func (s *Server) triggerRev1AutoAudit(reviewID string) {
@@ -169,7 +169,7 @@ func (s *Server) triggerRev1AutoAudit(reviewID string) {
 	s.startBackground(func(bgCtx context.Context) {
 		runCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
 		defer cancel()
-		_, _, err := s.startReviewAudit(runCtx, reviewID, &StartReviewAuditRequest{
+		_, err := s.startReviewAudit(runCtx, reviewID, &StartReviewAuditRequest{
 			Revision: 1,
 			Mode:     store.AuditModeFull,
 		}, true)
@@ -250,7 +250,7 @@ func (s *Server) handleStartReviewAudit(w http.ResponseWriter, r *http.Request) 
 		writeError(w, err)
 		return
 	}
-	res, _, err := s.startReviewAudit(r.Context(), reviewID, &req, false)
+	res, err := s.startReviewAudit(r.Context(), reviewID, &req, false)
 	if err != nil {
 		writeError(w, err)
 		return

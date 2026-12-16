@@ -12,12 +12,12 @@ func TestSPAHandler(t *testing.T) {
 	t.Parallel()
 
 	builtFS := fstest.MapFS{
-		".gitkeep":             {Data: nil},
-		"index.html":           {Data: []byte("<!DOCTYPE html><div id=\"root\"></div>\n")},
-		"assets/app-1.js":      {Data: []byte("console.log('krakozhia');\n")},
-		"assets/app-1.css":     {Data: []byte("body { color: #ebdbb2; }\n")},
-		"assets/font-1.woff2":  {Data: []byte("wOF2")},
-		"assets/worker-1.mjs":  {Data: []byte("export {};\n")},
+		".gitkeep":            {Data: nil},
+		"index.html":          {Data: []byte("<!DOCTYPE html><div id=\"root\"></div>\n")},
+		"assets/app-1.js":     {Data: []byte("console.log('krakozhia');\n")},
+		"assets/app-1.css":    {Data: []byte("body { color: #ebdbb2; }\n")},
+		"assets/font-1.woff2": {Data: []byte("wOF2")},
+		"assets/worker-1.mjs": {Data: []byte("export {};\n")},
 	}
 	emptyFS := fstest.MapFS{
 		".gitkeep": {Data: nil},
@@ -190,7 +190,7 @@ func TestSPAHandler(t *testing.T) {
 			t.Parallel()
 
 			h := newRootSPAHandler(tc.fs)
-			req := httptest.NewRequest(tc.method, tc.target, nil)
+			req := httptest.NewRequest(tc.method, tc.target, http.NoBody)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 

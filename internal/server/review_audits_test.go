@@ -141,7 +141,7 @@ func newAuditTestHarness(t *testing.T) *auditTestHarness {
 	return &auditTestHarness{t: t, store: s, wf: fakeWF, ts: ts, session: session}
 }
 
-func (h *auditTestHarness) doJSON(method, path, token string, payload, dst any) *http.Response {
+func (h *auditTestHarness) doJSON(method, path, token string, payload, dst any) int {
 	h.t.Helper()
 	var body []byte
 	if payload != nil {
@@ -167,13 +167,13 @@ func (h *auditTestHarness) doJSON(method, path, token string, payload, dst any) 
 	if err != nil {
 		h.t.Fatalf("do %s %s: %v", method, path, err)
 	}
-	h.t.Cleanup(func() { _ = resp.Body.Close() })
+	defer func() { _ = resp.Body.Close() }()
 	if dst != nil && resp.StatusCode < 300 {
 		if err := json.UnmarshalRead(resp.Body, dst); err != nil {
 			h.t.Fatalf("decode %s %s: %v", method, path, err)
 		}
 	}
-	return resp
+	return resp.StatusCode
 }
 
 func (h *auditTestHarness) callMCP(name string, args any) *mcp.CallToolResult {
@@ -188,7 +188,7 @@ func (h *auditTestHarness) callMCP(name string, args any) *mcp.CallToolResult {
 func (h *auditTestHarness) createSampleReview() server.CreateReviewResponse {
 	h.t.Helper()
 	var created server.CreateReviewResponse
-	resp := h.doJSON(http.MethodPost, "/api/v1/reviews", "secret-token-123", server.CreateReviewRequest{
+	status := h.doJSON(http.MethodPost, "/api/v1/reviews", "secret-token-123", server.CreateReviewRequest{
 		Project: "krakozhia",
 		Title:   "feat: durable agent audit",
 		Branch:  "feat/audit",
@@ -206,8 +206,8 @@ func (h *auditTestHarness) createSampleReview() server.CreateReviewResponse {
 			},
 		},
 	}, &created)
-	if resp.StatusCode != http.StatusOK {
-		h.t.Fatalf("create review status = %d", resp.StatusCode)
+	if status != http.StatusOK {
+		h.t.Fatalf("create review status = %d", status)
 	}
 	return created
 }
@@ -355,17 +355,17 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	agentCh := openSSEStream(t, watchCtx, h.ts.URL+"/api/v1/reviews/"+created.ReviewID+"/events", "secret-token-123")
 
 	auditID := autoAudit.input.AuditID
-	resp := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/status", created.ReviewID, auditID), "secret-token-123", server.UpdateReviewAuditRunRequest{
+	status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/status", created.ReviewID, auditID), "secret-token-123", server.UpdateReviewAuditRunRequest{
 		Status:       store.AuditRunStatusRunning,
 		StageMessage: "Analyzing worker.go",
 		SessionID:    "agy-sess-1",
 	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("update run status = %d", resp.StatusCode)
+	if status != http.StatusOK {
+		t.Fatalf("update run status = %d", status)
 	}
 
 	var afterComplete server.ReviewAuditDetailResponse
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/complete", created.ReviewID, auditID), "secret-token-123", server.CompleteReviewAuditRunRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/complete", created.ReviewID, auditID), "secret-token-123", server.CompleteReviewAuditRunRequest{
 		SessionID: "agy-sess-1",
 		SummaryMD: "Found integer overflow.",
 		Findings: []store.ReviewFindingInput{
@@ -384,23 +384,23 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 			},
 		},
 	}, &afterComplete)
-	if resp.StatusCode != http.StatusOK || len(afterComplete.Findings) != 1 {
-		t.Fatalf("complete agy status=%d findings=%d", resp.StatusCode, len(afterComplete.Findings))
+	if status != http.StatusOK || len(afterComplete.Findings) != 1 {
+		t.Fatalf("complete agy status=%d findings=%d", status, len(afterComplete.Findings))
 	}
 	findingID := afterComplete.Findings[0].ID
 
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/complete", created.ReviewID, auditID), "secret-token-123", server.CompleteReviewAuditRunRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/complete", created.ReviewID, auditID), "secret-token-123", server.CompleteReviewAuditRunRequest{
 		SessionID: "codex-sess-1",
 		SummaryMD: "No additional findings.",
 		Findings:  []store.ReviewFindingInput{},
 	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("complete codex status = %d", resp.StatusCode)
+	if status != http.StatusOK {
+		t.Fatalf("complete codex status = %d", status)
 	}
 
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", created.ReviewID, auditID), "secret-token-123", nil, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("finalize status = %d", resp.StatusCode)
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", created.ReviewID, auditID), "secret-token-123", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("finalize status = %d", status)
 	}
 
 	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
@@ -415,9 +415,9 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	cancelReconn()
 
 	var detail server.ReviewDetailResponse
-	resp = h.doJSON(http.MethodGet, "/reviews/api/reviews/"+created.ReviewID, "", nil, &detail)
-	if resp.StatusCode != http.StatusOK || detail.LatestAudit == nil || !strings.Contains(detail.AuditWorkflowURL, "https://temporal.example.com/") {
-		t.Fatalf("unexpected review detail audit fields: status=%d wfURL=%q latest=%+v", resp.StatusCode, detail.AuditWorkflowURL, detail.LatestAudit)
+	status = h.doJSON(http.MethodGet, "/reviews/api/reviews/"+created.ReviewID, "", nil, &detail)
+	if status != http.StatusOK || detail.LatestAudit == nil || !strings.Contains(detail.AuditWorkflowURL, "https://temporal.example.com/") {
+		t.Fatalf("unexpected review detail audit fields: status=%d wfURL=%q latest=%+v", status, detail.AuditWorkflowURL, detail.LatestAudit)
 	}
 
 	if res := h.callMCP("get_review_findings", struct {
@@ -446,13 +446,13 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		t.Fatalf("expected second main-agent challenge to fail due to 1-round cap")
 	}
 
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/reply", created.ReviewID, auditID, findingID), "secret-token-123", server.ReplyReviewFindingRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/reply", created.ReviewID, auditID, findingID), "secret-token-123", server.ReplyReviewFindingRequest{
 		Reviewer: store.ReviewerAgy,
 		Stance:   store.FindingStanceMaintained,
 		BodyMD:   "Run is exported, so external callers can still pass math.MaxInt.",
 	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("finding reply status = %d", resp.StatusCode)
+	if status != http.StatusOK {
+		t.Fatalf("finding reply status = %d", status)
 	}
 
 	if res := h.callMCP("triage_review_findings", struct {
@@ -477,21 +477,21 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	}
 
 	// Browser ask validates auditID match and works even after main-agent rebuttal cap.
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/aud_wrong/findings/%d/ask", created.ReviewID, findingID), "", server.AskReviewFindingRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/aud_wrong/findings/%d/ask", created.ReviewID, findingID), "", server.AskReviewFindingRequest{
 		BodyMD: "Wrong audit ID",
 	}, nil)
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("ask with mismatched auditID status = %d, want 404", resp.StatusCode)
+	if status != http.StatusNotFound {
+		t.Fatalf("ask with mismatched auditID status = %d, want 404", status)
 	}
 	// Human ask rolls back its message cleanly when Temporal rejects the Update.
 	h.wf.mu.Lock()
 	h.wf.followupErr = errors.New("audit workflow is closing")
 	h.wf.mu.Unlock()
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
 		BodyMD: "Transient failed question.",
 	}, nil)
-	if resp.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("human ask on update error status = %d, want 500", resp.StatusCode)
+	if status != http.StatusInternalServerError {
+		t.Fatalf("human ask on update error status = %d, want 500", status)
 	}
 	h.wf.mu.Lock()
 	h.wf.followupErr = nil
@@ -506,19 +506,19 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		}
 	}
 
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
 		BodyMD: "Should we return an error or saturate?",
 	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("human ask status = %d, want 200", resp.StatusCode)
+	if status != http.StatusOK {
+		t.Fatalf("human ask status = %d, want 200", status)
 	}
 
 	// Fix plan wakes live & reconnecting watchers, and Rev 2 push preserves fixes_approved for mark_findings_fixed.
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "", server.SubmitReviewFixPlanRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "", server.SubmitReviewFixPlanRequest{
 		ApprovedFindingIDs: []int64{findingID},
 	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("fix-plan status = %d, want 200", resp.StatusCode)
+	if status != http.StatusOK {
+		t.Fatalf("fix-plan status = %d, want 200", status)
 	}
 
 	waitSSEEvent(t, agentCh, func(ev server.ReviewEvent) bool {
@@ -533,7 +533,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	cancelReconn2()
 
 	var rev2 server.CreateReviewResponse
-	resp = h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
+	status = h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
 		HeadSHA: "333",
 		Files: []store.ReviewFileInput{
 			{
@@ -546,8 +546,8 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 			},
 		},
 	}, &rev2)
-	if resp.StatusCode != http.StatusOK || rev2.Revision != 2 {
-		t.Fatalf("push rev 2 status=%d rev=%d", resp.StatusCode, rev2.Revision)
+	if status != http.StatusOK || rev2.Revision != 2 {
+		t.Fatalf("push rev 2 status=%d rev=%d", status, rev2.Revision)
 	}
 
 	if res := h.callMCP("mark_findings_fixed", struct {
@@ -589,7 +589,7 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	}
 
 	// Push Rev 2 and promote ready.
-	resp := h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
+	status := h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
 		HeadSHA: "333",
 		Files: []store.ReviewFileInput{
 			{
@@ -602,8 +602,8 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 			},
 		},
 	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("push rev 2 status = %d", resp.StatusCode)
+	if status != http.StatusOK {
+		t.Fatalf("push rev 2 status = %d", status)
 	}
 	h.callMCP("save_review_notes", server.SaveReviewNotesRequest{
 		ReviewID:      created.ReviewID,
@@ -616,38 +616,38 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 
 	// Start manual delta audit on Rev 2, complete agy with 0 findings, and reconcile timed-out codex via FinalizeReviewAuditRequest.
 	var deltaResp server.ReviewAuditDetailResponse
-	resp = h.doJSON(http.MethodPost, "/reviews/api/reviews/"+created.ReviewID+"/audits", "", server.StartReviewAuditRequest{
+	status = h.doJSON(http.MethodPost, "/reviews/api/reviews/"+created.ReviewID+"/audits", "", server.StartReviewAuditRequest{
 		Revision: 2,
 		Mode:     store.AuditModeDelta,
 	}, &deltaResp)
-	if resp.StatusCode != http.StatusOK || deltaResp.Audit.Mode != store.AuditModeDelta || deltaResp.Audit.BaseRevision != 1 {
-		t.Fatalf("start delta audit status=%d audit=%+v", resp.StatusCode, deltaResp.Audit)
+	if status != http.StatusOK || deltaResp.Audit.Mode != store.AuditModeDelta || deltaResp.Audit.BaseRevision != 1 {
+		t.Fatalf("start delta audit status=%d audit=%+v", status, deltaResp.Audit)
 	}
 
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/complete", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", server.CompleteReviewAuditRunRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/complete", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", server.CompleteReviewAuditRunRequest{
 		SessionID: "agy-delta-1",
 		SummaryMD: "Clean delta.",
 		Findings:  []store.ReviewFindingInput{},
 	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("complete agy status = %d", resp.StatusCode)
+	if status != http.StatusOK {
+		t.Fatalf("complete agy status = %d", status)
 	}
 
 	var finResp server.ReviewAuditDetailResponse
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", server.FinalizeReviewAuditRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", server.FinalizeReviewAuditRequest{
 		FailedReviewers: []store.FailedReviewerRun{{Reviewer: store.ReviewerCodex, Error: "heartbeat timeout"}},
 	}, &finResp)
-	if resp.StatusCode != http.StatusOK || finResp.Audit.Status != store.AuditStatusAwaitingHuman {
-		t.Fatalf("finalize with timed-out codex status=%d audit=%+v", resp.StatusCode, finResp.Audit)
+	if status != http.StatusOK || finResp.Audit.Status != store.AuditStatusAwaitingHuman {
+		t.Fatalf("finalize with timed-out codex status=%d audit=%+v", status, finResp.Audit)
 	}
 
 	// Failed retry Update rolls back both review_audit_runs and review_audits.status.
 	h.wf.mu.Lock()
 	h.wf.retryErr = errors.New("workflow closed")
 	h.wf.mu.Unlock()
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "", nil, nil)
-	if resp.StatusCode != http.StatusInternalServerError {
-		t.Fatalf("retry codex on update error status = %d, want 500", resp.StatusCode)
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "", nil, nil)
+	if status != http.StatusInternalServerError {
+		t.Fatalf("retry codex on update error status = %d, want 500", status)
 	}
 	h.wf.mu.Lock()
 	h.wf.retryErr = nil
@@ -658,12 +658,12 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	}
 
 	// Retry failed codex run, then push Rev 3 to cancel the active delta audit.
-	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "", nil, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("retry codex status = %d", resp.StatusCode)
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("retry codex status = %d", status)
 	}
 
-	resp = h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
+	status = h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
 		HeadSHA: "444",
 		Files: []store.ReviewFileInput{
 			{
@@ -676,8 +676,8 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 			},
 		},
 	}, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("push rev 3 status = %d", resp.StatusCode)
+	if status != http.StatusOK {
+		t.Fatalf("push rev 3 status = %d", status)
 	}
 
 	h.wf.mu.Lock()

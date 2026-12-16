@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -90,7 +89,7 @@ func (f *fakeInference) Rerank(_ context.Context, query string, docs []string) (
 		return f.rerankFn(query, docs)
 	}
 	out := make([]inference.RerankResult, 0, len(docs))
-	for i := len(docs) - 1; i >= 0; i-- {
+	for i := range slices.Backward(docs) {
 		out = append(out, inference.RerankResult{Index: i, Score: float64(i + 1)})
 	}
 	return out, nil
@@ -148,7 +147,7 @@ func openServerTestStore(t *testing.T) *store.Store {
 	if dsn == "" {
 		t.Skip("KRAKOZHIA_TEST_DSN is not set")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	var raw [6]byte
@@ -166,7 +165,7 @@ func openServerTestStore(t *testing.T) *store.Store {
 		t.Fatalf("create schema: %v", err)
 	}
 	t.Cleanup(func() {
-		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(t.Context()), 15*time.Second)
 		defer cleanCancel()
 		_ = adminStore.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
 		adminStore.Close()
@@ -319,7 +318,7 @@ func TestBearerAuth(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req := httptest.NewRequest(tc.method, tc.path, http.NoBody)
 			if tc.authHeader != "" {
 				req.Header.Set("Authorization", tc.authHeader)
 			}
@@ -1839,7 +1838,7 @@ func TestSearchRerankLogOddsGraphBoostAndPostDedupe(t *testing.T) {
 	}
 
 	// Check 3: Single-hit search with rerank=true still runs the cross-encoder so RerankScore is populated.
-	inf.rerankFn = func(_ string, docs []string) ([]inference.RerankResult, error) {
+	inf.rerankFn = func(_ string, _ []string) ([]inference.RerankResult, error) {
 		return []inference.RerankResult{{Index: 0, Score: -3.25}}, nil
 	}
 	callsBeforeSingle := inf.rerankCalls
@@ -1868,7 +1867,7 @@ func TestDocumentHistoricalSectionReadAndUnchangedEmbedSkip(t *testing.T) {
 	st := openServerTestStore(t)
 	embedCalls := 0
 	inf := &fakeInference{
-		embedFn: func(text string) []float32 {
+		embedFn: func(_ string) []float32 {
 			embedCalls++
 			v := make([]float32, 1024)
 			v[0] = 1.0
@@ -2078,7 +2077,7 @@ func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {
 		DefaultToken: "tok-test",
 		GraphQLURL:   gqlSrv.URL,
 		Now:          func() time.Time { return now },
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
 	const token = "integration-bearer-token"

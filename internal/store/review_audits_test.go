@@ -228,6 +228,9 @@ func TestStoreReviewAuditLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompleteReviewAuditRun(codex): %v", err)
 	}
+	if len(detail.Findings) != 3 {
+		t.Fatalf("expected 3 findings after codex run, got %d", len(detail.Findings))
+	}
 
 	// Finalize Pass 1 -> awaiting_triage and verify state-based wakeup replay.
 	detail, err = s.FinalizeReviewAuditPass(ctx, rev.ID, auditID)
@@ -447,10 +450,10 @@ func TestStoreReviewAuditDeltaRetryAndCompleteOnApprove(t *testing.T) {
 		HeadSHA: "bbb",
 		Files: []store.ReviewFileInput{
 			{
-				Path:          "main.go",
-				ChangeType:    store.FileChangeAdded,
-				AfterContent:  "package main\nfunc a() {}\n",
-				UnifiedDiff:   "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1,2 @@\n+package main\n+func a() {}\n",
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				AfterContent: "package main\nfunc a() {}\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1,2 @@\n+package main\n+func a() {}\n",
 			},
 		},
 	})

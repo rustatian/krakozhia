@@ -111,13 +111,13 @@ type BrowserCreateTutorialCommentRequest struct {
 
 // MCPTutorialStepStats summarizes one step in a compact get_tutorial response without raw file contents.
 type MCPTutorialStepStats struct {
-	StepIndex int                    `json:"step_index"`
-	Title     string                 `json:"title"`
-	SummaryMD string                 `json:"summary_md,omitempty"`
-	CommitSHA string                 `json:"commit_sha,omitempty"`
-	Completed bool                   `json:"completed"`
-	Sections  []store.TutorialSection `json:"sections,omitempty"`
-	Checks    []store.TutorialCheck   `json:"checks,omitempty"`
+	StepIndex int                          `json:"step_index"`
+	Title     string                       `json:"title"`
+	SummaryMD string                       `json:"summary_md,omitempty"`
+	CommitSHA string                       `json:"commit_sha,omitempty"`
+	Completed bool                         `json:"completed"`
+	Sections  []store.TutorialSection      `json:"sections,omitempty"`
+	Checks    []store.TutorialCheck        `json:"checks,omitempty"`
 	Files     []store.TutorialFileManifest `json:"files,omitempty"`
 }
 
@@ -328,10 +328,11 @@ func (s *Server) handleListTutorials(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]TutorialSummaryResponse, 0, len(rows))
-	for _, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		out = append(out, TutorialSummaryResponse{
 			URL:             s.tutorialURL(r.Context(), r, row.ID),
-			TutorialSummary: row,
+			TutorialSummary: *row,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"tutorials": out})
@@ -557,14 +558,16 @@ func (s *Server) handleDownloadTutorialArchive(w http.ResponseWriter, r *http.Re
 		return
 	}
 	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.tar.gz"`, filename))
 	w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
-	_, _ = w.Write(archiveBytes)
+	_, _ = w.Write(archiveBytes) //nolint:gosec // binary application/gzip attachment served with nosniff.
 }
 
 func buildTutorialArchiveTarGz(detail *store.TutorialDetail, targetStep int) ([]byte, string, error) {
 	tree := make(map[string]string)
-	for _, f := range detail.Files {
+	for i := range detail.Files {
+		f := &detail.Files[i]
 		if f.StepIndex > targetStep {
 			continue
 		}
@@ -746,7 +749,8 @@ func toMCPGetTutorialResponse(tutorialURL string, detail *store.TutorialDetail) 
 		})
 	}
 	steps := make([]MCPTutorialStepStats, 0, len(detail.Steps))
-	for _, st := range detail.Steps {
+	for i := range detail.Steps {
+		st := &detail.Steps[i]
 		steps = append(steps, MCPTutorialStepStats{
 			StepIndex: st.StepIndex,
 			Title:     st.Title,

@@ -1,7 +1,6 @@
 package store_test
 
 import (
-	"context"
 	"slices"
 	"testing"
 	"time"
@@ -43,7 +42,7 @@ func TestParseGitHubRepo(t *testing.T) {
 
 func TestGitHubRoadmapStoreLifecycle(t *testing.T) {
 	s := openTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	now := time.Now().UTC().Truncate(time.Second)
 	pushed := now.Add(-1 * time.Hour)

@@ -140,13 +140,13 @@ type ReviewDiagram struct {
 
 // ReviewRevision holds summary, step summary, tests, reading order, and diagram metadata for one revision.
 type ReviewRevision struct {
-	ReviewID       string            `json:"review_id"`
-	Revision       int               `json:"revision"`
-	HeadSHA        string            `json:"head_sha"`
-	SummaryMD      string            `json:"summary_md"`
-	StepSummaryMD  string            `json:"step_summary_md,omitempty"`
-	Tests          []ReviewTestEntry `json:"tests"`
-	ReadingOrder   []string          `json:"reading_order"`
+	ReviewID             string            `json:"review_id"`
+	Revision             int               `json:"revision"`
+	HeadSHA              string            `json:"head_sha"`
+	SummaryMD            string            `json:"summary_md"`
+	StepSummaryMD        string            `json:"step_summary_md,omitempty"`
+	Tests                []ReviewTestEntry `json:"tests"`
+	ReadingOrder         []string          `json:"reading_order"`
 	Diagram              *ReviewDiagram    `json:"diagram,omitempty"`
 	DiagramMermaid       string            `json:"diagram_mermaid,omitempty"`
 	GuidanceFromRevision int               `json:"guidance_from_revision,omitzero"`
@@ -256,12 +256,12 @@ type ReviewFileInput struct {
 
 // CreateReviewInput specifies a new review and Revision 1 snapshot.
 type CreateReviewInput struct {
-	Project      string            `json:"project"`
-	RepoFullName string            `json:"repo_full_name,omitempty"`
-	Title        string            `json:"title"`
-	Branch       string            `json:"branch,omitempty"`
-	BaseRef      string            `json:"base_ref,omitempty"`
-	BaseSHA      string            `json:"base_sha,omitempty"`
+	Project        string            `json:"project"`
+	RepoFullName   string            `json:"repo_full_name,omitempty"`
+	Title          string            `json:"title"`
+	Branch         string            `json:"branch,omitempty"`
+	BaseRef        string            `json:"base_ref,omitempty"`
+	BaseSHA        string            `json:"base_sha,omitempty"`
 	HeadSHA        string            `json:"head_sha,omitempty"`
 	SnapshotOrigin string            `json:"snapshot_origin,omitempty"`
 	SourceAgent    string            `json:"source_agent,omitempty"`
@@ -444,7 +444,8 @@ func validateAndNormalizeReviewFiles(rawFiles []ReviewFileInput) ([]ReviewFileIn
 	seen := make(map[string]struct{}, len(rawFiles))
 	out := make([]ReviewFileInput, 0, len(rawFiles))
 
-	for _, f := range rawFiles {
+	for i := range rawFiles {
+		f := &rawFiles[i]
 		cleanPath, err := normalizeReviewPath(f.Path)
 		if err != nil {
 			return nil, err
@@ -2245,14 +2246,15 @@ func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, r
 	}
 
 	threads := make([]ReviewCommentThread, 0, len(roots))
-	for _, root := range roots {
+	for i := range roots {
+		root := &roots[i]
 		replies := repliesByParent[root.ID]
 		if replies == nil {
 			replies = []ReviewComment{}
 		}
-		nearby := matchingWhyNotesForComment(&root, allWhyNotes)
+		nearby := matchingWhyNotesForComment(root, allWhyNotes)
 		threads = append(threads, ReviewCommentThread{
-			Root:           root,
+			Root:           *root,
 			Replies:        replies,
 			NearbyWhyNotes: nearby,
 		})
@@ -2562,12 +2564,13 @@ func matchingWhyNotesForComment(c *ReviewComment, notes []ReviewWhyNote) []Revie
 	if c.Side == SideGeneral {
 		return out
 	}
-	for _, n := range notes {
+	for i := range notes {
+		n := &notes[i]
 		if n.Revision != c.Revision || n.FilePath != c.FilePath {
 			continue
 		}
 		if n.Side == SideFile || (n.Side == c.Side && n.StartLine <= c.EndLine && n.EndLine >= c.StartLine) {
-			out = append(out, n)
+			out = append(out, *n)
 		}
 	}
 	return out

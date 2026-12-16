@@ -608,6 +608,7 @@ func (s *Server) handleBrowserReviewEvents(w http.ResponseWriter, r *http.Reques
 
 func beginReviewSSE(w http.ResponseWriter) *http.ResponseController {
 	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
@@ -633,7 +634,7 @@ func writeReviewSSEEvent(w http.ResponseWriter, rc *http.ResponseController, ev 
 		return err
 	}
 	return writeAndFlushSSE(rc, func() error {
-		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, payload)
+		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, payload) //nolint:gosec // JSON-marshaled SSE payload served as text/event-stream with nosniff.
 		return err
 	})
 }

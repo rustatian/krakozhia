@@ -145,7 +145,7 @@ func openTestStore(t *testing.T) *store.Store {
 		t.Skip("KRAKOZHIA_TEST_DSN is not set")
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	var raw [6]byte
@@ -163,7 +163,7 @@ func openTestStore(t *testing.T) *store.Store {
 		t.Fatalf("create schema %s: %v", schema, err)
 	}
 	t.Cleanup(func() {
-		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(t.Context()), 15*time.Second)
 		defer cleanCancel()
 		_ = adminStore.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
 		adminStore.Close()
@@ -187,7 +187,7 @@ func openTestStore(t *testing.T) *store.Store {
 
 func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 	s := openTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// 1. Secret scanner blocks document save before writing.
 	_, err := s.SaveDocument(ctx, store.SaveDocumentInput{
@@ -455,7 +455,7 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 
 func TestSearchFTSORLexemes(t *testing.T) {
 	s := openTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	seedNotes := []store.UpsertNoteInput{
 		{
@@ -535,7 +535,7 @@ func TestSearchFTSORLexemes(t *testing.T) {
 
 func TestChatSessionStoreLifecycle(t *testing.T) {
 	s := openTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Secret detection blocks raw chat ingestion.
 	_, err := s.UpsertChatSession(ctx, store.IngestChatInput{
@@ -544,8 +544,7 @@ func TestChatSessionStoreLifecycle(t *testing.T) {
 		Project:     "krakozhia",
 		RawExcerpt:  "User: token=" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
 	})
-	var secErr *secrets.FindingsError
-	if !errors.As(err, &secErr) {
+	if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
 		t.Fatalf("expected FindingsError, got %v", err)
 	}
 
@@ -681,7 +680,7 @@ func TestChatSessionStoreLifecycle(t *testing.T) {
 
 func TestRecencySupersedeAndJobQueue(t *testing.T) {
 	s := openTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	vec := unitVec(1024, 5, 1.0)
 	for _, docName := range []string{"old-design", "new-design"} {
@@ -1499,7 +1498,7 @@ func TestMigrateNonSuperuserRole(t *testing.T) {
 		t.Fatalf("CREATE SCHEMA: %v", err)
 	}
 	t.Cleanup(func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 15*time.Second)
 		defer cancel()
 		_ = adminStore.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
 		_ = adminStore.Exec(cleanCtx, fmt.Sprintf("DROP ROLE IF EXISTS %s", role))
@@ -1663,7 +1662,7 @@ func TestClaimNextJobPriorityOrder(t *testing.T) {
 		"extract_learnings",
 	}
 	var gotOrder []string
-	for range len(wantOrder) {
+	for range wantOrder {
 		j, err := s.ClaimNextJob(ctx)
 		if err != nil || j == nil {
 			t.Fatalf("ClaimNextJob() = %+v, err=%v", j, err)

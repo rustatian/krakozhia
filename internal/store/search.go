@@ -617,7 +617,10 @@ func (s *Store) searchVectorDoc(ctx context.Context, vec pgvector.Vector, q *Sea
 			LIMIT $5
 		),
 		capped AS (
-			SELECT *, ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY distance ASC, id ASC) AS doc_rn
+			SELECT id, document_id, project, item_type,
+			       title, heading_path, context_prefix, description, snippet,
+			       updated_at, distance,
+			       ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY distance ASC, id ASC) AS doc_rn
 			FROM raw_vec
 		)
 		SELECT 'doc'::text, id, document_id, project, item_type, ''::text,
@@ -922,7 +925,10 @@ func (s *Store) searchFTSDoc(ctx context.Context, lq *lexicalQuery, q *SearchQue
 			JOIN documents d ON d.id = mc.document_id
 		),
 		capped AS (
-			SELECT *, ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY score DESC, id ASC) AS doc_rn
+			SELECT id, document_id, project, item_type,
+			       title, heading_path, context_prefix, description, snippet,
+			       updated_at, score,
+			       ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY score DESC, id ASC) AS doc_rn
 			FROM scored
 		)
 		SELECT 'doc'::text, id, document_id, project, item_type, ''::text,
@@ -1084,7 +1090,10 @@ func (s *Store) searchTrgmDoc(ctx context.Context, q *SearchQuery, limit int) ([
 			  AND ($1 <% (c.heading_path || ' ' || c.content))
 		),
 		capped AS (
-			SELECT *, ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY score DESC, id ASC) AS doc_rn
+			SELECT id, document_id, project, item_type,
+			       title, heading_path, context_prefix, description, snippet,
+			       updated_at, score,
+			       ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY score DESC, id ASC) AS doc_rn
 			FROM matched
 		)
 		SELECT 'doc'::text, id, document_id, project, item_type, ''::text,

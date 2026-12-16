@@ -1363,8 +1363,8 @@ func TestStoreReviewNamespaceNormalizationPersistence(t *testing.T) {
 		},
 		WhyNotes: []store.ReviewWhyNoteInput{
 			{
-				FilePath: "runtime.php",
-				Side:     store.SideAfter,
+				FilePath:  "runtime.php",
+				Side:      store.SideAfter,
 				StartLine: 1,
 				EndLine:   3,
 				BodyMD:    "Defines `Temporal\\\\Internal\\\\Bridge\\\\Runtime`.\n\n" + fencedBlock,
@@ -1679,7 +1679,7 @@ func TestUpdateReviewStatusRequiresCurrentReadyRevision(t *testing.T) {
 		StepSummaryMD: "Promote rev 2 to ready.",
 		ReadingOrder:  []string{"main.go"},
 		WhyNotes:      []store.ReviewWhyNoteInput{{FilePath: "main.go", Side: store.SideAfter, StartLine: 1, EndLine: 1, BodyMD: "v2"}},
-	});
+	})
 	if err != nil {
 		t.Fatalf("SaveReviewNotes rev2: %v", err)
 	}

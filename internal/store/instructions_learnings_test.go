@@ -1931,7 +1931,7 @@ func TestStoreProposeLearningAndDedup(t *testing.T) {
 	vPref := unitVec(1024, 15, 1.0)
 	vPrefNear := make([]float32, 1024)
 	vPrefNear[15] = 0.80
-	vPrefNear[16] = 0.60 // dist = 0.20 <= 0.24
+	vPrefNear[16] = 0.60 // Cosine distance 0.20 is within the 0.24 threshold.
 	if _, err := s.ProposeLearning(ctx, &store.SaveLearningInput{
 		ID:        "prefixed-quote-seed",
 		Category:  "workflow",

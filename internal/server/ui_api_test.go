@@ -473,8 +473,12 @@ func (f *fakeUIStore) DeleteResource(_ context.Context, id string) error {
 	delete(f.resources, id)
 	return nil
 }
-func (f *fakeUIStore) ListResourceLanguages(context.Context) ([]string, error) { return []string{"go"}, nil }
-func (f *fakeUIStore) ListResourceTopics(context.Context) ([]string, error)    { return []string{"testing"}, nil }
+func (f *fakeUIStore) ListResourceLanguages(context.Context) ([]string, error) {
+	return []string{"go"}, nil
+}
+func (f *fakeUIStore) ListResourceTopics(context.Context) ([]string, error) {
+	return []string{"testing"}, nil
+}
 func (f *fakeUIStore) ListReviews(_ context.Context, filter *store.ReviewFilter) ([]store.ReviewSummary, error) {
 	var out []store.ReviewSummary
 	for _, r := range f.reviews {
@@ -579,7 +583,7 @@ func TestUIAPIGetEndpoints(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api := newUIAPI(newFakeUIStore(), nil)
-			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			req := httptest.NewRequest(http.MethodGet, tc.target, http.NoBody)
 			rec := httptest.NewRecorder()
 			api.ServeHTTP(rec, req)
 
@@ -671,7 +675,7 @@ func TestUIAPILearningsOverlapsByStatus(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			api := newUIAPI(newStore(), nil)
-			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			req := httptest.NewRequest(http.MethodGet, tc.target, http.NoBody)
 			rec := httptest.NewRecorder()
 			api.ServeHTTP(rec, req)
 
