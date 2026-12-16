@@ -117,11 +117,19 @@ func (r *auditWorkflowRunner) validateFollowup(ctx workflow.Context, req Followu
 	if r.closing || ctx.Err() != nil {
 		return temporal.NewNonRetryableApplicationError("audit workflow is closing", ErrTypeInvalidInput, nil)
 	}
-	if r.state.Phase != WorkflowPhaseInteractive {
-		return temporal.NewNonRetryableApplicationError("audit is still running initial review", ErrTypeInvalidInput, nil)
-	}
-	if strings.TrimSpace(string(req.Reviewer)) == "" || req.FindingID <= 0 || req.MessageID <= 0 {
+	reviewer := Reviewer(strings.TrimSpace(string(req.Reviewer)))
+	if reviewer == "" || req.FindingID <= 0 || req.MessageID <= 0 {
 		return temporal.NewNonRetryableApplicationError("reviewer, finding_id, and message_id are required", ErrTypeInvalidInput, nil)
+	}
+	status, ok := r.state.ReviewerStatus[reviewer]
+	if !ok {
+		return temporal.NewNonRetryableApplicationError("unknown reviewer for audit", ErrTypeInvalidInput, nil)
+	}
+	if status != ReviewerStatusCompleted {
+		return temporal.NewNonRetryableApplicationError("reviewer has not completed review yet", ErrTypeInvalidInput, nil)
+	}
+	if req.Author != FollowupAuthorHuman && r.state.Phase != WorkflowPhaseInteractive {
+		return temporal.NewNonRetryableApplicationError("audit is still running initial review", ErrTypeInvalidInput, nil)
 	}
 	return nil
 }
@@ -224,27 +232,38 @@ func (r *auditWorkflowRunner) runInitialPass(ctx workflow.Context) error {
 		})
 	}
 
+	sel := workflow.NewSelector(ctx)
+	var canceledErr error
 	for i, reviewer := range r.reviewers {
-		var res ReviewerTaskResult
-		err := futures[i].Get(ctx, &res)
-		if err != nil {
-			if temporal.IsCanceledError(ctx.Err()) {
-				r.closing = true
-				r.state.Phase = WorkflowPhaseCancelled
-				r.state.CompletedReason = "cancelled"
-				r.cancelAudit(ctx, "workflow cancelled")
-				return ctx.Err()
+		sel.AddFuture(futures[i], func(f workflow.Future) {
+			var res ReviewerTaskResult
+			err := f.Get(ctx, &res)
+			if err != nil {
+				if temporal.IsCanceledError(ctx.Err()) {
+					canceledErr = ctx.Err()
+					return
+				}
+				logger.Warn("reviewer activity failed", "reviewer", reviewer, "error", err)
+				r.state.ReviewerStatus[reviewer] = ReviewerStatusFailed
+				r.failedErrors[reviewer] = err.Error()
+				return
 			}
-			logger.Warn("reviewer activity failed", "reviewer", reviewer, "error", err)
-			r.state.ReviewerStatus[reviewer] = ReviewerStatusFailed
-			r.failedErrors[reviewer] = err.Error()
-			continue
+			if res.SessionID != "" {
+				r.state.Sessions[reviewer] = res.SessionID
+			}
+			r.state.ReviewerStatus[reviewer] = ReviewerStatusCompleted
+			delete(r.failedErrors, reviewer)
+		})
+	}
+	for range len(r.reviewers) {
+		sel.Select(ctx)
+		if canceledErr != nil || temporal.IsCanceledError(ctx.Err()) {
+			r.closing = true
+			r.state.Phase = WorkflowPhaseCancelled
+			r.state.CompletedReason = "cancelled"
+			r.cancelAudit(ctx, "workflow cancelled")
+			return cmp.Or(canceledErr, ctx.Err())
 		}
-		if res.SessionID != "" {
-			r.state.Sessions[reviewer] = res.SessionID
-		}
-		r.state.ReviewerStatus[reviewer] = ReviewerStatusCompleted
-		delete(r.failedErrors, reviewer)
 	}
 
 	if err := r.finalizePass(ctx, ""); err != nil {
@@ -262,6 +281,7 @@ func (r *auditWorkflowRunner) runInitialPass(ctx workflow.Context) error {
 
 func (r *auditWorkflowRunner) handleFollowup(uCtx workflow.Context, req FollowupRequest) error {
 	logger := workflow.GetLogger(uCtx)
+	reviewer := Reviewer(strings.TrimSpace(string(req.Reviewer)))
 	r.inFlight++
 	r.state.PendingFollowups = r.inFlight
 	r.notifyLoop()
@@ -272,7 +292,7 @@ func (r *auditWorkflowRunner) handleFollowup(uCtx workflow.Context, req Followup
 	}()
 
 	actCtx := workflow.WithActivityOptions(uCtx, workflow.ActivityOptions{
-		TaskQueue:           ReviewerTaskQueue(r.queuePrefix, req.Reviewer),
+		TaskQueue:           ReviewerTaskQueue(r.queuePrefix, reviewer),
 		StartToCloseTimeout: DefaultFollowupRunTimeout,
 		HeartbeatTimeout:    DefaultReviewerHeartbeat,
 		RetryPolicy: &temporal.RetryPolicy{
@@ -289,16 +309,16 @@ func (r *auditWorkflowRunner) handleFollowup(uCtx workflow.Context, req Followup
 		ReviewID:  r.in.ReviewID,
 		Revision:  r.in.Revision,
 		FindingID: req.FindingID,
-		Reviewer:  req.Reviewer,
+		Reviewer:  reviewer,
 		Author:    req.Author,
 		MessageID: req.MessageID,
-		SessionID: cmp.Or(r.state.Sessions[req.Reviewer], req.SessionID),
+		SessionID: cmp.Or(r.state.Sessions[reviewer], req.SessionID),
 	}).Get(actCtx, &res)
 	if err != nil {
 		if temporal.IsCanceledError(uCtx.Err()) {
 			return uCtx.Err()
 		}
-		logger.Warn("followup activity failed", "reviewer", req.Reviewer, "finding_id", req.FindingID, "error", err)
+		logger.Warn("followup activity failed", "reviewer", reviewer, "finding_id", req.FindingID, "error", err)
 		if req.Author == FollowupAuthorMainAgent {
 			if finErr := r.finalizePass(uCtx, err.Error()); finErr != nil {
 				logger.Error("finalize audit after failed rebuttal failed", "audit_id", r.in.AuditID, "error", finErr)
@@ -308,7 +328,7 @@ func (r *auditWorkflowRunner) handleFollowup(uCtx workflow.Context, req Followup
 		return err
 	}
 	if res.SessionID != "" {
-		r.state.Sessions[req.Reviewer] = res.SessionID
+		r.state.Sessions[reviewer] = res.SessionID
 	}
 	return nil
 }

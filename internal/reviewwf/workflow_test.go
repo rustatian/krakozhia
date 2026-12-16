@@ -3,6 +3,7 @@ package reviewwf
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	historypb "go.temporal.io/api/history/v1"
 	taskqueuepb "go.temporal.io/api/taskqueue/v1"
 	"go.temporal.io/sdk/activity"
+	"go.temporal.io/sdk/client"
 	"go.temporal.io/sdk/converter"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
@@ -795,5 +797,233 @@ func TestClientWorkflowURL(t *testing.T) {
 	}
 	if got := c.WorkflowURL("wf-1", ""); got != "https://temporal.lab.rustatian.me/namespaces/default/workflows/wf-1" {
 		t.Fatalf("WorkflowURL(wf-1, empty) = %q", got)
+	}
+}
+
+type fakeUpdateHandle struct {
+	getFn func(ctx context.Context, valuePtr any) error
+}
+
+func (f *fakeUpdateHandle) WorkflowID() string { return "wf-1" }
+func (f *fakeUpdateHandle) RunID() string      { return "run-1" }
+func (f *fakeUpdateHandle) UpdateID() string   { return "upd-1" }
+func (f *fakeUpdateHandle) Get(ctx context.Context, valuePtr any) error {
+	return f.getFn(ctx, valuePtr)
+}
+
+type fakeTemporalUpdateClient struct {
+	client.Client
+	handle client.WorkflowUpdateHandle
+	err    error
+}
+
+func (f *fakeTemporalUpdateClient) UpdateWorkflow(_ context.Context, _ client.UpdateWorkflowOptions) (client.WorkflowUpdateHandle, error) {
+	return f.handle, f.err
+}
+
+func TestClientUpdateMethodsDetectValidatorRejection(t *testing.T) {
+	t.Parallel()
+
+	rejErr := temporal.NewNonRetryableApplicationError("reviewer has not completed review yet", ErrTypeInvalidInput, nil)
+	unexpectedErr := errors.New("temporal frontend unavailable")
+
+	cases := []struct {
+		name      string
+		handle    client.WorkflowUpdateHandle
+		updateErr error
+		wantErr   error
+	}{
+		{
+			name: "validator_rejected_inside_completed_handle_returns_error",
+			handle: &fakeUpdateHandle{getFn: func(_ context.Context, _ any) error {
+				return rejErr
+			}},
+			wantErr: rejErr,
+		},
+		{
+			name: "accepted_in_flight_timeout_or_canceled_returns_nil",
+			handle: &fakeUpdateHandle{getFn: func(ctx context.Context, _ any) error {
+				if ctx.Err() == nil {
+					return errors.New("expected probe context to be pre-canceled")
+				}
+				return client.NewWorkflowUpdateServiceTimeoutOrCanceledError(ctx.Err())
+			}},
+		},
+		{
+			name: "accepted_in_flight_context_canceled_returns_nil",
+			handle: &fakeUpdateHandle{getFn: func(ctx context.Context, _ any) error {
+				return ctx.Err()
+			}},
+		},
+		{
+			name: "completed_synchronously_nil_returns_nil",
+			handle: &fakeUpdateHandle{getFn: func(_ context.Context, _ any) error {
+				return nil
+			}},
+		},
+		{
+			name: "unexpected_handle_error_propagates",
+			handle: &fakeUpdateHandle{getFn: func(_ context.Context, _ any) error {
+				return unexpectedErr
+			}},
+			wantErr: unexpectedErr,
+		},
+		{
+			name:      "direct_rpc_error_propagates",
+			updateErr: unexpectedErr,
+			wantErr:   unexpectedErr,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c := &Client{tc: &fakeTemporalUpdateClient{handle: tc.handle, err: tc.updateErr}}
+
+			gotFollow := c.RequestFollowup(t.Context(), "wf-1", "run-1", FollowupRequest{
+				FindingID: 3,
+				Reviewer:  ReviewerCodex,
+				Author:    FollowupAuthorHuman,
+				MessageID: 1,
+			})
+			gotRetry := c.RequestRetryReviewer(t.Context(), "wf-1", "run-1", ReviewerCodex)
+
+			for label, got := range map[string]error{"RequestFollowup": gotFollow, "RequestRetryReviewer": gotRetry} {
+				if tc.wantErr == nil {
+					if got != nil {
+						t.Fatalf("%s() unexpected error: %v", label, got)
+					}
+					continue
+				}
+				if !errors.Is(got, tc.wantErr) {
+					t.Fatalf("%s() err = %v, want %v", label, got, tc.wantErr)
+				}
+			}
+		})
+	}
+}
+
+func TestReviewAuditWorkflowHumanFollowupWhileOtherReviewerRunning(t *testing.T) {
+	t.Parallel()
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+
+	var (
+		mu             sync.Mutex
+		agyTaskToken   []byte
+		followupInputs []FollowupTaskInput
+		finalizedCalls int
+	)
+
+	env.RegisterActivityWithOptions(func(ctx context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
+		if in.Reviewer == ReviewerAgy {
+			mu.Lock()
+			agyTaskToken = slices.Clone(activity.GetInfo(ctx).TaskToken)
+			mu.Unlock()
+			return ReviewerTaskResult{}, activity.ErrResultPending
+		}
+		return ReviewerTaskResult{
+			Reviewer:  ReviewerCodex,
+			SessionID: "codex-fast-1",
+		}, nil
+	}, activity.RegisterOptions{Name: ActivityRunReviewer})
+
+	env.RegisterActivityWithOptions(func(_ context.Context, in FollowupTaskInput) (FollowupTaskResult, error) {
+		mu.Lock()
+		followupInputs = append(followupInputs, in)
+		mu.Unlock()
+		return FollowupTaskResult{
+			Reviewer:  in.Reviewer,
+			SessionID: in.SessionID,
+		}, nil
+	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
+
+	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) error {
+		mu.Lock()
+		finalizedCalls++
+		mu.Unlock()
+		return nil
+	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
+
+	env.RegisterActivityWithOptions(func(_ context.Context, _ CancelAuditInput) error {
+		return nil
+	}, activity.RegisterOptions{Name: ActivityCancelAudit})
+
+	humanCodexCB := &testUpdateCallbacks{}
+	humanAgyCB := &testUpdateCallbacks{}
+	mainRebutCodexCB := &testUpdateCallbacks{}
+
+	env.RegisterDelayedCallback(func() {
+		env.UpdateWorkflow(UpdateFollowupRequest, "human-codex-early", humanCodexCB, FollowupRequest{
+			FindingID: 3,
+			Reviewer:  ReviewerCodex,
+			Author:    FollowupAuthorHuman,
+			MessageID: 1,
+		})
+		env.UpdateWorkflow(UpdateFollowupRequest, "human-agy-running", humanAgyCB, FollowupRequest{
+			FindingID: 4,
+			Reviewer:  ReviewerAgy,
+			Author:    FollowupAuthorHuman,
+			MessageID: 2,
+		})
+		env.UpdateWorkflow(UpdateFollowupRequest, "main-rebut-early", mainRebutCodexCB, FollowupRequest{
+			FindingID: 3,
+			Reviewer:  ReviewerCodex,
+			Author:    FollowupAuthorMainAgent,
+			MessageID: 3,
+		})
+	}, time.Second)
+
+	env.RegisterDelayedCallback(func() {
+		mu.Lock()
+		tok := slices.Clone(agyTaskToken)
+		mu.Unlock()
+		if len(tok) == 0 {
+			t.Error("expected agy task token captured before async completion")
+			return
+		}
+		if err := env.CompleteActivity(tok, ReviewerTaskResult{
+			Reviewer:  ReviewerAgy,
+			SessionID: "agy-slow-1",
+		}, nil); err != nil {
+			t.Errorf("CompleteActivity(agy): %v", err)
+		}
+	}, 2*time.Second)
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "approved"})
+	}, 3*time.Second)
+
+	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
+		AuditID:     "aud_early_ask",
+		ReviewID:    "rev_early_ask",
+		Revision:    1,
+		Mode:        AuditModeFull,
+		Reviewers:   []Reviewer{ReviewerAgy, ReviewerCodex},
+		IdleTimeout: time.Hour,
+	})
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+
+	if acc, rejErr, comp, compErr := humanCodexCB.snapshot(); !acc || rejErr != nil || !comp || compErr != nil {
+		t.Fatalf("expected human question on completed codex accepted during Pass 1, accepted=%v rej=%v comp=%v compErr=%v", acc, rejErr, comp, compErr)
+	}
+	if acc, rejErr, _, _ := humanAgyCB.snapshot(); acc || rejErr == nil {
+		t.Fatalf("expected human question on still-running agy rejected, accepted=%v err=%v", acc, rejErr)
+	}
+	if acc, rejErr, _, _ := mainRebutCodexCB.snapshot(); acc || rejErr == nil {
+		t.Fatalf("expected main_agent rebuttal during Pass 1 rejected, accepted=%v err=%v", acc, rejErr)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if finalizedCalls != 1 {
+		t.Fatalf("finalizedCalls = %d, want 1", finalizedCalls)
+	}
+	if len(followupInputs) != 1 || followupInputs[0].Reviewer != ReviewerCodex || followupInputs[0].SessionID != "codex-fast-1" {
+		t.Fatalf("unexpected followupInputs: %+v", followupInputs)
 	}
 }

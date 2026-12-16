@@ -135,8 +135,11 @@ func (c *Client) RequestFollowup(ctx context.Context, workflowID, firstExecution
 	if rid := strings.TrimSpace(firstExecutionRunID); rid != "" {
 		opts.FirstExecutionRunID = rid
 	}
-	_, err := c.tc.UpdateWorkflow(ctx, opts)
-	return err
+	handle, err := c.tc.UpdateWorkflow(ctx, opts)
+	if err != nil {
+		return err
+	}
+	return checkAcceptedUpdateHandle(ctx, handle)
 }
 
 // RequestRetryReviewer delivers a validated retry Update for one failed reviewer to the active run of an audit workflow chain.
@@ -153,7 +156,31 @@ func (c *Client) RequestRetryReviewer(ctx context.Context, workflowID, firstExec
 	if rid := strings.TrimSpace(firstExecutionRunID); rid != "" {
 		opts.FirstExecutionRunID = rid
 	}
-	_, err := c.tc.UpdateWorkflow(ctx, opts)
+	handle, err := c.tc.UpdateWorkflow(ctx, opts)
+	if err != nil {
+		return err
+	}
+	return checkAcceptedUpdateHandle(ctx, handle)
+}
+
+// checkAcceptedUpdateHandle surfaces immediate validator rejections stored inside a
+// completed update handle without blocking on accepted asynchronous update handlers.
+func checkAcceptedUpdateHandle(ctx context.Context, handle client.WorkflowUpdateHandle) error {
+	if handle == nil {
+		return nil
+	}
+	probeCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	err := handle.Get(probeCtx, nil)
+	if err == nil {
+		return nil
+	}
+	if _, ok := errors.AsType[*client.WorkflowUpdateServiceTimeoutOrCanceledError](err); ok {
+		return nil
+	}
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
 	return err
 }
 
