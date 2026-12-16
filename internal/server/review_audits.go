@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"go.temporal.io/sdk/temporal"
+
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -58,6 +60,13 @@ type mcpMarkFindingsFixedInput struct {
 	ReviewID        string  `json:"review_id" jsonschema:"Review ID"`
 	FindingIDs      []int64 `json:"finding_ids" jsonschema:"Finding IDs fixed in fixed_in_revision"`
 	FixedInRevision int     `json:"fixed_in_revision" jsonschema:"Revision number containing the verified fixes"`
+}
+
+func wrapTemporalUpdateErr(action string, err error) error {
+	if appErr, ok := errors.AsType[*temporal.ApplicationError](err); ok && appErr.Type() == reviewwf.ErrTypeInvalidInput {
+		return fmt.Errorf("%w: %s", store.ErrConflict, appErr.Message())
+	}
+	return fmt.Errorf("%s: %w", action, err)
 }
 
 func (s *Server) auditWorkflowURL(workflowID, runID string) string {
@@ -428,7 +437,7 @@ func (s *Server) handleRetryReviewAuditRun(w http.ResponseWriter, r *http.Reques
 		if revErr := s.store.RevertReviewAuditRunRetry(revertCtx, reviewID, auditID, reviewer, resetRes.PreviousAuditStatus, resetRes.PreviousRunError); revErr != nil {
 			slog.Warn("revert reviewer retry state after temporal update failure", "audit_id", auditID, "reviewer", reviewer, "error", revErr)
 		}
-		writeError(w, fmt.Errorf("request temporal retry_reviewer: %w", err))
+		writeError(w, wrapTemporalUpdateErr("request temporal retry_reviewer", err))
 		return
 	}
 	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
@@ -475,7 +484,7 @@ func (s *Server) handleAskReviewFinding(w http.ResponseWriter, r *http.Request) 
 		if revErr := s.store.RevertReviewFindingChallenge(revertCtx, res.Audit.ReviewID, res.Audit.ID, res.Finding.ID, res.Message.ID, store.FindingMessageAuthorHuman); revErr != nil {
 			slog.Warn("revert human question after temporal update failure", "audit_id", res.Audit.ID, "finding_id", res.Finding.ID, "error", revErr)
 		}
-		writeError(w, fmt.Errorf("request temporal followup: %w", err))
+		writeError(w, wrapTemporalUpdateErr("request temporal followup", err))
 		return
 	}
 	s.publishAuditEvent("audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID)
@@ -608,7 +617,7 @@ func (s *Server) challengeReviewFindingMCP(ctx context.Context, in *mcpChallenge
 		if revErr := s.store.RevertReviewFindingChallenge(revertCtx, res.Audit.ReviewID, res.Audit.ID, res.Finding.ID, res.Message.ID, store.FindingMessageAuthorMainAgent); revErr != nil {
 			slog.Warn("revert main agent challenge after temporal update failure", "audit_id", res.Audit.ID, "finding_id", res.Finding.ID, "error", revErr)
 		}
-		return mcpChallengeReviewFindingOutput{}, fmt.Errorf("request temporal followup: %w", err)
+		return mcpChallengeReviewFindingOutput{}, wrapTemporalUpdateErr("request temporal followup", err)
 	}
 	s.reviewHub.noteAgentActivity(res.Audit.ReviewID)
 	s.publishAuditEvent("audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID)

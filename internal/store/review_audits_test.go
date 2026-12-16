@@ -548,3 +548,142 @@ func TestStoreReviewAuditDeltaRetryAndCompleteOnApprove(t *testing.T) {
 		t.Fatalf("CompleteActiveReviewAudits = %+v err=%v", completed, err)
 	}
 }
+
+func TestChallengeReviewFindingStateGuards(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Follow-up guard test",
+		Branch:  "feat/guard",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   3,
+				AfterContent: "package main\n\nfunc main() {}\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1,3 @@\n+package main\n+\n+func main() {}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, SummaryMD: "Ready."}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+	aud, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID: rev.ID,
+		Revision: 1,
+		Mode:     store.AuditModeFull,
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit: %v", err)
+	}
+	auditID := aud.Detail.Audit.ID
+
+	// Mark agy still running while codex completes Pass 1 with one finding.
+	if _, err := s.UpdateReviewAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
+		ReviewID: rev.ID,
+		AuditID:  auditID,
+		Reviewer: store.ReviewerAgy,
+		Status:   store.AuditRunStatusRunning,
+	}); err != nil {
+		t.Fatalf("UpdateReviewAuditRunStatus(agy): %v", err)
+	}
+	afterCodex, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerCodex,
+		SessionID: "codex-sess-1",
+		SummaryMD: "Found one issue.",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityMedium, Title: "Codex finding", BodyMD: "Check nil."},
+		},
+	})
+	if err != nil || len(afterCodex.Findings) != 1 {
+		t.Fatalf("CompleteReviewAuditRun(codex) = %+v err=%v", afterCodex, err)
+	}
+	codexFindingID := afterCodex.Findings[0].ID
+
+	// During reviewing: human can ask completed codex, but main_agent rebuttal is blocked until Pass 1 finishes.
+	if _, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: codexFindingID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Can you confirm this path?",
+	}); err != nil {
+		t.Fatalf("expected human question on completed codex during reviewing to succeed, got %v", err)
+	}
+	if _, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: codexFindingID,
+		Author:    store.FindingMessageAuthorMainAgent,
+		BodyMD:    "Rebuttal before Pass 1 finishes.",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict for main_agent rebuttal during reviewing, got %v", err)
+	}
+
+	// If codex is moved back to running (e.g. during retry), human questions on codex must be rejected.
+	if _, err := s.UpdateReviewAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
+		ReviewID: rev.ID,
+		AuditID:  auditID,
+		Reviewer: store.ReviewerCodex,
+		Status:   store.AuditRunStatusRunning,
+	}); err != nil {
+		t.Fatalf("UpdateReviewAuditRunStatus(codex running): %v", err)
+	}
+	if _, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: codexFindingID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Question while codex is running.",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict when target reviewer run is running, got %v", err)
+	}
+
+	// Complete both runs, finalize, and complete audit -> asking on a completed audit must be rejected.
+	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerCodex,
+		SessionID: "codex-sess-2",
+		SummaryMD: "Done.",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityMedium, Title: "Codex finding 2", BodyMD: "Check nil."},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteReviewAuditRun(codex 2): %v", err)
+	}
+	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "agy-sess-1",
+		SummaryMD: "Done.",
+	}); err != nil {
+		t.Fatalf("CompleteReviewAuditRun(agy): %v", err)
+	}
+	fin, err := s.FinalizeReviewAuditPass(ctx, rev.ID, auditID)
+	if err != nil {
+		t.Fatalf("FinalizeReviewAuditPass: %v", err)
+	}
+	if _, err := s.CompleteActiveReviewAudits(ctx, rev.ID); err != nil {
+		t.Fatalf("CompleteActiveReviewAudits: %v", err)
+	}
+	if _, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: fin.Findings[0].ID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Question after audit completed.",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict on completed audit, got %v", err)
+	}
+}

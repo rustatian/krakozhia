@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"go.temporal.io/sdk/temporal"
 
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
@@ -485,7 +486,16 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	}
 	// Human ask rolls back its message cleanly when Temporal rejects the Update.
 	h.wf.mu.Lock()
-	h.wf.followupErr = errors.New("audit workflow is closing")
+	h.wf.followupErr = temporal.NewNonRetryableApplicationError("reviewer has not completed review yet", reviewwf.ErrTypeInvalidInput, nil)
+	h.wf.mu.Unlock()
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
+		BodyMD: "Rejected question.",
+	}, nil)
+	if status != http.StatusConflict {
+		t.Fatalf("human ask on Temporal validation rejection status = %d, want 409", status)
+	}
+	h.wf.mu.Lock()
+	h.wf.followupErr = errors.New("temporal unavailable")
 	h.wf.mu.Unlock()
 	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
 		BodyMD: "Transient failed question.",
@@ -501,7 +511,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		t.Fatalf("GetReviewAudit after failed ask: %v", err)
 	}
 	for _, m := range afterFailedAsk.Findings[0].Messages {
-		if m.BodyMD == "Transient failed question." {
+		if m.BodyMD == "Transient failed question." || m.BodyMD == "Rejected question." {
 			t.Fatalf("expected failed human question to roll back, found %+v", m)
 		}
 	}

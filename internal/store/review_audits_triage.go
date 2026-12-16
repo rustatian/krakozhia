@@ -138,8 +138,11 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 	if err != nil {
 		return ChallengeReviewFindingResult{}, err
 	}
-	if audit.Status == AuditStatusCancelled || audit.Status == AuditStatusFailed {
+	if audit.Status == AuditStatusCancelled || audit.Status == AuditStatusFailed || audit.Status == AuditStatusCompleted {
 		return ChallengeReviewFindingResult{}, fmt.Errorf("%w: audit %s is %s", ErrConflict, audit.ID, audit.Status)
+	}
+	if author == FindingMessageAuthorMainAgent && (audit.Status == AuditStatusQueued || audit.Status == AuditStatusReviewing) {
+		return ChallengeReviewFindingResult{}, fmt.Errorf("%w: audit %s is still running initial review", ErrConflict, audit.ID)
 	}
 
 	var finding ReviewFinding
@@ -153,6 +156,23 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 	}
 	if err != nil {
 		return ChallengeReviewFindingResult{}, err
+	}
+
+	var runStatus, sessionID string
+	err = tx.QueryRow(ctx, `
+		SELECT status, session_id FROM review_audit_runs WHERE audit_id = $1 AND reviewer = $2`,
+		audit.ID, finding.Reviewer).Scan(&runStatus, &sessionID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ChallengeReviewFindingResult{}, fmt.Errorf("%w: reviewer %s has no run for audit %s", ErrConflict, finding.Reviewer, audit.ID)
+	}
+	if err != nil {
+		return ChallengeReviewFindingResult{}, err
+	}
+	if runStatus != AuditRunStatusCompleted {
+		return ChallengeReviewFindingResult{}, fmt.Errorf(
+			"%w: reviewer %s has not completed review yet (status=%s)",
+			ErrConflict, finding.Reviewer, runStatus,
+		)
 	}
 
 	if author == FindingMessageAuthorMainAgent {
@@ -189,11 +209,6 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 	if err != nil {
 		return ChallengeReviewFindingResult{}, err
 	}
-
-	var sessionID string
-	_ = tx.QueryRow(ctx, `
-		SELECT session_id FROM review_audit_runs WHERE audit_id = $1 AND reviewer = $2`,
-		audit.ID, finding.Reviewer).Scan(&sessionID)
 
 	if err := tx.Commit(ctx); err != nil {
 		return ChallengeReviewFindingResult{}, err
