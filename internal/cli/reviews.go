@@ -41,6 +41,8 @@ Standard Pre-Push Review Workflow:
 		newReviewPushCmd(env),
 		newReviewListCmd(env),
 		newReviewWatchCmd(env),
+		newReviewAuditCmd(env),
+		newReviewWorkerCmd(env),
 		newReviewDeleteCmd(env),
 	)
 	return cmd
