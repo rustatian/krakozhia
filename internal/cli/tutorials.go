@@ -6,7 +6,6 @@ import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -16,6 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/server"
@@ -24,30 +25,32 @@ import (
 
 const maxTutorialPushCommits = 50
 
-func runTutorial(args []string, stdout io.Writer) error {
-	if len(args) == 0 {
-		return errors.New("usage: krakozhia tutorial <push|list|watch|delete|worker> [options]")
-	}
-	cfg, err := LoadConfig()
-	if err != nil {
-		return err
-	}
-	client := NewClient(cfg.URL, cfg.Token)
+func newTutorialCmd(env *cliEnv) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "tutorial",
+		GroupID: groupReviews,
+		Short:   "Publish, list, watch, delete, and process interactive tutorials",
+		Long: `Manage Learn the PR interactive step-by-step tutorials in Krakozhia.
 
-	switch args[0] {
-	case "push":
-		return runTutorialPush(client, cfg.SourceAgent, args[1:], stdout)
-	case "list":
-		return runTutorialList(client, args[1:], stdout)
-	case "watch":
-		return runTutorialWatch(client, args[1:], stdout)
-	case "delete":
-		return runTutorialDelete(client, args[1:], stdout)
-	case "worker":
-		return runTutorialWorker(client, args[1:], stdout)
-	default:
-		return fmt.Errorf("unknown tutorial subcommand %q", args[0])
+Tutorial Workflow:
+1. Build a standalone git repository where each commit is one compiling, tested tutorial step (at most 50 commits).
+2. Run "krakozhia tutorial push" to secret-scan and upload commit steps, then annotate and publish with MCP "save_tutorial_notes".
+3. Run "krakozhia tutorial worker" on a workstation to claim requested tutorials over SSE, materialize read-only PR context, generate steps, and answer learner Q&A threads.`,
+		Example: `  krakozhia tutorial push --repo ./mini-tutorial --project krakozhia --title "Build a Watcher"
+  krakozhia tutorial list --project krakozhia
+  krakozhia tutorial watch --timeout 0 tut_123
+  krakozhia tutorial worker --agent-cmd agy --repo-map krakozhia=/abs/path/to/krakozhia`,
+		RunE: runCommandGroup,
 	}
+
+	cmd.AddCommand(
+		newTutorialPushCmd(env),
+		newTutorialListCmd(env),
+		newTutorialWatchCmd(env),
+		newTutorialDeleteCmd(env),
+		newTutorialWorkerCmd(env),
+	)
+	return cmd
 }
 
 type tutorialPushOptions struct {
@@ -65,63 +68,86 @@ type tutorialCommitSnapshot struct {
 	Steps   []store.TutorialStepUploadInput
 }
 
-func runTutorialPush(client *Client, defaultAgent string, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("tutorial push", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	tutorialID := fs.String("tutorial", "", "existing tutorial ID to upload steps into")
-	repoDir := fs.String("repo", ".", "path to standalone tutorial git repository")
-	project := fs.String("project", "", "project name override")
-	title := fs.String("title", "", "tutorial title override")
-	subtitle := fs.String("subtitle", "", "tutorial subtitle")
-	language := fs.String("language", "", "primary language(s)")
-	revRange := fs.String("range", "", "explicit commit range <base>..<head>")
-	agent := fs.String("agent", defaultAgent, "source agent name")
-	jsonOut := fs.Bool("json", false, "print response as JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: krakozhia tutorial push [--tutorial ID] [--repo DIR] [--project P] [--title T] [--subtitle S] [--language L] [--range A..B] [--agent A] [--json]")
-	}
+func newTutorialPushCmd(env *cliEnv) *cobra.Command {
+	var (
+		tutorialID string
+		repoDir    string
+		project    string
+		title      string
+		subtitle   string
+		language   string
+		revRange   string
+		agent      string
+		jsonOut    bool
+	)
+	cmd := &cobra.Command{
+		Use:   "push",
+		Short: "Upload git commits from a tutorial repository as ordered steps",
+		Long: `Scan each commit in a standalone tutorial git repository for secrets (up to 50 commits) and upload them as tutorial steps.
+When --tutorial is omitted, creates a new manual tutorial first; when --tutorial is provided, uploads steps into that existing tutorial (passing KRAKOZHIA_TUTORIAL_CLAIM_TOKEN if set).`,
+		Example: `  krakozhia tutorial push --repo ./tutorial-repo --project rapira --title "Build a Parser" --language rust
+  krakozhia tutorial push --tutorial tut_123 --repo ./tutorial-repo --json`,
+		Args: noArgsUsage,
+		RunE: func(c *cobra.Command, _ []string) error {
+			client, cfg, err := env.loadClient()
+			if err != nil {
+				return err
+			}
+			sourceAgent := agent
+			if !c.Flags().Changed("agent") {
+				sourceAgent = cfg.SourceAgent
+			}
 
-	ctx := context.Background()
-	snap, err := collectTutorialCommitsSnapshot(ctx, &tutorialPushOptions{
-		RepoDir:  *repoDir,
-		Project:  *project,
-		Title:    *title,
-		Subtitle: *subtitle,
-		Language: *language,
-		Range:    *revRange,
-	})
-	if err != nil {
-		return err
-	}
+			ctx := context.Background()
+			snap, err := collectTutorialCommitsSnapshot(ctx, &tutorialPushOptions{
+				RepoDir:  repoDir,
+				Project:  project,
+				Title:    title,
+				Subtitle: subtitle,
+				Language: language,
+				Range:    revRange,
+			})
+			if err != nil {
+				return err
+			}
 
-	targetID := strings.TrimSpace(*tutorialID)
-	if targetID == "" {
-		created, err := client.CreateTutorial(ctx, &store.CreateTutorialInput{
-			Project:     snap.Project,
-			Title:       snap.Title,
-			Subtitle:    strings.TrimSpace(*subtitle),
-			Language:    strings.TrimSpace(*language),
-			SourceAgent: cmp.Or(strings.TrimSpace(*agent), "cli"),
-			Manual:      true,
-		})
-		if err != nil {
-			return err
-		}
-		targetID = created.ID
-	}
+			targetID := strings.TrimSpace(tutorialID)
+			if targetID == "" {
+				created, err := client.CreateTutorial(ctx, &store.CreateTutorialInput{
+					Project:     snap.Project,
+					Title:       snap.Title,
+					Subtitle:    strings.TrimSpace(subtitle),
+					Language:    strings.TrimSpace(language),
+					SourceAgent: cmp.Or(strings.TrimSpace(sourceAgent), "cli"),
+					Manual:      true,
+				})
+				if err != nil {
+					return err
+				}
+				targetID = created.ID
+			}
 
-	res, err := client.PushTutorialSteps(ctx, targetID, os.Getenv("KRAKOZHIA_TUTORIAL_CLAIM_TOKEN"), snap.Steps)
-	if err != nil {
-		return err
-	}
+			res, err := client.PushTutorialSteps(ctx, targetID, os.Getenv("KRAKOZHIA_TUTORIAL_CLAIM_TOKEN"), snap.Steps)
+			if err != nil {
+				return err
+			}
 
-	if *jsonOut {
-		return encodeIndentedJSON(stdout, res)
+			if jsonOut {
+				return encodeIndentedJSON(env.stdout, res)
+			}
+			return printTutorialPushSummary(env.stdout, &res)
+		},
 	}
-	return printTutorialPushSummary(stdout, &res)
+	cmd.Flags().StringVar(&tutorialID, "tutorial", "", "Existing tutorial ID to upload steps into")
+	cmd.Flags().StringVar(&repoDir, "repo", ".", "Path to the standalone tutorial git repository")
+	cmd.Flags().StringVar(&project, "project", "", "Project slug override (defaults to repository name)")
+	cmd.Flags().StringVar(&title, "title", "", "Tutorial title override (defaults to repository directory name)")
+	cmd.Flags().StringVar(&subtitle, "subtitle", "", "Optional tutorial subtitle")
+	cmd.Flags().StringVar(&language, "language", "", "Primary language or comma-separated languages")
+	cmd.Flags().StringVar(&revRange, "range", "", "Explicit commit range <base>..<head> (defaults to all commits from empty tree to HEAD)")
+	cmd.Flags().StringVar(&agent, "agent", "", "Source agent name (defaults to source_agent in config, or \"cli\")")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print the server response as indented JSON")
+	return cmd
 }
 
 func printTutorialPushSummary(stdout io.Writer, res *server.PushTutorialStepsResponse) error {
@@ -144,96 +170,129 @@ func printTutorialPushSummary(stdout io.Writer, res *server.PushTutorialStepsRes
 	return nil
 }
 
-func runTutorialList(client *Client, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("tutorial list", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	project := fs.String("project", "", "filter to project")
-	status := fs.String("status", "", "filter by status (requested, generating, ready, failed, cancelled, all)")
-	limit := fs.Int("k", 50, "maximum entries")
-	jsonOut := fs.Bool("json", false, "print response as JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: krakozhia tutorial list [--project P] [--status S] [-k N] [--json]")
-	}
-
-	rows, err := client.ListTutorials(context.Background(), *project, *status, *limit)
-	if err != nil {
-		return err
-	}
-	if *jsonOut {
-		return encodeIndentedJSON(stdout, rows)
-	}
-	if len(rows) == 0 {
-		_, err = fmt.Fprintln(stdout, "No tutorials.")
-		return err
-	}
-	for i := range rows {
-		row := &rows[i]
-		tutURL := cmp.Or(row.URL, client.baseURL+"/tutorials/"+row.ID)
-		if _, err := fmt.Fprintf(stdout, "%s  [%s %s steps=%d/%d open=%d]  %s  %s\n",
-			row.ID, row.Project, row.Status, row.CompletedStepCount, row.StepCount, row.OpenCommentCount, row.Title, tutURL); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func runTutorialWatch(client *Client, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("tutorial watch", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	afterComment := fs.Int64("after-comment", 0, "only return comments created after this comment ID")
-	timeout := fs.Duration("timeout", 30*time.Minute, "maximum wait duration before emitting timeout JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
-		return errors.New("usage: krakozhia tutorial watch [--after-comment ID] [--timeout DURATION] <id>")
-	}
-	if *afterComment < 0 {
-		return errors.New("--after-comment must be non-negative")
-	}
-	if *timeout < 0 {
-		return errors.New("--timeout must be non-negative")
-	}
-	tutorialID := strings.TrimSpace(fs.Arg(0))
-
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	ctx := sigCtx
-	var cancel context.CancelFunc
-	if *timeout > 0 {
-		ctx, cancel = context.WithTimeout(sigCtx, *timeout)
-		defer cancel()
-	}
-
-	ev, err := client.WatchTutorial(ctx, tutorialID, *afterComment)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && sigCtx.Err() == nil {
-			ev = server.TutorialEvent{
-				Event:        "timeout",
-				TutorialID:   tutorialID,
-				AfterComment: *afterComment,
+func newTutorialListCmd(env *cliEnv) *cobra.Command {
+	var (
+		project string
+		status  string
+		limit   int
+		jsonOut bool
+	)
+	cmd := &cobra.Command{
+		Use:     "list",
+		Short:   "List stored tutorials",
+		Long:    "List tutorials with optional project, status, and JSON formatting flags.",
+		Example: "  krakozhia tutorial list --project krakozhia --status ready -k 20",
+		Args:    noArgsUsage,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			client, _, err := env.loadClient()
+			if err != nil {
+				return err
 			}
-		} else {
-			return err
-		}
+			rows, err := client.ListTutorials(context.Background(), project, status, limit)
+			if err != nil {
+				return err
+			}
+			if jsonOut {
+				return encodeIndentedJSON(env.stdout, rows)
+			}
+			if len(rows) == 0 {
+				_, err = fmt.Fprintln(env.stdout, "No tutorials.")
+				return err
+			}
+			for i := range rows {
+				row := &rows[i]
+				tutURL := cmp.Or(row.URL, client.baseURL+"/tutorials/"+row.ID)
+				if _, err := fmt.Fprintf(env.stdout, "%s  [%s %s steps=%d/%d open=%d]  %s  %s\n",
+					row.ID, row.Project, row.Status, row.CompletedStepCount, row.StepCount, row.OpenCommentCount, row.Title, tutURL); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
 	}
-	return encodeIndentedJSON(stdout, ev)
+	cmd.Flags().StringVar(&project, "project", "", "Filter to project slug")
+	cmd.Flags().StringVar(&status, "status", "", "Filter by status: requested, generating, ready, failed, cancelled, or all")
+	cmd.Flags().IntVarP(&limit, "limit", "k", 50, "Maximum number of tutorials to return")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print the server response as indented JSON")
+	return cmd
 }
 
-func runTutorialDelete(client *Client, args []string, stdout io.Writer) error {
-	if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
-		return errors.New("usage: krakozhia tutorial delete <id>")
+func newTutorialWatchCmd(env *cliEnv) *cobra.Command {
+	var (
+		afterComment int64
+		timeout      time.Duration
+	)
+	cmd := &cobra.Command{
+		Use:   "watch <id>",
+		Short: "Wait for the next learner comment or status event on a tutorial",
+		Long: `Connect to the tutorial SSE stream, wait for the next learner comment or status update, print one JSON event, and exit 0.
+Pass --timeout 0 to wait indefinitely.`,
+		Example: `  krakozhia tutorial watch --timeout 0 tut_123
+  krakozhia tutorial watch --after-comment 15 --timeout 10m tut_123`,
+		Args: exactArgsUsage(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			if afterComment < 0 {
+				return errors.New("--after-comment must be non-negative")
+			}
+			if timeout < 0 {
+				return errors.New("--timeout must be non-negative")
+			}
+			client, _, err := env.loadClient()
+			if err != nil {
+				return err
+			}
+			tutorialID := strings.TrimSpace(args[0])
+
+			sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			ctx := sigCtx
+			var cancel context.CancelFunc
+			if timeout > 0 {
+				ctx, cancel = context.WithTimeout(sigCtx, timeout)
+				defer cancel()
+			}
+
+			ev, err := client.WatchTutorial(ctx, tutorialID, afterComment)
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && sigCtx.Err() == nil {
+					ev = server.TutorialEvent{
+						Event:        "timeout",
+						TutorialID:   tutorialID,
+						AfterComment: afterComment,
+					}
+				} else {
+					return err
+				}
+			}
+			return encodeIndentedJSON(env.stdout, ev)
+		},
 	}
-	id := strings.TrimSpace(args[0])
-	if err := client.DeleteTutorial(context.Background(), id); err != nil {
-		return err
+	cmd.Flags().Int64Var(&afterComment, "after-comment", 0, "Only return comments created after this comment ID")
+	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "Maximum wait duration before emitting timeout JSON (0 waits without timeout)")
+	return cmd
+}
+
+func newTutorialDeleteCmd(env *cliEnv) *cobra.Command {
+	return &cobra.Command{
+		Use:     "delete <id>",
+		Short:   "Permanently delete a tutorial",
+		Long:    "Delete a tutorial, its commit steps, notes, and comments from the server.",
+		Example: "  krakozhia tutorial delete tut_123",
+		Args:    exactArgsUsage(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			client, _, err := env.loadClient()
+			if err != nil {
+				return err
+			}
+			id := strings.TrimSpace(args[0])
+			if err := client.DeleteTutorial(context.Background(), id); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(env.stdout, "deleted tutorial %s\n", id)
+			return err
+		},
 	}
-	_, err := fmt.Fprintf(stdout, "deleted tutorial %s\n", id)
-	return err
 }
 
 func collectTutorialCommitsSnapshot(ctx context.Context, opts *tutorialPushOptions) (*tutorialCommitSnapshot, error) {

@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	json "encoding/json/v2"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -20,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -232,23 +233,37 @@ func resolveRealPath(raw string) string {
 	return clean
 }
 
-func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
-	fs := flag.NewFlagSet("learnings hook", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	formatFlag := fs.String("format", "auto", "output format: auto, antigravity, claude, or text")
-	dirFlag := fs.String("dir", "", "workspace directory override")
-	if err := fs.Parse(args); err != nil {
-		return err
+func newLearningsHookCmd(env *cliEnv) *cobra.Command {
+	var (
+		formatFlag string
+		dirFlag    string
+	)
+	cmd := &cobra.Command{
+		Use:   "hook",
+		Short: "Inject active learnings and curated resources for agent session hooks",
+		Long: `Emit active learnings and curated reading resources scoped to the current workspace project and detected programming languages.
+Designed for SessionStart and PreInvocation hooks in Antigravity and Claude Code.
+Reads optional hook event JSON from stdin when piped. Falls back to the local cache under KRAKOZHIA_STATE_DIR when the server is unreachable (except in text format).
+When KRAKOZHIA_TRACK_CHATS is set, appends active chat or session IDs to that file.`,
+		Example: `  krakozhia learnings hook --format antigravity
+  krakozhia learnings hook --format claude
+  krakozhia learnings hook --format text --dir /path/to/repo`,
+		Args: noArgsUsage,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return runLearningsHook(formatFlag, dirFlag, env.stdin, env.stdout)
+		},
 	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: krakozhia learnings hook [--format auto|antigravity|claude|text] [--dir PATH]")
-	}
+	cmd.Flags().StringVar(&formatFlag, "format", "auto", "Output format: auto, antigravity, claude, or text")
+	cmd.Flags().StringVar(&dirFlag, "dir", "", "Workspace directory override (defaults to hook stdin paths or current working directory)")
+	return cmd
+}
 
-	format := strings.ToLower(strings.TrimSpace(*formatFlag))
+func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Writer) error {
+	format := strings.ToLower(strings.TrimSpace(formatFlag))
 	switch format {
 	case "auto", "antigravity", "claude", "text":
 	default:
-		return fmt.Errorf("invalid --format %q (want auto, antigravity, claude, or text)", *formatFlag)
+		return fmt.Errorf("invalid --format %q (want auto, antigravity, claude, or text)", formatFlag)
 	}
 
 	var in sessionHookInput
@@ -295,7 +310,7 @@ func runLearningsHook(args []string, stdin io.Reader, stdout io.Writer) error {
 	}
 
 	homeDir, _ := os.UserHomeDir()
-	roots, primaryDir := resolveHookRoots(*dirFlag, &in)
+	roots, primaryDir := resolveHookRoots(dirFlag, &in)
 	project := resolveHookProject(primaryDir, in.TranscriptPath, homeDir)
 	languages := DetectWorkspaceLanguages(roots, homeDir)
 

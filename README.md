@@ -132,6 +132,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 
 | Command | Purpose |
 | :--- | :--- |
+| `krakozhia help [command...] [--all]` | Show grouped CLI help, command details, or the full command and flag reference (`--all`) without requiring config |
 | `krakozhia serve` | Run the HTTP API, MCP server, web UI, GPU enrichment workers, and GitHub syncer |
 | `krakozhia search [--project P] [--kind note\|doc\|github\|learning\|resource] [--type T] [--tag G] [--state S] [-k N] [--rerank] <query>` | Run hybrid search and print matching pointers with snippets |
 | `krakozhia related [--kind doc\|note\|github\|learning\|resource] [--depth N] [-k N] <id>` | Show multi-hop graph links and semantic nearest neighbors for a record |

@@ -40,13 +40,7 @@ func main() {
 }
 
 func run(args []string) error {
-	if len(args) == 0 {
-		return errors.New("usage: krakozhia <serve|recall|search|related|sync|sync-chats|sync-github|save|show|list|bench|brief|instructions|learnings|resources|review|tutorial|project|eval>")
-	}
-	if args[0] == "serve" {
-		return runServe()
-	}
-	return cli.Run(args, os.Stdin, os.Stdout, os.Stderr)
+	return cli.RunWithServe(args, os.Stdin, os.Stdout, os.Stderr, runServe)
 }
 
 func runServe() error {

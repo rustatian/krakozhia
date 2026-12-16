@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -14,109 +13,142 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/spf13/cobra"
+
 	"github.com/rustatian/krakozhia/internal/server"
 )
 
-func runReview(args []string, stdout io.Writer) error {
-	if len(args) == 0 {
-		return errors.New("usage: krakozhia review <push|list|watch|delete> [options]")
-	}
-	cfg, err := LoadConfig()
-	if err != nil {
-		return err
-	}
-	client := NewClient(cfg.URL, cfg.Token)
+func newReviewCmd(env *cliEnv) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:     "review",
+		GroupID: groupReviews,
+		Short:   "Publish, list, watch, and delete interactive code reviews",
+		Long: `Manage interactive pre-push code reviews in Krakozhia.
 
-	switch args[0] {
-	case "push":
-		return runReviewPush(client, cfg.SourceAgent, args[1:], stdout)
-	case "list":
-		return runReviewList(client, args[1:], stdout)
-	case "watch":
-		return runReviewWatch(client, args[1:], stdout)
-	case "delete":
-		return runReviewDelete(client, args[1:], stdout)
-	default:
-		return fmt.Errorf("unknown review subcommand %q", args[0])
+Standard Pre-Push Review Workflow:
+1. Run "krakozhia review push" on your feature branch to upload diffs and full-file snapshots as a draft revision.
+2. Call MCP "save_review_notes" to attach summary_md, tests, reading_order, why_notes, and optional architecture diagram, then check coverage.uncovered.
+3. Start "krakozhia review watch --timeout 0 <id>" in the background to receive live human comments and status changes over SSE.
+4. When code changes are needed, push revision N+1 with "krakozhia review push --review <id>", update review notes with step_summary_md, and reply via MCP "reply_review_comment".`,
+		Example: `  krakozhia review push
+  krakozhia review push --review rev_123
+  krakozhia review watch --timeout 0 rev_123
+  krakozhia review list --project krakozhia --status open`,
+		RunE: runCommandGroup,
 	}
+
+	cmd.AddCommand(
+		newReviewPushCmd(env),
+		newReviewListCmd(env),
+		newReviewWatchCmd(env),
+		newReviewDeleteCmd(env),
+	)
+	return cmd
 }
 
-func runReviewPush(client *Client, defaultAgent string, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("review push", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	reviewID := fs.String("review", "", "existing review ID to upload a new revision")
-	project := fs.String("project", "", "project name override")
-	base := fs.String("base", "", "base branch or ref (default: origin/HEAD, main, or master)")
-	revRange := fs.String("range", "", "explicit git revision range <base>..<head>")
-	workingTree := fs.Bool("working-tree", false, "include staged, unstaged, and untracked changes against base")
-	title := fs.String("title", "", "review title override")
-	contextRaw := fs.String("context", "", "comma-separated unchanged repository-relative files to attach as context")
-	agent := fs.String("agent", defaultAgent, "source agent name")
-	jsonOut := fs.Bool("json", false, "print response as JSON")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: krakozhia review push [--review ID] [--project P] [--base REF] [--range A..B] [--working-tree] [--title TEXT] [--context PATHS] [--agent A] [--json]")
-	}
-
-	var contextPaths []string
-	if strings.TrimSpace(*contextRaw) != "" {
-		for item := range strings.SplitSeq(*contextRaw, ",") {
-			if trimmed := strings.TrimSpace(item); trimmed != "" {
-				contextPaths = append(contextPaths, trimmed)
+func newReviewPushCmd(env *cliEnv) *cobra.Command {
+	var (
+		reviewID    string
+		project     string
+		base        string
+		revRange    string
+		workingTree bool
+		title       string
+		contextRaw  string
+		agent       string
+		jsonOut     bool
+	)
+	cmd := &cobra.Command{
+		Use:   "push",
+		Short: "Upload a git diff and full-file snapshot as a review revision",
+		Long: `Scan the current git repository for secrets, collect diffs and full file snapshots, and upload them as a new draft review or as revision N+1 of an existing review (--review).
+By default, compares the current branch commits against --base (origin/HEAD, main, or master).
+Pass --working-tree to include staged, unstaged, and untracked changes against --base (cannot be combined with --range).
+Pushing a new revision to an existing review resets any prior approved status to open.`,
+		Example: `  krakozhia review push
+  krakozhia review push --review rev_123
+  krakozhia review push --working-tree --context "internal/cli/config.go,main.go" --json
+  krakozhia review push --range HEAD~3..HEAD --title "feat(cli): migrate to cobra"`,
+		Args: noArgsUsage,
+		RunE: func(c *cobra.Command, _ []string) error {
+			client, cfg, err := env.loadClient()
+			if err != nil {
+				return err
 			}
-		}
-	}
+			sourceAgent := agent
+			if !c.Flags().Changed("agent") {
+				sourceAgent = cfg.SourceAgent
+			}
 
-	ctx := context.Background()
-	snap, err := collectGitReviewSnapshot(ctx, &gitSnapshotOptions{
-		Project:     *project,
-		Base:        *base,
-		Range:       *revRange,
-		WorkingTree: *workingTree,
-		Title:       *title,
-		Context:     contextPaths,
-	})
-	if err != nil {
-		return err
-	}
+			var contextPaths []string
+			if strings.TrimSpace(contextRaw) != "" {
+				for item := range strings.SplitSeq(contextRaw, ",") {
+					if trimmed := strings.TrimSpace(item); trimmed != "" {
+						contextPaths = append(contextPaths, trimmed)
+					}
+				}
+			}
 
-	var res server.CreateReviewResponse
-	existingID := strings.TrimSpace(*reviewID)
-	if existingID != "" {
-		res, err = client.AddReviewRevision(ctx, existingID, &server.AddReviewRevisionRequest{
-			RepoFullName:   snap.RepoFullName,
-			Title:          strings.TrimSpace(*title),
-			HeadSHA:        snap.HeadSHA,
-			SnapshotOrigin: snap.SnapshotOrigin,
-			SourceAgent:    cmp.Or(strings.TrimSpace(*agent), "cli"),
-			Files:          snap.Files,
-		})
-	} else {
-		res, err = client.CreateReview(ctx, &server.CreateReviewRequest{
-			Project:        snap.Project,
-			RepoFullName:   snap.RepoFullName,
-			Title:          snap.Title,
-			Branch:         snap.Branch,
-			BaseRef:        snap.BaseRef,
-			BaseSHA:        snap.BaseSHA,
-			HeadSHA:        snap.HeadSHA,
-			SnapshotOrigin: snap.SnapshotOrigin,
-			SourceAgent:    cmp.Or(strings.TrimSpace(*agent), "cli"),
-			Files:          snap.Files,
-		})
-	}
-	if err != nil {
-		return err
-	}
+			ctx := context.Background()
+			snap, err := collectGitReviewSnapshot(ctx, &gitSnapshotOptions{
+				Project:     project,
+				Base:        base,
+				Range:       revRange,
+				WorkingTree: workingTree,
+				Title:       title,
+				Context:     contextPaths,
+			})
+			if err != nil {
+				return err
+			}
 
-	if *jsonOut {
-		enc := json.NewEncoder(stdout)
-		enc.SetIndent("", "  ")
-		return enc.Encode(res)
+			var res server.CreateReviewResponse
+			existingID := strings.TrimSpace(reviewID)
+			if existingID != "" {
+				res, err = client.AddReviewRevision(ctx, existingID, &server.AddReviewRevisionRequest{
+					RepoFullName:   snap.RepoFullName,
+					Title:          strings.TrimSpace(title),
+					HeadSHA:        snap.HeadSHA,
+					SnapshotOrigin: snap.SnapshotOrigin,
+					SourceAgent:    cmp.Or(strings.TrimSpace(sourceAgent), "cli"),
+					Files:          snap.Files,
+				})
+			} else {
+				res, err = client.CreateReview(ctx, &server.CreateReviewRequest{
+					Project:        snap.Project,
+					RepoFullName:   snap.RepoFullName,
+					Title:          snap.Title,
+					Branch:         snap.Branch,
+					BaseRef:        snap.BaseRef,
+					BaseSHA:        snap.BaseSHA,
+					HeadSHA:        snap.HeadSHA,
+					SnapshotOrigin: snap.SnapshotOrigin,
+					SourceAgent:    cmp.Or(strings.TrimSpace(sourceAgent), "cli"),
+					Files:          snap.Files,
+				})
+			}
+			if err != nil {
+				return err
+			}
+
+			if jsonOut {
+				enc := json.NewEncoder(env.stdout)
+				enc.SetIndent("", "  ")
+				return enc.Encode(res)
+			}
+			return printReviewPushSummary(env.stdout, &res)
+		},
 	}
-	return printReviewPushSummary(stdout, &res)
+	cmd.Flags().StringVar(&reviewID, "review", "", "Existing review ID to upload revision N+1 into")
+	cmd.Flags().StringVar(&project, "project", "", "Project slug override (defaults to canonical repository name)")
+	cmd.Flags().StringVar(&base, "base", "", "Base branch or ref (defaults to origin/HEAD, main, or master)")
+	cmd.Flags().StringVar(&revRange, "range", "", "Explicit git revision range <base>..<head> (cannot combine with --working-tree)")
+	cmd.Flags().BoolVar(&workingTree, "working-tree", false, "Include staged, unstaged, and untracked changes against base")
+	cmd.Flags().StringVar(&title, "title", "", "Review title override")
+	cmd.Flags().StringVar(&contextRaw, "context", "", "Comma-separated unchanged repository-relative files to attach as context")
+	cmd.Flags().StringVar(&agent, "agent", "", "Source agent name (defaults to source_agent in config, or \"cli\")")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print the server response as indented JSON")
+	return cmd
 }
 
 func printReviewPushSummary(stdout io.Writer, res *server.CreateReviewResponse) error {
@@ -144,94 +176,130 @@ func printReviewPushSummary(stdout io.Writer, res *server.CreateReviewResponse) 
 	return nil
 }
 
-func runReviewList(client *Client, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("review list", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	project := fs.String("project", "", "filter to project")
-	status := fs.String("status", "", "filter by status (draft, open, changes_requested, approved, archived, all)")
-	limit := fs.Int("k", 50, "maximum entries")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: krakozhia review list [--project P] [--status S] [-k N]")
-	}
-
-	rows, err := client.ListReviews(context.Background(), *project, *status, *limit)
-	if err != nil {
-		return err
-	}
-	if len(rows) == 0 {
-		_, err = fmt.Fprintln(stdout, "No reviews.")
-		return err
-	}
-	for i := range rows {
-		r := &rows[i]
-		reviewURL := cmp.Or(r.URL, client.baseURL+"/reviews/"+r.ID)
-		if _, err := fmt.Fprintf(stdout, "%s  [%s rev=%d %s]  %s  (+%d -%d open_comments=%d)  %s  %s\n",
-			r.ID, r.Project, r.CurrentRevision, r.Status, r.Title, r.AddedLines, r.DeletedLines, r.OpenCommentCount, r.Branch, reviewURL); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func runReviewWatch(client *Client, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("review watch", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	afterComment := fs.Int64("after-comment", 0, "only return comments created after this comment ID")
-	timeout := fs.Duration("timeout", 30*time.Minute, "maximum wait duration before emitting timeout JSON")
-	ignoreApproved := fs.Bool("ignore-approved", false, "keep watching when the current revision is already approved; resets if a new revision is pushed")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
-		return errors.New("usage: krakozhia review watch [--after-comment ID] [--timeout DURATION] [--ignore-approved] <id>")
-	}
-	if *afterComment < 0 {
-		return errors.New("--after-comment must be non-negative")
-	}
-	if *timeout < 0 {
-		return errors.New("--timeout must be non-negative")
-	}
-	reviewID := strings.TrimSpace(fs.Arg(0))
-
-	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	ctx := sigCtx
-	var cancel context.CancelFunc
-	if *timeout > 0 {
-		ctx, cancel = context.WithTimeout(sigCtx, *timeout)
-		defer cancel()
-	}
-
-	ev, err := client.WatchReview(ctx, reviewID, *afterComment, *ignoreApproved)
-	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && sigCtx.Err() == nil {
-			ev = server.ReviewEvent{
-				Event:        "timeout",
-				ReviewID:     reviewID,
-				AfterComment: *afterComment,
+func newReviewListCmd(env *cliEnv) *cobra.Command {
+	var (
+		project string
+		status  string
+		limit   int
+	)
+	cmd := &cobra.Command{
+		Use:     "list",
+		Short:   "List stored code reviews",
+		Long:    "List code reviews with optional project and status filters.",
+		Example: "  krakozhia review list --project krakozhia --status open -k 20",
+		Args:    noArgsUsage,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			client, _, err := env.loadClient()
+			if err != nil {
+				return err
 			}
-		} else {
-			return err
-		}
+			rows, err := client.ListReviews(context.Background(), project, status, limit)
+			if err != nil {
+				return err
+			}
+			if len(rows) == 0 {
+				_, err = fmt.Fprintln(env.stdout, "No reviews.")
+				return err
+			}
+			for i := range rows {
+				r := &rows[i]
+				reviewURL := cmp.Or(r.URL, client.baseURL+"/reviews/"+r.ID)
+				if _, err := fmt.Fprintf(env.stdout, "%s  [%s rev=%d %s]  %s  (+%d -%d open_comments=%d)  %s  %s\n",
+					r.ID, r.Project, r.CurrentRevision, r.Status, r.Title, r.AddedLines, r.DeletedLines, r.OpenCommentCount, r.Branch, reviewURL); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
 	}
-
-	enc := json.NewEncoder(stdout)
-	enc.SetIndent("", "  ")
-	return enc.Encode(ev)
+	cmd.Flags().StringVar(&project, "project", "", "Filter to project slug")
+	cmd.Flags().StringVar(&status, "status", "", "Filter by status: draft, open, changes_requested, approved, archived, or all")
+	cmd.Flags().IntVarP(&limit, "limit", "k", 50, "Maximum number of reviews to return")
+	return cmd
 }
 
-func runReviewDelete(client *Client, args []string, stdout io.Writer) error {
-	if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
-		return errors.New("usage: krakozhia review delete <id>")
+func newReviewWatchCmd(env *cliEnv) *cobra.Command {
+	var (
+		afterComment   int64
+		timeout        time.Duration
+		ignoreApproved bool
+	)
+	cmd := &cobra.Command{
+		Use:   "watch <id>",
+		Short: "Wait for the next human comment or status event on a review",
+		Long: `Connect to the review SSE stream, reconnect automatically on transient failures, print one JSON event when a human comments or changes the review status, and exit 0.
+Pass --timeout 0 to wait indefinitely (recommended for background agent watchers).
+After handling an event, restart watch with --after-comment <next_after_comment>.
+Omit --ignore-approved after pushing a new revision; use --ignore-approved only when watching an already-approved revision for late comments.`,
+		Example: `  krakozhia review watch --timeout 0 rev_123
+  krakozhia review watch --after-comment 42 --timeout 0 rev_123
+  krakozhia review watch --after-comment 42 --ignore-approved --timeout 0 rev_123`,
+		Args: exactArgsUsage(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			if afterComment < 0 {
+				return errors.New("--after-comment must be non-negative")
+			}
+			if timeout < 0 {
+				return errors.New("--timeout must be non-negative")
+			}
+			client, _, err := env.loadClient()
+			if err != nil {
+				return err
+			}
+			reviewID := strings.TrimSpace(args[0])
+
+			sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			ctx := sigCtx
+			var cancel context.CancelFunc
+			if timeout > 0 {
+				ctx, cancel = context.WithTimeout(sigCtx, timeout)
+				defer cancel()
+			}
+
+			ev, err := client.WatchReview(ctx, reviewID, afterComment, ignoreApproved)
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) && sigCtx.Err() == nil {
+					ev = server.ReviewEvent{
+						Event:        "timeout",
+						ReviewID:     reviewID,
+						AfterComment: afterComment,
+					}
+				} else {
+					return err
+				}
+			}
+
+			enc := json.NewEncoder(env.stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(ev)
+		},
 	}
-	id := strings.TrimSpace(args[0])
-	if err := client.DeleteReview(context.Background(), id); err != nil {
-		return err
+	cmd.Flags().Int64Var(&afterComment, "after-comment", 0, "Only wake on human comments created after this comment ID")
+	cmd.Flags().DurationVar(&timeout, "timeout", 30*time.Minute, "Maximum wait duration before emitting timeout JSON (0 waits without timeout)")
+	cmd.Flags().BoolVar(&ignoreApproved, "ignore-approved", false, "Keep watching when the current revision is already approved; resets if a new revision is pushed")
+	return cmd
+}
+
+func newReviewDeleteCmd(env *cliEnv) *cobra.Command {
+	return &cobra.Command{
+		Use:     "delete <id>",
+		Short:   "Permanently delete a code review",
+		Long:    "Delete a code review, all of its revisions, notes, and comments from the server.",
+		Example: "  krakozhia review delete rev_123",
+		Args:    exactArgsUsage(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			client, _, err := env.loadClient()
+			if err != nil {
+				return err
+			}
+			id := strings.TrimSpace(args[0])
+			if err := client.DeleteReview(context.Background(), id); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(env.stdout, "deleted review %s\n", id)
+			return err
+		},
 	}
-	_, err := fmt.Fprintf(stdout, "deleted review %s\n", id)
-	return err
 }

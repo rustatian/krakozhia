@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/server"
@@ -25,34 +26,54 @@ const (
 	defaultChatMinIdle  = 2 * time.Minute
 )
 
-func runSyncChats(args []string, stdout, stderr io.Writer) error {
-	fs := flag.NewFlagSet("sync-chats", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	sinceRaw := fs.String("since", defaultChatSince, "only include chats modified within this duration (for example 7d, 30d, 24h)")
-	all := fs.Bool("all", false, "include all historical chats regardless of age")
-	agent := fs.String("agent", "", "limit to one client: claude, antigravity, codex, or opencode")
-	limit := fs.Int("limit", 0, "maximum new or changed chats to ingest (0 for unlimited)")
-	dryRun := fs.Bool("dry-run", false, "list sessions that would be ingested without uploading")
-	retryFailed := fs.Bool("retry-failed", false, "re-queue exhausted distillation or learning jobs for matching unchanged sessions")
-	ids := map[string]struct{}{}
-	fs.Func("id", "sync only the specified session ID (repeatable; raw external ID or <agent>:<id>)", func(val string) error {
-		clean := strings.TrimSpace(val)
-		if clean == "" {
-			return errors.New("--id must not be empty")
-		}
-		ids[clean] = struct{}{}
-		return nil
-	})
-	if err := fs.Parse(args); err != nil {
-		return err
+func newSyncChatsCmd(env *cliEnv) *cobra.Command {
+	var (
+		sinceRaw    string
+		all         bool
+		agent       string
+		limit       int
+		dryRun      bool
+		retryFailed bool
+		rawIDs      []string
+	)
+	cmd := &cobra.Command{
+		Use:     "sync-chats",
+		GroupID: groupOps,
+		Short:   "Scan and upload local agent chat transcripts",
+		Long: `Scan local chat transcripts from Claude Code, Antigravity, Codex, and OpenCode, redact secrets, and upload new or modified finished sessions for async GPU distillation and learning extraction.
+Sessions modified within the last 2 minutes are skipped unless targeted with --id.
+Pass --id repeatedly to ingest specific sessions regardless of age and to re-queue failed distillation jobs.`,
+		Example: `  krakozhia sync-chats --since 7d --dry-run
+  krakozhia sync-chats --agent antigravity --limit 20
+  krakozhia sync-chats --id antigravity:abc123 --id claude:def456
+  krakozhia sync-chats --all --retry-failed`,
+		Args: noArgsUsage,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			ids := make(map[string]struct{}, len(rawIDs))
+			for _, val := range rawIDs {
+				clean := strings.TrimSpace(val)
+				if clean == "" {
+					return errors.New("--id must not be empty")
+				}
+				ids[clean] = struct{}{}
+			}
+			if limit < 0 {
+				return fmt.Errorf("invalid --limit %d: must be non-negative", limit)
+			}
+			return runSyncChats(sinceRaw, all, agent, limit, dryRun, retryFailed, ids, env.stdout, env.stderr)
+		},
 	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: krakozhia sync-chats [--since D] [--all] [--agent A] [--id ID] [--limit N] [--retry-failed] [--dry-run]")
-	}
-	if *limit < 0 {
-		return fmt.Errorf("invalid --limit %d: must be non-negative", *limit)
-	}
+	cmd.Flags().StringVar(&sinceRaw, "since", defaultChatSince, "Only include chats modified within this duration (for example 7d, 30d, 24h)")
+	cmd.Flags().BoolVar(&all, "all", false, "Include all historical chats regardless of age")
+	cmd.Flags().StringVar(&agent, "agent", "", "Limit scan to one client: claude, antigravity, codex, or opencode")
+	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum new or changed chats to ingest (0 for unlimited)")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "List matched sessions without uploading them")
+	cmd.Flags().BoolVar(&retryFailed, "retry-failed", false, "Re-queue exhausted distillation or learning jobs for matching unchanged sessions")
+	cmd.Flags().StringArrayVar(&rawIDs, "id", nil, "Sync only the specified session ID (repeatable; raw external ID or <agent>:<id>)")
+	return cmd
+}
 
+func runSyncChats(sinceRaw string, all bool, agent string, limit int, dryRun, retryFailed bool, ids map[string]struct{}, stdout, stderr io.Writer) error {
 	opts := chats.ScanOptions{
 		Now: time.Now().UTC(),
 	}
@@ -60,10 +81,10 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 		opts.IDs = ids
 	} else {
 		opts.MinIdle = defaultChatMinIdle
-		if !*all {
-			dur, err := parseDurationWithDays(*sinceRaw)
+		if !all {
+			dur, err := parseDurationWithDays(sinceRaw)
 			if err != nil {
-				return fmt.Errorf("invalid --since %q: %w", *sinceRaw, err)
+				return fmt.Errorf("invalid --since %q: %w", sinceRaw, err)
 			}
 			opts.Since = opts.Now.Add(-dur)
 		}
@@ -78,7 +99,7 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	wanted := strings.ToLower(strings.TrimSpace(*agent))
+	wanted := strings.ToLower(strings.TrimSpace(agent))
 	if wanted != "" && !slices.Contains([]string{"claude", "antigravity", "codex", "opencode"}, wanted) {
 		return fmt.Errorf("unknown --agent %q (expected claude, antigravity, codex, or opencode)", wanted)
 	}
@@ -114,10 +135,10 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 		return cmp.Or(b.UpdatedAt.Compare(a.UpdatedAt), strings.Compare(a.ID, b.ID))
 	})
 
-	if *dryRun {
+	if dryRun {
 		count := len(discovered)
-		if *limit > 0 && count > *limit {
-			count = *limit
+		if limit > 0 && count > limit {
+			count = limit
 		}
 		for _, s := range discovered[:count] {
 			if _, err := fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", s.ID, s.Project, s.UpdatedAt.UTC().Format(time.DateOnly), s.Title); err != nil {
@@ -142,7 +163,7 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 	var pending []store.IngestChatInput
 	seenRepos := map[string]bool{}
 	var projectRepos []store.ProjectRepoInput
-	retryOnMatch := *retryFailed || len(ids) > 0
+	retryOnMatch := retryFailed || len(ids) > 0
 	for _, s := range discovered {
 		if s.RepoFullName != "" {
 			key := s.Project + "|" + s.RepoFullName
@@ -157,7 +178,7 @@ func runSyncChats(args []string, stdout, stderr io.Writer) error {
 		if !retryOnMatch && serverHashes[s.ID] == s.TranscriptHash {
 			continue
 		}
-		if *limit > 0 && len(pending) >= *limit {
+		if limit > 0 && len(pending) >= limit {
 			continue
 		}
 		pending = append(pending, store.IngestChatInput{
