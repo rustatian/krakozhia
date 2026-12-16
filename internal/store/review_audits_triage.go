@@ -1,0 +1,740 @@
+package store
+
+import (
+	"cmp"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// ChallengeReviewFindingInput posts a main-agent rebuttal challenge or a human follow-up question on one finding.
+type ChallengeReviewFindingInput struct {
+	ReviewID   string
+	FindingID  int64
+	Author     string
+	BodyMD     string
+	References []ReviewCodeReference
+}
+
+// ChallengeReviewFindingResult returns the recorded message, finding, audit, and reviewer session ID for workflow signaling.
+type ChallengeReviewFindingResult struct {
+	Audit     ReviewAudit
+	Finding   ReviewFinding
+	Message   ReviewFindingMessage
+	SessionID string
+}
+
+// RecordReviewFindingReplyInput records a reviewer's response to a rebuttal challenge or human follow-up question.
+type RecordReviewFindingReplyInput struct {
+	ReviewID          string
+	AuditID           string
+	FindingID         int64
+	Reviewer          string
+	SessionID         string
+	Stance            string
+	BodyMD            string
+	UpdatedSeverity   string
+	UpdatedLikelihood string
+	References        []ReviewCodeReference
+}
+
+// ReviewFindingTriageDecision records the main agent's verdict for one finding during triage.
+type ReviewFindingTriageDecision struct {
+	FindingID     int64  `json:"finding_id"`
+	TriageStatus  string `json:"triage_status"`
+	Likelihood    string `json:"likelihood,omitempty"`
+	DuplicateOfID *int64 `json:"duplicate_of_id,omitempty"`
+	MainAgentNote string `json:"main_agent_note,omitempty"`
+}
+
+// TriageReviewFindingsInput submits the main implementing agent's triage summary and per-finding verdicts.
+type TriageReviewFindingsInput struct {
+	ReviewID  string
+	AuditID   string
+	SummaryMD string
+	Decisions []ReviewFindingTriageDecision
+}
+
+// SubmitReviewFixPlanInput records the human's approved and rejected fix selections for an audit.
+type SubmitReviewFixPlanInput struct {
+	ReviewID           string
+	AuditID            string
+	ApprovedFindingIDs []int64
+	RejectedFindingIDs []int64
+}
+
+// ChallengeReviewFinding records a main-agent rebuttal (max 1 per finding) or human follow-up question.
+func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewFindingInput) (ChallengeReviewFindingResult, error) {
+	if in == nil {
+		return ChallengeReviewFindingResult{}, fmt.Errorf("%w: challenge input is required", ErrInvalidInput)
+	}
+	reviewID := strings.TrimSpace(in.ReviewID)
+	if reviewID == "" || in.FindingID <= 0 {
+		return ChallengeReviewFindingResult{}, fmt.Errorf("%w: review_id and positive finding_id are required", ErrInvalidInput)
+	}
+	author := strings.TrimSpace(in.Author)
+	var stance string
+	switch author {
+	case FindingMessageAuthorMainAgent:
+		stance = FindingStanceChallenge
+	case FindingMessageAuthorHuman:
+		stance = FindingStanceQuestion
+	default:
+		return ChallengeReviewFindingResult{}, fmt.Errorf("%w: author must be main_agent or human", ErrInvalidInput)
+	}
+
+	body := strings.TrimSpace(in.BodyMD)
+	if author == FindingMessageAuthorMainAgent {
+		body = strings.TrimSpace(normalizeEscapedNamespaces(body))
+	}
+	if body == "" {
+		return ChallengeReviewFindingResult{}, fmt.Errorf("%w: message body_md is required", ErrInvalidInput)
+	}
+	if err := scanLabeledSecrets("body_md", body); err != nil {
+		return ChallengeReviewFindingResult{}, err
+	}
+	refs, err := normalizeReviewCodeReferences(in.References)
+	if err != nil {
+		return ChallengeReviewFindingResult{}, err
+	}
+	refsJSON, err := marshalReviewCodeReferences(refs)
+	if err != nil {
+		return ChallengeReviewFindingResult{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ChallengeReviewFindingResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var finding ReviewFinding
+	finding, err = scanReviewFinding(tx.QueryRow(ctx, `
+		SELECT `+reviewFindColumns+`
+		FROM review_findings
+		WHERE id = $1 AND review_id = $2
+		FOR UPDATE`, in.FindingID, reviewID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ChallengeReviewFindingResult{}, ErrNotFound
+	}
+	if err != nil {
+		return ChallengeReviewFindingResult{}, err
+	}
+
+	audit, err := scanReviewAudit(tx.QueryRow(ctx, `
+		SELECT `+reviewAuditColumns+`
+		FROM review_audits
+		WHERE id = $1
+		FOR UPDATE`, finding.AuditID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ChallengeReviewFindingResult{}, ErrNotFound
+	}
+	if err != nil {
+		return ChallengeReviewFindingResult{}, err
+	}
+	if audit.Status == AuditStatusCancelled || audit.Status == AuditStatusFailed {
+		return ChallengeReviewFindingResult{}, fmt.Errorf("%w: audit %s is %s", ErrConflict, audit.ID, audit.Status)
+	}
+
+	if author == FindingMessageAuthorMainAgent {
+		if finding.MainAgentRebuttals >= MaxMainAgentRebuttalsPerFinding {
+			return ChallengeReviewFindingResult{}, fmt.Errorf(
+				"%w: finding %d already reached the maximum of %d main-agent rebuttal round",
+				ErrConflict, finding.ID, MaxMainAgentRebuttalsPerFinding,
+			)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_findings
+			SET triage_status = $2,
+			    main_agent_rebuttals = main_agent_rebuttals + 1,
+			    updated_at = NOW()
+			WHERE id = $1`, finding.ID, FindingTriageDisputed); err != nil {
+			return ChallengeReviewFindingResult{}, err
+		}
+		finding.TriageStatus = FindingTriageDisputed
+		finding.MainAgentRebuttals++
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_audits
+			SET status = $2, updated_at = NOW()
+			WHERE id = $1`, audit.ID, AuditStatusRebuttalRunning); err != nil {
+			return ChallengeReviewFindingResult{}, err
+		}
+		audit.Status = AuditStatusRebuttalRunning
+	}
+
+	msg, err := scanReviewFindingMessage(tx.QueryRow(ctx, `
+		INSERT INTO review_finding_messages (finding_id, author, reviewer, stance, body_md, references_json)
+		VALUES ($1, $2, '', $3, $4, $5::jsonb)
+		RETURNING `+reviewMsgColumns,
+		finding.ID, author, stance, body, refsJSON))
+	if err != nil {
+		return ChallengeReviewFindingResult{}, err
+	}
+
+	var sessionID string
+	_ = tx.QueryRow(ctx, `
+		SELECT session_id FROM review_audit_runs WHERE audit_id = $1 AND reviewer = $2`,
+		audit.ID, finding.Reviewer).Scan(&sessionID)
+
+	if err := tx.Commit(ctx); err != nil {
+		return ChallengeReviewFindingResult{}, err
+	}
+	finding.Messages = append(finding.Messages, msg)
+	return ChallengeReviewFindingResult{
+		Audit:     audit,
+		Finding:   finding,
+		Message:   msg,
+		SessionID: sessionID,
+	}, nil
+}
+
+// RecordReviewFindingReply stores a reviewer's reply to a rebuttal or follow-up question and updates finding/audit state.
+func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFindingReplyInput) (ReviewAuditDetail, error) {
+	if in == nil {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: reply input is required", ErrInvalidInput)
+	}
+	reviewID := strings.TrimSpace(in.ReviewID)
+	auditID := strings.TrimSpace(in.AuditID)
+	reviewer, err := NormalizeReviewerName(in.Reviewer)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if reviewID == "" || auditID == "" || in.FindingID <= 0 {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: review_id, audit_id, and positive finding_id are required", ErrInvalidInput)
+	}
+	stance := strings.ToLower(strings.TrimSpace(cmp.Or(in.Stance, FindingStanceMaintained)))
+	switch stance {
+	case FindingStanceMaintained, FindingStanceRevised, FindingStanceWithdrawn:
+	default:
+		return ReviewAuditDetail{}, fmt.Errorf("%w: invalid reviewer stance %q", ErrInvalidInput, in.Stance)
+	}
+	body := strings.TrimSpace(normalizeEscapedNamespaces(in.BodyMD))
+	if body == "" {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: reply body_md is required", ErrInvalidInput)
+	}
+	if err := scanLabeledSecrets("body_md", body); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	refs, err := normalizeReviewCodeReferences(in.References)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	refsJSON, err := marshalReviewCodeReferences(refs)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var auditStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT status FROM review_audits WHERE id = $1 AND review_id = $2 FOR UPDATE`,
+		auditID, reviewID).Scan(&auditStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewAuditDetail{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if auditStatus == AuditStatusCancelled {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: audit %s is cancelled", ErrConflict, auditID)
+	}
+
+	var triageStatus, humanDecision, severity, likelihood, note string
+	err = tx.QueryRow(ctx, `
+		SELECT triage_status, human_decision, severity, likelihood, main_agent_note
+		FROM review_findings
+		WHERE id = $1 AND audit_id = $2 AND review_id = $3
+		FOR UPDATE`, in.FindingID, auditID, reviewID).
+		Scan(&triageStatus, &humanDecision, &severity, &likelihood, &note)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewAuditDetail{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO review_finding_messages (finding_id, author, reviewer, stance, body_md, references_json)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+		in.FindingID, FindingMessageAuthorReviewer, reviewer, stance, body, refsJSON); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+
+	nextTriage := triageStatus
+	nextNote := note
+	switch stance {
+	case FindingStanceWithdrawn:
+		if humanDecision != FindingHumanApproved {
+			nextTriage = FindingTriageDismissed
+		}
+		if nextNote == "" {
+			nextNote = fmt.Sprintf("Withdrawn by %s after re-check.", reviewer)
+		}
+	default:
+		if triageStatus == FindingTriageDisputed {
+			nextTriage = FindingTriagePending
+		}
+	}
+
+	nextSeverity := severity
+	if strings.TrimSpace(in.UpdatedSeverity) != "" {
+		nextSeverity = normalizeFindingSeverity(in.UpdatedSeverity)
+	}
+	nextLikelihood := likelihood
+	if strings.TrimSpace(in.UpdatedLikelihood) != "" {
+		nextLikelihood = normalizeFindingLikelihood(in.UpdatedLikelihood)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE review_findings
+		SET triage_status = $2,
+		    severity = $3,
+		    likelihood = $4,
+		    main_agent_note = $5,
+		    updated_at = NOW()
+		WHERE id = $1`,
+		in.FindingID, nextTriage, nextSeverity, nextLikelihood, nextNote); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+
+	if sid := strings.TrimSpace(in.SessionID); sid != "" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_audit_runs
+			SET session_id = $3, updated_at = NOW()
+			WHERE audit_id = $1 AND reviewer = $2`,
+			auditID, reviewer, sid); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+	}
+
+	if auditStatus == AuditStatusRebuttalRunning {
+		var disputedLeft int
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*) FROM review_findings WHERE audit_id = $1 AND triage_status = $2`,
+			auditID, FindingTriageDisputed).Scan(&disputedLeft); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		if disputedLeft == 0 {
+			if _, err := tx.Exec(ctx, `
+				UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
+				auditID, AuditStatusAwaitingTriage); err != nil {
+				return ReviewAuditDetail{}, err
+			}
+		}
+	} else {
+		if _, err := tx.Exec(ctx, `UPDATE review_audits SET updated_at = NOW() WHERE id = $1`, auditID); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+	}
+
+	detail, err := loadReviewAuditDetailTx(ctx, tx, auditID)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	return detail, nil
+}
+
+// TriageReviewFindings saves the main agent's per-finding verdicts and advances the audit to awaiting_human.
+func (s *Store) TriageReviewFindings(ctx context.Context, in *TriageReviewFindingsInput) (ReviewAuditDetail, error) {
+	if in == nil {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: triage input is required", ErrInvalidInput)
+	}
+	reviewID := strings.TrimSpace(in.ReviewID)
+	auditID := strings.TrimSpace(in.AuditID)
+	if reviewID == "" || auditID == "" {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: review_id and audit_id are required", ErrInvalidInput)
+	}
+	summaryMD := strings.TrimSpace(normalizeEscapedNamespaces(in.SummaryMD))
+	if err := scanLabeledSecrets("triage_summary_md", summaryMD); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var auditStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT status FROM review_audits WHERE id = $1 AND review_id = $2 FOR UPDATE`,
+		auditID, reviewID).Scan(&auditStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewAuditDetail{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	switch auditStatus {
+	case AuditStatusCancelled, AuditStatusFailed, AuditStatusFixesApproved, AuditStatusCompleted:
+		return ReviewAuditDetail{}, fmt.Errorf("%w: cannot triage audit in %s status", ErrConflict, auditStatus)
+	}
+
+	validIDs, err := loadAuditFindingIDSetTx(ctx, tx, auditID)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+
+	// Validate every decision and duplicate pointer before mutating rows.
+	dupTargets := make(map[int64]int64, len(in.Decisions))
+	for i := range in.Decisions {
+		d := &in.Decisions[i]
+		if _, ok := validIDs[d.FindingID]; !ok {
+			return ReviewAuditDetail{}, fmt.Errorf("%w: finding %d does not belong to audit %s", ErrInvalidInput, d.FindingID, auditID)
+		}
+		switch strings.ToLower(strings.TrimSpace(d.TriageStatus)) {
+		case FindingTriageConfirmed, FindingTriageDismissed:
+		default:
+			return ReviewAuditDetail{}, fmt.Errorf("%w: finding %d triage_status must be confirmed or dismissed", ErrInvalidInput, d.FindingID)
+		}
+		note := strings.TrimSpace(normalizeEscapedNamespaces(d.MainAgentNote))
+		if err := scanLabeledSecrets("main_agent_note", note); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		if d.DuplicateOfID != nil {
+			target := *d.DuplicateOfID
+			if target == d.FindingID {
+				return ReviewAuditDetail{}, fmt.Errorf("%w: finding %d cannot duplicate itself", ErrInvalidInput, d.FindingID)
+			}
+			if _, ok := validIDs[target]; !ok {
+				return ReviewAuditDetail{}, fmt.Errorf("%w: duplicate_of_id %d does not belong to audit %s", ErrInvalidInput, target, auditID)
+			}
+			dupTargets[d.FindingID] = target
+		}
+	}
+	for id, target := range dupTargets {
+		if _, nested := dupTargets[target]; nested {
+			return ReviewAuditDetail{}, fmt.Errorf("%w: finding %d duplicate_of_id %d cannot chain to another duplicate", ErrInvalidInput, id, target)
+		}
+	}
+
+	for i := range in.Decisions {
+		d := &in.Decisions[i]
+		cleanStatus := strings.ToLower(strings.TrimSpace(d.TriageStatus))
+		note := strings.TrimSpace(normalizeEscapedNamespaces(d.MainAgentNote))
+		var cleanLikelihood string
+		if strings.TrimSpace(d.Likelihood) != "" {
+			cleanLikelihood = normalizeFindingLikelihood(d.Likelihood)
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_findings
+			SET triage_status = $2,
+			    likelihood = CASE WHEN $3 <> '' THEN $3 ELSE likelihood END,
+			    duplicate_of_id = $4,
+			    main_agent_note = $5,
+			    updated_at = NOW()
+			WHERE id = $1 AND audit_id = $6`,
+			d.FindingID, cleanStatus, cleanLikelihood, d.DuplicateOfID, note, auditID); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE review_audits
+		SET status = $2,
+		    triage_summary_md = CASE WHEN $3 <> '' THEN $3 ELSE triage_summary_md END,
+		    updated_at = NOW()
+		WHERE id = $1`,
+		auditID, AuditStatusAwaitingHuman, summaryMD); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+
+	detail, err := loadReviewAuditDetailTx(ctx, tx, auditID)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	return detail, nil
+}
+
+// SubmitReviewFixPlan saves the human's approved and rejected fix choices and advances the audit.
+func (s *Store) SubmitReviewFixPlan(ctx context.Context, in *SubmitReviewFixPlanInput) (ReviewAuditDetail, error) {
+	if in == nil {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: fix plan input is required", ErrInvalidInput)
+	}
+	reviewID := strings.TrimSpace(in.ReviewID)
+	auditID := strings.TrimSpace(in.AuditID)
+	if reviewID == "" || auditID == "" {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: review_id and audit_id are required", ErrInvalidInput)
+	}
+
+	approvedSet := make(map[int64]struct{}, len(in.ApprovedFindingIDs))
+	approvedIDs := make([]int64, 0, len(in.ApprovedFindingIDs))
+	for _, id := range in.ApprovedFindingIDs {
+		if id <= 0 {
+			return ReviewAuditDetail{}, fmt.Errorf("%w: finding IDs must be positive", ErrInvalidInput)
+		}
+		if _, dup := approvedSet[id]; !dup {
+			approvedSet[id] = struct{}{}
+			approvedIDs = append(approvedIDs, id)
+		}
+	}
+	for _, id := range in.RejectedFindingIDs {
+		if id <= 0 {
+			return ReviewAuditDetail{}, fmt.Errorf("%w: finding IDs must be positive", ErrInvalidInput)
+		}
+		if _, overlap := approvedSet[id]; overlap {
+			return ReviewAuditDetail{}, fmt.Errorf("%w: finding %d cannot be both approved and rejected", ErrInvalidInput, id)
+		}
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var auditStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT status FROM review_audits WHERE id = $1 AND review_id = $2 FOR UPDATE`,
+		auditID, reviewID).Scan(&auditStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewAuditDetail{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if auditStatus == AuditStatusCancelled || auditStatus == AuditStatusFailed {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: cannot submit fix plan for %s audit", ErrConflict, auditStatus)
+	}
+
+	validIDs, err := loadAuditFindingIDSetTx(ctx, tx, auditID)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	for _, id := range approvedIDs {
+		if _, ok := validIDs[id]; !ok {
+			return ReviewAuditDetail{}, fmt.Errorf("%w: finding %d does not belong to audit %s", ErrInvalidInput, id, auditID)
+		}
+	}
+	for _, id := range in.RejectedFindingIDs {
+		if _, ok := validIDs[id]; !ok {
+			return ReviewAuditDetail{}, fmt.Errorf("%w: finding %d does not belong to audit %s", ErrInvalidInput, id, auditID)
+		}
+	}
+
+	if len(approvedIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_findings
+			SET human_decision = $2, fixed_in_revision = 0, updated_at = NOW()
+			WHERE audit_id = $1 AND id = ANY($3)`,
+			auditID, FindingHumanApproved, approvedIDs); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_findings
+			SET human_decision = $2, updated_at = NOW()
+			WHERE audit_id = $1 AND NOT (id = ANY($3)) AND duplicate_of_id IS NULL`,
+			auditID, FindingHumanRejected, approvedIDs); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+	} else {
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_findings
+			SET human_decision = $2, updated_at = NOW()
+			WHERE audit_id = $1 AND duplicate_of_id IS NULL`,
+			auditID, FindingHumanRejected); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+	}
+
+	nextStatus := AuditStatusCompleted
+	if len(approvedIDs) > 0 {
+		nextStatus = AuditStatusFixesApproved
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
+		auditID, nextStatus); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+
+	detail, err := loadReviewAuditDetailTx(ctx, tx, auditID)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	return detail, nil
+}
+
+// MarkReviewFindingsFixed links fixed findings to the pushed revision and completes fully resolved audits.
+func (s *Store) MarkReviewFindingsFixed(ctx context.Context, reviewID string, findingIDs []int64, fixedInRevision int) (ReviewAuditDetail, error) {
+	cleanReview := strings.TrimSpace(reviewID)
+	if cleanReview == "" || len(findingIDs) == 0 || fixedInRevision <= 0 {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: review_id, finding_ids, and positive fixed_in_revision are required", ErrInvalidInput)
+	}
+	uniqueIDs := slices.Clone(findingIDs)
+	slices.Sort(uniqueIDs)
+	uniqueIDs = slices.Compact(uniqueIDs)
+	if uniqueIDs[0] <= 0 {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: finding_ids must be positive", ErrInvalidInput)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var revExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM review_revisions WHERE review_id = $1 AND revision = $2)`,
+		cleanReview, fixedInRevision).Scan(&revExists); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if !revExists {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: revision %d not found on review %s", ErrNotFound, fixedInRevision, cleanReview)
+	}
+
+	rows, err := tx.Query(ctx, `
+		UPDATE review_findings
+		SET fixed_in_revision = $3, updated_at = NOW()
+		WHERE review_id = $1 AND id = ANY($2)
+		RETURNING audit_id`, cleanReview, uniqueIDs, fixedInRevision)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	defer rows.Close()
+
+	auditSet := map[string]struct{}{}
+	var lastAuditID string
+	updatedCount := 0
+	for rows.Next() {
+		var aid string
+		if err := rows.Scan(&aid); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		auditSet[aid] = struct{}{}
+		lastAuditID = aid
+		updatedCount++
+	}
+	if err := rows.Err(); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if updatedCount != len(uniqueIDs) {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: one or more finding_ids were not found on review %s", ErrNotFound, cleanReview)
+	}
+
+	for aid := range auditSet {
+		var remaining int
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*)
+			FROM review_findings
+			WHERE audit_id = $1 AND human_decision = $2 AND fixed_in_revision = 0`,
+			aid, FindingHumanApproved).Scan(&remaining); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		if remaining == 0 {
+			if _, err := tx.Exec(ctx, `
+				UPDATE review_audits
+				SET status = $2, updated_at = NOW()
+				WHERE id = $1 AND status = $3`,
+				aid, AuditStatusCompleted, AuditStatusFixesApproved); err != nil {
+				return ReviewAuditDetail{}, err
+			}
+		}
+	}
+
+	detail, err := loadReviewAuditDetailTx(ctx, tx, lastAuditID)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	return detail, nil
+}
+
+// GetPendingReviewAuditWakeup returns the actionable audit state that should wake a connecting review watcher.
+func (s *Store) GetPendingReviewAuditWakeup(ctx context.Context, reviewID string) (*ReviewAuditWakeup, error) {
+	cleanReview := strings.TrimSpace(reviewID)
+	if cleanReview == "" {
+		return nil, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
+	}
+
+	var auditID, status string
+	var revision int
+	var unfixedApproved int
+	err := s.pool.QueryRow(ctx, `
+		WITH latest_ready AS (
+			SELECT revision
+			FROM review_revisions
+			WHERE review_id = $1 AND status = $2
+			ORDER BY revision DESC
+			LIMIT 1
+		),
+		latest_audit AS (
+			SELECT a.id, a.revision, a.status
+			FROM review_audits a
+			JOIN latest_ready lr ON lr.revision = a.revision
+			WHERE a.review_id = $1
+			ORDER BY a.created_at DESC, a.id DESC
+			LIMIT 1
+		)
+		SELECT la.id, la.revision, la.status,
+		       (SELECT count(*)
+		        FROM review_findings f
+		        WHERE f.audit_id = la.id AND f.human_decision = $3 AND f.fixed_in_revision = 0)
+		FROM latest_audit la`,
+		cleanReview, RevisionStatusReady, FindingHumanApproved).
+		Scan(&auditID, &revision, &status, &unfixedApproved)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	switch status {
+	case AuditStatusAwaitingTriage:
+		return &ReviewAuditWakeup{
+			Event:       "agent_review.ready_for_triage",
+			AuditID:     auditID,
+			Revision:    revision,
+			AuditStatus: status,
+		}, nil
+	case AuditStatusFixesApproved:
+		if unfixedApproved > 0 {
+			return &ReviewAuditWakeup{
+				Event:       "findings.fix_approved",
+				AuditID:     auditID,
+				Revision:    revision,
+				AuditStatus: status,
+			}, nil
+		}
+	}
+	return nil, nil
+}
+
+func loadAuditFindingIDSetTx(ctx context.Context, q rowsQuerier, auditID string) (map[int64]struct{}, error) {
+	rows, err := q.Query(ctx, `SELECT id FROM review_findings WHERE audit_id = $1`, auditID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	ids := map[int64]struct{}{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids[id] = struct{}{}
+	}
+	return ids, rows.Err()
+}

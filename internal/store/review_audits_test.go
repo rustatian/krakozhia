@@ -1,0 +1,438 @@
+package store_test
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/rustatian/krakozhia/internal/secrets"
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+func TestNormalizeReviewerName(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{name: "lowercase_slug", input: "agy", want: "agy"},
+		{name: "uppercase_trimmed", input: "  Codex ", want: "codex"},
+		{name: "hyphen_and_underscore", input: "claude_code-2", want: "claude_code-2"},
+		{name: "empty", input: "   ", wantErr: true},
+		{name: "slash_rejected", input: "agy/1", wantErr: true},
+		{name: "space_rejected", input: "agy cli", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := store.NormalizeReviewerName(tc.input)
+			if tc.wantErr {
+				if !errors.Is(err, store.ErrInvalidInput) {
+					t.Fatalf("NormalizeReviewerName(%q) err = %v, want ErrInvalidInput", tc.input, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NormalizeReviewerName(%q) unexpected err: %v", tc.input, err)
+			}
+			if got != tc.want {
+				t.Fatalf("NormalizeReviewerName(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestStoreReviewAuditLifecycle(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Agentic audit test",
+		Branch:  "feat/audit",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{
+				Path:          "main.go",
+				ChangeType:    store.FileChangeModified,
+				Language:      "go",
+				AddedLines:    3,
+				DeletedLines:  1,
+				BeforeContent: "package main\n\nfunc run() {}\n",
+				AfterContent:  "package main\n\nfunc run(x int) int {\n\treturn x + 1\n}\n",
+				UnifiedDiff:   "--- a/main.go\n+++ b/main.go\n@@ -1,3 +1,5 @@\n package main\n \n-func run() {}\n+func run(x int) int {\n+\treturn x + 1\n+}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+
+	// Draft revision cannot be audited yet.
+	if _, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID: rev.ID,
+		Revision: 1,
+		Mode:     store.AuditModeFull,
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict for draft revision audit, got %v", err)
+	}
+
+	// Promote Revision 1 to ready without WHY notes.
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:  rev.ID,
+		SummaryMD: "Initial revision ready for independent review.",
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+
+	// OnlyIfFirstForRevision creates once and skips duplicate auto-trigger.
+	first, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID:               rev.ID,
+		Revision:               1,
+		Mode:                   store.AuditModeFull,
+		OnlyIfFirstForRevision: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit(first): %v", err)
+	}
+	if !first.Created {
+		t.Fatal("expected first audit to be created")
+	}
+	if len(first.Detail.Runs) != 2 || first.Detail.Runs[0].Reviewer != store.ReviewerAgy || first.Detail.Runs[1].Reviewer != store.ReviewerCodex {
+		t.Fatalf("unexpected default runs: %+v", first.Detail.Runs)
+	}
+
+	dup, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID:               rev.ID,
+		Revision:               1,
+		Mode:                   store.AuditModeFull,
+		OnlyIfFirstForRevision: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit(dup): %v", err)
+	}
+	if dup.Created {
+		t.Fatal("expected OnlyIfFirstForRevision to skip second audit")
+	}
+
+	auditID := first.Detail.Audit.ID
+	if err := s.SetReviewAuditWorkflowRun(ctx, auditID, first.Detail.Audit.WorkflowID, "run-123"); err != nil {
+		t.Fatalf("SetReviewAuditWorkflowRun: %v", err)
+	}
+
+	// Running update transitions parent audit from queued to reviewing.
+	runAgy, err := s.UpdateReviewAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
+		ReviewID:     rev.ID,
+		AuditID:      auditID,
+		Reviewer:     store.ReviewerAgy,
+		Status:       store.AuditRunStatusRunning,
+		StageMessage: "Inspecting diff",
+		SessionID:    "agy-conv-1",
+	})
+	if err != nil {
+		t.Fatalf("UpdateReviewAuditRunStatus: %v", err)
+	}
+	if runAgy.StartedAt == nil || runAgy.SessionID != "agy-conv-1" {
+		t.Fatalf("unexpected agy run state: %+v", runAgy)
+	}
+
+	// Secret scanner blocks credentials in submitted findings.
+	_, err = s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "agy-conv-1",
+		SummaryMD: "Found one issue",
+		Findings: []store.ReviewFindingInput{
+			{
+				Severity: store.FindingSeverityHigh,
+				Title:    "Leaked token",
+				BodyMD:   "token=" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+			},
+		},
+	})
+	if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+		t.Fatalf("expected FindingsError on secret finding, got %v", err)
+	}
+
+	// Complete agy run with one anchored finding and one out-of-range line (clamped safely).
+	detail, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "agy-conv-1",
+		SummaryMD: "Checked overflow and nil paths.",
+		Findings: []store.ReviewFindingInput{
+			{
+				Severity:       store.FindingSeverityHigh,
+				Likelihood:     store.FindingLikelihoodHigh,
+				Category:       store.FindingCategoryBug,
+				FilePath:       "main.go",
+				Side:           store.SideAfter,
+				StartLine:      3,
+				EndLine:        5,
+				Title:          "Unchecked integer overflow",
+				BodyMD:         "Adding 1 overflows at math.MaxInt.",
+				TriggerMD:      "Call run(math.MaxInt).",
+				SuggestedFixMD: "Guard against math.MaxInt.",
+			},
+			{
+				Severity:  store.FindingSeverityLow,
+				FilePath:  "main.go",
+				Side:      store.SideAfter,
+				StartLine: 999,
+				EndLine:   1005,
+				Title:     "Speculative note",
+				BodyMD:    "Line number clamped to EOF.",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompleteReviewAuditRun(agy): %v", err)
+	}
+	if len(detail.Findings) != 2 {
+		t.Fatalf("expected 2 findings, got %d", len(detail.Findings))
+	}
+	if !strings.Contains(detail.Findings[0].CodeSnippet, "return x + 1") {
+		t.Fatalf("expected anchored snippet, got %q", detail.Findings[0].CodeSnippet)
+	}
+	if detail.Findings[1].StartLine != 5 || detail.Findings[1].EndLine != 5 {
+		t.Fatalf("expected out-of-range lines clamped to 5..5, got %d..%d", detail.Findings[1].StartLine, detail.Findings[1].EndLine)
+	}
+
+	// Complete codex run with one overlapping finding (simulating independent agreement).
+	detail, err = s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerCodex,
+		SessionID: "codex-thread-1",
+		SummaryMD: "Found integer wrap risk.",
+		Findings: []store.ReviewFindingInput{
+			{
+				Severity:   store.FindingSeverityHigh,
+				Likelihood: store.FindingLikelihoodMedium,
+				Category:   store.FindingCategoryBug,
+				FilePath:   "main.go",
+				Side:       store.SideAfter,
+				StartLine:  4,
+				EndLine:    4,
+				Title:      "Wrap on MaxInt",
+				BodyMD:     "x + 1 wraps when x == MaxInt.",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompleteReviewAuditRun(codex): %v", err)
+	}
+
+	// Finalize Pass 1 -> awaiting_triage and verify state-based wakeup replay.
+	detail, err = s.FinalizeReviewAuditPass(ctx, rev.ID, auditID)
+	if err != nil {
+		t.Fatalf("FinalizeReviewAuditPass: %v", err)
+	}
+	if detail.Audit.Status != store.AuditStatusAwaitingTriage {
+		t.Fatalf("status = %q, want awaiting_triage", detail.Audit.Status)
+	}
+	wakeup, err := s.GetPendingReviewAuditWakeup(ctx, rev.ID)
+	if err != nil || wakeup == nil || wakeup.Event != "agent_review.ready_for_triage" {
+		t.Fatalf("expected agent_review.ready_for_triage wakeup, got %+v err=%v", wakeup, err)
+	}
+
+	agyPrimaryID := detail.Findings[0].ID
+	agySpeculativeID := detail.Findings[1].ID
+	codexDupID := detail.Findings[2].ID
+
+	// Main agent challenges speculative finding once; second challenge hits cap (ErrConflict).
+	ch, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		FindingID: agySpeculativeID,
+		Author:    store.FindingMessageAuthorMainAgent,
+		BodyMD:    "Is this reachable in callers?",
+	})
+	if err != nil {
+		t.Fatalf("ChallengeReviewFinding(1): %v", err)
+	}
+	if ch.SessionID != "agy-conv-1" || ch.Audit.Status != store.AuditStatusRebuttalRunning {
+		t.Fatalf("unexpected challenge result: %+v", ch)
+	}
+	if _, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		FindingID: agySpeculativeID,
+		Author:    store.FindingMessageAuthorMainAgent,
+		BodyMD:    "Second challenge must be rejected.",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict on 2nd main-agent rebuttal, got %v", err)
+	}
+
+	// Reviewer withdraws finding; audit automatically returns to awaiting_triage.
+	detail, err = s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID: rev.ID,
+		AuditID:  auditID,
+		FindingID: agySpeculativeID,
+		Reviewer: store.ReviewerAgy,
+		Stance:   store.FindingStanceWithdrawn,
+		BodyMD:   "Verified callers clamp inputs; withdrawing.",
+	})
+	if err != nil {
+		t.Fatalf("RecordReviewFindingReply: %v", err)
+	}
+	if detail.Audit.Status != store.AuditStatusAwaitingTriage {
+		t.Fatalf("status after withdrawal = %q, want awaiting_triage", detail.Audit.Status)
+	}
+	if detail.Findings[1].TriageStatus != store.FindingTriageDismissed {
+		t.Fatalf("withdrawn finding triage = %q, want dismissed", detail.Findings[1].TriageStatus)
+	}
+
+	// Duplicate validation rejects self-duplicate.
+	if _, err := s.TriageReviewFindings(ctx, &store.TriageReviewFindingsInput{
+		ReviewID: rev.ID,
+		AuditID:  auditID,
+		Decisions: []store.ReviewFindingTriageDecision{
+			{FindingID: agyPrimaryID, TriageStatus: store.FindingTriageConfirmed, DuplicateOfID: new(agyPrimaryID)},
+		},
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for self-duplicate, got %v", err)
+	}
+
+	// Main agent submits triage deduplicating codex finding under agy primary finding.
+	detail, err = s.TriageReviewFindings(ctx, &store.TriageReviewFindingsInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		SummaryMD: "Confirmed 1 real overflow bug; dismissed 1 withdrawn item.",
+		Decisions: []store.ReviewFindingTriageDecision{
+			{FindingID: agyPrimaryID, TriageStatus: store.FindingTriageConfirmed, Likelihood: store.FindingLikelihoodHigh, MainAgentNote: "Both agy and codex flagged MaxInt wrap."},
+			{FindingID: codexDupID, TriageStatus: store.FindingTriageConfirmed, DuplicateOfID: new(agyPrimaryID), MainAgentNote: "Same root cause as primary."},
+			{FindingID: agySpeculativeID, TriageStatus: store.FindingTriageDismissed, MainAgentNote: "Withdrawn by agy."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("TriageReviewFindings: %v", err)
+	}
+	if detail.Audit.Status != store.AuditStatusAwaitingHuman {
+		t.Fatalf("status after triage = %q, want awaiting_human", detail.Audit.Status)
+	}
+	if wakeup, err := s.GetPendingReviewAuditWakeup(ctx, rev.ID); err != nil || wakeup != nil {
+		t.Fatalf("expected no wakeup during awaiting_human, got %+v err=%v", wakeup, err)
+	}
+
+	// Human can ask unlimited follow-up questions on a finding even after main-agent rebuttal cap.
+	if _, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		FindingID: agySpeculativeID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Double-check external HTTP callers.",
+	}); err != nil {
+		t.Fatalf("human follow-up question failed: %v", err)
+	}
+
+	// Human approves both the confirmed finding AND overrides the dismissed finding.
+	detail, err = s.SubmitReviewFixPlan(ctx, &store.SubmitReviewFixPlanInput{
+		ReviewID:           rev.ID,
+		AuditID:            auditID,
+		ApprovedFindingIDs: []int64{agyPrimaryID, agySpeculativeID},
+	})
+	if err != nil {
+		t.Fatalf("SubmitReviewFixPlan: %v", err)
+	}
+	if detail.Audit.Status != store.AuditStatusFixesApproved {
+		t.Fatalf("status after fix plan = %q, want fixes_approved", detail.Audit.Status)
+	}
+	wakeup, err = s.GetPendingReviewAuditWakeup(ctx, rev.ID)
+	if err != nil || wakeup == nil || wakeup.Event != "findings.fix_approved" {
+		t.Fatalf("expected findings.fix_approved wakeup, got %+v err=%v", wakeup, err)
+	}
+
+	// Verify ListReviews and GetReview include audit summary and latest audit detail.
+	list, err := s.ListReviews(ctx, &store.ReviewFilter{Project: "krakozhia"})
+	if err != nil || len(list) != 1 || list[0].AuditSummary == nil {
+		t.Fatalf("expected AuditSummary on ListReviews, got %+v err=%v", list, err)
+	}
+	if list[0].AuditSummary.ApprovedFixCount != 2 || list[0].AuditSummary.ConfirmedCount != 1 {
+		t.Fatalf("unexpected AuditSummary counts: %+v", list[0].AuditSummary)
+	}
+	fullRev, err := s.GetReview(ctx, rev.ID, 1)
+	if err != nil || fullRev.LatestAudit == nil || fullRev.LatestAudit.Audit.ID != auditID {
+		t.Fatalf("expected LatestAudit on GetReview, got %+v err=%v", fullRev.LatestAudit, err)
+	}
+
+	// Push Rev 2, mark findings fixed in Rev 2 -> audit completes and wakeup clears.
+	rev2, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: rev.ID,
+		Files: []store.ReviewFileInput{
+			{
+				Path:          "main.go",
+				ChangeType:    store.FileChangeModified,
+				BeforeContent: "package main\n\nfunc run() {}\n",
+				AfterContent:  "package main\n\nfunc run(x int) int {\n\treturn x\n}\n",
+				UnifiedDiff:   "--- a/main.go\n+++ b/main.go\n@@ -1,3 +1,5 @@\n package main\n \n-func run() {}\n+func run(x int) int {\n+\treturn x\n+}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("AddReviewRevision: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:      rev.ID,
+		Revision:      rev2.Revision,
+		SummaryMD:     "Fixed overflow.",
+		StepSummaryMD: "Guarded MaxInt.",
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes(rev2): %v", err)
+	}
+
+	detail, err = s.MarkReviewFindingsFixed(ctx, rev.ID, []int64{agyPrimaryID, agySpeculativeID}, rev2.Revision)
+	if err != nil {
+		t.Fatalf("MarkReviewFindingsFixed: %v", err)
+	}
+	if detail.Audit.Status != store.AuditStatusCompleted {
+		t.Fatalf("status after marking all approved fixed = %q, want completed", detail.Audit.Status)
+	}
+
+	// Delta audit on Rev 2 inherits prior reviewer sessions from Rev 1.
+	delta, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID: rev.ID,
+		Revision: 2,
+		Mode:     store.AuditModeDelta,
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit(delta): %v", err)
+	}
+	if delta.Detail.Audit.Mode != store.AuditModeDelta || delta.Detail.Audit.BaseRevision != 1 {
+		t.Fatalf("unexpected delta audit metadata: %+v", delta.Detail.Audit)
+	}
+	if delta.PriorSessions[store.ReviewerAgy] != "agy-conv-1" || delta.PriorSessions[store.ReviewerCodex] != "codex-thread-1" {
+		t.Fatalf("expected inherited prior sessions, got %+v", delta.PriorSessions)
+	}
+
+	// Fail one reviewer, verify partial failure + retry reset + cancel.
+	if _, err := s.FailReviewAuditRun(ctx, rev.ID, delta.Detail.Audit.ID, store.ReviewerCodex, "", "rate limited"); err != nil {
+		t.Fatalf("FailReviewAuditRun: %v", err)
+	}
+	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   delta.Detail.Audit.ID,
+		Reviewer:  store.ReviewerAgy,
+		SummaryMD: "Clean delta.",
+	}); err != nil {
+		t.Fatalf("CompleteReviewAuditRun(delta agy): %v", err)
+	}
+	deltaDetail, err := s.FinalizeReviewAuditPass(ctx, rev.ID, delta.Detail.Audit.ID)
+	if err != nil {
+		t.Fatalf("FinalizeReviewAuditPass(delta): %v", err)
+	}
+	if deltaDetail.Audit.Status != store.AuditStatusAwaitingHuman {
+		t.Fatalf("partial failure with 0 findings status = %q, want awaiting_human", deltaDetail.Audit.Status)
+	}
+	deltaDetail, err = s.ResetReviewAuditRunForRetry(ctx, rev.ID, delta.Detail.Audit.ID, store.ReviewerCodex)
+	if err != nil || deltaDetail.Audit.Status != store.AuditStatusReviewing {
+		t.Fatalf("ResetReviewAuditRunForRetry = %+v err=%v", deltaDetail.Audit, err)
+	}
+	cancelled, err := s.CancelActiveReviewAudits(ctx, rev.ID, 3, "superseded by Rev 3")
+	if err != nil || len(cancelled) != 1 || cancelled[0].Status != store.AuditStatusCancelled {
+		t.Fatalf("CancelActiveReviewAudits = %+v err=%v", cancelled, err)
+	}
+}

@@ -77,11 +77,12 @@ type Review struct {
 // ReviewSummary extends Review with list-view aggregate counts.
 type ReviewSummary struct {
 	Review
-	FileCount            int    `json:"file_count"`
-	AddedLines           int    `json:"added_lines"`
-	DeletedLines         int    `json:"deleted_lines"`
-	OpenCommentCount     int    `json:"open_comment_count"`
-	LatestRevisionStatus string `json:"latest_revision_status"`
+	FileCount            int                 `json:"file_count"`
+	AddedLines           int                 `json:"added_lines"`
+	DeletedLines         int                 `json:"deleted_lines"`
+	OpenCommentCount     int                 `json:"open_comment_count"`
+	LatestRevisionStatus string              `json:"latest_revision_status"`
+	AuditSummary         *ReviewAuditSummary `json:"audit_summary,omitempty"`
 }
 
 // ReviewRevisionInfo summarizes one uploaded revision of a review.
@@ -228,12 +229,13 @@ type ReviewCommentThread struct {
 
 // ReviewDetail contains the complete payload for rendering one review revision.
 type ReviewDetail struct {
-	Review    Review                `json:"review"`
-	Revisions []ReviewRevisionInfo  `json:"revisions"`
-	Revision  ReviewRevision        `json:"revision"`
-	Files     []ReviewFile          `json:"files"`
-	WhyNotes  []ReviewWhyNote       `json:"why_notes"`
-	Comments  []ReviewCommentThread `json:"comments"`
+	Review      Review                `json:"review"`
+	Revisions   []ReviewRevisionInfo  `json:"revisions"`
+	Revision    ReviewRevision        `json:"revision"`
+	Files       []ReviewFile          `json:"files"`
+	WhyNotes    []ReviewWhyNote       `json:"why_notes"`
+	Comments    []ReviewCommentThread `json:"comments"`
+	LatestAudit *ReviewAuditDetail    `json:"latest_audit,omitempty"`
 }
 
 // ReviewFileInput specifies one changed or reference file in a snapshot upload.
@@ -1475,6 +1477,7 @@ func (s *Store) ListReviews(ctx context.Context, filter *ReviewFilter) ([]Review
 	defer rows.Close()
 
 	out := []ReviewSummary{}
+	reviewIDs := make([]string, 0)
 	for rows.Next() {
 		var rs ReviewSummary
 		if err := rows.Scan(
@@ -1485,9 +1488,20 @@ func (s *Store) ListReviews(ctx context.Context, filter *ReviewFilter) ([]Review
 		); err != nil {
 			return nil, err
 		}
+		reviewIDs = append(reviewIDs, rs.ID)
 		out = append(out, rs)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	summaries, err := loadReviewAuditSummaries(ctx, s.pool, reviewIDs)
+	if err != nil {
+		return nil, err
+	}
+	for i := range out {
+		out[i].AuditSummary = summaries[out[i].ID]
+	}
+	return out, nil
 }
 
 // GetReview fetches one review and its requested revision (or current revision when revision == 0).
@@ -1541,14 +1555,25 @@ func (s *Store) GetReview(ctx context.Context, id string, revision int) (ReviewD
 	if err != nil {
 		return ReviewDetail{}, err
 	}
+	latestAudit, err := s.GetLatestReviewAudit(ctx, reviewID, targetRev)
+	if err != nil {
+		return ReviewDetail{}, err
+	}
+	if latestAudit == nil {
+		latestAudit, err = s.GetLatestReviewAudit(ctx, reviewID, 0)
+		if err != nil {
+			return ReviewDetail{}, err
+		}
+	}
 
 	return ReviewDetail{
-		Review:    r,
-		Revisions: revisions,
-		Revision:  rev,
-		Files:     files,
-		WhyNotes:  whyNotes,
-		Comments:  comments,
+		Review:      r,
+		Revisions:   revisions,
+		Revision:    rev,
+		Files:       files,
+		WhyNotes:    whyNotes,
+		Comments:    comments,
+		LatestAudit: latestAudit,
 	}, nil
 }
 
