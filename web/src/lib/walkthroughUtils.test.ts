@@ -398,18 +398,32 @@ describe("walkthroughDraftKey", () => {
 
 describe("getWalkthroughCardChangeView", () => {
   const modifiedHunk = {
+    originalRange: { start: 142, end: 143, anchorOnly: false },
+    finalRange: { start: 142, end: 143, anchorOnly: false },
     addedCount: 2,
     deletedCount: 2,
     diffLines: [
-      { kind: "ctx" as const, text: "[" },
-      { kind: "del" as const, text: '  {target: "linux-x86_64"}' },
-      { kind: "del" as const, text: '  {target: "linux-aarch64"}' },
-      { kind: "add" as const, text: '  {target: "linux-x86_64", rust_target: "x86_64-unknown-linux-gnu"}' },
-      { kind: "add" as const, text: '  {target: "linux-aarch64", rust_target: "aarch64-unknown-linux-gnu"}' },
-      { kind: "ctx" as const, text: "]" },
+      { kind: "ctx" as const, text: "          [" },
+      { kind: "del" as const, text: '            {target: "linux-x86_64"}' },
+      { kind: "del" as const, text: '            {target: "linux-aarch64"}' },
+      { kind: "add" as const, text: '            {target: "linux-x86_64", rust_target: "x86_64-unknown-linux-gnu"}' },
+      { kind: "add" as const, text: '            {target: "linux-aarch64", rust_target: "aarch64-unknown-linux-gnu"}' },
+      { kind: "ctx" as const, text: "          ]" },
+    ],
+  };
+  const reindentedHunk = {
+    originalRange: { start: 10, end: 10, anchorOnly: false },
+    finalRange: { start: 10, end: 10, anchorOnly: false },
+    addedCount: 1,
+    deletedCount: 1,
+    diffLines: [
+      { kind: "del" as const, text: "    run()" },
+      { kind: "add" as const, text: "        run()" },
     ],
   };
   const addedSingle = {
+    originalRange: { start: 1, end: 1, anchorOnly: true },
+    finalRange: { start: 2, end: 2, anchorOnly: false },
     addedCount: 1,
     deletedCount: 0,
     diffLines: [
@@ -419,17 +433,21 @@ describe("getWalkthroughCardChangeView", () => {
     ],
   };
   const addedMulti = {
+    originalRange: { start: 20, end: 20, anchorOnly: true },
+    finalRange: { start: 21, end: 23, anchorOnly: false },
     addedCount: 3,
     deletedCount: 0,
     diffLines: [
-      { kind: "ctx" as const, text: "line1" },
-      { kind: "add" as const, text: "a" },
-      { kind: "add" as const, text: "b" },
-      { kind: "add" as const, text: "c" },
-      { kind: "ctx" as const, text: "line2" },
+      { kind: "ctx" as const, text: "    {" },
+      { kind: "add" as const, text: "        first()" },
+      { kind: "add" as const, text: "" },
+      { kind: "add" as const, text: "            nested()" },
+      { kind: "ctx" as const, text: "    }" },
     ],
   };
   const deletedSingle = {
+    originalRange: { start: 5, end: 5, anchorOnly: false },
+    finalRange: { start: 4, end: 4, anchorOnly: true },
     addedCount: 0,
     deletedCount: 1,
     diffLines: [
@@ -439,16 +457,30 @@ describe("getWalkthroughCardChangeView", () => {
     ],
   };
   const deletedMulti = {
+    originalRange: { start: 30, end: 31, anchorOnly: false },
+    finalRange: { start: 29, end: 29, anchorOnly: true },
     addedCount: 0,
     deletedCount: 2,
     diffLines: [
       { kind: "ctx" as const, text: "line1" },
-      { kind: "del" as const, text: "old1" },
-      { kind: "del" as const, text: "old2" },
+      { kind: "del" as const, text: "    old1" },
+      { kind: "del" as const, text: "      old2" },
       { kind: "ctx" as const, text: "line2" },
     ],
   };
+  const oversizedModifiedHunk = {
+    originalRange: { start: 1, end: 45, anchorOnly: false },
+    finalRange: { start: 1, end: 45, anchorOnly: false },
+    addedCount: 45,
+    deletedCount: 45,
+    diffLines: [
+      ...Array.from({ length: 45 }, (_, i) => ({ kind: "del" as const, text: `    old_${i}` })),
+      ...Array.from({ length: 45 }, (_, i) => ({ kind: "add" as const, text: `    new_${i}` })),
+    ],
+  };
   const annotationItem = {
+    originalRange: { start: 5, end: 5, anchorOnly: false },
+    finalRange: { start: 5, end: 5, anchorOnly: false },
     addedCount: 0,
     deletedCount: 0,
     diffLines: [],
@@ -456,29 +488,64 @@ describe("getWalkthroughCardChangeView", () => {
 
   it.each([
     {
-      name: "original mode shows only added lines for modified hunk",
+      name: "original mode dedents and highlights only added tokens on modified hunk",
       item: modifiedHunk,
       mode: "original" as const,
       want: {
         kind: "lines",
         label: "Change",
         lines: [
-          { kind: "add", text: '  {target: "linux-x86_64", rust_target: "x86_64-unknown-linux-gnu"}' },
-          { kind: "add", text: '  {target: "linux-aarch64", rust_target: "aarch64-unknown-linux-gnu"}' },
+          {
+            kind: "add",
+            lineNumber: 142,
+            segments: [
+              { text: '{target: "linux-x86_64"', changed: false },
+              { text: ', rust_target: "x86_64-unknown-linux-gnu"', changed: true },
+              { text: "}", changed: false },
+            ],
+          },
+          {
+            kind: "add",
+            lineNumber: 143,
+            segments: [
+              { text: '{target: "linux-aarch64"', changed: false },
+              { text: ', rust_target: "aarch64-unknown-linux-gnu"', changed: true },
+              { text: "}", changed: false },
+            ],
+          },
         ],
       },
     },
     {
-      name: "original mode shows only added lines for pure addition without context",
+      name: "original mode preserves and highlights added indentation shift",
+      item: reindentedHunk,
+      mode: "original" as const,
+      want: {
+        kind: "lines",
+        label: "Change",
+        lines: [
+          {
+            kind: "add",
+            lineNumber: 10,
+            segments: [
+              { text: "    ", changed: true },
+              { text: "run()", changed: false },
+            ],
+          },
+        ],
+      },
+    },
+    {
+      name: "original mode dedents pure addition while preserving relative indent and blank lines",
       item: addedMulti,
       mode: "original" as const,
       want: {
         kind: "lines",
         label: "Change",
         lines: [
-          { kind: "add", text: "a" },
-          { kind: "add", text: "b" },
-          { kind: "add", text: "c" },
+          { kind: "add", lineNumber: 21, segments: [{ text: "first()", changed: false }] },
+          { kind: "add", lineNumber: 22, segments: [] },
+          { kind: "add", lineNumber: 23, segments: [{ text: "    nested()", changed: false }] },
         ],
       },
     },
@@ -495,28 +562,44 @@ describe("getWalkthroughCardChangeView", () => {
       want: { kind: "notice", label: "Change", notice: "2 lines removed" },
     },
     {
-      name: "final mode shows only deleted lines labeled Previous for modified hunk",
-      item: modifiedHunk,
+      name: "final mode shows previous lines with removed token highlights on modified hunk",
+      item: {
+        originalRange: { start: 8, end: 8, anchorOnly: false },
+        finalRange: { start: 8, end: 8, anchorOnly: false },
+        addedCount: 1,
+        deletedCount: 1,
+        diffLines: [
+          { kind: "del" as const, text: "    return oldValue + 1" },
+          { kind: "add" as const, text: "    return newValue + 1" },
+        ],
+      },
       mode: "final" as const,
       want: {
         kind: "lines",
         label: "Previous",
         lines: [
-          { kind: "del", text: '  {target: "linux-x86_64"}' },
-          { kind: "del", text: '  {target: "linux-aarch64"}' },
+          {
+            kind: "del",
+            lineNumber: 8,
+            segments: [
+              { text: "return ", changed: false },
+              { text: "oldValue", changed: true },
+              { text: " + 1", changed: false },
+            ],
+          },
         ],
       },
     },
     {
-      name: "final mode shows only deleted lines labeled Previous for pure deletion without context",
+      name: "final mode dedents pure deletion labeled Previous with original line numbers",
       item: deletedMulti,
       mode: "final" as const,
       want: {
         kind: "lines",
         label: "Previous",
         lines: [
-          { kind: "del", text: "old1" },
-          { kind: "del", text: "old2" },
+          { kind: "del", lineNumber: 30, segments: [{ text: "old1", changed: false }] },
+          { kind: "del", lineNumber: 31, segments: [{ text: "  old2", changed: false }] },
         ],
       },
     },
@@ -547,6 +630,8 @@ describe("getWalkthroughCardChangeView", () => {
     {
       name: "context-only diffLines with zero opposite count hides change view",
       item: {
+        originalRange: { start: 1, end: 1, anchorOnly: false },
+        finalRange: { start: 1, end: 1, anchorOnly: false },
         addedCount: 0,
         deletedCount: 0,
         diffLines: [{ kind: "ctx" as const, text: "unchanged" }],
@@ -556,5 +641,49 @@ describe("getWalkthroughCardChangeView", () => {
     },
   ])("$name", ({ item, mode, want }) => {
     expect(getWalkthroughCardChangeView(item, mode)).toEqual(want);
+  });
+
+  it("skips inline token diffing on oversized modified hunks while keeping dedent and line numbers", () => {
+    const lineBudgetView = getWalkthroughCardChangeView(oversizedModifiedHunk, "original");
+    expect(lineBudgetView?.kind).toBe("lines");
+    if (lineBudgetView?.kind === "lines") {
+      expect(lineBudgetView.lines).toHaveLength(45);
+      expect(lineBudgetView.lines[0]).toEqual({
+        kind: "add",
+        lineNumber: 1,
+        segments: [{ text: "new_0", changed: false }],
+      });
+      expect(lineBudgetView.lines[44]).toEqual({
+        kind: "add",
+        lineNumber: 45,
+        segments: [{ text: "new_44", changed: false }],
+      });
+    }
+
+    const longLine = "a".repeat(9000);
+    const charBudgetView = getWalkthroughCardChangeView(
+      {
+        originalRange: { start: 3, end: 3, anchorOnly: false },
+        finalRange: { start: 3, end: 3, anchorOnly: false },
+        addedCount: 1,
+        deletedCount: 1,
+        diffLines: [
+          { kind: "del", text: `  ${longLine} old` },
+          { kind: "add", text: `  ${longLine} new` },
+        ],
+      },
+      "original",
+    );
+    expect(charBudgetView).toEqual({
+      kind: "lines",
+      label: "Change",
+      lines: [
+        {
+          kind: "add",
+          lineNumber: 3,
+          segments: [{ text: `${longLine} new`, changed: false }],
+        },
+      ],
+    });
   });
 });

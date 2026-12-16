@@ -87,10 +87,14 @@
 
   --green: #b8bb26;
   --green-bg: rgba(184, 187, 38, 0.15);
+  --diff-add-row-bg: rgba(184, 187, 38, 0.08);
+  --diff-add-tok-bg: rgba(184, 187, 38, 0.28);
   --amber: #fabd2f;
   --amber-bg: rgba(250, 189, 47, 0.15);
   --red: #fb4934;
   --red-bg: rgba(251, 73, 52, 0.15);
+  --diff-del-row-bg: rgba(251, 73, 52, 0.08);
+  --diff-del-tok-bg: rgba(251, 73, 52, 0.28);
   --purple: #d3869b;
   --purple-bg: rgba(211, 134, 155, 0.15);
 
@@ -136,10 +140,14 @@
 
   --green: #79740e;
   --green-bg: rgba(121, 116, 14, 0.13);
+  --diff-add-row-bg: rgba(121, 116, 14, 0.08);
+  --diff-add-tok-bg: rgba(121, 116, 14, 0.24);
   --amber: #b57614;
   --amber-bg: rgba(181, 118, 20, 0.14);
   --red: #9d0006;
   --red-bg: rgba(157, 0, 6, 0.11);
+  --diff-del-row-bg: rgba(157, 0, 6, 0.07);
+  --diff-del-tok-bg: rgba(157, 0, 6, 0.22);
   --purple: #8f3f71;
   --purple-bg: rgba(143, 63, 113, 0.12);
 
@@ -4122,31 +4130,111 @@ button:disabled {
 }
 
 .wt-mini-diff {
-  display: grid;
-  grid-template-columns: minmax(max-content, 1fr);
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--border);
   border-radius: 6px;
   background-color: var(--bg-inset);
-  overflow-x: auto;
-  font-size: 13px;
+  overflow: hidden;
+  font-size: 12.5px;
   line-height: 1.55;
-  padding: 6px 0;
 }
 
-.wt-diff-line {
-  display: block;
-  padding: 0 8px;
-  white-space: pre;
+.wt-diff-grid {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
 }
 
-.wt-diff-line--del {
-  background-color: var(--red-bg);
+.wt-diff-cell--add {
+  background-color: var(--diff-add-row-bg);
+}
+
+.wt-diff-cell--del {
+  background-color: var(--diff-del-row-bg);
+}
+
+.wt-diff-gutter {
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 2px 7px 2px 8px;
+  border-right: 1px solid var(--border);
+  font-size: 11.5px;
+  line-height: 1.68;
+  color: var(--text-faint);
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.wt-diff-gutter.wt-diff-cell--add {
+  box-shadow: inset 2px 0 0 var(--green);
+}
+
+.wt-diff-gutter.wt-diff-cell--del {
+  box-shadow: inset 2px 0 0 var(--red);
+}
+
+.wt-diff-sign {
+  font-weight: 700;
+}
+
+.wt-diff-gutter.wt-diff-cell--add .wt-diff-sign {
+  color: var(--green);
+}
+
+.wt-diff-gutter.wt-diff-cell--del .wt-diff-sign {
   color: var(--red);
 }
 
-.wt-diff-line--add {
-  background-color: var(--green-bg);
-  color: var(--green);
+.wt-diff-code {
+  min-width: 0;
+  padding: 2px 10px;
+  color: var(--text);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.wt-diff-grid > :nth-child(-n + 2) {
+  padding-top: 6px;
+}
+
+.wt-diff-grid > :nth-last-child(-n + 2) {
+  padding-bottom: 6px;
+}
+
+.wt-diff-tok {
+  color: var(--text-bright);
+  border-radius: 3px;
+  padding: 0 1px;
+}
+
+.wt-diff-tok--add {
+  background-color: var(--diff-add-tok-bg);
+}
+
+.wt-diff-tok--del {
+  background-color: var(--diff-del-tok-bg);
+}
+
+.wt-diff-expand-btn {
+  width: 100%;
+  border: none;
+  border-top: 1px solid var(--border);
+  background-color: var(--bg-elevated);
+  color: var(--text-muted);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  padding: 5px 10px;
+  cursor: pointer;
+  text-align: center;
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.wt-diff-expand-btn:hover {
+  background-color: var(--bg-surface-hover);
+  color: var(--text-bright);
 }
 
 .wt-change-notice {
