@@ -365,13 +365,14 @@ func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 		t.Fatalf("Q&A prompt still references obsolete MCP parameter names: %s", qaPrompt)
 	}
 
+	standaloneRefDir := filepath.Join(t.TempDir(), "ref")
 	standalonePrompt := buildTutorialGenerationPrompt(
 		&store.Tutorial{ID: "tut_2", Project: "mini", Title: "Standalone"},
-		"/tmp/ref",
+		standaloneRefDir,
 		"",
 		"clm_standalone",
 	)
-	wantRequestPath := filepath.Join("/tmp/ref", "tutorial_request.json")
+	wantRequestPath := filepath.Join(standaloneRefDir, "tutorial_request.json")
 	if !strings.Contains(standalonePrompt, wantRequestPath) || strings.Contains(standalonePrompt, filepath.Join("review", "manifest.md")) || !strings.Contains(standalonePrompt, `claim_token="clm_standalone"`) {
 		t.Fatalf("standalone prompt unexpected: %s", standalonePrompt)
 	}
@@ -380,10 +381,8 @@ func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 		if r.URL.Path == "/api/v1/reviews/rev_bad" {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.MarshalWrite(w, server.ReviewDetailResponse{
-				ReviewDetail: store.ReviewDetail{
-					Review: store.Review{ID: "rev_bad", Project: "mini"},
-					Files:  []store.ReviewFile{{Path: "../review.json", ChangeType: store.FileChangeAdded, AfterContent: "x"}},
-				},
+				Review: store.Review{ID: "rev_bad", Project: "mini"},
+				Files:  []store.ReviewFile{{Path: "../review.json", ChangeType: store.FileChangeAdded, AfterContent: "x"}},
 			})
 			return
 		}
@@ -441,26 +440,22 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 				mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.MarshalWrite(w, server.TutorialDetailResponse{
-					TutorialDetail: store.TutorialDetail{
-						Tutorial: store.Tutorial{
-							ID:                   tutID,
-							ReviewID:             &revID,
-							Project:              "krakozhia",
-							Title:                "Mini VFS",
-							FocusPrompt:          "Focus on inode locking",
-							Status:               curStatus,
-							SourceConversationID: curConv,
-						},
+					Tutorial: store.Tutorial{
+						ID:                   tutID,
+						ReviewID:             &revID,
+						Project:              "krakozhia",
+						Title:                "Mini VFS",
+						FocusPrompt:          "Focus on inode locking",
+						Status:               curStatus,
+						SourceConversationID: curConv,
 					},
 				})
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/"+revID:
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.MarshalWrite(w, server.ReviewDetailResponse{
-					ReviewDetail: store.ReviewDetail{
-						Review: store.Review{ID: revID, Project: "krakozhia", Title: "Add VFS", Branch: "feat/vfs", Status: store.ReviewStatusOpen},
-						Files: []store.ReviewFile{
-							{Path: "pkg/vfs.go", ChangeType: store.FileChangeAdded, AfterContent: "package vfs\n", UnifiedDiff: "+package vfs\n"},
-						},
+					Review: store.Review{ID: revID, Project: "krakozhia", Title: "Add VFS", Branch: "feat/vfs", Status: store.ReviewStatusOpen},
+					Files: []store.ReviewFile{
+						{Path: "pkg/vfs.go", ChangeType: store.FileChangeAdded, AfterContent: "package vfs\n", UnifiedDiff: "+package vfs\n"},
 					},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/status":
@@ -542,9 +537,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/"+tutID:
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.MarshalWrite(w, server.TutorialDetailResponse{
-					TutorialDetail: store.TutorialDetail{
-						Tutorial: store.Tutorial{ID: tutID, Project: "krakozhia", Title: "Broken", Status: store.TutorialStatusGenerating},
-					},
+					Tutorial: store.Tutorial{ID: tutID, Project: "krakozhia", Title: "Broken", Status: store.TutorialStatusGenerating},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/status":
 				var req server.UpdateTutorialStatusRequest
@@ -617,14 +610,12 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/"+tutID:
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.MarshalWrite(w, server.TutorialDetailResponse{
-					TutorialDetail: store.TutorialDetail{
-						Tutorial: store.Tutorial{
-							ID:         tutID,
-							Project:    "krakozhia",
-							Title:      "Lease Lost",
-							Status:     store.TutorialStatusGenerating,
-							ClaimToken: "clm_old_a",
-						},
+					Tutorial: store.Tutorial{
+						ID:         tutID,
+						Project:    "krakozhia",
+						Title:      "Lease Lost",
+						Status:     store.TutorialStatusGenerating,
+						ClaimToken: "clm_old_a",
 					},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/heartbeat":
@@ -689,31 +680,29 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/"+tutID:
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.MarshalWrite(w, server.TutorialDetailResponse{
-					TutorialDetail: store.TutorialDetail{
-						Tutorial: store.Tutorial{
-							ID:                   tutID,
-							Project:              "krakozhia",
-							Title:                "QA Tutorial",
-							Status:               store.TutorialStatusReady,
-							SourceConversationID: "expired-conv",
-						},
-						Files: []store.TutorialFile{
-							{StepIndex: 1, Path: "cmd/main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc main() {}\n"},
-						},
-						Comments: []store.TutorialCommentThread{
-							{
-								Root: store.TutorialComment{
-									ID:         7,
-									TutorialID: tutID,
-									StepIndex:  1,
-									FilePath:   "cmd/main.go",
-									Side:       store.TutorialCommentSideFile,
-									StartLine:  1,
-									EndLine:    2,
-									Author:     store.CommentAuthorHuman,
-									Body:       "Why this error?",
-									Status:     store.CommentStatusOpen,
-								},
+					Tutorial: store.Tutorial{
+						ID:                   tutID,
+						Project:              "krakozhia",
+						Title:                "QA Tutorial",
+						Status:               store.TutorialStatusReady,
+						SourceConversationID: "expired-conv",
+					},
+					Files: []store.TutorialFile{
+						{StepIndex: 1, Path: "cmd/main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc main() {}\n"},
+					},
+					Comments: []store.TutorialCommentThread{
+						{
+							Root: store.TutorialComment{
+								ID:         7,
+								TutorialID: tutID,
+								StepIndex:  1,
+								FilePath:   "cmd/main.go",
+								Side:       store.TutorialCommentSideFile,
+								StartLine:  1,
+								EndLine:    2,
+								Author:     store.CommentAuthorHuman,
+								Body:       "Why this error?",
+								Status:     store.CommentStatusOpen,
 							},
 						},
 					},
@@ -872,11 +861,9 @@ func TestClientGetReviewDetailLargeAndOverflow(t *testing.T) {
 		}
 	}
 	payload, err := json.Marshal(server.ReviewDetailResponse{
-		URL: "https://kb.example.com/reviews/rev_big",
-		ReviewDetail: store.ReviewDetail{
-			Review: store.Review{ID: "rev_big", Project: "krakozhia", Status: store.ReviewStatusOpen, CurrentRevision: 1},
-			Files:  files,
-		},
+		URL:    "https://kb.example.com/reviews/rev_big",
+		Review: store.Review{ID: "rev_big", Project: "krakozhia", Status: store.ReviewStatusOpen, CurrentRevision: 1},
+		Files:  files,
 	})
 	if err != nil {
 		t.Fatalf("marshal large review: %v", err)
@@ -885,7 +872,7 @@ func TestClientGetReviewDetailLargeAndOverflow(t *testing.T) {
 		t.Fatalf("expected payload > 8 MiB, got %d bytes", len(payload))
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(payload)
 	}))

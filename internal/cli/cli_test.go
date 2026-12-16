@@ -3,6 +3,7 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -577,9 +578,7 @@ func TestSyncDiffingAndDeletes(t *testing.T) {
 	}
 	_ = json.Unmarshal(mBytes, &savedManifest)
 	delete(st.hashes, "-proj/deleted")
-	for k, v := range savedManifest.Hashes {
-		st.hashes[k] = v
-	}
+	maps.Copy(st.hashes, savedManifest.Hashes)
 
 	out.Reset()
 	if err := cli.Run([]string{"sync"}, nil, &out, &errBuf); err != nil {
@@ -729,10 +728,8 @@ func TestSaveShowListBenchBriefAndEval(t *testing.T) {
 	}
 
 	testset := filepath.Join(t.TempDir(), "test.jsonl")
-	lines := strings.Join([]string{
-		`{"prompt":"positive prompt one","project":"-p","relevant":["-p/rel"]}`,
-		`{"prompt":"negative prompt one","project":"-p","relevant":[]}`,
-	}, "\n") + "\n"
+	lines := `{"prompt":"positive prompt one","project":"-p","relevant":["-p/rel"]}` + "\n" +
+		`{"prompt":"negative prompt one","project":"-p","relevant":[]}` + "\n"
 	if err := os.WriteFile(testset, []byte(lines), 0o600); err != nil {
 		t.Fatalf("write testset: %v", err)
 	}

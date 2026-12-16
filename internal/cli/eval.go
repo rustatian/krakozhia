@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -102,7 +103,7 @@ When threshold or limit flags are omitted, values from client config (max_distan
 				return fmt.Errorf("invalid -k %d: must be positive", opts.k)
 			}
 			if math.IsNaN(opts.maxDist) || math.IsInf(opts.maxDist, 0) || math.IsNaN(opts.minText) || math.IsInf(opts.minText, 0) || math.IsNaN(opts.minRerank) || math.IsInf(opts.minRerank, 0) {
-				return fmt.Errorf("invalid gate threshold: flags must be finite numbers")
+				return errors.New("invalid gate threshold: flags must be finite numbers")
 			}
 
 			prompts, err := loadTestset(args[0])
@@ -265,8 +266,8 @@ func evalForm(ctx context.Context, client *Client, prompts []evalPrompt, form st
 		}
 		matched := map[string]bool{}
 		firstRank := 0
-		for i, h := range gated {
-			if id, ok := matchRelevant(h, relSet); ok {
+		for i := range gated {
+			if id, ok := matchRelevant(&gated[i], relSet); ok {
 				matched[id] = true
 				if firstRank == 0 {
 					firstRank = i + 1
@@ -279,7 +280,8 @@ func evalForm(ctx context.Context, client *Client, prompts []evalPrompt, form st
 		}
 		sumNDCG += computeNDCG(gated, relSet, opts.k)
 
-		for _, h := range resp.Hits {
+		for i := range resp.Hits {
+			h := &resp.Hits[i]
 			if _, ok := matchRelevant(h, relSet); ok {
 				if h.Distance != nil {
 					posDists = append(posDists, *h.Distance)
@@ -333,11 +335,11 @@ func computeNDCG(gated []store.SearchHit, relSet map[string]bool, k int) float64
 	}
 	seen := make(map[string]bool, len(relSet))
 	var dcg float64
-	for i, h := range gated {
+	for i := range gated {
 		if i >= k {
 			break
 		}
-		if id, ok := matchRelevant(h, relSet); ok && !seen[id] {
+		if id, ok := matchRelevant(&gated[i], relSet); ok && !seen[id] {
 			seen[id] = true
 			dcg += 1.0 / math.Log2(float64(i+2))
 		}
@@ -345,7 +347,7 @@ func computeNDCG(gated []store.SearchHit, relSet map[string]bool, k int) float64
 	return dcg / idcg
 }
 
-func matchRelevant(h store.SearchHit, rel map[string]bool) (string, bool) {
+func matchRelevant(h *store.SearchHit, rel map[string]bool) (string, bool) {
 	if rel[h.ID] {
 		return h.ID, true
 	}

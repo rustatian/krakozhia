@@ -27,17 +27,22 @@ import (
 )
 
 func main() {
+	os.Exit(mainExitCode())
+}
+
+func mainExitCode() (code int) {
 	// Recover panics with exit code 1 so Claude Code hooks never exit with code 2.
 	defer func() {
 		if r := recover(); r != nil {
 			fmt.Fprintln(os.Stderr, "krakozhia: panic:", r)
-			os.Exit(1)
+			code = 1
 		}
 	}()
 	if err := run(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "krakozhia:", err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
 func run(args []string) error {

@@ -175,7 +175,7 @@ func (c *Client) streamTutorialSSE(
 		attemptCtx, attemptCancel := context.WithCancel(ctx)
 		idleTimer := time.AfterFunc(sseIdleTimeout, attemptCancel)
 
-		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, targetFn(cursor), nil)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, targetFn(cursor), http.NoBody)
 		if err != nil {
 			idleTimer.Stop()
 			attemptCancel()
@@ -288,7 +288,7 @@ func readTutorialSSEStream(
 
 		var ev server.TutorialEvent
 		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			return nil
+			return nil //nolint:nilerr // ignore malformed SSE frame payloads to keep the stream alive.
 		}
 		progressed = true
 		if ev.Event == "" {
@@ -313,20 +313,21 @@ func readTutorialSSEStream(
 		if err != nil && !errors.Is(err, io.EOF) {
 			return progressed, cursor, err
 		}
-		if len(line) > 0 {
+		if line != "" {
 			if onLine != nil {
 				onLine()
 			}
 			trimmed := strings.TrimRight(line, "\r\n")
-			if trimmed == "" {
+			switch {
+			case trimmed == "":
 				if cbErr := dispatch(); cbErr != nil {
 					return true, cursor, cbErr
 				}
-			} else if strings.HasPrefix(trimmed, ":") {
+			case strings.HasPrefix(trimmed, ":"):
 				if trimmed == ": keepalive" {
 					progressed = true
 				}
-			} else {
+			default:
 				eventBytes += len(trimmed)
 				if eventBytes > maxSSEEventBytes {
 					return progressed, cursor, fmt.Errorf("%w (%d bytes)", errMaxSSEEventSize, eventBytes)

@@ -262,14 +262,13 @@ Omit --ignore-approved after pushing a new revision; use --ignore-approved only 
 
 			ev, err := client.WatchReview(ctx, reviewID, afterComment, ignoreApproved)
 			if err != nil {
-				if errors.Is(err, context.DeadlineExceeded) && sigCtx.Err() == nil {
-					ev = server.ReviewEvent{
-						Event:        "timeout",
-						ReviewID:     reviewID,
-						AfterComment: afterComment,
-					}
-				} else {
+				if !errors.Is(err, context.DeadlineExceeded) || sigCtx.Err() != nil {
 					return err
+				}
+				ev = server.ReviewEvent{
+					Event:        "timeout",
+					ReviewID:     reviewID,
+					AfterComment: afterComment,
 				}
 			}
 

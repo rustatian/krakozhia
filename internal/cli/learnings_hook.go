@@ -164,7 +164,7 @@ func DetectWorkspaceLanguages(roots []string, homeDir string) []string {
 
 		_ = filepath.WalkDir(cleanRoot, func(path string, d fs.DirEntry, err error) error {
 			if err != nil {
-				return nil
+				return nil //nolint:nilerr // skip unreadable paths during best-effort language detection.
 			}
 			visited++
 			if visited > maxLangWalkEntries {
@@ -172,7 +172,7 @@ func DetectWorkspaceLanguages(roots []string, homeDir string) []string {
 			}
 			rel, relErr := filepath.Rel(cleanRoot, path)
 			if relErr != nil {
-				return nil
+				return nil //nolint:nilerr // skip entries whose relative path cannot be computed.
 			}
 			if rel == "." {
 				return nil
@@ -268,7 +268,7 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 
 	var in sessionHookInput
 	if shouldReadHookStdin(stdin) {
-		if raw, err := io.ReadAll(io.LimitReader(stdin, 1<<20)); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
+		if raw, err := io.ReadAll(io.LimitReader(stdin, 1<<20)); err == nil && strings.TrimSpace(string(raw)) != "" {
 			_ = json.Unmarshal(raw, &in)
 		}
 	}
@@ -448,14 +448,15 @@ func formatSessionLearnings(project string, languages []string, rows []store.Lea
 		return ""
 	}
 	var langRows, projRows, genRows []store.Learning
-	for _, l := range rows {
+	for i := range rows {
+		l := &rows[i]
 		switch {
 		case len(l.Languages) > 0:
-			langRows = append(langRows, l)
+			langRows = append(langRows, *l)
 		case l.Project != "":
-			projRows = append(projRows, l)
+			projRows = append(projRows, *l)
 		default:
-			genRows = append(genRows, l)
+			genRows = append(genRows, *l)
 		}
 	}
 
@@ -474,7 +475,8 @@ func formatSessionLearnings(project string, languages []string, rows []store.Lea
 			return
 		}
 		fmt.Fprintf(&b, "\n### %s\n", heading)
-		for _, l := range items {
+		for i := range items {
+			l := &items[i]
 			meta := l.Category
 			if len(l.Languages) > 0 {
 				meta += ", langs=" + strings.Join(l.Languages, ",")
@@ -513,7 +515,8 @@ func writeSessionResources(b *strings.Builder, resources []store.Resource) {
 	}
 	b.WriteString("\n### Curated Reading Resources\n")
 	b.WriteString("Open and read a resource when working on its topic (or call `get_resources` / `search_knowledge` with `kind=\"resource\"` for full notes):\n")
-	for _, r := range resources {
+	for i := range resources {
+		r := &resources[i]
 		var meta []string
 		if len(r.Languages) > 0 {
 			meta = append(meta, "langs="+strings.Join(r.Languages, ","))
@@ -707,10 +710,10 @@ func recordTrackedChat(in *sessionHookInput) {
 	if chatID == "" {
 		return
 	}
-	f, err := os.OpenFile(trackPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(trackPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600) //nolint:gosec // trackPath is an operator-configured file path from KRAKOZHIA_TRACK_CHATS.
 	if err != nil {
 		return
 	}
 	defer func() { _ = f.Close() }()
-	_, _ = io.WriteString(f, chatID+"\n")
+	_, _ = f.WriteString(chatID + "\n")
 }

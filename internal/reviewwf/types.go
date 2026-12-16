@@ -100,15 +100,15 @@ func ReviewerTaskQueue(prefix string, reviewer Reviewer) string {
 // ReviewAuditInput carries Claim-Check identifiers for one multi-agent code review workflow.
 // Source snapshots and credentials never enter Temporal Event History.
 type ReviewAuditInput struct {
-	AuditID             string                      `json:"audit_id"`
-	ReviewID            string                      `json:"review_id"`
-	Revision            int                         `json:"revision"`
-	Mode                AuditMode                   `json:"mode"`
-	BaseRevision        int                         `json:"base_revision,omitzero"`
-	Reviewers           []Reviewer                  `json:"reviewers"`
-	PriorSessions       map[Reviewer]string         `json:"prior_sessions,omitempty"`
-	ReviewerQueuePrefix string                      `json:"reviewer_queue_prefix,omitempty"`
-	IdleTimeout         time.Duration               `json:"idle_timeout,omitzero"`
+	AuditID             string              `json:"audit_id"`
+	ReviewID            string              `json:"review_id"`
+	Revision            int                 `json:"revision"`
+	Mode                AuditMode           `json:"mode"`
+	BaseRevision        int                 `json:"base_revision,omitzero"`
+	Reviewers           []Reviewer          `json:"reviewers"`
+	PriorSessions       map[Reviewer]string `json:"prior_sessions,omitempty"`
+	ReviewerQueuePrefix string              `json:"reviewer_queue_prefix,omitempty"`
+	IdleTimeout         time.Duration       `json:"idle_timeout,omitzero"`
 	// Continued indicates a Continue-As-New handoff that skips Pass 1 fan-out and resumes the interactive loop.
 	Continued      bool                        `json:"continued,omitzero"`
 	ReviewerStatus map[Reviewer]ReviewerStatus `json:"reviewer_status,omitempty"`

@@ -3,6 +3,7 @@ package reviewwf
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
@@ -35,7 +36,7 @@ type Client struct {
 func Dial(cfg ClientConfig) (*Client, error) {
 	addr := strings.TrimSpace(cfg.Address)
 	if addr == "" {
-		return nil, fmt.Errorf("temporal address is required")
+		return nil, errors.New("temporal address is required")
 	}
 	ns := cmp.Or(strings.TrimSpace(cfg.Namespace), client.DefaultNamespace)
 	opts := client.Options{
@@ -105,7 +106,7 @@ func (c *Client) WorkflowURL(workflowID, runID string) string {
 // StartAudit launches a ReviewAuditWorkflow execution and returns its WorkflowID and FirstExecutionRunID.
 func (c *Client) StartAudit(ctx context.Context, workflowID string, in ReviewAuditInput) (string, string, error) {
 	if c == nil || c.tc == nil {
-		return "", "", fmt.Errorf("temporal client is not configured")
+		return "", "", errors.New("temporal client is not configured")
 	}
 	in.ReviewerQueuePrefix = cmp.Or(in.ReviewerQueuePrefix, c.reviewerQueuePrefix)
 	run, err := c.tc.ExecuteWorkflow(ctx, client.StartWorkflowOptions{
@@ -122,7 +123,7 @@ func (c *Client) StartAudit(ctx context.Context, workflowID string, in ReviewAud
 // It returns once the workflow Validator accepts the Update rather than blocking until the CLI activity completes.
 func (c *Client) RequestFollowup(ctx context.Context, workflowID, firstExecutionRunID string, req FollowupRequest) error {
 	if c == nil || c.tc == nil {
-		return fmt.Errorf("temporal client is not configured")
+		return errors.New("temporal client is not configured")
 	}
 	opts := client.UpdateWorkflowOptions{
 		UpdateID:     fmt.Sprintf("followup-%d-%d", req.FindingID, req.MessageID),
@@ -141,7 +142,7 @@ func (c *Client) RequestFollowup(ctx context.Context, workflowID, firstExecution
 // RequestRetryReviewer delivers a validated retry Update for one failed reviewer to the active run of an audit workflow chain.
 func (c *Client) RequestRetryReviewer(ctx context.Context, workflowID, firstExecutionRunID string, reviewer Reviewer) error {
 	if c == nil || c.tc == nil {
-		return fmt.Errorf("temporal client is not configured")
+		return errors.New("temporal client is not configured")
 	}
 	opts := client.UpdateWorkflowOptions{
 		WorkflowID:   strings.TrimSpace(workflowID),
@@ -159,7 +160,7 @@ func (c *Client) RequestRetryReviewer(ctx context.Context, workflowID, firstExec
 // SignalComplete closes the active run of an audit workflow cleanly.
 func (c *Client) SignalComplete(ctx context.Context, workflowID, _, reason string) error {
 	if c == nil || c.tc == nil {
-		return fmt.Errorf("temporal client is not configured")
+		return errors.New("temporal client is not configured")
 	}
 	return c.tc.SignalWorkflow(ctx, strings.TrimSpace(workflowID), "", SignalCompleteAudit, CompleteAuditSignal{
 		Reason: reason,
@@ -169,7 +170,7 @@ func (c *Client) SignalComplete(ctx context.Context, workflowID, _, reason strin
 // CancelAudit requests Temporal cancellation for an active audit workflow chain.
 func (c *Client) CancelAudit(ctx context.Context, workflowID, firstExecutionRunID string) error {
 	if c == nil || c.tc == nil {
-		return fmt.Errorf("temporal client is not configured")
+		return errors.New("temporal client is not configured")
 	}
 	opts := client.CancelWorkflowOptions{
 		WorkflowID: strings.TrimSpace(workflowID),

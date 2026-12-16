@@ -387,11 +387,9 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 				msgs := slices.Clone(auditMsgs)
 				mu.Unlock()
 				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{
-					ReviewAuditDetail: store.ReviewAuditDetail{
-						Audit: store.ReviewAudit{ID: "aud_f", ReviewID: "rev_1", Revision: 1},
-						Findings: []store.ReviewFinding{
-							{ID: 12, AuditID: "aud_f", ReviewID: "rev_1", Reviewer: store.ReviewerAgy, Title: "Overflow", Severity: "high", Likelihood: "high", BodyMD: "Wraps.", Messages: msgs},
-						},
+					Audit: store.ReviewAudit{ID: "aud_f", ReviewID: "rev_1", Revision: 1},
+					Findings: []store.ReviewFinding{
+						{ID: 12, AuditID: "aud_f", ReviewID: "rev_1", Reviewer: store.ReviewerAgy, Title: "Overflow", Severity: "high", Likelihood: "high", BodyMD: "Wraps.", Messages: msgs},
 					},
 				})
 			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/reviews/rev_1"):
