@@ -19,6 +19,7 @@ export interface ReviewSummaryResponse extends Review {
   deleted_lines: number;
   open_comment_count: number;
   latest_revision_status: "draft" | "ready";
+  audit_summary?: ReviewAuditSummary;
 }
 
 export interface ReviewRevisionInfo {
@@ -163,14 +164,160 @@ export interface ReviewCommentThread {
   nearby_why_notes: ReviewWhyNote[];
 }
 
+export type ReviewAuditMode = "full" | "delta";
+
+export type ReviewAuditStatus =
+  | "queued"
+  | "reviewing"
+  | "awaiting_triage"
+  | "rebuttal_running"
+  | "awaiting_human"
+  | "fixes_approved"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type ReviewAuditRunStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type ReviewFindingSeverity = "high" | "medium" | "low";
+export type ReviewFindingLikelihood = "high" | "medium" | "low";
+export type ReviewFindingCategory =
+  | "bug"
+  | "security"
+  | "concurrency"
+  | "performance"
+  | "api"
+  | "maintainability"
+  | "other";
+
+export type ReviewFindingTriageStatus =
+  | "pending"
+  | "disputed"
+  | "confirmed"
+  | "dismissed";
+
+export type ReviewFindingHumanDecision = "pending" | "approved" | "rejected";
+export type ReviewFindingMessageAuthor = "main_agent" | "reviewer" | "human";
+export type ReviewFindingStance =
+  | "challenge"
+  | "question"
+  | "maintained"
+  | "revised"
+  | "withdrawn";
+
+export interface ReviewAudit {
+  id: string;
+  review_id: string;
+  revision: number;
+  mode: ReviewAuditMode;
+  base_revision?: number;
+  workflow_id: string;
+  workflow_run_id?: string;
+  status: ReviewAuditStatus;
+  triage_summary_md?: string;
+  error_message?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReviewAuditSummary {
+  audit_id: string;
+  revision: number;
+  mode: ReviewAuditMode;
+  status: ReviewAuditStatus;
+  total_findings: number;
+  confirmed_count: number;
+  dismissed_count: number;
+  approved_fix_count: number;
+  fixed_count: number;
+  failed_reviewers: number;
+  updated_at: string;
+}
+
+export interface ReviewAuditRun {
+  id: number;
+  audit_id: string;
+  reviewer: string;
+  status: ReviewAuditRunStatus;
+  session_id?: string;
+  stage_message?: string;
+  summary_md?: string;
+  error_message?: string;
+  started_at?: string;
+  finished_at?: string;
+  updated_at: string;
+}
+
+export interface ReviewFindingMessage {
+  id: number;
+  finding_id: number;
+  author: ReviewFindingMessageAuthor;
+  reviewer?: string;
+  stance?: ReviewFindingStance;
+  body_md: string;
+  references?: ReviewCodeReference[];
+  created_at: string;
+}
+
+export interface ReviewFinding {
+  id: number;
+  audit_id: string;
+  review_id: string;
+  revision: number;
+  reviewer: string;
+  severity: ReviewFindingSeverity;
+  likelihood: ReviewFindingLikelihood;
+  category: ReviewFindingCategory;
+  file_path: string;
+  side: "after" | "before" | "file";
+  start_line: number;
+  end_line: number;
+  code_snippet?: string;
+  title: string;
+  body_md: string;
+  trigger_md?: string;
+  suggested_fix_md?: string;
+  triage_status: ReviewFindingTriageStatus;
+  main_agent_note?: string;
+  duplicate_of_id?: number;
+  main_agent_rebuttals: number;
+  human_decision: ReviewFindingHumanDecision;
+  fixed_in_revision?: number;
+  messages?: ReviewFindingMessage[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReviewAuditDetail {
+  audit: ReviewAudit;
+  runs: ReviewAuditRun[];
+  findings: ReviewFinding[];
+}
+
+export interface ReviewAuditDetailResponse extends ReviewAuditDetail {
+  workflow_url?: string;
+}
+
+export interface ListReviewAuditsResponse {
+  audits: ReviewAudit[];
+  latest_audit?: ReviewAuditDetailResponse;
+}
+
 export interface ReviewDetailResponse {
   url: string;
+  audit_workflow_url?: string;
   review: Review;
   revisions: ReviewRevisionInfo[];
   revision: ReviewRevision;
   files: ReviewFile[];
   why_notes: ReviewWhyNote[];
   comments: ReviewCommentThread[];
+  latest_audit?: ReviewAuditDetail;
 }
 
 export interface SyncReviewResponse {
@@ -199,10 +346,16 @@ export interface ReviewStreamEvent {
     | "revision.created"
     | "revision.ready"
     | "review.deleted"
+    | "audit.updated"
+    | "agent_review.ready_for_triage"
+    | "findings.fix_approved"
     | "timeout";
   review_id: string;
   revision?: number;
   status?: string;
+  audit_id?: string;
+  audit_status?: string;
+  finding_id?: number;
   comment?: ReviewComment;
   file_id?: number;
   viewed?: boolean;
