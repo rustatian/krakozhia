@@ -250,14 +250,14 @@ func (s *Store) ReplaceAutoRecordLinks(ctx context.Context, sourceKind, sourceID
 		return false, fmt.Errorf("%w: valid source_kind and source_id are required", ErrInvalidInput)
 	}
 	normalized := make([]RecordLink, len(links))
-	for i, link := range links {
-		link.SourceKind = sourceKind
-		link.SourceID = sourceID
-		link.Source = "auto"
-		if err := ValidateRecordLink(link); err != nil {
+	for i := range links {
+		normalized[i] = links[i]
+		normalized[i].SourceKind = sourceKind
+		normalized[i].SourceID = sourceID
+		normalized[i].Source = "auto"
+		if err := ValidateRecordLink(normalized[i]); err != nil {
 			return false, err
 		}
-		normalized[i] = link
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -285,7 +285,8 @@ func (s *Store) ReplaceAutoRecordLinks(ctx context.Context, sourceKind, sourceID
 		WHERE source_kind = $1 AND source_id = $2 AND source = 'auto'`, sourceKind, sourceID); err != nil {
 		return false, err
 	}
-	for _, link := range normalized {
+	for i := range normalized {
+		link := &normalized[i]
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO record_links (source_kind, source_id, target_kind, target_id, relation, source, note)
 			VALUES ($1, $2, $3, $4, $5, 'auto', $6)
@@ -495,12 +496,13 @@ func (s *Store) FindSimilarProjectDocuments(ctx context.Context, docID, project 
 	if err != nil {
 		return nil, err
 	}
-	for _, d := range recent {
+	for i := range recent {
+		d := &recent[i]
 		if seen[d.ID] {
 			continue
 		}
 		seen[d.ID] = true
-		out = append(out, d)
+		out = append(out, *d)
 		if len(out) >= limit {
 			break
 		}
@@ -554,21 +556,23 @@ func (s *Store) FindRelated(ctx context.Context, kind, id string, depth, limit i
 
 	seen := map[string]bool{kind + ":" + id: true}
 	combined := make([]RelatedRecord, 0, len(graphLinks)+len(structural))
-	for _, r := range graphLinks {
+	for i := range graphLinks {
+		r := &graphLinks[i]
 		key := r.Kind + ":" + r.ID
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		combined = append(combined, r)
+		combined = append(combined, *r)
 	}
-	for _, r := range structural {
+	for i := range structural {
+		r := &structural[i]
 		key := r.Kind + ":" + r.ID
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		combined = append(combined, r)
+		combined = append(combined, *r)
 	}
 
 	if err := s.enrichRelatedRecords(ctx, combined); err != nil {
@@ -925,7 +929,7 @@ func (s *Store) findSemanticNeighbors(ctx context.Context, seedVecs [][]float32,
 	return out, nil
 }
 
-func (s *Store) loadOneHopEdges(ctx context.Context, keys []string, docIDs []string) (map[string][]graphEdge, error) {
+func (s *Store) loadOneHopEdges(ctx context.Context, keys, docIDs []string) (map[string][]graphEdge, error) {
 	edges := map[string][]graphEdge{}
 	if len(keys) == 0 {
 		return edges, nil
@@ -948,8 +952,8 @@ func (s *Store) loadOneHopEdges(ctx context.Context, keys []string, docIDs []str
 	}
 
 	rows, err := s.pool.Query(ctx, `
-		WITH targets(kind, id) AS (
-			SELECT * FROM unnest($1::text[], $2::text[])
+		WITH targets AS (
+			SELECT kind, id FROM unnest($1::text[], $2::text[]) AS u(kind, id)
 		)
 		SELECT source_kind, source_id, target_kind, target_id, relation, note
 		FROM (
@@ -1127,7 +1131,8 @@ func (s *Store) enrichRelatedRecords(ctx context.Context, records []RelatedRecor
 	}
 	byKind := map[string][]string{}
 	seen := map[string]bool{}
-	for _, r := range records {
+	for i := range records {
+		r := &records[i]
 		if r.Title != "" || r.Kind == "benchmark" {
 			continue
 		}
@@ -1143,13 +1148,15 @@ func (s *Store) enrichRelatedRecords(ctx context.Context, records []RelatedRecor
 		return err
 	}
 	for i := range records {
-		if m, ok := meta[records[i].Kind+":"+records[i].ID]; ok {
-			records[i].Project = cmp.Or(records[i].Project, m.Project)
-			records[i].Type = cmp.Or(records[i].Type, m.Type)
-			records[i].State = cmp.Or(records[i].State, m.State)
-			records[i].Title = cmp.Or(records[i].Title, m.Title)
-			records[i].URL = cmp.Or(records[i].URL, m.URL)
+		m, ok := meta[records[i].Kind+":"+records[i].ID]
+		if !ok {
+			continue
 		}
+		records[i].Project = cmp.Or(records[i].Project, m.Project)
+		records[i].Type = cmp.Or(records[i].Type, m.Type)
+		records[i].State = cmp.Or(records[i].State, m.State)
+		records[i].Title = cmp.Or(records[i].Title, m.Title)
+		records[i].URL = cmp.Or(records[i].URL, m.URL)
 	}
 	return nil
 }

@@ -665,8 +665,9 @@ func tutorialStepsMatchExisting(existingSteps []TutorialStep, existingFiles []Tu
 		return false
 	}
 	filesByStep := make(map[int][]TutorialFile, len(existingSteps))
-	for _, f := range existingFiles {
-		filesByStep[f.StepIndex] = append(filesByStep[f.StepIndex], f)
+	for i := range existingFiles {
+		f := &existingFiles[i]
+		filesByStep[f.StepIndex] = append(filesByStep[f.StepIndex], *f)
 	}
 	for i, st := range incoming {
 		ex := existingSteps[i]
@@ -718,11 +719,13 @@ func makeTutorialFileManifest(path, changeType, language string, added, deleted 
 
 func buildTutorialStepManifestsFromStored(steps []TutorialStep, files []TutorialFile) []TutorialStepManifest {
 	filesByStep := make(map[int][]TutorialFileManifest, len(steps))
-	for _, f := range files {
+	for i := range files {
+		f := &files[i]
 		filesByStep[f.StepIndex] = append(filesByStep[f.StepIndex], makeTutorialFileManifest(f.Path, f.ChangeType, f.Language, f.AddedLines, f.DeletedLines, f.BeforeContent, f.AfterContent))
 	}
 	manifests := make([]TutorialStepManifest, 0, len(steps))
-	for _, st := range steps {
+	for i := range steps {
+		st := &steps[i]
 		fm := filesByStep[st.StepIndex]
 		if fm == nil {
 			fm = []TutorialFileManifest{}
@@ -1624,11 +1627,11 @@ func (s *Store) AddTutorialComment(ctx context.Context, in *AddTutorialCommentIn
 
 func addTutorialReplyTx(ctx context.Context, tx pgx.Tx, tutorialID, author, body, setParentStatus string, refsJSON []byte, parentID int64) (TutorialComment, error) {
 	var (
-		pStep              int
-		pGrand             *int64
-		pPath, pSide       string
-		pStart, pEnd       int
-		pStatus            string
+		pStep        int
+		pGrand       *int64
+		pPath, pSide string
+		pStart, pEnd int
+		pStatus      string
 	)
 	err := tx.QueryRow(ctx, `
 		SELECT step_index, parent_id, file_path, side, start_line, end_line, status
@@ -1806,13 +1809,14 @@ func (s *Store) ListTutorialComments(ctx context.Context, filter *TutorialCommen
 	}
 
 	out := make([]TutorialCommentThread, 0, len(roots))
-	for _, root := range roots {
+	for i := range roots {
+		root := &roots[i]
 		replies := repliesByParent[root.ID]
 		if replies == nil {
 			replies = []TutorialComment{}
 		}
 		out = append(out, TutorialCommentThread{
-			Root:    root,
+			Root:    *root,
 			Replies: replies,
 		})
 	}
@@ -2065,8 +2069,9 @@ func validateAndNormalizeTutorialStepNotes(
 		return nil, 0, fmt.Errorf("%w: steps are required", ErrInvalidInput)
 	}
 	existingByIdx := make(map[int]TutorialStep, len(existing))
-	for _, st := range existing {
-		existingByIdx[st.StepIndex] = st
+	for i := range existing {
+		st := &existing[i]
+		existingByIdx[st.StepIndex] = *st
 	}
 	seen := make(map[int]struct{}, len(raw))
 	out := make([]SaveTutorialNotesStepInput, 0, len(raw))
@@ -2274,7 +2279,8 @@ func validateTutorialExplorer(stepIndex, visualIndex int, raw *TutorialExplorer)
 func validateAndNormalizeTutorialSections(stepIndex int, raw []TutorialSection, stepFiles map[string]TutorialFile) ([]TutorialSection, error) {
 	seenIDs := make(map[string]struct{}, len(raw))
 	out := make([]TutorialSection, 0, len(raw))
-	for i, sec := range raw {
+	for i := range raw {
+		sec := &raw[i]
 		secID, err := cleanTutorialText(fmt.Sprintf("step %d sections[%d].id", stepIndex, i), sec.ID, true)
 		if err != nil {
 			return nil, err
@@ -2526,13 +2532,14 @@ func listTutorialNotes(ctx context.Context, q rowsQuerier, tutorialID string) ([
 
 func indexTutorialFilesByStep(files []TutorialFile) map[int]map[string]TutorialFile {
 	out := make(map[int]map[string]TutorialFile)
-	for _, f := range files {
+	for i := range files {
+		f := &files[i]
 		byPath := out[f.StepIndex]
 		if byPath == nil {
 			byPath = make(map[string]TutorialFile)
 			out[f.StepIndex] = byPath
 		}
-		byPath[f.Path] = f
+		byPath[f.Path] = *f
 	}
 	return out
 }

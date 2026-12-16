@@ -812,7 +812,7 @@ func writeTutorialSSEEvent(w http.ResponseWriter, rc *http.ResponseController, e
 		return err
 	}
 	return writeAndFlushSSE(rc, func() error {
-		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, payload)
+		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, payload) //nolint:gosec // JSON-marshaled SSE payload served as text/event-stream with nosniff.
 		return err
 	})
 }

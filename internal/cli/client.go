@@ -644,7 +644,7 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 		if encoded := q.Encode(); encoded != "" {
 			target += "?" + encoded
 		}
-		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, target, nil)
+		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, target, http.NoBody)
 		if err != nil {
 			idleTimer.Stop()
 			attemptCancel()
@@ -808,20 +808,21 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, ignoreApprovedRe
 		if err != nil && !errors.Is(err, io.EOF) {
 			return watchStreamResult{progressed: progressed, ignoreApproved: suppressApproved}, err
 		}
-		if len(line) > 0 {
+		if line != "" {
 			if onLine != nil {
 				onLine()
 			}
 			trimmed := strings.TrimRight(line, "\r\n")
-			if trimmed == "" {
+			switch {
+			case trimmed == "":
 				if ev, ok := dispatch(); ok {
 					return watchStreamResult{event: ev, progressed: true, ignoreApproved: suppressApproved}, nil
 				}
-			} else if strings.HasPrefix(trimmed, ":") {
+			case strings.HasPrefix(trimmed, ":"):
 				if trimmed == ": keepalive" {
 					progressed = true
 				}
-			} else {
+			default:
 				eventBytes += len(trimmed)
 				if eventBytes > maxSSEEventBytes {
 					return watchStreamResult{progressed: progressed, ignoreApproved: suppressApproved}, fmt.Errorf("%w (%d bytes)", errMaxSSEEventSize, eventBytes)

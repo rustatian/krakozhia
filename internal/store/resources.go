@@ -168,7 +168,7 @@ func NormalizeResourceURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("%w: invalid url: %v", ErrInvalidInput, err)
+		return "", fmt.Errorf("%w: invalid url: %w", ErrInvalidInput, err)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "http" && scheme != "https" {

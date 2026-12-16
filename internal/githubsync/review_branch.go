@@ -366,7 +366,8 @@ func (c *BranchClient) buildReviewFiles(
 		var errMu sync.Mutex
 		var firstErr error
 
-		for _, job := range pending {
+		for i := range pending {
+			job := &pending[i]
 			wg.Go(func() {
 				select {
 				case sem <- struct{}{}:
@@ -376,7 +377,7 @@ func (c *BranchClient) buildReviewFiles(
 				defer func() { <-sem }()
 
 				rf := results[job.index]
-				if err := c.populateFileContents(fetchCtx, owner, repo, mergeBaseSHA, headSHA, token, &rf, &job); err != nil {
+				if err := c.populateFileContents(fetchCtx, owner, repo, mergeBaseSHA, headSHA, token, &rf, job); err != nil {
 					errMu.Lock()
 					if firstErr == nil {
 						firstErr = err
@@ -512,12 +513,12 @@ func (c *BranchClient) fetchFileAtRef(ctx context.Context, owner, repo, filePath
 }
 
 func (c *BranchClient) getJSON(ctx context.Context, endpoint, token string, maxBytes int64, dst any) (status int, ghMsg string, err error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
 		return 0, "", err
 	}
 	httpReq.Header.Set("Accept", "application/vnd.github+json")
-	httpReq.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	httpReq.Header.Set("X-Github-Api-Version", "2022-11-28")
 	httpReq.Header.Set("User-Agent", "krakozhia")
 	if token != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+token)

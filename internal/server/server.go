@@ -112,14 +112,14 @@ func New(cfg Config) *Server {
 		reviewBranchSyncer: cfg.ReviewBranchSyncer,
 		auditWF:            cfg.AuditWorkflow,
 		globalRules:        globalRules,
-		token:       cfg.Token,
-		version:     cmp.Or(cfg.Version, "dev"),
-		publicURL:   strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		metrics:     newMetricsRegistry(),
-		reviewHub:   newReviewEventHub(),
-		tutorialHub: newTutorialEventHub(cfg.TutorialKeepalive),
-		bgCtx:       bgCtx,
-		bgCancel:    bgCancel,
+		token:              cfg.Token,
+		version:            cmp.Or(cfg.Version, "dev"),
+		publicURL:          strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
+		metrics:            newMetricsRegistry(),
+		reviewHub:          newReviewEventHub(),
+		tutorialHub:        newTutorialEventHub(cfg.TutorialKeepalive),
+		bgCtx:              bgCtx,
+		bgCancel:           bgCancel,
 	}
 	s.mcpServer = s.newMCPServer()
 	return s
@@ -927,7 +927,8 @@ func (s *Server) findSimilarLearningRefs(ctx context.Context, selfID string, vec
 		return nil
 	}
 	out := make([]store.SimilarLearningRef, 0, min(len(matches), 3))
-	for _, m := range matches {
+	for i := range matches {
+		m := &matches[i]
 		if m.ID == selfID {
 			continue
 		}
@@ -1143,8 +1144,9 @@ func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
 	}
 	var res IngestChatsResponse
 	candidateRepos := make([]string, 0, len(req.Chats)+len(req.ProjectRepos))
-	for _, ch := range req.Chats {
-		queued, err := s.store.UpsertChatSession(r.Context(), ch)
+	for i := range req.Chats {
+		ch := &req.Chats[i]
+		queued, err := s.store.UpsertChatSession(r.Context(), *ch)
 		if err != nil {
 			label := cmp.Or(ch.ID, ch.SourceAgent+":"+ch.ExternalID)
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", label, err))
@@ -1189,7 +1191,7 @@ func (s *Server) triggerNewRepoSyncs(ctx context.Context, candidateRepos []strin
 		if _, err := s.store.GetGitHubRepo(ctx, full); !errors.Is(err, store.ErrNotFound) {
 			continue
 		}
-		s.startBackground(func(bgCtx context.Context) {
+		s.startBackground(func(bgCtx context.Context) { //nolint:contextcheck // background GitHub sync intentionally detaches from request context and uses server lifecycle context.
 			syncCtx, cancel := context.WithTimeout(bgCtx, 2*time.Minute)
 			defer cancel()
 			sum, err := s.ghSyncer.SyncRepo(syncCtx, full)
@@ -1547,7 +1549,9 @@ func writeError(w http.ResponseWriter, err error) {
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+	if err := json.NewEncoder(w).Encode(payload); err != nil {
+		slog.Warn("write json response failed", "status", status, "err", err)
+	}
 }
 
 func msSince(start time.Time) float64 {

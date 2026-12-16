@@ -140,7 +140,8 @@ func runSyncChats(sinceRaw string, all bool, agent string, limit int, dryRun, re
 		if limit > 0 && count > limit {
 			count = limit
 		}
-		for _, s := range discovered[:count] {
+		for i := range discovered[:count] {
+			s := &discovered[i]
 			if _, err := fmt.Fprintf(stdout, "%s\t%s\t%s\t%s\n", s.ID, s.Project, s.UpdatedAt.UTC().Format(time.DateOnly), s.Title); err != nil {
 				return err
 			}
@@ -164,7 +165,8 @@ func runSyncChats(sinceRaw string, all bool, agent string, limit int, dryRun, re
 	seenRepos := map[string]bool{}
 	var projectRepos []store.ProjectRepoInput
 	retryOnMatch := retryFailed || len(ids) > 0
-	for _, s := range discovered {
+	for i := range discovered {
+		s := &discovered[i]
 		if s.RepoFullName != "" {
 			key := s.Project + "|" + s.RepoFullName
 			if !seenRepos[key] {

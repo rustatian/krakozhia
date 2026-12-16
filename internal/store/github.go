@@ -575,9 +575,10 @@ func (s *Store) CloseMissingOpenGitHubItems(ctx context.Context, repoFullName, k
 	}
 	rows.Close()
 
-	for _, it := range stale {
+	for i := range stale {
+		it := &stale[i]
 		it.State = "closed"
-		hash := HashGitHubItem(it)
+		hash := HashGitHubItem(*it)
 		if _, err := tx.Exec(ctx, `
 			UPDATE github_items
 			SET state = 'closed',

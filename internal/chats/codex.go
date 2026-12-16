@@ -50,11 +50,11 @@ func ScanCodex(codexDir, homeDir string, opts ScanOptions) ([]Session, error) {
 	var out []Session
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".jsonl") {
-			return nil
+			return nil //nolint:nilerr // skip unreadable paths while walking Codex session directories.
 		}
 		info, err := d.Info()
 		if err != nil {
-			return nil
+			return nil //nolint:nilerr // skip entries whose metadata cannot be read during best-effort scan.
 		}
 		mtime := info.ModTime().UTC()
 		if !opts.inWindow(mtime) {

@@ -378,7 +378,7 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 		t.Fatalf("viewed status = %d", viewedResp.StatusCode)
 	}
 
-	listReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews", nil)
+	listReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews", http.NoBody)
 	listResp, err := http.DefaultClient.Do(listReq)
 	if err != nil {
 		t.Fatalf("GET browser list reviews: %v", err)
@@ -406,7 +406,7 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 	}
 
 	// 6. Verify Prometheus gauge includes reviews and MCP get_review returns file stats + hunks without raw source blobs.
-	metricsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/metrics", nil)
+	metricsReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/metrics", http.NoBody)
 	metricsResp, err := http.DefaultClient.Do(metricsReq)
 	if err != nil {
 		t.Fatalf("GET /metrics: %v", err)
@@ -439,7 +439,7 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 	if getOut.Revision.Diagram == nil || len(getOut.Revision.Diagram.Nodes) != 2 || len(getOut.Revision.Diagram.Nodes[0].References) != 1 || getOut.Revision.Diagram.Nodes[0].References[0].Symbol != "EngineSettings" {
 		t.Fatalf("expected structured diagram in MCP get_review output, got %+v", getOut.Revision.Diagram)
 	}
-	browserReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+created.ReviewID, nil)
+	browserReq, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+created.ReviewID, http.NoBody)
 	if err != nil {
 		t.Fatalf("NewRequestWithContext browser review detail: %v", err)
 	}
@@ -539,7 +539,7 @@ func TestReviewSPARoutes(t *testing.T) {
 	h := srv.Handler()
 
 	// Probe /reviews so the test adapts cleanly both before and after Vite assets are built.
-	indexReq := httptest.NewRequest(http.MethodGet, "/reviews", nil)
+	indexReq := httptest.NewRequest(http.MethodGet, "/reviews", http.NoBody)
 	indexRec := httptest.NewRecorder()
 	h.ServeHTTP(indexRec, indexReq)
 	var builtAssetPath string
@@ -628,7 +628,7 @@ func TestReviewSPARoutes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			req := httptest.NewRequest(tc.method, tc.target, nil)
+			req := httptest.NewRequest(tc.method, tc.target, http.NoBody)
 			if tc.origin != "" {
 				req.Header.Set("Origin", tc.origin)
 				req.Host = "127.0.0.1:8080"
@@ -724,7 +724,7 @@ func TestReviewsSSEAuthAndBadParams(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			req := httptest.NewRequest(http.MethodGet, tc.target, http.NoBody)
 			if tc.token != "" {
 				req.Header.Set("Authorization", "Bearer "+tc.token)
 			}
@@ -745,14 +745,14 @@ func openSSEStream(t *testing.T, ctx context.Context, url, token string) <-chan 
 
 func openSSEStreamWithHeader(t *testing.T, ctx context.Context, url, token string) (<-chan server.ReviewEvent, http.Header) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, http.NoBody)
 	if err != nil {
 		t.Fatalf("build SSE req: %v", err)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := http.DefaultClient.Do(req) //nolint:bodyclose // closed on non-200 status below or by the reader goroutine when ctx cancels.
 	if err != nil {
 		t.Fatalf("GET SSE %s: %v", url, err)
 	}
@@ -830,7 +830,7 @@ func TestServerReviewsLiveSSE(t *testing.T) {
 	}
 	for _, tc := range missingTests {
 		t.Run(tc.name, func(t *testing.T) {
-			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, tc.url, nil)
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, tc.url, http.NoBody)
 			if tc.token != "" {
 				req.Header.Set("Authorization", "Bearer "+tc.token)
 			}
@@ -997,7 +997,7 @@ func TestServerReviewsLiveSSE(t *testing.T) {
 	}, "browser clears replying_comment_id after agent reply")
 
 	// Browser detail GET returns persisted reply references cleanly.
-	detailReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+rev.ID, nil)
+	detailReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+rev.ID, http.NoBody)
 	detailResp, err := http.DefaultClient.Do(detailReq)
 	if err != nil || detailResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET browser review detail failed: err=%v resp=%v", err, detailResp)
@@ -1196,7 +1196,7 @@ func TestServerReviewsLiveSSE(t *testing.T) {
 	cancelArchReconnect()
 
 	// Deleting review notifies open browser stream and closes the stream handler cleanly.
-	delReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, ts.URL+"/api/v1/reviews/"+rev.ID, nil)
+	delReq, _ := http.NewRequestWithContext(ctx, http.MethodDelete, ts.URL+"/api/v1/reviews/"+rev.ID, http.NoBody)
 	delReq.Header.Set("Authorization", "Bearer secret-token-123")
 	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil || delResp.StatusCode != http.StatusOK {
@@ -1417,7 +1417,7 @@ func TestServerReviewViewedPersistenceAndStepSummary(t *testing.T) {
 	}
 
 	// Browser GET /reviews/api/reviews/{id} exposes step_summary_md and carried-over viewed flags.
-	bReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+created.ReviewID, nil)
+	bReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+created.ReviewID, http.NoBody)
 	bResp, err := http.DefaultClient.Do(bReq)
 	if err != nil || bResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET browser detail failed: err=%v resp=%v", err, bResp)
@@ -1598,7 +1598,7 @@ func TestReviewRevisionRevokesApprovalAndResetsIgnoreApproved(t *testing.T) {
 		t.Fatalf("revision.created status = %q, want %q", revCreatedEv.Status, store.ReviewStatusOpen)
 	}
 
-	detailReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+rev.ID, nil)
+	detailReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/reviews/api/reviews/"+rev.ID, http.NoBody)
 	detailResp, err := http.DefaultClient.Do(detailReq)
 	if err != nil || detailResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET browser review failed: err=%v resp=%v", err, detailResp)
@@ -1916,9 +1916,9 @@ func TestServerSyncReviewBranch(t *testing.T) {
 		}, nil
 	}
 
-	postSync := func(path, token string) (*http.Response, server.SyncReviewResponse) {
+	postSync := func(path, token string) (int, server.SyncReviewResponse) {
 		t.Helper()
-		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+path, nil)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+path, http.NoBody)
 		if token != "" {
 			req.Header.Set("Authorization", "Bearer "+token)
 		} else {
@@ -1936,12 +1936,12 @@ func TestServerSyncReviewBranch(t *testing.T) {
 			}
 		}
 		_ = resp.Body.Close()
-		return resp, out
+		return resp.StatusCode, out
 	}
 
-	resp, synced := postSync("/reviews/api/reviews/"+rev.ID+"/sync", "")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("sync status = %d, want 200", resp.StatusCode)
+	status, synced := postSync("/reviews/api/reviews/"+rev.ID+"/sync", "")
+	if status != http.StatusOK {
+		t.Fatalf("sync status = %d, want 200", status)
 	}
 	if !synced.Synced || synced.UpToDate || synced.Revision != 2 || synced.Status != store.ReviewStatusOpen || synced.CommitCount != 2 {
 		t.Fatalf("unexpected sync response: %+v", synced)
@@ -1986,9 +1986,9 @@ func TestServerSyncReviewBranch(t *testing.T) {
 			UpToDate:     true,
 		}, nil
 	}
-	resp, noop := postSync("/api/v1/reviews/"+rev.ID+"/sync", "secret-token-123")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("up-to-date sync status = %d, want 200", resp.StatusCode)
+	status, noop := postSync("/api/v1/reviews/"+rev.ID+"/sync", "secret-token-123")
+	if status != http.StatusOK {
+		t.Fatalf("up-to-date sync status = %d, want 200", status)
 	}
 	if noop.Synced || !noop.UpToDate || noop.Revision != 2 {
 		t.Fatalf("unexpected up-to-date response: %+v", noop)
@@ -1998,9 +1998,9 @@ func TestServerSyncReviewBranch(t *testing.T) {
 	syncer.fn = func(_ context.Context, _ *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error) {
 		return nil, &githubsync.BranchSyncError{StatusCode: http.StatusNotFound, Message: "branch missing on GitHub"}
 	}
-	resp, _ = postSync("/reviews/api/reviews/"+rev.ID+"/sync", "")
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("missing branch status = %d, want 404", resp.StatusCode)
+	status, _ = postSync("/reviews/api/reviews/"+rev.ID+"/sync", "")
+	if status != http.StatusNotFound {
+		t.Fatalf("missing branch status = %d, want 404", status)
 	}
 
 	// 4. Archived review rejects sync with 409 before hitting GitHub.
@@ -2008,9 +2008,9 @@ func TestServerSyncReviewBranch(t *testing.T) {
 		t.Fatalf("archive review: %v", err)
 	}
 	callsBeforeArchive := syncer.calls
-	resp, _ = postSync("/reviews/api/reviews/"+rev.ID+"/sync", "")
-	if resp.StatusCode != http.StatusConflict {
-		t.Fatalf("archived sync status = %d, want 409", resp.StatusCode)
+	status, _ = postSync("/reviews/api/reviews/"+rev.ID+"/sync", "")
+	if status != http.StatusConflict {
+		t.Fatalf("archived sync status = %d, want 409", status)
 	}
 	if syncer.calls != callsBeforeArchive {
 		t.Fatalf("expected archived sync not to invoke GitHub client")
@@ -2040,9 +2040,9 @@ func TestServerSyncReviewBranch(t *testing.T) {
 			Files:         []store.ReviewFileInput{{Path: "d.go", ChangeType: store.FileChangeAdded, AfterContent: "package d\n// v2\n", AfterSHA: "d2"}},
 		}, nil
 	}
-	resp, draftSynced := postSync("/reviews/api/reviews/"+draftRev.ID+"/sync", "")
-	if resp.StatusCode != http.StatusOK || !draftSynced.Synced || draftSynced.Revision != 2 || draftSynced.Status != store.ReviewStatusOpen {
-		t.Fatalf("unexpected draft sync result: status=%d body=%+v", resp.StatusCode, draftSynced)
+	status, draftSynced := postSync("/reviews/api/reviews/"+draftRev.ID+"/sync", "")
+	if status != http.StatusOK || !draftSynced.Synced || draftSynced.Revision != 2 || draftSynced.Status != store.ReviewStatusOpen {
+		t.Fatalf("unexpected draft sync result: status=%d body=%+v", status, draftSynced)
 	}
 	cancelWatch()
 }

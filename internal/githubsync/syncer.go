@@ -136,7 +136,7 @@ func New(cfg Config) *Syncer {
 func ParseOwners(raw string) []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		v := strings.TrimSpace(part)
 		if v == "" {
 			continue
@@ -155,7 +155,7 @@ func ParseOwners(raw string) []string {
 func ParseRepos(raw string) []string {
 	var out []string
 	seen := map[string]bool{}
-	for _, part := range strings.Split(raw, ",") {
+	for part := range strings.SplitSeq(raw, ",") {
 		v := strings.TrimSpace(part)
 		owner, name, ok := store.ParseGitHubRepo(v)
 		if !ok {
@@ -176,7 +176,7 @@ func ParseRepos(raw string) []string {
 func ParseOwnerTokens(raw string) map[string]string {
 	out := map[string]string{}
 	replacer := strings.NewReplacer(";", ",")
-	for _, part := range strings.Split(replacer.Replace(raw), ",") {
+	for part := range strings.SplitSeq(replacer.Replace(raw), ",") {
 		owner, tok, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if !ok {
 			continue
@@ -684,7 +684,7 @@ query($owner: String!, $cursor: String) {
 func (s *Syncer) listOwnerRepos(ctx context.Context, owner, token string) ([]gqlRepoNode, error) {
 	var all []gqlRepoNode
 	var cursor any
-	for page := 0; page < 20; page++ {
+	for range 20 {
 		vars := map[string]any{"owner": owner, "cursor": cursor}
 		var resp struct {
 			RepositoryOwner *struct {
@@ -1052,8 +1052,8 @@ func (s *Syncer) fetchRepoData(
 			if resp.Repository == nil {
 				return gqlPageInfo{}, false, false
 			}
-			for _, is := range resp.Repository.Issues.Nodes {
-				item := issueNodeToItem(owner, name, fullName, is, s.now())
+			for i := range resp.Repository.Issues.Nodes {
+				item := issueNodeToItem(owner, name, fullName, &resp.Repository.Issues.Nodes[i], s.now())
 				res.items = append(res.items, item)
 				res.openIssueIDs = append(res.openIssueIDs, item.ID)
 			}
@@ -1069,7 +1069,8 @@ func (s *Syncer) fetchRepoData(
 				return gqlPageInfo{}, false, false
 			}
 			reachedCutoff := false
-			for _, is := range resp.Repository.Issues.Nodes {
+			for i := range resp.Repository.Issues.Nodes {
+				is := &resp.Repository.Issues.Nodes[i]
 				if parseTimeOrNow(is.UpdatedAt, s.now()).Before(closedCutoff) {
 					reachedCutoff = true
 					break
@@ -1110,7 +1111,8 @@ func (s *Syncer) fetchRepoData(
 			// Discussions require an additional fine-grained token permission; log without failing issues/PRs.
 			s.log.Warn("github discussions fetch skipped", "repo", fullName, "err", err)
 		} else if discResp.Repository != nil {
-			for _, d := range discResp.Repository.Discussions.Nodes {
+			for i := range discResp.Repository.Discussions.Nodes {
+				d := &discResp.Repository.Discussions.Nodes[i]
 				state := "open"
 				if d.Closed {
 					state = "closed"
@@ -1119,7 +1121,7 @@ func (s *Syncer) fetchRepoData(
 				if d.Category != nil {
 					cat = d.Category.Name
 				}
-				var labels []string
+				labels := make([]string, 0, len(d.Labels.Nodes))
 				for _, l := range d.Labels.Nodes {
 					labels = append(labels, l.Name)
 				}
@@ -1154,7 +1156,7 @@ func prNodeToItem(owner, name, fullName string, pr *gqlPRNode, now time.Time) st
 			state = "draft"
 		}
 	}
-	var labels []string
+	labels := make([]string, 0, len(pr.Labels.Nodes))
 	for _, l := range pr.Labels.Nodes {
 		labels = append(labels, l.Name)
 	}
@@ -1180,8 +1182,8 @@ func prNodeToItem(owner, name, fullName string, pr *gqlPRNode, now time.Time) st
 	})
 }
 
-func issueNodeToItem(owner, name, fullName string, is gqlIssueNode, now time.Time) store.GitHubItem {
-	var labels []string
+func issueNodeToItem(owner, name, fullName string, is *gqlIssueNode, now time.Time) store.GitHubItem {
+	labels := make([]string, 0, len(is.Labels.Nodes))
 	for _, l := range is.Labels.Nodes {
 		labels = append(labels, l.Name)
 	}
@@ -1249,7 +1251,8 @@ func computeRepoSyncHash(desc string, milestones []store.GitHubMilestone, items 
 	}
 	itSorted := slices.Clone(items)
 	slices.SortFunc(itSorted, func(a, b store.GitHubItem) int { return strings.Compare(a.ID, b.ID) })
-	for _, it := range itSorted {
+	for i := range itSorted {
+		it := &itSorted[i]
 		_, _ = fmt.Fprintf(h, "i:%s:%s\n", it.ID, it.ContentHash)
 	}
 	return hex.EncodeToString(h.Sum(nil))

@@ -95,7 +95,7 @@ func serveSPAAsset(w http.ResponseWriter, r *http.Request, distRoot fs.FS, clean
 		w.Header().Set("Content-Type", "application/wasm")
 	}
 	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	http.ServeFileFS(w, r, distRoot, clean)
+	http.ServeFileFS(w, r, distRoot, clean) //nolint:gosec // clean is validated with fs.ValidPath and served from the rooted distRoot fs.FS.
 }
 
 func hasDotSegment(p string) bool {

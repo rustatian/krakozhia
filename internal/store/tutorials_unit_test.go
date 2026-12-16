@@ -83,10 +83,10 @@ func TestValidateAndNormalizeTutorialSteps(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name      string
-		steps     []TutorialStepUploadInput
-		wantErr   error
-		wantSec   bool
+		name    string
+		steps   []TutorialStepUploadInput
+		wantErr error
+		wantSec bool
 	}{
 		{
 			name:    "empty step slice rejected",

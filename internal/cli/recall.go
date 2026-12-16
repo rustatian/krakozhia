@@ -183,7 +183,8 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 	entry.EmbedMs = resp.EmbedMs
 	entry.QueryMs = resp.QueryMs
 	entry.Degraded = resp.Degraded
-	for _, h := range resp.Hits {
+	for i := range resp.Hits {
+		h := &resp.Hits[i]
 		entry.Candidates = append(entry.Candidates, recallCandidate{
 			Kind:         h.Kind,
 			ID:           h.ID,
@@ -378,7 +379,7 @@ func appendSentSession(path string, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -396,7 +397,7 @@ func appendSentSession(path string, ids []string) error {
 
 func appendRecallLog(stateDir string, entry *recallLogEntry) error {
 	path := filepath.Join(stateDir, "recall.jsonl")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)

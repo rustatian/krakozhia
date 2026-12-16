@@ -113,8 +113,9 @@ Use "krakozhia show <id>" (or "krakozhia show --note <id>" for notes) to read a 
 				_, err = fmt.Fprintln(env.stdout, "No matching records.")
 				return err
 			}
-			for _, h := range resp.Hits {
-				if _, err := fmt.Fprintln(env.stdout, formatPointer(h, projectsDir)); err != nil {
+			for i := range resp.Hits {
+				h := &resp.Hits[i]
+				if _, err := fmt.Fprintln(env.stdout, formatPointer(*h, projectsDir)); err != nil {
 					return err
 				}
 				if snip := cleanText(truncateRunes(h.Snippet, searchSnippetRune)); snip != "" {
@@ -275,7 +276,8 @@ Leading-dash memory note IDs (such as -home-user-repo/memory-note) are accepted 
 				if _, err := fmt.Fprintln(env.stdout, "Graph links:"); err != nil {
 					return err
 				}
-				for _, r := range res.GraphLinks {
+				for i := range res.GraphLinks {
+					r := &res.GraphLinks[i]
 					title := cmp.Or(cleanText(r.Title), r.ID)
 					if _, err := fmt.Fprintf(env.stdout, "- [hop %d %s %s] %s (%s %s)\n", r.Depth, r.Direction, r.Relation, title, r.Kind, r.ID); err != nil {
 						return err
@@ -286,7 +288,8 @@ Leading-dash memory note IDs (such as -home-user-repo/memory-note) are accepted 
 				if _, err := fmt.Fprintln(env.stdout, "Semantic neighbors:"); err != nil {
 					return err
 				}
-				for _, r := range res.SemanticNeighbors {
+				for i := range res.SemanticNeighbors {
+					r := &res.SemanticNeighbors[i]
 					title := cmp.Or(cleanText(r.Title), r.ID)
 					dist := ""
 					if r.Distance != nil {
@@ -443,8 +446,9 @@ func runSync(stdout, stderr io.Writer) error {
 
 	localByID := make(map[string]note.Note, len(notes))
 	var toUpsert []server.SaveNoteRequest
-	for _, n := range notes {
-		localByID[n.ID] = n
+	for i := range notes {
+		n := &notes[i]
+		localByID[n.ID] = *n
 		if serverHashes[n.ID] == n.ContentHash {
 			continue
 		}
@@ -1074,9 +1078,10 @@ func writeFileAtomicFollowSymlink(path string, data []byte, perm os.FileMode) er
 	target := path
 	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		resolved, err := filepath.EvalSymlinks(path)
-		if err == nil {
+		switch {
+		case err == nil:
 			target = resolved
-		} else if errors.Is(err, os.ErrNotExist) {
+		case errors.Is(err, os.ErrNotExist):
 			dest, rErr := os.Readlink(path)
 			if rErr != nil {
 				return rErr
@@ -1085,12 +1090,12 @@ func writeFileAtomicFollowSymlink(path string, data []byte, perm os.FileMode) er
 				dest = filepath.Join(filepath.Dir(path), dest)
 			}
 			target = dest
-		} else {
+		default:
 			return err
 		}
 	}
 	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return err
 	}
 	return writeFileAtomic(target, data, perm)
@@ -1158,18 +1163,18 @@ func loadManifest(path string) localManifest {
 
 func saveManifest(path string, localByID map[string]note.Note, failedIDs map[string]bool, retainDeletes map[string]string) error {
 	m := localManifest{Hashes: make(map[string]string, len(localByID)+len(retainDeletes))}
-	for id, n := range localByID {
+	for id := range localByID {
 		if failedIDs[id] {
 			continue
 		}
-		m.Hashes[id] = n.ContentHash
+		m.Hashes[id] = localByID[id].ContentHash
 	}
 	for id, h := range retainDeletes {
 		if _, exists := m.Hashes[id]; !exists {
 			m.Hashes[id] = h
 		}
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(m, "", "  ")

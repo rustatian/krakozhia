@@ -148,7 +148,7 @@ Pass --all with a command name (for example "krakozhia help --all learnings") to
   krakozhia help learnings save
   krakozhia help --all
   krakozhia help --all review`,
-		RunE: func(c *cobra.Command, args []string) error {
+		RunE: func(_ *cobra.Command, args []string) error {
 			target := root
 			if len(args) > 0 {
 				found, remaining, err := root.Find(args)

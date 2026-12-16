@@ -1039,8 +1039,8 @@ func findTutorialCommentThread(threads []store.TutorialCommentThread, commentID 
 		if t.Root.ID == commentID {
 			return t, true
 		}
-		for _, r := range t.Replies {
-			if r.ID == commentID {
+		for j := range t.Replies {
+			if t.Replies[j].ID == commentID {
 				return t, true
 			}
 		}
@@ -1100,7 +1100,8 @@ func buildTutorialQAPrompt(detail *store.TutorialDetail, thread *store.TutorialC
 	fmt.Fprintf(&b, "\nQuestion:\n%s\n", thread.Root.Body)
 	if len(thread.Replies) > 0 {
 		b.WriteString("\nExisting Replies:\n")
-		for _, r := range thread.Replies {
+		for i := range thread.Replies {
+			r := &thread.Replies[i]
 			fmt.Fprintf(&b, "- [%s] %s\n", r.Author, r.Body)
 		}
 	}

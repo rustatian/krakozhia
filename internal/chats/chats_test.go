@@ -369,10 +369,8 @@ func TestScanAntigravity(t *testing.T) {
 	meta := `{"conversations":{"conv-top":{"is_internal":false},"conv-internal":{"is_internal":true}}}`
 	_ = os.WriteFile(filepath.Join(agyDir, "cache", "conversation_metadata.json"), []byte(meta), 0o600)
 
-	transcript := strings.Join([]string{
-		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-11-27T20:00:00Z","content":"<USER_REQUEST>Let us pass through the RX 9070 XT to wodka-3 via VFIO.</USER_REQUEST>"}`,
-		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-27T20:01:00Z","thinking":"hidden","content":"Attached PCI 0000:03:00 with vfio-rx9070xt.sh and verified 3 clean VM resets."}`,
-	}, "\n") + "\n"
+	transcript := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-11-27T20:00:00Z","content":"<USER_REQUEST>Let us pass through the RX 9070 XT to wodka-3 via VFIO.</USER_REQUEST>"}` + "\n" +
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-27T20:01:00Z","thinking":"hidden","content":"Attached PCI 0000:03:00 with vfio-rx9070xt.sh and verified 3 clean VM resets."}` + "\n"
 	for _, convID := range []string{"conv-top", "conv-workflow-self", "conv-workflow-role"} {
 		logDir := filepath.Join(agyDir, "brain", convID, ".system_generated", "logs")
 		_ = os.MkdirAll(logDir, 0o755)
@@ -519,10 +517,8 @@ func TestScanByID(t *testing.T) {
 	_, _ = agyDB.Exec(`INSERT INTO conversation_summaries VALUES ('agy-2', 'Second Agy', ?, ?, '', 0, '')`, wsJSON, freshTS)
 	_ = agyDB.Close()
 	_ = os.WriteFile(filepath.Join(agyDir, "cache", "conversation_metadata.json"), []byte(`{}`), 0o600)
-	agyTranscript := strings.Join([]string{
-		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Check single-session antigravity scan filtering by conversation ID."}`,
-		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Verified ScanAntigravity query filter returns only targeted IDs."}`,
-	}, "\n") + "\n"
+	agyTranscript := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Check single-session antigravity scan filtering by conversation ID."}` + "\n" +
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Verified ScanAntigravity query filter returns only targeted IDs."}` + "\n"
 	for _, id := range []string{"agy-1", "agy-2"} {
 		dir := filepath.Join(agyDir, "brain", id, ".system_generated", "logs")
 		_ = os.MkdirAll(dir, 0o755)
@@ -779,10 +775,8 @@ func TestScanSkipsEphemeralTempWorkspaces(t *testing.T) {
 	_, _ = agyDB.Exec(`INSERT INTO conversation_summaries VALUES ('agy-home', 'Home Agy', ?, ?, '', 0, '')`, mustJSON(t, []string{"file://" + repo}), ts)
 	_ = agyDB.Close()
 	_ = os.WriteFile(filepath.Join(agyDir, "cache", "conversation_metadata.json"), []byte(`{}`), 0o600)
-	agyTranscript := strings.Join([]string{
-		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Verify that temporary directories outside HOME are excluded by Antigravity chat scan."}`,
-		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Confirmed ephemeral temporary directory sessions are skipped while repo chats stay included."}`,
-	}, "\n") + "\n"
+	agyTranscript := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Verify that temporary directories outside HOME are excluded by Antigravity chat scan."}` + "\n" +
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Confirmed ephemeral temporary directory sessions are skipped while repo chats stay included."}` + "\n"
 	for _, id := range []string{"agy-temp", "agy-home"} {
 		dir := filepath.Join(agyDir, "brain", id, ".system_generated", "logs")
 		_ = os.MkdirAll(dir, 0o755)
@@ -884,7 +878,8 @@ func TestScanSkipsEphemeralTempWorkspaces(t *testing.T) {
 func TestScanTempWorkspaceBoundaries(t *testing.T) {
 	t.Parallel()
 
-	tempProbe := filepath.Join(os.TempDir(), "krakozhia-probe")
+	osTempRoot := os.TempDir() //nolint:usetesting // explicitly tests ephemeral workspace detection against the host os.TempDir() root.
+	tempProbe := filepath.Join(osTempRoot, "krakozhia-probe")
 	tempProbeURI := "file://" + filepath.ToSlash(tempProbe)
 	if !strings.HasPrefix(filepath.ToSlash(tempProbe), "/") {
 		tempProbeURI = "file:///" + filepath.ToSlash(tempProbe)
@@ -903,8 +898,8 @@ func TestScanTempWorkspaceBoundaries(t *testing.T) {
 		{name: "skips_var_folders", workspace: "/var/folders/ab/cdef/T/probe-4", wantCount: 0},
 		{name: "skips_private_var_folders", workspace: "/private/var/folders/ab/cdef/T/probe-5", wantCount: 0},
 		{name: "skips_exact_tmp_root", workspace: "/tmp", wantCount: 0},
-		{name: "skips_os_temp_inside_parent_home", workspace: tempProbe, homeDir: filepath.Dir(filepath.Clean(os.TempDir())), wantCount: 0},
-		{name: "skips_os_temp_file_uri", workspace: tempProbeURI, homeDir: filepath.Dir(filepath.Clean(os.TempDir())), wantCount: 0},
+		{name: "skips_os_temp_inside_parent_home", workspace: tempProbe, homeDir: filepath.Dir(filepath.Clean(osTempRoot)), wantCount: 0},
+		{name: "skips_os_temp_file_uri", workspace: tempProbeURI, homeDir: filepath.Dir(filepath.Clean(osTempRoot)), wantCount: 0},
 		{name: "keeps_tmp_prefix_lookalike", workspace: "/tmp-repo/project", wantCount: 1},
 		{name: "keeps_empty_workspace", workspace: "", wantCount: 1},
 		{name: "keeps_exact_home_dir", useHome: true, wantCount: 1},
@@ -940,6 +935,122 @@ func TestScanTempWorkspaceBoundaries(t *testing.T) {
 			}
 			if len(got) != tc.wantCount {
 				t.Fatalf("len(got) = %d, want %d (%+v)", len(got), tc.wantCount, got)
+			}
+		})
+	}
+}
+
+func TestScanOpenCodeSessionPartHandling(t *testing.T) {
+	t.Parallel()
+
+	nowMs := time.Now().Add(-10 * time.Minute).UnixMilli()
+	longUserPrompt := "Please audit every SQLite query path in OpenCode so partial message reads never overwrite stored transcripts."
+
+	cases := []struct {
+		name            string
+		setupSchema     string
+		insertParts     string
+		wantIDs         []string
+		wantExcerptText string
+	}{
+		{
+			name: "missing_session_part_table_keeps_legacy_session",
+			setupSchema: `
+				CREATE TABLE session_v2 (id TEXT, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+				CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
+			`,
+			wantIDs:         []string{"opencode:oc-legacy"},
+			wantExcerptText: "Inline legacy assistant reply.",
+		},
+		{
+			name: "part_iteration_error_after_valid_part_skips_corrupt_session",
+			setupSchema: `
+				CREATE TABLE session_v2 (id TEXT, parent_id TEXT, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER);
+				CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
+				CREATE TABLE session_part_raw (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, raw_data TEXT);
+				CREATE INDEX idx_session_part_raw_order ON session_part_raw (session_id, type, ordinal);
+				CREATE VIEW session_part AS
+					SELECT message_id, session_id, ordinal, type,
+						CASE WHEN ordinal = 2 THEN CAST(zeroblob(2000000000) AS TEXT) ELSE raw_data END AS data
+					FROM session_part_raw;
+			`,
+			insertParts: `
+				INSERT INTO session_part_raw (message_id, session_id, ordinal, type, raw_data) VALUES
+					('m-good-a', 'oc-good', 1, 'text', '{"text":"Healthy part assistant reply."}'),
+					('m-bad-a', 'oc-bad', 1, 'text', '{"text":"First valid assistant part before failure."}'),
+					('m-bad-a', 'oc-bad', 2, 'text', '{"text":"Unreachable due to view overflow."}');
+			`,
+			wantIDs:         []string{"opencode:oc-good"},
+			wantExcerptText: "Healthy part assistant reply.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			home := t.TempDir()
+			repo := filepath.Join(home, "projects", "krakozhia")
+			if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+				t.Fatalf("mkdir repo: %v", err)
+			}
+			ocDir := filepath.Join(home, ".local", "share", "opencode")
+			if err := os.MkdirAll(ocDir, 0o755); err != nil {
+				t.Fatalf("mkdir opencode dir: %v", err)
+			}
+			db, err := sql.Open("sqlite", filepath.Join(ocDir, "opencode.db"))
+			if err != nil {
+				t.Fatalf("open sqlite: %v", err)
+			}
+			if _, err := db.Exec(tc.setupSchema); err != nil {
+				t.Fatalf("create schema: %v", err)
+			}
+			if tc.insertParts == "" {
+				if _, err := db.Exec(`INSERT INTO session_v2 VALUES ('oc-legacy', '', ?, 'Legacy Session', ?, ?)`, repo, nowMs, nowMs); err != nil {
+					t.Fatalf("insert legacy session: %v", err)
+				}
+				if _, err := db.Exec(`INSERT INTO session_message VALUES ('m-leg-u', 'oc-legacy', 'user', 1, ?)`, mustJSON(t, map[string]string{"text": longUserPrompt})); err != nil {
+					t.Fatalf("insert legacy user msg: %v", err)
+				}
+				if _, err := db.Exec(`INSERT INTO session_message VALUES ('m-leg-a', 'oc-legacy', 'assistant', 2, '{"content":[{"type":"text","text":"Inline legacy assistant reply."}]}')`); err != nil {
+					t.Fatalf("insert legacy assistant msg: %v", err)
+				}
+			} else {
+				for _, id := range []string{"oc-good", "oc-bad"} {
+					if _, err := db.Exec(`INSERT INTO session_v2 VALUES (?, '', ?, ?, ?, ?)`, id, repo, id, nowMs, nowMs); err != nil {
+						t.Fatalf("insert session %s: %v", id, err)
+					}
+					if _, err := db.Exec(`INSERT INTO session_message VALUES (?, ?, 'user', 1, ?)`, "m-"+id+"-u", id, mustJSON(t, map[string]string{"text": longUserPrompt})); err != nil {
+						t.Fatalf("insert user msg %s: %v", id, err)
+					}
+					msgID := "m-good-a"
+					if id == "oc-bad" {
+						msgID = "m-bad-a"
+					}
+					if _, err := db.Exec(`INSERT INTO session_message VALUES (?, ?, 'assistant', 2, '{}')`, msgID, id); err != nil {
+						t.Fatalf("insert assistant msg %s: %v", id, err)
+					}
+				}
+				if _, err := db.Exec(tc.insertParts); err != nil {
+					t.Fatalf("insert parts: %v", err)
+				}
+			}
+			if err := db.Close(); err != nil {
+				t.Fatalf("close sqlite: %v", err)
+			}
+
+			got, err := chats.ScanOpenCode(ocDir, home, chats.ScanOptions{})
+			if err != nil {
+				t.Fatalf("ScanOpenCode: %v", err)
+			}
+			var gotIDs []string
+			for _, s := range got {
+				gotIDs = append(gotIDs, s.ID)
+			}
+			if !slices.Equal(gotIDs, tc.wantIDs) {
+				t.Fatalf("got session IDs %v, want %v", gotIDs, tc.wantIDs)
+			}
+			if len(got) == 1 && !strings.Contains(got[0].RawExcerpt, tc.wantExcerptText) {
+				t.Fatalf("excerpt missing %q:\n%s", tc.wantExcerptText, got[0].RawExcerpt)
 			}
 		})
 	}

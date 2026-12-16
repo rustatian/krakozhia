@@ -477,11 +477,11 @@ func (w *Worker) distillOrgRoadmap(ctx context.Context, owner string) error {
 		return nil
 	}
 	var milestones []store.GitHubMilestone
-	for i, r := range repos {
+	for i := range repos {
 		if i >= 30 {
 			break
 		}
-		ms, err := w.store.ListGitHubMilestones(ctx, r.FullName)
+		ms, err := w.store.ListGitHubMilestones(ctx, repos[i].FullName)
 		if err != nil {
 			return err
 		}
@@ -549,8 +549,8 @@ func (w *Worker) distillProjectRoadmap(ctx context.Context, project string) erro
 		return nil
 	}
 	var milestones []store.GitHubMilestone
-	for _, r := range repos {
-		ms, err := w.store.ListGitHubMilestones(ctx, r.FullName)
+	for i := range repos {
+		ms, err := w.store.ListGitHubMilestones(ctx, repos[i].FullName)
 		if err != nil {
 			return err
 		}
@@ -575,8 +575,8 @@ func (w *Worker) distillProjectRoadmap(ctx context.Context, project string) erro
 	fmt.Fprintf(&docBody, "# %s\n\n", title)
 	if len(repos) > 0 {
 		names := make([]string, len(repos))
-		for i, r := range repos {
-			names[i] = r.FullName
+		for i := range repos {
+			names[i] = repos[i].FullName
 		}
 		fmt.Fprintf(&docBody, "- Repositories: `%s`\n", strings.Join(names, "`, `"))
 	}
@@ -587,8 +587,8 @@ func (w *Worker) distillProjectRoadmap(ctx context.Context, project string) erro
 	redactedBody, _ := secrets.Redact(body)
 	content, _ := secrets.Redact(docBody.String())
 	tags := []string{"roadmap", "github"}
-	for _, orm := range orgRoadmaps {
-		tags = append(tags, strings.ToLower(orm.Project))
+	for i := range orgRoadmaps {
+		tags = append(tags, strings.ToLower(orgRoadmaps[i].Project))
 	}
 	return w.saveRoadmapDocument(ctx, project, "roadmap", title, firstSummaryLine(redactedBody, title), normalizeTags(tags), content, false)
 }
@@ -719,11 +719,11 @@ func (w *Worker) loadBriefSnapshot(ctx context.Context, project string) (briefSn
 	}
 
 	docIDs := make([]string, 0, len(foundationalDocs)+len(activityDocs))
-	for _, d := range foundationalDocs {
-		docIDs = append(docIDs, d.ID)
+	for i := range foundationalDocs {
+		docIDs = append(docIDs, foundationalDocs[i].ID)
 	}
-	for _, d := range activityDocs {
-		docIDs = append(docIDs, d.ID)
+	for i := range activityDocs {
+		docIDs = append(docIDs, activityDocs[i].ID)
 	}
 	superseded, err := w.store.ListSupersededDocs(ctx, docIDs)
 	if err != nil {
@@ -1117,28 +1117,34 @@ func hashBriefInputs(
 	orgRoadmaps []store.Document,
 ) string {
 	h := sha256.New()
-	for _, r := range repos {
+	for i := range repos {
+		r := &repos[i]
 		_, _ = fmt.Fprintf(h, "r:%s:%s\n", r.FullName, strings.TrimSpace(r.Description))
 	}
 	if projectRoadmap != nil {
 		_, _ = fmt.Fprintf(h, "prm:%s:%d:%s\n", projectRoadmap.ID, projectRoadmap.CurrentRevision, projectRoadmap.Summary)
 	}
-	for _, orm := range orgRoadmaps {
+	for i := range orgRoadmaps {
+		orm := &orgRoadmaps[i]
 		_, _ = fmt.Fprintf(h, "orm:%s:%d:%s\n", orm.ID, orm.CurrentRevision, orm.Summary)
 	}
-	for _, d := range foundationalDocs {
+	for i := range foundationalDocs {
+		d := &foundationalDocs[i]
 		_, _ = fmt.Fprintf(h, "fd:%s:%d:%s\n", d.ID, d.CurrentRevision, d.Summary)
 	}
-	for _, d := range activityDocs {
+	for i := range activityDocs {
+		d := &activityDocs[i]
 		_, _ = fmt.Fprintf(h, "ad:%s:%d:%s\n", d.ID, d.CurrentRevision, d.Summary)
 	}
 	for _, docID := range slices.Sorted(maps.Keys(superseded)) {
 		_, _ = fmt.Fprintf(h, "sup:%s:%s\n", docID, superseded[docID])
 	}
-	for _, n := range notes {
+	for i := range notes {
+		n := &notes[i]
 		_, _ = fmt.Fprintf(h, "n:%s:%s:%s\n", n.ID, n.ContentHash, n.Summary)
 	}
-	for _, b := range benches {
+	for i := range benches {
+		b := &benches[i]
 		_, _ = fmt.Fprintf(h, "b:%d:%s:%s:%g:%s\n", b.ID, b.Suite, b.Metric, b.Value, b.Status)
 	}
 	return hex.EncodeToString(h.Sum(nil))

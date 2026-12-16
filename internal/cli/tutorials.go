@@ -255,14 +255,13 @@ Pass --timeout 0 to wait indefinitely.`,
 
 			ev, err := client.WatchTutorial(ctx, tutorialID, afterComment)
 			if err != nil {
-				if errors.Is(err, context.DeadlineExceeded) && sigCtx.Err() == nil {
-					ev = server.TutorialEvent{
-						Event:        "timeout",
-						TutorialID:   tutorialID,
-						AfterComment: afterComment,
-					}
-				} else {
+				if !errors.Is(err, context.DeadlineExceeded) || sigCtx.Err() != nil {
 					return err
+				}
+				ev = server.TutorialEvent{
+					Event:        "timeout",
+					TutorialID:   tutorialID,
+					AfterComment: afterComment,
 				}
 			}
 			return encodeIndentedJSON(env.stdout, ev)

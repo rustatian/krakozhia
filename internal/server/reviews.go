@@ -27,12 +27,12 @@ type requestBaseURLKey struct{}
 
 // CreateReviewRequest uploads a new pre-push review snapshot and Revision 1.
 type CreateReviewRequest struct {
-	Project      string                  `json:"project"`
-	RepoFullName string                  `json:"repo_full_name,omitempty"`
-	Title        string                  `json:"title"`
-	Branch       string                  `json:"branch,omitempty"`
-	BaseRef      string                  `json:"base_ref,omitempty"`
-	BaseSHA      string                  `json:"base_sha,omitempty"`
+	Project        string                  `json:"project"`
+	RepoFullName   string                  `json:"repo_full_name,omitempty"`
+	Title          string                  `json:"title"`
+	Branch         string                  `json:"branch,omitempty"`
+	BaseRef        string                  `json:"base_ref,omitempty"`
+	BaseSHA        string                  `json:"base_sha,omitempty"`
 	HeadSHA        string                  `json:"head_sha,omitempty"`
 	SnapshotOrigin string                  `json:"snapshot_origin,omitempty"`
 	SourceAgent    string                  `json:"source_agent,omitempty"`
@@ -263,11 +263,11 @@ func (s *Server) handleCreateReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.store.CreateReview(r.Context(), &store.CreateReviewInput{
-		Project:      req.Project,
-		RepoFullName: req.RepoFullName,
-		Title:        req.Title,
-		Branch:       req.Branch,
-		BaseRef:      req.BaseRef,
+		Project:        req.Project,
+		RepoFullName:   req.RepoFullName,
+		Title:          req.Title,
+		Branch:         req.Branch,
+		BaseRef:        req.BaseRef,
 		BaseSHA:        req.BaseSHA,
 		HeadSHA:        req.HeadSHA,
 		SnapshotOrigin: req.SnapshotOrigin,
@@ -296,8 +296,8 @@ func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	res, err := s.store.AddReviewRevision(r.Context(), &store.AddReviewRevisionInput{
-		ReviewID:     reviewID,
-		RepoFullName: req.RepoFullName,
+		ReviewID:       reviewID,
+		RepoFullName:   req.RepoFullName,
 		Title:          req.Title,
 		HeadSHA:        req.HeadSHA,
 		SnapshotOrigin: req.SnapshotOrigin,
@@ -341,10 +341,11 @@ func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := make([]ReviewSummaryResponse, 0, len(rows))
-	for _, row := range rows {
+	for i := range rows {
+		row := &rows[i]
 		out = append(out, ReviewSummaryResponse{
 			URL:           s.reviewURL(r.Context(), r, row.ID),
-			ReviewSummary: row,
+			ReviewSummary: *row,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"reviews": out})
@@ -658,7 +659,7 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesReques
 		Status:   res.Status,
 	})
 	if res.Revision == 1 {
-		s.triggerRev1AutoAudit(res.ID)
+		s.triggerRev1AutoAudit(res.ID) //nolint:contextcheck // background audit intentionally detaches from request context and uses server lifecycle context.
 	}
 	return SaveReviewNotesResponse{
 		ReviewID: res.ID,

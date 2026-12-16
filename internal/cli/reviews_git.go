@@ -29,11 +29,11 @@ type gitSnapshotOptions struct {
 }
 
 type gitReviewSnapshot struct {
-	Project      string
-	RepoFullName string
-	Title        string
-	Branch       string
-	BaseRef      string
+	Project        string
+	RepoFullName   string
+	Title          string
+	Branch         string
+	BaseRef        string
 	BaseSHA        string
 	HeadSHA        string
 	SnapshotOrigin string

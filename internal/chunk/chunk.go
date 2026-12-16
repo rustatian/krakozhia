@@ -104,7 +104,7 @@ type fenceState struct {
 	length int
 }
 
-func (f fenceState) inFence() bool {
+func (f *fenceState) inFence() bool {
 	return f.length > 0
 }
 

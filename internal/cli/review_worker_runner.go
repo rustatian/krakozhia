@@ -229,7 +229,7 @@ func runReviewerCLI(
 	onProgress func(sessionID, stage string),
 ) (reviewerCLIResult, error) {
 	args := buildReviewerCommandArgs(opts)
-	cmd := exec.CommandContext(ctx, opts.Binary, args...)
+	cmd := exec.CommandContext(ctx, opts.Binary, args...) //nolint:gosec // opts.Binary is resolved via exec.LookPath from operator flags or defaults at worker startup.
 	cmd.Dir = opts.WorkDir
 	configureAgentProcessGroup(cmd)
 
@@ -505,7 +505,7 @@ func decodeStructuredJSON[T any](raw string) (T, error) {
 			return out, nil
 		}
 	}
-	return zero, fmt.Errorf("failed to parse structured JSON output")
+	return zero, errors.New("failed to parse structured JSON output")
 }
 
 func isAuthExpiredOutput(err error, stderr, output string) bool {
@@ -654,7 +654,8 @@ func buildReviewerFollowupPrompt(
 		fmt.Fprintf(&b, "\nOriginal Trigger:\n%s\n", finding.TriggerMD)
 	}
 	priorCount := 0
-	for _, m := range finding.Messages {
+	for i := range finding.Messages {
+		m := &finding.Messages[i]
 		if messageID > 0 && m.ID == messageID {
 			continue
 		}

@@ -328,7 +328,7 @@ func (c *Client) Rerank(ctx context.Context, query string, docs []string) ([]Rer
 	return out, nil
 }
 
-func (c *Client) doJSON(ctx context.Context, method, path string, body any, out any) error {
+func (c *Client) doJSON(ctx context.Context, method, path string, body, out any) error {
 	if c.baseURL == "" {
 		return errors.New("inference base URL is not configured")
 	}

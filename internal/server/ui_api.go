@@ -527,12 +527,15 @@ func (a *uiAPI) handleLearnings(w http.ResponseWriter, r *http.Request) {
 	languages = slices.Compact(languages)
 
 	var candIDs, activeIDs []string
-	for _, l := range rows {
+	for i := range rows {
+		l := &rows[i]
 		switch l.Status {
 		case store.LearningStatusCandidate:
 			candIDs = append(candIDs, l.ID)
 		case store.LearningStatusActive:
 			activeIDs = append(activeIDs, l.ID)
+		case store.LearningStatusPromoted, store.LearningStatusArchived, store.LearningStatusRejected:
+			// Overlap badges are computed only for candidate and active learnings.
 		}
 	}
 	overlaps := map[string][]store.SimilarLearningRef{}
@@ -875,11 +878,11 @@ func collectDistinctProjects(summaries []store.ProjectSummary, learnings []store
 	for _, s := range summaries {
 		add(s.Project)
 	}
-	for _, l := range learnings {
-		add(l.Project)
+	for i := range learnings {
+		add(learnings[i].Project)
 	}
-	for _, res := range resources {
-		add(res.Project)
+	for i := range resources {
+		add(resources[i].Project)
 	}
 	add(extra)
 	slices.Sort(projects)

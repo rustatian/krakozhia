@@ -303,7 +303,7 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 	}
 
 	// Download archive.tar.gz.
-	dlReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/tutorials/api/tutorials/"+created.ID+"/archive.tar.gz", nil)
+	dlReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/tutorials/api/tutorials/"+created.ID+"/archive.tar.gz", http.NoBody)
 	dlResp, err := http.DefaultClient.Do(dlReq)
 	if err != nil || dlResp.StatusCode != http.StatusOK {
 		t.Fatalf("archive download failed: err=%v resp=%+v", err, dlResp)
@@ -339,7 +339,7 @@ func TestServerGlobalTutorialEventsRedeliversExpiredLeaseWithoutReconnect(t *tes
 	// Connect worker B while lease is fresh; it must receive tutorial.requested once the lease expires without reconnecting.
 	watchCtx, cancelWatch := context.WithTimeout(ctx, 2*time.Second)
 	defer cancelWatch()
-	req, _ := http.NewRequestWithContext(watchCtx, http.MethodGet, ts.URL+"/api/v1/tutorials/events?stale_after_seconds=60", nil)
+	req, _ := http.NewRequestWithContext(watchCtx, http.MethodGet, ts.URL+"/api/v1/tutorials/events?stale_after_seconds=60", http.NoBody)
 	req.Header.Set("Authorization", "Bearer secret-token-123")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

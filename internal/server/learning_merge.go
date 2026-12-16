@@ -190,7 +190,8 @@ func (a *uiAPI) handleLearningMergeApply(w http.ResponseWriter, r *http.Request)
 func buildLearningMergePrompt(sources []store.Learning, instructions string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Source Learnings (%d)\n", len(sources))
-	for i, l := range sources {
+	for i := range sources {
+		l := &sources[i]
 		scope := cmp.Or(l.Project, "general")
 		langs := "none"
 		if len(l.Languages) > 0 {
@@ -244,7 +245,8 @@ func parseLearningMergeDraft(raw string, sources []store.Learning) (uiLearningMe
 	}
 
 	evidenceParts := make([]string, 0, len(sources))
-	for _, l := range sources {
+	for i := range sources {
+		l := &sources[i]
 		if l.ID == id {
 			evidenceParts = slices.Insert(evidenceParts, 0, l.Evidence)
 			continue
@@ -287,7 +289,8 @@ func resolveDraftProject(raw string, sources []store.Learning) string {
 	allowed := make(map[string]struct{}, len(sources)+1)
 	allowed[""] = struct{}{}
 	defaultProject := sources[0].Project
-	for _, l := range sources {
+	for i := range sources {
+		l := &sources[i]
 		allowed[l.Project] = struct{}{}
 		if l.Project != defaultProject {
 			defaultProject = ""
@@ -322,7 +325,8 @@ func resolveDraftLanguages(raw []string, sources []store.Learning) []string {
 		return slices.Sorted(maps.Keys(seen))
 	}
 	seen := make(map[string]struct{})
-	for _, l := range sources {
+	for i := range sources {
+		l := &sources[i]
 		if len(l.Languages) == 0 {
 			return []string{}
 		}
