@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/converter"
@@ -24,6 +25,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/skills"
 )
 
 func TestBuildReviewerCommandArgs(t *testing.T) {
@@ -62,7 +64,7 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 			wantLack: []string{"--sandbox", "-C", "--add-dir"},
 		},
 		{
-			name: "agy_full_with_repo_map",
+			name: "agy_full_with_repo_map_and_skill_dirs",
 			opts: reviewerRunOptions{
 				Reviewer:   "agy",
 				Binary:     "/home/user/.local/bin/agy",
@@ -70,9 +72,10 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 				Prompt:     "review this",
 				RefDir:     "/tmp/ref",
 				RepoMapDir: "/repo/krakozhia",
+				SkillDirs:  []string{"/home/user/.agents/skills", "/home/user/.gemini/config/skills"},
 				SchemaPath: "/tmp/schema.json",
 			},
-			wantHas:  []string{"-p", "review this", "--output-format", "stream-json", "--sandbox", "--mode", "plan", "--add-dir", "/tmp/ref", "/repo/krakozhia", "--json-schema", "/tmp/schema.json"},
+			wantHas:  []string{"-p", "review this", "--output-format", "stream-json", "--sandbox", "--mode", "plan", "--add-dir", "/tmp/ref", "/repo/krakozhia", "/home/user/.agents/skills", "/home/user/.gemini/config/skills", "--json-schema", "/tmp/schema.json"},
 			wantLack: []string{"-r"},
 		},
 		{
@@ -269,6 +272,8 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/instructions":
+				_ = json.MarshalWrite(w, store.GlobalInstructions{Revision: 3, ContentMD: "## Core rules\nUse STE English."})
 			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/reviews/rev_1"):
 				_ = json.MarshalWrite(w, server.ReviewDetailResponse{
 					Review:   store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen},
@@ -334,6 +339,15 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 		if !strings.Contains(string(rawArgs), "-r agy-hb-1") {
 			t.Fatalf("expected heartbeat session resumed (-r agy-hb-1), got args: %q", string(rawArgs))
+		}
+		if !strings.Contains(string(rawArgs), "Use STE English.") || !strings.Contains(string(rawArgs), "KRAKOZHIA_SKILL.md") || !strings.Contains(string(rawArgs), "HOST_SKILLS.md") {
+			t.Fatalf("expected global instructions and skill catalog paths in prompt args, got: %q", string(rawArgs))
+		}
+		if _, err := os.Stat(filepath.Join(tmpDir, "work", "rev_1", "AGENTS.md")); err != nil {
+			t.Fatalf("expected materialized AGENTS.md in stableReviewDir: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(tmpDir, "work", "rev_1", ".agents", "skills", "krakozhia", "SKILL.md")); err != nil {
+			t.Fatalf("expected materialized bundled krakozhia SKILL.md for codex: %v", err)
 		}
 		hbMu.Lock()
 		hbCount := len(heartbeats)
@@ -521,4 +535,108 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 			t.Fatalf("expected worker shutdown NOT to mark run failed, got %d fail calls", failCalls.Load())
 		}
 	})
+}
+
+func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
+	t.Parallel()
+
+	root := t.TempDir()
+	userAgentsDir := filepath.Join(root, "user-agents-skills")
+	geminiSkillsDir := filepath.Join(root, "gemini-skills")
+
+	writeSkill := func(base, dirName, content string) string {
+		t.Helper()
+		dir := filepath.Join(base, dirName)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		p := filepath.Join(dir, "SKILL.md")
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+		return dir
+	}
+
+	temporalDir := writeSkill(userAgentsDir, "temporal-developer", "---\nname: temporal-developer\ndescription: >\n  Develop and audit Temporal workflows and activities.\n  Handles Go SDK determinism and multi-byte text "+strings.Repeat("测试", 130)+"\n---\n# Temporal\n")
+	writeSkill(userAgentsDir, "krakozhia", "---\nname: krakozhia\ndescription: stale local copy\n---\n")
+	writeSkill(geminiSkillsDir, "custom-security", "---\nname: custom-security\ndescription: \"Audit auth and sandboxes.\"\n---\n# Security\n")
+	writeSkill(geminiSkillsDir, ".system", "---\nname: hidden\ndescription: skip me\n---\n")
+	if runtime.GOOS != "windows" {
+		if err := os.Symlink(temporalDir, filepath.Join(geminiSkillsDir, "temporal-developer")); err != nil {
+			t.Fatalf("symlink temporal-developer: %v", err)
+		}
+	}
+
+	dirs, entries := discoverHostSkills([]hostSkillRoot{
+		{Dir: userAgentsDir, FromUserAgents: true},
+		{Dir: geminiSkillsDir},
+	})
+	if len(dirs) != 2 {
+		t.Fatalf("expected 2 unique skill root dirs, got %v", dirs)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 deduplicated non-krakozhia skills, got %+v", entries)
+	}
+	if entries[0].Name != "custom-security" || entries[0].FromUserAgents {
+		t.Fatalf("unexpected first skill entry: %+v", entries[0])
+	}
+	if entries[1].Name != "temporal-developer" || !entries[1].FromUserAgents {
+		t.Fatalf("unexpected second skill entry: %+v", entries[1])
+	}
+	if !utf8.ValidString(entries[1].Description) || !strings.HasSuffix(entries[1].Description, "...") {
+		t.Fatalf("expected valid UTF-8 truncated description, got %q", entries[1].Description)
+	}
+
+	stableDir := filepath.Join(root, "work", "rev_demo")
+	snapshotDir := filepath.Join(stableDir, "rev-1", "review")
+	globalInst := "## Core rules\nWrite ASD-STE100 Simplified Technical English."
+
+	// Call twice to prove atomic re-materialization over existing 0o400 read-only files succeeds.
+	for attempt := range 2 {
+		if err := materializeInstructionsAndSkills(stableDir, snapshotDir, globalInst, dirs, entries); err != nil {
+			t.Fatalf("materializeInstructionsAndSkills attempt %d: %v", attempt+1, err)
+		}
+	}
+
+	gotAgents, err := os.ReadFile(filepath.Join(stableDir, "AGENTS.md"))
+	if err != nil || strings.TrimSpace(string(gotAgents)) != globalInst {
+		t.Fatalf("AGENTS.md = %q err=%v", string(gotAgents), err)
+	}
+	gotSkill, err := os.ReadFile(filepath.Join(stableDir, ".agents", "skills", "krakozhia", "SKILL.md"))
+	if err != nil || strings.TrimSpace(string(gotSkill)) != strings.TrimSpace(skills.KrakozhiaSkillMD) {
+		t.Fatalf("bundled krakozhia SKILL.md mismatch: err=%v len=%d", err, len(gotSkill))
+	}
+	gotCatalog, err := os.ReadFile(filepath.Join(snapshotDir, "HOST_SKILLS.md"))
+	if err != nil {
+		t.Fatalf("read HOST_SKILLS.md: %v", err)
+	}
+	catalogText := string(gotCatalog)
+	for _, want := range []string{"`krakozhia`", "`custom-security`", "`temporal-developer`", "KRAKOZHIA_SKILL.md"} {
+		if !strings.Contains(catalogText, want) {
+			t.Fatalf("HOST_SKILLS.md missing %s:\n%s", want, catalogText)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		if _, err := os.Lstat(filepath.Join(stableDir, ".agents", "skills", "custom-security")); err != nil {
+			t.Fatalf("expected symlink for non-user-agents skill custom-security: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(stableDir, ".agents", "skills", "temporal-developer")); !os.IsNotExist(err) {
+			t.Fatalf("did not expect redundant symlink for user-agents skill temporal-developer, err=%v", err)
+		}
+	}
+
+	prompt := buildReviewerAuditPrompt(&server.ReviewDetailResponse{
+		Review:   store.Review{ID: "rev_demo", Project: "krakozhia", Title: "Demo", Branch: "feat", BaseRef: "main"},
+		Revision: store.ReviewRevision{Revision: 1},
+	}, store.AuditModeFull, 0, &auditWorkspace{
+		refDir:             filepath.Join(stableDir, "rev-1"),
+		skillDirs:          dirs,
+		hostSkillCount:     len(entries) + 1,
+		globalInstructions: globalInst,
+	})
+	for _, want := range []string{"## Global Instructions (from krakozhia)", globalInst, "GLOBAL_AGENTS.md", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("audit prompt missing %q:\n%s", want, prompt)
+		}
+	}
 }

@@ -858,10 +858,43 @@ func safeWriteUnderRoot(rootDir, relPath string, data []byte, mode os.FileMode) 
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(target, data, mode)
+	tmp, err := os.CreateTemp(dir, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Chmod(tmpName, 0o600)
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, target); err != nil {
+		// Windows cannot rename over an existing read-only file.
+		_ = os.Chmod(target, 0o600)
+		_ = os.Remove(target)
+		if retryErr := os.Rename(tmpName, target); retryErr != nil {
+			return retryErr
+		}
+	}
+	cleanup = false
+	return nil
 }
 
 type agentRunResult struct {

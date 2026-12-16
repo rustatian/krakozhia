@@ -51,6 +51,7 @@ type reviewWorkerConfig struct {
 	CodexConcurrency    int
 	WorkRoot            string
 	RepoMap             map[string]string
+	SkillsDirs          []string
 	Stdout              io.Writer
 }
 
@@ -68,6 +69,7 @@ func newReviewWorkerCmd(env *cliEnv) *cobra.Command {
 		codexConcurrency    int
 		workRoot            string
 		repoMaps            repoMapFlag
+		skillsDirs          []string
 	)
 
 	cmd := &cobra.Command{
@@ -116,6 +118,7 @@ Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-
 				CodexConcurrency:    codexConcurrency,
 				WorkRoot:            strings.TrimSpace(workRoot),
 				RepoMap:             repoMaps,
+				SkillsDirs:          skillsDirs,
 				Stdout:              env.stdout,
 			}
 
@@ -137,6 +140,7 @@ Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-
 	cmd.Flags().IntVar(&codexConcurrency, "codex-concurrency", 1, "Maximum concurrent codex review activities on this host (keep 1 to protect OAuth token rotation)")
 	cmd.Flags().StringVar(&workRoot, "work-root", "", "Optional base directory for temporary read-only audit workspaces")
 	cmd.Flags().Var(&repoMaps, "repo-map", "Repeatable read-only local checkout mapping in project=/abs/path format")
+	cmd.Flags().StringArrayVar(&skillsDirs, "skills-dir", nil, "Repeatable extra host skill directory to expose read-only alongside ~/.agents/skills and ~/.gemini/config/skills")
 	return cmd
 }
 
@@ -360,7 +364,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	defer hb.Close()
 	hb.PushStatus(resumeSession, "Fetching review snapshot")
 
-	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, in.ReviewID, in.Revision, string(in.Mode), in.BaseRevision)
+	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, in.ReviewID, in.Revision, string(in.Mode), in.BaseRevision)
 	if err != nil {
 		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, resumeSession, err, reviewerErrorHints{})
 	}
@@ -372,7 +376,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	}
 	outFile := filepath.Join(ws.jobDir, "audit_output.json")
 
-	prompt := buildReviewerAuditPrompt(&detail, string(in.Mode), in.BaseRevision, ws.refDir, ws.repoMapDir)
+	prompt := buildReviewerAuditPrompt(&detail, string(in.Mode), in.BaseRevision, ws)
 	hb.Update(resumeSession, "Running "+reviewer)
 	cliRes, stopRequested, runErr := executeCLIWithWorkerStop(ctx, hb, &reviewerRunOptions{
 		Reviewer:        reviewer,
@@ -382,6 +386,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		WorkDir:         ws.workDir,
 		RefDir:          ws.refDir,
 		RepoMapDir:      ws.repoMapDir,
+		SkillDirs:       ws.skillDirs,
 		SchemaPath:      schemaPath,
 		OutFile:         outFile,
 		ResumeSessionID: resumeSession,
@@ -403,6 +408,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 			WorkDir:    ws.workDir,
 			RefDir:     ws.refDir,
 			RepoMapDir: ws.repoMapDir,
+			SkillDirs:  ws.skillDirs,
 			SchemaPath: schemaPath,
 			OutFile:    outFile,
 		})
@@ -508,7 +514,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		)
 	}
 
-	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, in.ReviewID, in.Revision, store.AuditModeFull, 0)
+	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, in.ReviewID, in.Revision, store.AuditModeFull, 0)
 	if err != nil {
 		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, err)
 	}
@@ -520,7 +526,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	}
 	outFile := filepath.Join(ws.jobDir, "followup_output.json")
 
-	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws.refDir, ws.repoMapDir)
+	prompt := buildReviewerFollowupPrompt(&detail, targetFinding, string(in.Author), in.MessageID, promptText, ws)
 	hb.Update(resumeSession, "Running follow-up on "+reviewer)
 	cliRes, stopRequested, runErr := executeCLIWithWorkerStop(ctx, hb, &reviewerRunOptions{
 		Reviewer:        reviewer,
@@ -530,6 +536,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		WorkDir:         ws.workDir,
 		RefDir:          ws.refDir,
 		RepoMapDir:      ws.repoMapDir,
+		SkillDirs:       ws.skillDirs,
 		SchemaPath:      schemaPath,
 		OutFile:         outFile,
 		ResumeSessionID: resumeSession,
@@ -548,6 +555,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 			WorkDir:    ws.workDir,
 			RefDir:     ws.refDir,
 			RepoMapDir: ws.repoMapDir,
+			SkillDirs:  ws.skillDirs,
 			SchemaPath: schemaPath,
 			OutFile:    outFile,
 		})
@@ -909,10 +917,13 @@ func (a *reviewWorkerActivities) handleReviewerError(
 }
 
 type auditWorkspace struct {
-	jobDir     string
-	workDir    string
-	refDir     string
-	repoMapDir string
+	jobDir             string
+	workDir            string
+	refDir             string
+	repoMapDir         string
+	skillDirs          []string
+	hostSkillCount     int
+	globalInstructions string
 }
 
 func (ws *auditWorkspace) Close() error {
@@ -922,11 +933,16 @@ func (ws *auditWorkspace) Close() error {
 	return nil
 }
 
+// reviewWorkspaceMu serializes snapshot and skill materialization across concurrent Pass 1 reviewers
+// sharing the same stable per-review workspace directory.
+var reviewWorkspaceMu sync.Mutex
+
 func materializeReviewAuditWorkspace(
 	ctx context.Context,
 	client *Client,
 	workRoot string,
 	repoMap map[string]string,
+	extraSkillDirs []string,
 	reviewID string,
 	revision int,
 	mode string,
@@ -957,21 +973,39 @@ func materializeReviewAuditWorkspace(
 	}
 
 	refDir := filepath.Join(stableReviewDir, fmt.Sprintf("rev-%d", detail.Revision.Revision))
+	reviewSnapshotDir := filepath.Join(refDir, "review")
+	globalInstructions := fetchGlobalInstructionsBestEffort(ctx, client)
+	skillDirs, hostSkills := discoverHostSkills(defaultHostSkillRoots(extraSkillDirs))
+
 	ws := &auditWorkspace{
-		jobDir:     jobDir,
-		workDir:    stableReviewDir,
-		refDir:     refDir,
-		repoMapDir: repoMapDir,
-	}
-	if err := writeReviewSnapshotDir(filepath.Join(refDir, "review"), &detail, 0o400, false); err != nil {
-		_ = ws.Close()
-		return nil, server.ReviewDetailResponse{}, err
+		jobDir:             jobDir,
+		workDir:            stableReviewDir,
+		refDir:             refDir,
+		repoMapDir:         repoMapDir,
+		skillDirs:          skillDirs,
+		hostSkillCount:     len(hostSkills) + 1,
+		globalInstructions: globalInstructions,
 	}
 
+	var baseDetail *server.ReviewDetailResponse
 	if mode == store.AuditModeDelta && baseRevision > 0 && baseRevision != detail.Revision.Revision {
-		if baseDetail, baseErr := client.GetReviewDetail(ctx, reviewID, baseRevision); baseErr == nil {
-			_ = writeReviewSnapshotDir(filepath.Join(refDir, "base_revision"), &baseDetail, 0o400, false)
+		if fetched, baseErr := client.GetReviewDetail(ctx, reviewID, baseRevision); baseErr == nil {
+			baseDetail = &fetched
 		}
+	}
+
+	reviewWorkspaceMu.Lock()
+	writeErr := writeReviewSnapshotDir(reviewSnapshotDir, &detail, 0o400, false)
+	if writeErr == nil {
+		writeErr = materializeInstructionsAndSkills(stableReviewDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
+	}
+	if writeErr == nil && baseDetail != nil {
+		_ = writeReviewSnapshotDir(filepath.Join(refDir, "base_revision"), baseDetail, 0o400, false)
+	}
+	reviewWorkspaceMu.Unlock()
+	if writeErr != nil {
+		_ = ws.Close()
+		return nil, server.ReviewDetailResponse{}, writeErr
 	}
 
 	return ws, detail, nil
