@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { createHighlighterCore, type HighlighterCore, type ThemedToken } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
-import catppuccinMocha from "shiki/themes/catppuccin-mocha.mjs";
-import catppuccinLatte from "shiki/themes/catppuccin-latte.mjs";
+import gruvboxDarkMedium from "shiki/themes/gruvbox-dark-medium.mjs";
+import gruvboxLightMedium from "shiki/themes/gruvbox-light-medium.mjs";
 import langBash from "shiki/langs/bash.mjs";
 import langC from "shiki/langs/c.mjs";
 import langCpp from "shiki/langs/cpp.mjs";
@@ -40,11 +40,11 @@ import langZig from "shiki/langs/zig.mjs";
 
 export type UITheme = "dark" | "light";
 
-export const CATPPUCCIN_DARK_THEME = "catppuccin-mocha";
-export const CATPPUCCIN_LIGHT_THEME = "catppuccin-latte";
+export const GRUVBOX_DARK_THEME = "gruvbox-dark-medium";
+export const GRUVBOX_LIGHT_THEME = "gruvbox-light-medium";
 
 export function shikiThemeName(theme: UITheme): string {
-  return theme === "light" ? CATPPUCCIN_LIGHT_THEME : CATPPUCCIN_DARK_THEME;
+  return theme === "light" ? GRUVBOX_LIGHT_THEME : GRUVBOX_DARK_THEME;
 }
 
 export const SUPPORTED_LANGUAGES = [
@@ -203,7 +203,7 @@ export function getSharedShikiHighlighter(): Promise<HighlighterCore> {
   }
   if (!sharedHighlighterPromise) {
     sharedHighlighterPromise = createHighlighterCore({
-      themes: [catppuccinMocha, catppuccinLatte],
+      themes: [gruvboxDarkMedium, gruvboxLightMedium],
       langs: [
         langBash,
         langC,
@@ -279,7 +279,7 @@ export function tokenStyle(
       style.fontStyle = "italic";
     }
     if ((tok.fontStyle & 2) !== 0) {
-      style.fontWeight = 600;
+      style.fontWeight = 700;
     }
     const decorations: string[] = [];
     if ((tok.fontStyle & 4) !== 0) {

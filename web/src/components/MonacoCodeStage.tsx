@@ -214,6 +214,7 @@ export function MonacoCodeStage({
         domReadOnly: true,
         automaticLayout: true,
         fontFamily: '"OpenMono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace',
+        fontWeight: "500",
         fontSize: 13,
         lineHeight: 21,
         fontLigatures: false,
@@ -297,8 +298,10 @@ export function MonacoCodeStage({
       renderSideBySide: diffSplit,
       hideUnchangedRegions: { enabled: !diffShowFull },
       fontFamily: '"OpenMono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace',
+      fontWeight: "500",
       fontSize: 13,
       lineHeight: 21,
+      fontLigatures: false,
       scrollBeyondLastLine: false,
       minimap: { enabled: false },
       overviewRulerBorder: false,
@@ -446,6 +449,7 @@ export function MonacoCodeStage({
     const maxLine = Math.max(1, model.getLineCount());
     const nextDecorations: MonacoNS.editor.IModelDeltaDecoration[] = [];
 
+    const isLight = theme === "light";
     for (const item of items) {
       const range = getActiveRangeForMode(item, codeMode);
       const start = Math.min(Math.max(1, range.start), maxLine);
@@ -453,12 +457,12 @@ export function MonacoCodeStage({
       const isActive = item.id === activeItemId;
       const tone = item.changeKind;
       const rulerColor = isActive
-        ? "#f9e2af"
+        ? (isLight ? "#b57614" : "#fabd2f")
         : tone === "added"
-          ? "#a6e3a1"
+          ? (isLight ? "#79740e" : "#b8bb26")
           : tone === "deleted"
-            ? "#f38ba8"
-            : "#89b4fa";
+            ? (isLight ? "#9d0006" : "#fb4934")
+            : (isLight ? "#076678" : "#83a598");
 
       nextDecorations.push({
         range: new m.Range(start, 1, end, 1),
@@ -500,7 +504,7 @@ export function MonacoCodeStage({
       editor.revealLinesInCenterIfOutsideViewport(s, e, m.editor.ScrollType.Smooth);
     }
     requestAnimationFrame(() => emitActiveAnchor());
-  }, [ready, items, activeItemId, codeMode, emitActiveAnchor]);
+  }, [ready, items, activeItemId, codeMode, theme, emitActiveAnchor]);
 
   // Mount or clear inline Peek Diff view zone below the active item.
   useEffect(() => {
