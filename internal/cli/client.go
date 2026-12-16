@@ -383,7 +383,7 @@ func (c *Client) SaveLearning(ctx context.Context, req server.SaveLearningReques
 }
 
 // UpdateLearningStatus calls POST /api/v1/learnings/status.
-func (c *Client) UpdateLearningStatus(ctx context.Context, id, status string) (store.Learning, error) {
+func (c *Client) UpdateLearningStatus(ctx context.Context, id string, status store.LearningStatus) (store.Learning, error) {
 	var out store.Learning
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/status", server.UpdateLearningStatusRequest{
 		ID:     id,

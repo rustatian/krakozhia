@@ -339,7 +339,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		}
 		filter := store.LearningFilter{
 			Category:                in.Category,
-			Status:                  in.Status,
+			Status:                  store.LearningStatus(in.Status),
 			Project:                 scope.project,
 			GeneralOnly:             scope.generalOnly,
 			IncludeGeneral:          scope.includeGeneral,

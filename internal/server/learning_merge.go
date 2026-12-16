@@ -38,14 +38,14 @@ Rules:
 )
 
 type uiLearningMergeDraft struct {
-	ID        string   `json:"id"`
-	Project   string   `json:"project"`
-	Languages []string `json:"languages"`
-	Category  string   `json:"category"`
-	Title     string   `json:"title"`
-	Content   string   `json:"content"`
-	Evidence  string   `json:"evidence"`
-	Status    string   `json:"status"`
+	ID        string               `json:"id"`
+	Project   string               `json:"project"`
+	Languages []string             `json:"languages"`
+	Category  string               `json:"category"`
+	Title     string               `json:"title"`
+	Content   string               `json:"content"`
+	Evidence  string               `json:"evidence"`
+	Status    store.LearningStatus `json:"status"`
 }
 
 type uiLearningMergeDraftResponse struct {
@@ -92,7 +92,7 @@ func (a *uiAPI) handleLearningMergeDraft(w http.ResponseWriter, r *http.Request)
 			writeError(w, err)
 			return
 		}
-		if l.Status != "candidate" && l.Status != "active" {
+		if l.Status != store.LearningStatusCandidate && l.Status != store.LearningStatusActive {
 			writeError(w, fmt.Errorf("%w: learning %q has status %q; only candidate or active learnings can be merged",
 				store.ErrConflict, l.ID, l.Status))
 			return
@@ -122,14 +122,14 @@ func (a *uiAPI) handleLearningMergeDraft(w http.ResponseWriter, r *http.Request)
 
 func (a *uiAPI) handleLearningMergeApply(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		SourceIDs []string `json:"source_ids"`
-		ID        string   `json:"id"`
-		Project   string   `json:"project"`
-		Languages []string `json:"languages"`
-		Category  string   `json:"category"`
-		Title     string   `json:"title"`
-		Content   string   `json:"content"`
-		Status    string   `json:"status"`
+		SourceIDs []string             `json:"source_ids"`
+		ID        string               `json:"id"`
+		Project   string               `json:"project"`
+		Languages []string             `json:"languages"`
+		Category  string               `json:"category"`
+		Title     string               `json:"title"`
+		Content   string               `json:"content"`
+		Status    store.LearningStatus `json:"status"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
@@ -148,14 +148,14 @@ func (a *uiAPI) handleLearningMergeApply(w http.ResponseWriter, r *http.Request)
 		Category:    req.Category,
 		Title:       strings.TrimSpace(req.Title),
 		Content:     strings.TrimSpace(req.Content),
-		Status:      cmp.Or(strings.TrimSpace(req.Status), "active"),
+		Status:      cmp.Or(req.Status.TrimSpace(), store.LearningStatusActive),
 		SourceAgent: "webui",
 	}
 	if err := store.ValidateLearningInput(target); err != nil {
 		writeError(w, badRequestError{msg: err.Error()})
 		return
 	}
-	if target.Status != "candidate" && target.Status != "active" {
+	if target.Status != store.LearningStatusCandidate && target.Status != store.LearningStatusActive {
 		writeError(w, badRequestError{msg: "merged learning status must be candidate or active"})
 		return
 	}
@@ -238,9 +238,9 @@ func parseLearningMergeDraft(raw string, sources []store.Learning) (uiLearningMe
 
 	project := resolveDraftProject(wire.Project, sources)
 	languages := resolveDraftLanguages(wire.Languages, sources)
-	status := "candidate"
-	if primary.Status == "active" {
-		status = "active"
+	status := store.LearningStatusCandidate
+	if primary.Status == store.LearningStatusActive {
+		status = store.LearningStatusActive
 	}
 
 	evidenceParts := make([]string, 0, len(sources))
@@ -276,7 +276,7 @@ func resolveDraftID(raw string, sources []store.Learning, fallback string) strin
 
 func primaryMergeSource(sources []store.Learning) *store.Learning {
 	for i := range sources {
-		if sources[i].Status == "active" {
+		if sources[i].Status == store.LearningStatusActive {
 			return &sources[i]
 		}
 	}

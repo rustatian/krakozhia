@@ -1297,10 +1297,10 @@ func TestCosineDistance(t *testing.T) {
 func TestParseLearningVerdict(t *testing.T) {
 	t.Parallel()
 
-	statuses := map[string]string{
-		"cand-1": "candidate",
-		"act-1":  "active",
-		"rej-1":  "rejected",
+	statuses := map[string]store.LearningStatus{
+		"cand-1": store.LearningStatusCandidate,
+		"act-1":  store.LearningStatusActive,
+		"rej-1":  store.LearningStatusRejected,
 	}
 
 	cases := []struct {

@@ -113,7 +113,7 @@ func TestParseLearningMergeDraft(t *testing.T) {
 		wantProject  string
 		wantLangs    []string
 		wantCategory string
-		wantStatus   string
+		wantStatus   store.LearningStatus
 		wantEvidence string
 		wantErr      bool
 	}{

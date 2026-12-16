@@ -322,7 +322,7 @@ func (f *fakeUIStore) GetLearning(_ context.Context, id string) (store.Learning,
 	}
 	return l, nil
 }
-func (f *fakeUIStore) UpdateLearningStatus(_ context.Context, id, status string) (store.Learning, error) {
+func (f *fakeUIStore) UpdateLearningStatus(_ context.Context, id string, status store.LearningStatus) (store.Learning, error) {
 	l, ok := f.learnings[id]
 	if !ok {
 		return store.Learning{}, store.ErrNotFound
@@ -352,7 +352,7 @@ func (f *fakeUIStore) UpdateLearningLanguages(_ context.Context, id string, lang
 func (f *fakeUIStore) ListLearningLanguages(context.Context) ([]string, error) {
 	return []string{"go", "rust"}, nil
 }
-func (f *fakeUIStore) FindSimilarLearningsBatch(_ context.Context, ids []string, _ float64, perIDLimit int, targetStatuses ...string) (map[string][]store.SimilarLearningRef, error) {
+func (f *fakeUIStore) FindSimilarLearningsBatch(_ context.Context, ids []string, _ float64, perIDLimit int, targetStatuses ...store.LearningStatus) (map[string][]store.SimilarLearningRef, error) {
 	if perIDLimit <= 0 {
 		perIDLimit = 2
 	}
@@ -389,7 +389,7 @@ func (f *fakeUIStore) ConsolidateLearnings(_ context.Context, in *store.Consolid
 		if !ok {
 			return store.ConsolidateLearningsResult{}, store.ErrNotFound
 		}
-		if src.Status != "candidate" && src.Status != "active" {
+		if src.Status != store.LearningStatusCandidate && src.Status != store.LearningStatusActive {
 			return store.ConsolidateLearningsResult{}, store.ErrConflict
 		}
 	}
@@ -413,7 +413,7 @@ func (f *fakeUIStore) ConsolidateLearnings(_ context.Context, in *store.Consolid
 		Category:    strings.ToLower(strings.TrimSpace(in.Target.Category)),
 		Title:       strings.TrimSpace(in.Target.Title),
 		Content:     strings.TrimSpace(in.Target.Content),
-		Status:      strings.TrimSpace(in.Target.Status),
+		Status:      in.Target.Status.TrimSpace(),
 		SourceAgent: in.Target.SourceAgent,
 	}
 	f.learnings[targetID] = saved
@@ -623,32 +623,37 @@ func TestUIAPILearningsOverlapsByStatus(t *testing.T) {
 	tests := []struct {
 		name         string
 		target       string
+		wantStatus   string
 		wantOverlaps map[string][]string
 	}{
 		{
-			name:   "active tab filters active card neighbors to active and candidate",
-			target: "/ui/api/learnings?status=active",
+			name:       "active tab filters active card neighbors to active and candidate",
+			target:     "/ui/api/learnings?status=active",
+			wantStatus: "active",
 			wantOverlaps: map[string][]string{
 				"act-1": {"act-2", "cand-1"},
 			},
 		},
 		{
-			name:   "default status returns active card overlaps",
-			target: "/ui/api/learnings",
+			name:       "default status returns active card overlaps",
+			target:     "/ui/api/learnings",
+			wantStatus: "active",
 			wantOverlaps: map[string][]string{
 				"act-1": {"act-2", "cand-1"},
 			},
 		},
 		{
-			name:   "candidate tab keeps rejected neighbors as warnings",
-			target: "/ui/api/learnings?status=candidate",
+			name:       "candidate tab keeps rejected neighbors as warnings",
+			target:     "/ui/api/learnings?status=candidate",
+			wantStatus: "candidate",
 			wantOverlaps: map[string][]string{
 				"cand-1": {"rej-1", "cand-2"},
 			},
 		},
 		{
-			name:   "all tab merges filtered active overlaps with unfiltered candidate overlaps",
-			target: "/ui/api/learnings?status=all",
+			name:       "all tab merges filtered active overlaps with unfiltered candidate overlaps",
+			target:     "/ui/api/learnings?status=all",
+			wantStatus: "all",
 			wantOverlaps: map[string][]string{
 				"act-1":  {"act-2", "cand-1"},
 				"cand-1": {"rej-1", "cand-2"},
@@ -657,6 +662,7 @@ func TestUIAPILearningsOverlapsByStatus(t *testing.T) {
 		{
 			name:         "rejected tab does not query overlaps",
 			target:       "/ui/api/learnings?status=rejected",
+			wantStatus:   "rejected",
 			wantOverlaps: map[string][]string{},
 		},
 	}
@@ -672,14 +678,15 @@ func TestUIAPILearningsOverlapsByStatus(t *testing.T) {
 			if rec.Code != http.StatusOK {
 				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, http.StatusOK, rec.Body.String())
 			}
-			var payload struct {
-				Overlaps map[string][]store.SimilarLearningRef `json:"overlaps"`
-			}
+			var payload uiLearningsResponse
 			if err := jsonv2.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 				t.Fatalf("unmarshal response: %v", err)
 			}
-			if payload.Overlaps == nil {
-				t.Fatalf("overlaps = nil, want non-null JSON object (body=%s)", rec.Body.String())
+			if payload.Status != tc.wantStatus {
+				t.Fatalf("status field = %q, want %q", payload.Status, tc.wantStatus)
+			}
+			if payload.Projects == nil || payload.Languages == nil || payload.Learnings == nil || payload.Overlaps == nil {
+				t.Fatalf("nil collection field in uiLearningsResponse: %+v", payload)
 			}
 			if len(payload.Overlaps) != len(tc.wantOverlaps) {
 				t.Fatalf("overlaps keys = %v, want %v", payload.Overlaps, tc.wantOverlaps)

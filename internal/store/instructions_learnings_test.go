@@ -2199,7 +2199,7 @@ func TestStoreFindSimilarLearningsBatchTargetStatusFilter(t *testing.T) {
 
 	tests := []struct {
 		name           string
-		targetStatuses []string
+		targetStatuses []store.LearningStatus
 		wantIDs        []string
 	}{
 		{
@@ -2209,17 +2209,17 @@ func TestStoreFindSimilarLearningsBatchTargetStatusFilter(t *testing.T) {
 		},
 		{
 			name:           "active and candidate filter skips closer non-mergeable statuses before limit",
-			targetStatuses: []string{"active", "candidate"},
+			targetStatuses: []store.LearningStatus{store.LearningStatusActive, store.LearningStatusCandidate},
 			wantIDs:        []string{"act-peer", "cand-peer"},
 		},
 		{
 			name:           "active-only filter excludes candidate neighbors",
-			targetStatuses: []string{"active"},
+			targetStatuses: []store.LearningStatus{store.LearningStatusActive},
 			wantIDs:        []string{"act-peer"},
 		},
 		{
 			name:           "whitespace and duplicate target statuses normalize cleanly",
-			targetStatuses: []string{" active ", "", "active"},
+			targetStatuses: []store.LearningStatus{" active ", "", store.LearningStatusActive},
 			wantIDs:        []string{"act-peer"},
 		},
 	}
