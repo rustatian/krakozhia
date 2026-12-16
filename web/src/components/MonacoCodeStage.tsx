@@ -453,12 +453,12 @@ export function MonacoCodeStage({
       const isActive = item.id === activeItemId;
       const tone = item.changeKind;
       const rulerColor = isActive
-        ? "#fabd2f"
+        ? "#f9e2af"
         : tone === "added"
-          ? "#b8bb26"
+          ? "#a6e3a1"
           : tone === "deleted"
-            ? "#fb4934"
-            : "#83a598";
+            ? "#f38ba8"
+            : "#89b4fa";
 
       nextDecorations.push({
         range: new m.Range(start, 1, end, 1),
