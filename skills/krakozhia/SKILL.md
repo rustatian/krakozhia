@@ -5,7 +5,7 @@ description: Query and update the krakozhia knowledge base, publish interactive 
 
 # Krakozhia Knowledge Base
 
-Prefer the `krakozhia` MCP tools when the `krakozhia` MCP server is connected. Use the `krakozhia` CLI when MCP tools are unavailable or restricted.
+Prefer the `krakozhia` MCP tools when the `krakozhia` MCP server is connected. Use the `krakozhia` CLI when MCP tools are unavailable or restricted. Run `krakozhia help --all` or `krakozhia <command> --help` to inspect all CLI commands, positional arguments, flags, defaults, and environment variables.
 
 Use the short repository name as `project` (for example `krakozhia`, `infrastructure`, `rapira`) across all commands.
 
@@ -33,7 +33,7 @@ Write long-form documents as Markdown in the session scratch folder first, then 
 - **Push global instructions:** `krakozhia instructions push [--file PATH]`
 - **Manage learnings:** `krakozhia learnings save --id <slug> [--project P|general] [--languages L1,L2] --category <cat> --title "<title>" (--content "<text>" | --file PATH) [--evidence "<text>"] [--status S]`, `krakozhia learnings <approve|reject|delete> <slug>`, `krakozhia learnings project <slug> <project|general>`, or `krakozhia learnings languages <slug> <L1,L2|none>`. Keep learning content concise (under 600 chars); save longer procedures as `guide` documents via `save_document` (`project: "general"` for cross-repo guides) and keep the learning as a short pointer.
 - **Manage curated resources:** `krakozhia resources save --id <slug> --title "<title>" --url "<https://...>" --when "<trigger>" [--project P|general] [--languages L1,L2] [--topics T1,T2] [--notes "<text>"|--notes-file PATH]` or `krakozhia resources delete <slug>`
-- **Record a benchmark:** `krakozhia bench record --project P --suite S --metric M --value <num> --unit <unit> [--baseline <id>] [--delta "<text>"] [--status baseline|kept|reverted|info] [--commit <sha>] [--branch <name>] [--doc <doc_id>] [--notes "<summary>"]`
+- **Record a benchmark:** `krakozhia bench record --project P --suite S --metric M --value <num> --unit <unit> [--baseline <id>] [--delta <num>] [--status baseline|kept|reverted|info] [--commit <sha>] [--branch <name>] [--env <name>] [--doc <doc_id>] [--notes "<summary>"]`
 
 ### Learnings Policy (Long-Lived Rules Only)
 
