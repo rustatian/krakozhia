@@ -14,6 +14,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/spf13/cobra"
+
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/note"
 	"github.com/rustatian/krakozhia/internal/server"
@@ -76,6 +78,21 @@ func RecallGate(hit *store.SearchHit, maxDist, minText, minRerank float64) bool 
 		return true
 	}
 	return false
+}
+
+func newRecallCmd(env *cliEnv) *cobra.Command {
+	return &cobra.Command{
+		Use:     "recall",
+		GroupID: groupOps,
+		Short:   "Run the Claude UserPromptSubmit memory recall hook",
+		Long: `Read a Claude Code UserPromptSubmit hook JSON payload from stdin, query the server within a 3-second deadline, apply relevance gating (max_distance, min_text_score, min_rerank_score), and print up to max_pointers non-superseded memory and document pointers to stdout.
+Skips empty prompts, slash commands, and prompts shorter than 15 runes. Logs diagnostics to KRAKOZHIA_STATE_DIR and always exits 0 on hook runtime errors so user prompts are never blocked.`,
+		Example: `  printf '{"session_id":"s1","prompt":"how does review watch reconnect?"}\n' | krakozhia recall`,
+		Args:    noArgsUsage,
+		RunE: func(_ *cobra.Command, _ []string) error {
+			return runRecall(env.stdin, env.stdout)
+		},
+	}
 }
 
 func runRecall(stdin io.Reader, stdout io.Writer) error {

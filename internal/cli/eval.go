@@ -5,14 +5,14 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"flag"
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -55,73 +55,97 @@ type evalOptions struct {
 	k         int
 }
 
-func runEval(args []string, stdout io.Writer) error {
-	cfg, err := LoadConfig()
-	if err != nil {
-		return err
-	}
+func newEvalCmd(env *cliEnv) *cobra.Command {
+	var (
+		rerank    bool
+		kind      string
+		maxDist   float64
+		minText   float64
+		minRerank float64
+		limit     int
+	)
+	cmd := &cobra.Command{
+		Use:     "eval <testset.jsonl>",
+		GroupID: groupOps,
+		Short:   "Evaluate search and recall gating against a JSONL testset",
+		Long: `Run text, vector, hybrid, and optional hybrid+rerank queries against the server for every prompt in <testset.jsonl>.
+Reports recall@K, MRR, NDCG@K, false-injection rate, degraded fallback counts, latency percentiles, and score distributions.
+When threshold or limit flags are omitted, values from client config (max_distance, min_text_score, min_rerank_score, max_pointers) are used.`,
+		Example: `  krakozhia eval eval/testset.jsonl
+  krakozhia eval --rerank --kind "" -k 5 --max-distance 0.40 eval/testset.jsonl`,
+		Args: exactArgsUsage(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			client, cfg, err := env.loadClient()
+			if err != nil {
+				return err
+			}
+			opts := evalOptions{
+				kind:      kind,
+				maxDist:   maxDist,
+				minText:   minText,
+				minRerank: minRerank,
+				k:         limit,
+			}
+			if !c.Flags().Changed("max-distance") {
+				opts.maxDist = cfg.MaxDistance
+			}
+			if !c.Flags().Changed("min-text-score") {
+				opts.minText = cfg.MinTextScore
+			}
+			if !c.Flags().Changed("min-rerank-score") {
+				opts.minRerank = cfg.MinRerankScore
+			}
+			if !c.Flags().Changed("limit") {
+				opts.k = cfg.MaxPointers
+			}
+			if opts.k <= 0 {
+				return fmt.Errorf("invalid -k %d: must be positive", opts.k)
+			}
+			if math.IsNaN(opts.maxDist) || math.IsInf(opts.maxDist, 0) || math.IsNaN(opts.minText) || math.IsInf(opts.minText, 0) || math.IsNaN(opts.minRerank) || math.IsInf(opts.minRerank, 0) {
+				return fmt.Errorf("invalid gate threshold: flags must be finite numbers")
+			}
 
-	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	rerank := fs.Bool("rerank", false, "also evaluate hybrid+rerank")
-	kind := fs.String("kind", "note", "kind filter (note, doc, github, learning, resource, or empty for all)")
-	maxDist := fs.Float64("max-distance", cfg.MaxDistance, "gate distance limit")
-	minText := fs.Float64("min-text-score", cfg.MinTextScore, "gate full-text score floor")
-	minRerank := fs.Float64("min-rerank-score", cfg.MinRerankScore, "gate cross-encoder logit floor")
-	limit := fs.Int("k", cfg.MaxPointers, "top-k cutoff for recall@k, ndcg@k, and gating")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 1 {
-		return fmt.Errorf("usage: krakozhia eval [--rerank] [--kind note|doc|github|learning|resource|\"\"] [-k N] [--max-distance F] [--min-text-score F] [--min-rerank-score F] <testset.jsonl>")
-	}
-	if *limit <= 0 {
-		return fmt.Errorf("invalid -k %d: must be positive", *limit)
-	}
-	if math.IsNaN(*maxDist) || math.IsInf(*maxDist, 0) || math.IsNaN(*minText) || math.IsInf(*minText, 0) || math.IsNaN(*minRerank) || math.IsInf(*minRerank, 0) {
-		return fmt.Errorf("invalid gate threshold: flags must be finite numbers")
-	}
+			prompts, err := loadTestset(args[0])
+			if err != nil {
+				return err
+			}
+			forms := []string{store.FormText, store.FormVector, store.FormHybrid}
+			if rerank {
+				forms = append(forms, "hybrid+rerank")
+			}
 
-	prompts, err := loadTestset(fs.Arg(0))
-	if err != nil {
-		return err
-	}
-	forms := []string{store.FormText, store.FormVector, store.FormHybrid}
-	if *rerank {
-		forms = append(forms, "hybrid+rerank")
-	}
+			if _, err := fmt.Fprintf(env.stdout, "Evaluating %d prompts (k=%d max_distance=%.3f min_text_score=%.3f min_rerank_score=%.3f kind=%q)\n",
+				len(prompts), opts.k, opts.maxDist, opts.minText, opts.minRerank, opts.kind); err != nil {
+				return err
+			}
+			if _, err := fmt.Fprintf(env.stdout, "%-14s  recall@%-2d  mrr    ndcg@%-2d  false_inj        degraded  p50_ms  p95_ms  pos_d50  pos_d90  neg_dmin  pos_t50  neg_tmax  pos_r50  neg_rmax\n",
+				"form", opts.k, opts.k); err != nil {
+				return err
+			}
 
-	opts := evalOptions{
-		kind:      *kind,
-		maxDist:   *maxDist,
-		minText:   *minText,
-		minRerank: *minRerank,
-		k:         *limit,
+			for _, form := range forms {
+				s, err := evalForm(context.Background(), client, prompts, form, opts)
+				if err != nil {
+					return err
+				}
+				falsePct := fmt.Sprintf("(%.1f%%)", s.FalseInjectRate*100.0)
+				if _, err := fmt.Fprintf(env.stdout, "%-14s  %8.3f  %.3f  %6.3f  %2d/%-2d %-8s  %2d/%-5d  %6.1f  %6.1f  %7s  %7s  %8s  %7s  %8s  %7s  %8s\n",
+					s.Form, s.RecallAtK, s.MRR, s.NDCGAtK, s.FalseInjections, s.NegativeCount, falsePct,
+					s.DegradedCount, s.TotalPrompts,
+					s.P50Ms, s.P95Ms, s.PosDistP50, s.PosDistP90, s.NegDistMin, s.PosTextP50, s.NegTextMax, s.PosRerankP50, s.NegRerankMax); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
 	}
-	client := NewClient(cfg.URL, cfg.Token)
-	if _, err := fmt.Fprintf(stdout, "Evaluating %d prompts (k=%d max_distance=%.3f min_text_score=%.3f min_rerank_score=%.3f kind=%q)\n",
-		len(prompts), opts.k, opts.maxDist, opts.minText, opts.minRerank, opts.kind); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintf(stdout, "%-14s  recall@%-2d  mrr    ndcg@%-2d  false_inj        degraded  p50_ms  p95_ms  pos_d50  pos_d90  neg_dmin  pos_t50  neg_tmax  pos_r50  neg_rmax\n",
-		"form", opts.k, opts.k); err != nil {
-		return err
-	}
-
-	for _, form := range forms {
-		s, err := evalForm(context.Background(), client, prompts, form, opts)
-		if err != nil {
-			return err
-		}
-		falsePct := fmt.Sprintf("(%.1f%%)", s.FalseInjectRate*100.0)
-		if _, err := fmt.Fprintf(stdout, "%-14s  %8.3f  %.3f  %6.3f  %2d/%-2d %-8s  %2d/%-5d  %6.1f  %6.1f  %7s  %7s  %8s  %7s  %8s  %7s  %8s\n",
-			s.Form, s.RecallAtK, s.MRR, s.NDCGAtK, s.FalseInjections, s.NegativeCount, falsePct,
-			s.DegradedCount, s.TotalPrompts,
-			s.P50Ms, s.P95Ms, s.PosDistP50, s.PosDistP90, s.NegDistMin, s.PosTextP50, s.NegTextMax, s.PosRerankP50, s.NegRerankMax); err != nil {
-			return err
-		}
-	}
-	return nil
+	cmd.Flags().BoolVar(&rerank, "rerank", false, "Also evaluate hybrid+rerank form")
+	cmd.Flags().StringVar(&kind, "kind", "note", "Kind filter: note, doc, github, learning, resource, or empty string for all")
+	cmd.Flags().Float64Var(&maxDist, "max-distance", DefaultMaxDistance, "Recall gate vector distance limit (defaults to config max_distance)")
+	cmd.Flags().Float64Var(&minText, "min-text-score", DefaultMinTextScore, "Recall gate full-text score floor (defaults to config min_text_score)")
+	cmd.Flags().Float64Var(&minRerank, "min-rerank-score", DefaultMinRerankScore, "Recall gate cross-encoder logit floor (defaults to config min_rerank_score)")
+	cmd.Flags().IntVarP(&limit, "limit", "k", DefaultMaxPointers, "Top-k cutoff for recall@k, ndcg@k, and gating (defaults to config max_pointers)")
+	return cmd
 }
 
 func loadTestset(path string) ([]evalPrompt, error) {

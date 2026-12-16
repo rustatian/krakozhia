@@ -1384,7 +1384,6 @@ func TestCLIProjectCommands(t *testing.T) {
 		name string
 		args []string
 	}{
-		{name: "missing subcommand", args: []string{"project"}},
 		{name: "unknown subcommand", args: []string{"project", "unknown"}},
 		{name: "merge missing target", args: []string{"project", "merge", "core"}},
 		{name: "alias missing canonical", args: []string{"project", "alias", "core"}},

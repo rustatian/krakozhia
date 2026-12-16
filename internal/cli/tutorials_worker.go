@@ -7,7 +7,6 @@ import (
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"maps"
@@ -23,6 +22,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/spf13/cobra"
 
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/server"
@@ -72,6 +73,10 @@ func (m *repoMapFlag) Set(raw string) error {
 	return nil
 }
 
+func (m *repoMapFlag) Type() string {
+	return "project=/abs/path"
+}
+
 type workerConfig struct {
 	WorkerID        string
 	AgentCmd        string
@@ -99,42 +104,64 @@ type workerJob struct {
 	commentID  int64
 }
 
-func runTutorialWorker(client *Client, args []string, stdout io.Writer) error {
-	fs := flag.NewFlagSet("tutorial worker", flag.ContinueOnError)
-	fs.SetOutput(io.Discard)
-	workerID := fs.String("worker-id", defaultWorkerID(), "unique worker identifier")
-	agentCmd := fs.String("agent-cmd", defaultWorkerAgentCmd, "local coding agent executable")
-	workRoot := fs.String("work-root", "", "base directory for temporary tutorial workspaces")
-	heartbeat := fs.Duration("heartbeat", defaultWorkerHeartbeat, "lease heartbeat interval")
-	staleAfter := fs.Duration("stale-after", defaultWorkerStaleAfter, "stale claim reclaim threshold")
-	jobTimeout := fs.Duration("job-timeout", defaultWorkerJobTimeout, "maximum runtime per agent invocation")
-	afterComment := fs.Int64("after-comment", 0, "replay tutorial comments after this ID")
-	once := fs.Bool("once", false, "process pending tutorials and open comments then exit")
-	var repoMaps repoMapFlag
-	fs.Var(&repoMaps, "repo-map", "repeatable read-only local checkout mapping project=/abs/path")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	if fs.NArg() != 0 {
-		return errors.New("usage: krakozhia tutorial worker [--worker-id ID] [--agent-cmd CMD] [--work-root DIR] [--repo-map P=ABS] [--heartbeat DUR] [--stale-after DUR] [--job-timeout DUR] [--after-comment ID] [--once]")
-	}
+func newTutorialWorkerCmd(env *cliEnv) *cobra.Command {
+	var (
+		workerID     string
+		agentCmd     string
+		workRoot     string
+		heartbeat    time.Duration
+		staleAfter   time.Duration
+		jobTimeout   time.Duration
+		afterComment int64
+		once         bool
+		repoMaps     repoMapFlag
+	)
+	cmd := &cobra.Command{
+		Use:   "worker",
+		Short: "Run the local tutorial generation and learner Q&A worker",
+		Long: `Connect to Krakozhia over SSE, claim requested tutorials, materialize read-only PR context in a temporary workspace, run the local coding agent to generate commit steps and notes, and answer learner Q&A comment threads.
+Pass --repo-map repeatedly to map project slugs to read-only local checkouts for extra source context.
+Pass --once to drain pending tutorials and open learner comments and exit.`,
+		Example: `  krakozhia tutorial worker --agent-cmd agy --repo-map krakozhia=/abs/path/to/krakozhia
+  krakozhia tutorial worker --once --work-root /tmp/tutorial-work`,
+		Args: noArgsUsage,
+		RunE: func(c *cobra.Command, _ []string) error {
+			client, _, err := env.loadClient()
+			if err != nil {
+				return err
+			}
+			resolvedWorkerID := workerID
+			if !c.Flags().Changed("worker-id") {
+				resolvedWorkerID = defaultWorkerID()
+			}
+			cfg := workerConfig{
+				WorkerID:     strings.TrimSpace(resolvedWorkerID),
+				AgentCmd:     strings.TrimSpace(agentCmd),
+				WorkRoot:     strings.TrimSpace(workRoot),
+				RepoMap:      repoMaps,
+				Heartbeat:    heartbeat,
+				StaleAfter:   staleAfter,
+				JobTimeout:   jobTimeout,
+				AfterComment: afterComment,
+				Once:         once,
+				Stdout:       env.stdout,
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
 
-	cfg := workerConfig{
-		WorkerID:     strings.TrimSpace(*workerID),
-		AgentCmd:     strings.TrimSpace(*agentCmd),
-		WorkRoot:     strings.TrimSpace(*workRoot),
-		RepoMap:      repoMaps,
-		Heartbeat:    *heartbeat,
-		StaleAfter:   *staleAfter,
-		JobTimeout:   *jobTimeout,
-		AfterComment: *afterComment,
-		Once:         *once,
-		Stdout:       stdout,
+			return runWorkerLoop(ctx, client, &cfg)
+		},
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	return runWorkerLoop(ctx, client, &cfg)
+	cmd.Flags().StringVar(&workerID, "worker-id", "", "Unique worker identifier (defaults to <hostname>-<pid>)")
+	cmd.Flags().StringVar(&agentCmd, "agent-cmd", defaultWorkerAgentCmd, "Local coding agent executable name or path")
+	cmd.Flags().StringVar(&workRoot, "work-root", "", "Base directory for temporary tutorial workspaces")
+	cmd.Flags().DurationVar(&heartbeat, "heartbeat", defaultWorkerHeartbeat, "Lease heartbeat interval while a tutorial is generating")
+	cmd.Flags().DurationVar(&staleAfter, "stale-after", defaultWorkerStaleAfter, "Threshold before reclaiming a stale worker claim")
+	cmd.Flags().DurationVar(&jobTimeout, "job-timeout", defaultWorkerJobTimeout, "Maximum runtime per coding agent invocation")
+	cmd.Flags().Int64Var(&afterComment, "after-comment", 0, "Replay learner comments created after this comment ID")
+	cmd.Flags().BoolVar(&once, "once", false, "Process pending tutorials and open comments, then exit")
+	cmd.Flags().Var(&repoMaps, "repo-map", "Repeatable read-only local checkout mapping in project=/abs/path format")
+	return cmd
 }
 
 func validateWorkerConfig(cfg *workerConfig) error {
