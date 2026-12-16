@@ -533,6 +533,106 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 			t.Fatalf("expected worker shutdown NOT to mark run failed, got %d fail calls", failCalls.Load())
 		}
 	})
+
+	t.Run("worker_stop_flushes_buffered_session_with_activity_context", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		sentinel := filepath.Join(tmpDir, "ready")
+		fakeAgy := filepath.Join(tmpDir, "fake-agy-trap")
+		script := "#!/bin/sh\n" +
+			"trap 'printf \"{\\\"event\\\":\\\"init\\\",\\\"conversation_id\\\":\\\"agy-stop-sess-42\\\"}\\n\"; exit 0' TERM\n" +
+			"touch " + sentinel + "\n" +
+			"while :; do sleep 1 & wait $!; done\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
+			t.Fatalf("write trap fake agy: %v", err)
+		}
+
+		var (
+			statusMu       sync.Mutex
+			statusSessions []string
+			hbSessionsMu   sync.Mutex
+			heartbeatSids  []string
+		)
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/reviews/rev_1"):
+				_ = json.MarshalWrite(w, server.ReviewDetailResponse{
+					Review:   store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen},
+					Revision: store.ReviewRevision{ReviewID: "rev_1", Revision: 1},
+					Files:    []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+				})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/runs/agy/status"):
+				var req server.UpdateReviewAuditRunRequest
+				if err := json.UnmarshalRead(r.Body, &req); err == nil && req.SessionID != "" {
+					statusMu.Lock()
+					statusSessions = append(statusSessions, req.SessionID)
+					statusMu.Unlock()
+				}
+				_ = json.MarshalWrite(w, store.ReviewAuditRun{Reviewer: store.ReviewerAgy, Status: store.AuditRunStatusRunning, SessionID: req.SessionID})
+			default:
+				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+			}
+		}))
+		t.Cleanup(ts.Close)
+
+		acts := &reviewWorkerActivities{
+			client:       NewClient(ts.URL, "tok"),
+			cfg:          &reviewWorkerConfig{AgyMode: defaultAgyReviewMode, WorkRoot: filepath.Join(tmpDir, "work")},
+			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
+		}
+
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestActivityEnvironment()
+		env.RegisterActivityWithOptions(acts.RunReviewer, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewer})
+		env.SetOnActivityHeartbeatListener(func(_ *activity.Info, details converter.EncodedValues) {
+			var hb reviewwf.ReviewerHeartbeat
+			if err := details.Get(&hb); err == nil && hb.SessionID != "" {
+				hbSessionsMu.Lock()
+				heartbeatSids = append(heartbeatSids, hb.SessionID)
+				hbSessionsMu.Unlock()
+			}
+		})
+		stopCh := make(chan struct{})
+		env.SetWorkerStopChannel(stopCh)
+		go func() {
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, err := os.Stat(sentinel); err == nil {
+					close(stopCh)
+					return
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			close(stopCh)
+		}()
+
+		_, err := env.ExecuteActivity(reviewwf.ActivityRunReviewer, reviewwf.ReviewerTaskInput{
+			AuditID:  "aud_stop_hb",
+			ReviewID: "rev_1",
+			Revision: 1,
+			Mode:     reviewwf.AuditModeFull,
+			Reviewer: reviewwf.ReviewerAgy,
+		})
+		appErr, ok := errors.AsType[*temporal.ApplicationError](err)
+		if !ok || appErr.NonRetryable() || !strings.Contains(appErr.Message(), worker.ErrWorkerShutdown.Error()) {
+			t.Fatalf("expected retryable worker.ErrWorkerShutdown ApplicationError on worker stop, got %v", err)
+		}
+
+		statusMu.Lock()
+		gotStatus := slices.Clone(statusSessions)
+		statusMu.Unlock()
+		if !slices.Contains(gotStatus, "agy-stop-sess-42") {
+			t.Fatalf("expected shutdown progress status push to deliver session agy-stop-sess-42 using activity ctx, got %v", gotStatus)
+		}
+
+		hbSessionsMu.Lock()
+		gotHB := slices.Clone(heartbeatSids)
+		hbSessionsMu.Unlock()
+		if !slices.Contains(gotHB, "agy-stop-sess-42") {
+			t.Fatalf("expected shutdown progress heartbeat to record session agy-stop-sess-42, got %v", gotHB)
+		}
+	})
 }
 
 func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {

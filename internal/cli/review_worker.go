@@ -792,7 +792,7 @@ func executeCLIWithWorkerStop(
 	}
 
 	res, err := runReviewerCLI(cliCtx, opts, func(sessionID, stage string) {
-		hb.Update(cliCtx, sessionID, stage)
+		hb.Update(ctx, sessionID, stage)
 	})
 	cancelCLI()
 	stopWG.Wait()

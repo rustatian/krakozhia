@@ -125,7 +125,15 @@ func loadOpenCodeCandidates(ctx context.Context, db *sql.DB, opts ScanOptions, t
 	return candidates, rows.Err()
 }
 
-func loadOpenCodeParts(ctx context.Context, db *sql.DB, sessionID string) map[string][]string {
+func isMissingOpenCodePartsSchemaErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such table") || strings.Contains(msg, "no such column")
+}
+
+func loadOpenCodeParts(ctx context.Context, db *sql.DB, sessionID string) (map[string][]string, error) {
 	partsByMsg := map[string][]string{}
 	partRows, err := db.QueryContext(ctx, `
 		SELECT message_id, data
@@ -133,7 +141,10 @@ func loadOpenCodeParts(ctx context.Context, db *sql.DB, sessionID string) map[st
 		WHERE session_id = ? AND type = 'text'
 		ORDER BY ordinal ASC`, sessionID)
 	if err != nil {
-		return partsByMsg
+		if isMissingOpenCodePartsSchemaErr(err) {
+			return partsByMsg, nil
+		}
+		return nil, err
 	}
 	defer func() { _ = partRows.Close() }()
 
@@ -148,14 +159,17 @@ func loadOpenCodeParts(ctx context.Context, db *sql.DB, sessionID string) map[st
 		}
 	}
 	if err := partRows.Err(); err != nil {
-		return map[string][]string{}
+		return nil, err
 	}
-	return partsByMsg
+	return partsByMsg, nil
 }
 
 func loadOpenCodeTurns(ctx context.Context, db *sql.DB, sessionID string) ([]Turn, error) {
 	// Preload session_part text items keyed by message_id (used by newer OpenCode builds).
-	partsByMsg := loadOpenCodeParts(ctx, db, sessionID)
+	partsByMsg, err := loadOpenCodeParts(ctx, db, sessionID)
+	if err != nil {
+		return nil, err
+	}
 
 	msgRows, err := db.QueryContext(ctx, `
 		SELECT id, type, data
