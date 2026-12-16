@@ -2,6 +2,7 @@ package chats
 
 import (
 	"bufio"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	// Register the pure-Go SQLite driver used by Antigravity and OpenCode chat scanners.
 	_ "modernc.org/sqlite"
 )
 
@@ -56,7 +58,7 @@ func ScanAntigravity(agyDir, homeDir string, opts ScanOptions) ([]Session, error
 		  AND coalesce(parent_conversation_id, '') = ''
 		  AND coalesce(agent_name, '') = ''`
 	clause, args := sqlInClause("conversation_id", targetIDs)
-	rows, err := db.Query(query+clause, args...)
+	rows, err := db.QueryContext(context.Background(), query+clause, args...)
 	if err != nil {
 		return nil, err
 	}

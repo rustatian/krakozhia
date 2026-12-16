@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"os"
@@ -180,15 +179,15 @@ func TestBackoff(t *testing.T) {
 }
 
 type mockInference struct {
-	chatCalls        int
-	embedCalls       int
-	failChat         bool
-	extractPrompt    string
-	extractJSONReply string
-	extractChatCalls int
-	verifyPrompts    []string
-	verifyReplyFn    func(userPrompt string) string
-	verifyChatCalls  int
+	chatCalls         int
+	embedCalls        int
+	failChat          bool
+	extractPrompt     string
+	extractJSONReply  string
+	extractChatCalls  int
+	verifyPrompts     []string
+	verifyReplyFn     func(userPrompt string) string
+	verifyChatCalls   int
 	docMetaPrompt     string
 	docMetaReply      string
 	docMetaErr        func() error
@@ -323,7 +322,7 @@ func openEnrichTestStore(t *testing.T) *store.Store {
 	if dsn == "" {
 		t.Skip("KRAKOZHIA_TEST_DSN is not set")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
 	var raw [6]byte
@@ -341,7 +340,7 @@ func openEnrichTestStore(t *testing.T) *store.Store {
 		t.Fatalf("create schema: %v", err)
 	}
 	t.Cleanup(func() {
-		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanCtx, cleanCancel := context.WithTimeout(context.WithoutCancel(t.Context()), 15*time.Second)
 		defer cleanCancel()
 		_ = adminStore.Exec(cleanCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
 		adminStore.Close()
@@ -361,7 +360,7 @@ func openEnrichTestStore(t *testing.T) *store.Store {
 
 func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 	st := openEnrichTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Seed an older document that the new doc will supersede.
 	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
@@ -414,7 +413,7 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 		Store:        st,
 		Inference:    inf,
 		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
 	// First job fails while GPU is offline without blocking writes.
@@ -428,7 +427,7 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 	if err := st.Exec(ctx, `UPDATE enrichment_jobs SET run_after = NOW()`); err != nil {
 		t.Fatalf("reset run_after: %v", err)
 	}
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		worked, err := w.ProcessOnce(ctx)
 		if err != nil {
 			t.Fatalf("ProcessOnce step %d: %v", i, err)
@@ -491,7 +490,7 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 	if err != nil || !queued {
 		t.Fatalf("UpsertChatSession = %v, %v", queued, err)
 	}
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		w2, err := w.ProcessOnce(ctx)
 		if err != nil {
 			t.Fatalf("ProcessOnce distill step %d: %v", i, err)
@@ -559,7 +558,7 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 	if err := st.EnqueueJob(ctx, "distill_project_roadmap", "project", "core"); err != nil {
 		t.Fatalf("EnqueueJob project roadmap: %v", err)
 	}
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		worked, err := w.ProcessOnce(ctx)
 		if err != nil {
 			t.Fatalf("ProcessOnce roadmap step %d: %v", i, err)
@@ -1159,7 +1158,7 @@ func TestWorkerExtractLearnings(t *testing.T) {
 		Store:        st,
 		Inference:    inf,
 		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
 	for i := range 15 {
@@ -1404,7 +1403,7 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			candID: "same-slug",
 			chatID: "antigravity:s2",
 			neighbors: []store.SimilarLearning{
-				{Learning: store.Learning{ID: "same-slug", Status: "active"}, Distance: 0.30},
+				{ID: "same-slug", Status: "active", Distance: 0.30},
 			},
 			wantMatched: true,
 			wantVerdict: "DROP_COVERED",
@@ -1415,7 +1414,7 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			candID: "same-slug",
 			chatID: "antigravity:s2",
 			neighbors: []store.SimilarLearning{
-				{Learning: store.Learning{ID: "same-slug", Status: "rejected"}, Distance: 0.30},
+				{ID: "same-slug", Status: "rejected", Distance: 0.30},
 			},
 			wantMatched: true,
 			wantVerdict: "DROP_REJECTED",
@@ -1426,7 +1425,7 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			candID: "same-slug",
 			chatID: "antigravity:s2",
 			neighbors: []store.SimilarLearning{
-				{Learning: store.Learning{ID: "same-slug", Status: "candidate"}, Distance: 0.30},
+				{ID: "same-slug", Status: "candidate", Distance: 0.30},
 			},
 			wantMatched: true,
 			wantVerdict: "MERGE",
@@ -1437,7 +1436,7 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			candID: "new-slug",
 			chatID: "antigravity:s2",
 			neighbors: []store.SimilarLearning{
-				{Learning: store.Learning{ID: "existing-active", Status: "active"}, Distance: 0.08},
+				{ID: "existing-active", Status: "active", Distance: 0.08},
 			},
 			wantMatched: true,
 			wantVerdict: "DROP_COVERED",
@@ -1448,7 +1447,7 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			candID: "new-slug",
 			chatID: "antigravity:s2",
 			neighbors: []store.SimilarLearning{
-				{Learning: store.Learning{ID: "existing-rejected", Status: "rejected"}, Distance: 0.09},
+				{ID: "existing-rejected", Status: "rejected", Distance: 0.09},
 			},
 			wantMatched: true,
 			wantVerdict: "DROP_REJECTED",
@@ -1459,7 +1458,7 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			candID: "new-slug",
 			chatID: "antigravity:s2",
 			neighbors: []store.SimilarLearning{
-				{Learning: store.Learning{ID: "existing-cand", Status: "candidate"}, Distance: 0.10},
+				{ID: "existing-cand", Status: "candidate", Distance: 0.10},
 			},
 			wantMatched: true,
 			wantVerdict: "MERGE",
@@ -1470,7 +1469,7 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			candID: "new-slug",
 			chatID: "antigravity:sess-9",
 			neighbors: []store.SimilarLearning{
-				{Learning: store.Learning{ID: "prev-rej", Status: "rejected", Evidence: "[2026-12-01 rr antigravity:sess-9] quote"}, Distance: 0.20},
+				{ID: "prev-rej", Status: "rejected", Evidence: "[2026-12-01 rr antigravity:sess-9] quote", Distance: 0.20},
 			},
 			wantMatched: true,
 			wantVerdict: "DROP_REJECTED",
@@ -1481,7 +1480,7 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			candID: "new-slug",
 			chatID: "antigravity:sess-9",
 			neighbors: []store.SimilarLearning{
-				{Learning: store.Learning{ID: "prev-cand", Status: "candidate", Evidence: "[2026-12-01 rr antigravity:sess-9] quote"}, Distance: 0.20},
+				{ID: "prev-cand", Status: "candidate", Evidence: "[2026-12-01 rr antigravity:sess-9] quote", Distance: 0.20},
 			},
 			wantMatched: true,
 			wantVerdict: "MERGE",
@@ -1492,7 +1491,7 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			candID: "new-slug",
 			chatID: "antigravity:sess-2",
 			neighbors: []store.SimilarLearning{
-				{Learning: store.Learning{ID: "other-cand", Status: "candidate", Evidence: "[2026-12-01 rr antigravity:sess-1] quote"}, Distance: 0.20},
+				{ID: "other-cand", Status: "candidate", Evidence: "[2026-12-01 rr antigravity:sess-1] quote", Distance: 0.20},
 			},
 			wantMatched: false,
 		},
@@ -1501,7 +1500,7 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			candID: "new-slug",
 			chatID: "antigravity:sess-9",
 			neighbors: []store.SimilarLearning{
-				{Learning: store.Learning{ID: "other-rule", Status: "active", Evidence: "[2026-12-01 rr antigravity:sess-9] other"}, Distance: 0.30},
+				{ID: "other-rule", Status: "active", Evidence: "[2026-12-01 rr antigravity:sess-9] other", Distance: 0.30},
 			},
 			wantMatched: false,
 		},
@@ -1510,7 +1509,7 @@ func TestEvaluateLearningFastPath(t *testing.T) {
 			candID: "new-slug",
 			chatID: "antigravity:sess-1",
 			neighbors: []store.SimilarLearning{
-				{Learning: store.Learning{ID: "other-rej", Status: "rejected", Evidence: "[2026-12-01 rr antigravity:sess-10] quote"}, Distance: 0.20},
+				{ID: "other-rej", Status: "rejected", Evidence: "[2026-12-01 rr antigravity:sess-10] quote", Distance: 0.20},
 			},
 			wantMatched: false,
 		},
@@ -1657,7 +1656,7 @@ func TestWorkerExtractLearningsStage2Verification(t *testing.T) {
 		Store:        st,
 		Inference:    inf,
 		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 	for i := range 10 {
 		worked, err := w.ProcessOnce(ctx)
@@ -1786,7 +1785,7 @@ func TestWorkerLiveGPU(t *testing.T) {
 		t.Skip("KRAKOZHIA_TEST_INFERENCE_URL is not set")
 	}
 	st := openEnrichTestStore(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
 		Project: "krakozhia",
@@ -1816,11 +1815,11 @@ func TestWorkerLiveGPU(t *testing.T) {
 		Store:        st,
 		Inference:    inf,
 		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
 	start := time.Now()
-	for i := 0; i < 10; i++ {
+	for i := range 10 {
 		worked, err := w.ProcessOnce(ctx)
 		if err != nil {
 			t.Fatalf("live ProcessOnce step %d: %v", i, err)
@@ -1930,7 +1929,7 @@ func TestEnrichDocUsesNearestNeighborPeersAndWritesRelatedLinks(t *testing.T) {
 		Store:        st,
 		Inference:    inf,
 		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
 	worked, err := w.ProcessOnce(ctx)
@@ -2019,7 +2018,7 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 		Inference:       inf,
 		MaxChunksPerDoc: 3,
 		PollInterval:    10 * time.Millisecond,
-		Logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:          slog.New(slog.DiscardHandler),
 	})
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
 		t.Fatalf("ProcessOnce rev1 = worked:%v err:%v", worked, err)
@@ -2206,7 +2205,7 @@ func TestDistillChatLinksToProjectPeers(t *testing.T) {
 		Store:        st,
 		Inference:    inf,
 		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
 		t.Fatalf("ProcessOnce distill_chat = worked:%v err:%v", worked, err)
@@ -2257,7 +2256,7 @@ func TestRefreshBriefStratificationHashAndDeletionCleanup(t *testing.T) {
 	// 1. Stratification: old foundational spec survives 25 newer chats in brief prompt.
 	oldTime := time.Now().UTC().Add(-200 * 24 * time.Hour)
 	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "strat-proj",
+		Project:          "stratified-proj",
 		Name:             "core-arch-spec",
 		DocType:          "spec",
 		Title:            "Core Architecture Spec",
@@ -2271,7 +2270,7 @@ func TestRefreshBriefStratificationHashAndDeletionCleanup(t *testing.T) {
 		t.Fatalf("SaveDocument core-arch-spec: %v", err)
 	}
 	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "strat-proj",
+		Project:          "stratified-proj",
 		Name:             "new-arch-spec",
 		DocType:          "spec",
 		Title:            "Updated Architecture Spec",
@@ -2285,7 +2284,7 @@ func TestRefreshBriefStratificationHashAndDeletionCleanup(t *testing.T) {
 	}
 	for i := range 25 {
 		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-			Project:          "strat-proj",
+			Project:          "stratified-proj",
 			Name:             fmt.Sprintf("chat-%02d", i+1),
 			DocType:          "chat",
 			Title:            fmt.Sprintf("Recent Chat %02d", i+1),
@@ -2299,7 +2298,7 @@ func TestRefreshBriefStratificationHashAndDeletionCleanup(t *testing.T) {
 		}
 	}
 
-	if err := st.EnqueueJob(ctx, "refresh_brief", "project", "strat-proj"); err != nil {
+	if err := st.EnqueueJob(ctx, "refresh_brief", "project", "stratified-proj"); err != nil {
 		t.Fatalf("EnqueueJob refresh_brief 1: %v", err)
 	}
 	inf := &mockInference{}
@@ -2307,7 +2306,7 @@ func TestRefreshBriefStratificationHashAndDeletionCleanup(t *testing.T) {
 		Store:        st,
 		Inference:    inf,
 		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
 		t.Fatalf("ProcessOnce brief 1 = worked:%v err:%v", worked, err)
@@ -2315,27 +2314,27 @@ func TestRefreshBriefStratificationHashAndDeletionCleanup(t *testing.T) {
 	if inf.briefMaxTokens < 2048 {
 		t.Fatalf("brief maxTokens = %d, want >= 2048", inf.briefMaxTokens)
 	}
-	if len(inf.briefPrompts) != 1 || !strings.Contains(inf.briefPrompts[0], "strat-proj/core-arch-spec") {
+	if len(inf.briefPrompts) != 1 || !strings.Contains(inf.briefPrompts[0], "stratified-proj/core-arch-spec") {
 		t.Fatalf("stratified brief prompt dropped old foundational spec:\n%v", inf.briefPrompts)
 	}
 
 	// 2. Adding a supersedes link invalidates source_hash and forces brief regeneration.
 	if err := st.AddRecordLink(ctx, store.RecordLink{
 		SourceKind: "doc",
-		SourceID:   "strat-proj/new-arch-spec",
+		SourceID:   "stratified-proj/new-arch-spec",
 		TargetKind: "doc",
-		TargetID:   "strat-proj/core-arch-spec",
+		TargetID:   "stratified-proj/core-arch-spec",
 		Relation:   "supersedes",
 	}); err != nil {
 		t.Fatalf("AddRecordLink supersedes: %v", err)
 	}
-	if err := st.EnqueueJob(ctx, "refresh_brief", "project", "strat-proj"); err != nil {
+	if err := st.EnqueueJob(ctx, "refresh_brief", "project", "stratified-proj"); err != nil {
 		t.Fatalf("EnqueueJob refresh_brief 2: %v", err)
 	}
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
 		t.Fatalf("ProcessOnce brief 2 = worked:%v err:%v", worked, err)
 	}
-	if len(inf.briefPrompts) != 2 || !strings.Contains(inf.briefPrompts[1], "[superseded by strat-proj/new-arch-spec]") {
+	if len(inf.briefPrompts) != 2 || !strings.Contains(inf.briefPrompts[1], "[superseded by stratified-proj/new-arch-spec]") {
 		t.Fatalf("supersession link did not invalidate brief source_hash (calls=%d)", len(inf.briefPrompts))
 	}
 
@@ -2430,7 +2429,7 @@ func TestEnrichmentRetryRefreshesProjectBrief(t *testing.T) {
 		Store:        st,
 		Inference:    inf,
 		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
 	// 1. First enrich_doc fails and enters retry backoff.
@@ -2617,7 +2616,7 @@ func TestEmbedGitHubItemRejectsStaleHashOnConcurrentEdit(t *testing.T) {
 		Store:        st,
 		Inference:    inf,
 		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {

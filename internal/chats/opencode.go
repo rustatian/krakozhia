@@ -1,6 +1,7 @@
 package chats
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -9,8 +10,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	_ "modernc.org/sqlite"
 )
 
 type ocUserData struct {
@@ -48,7 +47,8 @@ func ScanOpenCode(opencodeDir, homeDir string, opts ScanOptions) ([]Session, err
 	}
 	defer func() { _ = db.Close() }()
 
-	candidates, err := loadOpenCodeCandidates(db, opts, targetIDs)
+	ctx := context.Background()
+	candidates, err := loadOpenCodeCandidates(ctx, db, opts, targetIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -58,7 +58,7 @@ func ScanOpenCode(opencodeDir, homeDir string, opts ScanOptions) ([]Session, err
 		if isEphemeralTempWorkspace(c.dir, homeDir) {
 			continue
 		}
-		turns, err := loadOpenCodeTurns(db, c.id)
+		turns, err := loadOpenCodeTurns(ctx, db, c.id)
 		if err != nil {
 			continue
 		}
@@ -93,13 +93,13 @@ type openCodeMetaRow struct {
 	updatedAt time.Time
 }
 
-func loadOpenCodeCandidates(db *sql.DB, opts ScanOptions, targetIDs []string) ([]openCodeMetaRow, error) {
+func loadOpenCodeCandidates(ctx context.Context, db *sql.DB, opts ScanOptions, targetIDs []string) ([]openCodeMetaRow, error) {
 	query := `
 		SELECT id, coalesce(directory, ''), coalesce(title, ''), coalesce(time_created, 0), coalesce(time_updated, 0)
 		FROM session_v2
 		WHERE coalesce(parent_id, '') = ''`
 	clause, args := sqlInClause("id", targetIDs)
-	rows, err := db.Query(query+clause, args...)
+	rows, err := db.QueryContext(ctx, query+clause, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -125,9 +125,9 @@ func loadOpenCodeCandidates(db *sql.DB, opts ScanOptions, targetIDs []string) ([
 	return candidates, rows.Err()
 }
 
-func loadOpenCodeParts(db *sql.DB, sessionID string) map[string][]string {
+func loadOpenCodeParts(ctx context.Context, db *sql.DB, sessionID string) map[string][]string {
 	partsByMsg := map[string][]string{}
-	partRows, err := db.Query(`
+	partRows, err := db.QueryContext(ctx, `
 		SELECT message_id, data
 		FROM session_part
 		WHERE session_id = ? AND type = 'text'
@@ -147,14 +147,17 @@ func loadOpenCodeParts(db *sql.DB, sessionID string) map[string][]string {
 			partsByMsg[msgID] = append(partsByMsg[msgID], strings.TrimSpace(pd.Text))
 		}
 	}
+	if err := partRows.Err(); err != nil {
+		return map[string][]string{}
+	}
 	return partsByMsg
 }
 
-func loadOpenCodeTurns(db *sql.DB, sessionID string) ([]Turn, error) {
+func loadOpenCodeTurns(ctx context.Context, db *sql.DB, sessionID string) ([]Turn, error) {
 	// Preload session_part text items keyed by message_id (used by newer OpenCode builds).
-	partsByMsg := loadOpenCodeParts(db, sessionID)
+	partsByMsg := loadOpenCodeParts(ctx, db, sessionID)
 
-	msgRows, err := db.Query(`
+	msgRows, err := db.QueryContext(ctx, `
 		SELECT id, type, data
 		FROM session_message
 		WHERE session_id = ? AND type IN ('user', 'assistant')

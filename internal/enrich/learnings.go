@@ -86,7 +86,8 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 	}
 
 	prefix := fmt.Sprintf("[%s %s %s]", cs.UpdatedAt.UTC().Format(time.DateOnly), cs.Project, cs.ID)
-	for _, item := range candidates {
+	for i := range candidates {
+		item := &candidates[i]
 		title, _ := secrets.Redact(item.Title)
 		content, _ := secrets.Redact(item.Content)
 		quote, _ := secrets.Redact(item.UserQuote)
@@ -112,7 +113,7 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 			return err
 		}
 
-		redactedCand := item
+		redactedCand := *item
 		redactedCand.Title = title
 		redactedCand.Content = content
 		redactedCand.UserQuote = quote
@@ -160,8 +161,8 @@ func (w *Worker) ensureLearningEmbeddings(ctx context.Context) error {
 			return nil
 		}
 		texts := make([]string, len(rows))
-		for i, l := range rows {
-			texts[i] = store.LearningEmbedText(l.Title, l.Content)
+		for i := range rows {
+			texts[i] = store.LearningEmbedText(rows[i].Title, rows[i].Content)
 		}
 		vecs, err := w.inf.EmbedDocuments(ctx, texts)
 		if err != nil {
@@ -170,11 +171,11 @@ func (w *Worker) ensureLearningEmbeddings(ctx context.Context) error {
 		if len(vecs) != len(rows) {
 			return fmt.Errorf("inference returned %d embeddings for %d learnings", len(vecs), len(rows))
 		}
-		for i, l := range rows {
+		for i := range rows {
 			if len(vecs[i]) == 0 {
-				return fmt.Errorf("empty embedding returned for learning %q", l.ID)
+				return fmt.Errorf("empty embedding returned for learning %q", rows[i].ID)
 			}
-			if err := w.store.UpdateLearningEmbedding(ctx, l.ID, vecs[i]); err != nil {
+			if err := w.store.UpdateLearningEmbedding(ctx, rows[i].ID, vecs[i]); err != nil {
 				return err
 			}
 		}
@@ -182,8 +183,8 @@ func (w *Worker) ensureLearningEmbeddings(ctx context.Context) error {
 }
 
 func (w *Worker) includeExactIDNeighbor(ctx context.Context, id string, neighbors []store.SimilarLearning) ([]store.SimilarLearning, error) {
-	for _, n := range neighbors {
-		if n.ID == id {
+	for i := range neighbors {
+		if neighbors[i].ID == id {
 			return neighbors, nil
 		}
 	}
@@ -219,8 +220,8 @@ func (w *Worker) verifyLearningCandidate(
 		}, nil
 	}
 	neighborStatus := make(map[string]store.LearningStatus, len(neighbors)+len(globalMatches))
-	for _, n := range neighbors {
-		neighborStatus[n.ID] = n.Status
+	for i := range neighbors {
+		neighborStatus[neighbors[i].ID] = neighbors[i].Status
 	}
 	for _, g := range globalMatches {
 		neighborStatus[g.ID] = store.LearningStatusActive
@@ -245,18 +246,21 @@ func verdictForExistingStatus(status store.LearningStatus, targetID, reason stri
 
 // EvaluateLearningFastPath resolves deterministic exact-ID, tight-cosine, and same-session matches without calling the LLM judge.
 func EvaluateLearningFastPath(candID, chatID string, neighbors []store.SimilarLearning) (LearningVerdict, bool) {
-	for _, n := range neighbors {
+	for i := range neighbors {
+		n := &neighbors[i]
 		if n.ID == candID {
 			return verdictForExistingStatus(n.Status, n.ID, "exact learning id match"), true
 		}
 	}
-	for _, n := range neighbors {
+	for i := range neighbors {
+		n := &neighbors[i]
 		if n.Distance <= store.LearningDedupMaxDistance {
 			return verdictForExistingStatus(n.Status, n.ID, fmt.Sprintf("cosine distance %.3f <= %.2f", n.Distance, store.LearningDedupMaxDistance)), true
 		}
 	}
 	if chatID != "" {
-		for _, n := range neighbors {
+		for i := range neighbors {
+			n := &neighbors[i]
 			if n.Distance <= store.LearningSameSessionMaxDistance && evidenceMentionsChat(n.Evidence, chatID) {
 				return verdictForExistingStatus(n.Status, n.ID, fmt.Sprintf("same session match at cosine distance %.3f", n.Distance)), true
 			}
@@ -335,7 +339,8 @@ func ParseExtractedLearnings(raw string) ([]ExtractedLearning, error) {
 
 	seen := make(map[string]bool, len(*wire.Learnings))
 	var out []ExtractedLearning
-	for _, item := range *wire.Learnings {
+	for i := range *wire.Learnings {
+		item := &(*wire.Learnings)[i]
 		id := store.SanitizeLearningID(item.ID)
 		title := strings.TrimSpace(item.Title)
 		content := strings.TrimSpace(item.Content)
@@ -389,7 +394,8 @@ func sanitizeExtractedLanguages(raw []string) []string {
 func FilterExtractedLearnings(items []ExtractedLearning, rawExcerpt string) []ExtractedLearning {
 	userTexts := normalizedUserTurnTexts(rawExcerpt)
 	var out []ExtractedLearning
-	for _, item := range items {
+	for i := range items {
+		item := &items[i]
 		if !slices.Contains([]string{"explicit_rule", "behavior_correction"}, item.Trigger) {
 			continue
 		}
@@ -399,7 +405,7 @@ func FilterExtractedLearnings(items []ExtractedLearning, rawExcerpt string) []Ex
 		if !quoteMatchesNormalizedTurns(userTexts, item.UserQuote) {
 			continue
 		}
-		out = append(out, item)
+		out = append(out, *item)
 		if len(out) == maxExtractedPerSession {
 			break
 		}

@@ -215,6 +215,7 @@ func TestScanDirIncompleteOnUnavailablePaths(t *testing.T) {
 func TestLocalPath(t *testing.T) {
 	t.Parallel()
 
+	projectsRoot := filepath.Join(t.TempDir(), "projects")
 	pathCases := []struct {
 		name    string
 		project string
@@ -225,13 +226,13 @@ func TestLocalPath(t *testing.T) {
 			name:    "valid note path",
 			project: "-home-valery",
 			noteID:  "-home-valery/gpu-reset",
-			want:    filepath.Join("/tmp/projects", "-home-valery", "memory", "gpu-reset.md"),
+			want:    filepath.Join(projectsRoot, "-home-valery", "memory", "gpu-reset.md"),
 		},
 		{
 			name:    "canonical project with slug-prefixed note id",
 			project: "krakozhia",
 			noteID:  "-home-valery-projects-krakozhia/gpu-reset",
-			want:    filepath.Join("/tmp/projects", "-home-valery-projects-krakozhia", "memory", "gpu-reset.md"),
+			want:    filepath.Join(projectsRoot, "-home-valery-projects-krakozhia", "memory", "gpu-reset.md"),
 		},
 		{
 			name:    "rejects traversal",
@@ -250,7 +251,7 @@ func TestLocalPath(t *testing.T) {
 	for _, tc := range pathCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := note.LocalPath("/tmp/projects", tc.project, tc.noteID); got != tc.want {
+			if got := note.LocalPath(projectsRoot, tc.project, tc.noteID); got != tc.want {
 				t.Fatalf("LocalPath = %q, want %q", got, tc.want)
 			}
 		})

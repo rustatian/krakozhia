@@ -547,7 +547,7 @@ func compactMiddleText(s string, maxRunes int) string {
 
 func dropMiddleAssistantTurns(turns []Turn) []Turn {
 	lastAsst := -1
-	for i := len(turns) - 1; i >= 0; i-- {
+	for i := range slices.Backward(turns) {
 		if turns[i].Role == "Assistant" {
 			lastAsst = i
 			break
@@ -571,7 +571,7 @@ func dropMiddleAssistantTurns(turns []Turn) []Turn {
 
 func fitTurnsHeadTail(turns []Turn, maxRunes int, preferLastUser bool) string {
 	// Drop any synthetic omission markers before choosing a fresh head/tail split.
-	real := make([]Turn, 0, len(turns))
+	actual := make([]Turn, 0, len(turns))
 	firstUserIdx := -1
 	lastUserIdx := -1
 	for _, t := range turns {
@@ -580,24 +580,24 @@ func fitTurnsHeadTail(turns []Turn, maxRunes int, preferLastUser bool) string {
 		}
 		if t.Role == "User" {
 			if firstUserIdx < 0 {
-				firstUserIdx = len(real)
+				firstUserIdx = len(actual)
 			}
-			lastUserIdx = len(real)
+			lastUserIdx = len(actual)
 		}
-		real = append(real, t)
+		actual = append(actual, t)
 	}
-	if len(real) == 0 {
+	if len(actual) == 0 {
 		return ""
 	}
-	fallbackTurn := real[0]
+	fallbackTurn := actual[0]
 	if preferLastUser && lastUserIdx >= 0 {
-		fallbackTurn = real[lastUserIdx]
+		fallbackTurn = actual[lastUserIdx]
 	} else if firstUserIdx >= 0 {
-		fallbackTurn = real[firstUserIdx]
+		fallbackTurn = actual[firstUserIdx]
 	}
 
 	markerRunes := utf8.RuneCountInString(OmissionMarker)
-	if maxRunes <= markerRunes+16 || len(real) == 1 {
+	if maxRunes <= markerRunes+16 || len(actual) == 1 {
 		return truncateTurnPreservingRole(fallbackTurn, maxRunes)
 	}
 
@@ -607,7 +607,7 @@ func fitTurnsHeadTail(turns []Turn, maxRunes int, preferLastUser bool) string {
 
 	var head []Turn
 	headUsed := 0
-	for _, t := range real {
+	for _, t := range actual {
 		cost := turnRuneLen(t)
 		sep := 0
 		if len(head) > 0 {
@@ -625,7 +625,7 @@ func fitTurnsHeadTail(turns []Turn, maxRunes int, preferLastUser bool) string {
 	hasHeadUser := slices.ContainsFunc(head, func(t Turn) bool { return t.Role == "User" })
 	if len(head) == 0 && !preferLastUser && firstUserIdx >= 0 {
 		if bodyBudget := headBudget - (len("User: ")); bodyBudget >= 8 {
-			head = append(head, Turn{Role: "User", Text: truncateRunes(real[firstUserIdx].Text, bodyBudget)})
+			head = append(head, Turn{Role: "User", Text: truncateRunes(actual[firstUserIdx].Text, bodyBudget)})
 			headUsed = turnRuneLen(head[0])
 			tailMinIdx = firstUserIdx + 1
 			hasHeadUser = true
@@ -636,8 +636,8 @@ func fitTurnsHeadTail(turns []Turn, maxRunes int, preferLastUser bool) string {
 	tailBudget += headBudget - headUsed
 	var tailRev []Turn
 	tailUsed := 0
-	for i := len(real) - 1; i >= tailMinIdx; i-- {
-		cost := turnRuneLen(real[i])
+	for i := len(actual) - 1; i >= tailMinIdx; i-- {
+		cost := turnRuneLen(actual[i])
 		sep := 0
 		if len(tailRev) > 0 {
 			sep = 2
@@ -645,7 +645,7 @@ func fitTurnsHeadTail(turns []Turn, maxRunes int, preferLastUser bool) string {
 		if tailUsed+sep+cost > tailBudget {
 			break
 		}
-		tailRev = append(tailRev, real[i])
+		tailRev = append(tailRev, actual[i])
 		tailUsed += sep + cost
 	}
 	slices.Reverse(tailRev)
@@ -657,7 +657,7 @@ func fitTurnsHeadTail(turns []Turn, maxRunes int, preferLastUser bool) string {
 
 	var assembled []Turn
 	assembled = append(assembled, head...)
-	if len(head)+len(tailRev) < len(real) {
+	if len(head)+len(tailRev) < len(actual) {
 		assembled = append(assembled, Turn{Text: OmissionMarker})
 	}
 	assembled = append(assembled, tailRev...)

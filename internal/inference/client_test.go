@@ -1,7 +1,6 @@
 package inference_test
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -109,9 +108,9 @@ func TestEmbedQueryAndDocument(t *testing.T) {
 				err error
 			)
 			if tc.isQuery {
-				got, err = c.EmbedQuery(context.Background(), tc.input)
+				got, err = c.EmbedQuery(t.Context(), tc.input)
 			} else {
-				got, err = c.EmbedDocument(context.Background(), tc.input)
+				got, err = c.EmbedDocument(t.Context(), tc.input)
 			}
 			if tc.wantErr {
 				if err == nil {
@@ -144,8 +143,8 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 		{
 			name:   "empty input skips http",
 			inputs: nil,
-			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
-				return func(w http.ResponseWriter, r *http.Request) {
+			handler: func(_ *testing.T, calls *atomic.Int32) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
 					calls.Add(1)
 					w.WriteHeader(http.StatusInternalServerError)
 				}
@@ -157,6 +156,7 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 			name:   "batches small texts in one request and respects out-of-order indices",
 			inputs: []string{"doc a", "doc b", "doc c"},
 			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
+				t.Helper()
 				return func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
 					var req struct {
@@ -180,7 +180,7 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 		{
 			name:   "splits large rune inputs into multiple bounded batches",
 			inputs: []string{strings.Repeat("a", 2500), strings.Repeat("b", 2500), strings.Repeat("c", 1000)},
-			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
+			handler: func(_ *testing.T, calls *atomic.Int32) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
 					var raw struct {
@@ -213,7 +213,7 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 		{
 			name:   "falls back to single-item calls when batch endpoint rejects array input",
 			inputs: []string{"one", "two"},
-			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
+			handler: func(_ *testing.T, calls *atomic.Int32) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
 					var raw struct {
@@ -244,8 +244,8 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 		{
 			name:   "batch timeout aborts without retrying single-item calls",
 			inputs: []string{"slow one", "slow two"},
-			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
-				return func(w http.ResponseWriter, r *http.Request) {
+			handler: func(_ *testing.T, calls *atomic.Int32) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
 					calls.Add(1)
 					time.Sleep(120 * time.Millisecond)
 					w.WriteHeader(http.StatusOK)
@@ -258,8 +258,8 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 		{
 			name:   "returns error when both batch and single-item fallback fail",
 			inputs: []string{"bad one", "bad two"},
-			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
-				return func(w http.ResponseWriter, r *http.Request) {
+			handler: func(_ *testing.T, calls *atomic.Int32) http.HandlerFunc {
+				return func(w http.ResponseWriter, _ *http.Request) {
 					calls.Add(1)
 					w.WriteHeader(http.StatusBadRequest)
 					_, _ = w.Write([]byte(`bad request`))
@@ -409,7 +409,7 @@ func TestChatAndRerankAndHealth(t *testing.T) {
 func TestClientTimeout(t *testing.T) {
 	t.Parallel()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		time.Sleep(150 * time.Millisecond)
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	}))
@@ -419,7 +419,7 @@ func TestClientTimeout(t *testing.T) {
 		BaseURL: srv.URL,
 		Timeout: 30 * time.Millisecond,
 	})
-	err := c.Health(context.Background())
+	err := c.Health(t.Context())
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "deadline") && !strings.Contains(strings.ToLower(err.Error()), "timeout") {
 		t.Fatalf("expected timeout error, got %v", err)
 	}

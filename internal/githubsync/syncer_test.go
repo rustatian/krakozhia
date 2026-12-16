@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -551,10 +550,10 @@ func TestSyncAllGraphQLAndIdempotency(t *testing.T) {
 		OwnerTokens:  map[string]string{"rapira-rs": "tok-rapira"},
 		GraphQLURL:   gqlSrv.URL,
 		Now:          func() time.Time { return now },
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
-	sum1, err := syncer.SyncAll(context.Background())
+	sum1, err := syncer.SyncAll(t.Context())
 	if err != nil {
 		t.Fatalf("SyncAll #1: %v", err)
 	}
@@ -613,7 +612,7 @@ func TestSyncAllGraphQLAndIdempotency(t *testing.T) {
 
 	// Second identical sync must enqueue zero new roadmap jobs.
 	st.jobs = nil
-	sum2, err := syncer.SyncAll(context.Background())
+	sum2, err := syncer.SyncAll(t.Context())
 	if err != nil {
 		t.Fatalf("SyncAll #2: %v", err)
 	}
@@ -721,10 +720,10 @@ func TestSyncStandaloneReposSkipsOrgRoadmap(t *testing.T) {
 		DefaultToken: "tok-default",
 		GraphQLURL:   gqlSrv.URL,
 		Now:          func() time.Time { return now },
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
-	sum, err := syncer.SyncAll(context.Background())
+	sum, err := syncer.SyncAll(t.Context())
 	if err != nil {
 		t.Fatalf("SyncAll: %v", err)
 	}
@@ -844,11 +843,11 @@ func TestSyncRepoRetriesAfterPartialFailureAndMilestoneEdits(t *testing.T) {
 		DefaultToken: "tok",
 		GraphQLURL:   gqlSrv.URL,
 		Now:          func() time.Time { return now },
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
 	// 1. Item write failure must NOT persist sync_hash.
-	sum1, err := syncer.SyncAll(context.Background())
+	sum1, err := syncer.SyncAll(t.Context())
 	if err != nil {
 		t.Fatalf("SyncAll #1: %v", err)
 	}
@@ -861,7 +860,7 @@ func TestSyncRepoRetriesAfterPartialFailureAndMilestoneEdits(t *testing.T) {
 
 	// 2. Recovering item writes retries and succeeds.
 	st.failItemWrite = false
-	sum2, err := syncer.SyncAll(context.Background())
+	sum2, err := syncer.SyncAll(t.Context())
 	if err != nil {
 		t.Fatalf("SyncAll #2: %v", err)
 	}
@@ -874,7 +873,7 @@ func TestSyncRepoRetriesAfterPartialFailureAndMilestoneEdits(t *testing.T) {
 	milestoneDesc = "Updated scope"
 	milestoneDue = "2027-02-01T00:00:00Z"
 	st.jobs = nil
-	if _, err := syncer.SyncAll(context.Background()); err != nil {
+	if _, err := syncer.SyncAll(t.Context()); err != nil {
 		t.Fatalf("SyncAll #3: %v", err)
 	}
 	if st.repos["rustatian/krakozhia"].SyncHash == hashBefore {
@@ -1180,7 +1179,7 @@ func TestSyncChatsGatingAndSyncRepo(t *testing.T) {
 				DefaultToken: "tok",
 				GraphQLURL:   gqlSrv.URL,
 				Now:          func() time.Time { return now },
-				Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+				Logger:       slog.New(slog.DiscardHandler),
 			})
 
 			var (
@@ -1273,7 +1272,7 @@ func openGitHubSyncTestStore(t *testing.T) *store.Store {
 	}
 	t.Cleanup(func() {
 		st.Close()
-		dropCtx, dropCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		dropCtx, dropCancel := context.WithTimeout(context.WithoutCancel(t.Context()), 10*time.Second)
 		defer dropCancel()
 		_ = adminStore.Exec(dropCtx, fmt.Sprintf("DROP SCHEMA IF EXISTS %s CASCADE", schema))
 		adminStore.Close()
@@ -1409,7 +1408,7 @@ func TestSyncTransientFailurePreservesMilestonesPostgres(t *testing.T) {
 		DefaultToken: "tok",
 		GraphQLURL:   gqlSrv.URL,
 		Now:          func() time.Time { return now },
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
 	// Pass 1: successful sync stores 1 milestone.
@@ -1852,7 +1851,7 @@ func TestSyncPaginationAndStaleOpenReconciliationPostgres(t *testing.T) {
 		DefaultToken: "tok",
 		GraphQLURL:   gqlSrv.URL,
 		Now:          func() time.Time { return now },
-		Logger:       slog.New(slog.NewTextHandler(io.Discard, nil)),
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 
 	// Pass 1: paginated milestones (2), paginated open PRs (101, 102), paginated recent closed PRs (201, 202), open issues (10, 11).

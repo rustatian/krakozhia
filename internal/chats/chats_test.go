@@ -369,10 +369,8 @@ func TestScanAntigravity(t *testing.T) {
 	meta := `{"conversations":{"conv-top":{"is_internal":false},"conv-internal":{"is_internal":true}}}`
 	_ = os.WriteFile(filepath.Join(agyDir, "cache", "conversation_metadata.json"), []byte(meta), 0o600)
 
-	transcript := strings.Join([]string{
-		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-11-27T20:00:00Z","content":"<USER_REQUEST>Let us pass through the RX 9070 XT to wodka-3 via VFIO.</USER_REQUEST>"}`,
-		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-27T20:01:00Z","thinking":"hidden","content":"Attached PCI 0000:03:00 with vfio-rx9070xt.sh and verified 3 clean VM resets."}`,
-	}, "\n") + "\n"
+	transcript := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"2026-11-27T20:00:00Z","content":"<USER_REQUEST>Let us pass through the RX 9070 XT to wodka-3 via VFIO.</USER_REQUEST>"}` + "\n" +
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"2026-11-27T20:01:00Z","thinking":"hidden","content":"Attached PCI 0000:03:00 with vfio-rx9070xt.sh and verified 3 clean VM resets."}` + "\n"
 	for _, convID := range []string{"conv-top", "conv-workflow-self", "conv-workflow-role"} {
 		logDir := filepath.Join(agyDir, "brain", convID, ".system_generated", "logs")
 		_ = os.MkdirAll(logDir, 0o755)
@@ -519,10 +517,8 @@ func TestScanByID(t *testing.T) {
 	_, _ = agyDB.Exec(`INSERT INTO conversation_summaries VALUES ('agy-2', 'Second Agy', ?, ?, '', 0, '')`, wsJSON, freshTS)
 	_ = agyDB.Close()
 	_ = os.WriteFile(filepath.Join(agyDir, "cache", "conversation_metadata.json"), []byte(`{}`), 0o600)
-	agyTranscript := strings.Join([]string{
-		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Check single-session antigravity scan filtering by conversation ID."}`,
-		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Verified ScanAntigravity query filter returns only targeted IDs."}`,
-	}, "\n") + "\n"
+	agyTranscript := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Check single-session antigravity scan filtering by conversation ID."}` + "\n" +
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Verified ScanAntigravity query filter returns only targeted IDs."}` + "\n"
 	for _, id := range []string{"agy-1", "agy-2"} {
 		dir := filepath.Join(agyDir, "brain", id, ".system_generated", "logs")
 		_ = os.MkdirAll(dir, 0o755)
@@ -779,10 +775,8 @@ func TestScanSkipsEphemeralTempWorkspaces(t *testing.T) {
 	_, _ = agyDB.Exec(`INSERT INTO conversation_summaries VALUES ('agy-home', 'Home Agy', ?, ?, '', 0, '')`, mustJSON(t, []string{"file://" + repo}), ts)
 	_ = agyDB.Close()
 	_ = os.WriteFile(filepath.Join(agyDir, "cache", "conversation_metadata.json"), []byte(`{}`), 0o600)
-	agyTranscript := strings.Join([]string{
-		`{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Verify that temporary directories outside HOME are excluded by Antigravity chat scan."}`,
-		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Confirmed ephemeral temporary directory sessions are skipped while repo chats stay included."}`,
-	}, "\n") + "\n"
+	agyTranscript := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Verify that temporary directories outside HOME are excluded by Antigravity chat scan."}` + "\n" +
+		`{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","content":"Confirmed ephemeral temporary directory sessions are skipped while repo chats stay included."}` + "\n"
 	for _, id := range []string{"agy-temp", "agy-home"} {
 		dir := filepath.Join(agyDir, "brain", id, ".system_generated", "logs")
 		_ = os.MkdirAll(dir, 0o755)
@@ -884,7 +878,8 @@ func TestScanSkipsEphemeralTempWorkspaces(t *testing.T) {
 func TestScanTempWorkspaceBoundaries(t *testing.T) {
 	t.Parallel()
 
-	tempProbe := filepath.Join(os.TempDir(), "krakozhia-probe")
+	osTempRoot := os.TempDir() //nolint:usetesting // explicitly tests ephemeral workspace detection against the host os.TempDir() root.
+	tempProbe := filepath.Join(osTempRoot, "krakozhia-probe")
 	tempProbeURI := "file://" + filepath.ToSlash(tempProbe)
 	if !strings.HasPrefix(filepath.ToSlash(tempProbe), "/") {
 		tempProbeURI = "file:///" + filepath.ToSlash(tempProbe)
@@ -903,8 +898,8 @@ func TestScanTempWorkspaceBoundaries(t *testing.T) {
 		{name: "skips_var_folders", workspace: "/var/folders/ab/cdef/T/probe-4", wantCount: 0},
 		{name: "skips_private_var_folders", workspace: "/private/var/folders/ab/cdef/T/probe-5", wantCount: 0},
 		{name: "skips_exact_tmp_root", workspace: "/tmp", wantCount: 0},
-		{name: "skips_os_temp_inside_parent_home", workspace: tempProbe, homeDir: filepath.Dir(filepath.Clean(os.TempDir())), wantCount: 0},
-		{name: "skips_os_temp_file_uri", workspace: tempProbeURI, homeDir: filepath.Dir(filepath.Clean(os.TempDir())), wantCount: 0},
+		{name: "skips_os_temp_inside_parent_home", workspace: tempProbe, homeDir: filepath.Dir(filepath.Clean(osTempRoot)), wantCount: 0},
+		{name: "skips_os_temp_file_uri", workspace: tempProbeURI, homeDir: filepath.Dir(filepath.Clean(osTempRoot)), wantCount: 0},
 		{name: "keeps_tmp_prefix_lookalike", workspace: "/tmp-repo/project", wantCount: 1},
 		{name: "keeps_empty_workspace", workspace: "", wantCount: 1},
 		{name: "keeps_exact_home_dir", useHome: true, wantCount: 1},

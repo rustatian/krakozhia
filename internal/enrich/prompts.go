@@ -134,7 +134,8 @@ func buildLearningVerifyPrompt(cand *ExtractedLearning, project string, neighbor
 	if len(neighbors) == 0 {
 		b.WriteString("- (none)\n")
 	} else {
-		for _, n := range neighbors {
+		for i := range neighbors {
+			n := &neighbors[i]
 			nScope := cmp.Or(n.Project, "general")
 			langMeta := ""
 			if len(n.Languages) > 0 {
@@ -161,7 +162,8 @@ func buildDocMetaPrompt(doc *store.Document, peers []store.Document) (string, []
 	fmt.Fprintf(&b, "Target document ID: %s\nTitle: %s\nType: %s\n\nExisting documents in project %s:\n",
 		doc.ID, doc.Title, doc.DocType, doc.Project)
 	peerIDs := make([]string, 0, len(peers))
-	for _, p := range peers {
+	for i := range peers {
+		p := &peers[i]
 		if p.ID == doc.ID {
 			continue
 		}
@@ -206,7 +208,8 @@ func buildBriefPrompt(
 	fmt.Fprintf(&b, "Project: %s\nCurrent Date: %s\n", project, now.UTC().Format(time.DateOnly))
 	if len(repos) > 0 {
 		b.WriteString("\n## Linked GitHub Repositories\n")
-		for _, r := range repos {
+		for i := range repos {
+			r := &repos[i]
 			fmt.Fprintf(&b, "- %s: %s\n", r.FullName, strings.TrimSpace(r.Description))
 		}
 	}
@@ -215,7 +218,8 @@ func buildBriefPrompt(
 		b.WriteString(truncateRunes(projectRoadmap.ContentMD, 5000))
 		b.WriteString("\n")
 	}
-	for _, orm := range orgRoadmaps {
+	for i := range orgRoadmaps {
+		orm := &orgRoadmaps[i]
 		if strings.TrimSpace(orm.ContentMD) == "" {
 			continue
 		}
@@ -231,14 +235,16 @@ func buildBriefPrompt(
 	if len(notes) == 0 {
 		b.WriteString("- (none)\n")
 	}
-	for _, n := range notes {
+	for i := range notes {
+		n := &notes[i]
 		text := cmp.Or(n.Summary, n.Description)
 		fmt.Fprintf(&b, "- [%s] %s (%s): %s - %s\n",
 			n.UpdatedAt.UTC().Format(time.DateOnly), n.ID, n.NoteType, n.Name, text)
 	}
 	if len(benches) > 0 {
 		b.WriteString("\n## Latest Benchmarks\n")
-		for _, bm := range benches {
+		for i := range benches {
+			bm := &benches[i]
 			delta := ""
 			if bm.DeltaPct != nil {
 				delta = fmt.Sprintf(" (delta %.2f%%)", *bm.DeltaPct)
@@ -256,7 +262,8 @@ func writeBriefDocsSection(b *strings.Builder, heading string, docs []store.Docu
 		b.WriteString("- (none)\n")
 		return
 	}
-	for _, d := range docs {
+	for i := range docs {
+		d := &docs[i]
 		text := cmp.Or(d.Summary, d.Title)
 		sup := ""
 		if newerID, ok := superseded[d.ID]; ok {
@@ -289,7 +296,8 @@ func buildGitHubItemEmbedText(it store.GitHubItem) string {
 func buildOrgRoadmapPrompt(owner string, repos []store.GitHubRepo, milestones []store.GitHubMilestone, items []store.GitHubItem) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "GitHub Organization / Owner: %s\n\n## Repositories (%d)\n", owner, len(repos))
-	for i, r := range repos {
+	for i := range repos {
+		r := &repos[i]
 		if i >= 80 {
 			fmt.Fprintf(&b, "- ... and %d more repositories\n", len(repos)-i)
 			break
@@ -314,12 +322,14 @@ func buildProjectRoadmapPrompt(
 ) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Project: %s\n\n## Mapped GitHub Repositories\n", project)
-	for _, r := range repos {
+	for i := range repos {
+		r := &repos[i]
 		fmt.Fprintf(&b, "- %s: %s\n", r.FullName, strings.TrimSpace(r.Description))
 	}
 	writeMilestonesSection(&b, milestones)
 	writeGitHubItemsSection(&b, items, 12000)
-	for _, orm := range orgRoadmaps {
+	for i := range orgRoadmaps {
+		orm := &orgRoadmaps[i]
 		if strings.TrimSpace(orm.ContentMD) == "" {
 			continue
 		}
@@ -355,7 +365,8 @@ func writeGitHubItemsSection(b *strings.Builder, items []store.GitHubItem, charB
 		return
 	}
 	used := 0
-	for _, it := range items {
+	for i := range items {
+		it := &items[i]
 		var line strings.Builder
 		fmt.Fprintf(&line, "- %s#%d [%s/%s", it.RepoFullName, it.Number, it.Kind, it.State)
 		if it.IssueType != "" {
