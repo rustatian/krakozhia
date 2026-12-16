@@ -196,8 +196,7 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 		DocType: "spec",
 		Content: "# Secret\n\ntoken=" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\n",
 	})
-	var secErr *secrets.FindingsError
-	if !errors.As(err, &secErr) || len(secErr.Findings) != 1 {
+	if secErr, ok := errors.AsType[*secrets.FindingsError](err); !ok || len(secErr.Findings) != 1 {
 		t.Fatalf("expected FindingsError, got %v", err)
 	}
 
@@ -1372,11 +1371,12 @@ func TestStoreReviewRegressions(t *testing.T) {
 	}); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("hash in name err = %v, want ErrInvalidInput", err)
 	}
-	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+	_, err := s.SaveDocument(ctx, store.SaveDocumentInput{
 		Project: "krakozhia", Name: "sec-title", DocType: "spec",
 		Title:   "Leak " + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
 		Content: "# Clean\n\nBody.\n",
-	}); func() bool { var fe *secrets.FindingsError; return !errors.As(err, &fe) }() {
+	})
+	if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
 		t.Fatalf("secret in title err = %v, want FindingsError", err)
 	}
 

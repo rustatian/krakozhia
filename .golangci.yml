@@ -62,7 +62,6 @@ linters:
 
   settings:
     errcheck:
-      check-type-assertions: true
       check-blank: false
     exhaustive:
       default-signifies-exhaustive: true
@@ -142,7 +141,6 @@ linters:
     rules:
       - path: _test\.go
         linters:
-          - errcheck
           - errchkjson
           - forcetypeassert
           - funlen
@@ -154,10 +152,6 @@ linters:
         linters:
           - gocritic
         text: "^rangeValCopy:"
-      - path: internal/reviewwf/
-        linters:
-          - contextcheck
-          - noctx
 
 formatters:
   enable:
