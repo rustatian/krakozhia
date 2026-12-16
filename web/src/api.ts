@@ -1,5 +1,7 @@
 import type {
   Review,
+  ReviewAuditDetailResponse,
+  ReviewAuditMode,
   ReviewComment,
   ReviewDetailResponse,
   ReviewSummaryResponse,
@@ -152,6 +154,82 @@ export async function syncReviewBranch(
   return requestJSON<SyncReviewResponse>(
     `/reviews/api/reviews/${encodeURIComponent(reviewID)}/sync`,
     { method: "POST" },
+  );
+}
+
+export interface StartReviewAuditPayload {
+  revision?: number;
+  mode?: ReviewAuditMode;
+  base_revision?: number;
+  reviewers?: string[];
+}
+
+export async function startReviewAudit(
+  reviewID: string,
+  payload?: StartReviewAuditPayload,
+): Promise<ReviewAuditDetailResponse> {
+  return requestJSON<ReviewAuditDetailResponse>(
+    `/reviews/api/reviews/${encodeURIComponent(reviewID)}/audits`,
+    {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
+    },
+  );
+}
+
+export async function cancelReviewAudit(
+  reviewID: string,
+  auditID: string,
+  reason?: string,
+): Promise<ReviewAuditDetailResponse> {
+  return requestJSON<ReviewAuditDetailResponse>(
+    `/reviews/api/reviews/${encodeURIComponent(reviewID)}/audits/${encodeURIComponent(auditID)}/cancel`,
+    {
+      method: "POST",
+      body: JSON.stringify({ reason: reason ?? "cancelled by user" }),
+    },
+  );
+}
+
+export async function retryReviewAuditRun(
+  reviewID: string,
+  auditID: string,
+  reviewer: string,
+): Promise<ReviewAuditDetailResponse> {
+  return requestJSON<ReviewAuditDetailResponse>(
+    `/reviews/api/reviews/${encodeURIComponent(reviewID)}/audits/${encodeURIComponent(auditID)}/runs/${encodeURIComponent(reviewer)}/retry`,
+    { method: "POST" },
+  );
+}
+
+export async function askReviewFinding(
+  reviewID: string,
+  auditID: string,
+  findingID: number,
+  bodyMD: string,
+): Promise<ReviewAuditDetailResponse> {
+  return requestJSON<ReviewAuditDetailResponse>(
+    `/reviews/api/reviews/${encodeURIComponent(reviewID)}/audits/${encodeURIComponent(auditID)}/findings/${findingID}/ask`,
+    {
+      method: "POST",
+      body: JSON.stringify({ body_md: bodyMD }),
+    },
+  );
+}
+
+export async function submitReviewFixPlan(
+  reviewID: string,
+  auditID: string,
+  approvedFindingIDs: number[],
+): Promise<ReviewAuditDetailResponse> {
+  return requestJSON<ReviewAuditDetailResponse>(
+    `/reviews/api/reviews/${encodeURIComponent(reviewID)}/audits/${encodeURIComponent(auditID)}/fix-plan`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        approved_finding_ids: approvedFindingIDs,
+      }),
+    },
   );
 }
 

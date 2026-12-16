@@ -417,9 +417,16 @@ func (s *Server) newMCPServer() *mcp.Server {
 		return nil, mcpDeleteResourceOutput{Deleted: id}, nil
 	})
 
+	s.registerReviewMCPTools(srv)
+	s.registerTutorialMCPTools(srv)
+
+	return srv
+}
+
+func (s *Server) registerReviewMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_review_notes",
-		Description: "Attach summary, step summary, test matrix, reading order, optional diagram, and WHY notes to a review revision and mark it ready. Update summary_md for the full Base -> HEAD diff on revision 2+ (Base -> latest rev shows it). Set step_summary_md to explain Rev N-1 -> Rev N on revision 2+ (compare views show it). Wrap symbol names in backticks inside WHY notes and attach references for files outside the diff.",
+		Description: "Attach summary, step summary, test matrix, reading order, optional diagram, and optional legacy WHY notes to a review revision and mark it ready. Promoting Revision 1 automatically starts the multi-agent review audit when Temporal is configured. Update summary_md for the full Base -> HEAD diff on revision 2+ and set step_summary_md to explain Rev N-1 -> Rev N.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveReviewNotesRequest) (*mcp.CallToolResult, SaveReviewNotesResponse, error) {
 		res, err := s.saveReviewNotes(ctx, &in)
 		return nil, res, err
@@ -427,7 +434,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_review",
-		Description: "Fetch a code review's metadata, revision summary, file stats and hunks, WHY notes, comment threads, and clickable URL.",
+		Description: "Fetch a code review's metadata, revision summary, file stats and hunks, comment threads, optional legacy WHY notes, and clickable URL.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewInput) (*mcp.CallToolResult, MCPGetReviewResponse, error) {
 		detail, err := s.store.GetReview(ctx, in.ReviewID, in.Revision)
 		if err != nil {
@@ -438,7 +445,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_review_comments",
-		Description: "Fetch code review comment threads (defaulting to status=open) with exact code snippets, replies, and overlapping WHY notes.",
+		Description: "Fetch code review comment threads (defaulting to status=open) with exact code snippets and replies.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewCommentsInput) (*mcp.CallToolResult, mcpGetReviewCommentsOutput, error) {
 		status := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusOpen)
 		threads, err := s.store.ListReviewComments(ctx, &store.ReviewCommentFilter{
@@ -460,6 +467,40 @@ func (s *Server) newMCPServer() *mcp.Server {
 		return nil, reply, err
 	})
 
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "get_review_findings",
+		Description: "Fetch the latest or specified multi-agent code review audit, per-reviewer run states, findings, rebuttal threads, and human fix selections.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewFindingsInput) (*mcp.CallToolResult, ReviewAuditDetailResponse, error) {
+		res, err := s.getReviewFindingsMCP(ctx, &in)
+		return nil, res, err
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "challenge_review_finding",
+		Description: "Send an evidence-backed rebuttal to the reviewer (agy or codex) that filed a finding, resuming its durable session via Temporal (capped at 1 main-agent rebuttal round per finding).",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpChallengeReviewFindingInput) (*mcp.CallToolResult, mcpChallengeReviewFindingOutput, error) {
+		res, err := s.challengeReviewFindingMCP(ctx, &in)
+		return nil, res, err
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "triage_review_findings",
+		Description: "Submit the main implementing agent's triage summary and per-finding verdicts (confirmed or dismissed, optional likelihood override, optional duplicate_of_id, and main_agent_note) to present a deduplicated fix checklist to the human reviewer.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpTriageReviewFindingsInput) (*mcp.CallToolResult, ReviewAuditDetailResponse, error) {
+		res, err := s.triageReviewFindingsMCP(ctx, &in)
+		return nil, res, err
+	})
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "mark_findings_fixed",
+		Description: "Record which human-approved findings were fixed in a pushed review revision and close the audit once all approved findings are fixed.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpMarkFindingsFixedInput) (*mcp.CallToolResult, ReviewAuditDetailResponse, error) {
+		res, err := s.markFindingsFixedMCP(ctx, &in)
+		return nil, res, err
+	})
+}
+
+func (s *Server) registerTutorialMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_tutorial_notes",
 		Description: "Attach overview, 20-30% scope budget, primary-source links, step summaries, declarative visuals, line-anchored sub-steps, verification checks, and inline notes to a tutorial and mark it ready.",
@@ -510,6 +551,4 @@ func (s *Server) newMCPServer() *mcp.Server {
 		updated, err := s.updateTutorialStatus(ctx, &in)
 		return nil, updated, err
 	})
-
-	return srv
 }

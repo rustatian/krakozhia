@@ -63,6 +63,15 @@ spec:
               value: "2h"
             - name: KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS
               value: "90"
+            # Optional: Temporal cluster frontend for durable multi-agent code reviews.
+            # - name: KRAKOZHIA_TEMPORAL_ADDRESS
+            #   value: "temporal-frontend.temporal.svc.cluster.local:7233"
+            # - name: KRAKOZHIA_TEMPORAL_NAMESPACE
+            #   value: "default"
+            # - name: KRAKOZHIA_TEMPORAL_TASK_QUEUE
+            #   value: "krakozhia-review-workflow"
+            # - name: KRAKOZHIA_TEMPORAL_UI_URL
+            #   value: "https://temporal.example.com"
           envFrom:
             - secretRef:
                 name: krakozhia-config

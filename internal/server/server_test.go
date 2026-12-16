@@ -185,6 +185,7 @@ func openServerTestStore(t *testing.T) *store.Store {
 }
 
 var expectedMCPTools = []string{
+	"challenge_review_finding",
 	"compare_benchmarks",
 	"delete_resource",
 	"find_related",
@@ -196,9 +197,11 @@ var expectedMCPTools = []string{
 	"get_resources",
 	"get_review",
 	"get_review_comments",
+	"get_review_findings",
 	"get_tutorial",
 	"get_tutorial_comments",
 	"list_documents",
+	"mark_findings_fixed",
 	"query_benchmarks",
 	"record_benchmark",
 	"reply_review_comment",
@@ -210,6 +213,7 @@ var expectedMCPTools = []string{
 	"save_review_notes",
 	"save_tutorial_notes",
 	"search_knowledge",
+	"triage_review_findings",
 	"update_tutorial_status",
 }
 

@@ -49,6 +49,7 @@ type Config struct {
 	Inference          InferenceClient
 	GitHubSyncer       *githubsync.Syncer
 	ReviewBranchSyncer ReviewBranchFetcher
+	AuditWorkflow      AuditWorkflowClient
 	GlobalRules        *store.GlobalRuleCache
 	Token              string
 	Version            string
@@ -62,6 +63,7 @@ type Server struct {
 	inf                InferenceClient
 	ghSyncer           *githubsync.Syncer
 	reviewBranchSyncer ReviewBranchFetcher
+	auditWF            AuditWorkflowClient
 	globalRules        *store.GlobalRuleCache
 	token              string
 	version            string
@@ -108,6 +110,7 @@ func New(cfg Config) *Server {
 		inf:                cfg.Inference,
 		ghSyncer:           cfg.GitHubSyncer,
 		reviewBranchSyncer: cfg.ReviewBranchSyncer,
+		auditWF:            cfg.AuditWorkflow,
 		globalRules:        globalRules,
 		token:       cfg.Token,
 		version:     cmp.Or(cfg.Version, "dev"),
@@ -214,6 +217,15 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "GET /api/v1/reviews/{id}", s.handleGetReview)
 	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/events", s.handleWatchReviewEvents)
 	s.handleAuthed(mux, "DELETE /api/v1/reviews/{id}", s.handleDeleteReview)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits", s.handleStartReviewAudit)
+	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/audits", s.handleListReviewAudits)
+	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/audits/{auditID}", s.handleGetReviewAudit)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/cancel", s.handleCancelReviewAudit)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/status", s.handleUpdateReviewAuditRunStatus)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/complete", s.handleCompleteReviewAuditRun)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/fail", s.handleFailReviewAuditRun)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/finalize", s.handleFinalizeReviewAudit)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/reply", s.handleReplyReviewFinding)
 	s.handleAuthed(mux, "POST /api/v1/tutorials", s.handleCreateTutorial)
 	s.handleAuthed(mux, "GET /api/v1/tutorials", s.handleListTutorials)
 	s.handleAuthed(mux, "GET /api/v1/tutorials/events", s.handleWatchGlobalTutorialEvents)
@@ -237,6 +249,12 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser("POST /reviews/api/reviews/{id}/files/{fileID}/viewed", s.handleBrowserSetFileViewed)
 	handleBrowser("POST /reviews/api/reviews/{id}/status", s.handleBrowserUpdateReviewStatus)
 	handleBrowser("POST /reviews/api/reviews/{id}/sync", s.handleSyncReviewBranch)
+	handleBrowser("POST /reviews/api/reviews/{id}/audits", s.handleStartReviewAudit)
+	handleBrowser("GET /reviews/api/reviews/{id}/audits", s.handleListReviewAudits)
+	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/cancel", s.handleCancelReviewAudit)
+	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/runs/{reviewer}/retry", s.handleRetryReviewAuditRun)
+	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/findings/{findingID}/ask", s.handleAskReviewFinding)
+	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/fix-plan", s.handleSubmitReviewFixPlan)
 	handleBrowser("GET /tutorials/api/tutorials", s.handleListTutorials)
 	handleBrowser("GET /tutorials/api/tutorials/{id}", s.handleGetTutorial)
 	handleBrowser("POST /tutorials/api/reviews/{reviewID}/tutorials", s.handleBrowserRequestTutorialFromReview)

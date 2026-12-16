@@ -52,7 +52,7 @@ Explore the retrieval pipeline step by step in [docs/notebooks/krakozhia_ai_memo
 
 ## Interactive Code Reviews
 
-The interactive code-review workflow replaces standalone HTML walkthroughs inside `krakozhia`. In Step 1, `krakozhia review push` uploads the Git diff and full before/after file snapshots from the workspace as a draft revision. In Step 2, the coding agent calls MCP `save_review_notes` to attach `summary_md` for the full `Base -> HEAD` diff, `step_summary_md` for `Rev N -> Rev N+1` changes on revision 2 and later, test results, file reading order, optional structured `diagram` (`groups`, `nodes` with a 1 to 2 sentence `detail` explaining each step, `edges`, and optional node `references`) or legacy `diagram_mermaid`, and inline or file-level `WHY` notes (wrapping symbol names in backticks and attaching optional inline code `references` for files outside the diff). That call marks the revision ready and returns its `/reviews/<id>` URL. Reviewers open that URL to inspect diffs or full files, compare revisions (seeing step explanations for the compared range while `Base -> latest rev` displays the updated overall summary), step through `WHY` notes and interactive diagram node previews, keep unchanged files marked as viewed across revisions, and write inline comments. Agents run `krakozhia review watch <id>` in the background over Server-Sent Events (SSE) so new human comments wake the session immediately. Agent replies and presence changes appear in the open browser thread without a page reload. Agents inspect open threads with `get_review_comments`, push new revisions when code changes are necessary (updating `summary_md` for `Base -> HEAD` and adding `step_summary_md` for `Rev N -> Rev N+1`), and reply with `reply_review_comment` (including optional inline code references for files outside the diff).
+`krakozhia` hosts interactive GitHub-style pre-push code reviews with durable multi-agent audits orchestrated on Temporal. In Step 1, `krakozhia review push` uploads the Git diff and full before/after file snapshots from the workspace as a draft revision. In Step 2, the coding agent calls MCP `save_review_notes` to attach `summary_md` for the full `Base -> HEAD` diff, `step_summary_md` for `Rev N -> Rev N+1` changes on revision 2 and later, test results, file reading order, and an optional structured `diagram`. Promoting Revision 1 marks the revision ready, returns its `/reviews/<id>` URL, and automatically starts a durable Temporal `ReviewAuditWorkflow` when `KRAKOZHIA_TEMPORAL_ADDRESS` is configured. A local workstation worker (`krakozhia review worker`) executes independent `agy` and `codex` reviewer sessions in parallel against read-only snapshots, sends live progress heartbeats to the UI, and persists structured findings. The main implementing agent wakes over Server-Sent Events (`krakozhia review watch <id>`), reads findings with `get_review_findings`, challenges weak findings with up to 1 rebuttal round via `challenge_review_finding`, and submits a deduplicated triage shortlist via `triage_review_findings`. In the Web UI, reviewers inspect full-width unified or split diffs, post inline questions on any line range, ask `agy` or `codex` follow-up questions, inspect dismissed findings, and submit an approved fix list that wakes the main implementing agent to apply those fixes and record `mark_findings_fixed`.
 
 ## Interfaces
 
@@ -60,7 +60,7 @@ The interactive code-review workflow replaces standalone HTML walkthroughs insid
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
-| `/reviews`, `/reviews/{id}`, `/reviews/api/*`, `/tutorials`, `/tutorials/{id}`, `/tutorials/api/*` | Same-origin (`POST`, `DELETE`) | React and Monaco Editor SPA for interactive pre-push code reviews and Learn the PR tutorials with inline `WHY` walkthroughs and threaded comments |
+| `/reviews`, `/reviews/{id}`, `/reviews/api/*`, `/tutorials`, `/tutorials/{id}`, `/tutorials/api/*` | Same-origin (`POST`, `DELETE`) | React SPA for GitHub-style pre-push code reviews (with inline questions and multi-agent AI audit triage) and Learn the PR tutorials |
 | `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings`, `/resources`, `/ui/api/*` | Same-origin (`POST`, `DELETE`) | React SPA browser for projects (per-project jobs, briefs, documents, notes, GitHub items, benchmarks, resources, reviews, and tutorials), live jobs, global instructions, learnings (approve, archive, reject, select and merge overlapping candidate or active learnings with local AI preview, and assign project or programming languages), and curated reading resources |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 
@@ -144,7 +144,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `krakozhia learnings <list\|save\|approve\|reject\|project\|languages\|hook\|delete> [options]` | List, save, approve, reject, assign project or languages, inject SessionStart/PreInvocation learnings and curated reading resources, or delete collaboration learnings |
 | `krakozhia resources <list\|get\|save\|delete> [options]` | List, show, save, or delete curated reading resources scoped by project, languages, and topics |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
-| `krakozhia review <push\|list\|watch\|delete> [options]` | Push pre-push code snapshots, list reviews, wait for live SSE review events, or delete a review |
+| `krakozhia review <push\|list\|watch\|audit\|worker\|delete> [options]` | Push pre-push code snapshots, list reviews, wait for live SSE events, trigger AI audits, run the local Temporal reviewer worker, or delete a review |
 | `krakozhia tutorial <push\|list\|watch\|delete\|worker> [options]` | Push commit tutorials, list or delete tutorials, wait for live tutorial comment events, or run the local tutorial worker |
 | `krakozhia project <merge\|aliases\|alias\|unalias> [args]` | Merge duplicate projects and manage canonical project aliases |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
@@ -174,6 +174,10 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `KRAKOZHIA_GITHUB_TOKENS` | empty | Per-owner `owner=token` overrides |
 | `KRAKOZHIA_GITHUB_SYNC_INTERVAL` | `2h` | GitHub polling interval |
 | `KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS` | `90` | Days of recently closed issues and PRs to ingest |
+| `KRAKOZHIA_TEMPORAL_ADDRESS` | empty | Optional Temporal frontend `host:port` for durable multi-agent code review workflows |
+| `KRAKOZHIA_TEMPORAL_NAMESPACE` | `default` | Temporal namespace for review audit workflows |
+| `KRAKOZHIA_TEMPORAL_TASK_QUEUE` | `krakozhia-review-workflow` | Temporal workflow task queue name |
+| `KRAKOZHIA_TEMPORAL_UI_URL` | empty | Optional Temporal Web UI base URL for deep links from the review UI |
 
 </details>
 

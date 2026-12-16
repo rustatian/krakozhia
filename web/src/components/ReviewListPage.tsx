@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArchiveRestore, GitPullRequest, GraduationCap } from "lucide-react";
+import { Archive, ArchiveRestore, Bot, GitPullRequest, GraduationCap } from "lucide-react";
 import { listReviews, updateReviewStatus } from "../api";
 import type { UITheme } from "../lib/highlight";
 import { applyReviewListStatusUpdate } from "../lib/reviewUtils";
 import { isReviewTutorialEligible } from "../lib/tutorialUtils";
-import type { ReviewSummaryResponse } from "../types";
+import type { ReviewAuditSummary, ReviewSummaryResponse } from "../types";
 import { AppShell } from "./AppShell";
 import { LearnPRModal } from "./LearnPRModal";
 
@@ -39,6 +39,35 @@ function formatDate(raw: string): string {
     return "-";
   }
   return d.toISOString().slice(0, 16).replace("T", " ");
+}
+
+function formatAuditSummaryPill(audit?: ReviewAuditSummary): { label: string; tone: string } | null {
+  if (!audit) {
+    return null;
+  }
+  switch (audit.status) {
+    case "queued":
+    case "reviewing":
+    case "rebuttal_running":
+      return { label: "Reviewing", tone: "running" };
+    case "awaiting_triage":
+      return { label: `Triage (${audit.total_findings})`, tone: "triage" };
+    case "awaiting_human":
+      return { label: `Confirm (${audit.confirmed_count})`, tone: "action" };
+    case "fixes_approved":
+      return { label: `Fixing (${audit.approved_fix_count})`, tone: "fixing" };
+    case "completed":
+      return {
+        label: audit.fixed_count > 0 ? `${audit.fixed_count} fixed` : "Clean",
+        tone: "done",
+      };
+    case "failed":
+      return { label: "Failed", tone: "failed" };
+    case "cancelled":
+      return { label: "Cancelled", tone: "idle" };
+    default:
+      return null;
+  }
 }
 
 export function ReviewListPage({
@@ -154,7 +183,7 @@ export function ReviewListPage({
           <div>
             <h1 className="list-h1">Code reviews</h1>
             <p className="list-subtitle">
-              Inspect pre-push changes with Monaco Editor, structured Change + WHY walkthroughs, and live agent Q&amp;A.
+              Inspect pre-push GitHub-style diffs with inline questions and durable multi-agent reviews.
             </p>
           </div>
 
@@ -213,6 +242,7 @@ export function ReviewListPage({
                   <th>Project</th>
                   <th>Branch</th>
                   <th>Status</th>
+                  <th>AI Audit</th>
                   <th className="col-num">Rev</th>
                   <th className="col-num">Changes</th>
                   <th className="col-num">Open</th>
@@ -270,6 +300,20 @@ export function ReviewListPage({
                         <span className={`status-pill status-pill--${r.status}`}>
                           {STATUS_DISPLAY[r.status] ?? r.status}
                         </span>
+                      </td>
+                      <td>
+                        {(() => {
+                          const pill = formatAuditSummaryPill(r.audit_summary);
+                          if (!pill) {
+                            return <span className="muted-cell">-</span>;
+                          }
+                          return (
+                            <span className={`audit-list-pill audit-list-pill--${pill.tone}`}>
+                              <Bot size={11} />
+                              <span>{pill.label}</span>
+                            </span>
+                          );
+                        })()}
                       </td>
                       <td className="col-num">v{r.current_revision}</td>
                       <td className="col-num">

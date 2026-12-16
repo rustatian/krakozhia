@@ -1,32 +1,36 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
-  Check,
+  Bot,
   CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
-  Eye,
-  EyeOff,
   FileText,
   Folder,
   GraduationCap,
-  Map as MapIcon,
+  Loader2,
   MessageSquarePlus,
-  PanelRightClose,
-  PanelRightOpen,
   RefreshCw,
   X,
 } from "lucide-react";
 import {
   ApiError,
+  askReviewFinding,
+  cancelReviewAudit,
   createComment,
   getReview,
+  retryReviewAuditRun,
   setFileViewed,
+  startReviewAudit,
+  submitReviewFixPlan,
   syncReviewBranch,
   updateCommentStatus,
   updateReviewStatus,
 } from "../api";
+import {
+  groupFindingsByDuplicate,
+  type DiffLayoutMode,
+  type GroupedFinding,
+} from "../lib/diffViewUtils";
 import type { UITheme } from "../lib/highlight";
 import {
   buildCrossFileSymbolIndex,
@@ -42,34 +46,30 @@ import {
   shouldFoldCommentSectionByDefault,
 } from "../lib/reviewUtils";
 import { isReviewTutorialEligible } from "../lib/tutorialUtils";
-import { useWalkthroughRailLayout } from "../lib/useWalkthroughRailLayout";
-import {
-  buildWalkthroughModel,
-  computeOrthogonalConnector,
-  groupFilesByFolder,
-  resolveEffectiveCodeMode,
-  type CodeCanvasMode,
-  type OrthogonalConnector,
-} from "../lib/walkthroughUtils";
+import { groupFilesByFolder } from "../lib/walkthroughUtils";
 import type {
   AgentPresenceStatus,
-  FileChangeType,
   Review,
+  ReviewAuditDetail,
+  ReviewAuditMode,
   ReviewCommentThread,
   ReviewDetailResponse,
-  ReviewFile,
+  ReviewFinding,
   ReviewStreamEvent,
-  ReviewWhyNote,
 } from "../types";
 import { AppShell } from "./AppShell";
 import { CommentComposer } from "./CommentComposer";
 import { CommentSection } from "./CommentSection";
 import { CommentThreadCard } from "./CommentThreadCard";
+import {
+  GitHubDiffView,
+  type DiffFileItem,
+  type DiffFocusTarget,
+} from "./GitHubDiffView";
 import { LearnPRModal } from "./LearnPRModal";
 import { MarkdownText } from "./MarkdownText";
-import { MonacoCodeStage, type EditorAnchorMetrics } from "./MonacoCodeStage";
+import { ReviewAuditDrawer } from "./ReviewAuditDrawer";
 import { ReviewDiagram } from "./ReviewDiagram";
-import { WalkthroughRail, type DraftSelection } from "./WalkthroughRail";
 
 interface ReviewWorkspaceProps {
   reviewID: string;
@@ -79,18 +79,18 @@ interface ReviewWorkspaceProps {
   onOpenTutorial: (id: string) => void;
 }
 
-const CODE_MODE_STORAGE_KEY = "krakozhia.review.codeMode";
+const DIFF_LAYOUT_STORAGE_KEY = "krakozhia.review.diffLayout";
 
-function readInitialCodeMode(): CodeCanvasMode {
+function readInitialDiffLayout(): DiffLayoutMode {
   try {
-    const saved = localStorage.getItem(CODE_MODE_STORAGE_KEY);
-    if (saved === "original" || saved === "final" || saved === "diff") {
+    const saved = localStorage.getItem(DIFF_LAYOUT_STORAGE_KEY);
+    if (saved === "unified" || saved === "split") {
       return saved;
     }
   } catch {
     // Ignore storage errors.
   }
-  return "original";
+  return "unified";
 }
 
 const STATUS_LABEL: Record<Review["status"], string> = {
@@ -109,18 +109,22 @@ const CHANGE_LETTER: Record<string, string> = {
   context: "C",
 };
 
-interface ActiveFileDescriptor {
-  path: string;
-  oldPath?: string;
-  changeType: FileChangeType;
-  language?: string;
-  addedLines: number;
-  deletedLines: number;
-  beforeContent: string;
-  afterContent: string;
-  omittedReason?: string;
-  fileRecord: ReviewFile | null;
-  isUnchangedInCompare: boolean;
+function defaultSelectedFixIDs(auditDetail: ReviewAuditDetail | null): Set<number> {
+  const next = new Set<number>();
+  if (!auditDetail) {
+    return next;
+  }
+  const grouped = groupFindingsByDuplicate(auditDetail.findings);
+  for (const g of grouped) {
+    const f = g.primary;
+    if (
+      f.human_decision === "approved" ||
+      (f.human_decision === "pending" && f.triage_status === "confirmed")
+    ) {
+      next.add(f.id);
+    }
+  }
+  return next;
 }
 
 export function ReviewWorkspace({
@@ -138,21 +142,21 @@ export function ReviewWorkspace({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const [preferredCodeMode, setPreferredCodeMode] = useState<CodeCanvasMode>(() =>
-    readInitialCodeMode(),
+  const [diffLayout, setDiffLayout] = useState<DiffLayoutMode>(() =>
+    readInitialDiffLayout(),
   );
-  const [diffSplit, setDiffSplit] = useState(true);
   const [diffShowFull, setDiffShowFull] = useState(false);
-  const [showMinimap, setShowMinimap] = useState(false);
-  const [showWhy, setShowWhy] = useState(true);
   const [overviewOpen, setOverviewOpen] = useState(false);
+  const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
+  const [auditBusyAction, setAuditBusyAction] = useState<string | null>(null);
+  const [auditError, setAuditError] = useState<string | null>(null);
+  const [selectedFixIDs, setSelectedFixIDs] = useState<Set<number>>(() => new Set());
+  const [focusedFindingID, setFocusedFindingID] = useState<number | null>(null);
+
   const [fileQuery, setFileQuery] = useState("");
   const [activeFilePath, setActiveFilePath] = useState<string>("");
-  const [activeItemId, setActiveItemId] = useState<string | null>(null);
-  const [activeItemScrollSeq, setActiveItemScrollSeq] = useState(0);
-  const [peekActiveDiff, setPeekActiveDiff] = useState(false);
+  const [focusedTarget, setFocusedTarget] = useState<DiffFocusTarget | null>(null);
 
-  const [activeDraft, setActiveDraft] = useState<DraftSelection | null>(null);
   const [generalComposerOpen, setGeneralComposerOpen] = useState(false);
   const [submittingComment, setSubmittingComment] = useState(false);
   const [commentError, setCommentError] = useState<string | null>(null);
@@ -169,46 +173,33 @@ export function ReviewWorkspace({
   const [pendingNewRevision, setPendingNewRevision] = useState<number | null>(null);
   const [generalCommentsFolded, setGeneralCommentsFolded] = useState<boolean | null>(null);
 
-  const [anchorMetrics, setAnchorMetrics] = useState<EditorAnchorMetrics | null>(null);
-  const [connector, setConnector] = useState<OrthogonalConnector | null>(null);
-
   const fileSearchRef = useRef<HTMLInputElement>(null);
-  const stageRef = useRef<HTMLDivElement>(null);
-  const editorPaneRef = useRef<HTMLDivElement>(null);
-  const railScrollRef = useRef<HTMLDivElement>(null);
-  const activeCardElRef = useRef<HTMLElement | null>(null);
   const detailReqSeqRef = useRef(0);
   const syncSeqRef = useRef(0);
   const syncingRef = useRef(false);
+  const focusSeqRef = useRef(0);
+  const lastSeededAuditKeyRef = useRef("");
   const detailRef = useRef<ReviewDetailResponse | null>(null);
   detailRef.current = detail;
 
-  const {
-    railWidth,
-    railCollapsed,
-    resizingRail,
-    setRailCollapsed,
-    toggleRailCollapsed,
-    resizerProps,
-    scrollCardIntoView,
-  } = useWalkthroughRailLayout({
-    stageRef,
-    railRef: railScrollRef,
-    persistCollapsed: true,
-  });
-
-  const selectWalkthroughItem = useCallback((id: string) => {
-    setActiveItemId(id);
-    setActiveItemScrollSeq((n) => n + 1);
-  }, []);
-
-  const setCodeMode = useCallback((mode: CodeCanvasMode) => {
-    setPreferredCodeMode(mode);
+  const updateDiffLayout = useCallback((mode: DiffLayoutMode) => {
+    setDiffLayout(mode);
     try {
-      localStorage.setItem(CODE_MODE_STORAGE_KEY, mode);
+      localStorage.setItem(DIFF_LAYOUT_STORAGE_KEY, mode);
     } catch {
       // Ignore storage errors.
     }
+  }, []);
+
+  const syncAuditSelection = useCallback((nextAudit: ReviewAuditDetail | null | undefined) => {
+    const key = nextAudit
+      ? `${nextAudit.audit.id}:${nextAudit.audit.status}:${nextAudit.findings.map((f) => `${f.id}:${f.triage_status}:${f.human_decision}`).join(",")}`
+      : "";
+    if (key === lastSeededAuditKeyRef.current) {
+      return;
+    }
+    lastSeededAuditKeyRef.current = key;
+    setSelectedFixIDs(defaultSelectedFixIDs(nextAudit ?? null));
   }, []);
 
   const loadDetail = useCallback(
@@ -223,6 +214,7 @@ export function ReviewWorkspace({
         detailRef.current = next;
         setDetail(next);
         setSelectedRevision(next.revision.revision);
+        syncAuditSelection(next.latest_audit);
         setPendingNewRevision((prev) =>
           prev !== null && next.revision.revision >= prev ? null : prev,
         );
@@ -238,7 +230,7 @@ export function ReviewWorkspace({
         }
       }
     },
-    [reviewID],
+    [reviewID, syncAuditSelection],
   );
 
   const silentRefresh = useCallback(async (): Promise<ReviewDetailResponse | null> => {
@@ -255,6 +247,7 @@ export function ReviewWorkspace({
       detailRef.current = next;
       setDetail(next);
       setSelectedRevision(next.revision.revision);
+      syncAuditSelection(next.latest_audit);
       const newerReady = findNewerReadyRevision(next.revisions, current.revision.revision);
       if (newerReady !== null) {
         setPendingNewRevision(newerReady);
@@ -263,26 +256,27 @@ export function ReviewWorkspace({
     } catch {
       return null;
     }
-  }, [reviewID]);
+  }, [reviewID, syncAuditSelection]);
 
   useEffect(() => {
     setSelectedRevision(0);
     setCompareRevision(0);
     setCompareDetail(null);
-    setActiveDraft(null);
     setGeneralComposerOpen(false);
     setGeneralCommentsFolded(null);
     setAgentStatus("offline");
     setReplyingCommentID(0);
     setPendingNewRevision(null);
+    setAuditDrawerOpen(false);
+    setAuditError(null);
+    setFocusedFindingID(null);
+    setFocusedTarget(null);
+    lastSeededAuditKeyRef.current = "";
     syncSeqRef.current += 1;
     syncingRef.current = false;
     setSyncing(false);
     setSyncNotice(null);
     setActiveFilePath("");
-    setActiveItemId(null);
-    setActiveItemScrollSeq(0);
-    setPeekActiveDiff(false);
     void loadDetail(0);
   }, [reviewID, loadDetail]);
 
@@ -344,6 +338,9 @@ export function ReviewWorkspace({
     source.addEventListener("review.status", handleRefresh);
     source.addEventListener("revision.created", handleRefresh);
     source.addEventListener("revision.ready", handleRevisionReady);
+    source.addEventListener("audit.updated", handleRefresh);
+    source.addEventListener("agent_review.ready_for_triage", handleRefresh);
+    source.addEventListener("findings.fix_approved", handleRefresh);
     source.addEventListener("review.deleted", handleDeleted);
     source.onopen = () => {
       if (!reconnect.onOpen() || syncingRef.current) {
@@ -394,6 +391,33 @@ export function ReviewWorkspace({
     };
   }, [compareRevision, headRevisionNumber, reviewID]);
 
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target?.isContentEditable
+      ) {
+        if (e.key === "Escape") {
+          setGeneralComposerOpen(false);
+        }
+        return;
+      }
+      if (e.key === "/") {
+        e.preventDefault();
+        fileSearchRef.current?.focus();
+      } else if (e.key === "Escape") {
+        setGeneralComposerOpen(false);
+        setAuditDrawerOpen(false);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const ordered = useMemo(
     () =>
       detail
@@ -424,7 +448,7 @@ export function ReviewWorkspace({
 
   const compareMode = overviewMode?.kind === "compare";
 
-  const availableFiles = useMemo<ActiveFileDescriptor[]>(() => {
+  const availableFiles = useMemo<DiffFileItem[]>(() => {
     if (compareMode) {
       return (comparePairs ?? []).map((p) => ({
         path: p.path,
@@ -455,21 +479,13 @@ export function ReviewWorkspace({
     }));
   }, [compareMode, comparePairs, ordered.changedFiles, ordered.contextFiles]);
 
-  // Select first file automatically when detail loads or file set changes.
-  useEffect(() => {
-    if (availableFiles.length === 0) {
-      setActiveFilePath("");
-      return;
+  const filteredDiffFiles = useMemo(() => {
+    const q = fileQuery.trim().toLowerCase();
+    if (!q) {
+      return availableFiles;
     }
-    if (!availableFiles.some((f) => f.path === activeFilePath)) {
-      setActiveFilePath(availableFiles[0].path);
-    }
-  }, [availableFiles, activeFilePath]);
-
-  const activeFile = useMemo(
-    () => availableFiles.find((f) => f.path === activeFilePath) ?? availableFiles[0] ?? null,
-    [availableFiles, activeFilePath],
-  );
+    return availableFiles.filter((f) => f.path.toLowerCase().includes(q));
+  }, [availableFiles, fileQuery]);
 
   const commentCounts = useMemo(
     () => (detail ? countCommentsByFile(detail.comments) : {}),
@@ -480,19 +496,6 @@ export function ReviewWorkspace({
     () => (detail ? detail.comments.filter((t) => t.root.side === "general") : []),
     [detail],
   );
-
-  const whyByFile = useMemo(() => {
-    const map = new Map<string, ReviewWhyNote[]>();
-    if (!detail) {
-      return map;
-    }
-    for (const note of detail.why_notes) {
-      const list = map.get(note.file_path) ?? [];
-      list.push(note);
-      map.set(note.file_path, list);
-    }
-    return map;
-  }, [detail]);
 
   const threadsByFile = useMemo(() => {
     const map = new Map<string, ReviewCommentThread[]>();
@@ -510,183 +513,45 @@ export function ReviewWorkspace({
     return map;
   }, [detail]);
 
+  const latestAudit = detail?.latest_audit ?? null;
+
+  const groupedAuditFindings = useMemo(
+    () => (latestAudit ? groupFindingsByDuplicate(latestAudit.findings) : []),
+    [latestAudit],
+  );
+
+  const findingsByFile = useMemo(() => {
+    const map = new Map<string, GroupedFinding[]>();
+    for (const g of groupedAuditFindings) {
+      if (!g.primary.file_path) {
+        continue;
+      }
+      const list = map.get(g.primary.file_path) ?? [];
+      list.push(g);
+      map.set(g.primary.file_path, list);
+    }
+    return map;
+  }, [groupedAuditFindings]);
+
+  const activeFindingCountByFile = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const [path, list] of findingsByFile.entries()) {
+      const count = list.filter(
+        (g) =>
+          g.primary.triage_status !== "dismissed" ||
+          g.primary.human_decision === "approved",
+      ).length;
+      if (count > 0) {
+        map.set(path, count);
+      }
+    }
+    return map;
+  }, [findingsByFile]);
+
   const symbolIndex = useMemo(
     () => buildCrossFileSymbolIndex(detail?.files ?? []),
     [detail?.files],
   );
-
-  const activeWalkthrough = useMemo(() => {
-    if (!activeFile || !detail) {
-      return { items: [], fileWhyNotes: [], topThreads: [] };
-    }
-    return buildWalkthroughModel({
-      beforeContent: activeFile.beforeContent,
-      afterContent: activeFile.afterContent,
-      changeType: activeFile.changeType,
-      revision: detail.revision.revision,
-      whyNotes: !compareMode && showWhy ? (whyByFile.get(activeFile.path) ?? []) : [],
-      threads: compareMode ? [] : (threadsByFile.get(activeFile.path) ?? []),
-    });
-  }, [activeFile, detail, compareMode, showWhy, whyByFile, threadsByFile]);
-
-  useEffect(() => {
-    if (!activeWalkthrough.items.some((it) => it.id === activeItemId)) {
-      setActiveItemId(activeWalkthrough.items[0]?.id ?? null);
-      setPeekActiveDiff(false);
-    }
-  }, [activeWalkthrough.items, activeItemId]);
-
-  const effectiveCodeMode: CodeCanvasMode = activeFile
-    ? resolveEffectiveCodeMode(
-        preferredCodeMode,
-        activeFile.changeType,
-        activeFile.beforeContent,
-        activeFile.afterContent,
-      )
-    : preferredCodeMode;
-
-  const recomputeConnector = useCallback(() => {
-    const stageEl = stageRef.current;
-    const editorEl = editorPaneRef.current;
-    const cardEl = activeCardElRef.current;
-    if (
-      railCollapsed ||
-      !stageEl ||
-      !editorEl ||
-      !cardEl ||
-      !anchorMetrics ||
-      !anchorMetrics.visible ||
-      effectiveCodeMode === "diff"
-    ) {
-      setConnector(null);
-      return;
-    }
-    const stageRect = stageEl.getBoundingClientRect();
-    const editorRect = editorEl.getBoundingClientRect();
-    const cardRect = cardEl.getBoundingClientRect();
-    if (cardRect.bottom < stageRect.top + 8 || cardRect.top > stageRect.bottom - 8) {
-      setConnector(null);
-      return;
-    }
-    const next = computeOrthogonalConnector(
-      {
-        right: editorRect.right - stageRect.left - 10,
-        midY: editorRect.top - stageRect.top + anchorMetrics.midY,
-      },
-      {
-        left: cardRect.left - stageRect.left,
-        anchorY: cardRect.top - stageRect.top + Math.min(24, cardRect.height / 2),
-      },
-    );
-    setConnector(next);
-  }, [anchorMetrics, effectiveCodeMode, railCollapsed]);
-
-  useLayoutEffect(() => {
-    if (railCollapsed) {
-      return;
-    }
-    if (railScrollRef.current) {
-      railScrollRef.current.scrollTop = 0;
-    }
-    if (activeCardElRef.current) {
-      scrollCardIntoView(activeCardElRef.current, true);
-    }
-  }, [activeFilePath, railCollapsed, scrollCardIntoView]);
-
-  useLayoutEffect(() => {
-    if (railCollapsed || !activeItemId || activeItemScrollSeq === 0) {
-      return;
-    }
-    scrollCardIntoView(activeCardElRef.current);
-  }, [activeItemId, activeItemScrollSeq, railCollapsed, scrollCardIntoView]);
-
-  useLayoutEffect(() => {
-    recomputeConnector();
-  }, [
-    recomputeConnector,
-    activeItemId,
-    peekActiveDiff,
-    activeFilePath,
-    overviewOpen,
-    railWidth,
-    railCollapsed,
-  ]);
-
-  useEffect(() => {
-    const rail = railScrollRef.current;
-    const onUpdate = () => recomputeConnector();
-    rail?.addEventListener("scroll", onUpdate, { passive: true });
-    window.addEventListener("resize", onUpdate);
-    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onUpdate) : null;
-    if (ro) {
-      if (stageRef.current) {
-        ro.observe(stageRef.current);
-      }
-      if (editorPaneRef.current) {
-        ro.observe(editorPaneRef.current);
-      }
-      if (rail) {
-        ro.observe(rail);
-      }
-    }
-    return () => {
-      rail?.removeEventListener("scroll", onUpdate);
-      window.removeEventListener("resize", onUpdate);
-      ro?.disconnect();
-    };
-  }, [recomputeConnector, activeFilePath, railCollapsed]);
-
-  const stepActiveItem = useCallback(
-    (delta: number) => {
-      const list = activeWalkthrough.items;
-      if (list.length === 0) {
-        return;
-      }
-      const curIdx = list.findIndex((it) => it.id === activeItemId);
-      const nextIdx =
-        curIdx < 0 ? 0 : (curIdx + delta + list.length) % list.length;
-      selectWalkthroughItem(list[nextIdx].id);
-    },
-    [activeWalkthrough.items, activeItemId, selectWalkthroughItem],
-  );
-
-  useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
-      if (
-        tag === "INPUT" ||
-        tag === "TEXTAREA" ||
-        tag === "SELECT" ||
-        target?.isContentEditable
-      ) {
-        if (e.key === "Escape") {
-          setActiveDraft(null);
-          setGeneralComposerOpen(false);
-        }
-        return;
-      }
-      if (e.key === "/") {
-        e.preventDefault();
-        fileSearchRef.current?.focus();
-      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key === "]") {
-        e.preventDefault();
-        toggleRailCollapsed();
-      } else if (e.key === "n") {
-        e.preventDefault();
-        stepActiveItem(1);
-      } else if (e.key === "p") {
-        e.preventDefault();
-        stepActiveItem(-1);
-      } else if (e.key === "Escape") {
-        setActiveDraft(null);
-        setGeneralComposerOpen(false);
-        setPeekActiveDiff(false);
-      }
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [stepActiveItem, toggleRailCollapsed]);
 
   const filteredChanged = useMemo(() => {
     const q = fileQuery.trim().toLowerCase();
@@ -732,54 +597,36 @@ export function ReviewWorkspace({
     const reqSeq = ++detailReqSeqRef.current;
     const next = await getReview(reviewID, detail.revision.revision);
     if (reqSeq === detailReqSeqRef.current) {
+      detailRef.current = next;
       setDetail(next);
+      syncAuditSelection(next.latest_audit);
     }
   }
 
-  async function handleSubmitAnchoredQuestion(
-    side: "after" | "before",
-    startLine: number,
-    endLine: number,
-    body: string,
-  ) {
-    if (!detail || !activeFile) {
-      return;
-    }
-    await createComment(reviewID, {
-      revision: detail.revision.revision,
-      file_path: activeFile.path,
-      side,
-      start_line: startLine,
-      end_line: endLine,
-      body,
-    });
-    await refreshCurrent();
-  }
-
-  async function handleSubmitDraftComment(body: string) {
-    if (!detail || !activeDraft) {
-      return;
-    }
-    setSubmittingComment(true);
-    setCommentError(null);
-    try {
+  const handleSubmitLineComment = useCallback(
+    async (
+      filePath: string,
+      side: "before" | "after",
+      startLine: number,
+      endLine: number,
+      body: string,
+    ) => {
+      const current = detailRef.current;
+      if (!current) {
+        return;
+      }
       await createComment(reviewID, {
-        revision: detail.revision.revision,
-        file_path: activeDraft.filePath,
-        side: activeDraft.side,
-        start_line: activeDraft.startLine,
-        end_line: activeDraft.endLine,
+        revision: current.revision.revision,
+        file_path: filePath,
+        side,
+        start_line: startLine,
+        end_line: endLine,
         body,
       });
-      setActiveDraft(null);
-      await refreshCurrent();
-    } catch (err) {
-      setCommentError(err instanceof Error ? err.message : "Failed to save comment");
-      throw err;
-    } finally {
-      setSubmittingComment(false);
-    }
-  }
+      await silentRefresh();
+    },
+    [reviewID, silentRefresh],
+  );
 
   async function handleSubmitGeneralComment(body: string) {
     if (!detail) {
@@ -804,65 +651,228 @@ export function ReviewWorkspace({
     }
   }
 
-  async function handleReply(parentID: number, body: string) {
-    await createComment(reviewID, { parent_id: parentID, body });
-    await refreshCurrent();
-  }
+  const handleReply = useCallback(
+    async (parentID: number, body: string) => {
+      await createComment(reviewID, { parent_id: parentID, body });
+      await silentRefresh();
+    },
+    [reviewID, silentRefresh],
+  );
 
-  async function handleToggleCommentsStatus(
-    commentIDs: number[],
-    nextStatus: "resolved" | "open",
-  ) {
-    if (commentIDs.length === 0) {
+  const handleToggleCommentStatus = useCallback(
+    async (commentID: number, nextStatus: "resolved" | "open") => {
+      await updateCommentStatus(reviewID, commentID, nextStatus);
+      await silentRefresh();
+    },
+    [reviewID, silentRefresh],
+  );
+
+  const handleToggleViewed = useCallback(
+    async (fileID: number, viewed: boolean) => {
+      setViewedBusy(true);
+      try {
+        await setFileViewed(reviewID, fileID, viewed);
+        detailReqSeqRef.current += 1;
+        setError(null);
+        setDetail((prev) => {
+          if (!prev) {
+            return prev;
+          }
+          return {
+            ...prev,
+            files: prev.files.map((f) => (f.id === fileID ? { ...f, viewed } : f)),
+          };
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "Failed to update viewed state");
+      } finally {
+        setViewedBusy(false);
+      }
+    },
+    [reviewID],
+  );
+
+  const handleToggleFixID = useCallback((findingID: number) => {
+    setSelectedFixIDs((prev) => {
+      const next = new Set(prev);
+      if (next.has(findingID)) {
+        next.delete(findingID);
+      } else {
+        next.add(findingID);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleInspectFinding = useCallback((findingID: number) => {
+    setFocusedFindingID(findingID);
+    setAuditDrawerOpen(true);
+  }, []);
+
+  const jumpToFile = useCallback((filePath: string) => {
+    setActiveFilePath(filePath);
+    setOverviewOpen(false);
+    setFileQuery("");
+    focusSeqRef.current += 1;
+    setFocusedTarget({ filePath, seq: focusSeqRef.current });
+  }, []);
+
+  const jumpToFinding = useCallback((finding: ReviewFinding) => {
+    if (!finding.file_path) {
       return;
     }
-    const results = await Promise.allSettled(
-      commentIDs.map((id) => updateCommentStatus(reviewID, id, nextStatus)),
-    );
-    const firstRejected = results.find(
-      (r): r is PromiseRejectedResult => r.status === "rejected",
-    );
-    const anySucceeded = results.some((r) => r.status === "fulfilled");
-    if (anySucceeded) {
-      try {
-        await refreshCurrent();
-      } catch (refreshErr) {
-        if (!firstRejected) {
-          throw refreshErr;
-        }
-      }
-    }
-    if (firstRejected) {
-      throw firstRejected.reason;
-    }
-  }
+    setActiveFilePath(finding.file_path);
+    setOverviewOpen(false);
+    setAuditDrawerOpen(false);
+    setFileQuery("");
+    focusSeqRef.current += 1;
+    setFocusedTarget({
+      filePath: finding.file_path,
+      side: finding.side,
+      line: finding.end_line || finding.start_line || undefined,
+      seq: focusSeqRef.current,
+    });
+  }, []);
 
-  async function handleToggleCommentStatus(
-    commentID: number,
-    nextStatus: "resolved" | "open",
-  ) {
-    await handleToggleCommentsStatus([commentID], nextStatus);
-  }
-
-  async function handleToggleViewed(fileID: number, viewed: boolean) {
-    setViewedBusy(true);
+  async function handleStartAudit(mode: ReviewAuditMode) {
+    if (!detail) {
+      return;
+    }
+    setAuditBusyAction(`start-${mode}`);
+    setAuditError(null);
     try {
-      await setFileViewed(reviewID, fileID, viewed);
-      detailReqSeqRef.current += 1;
-      setError(null);
-      setDetail((prev) => {
-        if (!prev) {
-          return prev;
-        }
-        return {
-          ...prev,
-          files: prev.files.map((f) => (f.id === fileID ? { ...f, viewed } : f)),
-        };
+      const res = await startReviewAudit(reviewID, {
+        revision: detail.revision.revision,
+        mode,
+      });
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              latest_audit: {
+                audit: res.audit,
+                runs: res.runs,
+                findings: res.findings,
+              },
+              audit_workflow_url: res.workflow_url || prev.audit_workflow_url,
+            }
+          : prev,
+      );
+      syncAuditSelection({
+        audit: res.audit,
+        runs: res.runs,
+        findings: res.findings,
+      });
+      setAuditDrawerOpen(true);
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : "Failed to start AI review");
+    } finally {
+      setAuditBusyAction(null);
+    }
+  }
+
+  async function handleCancelAudit() {
+    if (!latestAudit) {
+      return;
+    }
+    setAuditBusyAction("cancel");
+    setAuditError(null);
+    try {
+      const res = await cancelReviewAudit(reviewID, latestAudit.audit.id);
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              latest_audit: {
+                audit: res.audit,
+                runs: res.runs,
+                findings: res.findings,
+              },
+            }
+          : prev,
+      );
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : "Failed to cancel AI review");
+    } finally {
+      setAuditBusyAction(null);
+    }
+  }
+
+  async function handleRetryReviewer(reviewer: string) {
+    if (!latestAudit) {
+      return;
+    }
+    setAuditBusyAction(`retry-${reviewer}`);
+    setAuditError(null);
+    try {
+      const res = await retryReviewAuditRun(reviewID, latestAudit.audit.id, reviewer);
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              latest_audit: {
+                audit: res.audit,
+                runs: res.runs,
+                findings: res.findings,
+              },
+            }
+          : prev,
+      );
+    } catch (err) {
+      setAuditError(err instanceof Error ? err.message : `Failed to retry ${reviewer}`);
+    } finally {
+      setAuditBusyAction(null);
+    }
+  }
+
+  async function handleAskFinding(findingID: number, bodyMD: string) {
+    if (!latestAudit) {
+      return;
+    }
+    const res = await askReviewFinding(reviewID, latestAudit.audit.id, findingID, bodyMD);
+    setDetail((prev) =>
+      prev
+        ? {
+            ...prev,
+            latest_audit: {
+              audit: res.audit,
+              runs: res.runs,
+              findings: res.findings,
+            },
+          }
+        : prev,
+    );
+  }
+
+  async function handleSubmitFixPlan(approvedIDs: number[]) {
+    if (!latestAudit) {
+      return;
+    }
+    setAuditBusyAction("fix-plan");
+    setAuditError(null);
+    try {
+      const res = await submitReviewFixPlan(reviewID, latestAudit.audit.id, approvedIDs);
+      setDetail((prev) =>
+        prev
+          ? {
+              ...prev,
+              latest_audit: {
+                audit: res.audit,
+                runs: res.runs,
+                findings: res.findings,
+              },
+            }
+          : prev,
+      );
+      syncAuditSelection({
+        audit: res.audit,
+        runs: res.runs,
+        findings: res.findings,
       });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update viewed state");
+      setAuditError(err instanceof Error ? err.message : "Failed to submit fix plan");
     } finally {
-      setViewedBusy(false);
+      setAuditBusyAction(null);
     }
   }
 
@@ -902,7 +912,7 @@ export function ReviewWorkspace({
             );
             if (latestRev?.status === "draft") {
               setError(
-                `Revision ${latestRev.revision} is still a draft waiting for agent WHY annotations.`,
+                `Revision ${latestRev.revision} is still a draft waiting for review summary and notes.`,
               );
             } else {
               setError(
@@ -969,11 +979,6 @@ export function ReviewWorkspace({
     }
   }
 
-  function jumpToFile(filePath: string) {
-    setActiveFilePath(filePath);
-    setOverviewOpen(false);
-  }
-
   if (loading && !detail) {
     return (
       <AppShell
@@ -1038,13 +1043,50 @@ export function ReviewWorkspace({
   } else if (rev.revision !== review.current_revision) {
     approveTitle =
       latestRevInfo?.status === "draft"
-        ? `Revision ${review.current_revision} is still a draft waiting for agent WHY annotations`
+        ? `Revision ${review.current_revision} is still a draft waiting for review notes`
         : `Switch to revision ${review.current_revision} before approving`;
   }
 
-  const activeItemIndex = activeWalkthrough.items.findIndex(
-    (it) => it.id === activeItemId,
+  const auditStatus = latestAudit?.audit.status;
+  const auditRunning =
+    auditStatus === "queued" ||
+    auditStatus === "reviewing" ||
+    auditStatus === "rebuttal_running";
+  const confirmedCount = groupedAuditFindings.filter(
+    (g) => g.primary.triage_status === "confirmed",
+  ).length;
+  const approvedFixCount = groupedAuditFindings.filter(
+    (g) => g.primary.human_decision === "approved" && !g.primary.fixed_in_revision,
+  ).length;
+  const canToggleFixes = Boolean(
+    latestAudit &&
+      groupedAuditFindings.length > 0 &&
+      (auditStatus === "awaiting_human" ||
+        (auditStatus === "awaiting_triage" && agentStatus === "offline")),
   );
+
+  let auditPillLabel = "AI Review";
+  let auditPillTone = "idle";
+  if (auditRunning) {
+    auditPillLabel = "AI Reviewing";
+    auditPillTone = "running";
+  } else if (auditStatus === "awaiting_triage") {
+    auditPillLabel = `AI Triage (${groupedAuditFindings.length})`;
+    auditPillTone = "triage";
+  } else if (auditStatus === "awaiting_human") {
+    auditPillLabel =
+      confirmedCount > 0 ? `AI Review (${confirmedCount})` : "AI Review";
+    auditPillTone = "action";
+  } else if (auditStatus === "fixes_approved") {
+    auditPillLabel = `Fixing (${approvedFixCount})`;
+    auditPillTone = "fixing";
+  } else if (auditStatus === "completed") {
+    auditPillLabel = "AI Clean";
+    auditPillTone = "done";
+  } else if (auditStatus === "failed") {
+    auditPillLabel = "AI Failed";
+    auditPillTone = "failed";
+  }
 
   const sidebarContent = (
     <>
@@ -1093,7 +1135,7 @@ export function ReviewWorkspace({
                 <div
                   key={pair.path}
                   className={
-                    activeFile?.path === pair.path
+                    activeFilePath === pair.path
                       ? "sidebar-file-row sidebar-file-row--active"
                       : "sidebar-file-row"
                   }
@@ -1138,8 +1180,8 @@ export function ReviewWorkspace({
                 ) : null}
                 {group.entries.map(({ file: f, baseName, orderIndex }) => {
                   const counts = commentCounts[f.path];
-                  const whyCount = whyByFile.get(f.path)?.length ?? 0;
-                  const isActive = activeFile?.path === f.path;
+                  const findingCount = activeFindingCountByFile.get(f.path) ?? 0;
+                  const isActive = activeFilePath === f.path;
                   return (
                     <div
                       key={f.id}
@@ -1170,7 +1212,11 @@ export function ReviewWorkspace({
                         <span className="tree-counts">
                           <span className="tree-stat-add">+{f.added_lines}</span>
                           <span className="tree-stat-del">-{f.deleted_lines}</span>
-                          {whyCount > 0 ? <span className="tree-why">{whyCount}W</span> : null}
+                          {findingCount > 0 ? (
+                            <span className="tree-ai-count" title="AI findings">
+                              {findingCount}AI
+                            </span>
+                          ) : null}
                           {counts?.open ? <span className="tree-open">{counts.open}</span> : null}
                         </span>
                       </button>
@@ -1187,7 +1233,7 @@ export function ReviewWorkspace({
                   <div
                     key={f.id}
                     className={
-                      activeFile?.path === f.path
+                      activeFilePath === f.path
                         ? "sidebar-file-row sidebar-file-row--active"
                         : "sidebar-file-row"
                     }
@@ -1252,10 +1298,10 @@ export function ReviewWorkspace({
         className={`agent-pill agent-pill--${agentStatus}`}
         title={
           agentStatus === "listening"
-            ? "Agent watcher connected for live answers"
+            ? "Main agent watcher connected for live answers and triage"
             : agentStatus === "replying"
-              ? "Agent is actively handling this review"
-              : "No agent watcher connected"
+              ? "Main agent is actively handling this review"
+              : "No main agent watcher connected"
         }
       >
         <span className="agent-dot" aria-hidden="true" />
@@ -1281,6 +1327,9 @@ export function ReviewWorkspace({
             const nextRev = Number(e.target.value);
             setCompareRevision(0);
             setSyncNotice(null);
+            setFocusedFindingID(null);
+            setFocusedTarget(null);
+            setAuditError(null);
             void loadDetail(nextRev);
           }}
         >
@@ -1321,33 +1370,37 @@ export function ReviewWorkspace({
         </select>
       ) : null}
 
-      <div className="segmented" role="group" aria-label="Code canvas mode">
-        {(["original", "final", "diff"] as const).map((m) => (
-          <button
-            key={m}
-            type="button"
-            className={
-              effectiveCodeMode === m ? "segmented-item active" : "segmented-item"
-            }
-            onClick={() => setCodeMode(m)}
-            title={
-              m === "original"
-                ? "Clean original code with changed regions bracketed"
-                : m === "final"
-                  ? "Clean final code with changed regions bracketed"
-                  : "VS Code diff view"
-            }
-          >
-            {m === "original" ? "Original" : m === "final" ? "Final" : "Diff"}
-          </button>
-        ))}
+      <div className="segmented" role="group" aria-label="Diff layout">
+        <button
+          type="button"
+          className={diffLayout === "unified" ? "segmented-item active" : "segmented-item"}
+          onClick={() => updateDiffLayout("unified")}
+        >
+          Unified
+        </button>
+        <button
+          type="button"
+          className={diffLayout === "split" ? "segmented-item active" : "segmented-item"}
+          onClick={() => updateDiffLayout("split")}
+        >
+          Split
+        </button>
       </div>
+
+      <button
+        type="button"
+        className={diffShowFull ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
+        onClick={() => setDiffShowFull((v) => !v)}
+        title={diffShowFull ? "Collapse unchanged context lines" : "Show full files"}
+      >
+        <span>{diffShowFull ? "Full" : "Hunks"}</span>
+      </button>
 
       <button
         type="button"
         className={overviewOpen ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
         onClick={() => setOverviewOpen((v) => !v)}
-        title="Show review summary, test results, diagram, and general comments"
+        title="Show review summary, test results, diagram, and general questions"
       >
         <FileText size={13} />
         <span>Overview</span>
@@ -1355,23 +1408,26 @@ export function ReviewWorkspace({
 
       <button
         type="button"
-        className={showWhy ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
-        onClick={() => setShowWhy((v) => !v)}
-        disabled={compareMode}
-        title={compareMode ? "WHY notes are hidden in compare mode" : "Toggle WHY notes"}
+        className={`audit-trigger-pill audit-trigger-pill--${auditPillTone}`}
+        onClick={() => {
+          setFocusedFindingID(null);
+          setAuditDrawerOpen(true);
+        }}
+        title="Open multi-agent AI code review status and findings"
       >
-        {showWhy ? <Eye size={13} /> : <EyeOff size={13} />}
-        <span>WHY ({detail.why_notes.length})</span>
-      </button>
-
-      <button
-        type="button"
-        className={showMinimap ? "icon-btn active-toggle" : "icon-btn"}
-        onClick={() => setShowMinimap((v) => !v)}
-        aria-label="Toggle editor minimap"
-        title="Toggle Monaco minimap"
-      >
-        <MapIcon size={14} />
+        {auditRunning ? <Loader2 size={13} className="spin" /> : <Bot size={13} />}
+        <span>{auditPillLabel}</span>
+        {latestAudit && latestAudit.runs.length > 0 ? (
+          <span className="audit-run-dots" aria-hidden="true">
+            {latestAudit.runs.map((run) => (
+              <span
+                key={run.reviewer}
+                className={`audit-run-dot audit-run-dot--${run.status}`}
+                title={`${run.reviewer}: ${run.status}`}
+              />
+            ))}
+          </span>
+        ) : null}
       </button>
 
       <div className="action-group">
@@ -1436,14 +1492,13 @@ export function ReviewWorkspace({
       sidebarTitle="Sites & Files"
       sidebarBadge={String(ordered.changedFiles.length)}
       sidebarContent={sidebarContent}
-      fullHeight
     >
-      <div className="review-workbench">
+      <div className="gh-review-page">
         {error ? <div className="banner-error review-banner">{error}</div> : null}
 
         {rev.status === "draft" ? (
           <div className="banner-warn review-banner">
-            Revision {rev.revision} is still a draft snapshot waiting for agent WHY annotations.
+            Revision {rev.revision} is still a draft snapshot waiting for review summary and notes.
           </div>
         ) : null}
 
@@ -1497,6 +1552,51 @@ export function ReviewWorkspace({
           </div>
         ) : null}
 
+        {latestAudit && auditStatus === "awaiting_human" ? (
+          <div className="banner-info review-banner">
+            <span>
+              AI Review ready: {confirmedCount}{" "}
+              {confirmedCount === 1 ? "confirmed finding" : "confirmed findings"} awaiting
+              fix approval.
+            </span>
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => setAuditDrawerOpen(true)}
+            >
+              Review findings
+            </button>
+          </div>
+        ) : latestAudit && auditStatus === "awaiting_triage" && agentStatus === "offline" ? (
+          <div className="banner-info review-banner">
+            <span>
+              AI reviewers finished ({groupedAuditFindings.length} raw findings), and the
+              main agent is offline. You can approve fixes directly in AI Review.
+            </span>
+            <button
+              type="button"
+              className="btn-primary btn-sm"
+              onClick={() => setAuditDrawerOpen(true)}
+            >
+              Open AI Review
+            </button>
+          </div>
+        ) : latestAudit && auditStatus === "fixes_approved" ? (
+          <div className="banner-info review-banner">
+            <span>
+              Waiting for the main agent to fix {approvedFixCount} approved{" "}
+              {approvedFixCount === 1 ? "finding" : "findings"}.
+            </span>
+            <button
+              type="button"
+              className="btn-ghost btn-sm"
+              onClick={() => setAuditDrawerOpen(true)}
+            >
+              View checklist
+            </button>
+          </div>
+        ) : null}
+
         {overviewOpen ? (
           <section className="overview-drawer">
             <div className="overview-head">
@@ -1527,7 +1627,7 @@ export function ReviewWorkspace({
                     }}
                   >
                     <MessageSquarePlus size={13} />
-                    <span>General comment</span>
+                    <span>General question</span>
                   </button>
                 ) : null}
                 <button
@@ -1672,7 +1772,6 @@ export function ReviewWorkspace({
                     diagram={rev.diagram}
                     mermaidFallback={rev.diagram_mermaid}
                     allFiles={detail.files}
-                    whyNotes={detail.why_notes}
                     symbolIndex={symbolIndex}
                     theme={theme}
                     onJumpToFile={jumpToFile}
@@ -1687,7 +1786,7 @@ export function ReviewWorkspace({
                       shouldFoldCommentSectionByDefault(generalThreads);
                     return (
                       <CommentSection
-                        title="General comments"
+                        title="General questions"
                         threads={generalThreads}
                         folded={effectiveGeneralFolded}
                         onToggle={() =>
@@ -1720,7 +1819,9 @@ export function ReviewWorkspace({
 
               {!compareMode && generalComposerOpen ? (
                 <CommentComposer
-                  label="General review comment"
+                  label="General review question"
+                  placeholder="Ask a general question about this PR..."
+                  submitLabel="Post question"
                   submitting={submittingComment}
                   error={commentError}
                   onSubmit={handleSubmitGeneralComment}
@@ -1734,283 +1835,56 @@ export function ReviewWorkspace({
           </section>
         ) : null}
 
-        {/* VS Code-style file tabs + active file toolbar */}
-        <div className="editor-tabs-bar">
-          <div className="editor-tabs-strip" role="tablist" aria-label="Review files">
-            {availableFiles.map((file) => {
-              const isSelected = activeFile?.path === file.path;
-              const baseName = file.path.includes("/")
-                ? file.path.slice(file.path.lastIndexOf("/") + 1)
-                : file.path;
-              return (
-                <button
-                  key={file.path}
-                  type="button"
-                  role="tab"
-                  aria-selected={isSelected}
-                  className={isSelected ? "editor-tab editor-tab--active" : "editor-tab"}
-                  title={file.path}
-                  onClick={() => setActiveFilePath(file.path)}
-                >
-                  <span className={`tree-letter tree-letter--${file.changeType}`}>
-                    {CHANGE_LETTER[file.changeType] ?? "M"}
-                  </span>
-                  <span className="editor-tab-name">{baseName}</span>
-                  {file.fileRecord?.viewed ? (
-                    <Check size={11} className="editor-tab-viewed" />
-                  ) : null}
-                </button>
-              );
-            })}
-          </div>
-
-          {activeFile ? (
-            <div className="editor-tabs-actions">
-              {effectiveCodeMode === "diff" ? (
-                <>
-                  <div className="segmented" role="group" aria-label="Diff split mode">
-                    <button
-                      type="button"
-                      className={diffSplit ? "segmented-item active" : "segmented-item"}
-                      onClick={() => setDiffSplit(true)}
-                    >
-                      Split
-                    </button>
-                    <button
-                      type="button"
-                      className={!diffSplit ? "segmented-item active" : "segmented-item"}
-                      onClick={() => setDiffSplit(false)}
-                    >
-                      Inline
-                    </button>
-                  </div>
-                  <div className="segmented" role="group" aria-label="Diff unchanged context">
-                    <button
-                      type="button"
-                      className={!diffShowFull ? "segmented-item active" : "segmented-item"}
-                      onClick={() => setDiffShowFull(false)}
-                    >
-                      Hunks
-                    </button>
-                    <button
-                      type="button"
-                      className={diffShowFull ? "segmented-item active" : "segmented-item"}
-                      onClick={() => setDiffShowFull(true)}
-                    >
-                      Full
-                    </button>
-                  </div>
-                </>
-              ) : activeWalkthrough.items.length > 0 ? (
-                <div className="hunk-stepper">
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    title="Previous change (p)"
-                    aria-label="Previous change"
-                    onClick={() => stepActiveItem(-1)}
-                  >
-                    <ChevronLeft size={14} />
-                  </button>
-                  <span className="hunk-stepper-label mono">
-                    {activeItemIndex >= 0 ? activeItemIndex + 1 : 1}/
-                    {activeWalkthrough.items.length}
-                  </span>
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    title="Next change (n)"
-                    aria-label="Next change"
-                    onClick={() => stepActiveItem(1)}
-                  >
-                    <ChevronRight size={14} />
-                  </button>
-                </div>
-              ) : null}
-
-              {activeFile.fileRecord &&
-              activeFile.changeType !== "context" &&
-              !compareMode ? (
-                <button
-                  type="button"
-                  className={
-                    activeFile.fileRecord.viewed
-                      ? "viewed-btn viewed-btn--on"
-                      : "viewed-btn"
-                  }
-                  disabled={viewedBusy}
-                  onClick={() =>
-                    void handleToggleViewed(
-                      activeFile.fileRecord!.id,
-                      !activeFile.fileRecord!.viewed,
-                    )
-                  }
-                >
-                  <Check size={13} />
-                  <span>Viewed</span>
-                </button>
-              ) : null}
-
-              {!activeFile.isUnchangedInCompare && !activeFile.omittedReason ? (
-                <button
-                  type="button"
-                  className={!railCollapsed ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
-                  onClick={toggleRailCollapsed}
-                  aria-expanded={!railCollapsed}
-                  aria-label={railCollapsed ? "Show walkthrough panel" : "Hide walkthrough panel"}
-                  title={railCollapsed ? "Show walkthrough panel (])" : "Hide walkthrough panel (])"}
-                >
-                  {railCollapsed ? <PanelRightOpen size={13} /> : <PanelRightClose size={13} />}
-                  <span>Walkthrough ({activeWalkthrough.items.length})</span>
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
-
-        {/* Active file breadcrumb strip */}
-        {activeFile ? (
-          <div className="editor-file-subbar">
-            <span className="editor-file-fullpath mono">
-              {activeFile.changeType === "renamed" &&
-              activeFile.oldPath &&
-              activeFile.oldPath !== activeFile.path
-                ? `${activeFile.oldPath} -> ${activeFile.path}`
-                : activeFile.path}
-            </span>
-            <span className="editor-file-meta">
-              {activeFile.changeType !== "context" && !activeFile.isUnchangedInCompare ? (
-                <span className="file-diffstat">
-                  <span className="stat-add">+{activeFile.addedLines}</span>
-                  <span className="stat-del">-{activeFile.deletedLines}</span>
-                </span>
-              ) : null}
-              {preferredCodeMode !== effectiveCodeMode ? (
-                <span className="mono-chip">
-                  Showing {effectiveCodeMode} (other side empty)
-                </span>
-              ) : null}
-            </span>
-          </div>
-        ) : null}
-
-        {/* Option C Code + Active Dashed Connector + Structured Walkthrough Rail */}
-        {!activeFile ? (
-          <div className="empty-state">No files in this review revision.</div>
-        ) : activeFile.isUnchangedInCompare ? (
-          <div className="empty-state">No changes in {activeFile.path} between the compared revisions.</div>
-        ) : activeFile.omittedReason ? (
-          <div className="empty-state">
-            File content omitted ({activeFile.omittedReason}).
-          </div>
-        ) : (
-          <div
-            ref={stageRef}
-            className={[
-              "option-c-stage",
-              resizingRail ? "option-c-stage--resizing" : "",
-              railCollapsed ? "option-c-stage--rail-hidden" : "",
-            ]
-              .filter(Boolean)
-              .join(" ")}
-          >
-            {connector ? (
-              <svg className="option-c-connector-svg" aria-hidden="true">
-                <path className="option-c-connector-path" d={connector.pathD} />
-                <circle
-                  className="option-c-connector-dot"
-                  cx={connector.startX}
-                  cy={connector.startY}
-                  r={3.5}
-                />
-                <polygon
-                  className="option-c-connector-dot"
-                  points={`${connector.endX},${connector.endY} ${connector.endX - 7},${connector.endY - 4} ${connector.endX - 7},${connector.endY + 4}`}
-                />
-              </svg>
-            ) : null}
-
-            <div ref={editorPaneRef} className="option-c-editor-pane">
-              <MonacoCodeStage
-                filePath={activeFile.path}
-                language={activeFile.language}
-                beforeContent={activeFile.beforeContent}
-                afterContent={activeFile.afterContent}
-                codeMode={effectiveCodeMode}
-                diffSplit={diffSplit}
-                diffShowFull={diffShowFull}
-                showMinimap={showMinimap}
-                theme={theme}
-                items={activeWalkthrough.items}
-                activeItemId={activeItemId}
-                peekActiveDiff={peekActiveDiff}
-                compareMode={compareMode}
-                onSelectItem={selectWalkthroughItem}
-                onAskRange={(r) => {
-                  setCommentError(null);
-                  setRailCollapsed(false);
-                  setActiveDraft({
-                    filePath: activeFile.path,
-                    side: r.side,
-                    startLine: r.startLine,
-                    endLine: r.endLine,
-                  });
-                }}
-                onActiveAnchorChange={setAnchorMetrics}
-              />
-            </div>
-
-            {!railCollapsed ? (
-              <>
-                <div {...resizerProps} />
-
-                <div
-                  ref={railScrollRef}
-                  className="option-c-rail-pane"
-                  style={railWidth !== null ? { flexBasis: `${railWidth}px` } : undefined}
-                >
-                  <WalkthroughRail
-                    scopeKey={reviewID}
-                    filePath={activeFile.path}
-                    revision={rev.revision}
-                    codeMode={effectiveCodeMode}
-                    items={activeWalkthrough.items}
-                    fileWhyNotes={activeWalkthrough.fileWhyNotes}
-                    topThreads={activeWalkthrough.topThreads}
-                    activeItemId={activeItemId}
-                    peekActiveDiff={peekActiveDiff}
-                    compareMode={compareMode}
-                    allFiles={detail.files}
-                    symbolIndex={symbolIndex}
-                    theme={theme}
-                    replyingCommentID={agentStatus === "replying" ? replyingCommentID : 0}
-                    activeDraft={activeDraft}
-                    submittingComment={submittingComment}
-                    commentError={commentError}
-                    onSelectItem={selectWalkthroughItem}
-                    onTogglePeekDiff={() => setPeekActiveDiff((v) => !v)}
-                    onSubmitAnchoredQuestion={handleSubmitAnchoredQuestion}
-                    onCancelDraft={() => {
-                      setActiveDraft(null);
-                      setCommentError(null);
-                    }}
-                    onSubmitDraft={handleSubmitDraftComment}
-                    onReply={handleReply}
-                    onToggleCommentStatus={handleToggleCommentStatus}
-                    onToggleCommentsStatus={handleToggleCommentsStatus}
-                    onJumpToFile={jumpToFile}
-                    activeCardRef={(el) => {
-                      activeCardElRef.current = el;
-                    }}
-                    onHide={() => setRailCollapsed(true)}
-                    hideTitle="Hide walkthrough panel (])"
-                  />
-                </div>
-              </>
-            ) : null}
-          </div>
-        )}
+        <GitHubDiffView
+          files={filteredDiffFiles}
+          allFiles={detail.files}
+          symbolIndex={symbolIndex}
+          revision={rev.revision}
+          theme={theme}
+          diffLayout={diffLayout}
+          showFull={diffShowFull}
+          compareMode={compareMode}
+          threadsByFile={threadsByFile}
+          findingsByFile={findingsByFile}
+          selectedFixIDs={selectedFixIDs}
+          canToggleFixes={canToggleFixes}
+          replyingCommentID={agentStatus === "replying" ? replyingCommentID : 0}
+          viewedBusy={viewedBusy}
+          focusedTarget={focusedTarget}
+          onSubmitComment={handleSubmitLineComment}
+          onReply={handleReply}
+          onToggleCommentStatus={handleToggleCommentStatus}
+          onToggleViewed={handleToggleViewed}
+          onToggleFixID={handleToggleFixID}
+          onInspectFinding={handleInspectFinding}
+          onJumpToFile={jumpToFile}
+        />
       </div>
+
+      <ReviewAuditDrawer
+        open={auditDrawerOpen}
+        auditDetail={latestAudit}
+        allFiles={detail.files}
+        symbolIndex={symbolIndex}
+        workflowURL={detail.audit_workflow_url}
+        currentRevision={rev.revision}
+        revisionReady={rev.status === "ready"}
+        agentStatus={agentStatus}
+        theme={theme}
+        selectedFixIDs={selectedFixIDs}
+        focusedFindingID={focusedFindingID}
+        busyAction={auditBusyAction}
+        error={auditError}
+        onClose={() => setAuditDrawerOpen(false)}
+        onStartAudit={handleStartAudit}
+        onCancelAudit={handleCancelAudit}
+        onRetryReviewer={handleRetryReviewer}
+        onAskFinding={handleAskFinding}
+        onToggleFixID={handleToggleFixID}
+        onSubmitFixPlan={handleSubmitFixPlan}
+        onJumpToFinding={jumpToFinding}
+        onJumpToFile={jumpToFile}
+      />
 
       {learnModalOpen ? (
         <LearnPRModal

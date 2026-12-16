@@ -27,9 +27,9 @@ func newReviewCmd(env *cliEnv) *cobra.Command {
 
 Standard Pre-Push Review Workflow:
 1. Run "krakozhia review push" on your feature branch to upload diffs and full-file snapshots as a draft revision.
-2. Call MCP "save_review_notes" to attach summary_md, tests, reading_order, why_notes, and optional architecture diagram, then check coverage.uncovered.
-3. Start "krakozhia review watch --timeout 0 <id>" in the background to receive live human comments and status changes over SSE.
-4. When code changes are needed, push revision N+1 with "krakozhia review push --review <id>", update review notes with step_summary_md, and reply via MCP "reply_review_comment".`,
+2. Call MCP "save_review_notes" to attach summary_md, tests, reading_order, and optional architecture diagram. Promoting Revision 1 starts the multi-agent Temporal audit when configured.
+3. Start "krakozhia review watch --timeout 0 <id>" in the background to receive live human questions, AI triage wakeups (agent_review.ready_for_triage), approved fix lists (findings.fix_approved), and status changes over SSE.
+4. Triage AI findings with MCP "get_review_findings", "challenge_review_finding", and "triage_review_findings". When fixes are approved or code changes are needed, push revision N+1 with "krakozhia review push --review <id>", update review notes with step_summary_md, call "mark_findings_fixed", and reply via MCP "reply_review_comment".`,
 		Example: `  krakozhia review push
   krakozhia review push --review rev_123
   krakozhia review watch --timeout 0 rev_123
@@ -41,6 +41,8 @@ Standard Pre-Push Review Workflow:
 		newReviewPushCmd(env),
 		newReviewListCmd(env),
 		newReviewWatchCmd(env),
+		newReviewAuditCmd(env),
+		newReviewWorkerCmd(env),
 		newReviewDeleteCmd(env),
 	)
 	return cmd
@@ -226,8 +228,8 @@ func newReviewWatchCmd(env *cliEnv) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "watch <id>",
-		Short: "Wait for the next human comment or status event on a review",
-		Long: `Connect to the review SSE stream, reconnect automatically on transient failures, print one JSON event when a human comments or changes the review status, and exit 0.
+		Short: "Wait for the next human comment, AI audit milestone, or status event on a review",
+		Long: `Connect to the review SSE stream, reconnect automatically on transient failures, print one JSON event when a human comments, an AI audit finishes Pass 1 (agent_review.ready_for_triage), a human approves fixes (findings.fix_approved), or the review status changes, and exit 0.
 Pass --timeout 0 to wait indefinitely (recommended for background agent watchers).
 After handling an event, restart watch with --after-comment <next_after_comment>.
 Omit --ignore-approved after pushing a new revision; use --ignore-approved only when watching an already-approved revision for late comments.`,
