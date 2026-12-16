@@ -60,12 +60,11 @@ type TriageReviewFindingsInput struct {
 	Decisions []ReviewFindingTriageDecision
 }
 
-// SubmitReviewFixPlanInput records the human's approved and rejected fix selections for an audit.
+// SubmitReviewFixPlanInput records the human's approved fix selections for an audit.
 type SubmitReviewFixPlanInput struct {
 	ReviewID           string
 	AuditID            string
 	ApprovedFindingIDs []int64
-	RejectedFindingIDs []int64
 }
 
 // ChallengeReviewFinding records a main-agent rebuttal (max 1 per finding) or human follow-up question.
@@ -113,12 +112,13 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	var finding ReviewFinding
-	finding, err = scanReviewFinding(tx.QueryRow(ctx, `
-		SELECT `+reviewFindColumns+`
+	// Resolve audit_id without locking review_findings first so every transaction locks review_audits before review_findings.
+	var auditID string
+	err = tx.QueryRow(ctx, `
+		SELECT audit_id
 		FROM review_findings
-		WHERE id = $1 AND review_id = $2 AND ($3 = '' OR audit_id = $3)
-		FOR UPDATE`, in.FindingID, reviewID, strings.TrimSpace(in.AuditID)))
+		WHERE id = $1 AND review_id = $2 AND ($3 = '' OR audit_id = $3)`,
+		in.FindingID, reviewID, strings.TrimSpace(in.AuditID)).Scan(&auditID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ChallengeReviewFindingResult{}, ErrNotFound
 	}
@@ -130,7 +130,7 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 		SELECT `+reviewAuditColumns+`
 		FROM review_audits
 		WHERE id = $1
-		FOR UPDATE`, finding.AuditID))
+		FOR UPDATE`, auditID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ChallengeReviewFindingResult{}, ErrNotFound
 	}
@@ -139,6 +139,19 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 	}
 	if audit.Status == AuditStatusCancelled || audit.Status == AuditStatusFailed {
 		return ChallengeReviewFindingResult{}, fmt.Errorf("%w: audit %s is %s", ErrConflict, audit.ID, audit.Status)
+	}
+
+	var finding ReviewFinding
+	finding, err = scanReviewFinding(tx.QueryRow(ctx, `
+		SELECT `+reviewFindColumns+`
+		FROM review_findings
+		WHERE id = $1 AND audit_id = $2
+		FOR UPDATE`, in.FindingID, audit.ID))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ChallengeReviewFindingResult{}, ErrNotFound
+	}
+	if err != nil {
+		return ChallengeReviewFindingResult{}, err
 	}
 
 	if author == FindingMessageAuthorMainAgent {
@@ -191,6 +204,53 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 		Message:   msg,
 		SessionID: sessionID,
 	}, nil
+}
+
+// RevertMainAgentChallenge rolls back a recorded main-agent rebuttal if delivering the Temporal follow-up signal fails.
+func (s *Store) RevertMainAgentChallenge(ctx context.Context, reviewID, auditID string, findingID, messageID int64) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var auditStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT status FROM review_audits WHERE id = $1 AND review_id = $2 FOR UPDATE`,
+		auditID, reviewID).Scan(&auditStatus)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		DELETE FROM review_finding_messages WHERE id = $1 AND finding_id = $2`,
+		messageID, findingID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE review_findings
+		SET triage_status = $2,
+		    main_agent_rebuttals = GREATEST(0, main_agent_rebuttals - 1),
+		    updated_at = NOW()
+		WHERE id = $1 AND audit_id = $3`,
+		findingID, FindingTriagePending, auditID); err != nil {
+		return err
+	}
+	if auditStatus == AuditStatusRebuttalRunning {
+		var disputedCount int
+		if err := tx.QueryRow(ctx, `
+			SELECT count(*) FROM review_findings WHERE audit_id = $1 AND triage_status = $2`,
+			auditID, FindingTriageDisputed).Scan(&disputedCount); err != nil {
+			return err
+		}
+		if disputedCount == 0 {
+			if _, err := tx.Exec(ctx, `
+				UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
+				auditID, AuditStatusAwaitingTriage); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit(ctx)
 }
 
 // RecordReviewFindingReply stores a reviewer's reply to a rebuttal or follow-up question and updates finding/audit state.
@@ -484,14 +544,6 @@ func (s *Store) SubmitReviewFixPlan(ctx context.Context, in *SubmitReviewFixPlan
 			approvedIDs = append(approvedIDs, id)
 		}
 	}
-	for _, id := range in.RejectedFindingIDs {
-		if id <= 0 {
-			return ReviewAuditDetail{}, fmt.Errorf("%w: finding IDs must be positive", ErrInvalidInput)
-		}
-		if _, overlap := approvedSet[id]; overlap {
-			return ReviewAuditDetail{}, fmt.Errorf("%w: finding %d cannot be both approved and rejected", ErrInvalidInput, id)
-		}
-	}
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -518,11 +570,6 @@ func (s *Store) SubmitReviewFixPlan(ctx context.Context, in *SubmitReviewFixPlan
 		return ReviewAuditDetail{}, err
 	}
 	for _, id := range approvedIDs {
-		if _, ok := validIDs[id]; !ok {
-			return ReviewAuditDetail{}, fmt.Errorf("%w: finding %d does not belong to audit %s", ErrInvalidInput, id, auditID)
-		}
-	}
-	for _, id := range in.RejectedFindingIDs {
 		if _, ok := validIDs[id]; !ok {
 			return ReviewAuditDetail{}, fmt.Errorf("%w: finding %d does not belong to audit %s", ErrInvalidInput, id, auditID)
 		}
@@ -602,36 +649,58 @@ func (s *Store) MarkReviewFindingsFixed(ctx context.Context, reviewID string, fi
 		return ReviewAuditDetail{}, fmt.Errorf("%w: revision %d not found on review %s", ErrNotFound, fixedInRevision, cleanReview)
 	}
 
-	rows, err := tx.Query(ctx, `
-		UPDATE review_findings
-		SET fixed_in_revision = $3, updated_at = NOW()
+	// Lock target audits in deterministic ID order before modifying review_findings to prevent deadlocks.
+	auditRows, err := tx.Query(ctx, `
+		SELECT DISTINCT audit_id
+		FROM review_findings
 		WHERE review_id = $1 AND id = ANY($2)
-		RETURNING audit_id`, cleanReview, uniqueIDs, fixedInRevision)
+		ORDER BY audit_id`, cleanReview, uniqueIDs)
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
-	defer rows.Close()
-
-	auditSet := map[string]struct{}{}
-	var lastAuditID string
-	updatedCount := 0
-	for rows.Next() {
+	auditIDs := make([]string, 0)
+	for auditRows.Next() {
 		var aid string
-		if err := rows.Scan(&aid); err != nil {
+		if err := auditRows.Scan(&aid); err != nil {
+			auditRows.Close()
 			return ReviewAuditDetail{}, err
 		}
-		auditSet[aid] = struct{}{}
-		lastAuditID = aid
-		updatedCount++
+		auditIDs = append(auditIDs, aid)
 	}
-	if err := rows.Err(); err != nil {
+	if err := auditRows.Err(); err != nil {
+		auditRows.Close()
 		return ReviewAuditDetail{}, err
 	}
-	if updatedCount != len(uniqueIDs) {
+	auditRows.Close()
+	if len(auditIDs) == 0 {
 		return ReviewAuditDetail{}, fmt.Errorf("%w: one or more finding_ids were not found on review %s", ErrNotFound, cleanReview)
 	}
 
-	for aid := range auditSet {
+	lockRows, err := tx.Query(ctx, `
+		SELECT id FROM review_audits WHERE id = ANY($1) ORDER BY id FOR UPDATE`, auditIDs)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	for lockRows.Next() {
+	}
+	if err := lockRows.Err(); err != nil {
+		lockRows.Close()
+		return ReviewAuditDetail{}, err
+	}
+	lockRows.Close()
+
+	tag, err := tx.Exec(ctx, `
+		UPDATE review_findings
+		SET fixed_in_revision = $3, updated_at = NOW()
+		WHERE review_id = $1 AND id = ANY($2)`, cleanReview, uniqueIDs, fixedInRevision)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if int(tag.RowsAffected()) != len(uniqueIDs) {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: one or more finding_ids were not found on review %s", ErrNotFound, cleanReview)
+	}
+
+	for _, aid := range auditIDs {
 		var remaining int
 		if err := tx.QueryRow(ctx, `
 			SELECT count(*)
@@ -650,6 +719,8 @@ func (s *Store) MarkReviewFindingsFixed(ctx context.Context, reviewID string, fi
 			}
 		}
 	}
+
+	lastAuditID := auditIDs[len(auditIDs)-1]
 
 	detail, err := loadReviewAuditDetailTx(ctx, tx, lastAuditID)
 	if err != nil {

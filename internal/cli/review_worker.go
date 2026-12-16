@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -309,10 +310,10 @@ func runReviewTemporalWorker(ctx context.Context, apiClient *Client, cfg *review
 	for _, w := range workers {
 		wg.Go(func() {
 			stopCh := make(chan any)
-			go func() {
-				<-runCtx.Done()
+			stopAfter := context.AfterFunc(runCtx, func() {
 				close(stopCh)
-			}()
+			})
+			defer stopAfter()
 			if runErr := w.Run(stopCh); runErr != nil {
 				errMu.Lock()
 				if firstErr == nil {
@@ -386,6 +387,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 
 	// If a delta/retry resume failed because the local session no longer exists, retry once fresh inside this attempt.
 	if runErr != nil && resumeSession != "" && ctx.Err() == nil && !isAuthExpiredOutput(runErr, cliRes.Stderr, cliRes.FinalText) {
+		_ = os.Remove(outFile)
 		_, _ = a.client.UpdateReviewAuditRunStatus(ctx, in.ReviewID, in.AuditID, in.Reviewer, &server.UpdateReviewAuditRunRequest{
 			Status:       store.AuditRunStatusRunning,
 			StageMessage: "Previous session unavailable; starting fresh review session",
@@ -415,7 +417,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 
 	payload, err := decodeStructuredJSON[reviewerAuditPayload](cliRes.FinalText)
 	if err != nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, in.Reviewer, sessionID, fmt.Errorf("%w: %s", err, truncateRunes(cliRes.FinalText, 240)), false)
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, in.Reviewer, sessionID, errors.New(formatAgentError(err, cliRes.FinalText)), false)
 	}
 
 	if _, err := a.client.CompleteReviewAuditRun(ctx, in.ReviewID, in.AuditID, in.Reviewer, &server.CompleteReviewAuditRunRequest{
@@ -490,6 +492,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		ResumeSessionID: resumeSession,
 	})
 	if runErr != nil && resumeSession != "" && ctx.Err() == nil && !isAuthExpiredOutput(runErr, cliRes.Stderr, cliRes.FinalText) {
+		_ = os.Remove(outFile)
 		cliRes, runErr = a.executeCLIWithHeartbeats(ctx, in.ReviewID, in.AuditID, in.Reviewer, &reviewerRunOptions{
 			Reviewer:   in.Reviewer,
 			Binary:     bin,
@@ -516,7 +519,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 
 	payload, err := decodeStructuredJSON[reviewerFollowupPayload](cliRes.FinalText)
 	if err != nil {
-		return reviewwf.FollowupTaskResult{}, err
+		return reviewwf.FollowupTaskResult{}, errors.New(formatAgentError(err, cliRes.FinalText))
 	}
 	stance := cmp.Or(strings.ToLower(strings.TrimSpace(payload.Stance)), store.FindingStanceMaintained)
 	if _, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &server.ReplyReviewFindingRequest{
@@ -528,6 +531,9 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		UpdatedLikelihood: strings.TrimSpace(payload.UpdatedLikelihood),
 		References:        payload.References,
 	}); err != nil {
+		if isNonRetryableAPIError(err) {
+			return reviewwf.FollowupTaskResult{}, temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
+		}
 		return reviewwf.FollowupTaskResult{}, err
 	}
 
@@ -540,7 +546,17 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 }
 
 func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.FinalizeAuditInput) error {
-	_, err := a.client.FinalizeReviewAudit(ctx, in.ReviewID, in.AuditID)
+	failed := make([]store.FailedReviewerRun, 0, len(in.FailedReviewers))
+	for _, fr := range in.FailedReviewers {
+		failed = append(failed, store.FailedReviewerRun{
+			Reviewer: fr.Reviewer,
+			Error:    fr.Error,
+		})
+	}
+	_, err := a.client.FinalizeReviewAudit(ctx, in.ReviewID, in.AuditID, &server.FinalizeReviewAuditRequest{
+		FailedReviewers: failed,
+		RebuttalFailure: in.RebuttalFailure,
+	})
 	return err
 }
 
@@ -618,12 +634,26 @@ func (a *reviewWorkerActivities) executeCLIWithHeartbeats(
 	return res, err
 }
 
+func isNonRetryableAPIError(err error) bool {
+	httpErr, ok := errors.AsType[*apiHTTPError](err)
+	if !ok {
+		return false
+	}
+	return httpErr.StatusCode == http.StatusBadRequest ||
+		httpErr.StatusCode == http.StatusNotFound ||
+		httpErr.StatusCode == http.StatusConflict ||
+		httpErr.StatusCode == http.StatusUnprocessableEntity
+}
+
 func (a *reviewWorkerActivities) handleReviewerError(
 	ctx context.Context,
 	reviewID, auditID, reviewer, sessionID string,
 	err error,
 	authExpired bool,
 ) (reviewwf.ReviewerTaskResult, error) {
+	if isNonRetryableAPIError(err) {
+		return reviewwf.ReviewerTaskResult{}, temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
+	}
 	attempt := int32(1)
 	func() {
 		defer func() { _ = recover() }()
@@ -650,15 +680,14 @@ func (a *reviewWorkerActivities) handleReviewerError(
 }
 
 type auditWorkspace struct {
-	jobDir        string
-	workDir       string
-	refDir        string
-	repoMapDir    string
-	removeOnClose bool
+	jobDir     string
+	workDir    string
+	refDir     string
+	repoMapDir string
 }
 
 func (ws *auditWorkspace) Close() error {
-	if ws != nil && ws.removeOnClose && ws.jobDir != "" {
+	if ws != nil && ws.jobDir != "" {
 		return os.RemoveAll(ws.jobDir)
 	}
 	return nil
@@ -679,22 +708,16 @@ func materializeReviewAuditWorkspace(
 		return nil, server.ReviewDetailResponse{}, err
 	}
 
-	var jobDir string
-	removeOnClose := false
-	if workRoot == "" {
-		dir, err := os.MkdirTemp("", "krakozhia-audit-*")
-		if err != nil {
-			return nil, server.ReviewDetailResponse{}, err
-		}
-		jobDir = dir
-		removeOnClose = true
-	} else {
-		dir, err := os.MkdirTemp(workRoot, "audit-*")
-		if err != nil {
-			return nil, server.ReviewDetailResponse{}, err
-		}
-		jobDir = dir
-		removeOnClose = true
+	// Keep a stable per-review root so resumed Codex threads keep a valid working directory across turns.
+	baseRoot := cmp.Or(strings.TrimSpace(workRoot), filepath.Join(os.TempDir(), "krakozhia-review-work"))
+	stableReviewDir := filepath.Join(baseRoot, sanitizePathToken(reviewID))
+	if err := os.MkdirAll(stableReviewDir, 0o700); err != nil {
+		return nil, server.ReviewDetailResponse{}, err
+	}
+
+	jobDir, err := os.MkdirTemp(stableReviewDir, "job-*")
+	if err != nil {
+		return nil, server.ReviewDetailResponse{}, err
 	}
 
 	repoMapDir := ""
@@ -704,33 +727,38 @@ func materializeReviewAuditWorkspace(
 		}
 	}
 
+	refDir := filepath.Join(stableReviewDir, fmt.Sprintf("rev-%d", detail.Revision.Revision))
 	ws := &auditWorkspace{
-		jobDir:        jobDir,
-		workDir:       filepath.Join(jobDir, "reference"),
-		refDir:        filepath.Join(jobDir, "reference"),
-		repoMapDir:    repoMapDir,
-		removeOnClose: removeOnClose,
+		jobDir:     jobDir,
+		workDir:    stableReviewDir,
+		refDir:     refDir,
+		repoMapDir: repoMapDir,
 	}
-	if err := os.MkdirAll(ws.refDir, 0o700); err != nil {
-		_ = ws.Close()
-		return nil, server.ReviewDetailResponse{}, err
-	}
-
-	if err := writeReviewSnapshotToDir(filepath.Join(ws.refDir, "review"), &detail); err != nil {
+	if err := writeReviewSnapshotDir(filepath.Join(refDir, "review"), &detail, 0o400, false); err != nil {
 		_ = ws.Close()
 		return nil, server.ReviewDetailResponse{}, err
 	}
 
 	if mode == store.AuditModeDelta && baseRevision > 0 && baseRevision != detail.Revision.Revision {
 		if baseDetail, baseErr := client.GetReviewDetail(ctx, reviewID, baseRevision); baseErr == nil {
-			_ = writeReviewSnapshotToDir(filepath.Join(ws.refDir, "base_revision"), &baseDetail)
+			_ = writeReviewSnapshotDir(filepath.Join(refDir, "base_revision"), &baseDetail, 0o400, false)
 		}
 	}
 
 	return ws, detail, nil
 }
 
-func writeReviewSnapshotToDir(root string, rev *server.ReviewDetailResponse) error {
+func sanitizePathToken(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	return cmp.Or(b.String(), "review")
+}
+
+func writeReviewSnapshotDir(root string, rev *server.ReviewDetailResponse, mode os.FileMode, includeWhyNotes bool) error {
 	if err := os.MkdirAll(root, 0o700); err != nil {
 		return err
 	}
@@ -767,38 +795,44 @@ func writeReviewSnapshotToDir(root string, rev *server.ReviewDetailResponse) err
 		fmt.Fprintf(&manifest, "- `%s` (%s, +%d -%d)\n", cleanPath, f.ChangeType, f.AddedLines, f.DeletedLines)
 
 		if f.ChangeType != store.FileChangeDeleted && f.AfterContent != "" && len(f.AfterContent) <= maxMaterializedFileSize {
-			if err := safeWriteUnderRoot(root, "files/"+cleanPath, []byte(f.AfterContent), 0o400); err != nil {
+			if err := safeWriteUnderRoot(root, "files/"+cleanPath, []byte(f.AfterContent), mode); err != nil {
 				return err
 			}
 		}
 		if f.BeforeContent != "" && len(f.BeforeContent) <= maxMaterializedFileSize {
-			if err := safeWriteUnderRoot(root, "before/"+cleanPath, []byte(f.BeforeContent), 0o400); err != nil {
+			if err := safeWriteUnderRoot(root, "before/"+cleanPath, []byte(f.BeforeContent), mode); err != nil {
 				return err
 			}
 		}
 		if f.UnifiedDiff != "" && len(f.UnifiedDiff) <= maxMaterializedFileSize {
-			if err := safeWriteUnderRoot(root, "diffs/"+cleanPath+".patch", []byte(f.UnifiedDiff), 0o400); err != nil {
+			if err := safeWriteUnderRoot(root, "diffs/"+cleanPath+".patch", []byte(f.UnifiedDiff), mode); err != nil {
 				return err
 			}
 		}
 	}
 
+	var whyNotes []store.ReviewWhyNote
+	if includeWhyNotes {
+		whyNotes = rev.WhyNotes
+	}
 	metaBytes, err := json.Marshal(struct {
 		Review   store.Review                `json:"review"`
 		Revision store.ReviewRevision        `json:"revision"`
 		Files    []reviewFileSummary         `json:"files"`
+		WhyNotes []store.ReviewWhyNote       `json:"why_notes,omitempty"`
 		Comments []store.ReviewCommentThread `json:"comments"`
 	}{
 		Review:   rev.Review,
 		Revision: rev.Revision,
 		Files:    fileSummaries,
+		WhyNotes: whyNotes,
 		Comments: rev.Comments,
 	})
 	if err != nil {
 		return err
 	}
-	if err := safeWriteUnderRoot(root, "review.json", metaBytes, 0o400); err != nil {
+	if err := safeWriteUnderRoot(root, "review.json", metaBytes, mode); err != nil {
 		return err
 	}
-	return safeWriteUnderRoot(root, "manifest.md", []byte(manifest.String()), 0o400)
+	return safeWriteUnderRoot(root, "manifest.md", []byte(manifest.String()), mode)
 }

@@ -127,9 +127,9 @@ func TestReviewAuditWorkflowPartialFailureAndSingleReviewerRetry(t *testing.T) {
 	env := suite.NewTestWorkflowEnvironment()
 
 	var (
-		mu             sync.Mutex
-		codexAttempts  int
-		finalizedCalls int
+		mu              sync.Mutex
+		codexAttempts   int
+		finalizedInputs []FinalizeAuditInput
 	)
 
 	env.RegisterActivityWithOptions(func(_ context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
@@ -153,9 +153,9 @@ func TestReviewAuditWorkflowPartialFailureAndSingleReviewerRetry(t *testing.T) {
 		return FollowupTaskResult{}, nil
 	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
 
-	env.RegisterActivityWithOptions(func(_ context.Context, _ FinalizeAuditInput) error {
+	env.RegisterActivityWithOptions(func(_ context.Context, in FinalizeAuditInput) error {
 		mu.Lock()
-		finalizedCalls++
+		finalizedInputs = append(finalizedInputs, in)
 		mu.Unlock()
 		return nil
 	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
@@ -194,8 +194,14 @@ func TestReviewAuditWorkflowPartialFailureAndSingleReviewerRetry(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if codexAttempts != 2 || finalizedCalls != 2 {
-		t.Fatalf("codexAttempts=%d finalizedCalls=%d, want 2 and 2", codexAttempts, finalizedCalls)
+	if codexAttempts != 2 || len(finalizedInputs) != 2 {
+		t.Fatalf("codexAttempts=%d finalizedInputs=%d, want 2 and 2", codexAttempts, len(finalizedInputs))
+	}
+	if len(finalizedInputs[0].FailedReviewers) != 1 || finalizedInputs[0].FailedReviewers[0].Reviewer != "codex" {
+		t.Fatalf("expected pass 1 finalize to report codex failure, got %+v", finalizedInputs[0].FailedReviewers)
+	}
+	if len(finalizedInputs[1].FailedReviewers) != 0 {
+		t.Fatalf("expected retry finalize to clear failed reviewers, got %+v", finalizedInputs[1].FailedReviewers)
 	}
 }
 

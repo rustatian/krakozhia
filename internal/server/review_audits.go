@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -67,10 +67,10 @@ func (s *Server) auditWorkflowURL(workflowID, runID string) string {
 	return s.auditWF.WorkflowURL(workflowID, runID)
 }
 
-func (s *Server) auditDetailResponse(detail store.ReviewAuditDetail) ReviewAuditDetailResponse {
+func (s *Server) auditDetailResponse(detail *store.ReviewAuditDetail) ReviewAuditDetailResponse {
 	return ReviewAuditDetailResponse{
 		WorkflowURL:       s.auditWorkflowURL(detail.Audit.WorkflowID, detail.Audit.WorkflowRunID),
-		ReviewAuditDetail: detail,
+		ReviewAuditDetail: *detail,
 	}
 }
 
@@ -148,7 +148,7 @@ func (s *Server) startReviewAudit(
 	}
 
 	s.publishAuditEvent("audit.updated", created.Detail.Audit.ReviewID, created.Detail.Audit.Revision, created.Detail.Audit.ID, created.Detail.Audit.Status, 0)
-	return s.auditDetailResponse(created.Detail), true, nil
+	return s.auditDetailResponse(&created.Detail), true, nil
 }
 
 func (s *Server) triggerRev1AutoAudit(reviewID string) {
@@ -191,21 +191,22 @@ func (s *Server) cancelActiveAuditsForReview(ctx context.Context, reviewID strin
 }
 
 func (s *Server) completeActiveAuditsForReview(ctx context.Context, reviewID, reason string) {
-	if s.store == nil || s.auditWF == nil {
+	if s.store == nil {
 		return
 	}
-	audits, err := s.store.ListReviewAudits(ctx, reviewID)
+	completed, err := s.store.CompleteActiveReviewAudits(ctx, reviewID)
 	if err != nil {
+		slog.Warn("complete active review audits in store", "review_id", reviewID, "error", err)
 		return
 	}
-	for i := range audits {
-		a := &audits[i]
-		if store.IsTerminalAuditStatus(a.Status) || a.WorkflowID == "" {
-			continue
+	for i := range completed {
+		a := &completed[i]
+		if s.auditWF != nil && a.WorkflowID != "" {
+			sigCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = s.auditWF.SignalComplete(sigCtx, a.WorkflowID, a.WorkflowRunID, reason)
+			cancel()
 		}
-		sigCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		_ = s.auditWF.SignalComplete(sigCtx, a.WorkflowID, a.WorkflowRunID, reason)
-		cancel()
+		s.publishAuditEvent("audit.updated", a.ReviewID, a.Revision, a.ID, a.Status, 0)
 	}
 }
 
@@ -223,12 +224,8 @@ func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil
 	}
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if err := dec.Decode(dst); err != nil {
+	if err := json.Unmarshal(raw, dst); err != nil {
 		return badRequestError{msg: fmt.Sprintf("invalid json: %v", err)}
-	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return badRequestError{msg: "invalid json: unexpected trailing data"}
 	}
 	return nil
 }
@@ -262,7 +259,7 @@ func (s *Server) handleListReviewAudits(w http.ResponseWriter, r *http.Request) 
 	}
 	var latestResp *ReviewAuditDetailResponse
 	if latest != nil {
-		resp := s.auditDetailResponse(*latest)
+		resp := s.auditDetailResponse(latest)
 		latestResp = &resp
 	}
 	writeJSON(w, http.StatusOK, ListReviewAuditsResponse{
@@ -279,7 +276,7 @@ func (s *Server) handleGetReviewAudit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.auditDetailResponse(detail))
+	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
 func (s *Server) handleCancelReviewAudit(w http.ResponseWriter, r *http.Request) {
@@ -301,7 +298,7 @@ func (s *Server) handleCancelReviewAudit(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
-	writeJSON(w, http.StatusOK, s.auditDetailResponse(detail))
+	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
 func (s *Server) handleUpdateReviewAuditRunStatus(w http.ResponseWriter, r *http.Request) {
@@ -352,7 +349,7 @@ func (s *Server) handleCompleteReviewAuditRun(w http.ResponseWriter, r *http.Req
 		return
 	}
 	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
-	writeJSON(w, http.StatusOK, s.auditDetailResponse(detail))
+	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
 func (s *Server) handleFailReviewAuditRun(w http.ResponseWriter, r *http.Request) {
@@ -370,13 +367,23 @@ func (s *Server) handleFailReviewAuditRun(w http.ResponseWriter, r *http.Request
 		return
 	}
 	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
-	writeJSON(w, http.StatusOK, s.auditDetailResponse(detail))
+	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
 func (s *Server) handleFinalizeReviewAudit(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
-	detail, err := s.store.FinalizeReviewAuditPass(r.Context(), reviewID, auditID)
+	var req FinalizeReviewAuditRequest
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	detail, err := s.store.FinalizeReviewAuditPassWithFailures(r.Context(), &store.FinalizeReviewAuditInput{
+		ReviewID:        reviewID,
+		AuditID:         auditID,
+		FailedReviewers: req.FailedReviewers,
+		RebuttalFailure: req.RebuttalFailure,
+	})
 	if err != nil {
 		writeError(w, err)
 		return
@@ -385,7 +392,7 @@ func (s *Server) handleFinalizeReviewAudit(w http.ResponseWriter, r *http.Reques
 	if detail.Audit.Status == store.AuditStatusAwaitingTriage {
 		s.publishAuditEvent("agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
 	}
-	writeJSON(w, http.StatusOK, s.auditDetailResponse(detail))
+	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
 func (s *Server) handleRetryReviewAuditRun(w http.ResponseWriter, r *http.Request) {
@@ -402,11 +409,12 @@ func (s *Server) handleRetryReviewAuditRun(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if err := s.auditWF.SignalRetryReviewer(r.Context(), detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, reviewer); err != nil {
+		_, _ = s.store.FailReviewAuditRun(context.WithoutCancel(r.Context()), reviewID, auditID, reviewer, "", "failed to signal retry: "+err.Error())
 		writeError(w, fmt.Errorf("signal temporal retry_reviewer: %w", err))
 		return
 	}
 	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
-	writeJSON(w, http.StatusOK, s.auditDetailResponse(detail))
+	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
 func (s *Server) handleAskReviewFinding(w http.ResponseWriter, r *http.Request) {
@@ -454,7 +462,7 @@ func (s *Server) handleAskReviewFinding(w http.ResponseWriter, r *http.Request) 
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.auditDetailResponse(detail))
+	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
 func (s *Server) handleReplyReviewFinding(w http.ResponseWriter, r *http.Request) {
@@ -490,7 +498,7 @@ func (s *Server) handleReplyReviewFinding(w http.ResponseWriter, r *http.Request
 	if detail.Audit.Status == store.AuditStatusAwaitingTriage {
 		s.publishAuditEvent("agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, findingID)
 	}
-	writeJSON(w, http.StatusOK, s.auditDetailResponse(detail))
+	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
 func (s *Server) handleSubmitReviewFixPlan(w http.ResponseWriter, r *http.Request) {
@@ -505,7 +513,6 @@ func (s *Server) handleSubmitReviewFixPlan(w http.ResponseWriter, r *http.Reques
 		ReviewID:           reviewID,
 		AuditID:            auditID,
 		ApprovedFindingIDs: req.ApprovedFindingIDs,
-		RejectedFindingIDs: req.RejectedFindingIDs,
 	})
 	if err != nil {
 		writeError(w, err)
@@ -520,7 +527,7 @@ func (s *Server) handleSubmitReviewFixPlan(w http.ResponseWriter, r *http.Reques
 			_ = s.auditWF.SignalComplete(r.Context(), detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, "no_fixes_needed")
 		}
 	}
-	writeJSON(w, http.StatusOK, s.auditDetailResponse(detail))
+	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
 func (s *Server) getReviewFindingsMCP(ctx context.Context, in *mcpGetReviewFindingsInput) (ReviewAuditDetailResponse, error) {
@@ -533,7 +540,7 @@ func (s *Server) getReviewFindingsMCP(ctx context.Context, in *mcpGetReviewFindi
 		if err != nil {
 			return ReviewAuditDetailResponse{}, err
 		}
-		return s.auditDetailResponse(detail), nil
+		return s.auditDetailResponse(&detail), nil
 	}
 	latest, err := s.store.GetLatestReviewAudit(ctx, reviewID, in.Revision)
 	if err != nil {
@@ -542,7 +549,7 @@ func (s *Server) getReviewFindingsMCP(ctx context.Context, in *mcpGetReviewFindi
 	if latest == nil {
 		return ReviewAuditDetailResponse{}, store.ErrNotFound
 	}
-	return s.auditDetailResponse(*latest), nil
+	return s.auditDetailResponse(latest), nil
 }
 
 func (s *Server) challengeReviewFindingMCP(ctx context.Context, in *mcpChallengeReviewFindingInput) (mcpChallengeReviewFindingOutput, error) {
@@ -570,6 +577,7 @@ func (s *Server) challengeReviewFindingMCP(ctx context.Context, in *mcpChallenge
 		Prompt:    res.Message.BodyMD,
 		SessionID: res.SessionID,
 	}); err != nil {
+		_ = s.store.RevertMainAgentChallenge(context.WithoutCancel(ctx), res.Audit.ReviewID, res.Audit.ID, res.Finding.ID, res.Message.ID)
 		return mcpChallengeReviewFindingOutput{}, fmt.Errorf("signal temporal followup: %w", err)
 	}
 	s.reviewHub.noteAgentActivity(res.Audit.ReviewID)
@@ -596,7 +604,7 @@ func (s *Server) triageReviewFindingsMCP(ctx context.Context, in *mcpTriageRevie
 	}
 	s.reviewHub.noteAgentActivity(detail.Audit.ReviewID)
 	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
-	return s.auditDetailResponse(detail), nil
+	return s.auditDetailResponse(&detail), nil
 }
 
 func (s *Server) markFindingsFixedMCP(ctx context.Context, in *mcpMarkFindingsFixedInput) (ReviewAuditDetailResponse, error) {
@@ -612,5 +620,5 @@ func (s *Server) markFindingsFixedMCP(ctx context.Context, in *mcpMarkFindingsFi
 	if detail.Audit.Status == store.AuditStatusCompleted && s.auditWF != nil && detail.Audit.WorkflowID != "" {
 		_ = s.auditWF.SignalComplete(ctx, detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, "fixes_verified")
 	}
-	return s.auditDetailResponse(detail), nil
+	return s.auditDetailResponse(&detail), nil
 }

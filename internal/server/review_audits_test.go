@@ -3,7 +3,7 @@ package server_test
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	json "encoding/json/v2"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -91,6 +91,118 @@ func (f *fakeAuditWorkflowClient) WorkflowURL(workflowID, runID string) string {
 	return fmt.Sprintf("%s/namespaces/default/workflows/%s/%s/history", f.uiURL, workflowID, runID)
 }
 
+type auditTestHarness struct {
+	t       *testing.T
+	store   *store.Store
+	wf      *fakeAuditWorkflowClient
+	ts      *httptest.Server
+	session *mcp.ClientSession
+}
+
+func newAuditTestHarness(t *testing.T) *auditTestHarness {
+	t.Helper()
+	s := openServerTestStore(t)
+	fakeWF := newFakeAuditWorkflowClient()
+	srv := server.New(server.Config{
+		Store:         s,
+		Inference:     &fakeInference{},
+		AuditWorkflow: fakeWF,
+		Token:         "secret-token-123",
+		PublicURL:     "https://kb.example.com",
+		Version:       "test",
+	})
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		srv.Close()
+		ts.Close()
+	})
+
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-main-agent", Version: "1.0"}, nil)
+	session, err := mcpClient.Connect(t.Context(), &mcp.StreamableClientTransport{
+		Endpoint: ts.URL + "/mcp",
+		HTTPClient: &http.Client{
+			Transport: bearerTransport{token: "secret-token-123"},
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("connect MCP: %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	return &auditTestHarness{t: t, store: s, wf: fakeWF, ts: ts, session: session}
+}
+
+func (h *auditTestHarness) doJSON(method, path, token string, payload, dst any) *http.Response {
+	h.t.Helper()
+	var body []byte
+	if payload != nil {
+		var err error
+		body, err = json.Marshal(payload)
+		if err != nil {
+			h.t.Fatalf("marshal %s %s: %v", method, path, err)
+		}
+	}
+	req, err := http.NewRequestWithContext(h.t.Context(), method, h.ts.URL+path, bytes.NewReader(body))
+	if err != nil {
+		h.t.Fatalf("new request %s %s: %v", method, path, err)
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	} else {
+		req.Header.Set("Origin", h.ts.URL)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		h.t.Fatalf("do %s %s: %v", method, path, err)
+	}
+	h.t.Cleanup(func() { _ = resp.Body.Close() })
+	if dst != nil && resp.StatusCode < 300 {
+		if err := json.UnmarshalRead(resp.Body, dst); err != nil {
+			h.t.Fatalf("decode %s %s: %v", method, path, err)
+		}
+	}
+	return resp
+}
+
+func (h *auditTestHarness) callMCP(name string, args any) *mcp.CallToolResult {
+	h.t.Helper()
+	res, err := h.session.CallTool(h.t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
+	if err != nil {
+		h.t.Fatalf("MCP %s error: %v", name, err)
+	}
+	return res
+}
+
+func (h *auditTestHarness) createSampleReview() server.CreateReviewResponse {
+	h.t.Helper()
+	var created server.CreateReviewResponse
+	resp := h.doJSON(http.MethodPost, "/api/v1/reviews", "secret-token-123", server.CreateReviewRequest{
+		Project: "krakozhia",
+		Title:   "feat: durable agent audit",
+		Branch:  "feat/audit",
+		BaseRef: "main",
+		BaseSHA: "111",
+		HeadSHA: "222",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "worker.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   4,
+				AfterContent: "package worker\n\nfunc Run(n int) int {\n\treturn n + 1\n}\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/worker.go\n@@ -0,0 +1,5 @@\n+package worker\n+\n+func Run(n int) int {\n+\treturn n + 1\n+}\n",
+			},
+		},
+	}, &created)
+	if resp.StatusCode != http.StatusOK {
+		h.t.Fatalf("create review status = %d", resp.StatusCode)
+	}
+	return created
+}
+
 func TestReviewAuditsHTTPAuthAndOrigin(t *testing.T) {
 	t.Parallel()
 
@@ -127,7 +239,7 @@ func TestReviewAuditsHTTPAuthAndOrigin(t *testing.T) {
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
-			name:        "authed start audit returns 503 when temporal is unconfigured",
+			name:        "authed start audit returns 503 when store is unconfigured",
 			method:      http.MethodPost,
 			path:        "/api/v1/reviews/rev_abc/audits",
 			authHeader:  "Bearer secret-token-123",
@@ -190,110 +302,17 @@ func TestReviewAuditsHTTPAuthAndOrigin(t *testing.T) {
 	}
 }
 
-func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
-	s := openServerTestStore(t)
-	fakeWF := newFakeAuditWorkflowClient()
-	srv := server.New(server.Config{
-		Store:         s,
-		Inference:     &fakeInference{},
-		AuditWorkflow: fakeWF,
-		Token:         "secret-token-123",
-		PublicURL:     "https://kb.example.com",
-		Version:       "test",
-	})
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(func() {
-		srv.Close()
-		ts.Close()
-	})
+func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
+	h := newAuditTestHarness(t)
 	ctx := t.Context()
+	created := h.createSampleReview()
 
-	doJSON := func(method, path, token string, payload any, dst any) *http.Response {
-		t.Helper()
-		var body []byte
-		if payload != nil {
-			var err error
-			body, err = json.Marshal(payload)
-			if err != nil {
-				t.Fatalf("marshal %s %s: %v", method, path, err)
-			}
-		}
-		req, err := http.NewRequestWithContext(ctx, method, ts.URL+path, bytes.NewReader(body))
-		if err != nil {
-			t.Fatalf("new request %s %s: %v", method, path, err)
-		}
-		if payload != nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		} else {
-			req.Header.Set("Origin", ts.URL)
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("do %s %s: %v", method, path, err)
-		}
-		t.Cleanup(func() { _ = resp.Body.Close() })
-		if dst != nil && resp.StatusCode < 300 {
-			if err := json.NewDecoder(resp.Body).Decode(dst); err != nil {
-				t.Fatalf("decode %s %s: %v", method, path, err)
-			}
-		}
-		return resp
-	}
-
-	// 1. Create Revision 1 via REST API.
-	var created server.CreateReviewResponse
-	resp := doJSON(http.MethodPost, "/api/v1/reviews", "secret-token-123", server.CreateReviewRequest{
-		Project: "krakozhia",
-		Title:   "feat: durable agent audit",
-		Branch:  "feat/audit",
-		BaseRef: "main",
-		BaseSHA: "111",
-		HeadSHA: "222",
-		Files: []store.ReviewFileInput{
-			{
-				Path:         "worker.go",
-				ChangeType:   store.FileChangeAdded,
-				Language:     "go",
-				AddedLines:   4,
-				AfterContent: "package worker\n\nfunc Run(n int) int {\n\treturn n + 1\n}\n",
-				UnifiedDiff:  "--- /dev/null\n+++ b/worker.go\n@@ -0,0 +1,5 @@\n+package worker\n+\n+func Run(n int) int {\n+\treturn n + 1\n+}\n",
-			},
-		},
-	}, &created)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("create review status = %d", resp.StatusCode)
-	}
-
-	// 2. Connect MCP client and promote Rev 1 WITHOUT why_notes -> auto-starts Rev 1 full audit once.
-	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-main-agent", Version: "1.0"}, nil)
-	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint: ts.URL + "/mcp",
-		HTTPClient: &http.Client{
-			Transport: bearerTransport{token: "secret-token-123"},
-		},
-	}, nil)
-	if err != nil {
-		t.Fatalf("connect MCP: %v", err)
-	}
-	t.Cleanup(func() { _ = session.Close() })
-
-	callMCP := func(name string, args any) *mcp.CallToolResult {
-		t.Helper()
-		res, err := session.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
-		if err != nil {
-			t.Fatalf("MCP %s error: %v", name, err)
-		}
-		return res
-	}
-
-	notesRes := callMCP("save_review_notes", map[string]any{
-		"review_id":     created.ReviewID,
-		"summary_md":    "Adds worker entry point.",
-		"tests":         []map[string]any{{"command": "go test ./...", "passed": true}},
-		"reading_order": []string{"worker.go"},
+	// Promote Rev 1 without why_notes -> auto-starts Rev 1 full audit once.
+	notesRes := h.callMCP("save_review_notes", server.SaveReviewNotesRequest{
+		ReviewID:     created.ReviewID,
+		SummaryMD:    "Adds worker entry point.",
+		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+		ReadingOrder: []string{"worker.go"},
 	})
 	if notesRes.IsError {
 		t.Fatalf("save_review_notes without why_notes failed: %+v", notesRes.Content)
@@ -301,7 +320,7 @@ func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
 
 	var autoAudit startedAuditCall
 	select {
-	case autoAudit = <-fakeWF.startNotify:
+	case autoAudit = <-h.wf.startNotify:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for Rev 1 auto-audit start")
 	}
@@ -310,25 +329,24 @@ func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
 	}
 
 	// Re-saving Rev 1 notes must not launch a duplicate audit.
-	callMCP("save_review_notes", map[string]any{
-		"review_id":     created.ReviewID,
-		"summary_md":    "Updated summary.",
-		"tests":         []map[string]any{{"command": "go test ./...", "passed": true}},
-		"reading_order": []string{"worker.go"},
+	h.callMCP("save_review_notes", server.SaveReviewNotesRequest{
+		ReviewID:     created.ReviewID,
+		SummaryMD:    "Updated summary.",
+		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+		ReadingOrder: []string{"worker.go"},
 	})
 	select {
-	case dup := <-fakeWF.startNotify:
+	case dup := <-h.wf.startNotify:
 		t.Fatalf("unexpected duplicate Rev 1 auto-audit: %+v", dup)
 	case <-time.After(150 * time.Millisecond):
 	}
 
-	// 3. Attach live agent watcher, simulate worker callbacks + finalize -> wakes live watcher AND reconnecting watcher.
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	t.Cleanup(cancelWatch)
-	agentCh := openSSEStream(t, watchCtx, ts.URL+"/api/v1/reviews/"+created.ReviewID+"/events", "secret-token-123")
+	agentCh := openSSEStream(t, watchCtx, h.ts.URL+"/api/v1/reviews/"+created.ReviewID+"/events", "secret-token-123")
 
 	auditID := autoAudit.input.AuditID
-	resp = doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/status", created.ReviewID, auditID), "secret-token-123", server.UpdateReviewAuditRunRequest{
+	resp := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/status", created.ReviewID, auditID), "secret-token-123", server.UpdateReviewAuditRunRequest{
 		Status:       store.AuditRunStatusRunning,
 		StageMessage: "Analyzing worker.go",
 		SessionID:    "agy-sess-1",
@@ -338,7 +356,7 @@ func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
 	}
 
 	var afterComplete server.ReviewAuditDetailResponse
-	resp = doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/complete", created.ReviewID, auditID), "secret-token-123", server.CompleteReviewAuditRunRequest{
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/complete", created.ReviewID, auditID), "secret-token-123", server.CompleteReviewAuditRunRequest{
 		SessionID: "agy-sess-1",
 		SummaryMD: "Found integer overflow.",
 		Findings: []store.ReviewFindingInput{
@@ -362,7 +380,7 @@ func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
 	}
 	findingID := afterComplete.Findings[0].ID
 
-	resp = doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/complete", created.ReviewID, auditID), "secret-token-123", server.CompleteReviewAuditRunRequest{
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/complete", created.ReviewID, auditID), "secret-token-123", server.CompleteReviewAuditRunRequest{
 		SessionID: "codex-sess-1",
 		SummaryMD: "No additional findings.",
 		Findings:  []store.ReviewFindingInput{},
@@ -371,7 +389,7 @@ func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
 		t.Fatalf("complete codex status = %d", resp.StatusCode)
 	}
 
-	resp = doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", created.ReviewID, auditID), "secret-token-123", map[string]any{}, nil)
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", created.ReviewID, auditID), "secret-token-123", nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("finalize status = %d", resp.StatusCode)
 	}
@@ -381,43 +399,45 @@ func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
 	}, "live agent watcher wakes on agent_review.ready_for_triage")
 
 	reconnCtx, cancelReconn := context.WithCancel(ctx)
-	reconnCh := openSSEStream(t, reconnCtx, ts.URL+"/api/v1/reviews/"+created.ReviewID+"/events", "secret-token-123")
+	reconnCh := openSSEStream(t, reconnCtx, h.ts.URL+"/api/v1/reviews/"+created.ReviewID+"/events", "secret-token-123")
 	waitSSEEvent(t, reconnCh, func(ev server.ReviewEvent) bool {
 		return ev.Event == "agent_review.ready_for_triage" && ev.AuditID == auditID
 	}, "reconnecting agent watcher replays agent_review.ready_for_triage")
 	cancelReconn()
 
-	// 4. GET review includes latest_audit and audit_workflow_url.
 	var detail server.ReviewDetailResponse
-	resp = doJSON(http.MethodGet, "/reviews/api/reviews/"+created.ReviewID, "", nil, &detail)
+	resp = h.doJSON(http.MethodGet, "/reviews/api/reviews/"+created.ReviewID, "", nil, &detail)
 	if resp.StatusCode != http.StatusOK || detail.LatestAudit == nil || !strings.Contains(detail.AuditWorkflowURL, "https://temporal.example.com/") {
 		t.Fatalf("unexpected review detail audit fields: status=%d wfURL=%q latest=%+v", resp.StatusCode, detail.AuditWorkflowURL, detail.LatestAudit)
 	}
 
-	// 5. MCP get_review_findings, challenge_review_finding (cap=1), worker reply, triage_review_findings.
-	getFindingsRes := callMCP("get_review_findings", map[string]any{"review_id": created.ReviewID})
-	if getFindingsRes.IsError {
-		t.Fatalf("get_review_findings failed: %+v", getFindingsRes.Content)
+	if res := h.callMCP("get_review_findings", struct {
+		ReviewID string `json:"review_id"`
+	}{ReviewID: created.ReviewID}); res.IsError {
+		t.Fatalf("get_review_findings failed: %+v", res.Content)
 	}
 
-	ch1 := callMCP("challenge_review_finding", map[string]any{
-		"review_id":  created.ReviewID,
-		"finding_id": findingID,
-		"body_md":    "Callers bound n < 1000; please confirm.",
-	})
-	if ch1.IsError {
-		t.Fatalf("first challenge_review_finding failed: %+v", ch1.Content)
+	type challengeArgs struct {
+		ReviewID  string `json:"review_id"`
+		FindingID int64  `json:"finding_id"`
+		BodyMD    string `json:"body_md"`
 	}
-	ch2 := callMCP("challenge_review_finding", map[string]any{
-		"review_id":  created.ReviewID,
-		"finding_id": findingID,
-		"body_md":    "Second rebuttal must fail.",
-	})
-	if !ch2.IsError {
+	if res := h.callMCP("challenge_review_finding", challengeArgs{
+		ReviewID:  created.ReviewID,
+		FindingID: findingID,
+		BodyMD:    "Callers bound n < 1000; please confirm.",
+	}); res.IsError {
+		t.Fatalf("first challenge_review_finding failed: %+v", res.Content)
+	}
+	if res := h.callMCP("challenge_review_finding", challengeArgs{
+		ReviewID:  created.ReviewID,
+		FindingID: findingID,
+		BodyMD:    "Second rebuttal must fail.",
+	}); !res.IsError {
 		t.Fatalf("expected second main-agent challenge to fail due to 1-round cap")
 	}
 
-	resp = doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/reply", created.ReviewID, auditID, findingID), "secret-token-123", server.ReplyReviewFindingRequest{
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/reply", created.ReviewID, auditID, findingID), "secret-token-123", server.ReplyReviewFindingRequest{
 		Reviewer: store.ReviewerAgy,
 		Stance:   store.FindingStanceMaintained,
 		BodyMD:   "Run is exported, so external callers can still pass math.MaxInt.",
@@ -426,40 +446,43 @@ func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
 		t.Fatalf("finding reply status = %d", resp.StatusCode)
 	}
 
-	triageRes := callMCP("triage_review_findings", map[string]any{
-		"review_id":  created.ReviewID,
-		"audit_id":   auditID,
-		"summary_md": "Confirmed 1 real exported overflow risk.",
-		"decisions": []map[string]any{
+	if res := h.callMCP("triage_review_findings", struct {
+		ReviewID  string                              `json:"review_id"`
+		AuditID   string                              `json:"audit_id"`
+		SummaryMD string                              `json:"summary_md"`
+		Decisions []store.ReviewFindingTriageDecision `json:"decisions"`
+	}{
+		ReviewID:  created.ReviewID,
+		AuditID:   auditID,
+		SummaryMD: "Confirmed 1 real exported overflow risk.",
+		Decisions: []store.ReviewFindingTriageDecision{
 			{
-				"finding_id":      findingID,
-				"triage_status":   store.FindingTriageConfirmed,
-				"likelihood":      store.FindingLikelihoodMedium,
-				"main_agent_note": "Valid because Run is exported.",
+				FindingID:     findingID,
+				TriageStatus:  store.FindingTriageConfirmed,
+				Likelihood:    store.FindingLikelihoodMedium,
+				MainAgentNote: "Valid because Run is exported.",
 			},
 		},
-	})
-	if triageRes.IsError {
-		t.Fatalf("triage_review_findings failed: %+v", triageRes.Content)
+	}); res.IsError {
+		t.Fatalf("triage_review_findings failed: %+v", res.Content)
 	}
 
-	// 6. Browser human follow-up question works even after main-agent rebuttal cap; wrong auditID returns 404.
-	resp = doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/aud_wrong/findings/%d/ask", created.ReviewID, findingID), "", server.AskReviewFindingRequest{
+	// Browser ask validates auditID match and works even after main-agent rebuttal cap.
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/aud_wrong/findings/%d/ask", created.ReviewID, findingID), "", server.AskReviewFindingRequest{
 		BodyMD: "Wrong audit ID",
 	}, nil)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("ask with mismatched auditID status = %d, want 404", resp.StatusCode)
 	}
-
-	resp = doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
 		BodyMD: "Should we return an error or saturate?",
 	}, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("human ask status = %d, want 200", resp.StatusCode)
 	}
 
-	// 7. Browser submits fix plan -> wakes live & reconnecting watcher with findings.fix_approved.
-	resp = doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "", server.SubmitReviewFixPlanRequest{
+	// Fix plan wakes live & reconnecting watchers, and Rev 2 push preserves fixes_approved for mark_findings_fixed.
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "", server.SubmitReviewFixPlanRequest{
 		ApprovedFindingIDs: []int64{findingID},
 	}, nil)
 	if resp.StatusCode != http.StatusOK {
@@ -471,15 +494,14 @@ func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
 	}, "live agent watcher wakes on findings.fix_approved")
 
 	reconn2Ctx, cancelReconn2 := context.WithCancel(ctx)
-	reconn2Ch := openSSEStream(t, reconn2Ctx, ts.URL+"/api/v1/reviews/"+created.ReviewID+"/events", "secret-token-123")
+	reconn2Ch := openSSEStream(t, reconn2Ctx, h.ts.URL+"/api/v1/reviews/"+created.ReviewID+"/events", "secret-token-123")
 	waitSSEEvent(t, reconn2Ch, func(ev server.ReviewEvent) bool {
 		return ev.Event == "findings.fix_approved" && ev.AuditID == auditID
 	}, "reconnecting agent watcher replays findings.fix_approved")
 	cancelReconn2()
 
-	// 8. Pushing Rev 2 preserves Rev 1 fixes_approved audit so mark_findings_fixed completes it and signals Temporal.
 	var rev2 server.CreateReviewResponse
-	resp = doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
+	resp = h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
 		HeadSHA: "333",
 		Files: []store.ReviewFileInput{
 			{
@@ -496,35 +518,73 @@ func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
 		t.Fatalf("push rev 2 status=%d rev=%d", resp.StatusCode, rev2.Revision)
 	}
 
-	fixedRes := callMCP("mark_findings_fixed", map[string]any{
-		"review_id":         created.ReviewID,
-		"finding_ids":       []int64{findingID},
-		"fixed_in_revision": 2,
-	})
-	if fixedRes.IsError {
-		t.Fatalf("mark_findings_fixed failed: %+v", fixedRes.Content)
+	if res := h.callMCP("mark_findings_fixed", struct {
+		ReviewID        string  `json:"review_id"`
+		FindingIDs      []int64 `json:"finding_ids"`
+		FixedInRevision int     `json:"fixed_in_revision"`
+	}{
+		ReviewID:        created.ReviewID,
+		FindingIDs:      []int64{findingID},
+		FixedInRevision: 2,
+	}); res.IsError {
+		t.Fatalf("mark_findings_fixed failed: %+v", res.Content)
 	}
 
-	fakeWF.mu.Lock()
-	completesCount := len(fakeWF.completes)
-	followupsCount := len(fakeWF.followups)
-	fakeWF.mu.Unlock()
+	h.wf.mu.Lock()
+	completesCount := len(h.wf.completes)
+	followupsCount := len(h.wf.followups)
+	h.wf.mu.Unlock()
 	if completesCount != 1 || followupsCount != 2 {
 		t.Fatalf("expected 1 workflow complete and 2 followups, got completes=%d followups=%d", completesCount, followupsCount)
 	}
+	cancelWatch()
+}
 
-	// 9. Mark Rev 2 ready, start manual delta audit, fail codex, retry codex, then push Rev 3 to cancel stale Rev 2 audit.
-	callMCP("save_review_notes", map[string]any{
-		"review_id":       created.ReviewID,
-		"revision":        2,
-		"summary_md":      "Guards MaxInt overflow.",
-		"step_summary_md": "Saturates Run at math.MaxInt.",
-		"tests":           []map[string]any{{"command": "go test ./...", "passed": true}},
-		"reading_order":   []string{"worker.go"},
+func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
+	h := newAuditTestHarness(t)
+	created := h.createSampleReview()
+
+	h.callMCP("save_review_notes", server.SaveReviewNotesRequest{
+		ReviewID:     created.ReviewID,
+		SummaryMD:    "Initial rev.",
+		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+		ReadingOrder: []string{"worker.go"},
+	})
+	select {
+	case <-h.wf.startNotify:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Rev 1 auto-audit")
+	}
+
+	// Push Rev 2 and promote ready.
+	resp := h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
+		HeadSHA: "333",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "worker.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   4,
+				AfterContent: "package worker\n\nfunc Run(n int) int {\n\treturn n\n}\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/worker.go\n@@ -0,0 +1,5 @@\n+package worker\n+\n+func Run(n int) int {\n+\treturn n\n+}\n",
+			},
+		},
+	}, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("push rev 2 status = %d", resp.StatusCode)
+	}
+	h.callMCP("save_review_notes", server.SaveReviewNotesRequest{
+		ReviewID:      created.ReviewID,
+		Revision:      2,
+		SummaryMD:     "Simplified Run.",
+		StepSummaryMD: "Return n directly.",
+		Tests:         []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+		ReadingOrder:  []string{"worker.go"},
 	})
 
+	// Start manual delta audit on Rev 2, complete agy with 0 findings, and reconcile timed-out codex via FinalizeReviewAuditRequest.
 	var deltaResp server.ReviewAuditDetailResponse
-	resp = doJSON(http.MethodPost, "/reviews/api/reviews/"+created.ReviewID+"/audits", "", server.StartReviewAuditRequest{
+	resp = h.doJSON(http.MethodPost, "/reviews/api/reviews/"+created.ReviewID+"/audits", "", server.StartReviewAuditRequest{
 		Revision: 2,
 		Mode:     store.AuditModeDelta,
 	}, &deltaResp)
@@ -532,20 +592,30 @@ func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
 		t.Fatalf("start delta audit status=%d audit=%+v", resp.StatusCode, deltaResp.Audit)
 	}
 
-	resp = doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/fail", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", server.FailReviewAuditRunRequest{
-		ErrorMessage: "rate limited",
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/complete", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", server.CompleteReviewAuditRunRequest{
+		SessionID: "agy-delta-1",
+		SummaryMD: "Clean delta.",
+		Findings:  []store.ReviewFindingInput{},
 	}, nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("fail codex status = %d", resp.StatusCode)
+		t.Fatalf("complete agy status = %d", resp.StatusCode)
 	}
 
-	resp = doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "", nil, nil)
+	var finResp server.ReviewAuditDetailResponse
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", server.FinalizeReviewAuditRequest{
+		FailedReviewers: []store.FailedReviewerRun{{Reviewer: store.ReviewerCodex, Error: "heartbeat timeout"}},
+	}, &finResp)
+	if resp.StatusCode != http.StatusOK || finResp.Audit.Status != store.AuditStatusAwaitingHuman {
+		t.Fatalf("finalize with timed-out codex status=%d audit=%+v", resp.StatusCode, finResp.Audit)
+	}
+
+	// Retry failed codex run, then push Rev 3 to cancel the active delta audit.
+	resp = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "", nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("retry codex status = %d", resp.StatusCode)
 	}
 
-	// Pushing Rev 3 cancels active Rev 2 delta audit workflow.
-	resp = doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
+	resp = h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
 		HeadSHA: "444",
 		Files: []store.ReviewFileInput{
 			{
@@ -562,15 +632,14 @@ func TestServerReviewAuditLifecycleAndWatchReplay(t *testing.T) {
 		t.Fatalf("push rev 3 status = %d", resp.StatusCode)
 	}
 
-	fakeWF.mu.Lock()
-	retries := append([]string(nil), fakeWF.retries...)
-	cancelled := append([]string(nil), fakeWF.cancelled...)
-	fakeWF.mu.Unlock()
+	h.wf.mu.Lock()
+	retries := append([]string(nil), h.wf.retries...)
+	cancelled := append([]string(nil), h.wf.cancelled...)
+	h.wf.mu.Unlock()
 	if len(retries) != 1 || retries[0] != store.ReviewerCodex {
 		t.Fatalf("expected codex retry signal, got %v", retries)
 	}
-	if len(cancelled) != 1 || cancelled[0] != deltaResp.Audit.WorkflowID {
+	if len(cancelled) == 0 || cancelled[len(cancelled)-1] != deltaResp.Audit.WorkflowID {
 		t.Fatalf("expected stale delta workflow cancelled on Rev 3 push, got %v (want %s)", cancelled, deltaResp.Audit.WorkflowID)
 	}
-	cancelWatch()
 }

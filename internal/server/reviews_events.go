@@ -474,30 +474,31 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 			}); err != nil {
 				return
 			}
-			if c.ID > replayMaxID {
-				replayMaxID = c.ID
-			}
+			replayMaxID = max(replayMaxID, c.ID)
 		}
 		lastCursor = replayMaxID
-	} else if reviewStatus == store.ReviewStatusArchived || (reviewStatus == store.ReviewStatusApproved && !ignoreApproved) {
-		_ = writeReviewSSEEvent(w, rc, &ReviewEvent{
-			Event:        "review.status",
-			ReviewID:     reviewID,
-			Revision:     currentRevision,
-			Status:       reviewStatus,
-			AfterComment: afterComment,
-		})
-		return
-	} else if pendingAudit != nil {
-		if err := writeReviewSSEEvent(w, rc, &ReviewEvent{
-			Event:        pendingAudit.Event,
-			ReviewID:     reviewID,
-			Revision:     pendingAudit.Revision,
-			AuditID:      pendingAudit.AuditID,
-			AuditStatus:  pendingAudit.AuditStatus,
-			AfterComment: afterComment,
-		}); err != nil {
+	} else {
+		if reviewStatus == store.ReviewStatusArchived || (reviewStatus == store.ReviewStatusApproved && !ignoreApproved) {
+			_ = writeReviewSSEEvent(w, rc, &ReviewEvent{
+				Event:        "review.status",
+				ReviewID:     reviewID,
+				Revision:     currentRevision,
+				Status:       reviewStatus,
+				AfterComment: afterComment,
+			})
 			return
+		}
+		if pendingAudit != nil {
+			if err := writeReviewSSEEvent(w, rc, &ReviewEvent{
+				Event:        pendingAudit.Event,
+				ReviewID:     reviewID,
+				Revision:     pendingAudit.Revision,
+				AuditID:      pendingAudit.AuditID,
+				AuditStatus:  pendingAudit.AuditStatus,
+				AfterComment: afterComment,
+			}); err != nil {
+				return
+			}
 		}
 	}
 
@@ -525,9 +526,7 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 				if ev.Comment.ID <= replayMaxID {
 					continue
 				}
-				if ev.Comment.ID > lastCursor {
-					lastCursor = ev.Comment.ID
-				}
+				lastCursor = max(lastCursor, ev.Comment.ID)
 			}
 			if ev.AfterComment == 0 && lastCursor > 0 {
 				ev.AfterComment = lastCursor

@@ -73,9 +73,10 @@ const AUDIT_STATUS_LABELS: Record<ReviewAuditStatus, string> = {
 };
 
 const SEV_RANK: Record<string, number> = {
-  high: 0,
-  medium: 1,
-  low: 2,
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
 };
 
 function isActiveAuditStatus(status?: ReviewAuditStatus): boolean {
@@ -288,19 +289,22 @@ function DrawerFindingCard({
 
       {primary.trigger_md ? (
         <div className="audit-finding-detail">
-          <strong>Trigger:</strong> {primary.trigger_md}
+          <strong>Trigger:</strong>
+          <MarkdownText text={primary.trigger_md} />
         </div>
       ) : null}
 
       {primary.suggested_fix_md ? (
         <div className="audit-finding-detail">
-          <strong>Suggested fix:</strong> {primary.suggested_fix_md}
+          <strong>Suggested fix:</strong>
+          <MarkdownText text={primary.suggested_fix_md} />
         </div>
       ) : null}
 
       {primary.main_agent_note ? (
         <div className="audit-finding-triage-note">
-          <strong>Main agent ({primary.triage_status}):</strong> {primary.main_agent_note}
+          <strong>Main agent ({primary.triage_status}):</strong>
+          <MarkdownText text={primary.main_agent_note} />
         </div>
       ) : null}
 
@@ -444,11 +448,11 @@ export function ReviewAuditDrawer({
     }
     const sortFn = (a: GroupedFinding, b: GroupedFinding) => {
       const sevDiff =
-        (SEV_RANK[a.primary.severity] ?? 3) - (SEV_RANK[b.primary.severity] ?? 3);
+        (SEV_RANK[a.primary.severity] ?? 4) - (SEV_RANK[b.primary.severity] ?? 4);
       if (sevDiff !== 0) {
         return sevDiff;
       }
-      return a.primary.file_path.localeCompare(b.primary.file_path) ||
+      return (a.primary.file_path ?? "").localeCompare(b.primary.file_path ?? "") ||
         a.primary.start_line - b.primary.start_line;
     };
     active.sort(sortFn);
@@ -463,6 +467,25 @@ export function ReviewAuditDrawer({
     }
     return counts;
   }, [auditDetail]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target?.tagName === "TEXTAREA" || (target?.tagName === "INPUT" && (target as HTMLInputElement).type !== "checkbox")) {
+        return;
+      }
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, onClose]);
 
   if (!open) {
     return null;
@@ -487,6 +510,7 @@ export function ReviewAuditDrawer({
       <aside
         className="audit-drawer"
         role="dialog"
+        aria-modal="true"
         aria-label="AI Code Review"
         onClick={(e) => e.stopPropagation()}
       >

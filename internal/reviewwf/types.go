@@ -118,10 +118,18 @@ type CompleteAuditSignal struct {
 	Reason string `json:"reason,omitempty"`
 }
 
-// FinalizeAuditInput instructs the workflow callback activity to finalize Pass 1 in Krakozhia.
+// FailedReviewerError records a reviewer whose activity failed or timed out during Pass 1 or retry.
+type FailedReviewerError struct {
+	Reviewer string `json:"reviewer"`
+	Error    string `json:"error,omitempty"`
+}
+
+// FinalizeAuditInput instructs the workflow callback activity to finalize Pass 1 or recover a failed rebuttal in Krakozhia.
 type FinalizeAuditInput struct {
-	ReviewID string `json:"review_id"`
-	AuditID  string `json:"audit_id"`
+	ReviewID        string                `json:"review_id"`
+	AuditID         string                `json:"audit_id"`
+	FailedReviewers []FailedReviewerError `json:"failed_reviewers,omitempty"`
+	RebuttalFailure string                `json:"rebuttal_failure,omitempty"`
 }
 
 // CancelAuditInput marks the audit cancelled in Krakozhia on workflow cancellation.

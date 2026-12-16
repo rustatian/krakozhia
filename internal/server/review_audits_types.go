@@ -36,6 +36,12 @@ type CancelReviewAuditRequest struct {
 	Reason string `json:"reason,omitempty"`
 }
 
+// FinalizeReviewAuditRequest reconciles workflow-observed failures when finalizing an audit pass.
+type FinalizeReviewAuditRequest struct {
+	FailedReviewers []store.FailedReviewerRun `json:"failed_reviewers,omitempty"`
+	RebuttalFailure string                    `json:"rebuttal_failure,omitempty"`
+}
+
 // AskReviewFindingRequest posts a human follow-up question on a finding from the browser UI.
 type AskReviewFindingRequest struct {
 	BodyMD string `json:"body_md"`
@@ -52,10 +58,9 @@ type ReplyReviewFindingRequest struct {
 	References        []store.ReviewCodeReference `json:"references,omitempty"`
 }
 
-// SubmitReviewFixPlanRequest records the human's approved and rejected fix choices for an audit.
+// SubmitReviewFixPlanRequest records the human's approved fix choices for an audit.
 type SubmitReviewFixPlanRequest struct {
 	ApprovedFindingIDs []int64 `json:"approved_finding_ids"`
-	RejectedFindingIDs []int64 `json:"rejected_finding_ids,omitempty"`
 }
 
 // ReviewAuditDetailResponse wraps a stored audit detail with an optional Temporal Web UI link.

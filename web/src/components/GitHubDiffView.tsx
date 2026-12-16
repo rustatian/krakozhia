@@ -6,7 +6,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type CSSProperties,
   type MouseEvent,
 } from "react";
 import {
@@ -31,10 +30,9 @@ import {
   type DiffLayoutMode,
   type DiffRow,
   type GroupedFinding,
-  type HighlightSegment,
   type LineRangeSelection,
 } from "../lib/diffViewUtils";
-import { useHighlightedLines, type UITheme } from "../lib/highlight";
+import { tokenStyle, useHighlightedLines, type UITheme } from "../lib/highlight";
 import type { SymbolDeclaration } from "../lib/reviewUtils";
 import type {
   FileChangeType,
@@ -61,7 +59,7 @@ export interface DiffFileItem {
 
 export interface DiffFocusTarget {
   filePath: string;
-  side?: "before" | "after" | "file";
+  side?: "before" | "after" | "general";
   line?: number;
   seq: number;
 }
@@ -110,35 +108,6 @@ const CHANGE_BADGE: Record<FileChangeType, { label: string; cls: string }> = {
   context: { label: "Context", cls: "chg-badge--context" },
 };
 
-function segmentStyle(seg: HighlightSegment): CSSProperties | undefined {
-  if (!seg.color && !seg.fontStyle) {
-    return undefined;
-  }
-  const style: CSSProperties = {};
-  if (seg.color) {
-    style.color = seg.color;
-  }
-  if (seg.fontStyle) {
-    if ((seg.fontStyle & 1) !== 0) {
-      style.fontStyle = "italic";
-    }
-    if ((seg.fontStyle & 2) !== 0) {
-      style.fontWeight = 600;
-    }
-    const decorations: string[] = [];
-    if ((seg.fontStyle & 4) !== 0) {
-      decorations.push("underline");
-    }
-    if ((seg.fontStyle & 8) !== 0) {
-      decorations.push("line-through");
-    }
-    if (decorations.length > 0) {
-      style.textDecoration = decorations.join(" ");
-    }
-  }
-  return style;
-}
-
 function RenderedDiffCode({
   row,
   tokens,
@@ -162,7 +131,7 @@ function RenderedDiffCode({
         <span
           key={i}
           className={seg.highlighted ? hlClass : undefined}
-          style={segmentStyle(seg)}
+          style={tokenStyle(seg)}
         >
           {seg.text}
         </span>
@@ -186,7 +155,7 @@ function InlineFindingCard({
 }) {
   const { primary, reviewers } = grouped;
   const lineLabel =
-    primary.side === "file" || primary.start_line <= 0
+    primary.side === "general" || primary.start_line <= 0
       ? "File"
       : primary.start_line === primary.end_line
         ? `L${primary.start_line}`
@@ -261,7 +230,9 @@ interface DiffFileCardProps {
   canToggleFixes: boolean;
   replyingCommentID: number;
   viewedBusy: boolean;
-  focusLine: { side?: "before" | "after" | "file"; line?: number; seq: number } | null;
+  focusSeq: number;
+  focusSide?: "before" | "after" | "general";
+  focusLineNum?: number;
   onSubmitComment: (
     filePath: string,
     side: "before" | "after",
@@ -295,7 +266,9 @@ const DiffFileCard = memo(function DiffFileCard({
   canToggleFixes,
   replyingCommentID,
   viewedBusy,
-  focusLine,
+  focusSeq,
+  focusSide,
+  focusLineNum,
   onSubmitComment,
   onReply,
   onToggleCommentStatus,
@@ -314,6 +287,7 @@ const DiffFileCard = memo(function DiffFileCard({
   const [flashKey, setFlashKey] = useState<string | null>(null);
 
   const cardRef = useRef<HTMLElement>(null);
+  const lastHandledFocusSeqRef = useRef(0);
 
   const visibleFindings = useMemo(
     () =>
@@ -364,11 +338,11 @@ const DiffFileCard = memo(function DiffFileCard({
       }
     }
 
-    if (focusLine?.line && focusLine.line > 0) {
-      if (focusLine.side === "before") {
-        pinBefore.add(focusLine.line);
+    if (focusLineNum && focusLineNum > 0) {
+      if (focusSide === "before") {
+        pinBefore.add(focusLineNum);
       } else {
-        pinAfter.add(focusLine.line);
+        pinAfter.add(focusLineNum);
       }
     }
 
@@ -428,7 +402,7 @@ const DiffFileCard = memo(function DiffFileCard({
       pinnedBeforeLines: pinBefore,
       pinnedAfterLines: pinAfter,
     };
-  }, [rawRows, threads, visibleFindings, draft, focusLine]);
+  }, [rawRows, threads, visibleFindings, draft, focusSide, focusLineNum]);
 
   const blocks = useMemo(
     () =>
@@ -454,20 +428,21 @@ const DiffFileCard = memo(function DiffFileCard({
     theme,
   );
 
-  // Expand and scroll smoothly when targeted from the sidebar or AI Review drawer.
+  // Expand and scroll smoothly once per distinct jump from the sidebar or AI Review drawer.
   useEffect(() => {
-    if (!focusLine) {
+    if (focusSeq <= 0 || focusSeq === lastHandledFocusSeqRef.current) {
       return;
     }
+    lastHandledFocusSeqRef.current = focusSeq;
     setCollapsed(false);
     const timer = window.setTimeout(() => {
       const cardEl = cardRef.current;
       if (!cardEl) {
         return;
       }
-      if (focusLine.line && focusLine.line > 0 && focusLine.side !== "file") {
-        const side = focusLine.side === "before" ? "before" : "after";
-        const key = `${side}:${focusLine.line}`;
+      if (focusLineNum && focusLineNum > 0 && focusSide !== "general") {
+        const side = focusSide === "before" ? "before" : "after";
+        const key = `${side}:${focusLineNum}`;
         const rowEl = cardEl.querySelector<HTMLElement>(`[data-anchor-key="${key}"]`);
         if (rowEl) {
           rowEl.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -478,7 +453,7 @@ const DiffFileCard = memo(function DiffFileCard({
       cardEl.scrollIntoView({ behavior: "smooth", block: "start" });
     }, 40);
     return () => window.clearTimeout(timer);
-  }, [focusLine]);
+  }, [focusSeq, focusSide, focusLineNum]);
 
   useEffect(() => {
     if (!flashKey) {
@@ -1080,14 +1055,7 @@ export function GitHubDiffView({
   return (
     <div className="gh-diff-feed">
       {files.map((file) => {
-        const focusLine =
-          focusedTarget && focusedTarget.filePath === file.path
-            ? {
-                side: focusedTarget.side,
-                line: focusedTarget.line,
-                seq: focusedTarget.seq,
-              }
-            : null;
+        const isTarget = focusedTarget !== null && focusedTarget.filePath === file.path;
         return (
           <DiffFileCard
             key={`${revision}-${file.path}`}
@@ -1105,7 +1073,9 @@ export function GitHubDiffView({
             canToggleFixes={canToggleFixes}
             replyingCommentID={replyingCommentID}
             viewedBusy={viewedBusy}
-            focusLine={focusLine}
+            focusSeq={isTarget ? focusedTarget.seq : 0}
+            focusSide={isTarget ? focusedTarget.side : undefined}
+            focusLineNum={isTarget ? focusedTarget.line : undefined}
             onSubmitComment={onSubmitComment}
             onReply={onReply}
             onToggleCommentStatus={onToggleCommentStatus}

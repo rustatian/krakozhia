@@ -184,15 +184,17 @@ export type ReviewAuditRunStatus =
   | "failed"
   | "cancelled";
 
-export type ReviewFindingSeverity = "high" | "medium" | "low";
+export type ReviewFindingSeverity = "critical" | "high" | "medium" | "low";
 export type ReviewFindingLikelihood = "high" | "medium" | "low";
 export type ReviewFindingCategory =
   | "bug"
   | "security"
   | "concurrency"
+  | "data_loss"
   | "performance"
-  | "api"
-  | "maintainability"
+  | "standards"
+  | "spec"
+  | "test"
   | "other";
 
 export type ReviewFindingTriageStatus =
@@ -228,15 +230,15 @@ export interface ReviewAudit {
 export interface ReviewAuditSummary {
   audit_id: string;
   revision: number;
-  mode: ReviewAuditMode;
   status: ReviewAuditStatus;
+  total_reviewers: number;
+  done_reviewers: number;
+  failed_reviewers?: number;
   total_findings: number;
   confirmed_count: number;
   dismissed_count: number;
   approved_fix_count: number;
   fixed_count: number;
-  failed_reviewers: number;
-  updated_at: string;
 }
 
 export interface ReviewAuditRun {
@@ -273,8 +275,8 @@ export interface ReviewFinding {
   severity: ReviewFindingSeverity;
   likelihood: ReviewFindingLikelihood;
   category: ReviewFindingCategory;
-  file_path: string;
-  side: "after" | "before" | "file";
+  file_path?: string;
+  side: "after" | "before" | "general";
   start_line: number;
   end_line: number;
   code_snippet?: string;
@@ -282,6 +284,7 @@ export interface ReviewFinding {
   body_md: string;
   trigger_md?: string;
   suggested_fix_md?: string;
+  references?: ReviewCodeReference[];
   triage_status: ReviewFindingTriageStatus;
   main_agent_note?: string;
   duplicate_of_id?: number;
@@ -301,11 +304,6 @@ export interface ReviewAuditDetail {
 
 export interface ReviewAuditDetailResponse extends ReviewAuditDetail {
   workflow_url?: string;
-}
-
-export interface ListReviewAuditsResponse {
-  audits: ReviewAudit[];
-  latest_audit?: ReviewAuditDetailResponse;
 }
 
 export interface ReviewDetailResponse {

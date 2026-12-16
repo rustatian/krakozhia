@@ -264,7 +264,9 @@ function cacheTokens(key: string, lines: ThemedToken[][]): void {
   tokenCache.set(key, lines);
 }
 
-export function tokenStyle(tok: ThemedToken): CSSProperties | undefined {
+export function tokenStyle(
+  tok: Pick<ThemedToken, "color" | "fontStyle">,
+): CSSProperties | undefined {
   if (!tok.color && !tok.fontStyle) {
     return undefined;
   }

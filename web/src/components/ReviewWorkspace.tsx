@@ -193,7 +193,7 @@ export function ReviewWorkspace({
 
   const syncAuditSelection = useCallback((nextAudit: ReviewAuditDetail | null | undefined) => {
     const key = nextAudit
-      ? `${nextAudit.audit.id}:${nextAudit.audit.status}:${nextAudit.findings.length}`
+      ? `${nextAudit.audit.id}:${nextAudit.audit.status}:${nextAudit.findings.map((f) => `${f.id}:${f.triage_status}:${f.human_decision}`).join(",")}`
       : "";
     if (key === lastSeededAuditKeyRef.current) {
       return;
@@ -1327,6 +1327,9 @@ export function ReviewWorkspace({
             const nextRev = Number(e.target.value);
             setCompareRevision(0);
             setSyncNotice(null);
+            setFocusedFindingID(null);
+            setFocusedTarget(null);
+            setAuditError(null);
             void loadDetail(nextRev);
           }}
         >
@@ -1769,7 +1772,6 @@ export function ReviewWorkspace({
                     diagram={rev.diagram}
                     mermaidFallback={rev.diagram_mermaid}
                     allFiles={detail.files}
-                    whyNotes={[]}
                     symbolIndex={symbolIndex}
                     theme={theme}
                     onJumpToFile={jumpToFile}

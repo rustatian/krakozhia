@@ -417,6 +417,13 @@ func (s *Server) newMCPServer() *mcp.Server {
 		return nil, mcpDeleteResourceOutput{Deleted: id}, nil
 	})
 
+	s.registerReviewMCPTools(srv)
+	s.registerTutorialMCPTools(srv)
+
+	return srv
+}
+
+func (s *Server) registerReviewMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_review_notes",
 		Description: "Attach summary, step summary, test matrix, reading order, optional diagram, and optional legacy WHY notes to a review revision and mark it ready. Promoting Revision 1 automatically starts the multi-agent review audit when Temporal is configured. Update summary_md for the full Base -> HEAD diff on revision 2+ and set step_summary_md to explain Rev N-1 -> Rev N.",
@@ -427,7 +434,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_review",
-		Description: "Fetch a code review's metadata, revision summary, file stats and hunks, WHY notes, comment threads, and clickable URL.",
+		Description: "Fetch a code review's metadata, revision summary, file stats and hunks, comment threads, optional legacy WHY notes, and clickable URL.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewInput) (*mcp.CallToolResult, MCPGetReviewResponse, error) {
 		detail, err := s.store.GetReview(ctx, in.ReviewID, in.Revision)
 		if err != nil {
@@ -438,7 +445,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_review_comments",
-		Description: "Fetch code review comment threads (defaulting to status=open) with exact code snippets, replies, and overlapping WHY notes.",
+		Description: "Fetch code review comment threads (defaulting to status=open) with exact code snippets and replies.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewCommentsInput) (*mcp.CallToolResult, mcpGetReviewCommentsOutput, error) {
 		status := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusOpen)
 		threads, err := s.store.ListReviewComments(ctx, &store.ReviewCommentFilter{
@@ -491,7 +498,9 @@ func (s *Server) newMCPServer() *mcp.Server {
 		res, err := s.markFindingsFixedMCP(ctx, &in)
 		return nil, res, err
 	})
+}
 
+func (s *Server) registerTutorialMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_tutorial_notes",
 		Description: "Attach overview, 20-30% scope budget, primary-source links, step summaries, declarative visuals, line-anchored sub-steps, verification checks, and inline notes to a tutorial and mark it ready.",
@@ -542,6 +551,4 @@ func (s *Server) newMCPServer() *mcp.Server {
 		updated, err := s.updateTutorialStatus(ctx, &in)
 		return nil, updated, err
 	})
-
-	return srv
 }

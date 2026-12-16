@@ -359,7 +359,7 @@ func TestStoreReviewAuditLifecycle(t *testing.T) {
 		t.Fatalf("expected LatestAudit on GetReview, got %+v err=%v", fullRev.LatestAudit, err)
 	}
 
-	// Push Rev 2, mark findings fixed in Rev 2 -> audit completes and wakeup clears.
+	// Push Rev 2, mark findings fixed in Rev 2 -> audit completes and FixedCount updates on ListReviews.
 	rev2, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
 		ReviewID: rev.ID,
 		Files: []store.ReviewFileInput{
@@ -391,6 +391,66 @@ func TestStoreReviewAuditLifecycle(t *testing.T) {
 	if detail.Audit.Status != store.AuditStatusCompleted {
 		t.Fatalf("status after marking all approved fixed = %q, want completed", detail.Audit.Status)
 	}
+	listAfterFix, err := s.ListReviews(ctx, &store.ReviewFilter{Project: "krakozhia"})
+	if err != nil || len(listAfterFix) != 1 || listAfterFix[0].AuditSummary == nil || listAfterFix[0].AuditSummary.FixedCount != 2 {
+		t.Fatalf("expected FixedCount=2 on ListReviews, got %+v err=%v", listAfterFix, err)
+	}
+}
+
+func TestStoreReviewAuditDeltaRetryAndCompleteOnApprove(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "feat: delta retry test",
+		Branch:  "feat/delta",
+		BaseRef: "main",
+		BaseSHA: "aaa",
+		HeadSHA: "bbb",
+		Files: []store.ReviewFileInput{
+			{
+				Path:          "main.go",
+				ChangeType:    store.FileChangeAdded,
+				AfterContent:  "package main\nfunc a() {}\n",
+				UnifiedDiff:   "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1,2 @@\n+package main\n+func a() {}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, SummaryMD: "Rev 1."}); err != nil {
+		t.Fatalf("SaveReviewNotes(rev1): %v", err)
+	}
+	aud1, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{ReviewID: rev.ID, Revision: 1, Mode: store.AuditModeFull})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit(rev1): %v", err)
+	}
+	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID: rev.ID, AuditID: aud1.Detail.Audit.ID, Reviewer: store.ReviewerAgy, SessionID: "agy-conv-1", SummaryMD: "Clean.",
+	}); err != nil {
+		t.Fatalf("CompleteReviewAuditRun(agy): %v", err)
+	}
+	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID: rev.ID, AuditID: aud1.Detail.Audit.ID, Reviewer: store.ReviewerCodex, SessionID: "codex-thread-1", SummaryMD: "Clean.",
+	}); err != nil {
+		t.Fatalf("CompleteReviewAuditRun(codex): %v", err)
+	}
+	if _, err := s.FinalizeReviewAuditPass(ctx, rev.ID, aud1.Detail.Audit.ID); err != nil {
+		t.Fatalf("FinalizeReviewAuditPass(rev1): %v", err)
+	}
+
+	rev2, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: rev.ID,
+		Files:    []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeModified, BeforeContent: "package main\nfunc a() {}\n", AfterContent: "package main\nfunc a() { _ = 1 }\n", UnifiedDiff: "--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,2 @@\n package main\n-func a() {}\n+func a() { _ = 1 }\n"}},
+	})
+	if err != nil {
+		t.Fatalf("AddReviewRevision: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, Revision: rev2.Revision, SummaryMD: "Rev 2.", StepSummaryMD: "Update a."}); err != nil {
+		t.Fatalf("SaveReviewNotes(rev2): %v", err)
+	}
 
 	// Delta audit on Rev 2 inherits prior reviewer sessions from Rev 1.
 	delta, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
@@ -408,10 +468,7 @@ func TestStoreReviewAuditLifecycle(t *testing.T) {
 		t.Fatalf("expected inherited prior sessions, got %+v", delta.PriorSessions)
 	}
 
-	// Fail one reviewer, verify partial failure + retry reset + cancel.
-	if _, err := s.FailReviewAuditRun(ctx, rev.ID, delta.Detail.Audit.ID, store.ReviewerCodex, "", "rate limited"); err != nil {
-		t.Fatalf("FailReviewAuditRun: %v", err)
-	}
+	// Reconcile timed-out codex via FinalizeReviewAuditPassWithFailures + verify retry reset + approval completion.
 	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
 		ReviewID:  rev.ID,
 		AuditID:   delta.Detail.Audit.ID,
@@ -420,9 +477,13 @@ func TestStoreReviewAuditLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("CompleteReviewAuditRun(delta agy): %v", err)
 	}
-	deltaDetail, err := s.FinalizeReviewAuditPass(ctx, rev.ID, delta.Detail.Audit.ID)
+	deltaDetail, err := s.FinalizeReviewAuditPassWithFailures(ctx, &store.FinalizeReviewAuditInput{
+		ReviewID:        rev.ID,
+		AuditID:         delta.Detail.Audit.ID,
+		FailedReviewers: []store.FailedReviewerRun{{Reviewer: store.ReviewerCodex, Error: "heartbeat timeout"}},
+	})
 	if err != nil {
-		t.Fatalf("FinalizeReviewAuditPass(delta): %v", err)
+		t.Fatalf("FinalizeReviewAuditPassWithFailures(delta): %v", err)
 	}
 	if deltaDetail.Audit.Status != store.AuditStatusAwaitingHuman {
 		t.Fatalf("partial failure with 0 findings status = %q, want awaiting_human", deltaDetail.Audit.Status)
@@ -431,8 +492,8 @@ func TestStoreReviewAuditLifecycle(t *testing.T) {
 	if err != nil || deltaDetail.Audit.Status != store.AuditStatusReviewing {
 		t.Fatalf("ResetReviewAuditRunForRetry = %+v err=%v", deltaDetail.Audit, err)
 	}
-	cancelled, err := s.CancelActiveReviewAudits(ctx, rev.ID, 3, "superseded by Rev 3")
-	if err != nil || len(cancelled) != 1 || cancelled[0].Status != store.AuditStatusCancelled {
-		t.Fatalf("CancelActiveReviewAudits = %+v err=%v", cancelled, err)
+	completed, err := s.CompleteActiveReviewAudits(ctx, rev.ID)
+	if err != nil || len(completed) != 1 || completed[0].Status != store.AuditStatusCompleted {
+		t.Fatalf("CompleteActiveReviewAudits = %+v err=%v", completed, err)
 	}
 }

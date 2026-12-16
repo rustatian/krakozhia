@@ -115,30 +115,30 @@ func (c *Client) StartAudit(ctx context.Context, workflowID string, in ReviewAud
 	return run.GetID(), run.GetFirstExecutionRunID(), nil
 }
 
-// SignalFollowup delivers a rebuttal or human question Signal to a running audit workflow.
-func (c *Client) SignalFollowup(ctx context.Context, workflowID, runID string, sig FollowupSignal) error {
+// SignalFollowup delivers a rebuttal or human question Signal to the active run of an audit workflow.
+func (c *Client) SignalFollowup(ctx context.Context, workflowID, _ string, sig FollowupSignal) error {
 	if c == nil || c.tc == nil {
 		return fmt.Errorf("temporal client is not configured")
 	}
-	return c.tc.SignalWorkflow(ctx, strings.TrimSpace(workflowID), strings.TrimSpace(runID), SignalFollowupRequest, sig)
+	return c.tc.SignalWorkflow(ctx, strings.TrimSpace(workflowID), "", SignalFollowupRequest, sig)
 }
 
-// SignalRetryReviewer asks a running audit workflow to retry one failed reviewer.
-func (c *Client) SignalRetryReviewer(ctx context.Context, workflowID, runID, reviewer string) error {
+// SignalRetryReviewer asks the active run of an audit workflow to retry one failed reviewer.
+func (c *Client) SignalRetryReviewer(ctx context.Context, workflowID, _, reviewer string) error {
 	if c == nil || c.tc == nil {
 		return fmt.Errorf("temporal client is not configured")
 	}
-	return c.tc.SignalWorkflow(ctx, strings.TrimSpace(workflowID), strings.TrimSpace(runID), SignalRetryReviewer, RetryReviewerSignal{
+	return c.tc.SignalWorkflow(ctx, strings.TrimSpace(workflowID), "", SignalRetryReviewer, RetryReviewerSignal{
 		Reviewer: reviewer,
 	})
 }
 
-// SignalComplete closes an active audit workflow cleanly.
-func (c *Client) SignalComplete(ctx context.Context, workflowID, runID, reason string) error {
+// SignalComplete closes the active run of an audit workflow cleanly.
+func (c *Client) SignalComplete(ctx context.Context, workflowID, _, reason string) error {
 	if c == nil || c.tc == nil {
 		return fmt.Errorf("temporal client is not configured")
 	}
-	return c.tc.SignalWorkflow(ctx, strings.TrimSpace(workflowID), strings.TrimSpace(runID), SignalCompleteAudit, CompleteAuditSignal{
+	return c.tc.SignalWorkflow(ctx, strings.TrimSpace(workflowID), "", SignalCompleteAudit, CompleteAuditSignal{
 		Reason: reason,
 	})
 }

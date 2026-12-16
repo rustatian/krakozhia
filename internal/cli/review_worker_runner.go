@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
@@ -193,7 +194,7 @@ func buildReviewerCommandArgs(opts *reviewerRunOptions) []string {
 		return args
 	default:
 		mode := cmp.Or(strings.TrimSpace(opts.AgyMode), "plan")
-		args := []string{"-p", opts.Prompt, "--output-format", "stream-json", "--mode", mode, "--add-dir", opts.RefDir}
+		args := []string{"-p", opts.Prompt, "--output-format", "stream-json", "--sandbox", "--mode", mode, "--add-dir", opts.RefDir}
 		if opts.SchemaPath != "" {
 			args = append(args, "--json-schema", opts.SchemaPath)
 		}
@@ -271,20 +272,32 @@ func (b *limitedBuffer) String() string {
 	return b.buf.String()
 }
 
+type streamJSONLResultObject struct {
+	ConversationID   string         `json:"conversation_id"`
+	CamelConvID      string         `json:"conversationId"`
+	SessionID        string         `json:"session_id"`
+	Response         string         `json:"response"`
+	Text             string         `json:"text"`
+	StructuredOutput jsontext.Value `json:"structured_output"`
+}
+
 type streamJSONLEvent struct {
-	Type           string `json:"type"`
-	ThreadID       string `json:"thread_id"`
-	ConversationID string `json:"conversation_id"`
-	CamelConvID    string `json:"conversationId"`
-	SessionID      string `json:"session_id"`
-	Result         string `json:"result"`
-	Response       string `json:"response"`
-	Text           string `json:"text"`
-	Content        string `json:"content"`
-	Message        string `json:"message"`
-	ToolName       string `json:"tool_name"`
-	Name           string `json:"name"`
-	Item           *struct {
+	Type             string         `json:"type"`
+	Event            string         `json:"event"`
+	StepType         string         `json:"step_type"`
+	ThreadID         string         `json:"thread_id"`
+	ConversationID   string         `json:"conversation_id"`
+	CamelConvID      string         `json:"conversationId"`
+	SessionID        string         `json:"session_id"`
+	Result           jsontext.Value `json:"result"`
+	StructuredOutput jsontext.Value `json:"structured_output"`
+	Response         string         `json:"response"`
+	Text             string         `json:"text"`
+	Content          string         `json:"content"`
+	Message          jsontext.Value `json:"message"`
+	ToolName         string         `json:"tool_name"`
+	Name             string         `json:"name"`
+	Item             *struct {
 		Type    string `json:"type"`
 		Text    string `json:"text"`
 		Command string `json:"command"`
@@ -321,11 +334,13 @@ func parseReviewerJSONLStream(r io.Reader, onProgress func(sessionID, stage stri
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			continue
 		}
+		resSessionID, resText := parseEventResult(ev.Result)
 		if sid := cmp.Or(
 			strings.TrimSpace(ev.ThreadID),
 			strings.TrimSpace(ev.ConversationID),
 			strings.TrimSpace(ev.CamelConvID),
 			strings.TrimSpace(ev.SessionID),
+			resSessionID,
 		); sid != "" {
 			sessionID = sid
 		}
@@ -335,9 +350,13 @@ func parseReviewerJSONLStream(r io.Reader, onProgress func(sessionID, stage stri
 			onProgress(sessionID, stage)
 		}
 
-		if txt := extractEventText(&ev); txt != "" {
+		if txt := extractEventText(&ev, resText); txt != "" {
 			lastAgentText = txt
 		}
+	}
+	// Drain any remaining stdout if scanning stopped early (for example on an oversized line) so cmd.Wait never deadlocks.
+	if scanner.Err() != nil {
+		_, _ = io.Copy(io.Discard, r)
 	}
 
 	if lastAgentText == "" && len(rawLines) > 0 {
@@ -349,12 +368,58 @@ func parseReviewerJSONLStream(r io.Reader, onProgress func(sessionID, stage stri
 	}
 }
 
+func parseEventResult(raw jsontext.Value) (sessionID, text string) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return "", strings.TrimSpace(s)
+		}
+		return "", ""
+	}
+	if trimmed[0] == '{' {
+		var obj streamJSONLResultObject
+		if err := json.Unmarshal(trimmed, &obj); err == nil {
+			sid := cmp.Or(
+				strings.TrimSpace(obj.ConversationID),
+				strings.TrimSpace(obj.CamelConvID),
+				strings.TrimSpace(obj.SessionID),
+			)
+			if so := rawJSONObjectString(obj.StructuredOutput); so != "" {
+				return sid, so
+			}
+			return sid, cmp.Or(strings.TrimSpace(obj.Response), strings.TrimSpace(obj.Text))
+		}
+	}
+	return "", ""
+}
+
+func rawJSONObjectString(raw jsontext.Value) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return ""
+	}
+	return string(trimmed)
+}
+
 func stageLabelForEvent(ev *streamJSONLEvent) string {
-	switch ev.Type {
+	kind := cmp.Or(strings.TrimSpace(ev.Type), strings.TrimSpace(ev.Event))
+	switch kind {
 	case "thread.started", "session.started", "init":
 		return "Started review session"
 	case "turn.started":
 		return "Analyzing diff and context"
+	case "step_update":
+		if tool := cmp.Or(strings.TrimSpace(ev.ToolName), strings.TrimSpace(ev.Name)); tool != "" {
+			return "Calling tool: " + tool
+		}
+		if step := strings.TrimSpace(ev.StepType); step != "" {
+			return "Running step: " + step
+		}
+		return "Reasoning over code paths"
 	case "item.started":
 		if ev.Item == nil {
 			return ""
@@ -381,12 +446,17 @@ func stageLabelForEvent(ev *streamJSONLEvent) string {
 	return ""
 }
 
-func extractEventText(ev *streamJSONLEvent) string {
+func extractEventText(ev *streamJSONLEvent, resText string) string {
+	if so := rawJSONObjectString(ev.StructuredOutput); so != "" {
+		return so
+	}
+	if resText != "" {
+		return resText
+	}
 	if ev.Item != nil && ev.Item.Type == "agent_message" && strings.TrimSpace(ev.Item.Text) != "" {
 		return strings.TrimSpace(ev.Item.Text)
 	}
 	return cmp.Or(
-		strings.TrimSpace(ev.Result),
 		strings.TrimSpace(ev.Response),
 		strings.TrimSpace(ev.Text),
 		strings.TrimSpace(ev.Content),

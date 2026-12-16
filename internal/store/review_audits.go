@@ -114,7 +114,9 @@ type ReviewAuditSummary struct {
 	FailedReviewers  int    `json:"failed_reviewers,omitzero"`
 	TotalFindings    int    `json:"total_findings"`
 	ConfirmedCount   int    `json:"confirmed_count"`
+	DismissedCount   int    `json:"dismissed_count"`
 	ApprovedFixCount int    `json:"approved_fix_count"`
+	FixedCount       int    `json:"fixed_count"`
 }
 
 // ReviewAuditRun tracks one independent reviewer execution (for example agy or codex) within an audit.
@@ -626,8 +628,9 @@ func (s *Store) CompleteReviewAuditRun(ctx context.Context, in *CompleteReviewAu
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
-	if auditStatus == AuditStatusCancelled {
-		return ReviewAuditDetail{}, fmt.Errorf("%w: audit %s is cancelled", ErrConflict, auditID)
+	switch auditStatus {
+	case AuditStatusCancelled, AuditStatusCompleted, AuditStatusFailed, AuditStatusFixesApproved:
+		return ReviewAuditDetail{}, fmt.Errorf("%w: audit %s is %s", ErrConflict, auditID, auditStatus)
 	}
 
 	files, err := loadReviewFilesTx(ctx, tx, reviewID, revision)
@@ -786,10 +789,35 @@ func (s *Store) FailReviewAuditRun(ctx context.Context, reviewID, auditID, revie
 	return detail, nil
 }
 
+// FailedReviewerRun records a reviewer that failed or timed out before reporting back to the server.
+type FailedReviewerRun struct {
+	Reviewer string `json:"reviewer"`
+	Error    string `json:"error,omitempty"`
+}
+
+// FinalizeReviewAuditInput carries optional workflow-observed failures when finalizing an audit pass.
+type FinalizeReviewAuditInput struct {
+	ReviewID        string
+	AuditID         string
+	FailedReviewers []FailedReviewerRun
+	RebuttalFailure string
+}
+
 // FinalizeReviewAuditPass transitions an audit after Pass 1 fan-out completes across all reviewers.
 func (s *Store) FinalizeReviewAuditPass(ctx context.Context, reviewID, auditID string) (ReviewAuditDetail, error) {
-	cleanReview := strings.TrimSpace(reviewID)
-	cleanAudit := strings.TrimSpace(auditID)
+	return s.FinalizeReviewAuditPassWithFailures(ctx, &FinalizeReviewAuditInput{
+		ReviewID: reviewID,
+		AuditID:  auditID,
+	})
+}
+
+// FinalizeReviewAuditPassWithFailures reconciles timed-out reviewer runs or failed rebuttals and transitions audit status.
+func (s *Store) FinalizeReviewAuditPassWithFailures(ctx context.Context, in *FinalizeReviewAuditInput) (ReviewAuditDetail, error) {
+	if in == nil {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: finalize input is required", ErrInvalidInput)
+	}
+	cleanReview := strings.TrimSpace(in.ReviewID)
+	cleanAudit := strings.TrimSpace(in.AuditID)
 	if cleanReview == "" || cleanAudit == "" {
 		return ReviewAuditDetail{}, fmt.Errorf("%w: review_id and audit_id are required", ErrInvalidInput)
 	}
@@ -816,6 +844,50 @@ func (s *Store) FinalizeReviewAuditPass(ctx context.Context, reviewID, auditID s
 			return ReviewAuditDetail{}, err
 		}
 		return detail, nil
+	}
+
+	if auditStatus == AuditStatusRebuttalRunning && strings.TrimSpace(in.RebuttalFailure) != "" {
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_findings
+			SET triage_status = $2, updated_at = NOW()
+			WHERE audit_id = $1 AND triage_status = $3`,
+			cleanAudit, FindingTriagePending, FindingTriageDisputed); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_audits
+			SET status = $2, error_message = $3, updated_at = NOW()
+			WHERE id = $1`,
+			cleanAudit, AuditStatusAwaitingTriage, sanitizeAuditError("rebuttal failed: "+in.RebuttalFailure)); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		detail, err := loadReviewAuditDetailTx(ctx, tx, cleanAudit)
+		if err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+		return detail, nil
+	}
+
+	for _, fr := range in.FailedReviewers {
+		revName, normErr := NormalizeReviewerName(fr.Reviewer)
+		if normErr != nil {
+			continue
+		}
+		errMsg := sanitizeAuditError(cmp.Or(strings.TrimSpace(fr.Error), "reviewer activity failed"))
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_audit_runs
+			SET status = $3,
+			    stage_message = 'Failed',
+			    error_message = CASE WHEN error_message <> '' THEN error_message ELSE $4 END,
+			    finished_at = COALESCE(finished_at, NOW()),
+			    updated_at = NOW()
+			WHERE audit_id = $1 AND reviewer = $2 AND status IN ('queued', 'running')`,
+			cleanAudit, revName, AuditRunStatusFailed, errMsg); err != nil {
+			return ReviewAuditDetail{}, err
+		}
 	}
 
 	runs, err := listReviewAuditRunsTx(ctx, tx, cleanAudit)
@@ -1054,6 +1126,61 @@ func (s *Store) CancelActiveReviewAudits(ctx context.Context, reviewID string, b
 	return cancelled, nil
 }
 
+// CompleteActiveReviewAudits marks non-terminal audits completed (and unfinished runs cancelled) when a review is approved.
+func (s *Store) CompleteActiveReviewAudits(ctx context.Context, reviewID string) ([]ReviewAudit, error) {
+	cleanReview := strings.TrimSpace(reviewID)
+	if cleanReview == "" {
+		return nil, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, `
+		UPDATE review_audits
+		SET status = $2, updated_at = NOW()
+		WHERE review_id = $1
+		  AND status NOT IN ('completed', 'failed', 'cancelled')
+		RETURNING `+reviewAuditColumns,
+		cleanReview, AuditStatusCompleted)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	completed := make([]ReviewAudit, 0)
+	ids := make([]string, 0)
+	for rows.Next() {
+		a, err := scanReviewAudit(rows)
+		if err != nil {
+			return nil, err
+		}
+		completed = append(completed, a)
+		ids = append(ids, a.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if len(ids) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_audit_runs
+			SET status = $2, stage_message = 'Closed on approval', finished_at = COALESCE(finished_at, NOW()), updated_at = NOW()
+			WHERE audit_id = ANY($1) AND status IN ('queued', 'running')`,
+			ids, AuditRunStatusCancelled); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return completed, nil
+}
+
 // GetReviewAudit fetches a single audit with its runs, findings, and message threads.
 func (s *Store) GetReviewAudit(ctx context.Context, reviewID, auditID string) (ReviewAuditDetail, error) {
 	cleanReview := strings.TrimSpace(reviewID)
@@ -1142,14 +1269,15 @@ type findingAnchor struct {
 
 func anchorFindingLocation(in *ReviewFindingInput, fileByPath map[string]*ReviewFile) findingAnchor {
 	side := strings.ToLower(strings.TrimSpace(in.Side))
-	if side == "" {
+	switch side {
+	case "":
 		if strings.TrimSpace(in.FilePath) == "" {
 			side = SideGeneral
 		} else {
 			side = SideAfter
 		}
-	}
-	if side != SideAfter && side != SideBefore && side != SideGeneral {
+	case SideAfter, SideBefore, SideGeneral:
+	default:
 		side = SideGeneral
 	}
 	if side == SideGeneral || strings.TrimSpace(in.FilePath) == "" {
@@ -1172,33 +1300,25 @@ func anchorFindingLocation(in *ReviewFindingInput, fileByPath map[string]*Review
 	maxLines := CountLines(content)
 	if maxLines == 0 {
 		// Fall back to the opposite side if the reviewer flipped before/after on an added or deleted file.
-		if side == SideAfter && CountLines(f.BeforeContent) > 0 {
+		switch {
+		case side == SideAfter && CountLines(f.BeforeContent) > 0:
 			side = SideBefore
 			content = f.BeforeContent
 			maxLines = CountLines(content)
-		} else if side == SideBefore && CountLines(f.AfterContent) > 0 {
+		case side == SideBefore && CountLines(f.AfterContent) > 0:
 			side = SideAfter
 			content = f.AfterContent
 			maxLines = CountLines(content)
-		} else {
+		default:
 			return findingAnchor{filePath: cleanPath, side: SideGeneral}
 		}
 	}
 
-	startLine := in.StartLine
-	endLine := in.EndLine
-	if startLine <= 0 {
+	if in.StartLine <= 0 {
 		return findingAnchor{filePath: cleanPath, side: SideGeneral}
 	}
-	if startLine > maxLines {
-		startLine = maxLines
-	}
-	if endLine < startLine {
-		endLine = startLine
-	}
-	if endLine > maxLines {
-		endLine = maxLines
-	}
+	startLine := min(in.StartLine, maxLines)
+	endLine := min(max(in.EndLine, startLine), maxLines)
 
 	return findingAnchor{
 		filePath:  cleanPath,
@@ -1363,7 +1483,9 @@ func loadReviewAuditSummaries(ctx context.Context, q rowsQuerier, reviewIDs []st
 		       COALESCE(r.failed_reviewers, 0),
 		       COALESCE(f.total_findings, 0),
 		       COALESCE(f.confirmed_count, 0),
-		       COALESCE(f.approved_fix_count, 0)
+		       COALESCE(f.dismissed_count, 0),
+		       COALESCE(f.approved_fix_count, 0),
+		       COALESCE(f.fixed_count, 0)
 		FROM latest l
 		LEFT JOIN (
 			SELECT audit_id,
@@ -1377,7 +1499,9 @@ func loadReviewAuditSummaries(ctx context.Context, q rowsQuerier, reviewIDs []st
 			SELECT audit_id,
 			       count(*) FILTER (WHERE duplicate_of_id IS NULL) AS total_findings,
 			       count(*) FILTER (WHERE duplicate_of_id IS NULL AND triage_status = 'confirmed') AS confirmed_count,
-			       count(*) FILTER (WHERE duplicate_of_id IS NULL AND human_decision = 'approved') AS approved_fix_count
+			       count(*) FILTER (WHERE duplicate_of_id IS NULL AND triage_status = 'dismissed') AS dismissed_count,
+			       count(*) FILTER (WHERE duplicate_of_id IS NULL AND human_decision = 'approved') AS approved_fix_count,
+			       count(*) FILTER (WHERE duplicate_of_id IS NULL AND fixed_in_revision > 0) AS fixed_count
 			FROM review_findings
 			GROUP BY audit_id
 		) f ON f.audit_id = l.id`, reviewIDs)
@@ -1393,7 +1517,8 @@ func loadReviewAuditSummaries(ctx context.Context, q rowsQuerier, reviewIDs []st
 		if err := rows.Scan(
 			&reviewID, &s.AuditID, &s.Revision, &s.Status,
 			&s.TotalReviewers, &s.DoneReviewers, &s.FailedReviewers,
-			&s.TotalFindings, &s.ConfirmedCount, &s.ApprovedFixCount,
+			&s.TotalFindings, &s.ConfirmedCount, &s.DismissedCount,
+			&s.ApprovedFixCount, &s.FixedCount,
 		); err != nil {
 			return nil, err
 		}

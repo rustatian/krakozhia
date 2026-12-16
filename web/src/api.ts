@@ -1,5 +1,4 @@
 import type {
-  ListReviewAuditsResponse,
   Review,
   ReviewAuditDetailResponse,
   ReviewAuditMode,
@@ -178,14 +177,6 @@ export async function startReviewAudit(
   );
 }
 
-export async function listReviewAudits(
-  reviewID: string,
-): Promise<ListReviewAuditsResponse> {
-  return requestJSON<ListReviewAuditsResponse>(
-    `/reviews/api/reviews/${encodeURIComponent(reviewID)}/audits`,
-  );
-}
-
 export async function cancelReviewAudit(
   reviewID: string,
   auditID: string,
@@ -230,7 +221,6 @@ export async function submitReviewFixPlan(
   reviewID: string,
   auditID: string,
   approvedFindingIDs: number[],
-  rejectedFindingIDs?: number[],
 ): Promise<ReviewAuditDetailResponse> {
   return requestJSON<ReviewAuditDetailResponse>(
     `/reviews/api/reviews/${encodeURIComponent(reviewID)}/audits/${encodeURIComponent(auditID)}/fix-plan`,
@@ -238,7 +228,6 @@ export async function submitReviewFixPlan(
       method: "POST",
       body: JSON.stringify({
         approved_finding_ids: approvedFindingIDs,
-        rejected_finding_ids: rejectedFindingIDs ?? [],
       }),
     },
   );

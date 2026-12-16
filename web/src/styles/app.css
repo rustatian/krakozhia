@@ -977,20 +977,11 @@ button:disabled {
   color: var(--text-faint);
 }
 
-.tree-why,
 .tree-open {
   padding: 1px 5px;
   border-radius: 4px;
   font-size: 10.5px;
   font-weight: 600;
-}
-
-.tree-why {
-  background-color: var(--accent-bg);
-  color: var(--accent);
-}
-
-.tree-open {
   background-color: var(--amber-bg);
   color: var(--amber);
 }
@@ -3538,17 +3529,6 @@ button:disabled {
   overflow: hidden;
 }
 
-/* Option C Review Workbench */
-
-.review-workbench {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-  background-color: var(--bg-canvas);
-}
-
 .review-banner {
   margin: 8px 12px 0;
   flex: 0 0 auto;
@@ -3567,107 +3547,6 @@ button:disabled {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-}
-
-.editor-tabs-bar {
-  flex: 0 0 36px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding-right: 10px;
-  background-color: var(--bg-chrome);
-  border-bottom: 1px solid var(--border);
-  min-width: 0;
-}
-
-.editor-tabs-strip {
-  flex: 1 1 auto;
-  min-width: 0;
-  height: 100%;
-  display: flex;
-  align-items: stretch;
-  overflow-x: auto;
-  scrollbar-width: none;
-}
-
-.editor-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 0 12px;
-  border: none;
-  border-right: 1px solid var(--border);
-  border-top: 2px solid transparent;
-  background-color: var(--bg-elevated);
-  color: var(--text-faint);
-  font-family: var(--font-mono);
-  font-size: 12px;
-  white-space: nowrap;
-  cursor: pointer;
-}
-
-.editor-tab:hover {
-  color: var(--text);
-  background-color: var(--bg-card);
-}
-
-.editor-tab--active {
-  background-color: var(--bg-canvas);
-  color: var(--text-bright);
-  border-top-color: var(--yellow);
-  font-weight: 600;
-}
-
-.editor-tab-viewed {
-  color: var(--green);
-}
-
-.editor-tabs-actions {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.hunk-stepper {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
-
-.hunk-stepper-label {
-  font-size: 11.5px;
-  color: var(--yellow);
-  font-weight: 600;
-  min-width: 30px;
-  text-align: center;
-}
-
-.editor-file-subbar {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 5px 14px;
-  background-color: var(--bg-canvas);
-  border-bottom: 1px solid var(--border);
-  font-size: 11.5px;
-}
-
-.editor-file-fullpath {
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.editor-file-meta {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
 }
 
 /* Option C Split Stage + Active Dashed Connector */
@@ -4840,7 +4719,7 @@ button:disabled {
   border: 1px solid var(--border);
   border-radius: 8px;
   background-color: var(--bg-surface);
-  overflow: hidden;
+  overflow: clip;
   min-width: 0;
 }
 
@@ -5177,6 +5056,7 @@ button:disabled {
   gap: 6px;
 }
 
+.gh-inline-finding--critical,
 .gh-inline-finding--high {
   border-left-color: var(--red);
 }
@@ -5587,6 +5467,7 @@ button:disabled {
   gap: 7px;
 }
 
+.audit-finding-card--critical,
 .audit-finding-card--high {
   border-left-color: var(--red);
 }
@@ -5633,6 +5514,11 @@ button:disabled {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
+}
+
+.audit-sev-pill--critical {
+  background-color: var(--red);
+  color: #fbf1c7;
 }
 
 .audit-sev-pill--high {

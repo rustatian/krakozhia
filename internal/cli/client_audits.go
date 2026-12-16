@@ -54,10 +54,10 @@ func (c *Client) FailReviewAuditRun(ctx context.Context, reviewID, auditID, revi
 }
 
 // FinalizeReviewAudit calls POST /api/v1/reviews/{id}/audits/{auditID}/finalize.
-func (c *Client) FinalizeReviewAudit(ctx context.Context, reviewID, auditID string) (server.ReviewAuditDetailResponse, error) {
+func (c *Client) FinalizeReviewAudit(ctx context.Context, reviewID, auditID string, req *server.FinalizeReviewAuditRequest) (server.ReviewAuditDetailResponse, error) {
 	var res server.ReviewAuditDetailResponse
 	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", url.PathEscape(reviewID), url.PathEscape(auditID))
-	err := c.doJSON(ctx, http.MethodPost, path, map[string]any{}, &res)
+	err := c.doJSON(ctx, http.MethodPost, path, req, &res)
 	return res, err
 }
 
