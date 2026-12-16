@@ -1,11 +1,18 @@
 import { describe, expect, it } from "vitest";
 import type { ThemedToken } from "shiki/core";
-import type { ReviewFinding } from "../types";
+import type {
+  ReviewAuditRun,
+  ReviewAuditStatus,
+  ReviewFinding,
+  ReviewFindingMessage,
+} from "../types";
 import {
   buildDiffBlocks,
   buildRawDiffRows,
   buildSplitRows,
+  canAskAuditFinding,
   groupFindingsByDuplicate,
+  isFindingMessageAwaitingReply,
   isLineInSelection,
   mergeTokensWithHighlights,
 } from "./diffViewUtils";
@@ -122,5 +129,90 @@ describe("diffViewUtils", () => {
     expect(isLineInSelection(sel, "a.go", "after", 15)).toBe(false);
     expect(isLineInSelection(sel, "a.go", "before", 12)).toBe(false);
     expect(isLineInSelection(sel, "b.go", "after", 12)).toBe(false);
+  });
+
+  it("gates finding questions on non-terminal audit status and target reviewer completion", () => {
+    const runs: ReviewAuditRun[] = [
+      {
+        id: 1,
+        audit_id: "aud_1",
+        reviewer: "codex",
+        status: "completed",
+        updated_at: "2026-12-16T00:00:00Z",
+      },
+      {
+        id: 2,
+        audit_id: "aud_1",
+        reviewer: "agy",
+        status: "running",
+        updated_at: "2026-12-16T00:00:00Z",
+      },
+    ];
+
+    const cases: Array<{
+      name: string;
+      status: ReviewAuditStatus | undefined;
+      reviewer: string;
+      want: boolean;
+    }> = [
+      { name: "completed_reviewer_during_reviewing", status: "reviewing", reviewer: "codex", want: true },
+      { name: "running_reviewer_during_reviewing", status: "reviewing", reviewer: "agy", want: false },
+      { name: "completed_reviewer_awaiting_human", status: "awaiting_human", reviewer: "codex", want: true },
+      { name: "completed_audit_blocks_ask", status: "completed", reviewer: "codex", want: false },
+      { name: "cancelled_audit_blocks_ask", status: "cancelled", reviewer: "codex", want: false },
+      { name: "failed_audit_blocks_ask", status: "failed", reviewer: "codex", want: false },
+      { name: "unknown_reviewer_blocks_ask", status: "awaiting_human", reviewer: "claude", want: false },
+    ];
+
+    for (const tc of cases) {
+      expect(canAskAuditFinding(tc.status, runs, tc.reviewer), tc.name).toBe(tc.want);
+    }
+  });
+
+  it("detects unanswered questions and challenges while hiding waiting state on terminal audits", () => {
+    const q1: ReviewFindingMessage = {
+      id: 1,
+      finding_id: 3,
+      author: "human",
+      stance: "question",
+      body_md: "First question",
+      created_at: "2026-12-16T00:00:00Z",
+    };
+    const r1: ReviewFindingMessage = {
+      id: 2,
+      finding_id: 3,
+      reply_to_message_id: 1,
+      author: "reviewer",
+      reviewer: "codex",
+      stance: "maintained",
+      body_md: "First reply",
+      created_at: "2026-12-16T00:01:00Z",
+    };
+    const q2: ReviewFindingMessage = {
+      id: 3,
+      finding_id: 3,
+      author: "human",
+      stance: "question",
+      body_md: "Second queued question",
+      created_at: "2026-12-16T00:02:00Z",
+    };
+    const c1: ReviewFindingMessage = {
+      id: 4,
+      finding_id: 3,
+      author: "main_agent",
+      stance: "challenge",
+      body_md: "Challenge waiting for reply",
+      created_at: "2026-12-16T00:03:00Z",
+    };
+    const messages = [q1, r1, q2, c1];
+
+    expect(isFindingMessageAwaitingReply("awaiting_human", messages, q1)).toBe(false);
+    expect(isFindingMessageAwaitingReply("awaiting_human", messages, r1)).toBe(false);
+    expect(isFindingMessageAwaitingReply("awaiting_human", messages, q2)).toBe(true);
+    expect(isFindingMessageAwaitingReply("rebuttal_running", messages, c1)).toBe(true);
+    expect(isFindingMessageAwaitingReply("reviewing", [q2], q2)).toBe(true);
+    expect(isFindingMessageAwaitingReply("completed", messages, q2)).toBe(false);
+    expect(isFindingMessageAwaitingReply("cancelled", messages, q2)).toBe(false);
+    expect(isFindingMessageAwaitingReply("failed", messages, q2)).toBe(false);
   });
 });

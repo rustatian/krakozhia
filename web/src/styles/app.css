@@ -5713,6 +5713,7 @@ button:disabled {
 .audit-msg-meta {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   font-size: 11.5px;
 }
@@ -5747,6 +5748,19 @@ button:disabled {
 .audit-stance--revised {
   background-color: var(--yellow-bg);
   color: var(--yellow);
+}
+
+.audit-msg-waiting {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background-color: var(--accent-bg);
+  color: var(--sev-low-text);
 }
 
 .audit-msg-body {

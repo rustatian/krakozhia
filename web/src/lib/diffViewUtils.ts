@@ -1,6 +1,12 @@
 import { diffLines, diffWordsWithSpace } from "diff";
 import type { ThemedToken } from "shiki/core";
-import type { FileChangeType, ReviewFinding } from "../types";
+import type {
+  FileChangeType,
+  ReviewAuditRun,
+  ReviewAuditStatus,
+  ReviewFinding,
+  ReviewFindingMessage,
+} from "../types";
 import { splitContentLines } from "./reviewUtils";
 
 export type DiffLayoutMode = "unified" | "split";
@@ -541,5 +547,44 @@ export function isLineInSelection(
     selection.side === side &&
     line >= selection.startLine &&
     line <= selection.endLine
+  );
+}
+
+function isTerminalAuditStatus(status: ReviewAuditStatus | undefined): boolean {
+  return (
+    !status ||
+    status === "cancelled" ||
+    status === "failed" ||
+    status === "completed"
+  );
+}
+
+export function canAskAuditFinding(
+  auditStatus: ReviewAuditStatus | undefined,
+  runs: readonly ReviewAuditRun[] | undefined,
+  reviewer: string,
+): boolean {
+  if (isTerminalAuditStatus(auditStatus)) {
+    return false;
+  }
+  return Boolean(
+    runs?.some((run) => run.reviewer === reviewer && run.status === "completed"),
+  );
+}
+
+export function isFindingMessageAwaitingReply(
+  auditStatus: ReviewAuditStatus | undefined,
+  messages: readonly ReviewFindingMessage[] | undefined,
+  message: ReviewFindingMessage,
+): boolean {
+  if (isTerminalAuditStatus(auditStatus) || message.author === "reviewer") {
+    return false;
+  }
+  const list = messages ?? [];
+  return !list.some(
+    (candidate) =>
+      candidate.author === "reviewer" &&
+      (candidate.reply_to_message_id === message.id ||
+        (!candidate.reply_to_message_id && candidate.id > message.id)),
   );
 }
