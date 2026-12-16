@@ -228,8 +228,8 @@ func newReviewWatchCmd(env *cliEnv) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "watch <id>",
-		Short: "Wait for the next human comment or status event on a review",
-		Long: `Connect to the review SSE stream, reconnect automatically on transient failures, print one JSON event when a human comments or changes the review status, and exit 0.
+		Short: "Wait for the next human comment, AI audit milestone, or status event on a review",
+		Long: `Connect to the review SSE stream, reconnect automatically on transient failures, print one JSON event when a human comments, an AI audit finishes Pass 1 (agent_review.ready_for_triage), a human approves fixes (findings.fix_approved), or the review status changes, and exit 0.
 Pass --timeout 0 to wait indefinitely (recommended for background agent watchers).
 After handling an event, restart watch with --after-comment <next_after_comment>.
 Omit --ignore-approved after pushing a new revision; use --ignore-approved only when watching an already-approved revision for late comments.`,

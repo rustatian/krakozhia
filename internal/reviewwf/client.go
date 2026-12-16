@@ -17,6 +17,7 @@ type ClientConfig struct {
 	WorkflowTaskQueue   string
 	ReviewerQueuePrefix string
 	UIURL               string
+	Lazy                bool
 }
 
 // Client wraps go.temporal.io/sdk/client for starting, signaling, querying, and cancelling review audits.
@@ -35,10 +36,19 @@ func Dial(cfg ClientConfig) (*Client, error) {
 		return nil, fmt.Errorf("temporal address is required")
 	}
 	ns := cmp.Or(strings.TrimSpace(cfg.Namespace), client.DefaultNamespace)
-	tc, err := client.Dial(client.Options{
+	opts := client.Options{
 		HostPort:  addr,
 		Namespace: ns,
-	})
+	}
+	var (
+		tc  client.Client
+		err error
+	)
+	if cfg.Lazy {
+		tc, err = client.NewLazyClient(opts)
+	} else {
+		tc, err = client.Dial(opts)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("dial temporal %s: %w", addr, err)
 	}

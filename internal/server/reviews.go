@@ -91,7 +91,7 @@ type SaveReviewNotesRequest struct {
 	Diagram        *store.ReviewDiagram       `json:"diagram,omitempty"`
 	DiagramMermaid string                     `json:"diagram_mermaid,omitempty"`
 	SourceAgent    string                     `json:"source_agent,omitempty"`
-	WhyNotes       []store.ReviewWhyNoteInput `json:"why_notes"`
+	WhyNotes       []store.ReviewWhyNoteInput `json:"why_notes,omitempty"`
 }
 
 // SaveReviewNotesResponse returns the promoted review URL and hunk coverage report.
@@ -105,7 +105,8 @@ type SaveReviewNotesResponse struct {
 
 // ReviewDetailResponse returns a complete review revision payload along with its clickable URL.
 type ReviewDetailResponse struct {
-	URL string `json:"url"`
+	URL              string `json:"url"`
+	AuditWorkflowURL string `json:"audit_workflow_url,omitempty"`
 	store.ReviewDetail
 }
 
@@ -307,6 +308,7 @@ func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request)
 		writeError(w, err)
 		return
 	}
+	s.cancelActiveAuditsForReview(r.Context(), res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
 	s.reviewHub.publish(&ReviewEvent{
 		Event:    "revision.created",
 		ReviewID: res.ID,
@@ -365,9 +367,14 @@ func (s *Server) handleGetReview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
+	var auditWFURL string
+	if detail.LatestAudit != nil {
+		auditWFURL = s.auditWorkflowURL(detail.LatestAudit.Audit.WorkflowID, detail.LatestAudit.Audit.WorkflowRunID)
+	}
 	writeJSON(w, http.StatusOK, ReviewDetailResponse{
-		URL:          s.reviewURL(r.Context(), r, id),
-		ReviewDetail: detail,
+		URL:              s.reviewURL(r.Context(), r, id),
+		AuditWorkflowURL: auditWFURL,
+		ReviewDetail:     detail,
 	})
 }
 
@@ -377,6 +384,7 @@ func (s *Server) handleDeleteReview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, badRequestError{msg: "review id is required"})
 		return
 	}
+	s.cancelActiveAuditsForReview(r.Context(), id, 0, "review deleted")
 	if err := s.store.DeleteReview(r.Context(), id); err != nil {
 		writeError(w, err)
 		return
@@ -499,6 +507,12 @@ func (s *Server) handleBrowserUpdateReviewStatus(w http.ResponseWriter, r *http.
 		writeError(w, err)
 		return
 	}
+	switch updated.Status {
+	case store.ReviewStatusApproved:
+		s.completeActiveAuditsForReview(r.Context(), reviewID, "review_approved")
+	case store.ReviewStatusArchived:
+		s.cancelActiveAuditsForReview(r.Context(), reviewID, 0, "review archived")
+	}
 	s.reviewHub.publish(&ReviewEvent{
 		Event:    "review.status",
 		ReviewID: reviewID,
@@ -581,6 +595,7 @@ func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if res.Synced {
+		s.cancelActiveAuditsForReview(ctx, res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
 		s.reviewHub.publish(&ReviewEvent{
 			Event:    "revision.ready",
 			ReviewID: res.ID,
@@ -642,6 +657,9 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesReques
 		Revision: res.Revision,
 		Status:   res.Status,
 	})
+	if res.Revision == 1 {
+		s.triggerRev1AutoAudit(res.ID)
+	}
 	return SaveReviewNotesResponse{
 		ReviewID: res.ID,
 		Revision: res.Revision,

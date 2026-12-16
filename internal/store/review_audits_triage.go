@@ -14,6 +14,7 @@ import (
 // ChallengeReviewFindingInput posts a main-agent rebuttal challenge or a human follow-up question on one finding.
 type ChallengeReviewFindingInput struct {
 	ReviewID   string
+	AuditID    string
 	FindingID  int64
 	Author     string
 	BodyMD     string
@@ -116,8 +117,8 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 	finding, err = scanReviewFinding(tx.QueryRow(ctx, `
 		SELECT `+reviewFindColumns+`
 		FROM review_findings
-		WHERE id = $1 AND review_id = $2
-		FOR UPDATE`, in.FindingID, reviewID))
+		WHERE id = $1 AND review_id = $2 AND ($3 = '' OR audit_id = $3)
+		FOR UPDATE`, in.FindingID, reviewID, strings.TrimSpace(in.AuditID)))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ChallengeReviewFindingResult{}, ErrNotFound
 	}

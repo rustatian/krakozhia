@@ -245,7 +245,13 @@ Optional GitHub sync environment variables:
   KRAKOZHIA_GITHUB_TOKEN                Default GitHub read-only token
   KRAKOZHIA_GITHUB_TOKENS               Per-owner owner=token overrides
   KRAKOZHIA_GITHUB_SYNC_INTERVAL        Polling interval for GitHub sync (default "2h")
-  KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS Days of closed issues and PRs to ingest (default "90")`,
+  KRAKOZHIA_GITHUB_CLOSED_LOOKBACK_DAYS Days of closed issues and PRs to ingest (default "90")
+
+Optional Temporal review audit environment variables:
+  KRAKOZHIA_TEMPORAL_ADDRESS            Temporal frontend host:port (for example "temporal-frontend.temporal.svc.cluster.local:7233")
+  KRAKOZHIA_TEMPORAL_NAMESPACE          Temporal namespace (default "default")
+  KRAKOZHIA_TEMPORAL_TASK_QUEUE         Temporal workflow task queue (default "krakozhia-review-workflow")
+  KRAKOZHIA_TEMPORAL_UI_URL             Optional Temporal Web UI base URL for deep links`,
 		Example: `  KRAKOZHIA_DB_DSN="postgres://..." KRAKOZHIA_API_TOKEN="secret" krakozhia serve`,
 		Args:    noArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {

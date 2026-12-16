@@ -34,6 +34,9 @@ type ReviewEvent struct {
 	ReviewID          string               `json:"review_id"`
 	Revision          int                  `json:"revision,omitzero"`
 	Status            string               `json:"status,omitempty"`
+	AuditID           string               `json:"audit_id,omitempty"`
+	AuditStatus       string               `json:"audit_status,omitempty"`
+	FindingID         int64                `json:"finding_id,omitzero"`
 	Comment           *store.ReviewComment `json:"comment,omitempty"`
 	FileID            int64                `json:"file_id,omitzero"`
 	Viewed            *bool                `json:"viewed,omitempty"`
@@ -434,6 +437,15 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 		suppressedRev = cmp.Or(ignoreApprovedRev, currentRevision)
 	}
 
+	var pendingAudit *store.ReviewAuditWakeup
+	if len(missed) == 0 && reviewStatus != store.ReviewStatusArchived && (reviewStatus != store.ReviewStatusApproved || ignoreApproved) {
+		pendingAudit, err = s.store.GetPendingReviewAuditWakeup(r.Context(), reviewID)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+	}
+
 	w.Header().Set("X-Review-Status", reviewStatus)
 	w.Header().Set("X-Review-Revision", strconv.Itoa(currentRevision))
 	rc := beginReviewSSE(w)
@@ -476,6 +488,17 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 			AfterComment: afterComment,
 		})
 		return
+	} else if pendingAudit != nil {
+		if err := writeReviewSSEEvent(w, rc, &ReviewEvent{
+			Event:        pendingAudit.Event,
+			ReviewID:     reviewID,
+			Revision:     pendingAudit.Revision,
+			AuditID:      pendingAudit.AuditID,
+			AuditStatus:  pendingAudit.AuditStatus,
+			AfterComment: afterComment,
+		}); err != nil {
+			return
+		}
 	}
 
 	keepalive := time.NewTicker(s.reviewHub.keepaliveDur)

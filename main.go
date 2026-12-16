@@ -21,6 +21,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/enrich"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/inference"
+	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -103,11 +104,20 @@ func runServe() error {
 
 	globalRules := store.NewGlobalRuleCache()
 
+	auditWF, err := buildReviewAuditClient()
+	if err != nil {
+		return err
+	}
+	if auditWF != nil {
+		defer func() { _ = auditWF.Close() }()
+	}
+
 	srv := server.New(server.Config{
 		Store:              st,
 		Inference:          inf,
 		GitHubSyncer:       ghSyncer,
 		ReviewBranchSyncer: ghBranchClient,
+		AuditWorkflow:      auditWF,
 		GlobalRules:        globalRules,
 		Token:              token,
 		Version:            "0.1.0",
@@ -209,6 +219,24 @@ func buildGitHubSyncer(st *store.Store) (*githubsync.Syncer, error) {
 		ClosedLookback: closedLookback,
 		Logger:         slog.Default(),
 	}), nil
+}
+
+func buildReviewAuditClient() (*reviewwf.Client, error) {
+	addr := strings.TrimSpace(os.Getenv("KRAKOZHIA_TEMPORAL_ADDRESS"))
+	if addr == "" {
+		return nil, nil
+	}
+	uiURL, err := normalizePublicURL(os.Getenv("KRAKOZHIA_TEMPORAL_UI_URL"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid KRAKOZHIA_TEMPORAL_UI_URL: %w", err)
+	}
+	return reviewwf.Dial(reviewwf.ClientConfig{
+		Address:           addr,
+		Namespace:         os.Getenv("KRAKOZHIA_TEMPORAL_NAMESPACE"),
+		WorkflowTaskQueue: os.Getenv("KRAKOZHIA_TEMPORAL_TASK_QUEUE"),
+		UIURL:             uiURL,
+		Lazy:              true,
+	})
 }
 
 func normalizePublicURL(raw string) (string, error) {

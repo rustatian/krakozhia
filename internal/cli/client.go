@@ -851,6 +851,8 @@ func isAgentWakeupEvent(ev *server.ReviewEvent, ignoreApproved bool) bool {
 	switch ev.Event {
 	case "comment.created", "comment.replied":
 		return ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman
+	case "agent_review.ready_for_triage", "findings.fix_approved":
+		return true
 	case "review.status":
 		switch ev.Status {
 		case store.ReviewStatusApproved:

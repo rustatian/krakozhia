@@ -1016,6 +1016,7 @@ func (s *Store) CancelActiveReviewAudits(ctx context.Context, reviewID string, b
 		WHERE review_id = $1
 		  AND ($2 <= 0 OR revision < $2)
 		  AND status NOT IN ('completed', 'failed', 'cancelled')
+		  AND NOT ($2 > 0 AND status = 'fixes_approved')
 		RETURNING `+reviewAuditColumns,
 		cleanReview, beforeRevision, AuditStatusCancelled, sanitizeAuditError(reason))
 	if err != nil {
