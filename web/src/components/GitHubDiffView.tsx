@@ -131,7 +131,11 @@ function RenderedDiffCode({
         <span
           key={i}
           className={seg.highlighted ? hlClass : undefined}
-          style={tokenStyle(seg)}
+          style={
+            seg.highlighted
+              ? tokenStyle({ fontStyle: seg.fontStyle })
+              : tokenStyle(seg)
+          }
         >
           {seg.text}
         </span>

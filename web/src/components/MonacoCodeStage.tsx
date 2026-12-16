@@ -214,6 +214,7 @@ export function MonacoCodeStage({
         domReadOnly: true,
         automaticLayout: true,
         fontFamily: '"OpenMono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace',
+        fontWeight: "500",
         fontSize: 13,
         lineHeight: 21,
         fontLigatures: false,
@@ -297,8 +298,10 @@ export function MonacoCodeStage({
       renderSideBySide: diffSplit,
       hideUnchangedRegions: { enabled: !diffShowFull },
       fontFamily: '"OpenMono", ui-monospace, "SFMono-Regular", Menlo, Monaco, Consolas, monospace',
+      fontWeight: "500",
       fontSize: 13,
       lineHeight: 21,
+      fontLigatures: false,
       scrollBeyondLastLine: false,
       minimap: { enabled: false },
       overviewRulerBorder: false,
@@ -412,26 +415,10 @@ export function MonacoCodeStage({
     requestAnimationFrame(() => emitActiveAnchor());
   }, [ready, filePath, langId, beforeContent, afterContent, codeMode, emitActiveAnchor]);
 
-  // Apply hunk bracket decorations and reveal active hunk when selection changes.
+  // Apply hunk bracket decorations and overview-ruler colors when selection or theme changes.
   useEffect(() => {
     const m = monacoRef.current;
-    if (!ready || !m) {
-      return;
-    }
-    if (codeMode === "diff") {
-      const diffEditor = diffEditorRef.current;
-      const active = items.find((it) => it.id === activeItemId);
-      if (diffEditor && active) {
-        const useOrig = active.changeKind === "deleted" && !active.originalRange.anchorOnly;
-        const targetEditor = useOrig
-          ? diffEditor.getOriginalEditor()
-          : diffEditor.getModifiedEditor();
-        const range = useOrig ? active.originalRange : active.finalRange;
-        const maxLine = Math.max(1, targetEditor.getModel()?.getLineCount() ?? 1);
-        const s = Math.min(Math.max(1, range.start), maxLine);
-        const e = Math.min(Math.max(s, range.end), maxLine);
-        targetEditor.revealLinesInCenterIfOutsideViewport(s, e, m.editor.ScrollType.Smooth);
-      }
+    if (!ready || !m || codeMode === "diff") {
       return;
     }
     const editor = codeEditorRef.current;
@@ -446,6 +433,7 @@ export function MonacoCodeStage({
     const maxLine = Math.max(1, model.getLineCount());
     const nextDecorations: MonacoNS.editor.IModelDeltaDecoration[] = [];
 
+    const isLight = theme === "light";
     for (const item of items) {
       const range = getActiveRangeForMode(item, codeMode);
       const start = Math.min(Math.max(1, range.start), maxLine);
@@ -453,12 +441,12 @@ export function MonacoCodeStage({
       const isActive = item.id === activeItemId;
       const tone = item.changeKind;
       const rulerColor = isActive
-        ? "#f9e2af"
+        ? (isLight ? "#7c4b00" : "#fabd2f")
         : tone === "added"
-          ? "#a6e3a1"
+          ? (isLight ? "#79740e" : "#b8bb26")
           : tone === "deleted"
-            ? "#f38ba8"
-            : "#89b4fa";
+            ? (isLight ? "#9d0006" : "#fb4934")
+            : (isLight ? "#076678" : "#83a598");
 
       nextDecorations.push({
         range: new m.Range(start, 1, end, 1),
@@ -491,14 +479,45 @@ export function MonacoCodeStage({
     }
 
     collection.set(nextDecorations);
+    requestAnimationFrame(() => emitActiveAnchor());
+  }, [ready, items, activeItemId, codeMode, theme, emitActiveAnchor]);
 
-    const active = items.find((it) => it.id === activeItemId);
-    if (active) {
-      const r = getActiveRangeForMode(active, codeMode);
-      const s = Math.min(Math.max(1, r.start), maxLine);
-      const e = Math.min(Math.max(s, r.end), maxLine);
-      editor.revealLinesInCenterIfOutsideViewport(s, e, m.editor.ScrollType.Smooth);
+  // Reveal active hunk when selection or editor mode changes without scrolling on theme switches.
+  useEffect(() => {
+    const m = monacoRef.current;
+    if (!ready || !m) {
+      return;
     }
+    const active = items.find((it) => it.id === activeItemId);
+    if (!active) {
+      return;
+    }
+    if (codeMode === "diff") {
+      const diffEditor = diffEditorRef.current;
+      if (!diffEditor) {
+        return;
+      }
+      const useOrig = active.changeKind === "deleted" && !active.originalRange.anchorOnly;
+      const targetEditor = useOrig
+        ? diffEditor.getOriginalEditor()
+        : diffEditor.getModifiedEditor();
+      const range = useOrig ? active.originalRange : active.finalRange;
+      const maxLine = Math.max(1, targetEditor.getModel()?.getLineCount() ?? 1);
+      const s = Math.min(Math.max(1, range.start), maxLine);
+      const e = Math.min(Math.max(s, range.end), maxLine);
+      targetEditor.revealLinesInCenterIfOutsideViewport(s, e, m.editor.ScrollType.Smooth);
+      return;
+    }
+    const editor = codeEditorRef.current;
+    const model = editor?.getModel();
+    if (!editor || !model) {
+      return;
+    }
+    const maxLine = Math.max(1, model.getLineCount());
+    const r = getActiveRangeForMode(active, codeMode);
+    const s = Math.min(Math.max(1, r.start), maxLine);
+    const e = Math.min(Math.max(s, r.end), maxLine);
+    editor.revealLinesInCenterIfOutsideViewport(s, e, m.editor.ScrollType.Smooth);
     requestAnimationFrame(() => emitActiveAnchor());
   }, [ready, items, activeItemId, codeMode, emitActiveAnchor]);
 

@@ -208,11 +208,11 @@ export function AppShell({
             type="button"
             className="icon-btn"
             onClick={onToggleTheme}
-            aria-label="Toggle Catppuccin Mocha or Latte theme"
+            aria-label="Toggle Gruvbox Dark Medium or Light Medium theme"
             title={
               theme === "dark"
-                ? "Switch to Catppuccin Latte"
-                : "Switch to Catppuccin Mocha"
+                ? "Switch to Gruvbox Light Medium"
+                : "Switch to Gruvbox Dark Medium"
             }
           >
             {theme === "dark" ? <Sun size={14} /> : <Moon size={14} />}
