@@ -903,7 +903,7 @@ func runLearnings(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 			Title:       *title,
 			Content:     body,
 			Evidence:    *evidence,
-			Status:      *status,
+			Status:      store.LearningStatus(*status),
 			SourceAgent: *agent,
 		})
 		if err != nil {
@@ -924,7 +924,7 @@ func runLearnings(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
 			return errors.New("usage: krakozhia learnings approve <id>")
 		}
-		l, err := client.UpdateLearningStatus(context.Background(), args[1], "active")
+		l, err := client.UpdateLearningStatus(context.Background(), args[1], store.LearningStatusActive)
 		if err != nil {
 			return err
 		}
@@ -935,7 +935,7 @@ func runLearnings(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		if len(args) != 2 || strings.TrimSpace(args[1]) == "" {
 			return errors.New("usage: krakozhia learnings reject <id>")
 		}
-		l, err := client.UpdateLearningStatus(context.Background(), args[1], "rejected")
+		l, err := client.UpdateLearningStatus(context.Background(), args[1], store.LearningStatusRejected)
 		if err != nil {
 			return err
 		}

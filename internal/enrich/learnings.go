@@ -131,7 +131,7 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 				Title:       title,
 				Content:     content,
 				Evidence:    evText,
-				Status:      "candidate",
+				Status:      store.LearningStatusCandidate,
 				SourceAgent: cs.SourceAgent,
 				Embedding:   vec,
 			}); err != nil {
@@ -218,12 +218,12 @@ func (w *Worker) verifyLearningCandidate(
 			Reason:   fmt.Sprintf("global instruction match at cosine distance %.3f <= %.2f", globalMatches[0].Distance, store.LearningDedupMaxDistance),
 		}, nil
 	}
-	neighborStatus := make(map[string]string, len(neighbors)+len(globalMatches))
+	neighborStatus := make(map[string]store.LearningStatus, len(neighbors)+len(globalMatches))
 	for _, n := range neighbors {
 		neighborStatus[n.ID] = n.Status
 	}
 	for _, g := range globalMatches {
-		neighborStatus[g.ID] = "active"
+		neighborStatus[g.ID] = store.LearningStatusActive
 	}
 	rawVerdict, err := w.inf.ChatJSON(ctx, learningVerifySystemPrompt, buildLearningVerifyPrompt(cand, project, neighbors, globalMatches), 256)
 	if err != nil {
@@ -232,11 +232,11 @@ func (w *Worker) verifyLearningCandidate(
 	return ParseLearningVerdict(rawVerdict, neighborStatus)
 }
 
-func verdictForExistingStatus(status, targetID, reason string) LearningVerdict {
+func verdictForExistingStatus(status store.LearningStatus, targetID, reason string) LearningVerdict {
 	switch status {
-	case "candidate":
+	case store.LearningStatusCandidate:
 		return LearningVerdict{Verdict: "MERGE", TargetID: targetID, Reason: reason}
-	case "rejected", "archived":
+	case store.LearningStatusRejected, store.LearningStatusArchived:
 		return LearningVerdict{Verdict: "DROP_REJECTED", TargetID: targetID, Reason: reason}
 	default:
 		return LearningVerdict{Verdict: "DROP_COVERED", TargetID: targetID, Reason: reason}
@@ -289,7 +289,7 @@ func isSessionIDByte(b byte) bool {
 }
 
 // ParseLearningVerdict parses Stage 2 judge JSON and enforces candidate-only merge safety.
-func ParseLearningVerdict(raw string, neighborStatus map[string]string) (LearningVerdict, error) {
+func ParseLearningVerdict(raw string, neighborStatus map[string]store.LearningStatus) (LearningVerdict, error) {
 	cleaned := ExtractJSONObject(raw)
 	if cleaned == "" {
 		return LearningVerdict{}, errors.New("empty learning verdict response")

@@ -2151,6 +2151,97 @@ func TestStoreLearningBatchOverlapsAndCandidateMerge(t *testing.T) {
 	}
 }
 
+func TestStoreFindSimilarLearningsBatchTargetStatusFilter(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	vecWithCosine := func(cos float32, orthIdx int) []float32 {
+		v := make([]float32, 1024)
+		v[0] = cos
+		v[orthIdx] = float32(math.Sqrt(float64(1 - cos*cos)))
+		return v
+	}
+
+	for _, seed := range []store.SaveLearningInput{
+		{
+			ID: "act-src", Category: "engineering", Title: "Source active rule",
+			Content: "Use guard clauses.", Status: "active", Embedding: unitVec(1024, 0, 1.0),
+		},
+		{
+			ID: "rej-near", Category: "engineering", Title: "Rejected closest rule",
+			Content: "Rejected close rule.", Status: "rejected", Embedding: vecWithCosine(0.95, 1),
+		},
+		{
+			ID: "arch-near", Category: "engineering", Title: "Archived near rule",
+			Content: "Archived near rule.", Status: "archived", Embedding: vecWithCosine(0.91, 2),
+		},
+		{
+			ID: "prom-near", Category: "engineering", Title: "Promoted near rule",
+			Content: "Promoted near rule.", Status: "promoted", Embedding: vecWithCosine(0.88, 3),
+		},
+		{
+			ID: "act-peer", Category: "engineering", Title: "Active peer rule",
+			Content: "Active overlapping rule.", Status: "active", Embedding: vecWithCosine(0.84, 4),
+		},
+		{
+			ID: "cand-peer", Category: "engineering", Title: "Candidate peer rule",
+			Content: "Candidate overlapping rule.", Status: "candidate", Embedding: vecWithCosine(0.78, 5),
+		},
+		{
+			ID: "act-far", Category: "workflow", Title: "Unrelated active rule",
+			Content: "Far away rule.", Status: "active", Embedding: unitVec(1024, 6, 1.0),
+		},
+	} {
+		if _, err := s.SaveLearning(ctx, seed); err != nil {
+			t.Fatalf("SaveLearning %s: %v", seed.ID, err)
+		}
+	}
+
+	tests := []struct {
+		name           string
+		targetStatuses []store.LearningStatus
+		wantIDs        []string
+	}{
+		{
+			name:           "unfiltered returns nearest neighbors regardless of status",
+			targetStatuses: nil,
+			wantIDs:        []string{"rej-near", "arch-near"},
+		},
+		{
+			name:           "active and candidate filter skips closer non-mergeable statuses before limit",
+			targetStatuses: []store.LearningStatus{store.LearningStatusActive, store.LearningStatusCandidate},
+			wantIDs:        []string{"act-peer", "cand-peer"},
+		},
+		{
+			name:           "active-only filter excludes candidate neighbors",
+			targetStatuses: []store.LearningStatus{store.LearningStatusActive},
+			wantIDs:        []string{"act-peer"},
+		},
+		{
+			name:           "whitespace and duplicate target statuses normalize cleanly",
+			targetStatuses: []store.LearningStatus{" active ", "", store.LearningStatusActive},
+			wantIDs:        []string{"act-peer"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			overlaps, err := s.FindSimilarLearningsBatch(ctx, []string{"act-src"}, store.LearningOverlapMaxDistance, 2, tc.targetStatuses...)
+			if err != nil {
+				t.Fatalf("FindSimilarLearningsBatch: %v", err)
+			}
+			refs := overlaps["act-src"]
+			gotIDs := make([]string, 0, len(refs))
+			for _, ref := range refs {
+				gotIDs = append(gotIDs, ref.ID)
+			}
+			if !slices.Equal(gotIDs, tc.wantIDs) {
+				t.Fatalf("overlaps[act-src] = %v, want %v", gotIDs, tc.wantIDs)
+			}
+		})
+	}
+}
+
 func TestMergeEvidenceLines(t *testing.T) {
 	t.Parallel()
 

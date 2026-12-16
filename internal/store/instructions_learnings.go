@@ -41,36 +41,47 @@ type SaveGlobalInstructionsResult struct {
 	Unchanged   bool   `json:"unchanged"`
 }
 
+// LearningStatus identifies the lifecycle state of a learning entry.
+type LearningStatus string
+
+const (
+	LearningStatusActive    LearningStatus = "active"
+	LearningStatusCandidate LearningStatus = "candidate"
+	LearningStatusPromoted  LearningStatus = "promoted"
+	LearningStatusArchived  LearningStatus = "archived"
+	LearningStatusRejected  LearningStatus = "rejected"
+)
+
 // Learning holds one curated collaboration or workflow learning entry.
 // An empty Project means the learning is general and applies to all projects.
 // An empty Languages slice means the learning is language-agnostic.
 type Learning struct {
-	ID          string    `json:"id"`
-	Project     string    `json:"project"`
-	Languages   []string  `json:"languages,omitempty"`
-	Category    string    `json:"category"`
-	Title       string    `json:"title"`
-	Content     string    `json:"content"`
-	Evidence    string    `json:"evidence,omitempty"`
-	Status      string    `json:"status"`
-	SourceAgent string    `json:"source_agent"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          string         `json:"id"`
+	Project     string         `json:"project"`
+	Languages   []string       `json:"languages,omitempty"`
+	Category    string         `json:"category"`
+	Title       string         `json:"title"`
+	Content     string         `json:"content"`
+	Evidence    string         `json:"evidence,omitempty"`
+	Status      LearningStatus `json:"status"`
+	SourceAgent string         `json:"source_agent"`
+	CreatedAt   time.Time      `json:"created_at"`
+	UpdatedAt   time.Time      `json:"updated_at"`
 }
 
 // SaveLearningInput specifies a learning upsert payload.
 type SaveLearningInput struct {
-	ID          string    `json:"id"`
-	Project     string    `json:"project,omitempty"`
-	Languages   []string  `json:"languages,omitempty"`
-	Category    string    `json:"category"`
-	Title       string    `json:"title"`
-	Content     string    `json:"content"`
-	Evidence    string    `json:"evidence,omitempty"`
-	Status      string    `json:"status,omitempty"`
-	SourceAgent string    `json:"source_agent,omitempty"`
-	Embedding   []float32 `json:"-"`
-	Deduplicate bool      `json:"-"`
+	ID          string         `json:"id"`
+	Project     string         `json:"project,omitempty"`
+	Languages   []string       `json:"languages,omitempty"`
+	Category    string         `json:"category"`
+	Title       string         `json:"title"`
+	Content     string         `json:"content"`
+	Evidence    string         `json:"evidence,omitempty"`
+	Status      LearningStatus `json:"status,omitempty"`
+	SourceAgent string         `json:"source_agent,omitempty"`
+	Embedding   []float32      `json:"-"`
+	Deduplicate bool           `json:"-"`
 }
 
 // SimilarLearning pairs one stored learning with its cosine distance to a query vector.
@@ -81,11 +92,11 @@ type SimilarLearning struct {
 
 // SimilarLearningRef holds a compact overlap pointer for write warnings and UI candidate triage.
 type SimilarLearningRef struct {
-	ID       string  `json:"id"`
-	Project  string  `json:"project,omitempty"`
-	Status   string  `json:"status"`
-	Title    string  `json:"title"`
-	Distance float64 `json:"distance"`
+	ID       string         `json:"id"`
+	Project  string         `json:"project,omitempty"`
+	Status   LearningStatus `json:"status"`
+	Title    string         `json:"title"`
+	Distance float64        `json:"distance"`
 }
 
 // GlobalRule holds one atomic bullet or rule parsed from GlobalInstructions Markdown.
@@ -225,7 +236,7 @@ func (c *GlobalRuleCache) load(ctx context.Context, gi *GlobalInstructions, embe
 // LearningFilter narrows learning list queries.
 type LearningFilter struct {
 	Category                string
-	Status                  string
+	Status                  LearningStatus
 	Project                 string
 	Languages               []string
 	Query                   string
@@ -358,15 +369,19 @@ func NormalizeLearningCategory(raw string) (string, error) {
 	return cat, nil
 }
 
+// TrimSpace returns the learning status with leading and trailing whitespace removed.
+func (s LearningStatus) TrimSpace() LearningStatus {
+	return LearningStatus(strings.TrimSpace(string(s)))
+}
+
 // ValidateLearningStatus verifies an optional learning status filter or value.
-func ValidateLearningStatus(status string) error {
-	if status == "" {
+func ValidateLearningStatus(status LearningStatus) error {
+	switch status {
+	case "", LearningStatusCandidate, LearningStatusActive, LearningStatusPromoted, LearningStatusArchived, LearningStatusRejected:
 		return nil
-	}
-	if !slices.Contains([]string{"candidate", "active", "promoted", "archived", "rejected"}, status) {
+	default:
 		return fmt.Errorf("%w: invalid learning status %q", ErrInvalidInput, status)
 	}
-	return nil
 }
 
 // SanitizeLearningID normalizes raw text into a lowercase hyphenated learning slug up to 64 bytes.
@@ -412,7 +427,7 @@ func ValidateLearningInput(in SaveLearningInput) error {
 	if _, err := NormalizeLearningCategory(in.Category); err != nil {
 		return err
 	}
-	status := cmp.Or(strings.TrimSpace(in.Status), "active")
+	status := cmp.Or(in.Status.TrimSpace(), LearningStatusActive)
 	return ValidateLearningStatus(status)
 }
 
@@ -587,9 +602,9 @@ func (e *LearningConflictError) Error() string {
 	switch e.Reason {
 	case "protected_status":
 		switch e.Existing.Status {
-		case "rejected":
+		case LearningStatusRejected:
 			return fmt.Sprintf("learning %q was already rejected; do not recreate dismissed learnings", e.Existing.ID)
-		case "archived":
+		case LearningStatusArchived:
 			return fmt.Sprintf("learning %q is archived; do not recreate archived learnings", e.Existing.ID)
 		default:
 			return fmt.Sprintf("learning %q already exists with status %q (project=%s); MCP save_learning can only propose new or update pending candidate learnings", e.Existing.ID, e.Existing.Status, scope)
@@ -600,9 +615,9 @@ func (e *LearningConflictError) Error() string {
 			distSuffix = fmt.Sprintf(", cosine_distance=%.3f", *e.Distance)
 		}
 		switch e.Existing.Status {
-		case "rejected":
+		case LearningStatusRejected:
 			return fmt.Sprintf("learning matches existing rejected learning %q (project=%s, title=%q%s); do not recreate dismissed learnings", e.Existing.ID, scope, e.Existing.Title, distSuffix)
-		case "archived":
+		case LearningStatusArchived:
 			return fmt.Sprintf("learning matches existing archived learning %q (project=%s, title=%q%s); do not recreate archived learnings", e.Existing.ID, scope, e.Existing.Title, distSuffix)
 		default:
 			return fmt.Sprintf("learning duplicates existing %s learning %q (project=%s, title=%q%s); do not duplicate learnings across projects (use project=\"general\" for cross-repo rules)", e.Existing.Status, e.Existing.ID, scope, e.Existing.Title, distSuffix)
@@ -718,7 +733,7 @@ func (s *Store) SaveLearning(ctx context.Context, in SaveLearningInput) (Learnin
 	}
 	category := strings.ToLower(strings.TrimSpace(in.Category))
 	title := strings.TrimSpace(in.Title)
-	status := cmp.Or(strings.TrimSpace(in.Status), "active")
+	status := cmp.Or(in.Status.TrimSpace(), LearningStatusActive)
 	agent := strings.TrimSpace(in.SourceAgent)
 
 	if err := checkSecrets(id + "\n" + title + "\n" + in.Content + "\n" + in.Evidence); err != nil {
@@ -814,7 +829,7 @@ func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return Learning{}, false, err
 	}
-	if err == nil && existing.Status != "candidate" {
+	if err == nil && existing.Status != LearningStatusCandidate {
 		return Learning{}, false, nil
 	}
 	if dupErr := rejectDuplicateLearningTx(ctx, tx, cand.id, cand.title, cand.content, cand.evidence, cand.embedding); dupErr != nil {
@@ -822,7 +837,7 @@ func (s *Store) SaveCandidateLearning(ctx context.Context, in SaveLearningInput)
 		if !ok {
 			return Learning{}, false, dupErr
 		}
-		if ce.Existing.Status != "candidate" {
+		if ce.Existing.Status != LearningStatusCandidate {
 			return Learning{}, false, nil
 		}
 		merged, ok, mergeErr := mergeCandidateLearningTx(ctx, tx, ce.Existing.ID, cand.evidence, cand.sourceAgent)
@@ -875,7 +890,7 @@ func (s *Store) ProposeLearning(ctx context.Context, in *SaveLearningInput) (Lea
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return Learning{}, err
 	}
-	if err == nil && existing.Status != "candidate" {
+	if err == nil && existing.Status != LearningStatusCandidate {
 		return Learning{}, &LearningConflictError{
 			Reason:   "protected_status",
 			Existing: existing,
@@ -920,7 +935,7 @@ type preparedCandidateLearning struct {
 
 func prepareCandidateLearningInput(in *SaveLearningInput) (preparedCandidateLearning, error) {
 	copyIn := *in
-	copyIn.Status = "candidate"
+	copyIn.Status = LearningStatusCandidate
 	if err := ValidateLearningInput(copyIn); err != nil {
 		return preparedCandidateLearning{}, err
 	}
@@ -1265,8 +1280,9 @@ func (s *Store) FindSimilarLearnings(ctx context.Context, vec []float32, maxDist
 }
 
 // FindSimilarLearningsBatch returns up to perIDLimit nearest embedded learnings (within maxDistance)
-// for each learning ID in ids, excluding self matches.
-func (s *Store) FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int) (map[string][]SimilarLearningRef, error) {
+// for each learning ID in ids, excluding self matches. When targetStatuses is non-empty, only
+// neighbors with one of those statuses are considered before applying perIDLimit.
+func (s *Store) FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int, targetStatuses ...LearningStatus) (map[string][]SimilarLearningRef, error) {
 	out := make(map[string][]SimilarLearningRef)
 	if len(ids) == 0 {
 		return out, nil
@@ -1290,6 +1306,12 @@ func (s *Store) FindSimilarLearningsBatch(ctx context.Context, ids []string, max
 	if len(unique) == 0 {
 		return out, nil
 	}
+	statuses := make([]LearningStatus, 0, len(targetStatuses))
+	for _, raw := range targetStatuses {
+		if status := raw.TrimSpace(); status != "" && !slices.Contains(statuses, status) {
+			statuses = append(statuses, status)
+		}
+	}
 
 	rows, err := s.pool.Query(ctx, `
 		SELECT src.id, nb.id, nb.project, nb.status, nb.title, nb.distance
@@ -1300,11 +1322,12 @@ func (s *Store) FindSimilarLearningsBatch(ctx context.Context, ids []string, max
 			FROM learnings l
 			WHERE l.id <> src.id
 			  AND l.embedding IS NOT NULL
+			  AND (coalesce(cardinality($4::text[]), 0) = 0 OR l.status = ANY($4::text[]))
 			ORDER BY (l.embedding <=> src.embedding) ASC
 			LIMIT $3
 		) nb
 		WHERE ($2::double precision <= 0 OR nb.distance <= $2::double precision)
-		ORDER BY src.id ASC, nb.distance + 0 ASC, nb.id ASC`, unique, maxDistance, perIDLimit)
+		ORDER BY src.id ASC, nb.distance + 0 ASC, nb.id ASC`, unique, maxDistance, perIDLimit, statuses)
 	if err != nil {
 		return nil, err
 	}
@@ -1384,11 +1407,11 @@ func (s *Store) ConsolidateLearnings(ctx context.Context, in *ConsolidateLearnin
 	}
 
 	target := in.Target
-	target.Status = cmp.Or(strings.TrimSpace(target.Status), "active")
+	target.Status = cmp.Or(target.Status.TrimSpace(), LearningStatusActive)
 	if err := ValidateLearningInput(target); err != nil {
 		return ConsolidateLearningsResult{}, err
 	}
-	if target.Status != "candidate" && target.Status != "active" {
+	if target.Status != LearningStatusCandidate && target.Status != LearningStatusActive {
 		return ConsolidateLearningsResult{}, fmt.Errorf("%w: merged learning status must be candidate or active", ErrInvalidInput)
 	}
 
@@ -1447,7 +1470,7 @@ func (s *Store) ConsolidateLearnings(ctx context.Context, in *ConsolidateLearnin
 		if !ok {
 			return ConsolidateLearningsResult{}, fmt.Errorf("%w: learning %q", ErrNotFound, srcID)
 		}
-		if src.Status != "candidate" && src.Status != "active" {
+		if src.Status != LearningStatusCandidate && src.Status != LearningStatusActive {
 			return ConsolidateLearningsResult{}, fmt.Errorf("%w: learning %q has status %q; only candidate or active learnings can be merged",
 				ErrConflict, src.ID, src.Status)
 		}
@@ -1560,7 +1583,7 @@ func (s *Store) MergeAndDeleteCandidateLearning(ctx context.Context, sourceID, t
 	if !hasSrc || !hasDst {
 		return Learning{}, ErrNotFound
 	}
-	if src.Status != "candidate" || dst.Status != "candidate" {
+	if src.Status != LearningStatusCandidate || dst.Status != LearningStatusCandidate {
 		return Learning{}, fmt.Errorf("%w: both %q (%s) and %q (%s) must be candidate learnings to merge",
 			ErrConflict, src.ID, src.Status, dst.ID, dst.Status)
 	}
@@ -1639,9 +1662,9 @@ func MergeEvidenceLines(parts []string, maxRunes int) string {
 }
 
 // UpdateLearningStatus updates the lifecycle status of an existing learning entry.
-func (s *Store) UpdateLearningStatus(ctx context.Context, id, status string) (Learning, error) {
+func (s *Store) UpdateLearningStatus(ctx context.Context, id string, status LearningStatus) (Learning, error) {
 	id = strings.TrimSpace(id)
-	status = strings.TrimSpace(status)
+	status = status.TrimSpace()
 	if id == "" {
 		return Learning{}, fmt.Errorf("%w: id is required", ErrInvalidInput)
 	}
@@ -1746,7 +1769,7 @@ func (s *Store) ListLearningLanguages(ctx context.Context) ([]string, error) {
 
 // ListLearnings returns learning rows matching filter ordered newest first.
 func (s *Store) ListLearnings(ctx context.Context, filter LearningFilter) ([]Learning, error) {
-	status := strings.TrimSpace(filter.Status)
+	status := filter.Status.TrimSpace()
 	if err := ValidateLearningStatus(status); err != nil {
 		return nil, err
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -321,7 +322,7 @@ func (f *fakeUIStore) GetLearning(_ context.Context, id string) (store.Learning,
 	}
 	return l, nil
 }
-func (f *fakeUIStore) UpdateLearningStatus(_ context.Context, id, status string) (store.Learning, error) {
+func (f *fakeUIStore) UpdateLearningStatus(_ context.Context, id string, status store.LearningStatus) (store.Learning, error) {
 	l, ok := f.learnings[id]
 	if !ok {
 		return store.Learning{}, store.ErrNotFound
@@ -351,11 +352,28 @@ func (f *fakeUIStore) UpdateLearningLanguages(_ context.Context, id string, lang
 func (f *fakeUIStore) ListLearningLanguages(context.Context) ([]string, error) {
 	return []string{"go", "rust"}, nil
 }
-func (f *fakeUIStore) FindSimilarLearningsBatch(_ context.Context, ids []string, _ float64, _ int) (map[string][]store.SimilarLearningRef, error) {
+func (f *fakeUIStore) FindSimilarLearningsBatch(_ context.Context, ids []string, _ float64, perIDLimit int, targetStatuses ...store.LearningStatus) (map[string][]store.SimilarLearningRef, error) {
+	if perIDLimit <= 0 {
+		perIDLimit = 2
+	}
 	out := map[string][]store.SimilarLearningRef{}
 	for _, id := range ids {
-		if refs, ok := f.overlaps[id]; ok {
-			out[id] = refs
+		refs, ok := f.overlaps[id]
+		if !ok {
+			continue
+		}
+		var matched []store.SimilarLearningRef
+		for _, ref := range refs {
+			if len(targetStatuses) > 0 && !slices.Contains(targetStatuses, ref.Status) {
+				continue
+			}
+			matched = append(matched, ref)
+			if len(matched) == perIDLimit {
+				break
+			}
+		}
+		if len(matched) > 0 {
+			out[id] = matched
 		}
 	}
 	return out, nil
@@ -371,7 +389,7 @@ func (f *fakeUIStore) ConsolidateLearnings(_ context.Context, in *store.Consolid
 		if !ok {
 			return store.ConsolidateLearningsResult{}, store.ErrNotFound
 		}
-		if src.Status != "candidate" && src.Status != "active" {
+		if src.Status != store.LearningStatusCandidate && src.Status != store.LearningStatusActive {
 			return store.ConsolidateLearningsResult{}, store.ErrConflict
 		}
 	}
@@ -395,7 +413,7 @@ func (f *fakeUIStore) ConsolidateLearnings(_ context.Context, in *store.Consolid
 		Category:    strings.ToLower(strings.TrimSpace(in.Target.Category)),
 		Title:       strings.TrimSpace(in.Target.Title),
 		Content:     strings.TrimSpace(in.Target.Content),
-		Status:      strings.TrimSpace(in.Target.Status),
+		Status:      in.Target.Status.TrimSpace(),
 		SourceAgent: in.Target.SourceAgent,
 	}
 	f.learnings[targetID] = saved
@@ -572,6 +590,115 @@ func TestUIAPIGetEndpoints(t *testing.T) {
 			for _, sub := range tc.wantContains {
 				if !strings.Contains(body, sub) {
 					t.Fatalf("body = %s, want substring %q", body, sub)
+				}
+			}
+		})
+	}
+}
+
+func TestUIAPILearningsOverlapsByStatus(t *testing.T) {
+	t.Parallel()
+
+	newStore := func() *fakeUIStore {
+		fs := newFakeUIStore()
+		fs.overlaps = map[string][]store.SimilarLearningRef{
+			"act-1": {
+				{ID: "rej-1", Status: "rejected", Title: "Rejected rule", Distance: 0.08},
+				{ID: "arch-1", Status: "archived", Title: "Archived rule", Distance: 0.10},
+				{ID: "prom-1", Status: "promoted", Title: "Promoted rule", Distance: 0.11},
+				{ID: "act-2", Status: "active", Title: "Active peer", Distance: 0.15},
+				{ID: "cand-1", Status: "candidate", Title: "Candidate rule", Distance: 0.20},
+			},
+			"cand-1": {
+				{ID: "rej-1", Status: "rejected", Title: "Rejected rule", Distance: 0.09},
+				{ID: "cand-2", Status: "candidate", Title: "Duplicate candidate", Distance: 0.12},
+			},
+			"rej-1": {
+				{ID: "act-1", Status: "active", Title: "Active rule", Distance: 0.08},
+			},
+		}
+		return fs
+	}
+
+	tests := []struct {
+		name         string
+		target       string
+		wantStatus   string
+		wantOverlaps map[string][]string
+	}{
+		{
+			name:       "active tab filters active card neighbors to active and candidate",
+			target:     "/ui/api/learnings?status=active",
+			wantStatus: "active",
+			wantOverlaps: map[string][]string{
+				"act-1": {"act-2", "cand-1"},
+			},
+		},
+		{
+			name:       "default status returns active card overlaps",
+			target:     "/ui/api/learnings",
+			wantStatus: "active",
+			wantOverlaps: map[string][]string{
+				"act-1": {"act-2", "cand-1"},
+			},
+		},
+		{
+			name:       "candidate tab keeps rejected neighbors as warnings",
+			target:     "/ui/api/learnings?status=candidate",
+			wantStatus: "candidate",
+			wantOverlaps: map[string][]string{
+				"cand-1": {"rej-1", "cand-2"},
+			},
+		},
+		{
+			name:       "all tab merges filtered active overlaps with unfiltered candidate overlaps",
+			target:     "/ui/api/learnings?status=all",
+			wantStatus: "all",
+			wantOverlaps: map[string][]string{
+				"act-1":  {"act-2", "cand-1"},
+				"cand-1": {"rej-1", "cand-2"},
+			},
+		},
+		{
+			name:         "rejected tab does not query overlaps",
+			target:       "/ui/api/learnings?status=rejected",
+			wantStatus:   "rejected",
+			wantOverlaps: map[string][]string{},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			api := newUIAPI(newStore(), nil)
+			req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+			rec := httptest.NewRecorder()
+			api.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, http.StatusOK, rec.Body.String())
+			}
+			var payload uiLearningsResponse
+			if err := jsonv2.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("unmarshal response: %v", err)
+			}
+			if payload.Status != tc.wantStatus {
+				t.Fatalf("status field = %q, want %q", payload.Status, tc.wantStatus)
+			}
+			if payload.Projects == nil || payload.Languages == nil || payload.Learnings == nil || payload.Overlaps == nil {
+				t.Fatalf("nil collection field in uiLearningsResponse: %+v", payload)
+			}
+			if len(payload.Overlaps) != len(tc.wantOverlaps) {
+				t.Fatalf("overlaps keys = %v, want %v", payload.Overlaps, tc.wantOverlaps)
+			}
+			for srcID, wantIDs := range tc.wantOverlaps {
+				refs := payload.Overlaps[srcID]
+				gotIDs := make([]string, 0, len(refs))
+				for _, ref := range refs {
+					gotIDs = append(gotIDs, ref.ID)
+				}
+				if !slices.Equal(gotIDs, wantIDs) {
+					t.Fatalf("overlaps[%q] = %v, want %v", srcID, gotIDs, wantIDs)
 				}
 			}
 		})

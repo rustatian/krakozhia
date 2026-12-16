@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strconv"
@@ -36,11 +37,11 @@ type uiStore interface {
 	GetGlobalInstructions(ctx context.Context, revision int) (store.GlobalInstructions, error)
 	ListLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error)
 	GetLearning(ctx context.Context, id string) (store.Learning, error)
-	UpdateLearningStatus(ctx context.Context, id, status string) (store.Learning, error)
+	UpdateLearningStatus(ctx context.Context, id string, status store.LearningStatus) (store.Learning, error)
 	UpdateLearningProject(ctx context.Context, id, project string) (store.Learning, error)
 	UpdateLearningLanguages(ctx context.Context, id string, languages []string) (store.Learning, error)
 	ListLearningLanguages(ctx context.Context) ([]string, error)
-	FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int) (map[string][]store.SimilarLearningRef, error)
+	FindSimilarLearningsBatch(ctx context.Context, ids []string, maxDistance float64, perIDLimit int, targetStatuses ...store.LearningStatus) (map[string][]store.SimilarLearningRef, error)
 	ConsolidateLearnings(ctx context.Context, in *store.ConsolidateLearningsInput) (store.ConsolidateLearningsResult, error)
 	ListResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error)
 	GetResource(ctx context.Context, id string) (store.Resource, error)
@@ -138,16 +139,16 @@ func normalizeUIJobStatus(raw string) string {
 	}
 }
 
-func normalizeUILearningStatusFilter(raw string) (string, string) {
-	status := cmp.Or(strings.TrimSpace(raw), "active")
-	switch status {
-	case "active", "candidate", "promoted", "archived", "rejected":
-		return status, status
-	case "all":
+func normalizeUILearningStatusFilter(raw string) (string, store.LearningStatus) {
+	trimmed := cmp.Or(strings.TrimSpace(raw), string(store.LearningStatusActive))
+	if trimmed == "all" {
 		return "all", ""
-	default:
-		return "active", "active"
 	}
+	status := store.LearningStatus(trimmed)
+	if err := store.ValidateLearningStatus(status); err != nil {
+		return string(store.LearningStatusActive), store.LearningStatusActive
+	}
+	return trimmed, status
 }
 
 func (a *uiAPI) resolveProjectFilter(ctx context.Context, raw string) (viewProject, filterProject string, generalOnly bool, err error) {
@@ -462,6 +463,18 @@ func (a *uiAPI) handleInstructions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"instructions": &gi})
 }
 
+type uiLearningsResponse struct {
+	Status    string                                `json:"status"`
+	Project   string                                `json:"project"`
+	Projects  []string                              `json:"projects"`
+	Language  string                                `json:"language"`
+	Languages []string                              `json:"languages"`
+	Category  string                                `json:"category"`
+	Query     string                                `json:"query"`
+	Learnings []store.Learning                      `json:"learnings"`
+	Overlaps  map[string][]store.SimilarLearningRef `json:"overlaps"`
+}
+
 func (a *uiAPI) handleLearnings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	q := r.URL.Query()
@@ -513,10 +526,13 @@ func (a *uiAPI) handleLearnings(w http.ResponseWriter, r *http.Request) {
 	slices.Sort(languages)
 	languages = slices.Compact(languages)
 
-	var candIDs []string
+	var candIDs, activeIDs []string
 	for _, l := range rows {
-		if l.Status == "candidate" {
+		switch l.Status {
+		case store.LearningStatusCandidate:
 			candIDs = append(candIDs, l.ID)
+		case store.LearningStatusActive:
+			activeIDs = append(activeIDs, l.ID)
 		}
 	}
 	overlaps := map[string][]store.SimilarLearningRef{}
@@ -526,36 +542,42 @@ func (a *uiAPI) handleLearnings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, err)
 			return
 		}
-		if found != nil {
-			overlaps = found
+		maps.Copy(overlaps, found)
+	}
+	if len(activeIDs) > 0 {
+		found, err := a.store.FindSimilarLearningsBatch(ctx, activeIDs, store.LearningOverlapMaxDistance, 2, store.LearningStatusActive, store.LearningStatusCandidate)
+		if err != nil {
+			writeError(w, err)
+			return
 		}
+		maps.Copy(overlaps, found)
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"status":    viewStatus,
-		"project":   viewProject,
-		"projects":  nonNilSlice(projects),
-		"language":  viewLang,
-		"languages": nonNilSlice(languages),
-		"category":  category,
-		"query":     query,
-		"learnings": nonNilSlice(rows),
-		"overlaps":  overlaps,
+	writeJSON(w, http.StatusOK, uiLearningsResponse{
+		Status:    viewStatus,
+		Project:   viewProject,
+		Projects:  nonNilSlice(projects),
+		Language:  viewLang,
+		Languages: nonNilSlice(languages),
+		Category:  category,
+		Query:     query,
+		Learnings: nonNilSlice(rows),
+		Overlaps:  overlaps,
 	})
 }
 
 func (a *uiAPI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
+		ID     string               `json:"id"`
+		Status store.LearningStatus `json:"status"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
 	id := strings.TrimSpace(req.ID)
-	status := strings.TrimSpace(req.Status)
-	if id == "" || (status != "active" && status != "rejected" && status != "archived") {
+	status := req.Status.TrimSpace()
+	if id == "" || (status != store.LearningStatusActive && status != store.LearningStatusRejected && status != store.LearningStatusArchived) {
 		writeError(w, badRequestError{msg: "id and status (active, archived, or rejected) are required"})
 		return
 	}
@@ -565,8 +587,8 @@ func (a *uiAPI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	allowed := (current.Status == "candidate" && (status == "active" || status == "rejected")) ||
-		(current.Status == "active" && (status == "archived" || status == "rejected"))
+	allowed := (current.Status == store.LearningStatusCandidate && (status == store.LearningStatusActive || status == store.LearningStatusRejected)) ||
+		(current.Status == store.LearningStatusActive && (status == store.LearningStatusArchived || status == store.LearningStatusRejected))
 	if !allowed {
 		writeError(w, fmt.Errorf("invalid learning status transition: %w", store.ErrConflict))
 		return
@@ -604,7 +626,7 @@ func (a *uiAPI) handleLearningProject(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	if current.Status != "candidate" && current.Status != "active" {
+	if current.Status != store.LearningStatusCandidate && current.Status != store.LearningStatusActive {
 		writeError(w, fmt.Errorf("only candidate or active learnings can change project: %w", store.ErrConflict))
 		return
 	}
@@ -641,7 +663,7 @@ func (a *uiAPI) handleLearningLanguages(w http.ResponseWriter, r *http.Request) 
 		writeError(w, err)
 		return
 	}
-	if current.Status != "candidate" && current.Status != "active" {
+	if current.Status != store.LearningStatusCandidate && current.Status != store.LearningStatusActive {
 		writeError(w, fmt.Errorf("only candidate or active learnings can change languages: %w", store.ErrConflict))
 		return
 	}

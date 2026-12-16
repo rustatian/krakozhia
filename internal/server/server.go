@@ -744,15 +744,15 @@ func (s *Server) saveGlobalInstructions(ctx context.Context, req SaveGlobalInstr
 
 // SaveLearningRequest specifies a learning upsert payload.
 type SaveLearningRequest struct {
-	ID          string   `json:"id"`
-	Project     string   `json:"project,omitempty"`
-	Languages   []string `json:"languages,omitempty"`
-	Category    string   `json:"category"`
-	Title       string   `json:"title"`
-	Content     string   `json:"content"`
-	Evidence    string   `json:"evidence,omitempty"`
-	Status      string   `json:"status,omitempty"`
-	SourceAgent string   `json:"source_agent,omitempty"`
+	ID          string               `json:"id"`
+	Project     string               `json:"project,omitempty"`
+	Languages   []string             `json:"languages,omitempty"`
+	Category    string               `json:"category"`
+	Title       string               `json:"title"`
+	Content     string               `json:"content"`
+	Evidence    string               `json:"evidence,omitempty"`
+	Status      store.LearningStatus `json:"status,omitempty"`
+	SourceAgent string               `json:"source_agent,omitempty"`
 }
 
 // SaveLearningResponse wraps a persisted learning with an optional length or overlap warning.
@@ -764,8 +764,8 @@ type SaveLearningResponse struct {
 
 // UpdateLearningStatusRequest specifies a learning status transition payload.
 type UpdateLearningStatusRequest struct {
-	ID     string `json:"id"`
-	Status string `json:"status"`
+	ID     string               `json:"id"`
+	Status store.LearningStatus `json:"status"`
 }
 
 // UpdateLearningProjectRequest specifies a learning project reassignment payload.
@@ -787,18 +787,18 @@ type MergeLearningsRequest struct {
 }
 
 func (s *Server) listLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error) {
-	st := strings.TrimSpace(filter.Status)
-	switch st {
+	status := filter.Status.TrimSpace()
+	switch status {
 	case "":
-		st = "active"
+		filter.Status = store.LearningStatusActive
 	case "all":
-		st = ""
+		filter.Status = ""
 	default:
-		if err := store.ValidateLearningStatus(st); err != nil {
+		if err := store.ValidateLearningStatus(status); err != nil {
 			return nil, badRequestError{msg: err.Error()}
 		}
+		filter.Status = status
 	}
-	filter.Status = st
 	rows, err := s.store.ListLearnings(ctx, filter)
 	if err != nil {
 		return nil, err
@@ -856,7 +856,7 @@ func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput)
 		Title:       req.Title,
 		Content:     req.Content,
 		Evidence:    req.Evidence,
-		Status:      "candidate",
+		Status:      store.LearningStatusCandidate,
 		SourceAgent: req.SourceAgent,
 	}
 	if err := s.prepareLearningWrite(ctx, &in); err != nil {
@@ -936,7 +936,7 @@ func (s *Server) deleteLearning(ctx context.Context, id string) error {
 
 func (s *Server) updateLearningStatus(ctx context.Context, req UpdateLearningStatusRequest) (store.Learning, error) {
 	id := strings.TrimSpace(req.ID)
-	status := strings.TrimSpace(req.Status)
+	status := req.Status.TrimSpace()
 	if id == "" || status == "" {
 		return store.Learning{}, badRequestError{msg: "id and status are required"}
 	}
@@ -1302,7 +1302,7 @@ func (s *Server) handleListLearnings(w http.ResponseWriter, r *http.Request) {
 	}
 	filter := store.LearningFilter{
 		Category:                q.Get("category"),
-		Status:                  q.Get("status"),
+		Status:                  store.LearningStatus(q.Get("status")),
 		Project:                 scope.project,
 		GeneralOnly:             scope.generalOnly,
 		IncludeGeneral:          scope.includeGeneral,
@@ -1316,7 +1316,9 @@ func (s *Server) handleListLearnings(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"learnings": rows})
+	writeJSON(w, http.StatusOK, struct {
+		Learnings []store.Learning `json:"learnings"`
+	}{Learnings: rows})
 }
 
 func (s *Server) handleSaveLearning(w http.ResponseWriter, r *http.Request) {
