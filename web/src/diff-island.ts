@@ -283,6 +283,30 @@ function mountReviewWorkbench(root: HTMLElement): void {
   const mountedEntries = new Map<string, MountedDiffEntry>();
   let observer: IntersectionObserver | null = null;
   let tree: FileTree | null = null;
+  let syncingTreeSelection = false;
+
+  function syncTreeSelection(nextPath: string, prevPath?: string): void {
+    if (!tree) {
+      return;
+    }
+    syncingTreeSelection = true;
+    try {
+      if (prevPath && prevPath !== nextPath) {
+        tree.getItem(prevPath)?.deselect();
+      }
+      for (const selected of tree.getSelectedPaths()) {
+        if (selected !== nextPath) {
+          tree.getItem(selected)?.deselect();
+        }
+      }
+      if (nextPath) {
+        tree.getItem(nextPath)?.select();
+        tree.scrollToPath(nextPath);
+      }
+    } finally {
+      syncingTreeSelection = false;
+    }
+  }
 
   function visibleFiles(): ReviewFileIndexItem[] {
     if (!config.compare_mode && findingsOnly) {
@@ -710,9 +734,9 @@ function mountReviewWorkbench(root: HTMLElement): void {
     if (!fileByPath.has(path)) {
       return;
     }
+    const prevPath = activeFilePath;
     activeFilePath = path;
-    tree?.getItem(path)?.select();
-    tree?.scrollToPath(path);
+    syncTreeSelection(path, prevPath);
 
     if (viewMode === "focused") {
       renderDiffCanvas(line, side);
@@ -768,7 +792,12 @@ function mountReviewWorkbench(root: HTMLElement): void {
         fileTreeSearchMode: "hide-non-matches",
         unsafeCSS: TREE_UNSAFE_CSS,
         onSelectionChange: (selectedPaths) => {
-          const picked = selectedPaths.find((p) => fileByPath.has(p));
+          if (syncingTreeSelection) {
+            return;
+          }
+          const picked =
+            selectedPaths.find((p) => p !== activeFilePath && fileByPath.has(p)) ??
+            selectedPaths.find((p) => fileByPath.has(p));
           if (picked && picked !== activeFilePath) {
             selectFile(picked);
           }
@@ -793,13 +822,13 @@ function mountReviewWorkbench(root: HTMLElement): void {
       });
       tree.render({ containerWrapper: treeHost });
       if (activeFilePath) {
-        tree.getItem(activeFilePath)?.select();
+        syncTreeSelection(activeFilePath);
       }
     } else if (tree) {
       tree.resetPaths(entries.paths);
       tree.setGitStatus(entries.gitStatus);
       if (activeFilePath && entries.paths.includes(activeFilePath)) {
-        tree.getItem(activeFilePath)?.select();
+        syncTreeSelection(activeFilePath);
       }
     }
   }
