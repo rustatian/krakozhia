@@ -866,7 +866,7 @@ func TutorialCommentThreadCard(tutorialID string, viewStepIndex int, viewIsOverv
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 74, "<details style=\"margin-top:8px\"><summary class=\"btn btn--ghost btn--xs\" style=\"list-style:none\">Reply</summary><form class=\"inline-composer stack stack--sm\" data-form-key=\"")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 74, "<details class=\"inline-disclosure\" style=\"margin-top:8px\"><summary class=\"btn btn--ghost btn--xs\">Reply</summary><form class=\"inline-composer stack stack--sm\" data-form-key=\"")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}

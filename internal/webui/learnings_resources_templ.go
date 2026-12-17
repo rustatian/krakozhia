@@ -745,7 +745,7 @@ func LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, project
 			return templ_7745c5c3_Err
 		}
 		if isEditable {
-			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 75, "<details><summary class=\"btn btn--ghost btn--xs\" style=\"list-style:none\">Edit scope</summary><div style=\"margin-top:8px\" class=\"card card--tight\"><form hx-post=\"")
+			templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 75, "<details class=\"inline-disclosure\"><summary class=\"btn btn--ghost btn--xs\">Edit scope</summary><div style=\"margin-top:8px\" class=\"card card--tight\"><form hx-post=\"")
 			if templ_7745c5c3_Err != nil {
 				return templ_7745c5c3_Err
 			}

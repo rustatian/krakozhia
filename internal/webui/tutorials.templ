@@ -199,8 +199,8 @@ templ TutorialCommentThreadCard(tutorialID string, viewStepIndex int, viewIsOver
 				@CodeReferencesChips(rep.References)
 			</div>
 		}
-		<details style="margin-top:8px">
-			<summary class="btn btn--ghost btn--xs" style="list-style:none">Reply</summary>
+		<details class="inline-disclosure" style="margin-top:8px">
+			<summary class="btn btn--ghost btn--xs">Reply</summary>
 			<form
 				class="inline-composer stack stack--sm"
 				data-form-key={ fmt.Sprintf("tut-reply-%d", thread.Root.ID) }

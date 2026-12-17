@@ -476,10 +476,10 @@ templ ReviewFindingCard(reviewID, auditID, auditStatus string, viewRev, compareR
 				@CodeReferencesChips(msg.References)
 			</div>
 		}
-		if f.DuplicateOfID == nil && f.FixedInRevision == 0 {
+		if f.DuplicateOfID == nil && f.FixedInRevision == 0 && (canDecide || !store.IsTerminalAuditStatus(auditStatus)) {
 			<div class="finding-card__actions">
-				<div class="row">
-					if canDecide {
+				if canDecide {
+					<div class="row">
 						<button
 							type="button"
 							class={ "btn btn--xs", templ.KV("btn--ok", f.HumanDecision == store.FindingHumanApproved) }
@@ -509,13 +509,14 @@ templ ReviewFindingCard(reviewID, auditID, auditStatus string, viewRev, compareR
 								hx-swap="none"
 							>Reset</button>
 						}
-					}
-				</div>
+					</div>
+				}
 				if !store.IsTerminalAuditStatus(auditStatus) {
-					<details>
-						<summary class="btn btn--ghost btn--xs" style="list-style:none">Ask { f.Reviewer }</summary>
+					<details class="inline-disclosure">
+						<summary class="btn btn--ghost btn--xs">Ask { f.Reviewer }</summary>
 						<form
 							class="inline-composer stack stack--sm"
+							data-form-key={ fmt.Sprintf("ask-%d", f.ID) }
 							hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/ask", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
 							hx-swap="none"
 						>
@@ -594,8 +595,8 @@ templ ReviewCommentThreadCard(reviewID string, viewRev, compareRev int, thread s
 				@CodeReferencesChips(reply.References)
 			</div>
 		}
-		<details style="margin-top:8px">
-			<summary class="btn btn--ghost btn--xs" style="list-style:none">Reply</summary>
+		<details class="inline-disclosure" style="margin-top:8px">
+			<summary class="btn btn--ghost btn--xs">Reply</summary>
 			<form
 				class="inline-composer stack stack--sm"
 				data-form-key={ fmt.Sprintf("reply-%d", thread.Root.ID) }
