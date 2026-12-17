@@ -266,11 +266,32 @@ func TestReviewAuditsHTTPAuthAndOrigin(t *testing.T) {
 			wantStatus: http.StatusForbidden,
 		},
 		{
+			name:       "authed audit-context requires bearer token",
+			method:     http.MethodGet,
+			path:       "/api/v1/reviews/rev_abc/audit-context",
+			wantStatus: http.StatusUnauthorized,
+		},
+		{
 			name:       "cross-site browser fix-plan rejected with 403",
 			method:     http.MethodPost,
 			path:       "/reviews/api/reviews/rev_abc/audits/aud_1/fix-plan",
 			secFetch:   "cross-site",
 			body:       `{"approved_finding_ids":[1]}`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "cross-site browser finding decision rejected with 403",
+			method:     http.MethodPost,
+			path:       "/reviews/api/reviews/rev_abc/audits/aud_1/findings/1/decision",
+			secFetch:   "cross-site",
+			body:       `{"decision":"approved"}`,
+			wantStatus: http.StatusForbidden,
+		},
+		{
+			name:       "cross-site browser delete review rejected with 403",
+			method:     http.MethodDelete,
+			path:       "/reviews/api/reviews/rev_abc",
+			secFetch:   "cross-site",
 			wantStatus: http.StatusForbidden,
 		},
 		{
@@ -708,5 +729,169 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	}
 	if len(cancelled) == 0 || cancelled[len(cancelled)-1] != deltaResp.Audit.WorkflowID {
 		t.Fatalf("expected stale delta workflow cancelled on Rev 3 push, got %v (want %s)", cancelled, deltaResp.Audit.WorkflowID)
+	}
+}
+
+func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
+	h := newAuditTestHarness(t)
+	ctx := t.Context()
+
+	// Seed global instructions, project brief, and scoped active/candidate learnings.
+	if _, err := h.store.SaveGlobalInstructions(ctx, store.SaveGlobalInstructionsInput{
+		ContentMD:   "## Core rules\nKeep code simple.",
+		SourceAgent: "webui",
+	}); err != nil {
+		t.Fatalf("SaveGlobalInstructions: %v", err)
+	}
+	if err := h.store.UpsertProjectBrief(ctx, "krakozhia", "# Krakozhia Brief\nSingle-user Go and TypeScript knowledge base.", "hash-1"); err != nil {
+		t.Fatalf("UpsertProjectBrief: %v", err)
+	}
+	for _, in := range []store.SaveLearningInput{
+		{ID: "go-rule", Project: "", Languages: []string{"go"}, Category: "engineering", Title: "Go rule", Content: "Use errors.AsType.", Status: store.LearningStatusActive},
+		{ID: "rust-rule", Project: "", Languages: []string{"rust"}, Category: "engineering", Title: "Rust rule", Content: "Avoid unwrap.", Status: store.LearningStatusActive},
+		{ID: "krak-rule", Project: "krakozhia", Category: "workflow", Title: "Krakozhia rule", Content: "No Temporal versioning.", Status: store.LearningStatusActive},
+		{ID: "cand-rule", Project: "krakozhia", Category: "workflow", Title: "Candidate rule", Content: "Not active yet.", Status: store.LearningStatusCandidate},
+	} {
+		if _, err := h.store.SaveLearning(ctx, in); err != nil {
+			t.Fatalf("SaveLearning(%s): %v", in.ID, err)
+		}
+	}
+
+	created := h.createSampleReview()
+	h.callMCP("save_review_notes", server.SaveReviewNotesRequest{
+		ReviewID:     created.ReviewID,
+		SummaryMD:    "Rev 1 worker entry.",
+		Tests:        []store.ReviewTestEntry{{Command: "go test ./...", Passed: true}},
+		ReadingOrder: []string{"worker.go"},
+	})
+	var rev1Audit startedAuditCall
+	select {
+	case rev1Audit = <-h.wf.startNotify:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Rev 1 auto-audit")
+	}
+	auditID := rev1Audit.input.AuditID
+
+	var afterAgy server.ReviewAuditDetailResponse
+	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/complete", created.ReviewID, auditID), "secret-token-123", server.CompleteReviewAuditRunRequest{
+		SessionID: "agy-1",
+		SummaryMD: "Found simplification.",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityLow, Category: store.FindingCategorySimplification, FilePath: "worker.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, Title: "Simplify Run", BodyMD: "Inline helper."},
+			{Severity: store.FindingSeverityLow, Category: store.FindingCategoryDeadTest, FilePath: "worker.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, Title: "Dead test", BodyMD: "Remove tautology."},
+		},
+	}, &afterAgy); status != http.StatusOK || len(afterAgy.Findings) != 2 {
+		t.Fatalf("complete agy status=%d findings=%d", status, len(afterAgy.Findings))
+	}
+	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/complete", created.ReviewID, auditID), "secret-token-123", server.CompleteReviewAuditRunRequest{
+		SessionID: "codex-1",
+		SummaryMD: "Clean.",
+		Findings:  []store.ReviewFindingInput{},
+	}, nil); status != http.StatusOK {
+		t.Fatalf("complete codex status = %d", status)
+	}
+	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", created.ReviewID, auditID), "secret-token-123", nil, nil); status != http.StatusOK {
+		t.Fatalf("finalize status = %d", status)
+	}
+	if res := h.callMCP("triage_review_findings", struct {
+		ReviewID  string                              `json:"review_id"`
+		AuditID   string                              `json:"audit_id"`
+		SummaryMD string                              `json:"summary_md"`
+		Decisions []store.ReviewFindingTriageDecision `json:"decisions"`
+	}{
+		ReviewID:  created.ReviewID,
+		AuditID:   auditID,
+		SummaryMD: "Confirmed simplification, dismissed dead test.",
+		Decisions: []store.ReviewFindingTriageDecision{
+			{FindingID: afterAgy.Findings[0].ID, TriageStatus: store.FindingTriageConfirmed, MainAgentNote: "Real dead helper."},
+			{FindingID: afterAgy.Findings[1].ID, TriageStatus: store.FindingTriageDismissed, MainAgentNote: "Not a test file."},
+		},
+	}); res.IsError {
+		t.Fatalf("triage_review_findings failed: %+v", res.Content)
+	}
+
+	// Browser can inspect individual audit detail and persist per-finding Fix Queue decisions.
+	var gotAudit server.ReviewAuditDetailResponse
+	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s", created.ReviewID, auditID), "", nil, &gotAudit); status != http.StatusOK || gotAudit.Audit.ID != auditID {
+		t.Fatalf("GET browser audit detail status=%d audit=%+v", status, gotAudit.Audit)
+	}
+	var decided server.ReviewAuditDetailResponse
+	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/decision", created.ReviewID, auditID, afterAgy.Findings[0].ID), "", server.SetReviewFindingDecisionRequest{
+		Decision: store.FindingHumanApproved,
+	}, &decided); status != http.StatusOK || decided.Findings[0].HumanDecision != store.FindingHumanApproved {
+		t.Fatalf("POST browser finding decision status=%d finding=%+v", status, decided.Findings)
+	}
+
+	// Push Rev 2 and fetch unified audit-context bundle for Rev 2 with base_revision=1.
+	if status := h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
+		HeadSHA: "333",
+		Files: []store.ReviewFileInput{
+			{Path: "worker.go", ChangeType: store.FileChangeAdded, Language: "go", AddedLines: 3, AfterContent: "package worker\n\nfunc Run(n int) int { return n }\n", UnifiedDiff: "--- /dev/null\n+++ b/worker.go\n@@ -0,0 +1,3 @@\n+package worker\n+\n+func Run(n int) int { return n }\n"},
+		},
+	}, nil); status != http.StatusOK {
+		t.Fatalf("push rev 2 status = %d", status)
+	}
+
+	var bundle server.ReviewAuditContextResponse
+	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/reviews/%s/audit-context?revision=2&base_revision=1", created.ReviewID), "secret-token-123", nil, &bundle); status != http.StatusOK {
+		t.Fatalf("GET audit-context status = %d, want 200", status)
+	}
+	if bundle.ReviewDetail.Revision.Revision != 2 || bundle.BaseDetail == nil || bundle.BaseDetail.Revision.Revision != 1 {
+		t.Fatalf("unexpected bundle revisions: target=%d base=%+v", bundle.ReviewDetail.Revision.Revision, bundle.BaseDetail)
+	}
+	if bundle.GlobalInstructions == nil || !strings.Contains(bundle.GlobalInstructions.ContentMD, "Keep code simple") {
+		t.Fatalf("expected GlobalInstructions in bundle, got %+v", bundle.GlobalInstructions)
+	}
+	if bundle.ProjectBrief == nil || !strings.Contains(bundle.ProjectBrief.BriefMD, "Krakozhia Brief") {
+		t.Fatalf("expected ProjectBrief in bundle, got %+v", bundle.ProjectBrief)
+	}
+	if bundle.PriorAudit == nil || bundle.PriorAudit.Audit.ID != auditID || len(bundle.PriorAudit.Findings) != 2 {
+		t.Fatalf("expected PriorAudit with 2 triaged findings, got %+v", bundle.PriorAudit)
+	}
+	gotLearningIDs := make([]string, 0, len(bundle.Learnings))
+	for _, l := range bundle.Learnings {
+		gotLearningIDs = append(gotLearningIDs, l.ID)
+	}
+	if !strings.Contains(strings.Join(gotLearningIDs, ","), "go-rule") || !strings.Contains(strings.Join(gotLearningIDs, ","), "krak-rule") {
+		t.Fatalf("expected go-rule and krak-rule in bundle learnings, got %v", gotLearningIDs)
+	}
+	if strings.Contains(strings.Join(gotLearningIDs, ","), "rust-rule") || strings.Contains(strings.Join(gotLearningIDs, ","), "cand-rule") {
+		t.Fatalf("did not expect rust-rule or cand-rule in Go review bundle, got %v", gotLearningIDs)
+	}
+
+	// Browser UI KB endpoints: search, save global instructions, create + delete learning, delete review.
+	var searchOut server.SearchResponse
+	if status := h.doJSON(http.MethodPost, "/ui/api/search", "", server.SearchRequest{Query: "Krakozhia", Kind: "learning", Limit: 5}, &searchOut); status != http.StatusOK {
+		t.Fatalf("POST /ui/api/search status = %d, want 200", status)
+	}
+	foundSeeded := false
+	for _, hit := range searchOut.Hits {
+		if hit.ID == "krak-rule" || strings.Contains(hit.Title, "Krakozhia") {
+			foundSeeded = true
+			break
+		}
+	}
+	if !foundSeeded {
+		t.Fatalf("expected seeded Krakozhia record in POST /ui/api/search hits, got %+v", searchOut.Hits)
+	}
+	var savedInst store.GlobalInstructions
+	if status := h.doJSON(http.MethodPost, "/ui/api/instructions", "", server.SaveGlobalInstructionsRequest{ContentMD: "## Core rules\nUpdated from UI.", SourceAgent: "webui"}, &savedInst); status != http.StatusOK || savedInst.Revision != 2 {
+		t.Fatalf("POST /ui/api/instructions status=%d inst=%+v", status, savedInst)
+	}
+	var savedLearning server.SaveLearningResponse
+	if status := h.doJSON(http.MethodPost, "/ui/api/learnings", "", server.SaveLearningRequest{
+		ID:       "ui-created-rule",
+		Project:  "krakozhia",
+		Category: "style",
+		Title:    "UI created rule",
+		Content:  "Keep buttons crisp.",
+	}, &savedLearning); status != http.StatusOK || savedLearning.ID != "ui-created-rule" || savedLearning.SourceAgent != "webui" {
+		t.Fatalf("POST /ui/api/learnings status=%d resp=%+v", status, savedLearning)
+	}
+	if status := h.doJSON(http.MethodDelete, "/ui/api/learnings/ui-created-rule", "", nil, nil); status != http.StatusOK {
+		t.Fatalf("DELETE /ui/api/learnings/ui-created-rule status = %d, want 200", status)
+	}
+	if status := h.doJSON(http.MethodDelete, "/reviews/api/reviews/"+created.ReviewID, "", nil, nil); status != http.StatusOK {
+		t.Fatalf("DELETE /reviews/api/reviews/%s status = %d, want 200", created.ReviewID, status)
 	}
 }

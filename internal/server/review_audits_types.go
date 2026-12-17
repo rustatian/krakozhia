@@ -64,6 +64,22 @@ type SubmitReviewFixPlanRequest struct {
 	ApprovedFindingIDs []int64 `json:"approved_finding_ids"`
 }
 
+// SetReviewFindingDecisionRequest persists one primary finding's fix-queue decision.
+type SetReviewFindingDecisionRequest struct {
+	Decision string `json:"decision"`
+}
+
+// ReviewAuditContextResponse bundles review snapshots, global instructions, project brief,
+// active learnings, and prior revision triage verdicts in one call for review workers.
+type ReviewAuditContextResponse struct {
+	ReviewDetail       ReviewDetailResponse      `json:"review_detail"`
+	BaseDetail         *ReviewDetailResponse     `json:"base_detail,omitempty"`
+	GlobalInstructions *store.GlobalInstructions `json:"global_instructions,omitempty"`
+	ProjectBrief       *store.ProjectBrief       `json:"project_brief,omitempty"`
+	Learnings          []store.Learning          `json:"learnings"`
+	PriorAudit         *store.ReviewAuditDetail  `json:"prior_audit,omitempty"`
+}
+
 // ReviewAuditDetailResponse wraps a stored audit detail with an optional Temporal Web UI link.
 type ReviewAuditDetailResponse struct {
 	WorkflowURL string `json:"workflow_url,omitempty"`
