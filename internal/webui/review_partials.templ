@@ -476,7 +476,7 @@ templ ReviewFindingCard(reviewID, auditID, auditStatus string, viewRev, compareR
 				@CodeReferencesChips(msg.References)
 			</div>
 		}
-		if f.DuplicateOfID == nil && f.FixedInRevision == 0 && (canDecide || !store.IsTerminalAuditStatus(auditStatus)) {
+		if f.DuplicateOfID == nil && f.FixedInRevision == 0 && !store.IsTerminalAuditStatus(auditStatus) {
 			<div class="finding-card__actions">
 				if canDecide {
 					<div class="row">
@@ -511,25 +511,23 @@ templ ReviewFindingCard(reviewID, auditID, auditStatus string, viewRev, compareR
 						}
 					</div>
 				}
-				if !store.IsTerminalAuditStatus(auditStatus) {
-					<details class="inline-disclosure">
-						<summary class="btn btn--ghost btn--xs">Ask { f.Reviewer }</summary>
-						<form
-							class="inline-composer stack stack--sm"
-							data-form-key={ fmt.Sprintf("ask-%d", f.ID) }
-							hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/ask", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
-							hx-swap="none"
-						>
-							<input type="hidden" name="revision" value={ fmt.Sprintf("%d", viewRev) }/>
-							<input type="hidden" name="compare" value={ fmt.Sprintf("%d", compareRev) }/>
-							<textarea class="textarea" name="body_md" rows="2" required aria-label={ "Ask " + f.Reviewer + " about this finding" } placeholder={ "Ask " + f.Reviewer + " a follow-up question..." }></textarea>
-							<div class="row row--between">
-								<span class="subtle" style="font-size:11px">Dispatches a durable reviewer reply</span>
-								<button type="submit" class="btn btn--primary btn--xs">Send to { f.Reviewer }</button>
-							</div>
-						</form>
-					</details>
-				}
+				<details class="inline-disclosure">
+					<summary class="btn btn--ghost btn--xs">Ask { f.Reviewer }</summary>
+					<form
+						class="inline-composer stack stack--sm"
+						data-form-key={ fmt.Sprintf("ask-%d", f.ID) }
+						hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/ask", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
+						hx-swap="none"
+					>
+						<input type="hidden" name="revision" value={ fmt.Sprintf("%d", viewRev) }/>
+						<input type="hidden" name="compare" value={ fmt.Sprintf("%d", compareRev) }/>
+						<textarea class="textarea" name="body_md" rows="2" required aria-label={ "Ask " + f.Reviewer + " about this finding" } placeholder={ "Ask " + f.Reviewer + " a follow-up question..." }></textarea>
+						<div class="row row--between">
+							<span class="subtle" style="font-size:11px">Dispatches a durable reviewer reply</span>
+							<button type="submit" class="btn btn--primary btn--xs">Send to { f.Reviewer }</button>
+						</div>
+					</form>
+				</details>
 			</div>
 		}
 	</article>
