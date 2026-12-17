@@ -68,6 +68,14 @@ type SubmitReviewFixPlanInput struct {
 	ApprovedFindingIDs []int64
 }
 
+// SetReviewFindingDecisionInput updates one primary finding's human fix-queue decision.
+type SetReviewFindingDecisionInput struct {
+	ReviewID  string
+	AuditID   string
+	FindingID int64
+	Decision  string
+}
+
 // ChallengeReviewFinding records a main-agent rebuttal (max 1 per finding) or human follow-up question.
 func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewFindingInput) (ChallengeReviewFindingResult, error) {
 	if in == nil {
@@ -573,6 +581,82 @@ func (s *Store) TriageReviewFindings(ctx context.Context, in *TriageReviewFindin
 		    updated_at = NOW()
 		WHERE id = $1`,
 		auditID, AuditStatusAwaitingHuman, summaryMD); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+
+	detail, err := loadReviewAuditDetailTx(ctx, tx, auditID)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	return detail, nil
+}
+
+// SetReviewFindingHumanDecision persists a single primary finding's fix-queue decision (pending, approved, or rejected).
+func (s *Store) SetReviewFindingHumanDecision(ctx context.Context, in *SetReviewFindingDecisionInput) (ReviewAuditDetail, error) {
+	if in == nil {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: decision input is required", ErrInvalidInput)
+	}
+	reviewID := strings.TrimSpace(in.ReviewID)
+	auditID := strings.TrimSpace(in.AuditID)
+	if reviewID == "" || auditID == "" || in.FindingID <= 0 {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: review_id, audit_id, and positive finding_id are required", ErrInvalidInput)
+	}
+	decision := strings.ToLower(strings.TrimSpace(in.Decision))
+	switch decision {
+	case FindingHumanPending, FindingHumanApproved, FindingHumanRejected:
+	default:
+		return ReviewAuditDetail{}, fmt.Errorf("%w: decision must be pending, approved, or rejected", ErrInvalidInput)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var auditStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT status FROM review_audits WHERE id = $1 AND review_id = $2 FOR UPDATE`,
+		auditID, reviewID).Scan(&auditStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewAuditDetail{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if IsTerminalAuditStatus(auditStatus) {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: cannot update finding decision on %s audit", ErrConflict, auditStatus)
+	}
+
+	var duplicateOfID *int64
+	err = tx.QueryRow(ctx, `
+		SELECT duplicate_of_id
+		FROM review_findings
+		WHERE id = $1 AND audit_id = $2 AND review_id = $3
+		FOR UPDATE`, in.FindingID, auditID, reviewID).Scan(&duplicateOfID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewAuditDetail{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if duplicateOfID != nil {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: cannot set fix-queue decision on duplicate finding %d", ErrInvalidInput, in.FindingID)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE review_findings
+		SET human_decision = $2,
+		    fixed_in_revision = CASE WHEN $2 = $3 THEN 0 ELSE fixed_in_revision END,
+		    updated_at = NOW()
+		WHERE id = $1`, in.FindingID, decision, FindingHumanApproved); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE review_audits SET updated_at = NOW() WHERE id = $1`, auditID); err != nil {
 		return ReviewAuditDetail{}, err
 	}
 

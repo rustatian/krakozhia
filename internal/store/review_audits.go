@@ -44,15 +44,17 @@ const (
 	FindingLikelihoodMedium = "medium"
 	FindingLikelihoodLow    = "low"
 
-	FindingCategoryBug         = "bug"
-	FindingCategorySecurity    = "security"
-	FindingCategoryConcurrency = "concurrency"
-	FindingCategoryDataLoss    = "data_loss"
-	FindingCategoryStandards   = "standards"
-	FindingCategorySpec        = "spec"
-	FindingCategoryTest        = "test"
-	FindingCategoryPerformance = "performance"
-	FindingCategoryOther       = "other"
+	FindingCategoryBug            = "bug"
+	FindingCategorySecurity       = "security"
+	FindingCategoryConcurrency    = "concurrency"
+	FindingCategoryDataLoss       = "data_loss"
+	FindingCategoryStandards      = "standards"
+	FindingCategorySpec           = "spec"
+	FindingCategoryTest           = "test"
+	FindingCategoryPerformance    = "performance"
+	FindingCategorySimplification = "simplification"
+	FindingCategoryDeadTest       = "dead_test"
+	FindingCategoryOther          = "other"
 
 	FindingTriagePending   = "pending"
 	FindingTriageConfirmed = "confirmed"
@@ -340,6 +342,8 @@ func normalizeFindingCategory(raw string) string {
 		FindingCategorySpec,
 		FindingCategoryTest,
 		FindingCategoryPerformance,
+		FindingCategorySimplification,
+		FindingCategoryDeadTest,
 		FindingCategoryOther:
 		return strings.ToLower(strings.TrimSpace(raw))
 	default:

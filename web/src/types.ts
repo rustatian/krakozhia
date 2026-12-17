@@ -195,6 +195,8 @@ export type ReviewFindingCategory =
   | "standards"
   | "spec"
   | "test"
+  | "simplification"
+  | "dead_test"
   | "other";
 
 export type ReviewFindingTriageStatus =

@@ -938,3 +938,132 @@ func TestRecordReviewFindingReplyRebuttalGuardAndFailedStance(t *testing.T) {
 		t.Fatalf("finding triage_status after main_agent reply = %q, want pending", afterMainReply.Findings[0].TriageStatus)
 	}
 }
+
+func TestStoreReviewFindingCategoriesAndHumanDecision(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Categories and decision test",
+		Branch:  "feat/categories",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   3,
+				AfterContent: "package main\n\nfunc main() {}\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1,3 @@\n+package main\n+\n+func main() {}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, SummaryMD: "Ready."}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+	aud, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID:  rev.ID,
+		Revision:  1,
+		Mode:      store.AuditModeFull,
+		Reviewers: []string{store.ReviewerAgy},
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit: %v", err)
+	}
+	auditID := aud.Detail.Audit.ID
+
+	comp, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "agy-cat-1",
+		SummaryMD: "Found simplification and dead test.",
+		Findings: []store.ReviewFindingInput{
+			{
+				Severity: store.FindingSeverityLow,
+				Category: store.FindingCategorySimplification,
+				Title:    "Dead helper function",
+				BodyMD:   "Unused wrapper adds indirection.",
+			},
+			{
+				Severity: store.FindingSeverityLow,
+				Category: store.FindingCategoryDeadTest,
+				Title:    "Trivial tautology test",
+				BodyMD:   "Test only checks constant assignment.",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CompleteReviewAuditRun: %v", err)
+	}
+	if len(comp.Findings) != 2 {
+		t.Fatalf("len(findings) = %d, want 2", len(comp.Findings))
+	}
+	if comp.Findings[0].Category != store.FindingCategorySimplification {
+		t.Fatalf("finding[0].Category = %q, want %q", comp.Findings[0].Category, store.FindingCategorySimplification)
+	}
+	if comp.Findings[1].Category != store.FindingCategoryDeadTest {
+		t.Fatalf("finding[1].Category = %q, want %q", comp.Findings[1].Category, store.FindingCategoryDeadTest)
+	}
+
+	if _, err := s.FinalizeReviewAuditPass(ctx, rev.ID, auditID); err != nil {
+		t.Fatalf("FinalizeReviewAuditPass: %v", err)
+	}
+	primaryID := comp.Findings[0].ID
+	dupID := comp.Findings[1].ID
+	if _, err := s.TriageReviewFindings(ctx, &store.TriageReviewFindingsInput{
+		ReviewID: rev.ID,
+		AuditID:  auditID,
+		Decisions: []store.ReviewFindingTriageDecision{
+			{FindingID: primaryID, TriageStatus: store.FindingTriageConfirmed},
+			{FindingID: dupID, TriageStatus: store.FindingTriageConfirmed, DuplicateOfID: new(primaryID)},
+		},
+	}); err != nil {
+		t.Fatalf("TriageReviewFindings: %v", err)
+	}
+
+	// Durable per-finding fix-queue decisions persist approved -> rejected -> pending.
+	for _, want := range []string{store.FindingHumanApproved, store.FindingHumanRejected, store.FindingHumanPending} {
+		updated, err := s.SetReviewFindingHumanDecision(ctx, &store.SetReviewFindingDecisionInput{
+			ReviewID:  rev.ID,
+			AuditID:   auditID,
+			FindingID: primaryID,
+			Decision:  want,
+		})
+		if err != nil {
+			t.Fatalf("SetReviewFindingHumanDecision(%s): %v", want, err)
+		}
+		if updated.Findings[0].HumanDecision != want {
+			t.Fatalf("HumanDecision = %q, want %q", updated.Findings[0].HumanDecision, want)
+		}
+	}
+
+	// Duplicate findings, invalid decisions, missing findings, and terminal audits are rejected.
+	if _, err := s.SetReviewFindingHumanDecision(ctx, &store.SetReviewFindingDecisionInput{
+		ReviewID: rev.ID, AuditID: auditID, FindingID: dupID, Decision: store.FindingHumanApproved,
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for duplicate finding decision, got %v", err)
+	}
+	if _, err := s.SetReviewFindingHumanDecision(ctx, &store.SetReviewFindingDecisionInput{
+		ReviewID: rev.ID, AuditID: auditID, FindingID: primaryID, Decision: "maybe",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for invalid decision, got %v", err)
+	}
+	if _, err := s.SetReviewFindingHumanDecision(ctx, &store.SetReviewFindingDecisionInput{
+		ReviewID: rev.ID, AuditID: auditID, FindingID: 999999, Decision: store.FindingHumanApproved,
+	}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for unknown finding, got %v", err)
+	}
+	if _, err := s.CancelReviewAudit(ctx, rev.ID, auditID, "done"); err != nil {
+		t.Fatalf("CancelReviewAudit: %v", err)
+	}
+	if _, err := s.SetReviewFindingHumanDecision(ctx, &store.SetReviewFindingDecisionInput{
+		ReviewID: rev.ID, AuditID: auditID, FindingID: primaryID, Decision: store.FindingHumanApproved,
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict on cancelled audit, got %v", err)
+	}
+}
