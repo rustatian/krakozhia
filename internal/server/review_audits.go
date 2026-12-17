@@ -63,7 +63,7 @@ type mcpMarkFindingsFixedInput struct {
 }
 
 func wrapTemporalUpdateErr(action string, err error) error {
-	if appErr, ok := errors.AsType[*temporal.ApplicationError](err); ok && appErr.Type() == reviewwf.ErrTypeInvalidInput {
+	if appErr, ok := errors.AsType[*temporal.ApplicationError](err); ok && appErr.Type() == reviewwf.ErrTypeUpdateRejected {
 		return fmt.Errorf("%w: %s", store.ErrConflict, appErr.Message())
 	}
 	return fmt.Errorf("%s: %w", action, err)

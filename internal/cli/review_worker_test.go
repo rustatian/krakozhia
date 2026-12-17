@@ -635,6 +635,86 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 	})
 }
 
+func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		gotReply server.ReplyReviewFindingRequest
+		replyHit bool
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/finalize"):
+			_ = json.MarshalWrite(w, store.ReviewAuditDetail{
+				Runs: []store.ReviewAuditRun{
+					{Reviewer: store.ReviewerAgy, Status: store.AuditRunStatusCompleted, SessionID: " agy-s1 "},
+					{Reviewer: store.ReviewerCodex, Status: store.AuditRunStatusFailed, SessionID: "codex-stale"},
+					{Reviewer: "claude", Status: store.AuditRunStatusCompleted, SessionID: ""},
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/findings/12/reply"):
+			var req server.ReplyReviewFindingRequest
+			_ = json.UnmarshalRead(r.Body, &req)
+			mu.Lock()
+			gotReply = req
+			replyHit = true
+			mu.Unlock()
+			_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	acts := &reviewWorkerActivities{client: NewClient(ts.URL, "tok")}
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestActivityEnvironment()
+	env.RegisterActivityWithOptions(acts.FinalizeAudit, activity.RegisterOptions{Name: reviewwf.ActivityFinalizeAudit})
+	env.RegisterActivityWithOptions(acts.FailFollowup, activity.RegisterOptions{Name: reviewwf.ActivityFailFollowup})
+
+	val, err := env.ExecuteActivity(reviewwf.ActivityFinalizeAudit, reviewwf.FinalizeAuditInput{
+		ReviewID: "rev_1",
+		AuditID:  "aud_1",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteActivity(FinalizeAudit): %v", err)
+	}
+	var finRes reviewwf.FinalizeAuditResult
+	if err := val.Get(&finRes); err != nil {
+		t.Fatalf("decode FinalizeAuditResult: %v", err)
+	}
+	if finRes.CompletedSessions[reviewwf.ReviewerAgy] != "agy-s1" {
+		t.Fatalf("agy completed session = %q, want agy-s1", finRes.CompletedSessions[reviewwf.ReviewerAgy])
+	}
+	if sid, ok := finRes.CompletedSessions[reviewwf.Reviewer("claude")]; !ok || sid != "" {
+		t.Fatalf("expected completed reviewer claude with empty session key, got ok=%v sid=%q", ok, sid)
+	}
+	if _, ok := finRes.CompletedSessions[reviewwf.ReviewerCodex]; ok {
+		t.Fatalf("did not expect failed reviewer codex in CompletedSessions: %+v", finRes.CompletedSessions)
+	}
+
+	if _, err := env.ExecuteActivity(reviewwf.ActivityFailFollowup, reviewwf.FailFollowupInput{
+		ReviewID:  "rev_1",
+		AuditID:   "aud_1",
+		FindingID: 12,
+		MessageID: 77,
+		Reviewer:  reviewwf.ReviewerCodex,
+		Error:     "codex auth expired",
+	}); err != nil {
+		t.Fatalf("ExecuteActivity(FailFollowup): %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !replyHit || gotReply.ReplyToMessageID != 77 || gotReply.Reviewer != store.ReviewerCodex ||
+		gotReply.Stance != store.FindingStanceFailed || gotReply.BodyMD != "Follow-up failed: codex auth expired" {
+		t.Fatalf("unexpected FailFollowup reply payload: hit=%v req=%+v", replyHit, gotReply)
+	}
+}
+
 func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 	t.Parallel()
 
