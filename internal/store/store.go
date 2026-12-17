@@ -190,7 +190,7 @@ type RecordLink struct {
 // DefaultJobLease is the lease duration granted on each enrichment job claim.
 const DefaultJobLease = 2 * time.Minute
 
-// EnrichmentJob represents one queued GPU enrichment task.
+// EnrichmentJob represents one queued background enrichment task.
 type EnrichmentJob struct {
 	ID             int64      `json:"id"`
 	JobType        string     `json:"job_type"`
