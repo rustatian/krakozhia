@@ -1,0 +1,1375 @@
+import {
+  Virtualizer,
+  VirtualizedFile,
+  VirtualizedFileDiff,
+  type DiffLineAnnotation,
+  type FileContents,
+  type LineAnnotation,
+  type SelectedLineRange,
+} from "@pierre/diffs";
+import { getOrCreateWorkerPoolSingleton, type WorkerPoolManager } from "@pierre/diffs/worker";
+import { FileTree } from "@pierre/trees";
+import {
+  buildReviewTreeEntries,
+  groupFileAnnotations,
+  normalizeReviewSide,
+  shouldDefaultFocusedMode,
+  toServerSide,
+  type DiffSide,
+  type ReviewFileIndexItem,
+  type ServerAnnotationDescriptor,
+} from "./island-helpers";
+
+interface ReviewWorkbenchConfig {
+  review_id: string;
+  revision: number;
+  compare_revision: number;
+  compare_mode: boolean;
+  files: ReviewFileIndexItem[];
+  annotations: ServerAnnotationDescriptor[];
+  initial_tab?: string;
+  initial_file?: string;
+}
+
+interface ReviewFilePayload {
+  id?: number;
+  path: string;
+  old_path?: string;
+  change_type: string;
+  before_content: string;
+  after_content: string;
+  unified_diff?: string;
+  omitted_reason?: string;
+  viewed?: boolean;
+}
+
+interface TutorialFileMetaConfig {
+  path: string;
+  old_path?: string;
+  change_type: string;
+  start_line?: number;
+  end_line?: number;
+  explanation?: string;
+}
+
+interface TutorialWorkbenchConfig {
+  tutorial_id: string;
+  step_index: number;
+  view_mode: "guided" | "diff" | "full";
+  build_mode: boolean;
+  files: TutorialFileMetaConfig[];
+  annotations: ServerAnnotationDescriptor[];
+}
+
+interface TutorialFilePayload {
+  path: string;
+  old_path?: string;
+  change_type: string;
+  before_content: string;
+  after_content: string;
+  omitted_reason?: string;
+}
+
+interface AnnotationPayload {
+  items: ServerAnnotationDescriptor[];
+  composer?: {
+    filePath: string;
+    side: DiffSide;
+    startLine: number;
+    endLine: number;
+  };
+}
+
+interface MountedDiffEntry {
+  file: ReviewFileIndexItem;
+  container: HTMLElement;
+  diffHost: HTMLElement;
+  instance: VirtualizedFileDiff<AnnotationPayload> | null;
+  loaded: boolean;
+  loading: boolean;
+  collapsed: boolean;
+}
+
+const DIFF_UNSAFE_CSS = `
+:host {
+  --diffs-font-family: "OpenMono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --diffs-font-size: 13px;
+  --diffs-line-height: 1.55;
+}
+code, pre {
+  font-family: "OpenMono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-weight: 500;
+}
+`;
+
+const TREE_UNSAFE_CSS = `
+:host {
+  --trees-font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+  font-size: 12.5px;
+}
+`;
+
+const CLEANUPS = new WeakMap<HTMLElement, () => void>();
+let workerPool: WorkerPoolManager | null = null;
+
+function getCurrentTheme(): "dark" | "light" {
+  return document.documentElement.getAttribute("data-theme") === "light" ? "light" : "dark";
+}
+
+function getWorkerPool(): WorkerPoolManager | undefined {
+  if (typeof Worker === "undefined") {
+    return undefined;
+  }
+  if (!workerPool) {
+    const workerUrl = document.documentElement.dataset.diffWorkerUrl || "/assets/diff-worker.js";
+    const poolSize = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 2));
+    workerPool = getOrCreateWorkerPoolSingleton({
+      poolOptions: {
+        workerFactory: () => new Worker(workerUrl, { type: "module" }),
+        poolSize,
+      },
+      highlighterOptions: {
+        theme: {
+          dark: "pierre-dark",
+          light: "pierre-light",
+        },
+        lineDiffType: "word-alt",
+        preferredHighlighter: "shiki-js",
+      },
+    });
+  }
+  return workerPool;
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function buildComposerFormHtml(opts: {
+  postUrl: string;
+  filePath: string;
+  side: DiffSide;
+  startLine: number;
+  endLine: number;
+  stepIndex?: number;
+  draft: string;
+}): string {
+  const serverSide = toServerSide(opts.side);
+  const lineLabel =
+    opts.endLine > opts.startLine ? `L${opts.startLine}-${opts.endLine}` : `L${opts.startLine}`;
+  const stepInput =
+    typeof opts.stepIndex === "number"
+      ? `<input type="hidden" name="step_index" value="${opts.stepIndex}">`
+      : "";
+  return `<form class="inline-composer stack stack--sm" hx-post="${escapeHtml(opts.postUrl)}" hx-swap="none" data-composer-key="${escapeHtml(`${opts.filePath}:${opts.side}:${opts.endLine}`)}">
+    <input type="hidden" name="file_path" value="${escapeHtml(opts.filePath)}">
+    <input type="hidden" name="side" value="${escapeHtml(serverSide)}">
+    <input type="hidden" name="start_line" value="${opts.startLine}">
+    <input type="hidden" name="end_line" value="${opts.endLine}">
+    ${stepInput}
+    <div class="row row--between">
+      <span class="mono muted" style="font-size:11.5px">Comment on ${escapeHtml(opts.filePath)} (${lineLabel})</span>
+      <button type="button" class="btn btn--ghost btn--xs" data-cancel-composer>Cancel</button>
+    </div>
+    <textarea class="textarea" name="body" rows="3" required placeholder="Write a question or review comment (Ctrl+Enter to submit)...">${escapeHtml(opts.draft)}</textarea>
+    <div class="row row--between">
+      <span class="subtle" style="font-size:11.5px">Press Ctrl+Enter to submit</span>
+      <button type="submit" class="btn btn--primary btn--xs">Post comment</button>
+    </div>
+  </form>`;
+}
+
+function parseJsonScript<T>(root: HTMLElement, selector: string): T | null {
+  const script = root.querySelector<HTMLScriptElement>(selector);
+  if (!script?.textContent) {
+    return null;
+  }
+  try {
+    return JSON.parse(script.textContent) as T;
+  } catch (err) {
+    console.error("Failed to parse island config:", err);
+    return null;
+  }
+}
+
+function mountReviewWorkbench(root: HTMLElement): void {
+  if (CLEANUPS.has(root)) {
+    return;
+  }
+  const parsedConfig = parseJsonScript<ReviewWorkbenchConfig>(root, "script[data-review-config]");
+  if (!parsedConfig) {
+    return;
+  }
+  const config: ReviewWorkbenchConfig = parsedConfig;
+
+  const fileByPath = new Map<string, ReviewFileIndexItem>();
+  for (const f of config.files) {
+    fileByPath.set(f.path, f);
+  }
+
+  const fileCache = new Map<string, ReviewFilePayload>();
+  const fileAnnotations = new Map<string, ServerAnnotationDescriptor[]>();
+  for (const ann of config.annotations) {
+    const list = fileAnnotations.get(ann.file_path) ?? [];
+    list.push(ann);
+    fileAnnotations.set(ann.file_path, list);
+  }
+
+  const activeComposers = new Map<
+    string,
+    { side: DiffSide; startLine: number; endLine: number; draft: string }
+  >();
+
+  let currentTab = config.initial_tab || "changes";
+  let viewMode: "focused" | "stream" = shouldDefaultFocusedMode(config.files.length)
+    ? "focused"
+    : "stream";
+  let diffStyle: "unified" | "split" = "unified";
+  let expandUnchanged = false;
+  let findingsOnly = false;
+  let activeFilePath =
+    (config.initial_file && fileByPath.has(config.initial_file) ? config.initial_file : "") ||
+    config.files[0]?.path ||
+    "";
+
+  const canvas = root.querySelector<HTMLElement>("[data-diff-canvas]");
+  const streamRoot = root.querySelector<HTMLElement>("[data-diff-stream]");
+  const treeHost = root.querySelector<HTMLElement>("[data-file-tree]");
+  const splitEl = root.querySelector<HTMLElement>("[data-wb-split]");
+
+  const virtualizer = new Virtualizer({
+    overscrollSize: 800,
+    intersectionObserverMargin: 2400,
+  });
+  if (canvas) {
+    virtualizer.setup(canvas, streamRoot ?? undefined);
+  }
+
+  const mountedEntries = new Map<string, MountedDiffEntry>();
+  let observer: IntersectionObserver | null = null;
+  let tree: FileTree | null = null;
+
+  function visibleFiles(): ReviewFileIndexItem[] {
+    if (!config.compare_mode && findingsOnly) {
+      return config.files.filter((f) => f.finding_count > 0);
+    }
+    return config.files;
+  }
+
+  function buildLineAnnotationsForFile(filePath: string): DiffLineAnnotation<AnnotationPayload>[] {
+    const anns = fileAnnotations.get(filePath) ?? [];
+    const buckets = groupFileAnnotations(anns, filePath);
+    const out: DiffLineAnnotation<AnnotationPayload>[] = buckets.map((b) => ({
+      side: b.side,
+      lineNumber: b.lineNumber,
+      metadata: { items: b.items },
+    }));
+
+    const composer = activeComposers.get(filePath);
+    if (composer) {
+      const existing = out.find(
+        (a) => a.side === composer.side && a.lineNumber === composer.endLine,
+      );
+      const compMeta = {
+        filePath,
+        side: composer.side,
+        startLine: composer.startLine,
+        endLine: composer.endLine,
+      };
+      if (existing) {
+        existing.metadata = { items: existing.metadata.items, composer: compMeta };
+      } else {
+        out.push({
+          side: composer.side,
+          lineNumber: composer.endLine,
+          metadata: { items: [], composer: compMeta },
+        });
+      }
+    }
+    return out;
+  }
+
+  function renderAnnotationNode(
+    annotation: DiffLineAnnotation<AnnotationPayload>,
+  ): HTMLElement | undefined {
+    const { items, composer } = annotation.metadata;
+    if (items.length === 0 && !composer) {
+      return undefined;
+    }
+    const wrapper = document.createElement("div");
+    wrapper.className = "annotation-stack";
+    const parts = items.map((item) => item.html);
+    if (composer) {
+      const draft = activeComposers.get(composer.filePath)?.draft ?? "";
+      parts.push(
+        buildComposerFormHtml({
+          postUrl: `/reviews/${encodeURIComponent(config.review_id)}/htmx/comments`,
+          filePath: composer.filePath,
+          side: composer.side,
+          startLine: composer.startLine,
+          endLine: composer.endLine,
+          draft,
+        }),
+      );
+    }
+    wrapper.innerHTML = parts.join("");
+
+    wrapper.addEventListener("input", (ev) => {
+      const target = ev.target;
+      if (target instanceof HTMLTextAreaElement && composer) {
+        const current = activeComposers.get(composer.filePath);
+        if (current) {
+          current.draft = target.value;
+        }
+      }
+    });
+
+    wrapper.addEventListener("click", (ev) => {
+      const target = ev.target as HTMLElement | null;
+      if (target?.closest("[data-cancel-composer]") && composer) {
+        activeComposers.delete(composer.filePath);
+        refreshMountedFileAnnotations(composer.filePath);
+      }
+    });
+
+    if (window.htmx) {
+      window.htmx.process(wrapper);
+    }
+    return wrapper;
+  }
+
+  function refreshMountedFileAnnotations(filePath: string): void {
+    const entry = mountedEntries.get(filePath);
+    if (!entry?.instance) {
+      return;
+    }
+    entry.instance.setLineAnnotations(buildLineAnnotationsForFile(filePath));
+    entry.instance.rerender();
+  }
+
+  function openLineComposer(filePath: string, range: SelectedLineRange): void {
+    const startLine = Math.min(range.start, range.end);
+    const endLine = Math.max(range.start, range.end);
+    const side = normalizeReviewSide(range.endSide ?? range.side);
+    const prevDraft = activeComposers.get(filePath)?.draft ?? "";
+    activeComposers.set(filePath, { side, startLine, endLine, draft: prevDraft });
+    refreshMountedFileAnnotations(filePath);
+  }
+
+  async function fetchFilePayload(file: ReviewFileIndexItem): Promise<ReviewFilePayload> {
+    const cacheKey = config.compare_mode
+      ? `cmp:${config.compare_revision}:${config.revision}:${file.path}`
+      : `file:${file.id}`;
+    const cached = fileCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+    const url = config.compare_mode
+      ? `/reviews/api/reviews/${encodeURIComponent(config.review_id)}/compare-file?base=${config.compare_revision}&head=${config.revision}&path=${encodeURIComponent(file.path)}`
+      : `/reviews/api/reviews/${encodeURIComponent(config.review_id)}/files/${file.id}`;
+    const res = await fetch(url, { headers: { Accept: "application/json" } });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} while loading ${file.path}`);
+    }
+    const data = (await res.json()) as ReviewFilePayload;
+    fileCache.set(cacheKey, data);
+    return data;
+  }
+
+  async function hydrateEntry(entry: MountedDiffEntry): Promise<void> {
+    if (entry.loaded || entry.loading || entry.collapsed) {
+      return;
+    }
+    if (entry.file.omitted_reason) {
+      entry.loaded = true;
+      entry.diffHost.innerHTML = `<div class="file-card__status">Diff omitted: ${escapeHtml(entry.file.omitted_reason)}</div>`;
+      return;
+    }
+    entry.loading = true;
+    entry.diffHost.innerHTML = `<div class="file-card__status">Loading ${escapeHtml(entry.file.path)}...</div>`;
+    try {
+      const payload = await fetchFilePayload(entry.file);
+      if (!entry.container.isConnected) {
+        return;
+      }
+      if (payload.omitted_reason) {
+        entry.loaded = true;
+        entry.diffHost.innerHTML = `<div class="file-card__status">Diff omitted: ${escapeHtml(payload.omitted_reason)}</div>`;
+        return;
+      }
+      entry.diffHost.innerHTML = "";
+      const instance = new VirtualizedFileDiff<AnnotationPayload>(
+        {
+          theme: { dark: "pierre-dark", light: "pierre-light" },
+          themeType: getCurrentTheme(),
+          diffStyle,
+          diffIndicators: "classic",
+          expandUnchanged,
+          disableFileHeader: true,
+          enableLineSelection: true,
+          enableGutterUtility: !config.compare_mode,
+          onGutterUtilityClick: (range) => openLineComposer(entry.file.path, range),
+          renderAnnotation: renderAnnotationNode,
+          unsafeCSS: DIFF_UNSAFE_CSS,
+        },
+        virtualizer,
+        undefined,
+        getWorkerPool(),
+      );
+
+      const oldFile: FileContents = {
+        name: payload.old_path || payload.path,
+        contents: payload.before_content ?? "",
+        cacheKey: `old:${config.review_id}:${config.compare_revision}:${config.revision}:${payload.path}`,
+      };
+      const newFile: FileContents = {
+        name: payload.path,
+        contents: payload.after_content ?? "",
+        cacheKey: `new:${config.review_id}:${config.revision}:${payload.path}`,
+      };
+
+      instance.render({
+        oldFile,
+        newFile,
+        containerWrapper: entry.diffHost,
+        lineAnnotations: buildLineAnnotationsForFile(entry.file.path),
+      });
+      entry.instance = instance;
+      entry.loaded = true;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      entry.diffHost.innerHTML = `<div class="file-card__status" style="color:var(--danger)">Failed to load file: ${escapeHtml(message)}</div>`;
+    } finally {
+      entry.loading = false;
+    }
+  }
+
+  function createFileCard(file: ReviewFileIndexItem): MountedDiffEntry {
+    const card = document.createElement("section");
+    card.className = "file-card";
+    card.dataset.filePath = file.path;
+
+    const head = document.createElement("header");
+    head.className = "file-card__head";
+
+    const badges: string[] = [];
+    badges.push(`<span class="badge">${escapeHtml(file.change_type)}</span>`);
+    if (file.added_lines > 0) {
+      badges.push(`<span class="delta-add">+${file.added_lines}</span>`);
+    }
+    if (file.deleted_lines > 0) {
+      badges.push(`<span class="delta-del">-${file.deleted_lines}</span>`);
+    }
+    if (file.finding_count > 0) {
+      badges.push(`<span class="badge badge--warn">${file.finding_count} findings</span>`);
+    }
+    if (file.open_comment_count > 0) {
+      badges.push(`<span class="badge badge--info">${file.open_comment_count} comments</span>`);
+    }
+
+    const viewedBtn =
+      !config.compare_mode && file.id > 0
+        ? `<button type="button" class="btn btn--xs ${file.viewed ? "btn--ok" : ""}" data-toggle-viewed="${file.id}" data-viewed-path="${escapeHtml(file.path)}" aria-pressed="${file.viewed ? "true" : "false"}">${file.viewed ? "Viewed" : "Mark viewed"}</button>`
+        : "";
+
+    head.innerHTML = `
+      <div class="row" style="min-width:0">
+        <button type="button" class="btn btn--ghost btn--xs" data-toggle-collapse aria-label="Collapse file" title="Collapse file">▾</button>
+        <span class="file-card__path">${escapeHtml(file.path)}</span>
+        ${badges.join("")}
+      </div>
+      <div class="row">
+        ${viewedBtn}
+      </div>
+    `;
+
+    const body = document.createElement("div");
+    body.className = "file-card__body";
+
+    card.appendChild(head);
+    card.appendChild(body);
+
+    const entry: MountedDiffEntry = {
+      file,
+      container: card,
+      diffHost: body,
+      instance: null,
+      loaded: false,
+      loading: false,
+      collapsed: false,
+    };
+
+    head.querySelector("[data-toggle-collapse]")?.addEventListener("click", () => {
+      entry.collapsed = !entry.collapsed;
+      body.classList.toggle("is-collapsed", entry.collapsed);
+      const btn = head.querySelector<HTMLButtonElement>("[data-toggle-collapse]");
+      if (btn) {
+        btn.textContent = entry.collapsed ? "▸" : "▾";
+      }
+      if (!entry.collapsed && !entry.loaded) {
+        void hydrateEntry(entry);
+      }
+    });
+
+    head.querySelector<HTMLButtonElement>("[data-toggle-viewed]")?.addEventListener("click", async (ev) => {
+      const btn = ev.currentTarget as HTMLButtonElement;
+      const nextViewed = !file.viewed;
+      btn.disabled = true;
+      try {
+        const res = await fetch(
+          `/reviews/api/reviews/${encodeURIComponent(config.review_id)}/files/${file.id}/viewed`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ viewed: nextViewed }),
+          },
+        );
+        if (res.ok) {
+          file.viewed = nextViewed;
+          btn.classList.toggle("btn--ok", nextViewed);
+          btn.setAttribute("aria-pressed", nextViewed ? "true" : "false");
+          btn.textContent = nextViewed ? "Viewed" : "Mark viewed";
+          updateViewedCounter();
+          syncTree();
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    return entry;
+  }
+
+  function updateViewedCounter(): void {
+    const counter = root.querySelector<HTMLElement>("[data-viewed-counter]");
+    if (!counter) {
+      return;
+    }
+    const viewed = config.files.filter((f) => f.viewed).length;
+    counter.textContent = `Viewed ${viewed}/${config.files.length}`;
+  }
+
+  function destroyMountedDiffs(): void {
+    observer?.disconnect();
+    observer = null;
+    for (const entry of mountedEntries.values()) {
+      entry.instance?.cleanUp();
+    }
+    mountedEntries.clear();
+    if (streamRoot) {
+      streamRoot.innerHTML = "";
+    }
+  }
+
+  function renderDiffCanvas(scrollTargetLine?: number): void {
+    if (!streamRoot) {
+      return;
+    }
+    destroyMountedDiffs();
+    const list = visibleFiles();
+    if (list.length === 0) {
+      streamRoot.innerHTML = `<div class="empty"><p class="empty__title">No files match the current filter</p><p>Switch back to All files or clear the file search filter.</p></div>`;
+      return;
+    }
+
+    if (viewMode === "focused") {
+      const selected = list.find((f) => f.path === activeFilePath) ?? list[0];
+      activeFilePath = selected.path;
+      const idx = list.findIndex((f) => f.path === selected.path);
+
+      const navBar = document.createElement("div");
+      navBar.className = "row row--between";
+      navBar.style.marginBottom = "10px";
+      navBar.innerHTML = `
+        <span class="mono muted" style="font-size:12px">File ${idx + 1} of ${list.length}</span>
+        <div class="row">
+          <button type="button" class="btn btn--xs" data-file-prev ${idx <= 0 ? "disabled" : ""}>Previous</button>
+          <button type="button" class="btn btn--xs" data-file-next ${idx >= list.length - 1 ? "disabled" : ""}>Next</button>
+        </div>
+      `;
+      navBar.querySelector("[data-file-prev]")?.addEventListener("click", () => {
+        if (idx > 0) {
+          selectFile(list[idx - 1].path);
+        }
+      });
+      navBar.querySelector("[data-file-next]")?.addEventListener("click", () => {
+        if (idx < list.length - 1) {
+          selectFile(list[idx + 1].path);
+        }
+      });
+
+      streamRoot.appendChild(navBar);
+      const entry = createFileCard(selected);
+      mountedEntries.set(selected.path, entry);
+      streamRoot.appendChild(entry.container);
+      void hydrateEntry(entry).then(() => {
+        if (scrollTargetLine && scrollTargetLine > 0 && entry.instance) {
+          entry.instance.scrollToLine(scrollTargetLine, "center", () => {});
+        }
+      });
+      return;
+    }
+
+    // Stream mode: lightweight placeholder cards hydrated on scroll.
+    observer = new IntersectionObserver(
+      (records) => {
+        for (const rec of records) {
+          if (!rec.isIntersecting) {
+            continue;
+          }
+          const path = (rec.target as HTMLElement).dataset.filePath;
+          if (!path) {
+            continue;
+          }
+          const entry = mountedEntries.get(path);
+          if (entry && !entry.loaded && !entry.loading) {
+            void hydrateEntry(entry);
+          }
+        }
+      },
+      { root: canvas ?? null, rootMargin: "650px 0px" },
+    );
+
+    for (const file of list) {
+      const entry = createFileCard(file);
+      mountedEntries.set(file.path, entry);
+      streamRoot.appendChild(entry.container);
+      observer.observe(entry.container);
+    }
+
+    if (activeFilePath) {
+      const target = mountedEntries.get(activeFilePath);
+      if (target) {
+        void hydrateEntry(target).then(() => {
+          if (scrollTargetLine && scrollTargetLine > 0 && target.instance) {
+            target.instance.scrollToLine(scrollTargetLine, "center", () => {});
+          }
+        });
+      }
+    }
+  }
+
+  function selectFile(path: string, line?: number): void {
+    if (!fileByPath.has(path)) {
+      return;
+    }
+    activeFilePath = path;
+    tree?.getItem(path)?.select();
+    tree?.scrollToPath(path);
+
+    if (viewMode === "focused") {
+      renderDiffCanvas(line);
+      if (canvas) {
+        canvas.scrollTop = 0;
+      }
+      return;
+    }
+
+    const entry = mountedEntries.get(path);
+    if (entry) {
+      entry.container.scrollIntoView({ block: "start", behavior: "smooth" });
+      void hydrateEntry(entry).then(() => {
+        if (line && line > 0 && entry.instance) {
+          entry.instance.scrollToLine(line, "center", () => {});
+        }
+      });
+    } else {
+      renderDiffCanvas(line);
+    }
+  }
+
+  function setTab(nextTab: string): void {
+    currentTab = nextTab;
+    root.querySelectorAll<HTMLButtonElement>("[data-wb-tab]").forEach((btn) => {
+      const active = btn.dataset.wbTab === nextTab;
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    root.querySelectorAll<HTMLElement>("[data-wb-panel]").forEach((panel) => {
+      panel.hidden = panel.dataset.wbPanel !== nextTab;
+    });
+  }
+
+  function syncTree(): void {
+    const entries = buildReviewTreeEntries(config.files, {
+      findingsOnly,
+      compareMode: config.compare_mode,
+    });
+    if (!tree && treeHost) {
+      tree = new FileTree({
+        paths: entries.paths,
+        initialExpansion: "open",
+        flattenEmptyDirectories: true,
+        gitStatus: entries.gitStatus,
+        search: true,
+        fileTreeSearchMode: "hide-non-matches",
+        unsafeCSS: TREE_UNSAFE_CSS,
+        onSelectionChange: (selectedPaths) => {
+          const picked = selectedPaths.find((p) => fileByPath.has(p));
+          if (picked && picked !== activeFilePath) {
+            selectFile(picked);
+          }
+        },
+        renderRowDecoration: ({ item }) => {
+          const meta = fileByPath.get(item.path);
+          if (!meta) {
+            return null;
+          }
+          const tokens: string[] = [];
+          if (meta.finding_count > 0) {
+            tokens.push(`!${meta.finding_count}`);
+          }
+          if (meta.open_comment_count > 0) {
+            tokens.push(`#${meta.open_comment_count}`);
+          }
+          if (meta.viewed) {
+            tokens.push("✓");
+          }
+          return tokens.length > 0 ? { text: tokens.join(" ") } : null;
+        },
+      });
+      tree.render({ containerWrapper: treeHost });
+      if (activeFilePath) {
+        tree.getItem(activeFilePath)?.select();
+      }
+    } else if (tree) {
+      tree.resetPaths(entries.paths);
+      tree.setGitStatus(entries.gitStatus);
+      if (activeFilePath && entries.paths.includes(activeFilePath)) {
+        tree.getItem(activeFilePath)?.select();
+      }
+    }
+  }
+
+  async function reloadAnnotationsFromServer(onlyFile?: string): Promise<void> {
+    const query = onlyFile ? `?file=${encodeURIComponent(onlyFile)}` : "";
+    const url = `/reviews/${encodeURIComponent(config.review_id)}/partials/annotations${query}`;
+    const res = await fetch(url, { headers: { Accept: "application/json" } });
+    if (!res.ok) {
+      return;
+    }
+    const items = (await res.json()) as ServerAnnotationDescriptor[];
+    if (onlyFile) {
+      fileAnnotations.set(onlyFile, items);
+      refreshMountedFileAnnotations(onlyFile);
+      return;
+    }
+    fileAnnotations.clear();
+    for (const item of items) {
+      const list = fileAnnotations.get(item.file_path) ?? [];
+      list.push(item);
+      fileAnnotations.set(item.file_path, list);
+    }
+    for (const path of mountedEntries.keys()) {
+      refreshMountedFileAnnotations(path);
+    }
+  }
+
+  function syncToolbarButtons(): void {
+    root.querySelectorAll<HTMLButtonElement>("[data-view-mode]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.viewMode === viewMode);
+    });
+    root.querySelectorAll<HTMLButtonElement>("[data-diff-style]").forEach((btn) => {
+      btn.classList.toggle("is-active", btn.dataset.diffStyle === diffStyle);
+    });
+    root.querySelectorAll<HTMLButtonElement>("[data-tree-mode]").forEach((btn) => {
+      const active = (btn.dataset.treeMode === "findings") === findingsOnly;
+      btn.classList.toggle("is-active", active);
+    });
+    const expandBtn = root.querySelector<HTMLButtonElement>("[data-expand-unchanged]");
+    if (expandBtn) {
+      expandBtn.classList.toggle("is-active", expandUnchanged);
+      expandBtn.setAttribute("aria-pressed", expandUnchanged ? "true" : "false");
+    }
+  }
+
+  const onRootClick = (ev: Event) => {
+    const target = ev.target as HTMLElement | null;
+    if (!target) {
+      return;
+    }
+
+    const tabBtn = target.closest<HTMLButtonElement>("[data-wb-tab]");
+    if (tabBtn?.dataset.wbTab) {
+      setTab(tabBtn.dataset.wbTab);
+      return;
+    }
+
+    const jumpBtn = target.closest<HTMLElement>("[data-jump-file]");
+    if (jumpBtn?.dataset.jumpFile) {
+      const targetFile = jumpBtn.dataset.jumpFile;
+      const lineNum = Number.parseInt(jumpBtn.dataset.jumpLine || "0", 10);
+      setTab("changes");
+      if (findingsOnly && !visibleFiles().some((f) => f.path === targetFile)) {
+        findingsOnly = false;
+        syncToolbarButtons();
+        syncTree();
+      }
+      selectFile(targetFile, Number.isFinite(lineNum) ? lineNum : undefined);
+      return;
+    }
+
+    const viewBtn = target.closest<HTMLButtonElement>("[data-view-mode]");
+    if (viewBtn?.dataset.viewMode === "focused" || viewBtn?.dataset.viewMode === "stream") {
+      viewMode = viewBtn.dataset.viewMode;
+      syncToolbarButtons();
+      renderDiffCanvas();
+      return;
+    }
+
+    const styleBtn = target.closest<HTMLButtonElement>("[data-diff-style]");
+    if (styleBtn?.dataset.diffStyle === "unified" || styleBtn?.dataset.diffStyle === "split") {
+      diffStyle = styleBtn.dataset.diffStyle;
+      syncToolbarButtons();
+      for (const entry of mountedEntries.values()) {
+        if (entry.instance) {
+          entry.instance.setOptions({
+            theme: { dark: "pierre-dark", light: "pierre-light" },
+            themeType: getCurrentTheme(),
+            diffStyle,
+            diffIndicators: "classic",
+            expandUnchanged,
+            disableFileHeader: true,
+            enableLineSelection: true,
+            enableGutterUtility: !config.compare_mode,
+            onGutterUtilityClick: (range) => openLineComposer(entry.file.path, range),
+            renderAnnotation: renderAnnotationNode,
+            unsafeCSS: DIFF_UNSAFE_CSS,
+          });
+          entry.instance.rerender();
+        }
+      }
+      return;
+    }
+
+    if (target.closest("[data-expand-unchanged]")) {
+      expandUnchanged = !expandUnchanged;
+      syncToolbarButtons();
+      for (const entry of mountedEntries.values()) {
+        if (entry.instance) {
+          entry.instance.setOptions({
+            theme: { dark: "pierre-dark", light: "pierre-light" },
+            themeType: getCurrentTheme(),
+            diffStyle,
+            diffIndicators: "classic",
+            expandUnchanged,
+            disableFileHeader: true,
+            enableLineSelection: true,
+            enableGutterUtility: !config.compare_mode,
+            onGutterUtilityClick: (range) => openLineComposer(entry.file.path, range),
+            renderAnnotation: renderAnnotationNode,
+            unsafeCSS: DIFF_UNSAFE_CSS,
+          });
+          entry.instance.rerender();
+        }
+      }
+      return;
+    }
+
+    const treeModeBtn = target.closest<HTMLButtonElement>("[data-tree-mode]");
+    if (treeModeBtn?.dataset.treeMode) {
+      findingsOnly = treeModeBtn.dataset.treeMode === "findings";
+      syncToolbarButtons();
+      syncTree();
+      renderDiffCanvas();
+      return;
+    }
+
+    if (target.closest("[data-tree-toggle]")) {
+      splitEl?.classList.toggle("tree-collapsed");
+    }
+  };
+
+  root.addEventListener("click", onRootClick);
+
+  const filterInput = root.querySelector<HTMLInputElement>("[data-file-filter]");
+  const onFilterInput = () => {
+    tree?.setSearch(filterInput?.value.trim() || null);
+  };
+  filterInput?.addEventListener("input", onFilterInput);
+
+  const onThemeChange = (ev: Event) => {
+    const next = (ev as CustomEvent<{ theme: "dark" | "light" }>).detail?.theme ?? getCurrentTheme();
+    for (const entry of mountedEntries.values()) {
+      entry.instance?.setThemeType(next);
+    }
+  };
+  window.addEventListener("krakozhia:theme", onThemeChange);
+
+  const onRefreshAnnotations = (ev: Event) => {
+    const detail = (ev as CustomEvent<{ file?: string; closeComposer?: string }>).detail;
+    if (detail?.closeComposer) {
+      activeComposers.delete(detail.closeComposer);
+    }
+    void reloadAnnotationsFromServer(detail?.file);
+  };
+  document.body.addEventListener("krakozhia:refresh-annotations", onRefreshAnnotations);
+
+  // Targeted SSE updates: refresh only lightweight HTML fragments and annotations.
+  let sse: EventSource | null = null;
+  let refreshTimer: number | null = null;
+  const pendingTargets = new Set<string>();
+
+  function schedulePartialRefresh(targets: string[], reloadAnns = false): void {
+    for (const t of targets) {
+      pendingTargets.add(t);
+    }
+    if (reloadAnns) {
+      pendingTargets.add("__annotations__");
+    }
+    if (refreshTimer !== null) {
+      return;
+    }
+    refreshTimer = window.setTimeout(() => {
+      refreshTimer = null;
+      const batch = Array.from(pendingTargets);
+      pendingTargets.clear();
+      const base = `/reviews/${encodeURIComponent(config.review_id)}/partials`;
+      for (const item of batch) {
+        if (item === "__annotations__") {
+          void reloadAnnotationsFromServer();
+          continue;
+        }
+        const el = document.getElementById(item);
+        if (el && window.htmx) {
+          const partialPath = el.dataset.partialUrl || `${base}/${item}`;
+          void window.htmx.ajax("get", partialPath, { target: el, swap: "outerHTML" });
+        }
+      }
+    }, 150);
+  }
+
+  if (typeof EventSource !== "undefined") {
+    sse = new EventSource(`/reviews/api/reviews/${encodeURIComponent(config.review_id)}/events`);
+    sse.addEventListener("message", (ev) => {
+      try {
+        const msg = JSON.parse(ev.data) as {
+          type?: string;
+          agent_online?: boolean;
+          revision?: number;
+        };
+        if (msg.type === "connected" || msg.type === "presence") {
+          if (typeof msg.agent_online === "boolean") {
+            root.dataset.agentOnline = msg.agent_online ? "true" : "false";
+            root.querySelectorAll<HTMLElement>("[data-presence-label]").forEach((el) => {
+              el.textContent = msg.agent_online ? "Agent online" : "Agent offline";
+            });
+            root.querySelectorAll<HTMLElement>("[data-presence-dot]").forEach((el) => {
+              el.classList.toggle("badge--ok", msg.agent_online);
+              el.classList.toggle("badge--warn", !msg.agent_online);
+            });
+          }
+          return;
+        }
+        if (msg.type === "review.updated" && msg.revision && msg.revision !== config.revision) {
+          window.location.reload();
+          return;
+        }
+        if (msg.type === "audit.updated" || msg.type === "finding.updated") {
+          schedulePartialRefresh(
+            ["review-header-actions", "audit-strip", "fix-queue-bar", "findings-panel"],
+            true,
+          );
+          return;
+        }
+        if (msg.type === "comment.created" || msg.type === "comment.updated") {
+          schedulePartialRefresh(["review-header-actions", "discussion-panel"], true);
+          return;
+        }
+        if (msg.type === "review.approved" || msg.type === "review.archived" || msg.type === "review.reopened") {
+          schedulePartialRefresh(["review-header-actions", "audit-strip", "fix-queue-bar"], false);
+        }
+      } catch {
+        // Ignore malformed SSE heartbeats.
+      }
+    });
+  }
+
+  setTab(currentTab);
+  syncToolbarButtons();
+  updateViewedCounter();
+  syncTree();
+  renderDiffCanvas();
+
+  CLEANUPS.set(root, () => {
+    if (refreshTimer !== null) {
+      window.clearTimeout(refreshTimer);
+    }
+    sse?.close();
+    root.removeEventListener("click", onRootClick);
+    filterInput?.removeEventListener("input", onFilterInput);
+    window.removeEventListener("krakozhia:theme", onThemeChange);
+    document.body.removeEventListener("krakozhia:refresh-annotations", onRefreshAnnotations);
+    destroyMountedDiffs();
+    tree?.cleanUp();
+    virtualizer.cleanUp();
+    CLEANUPS.delete(root);
+  });
+}
+
+function sliceLines(content: string, startLine?: number, endLine?: number): string {
+  if (!startLine || startLine <= 0) {
+    return content;
+  }
+  const lines = content.split("\n");
+  const from = Math.max(0, startLine - 1);
+  const to = endLine && endLine >= startLine ? Math.min(lines.length, endLine) : lines.length;
+  return lines.slice(from, to).join("\n");
+}
+
+function mountTutorialWorkbench(root: HTMLElement): void {
+  if (CLEANUPS.has(root)) {
+    return;
+  }
+  const parsedConfig = parseJsonScript<TutorialWorkbenchConfig>(root, "script[data-tutorial-config]");
+  if (!parsedConfig) {
+    return;
+  }
+  const config: TutorialWorkbenchConfig = parsedConfig;
+
+  const canvas = root.querySelector<HTMLElement>("[data-tutorial-canvas]");
+  const hostEl = root.querySelector<HTMLElement>("[data-tutorial-files]");
+  if (!hostEl) {
+    return;
+  }
+  const host: HTMLElement = hostEl;
+
+  let viewMode = config.view_mode;
+  let revealed = !config.build_mode;
+  let payloads: TutorialFilePayload[] | null = null;
+  let annotations = config.annotations.slice();
+
+  const virtualizer = new Virtualizer({
+    overscrollSize: 600,
+    intersectionObserverMargin: 1800,
+  });
+  if (canvas) {
+    virtualizer.setup(canvas, host);
+  }
+
+  const activeDiffs: Array<VirtualizedFileDiff<AnnotationPayload>> = [];
+  const activeFiles: Array<VirtualizedFile<AnnotationPayload>> = [];
+  const activeComposers = new Map<string, { line: number; draft: string }>();
+
+  function clearInstances(): void {
+    for (const d of activeDiffs) {
+      d.cleanUp();
+    }
+    for (const f of activeFiles) {
+      f.cleanUp();
+    }
+    activeDiffs.length = 0;
+    activeFiles.length = 0;
+    host.innerHTML = "";
+  }
+
+  function renderAnnotationHtml(meta: AnnotationPayload): HTMLElement | undefined {
+    if (meta.items.length === 0 && !meta.composer) {
+      return undefined;
+    }
+    const wrapper = document.createElement("div");
+    wrapper.className = "annotation-stack";
+    const parts = meta.items.map((item) => item.html);
+    if (meta.composer) {
+      const draft = activeComposers.get(meta.composer.filePath)?.draft ?? "";
+      parts.push(
+        buildComposerFormHtml({
+          postUrl: `/tutorials/${encodeURIComponent(config.tutorial_id)}/htmx/comments`,
+          filePath: meta.composer.filePath,
+          side: "additions",
+          startLine: meta.composer.startLine,
+          endLine: meta.composer.endLine,
+          stepIndex: config.step_index,
+          draft,
+        }),
+      );
+    }
+    wrapper.innerHTML = parts.join("");
+    wrapper.addEventListener("input", (ev) => {
+      if (ev.target instanceof HTMLTextAreaElement && meta.composer) {
+        const cur = activeComposers.get(meta.composer.filePath);
+        if (cur) {
+          cur.draft = ev.target.value;
+        }
+      }
+    });
+    wrapper.addEventListener("click", (ev) => {
+      if ((ev.target as HTMLElement | null)?.closest("[data-cancel-composer]") && meta.composer) {
+        activeComposers.delete(meta.composer.filePath);
+        renderFiles();
+      }
+    });
+    if (window.htmx) {
+      window.htmx.process(wrapper);
+    }
+    return wrapper;
+  }
+
+  function renderFiles(): void {
+    if (!payloads) {
+      return;
+    }
+    clearInstances();
+    const skipRiskOnly = config.build_mode && !revealed;
+
+    for (const fileMeta of config.files) {
+      const payload = payloads.find((p) => p.path === fileMeta.path);
+      if (!payload) {
+        continue;
+      }
+      const card = document.createElement("section");
+      card.className = "file-card";
+      card.innerHTML = `
+        <header class="file-card__head">
+          <div class="row">
+            <span class="file-card__path">${escapeHtml(payload.path)}</span>
+            <span class="badge">${escapeHtml(payload.change_type)}</span>
+          </div>
+          ${fileMeta.explanation ? `<span class="muted" style="font-size:12px">${escapeHtml(fileMeta.explanation)}</span>` : ""}
+        </header>
+        <div class="file-card__body" data-file-body></div>
+      `;
+      host.appendChild(card);
+      const body = card.querySelector<HTMLElement>("[data-file-body]")!;
+
+      if (payload.omitted_reason) {
+        body.innerHTML = `<div class="file-card__status">File omitted: ${escapeHtml(payload.omitted_reason)}</div>`;
+        continue;
+      }
+
+      if (viewMode === "diff") {
+        const buckets = groupFileAnnotations(annotations, payload.path, { skipRiskOnly });
+        const lineAnnotations: DiffLineAnnotation<AnnotationPayload>[] = buckets.map((b) => ({
+          side: b.side,
+          lineNumber: b.lineNumber,
+          metadata: { items: b.items },
+        }));
+        const comp = activeComposers.get(payload.path);
+        if (comp) {
+          lineAnnotations.push({
+            side: "additions",
+            lineNumber: comp.line,
+            metadata: {
+              items: [],
+              composer: {
+                filePath: payload.path,
+                side: "additions",
+                startLine: comp.line,
+                endLine: comp.line,
+              },
+            },
+          });
+        }
+        const diff = new VirtualizedFileDiff<AnnotationPayload>(
+          {
+            theme: { dark: "pierre-dark", light: "pierre-light" },
+            themeType: getCurrentTheme(),
+            diffStyle: "unified",
+            disableFileHeader: true,
+            enableGutterUtility: true,
+            onGutterUtilityClick: (range) => {
+              activeComposers.set(payload.path, { line: Math.max(range.start, range.end), draft: "" });
+              renderFiles();
+            },
+            renderAnnotation: (ann) => renderAnnotationHtml(ann.metadata),
+            unsafeCSS: DIFF_UNSAFE_CSS,
+          },
+          virtualizer,
+          undefined,
+          getWorkerPool(),
+        );
+        diff.render({
+          oldFile: { name: payload.old_path || payload.path, contents: payload.before_content ?? "" },
+          newFile: { name: payload.path, contents: payload.after_content ?? "" },
+          containerWrapper: body,
+          lineAnnotations,
+        });
+        activeDiffs.push(diff);
+      } else {
+        // Guided and Full files ALWAYS show final after_content only.
+        const contents =
+          viewMode === "guided"
+            ? sliceLines(payload.after_content ?? "", fileMeta.start_line, fileMeta.end_line)
+            : (payload.after_content ?? "");
+        const buckets = groupFileAnnotations(annotations, payload.path, {
+          plainFileOnly: true,
+          skipRiskOnly,
+        });
+        const lineAnnotations: LineAnnotation<AnnotationPayload>[] = buckets.map((b) => ({
+          lineNumber: b.lineNumber,
+          metadata: { items: b.items },
+        }));
+        const comp = activeComposers.get(payload.path);
+        if (comp) {
+          lineAnnotations.push({
+            lineNumber: comp.line,
+            metadata: {
+              items: [],
+              composer: {
+                filePath: payload.path,
+                side: "additions",
+                startLine: comp.line,
+                endLine: comp.line,
+              },
+            },
+          });
+        }
+        const fileView = new VirtualizedFile<AnnotationPayload>(
+          {
+            theme: { dark: "pierre-dark", light: "pierre-light" },
+            themeType: getCurrentTheme(),
+            disableFileHeader: true,
+            enableGutterUtility: true,
+            onGutterUtilityClick: (range) => {
+              activeComposers.set(payload.path, { line: Math.max(range.start, range.end), draft: "" });
+              renderFiles();
+            },
+            renderAnnotation: (ann) => renderAnnotationHtml(ann.metadata),
+            unsafeCSS: DIFF_UNSAFE_CSS,
+          },
+          virtualizer,
+          undefined,
+          getWorkerPool(),
+        );
+        fileView.render({
+          file: { name: payload.path, contents },
+          containerWrapper: body,
+          lineAnnotations,
+        });
+        activeFiles.push(fileView);
+      }
+    }
+  }
+
+  async function loadStepFiles(): Promise<void> {
+    host.innerHTML = `<div class="file-card__status">Loading step files...</div>`;
+    try {
+      const res = await fetch(
+        `/tutorials/api/tutorials/${encodeURIComponent(config.tutorial_id)}/steps/${config.step_index}/files`,
+        { headers: { Accept: "application/json" } },
+      );
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      payloads = (await res.json()) as TutorialFilePayload[];
+      renderFiles();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      host.innerHTML = `<div class="file-card__status" style="color:var(--danger)">Failed to load step files: ${escapeHtml(msg)}</div>`;
+    }
+  }
+
+  const onClick = (ev: Event) => {
+    const target = ev.target as HTMLElement | null;
+    const modeBtn = target?.closest<HTMLButtonElement>("[data-tutorial-mode]");
+    if (
+      modeBtn?.dataset.tutorialMode === "guided" ||
+      modeBtn?.dataset.tutorialMode === "diff" ||
+      modeBtn?.dataset.tutorialMode === "full"
+    ) {
+      viewMode = modeBtn.dataset.tutorialMode;
+      root.querySelectorAll<HTMLButtonElement>("[data-tutorial-mode]").forEach((b) => {
+        b.classList.toggle("is-active", b.dataset.tutorialMode === viewMode);
+      });
+      renderFiles();
+      return;
+    }
+    if (target?.closest("[data-tutorial-reveal]")) {
+      revealed = !revealed;
+      const btn = root.querySelector<HTMLButtonElement>("[data-tutorial-reveal]");
+      if (btn) {
+        btn.textContent = revealed ? "Hide walkthrough notes" : "Reveal walkthrough notes";
+      }
+      renderFiles();
+    }
+  };
+  root.addEventListener("click", onClick);
+
+  const onTheme = (ev: Event) => {
+    const next = (ev as CustomEvent<{ theme: "dark" | "light" }>).detail?.theme ?? getCurrentTheme();
+    for (const d of activeDiffs) {
+      d.setThemeType(next);
+    }
+    for (const f of activeFiles) {
+      f.setThemeType(next);
+    }
+  };
+  window.addEventListener("krakozhia:theme", onTheme);
+
+  let sse: EventSource | null = null;
+  if (typeof EventSource !== "undefined") {
+    sse = new EventSource(
+      `/tutorials/api/tutorials/${encodeURIComponent(config.tutorial_id)}/events`,
+    );
+    sse.addEventListener("message", async (ev) => {
+      try {
+        const msg = JSON.parse(ev.data) as { type?: string };
+        if (msg.type === "comment.created" || msg.type === "comment.updated") {
+          const res = await fetch(
+            `/tutorials/${encodeURIComponent(config.tutorial_id)}/partials/annotations?step=${config.step_index}`,
+          );
+          if (res.ok) {
+            annotations = (await res.json()) as ServerAnnotationDescriptor[];
+            renderFiles();
+          }
+          const qPanel = document.getElementById("tutorial-questions");
+          if (qPanel && window.htmx && qPanel.dataset.partialUrl) {
+            void window.htmx.ajax("get", qPanel.dataset.partialUrl, {
+              target: qPanel,
+              swap: "outerHTML",
+            });
+          }
+        }
+      } catch {
+        // Ignore heartbeat frames.
+      }
+    });
+  }
+
+  void loadStepFiles();
+
+  CLEANUPS.set(root, () => {
+    sse?.close();
+    root.removeEventListener("click", onClick);
+    window.removeEventListener("krakozhia:theme", onTheme);
+    clearInstances();
+    virtualizer.cleanUp();
+    CLEANUPS.delete(root);
+  });
+}
+
+function mountAll(scope: ParentNode = document): void {
+  scope.querySelectorAll<HTMLElement>("[data-review-workbench]").forEach(mountReviewWorkbench);
+  scope.querySelectorAll<HTMLElement>("[data-tutorial-workbench]").forEach(mountTutorialWorkbench);
+}
+
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", () => mountAll(document), { once: true });
+} else {
+  mountAll(document);
+}
+
+document.body.addEventListener("htmx:afterSwap", (ev) => {
+  const target = (ev as CustomEvent<{ target?: HTMLElement }>).detail?.target;
+  if (target) {
+    mountAll(target);
+  }
+});
+
+document.body.addEventListener("htmx:beforeCleanupElement", (ev) => {
+  const target = ev.target as HTMLElement | null;
+  if (!target) {
+    return;
+  }
+  const cleanup = CLEANUPS.get(target);
+  if (cleanup) {
+    cleanup();
+  }
+  target.querySelectorAll<HTMLElement>("[data-review-workbench], [data-tutorial-workbench]").forEach((el) => {
+    CLEANUPS.get(el)?.();
+  });
+});
