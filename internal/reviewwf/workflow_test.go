@@ -1561,3 +1561,140 @@ func TestReviewAuditWorkflowReplayPass1CompleteAndCancelInSameTask(t *testing.T)
 		t.Fatalf("ReplayWorkflowHistory: %v", err)
 	}
 }
+
+func TestReviewAuditWorkflowDelayedFinalizeDoesNotOverwriteNewerFollowupSession(t *testing.T) {
+	t.Parallel()
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+
+	var (
+		mu             sync.Mutex
+		agyTaskToken   []byte
+		finTaskToken   []byte
+		followupInputs []FollowupTaskInput
+	)
+
+	env.RegisterActivityWithOptions(func(ctx context.Context, in ReviewerTaskInput) (ReviewerTaskResult, error) {
+		if in.Reviewer == ReviewerAgy {
+			mu.Lock()
+			agyTaskToken = slices.Clone(activity.GetInfo(ctx).TaskToken)
+			mu.Unlock()
+			return ReviewerTaskResult{}, activity.ErrResultPending
+		}
+		return ReviewerTaskResult{Reviewer: ReviewerCodex, SessionID: "codex-sess-A"}, nil
+	}, activity.RegisterOptions{Name: ActivityRunReviewer})
+
+	env.RegisterActivityWithOptions(func(_ context.Context, in FollowupTaskInput) (FollowupTaskResult, error) {
+		mu.Lock()
+		followupInputs = append(followupInputs, in)
+		count := len(followupInputs)
+		mu.Unlock()
+		if count == 1 {
+			return FollowupTaskResult{Reviewer: in.Reviewer, SessionID: "codex-sess-B"}, nil
+		}
+		return FollowupTaskResult{Reviewer: in.Reviewer, SessionID: in.SessionID}, nil
+	}, activity.RegisterOptions{Name: ActivityRunReviewerFollowup})
+
+	env.RegisterActivityWithOptions(func(ctx context.Context, _ FinalizeAuditInput) (FinalizeAuditResult, error) {
+		mu.Lock()
+		finTaskToken = slices.Clone(activity.GetInfo(ctx).TaskToken)
+		mu.Unlock()
+		return FinalizeAuditResult{}, activity.ErrResultPending
+	}, activity.RegisterOptions{Name: ActivityFinalizeAudit})
+
+	env.RegisterActivityWithOptions(func(_ context.Context, _ CancelAuditInput) error {
+		return nil
+	}, activity.RegisterOptions{Name: ActivityCancelAudit})
+
+	follow1CB := &testUpdateCallbacks{}
+	follow2CB := &testUpdateCallbacks{}
+
+	env.RegisterDelayedCallback(func() {
+		mu.Lock()
+		tok := slices.Clone(agyTaskToken)
+		mu.Unlock()
+		if err := env.CompleteActivity(tok, ReviewerTaskResult{Reviewer: ReviewerAgy, SessionID: "agy-sess-1"}, nil); err != nil {
+			t.Errorf("CompleteActivity(agy): %v", err)
+		}
+	}, time.Second)
+
+	// While FinalizeAudit is still in flight with stale codex-sess-A, an early human follow-up rotates codex to codex-sess-B.
+	env.RegisterDelayedCallback(func() {
+		env.UpdateWorkflow(UpdateFollowupRequest, "codex-rotate-session", follow1CB, FollowupRequest{
+			FindingID: 3,
+			Reviewer:  ReviewerCodex,
+			Author:    FollowupAuthorHuman,
+			MessageID: 10,
+		})
+	}, 2*time.Second)
+
+	// Delayed FinalizeAudit returns stale codex-sess-A after follow1 already recorded codex-sess-B.
+	env.RegisterDelayedCallback(func() {
+		mu.Lock()
+		tok := slices.Clone(finTaskToken)
+		mu.Unlock()
+		if err := env.CompleteActivity(tok, FinalizeAuditResult{
+			CompletedSessions: map[Reviewer]string{
+				ReviewerAgy:   "agy-sess-1",
+				ReviewerCodex: "codex-sess-A",
+			},
+		}, nil); err != nil {
+			t.Errorf("CompleteActivity(finalize): %v", err)
+		}
+	}, 3*time.Second)
+
+	env.RegisterDelayedCallback(func() {
+		env.UpdateWorkflow(UpdateFollowupRequest, "codex-second-question", follow2CB, FollowupRequest{
+			FindingID: 3,
+			Reviewer:  ReviewerCodex,
+			Author:    FollowupAuthorHuman,
+			MessageID: 11,
+		})
+	}, 4*time.Second)
+
+	env.RegisterDelayedCallback(func() {
+		env.SignalWorkflow(SignalCompleteAudit, CompleteAuditSignal{Reason: "done"})
+	}, 5*time.Second)
+
+	env.ExecuteWorkflow(ReviewAuditWorkflow, ReviewAuditInput{
+		AuditID:     "aud_stale_fin",
+		ReviewID:    "rev_stale_fin",
+		Revision:    1,
+		Mode:        AuditModeFull,
+		Reviewers:   []Reviewer{ReviewerAgy, ReviewerCodex},
+		IdleTimeout: time.Hour,
+	})
+
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatalf("workflow error: %v", err)
+	}
+	var out AuditWorkflowState
+	if err := env.GetWorkflowResult(&out); err != nil {
+		t.Fatalf("GetWorkflowResult: %v", err)
+	}
+	if out.Sessions[ReviewerCodex] != "codex-sess-B" {
+		t.Fatalf("Sessions[codex] = %q, want codex-sess-B (stale finalize overwrote newer session)", out.Sessions[ReviewerCodex])
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(followupInputs) != 2 || followupInputs[1].SessionID != "codex-sess-B" {
+		t.Fatalf("expected second follow-up to use codex-sess-B, got %+v", followupInputs)
+	}
+}
+
+func TestFollowupActivityOptionsHaveFiniteScheduleTimeout(t *testing.T) {
+	t.Parallel()
+
+	r := &auditWorkflowRunner{queuePrefix: ReviewerTaskQueuePrefix}
+	opts := r.followupActivityOptions(ReviewerCodex)
+	if opts.TaskQueue != ReviewerTaskQueue(ReviewerTaskQueuePrefix, ReviewerCodex) {
+		t.Fatalf("TaskQueue = %q, want codex queue", opts.TaskQueue)
+	}
+	if opts.StartToCloseTimeout != DefaultFollowupRunTimeout {
+		t.Fatalf("StartToCloseTimeout = %v, want %v", opts.StartToCloseTimeout, DefaultFollowupRunTimeout)
+	}
+	if opts.ScheduleToCloseTimeout != DefaultFollowupScheduleTimeout {
+		t.Fatalf("ScheduleToCloseTimeout = %v, want %v", opts.ScheduleToCloseTimeout, DefaultFollowupScheduleTimeout)
+	}
+}

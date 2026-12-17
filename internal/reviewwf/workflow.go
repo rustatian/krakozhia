@@ -166,6 +166,22 @@ func (r *auditWorkflowRunner) reviewerActivityOptions(reviewer Reviewer) workflo
 	}
 }
 
+func (r *auditWorkflowRunner) followupActivityOptions(reviewer Reviewer) workflow.ActivityOptions {
+	return workflow.ActivityOptions{
+		TaskQueue:              ReviewerTaskQueue(r.queuePrefix, reviewer),
+		StartToCloseTimeout:    DefaultFollowupRunTimeout,
+		ScheduleToCloseTimeout: DefaultFollowupScheduleTimeout,
+		HeartbeatTimeout:       DefaultReviewerHeartbeat,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:        5 * time.Second,
+			BackoffCoefficient:     2.0,
+			MaximumInterval:        time.Minute,
+			MaximumAttempts:        3,
+			NonRetryableErrorTypes: []string{ErrTypeAuthExpired, ErrTypeInvalidInput},
+		},
+	}
+}
+
 func (r *auditWorkflowRunner) cancelAudit(ctx workflow.Context, reason string) {
 	discCtx, _ := workflow.NewDisconnectedContext(ctx)
 	discCtx = workflow.WithActivityOptions(discCtx, workflow.ActivityOptions{
@@ -217,7 +233,7 @@ func (r *auditWorkflowRunner) finalizePass(targetCtx workflow.Context, rebuttalF
 		return err
 	}
 	for _, reviewer := range r.reviewers {
-		if r.state.ReviewerStatus[reviewer] == ReviewerStatusRunning {
+		if r.state.ReviewerStatus[reviewer] != ReviewerStatusFailed {
 			continue
 		}
 		sid, ok := finRes.CompletedSessions[reviewer]
@@ -345,18 +361,7 @@ func (r *auditWorkflowRunner) handleFollowup(uCtx workflow.Context, req Followup
 		r.notifyLoop()
 	}()
 
-	actCtx := workflow.WithActivityOptions(uCtx, workflow.ActivityOptions{
-		TaskQueue:           ReviewerTaskQueue(r.queuePrefix, reviewer),
-		StartToCloseTimeout: DefaultFollowupRunTimeout,
-		HeartbeatTimeout:    DefaultReviewerHeartbeat,
-		RetryPolicy: &temporal.RetryPolicy{
-			InitialInterval:        5 * time.Second,
-			BackoffCoefficient:     2.0,
-			MaximumInterval:        time.Minute,
-			MaximumAttempts:        3,
-			NonRetryableErrorTypes: []string{ErrTypeAuthExpired, ErrTypeInvalidInput},
-		},
-	})
+	actCtx := workflow.WithActivityOptions(uCtx, r.followupActivityOptions(reviewer))
 	var res FollowupTaskResult
 	err := workflow.ExecuteActivity(actCtx, ActivityRunReviewerFollowup, FollowupTaskInput{
 		AuditID:   r.in.AuditID,

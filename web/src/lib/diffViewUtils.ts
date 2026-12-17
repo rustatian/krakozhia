@@ -602,7 +602,8 @@ export function isFindingMessageAwaitingReply(
   }
   if (
     message.author === "main_agent" &&
-    (auditStatus !== "rebuttal_running" || triageStatus !== "disputed")
+    (triageStatus !== "disputed" ||
+      (auditStatus !== "rebuttal_running" && auditStatus !== "reviewing"))
   ) {
     return false;
   }

@@ -477,6 +477,74 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 	})
 
+	t.Run("run_reviewer_followup_rejects_failed_stance_from_llm", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		fakeAgy := filepath.Join(tmpDir, "fake-agy-bad-stance")
+		script := "#!/bin/sh\n" +
+			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-f3\",\"status\":\"SUCCESS\",\"structured_output\":{\"stance\":\"failed\",\"body_md\":\"Bogus stance.\",\"updated_severity\":\"\",\"updated_likelihood\":\"\",\"references\":[]}}}'\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
+			t.Fatalf("write fake bad-stance agy: %v", err)
+		}
+
+		var replyCalls atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/audits/aud_bad"):
+				_ = json.MarshalWrite(w, store.ReviewAuditDetail{
+					Audit: store.ReviewAudit{ID: "aud_bad", ReviewID: "rev_1", Revision: 1},
+					Findings: []store.ReviewFinding{
+						{
+							ID: 12, AuditID: "aud_bad", ReviewID: "rev_1", Reviewer: store.ReviewerAgy,
+							Title: "Overflow", Severity: "high", Likelihood: "high", BodyMD: "Wraps.",
+							Messages: []store.ReviewFindingMessage{
+								{ID: 88, FindingID: 12, Author: store.FindingMessageAuthorMainAgent, Stance: store.FindingStanceChallenge, BodyMD: "Check guard."},
+							},
+						},
+					},
+				})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/reviews/rev_1"):
+				_ = json.MarshalWrite(w, server.ReviewDetailResponse{
+					Review:   store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen},
+					Revision: store.ReviewRevision{ReviewID: "rev_1", Revision: 1},
+					Files:    []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+				})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reply"):
+				replyCalls.Add(1)
+				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+			default:
+				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+			}
+		}))
+		t.Cleanup(ts.Close)
+
+		acts := &reviewWorkerActivities{
+			client:       NewClient(ts.URL, "tok"),
+			cfg:          &reviewWorkerConfig{AgyMode: defaultAgyReviewMode, WorkRoot: filepath.Join(tmpDir, "work")},
+			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
+		}
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestActivityEnvironment()
+		env.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
+
+		_, err := env.ExecuteActivity(reviewwf.ActivityRunReviewerFollowup, reviewwf.FollowupTaskInput{
+			AuditID:   "aud_bad",
+			ReviewID:  "rev_1",
+			Revision:  1,
+			FindingID: 12,
+			Reviewer:  reviewwf.ReviewerAgy,
+			Author:    reviewwf.FollowupAuthorMainAgent,
+			MessageID: 88,
+		})
+		if err == nil || !strings.Contains(err.Error(), "unsupported follow-up stance") {
+			t.Fatalf("expected unsupported follow-up stance error, got %v", err)
+		}
+		if replyCalls.Load() != 0 {
+			t.Fatalf("expected reply API not called on unsupported stance, got %d calls", replyCalls.Load())
+		}
+	})
+
 	t.Run("worker_stop_channel_aborts_cli_with_err_worker_shutdown", func(t *testing.T) {
 		t.Parallel()
 		tmpDir := t.TempDir()

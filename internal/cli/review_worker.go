@@ -578,6 +578,11 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		return reviewwf.FollowupTaskResult{}, errors.New(formatAgentError(err, cliRes.FinalText))
 	}
 	stance := cmp.Or(strings.ToLower(strings.TrimSpace(payload.Stance)), store.FindingStanceMaintained)
+	switch stance {
+	case store.FindingStanceMaintained, store.FindingStanceRevised, store.FindingStanceWithdrawn:
+	default:
+		return reviewwf.FollowupTaskResult{}, fmt.Errorf("reviewer returned unsupported follow-up stance %q", payload.Stance)
+	}
 	hb.Update(ctx, sessionID, "Uploading follow-up reply")
 	if _, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &server.ReplyReviewFindingRequest{
 		ReplyToMessageID:  in.MessageID,

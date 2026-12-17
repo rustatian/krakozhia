@@ -364,6 +364,9 @@ func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFi
 		}
 		replyTo = new(in.ReplyToMessageID)
 	}
+	if stance == FindingStanceFailed && (in.ReplyToMessageID <= 0 || parentAuthor != FindingMessageAuthorHuman) {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: failed stance requires a human question reply_to_message_id", ErrInvalidInput)
+	}
 
 	var insertedID int64
 	err = tx.QueryRow(ctx, `
@@ -388,11 +391,12 @@ func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFi
 		return ReviewAuditDetail{}, err
 	}
 
+	canResolveDispute := in.ReplyToMessageID == 0 || parentAuthor == FindingMessageAuthorMainAgent
 	nextTriage := triageStatus
 	nextNote := note
 	switch stance {
 	case FindingStanceWithdrawn:
-		if humanDecision != FindingHumanApproved {
+		if humanDecision != FindingHumanApproved && (triageStatus != FindingTriageDisputed || canResolveDispute) {
 			nextTriage = FindingTriageDismissed
 		}
 		if nextNote == "" {
@@ -401,7 +405,7 @@ func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFi
 	case FindingStanceFailed:
 		// Keep triage status, severity, likelihood, and note unchanged when a follow-up fails.
 	default:
-		if triageStatus == FindingTriageDisputed && (in.ReplyToMessageID == 0 || parentAuthor == FindingMessageAuthorMainAgent) {
+		if triageStatus == FindingTriageDisputed && canResolveDispute {
 			nextTriage = FindingTriagePending
 		}
 	}

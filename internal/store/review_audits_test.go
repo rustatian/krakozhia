@@ -754,7 +754,7 @@ func TestRecordReviewFindingReplyRebuttalGuardAndFailedStance(t *testing.T) {
 		t.Fatalf("ChallengeReviewFinding(main_agent): %v", err)
 	}
 
-	// Human asks two questions while the main-agent rebuttal is still running.
+	// Human asks three questions while the main-agent rebuttal is still running.
 	humanAsk1, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
 		ReviewID:  rev.ID,
 		AuditID:   auditID,
@@ -775,8 +775,18 @@ func TestRecordReviewFindingReplyRebuttalGuardAndFailedStance(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ChallengeReviewFinding(human 2): %v", err)
 	}
+	humanAsk3, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: findingID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Does the caller guard this?",
+	})
+	if err != nil {
+		t.Fatalf("ChallengeReviewFinding(human 3): %v", err)
+	}
 
-	// Reviewer answering humanAsk1 must NOT clear disputed status or leave rebuttal_running.
+	// Reviewer answering humanAsk1 (maintained) or humanAsk3 (withdrawn) must NOT clear disputed status or leave rebuttal_running.
 	afterHumanReply, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
 		ReviewID:         rev.ID,
 		AuditID:          auditID,
@@ -794,6 +804,47 @@ func TestRecordReviewFindingReplyRebuttalGuardAndFailedStance(t *testing.T) {
 	}
 	if afterHumanReply.Findings[0].TriageStatus != store.FindingTriageDisputed {
 		t.Fatalf("finding triage_status after human reply = %q, want disputed", afterHumanReply.Findings[0].TriageStatus)
+	}
+	afterHumanWithdraw, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:         rev.ID,
+		AuditID:          auditID,
+		FindingID:        findingID,
+		ReplyToMessageID: humanAsk3.Message.ID,
+		Reviewer:         store.ReviewerAgy,
+		Stance:           store.FindingStanceWithdrawn,
+		BodyMD:           "Withdrawn on human question while main challenge is still pending.",
+	})
+	if err != nil {
+		t.Fatalf("RecordReviewFindingReply(human 3 withdrawn): %v", err)
+	}
+	if afterHumanWithdraw.Audit.Status != store.AuditStatusRebuttalRunning {
+		t.Fatalf("audit status after human withdrawn reply = %q, want rebuttal_running", afterHumanWithdraw.Audit.Status)
+	}
+	if afterHumanWithdraw.Findings[0].TriageStatus != store.FindingTriageDisputed {
+		t.Fatalf("finding triage_status after human withdrawn reply = %q, want disputed", afterHumanWithdraw.Findings[0].TriageStatus)
+	}
+
+	// Failed stance must be rejected for main_agent challenges and unlinked replies.
+	if _, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:         rev.ID,
+		AuditID:          auditID,
+		FindingID:        findingID,
+		ReplyToMessageID: mainChallenge.Message.ID,
+		Reviewer:         store.ReviewerAgy,
+		Stance:           store.FindingStanceFailed,
+		BodyMD:           "Follow-up failed on main challenge.",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for failed stance on main_agent challenge, got %v", err)
+	}
+	if _, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: findingID,
+		Reviewer:  store.ReviewerAgy,
+		Stance:    store.FindingStanceFailed,
+		BodyMD:    "Unlinked failed reply.",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unlinked failed stance, got %v", err)
 	}
 
 	// Failed human follow-up records a sanitized failed reply idempotently without mutating triage/severity.

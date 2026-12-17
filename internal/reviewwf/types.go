@@ -78,6 +78,7 @@ const (
 	DefaultReviewerRunTimeout      = 30 * time.Minute
 	DefaultReviewerHeartbeat       = 45 * time.Second
 	DefaultFollowupRunTimeout      = 15 * time.Minute
+	DefaultFollowupScheduleTimeout = 45 * time.Minute
 	DefaultFinalizeHTTPTimeout     = time.Minute
 	DefaultFinalizeScheduleTimeout = 30 * time.Minute
 	DefaultCancelScheduleTimeout   = 5 * time.Minute

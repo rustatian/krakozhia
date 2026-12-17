@@ -231,7 +231,9 @@ describe("diffViewUtils", () => {
     expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", messages, q3Failed)).toBe(false);
     expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", messages, r3Failed)).toBe(false);
     expect(isFindingMessageAwaitingReply("rebuttal_running", "disputed", messages, c1)).toBe(true);
+    expect(isFindingMessageAwaitingReply("reviewing", "disputed", messages, c1)).toBe(true);
     expect(isFindingMessageAwaitingReply("rebuttal_running", "pending", messages, c1)).toBe(false);
+    expect(isFindingMessageAwaitingReply("reviewing", "pending", messages, c1)).toBe(false);
     expect(isFindingMessageAwaitingReply("awaiting_triage", "pending", messages, c1)).toBe(false);
     expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", messages, c1)).toBe(false);
     expect(isFindingMessageAwaitingReply("reviewing", "pending", [q2], q2)).toBe(true);
