@@ -20,7 +20,7 @@ type BuiltinInjectedSkill struct {
 // AuditReviewRules is the exact numbered instruction list appended to every Pass 1 reviewer audit prompt.
 const AuditReviewRules = `Review Rules:
 1. Read manifest.md, review.json (summary, tests, comments), diffs/, files/, and before/ under the materialized snapshot. Use your subagents freely to inspect callers, tests, and specs.
-2. Read LEARNINGS.md and PROJECT_BRIEF.md when present, and use the full krakozhia knowledge base via MCP (search_knowledge, get_document, get_note, list_documents, find_related, get_learnings, get_project_brief) or the krakozhia CLI to verify specs, prior decisions, operational facts, and standing rules.
+2. Read DESIGN_DOC.md, LEARNINGS.md, and PROJECT_BRIEF.md when present, and use the full krakozhia knowledge base via MCP (search_knowledge, get_document, get_note, list_documents, find_related, get_learnings, get_project_brief) or the krakozhia CLI to verify specs, prior decisions, operational facts, and standing rules.
 3. Inspect HOST_SKILLS.md and read the SKILL.md (and relevant references/) for every installed host skill that applies to the touched languages, frameworks, or domains (for example use-modern-go, temporal-developer, code-security, rust-review, postgres-best-practices) and treat those skills and krakozhia learnings as binding review standards.
 4. Actively review for simplification and dead code under our krakozhia rules (code-review-principles, unslop): flag dead code, unused helpers, unnecessary wrappers or abstractions, overdefensive validations, duplicated logic, and overly complex flows using category "simplification".
 5. Actively review tests under our krakozhia rules (test-design-and-table-style): flag dead tests, trivial smoke tests, tautological or mock-only tests, and redundant test bloat using category "dead_test".
@@ -53,6 +53,7 @@ Metadata:
 - Revision: <revision>
 - Materialized snapshot (read-only): <snapshot_dir>
 - Global instructions (AGENTS.md): <snapshot_dir>/GLOBAL_AGENTS.md
+- Linked design document (when attached): <snapshot_dir>/DESIGN_DOC.md
 - Project brief (from krakozhia): <snapshot_dir>/PROJECT_BRIEF.md
 - Active krakozhia learnings (<N> rules): <snapshot_dir>/LEARNINGS.md
 - Krakozhia skill: <snapshot_dir>/KRAKOZHIA_SKILL.md

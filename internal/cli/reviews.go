@@ -56,6 +56,7 @@ func newReviewPushCmd(env *cliEnv) *cobra.Command {
 		revRange    string
 		workingTree bool
 		title       string
+		designDocID string
 		contextRaw  string
 		agent       string
 		jsonOut     bool
@@ -111,6 +112,7 @@ Pushing a new revision to an existing review resets any prior approved status to
 					RepoFullName:   snap.RepoFullName,
 					Title:          strings.TrimSpace(title),
 					HeadSHA:        snap.HeadSHA,
+					DesignDocID:    strings.TrimSpace(designDocID),
 					SnapshotOrigin: snap.SnapshotOrigin,
 					SourceAgent:    cmp.Or(strings.TrimSpace(sourceAgent), "cli"),
 					Files:          snap.Files,
@@ -124,6 +126,7 @@ Pushing a new revision to an existing review resets any prior approved status to
 					BaseRef:        snap.BaseRef,
 					BaseSHA:        snap.BaseSHA,
 					HeadSHA:        snap.HeadSHA,
+					DesignDocID:    strings.TrimSpace(designDocID),
 					SnapshotOrigin: snap.SnapshotOrigin,
 					SourceAgent:    cmp.Or(strings.TrimSpace(sourceAgent), "cli"),
 					Files:          snap.Files,
@@ -147,6 +150,7 @@ Pushing a new revision to an existing review resets any prior approved status to
 	cmd.Flags().StringVar(&revRange, "range", "", "Explicit git revision range <base>..<head> (cannot combine with --working-tree)")
 	cmd.Flags().BoolVar(&workingTree, "working-tree", false, "Include staged, unstaged, and untracked changes against base")
 	cmd.Flags().StringVar(&title, "title", "", "Review title override")
+	cmd.Flags().StringVar(&designDocID, "design-doc", "", "Optional krakozhia document ID (e.g. project/spec-name) to render in the Overview tab")
 	cmd.Flags().StringVar(&contextRaw, "context", "", "Comma-separated unchanged repository-relative files to attach as context")
 	cmd.Flags().StringVar(&agent, "agent", "", "Source agent name (defaults to source_agent in config, or \"cli\")")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print the server response as indented JSON")

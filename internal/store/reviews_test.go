@@ -2029,3 +2029,166 @@ func TestStoreSyncReviewRevision(t *testing.T) {
 		t.Fatalf("expected second sync after commit snapshot to be up to date, got %+v", wtNoop)
 	}
 }
+
+func TestStoreReviewDesignDocLinkLifecycle(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	docA, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "rapira",
+		Name:             "kv-design",
+		DocType:          "spec",
+		Title:            "KV Plugin Design",
+		Content:          "# KV Design v1\n\n## Architecture\n\nInitial design.",
+		SourceAgent:      "test",
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveDocument docA: %v", err)
+	}
+	docB, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "rapira",
+		Name:             "kv-design-v2",
+		DocType:          "spec",
+		Title:            "KV Plugin Design Replacement",
+		Content:          "# Replacement Spec\n\n## Details\n\nReplacement content.",
+		SourceAgent:      "test",
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+	})
+	if err != nil {
+		t.Fatalf("SaveDocument docB: %v", err)
+	}
+
+	// Unknown design_doc_id must fail with ErrNotFound.
+	if _, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project:     "rapira",
+		Title:       "feat: missing doc",
+		DesignDocID: "rapira/does-not-exist",
+		Files:       []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+	}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("CreateReview unknown design_doc_id err = %v, want ErrNotFound", err)
+	}
+
+	// CreateReview with valid design_doc_id links it and exposes it on GetReview, GetReviewPageData, and ListReviews.
+	created, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project:     "rapira",
+		Title:       "feat: kv plugin",
+		Branch:      "feat/kv",
+		BaseRef:     "main",
+		DesignDocID: docA.ID,
+		Files:       []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview with design_doc_id: %v", err)
+	}
+
+	page, err := s.GetReviewPageData(ctx, created.ID, 1)
+	if err != nil {
+		t.Fatalf("GetReviewPageData r1: %v", err)
+	}
+	if page.Review.DesignDocID != docA.ID {
+		t.Fatalf("Review.DesignDocID = %q, want %q", page.Review.DesignDocID, docA.ID)
+	}
+	if page.DesignDoc == nil || page.DesignDoc.ID != docA.ID || page.DesignDoc.Revision != 1 || !strings.Contains(page.DesignDoc.ContentMD, "Initial design.") {
+		t.Fatalf("unexpected DesignDoc on r1: %+v", page.DesignDoc)
+	}
+
+	// Updating the linked document automatically serves the newer revision on GetReviewPageData.
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:          "rapira",
+		Name:             "kv-design",
+		DocType:          "spec",
+		Title:            "KV Plugin Design",
+		Content:          "# KV Design v2\n\n## Architecture\n\nUpdated design.",
+		SourceAgent:      "test",
+		SkipEnrichDoc:    true,
+		SkipRefreshBrief: true,
+	}); err != nil {
+		t.Fatalf("SaveDocument docA rev 2: %v", err)
+	}
+	pageAfterDocEdit, err := s.GetReviewPageData(ctx, created.ID, 1)
+	if err != nil {
+		t.Fatalf("GetReviewPageData after doc edit: %v", err)
+	}
+	if pageAfterDocEdit.DesignDoc == nil || pageAfterDocEdit.DesignDoc.Revision != 2 || !strings.Contains(pageAfterDocEdit.DesignDoc.ContentMD, "Updated design.") {
+		t.Fatalf("expected live revision 2 of linked design doc, got %+v", pageAfterDocEdit.DesignDoc)
+	}
+
+	// Omitting design_doc_id on SaveReviewNotes and AddReviewRevision preserves the existing link.
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     created.ID,
+		Revision:     1,
+		SummaryMD:    "Concise implementation summary.",
+		ReadingOrder: []string{"main.go"},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes r1: %v", err)
+	}
+	if _, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: created.ID,
+		Files:    []store.ReviewFileInput{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n// r2\n"}},
+	}); err != nil {
+		t.Fatalf("AddReviewRevision r2: %v", err)
+	}
+	r2Detail, err := s.GetReview(ctx, created.ID, 2)
+	if err != nil {
+		t.Fatalf("GetReview r2: %v", err)
+	}
+	if r2Detail.Review.DesignDocID != docA.ID {
+		t.Fatalf("DesignDocID lost after AddReviewRevision: got %q, want %q", r2Detail.Review.DesignDocID, docA.ID)
+	}
+
+	// Passing an unknown design_doc_id to SaveReviewNotes returns ErrNotFound and keeps the prior link.
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:      created.ID,
+		Revision:      2,
+		DesignDocID:   "rapira/missing-doc",
+		SummaryMD:     "Summary.",
+		StepSummaryMD: "Changes.",
+		ReadingOrder:  []string{"main.go"},
+	}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("SaveReviewNotes unknown design_doc_id err = %v, want ErrNotFound", err)
+	}
+
+	// Passing a new valid design_doc_id updates the link across the review.
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:      created.ID,
+		Revision:      2,
+		DesignDocID:   docB.ID,
+		SummaryMD:     "Summary.",
+		StepSummaryMD: "Switched design doc.",
+		ReadingOrder:  []string{"main.go"},
+	}); err != nil {
+		t.Fatalf("SaveReviewNotes switch design_doc_id: %v", err)
+	}
+	listed, err := s.ListReviews(ctx, &store.ReviewFilter{Project: "rapira"})
+	if err != nil || len(listed) != 1 || listed[0].DesignDocID != docB.ID {
+		t.Fatalf("ListReviews design_doc_id mismatch: err=%v listed=%+v", err, listed)
+	}
+
+	// MergeProject repoints reviews.design_doc_id to the target project document ID.
+	if _, err := s.MergeProject(ctx, "rapira", "rapira-merged"); err != nil {
+		t.Fatalf("MergeProject: %v", err)
+	}
+	afterMerge, err := s.GetReviewPageData(ctx, created.ID, 2)
+	if err != nil {
+		t.Fatalf("GetReviewPageData after merge: %v", err)
+	}
+	wantMergedDocID := "rapira-merged/kv-design-v2"
+	if afterMerge.Review.DesignDocID != wantMergedDocID || afterMerge.DesignDoc == nil || afterMerge.DesignDoc.ID != wantMergedDocID {
+		t.Fatalf("expected repointed design_doc_id %q after merge, got id=%q doc=%+v", wantMergedDocID, afterMerge.Review.DesignDocID, afterMerge.DesignDoc)
+	}
+
+	// Deleting the linked document clears reviews.design_doc_id via ON DELETE SET NULL without breaking the review.
+	if err := s.DeleteDocument(ctx, wantMergedDocID); err != nil {
+		t.Fatalf("DeleteDocument: %v", err)
+	}
+	afterDelete, err := s.GetReviewPageData(ctx, created.ID, 2)
+	if err != nil {
+		t.Fatalf("GetReviewPageData after doc delete: %v", err)
+	}
+	if afterDelete.Review.DesignDocID != "" || afterDelete.DesignDoc != nil {
+		t.Fatalf("expected cleared design_doc_id after document delete, got id=%q doc=%+v", afterDelete.Review.DesignDocID, afterDelete.DesignDoc)
+	}
+}

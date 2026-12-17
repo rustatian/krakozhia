@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/rustatian/krakozhia/internal/secrets"
 )
@@ -68,6 +69,7 @@ type Review struct {
 	Branch          string    `json:"branch"`
 	BaseRef         string    `json:"base_ref"`
 	BaseSHA         string    `json:"base_sha"`
+	DesignDocID     string    `json:"design_doc_id,omitempty"`
 	Status          string    `json:"status"`
 	CurrentRevision int       `json:"current_revision"`
 	CreatedAt       time.Time `json:"created_at"`
@@ -247,6 +249,7 @@ type ReviewFileMeta struct {
 // ReviewPageData contains lightweight metadata for rendering the review workbench without file bodies.
 type ReviewPageData struct {
 	Review      Review                `json:"review"`
+	DesignDoc   *Document             `json:"design_doc,omitempty"`
 	Revisions   []ReviewRevisionInfo  `json:"revisions"`
 	Revision    ReviewRevision        `json:"revision"`
 	Files       []ReviewFileMeta      `json:"files"`
@@ -290,6 +293,7 @@ type CreateReviewInput struct {
 	BaseRef        string            `json:"base_ref,omitempty"`
 	BaseSHA        string            `json:"base_sha,omitempty"`
 	HeadSHA        string            `json:"head_sha,omitempty"`
+	DesignDocID    string            `json:"design_doc_id,omitempty"`
 	SnapshotOrigin string            `json:"snapshot_origin,omitempty"`
 	SourceAgent    string            `json:"source_agent,omitempty"`
 	Files          []ReviewFileInput `json:"files"`
@@ -301,6 +305,7 @@ type AddReviewRevisionInput struct {
 	RepoFullName   string            `json:"repo_full_name,omitempty"`
 	Title          string            `json:"title,omitempty"`
 	HeadSHA        string            `json:"head_sha,omitempty"`
+	DesignDocID    string            `json:"design_doc_id,omitempty"`
 	SnapshotOrigin string            `json:"snapshot_origin,omitempty"`
 	SourceAgent    string            `json:"source_agent,omitempty"`
 	Files          []ReviewFileInput `json:"files"`
@@ -375,6 +380,7 @@ type SaveReviewNotesInput struct {
 	ReviewID       string               `json:"review_id"`
 	Revision       int                  `json:"revision,omitzero"`
 	Title          string               `json:"title,omitempty"`
+	DesignDocID    string               `json:"design_doc_id,omitempty"`
 	SummaryMD      string               `json:"summary_md"`
 	StepSummaryMD  string               `json:"step_summary_md,omitempty"`
 	Tests          []ReviewTestEntry    `json:"tests"`
@@ -691,6 +697,28 @@ func insertReviewRevisionFilesTx(
 	return manifests, nil
 }
 
+func resolveOptionalReviewDesignDocTx(ctx context.Context, tx pgx.Tx, raw string) (*string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if _, err := tx.Exec(ctx, `LOCK TABLE project_aliases IN ROW EXCLUSIVE MODE`); err != nil {
+		return nil, err
+	}
+	resolved, err := resolveDocumentIDTx(ctx, tx, trimmed)
+	if err != nil {
+		return nil, err
+	}
+	return &resolved, nil
+}
+
+func mapReviewDesignDocFKError(err error, docID *string) error {
+	if pgErr, ok := errors.AsType[*pgconn.PgError](err); ok && pgErr.Code == "23503" && pgErr.ConstraintName == "reviews_design_doc_id_fkey" && docID != nil {
+		return fmt.Errorf("design document %s: %w", *docID, ErrNotFound)
+	}
+	return err
+}
+
 // CreateReview stores a new review and Revision 1 snapshot in draft state.
 func (s *Store) CreateReview(ctx context.Context, in *CreateReviewInput) (CreateReviewResult, error) {
 	if in == nil {
@@ -734,14 +762,18 @@ func (s *Store) CreateReview(ctx context.Context, in *CreateReviewInput) (Create
 	if err != nil {
 		return CreateReviewResult{}, err
 	}
+	designDocID, err := resolveOptionalReviewDesignDocTx(ctx, tx, in.DesignDocID)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
 
 	repoFullName := NormalizeRepoFullName(in.RepoFullName)
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO reviews (id, project, repo_full_name, title, branch, base_ref, base_sha, status, current_revision)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 1)`,
+		INSERT INTO reviews (id, project, repo_full_name, title, branch, base_ref, base_sha, design_doc_id, status, current_revision)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 1)`,
 		reviewID, canonicalProject, repoFullName, title, strings.TrimSpace(in.Branch),
-		strings.TrimSpace(in.BaseRef), strings.TrimSpace(in.BaseSHA), ReviewStatusDraft); err != nil {
-		return CreateReviewResult{}, err
+		strings.TrimSpace(in.BaseRef), strings.TrimSpace(in.BaseSHA), designDocID, ReviewStatusDraft); err != nil {
+		return CreateReviewResult{}, mapReviewDesignDocFKError(err, designDocID)
 	}
 
 	manifests, err := insertReviewRevisionFilesTx(ctx, tx, reviewID, 1, in.HeadSHA, snapshotOrigin, in.SourceAgent, files, nil)
@@ -794,6 +826,11 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	designDocID, err := resolveOptionalReviewDesignDocTx(ctx, tx, in.DesignDocID)
+	if err != nil {
+		return CreateReviewResult{}, err
+	}
+
 	var project, status string
 	var currentRev int
 	err = tx.QueryRow(ctx, `
@@ -826,12 +863,13 @@ func (s *Store) AddReviewRevision(ctx context.Context, in *AddReviewRevisionInpu
 		SET current_revision = $2,
 		    title = CASE WHEN $3 <> '' THEN $3 ELSE title END,
 		    repo_full_name = CASE WHEN repo_full_name = '' AND $4 <> '' THEN $4 ELSE repo_full_name END,
+		    design_doc_id = COALESCE($5, design_doc_id),
 		    status = CASE WHEN status = 'approved' THEN 'open' ELSE status END,
 		    updated_at = NOW()
 		WHERE id = $1
-		RETURNING status`, reviewID, nextRev, title, repoFullName).Scan(&status)
+		RETURNING status`, reviewID, nextRev, title, repoFullName, designDocID).Scan(&status)
 	if err != nil {
-		return CreateReviewResult{}, err
+		return CreateReviewResult{}, mapReviewDesignDocFKError(err, designDocID)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -854,11 +892,11 @@ func (s *Store) GetReviewSyncState(ctx context.Context, reviewID string) (Review
 	}
 	var out ReviewSyncState
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, status, current_revision, created_at, updated_at
+		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, COALESCE(design_doc_id, ''), status, current_revision, created_at, updated_at
 		FROM reviews
 		WHERE id = $1`, id).Scan(
 		&out.Review.ID, &out.Review.Project, &out.Review.RepoFullName, &out.Review.Title,
-		&out.Review.Branch, &out.Review.BaseRef, &out.Review.BaseSHA, &out.Review.Status,
+		&out.Review.Branch, &out.Review.BaseRef, &out.Review.BaseSHA, &out.Review.DesignDocID, &out.Review.Status,
 		&out.Review.CurrentRevision, &out.Review.CreatedAt, &out.Review.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ReviewSyncState{}, ErrNotFound
@@ -1176,6 +1214,11 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	designDocID, err := resolveOptionalReviewDesignDocTx(ctx, tx, in.DesignDocID)
+	if err != nil {
+		return SaveReviewNotesResult{}, err
+	}
+
 	var currentRev int
 	var reviewStatus string
 	err = tx.QueryRow(ctx, `
@@ -1286,11 +1329,12 @@ func (s *Store) SaveReviewNotes(ctx context.Context, in *SaveReviewNotesInput) (
 	if err := tx.QueryRow(ctx, `
 		UPDATE reviews
 		SET title = CASE WHEN $2 <> '' THEN $2 ELSE title END,
+		    design_doc_id = COALESCE($3, design_doc_id),
 		    status = CASE WHEN status IN ('draft', 'changes_requested') THEN 'open' ELSE status END,
 		    updated_at = NOW()
 		WHERE id = $1
-		RETURNING status`, reviewID, cleanIn.Title).Scan(&finalStatus); err != nil {
-		return SaveReviewNotesResult{}, err
+		RETURNING status`, reviewID, cleanIn.Title, designDocID).Scan(&finalStatus); err != nil {
+		return SaveReviewNotesResult{}, mapReviewDesignDocFKError(err, designDocID)
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -1468,7 +1512,7 @@ func (s *Store) ListReviews(ctx context.Context, filter *ReviewFilter) ([]Review
 
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.id, r.project, r.repo_full_name, r.title, r.branch, r.base_ref, r.base_sha,
-		       r.status, r.current_revision, r.created_at, r.updated_at,
+		       COALESCE(r.design_doc_id, ''), r.status, r.current_revision, r.created_at, r.updated_at,
 		       coalesce(f.file_count, 0),
 		       coalesce(f.added_lines, 0),
 		       coalesce(f.deleted_lines, 0),
@@ -1510,7 +1554,7 @@ func (s *Store) ListReviews(ctx context.Context, filter *ReviewFilter) ([]Review
 		var rs ReviewSummary
 		if err := rows.Scan(
 			&rs.ID, &rs.Project, &rs.RepoFullName, &rs.Title, &rs.Branch, &rs.BaseRef, &rs.BaseSHA,
-			&rs.Status, &rs.CurrentRevision, &rs.CreatedAt, &rs.UpdatedAt,
+			&rs.DesignDocID, &rs.Status, &rs.CurrentRevision, &rs.CreatedAt, &rs.UpdatedAt,
 			&rs.FileCount, &rs.AddedLines, &rs.DeletedLines,
 			&rs.OpenCommentCount, &rs.LatestRevisionStatus,
 		); err != nil {
@@ -1544,11 +1588,11 @@ func (s *Store) GetReview(ctx context.Context, id string, revision int) (ReviewD
 
 	var r Review
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, status, current_revision, created_at, updated_at
+		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, COALESCE(design_doc_id, ''), status, current_revision, created_at, updated_at
 		FROM reviews
 		WHERE id = $1`, reviewID).Scan(
 		&r.ID, &r.Project, &r.RepoFullName, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
-		&r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+		&r.DesignDocID, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ReviewDetail{}, ErrNotFound
 	}
@@ -1617,16 +1661,28 @@ func (s *Store) GetReviewPageData(ctx context.Context, id string, revision int) 
 
 	var r Review
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, status, current_revision, created_at, updated_at
+		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, COALESCE(design_doc_id, ''), status, current_revision, created_at, updated_at
 		FROM reviews
 		WHERE id = $1`, reviewID).Scan(
 		&r.ID, &r.Project, &r.RepoFullName, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
-		&r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+		&r.DesignDocID, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ReviewPageData{}, ErrNotFound
 	}
 	if err != nil {
 		return ReviewPageData{}, err
+	}
+
+	var designDoc *Document
+	if r.DesignDocID != "" {
+		doc, docErr := s.GetDocument(ctx, r.DesignDocID, 0)
+		switch {
+		case docErr == nil:
+			designDoc = &doc
+		case errors.Is(docErr, ErrNotFound):
+		default:
+			return ReviewPageData{}, docErr
+		}
 	}
 
 	revisions, err := s.listReviewRevisionsInfo(ctx, reviewID)
@@ -1665,6 +1721,7 @@ func (s *Store) GetReviewPageData(ctx context.Context, id string, revision int) 
 
 	return ReviewPageData{
 		Review:      r,
+		DesignDoc:   designDoc,
 		Revisions:   revisions,
 		Revision:    rev,
 		Files:       files,
@@ -1799,10 +1856,10 @@ func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expec
 				  AND revision = $3
 				  AND status IN ('queued', 'reviewing', 'awaiting_triage', 'rebuttal_running')
 			  )
-			RETURNING id, project, repo_full_name, title, branch, base_ref, base_sha, status, current_revision, created_at, updated_at`,
+			RETURNING id, project, repo_full_name, title, branch, base_ref, base_sha, COALESCE(design_doc_id, ''), status, current_revision, created_at, updated_at`,
 			cleanID, cleanStatus, expectedRevision, RevisionStatusReady, ReviewStatusArchived).Scan(
 			&r.ID, &r.Project, &r.RepoFullName, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
-			&r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+			&r.DesignDocID, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
 		if err == nil {
 			return r, nil
 		}
@@ -1849,10 +1906,10 @@ func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expec
 		UPDATE reviews
 		SET status = $2, updated_at = NOW()
 		WHERE id = $1
-		RETURNING id, project, repo_full_name, title, branch, base_ref, base_sha, status, current_revision, created_at, updated_at`,
+		RETURNING id, project, repo_full_name, title, branch, base_ref, base_sha, COALESCE(design_doc_id, ''), status, current_revision, created_at, updated_at`,
 		cleanID, cleanStatus).Scan(
 		&r.ID, &r.Project, &r.RepoFullName, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
-		&r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+		&r.DesignDocID, &r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Review{}, ErrNotFound
 	}

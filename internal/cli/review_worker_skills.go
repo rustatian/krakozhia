@@ -345,6 +345,7 @@ func renderPriorTriageMD(prior *store.ReviewAuditDetail) string {
 func materializeAuditKBContext(
 	reviewSnapshotDir string,
 	project string,
+	designDocMD string,
 	briefMD string,
 	learnings []store.Learning,
 	priorAudit *store.ReviewAuditDetail,
@@ -356,6 +357,9 @@ func materializeAuditKBContext(
 			return nil
 		}
 		return safeWriteUnderRoot(reviewSnapshotDir, name, []byte(trimmed+"\n"), 0o400)
+	}
+	if err := writeOrRemove("DESIGN_DOC.md", designDocMD); err != nil {
+		return err
 	}
 	if err := writeOrRemove("PROJECT_BRIEF.md", briefMD); err != nil {
 		return err

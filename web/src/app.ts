@@ -497,6 +497,15 @@ function wireAppChrome(): void {
   window.addEventListener("krakozhia:render-diagrams", () => {
     ensureMermaidRendered(document, false);
   });
+  document.addEventListener(
+    "toggle",
+    (ev) => {
+      if (ev.target instanceof HTMLDetailsElement && ev.target.open) {
+        ensureMermaidRendered(ev.target, false);
+      }
+    },
+    true,
+  );
 
   syncLearningsMergeBar();
   ensureMermaidRendered(document, false);

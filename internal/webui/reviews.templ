@@ -197,9 +197,13 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 				@ReviewFindingsPanel(data.Page, data.CompareRevision, data.AgentOnline)
 			</section>
 			<section id="wb-panel-overview" class="wb-panel" role="tabpanel" aria-labelledby="wb-tab-overview" data-wb-panel="overview" hidden>
+				{{ hasDesignDoc := !data.CompareMode && data.Page.DesignDoc != nil && strings.TrimSpace(data.Page.DesignDoc.ContentMD) != "" }}
 				{{ var toc []MarkdownHeading }}
 				{{
-					if !data.CompareMode && strings.TrimSpace(data.Page.Revision.SummaryMD) != "" {
+					switch {
+					case hasDesignDoc:
+						toc = ExtractMarkdownTOC(data.Page.DesignDoc.ContentMD)
+					case !data.CompareMode && strings.TrimSpace(data.Page.Revision.SummaryMD) != "":
 						toc = ExtractMarkdownTOC(data.Page.Revision.SummaryMD)
 					}
 				}}
@@ -225,20 +229,40 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 								</div>
 							}
 						} else {
+							if hasDesignDoc {
+								<div class="design-doc-bar">
+									<div class="row" style="min-width:0;gap:8px;flex-wrap:wrap">
+										<span class="subtle" style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.06em">Design doc</span>
+										<a class="mono design-doc-bar__link" href={ templ.SafeURL("/documents/" + url.PathEscape(data.Page.DesignDoc.ID)) }>{ data.Page.DesignDoc.ID }</a>
+										<span class="badge mono">r{ fmt.Sprintf("%d", data.Page.DesignDoc.Revision) }</span>
+									</div>
+									<a class="btn btn--ghost btn--xs" href={ templ.SafeURL("/documents/" + url.PathEscape(data.Page.DesignDoc.ID)) }>Open document</a>
+								</div>
+							}
 							if strings.TrimSpace(data.Page.Revision.StepSummaryMD) != "" {
 								<section class="design-delta-band stack stack--sm">
 									<span class="subtle" style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.06em">What changed in revision r{ fmt.Sprintf("%d", data.Page.Revision.Revision) } ({ ShortSHA(data.Page.Revision.HeadSHA) })</span>
-									<div class="prose">@MarkdownComponent(data.Page.Revision.StepSummaryMD)</div>
+									<div class="prose">@MarkdownPlainComponent(data.Page.Revision.StepSummaryMD)</div>
 								</section>
 							}
-							if strings.TrimSpace(data.Page.Revision.SummaryMD) != "" {
+							if hasDesignDoc {
+								if strings.TrimSpace(data.Page.Revision.SummaryMD) != "" {
+									<details class="design-summary-details">
+										<summary>Branch implementation summary</summary>
+										<div class="prose">@MarkdownPlainComponent(data.Page.Revision.SummaryMD)</div>
+									</details>
+								}
+								<article class="prose prose--doc">
+									@MarkdownComponent(data.Page.DesignDoc.ContentMD)
+								</article>
+							} else if strings.TrimSpace(data.Page.Revision.SummaryMD) != "" {
 								<article class="prose prose--doc">
 									@MarkdownComponent(data.Page.Revision.SummaryMD)
 								</article>
 							} else if strings.TrimSpace(data.Page.Revision.StepSummaryMD) == "" && data.Page.Revision.Diagram == nil && strings.TrimSpace(data.Page.Revision.DiagramMermaid) == "" {
 								<div class="empty">
 									<p class="empty__title">No design overview yet</p>
-									<p>Publish a design overview with architecture and sequence diagrams via <span class="mono">save_review_notes</span>.</p>
+									<p>Link a design document via <span class="mono">design_doc_id</span> or publish an overview in <span class="mono">summary_md</span> via <span class="mono">save_review_notes</span>.</p>
 								</div>
 							}
 						}
