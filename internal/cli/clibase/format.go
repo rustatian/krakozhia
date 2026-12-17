@@ -13,11 +13,10 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-// Shared query and display truncation limits.
-const (
-	MaxQueryRunes = 1000
-	MaxDescRunes  = 200
-)
+// MaxQueryRunes caps search and recall query length before hitting the API.
+const MaxQueryRunes = 1000
+
+const maxDescRunes = 200
 
 // RecallGate reports whether a hit is not superseded and passes relevance gating.
 // When RerankScore is present, gating uses the cross-encoder logit floor; otherwise it checks vector distance or lexical score.
@@ -40,15 +39,15 @@ func RecallGate(hit *store.SearchHit, maxDist, minText, minRerank float64) bool 
 // FormatPointer renders one search hit as a single CLI pointer line.
 func FormatPointer(h store.SearchHit, projectsDir string) string {
 	date := h.UpdatedAt.UTC().Format(time.DateOnly)
-	if h.Kind == "doc" {
+	switch h.Kind {
+	case "doc":
 		heading := CleanText(h.HeadingPath)
 		if heading != "" {
 			heading = ": " + heading
 		}
 		return fmt.Sprintf("- %s%s (project %s, %s, saved %s). Read: krakozhia show %s",
 			CleanText(h.Title), heading, CleanText(h.Project), CleanText(h.Type), date, CleanText(h.ID))
-	}
-	if h.Kind == "github" {
+	case "github":
 		ref := CleanText(h.HeadingPath)
 		if ref == "" {
 			ref = CleanText(h.ID)
@@ -59,16 +58,14 @@ func FormatPointer(h store.SearchHit, projectsDir string) string {
 		}
 		return fmt.Sprintf("- %s (%s, project %s, %s, updated %s)",
 			CleanText(h.Title), ref, CleanText(h.Project), CleanText(h.Type), date)
-	}
-	if h.Kind == "learning" {
+	case "learning":
 		scope := cmp.Or(CleanText(h.Project), "general")
-		summary := CleanText(TruncateRunes(h.Snippet, MaxDescRunes))
+		summary := CleanText(TruncateRunes(h.Snippet, maxDescRunes))
 		return fmt.Sprintf("- %s (learning %s, scope %s, %s, updated %s): %s",
 			CleanText(h.Title), CleanText(h.ID), scope, CleanText(h.Type), date, summary)
-	}
-	if h.Kind == "resource" {
+	case "resource":
 		scope := cmp.Or(CleanText(h.Project), "general")
-		when := CleanText(TruncateRunes(cmp.Or(h.Description, h.Snippet), MaxDescRunes))
+		when := CleanText(TruncateRunes(cmp.Or(h.Description, h.Snippet), maxDescRunes))
 		meta := "resource " + CleanText(h.ID) + ", scope " + scope
 		if hp := CleanText(h.HeadingPath); hp != "" {
 			meta += ", " + hp
@@ -79,21 +76,21 @@ func FormatPointer(h store.SearchHit, projectsDir string) string {
 		}
 		return fmt.Sprintf("- %s (%s, updated %s): %s",
 			CleanText(h.Title), meta, date, when)
-	}
-
-	desc := CleanText(TruncateRunes(h.Description, MaxDescRunes))
-	if desc == "" {
-		desc = CleanText(TruncateRunes(h.Snippet, MaxDescRunes))
-	}
-	localPath := note.LocalPath(projectsDir, h.Project, h.ID)
-	action := "Read: krakozhia show --note " + CleanText(h.ID)
-	if localPath != "" {
-		if _, err := os.Stat(localPath); err == nil {
-			action = "File: " + localPath
+	default:
+		desc := CleanText(TruncateRunes(h.Description, maxDescRunes))
+		if desc == "" {
+			desc = CleanText(TruncateRunes(h.Snippet, maxDescRunes))
 		}
+		localPath := note.LocalPath(projectsDir, h.Project, h.ID)
+		action := "Read: krakozhia show --note " + CleanText(h.ID)
+		if localPath != "" {
+			if _, err := os.Stat(localPath); err == nil {
+				action = "File: " + localPath
+			}
+		}
+		return fmt.Sprintf("- %s (project %s, type %s, updated %s): %s. %s",
+			CleanText(h.Title), CleanText(h.Project), CleanText(h.Type), date, desc, action)
 	}
-	return fmt.Sprintf("- %s (project %s, type %s, updated %s): %s. %s",
-		CleanText(h.Title), CleanText(h.Project), CleanText(h.Type), date, desc, action)
 }
 
 // CleanText strips angle brackets and collapses whitespace runs into single spaces.

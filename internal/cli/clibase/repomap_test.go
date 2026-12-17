@@ -16,15 +16,17 @@ func TestRepoMapFlagSet(t *testing.T) {
 		name    string
 		inputs  []string
 		want    map[string]string
+		wantStr string
 		wantErr string
 	}{
 		{
 			name:   "valid_single_and_multiple_clean",
-			inputs: []string{"krakozhia=" + krakozhiaDir, "rapira=" + rapiraDir + "//"},
+			inputs: []string{"rapira=" + rapiraDir + "//", "krakozhia=" + krakozhiaDir},
 			want: map[string]string{
 				"krakozhia": krakozhiaDir,
 				"rapira":    rapiraDir,
 			},
+			wantStr: "krakozhia=" + krakozhiaDir + ",rapira=" + rapiraDir,
 		},
 		{
 			name:    "missing_equals",
@@ -70,6 +72,12 @@ func TestRepoMapFlagSet(t *testing.T) {
 				if flagVal[k] != wantV {
 					t.Fatalf("flagVal[%q] = %q, want %q", k, flagVal[k], wantV)
 				}
+			}
+			if gotStr := flagVal.String(); gotStr != tc.wantStr {
+				t.Fatalf("String() = %q, want %q", gotStr, tc.wantStr)
+			}
+			if gotType := flagVal.Type(); gotType != "project=/abs/path" {
+				t.Fatalf("Type() = %q, want project=/abs/path", gotType)
 			}
 		})
 	}

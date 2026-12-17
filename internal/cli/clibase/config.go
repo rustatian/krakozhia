@@ -19,7 +19,7 @@ const (
 	DefaultMinTextScore   = 0.75
 	DefaultMinRerankScore = 0.0
 	DefaultMaxPointers    = 3
-	DefaultSourceAgent    = ""
+	defaultSourceAgent    = ""
 )
 
 // Config configures the krakozhia CLI HTTP client and recall gate.
@@ -40,12 +40,11 @@ func defaultConfig() Config {
 		MinTextScore:   DefaultMinTextScore,
 		MinRerankScore: DefaultMinRerankScore,
 		MaxPointers:    DefaultMaxPointers,
-		SourceAgent:    DefaultSourceAgent,
+		SourceAgent:    defaultSourceAgent,
 	}
 }
 
-// ConfigPath returns the path to the CLI configuration file.
-func ConfigPath() (string, error) {
+func configPath() (string, error) {
 	if p := os.Getenv("KRAKOZHIA_CONFIG"); p != "" {
 		return p, nil
 	}
@@ -59,7 +58,7 @@ func ConfigPath() (string, error) {
 // LoadConfig reads ~/.config/krakozhia/config.json, applies defaults, and validates fields.
 func LoadConfig() (Config, error) {
 	cfg := defaultConfig()
-	path, err := ConfigPath()
+	path, err := configPath()
 	if err != nil {
 		return Config{}, err
 	}

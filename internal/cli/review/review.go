@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -442,7 +443,7 @@ Use --mode delta on Revision 2+ to resume prior reviewer sessions and verify onl
 				return err
 			}
 			if jsonOut {
-				raw, err := json.Marshal(res)
+				raw, err := jsonv2.Marshal(res)
 				if err != nil {
 					return err
 				}

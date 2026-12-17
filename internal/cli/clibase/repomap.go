@@ -13,6 +13,7 @@ import (
 // RepoMapFlag implements pflag.Value for repeatable project=/abs/path repository mappings.
 type RepoMapFlag map[string]string
 
+// String formats sorted project=/abs/path entries as a comma-separated list.
 func (m *RepoMapFlag) String() string {
 	if m == nil || len(*m) == 0 {
 		return ""
@@ -24,6 +25,7 @@ func (m *RepoMapFlag) String() string {
 	return strings.Join(parts, ",")
 }
 
+// Set parses and records one project=/abs/path mapping.
 func (m *RepoMapFlag) Set(raw string) error {
 	projectPart, pathPart, ok := strings.Cut(raw, "=")
 	if !ok {
@@ -44,6 +46,7 @@ func (m *RepoMapFlag) Set(raw string) error {
 	return nil
 }
 
+// Type returns the pflag value type label.
 func (m *RepoMapFlag) Type() string {
 	return "project=/abs/path"
 }
