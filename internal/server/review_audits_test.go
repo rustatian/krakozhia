@@ -28,26 +28,24 @@ type startedAuditCall struct {
 }
 
 type fakeAuditWorkflowClient struct {
-	mu             sync.Mutex
-	started        []startedAuditCall
-	followups      []reviewwf.FollowupRequest
-	retries        []string
-	completes      []string
-	cancelled      []string
-	followupErr    error
-	retryErr       error
-	startNotify    chan startedAuditCall
-	cancelNotify   chan string
-	completeNotify chan string
-	uiURL          string
+	mu           sync.Mutex
+	started      []startedAuditCall
+	followups    []reviewwf.FollowupRequest
+	retries      []string
+	completes    []string
+	cancelled    []string
+	followupErr  error
+	retryErr     error
+	startNotify  chan startedAuditCall
+	cancelNotify chan string
+	uiURL        string
 }
 
 func newFakeAuditWorkflowClient() *fakeAuditWorkflowClient {
 	return &fakeAuditWorkflowClient{
-		startNotify:    make(chan startedAuditCall, 8),
-		cancelNotify:   make(chan string, 8),
-		completeNotify: make(chan string, 8),
-		uiURL:          "https://temporal.example.com",
+		startNotify:  make(chan startedAuditCall, 8),
+		cancelNotify: make(chan string, 8),
+		uiURL:        "https://temporal.example.com",
 	}
 }
 
@@ -88,10 +86,6 @@ func (f *fakeAuditWorkflowClient) SignalComplete(_ context.Context, _, _, reason
 	f.mu.Lock()
 	f.completes = append(f.completes, reason)
 	f.mu.Unlock()
-	select {
-	case f.completeNotify <- reason:
-	default:
-	}
 	return nil
 }
 

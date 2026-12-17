@@ -1579,7 +1579,7 @@ func (s *Store) GetReview(ctx context.Context, id string, revision int) (ReviewD
 	if err != nil {
 		return ReviewDetail{}, err
 	}
-	comments, err := s.listReviewCommentThreads(ctx, reviewID, 0, "")
+	comments, err := s.listReviewCommentThreads(ctx, reviewID, 0, "", true)
 	if err != nil {
 		return ReviewDetail{}, err
 	}
@@ -1648,7 +1648,7 @@ func (s *Store) GetReviewPageData(ctx context.Context, id string, revision int) 
 	if err != nil {
 		return ReviewPageData{}, err
 	}
-	comments, err := s.listReviewCommentThreadsNoWhy(ctx, reviewID, 0, "")
+	comments, err := s.listReviewCommentThreads(ctx, reviewID, 0, "", false)
 	if err != nil {
 		return ReviewPageData{}, err
 	}
@@ -1792,6 +1792,13 @@ func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expec
 				FROM review_revisions
 				WHERE review_id = $1 AND revision = $3 AND status = $4
 			  )
+			  AND NOT EXISTS (
+				SELECT 1
+				FROM review_audits
+				WHERE review_id = $1
+				  AND revision = $3
+				  AND status IN ('queued', 'reviewing', 'awaiting_triage', 'rebuttal_running')
+			  )
 			RETURNING id, project, repo_full_name, title, branch, base_ref, base_sha, status, current_revision, created_at, updated_at`,
 			cleanID, cleanStatus, expectedRevision, RevisionStatusReady, ReviewStatusArchived).Scan(
 			&r.ID, &r.Project, &r.RepoFullName, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
@@ -1806,12 +1813,19 @@ func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expec
 		var curStatus string
 		var curRev int
 		var curRevStatus string
+		var activeAuditStatus string
 		diagErr := s.pool.QueryRow(ctx, `
-			SELECT r.status, r.current_revision, COALESCE(rr.status, '')
+			SELECT r.status, r.current_revision, COALESCE(rr.status, ''),
+			       COALESCE((
+			           SELECT status FROM review_audits
+			           WHERE review_id = r.id AND revision = r.current_revision
+			             AND status IN ('queued', 'reviewing', 'awaiting_triage', 'rebuttal_running')
+			           ORDER BY created_at DESC LIMIT 1
+			       ), '')
 			FROM reviews r
 			LEFT JOIN review_revisions rr
 			  ON rr.review_id = r.id AND rr.revision = r.current_revision
-			WHERE r.id = $1`, cleanID).Scan(&curStatus, &curRev, &curRevStatus)
+			WHERE r.id = $1`, cleanID).Scan(&curStatus, &curRev, &curRevStatus, &activeAuditStatus)
 		if errors.Is(diagErr, pgx.ErrNoRows) {
 			return Review{}, ErrNotFound
 		}
@@ -1820,6 +1834,9 @@ func (s *Store) UpdateReviewStatus(ctx context.Context, id, status string, expec
 		}
 		if curStatus == ReviewStatusArchived {
 			return Review{}, fmt.Errorf("%w: review is archived, reopen it before approving", ErrConflict)
+		}
+		if activeAuditStatus != "" {
+			return Review{}, fmt.Errorf("%w: wait for or cancel active audit (%s) before approving", ErrConflict, activeAuditStatus)
 		}
 		return Review{}, fmt.Errorf(
 			"%w: review is at revision %d (%s), cannot approve revision %d",
@@ -2238,7 +2255,7 @@ func (s *Store) ListReviewComments(ctx context.Context, filter *ReviewCommentFil
 		return nil, ErrNotFound
 	}
 
-	return s.listReviewCommentThreads(ctx, reviewID, filter.Revision, statusFilter)
+	return s.listReviewCommentThreads(ctx, reviewID, filter.Revision, statusFilter, true)
 }
 
 type rowsQuerier interface {
@@ -2374,7 +2391,7 @@ func scanReviewWhyNote(row pgx.Row) (ReviewWhyNote, error) {
 	return n, nil
 }
 
-func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, revision int, statusFilter string) ([]ReviewCommentThread, error) {
+func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, revision int, statusFilter string, includeWhy bool) ([]ReviewCommentThread, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+reviewCommentColumns+`
 		FROM review_comments
@@ -2409,9 +2426,12 @@ func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, r
 	if err != nil {
 		return nil, err
 	}
-	allWhyNotes, err := s.listReviewWhyNotes(ctx, reviewID, revision)
-	if err != nil {
-		return nil, err
+	var allWhyNotes []ReviewWhyNote
+	if includeWhy {
+		allWhyNotes, err = s.listReviewWhyNotes(ctx, reviewID, revision)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	threads := make([]ReviewCommentThread, 0, len(roots))
@@ -2421,63 +2441,14 @@ func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, r
 		if replies == nil {
 			replies = []ReviewComment{}
 		}
-		nearby := matchingWhyNotesForComment(root, allWhyNotes)
+		nearby := []ReviewWhyNote{}
+		if includeWhy {
+			nearby = matchingWhyNotesForComment(root, allWhyNotes)
+		}
 		threads = append(threads, ReviewCommentThread{
 			Root:           *root,
 			Replies:        replies,
 			NearbyWhyNotes: nearby,
-		})
-	}
-	return threads, nil
-}
-
-func (s *Store) listReviewCommentThreadsNoWhy(ctx context.Context, reviewID string, revision int, statusFilter string) ([]ReviewCommentThread, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT `+reviewCommentColumns+`
-		FROM review_comments
-		WHERE review_id = $1
-		  AND parent_id IS NULL
-		  AND ($2 = 0 OR revision = $2)
-		  AND ($3 = '' OR $3 = 'all' OR status = $3)
-		ORDER BY id ASC`, reviewID, revision, statusFilter)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	roots := []ReviewComment{}
-	rootIDs := []int64{}
-	for rows.Next() {
-		c, err := scanReviewComment(rows)
-		if err != nil {
-			return nil, err
-		}
-		roots = append(roots, c)
-		rootIDs = append(rootIDs, c.ID)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if len(roots) == 0 {
-		return []ReviewCommentThread{}, nil
-	}
-
-	repliesByParent, err := s.listReviewCommentReplies(ctx, rootIDs)
-	if err != nil {
-		return nil, err
-	}
-
-	threads := make([]ReviewCommentThread, 0, len(roots))
-	for i := range roots {
-		root := &roots[i]
-		replies := repliesByParent[root.ID]
-		if replies == nil {
-			replies = []ReviewComment{}
-		}
-		threads = append(threads, ReviewCommentThread{
-			Root:           *root,
-			Replies:        replies,
-			NearbyWhyNotes: []ReviewWhyNote{},
 		})
 	}
 	return threads, nil

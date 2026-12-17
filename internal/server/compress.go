@@ -18,11 +18,10 @@ var gzipWriterPool = sync.Pool{
 
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodHead || !acceptsGzip(r.Header.Get("Accept-Encoding")) {
-			next.ServeHTTP(w, r)
-			return
+		gw := &gzipResponseWriter{
+			ResponseWriter: w,
+			canCompress:    r.Method != http.MethodHead && acceptsGzip(r.Header.Get("Accept-Encoding")),
 		}
-		gw := &gzipResponseWriter{ResponseWriter: w}
 		defer gw.Close()
 		next.ServeHTTP(gw, r)
 	})
@@ -51,11 +50,8 @@ func acceptsGzip(header string) bool {
 }
 
 func shouldCompressContentType(contentType string) bool {
-	ct := strings.ToLower(strings.TrimSpace(contentType))
-	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
-		ct = strings.TrimSpace(ct[:semi])
-	}
-	switch ct {
+	ct, _, _ := strings.Cut(strings.ToLower(strings.TrimSpace(contentType)), ";")
+	switch strings.TrimSpace(ct) {
 	case "text/event-stream", "application/gzip", "application/x-gzip", "font/woff2", "image/png", "image/jpeg", "image/webp":
 		return false
 	default:
@@ -63,9 +59,21 @@ func shouldCompressContentType(contentType string) bool {
 	}
 }
 
+func addVaryAcceptEncoding(h http.Header) {
+	for _, existing := range h.Values("Vary") {
+		for token := range strings.SplitSeq(existing, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), "Accept-Encoding") {
+				return
+			}
+		}
+	}
+	h.Add("Vary", "Accept-Encoding")
+}
+
 type gzipResponseWriter struct {
 	http.ResponseWriter
 	gz          *gzip.Writer
+	canCompress bool
 	wroteHeader bool
 	bypass      bool
 }
@@ -76,15 +84,24 @@ func (w *gzipResponseWriter) decide(statusCode int) {
 	}
 	w.wroteHeader = true
 	h := w.Header()
-	if statusCode < 200 || statusCode == http.StatusNoContent || statusCode == http.StatusNotModified ||
-		h.Get("Content-Encoding") != "" || !shouldCompressContentType(h.Get("Content-Type")) {
+	compressible := statusCode >= 200 &&
+		statusCode != http.StatusNoContent &&
+		statusCode != http.StatusNotModified &&
+		statusCode != http.StatusPartialContent &&
+		h.Get("Content-Range") == "" &&
+		h.Get("Content-Encoding") == "" &&
+		shouldCompressContentType(h.Get("Content-Type"))
+
+	if compressible {
+		addVaryAcceptEncoding(h)
+	}
+	if !compressible || !w.canCompress {
 		w.bypass = true
 		w.ResponseWriter.WriteHeader(statusCode)
 		return
 	}
 	h.Del("Content-Length")
 	h.Set("Content-Encoding", "gzip")
-	h.Add("Vary", "Accept-Encoding")
 	gz, ok := gzipWriterPool.Get().(*gzip.Writer)
 	if !ok {
 		gz, _ = gzip.NewWriterLevel(w.ResponseWriter, gzip.BestSpeed)
@@ -113,6 +130,9 @@ func (w *gzipResponseWriter) Write(p []byte) (int, error) {
 }
 
 func (w *gzipResponseWriter) Flush() {
+	if !w.wroteHeader {
+		w.decide(http.StatusOK)
+	}
 	if w.gz != nil {
 		_ = w.gz.Flush()
 	}

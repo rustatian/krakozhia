@@ -155,7 +155,7 @@ linters:
       - path: internal/webui/
         linters:
           - contextcheck
-        text: "\\$1"
+        text: "->.*\\$1"
 
 formatters:
   enable:

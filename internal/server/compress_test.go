@@ -18,8 +18,10 @@ func TestGzipMiddleware(t *testing.T) {
 		acceptEncoding string
 		contentType    string
 		presetEncoding string
+		contentRange   string
 		status         int
 		wantGzip       bool
+		wantVary       bool
 	}{
 		{
 			name:           "compresses_json_when_accepted",
@@ -28,6 +30,7 @@ func TestGzipMiddleware(t *testing.T) {
 			contentType:    "application/json; charset=utf-8",
 			status:         http.StatusOK,
 			wantGzip:       true,
+			wantVary:       true,
 		},
 		{
 			name:           "compresses_html_when_accepted",
@@ -36,6 +39,7 @@ func TestGzipMiddleware(t *testing.T) {
 			contentType:    "text/html; charset=utf-8",
 			status:         http.StatusOK,
 			wantGzip:       true,
+			wantVary:       true,
 		},
 		{
 			name:           "skips_sse_streams",
@@ -54,28 +58,58 @@ func TestGzipMiddleware(t *testing.T) {
 			wantGzip:       false,
 		},
 		{
+			name:           "skips_preset_brotli_encoding",
+			method:         http.MethodGet,
+			acceptEncoding: "gzip",
+			contentType:    "text/javascript",
+			presetEncoding: "br",
+			status:         http.StatusOK,
+			wantGzip:       false,
+		},
+		{
+			name:           "skips_206_partial_content",
+			method:         http.MethodGet,
+			acceptEncoding: "gzip",
+			contentType:    "text/javascript",
+			contentRange:   "bytes 0-99/1050",
+			status:         http.StatusPartialContent,
+			wantGzip:       false,
+		},
+		{
 			name:           "skips_when_q_zero",
 			method:         http.MethodGet,
 			acceptEncoding: "gzip;q=0",
 			contentType:    "application/json",
 			status:         http.StatusOK,
 			wantGzip:       false,
+			wantVary:       true,
 		},
 		{
-			name:           "skips_without_accept_encoding",
+			name:           "skips_when_q_zero_float",
+			method:         http.MethodGet,
+			acceptEncoding: "gzip;q=0.0",
+			contentType:    "application/json",
+			status:         http.StatusOK,
+			wantGzip:       false,
+			wantVary:       true,
+		},
+		{
+			name:           "skips_without_accept_encoding_but_sets_vary",
 			method:         http.MethodGet,
 			acceptEncoding: "",
-			contentType:    "application/json",
+			contentType:    "text/javascript; charset=utf-8",
 			status:         http.StatusOK,
 			wantGzip:       false,
+			wantVary:       true,
 		},
 		{
-			name:           "skips_head_requests",
+			name:           "skips_head_requests_but_sets_vary",
 			method:         http.MethodHead,
 			acceptEncoding: "gzip",
-			contentType:    "application/json",
+			contentType:    "text/javascript; charset=utf-8",
 			status:         http.StatusOK,
 			wantGzip:       false,
+			wantVary:       true,
 		},
 		{
 			name:           "skips_204_no_content",
@@ -96,6 +130,9 @@ func TestGzipMiddleware(t *testing.T) {
 				if tc.presetEncoding != "" {
 					w.Header().Set("Content-Encoding", tc.presetEncoding)
 				}
+				if tc.contentRange != "" {
+					w.Header().Set("Content-Range", tc.contentRange)
+				}
 				w.WriteHeader(tc.status)
 				if tc.status != http.StatusNoContent && tc.method != http.MethodHead {
 					_, _ = w.Write([]byte(payload))
@@ -108,6 +145,11 @@ func TestGzipMiddleware(t *testing.T) {
 			}
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
+
+			gotVary := strings.Contains(rec.Header().Get("Vary"), "Accept-Encoding")
+			if tc.wantVary && !gotVary {
+				t.Fatalf("expected Vary: Accept-Encoding, got %q", rec.Header().Get("Vary"))
+			}
 
 			gotEncoding := rec.Header().Get("Content-Encoding")
 			if tc.wantGzip {
@@ -129,6 +171,9 @@ func TestGzipMiddleware(t *testing.T) {
 			} else {
 				if gotEncoding == "gzip" {
 					t.Fatalf("unexpected gzip encoding for %s", tc.name)
+				}
+				if tc.presetEncoding != "" && gotEncoding != tc.presetEncoding {
+					t.Fatalf("Content-Encoding = %q, want %q", gotEncoding, tc.presetEncoding)
 				}
 				if tc.status != http.StatusNoContent && tc.method != http.MethodHead && rec.Body.String() != payload {
 					t.Fatalf("plain body mismatch")
