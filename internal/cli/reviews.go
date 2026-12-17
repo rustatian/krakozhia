@@ -15,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/gitdiff"
 	"github.com/rustatian/krakozhia/internal/server"
 )
 
@@ -93,7 +94,7 @@ Pushing a new revision to an existing review resets any prior approved status to
 			}
 
 			ctx := context.Background()
-			snap, err := collectGitReviewSnapshot(ctx, &gitSnapshotOptions{
+			snap, err := gitdiff.CollectReviewSnapshot(ctx, &gitdiff.ReviewOptions{
 				Project:     project,
 				Base:        base,
 				Range:       revRange,
@@ -209,7 +210,7 @@ func newReviewListCmd(env *cliEnv) *cobra.Command {
 			}
 			for i := range rows {
 				r := &rows[i]
-				reviewURL := cmp.Or(r.URL, client.baseURL+"/reviews/"+r.ID)
+				reviewURL := cmp.Or(r.URL, client.BaseURL()+"/reviews/"+r.ID)
 				if _, err := fmt.Fprintf(env.stdout, "%s  [%s rev=%d %s]  %s  (+%d -%d open_comments=%d)  %s  %s\n",
 					r.ID, r.Project, r.CurrentRevision, r.Status, r.Title, r.AddedLines, r.DeletedLines, r.OpenCommentCount, r.Branch, reviewURL); err != nil {
 					return err

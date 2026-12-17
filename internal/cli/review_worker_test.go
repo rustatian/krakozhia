@@ -22,6 +22,7 @@ import (
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
 
+	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -238,7 +239,7 @@ func TestClassifyCLIAndAPIErrors(t *testing.T) {
 	for _, tc := range apiCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := classifyAPIError(t.Context(), &apiHTTPError{StatusCode: tc.status, Message: "err"})
+			got := classifyAPIError(t.Context(), &apiclient.HTTPError{StatusCode: tc.status, Message: "err"})
 			appErr, isApp := errors.AsType[*temporal.ApplicationError](got)
 			if tc.wantNonRetryable {
 				if !isApp || !appErr.NonRetryable() || appErr.Type() != tc.wantType {
@@ -302,7 +303,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}))
 		t.Cleanup(ts.Close)
 
-		apiClient := NewClient(ts.URL, "tok")
+		apiClient := apiclient.New(ts.URL, "tok")
 		acts := &reviewWorkerActivities{
 			client: apiClient,
 			cfg: &reviewWorkerConfig{
@@ -461,7 +462,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}))
 		t.Cleanup(ts.Close)
 
-		apiClient := NewClient(ts.URL, "tok")
+		apiClient := apiclient.New(ts.URL, "tok")
 		acts := &reviewWorkerActivities{
 			client:       apiClient,
 			cfg:          &reviewWorkerConfig{AgyMode: defaultAgyReviewMode, WorkRoot: filepath.Join(tmpDir, "work")},
@@ -567,7 +568,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		t.Cleanup(ts.Close)
 
 		acts := &reviewWorkerActivities{
-			client:       NewClient(ts.URL, "tok"),
+			client:       apiclient.New(ts.URL, "tok"),
 			cfg:          &reviewWorkerConfig{AgyMode: defaultAgyReviewMode, WorkRoot: filepath.Join(tmpDir, "work")},
 			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 		}
@@ -621,7 +622,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		t.Cleanup(ts.Close)
 
 		acts := &reviewWorkerActivities{
-			client:       NewClient(ts.URL, "tok"),
+			client:       apiclient.New(ts.URL, "tok"),
 			cfg:          &reviewWorkerConfig{AgyMode: defaultAgyReviewMode, WorkRoot: filepath.Join(tmpDir, "work")},
 			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 		}
@@ -692,7 +693,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		t.Cleanup(ts.Close)
 
 		acts := &reviewWorkerActivities{
-			client:       NewClient(ts.URL, "tok"),
+			client:       apiclient.New(ts.URL, "tok"),
 			cfg:          &reviewWorkerConfig{AgyMode: defaultAgyReviewMode, WorkRoot: filepath.Join(tmpDir, "work")},
 			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 		}
@@ -783,7 +784,7 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 	}))
 	t.Cleanup(ts.Close)
 
-	acts := &reviewWorkerActivities{client: NewClient(ts.URL, "tok")}
+	acts := &reviewWorkerActivities{client: apiclient.New(ts.URL, "tok")}
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()

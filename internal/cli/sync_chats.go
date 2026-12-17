@@ -15,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -155,7 +156,7 @@ func runSyncChats(sinceRaw string, all bool, agent string, limit int, dryRun, re
 		return err
 	}
 	ctx := context.Background()
-	client := NewClient(cfg.URL, cfg.Token)
+	client := apiclient.New(cfg.URL, cfg.Token)
 	serverHashes, err := client.ListChatHashes(ctx)
 	if err != nil {
 		return err

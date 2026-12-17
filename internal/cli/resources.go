@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -60,7 +61,7 @@ func newResourcesListCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			rows, err := client.ListResources(context.Background(), &ListResourcesOptions{
+			rows, err := client.ListResources(context.Background(), &apiclient.ListResourcesOptions{
 				Project:         project,
 				IncludeGeneral:  includeGeneral,
 				Languages:       languages,

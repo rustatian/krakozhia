@@ -25,6 +25,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/apiclient"
+	"github.com/rustatian/krakozhia/internal/gitdiff"
+	"github.com/rustatian/krakozhia/internal/safefs"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -37,7 +40,6 @@ const (
 	defaultWorkerJobTimeout = 30 * time.Minute
 	defaultWorkerOnceQuiet  = 750 * time.Millisecond
 	maxWorkerErrorExcerpt   = 400
-	maxMaterializedFileSize = 2 << 20
 )
 
 type repoMapFlag map[string]string
@@ -216,7 +218,7 @@ func defaultWorkerID() string {
 }
 
 type tutorialWorker struct {
-	client *Client
+	client *apiclient.Client
 	cfg    *workerConfig
 
 	mu               sync.Mutex
@@ -230,7 +232,7 @@ type tutorialWorker struct {
 	onceReset        chan struct{}
 }
 
-func newTutorialWorker(client *Client, cfg *workerConfig) *tutorialWorker {
+func newTutorialWorker(client *apiclient.Client, cfg *workerConfig) *tutorialWorker {
 	return &tutorialWorker{
 		client:    client,
 		cfg:       cfg,
@@ -241,7 +243,7 @@ func newTutorialWorker(client *Client, cfg *workerConfig) *tutorialWorker {
 	}
 }
 
-func runWorkerLoop(ctx context.Context, client *Client, cfg *workerConfig) error {
+func runWorkerLoop(ctx context.Context, client *apiclient.Client, cfg *workerConfig) error {
 	if err := validateWorkerConfig(cfg); err != nil {
 		return err
 	}
@@ -488,7 +490,7 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 					WorkerID:   w.cfg.WorkerID,
 					ClaimToken: claimToken,
 				}); hbErr != nil {
-					if apiErr, ok := errors.AsType[*apiHTTPError](hbErr); ok && (apiErr.StatusCode == http.StatusConflict || apiErr.StatusCode == http.StatusNotFound) {
+					if apiErr, ok := errors.AsType[*apiclient.HTTPError](hbErr); ok && (apiErr.StatusCode == http.StatusConflict || apiErr.StatusCode == http.StatusNotFound) {
 						leaseLost.Store(true)
 						w.logf("worker: lost lease for tutorial %s (%v); cancelling run", tutorialID, hbErr)
 						jobCancel()
@@ -664,7 +666,7 @@ func (w *tutorialWorker) openWorkspace(name, project string) (*tutorialWorkspace
 			safeName = "tutorial"
 		}
 		dir := filepath.Join(w.cfg.WorkRoot, safeName)
-		if err := ensureContainedDir(w.cfg.WorkRoot, dir); err != nil {
+		if err := safefs.EnsureContainedDir(w.cfg.WorkRoot, dir); err != nil {
 			return nil, err
 		}
 		if err := os.RemoveAll(dir); err != nil {
@@ -720,7 +722,7 @@ func (w *tutorialWorker) materializeGenerationWorkspace(
 		_ = ws.Close()
 		return nil, err
 	}
-	if err := safeWriteUnderRoot(ws.refDir, "tutorial_request.json", reqPayload, 0o600); err != nil {
+	if err := safefs.WriteUnderRoot(ws.refDir, "tutorial_request.json", reqPayload, 0o600); err != nil {
 		_ = ws.Close()
 		return nil, err
 	}
@@ -753,7 +755,7 @@ func (w *tutorialWorker) materializeQAWorkspace(
 	for i := range files {
 		f := &files[i]
 		if f.ChangeType == store.FileChangeDeleted {
-			target, pathErr := containedTarget(ws.repoDir, f.Path)
+			target, pathErr := safefs.ContainedTarget(ws.repoDir, f.Path)
 			if pathErr != nil {
 				_ = ws.Close()
 				return nil, pathErr
@@ -764,10 +766,10 @@ func (w *tutorialWorker) materializeQAWorkspace(
 			}
 			continue
 		}
-		if len(f.AfterContent) > maxMaterializedFileSize {
+		if len(f.AfterContent) > gitdiff.MaxMaterializedFileSize {
 			continue
 		}
-		if writeErr := safeWriteUnderRoot(ws.repoDir, f.Path, []byte(f.AfterContent), 0o600); writeErr != nil {
+		if writeErr := safefs.WriteUnderRoot(ws.repoDir, f.Path, []byte(f.AfterContent), 0o600); writeErr != nil {
 			_ = ws.Close()
 			return nil, writeErr
 		}
@@ -788,7 +790,7 @@ func (w *tutorialWorker) materializeQAWorkspace(
 		_ = ws.Close()
 		return nil, err
 	}
-	if err := safeWriteUnderRoot(ws.refDir, "tutorial_detail.json", detailPayload, 0o600); err != nil {
+	if err := safefs.WriteUnderRoot(ws.refDir, "tutorial_detail.json", detailPayload, 0o600); err != nil {
 		_ = ws.Close()
 		return nil, err
 	}
@@ -806,7 +808,7 @@ func (w *tutorialWorker) materializeReviewReference(ctx context.Context, refDir,
 	if err != nil {
 		return err
 	}
-	return writeReviewSnapshotDir(filepath.Join(refDir, "review"), &rev, 0o600, true)
+	return gitdiff.WriteReviewSnapshotDir(filepath.Join(refDir, "review"), &rev.ReviewDetail, 0o600, true)
 }
 
 func (w *tutorialWorker) lookupRepoMap(project string) string {
@@ -819,82 +821,6 @@ func (w *tutorialWorker) lookupRepoMap(project string) string {
 		return ""
 	}
 	return dir
-}
-
-func containedTarget(rootDir, relPath string) (string, error) {
-	cleanRel, err := store.ValidateRelativePath(relPath)
-	if err != nil {
-		return "", err
-	}
-	absRoot, err := filepath.Abs(rootDir)
-	if err != nil {
-		return "", err
-	}
-	target := filepath.Join(absRoot, filepath.FromSlash(cleanRel))
-	if err := ensureContainedDir(absRoot, target); err != nil {
-		return "", fmt.Errorf("path %q escapes workspace root: %w", relPath, err)
-	}
-	return target, nil
-}
-
-func ensureContainedDir(rootDir, dir string) error {
-	absRoot, err := filepath.Abs(rootDir)
-	if err != nil {
-		return err
-	}
-	absDir, err := filepath.Abs(dir)
-	if err != nil {
-		return err
-	}
-	rel, err := filepath.Rel(absRoot, absDir)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-		return fmt.Errorf("directory %q escapes root", dir)
-	}
-	return nil
-}
-
-func safeWriteUnderRoot(rootDir, relPath string, data []byte, mode os.FileMode) error {
-	target, err := containedTarget(rootDir, relPath)
-	if err != nil {
-		return err
-	}
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Chmod(tmpName, 0o600)
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, target); err != nil {
-		// Windows cannot rename over an existing read-only file.
-		_ = os.Chmod(target, 0o600)
-		_ = os.Remove(target)
-		if retryErr := os.Rename(tmpName, target); retryErr != nil {
-			return retryErr
-		}
-	}
-	cleanup = false
-	return nil
 }
 
 type agentRunResult struct {

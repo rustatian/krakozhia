@@ -22,7 +22,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/chats"
+	"github.com/rustatian/krakozhia/internal/safefs"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -314,7 +316,7 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 	project := resolveHookProject(primaryDir, in.TranscriptPath, homeDir)
 	languages := DetectWorkspaceLanguages(roots, homeDir)
 
-	opts := ListLearningsOptions{
+	opts := apiclient.ListLearningsOptions{
 		Status: "active",
 		Limit:  sessionHookLearningsLimit,
 	}
@@ -334,7 +336,7 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 	ctx, cancel := context.WithTimeout(context.Background(), sessionHookDeadline)
 	defer cancel()
 
-	resOpts := ListResourcesOptions{
+	resOpts := apiclient.ListResourcesOptions{
 		Project:         opts.Project,
 		IncludeGeneral:  opts.IncludeGeneral,
 		Languages:       opts.Languages,
@@ -342,7 +344,7 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 		Limit:           sessionHookResourcesLimit,
 	}
 
-	client := NewClient(cfg.URL, cfg.Token)
+	client := apiclient.New(cfg.URL, cfg.Token)
 	var (
 		rows      []store.Learning
 		resources []store.Resource
@@ -698,7 +700,7 @@ func writeStateFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	return writeFileAtomic(path, data, perm)
+	return safefs.WriteFileAtomic(path, data, perm)
 }
 
 func recordTrackedChat(in *sessionHookInput) {

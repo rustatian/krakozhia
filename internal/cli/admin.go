@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -110,11 +109,4 @@ func resolveReembedTargets(rawTarget, rawAfter string) ([]server.ReembedTarget, 
 	default:
 		return nil, fmt.Errorf("unsupported --target %q (valid: chunks, notes, github, learnings, resources)", rawTarget)
 	}
-}
-
-// Reembed calls POST /api/v1/admin/reembed to backfill vector embeddings.
-func (c *Client) Reembed(ctx context.Context, req server.ReembedRequest) (server.ReembedResponse, error) {
-	var resp server.ReembedResponse
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/admin/reembed", req, &resp)
-	return resp, err
 }

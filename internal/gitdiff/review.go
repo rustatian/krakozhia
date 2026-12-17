@@ -1,4 +1,5 @@
-package cli
+// Package gitdiff collects secret-scanned git diff snapshots for code reviews and tutorials.
+package gitdiff
 
 import (
 	"bytes"
@@ -18,7 +19,8 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-type gitSnapshotOptions struct {
+// ReviewOptions configures git review snapshot collection.
+type ReviewOptions struct {
 	WorkDir     string
 	Project     string
 	Base        string
@@ -28,7 +30,8 @@ type gitSnapshotOptions struct {
 	Context     []string
 }
 
-type gitReviewSnapshot struct {
+// ReviewSnapshot holds the collected diffs and full-file snapshots for a review upload.
+type ReviewSnapshot struct {
 	Project        string
 	RepoFullName   string
 	Title          string
@@ -61,9 +64,10 @@ type gitReviewRefs struct {
 	HeadContentRef string
 }
 
-func collectGitReviewSnapshot(ctx context.Context, opts *gitSnapshotOptions) (*gitReviewSnapshot, error) {
+// CollectReviewSnapshot scans the local git repository and returns a secret-checked review snapshot.
+func CollectReviewSnapshot(ctx context.Context, opts *ReviewOptions) (*ReviewSnapshot, error) {
 	if opts == nil {
-		opts = &gitSnapshotOptions{}
+		opts = &ReviewOptions{}
 	}
 	if opts.Range != "" && (opts.Base != "" || opts.WorkingTree) {
 		return nil, errors.New("--range cannot be combined with --base or --working-tree")
@@ -188,7 +192,7 @@ func collectGitReviewSnapshot(ctx context.Context, opts *gitSnapshotOptions) (*g
 		snapshotOrigin = store.SnapshotOriginWorkingTree
 	}
 
-	return &gitReviewSnapshot{
+	return &ReviewSnapshot{
 		Project:        project,
 		RepoFullName:   store.NormalizeRepoFullName(repoFullName),
 		Title:          title,
@@ -201,7 +205,7 @@ func collectGitReviewSnapshot(ctx context.Context, opts *gitSnapshotOptions) (*g
 	}, nil
 }
 
-func resolveGitReviewRefs(ctx context.Context, repoRoot string, opts *gitSnapshotOptions) (gitReviewRefs, error) {
+func resolveGitReviewRefs(ctx context.Context, repoRoot string, opts *ReviewOptions) (gitReviewRefs, error) {
 	if opts.Range != "" {
 		left, right, ok := strings.Cut(opts.Range, "..")
 		left = strings.TrimSpace(left)

@@ -23,6 +23,8 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 
+	"github.com/rustatian/krakozhia/internal/apiclient"
+	"github.com/rustatian/krakozhia/internal/gitdiff"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -261,7 +263,7 @@ func validateReviewWorkerConfig(cfg *reviewWorkerConfig) (map[string]string, err
 	return resolvedBins, nil
 }
 
-func runReviewTemporalWorker(ctx context.Context, apiClient *Client, cfg *reviewWorkerConfig) error {
+func runReviewTemporalWorker(ctx context.Context, apiClient *apiclient.Client, cfg *reviewWorkerConfig) error {
 	resolvedBins, err := validateReviewWorkerConfig(cfg)
 	if err != nil {
 		return err
@@ -344,7 +346,7 @@ func runReviewTemporalWorker(ctx context.Context, apiClient *Client, cfg *review
 }
 
 type reviewWorkerActivities struct {
-	client       *Client
+	client       *apiclient.Client
 	cfg          *reviewWorkerConfig
 	resolvedBins map[string]string
 }
@@ -662,7 +664,7 @@ func (a *reviewWorkerActivities) CancelAudit(ctx context.Context, in reviewwf.Ca
 }
 
 type activityHeartbeater struct {
-	client       *Client
+	client       *apiclient.Client
 	reviewID     string
 	auditID      string
 	reviewer     string
@@ -676,7 +678,7 @@ type activityHeartbeater struct {
 
 func startActivityHeartbeater(
 	ctx context.Context,
-	apiClient *Client,
+	apiClient *apiclient.Client,
 	reviewID, auditID, reviewer, sessionID, stage string,
 ) *activityHeartbeater {
 	hbCtx, cancel := context.WithCancel(ctx)
@@ -890,7 +892,7 @@ func classifyAPIError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	httpErr, ok := errors.AsType[*apiHTTPError](err)
+	httpErr, ok := errors.AsType[*apiclient.HTTPError](err)
 	if !ok {
 		return err
 	}
@@ -929,7 +931,7 @@ func (a *reviewWorkerActivities) handleReviewerError(
 	if ctx.Err() != nil {
 		return reviewwf.ReviewerTaskResult{}, ctx.Err()
 	}
-	if httpErr, ok := errors.AsType[*apiHTTPError](err); ok {
+	if httpErr, ok := errors.AsType[*apiclient.HTTPError](err); ok {
 		switch httpErr.StatusCode {
 		case http.StatusUnauthorized, http.StatusForbidden:
 			hints.authExpired = true
@@ -988,7 +990,7 @@ var reviewWorkspaceMu sync.Mutex
 
 func materializeReviewAuditWorkspace(
 	ctx context.Context,
-	client *Client,
+	client *apiclient.Client,
 	workRoot string,
 	repoMap map[string]string,
 	extraSkillDirs []string,
@@ -1122,7 +1124,7 @@ func materializeReviewAuditWorkspace(
 	}
 
 	reviewWorkspaceMu.Lock()
-	writeErr := writeReviewSnapshotDir(reviewSnapshotDir, &detail, 0o400, false)
+	writeErr := gitdiff.WriteReviewSnapshotDir(reviewSnapshotDir, &detail.ReviewDetail, 0o400, false)
 	if writeErr == nil {
 		writeErr = materializeInstructionsAndSkills(stableReviewDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
 	}
@@ -1130,7 +1132,7 @@ func materializeReviewAuditWorkspace(
 		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, designDocMD, bundlesMD, bundle.Learnings, bundle.PriorAudit)
 	}
 	if writeErr == nil && bundle.BaseDetail != nil {
-		_ = writeReviewSnapshotDir(filepath.Join(refDir, "base_revision"), bundle.BaseDetail, 0o400, false)
+		_ = gitdiff.WriteReviewSnapshotDir(filepath.Join(refDir, "base_revision"), &bundle.BaseDetail.ReviewDetail, 0o400, false)
 	}
 	reviewWorkspaceMu.Unlock()
 	if writeErr != nil {
@@ -1149,83 +1151,4 @@ func sanitizePathToken(raw string) string {
 		}
 	}
 	return cmp.Or(b.String(), "review")
-}
-
-func writeReviewSnapshotDir(root string, rev *server.ReviewDetailResponse, mode os.FileMode, includeWhyNotes bool) error {
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		return err
-	}
-	type reviewFileSummary struct {
-		Path          string `json:"path"`
-		OldPath       string `json:"old_path,omitempty"`
-		ChangeType    string `json:"change_type"`
-		Language      string `json:"language,omitempty"`
-		AddedLines    int    `json:"added_lines"`
-		DeletedLines  int    `json:"deleted_lines"`
-		OmittedReason string `json:"omitted_reason,omitempty"`
-	}
-	fileSummaries := make([]reviewFileSummary, 0, len(rev.Files))
-	var manifest strings.Builder
-	fmt.Fprintf(&manifest, "# Review: %s (%s)\n\n", rev.Review.Title, rev.Review.ID)
-	fmt.Fprintf(&manifest, "- Project: `%s`\n- Branch: `%s` -> `%s`\n- Revision: %d\n- Status: `%s`\n\n## Files\n\n",
-		rev.Review.Project, rev.Review.Branch, rev.Review.BaseRef, rev.Revision.Revision, rev.Review.Status)
-
-	for i := range rev.Files {
-		f := &rev.Files[i]
-		cleanPath, err := store.ValidateRelativePath(f.Path)
-		if err != nil {
-			return err
-		}
-		fileSummaries = append(fileSummaries, reviewFileSummary{
-			Path:          cleanPath,
-			OldPath:       f.OldPath,
-			ChangeType:    f.ChangeType,
-			Language:      f.Language,
-			AddedLines:    f.AddedLines,
-			DeletedLines:  f.DeletedLines,
-			OmittedReason: f.OmittedReason,
-		})
-		fmt.Fprintf(&manifest, "- `%s` (%s, +%d -%d)\n", cleanPath, f.ChangeType, f.AddedLines, f.DeletedLines)
-
-		if f.ChangeType != store.FileChangeDeleted && f.AfterContent != "" && len(f.AfterContent) <= maxMaterializedFileSize {
-			if err := safeWriteUnderRoot(root, "files/"+cleanPath, []byte(f.AfterContent), mode); err != nil {
-				return err
-			}
-		}
-		if f.BeforeContent != "" && len(f.BeforeContent) <= maxMaterializedFileSize {
-			if err := safeWriteUnderRoot(root, "before/"+cleanPath, []byte(f.BeforeContent), mode); err != nil {
-				return err
-			}
-		}
-		if f.UnifiedDiff != "" && len(f.UnifiedDiff) <= maxMaterializedFileSize {
-			if err := safeWriteUnderRoot(root, "diffs/"+cleanPath+".patch", []byte(f.UnifiedDiff), mode); err != nil {
-				return err
-			}
-		}
-	}
-
-	var whyNotes []store.ReviewWhyNote
-	if includeWhyNotes {
-		whyNotes = rev.WhyNotes
-	}
-	metaBytes, err := json.Marshal(struct {
-		Review   store.Review                `json:"review"`
-		Revision store.ReviewRevision        `json:"revision"`
-		Files    []reviewFileSummary         `json:"files"`
-		WhyNotes []store.ReviewWhyNote       `json:"why_notes,omitempty"`
-		Comments []store.ReviewCommentThread `json:"comments"`
-	}{
-		Review:   rev.Review,
-		Revision: rev.Revision,
-		Files:    fileSummaries,
-		WhyNotes: whyNotes,
-		Comments: rev.Comments,
-	})
-	if err != nil {
-		return err
-	}
-	if err := safeWriteUnderRoot(root, "review.json", metaBytes, mode); err != nil {
-		return err
-	}
-	return safeWriteUnderRoot(root, "manifest.md", []byte(manifest.String()), mode)
 }

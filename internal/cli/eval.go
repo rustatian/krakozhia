@@ -15,6 +15,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -179,7 +180,7 @@ func loadTestset(path string) ([]evalPrompt, error) {
 	return prompts, nil
 }
 
-func evalForm(ctx context.Context, client *Client, prompts []evalPrompt, form string, opts evalOptions) (evalSummary, error) {
+func evalForm(ctx context.Context, client *apiclient.Client, prompts []evalPrompt, form string, opts evalOptions) (evalSummary, error) {
 	apiForm := form
 	useRerank := false
 	if form == "hybrid+rerank" {

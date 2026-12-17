@@ -1,4 +1,4 @@
-package cli
+package gitdiff
 
 import (
 	"slices"

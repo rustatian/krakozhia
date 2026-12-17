@@ -15,8 +15,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/note"
+	"github.com/rustatian/krakozhia/internal/safefs"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -406,7 +408,7 @@ func runSync(stdout, stderr io.Writer) error {
 	}
 
 	ctx := context.Background()
-	client := NewClient(cfg.URL, cfg.Token)
+	client := apiclient.New(cfg.URL, cfg.Token)
 	serverHashes, err := client.ListNoteHashes(ctx)
 	if err != nil {
 		return err
@@ -530,7 +532,7 @@ func newSyncGitHubCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			client.http.Timeout = 10 * time.Minute
+			client.SetTimeout(10 * time.Minute)
 			sum, err := client.SyncGitHub(context.Background())
 			if err != nil {
 				return err
@@ -854,7 +856,7 @@ Specify either --file or positional FILE, not both.`,
 			if err != nil {
 				return err
 			}
-			if err := writeFileAtomicFollowSymlink(target, []byte(gi.ContentMD), 0o644); err != nil {
+			if err := safefs.WriteFileAtomicFollowSymlink(target, []byte(gi.ContentMD), 0o644); err != nil {
 				return err
 			}
 			_, err = fmt.Fprintf(env.stdout, "pulled instructions rev=%d to %s\n", gi.Revision, target)
@@ -1044,61 +1046,6 @@ func newProjectUnaliasCmd(env *cliEnv) *cobra.Command {
 	}
 }
 
-func writeFileAtomicFollowSymlink(path string, data []byte, perm os.FileMode) error {
-	target := path
-	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		resolved, err := filepath.EvalSymlinks(path)
-		switch {
-		case err == nil:
-			target = resolved
-		case errors.Is(err, os.ErrNotExist):
-			dest, rErr := os.Readlink(path)
-			if rErr != nil {
-				return rErr
-			}
-			if !filepath.IsAbs(dest) {
-				dest = filepath.Join(filepath.Dir(path), dest)
-			}
-			target = dest
-		default:
-			return err
-		}
-	}
-	dir := filepath.Dir(target)
-	if err := os.MkdirAll(dir, 0o750); err != nil {
-		return err
-	}
-	return writeFileAtomic(target, data, perm)
-}
-
-func writeFileAtomic(target string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(target)
-	tmp, err := os.CreateTemp(dir, ".krakozhia-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	if err := os.Rename(tmpPath, target); err != nil {
-		_ = os.Remove(tmpPath)
-		return err
-	}
-	return nil
-}
-
 func pruneOldSessions(dir string, maxAge time.Duration) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -1151,5 +1098,5 @@ func saveManifest(path string, localByID map[string]note.Note, failedIDs map[str
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, append(raw, '\n'), 0o600)
+	return safefs.WriteFileAtomic(path, append(raw, '\n'), 0o600)
 }

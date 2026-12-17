@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -167,7 +168,7 @@ func TestMaterializeReviewAuditWorkspaceBundles(t *testing.T) {
 
 	ws, detail, err := materializeReviewAuditWorkspace(
 		t.Context(),
-		NewClient(ts.URL, "tok"),
+		apiclient.New(ts.URL, "tok"),
 		t.TempDir(),
 		nil,
 		nil,

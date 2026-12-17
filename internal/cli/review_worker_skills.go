@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/rustatian/krakozhia/internal/safefs"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/skills"
 )
@@ -356,7 +357,7 @@ func materializeAuditKBContext(
 			removeReadOnlyFile(filepath.Join(reviewSnapshotDir, name))
 			return nil
 		}
-		return safeWriteUnderRoot(reviewSnapshotDir, name, []byte(trimmed+"\n"), 0o400)
+		return safefs.WriteUnderRoot(reviewSnapshotDir, name, []byte(trimmed+"\n"), 0o400)
 	}
 	if err := writeOrRemove("DESIGN_DOC.md", designDocMD); err != nil {
 		return err
@@ -379,10 +380,10 @@ func materializeInstructionsAndSkills(
 ) error {
 	if globalInstructions != "" {
 		content := []byte(globalInstructions + "\n")
-		if err := safeWriteUnderRoot(stableReviewDir, "AGENTS.md", content, 0o400); err != nil {
+		if err := safefs.WriteUnderRoot(stableReviewDir, "AGENTS.md", content, 0o400); err != nil {
 			return err
 		}
-		if err := safeWriteUnderRoot(reviewSnapshotDir, "GLOBAL_AGENTS.md", content, 0o400); err != nil {
+		if err := safefs.WriteUnderRoot(reviewSnapshotDir, "GLOBAL_AGENTS.md", content, 0o400); err != nil {
 			return err
 		}
 	} else {
@@ -391,15 +392,15 @@ func materializeInstructionsAndSkills(
 	}
 
 	krakozhiaSkill := []byte(strings.TrimSpace(skills.KrakozhiaSkillMD) + "\n")
-	if err := safeWriteUnderRoot(stableReviewDir, ".agents/skills/krakozhia/SKILL.md", krakozhiaSkill, 0o400); err != nil {
+	if err := safefs.WriteUnderRoot(stableReviewDir, ".agents/skills/krakozhia/SKILL.md", krakozhiaSkill, 0o400); err != nil {
 		return err
 	}
-	if err := safeWriteUnderRoot(reviewSnapshotDir, "KRAKOZHIA_SKILL.md", krakozhiaSkill, 0o400); err != nil {
+	if err := safefs.WriteUnderRoot(reviewSnapshotDir, "KRAKOZHIA_SKILL.md", krakozhiaSkill, 0o400); err != nil {
 		return err
 	}
 
 	catalog := renderHostSkillsCatalog(filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"), skillDirs, entries)
-	if err := safeWriteUnderRoot(reviewSnapshotDir, "HOST_SKILLS.md", []byte(catalog), 0o400); err != nil {
+	if err := safefs.WriteUnderRoot(reviewSnapshotDir, "HOST_SKILLS.md", []byte(catalog), 0o400); err != nil {
 		return err
 	}
 

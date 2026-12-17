@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -142,46 +143,6 @@ func TestValidateWorkerConfig(t *testing.T) {
 			}
 			if cfg.AgentCmd != spacedBin {
 				t.Fatalf("AgentCmd = %q, want %q", cfg.AgentCmd, spacedBin)
-			}
-		})
-	}
-}
-
-func TestSafeWriteUnderRoot(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name    string
-		relPath string
-		wantErr bool
-	}{
-		{name: "valid_root_file", relPath: "main.go"},
-		{name: "valid_nested_file", relPath: "internal/pkg/store.go"},
-		{name: "reject_parent_escape", relPath: "../secret.txt", wantErr: true},
-		{name: "reject_nested_escape", relPath: "a/../../secret.txt", wantErr: true},
-		{name: "reject_absolute_path", relPath: "/etc/passwd", wantErr: true},
-		{name: "reject_backslash", relPath: `a\b.go`, wantErr: true},
-		{name: "reject_nul_byte", relPath: "a\x00b.go", wantErr: true},
-		{name: "reject_empty_path", relPath: "", wantErr: true},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			root := t.TempDir()
-			err := safeWriteUnderRoot(root, tc.relPath, []byte("ok"), 0o600)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error for %q, got nil", tc.relPath)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error for %q: %v", tc.relPath, err)
-			}
-			got, readErr := os.ReadFile(filepath.Join(root, filepath.FromSlash(tc.relPath)))
-			if readErr != nil || string(got) != "ok" {
-				t.Fatalf("read back = %q, %v", got, readErr)
 			}
 		})
 	}
@@ -390,7 +351,7 @@ func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	w := newTutorialWorker(NewClient(srv.URL, "tok"), &workerConfig{})
+	w := newTutorialWorker(apiclient.New(srv.URL, "tok"), &workerConfig{})
 	if err := w.materializeReviewReference(t.Context(), t.TempDir(), "rev_bad"); err == nil {
 		t.Fatal("expected traversal path rejection, got nil")
 	}
@@ -495,7 +456,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			Once:            true,
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
-		if err := runWorkerLoop(t.Context(), NewClient(srv.URL, "tok"), &cfg); err != nil {
+		if err := runWorkerLoop(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 		if claims.Load() != 1 {
@@ -565,7 +526,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			Once:            true,
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
-		if err := runWorkerLoop(t.Context(), NewClient(srv.URL, "tok"), &cfg); err != nil {
+		if err := runWorkerLoop(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 		mu.Lock()
@@ -645,7 +606,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
 		start := time.Now()
-		if err := runWorkerLoop(t.Context(), NewClient(srv.URL, "tok"), &cfg); err != nil {
+		if err := runWorkerLoop(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 		if elapsed := time.Since(start); elapsed > 3*time.Second {
@@ -736,7 +697,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			Once:            true,
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
-		if err := runWorkerLoop(t.Context(), NewClient(srv.URL, "tok"), &cfg); err != nil {
+		if err := runWorkerLoop(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 
@@ -844,51 +805,5 @@ func TestWorkerHelperProcess(t *testing.T) {
 		os.Exit(0)
 	default:
 		os.Exit(9)
-	}
-}
-
-func TestClientGetReviewDetailLargeAndOverflow(t *testing.T) {
-	t.Parallel()
-
-	chunk := strings.Repeat("a", 200<<10)
-	files := make([]store.ReviewFile, 24)
-	for i := range files {
-		files[i] = store.ReviewFile{
-			Path:          filepath.Join("pkg", string(rune('a'+i))+".go"),
-			ChangeType:    store.FileChangeModified,
-			BeforeContent: chunk,
-			AfterContent:  chunk,
-		}
-	}
-	payload, err := json.Marshal(server.ReviewDetailResponse{
-		URL:    "https://kb.example.com/reviews/rev_big",
-		Review: store.Review{ID: "rev_big", Project: "krakozhia", Status: store.ReviewStatusOpen, CurrentRevision: 1},
-		Files:  files,
-	})
-	if err != nil {
-		t.Fatalf("marshal large review: %v", err)
-	}
-	if len(payload) <= 8<<20 {
-		t.Fatalf("expected payload > 8 MiB, got %d bytes", len(payload))
-	}
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(payload)
-	}))
-	t.Cleanup(srv.Close)
-
-	client := NewClient(srv.URL, "tok")
-	detail, err := client.GetReviewDetail(t.Context(), "rev_big", 0)
-	if err != nil {
-		t.Fatalf("GetReviewDetail(>8 MiB): %v", err)
-	}
-	if len(detail.Files) != 24 {
-		t.Fatalf("len(detail.Files) = %d, want 24", len(detail.Files))
-	}
-
-	client.maxResponseBytes = 1024
-	if _, err := client.GetReviewDetail(t.Context(), "rev_big", 0); err == nil || !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("expected explicit overflow error, got %v", err)
 	}
 }

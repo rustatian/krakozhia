@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -72,7 +73,7 @@ Combine --project with --include-general and --languages with --include-agnostic
 			if err != nil {
 				return err
 			}
-			rows, err := client.ListLearnings(context.Background(), ListLearningsOptions{
+			rows, err := client.ListLearnings(context.Background(), apiclient.ListLearningsOptions{
 				Category:        category,
 				Status:          status,
 				Project:         project,

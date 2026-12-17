@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/rustatian/krakozhia/internal/apiclient"
 )
 
 const (
@@ -23,12 +25,12 @@ type cliEnv struct {
 	serveFn func() error
 }
 
-func (e *cliEnv) loadClient() (*Client, Config, error) {
+func (e *cliEnv) loadClient() (*apiclient.Client, Config, error) {
 	cfg, err := LoadConfig()
 	if err != nil {
 		return nil, Config{}, err
 	}
-	return NewClient(cfg.URL, cfg.Token), cfg, nil
+	return apiclient.New(cfg.URL, cfg.Token), cfg, nil
 }
 
 // Run dispatches a CLI command and returns errors to the caller so main exits with code 1, never 2.

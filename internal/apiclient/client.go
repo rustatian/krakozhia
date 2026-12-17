@@ -1,4 +1,5 @@
-package cli
+// Package apiclient provides an authenticated HTTP and SSE client for the krakozhia REST API.
+package apiclient
 
 import (
 	"bufio"
@@ -30,14 +31,24 @@ type Client struct {
 	maxResponseBytes int64
 }
 
-// NewClient constructs a REST API client for baseURL and bearer token.
-func NewClient(baseURL, token string) *Client {
+// New constructs a REST API client for baseURL and bearer token.
+func New(baseURL, token string) *Client {
 	return &Client{
 		baseURL:          strings.TrimRight(baseURL, "/"),
 		token:            token,
 		http:             &http.Client{Timeout: 120 * time.Second},
 		maxResponseBytes: maxCLIResponseBytes,
 	}
+}
+
+// BaseURL returns the normalized base URL configured for this client.
+func (c *Client) BaseURL() string {
+	return c.baseURL
+}
+
+// SetTimeout updates the HTTP request timeout used for non-streaming API calls.
+func (c *Client) SetTimeout(d time.Duration) {
+	c.http.Timeout = d
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody, dst any) error {
@@ -108,12 +119,13 @@ func (c *Client) doRequest(ctx context.Context, method, path string, reqBody any
 	return nil
 }
 
-type apiHTTPError struct {
+// HTTPError represents a non-2xx HTTP status returned by the krakozhia API.
+type HTTPError struct {
 	StatusCode int
 	Message    string
 }
 
-func (e *apiHTTPError) Error() string { return e.Message }
+func (e *HTTPError) Error() string { return e.Message }
 
 func formatAPIError(statusCode int, raw []byte) error {
 	var apiErr struct {
@@ -121,12 +133,12 @@ func formatAPIError(statusCode int, raw []byte) error {
 		Findings []any  `json:"findings"`
 	}
 	if json.Unmarshal(raw, &apiErr) != nil || apiErr.Error == "" {
-		return &apiHTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s", statusCode, strings.TrimSpace(string(raw)))}
+		return &HTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s", statusCode, strings.TrimSpace(string(raw)))}
 	}
 	if len(apiErr.Findings) > 0 {
-		return &apiHTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s (%v)", statusCode, apiErr.Error, apiErr.Findings)}
+		return &HTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s (%v)", statusCode, apiErr.Error, apiErr.Findings)}
 	}
-	return &apiHTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s", statusCode, apiErr.Error)}
+	return &HTTPError{StatusCode: statusCode, Message: fmt.Sprintf("http %d: %s", statusCode, apiErr.Error)}
 }
 
 // Search queries /api/v1/search.
@@ -241,6 +253,13 @@ func (c *Client) SyncGitHub(ctx context.Context) (githubsync.SyncSummary, error)
 	var out githubsync.SyncSummary
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/github/sync", nil, &out)
 	return out, err
+}
+
+// Reembed calls POST /api/v1/admin/reembed to backfill vector embeddings.
+func (c *Client) Reembed(ctx context.Context, req server.ReembedRequest) (server.ReembedResponse, error) {
+	var resp server.ReembedResponse
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/admin/reembed", req, &resp)
+	return resp, err
 }
 
 // RecordBenchmark calls POST /api/v1/benchmarks.
