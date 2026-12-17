@@ -138,7 +138,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, "krakozhia_records_total{kind=\"reviews\"} %d\n", stats.Reviews)
 	}
 
-	b.WriteString("# HELP krakozhia_enrichment_jobs Number of GPU enrichment jobs by status.\n")
+	b.WriteString("# HELP krakozhia_enrichment_jobs Number of background enrichment jobs by status.\n")
 	b.WriteString("# TYPE krakozhia_enrichment_jobs gauge\n")
 	if statsOK {
 		for _, k := range slices.Sorted(maps.Keys(stats.JobsByStatus)) {

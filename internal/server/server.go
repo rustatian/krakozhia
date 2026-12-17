@@ -209,6 +209,7 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "POST /api/v1/projects/aliases", s.handleSetProjectAlias)
 	s.handleAuthed(mux, "DELETE /api/v1/projects/aliases", s.handleDeleteProjectAlias)
 	s.handleAuthed(mux, "POST /api/v1/projects/merge", s.handleMergeProject)
+	s.handleAuthed(mux, "POST /api/v1/admin/reembed", s.handleAdminReembed)
 	s.handleAuthed(mux, "POST /api/v1/reviews", s.handleCreateReview)
 	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/revisions", s.handleAddReviewRevision)
 	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/sync", s.handleSyncReviewBranch)

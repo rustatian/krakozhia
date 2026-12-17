@@ -359,13 +359,22 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "admin_reembed_help",
+			args: []string{"admin", "reembed", "--help"},
+			wantContains: []string{
+				"--target",
+				"--after",
+				"--batch-size",
+			},
+		},
+		{
 			name: "serve_help",
 			args: []string{"serve", "--help"},
 			wantContains: []string{
 				"KRAKOZHIA_DB_DSN",
 				"KRAKOZHIA_API_TOKEN",
 				"KRAKOZHIA_LISTEN",
-				"KRAKOZHIA_INFERENCE_URL",
+				"KRAKOZHIA_VERTEX_PROJECT",
 			},
 		},
 		{

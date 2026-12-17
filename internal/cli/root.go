@@ -126,6 +126,7 @@ Client Configuration:
 		newProjectCmd(env),
 		newRecallCmd(env),
 		newEvalCmd(env),
+		newAdminCmd(env),
 		newServeCmd(env),
 	)
 
@@ -220,22 +221,24 @@ func newServeCmd(env *cliEnv) *cobra.Command {
 		Use:     "serve",
 		GroupID: groupOps,
 		Short:   "Start the krakozhia HTTP API, web UI, and MCP server",
-		Long: `Start the krakozhia HTTP API, web UI, MCP server (/mcp), background GPU enrichment workers, and optional GitHub syncer.
+		Long: `Start the krakozhia HTTP API, web UI, MCP server (/mcp), background enrichment workers, and optional GitHub syncer.
 Configure the server with environment variables:
 
 Required environment variables:
   KRAKOZHIA_DB_DSN                      PostgreSQL connection string
   KRAKOZHIA_API_TOKEN                   Bearer token for /mcp and /api/v1/* endpoints
 
-Optional server and inference environment variables:
+Optional server and Vertex AI inference environment variables:
   KRAKOZHIA_LISTEN                      HTTP listen address (default ":8080")
   KRAKOZHIA_PUBLIC_URL                  Canonical external http or https base URL for review and tutorial links
-  KRAKOZHIA_INFERENCE_URL               llama-server base URL (default "http://llama-server.inference.svc.cluster.local:8080")
-  KRAKOZHIA_INFERENCE_TIMEOUT           Inference HTTP request timeout (default "180s")
-  KRAKOZHIA_EMBED_MODEL                 Embedding model name (default "qwen3-embedding-0.6b")
-  KRAKOZHIA_CHAT_MODEL                  Chat model name (default "gemma-4-12b-it")
-  KRAKOZHIA_RERANK_MODEL                Cross-encoder rerank model name (default "bge-reranker-v2-m3")
-  KRAKOZHIA_ENRICH_WORKERS              Background GPU enrichment worker count (default "1", 0 disables workers)
+  KRAKOZHIA_VERTEX_PROJECT              GCP project ID for Vertex AI inference and Discovery Engine reranking (omit to run without inference)
+  KRAKOZHIA_VERTEX_LOCATION             Vertex AI location (default "global")
+  KRAKOZHIA_INFERENCE_TIMEOUT           Inference request timeout (default "60s")
+  KRAKOZHIA_EMBED_MODEL                 Vertex AI embedding model name (default "gemini-embedding-2")
+  KRAKOZHIA_CHAT_MODEL                  Vertex AI Gemini model name (default "gemini-4-hydrogen")
+  KRAKOZHIA_RERANK_MODEL                Discovery Engine ranking model name (default "semantic-ranker-default-004")
+  GOOGLE_APPLICATION_CREDENTIALS        Path to GCP service account key JSON (or use standard ADC)
+  KRAKOZHIA_ENRICH_WORKERS              Background enrichment worker count (default "1", 0 disables workers)
 
 Optional GitHub sync environment variables:
   KRAKOZHIA_GITHUB_OWNERS               Comma-separated GitHub orgs or users to sync
