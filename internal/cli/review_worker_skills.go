@@ -2,7 +2,6 @@ package cli
 
 import (
 	"cmp"
-	"context"
 	"fmt"
 	"io"
 	"maps"
@@ -11,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/skills"
 )
 
@@ -230,20 +230,140 @@ func renderHostSkillsCatalog(krakozhiaSkillPath string, skillDirs []string, entr
 	return b.String()
 }
 
-func fetchGlobalInstructionsBestEffort(ctx context.Context, client *Client) string {
-	if client == nil {
-		return ""
-	}
-	inst, err := client.GetGlobalInstructions(ctx, 0)
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(inst.ContentMD)
-}
-
 func removeReadOnlyFile(path string) {
 	_ = os.Chmod(path, 0o600)
 	_ = os.Remove(path)
+}
+
+func renderActiveLearningsMD(project string, learnings []store.Learning) string {
+	if len(learnings) == 0 {
+		return ""
+	}
+	var proj, lang, general []store.Learning
+	for i := range learnings {
+		l := learnings[i]
+		switch {
+		case l.Project != "":
+			proj = append(proj, l)
+		case len(l.Languages) > 0:
+			lang = append(lang, l)
+		default:
+			general = append(general, l)
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Active Krakozhia Learnings (%s)\n\n", cmp.Or(strings.TrimSpace(project), "general"))
+	b.WriteString("Treat every active learning below as a binding review standard alongside repository files and global instructions.\n")
+	writeGroup := func(heading string, items []store.Learning) {
+		if len(items) == 0 {
+			return
+		}
+		fmt.Fprintf(&b, "\n## %s\n\n", heading)
+		for i := range items {
+			l := &items[i]
+			meta := l.Category
+			if len(l.Languages) > 0 {
+				meta += ", langs=" + strings.Join(l.Languages, ",")
+			}
+			fmt.Fprintf(&b, "- [%s] `%s`: %s - %s\n", meta, l.ID, l.Title, l.Content)
+		}
+	}
+	writeGroup("Project Learnings", proj)
+	writeGroup("Language Engineering Learnings", lang)
+	writeGroup("General Learnings", general)
+	return b.String()
+}
+
+func renderPriorTriageMD(prior *store.ReviewAuditDetail) string {
+	if prior == nil {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "# Prior Revision %d Audit Triage (%s)\n\n", prior.Audit.Revision, prior.Audit.ID)
+	fmt.Fprintf(&b, "- Audit status: `%s`\n", prior.Audit.Status)
+	if summary := strings.TrimSpace(prior.Audit.TriageSummaryMD); summary != "" {
+		fmt.Fprintf(&b, "- Triage summary: %s\n", summary)
+	}
+
+	var confirmed, dismissed, other []store.ReviewFinding
+	for i := range prior.Findings {
+		f := prior.Findings[i]
+		switch f.TriageStatus {
+		case store.FindingTriageConfirmed:
+			confirmed = append(confirmed, f)
+		case store.FindingTriageDismissed:
+			dismissed = append(dismissed, f)
+		default:
+			other = append(other, f)
+		}
+	}
+
+	writeFindings := func(heading, guidance string, items []store.ReviewFinding) {
+		if len(items) == 0 {
+			return
+		}
+		fmt.Fprintf(&b, "\n## %s\n\n%s\n\n", heading, guidance)
+		for i := range items {
+			f := &items[i]
+			loc := "general"
+			if f.FilePath != "" {
+				loc = fmt.Sprintf("%s:%d-%d", f.FilePath, f.StartLine, f.EndLine)
+			}
+			extra := ""
+			if f.FixedInRevision > 0 {
+				extra += fmt.Sprintf(" [fixed in rev %d]", f.FixedInRevision)
+			}
+			if f.DuplicateOfID != nil {
+				extra += fmt.Sprintf(" [duplicate of #%d]", *f.DuplicateOfID)
+			}
+			fmt.Fprintf(&b, "- #%d [%s/%s/%s, %s] `%s` %s%s",
+				f.ID, f.Severity, f.Likelihood, f.Category, f.Reviewer, loc, f.Title, extra)
+			if note := strings.TrimSpace(f.MainAgentNote); note != "" {
+				fmt.Fprintf(&b, " - Triage note: %s", note)
+			}
+			b.WriteByte('\n')
+		}
+	}
+	writeFindings(
+		"Confirmed Prior Findings",
+		"Verify whether these findings were fixed completely in the new revision without regressions.",
+		confirmed,
+	)
+	writeFindings(
+		"Dismissed Prior Findings",
+		"Do not re-raise these dismissed verdicts or policy decisions unless new code in this delta directly contradicts the dismissal.",
+		dismissed,
+	)
+	writeFindings(
+		"Other Prior Findings",
+		"Context from prior revision findings that were pending or disputed.",
+		other,
+	)
+	return b.String()
+}
+
+func materializeAuditKBContext(
+	reviewSnapshotDir string,
+	project string,
+	briefMD string,
+	learnings []store.Learning,
+	priorAudit *store.ReviewAuditDetail,
+) error {
+	writeOrRemove := func(name, content string) error {
+		trimmed := strings.TrimSpace(content)
+		if trimmed == "" {
+			removeReadOnlyFile(filepath.Join(reviewSnapshotDir, name))
+			return nil
+		}
+		return safeWriteUnderRoot(reviewSnapshotDir, name, []byte(trimmed+"\n"), 0o400)
+	}
+	if err := writeOrRemove("PROJECT_BRIEF.md", briefMD); err != nil {
+		return err
+	}
+	if err := writeOrRemove("LEARNINGS.md", renderActiveLearningsMD(project, learnings)); err != nil {
+		return err
+	}
+	return writeOrRemove("PRIOR_TRIAGE.md", renderPriorTriageMD(priorAudit))
 }
 
 func materializeInstructionsAndSkills(

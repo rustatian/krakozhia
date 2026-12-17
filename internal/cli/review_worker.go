@@ -515,7 +515,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		)
 	}
 
-	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, in.ReviewID, in.Revision, store.AuditModeFull, 0)
+	ws, detail, err := materializeReviewAuditWorkspace(ctx, a.client, a.cfg.WorkRoot, a.cfg.RepoMap, a.cfg.SkillsDirs, in.ReviewID, in.Revision, auditDetail.Audit.Mode, auditDetail.Audit.BaseRevision)
 	if err != nil {
 		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, err)
 	}
@@ -957,6 +957,9 @@ type auditWorkspace struct {
 	skillDirs          []string
 	hostSkillCount     int
 	globalInstructions string
+	hasProjectBrief    bool
+	learningCount      int
+	hasPriorTriage     bool
 }
 
 func (ws *auditWorkspace) Close() error {
@@ -981,10 +984,15 @@ func materializeReviewAuditWorkspace(
 	mode string,
 	baseRevision int,
 ) (*auditWorkspace, server.ReviewDetailResponse, error) {
-	detail, err := client.GetReviewDetail(ctx, reviewID, revision)
+	reqBaseRev := 0
+	if mode == store.AuditModeDelta && baseRevision > 0 {
+		reqBaseRev = baseRevision
+	}
+	bundle, err := client.GetReviewAuditContext(ctx, reviewID, revision, reqBaseRev)
 	if err != nil {
 		return nil, server.ReviewDetailResponse{}, err
 	}
+	detail := bundle.ReviewDetail
 
 	// Keep a stable per-review root so resumed Codex threads keep a valid working directory across turns.
 	baseRoot := cmp.Or(strings.TrimSpace(workRoot), filepath.Join(os.TempDir(), "krakozhia-review-work"))
@@ -1007,7 +1015,14 @@ func materializeReviewAuditWorkspace(
 
 	refDir := filepath.Join(stableReviewDir, fmt.Sprintf("rev-%d", detail.Revision.Revision))
 	reviewSnapshotDir := filepath.Join(refDir, "review")
-	globalInstructions := fetchGlobalInstructionsBestEffort(ctx, client)
+	globalInstructions := ""
+	if bundle.GlobalInstructions != nil {
+		globalInstructions = strings.TrimSpace(bundle.GlobalInstructions.ContentMD)
+	}
+	briefMD := ""
+	if bundle.ProjectBrief != nil {
+		briefMD = strings.TrimSpace(bundle.ProjectBrief.BriefMD)
+	}
 	skillDirs, hostSkills := discoverHostSkills(defaultHostSkillRoots(extraSkillDirs))
 
 	ws := &auditWorkspace{
@@ -1018,13 +1033,9 @@ func materializeReviewAuditWorkspace(
 		skillDirs:          skillDirs,
 		hostSkillCount:     len(hostSkills) + 1,
 		globalInstructions: globalInstructions,
-	}
-
-	var baseDetail *server.ReviewDetailResponse
-	if mode == store.AuditModeDelta && baseRevision > 0 && baseRevision != detail.Revision.Revision {
-		if fetched, baseErr := client.GetReviewDetail(ctx, reviewID, baseRevision); baseErr == nil {
-			baseDetail = &fetched
-		}
+		hasProjectBrief:    briefMD != "",
+		learningCount:      len(bundle.Learnings),
+		hasPriorTriage:     bundle.PriorAudit != nil,
 	}
 
 	reviewWorkspaceMu.Lock()
@@ -1032,8 +1043,11 @@ func materializeReviewAuditWorkspace(
 	if writeErr == nil {
 		writeErr = materializeInstructionsAndSkills(stableReviewDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
 	}
-	if writeErr == nil && baseDetail != nil {
-		_ = writeReviewSnapshotDir(filepath.Join(refDir, "base_revision"), baseDetail, 0o400, false)
+	if writeErr == nil {
+		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, briefMD, bundle.Learnings, bundle.PriorAudit)
+	}
+	if writeErr == nil && bundle.BaseDetail != nil {
+		_ = writeReviewSnapshotDir(filepath.Join(refDir, "base_revision"), bundle.BaseDetail, 0o400, false)
 	}
 	reviewWorkspaceMu.Unlock()
 	if writeErr != nil {
