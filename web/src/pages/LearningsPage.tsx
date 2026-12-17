@@ -1,9 +1,24 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { Archive, Check, Sparkles, X } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Archive, Check, Plus, Sparkles, Trash2, X } from "lucide-react";
 import { AppShell } from "../components/AppShell";
 import { MergeLearningsModal } from "../components/MergeLearningsModal";
+import {
+  btnDangerSm,
+  btnEmeraldSm,
+  btnGhostSm,
+  btnPrimarySm,
+  btnSecondarySm,
+  inputCls,
+  segmentedItem,
+  segmentedWrap,
+  selectCls,
+  textareaCls,
+  tonePill,
+  type SemanticTone,
+} from "../components/ui";
 import type { UITheme } from "../lib/highlight";
 import {
+  LEARNING_CATEGORIES,
   MAX_MERGE_LEARNINGS,
   isMergeableLearningStatus,
   parseLanguageInput,
@@ -13,7 +28,9 @@ import {
 } from "../lib/learningMergeUtils";
 import { createLatestRequestGuard, type LatestRequestGuard } from "../lib/reviewUtils";
 import {
+  deleteUILearning,
   fetchLearnings,
+  saveUILearning,
   updateUILearningLanguages,
   updateUILearningProject,
   updateUILearningStatus,
@@ -35,14 +52,60 @@ const STATUS_TABS = [
   { value: "all", label: "All" },
 ];
 
+interface NewLearningFormState {
+  id: string;
+  project: string;
+  languages: string;
+  category: string;
+  title: string;
+  content: string;
+  evidence: string;
+  status: "active" | "candidate";
+}
+
+const EMPTY_NEW_FORM: NewLearningFormState = {
+  id: "",
+  project: "",
+  languages: "",
+  category: "engineering",
+  title: "",
+  content: "",
+  evidence: "",
+  status: "active",
+};
+
 function fmtDate(raw: string): string {
   const d = new Date(raw);
   return Number.isNaN(d.getTime()) ? "-" : d.toISOString().slice(0, 10);
 }
 
+function slugifyLearningID(title: string): string {
+  const slug = title
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64)
+    .replace(/-+$/g, "");
+  return slug || "learning";
+}
+
 function fmtSimPct(dist: number): string {
   const pct = Math.max(0, Math.min(100, Math.round((1 - dist) * 100)));
   return `${pct}% similar`;
+}
+
+function learningStatusTone(status: string): SemanticTone {
+  switch (status) {
+    case "active":
+    case "promoted":
+      return "emerald";
+    case "candidate":
+      return "amber";
+    case "rejected":
+      return "rose";
+    default:
+      return "neutral";
+  }
 }
 
 export function LearningsPage({
@@ -59,9 +122,14 @@ export function LearningsPage({
   const [data, setData] = useState<UILearningsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDeleteID, setConfirmDeleteID] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [mergeModalIds, setMergeModalIds] = useState<string[] | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createForm, setCreateForm] = useState<NewLearningFormState>(EMPTY_NEW_FORM);
+  const [creating, setCreating] = useState(false);
+
   const reqGuardRef = useRef<LatestRequestGuard | null>(null);
   reqGuardRef.current ??= createLatestRequestGuard();
   const selectedSet = new Set(selectedIds);
@@ -114,11 +182,40 @@ export function LearningsPage({
       if (dropSelection) {
         setSelectedIds((prev) => prev.filter((item) => item !== id));
       }
+      setConfirmDeleteID(null);
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Action failed");
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function handleCreateSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (!createForm.title.trim() || !createForm.content.trim() || creating) {
+      return;
+    }
+    setCreating(true);
+    setError(null);
+    try {
+      await saveUILearning({
+        id: createForm.id.trim() || slugifyLearningID(createForm.title),
+        project: createForm.project,
+        languages: parseLanguageInput(createForm.languages),
+        category: createForm.category,
+        title: createForm.title.trim(),
+        content: createForm.content.trim(),
+        evidence: createForm.evidence.trim() || undefined,
+        status: createForm.status,
+      });
+      setCreateForm(EMPTY_NEW_FORM);
+      setCreateOpen(false);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save learning");
+    } finally {
+      setCreating(false);
     }
   }
 
@@ -128,30 +225,178 @@ export function LearningsPage({
       theme={theme}
       onToggleTheme={onToggleTheme}
       onNavigate={onNavigate}
-      topbarLeft={
-        <>
-          <span className="crumb-sep">/</span>
-          <span className="topbar-title">Learnings</span>
-        </>
+      topbarRight={
+        <button
+          type="button"
+          className={btnPrimarySm}
+          onClick={() => setCreateOpen((v) => !v)}
+        >
+          <Plus size={13} />
+          <span>New learning</span>
+        </button>
       }
     >
-      <div className="page-container">
-        <div className="list-header-row">
-          <div>
-            <h1 className="list-h1">Learnings</h1>
-            <p className="list-subtitle">
-              Approve, scope, merge, or archive engineering rules injected into agent sessions.
-            </p>
-          </div>
+      <div className="mx-auto max-w-6xl px-4 sm:px-6 py-8 space-y-6">
+        <div className="space-y-1">
+          <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+            Learnings
+          </h1>
+          <p className="text-[13px] text-[var(--text-secondary)]">
+            Create, approve, scope, merge, archive, or delete engineering rules injected into coding agents and review audits.
+          </p>
         </div>
 
-        <div className="kb-toolbar">
-          <div className="segmented" role="tablist" aria-label="Filter learnings by status">
+        {createOpen ? (
+          <form
+            onSubmit={(e) => void handleCreateSubmit(e)}
+            className="rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-4 space-y-3"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                Create learning
+              </h2>
+              <button
+                type="button"
+                className={btnGhostSm}
+                onClick={() => setCreateOpen(false)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+              <label className="space-y-1">
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                  ID slug (optional)
+                </span>
+                <input
+                  type="text"
+                  className={`${inputCls} w-full font-mono`}
+                  placeholder="auto-generated-from-title"
+                  value={createForm.id}
+                  onChange={(e) => setCreateForm((f) => ({ ...f, id: e.target.value }))}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Category
+                </span>
+                <select
+                  className={`${selectCls} w-full`}
+                  value={createForm.category}
+                  onChange={(e) => setCreateForm((f) => ({ ...f, category: e.target.value }))}
+                >
+                  {LEARNING_CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Project
+                </span>
+                <select
+                  className={`${selectCls} w-full`}
+                  value={createForm.project}
+                  onChange={(e) => setCreateForm((f) => ({ ...f, project: e.target.value }))}
+                >
+                  <option value="">general</option>
+                  {(data?.projects ?? []).map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Status
+                </span>
+                <select
+                  className={`${selectCls} w-full`}
+                  value={createForm.status}
+                  onChange={(e) =>
+                    setCreateForm((f) => ({
+                      ...f,
+                      status: e.target.value === "candidate" ? "candidate" : "active",
+                    }))
+                  }
+                >
+                  <option value="active">active</option>
+                  <option value="candidate">candidate</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <label className="space-y-1">
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Title
+                </span>
+                <input
+                  type="text"
+                  required
+                  className={`${inputCls} w-full`}
+                  placeholder="Short imperative rule title"
+                  value={createForm.title}
+                  onChange={(e) => setCreateForm((f) => ({ ...f, title: e.target.value }))}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Languages (comma-separated, empty = all)
+                </span>
+                <input
+                  type="text"
+                  className={`${inputCls} w-full font-mono`}
+                  placeholder="go, rust, typescript"
+                  value={createForm.languages}
+                  onChange={(e) => setCreateForm((f) => ({ ...f, languages: e.target.value }))}
+                />
+              </label>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                Rule content
+              </span>
+              <textarea
+                rows={3}
+                required
+                className={textareaCls}
+                placeholder="Write a concise, enforceable engineering rule..."
+                value={createForm.content}
+                onChange={(e) => setCreateForm((f) => ({ ...f, content: e.target.value }))}
+              />
+            </label>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                className={btnGhostSm}
+                disabled={creating}
+                onClick={() => setCreateOpen(false)}
+              >
+                Cancel
+              </button>
+              <button type="submit" className={btnPrimarySm} disabled={creating}>
+                {creating ? "Saving..." : "Save learning"}
+              </button>
+            </div>
+          </form>
+        ) : null}
+
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className={segmentedWrap} role="tablist" aria-label="Filter learnings by status">
             {STATUS_TABS.map((t) => (
               <button
                 key={t.value}
                 type="button"
-                className={status === t.value ? "segmented-item active" : "segmented-item"}
+                role="tab"
+                aria-selected={status === t.value}
+                className={segmentedItem(status === t.value)}
                 onClick={() => setStatus(t.value)}
               >
                 {t.label}
@@ -159,9 +404,9 @@ export function LearningsPage({
             ))}
           </div>
 
-          <div className="list-filters">
+          <div className="flex flex-wrap items-center gap-2">
             <select
-              className="control-select"
+              className={selectCls}
               aria-label="Filter by project"
               value={project}
               onChange={(e) => setProject(e.target.value)}
@@ -176,7 +421,7 @@ export function LearningsPage({
             </select>
 
             <select
-              className="control-select"
+              className={selectCls}
               aria-label="Filter by language"
               value={language}
               onChange={(e) => setLanguage(e.target.value)}
@@ -192,7 +437,7 @@ export function LearningsPage({
 
             <input
               type="search"
-              className="control-input"
+              className={`${inputCls} w-52`}
               placeholder="Search learnings..."
               aria-label="Search learnings"
               value={query}
@@ -202,9 +447,13 @@ export function LearningsPage({
         </div>
 
         {selectedIds.length > 0 ? (
-          <div className="kb-selection-bar" role="region" aria-label="Selected learnings for AI merge">
-            <div className="kb-selection-chips">
-              <span className="kb-selection-count">
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--accent-emerald-border)] bg-[var(--accent-emerald-bg)] px-3.5 py-2.5"
+            role="region"
+            aria-label="Selected learnings for AI merge"
+          >
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="text-xs font-medium text-[var(--accent-emerald-text)]">
                 {selectedIds.length} selected
                 {selectedIds.length >= MAX_MERGE_LEARNINGS ? ` (max ${MAX_MERGE_LEARNINGS})` : ""}
               </span>
@@ -212,44 +461,47 @@ export function LearningsPage({
                 <button
                   key={id}
                   type="button"
-                  className="kb-selection-chip mono"
-                  title={`Remove ${id} from selection`}
+                  className="inline-flex items-center gap-1 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-primary)]"
                   onClick={() => setSelectedIds((prev) => prev.filter((item) => item !== id))}
                 >
                   <span>{id}</span>
-                  <X size={11} />
+                  <X size={10} />
                 </button>
               ))}
             </div>
-            <div className="action-group">
-              <button
-                type="button"
-                className="btn-ghost btn-sm"
-                onClick={() => setSelectedIds([])}
-              >
+            <div className="flex items-center gap-2">
+              <button type="button" className={btnGhostSm} onClick={() => setSelectedIds([])}>
                 Clear
               </button>
               <button
                 type="button"
-                className="btn-primary btn-sm"
+                className={btnPrimarySm}
                 disabled={selectedIds.length < 2 || busyId !== null}
                 onClick={() => setMergeModalIds(selectedIds)}
               >
-                <Sparkles size={13} />
+                <Sparkles size={12} />
                 <span>Merge {selectedIds.length} with AI</span>
               </button>
             </div>
           </div>
         ) : null}
 
-        {error ? <div className="banner-error">{error}</div> : null}
+        {error ? (
+          <div className="rounded-lg border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3.5 py-2.5 text-[13px] text-[var(--accent-rose-text)]">
+            {error}
+          </div>
+        ) : null}
 
         {loading && !data ? (
-          <div className="empty-state">Loading learnings...</div>
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
+            Loading learnings...
+          </div>
         ) : !data || data.learnings.length === 0 ? (
-          <div className="empty-state">No matching learnings.</div>
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
+            No matching learnings.
+          </div>
         ) : (
-          <div className="kb-card-list">
+          <div className="space-y-3">
             {data.learnings.map((l) => {
               const editable = isMergeableLearningStatus(l.status);
               const overlaps = data.overlaps[l.id] ?? [];
@@ -258,56 +510,81 @@ export function LearningsPage({
                 .map((ov) => ov.id);
               const selectedOverlapIds = mergeableOverlapIds.filter((id) => selectedSet.has(id));
               const groupAllSelected =
-                mergeableOverlapIds.length > 0 &&
+                editable &&
                 selectedSet.has(l.id) &&
+                mergeableOverlapIds.length > 0 &&
                 selectedOverlapIds.length === mergeableOverlapIds.length;
-              const isSelected = selectedSet.has(l.id);
               const isBusy = busyId === l.id;
+
               return (
                 <article
                   key={l.id}
-                  className={
-                    isSelected
-                      ? "kb-card kb-learning-card kb-learning-card--selected"
-                      : "kb-card kb-learning-card"
-                  }
+                  className={[
+                    "rounded-xl border bg-[var(--bg-surface)] p-4 space-y-3 transition-colors duration-150",
+                    selectedSet.has(l.id)
+                      ? "border-[var(--accent-emerald-border)]"
+                      : "border-[var(--border-subtle)]",
+                  ].join(" ")}
                 >
-                  {editable ? (
-                    <div className="kb-learning-actions">
-                      <label className="kb-check-wrap" title="Select for AI merge">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="flex items-start gap-2.5 min-w-0">
+                      {editable ? (
                         <input
                           type="checkbox"
-                          className="kb-check"
-                          aria-label={`Select ${l.id} for merge`}
-                          checked={isSelected}
+                          className="mt-1 h-4 w-4 accent-emerald-500"
+                          aria-label={`Select ${l.id} for AI merge`}
+                          checked={selectedSet.has(l.id)}
                           disabled={
-                            isBusy || (!isSelected && selectedIds.length >= MAX_MERGE_LEARNINGS)
+                            !selectedSet.has(l.id) && selectedIds.length >= MAX_MERGE_LEARNINGS
                           }
                           onChange={() =>
                             setSelectedIds((prev) => toggleMergeSelection(prev, l.id))
                           }
                         />
-                      </label>
-                      {l.status === "candidate" ? (
+                      ) : null}
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className={tonePill(learningStatusTone(l.status))}>
+                            {l.status}
+                          </span>
+                          <span className={tonePill("neutral")}>{l.category}</span>
+                          <span className={tonePill("sky")}>{l.project || "general"}</span>
+                          {(l.languages ?? []).map((lang) => (
+                            <span key={lang} className={tonePill("neutral")}>
+                              {lang}
+                            </span>
+                          ))}
+                          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                            {l.id}
+                          </span>
+                          <span className="text-[11px] text-[var(--text-muted)]">
+                            {fmtDate(l.updated_at)}
+                          </span>
+                        </div>
+                        <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                          {l.title}
+                        </h2>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {l.status === "candidate" || l.status === "archived" ? (
                         <button
                           type="button"
-                          className="icon-btn kb-btn-ok"
-                          title="Approve learning"
-                          aria-label={`Approve ${l.id}`}
+                          className={btnEmeraldSm}
                           disabled={isBusy}
                           onClick={() =>
                             void runAction(l.id, () => updateUILearningStatus(l.id, "active"))
                           }
                         >
-                          <Check size={14} />
+                          <Check size={12} />
+                          <span>Approve</span>
                         </button>
                       ) : null}
                       {l.status === "active" ? (
                         <button
                           type="button"
-                          className="icon-btn"
-                          title="Archive learning"
-                          aria-label={`Archive ${l.id}`}
+                          className={btnSecondarySm}
                           disabled={isBusy}
                           onClick={() =>
                             void runAction(
@@ -317,184 +594,172 @@ export function LearningsPage({
                             )
                           }
                         >
-                          <Archive size={14} />
+                          <Archive size={12} />
+                          <span>Archive</span>
                         </button>
                       ) : null}
-                      <button
-                        type="button"
-                        className="icon-btn kb-btn-err"
-                        title="Reject learning"
-                        aria-label={`Reject ${l.id}`}
-                        disabled={isBusy}
-                        onClick={() =>
-                          void runAction(
-                            l.id,
-                            () => updateUILearningStatus(l.id, "rejected"),
-                            true,
-                          )
-                        }
-                      >
-                        <X size={14} />
-                      </button>
+                      {l.status === "candidate" ? (
+                        <button
+                          type="button"
+                          className={btnDangerSm}
+                          disabled={isBusy}
+                          onClick={() =>
+                            void runAction(
+                              l.id,
+                              () => updateUILearningStatus(l.id, "rejected"),
+                              true,
+                            )
+                          }
+                        >
+                          <X size={12} />
+                          <span>Reject</span>
+                        </button>
+                      ) : null}
+                      {confirmDeleteID === l.id ? (
+                        <button
+                          type="button"
+                          className={btnDangerSm}
+                          disabled={isBusy}
+                          onClick={() =>
+                            void runAction(l.id, () => deleteUILearning(l.id), true)
+                          }
+                        >
+                          Confirm delete
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className={btnGhostSm}
+                          disabled={isBusy}
+                          aria-label={`Delete learning ${l.id}`}
+                          title="Delete learning"
+                          onClick={() => setConfirmDeleteID(l.id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <p className="text-[13px] leading-relaxed text-[var(--text-secondary)]">
+                    {l.content}
+                  </p>
+
+                  {l.evidence ? (
+                    <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 px-3 py-2 text-xs text-[var(--text-muted)]">
+                      <span className="font-medium text-[var(--text-secondary)]">Evidence: </span>
+                      {l.evidence}
                     </div>
                   ) : null}
 
-                  <div className="kb-learning-body">
-                    <div className="kb-pill-row">
-                      <span className={`status-pill status-pill--learn-${l.status}`}>
-                        {l.status}
-                      </span>
-                      <span className="meta-chip">{l.category}</span>
-
-                      {editable ? (
-                        <>
-                          <select
-                            className="control-select control-select--xs"
-                            aria-label={`Project for ${l.id}`}
-                            value={l.project}
-                            disabled={isBusy}
-                            onChange={(e) =>
-                              void runAction(l.id, () =>
-                                updateUILearningProject(l.id, e.target.value),
+                  {overlaps.length > 0 ? (
+                    <div className="rounded-lg border border-[var(--accent-amber-border)] bg-[var(--accent-amber-bg)]/50 p-3 space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="font-medium text-[var(--accent-amber-text)]">
+                          Similar existing learnings ({overlaps.length})
+                        </span>
+                        {editable && mergeableOverlapIds.length > 0 ? (
+                          <button
+                            type="button"
+                            className={btnSecondarySm}
+                            onClick={() =>
+                              setSelectedIds((prev) =>
+                                toggleCardOverlapGroup(prev, l.id, mergeableOverlapIds),
                               )
                             }
                           >
-                            <option value="">general</option>
-                            {data.projects.map((p) => (
-                              <option key={p} value={p}>
-                                {p}
-                              </option>
-                            ))}
-                          </select>
-                          <input
-                            type="text"
-                            className="control-input control-input--xs mono"
-                            aria-label={`Languages for ${l.id}`}
-                            placeholder="langs (go,rust)"
-                            value={langDrafts[l.id] ?? ""}
-                            disabled={isBusy}
-                            onChange={(e) =>
-                              setLangDrafts((prev) => ({ ...prev, [l.id]: e.target.value }))
-                            }
-                            onBlur={() => {
-                              const nextLangs = parseLanguageInput(langDrafts[l.id] ?? "");
-                              const cur = (l.languages ?? []).join(",");
-                              if (nextLangs.join(",") !== cur) {
-                                void runAction(l.id, () =>
-                                  updateUILearningLanguages(l.id, nextLangs),
-                                );
-                              }
-                            }}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") {
-                                (e.target as HTMLInputElement).blur();
-                              }
-                            }}
-                          />
-                        </>
-                      ) : (
-                        <>
-                          <span className="status-pill status-pill--open">
-                            {l.project || "general"}
-                          </span>
-                          {(l.languages ?? []).map((lang) => (
-                            <span key={lang} className="meta-chip">
-                              {lang}
-                            </span>
-                          ))}
-                        </>
-                      )}
-
-                      <span className="mono-cell">{l.id}</span>
-                      <span className="muted-cell">{fmtDate(l.updated_at)}</span>
-                    </div>
-
-                    <div className="kb-item-title">{l.title}</div>
-                    <div className="kb-item-content">{l.content}</div>
-
-                    {l.evidence ? (
-                      <div className="kb-subbox">
-                        <div className="kb-subbox-label">Evidence</div>
-                        <div className="kb-subbox-body">{l.evidence}</div>
+                            {groupAllSelected ? "Deselect overlap group" : "Select group to merge"}
+                          </button>
+                        ) : null}
                       </div>
-                    ) : null}
-
-                    {overlaps.length > 0 ? (
-                      <div className="kb-subbox kb-subbox--warn">
-                        <div className="kb-overlap-head">
-                          <div className="kb-subbox-label">Similar learnings</div>
-                          {editable && mergeableOverlapIds.length > 0 ? (
-                            <div className="action-group">
-                              <button
-                                type="button"
-                                className="btn-ghost btn-sm"
-                                disabled={
-                                  isBusy ||
-                                  (!groupAllSelected && selectedIds.length >= MAX_MERGE_LEARNINGS)
-                                }
-                                onClick={() =>
-                                  setSelectedIds((prev) =>
-                                    toggleCardOverlapGroup(prev, l.id, mergeableOverlapIds),
-                                  )
-                                }
-                              >
-                                {groupAllSelected
-                                  ? "Deselect group"
-                                  : `Select all (${mergeableOverlapIds.length + 1})`}
-                              </button>
-                              {isSelected && selectedOverlapIds.length > 0 ? (
-                                <button
-                                  type="button"
-                                  className="btn-primary btn-sm"
-                                  disabled={isBusy}
-                                  onClick={() => setMergeModalIds([l.id, ...selectedOverlapIds])}
-                                >
-                                  <Sparkles size={12} />
-                                  <span>Merge {selectedOverlapIds.length + 1} with AI</span>
-                                </button>
-                              ) : null}
-                            </div>
-                          ) : null}
-                        </div>
+                      <div className="space-y-1">
                         {overlaps.map((ov) => {
-                          const canSelectOverlap = editable && isMergeableLearningStatus(ov.status);
-                          const ovChecked = selectedSet.has(ov.id);
-                          const neededSlots = (isSelected ? 0 : 1) + (ovChecked ? 0 : 1);
-                          const ovDisabled =
-                            isBusy ||
-                            (!ovChecked && selectedIds.length + neededSlots > MAX_MERGE_LEARNINGS);
-                          return canSelectOverlap ? (
-                            <label key={ov.id} className="kb-overlap-row kb-overlap-row--selectable">
-                              <input
-                                type="checkbox"
-                                className="kb-check"
-                                aria-label={`Select ${ov.id} to merge with ${l.id}`}
-                                checked={ovChecked}
-                                disabled={ovDisabled}
-                                onChange={() =>
-                                  setSelectedIds((prev) => toggleOverlapSelection(prev, l.id, ov.id))
-                                }
-                              />
-                              <span className={`status-pill status-pill--learn-${ov.status}`}>
-                                {ov.status}
+                          const canSelectOv = isMergeableLearningStatus(ov.status);
+                          return (
+                            <div
+                              key={ov.id}
+                              className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                {editable && canSelectOv ? (
+                                  <input
+                                    type="checkbox"
+                                    className="h-3.5 w-3.5 accent-emerald-500"
+                                    checked={selectedSet.has(ov.id)}
+                                    onChange={() =>
+                                      setSelectedIds((prev) =>
+                                        toggleOverlapSelection(prev, l.id, ov.id),
+                                      )
+                                    }
+                                  />
+                                ) : null}
+                                <span className="font-mono text-[var(--text-primary)]">
+                                  {ov.id}
+                                </span>
+                                <span className="truncate text-[var(--text-secondary)]">
+                                  {ov.title}
+                                </span>
+                              </div>
+                              <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                                {ov.status} · {fmtSimPct(ov.distance)}
                               </span>
-                              <span className="muted-cell mono">{fmtSimPct(ov.distance)}</span>
-                              <span className="mono-cell">{ov.id}</span>
-                              <span className="kb-overlap-title">{ov.title}</span>
-                            </label>
-                          ) : (
-                            <div key={ov.id} className="kb-overlap-row">
-                              <span className={`status-pill status-pill--learn-${ov.status}`}>
-                                {ov.status}
-                              </span>
-                              <span className="muted-cell mono">{fmtSimPct(ov.distance)}</span>
-                              <span className="mono-cell">{ov.id}</span>
-                              <span className="kb-overlap-title">{ov.title}</span>
                             </div>
                           );
                         })}
                       </div>
-                    ) : null}
+                    </div>
+                  ) : null}
+
+                  <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border-subtle)] pt-2.5 text-xs">
+                    <label className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
+                      <span>Project:</span>
+                      <select
+                        className={`${selectCls} h-7 text-xs`}
+                        disabled={isBusy}
+                        value={l.project}
+                        onChange={(e) =>
+                          void runAction(l.id, () =>
+                            updateUILearningProject(l.id, e.target.value),
+                          )
+                        }
+                      >
+                        <option value="">general</option>
+                        {(data.projects ?? []).map((p) => (
+                          <option key={p} value={p}>
+                            {p}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+
+                    <div className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
+                      <span>Languages:</span>
+                      <input
+                        type="text"
+                        className={`${inputCls} h-7 w-44 font-mono text-xs`}
+                        placeholder="all"
+                        disabled={isBusy}
+                        value={langDrafts[l.id] ?? ""}
+                        onChange={(e) =>
+                          setLangDrafts((prev) => ({ ...prev, [l.id]: e.target.value }))
+                        }
+                      />
+                      <button
+                        type="button"
+                        className={btnSecondarySm}
+                        disabled={isBusy}
+                        onClick={() =>
+                          void runAction(l.id, () =>
+                            updateUILearningLanguages(
+                              l.id,
+                              parseLanguageInput(langDrafts[l.id] ?? ""),
+                            ),
+                          )
+                        }
+                      >
+                        Save
+                      </button>
+                    </div>
                   </div>
                 </article>
               );
@@ -509,9 +774,8 @@ export function LearningsPage({
           projects={data?.projects ?? []}
           onClose={() => setMergeModalIds(null)}
           onApplied={() => {
-            const mergedSet = new Set(mergeModalIds);
             setMergeModalIds(null);
-            setSelectedIds((prev) => prev.filter((id) => !mergedSet.has(id)));
+            setSelectedIds([]);
             void load();
           }}
         />

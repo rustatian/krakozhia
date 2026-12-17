@@ -7,6 +7,7 @@ import {
   Download,
   ExternalLink,
   Hammer,
+  Loader2,
   RotateCw,
   XCircle,
 } from "lucide-react";
@@ -26,14 +27,12 @@ import {
 import {
   filterNotesForSlice,
   filterThreadsForSlice,
-  normalizeTutorialNoteCategoryLabel,
   toReviewCommentThread,
   toReviewFiles,
-  toReviewWhyNote,
   tutorialCompletionStats,
-  tutorialFileCodeMode,
 } from "../lib/tutorialUtils";
 import type {
+  ReviewCommentThread,
   TutorialComment,
   TutorialCommentThread,
   TutorialDetailResponse,
@@ -42,15 +41,26 @@ import type {
   WorkerPresenceStatus,
 } from "../types";
 import { AppShell } from "./AppShell";
-import { CodeReferenceChips } from "./CodeReferenceChips";
 import { CommentComposer } from "./CommentComposer";
 import { CommentThreadCard } from "./CommentThreadCard";
 import { ComparisonCardsBlock } from "./ComparisonCardsBlock";
-import { FileReviewSection, type DraftSelection } from "./FileReviewSection";
+import { GitHubDiffView, type DiffFileItem } from "./GitHubDiffView";
 import { InteractiveExplorerBlock } from "./InteractiveExplorerBlock";
 import { InlineCodeText, MarkdownText } from "./MarkdownText";
 import { ReviewDiagram } from "./ReviewDiagram";
 import { TutorialCodeSlice } from "./TutorialCodeSlice";
+import {
+  btnDangerSm,
+  btnEmeraldSm,
+  btnGhostSm,
+  btnPrimarySm,
+  btnSecondarySm,
+  isSafeHttpURL,
+  segmentedItem,
+  segmentedWrap,
+  tonePill,
+  type SemanticTone,
+} from "./ui";
 
 interface TutorialWorkspaceProps {
   tutorialID: string;
@@ -63,28 +73,11 @@ interface TutorialWorkspaceProps {
 type ViewTarget = "overview" | "sources" | number;
 type CodeViewMode = "guided" | "diff" | "full";
 
-const STATUS_DISPLAY: Record<string, string> = {
-  requested: "Requested",
-  generating: "Generating",
-  ready: "Ready",
-  failed: "Failed",
-  cancelled: "Cancelled",
-};
-
 function parseTutorialStreamEvent(raw: string): TutorialStreamEvent | null {
   try {
     return JSON.parse(raw) as TutorialStreamEvent;
   } catch {
     return null;
-  }
-}
-
-function isSafeHttpURL(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
   }
 }
 
@@ -95,9 +88,7 @@ function appendOrUpdateTutorialComment(
   if (!comment.parent_id) {
     const existing = threads.findIndex((t) => t.root.id === comment.id);
     if (existing >= 0) {
-      return threads.map((t, idx) =>
-        idx === existing ? { ...t, root: comment } : t,
-      );
+      return threads.map((t, idx) => (idx === existing ? { ...t, root: comment } : t));
     }
     return [...threads, { root: comment, replies: [] }];
   }
@@ -115,6 +106,22 @@ function appendOrUpdateTutorialComment(
     };
   });
 }
+
+function tutorialTone(status: string): SemanticTone {
+  switch (status) {
+    case "ready":
+      return "emerald";
+    case "generating":
+    case "requested":
+      return "sky";
+    case "failed":
+      return "rose";
+    default:
+      return "neutral";
+  }
+}
+
+const EMPTY_FINDINGS_MAP = new Map();
 
 export function TutorialWorkspace({
   tutorialID,
@@ -138,10 +145,6 @@ export function TutorialWorkspace({
   const [generalComposerOpen, setGeneralComposerOpen] = useState(false);
   const [submittingGeneral, setSubmittingGeneral] = useState(false);
   const [generalError, setGeneralError] = useState<string | null>(null);
-
-  const [activeFileDraft, setActiveFileDraft] = useState<DraftSelection | null>(null);
-  const [submittingFileComment, setSubmittingFileComment] = useState(false);
-  const [fileCommentError, setFileCommentError] = useState<string | null>(null);
 
   const detailReqSeqRef = useRef(0);
 
@@ -179,8 +182,6 @@ export function TutorialWorkspace({
     setViewTarget("overview");
     setGeneralComposerOpen(false);
     setGeneralError(null);
-    setActiveFileDraft(null);
-    setFileCommentError(null);
     setReplyingCommentID(0);
     void loadDetail();
   }, [loadDetail]);
@@ -188,8 +189,6 @@ export function TutorialWorkspace({
   useEffect(() => {
     setGeneralComposerOpen(false);
     setGeneralError(null);
-    setActiveFileDraft(null);
-    setFileCommentError(null);
   }, [viewTarget]);
 
   useEffect(() => {
@@ -333,14 +332,13 @@ export function TutorialWorkspace({
         theme={theme}
         onToggleTheme={onToggleTheme}
         onNavigate={onNavigate}
-        sidebarTitle="Tutorial"
       >
-        <div className="empty-state">
-          <AlertTriangle size={20} />
-          <div>This tutorial was deleted.</div>
+        <div className="mx-auto max-w-xl px-6 py-20 text-center space-y-3">
+          <AlertTriangle size={22} className="mx-auto text-[var(--accent-amber-text)]" />
+          <div className="text-sm text-[var(--text-secondary)]">This tutorial was deleted.</div>
           <button
             type="button"
-            className="btn-primary"
+            className={btnPrimarySm}
             onClick={() => onNavigate("/tutorials")}
           >
             Back to tutorials
@@ -357,9 +355,11 @@ export function TutorialWorkspace({
         theme={theme}
         onToggleTheme={onToggleTheme}
         onNavigate={onNavigate}
-        sidebarTitle="Tutorial"
       >
-        <div className="empty-state">Loading tutorial...</div>
+        <div className="flex items-center justify-center gap-2 py-20 text-[13px] text-[var(--text-secondary)]">
+          <Loader2 size={16} className="animate-spin text-[var(--accent-emerald-text)]" />
+          <span>Loading tutorial...</span>
+        </div>
       </AppShell>
     );
   }
@@ -371,16 +371,20 @@ export function TutorialWorkspace({
         theme={theme}
         onToggleTheme={onToggleTheme}
         onNavigate={onNavigate}
-        sidebarTitle="Tutorial"
       >
-        <div className="banner-error">{error ?? "Tutorial not found"}</div>
-        <button
-          type="button"
-          className="btn-ghost"
-          onClick={() => onNavigate("/tutorials")}
-        >
-          Back to tutorials
-        </button>
+        <div className="mx-auto max-w-xl px-6 py-20 text-center space-y-3">
+          <AlertTriangle size={22} className="mx-auto text-[var(--accent-rose-text)]" />
+          <div className="text-sm text-[var(--accent-rose-text)]">
+            {error || "Tutorial not found."}
+          </div>
+          <button
+            type="button"
+            className={btnPrimarySm}
+            onClick={() => onNavigate("/tutorials")}
+          >
+            Back to tutorials
+          </button>
+        </div>
       </AppShell>
     );
   }
@@ -396,26 +400,48 @@ export function TutorialWorkspace({
   const stepFiles: TutorialFile[] = currentStep
     ? detail.files.filter((f) => f.step_index === currentStep.step_index)
     : [];
-  const stepFileMap = new Map(stepFiles.map((f) => [f.path, f]));
+  const stepFilesByPath = new Map<string, TutorialFile>();
+  for (const tf of stepFiles) {
+    stepFilesByPath.set(tf.path, tf);
+  }
   const stepNotes = currentStep
     ? detail.notes.filter((n) => n.step_index === currentStep.step_index)
     : [];
   const stepThreads = currentStep
-    ? detail.comments.filter((t) => t.root.step_index === currentStep.step_index)
+    ? detail.comments.filter((c) => c.root.step_index === currentStep.step_index)
     : [];
-  const stepGeneralThreads = stepThreads.filter((t) => t.root.side === "general");
-
-  const overviewThreads = detail.comments.filter(
-    (t) => t.root.side === "general" && t.root.step_index === 0,
+  const stepGeneralThreads = stepThreads.filter(
+    (c) => c.root.side === "general" || !c.root.file_path,
   );
+  const activeReplyingCommentID = workerStatus === "replying" ? replyingCommentID : 0;
 
-  const activeArchiveStep =
-    currentStep?.step_index ??
-    (steps.length > 0 ? steps[steps.length - 1].step_index : 0);
+  async function handleRetry() {
+    setActionBusy(true);
+    try {
+      const updated = await retryTutorial(tutorialID);
+      setDetail((prev) => (prev ? { ...prev, tutorial: updated } : prev));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to retry tutorial");
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleCancel() {
+    setActionBusy(true);
+    try {
+      const updated = await cancelTutorial(tutorialID);
+      setDetail((prev) => (prev ? { ...prev, tutorial: updated } : prev));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to cancel tutorial");
+    } finally {
+      setActionBusy(false);
+    }
+  }
 
   async function handleToggleStepCompleted(stepIndex: number, completed: boolean) {
     try {
-      const updated = await setTutorialStepCompleted(tut.id, stepIndex, completed);
+      const updated = await setTutorialStepCompleted(tutorialID, stepIndex, completed);
       setDetail((prev) =>
         prev
           ? {
@@ -427,35 +453,19 @@ export function TutorialWorkspace({
           : prev,
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update step");
-    }
-  }
-
-  async function handleRetryOrCancel(kind: "retry" | "cancel") {
-    setActionBusy(true);
-    setError(null);
-    try {
-      const updated =
-        kind === "retry"
-          ? await retryTutorial(tut.id)
-          : await cancelTutorial(tut.id);
-      setDetail((prev) => (prev ? { ...prev, tutorial: updated } : prev));
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to update tutorial");
-    } finally {
-      setActionBusy(false);
+      setError(err instanceof Error ? err.message : "Failed to update step completion");
     }
   }
 
   async function handleCreateFileQuestion(
     stepIndex: number,
     filePath: string,
-    side: "before" | "after",
+    side: "file" | "before" | "after",
     startLine: number,
     endLine: number,
     body: string,
   ) {
-    const created = await createTutorialComment(tut.id, {
+    const created = await createTutorialComment(tutorialID, {
       step_index: stepIndex,
       file_path: filePath,
       side,
@@ -465,10 +475,7 @@ export function TutorialWorkspace({
     });
     setDetail((prev) =>
       prev
-        ? {
-            ...prev,
-            comments: appendOrUpdateTutorialComment(prev.comments, created),
-          }
+        ? { ...prev, comments: appendOrUpdateTutorialComment(prev.comments, created) }
         : prev,
     );
   }
@@ -477,24 +484,19 @@ export function TutorialWorkspace({
     setSubmittingGeneral(true);
     setGeneralError(null);
     try {
-      const created = await createTutorialComment(tut.id, {
+      const created = await createTutorialComment(tutorialID, {
         step_index: stepIndex,
         side: "general",
         body,
       });
       setDetail((prev) =>
         prev
-          ? {
-              ...prev,
-              comments: appendOrUpdateTutorialComment(prev.comments, created),
-            }
+          ? { ...prev, comments: appendOrUpdateTutorialComment(prev.comments, created) }
           : prev,
       );
       setGeneralComposerOpen(false);
     } catch (err) {
-      setGeneralError(
-        err instanceof Error ? err.message : "Failed to post question",
-      );
+      setGeneralError(err instanceof Error ? err.message : "Failed to save question");
       throw err;
     } finally {
       setSubmittingGeneral(false);
@@ -502,17 +504,15 @@ export function TutorialWorkspace({
   }
 
   async function handleReply(parentID: number, body: string) {
-    const reply = await createTutorialComment(tut.id, {
-      step_index: currentStep?.step_index ?? 0,
+    const parentThread = detail?.comments.find((c) => c.root.id === parentID);
+    const created = await createTutorialComment(tutorialID, {
+      step_index: parentThread?.root.step_index ?? (currentStep?.step_index ?? 0),
       parent_id: parentID,
       body,
     });
     setDetail((prev) =>
       prev
-        ? {
-            ...prev,
-            comments: appendOrUpdateTutorialComment(prev.comments, reply),
-          }
+        ? { ...prev, comments: appendOrUpdateTutorialComment(prev.comments, created) }
         : prev,
     );
   }
@@ -521,257 +521,131 @@ export function TutorialWorkspace({
     commentID: number,
     nextStatus: "resolved" | "open",
   ) {
-    const updated = await updateTutorialCommentStatus(tut.id, commentID, nextStatus);
+    const updated = await updateTutorialCommentStatus(tutorialID, commentID, nextStatus);
     setDetail((prev) =>
       prev
-        ? {
-            ...prev,
-            comments: prev.comments.map((t) =>
-              t.root.id === updated.id ? { ...t, root: updated } : t,
-            ),
-          }
+        ? { ...prev, comments: appendOrUpdateTutorialComment(prev.comments, updated) }
         : prev,
     );
   }
 
-  const orderedStepFilesCovered = new Set(
-    (currentStep?.sections ?? [])
-      .map((s) => s.file_path)
-      .filter((p): p is string => Boolean(p)),
-  );
-  const uncoveredStepFiles = stepFiles.filter(
-    (f) => !orderedStepFilesCovered.has(f.path),
-  );
-  const activeReplyingCommentID = workerStatus === "replying" ? replyingCommentID : 0;
-
-  function jumpToStepFile(filePath: string) {
-    setCodeViewMode("diff");
-    const target = stepFiles.find((f) => f.path === filePath);
-    if (target) {
-      window.setTimeout(() => {
-        document
-          .getElementById(`tut-file-${target.id}`)
-          ?.scrollIntoView({ behavior: "smooth" });
-      }, 40);
-    }
-  }
-
-  const tutorialTopbarLeft = (
-    <>
-      <span className="crumb-sep">/</span>
-      <a
-        href={`/projects/${encodeURIComponent(tut.project)}?tab=tutorials`}
-        className="crumb-link"
-        onClick={(e) => {
-          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-            return;
-          }
-          e.preventDefault();
-          onNavigate(`/projects/${encodeURIComponent(tut.project)}?tab=tutorials`);
-        }}
-      >
-        {tut.project}
-      </a>
-      <span className="crumb-sep">/</span>
-      <a
-        href="/tutorials"
-        className="crumb-link"
-        onClick={(e) => {
-          if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-            return;
-          }
-          e.preventDefault();
-          onNavigate("/tutorials");
-        }}
-      >
-        Tutorials
-      </a>
-      <span className="crumb-sep">/</span>
-      <span className="topbar-review-title" title={tut.title}>
-        {tut.title}
-      </span>
-      <span className={`status-pill status-pill--tut-${tut.status}`}>
-        {STATUS_DISPLAY[tut.status] ?? tut.status}
-      </span>
-      <span
-        className={`agent-pill agent-pill--${workerStatus === "online" ? "listening" : workerStatus}`}
-        title={
-          workerStatus === "online"
-            ? "Workstation worker online for Q&A"
-            : workerStatus === "replying"
-              ? "Workstation worker is answering a question"
-              : "Workstation worker offline (questions queue until reconnect)"
-        }
-      >
-        <span className="agent-dot" aria-hidden="true" />
-        <span>
-          {workerStatus === "online"
-            ? "Worker online"
-            : workerStatus === "replying"
-              ? "Replying"
-              : "Worker offline"}
-        </span>
-      </span>
-    </>
-  );
-
-  const tutorialTopbarRight = (
-    <>
-      {tut.review_id ? (
-        <a
-          href={`/reviews/${encodeURIComponent(tut.review_id)}`}
-          className="btn-ghost btn-sm"
-          onClick={(e) => {
-            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-              return;
-            }
-            e.preventDefault();
-            onOpenReview(tut.review_id!);
-          }}
-        >
-          <ExternalLink size={13} />
-          <span>Source PR</span>
-        </a>
-      ) : null}
-
-      {steps.length > 0 ? (
-        <>
-          <button
-            type="button"
-            className={buildMode ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
-            onClick={() => setBuildMode((v) => !v)}
-            title="Hide implementations behind Reveal toggles so you can implement each step yourself first"
-          >
-            <Hammer size={13} />
-            <span>Build Mode</span>
-          </button>
-
-          <div className="segmented" role="group" aria-label="Step code view">
-            {(["guided", "diff", "full"] as const).map((mode) => (
-              <button
-                key={mode}
-                type="button"
-                className={
-                  codeViewMode === mode ? "segmented-item active" : "segmented-item"
-                }
-                onClick={() => setCodeViewMode(mode)}
-              >
-                {mode === "guided" ? "Guided" : mode === "diff" ? "Step Diff" : "Full File"}
-              </button>
-            ))}
-          </div>
-
-          <a
-            href={`/tutorials/api/tutorials/${encodeURIComponent(tut.id)}/archive.tar.gz?step=${activeArchiveStep}`}
-            download
-            className="btn-ghost btn-sm"
-            title="Download standalone project archive up to the active step"
-          >
-            <Download size={13} />
-            <span>.tar.gz</span>
-          </a>
-        </>
-      ) : null}
-    </>
-  );
-
-  const tutorialSidebarContent = (
-    <>
-      <div className="sidebar-stats">
-        <span>
-          {stats.completed}/{stats.total} steps done
-        </span>
-        {stats.total > 0 ? <span>{stats.percent}%</span> : null}
-      </div>
+  const sidebarContent = (
+    <div className="space-y-3">
       {stats.total > 0 ? (
-        <div className="tut-progress-bar">
-          <div className="tut-progress-fill" style={{ width: `${stats.percent}%` }} />
+        <div className="space-y-1.5 px-1">
+          <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)]">
+            <span>Progress</span>
+            <span className="font-mono tabular-nums">
+              {stats.completed}/{stats.total} ({stats.percent}%)
+            </span>
+          </div>
+          <div className="h-1 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
+            <div
+              className="h-full bg-[var(--accent-emerald)] transition-[width] duration-200"
+              style={{ width: `${stats.percent}%` }}
+            />
+          </div>
         </div>
       ) : null}
 
-      <nav className="tut-nav-list" aria-label="Tutorial curriculum">
+      <nav className="space-y-0.5" aria-label="Tutorial outline">
         <button
           type="button"
-          className={
+          className={[
+            "flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors duration-150",
             viewTarget === "overview"
-              ? "tut-nav-item tut-nav-item--active"
-              : "tut-nav-item"
-          }
-          onClick={() => {
-            setViewTarget("overview");
-            window.scrollTo({ top: 0 });
-          }}
+              ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+              : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]/60 hover:text-[var(--text-primary)]",
+          ].join(" ")}
+          onClick={() => setViewTarget("overview")}
         >
-          <BookOpen size={14} />
-          <span>Overview &amp; Scope</span>
+          <BookOpen size={13} />
+          <span>Overview</span>
         </button>
 
-        {steps.map((st) => {
-          const openQ = openQuestionsByStep.get(st.step_index) ?? 0;
-          const isActive = viewTarget === st.step_index;
+        {steps.map((step) => {
+          const active = viewTarget === step.step_index;
+          const qCount = openQuestionsByStep.get(step.step_index) ?? 0;
           return (
-            <div
-              key={st.step_index}
-              className={
-                isActive ? "tut-nav-step tut-nav-step--active" : "tut-nav-step"
-              }
+            <button
+              key={step.step_index}
+              type="button"
+              className={[
+                "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors duration-150",
+                active
+                  ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] font-medium"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]/60 hover:text-[var(--text-primary)]",
+              ].join(" ")}
+              onClick={() => {
+                setViewTarget(step.step_index);
+                window.scrollTo({ top: 0 });
+              }}
             >
-              <button
-                type="button"
-                className={
-                  st.completed
-                    ? "tut-step-check tut-step-check--done"
-                    : "tut-step-check"
-                }
-                aria-label={
-                  st.completed
-                    ? `Mark step ${st.step_index} incomplete`
-                    : `Mark step ${st.step_index} complete`
-                }
-                onClick={() =>
-                  void handleToggleStepCompleted(st.step_index, !st.completed)
-                }
-              >
-                {st.completed ? <Check size={11} /> : null}
-              </button>
-              <button
-                type="button"
-                className="tut-nav-step-btn"
-                onClick={() => {
-                  setViewTarget(st.step_index);
-                  window.scrollTo({ top: 0 });
-                }}
-              >
-                <span className="tut-nav-step-idx">Step {st.step_index}</span>
-                <span className="tut-nav-step-title">
-                  <InlineCodeText text={st.title} />
+              <span className="flex min-w-0 items-center gap-2">
+                {step.completed ? (
+                  <CheckCircle2
+                    size={13}
+                    className="shrink-0 text-[var(--accent-emerald-text)]"
+                  />
+                ) : (
+                  <span className="w-4 shrink-0 font-mono text-[11px] text-[var(--text-muted)]">
+                    {step.step_index}.
+                  </span>
+                )}
+                <span className="truncate">{step.title}</span>
+              </span>
+              {qCount > 0 ? (
+                <span className="rounded bg-[var(--accent-sky-bg)] px-1 font-mono text-[10px] text-[var(--accent-sky-text)]">
+                  {qCount}q
                 </span>
-              </button>
-              {openQ > 0 ? <span className="open-count">{openQ}</span> : null}
-            </div>
+              ) : null}
+            </button>
           );
         })}
 
         {tut.sources && tut.sources.length > 0 ? (
           <button
             type="button"
-            className={
+            className={[
+              "flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors duration-150",
               viewTarget === "sources"
-                ? "tut-nav-item tut-nav-item--active"
-                : "tut-nav-item"
-            }
-            onClick={() => {
-              setViewTarget("sources");
-              window.scrollTo({ top: 0 });
-            }}
+                ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]/60 hover:text-[var(--text-primary)]",
+            ].join(" ")}
+            onClick={() => setViewTarget("sources")}
           >
-            <ExternalLink size={14} />
-            <span>Primary Sources</span>
+            <span>Primary sources</span>
+            <span className="font-mono text-[11px] text-[var(--text-muted)]">
+              {tut.sources.length}
+            </span>
           </button>
         ) : null}
       </nav>
-    </>
+    </div>
   );
+
+  // Build GitHubDiffView items & threads for Diff / Full code modes inside the active step.
+  const stepDiffItems: DiffFileItem[] = stepFiles.map((tf) => ({
+    path: tf.path,
+    changeType: tf.change_type,
+    language: tf.language,
+    addedLines: tf.added_lines,
+    deletedLines: tf.deleted_lines,
+    beforeContent: tf.before_content ?? "",
+    afterContent: tf.after_content ?? "",
+    fileRecord: null,
+    isUnchangedInCompare: false,
+  }));
+
+  const stepThreadsByFile = new Map<string, ReviewCommentThread[]>();
+  for (const t of stepThreads) {
+    if (!t.root.file_path || t.root.side === "general") {
+      continue;
+    }
+    const list = stepThreadsByFile.get(t.root.file_path) ?? [];
+    list.push(toReviewCommentThread(t));
+    stepThreadsByFile.set(t.root.file_path, list);
+  }
 
   return (
     <AppShell
@@ -779,678 +653,509 @@ export function TutorialWorkspace({
       theme={theme}
       onToggleTheme={onToggleTheme}
       onNavigate={onNavigate}
-      topbarLeft={tutorialTopbarLeft}
-      topbarRight={tutorialTopbarRight}
-      sidebarTitle="Sites & Steps"
+      sidebarTitle="Tutorial steps"
       sidebarBadge={`${stats.completed}/${stats.total}`}
-      sidebarContent={tutorialSidebarContent}
+      sidebarContent={sidebarContent}
     >
-      <div className="tut-main">
-          {error ? <div className="banner-error">{error}</div> : null}
+      <div className="mx-auto max-w-5xl px-4 sm:px-6 py-6 space-y-6">
+        {error ? (
+          <div className="rounded-lg border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3.5 py-2.5 text-[13px] text-[var(--accent-rose-text)]">
+            {error}
+          </div>
+        ) : null}
 
-          {tut.status !== "ready" ? (
-            <section className="tut-status-banner">
-              <div className="tut-status-head">
-                <div>
-                  <strong>
-                    {tut.status === "requested"
-                      ? "Waiting for workstation worker"
-                      : tut.status === "generating"
-                        ? "Generating tutorial on workstation"
-                        : tut.status === "failed"
-                          ? "Tutorial generation failed"
-                          : "Tutorial generation cancelled"}
-                  </strong>
-                  {tut.status_message ? (
-                    <div className="tut-status-msg">{tut.status_message}</div>
-                  ) : null}
-                  {tut.focus_prompt ? (
-                    <div className="tut-focus-note">Focus: {tut.focus_prompt}</div>
-                  ) : null}
-                  {tut.error_message ? (
-                    <div className="inline-error">{tut.error_message}</div>
-                  ) : null}
-                </div>
-                <div className="tut-status-actions">
-                  {(tut.status === "failed" ||
-                    tut.status === "cancelled" ||
-                    tut.status === "generating") && (
-                    <button
-                      type="button"
-                      className="btn-primary btn-sm"
-                      disabled={actionBusy}
-                      onClick={() => void handleRetryOrCancel("retry")}
-                    >
-                      <RotateCw size={13} />
-                      <span>Retry</span>
-                    </button>
-                  )}
-                  {(tut.status === "requested" || tut.status === "generating") && (
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm"
-                      disabled={actionBusy}
-                      onClick={() => void handleRetryOrCancel("cancel")}
-                    >
-                      <XCircle size={13} />
-                      <span>Cancel</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-            </section>
-          ) : null}
-
-          {viewTarget === "overview" ? (
-            <div className="tut-page-stack">
-              <section className="tut-card">
-                <div className="tut-card-kicker">Tutorial Overview</div>
-                <h1 className="tut-h1">
-                  <InlineCodeText text={tut.title} />
-                </h1>
-                {tut.subtitle ? (
-                  <p className="tut-subtitle">
-                    <InlineCodeText text={tut.subtitle} />
-                  </p>
-                ) : null}
-                {tut.overview_md ? <MarkdownText text={tut.overview_md} /> : null}
-              </section>
-
-              {(tut.scope?.included?.length || tut.scope?.omitted?.length) ? (
-                <section className="tut-card">
-                  <div className="tut-card-kicker">20-30% Scope Budget</div>
-                  <div className="scope-grid">
-                    <div className="scope-col scope-col--included">
-                      <h3 className="scope-heading">Implemented Standalone</h3>
-                      {(tut.scope?.included ?? []).map((item, idx) => (
-                        <div key={idx} className="scope-item">
-                          <div className="scope-item-title">
-                            <InlineCodeText text={item.title} />
-                          </div>
-                          <MarkdownText text={item.summary} className="scope-item-body" />
-                          {item.files && item.files.length > 0 ? (
-                            <div className="scope-files">
-                              {item.files.map((fp) => (
-                                <code key={fp} className="scope-file-chip">
-                                  {fp}
-                                </code>
-                              ))}
-                            </div>
-                          ) : null}
-                        </div>
-                      ))}
-                    </div>
-
-                    <div className="scope-col scope-col--omitted">
-                      <h3 className="scope-heading">Omitted Production Details (Source PR)</h3>
-                      {(tut.scope?.omitted ?? []).map((item, idx) => (
-                        <div key={idx} className="scope-item">
-                          <div className="scope-item-head">
-                            <span className="scope-item-title">
-                              <InlineCodeText text={item.title} />
-                            </span>
-                            {tut.review_id && item.review_file_path ? (
-                              <a
-                                href={`/reviews/${encodeURIComponent(tut.review_id)}`}
-                                className="btn-link"
-                                onClick={(e) => {
-                                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                                    return;
-                                  }
-                                  e.preventDefault();
-                                  onOpenReview(tut.review_id!);
-                                }}
-                              >
-                                View in PR
-                              </a>
-                            ) : null}
-                          </div>
-                          <MarkdownText text={item.reason} className="scope-item-body" />
-                          {item.review_file_path && item.snippet ? (
-                            <CodeReferenceChips
-                              refs={[
-                                {
-                                  key: `omitted-${idx}-${item.review_file_path}`,
-                                  filePath: item.review_file_path,
-                                  startLine: item.review_start_line ?? 0,
-                                  endLine: item.review_end_line ?? 0,
-                                  snippet: item.snippet,
-                                  inReview: false,
-                                },
-                              ]}
-                              theme={theme}
-                            />
-                          ) : null}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </section>
-              ) : null}
-
-              {tut.diagram ? (
-                <section className="tut-card">
-                  <ReviewDiagram
-                    diagram={tut.diagram}
-                    allFiles={allReviewFiles}
-                    symbolIndex={symbolIndex}
-                    theme={theme}
-                  />
-                </section>
-              ) : null}
-
-              <section className="tut-card">
-                <div className="tut-card-head-row">
-                  <h2 className="tut-h2">General Questions</h2>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-sm"
-                    onClick={() => setGeneralComposerOpen((v) => !v)}
-                  >
-                    Ask general question
-                  </button>
-                </div>
-                {generalComposerOpen ? (
-                  <CommentComposer
-                    label="Ask a general question about the tutorial"
-                    placeholder="Ask about architecture, design trade-offs, or prerequisites..."
-                    submitLabel="Post question"
-                    submittingLabel="Posting..."
-                    submitting={submittingGeneral}
-                    error={generalError}
-                    onSubmit={(body) => handleCreateGeneralQuestion(0, body)}
-                    onCancel={() => {
-                      setGeneralComposerOpen(false);
-                      setGeneralError(null);
-                    }}
-                  />
-                ) : null}
-                {overviewThreads.length > 0 ? (
-                  <div className="general-threads">
-                    {overviewThreads.map((t) => (
-                      <CommentThreadCard
-                        key={t.root.id}
-                        thread={toReviewCommentThread(t)}
-                        currentRevision={0}
-                        revisionLabelPrefix="Step"
-                        allFiles={allReviewFiles}
-                        symbolIndex={symbolIndex}
-                        theme={theme}
-                        agentReplying={activeReplyingCommentID === t.root.id}
-                        onReply={handleReply}
-                        onToggleStatus={handleToggleCommentStatus}
-                      />
-                    ))}
-                  </div>
-                ) : null}
-              </section>
-
-              {steps.length > 0 ? (
-                <div className="tut-pager">
-                  <span />
-                  <button
-                    type="button"
-                    className="btn-primary"
-                    onClick={() => {
-                      setViewTarget(steps[0].step_index);
-                      window.scrollTo({ top: 0 });
-                    }}
-                  >
-                    Start Step {steps[0].step_index}: {steps[0].title}
-                  </button>
-                </div>
+        <header className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2">
+              <h1 className="text-lg font-semibold tracking-tight text-[var(--text-primary)]">
+                {tut.title}
+              </h1>
+              <span className={tonePill(tutorialTone(tut.status))}>{tut.status}</span>
+              {workerStatus !== "offline" ? (
+                <span className={tonePill("emerald")}>Worker {workerStatus}</span>
               ) : null}
             </div>
-          ) : viewTarget === "sources" ? (
-            <div className="tut-page-stack">
-              <section className="tut-card">
-                <div className="tut-card-kicker">Verified References</div>
-                <h1 className="tut-h1">Primary Sources</h1>
-                <div className="sources-grid">
-                  {(tut.sources ?? []).map((grp, idx) => (
-                    <div key={idx} className="source-group-card">
-                      <h3 className="source-group-title">{grp.group}</h3>
-                      <ul className="source-link-list">
-                        {grp.links.map((link, lIdx) => (
-                          <li key={lIdx}>
-                            {isSafeHttpURL(link.url) ? (
-                              <a
-                                href={link.url}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="source-ext-link"
-                              >
-                                {link.title}
-                              </a>
-                            ) : (
-                              <span>{link.title}</span>
-                            )}
-                            {link.note ? (
-                              <span className="source-link-note"> - {link.note}</span>
-                            ) : null}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
+              <span className="font-mono">{tut.project}</span>
+              {tut.review_id ? (
+                <button
+                  type="button"
+                  className="text-[var(--accent-emerald-text)] hover:underline"
+                  onClick={() => onOpenReview(tut.review_id!)}
+                >
+                  Open source review
+                </button>
+              ) : null}
+              {tut.status === "ready" ? (
+                <a
+                  href={`/tutorials/api/tutorials/${encodeURIComponent(tut.id)}/export`}
+                  className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  <Download size={12} />
+                  <span>Export Markdown</span>
+                </a>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {tut.status === "ready" ? (
+              <button
+                type="button"
+                className={
+                  buildMode
+                    ? `${btnSecondarySm} border-[var(--accent-emerald-border)] text-[var(--accent-emerald-text)]`
+                    : btnSecondarySm
+                }
+                onClick={() => setBuildMode((v) => !v)}
+              >
+                <Hammer size={12} />
+                <span>{buildMode ? "Build mode on" : "Build mode"}</span>
+              </button>
+            ) : null}
+            {tut.status === "failed" || tut.status === "cancelled" ? (
+              <button
+                type="button"
+                className={btnSecondarySm}
+                disabled={actionBusy}
+                onClick={() => void handleRetry()}
+              >
+                <RotateCw size={12} />
+                <span>Retry</span>
+              </button>
+            ) : null}
+            {tut.status === "requested" || tut.status === "generating" ? (
+              <button
+                type="button"
+                className={btnDangerSm}
+                disabled={actionBusy}
+                onClick={() => void handleCancel()}
+              >
+                <XCircle size={12} />
+                <span>Cancel</span>
+              </button>
+            ) : null}
+          </div>
+        </header>
+
+        {tut.status === "requested" || tut.status === "generating" ? (
+          <section className="rounded-xl border border-[var(--accent-sky-border)] bg-[var(--accent-sky-bg)] p-4 flex items-center gap-3 text-[13px] text-[var(--accent-sky-text)]">
+            <Loader2 size={16} className="animate-spin shrink-0" />
+            <span>
+              {tut.status_message || "Generating compiler-verified tutorial steps on workstation worker..."}
+            </span>
+          </section>
+        ) : tut.status === "failed" && tut.error_message ? (
+          <section className="rounded-xl border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] p-4 text-[13px] text-[var(--accent-rose-text)]">
+            {tut.error_message}
+          </section>
+        ) : null}
+
+        {viewTarget === "overview" ? (
+          <div className="space-y-5">
+            {tut.overview_md ? (
+              <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
+                <MarkdownText text={tut.overview_md} />
+              </section>
+            ) : null}
+
+            {tut.diagram ? (
+              <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
+                <ReviewDiagram
+                  diagram={tut.diagram}
+                  allFiles={allReviewFiles}
+                  symbolIndex={symbolIndex}
+                  theme={theme}
+                />
+              </section>
+            ) : null}
+
+            {steps.length > 0 ? (
+              <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                  Walkthrough steps ({steps.length})
+                </h2>
+                <div className="space-y-2">
+                  {steps.map((st) => (
+                    <button
+                      key={st.step_index}
+                      type="button"
+                      className="flex w-full items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-left hover:border-[var(--border-strong)] transition-colors duration-150"
+                      onClick={() => {
+                        setViewTarget(st.step_index);
+                        window.scrollTo({ top: 0 });
+                      }}
+                    >
+                      <div className="space-y-0.5">
+                        <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                          Step {st.step_index}: {st.title}
+                        </div>
+                        {st.summary_md ? (
+                          <div className="text-xs text-[var(--text-secondary)] line-clamp-2">
+                            <InlineCodeText text={st.summary_md} />
+                          </div>
+                        ) : null}
+                      </div>
+                      {st.completed ? (
+                        <span className={tonePill("emerald")}>Done</span>
+                      ) : (
+                        <span className={tonePill("neutral")}>Start</span>
+                      )}
+                    </button>
                   ))}
                 </div>
               </section>
-            </div>
-          ) : currentStep ? (
-            <div className="tut-page-stack">
-              <section className="tut-card">
-                <div className="tut-step-header">
-                  <div>
-                    <div className="tut-card-kicker">
-                      Step {currentStep.step_index}
-                      {currentStep.commit_sha ? (
-                        <code className="tut-sha-chip">
-                          {currentStep.commit_sha.slice(0, 8)}
-                        </code>
-                      ) : null}
-                    </div>
-                    <h1 className="tut-h1">
-                      <InlineCodeText text={currentStep.title} />
-                    </h1>
-                  </div>
-                  <button
-                    type="button"
-                    className={
-                      currentStep.completed ? "btn-resolve btn-sm" : "btn-ghost btn-sm"
-                    }
-                    onClick={() =>
-                      void handleToggleStepCompleted(
-                        currentStep.step_index,
-                        !currentStep.completed,
-                      )
-                    }
-                  >
-                    <CheckCircle2 size={14} />
-                    <span>{currentStep.completed ? "Completed" : "Mark step done"}</span>
-                  </button>
-                </div>
-                {currentStep.summary_md ? (
-                  <MarkdownText text={currentStep.summary_md} />
-                ) : null}
-              </section>
-
-              {(currentStep.visuals ?? []).map((vis, idx) => (
-                <div key={`${currentStep.step_index}-${idx}`} className="tut-card">
-                  {vis.kind === "diagram" && vis.diagram ? (
-                    <ReviewDiagram
-                      diagram={vis.diagram}
-                      allFiles={allReviewFiles}
-                      symbolIndex={symbolIndex}
-                      theme={theme}
-                      onJumpToFile={jumpToStepFile}
-                    />
-                  ) : vis.kind === "comparison" && vis.cards ? (
-                    <ComparisonCardsBlock
-                      title={vis.title}
-                      subtitle={vis.subtitle}
-                      cards={vis.cards}
-                    />
-                  ) : vis.kind === "explorer" && vis.explorer ? (
-                    <InteractiveExplorerBlock
-                      title={vis.title}
-                      subtitle={vis.subtitle}
-                      explorer={vis.explorer}
-                    />
-                  ) : null}
-                </div>
-              ))}
-
-              {codeViewMode === "guided"
-                ? (currentStep.sections ?? []).map((sec, sIdx) => {
-                    const secFile = sec.file_path
-                      ? (stepFileMap.get(sec.file_path) ?? null)
-                      : null;
-                    const sLine = sec.start_line ?? 0;
-                    const eLine = sec.end_line ?? 0;
-                    const secNotes =
-                      sec.file_path && sLine > 0 && eLine >= sLine
-                        ? filterNotesForSlice(
-                            stepNotes,
-                            currentStep.step_index,
-                            sec.file_path,
-                            sLine,
-                            eLine,
-                          )
-                        : [];
-                    const secThreads =
-                      sec.file_path && sLine > 0 && eLine >= sLine
-                        ? filterThreadsForSlice(
-                            stepThreads,
-                            currentStep.step_index,
-                            sec.file_path,
-                            sLine,
-                            eLine,
-                          )
-                        : [];
-                    return (
-                      <section
-                        key={`${currentStep.step_index}-${sec.id || sIdx}`}
-                        className="tut-card"
+            ) : null}
+          </div>
+        ) : viewTarget === "sources" ? (
+          <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
+            <h2 className="text-base font-semibold text-[var(--text-primary)]">Primary sources</h2>
+            <div className="space-y-4">
+              {(tut.sources ?? []).map((grp, gIdx) => (
+                <div key={gIdx} className="space-y-2">
+                  <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                    {grp.group}
+                  </h3>
+                  <div className="space-y-2">
+                    {grp.links.map((src, lIdx) => (
+                      <div
+                        key={lIdx}
+                        className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-1"
                       >
-                        <div className="tut-section-head">
-                          <span className="tut-section-badge">
-                            {currentStep.step_index}.{sIdx + 1}
-                          </span>
-                          <h2 className="tut-h2">
-                            <InlineCodeText text={sec.title} />
-                          </h2>
-                        </div>
-                        {sec.intro_md ? <MarkdownText text={sec.intro_md} /> : null}
-                        {sec.hint_md ? (
-                          buildMode ? (
-                            <div className="tut-hint">
-                              <div className="tut-hint-title">Hint</div>
-                              <MarkdownText text={sec.hint_md} />
-                            </div>
-                          ) : (
-                            <details className="tut-hint">
-                              <summary>Hint</summary>
-                              <MarkdownText text={sec.hint_md} />
-                            </details>
-                          )
-                        ) : null}
-                        {sec.command ? (
-                          <pre className="tut-command-box">
-                            <code>{sec.command}</code>
-                          </pre>
-                        ) : null}
-                        {sec.file_path && sLine > 0 && eLine >= sLine ? (
-                          <TutorialCodeSlice
-                            section={sec}
-                            file={secFile}
-                            notes={secNotes}
-                            threads={secThreads}
-                            allFiles={allReviewFiles}
-                            symbolIndex={symbolIndex}
-                            theme={theme}
-                            buildMode={buildMode}
-                            replyingCommentID={activeReplyingCommentID}
-                            onCreateQuestion={(fp, start, end, body) =>
-                              handleCreateFileQuestion(
-                                currentStep.step_index,
-                                fp,
-                                "after",
-                                start,
-                                end,
-                                body,
-                              )
-                            }
-                            onReply={handleReply}
-                            onToggleCommentStatus={handleToggleCommentStatus}
-                            onJumpToFile={jumpToStepFile}
-                          />
-                        ) : null}
-                        {(sec.callouts ?? []).map((callout, cIdx) => (
-                          <div
-                            key={cIdx}
-                            className={`tut-callout tut-callout--${callout.kind}`}
+                        {src.url && isSafeHttpURL(src.url) ? (
+                          <a
+                            href={src.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--text-primary)] hover:text-[var(--accent-emerald-text)]"
                           >
-                            <div className="tut-callout-title">
-                              <InlineCodeText text={callout.title} />
-                            </div>
-                            <MarkdownText text={callout.body_md} />
-                          </div>
-                        ))}
-                        {sec.after_md ? <MarkdownText text={sec.after_md} /> : null}
-                      </section>
-                    );
-                  })
-                : null}
-
-              {(() => {
-                const filesToRender =
-                  codeViewMode === "guided" ? uncoveredStepFiles : stepFiles;
-                return filesToRender.map((tf) => {
-                      const rf = toReviewFiles([tf])[0];
-                      const fileNotes = stepNotes
-                        .filter((n) => n.file_path === tf.path)
-                        .map((n) => ({
-                          ...toReviewWhyNote(n),
-                          category: normalizeTutorialNoteCategoryLabel(n.category),
-                        }));
-                      const fileThreads = stepThreads
-                        .filter(
-                          (t) =>
-                            t.root.side !== "general" && t.root.file_path === tf.path,
-                        )
-                        .map(toReviewCommentThread);
-                      return (
-                        <FileReviewSection
-                          key={`${currentStep.step_index}-${tf.id}`}
-                          sectionId={`tut-file-${tf.id}`}
-                          path={tf.path}
-                          changeType={tf.change_type}
-                          language={tf.language}
-                          addedLines={tf.added_lines}
-                          deletedLines={tf.deleted_lines}
-                          beforeContent={tf.before_content}
-                          afterContent={tf.after_content}
-                          fileRecord={rf}
-                          allFiles={allReviewFiles}
-                          symbolIndex={symbolIndex}
-                          revision={currentStep.step_index}
-                          compareMode={false}
-                          isUnchangedInCompare={false}
-                          whyNotes={fileNotes}
-                          threads={fileThreads}
-                          replyingCommentID={activeReplyingCommentID}
-                          showWhy
-                          diffStyle="unified"
-                          defaultCodeMode={tutorialFileCodeMode(codeViewMode)}
-                          theme={theme}
-                          buildMode={buildMode}
-                          revisionLabelPrefix="Step"
-                          whyTagLabel="STEP"
-                          onJumpToFile={jumpToStepFile}
-                          activeDraft={
-                            activeFileDraft?.filePath === tf.path
-                              ? activeFileDraft
-                              : null
-                          }
-                          submittingComment={submittingFileComment}
-                          commentError={fileCommentError}
-                          onStartComment={(d) => {
-                            setActiveFileDraft(d);
-                            setFileCommentError(null);
-                          }}
-                          onCancelComment={() => {
-                            setActiveFileDraft(null);
-                            setFileCommentError(null);
-                          }}
-                          onSubmitComment={async (body) => {
-                            if (!activeFileDraft) {
-                              return;
-                            }
-                            setSubmittingFileComment(true);
-                            setFileCommentError(null);
-                            try {
-                              await handleCreateFileQuestion(
-                                currentStep.step_index,
-                                activeFileDraft.filePath,
-                                activeFileDraft.side,
-                                activeFileDraft.startLine,
-                                activeFileDraft.endLine,
-                                body,
-                              );
-                              setActiveFileDraft(null);
-                            } catch (err) {
-                              setFileCommentError(
-                                err instanceof Error
-                                  ? err.message
-                                  : "Failed to save question",
-                              );
-                              throw err;
-                            } finally {
-                              setSubmittingFileComment(false);
-                            }
-                          }}
-                          onSubmitAnchoredQuestion={async (fp, side, start, end, body) => {
-                            await handleCreateFileQuestion(
-                              currentStep.step_index,
-                              fp,
-                              side,
-                              start,
-                              end,
-                              body,
-                            );
-                          }}
-                          onReply={handleReply}
-                          onToggleCommentStatus={handleToggleCommentStatus}
-                        />
-                      );
-                    });
-                  })()}
-
-              {currentStep.checks && currentStep.checks.length > 0 ? (
-                <section className="tut-card">
-                  <div className="tut-card-kicker">Step Verification Checks</div>
-                  <div className="tut-checks-list">
-                    {currentStep.checks.map((chk, idx) => (
-                      <div key={idx} className="tut-check-row">
-                        <div className="tut-check-head">
-                          <span
-                            className={
-                              chk.passed
-                                ? "status-pill status-pill--approved"
-                                : "status-pill status-pill--changes_requested"
-                            }
-                          >
-                            {chk.passed ? "PASS" : "FAIL"}
+                            <span>{src.title}</span>
+                            <ExternalLink size={12} />
+                          </a>
+                        ) : (
+                          <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                            {src.title}
                           </span>
-                          <code className="tut-check-cmd">{chk.command}</code>
-                        </div>
-                        {chk.output_excerpt ? (
-                          <pre className="tut-check-out">
-                            <code>{chk.output_excerpt}</code>
-                          </pre>
+                        )}
+                        {src.note ? (
+                          <p className="text-xs text-[var(--text-secondary)]">{src.note}</p>
                         ) : null}
                       </div>
                     ))}
                   </div>
-                </section>
-              ) : null}
-
-              <section className="tut-card">
-                <div className="tut-card-head-row">
-                  <h2 className="tut-h2">Step {currentStep.step_index} Questions</h2>
-                  <button
-                    type="button"
-                    className="btn-ghost btn-sm"
-                    onClick={() => setGeneralComposerOpen((v) => !v)}
-                  >
-                    Ask step question
-                  </button>
                 </div>
-                {generalComposerOpen ? (
-                  <CommentComposer
-                    label={`Ask about Step ${currentStep.step_index}`}
-                    placeholder="Ask a question about this step..."
-                    submitLabel="Post question"
-                    submittingLabel="Posting..."
-                    submitting={submittingGeneral}
-                    error={generalError}
-                    onSubmit={(body) =>
-                      handleCreateGeneralQuestion(currentStep.step_index, body)
-                    }
-                    onCancel={() => {
-                      setGeneralComposerOpen(false);
-                      setGeneralError(null);
-                    }}
-                  />
-                ) : null}
-                {stepGeneralThreads.length > 0 ? (
-                  <div className="general-threads">
-                    {stepGeneralThreads.map((t) => (
-                      <CommentThreadCard
-                        key={`${currentStep.step_index}-${t.root.id}`}
-                        thread={toReviewCommentThread(t)}
-                        currentRevision={currentStep.step_index}
-                        revisionLabelPrefix="Step"
+              ))}
+            </div>
+          </section>
+        ) : currentStep ? (
+          <div className="space-y-5">
+            <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-semibold text-[var(--text-primary)]">
+                  Step {currentStep.step_index}: {currentStep.title}
+                </h2>
+                <div className={segmentedWrap} role="tablist" aria-label="Step code display">
+                  {(["guided", "diff", "full"] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      role="tab"
+                      aria-selected={codeViewMode === m}
+                      className={segmentedItem(codeViewMode === m)}
+                      onClick={() => setCodeViewMode(m)}
+                    >
+                      {m === "guided" ? "Guided" : m === "diff" ? "Diff" : "Full files"}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {currentStep.summary_md ? <MarkdownText text={currentStep.summary_md} /> : null}
+              {currentStep.visuals && currentStep.visuals.length > 0 ? (
+                <div className="space-y-4 pt-1">
+                  {currentStep.visuals.map((vis, vIdx) => (
+                    <div key={vIdx}>
+                      {vis.kind === "diagram" && vis.diagram ? (
+                        <ReviewDiagram
+                          diagram={vis.diagram}
+                          allFiles={allReviewFiles}
+                          symbolIndex={symbolIndex}
+                          theme={theme}
+                        />
+                      ) : vis.kind === "comparison" && vis.cards ? (
+                        <ComparisonCardsBlock
+                          title={vis.title}
+                          subtitle={vis.subtitle}
+                          cards={vis.cards}
+                        />
+                      ) : vis.kind === "explorer" && vis.explorer ? (
+                        <InteractiveExplorerBlock
+                          title={vis.title}
+                          subtitle={vis.subtitle}
+                          explorer={vis.explorer}
+                        />
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </section>
+
+            {codeViewMode === "guided" && currentStep.sections && currentStep.sections.length > 0 ? (
+              <div className="space-y-4">
+                {currentStep.sections.map((sec, idx) => {
+                  const tf = sec.file_path ? (stepFilesByPath.get(sec.file_path) ?? null) : null;
+                  const sliceNotes =
+                    sec.file_path && sec.start_line && sec.end_line
+                      ? filterNotesForSlice(
+                          stepNotes,
+                          currentStep.step_index,
+                          sec.file_path,
+                          sec.start_line,
+                          sec.end_line,
+                        )
+                      : [];
+                  const sliceThreads =
+                    sec.file_path && sec.start_line && sec.end_line
+                      ? filterThreadsForSlice(
+                          stepThreads,
+                          currentStep.step_index,
+                          sec.file_path,
+                          sec.start_line,
+                          sec.end_line,
+                        )
+                      : [];
+                  return (
+                    <section
+                      key={sec.id || idx}
+                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3"
+                    >
+                      {sec.title ? (
+                        <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                          <InlineCodeText text={sec.title} />
+                        </h3>
+                      ) : null}
+                      {sec.intro_md ? <MarkdownText text={sec.intro_md} /> : null}
+                      {sec.command ? (
+                        <pre className="md-code-block">
+                          <code>{sec.command}</code>
+                        </pre>
+                      ) : null}
+                      {buildMode && sec.hint_md ? (
+                        <details className="rounded-lg border border-[var(--accent-amber-border)] bg-[var(--accent-amber-bg)]/50 p-3">
+                          <summary className="cursor-pointer text-xs font-medium text-[var(--accent-amber-text)]">
+                            Build hint
+                          </summary>
+                          <div className="mt-2">
+                            <MarkdownText text={sec.hint_md} />
+                          </div>
+                        </details>
+                      ) : null}
+                      <TutorialCodeSlice
+                        section={sec}
+                        file={tf}
+                        notes={sliceNotes}
+                        threads={sliceThreads}
                         allFiles={allReviewFiles}
                         symbolIndex={symbolIndex}
                         theme={theme}
-                        agentReplying={activeReplyingCommentID === t.root.id}
+                        buildMode={buildMode}
+                        replyingCommentID={activeReplyingCommentID}
+                        onCreateQuestion={(fp, start, end, body) =>
+                          handleCreateFileQuestion(
+                            currentStep.step_index,
+                            fp,
+                            "after",
+                            start,
+                            end,
+                            body,
+                          )
+                        }
                         onReply={handleReply}
-                        onToggleStatus={handleToggleCommentStatus}
+                        onToggleCommentStatus={handleToggleCommentStatus}
                       />
-                    ))}
-                  </div>
-                ) : null}
-              </section>
+                      {sec.after_md ? <MarkdownText text={sec.after_md} /> : null}
+                      {sec.callouts && sec.callouts.length > 0 ? (
+                        <div className="space-y-2">
+                          {sec.callouts.map((c, cIdx) => (
+                            <div
+                              key={cIdx}
+                              className="rounded-lg border border-[var(--border-subtle)] border-l-[3px] border-l-amber-400 bg-[var(--bg-canvas)] p-3 space-y-1"
+                            >
+                              <div className="text-xs font-semibold text-[var(--text-primary)]">
+                                {c.title}
+                              </div>
+                              <MarkdownText text={c.body_md} />
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </section>
+                  );
+                })}
+              </div>
+            ) : stepDiffItems.length > 0 ? (
+              <GitHubDiffView
+                files={stepDiffItems}
+                allFiles={allReviewFiles}
+                symbolIndex={symbolIndex}
+                revision={currentStep.step_index}
+                revisionLabelPrefix="Step"
+                theme={theme}
+                diffLayout="unified"
+                showFull={codeViewMode === "full"}
+                compareMode={false}
+                threadsByFile={stepThreadsByFile}
+                findingsByFile={EMPTY_FINDINGS_MAP}
+                replyingCommentID={activeReplyingCommentID}
+                onSubmitComment={(fp, side, start, end, body) =>
+                  handleCreateFileQuestion(currentStep.step_index, fp, side, start, end, body)
+                }
+                onReply={handleReply}
+                onToggleCommentStatus={handleToggleCommentStatus}
+              />
+            ) : null}
 
-              <div className="tut-pager">
+            {currentStep.checks && currentStep.checks.length > 0 ? (
+              <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
+                <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                  Verification checks
+                </h3>
+                {currentStep.checks.map((chk, idx) => (
+                  <div
+                    key={idx}
+                    className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 space-y-1.5"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className={tonePill(chk.passed ? "emerald" : "rose")}>
+                        {chk.passed ? "PASS" : "FAIL"}
+                      </span>
+                      <code className="font-mono text-xs text-[var(--text-primary)]">
+                        {chk.command}
+                      </code>
+                    </div>
+                    {chk.output_excerpt ? (
+                      <pre className="max-h-40 overflow-auto font-mono text-[11px] text-[var(--text-secondary)]">
+                        {chk.output_excerpt}
+                      </pre>
+                    ) : null}
+                  </div>
+                ))}
+              </section>
+            ) : null}
+
+            <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  Step {currentStep.step_index} questions
+                </h3>
                 <button
                   type="button"
-                  className="btn-ghost"
-                  onClick={() => {
-                    const idx = steps.findIndex(
-                      (s) => s.step_index === currentStep.step_index,
-                    );
-                    if (idx <= 0) {
-                      setViewTarget("overview");
-                    } else {
-                      setViewTarget(steps[idx - 1].step_index);
-                    }
-                    window.scrollTo({ top: 0 });
+                  className={btnGhostSm}
+                  onClick={() => setGeneralComposerOpen((v) => !v)}
+                >
+                  Ask step question
+                </button>
+              </div>
+              {generalComposerOpen ? (
+                <CommentComposer
+                  label={`Ask about Step ${currentStep.step_index}`}
+                  placeholder="Ask a question about this step..."
+                  submitLabel="Post question"
+                  submittingLabel="Posting..."
+                  submitting={submittingGeneral}
+                  error={generalError}
+                  onSubmit={(body) => handleCreateGeneralQuestion(currentStep.step_index, body)}
+                  onCancel={() => {
+                    setGeneralComposerOpen(false);
+                    setGeneralError(null);
                   }}
-                >
-                  Previous
-                </button>
-                <button
-                  type="button"
-                  className={currentStep.completed ? "btn-resolve" : "btn-ghost"}
-                  onClick={() =>
-                    void handleToggleStepCompleted(
-                      currentStep.step_index,
-                      !currentStep.completed,
-                    )
-                  }
-                >
-                  {currentStep.completed ? "Completed" : "Mark Step Done"}
-                </button>
-                {(() => {
+                />
+              ) : null}
+              {stepGeneralThreads.length > 0 ? (
+                <div className="space-y-2.5">
+                  {stepGeneralThreads.map((t) => (
+                    <CommentThreadCard
+                      key={`${currentStep.step_index}-${t.root.id}`}
+                      thread={toReviewCommentThread(t)}
+                      currentRevision={currentStep.step_index}
+                      revisionLabelPrefix="Step"
+                      allFiles={allReviewFiles}
+                      symbolIndex={symbolIndex}
+                      theme={theme}
+                      agentReplying={activeReplyingCommentID === t.root.id}
+                      onReply={handleReply}
+                      onToggleStatus={handleToggleCommentStatus}
+                    />
+                  ))}
+                </div>
+              ) : null}
+            </section>
+
+            <div className="flex items-center justify-between gap-2 pt-2">
+              <button
+                type="button"
+                className={btnSecondarySm}
+                onClick={() => {
                   const idx = steps.findIndex(
                     (s) => s.step_index === currentStep.step_index,
                   );
-                  if (idx >= 0 && idx + 1 < steps.length) {
-                    const nextStep = steps[idx + 1];
-                    return (
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        onClick={() => {
-                          setViewTarget(nextStep.step_index);
-                          window.scrollTo({ top: 0 });
-                        }}
-                      >
-                        Next: Step {nextStep.step_index}
-                      </button>
-                    );
-                  }
-                  if (tut.sources && tut.sources.length > 0) {
-                    return (
-                      <button
-                        type="button"
-                        className="btn-primary"
-                        onClick={() => {
-                          setViewTarget("sources");
-                          window.scrollTo({ top: 0 });
-                        }}
-                      >
-                        Primary Sources
-                      </button>
-                    );
-                  }
-                  return <span />;
-                })()}
-              </div>
+                  setViewTarget(idx <= 0 ? "overview" : steps[idx - 1].step_index);
+                  window.scrollTo({ top: 0 });
+                }}
+              >
+                Previous
+              </button>
+
+              <button
+                type="button"
+                className={currentStep.completed ? btnEmeraldSm : btnSecondarySm}
+                onClick={() =>
+                  void handleToggleStepCompleted(
+                    currentStep.step_index,
+                    !currentStep.completed,
+                  )
+                }
+              >
+                <Check size={12} />
+                <span>{currentStep.completed ? "Completed" : "Mark step done"}</span>
+              </button>
+
+              {(() => {
+                const idx = steps.findIndex((s) => s.step_index === currentStep.step_index);
+                if (idx >= 0 && idx + 1 < steps.length) {
+                  const nextStep = steps[idx + 1];
+                  return (
+                    <button
+                      type="button"
+                      className={btnPrimarySm}
+                      onClick={() => {
+                        setViewTarget(nextStep.step_index);
+                        window.scrollTo({ top: 0 });
+                      }}
+                    >
+                      Next: Step {nextStep.step_index}
+                    </button>
+                  );
+                }
+                if (tut.sources && tut.sources.length > 0) {
+                  return (
+                    <button
+                      type="button"
+                      className={btnPrimarySm}
+                      onClick={() => {
+                        setViewTarget("sources");
+                        window.scrollTo({ top: 0 });
+                      }}
+                    >
+                      Primary sources
+                    </button>
+                  );
+                }
+                return <span />;
+              })()}
             </div>
-          ) : null}
+          </div>
+        ) : null}
       </div>
     </AppShell>
   );

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AppShell } from "../components/AppShell";
 import { MarkdownText } from "../components/MarkdownText";
+import { segmentedItem, segmentedWrap, tonePill } from "../components/ui";
 import type { UITheme } from "../lib/highlight";
 import { fetchNote } from "../uiApi";
 import type { KBNote } from "../uiTypes";
@@ -71,43 +72,19 @@ export function NotePage({
       theme={theme}
       onToggleTheme={onToggleTheme}
       onNavigate={onNavigate}
-      topbarLeft={
-        <>
-          <span className="crumb-sep">/</span>
-          <a href="/" className="crumb-link" onClick={(e) => openLink(e, "/")}>
-            Projects
-          </a>
-          {note ? (
-            <>
-              <span className="crumb-sep">/</span>
-              <a
-                href={`/projects/${encodeURIComponent(note.project)}?tab=notes`}
-                className="crumb-link"
-                onClick={(e) =>
-                  openLink(e, `/projects/${encodeURIComponent(note.project)}?tab=notes`)
-                }
-              >
-                {note.project}
-              </a>
-              <span className="crumb-sep">/</span>
-              <span className="topbar-title">{note.name}</span>
-            </>
-          ) : null}
-        </>
-      }
       topbarRight={
         note ? (
-          <div className="segmented" role="group" aria-label="Note view mode">
+          <div className={segmentedWrap} role="group" aria-label="Note view mode">
             <button
               type="button"
-              className={!rawMode ? "segmented-item active" : "segmented-item"}
+              className={segmentedItem(!rawMode)}
               onClick={() => setRawMode(false)}
             >
               Rendered
             </button>
             <button
               type="button"
-              className={rawMode ? "segmented-item active" : "segmented-item"}
+              className={segmentedItem(rawMode)}
               onClick={() => setRawMode(true)}
             >
               Raw
@@ -116,43 +93,78 @@ export function NotePage({
         ) : null
       }
     >
-      <div className="page-container">
-        {error ? <div className="banner-error">{error}</div> : null}
+      <div className="mx-auto max-w-4xl px-4 sm:px-6 py-8 space-y-6">
+        {error ? (
+          <div className="rounded-lg border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3.5 py-2.5 text-[13px] text-[var(--accent-rose-text)]">
+            {error}
+          </div>
+        ) : null}
+
         {loading && !note ? (
-          <div className="empty-state">Loading note...</div>
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
+            Loading note...
+          </div>
         ) : note ? (
-          <div className="kb-stack">
-            <div>
-              <h1 className="list-h1">{note.name}</h1>
-              <div className="kb-pill-row">
-                <span className="mono-chip">{note.id}</span>
-                <span className="meta-chip">{note.note_type}</span>
-                <span className="muted-cell">updated {fmtDate(note.updated_at)}</span>
+          <>
+            <header className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                <a
+                  href="/"
+                  className="hover:text-[var(--text-primary)]"
+                  onClick={(e) => openLink(e, "/")}
+                >
+                  Projects
+                </a>
+                <span>/</span>
+                <a
+                  href={`/projects/${encodeURIComponent(note.project)}?tab=notes`}
+                  className="font-mono hover:text-[var(--text-primary)]"
+                  onClick={(e) =>
+                    openLink(e, `/projects/${encodeURIComponent(note.project)}?tab=notes`)
+                  }
+                >
+                  {note.project}
+                </a>
               </div>
+
+              <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+                {note.name}
+              </h1>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-mono text-[var(--text-muted)]">{note.id}</span>
+                <span className={tonePill("neutral")}>{note.note_type}</span>
+                <span className="text-[var(--text-muted)]">updated {fmtDate(note.updated_at)}</span>
+              </div>
+
               {note.tags && note.tags.length > 0 ? (
-                <div className="kb-tag-wrap" style={{ marginTop: 8 }}>
+                <div className="flex flex-wrap gap-1.5 pt-1">
                   {note.tags.map((t) => (
-                    <span key={t} className="why-category">
+                    <span key={t} className={tonePill("neutral")}>
                       {t}
                     </span>
                   ))}
                 </div>
               ) : null}
-            </div>
+            </header>
+
             {note.summary ? (
-              <section className="kb-card">
-                <strong>Summary: </strong>
-                <span>{note.summary}</span>
+              <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-[13px] text-[var(--text-secondary)]">
+                <strong className="font-semibold text-[var(--text-primary)]">Summary: </strong>
+                {note.summary}
               </section>
             ) : null}
-            <section className="kb-card">
+
+            <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
               {rawMode ? (
-                <pre className="kb-prose-pre mono">{note.content}</pre>
+                <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-xs leading-relaxed text-[var(--text-primary)]">
+                  {note.content}
+                </pre>
               ) : (
                 <MarkdownText text={note.content} />
               )}
             </section>
-          </div>
+          </>
         ) : null}
       </div>
     </AppShell>

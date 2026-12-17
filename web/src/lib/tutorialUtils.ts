@@ -1,10 +1,8 @@
-import type { CodeCanvasMode } from "./walkthroughUtils";
 import type {
   ReviewComment,
   ReviewCommentThread,
   ReviewFile,
   Review,
-  ReviewWhyNote,
   TutorialComment,
   TutorialCommentThread,
   TutorialFile,
@@ -128,23 +126,6 @@ export function normalizeTutorialNoteCategoryLabel(
   }
 }
 
-export function toReviewWhyNote(note: TutorialNote): ReviewWhyNote {
-  return {
-    id: note.id,
-    review_id: note.tutorial_id,
-    revision: note.step_index,
-    file_path: note.file_path,
-    side: "after",
-    start_line: note.start_line,
-    end_line: note.end_line,
-    order_index: note.order_index,
-    category: note.category,
-    body_md: note.body_md,
-    references: note.references,
-    created_at: note.created_at,
-  };
-}
-
 export function toReviewComment(comment: TutorialComment): ReviewComment {
   return {
     id: comment.id,
@@ -246,12 +227,6 @@ export function tutorialCompletionStats(steps: TutorialStep[]): {
     total,
     percent: Math.round((completed / total) * 100),
   };
-}
-
-export function tutorialFileCodeMode(
-  mode: "guided" | "diff" | "full",
-): CodeCanvasMode {
-  return mode === "diff" ? "diff" : "final";
 }
 
 export function isReviewTutorialEligible(

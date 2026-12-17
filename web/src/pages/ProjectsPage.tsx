@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { FolderKanban } from "lucide-react";
 import { AppShell } from "../components/AppShell";
+import { inputCls, tonePill } from "../components/ui";
 import type { UITheme } from "../lib/highlight";
 import { fetchProjects } from "../uiApi";
 import type { UIProjectsResponse } from "../uiTypes";
@@ -74,119 +75,136 @@ export function ProjectsPage({
       theme={theme}
       onToggleTheme={onToggleTheme}
       onNavigate={onNavigate}
-      topbarLeft={
-        <>
-          <span className="crumb-sep">/</span>
-          <span className="topbar-title">Projects</span>
-        </>
-      }
     >
-      <div className="page-container">
-        <div className="list-header-row">
-          <div>
-            <h1 className="list-h1">Projects</h1>
-            <p className="list-subtitle">
-              Self-hosted knowledge base, code reviews, tutorials, and active learnings.
+      <div className="mx-auto max-w-6xl px-4 sm:px-6 py-8 space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-1">
+            <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+              Projects
+            </h1>
+            <p className="text-[13px] text-[var(--text-secondary)]">
+              Self-hosted knowledge base, code reviews, tutorials, and scoped engineering learnings.
             </p>
           </div>
-          <div className="list-filters">
-            <input
-              type="search"
-              className="control-input"
-              placeholder="Filter projects..."
-              aria-label="Filter projects"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-          </div>
+          <input
+            type="search"
+            className={`${inputCls} w-60`}
+            placeholder="Filter projects..."
+            aria-label="Filter projects"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
         </div>
 
-        {error ? <div className="banner-error">{error}</div> : null}
+        {error ? (
+          <div className="rounded-lg border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3.5 py-2.5 text-[13px] text-[var(--accent-rose-text)]">
+            {error}
+          </div>
+        ) : null}
 
         {data ? (
-          <div className="kb-stats-grid">
-            <div className="kb-stat-card">
-              <div className="kb-stat-label">Projects</div>
-              <div className="kb-stat-value">{data.total_projects}</div>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-7">
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3">
+              <div className="text-xs text-[var(--text-muted)]">Projects</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--text-primary)]">
+                {data.total_projects}
+              </div>
             </div>
-            <div className="kb-stat-card">
-              <div className="kb-stat-label">Docs &amp; Chats</div>
-              <div className="kb-stat-value">{data.stats.documents}</div>
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3">
+              <div className="text-xs text-[var(--text-muted)]">Docs &amp; chats</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--text-primary)]">
+                {data.stats.documents}
+              </div>
             </div>
-            <div className="kb-stat-card">
-              <div className="kb-stat-label">Memory Notes</div>
-              <div className="kb-stat-value">{data.stats.notes}</div>
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3">
+              <div className="text-xs text-[var(--text-muted)]">Memory notes</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--text-primary)]">
+                {data.stats.notes}
+              </div>
             </div>
             <a
-              className="kb-stat-card kb-stat-card--link"
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 hover:border-[var(--border-strong)] transition-colors duration-150"
               href="/learnings"
               onClick={(e) => openLink(e, "/learnings")}
             >
-              <div className="kb-stat-label">Active Learnings</div>
-              <div className="kb-stat-value">{data.stats.learnings}</div>
+              <div className="text-xs text-[var(--text-muted)]">Active learnings</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--text-primary)]">
+                {data.stats.learnings}
+              </div>
             </a>
             <a
-              className="kb-stat-card kb-stat-card--link"
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 hover:border-[var(--border-strong)] transition-colors duration-150"
               href="/resources"
               onClick={(e) => openLink(e, "/resources")}
             >
-              <div className="kb-stat-label">Resources</div>
-              <div className="kb-stat-value">{data.stats.resources}</div>
+              <div className="text-xs text-[var(--text-muted)]">Resources</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--text-primary)]">
+                {data.stats.resources}
+              </div>
             </a>
-            {data.stats.candidate_learnings > 0 ? (
-              <a
-                className="kb-stat-card kb-stat-card--link kb-stat-card--warn"
-                href="/learnings?status=candidate"
-                onClick={(e) => openLink(e, "/learnings?status=candidate")}
-              >
-                <div className="kb-stat-label">Candidates</div>
-                <div className="kb-stat-value">{data.stats.candidate_learnings}</div>
-              </a>
-            ) : null}
             <a
-              className="kb-stat-card kb-stat-card--link"
+              className={[
+                "rounded-lg border px-3.5 py-3 transition-colors duration-150",
+                data.stats.candidate_learnings > 0
+                  ? "border-[var(--accent-amber-border)] bg-[var(--accent-amber-bg)] hover:brightness-110"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]",
+              ].join(" ")}
+              href="/learnings?status=candidate"
+              onClick={(e) => openLink(e, "/learnings?status=candidate")}
+            >
+              <div className="text-xs text-[var(--text-muted)]">Candidates</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--text-primary)]">
+                {data.stats.candidate_learnings}
+              </div>
+            </a>
+            <a
+              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 hover:border-[var(--border-strong)] transition-colors duration-150"
               href="/jobs"
               onClick={(e) => openLink(e, "/jobs")}
             >
-              <div className="kb-stat-label">Active Jobs</div>
-              <div className="kb-stat-value">{data.stats.active_jobs}</div>
+              <div className="text-xs text-[var(--text-muted)]">Active jobs</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-[var(--text-primary)]">
+                {data.stats.active_jobs}
+              </div>
             </a>
           </div>
         ) : null}
 
         {loading && !data ? (
-          <div className="empty-state">Loading projects...</div>
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
+            Loading projects...
+          </div>
         ) : !data || data.projects.length === 0 ? (
-          <div className="empty-state">
-            <FolderKanban size={20} />
-            <div>No matching projects.</div>
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center space-y-2">
+            <FolderKanban size={20} className="mx-auto text-[var(--text-muted)]" />
+            <div className="text-[13px] text-[var(--text-secondary)]">No matching projects.</div>
           </div>
         ) : (
-          <div className="table-surface">
-            <table className="reviews-table">
+          <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            <table className="w-full border-collapse text-left text-[13px]">
               <thead>
-                <tr>
-                  <th>Project</th>
-                  <th>Brief</th>
-                  <th className="col-num">Docs &amp; Chats</th>
-                  <th className="col-num">Notes</th>
-                  <th>Jobs</th>
-                  <th className="col-num">Updated</th>
+                <tr className="border-b border-[var(--border-subtle)] text-xs font-medium text-[var(--text-muted)]">
+                  <th className="px-4 py-2.5">Project</th>
+                  <th className="px-3 py-2.5">Brief</th>
+                  <th className="px-3 py-2.5 text-right">Docs &amp; chats</th>
+                  <th className="px-3 py-2.5 text-right">Notes</th>
+                  <th className="px-3 py-2.5">Jobs</th>
+                  <th className="px-4 py-2.5 text-right">Updated</th>
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {data.projects.map((p) => {
                   const href = `/projects/${encodeURIComponent(p.project)}`;
                   return (
                     <tr
                       key={p.project}
-                      className="review-row"
+                      className="cursor-pointer hover:bg-[var(--bg-elevated)]/55 transition-colors duration-150"
                       onClick={() => onNavigate(href)}
                     >
-                      <td>
+                      <td className="px-4 py-3">
                         <a
                           href={href}
-                          className="review-link"
+                          className="font-mono text-[13px] font-medium text-[var(--text-primary)] hover:text-[var(--accent-emerald-text)] transition-colors duration-150"
                           onClick={(e) => {
                             e.stopPropagation();
                             openLink(e, href);
@@ -195,21 +213,25 @@ export function ProjectsPage({
                           {p.project}
                         </a>
                       </td>
-                      <td>
+                      <td className="px-3 py-3">
                         {p.has_brief ? (
-                          <span className="status-pill status-pill--approved">brief</span>
+                          <span className={tonePill("emerald")}>brief</span>
                         ) : (
-                          <span className="muted-cell">-</span>
+                          <span className="text-xs text-[var(--text-muted)]">-</span>
                         )}
                       </td>
-                      <td className="col-num">{p.documents}</td>
-                      <td className="col-num">{p.notes}</td>
-                      <td onClick={(e) => e.stopPropagation()}>
-                        <div className="action-group">
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                        {p.documents}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                        {p.notes}
+                      </td>
+                      <td className="px-3 py-3" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center gap-1.5">
                           {p.active_jobs > 0 ? (
                             <a
                               href={`${href}?tab=jobs`}
-                              className="status-pill status-pill--open"
+                              className={tonePill("sky")}
                               onClick={(e) => openLink(e, `${href}?tab=jobs`)}
                             >
                               {p.active_jobs} active
@@ -218,7 +240,7 @@ export function ProjectsPage({
                           {p.failed_jobs > 0 ? (
                             <a
                               href={`${href}?tab=jobs&status=failed`}
-                              className="status-pill status-pill--changes_requested"
+                              className={tonePill("rose")}
                               onClick={(e) => openLink(e, `${href}?tab=jobs&status=failed`)}
                             >
                               {p.failed_jobs} failed
@@ -227,7 +249,7 @@ export function ProjectsPage({
                           {p.active_jobs === 0 && p.failed_jobs === 0 ? (
                             <a
                               href={`${href}?tab=jobs`}
-                              className="muted-cell"
+                              className="text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)]"
                               onClick={(e) => openLink(e, `${href}?tab=jobs`)}
                             >
                               idle
@@ -235,7 +257,9 @@ export function ProjectsPage({
                           ) : null}
                         </div>
                       </td>
-                      <td className="col-num muted-cell">{fmtDate(p.last_updated_at)}</td>
+                      <td className="px-4 py-3 text-right font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                        {fmtDate(p.last_updated_at)}
+                      </td>
                     </tr>
                   );
                 })}

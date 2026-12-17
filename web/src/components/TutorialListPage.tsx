@@ -4,6 +4,15 @@ import { cancelTutorial, listTutorials, retryTutorial } from "../api";
 import type { UITheme } from "../lib/highlight";
 import type { TutorialSummaryResponse } from "../types";
 import { AppShell } from "./AppShell";
+import {
+  btnDangerSm,
+  btnSecondarySm,
+  segmentedItem,
+  segmentedWrap,
+  selectCls,
+  tonePill,
+  type SemanticTone,
+} from "./ui";
 
 interface TutorialListPageProps {
   theme: UITheme;
@@ -21,13 +30,19 @@ const STATUS_OPTIONS = [
   { value: "cancelled", label: "Cancelled" },
 ];
 
-const STATUS_DISPLAY: Record<string, string> = {
-  requested: "Requested",
-  generating: "Generating",
-  ready: "Ready",
-  failed: "Failed",
-  cancelled: "Cancelled",
-};
+function tutorialTone(status: string): SemanticTone {
+  switch (status) {
+    case "ready":
+      return "emerald";
+    case "generating":
+    case "requested":
+      return "sky";
+    case "failed":
+      return "rose";
+    default:
+      return "neutral";
+  }
+}
 
 function formatDate(raw: string): string {
   const d = new Date(raw);
@@ -116,9 +131,7 @@ export function TutorialListPage({
           ? await retryTutorial(tutorial.id)
           : await cancelTutorial(tutorial.id);
       setTutorials((prev) =>
-        prev.map((row) =>
-          row.id === updated.id ? { ...row, ...updated } : row,
-        ),
+        prev.map((row) => (row.id === updated.id ? { ...row, ...updated } : row)),
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to update tutorial");
@@ -134,26 +147,22 @@ export function TutorialListPage({
       theme={theme}
       onToggleTheme={onToggleTheme}
       onNavigate={onNavigate}
-      topbarLeft={
-        <>
-          <span className="crumb-sep">/</span>
-          <span className="topbar-title">Tutorials</span>
-        </>
-      }
     >
-      <div className="page-container">
-        <div className="list-header-row">
-          <div>
-            <h1 className="list-h1">Learn the PR tutorials</h1>
-            <p className="list-subtitle">
-              Standalone, compiler-verified guided implementations of core pull request concepts with inline Q&amp;A.
+      <div className="mx-auto max-w-6xl px-4 sm:px-6 py-8 space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-1">
+            <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+              Learn the PR tutorials
+            </h1>
+            <p className="text-[13px] text-[var(--text-secondary)]">
+              Standalone compiler-verified walkthroughs of pull request architectures with inline Q&amp;A.
             </p>
           </div>
 
-          <div className="list-filters">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               aria-label="Filter by project"
-              className="control-select"
+              className={selectCls}
               value={projectFilter}
               onChange={(e) => setProjectFilter(e.target.value)}
             >
@@ -165,18 +174,14 @@ export function TutorialListPage({
               ))}
             </select>
 
-            <div className="segmented" role="tablist" aria-label="Filter by status">
+            <div className={segmentedWrap} role="tablist" aria-label="Filter by status">
               {STATUS_OPTIONS.map((opt) => (
                 <button
                   key={opt.value || "all"}
                   type="button"
                   role="tab"
                   aria-selected={statusFilter === opt.value}
-                  className={
-                    statusFilter === opt.value
-                      ? "segmented-item active"
-                      : "segmented-item"
-                  }
+                  className={segmentedItem(statusFilter === opt.value)}
                   onClick={() => setStatusFilter(opt.value)}
                 >
                   {opt.label}
@@ -186,143 +191,110 @@ export function TutorialListPage({
           </div>
         </div>
 
-        {error ? <div className="banner-error">{error}</div> : null}
+        {error ? (
+          <div className="rounded-lg border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3.5 py-2.5 text-[13px] text-[var(--accent-rose-text)]">
+            {error}
+          </div>
+        ) : null}
 
         {loading ? (
-          <div className="empty-state">Loading tutorials...</div>
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
+            Loading tutorials...
+          </div>
         ) : tutorials.length === 0 ? (
-          <div className="empty-state">
-            <GraduationCap size={20} />
-            <div>No tutorials match the active filters.</div>
-            <span>Open any ready code review and click Learn to generate one.</span>
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center space-y-2">
+            <GraduationCap size={20} className="mx-auto text-[var(--text-muted)]" />
+            <div className="text-[13px] text-[var(--text-secondary)]">
+              No tutorials match the active filters.
+            </div>
+            <p className="text-xs text-[var(--text-muted)]">
+              Open any ready code review and click Learn PR to generate one.
+            </p>
           </div>
         ) : (
-          <div className="table-surface">
-            <table className="reviews-table">
+          <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            <table className="w-full border-collapse text-left text-[13px]">
               <thead>
-                <tr>
-                  <th>Tutorial</th>
-                  <th>Project</th>
-                  <th>Source PR</th>
-                  <th>Status</th>
-                  <th className="col-num">Progress</th>
-                  <th className="col-num">Open Q&amp;A</th>
-                  <th className="col-num">Updated (UTC)</th>
-                  <th className="col-actions" aria-label="Actions" />
+                <tr className="border-b border-[var(--border-subtle)] text-xs font-medium text-[var(--text-muted)]">
+                  <th className="px-4 py-2.5">Tutorial</th>
+                  <th className="px-3 py-2.5">Project</th>
+                  <th className="px-3 py-2.5">Status</th>
+                  <th className="px-3 py-2.5 text-right">Progress</th>
+                  <th className="px-3 py-2.5 text-right">Questions</th>
+                  <th className="px-3 py-2.5 text-right">Updated</th>
+                  <th className="px-4 py-2.5 text-right" aria-label="Actions" />
                 </tr>
               </thead>
-              <tbody>
-                {tutorials.map((t) => {
-                  const canRetry =
-                    t.status === "failed" ||
-                    t.status === "cancelled" ||
-                    t.status === "generating";
-                  const canCancel =
-                    t.status === "requested" || t.status === "generating";
+              <tbody className="divide-y divide-[var(--border-subtle)]">
+                {tutorials.map((tut) => {
+                  const busy = busyIDs.has(tut.id);
+                  const href = `/tutorials/${encodeURIComponent(tut.id)}`;
                   return (
                     <tr
-                      key={t.id}
-                      className="review-row"
-                      onClick={() => onOpenTutorial(t.id)}
+                      key={tut.id}
+                      className="cursor-pointer hover:bg-[var(--bg-elevated)]/55 transition-colors duration-150"
+                      onClick={() => onOpenTutorial(tut.id)}
                     >
-                      <td>
+                      <td className="px-4 py-3">
                         <a
-                          href={`/tutorials/${encodeURIComponent(t.id)}`}
-                          className="review-link"
+                          href={href}
+                          className="font-medium text-[var(--text-primary)] hover:text-[var(--accent-emerald-text)]"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                              return;
-                            }
-                            e.preventDefault();
-                            onOpenTutorial(t.id);
-                          }}
-                        >
-                          {t.title}
-                        </a>
-                        <div className="review-id-sub">
-                          {t.id}
-                          {t.language ? ` · ${t.language}` : ""}
-                        </div>
-                      </td>
-                      <td>
-                        <a
-                          href={`/projects/${encodeURIComponent(t.project)}?tab=tutorials`}
-                          className="project-link"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                              return;
-                            }
-                            e.preventDefault();
-                            onNavigate(`/projects/${encodeURIComponent(t.project)}?tab=tutorials`);
-                          }}
-                        >
-                          {t.project}
-                        </a>
-                      </td>
-                      <td className="mono-cell">
-                        {t.review_id ? (
-                          <a
-                            href={`/reviews/${encodeURIComponent(t.review_id)}`}
-                            className="project-link"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                                return;
-                              }
+                            if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
                               e.preventDefault();
-                              onNavigate(`/reviews/${encodeURIComponent(t.review_id!)}`);
-                            }}
-                          >
-                            {t.review_id}
-                          </a>
-                        ) : (
-                          "Standalone"
-                        )}
+                              onOpenTutorial(tut.id);
+                            }
+                          }}
+                        >
+                          {tut.title}
+                        </a>
+                        {tut.status_message ? (
+                          <div className="text-xs text-[var(--text-muted)] line-clamp-1">
+                            {tut.status_message}
+                          </div>
+                        ) : null}
                       </td>
-                      <td>
-                        <span className={`status-pill status-pill--tut-${t.status}`}>
-                          {STATUS_DISPLAY[t.status] ?? t.status}
-                        </span>
+                      <td className="px-3 py-3 font-mono text-xs text-[var(--text-secondary)]">
+                        {tut.project}
                       </td>
-                      <td className="col-num">
-                        {t.step_count > 0
-                          ? `${t.completed_step_count}/${t.step_count}`
-                          : "-"}
+                      <td className="px-3 py-3">
+                        <span className={tonePill(tutorialTone(tut.status))}>{tut.status}</span>
                       </td>
-                      <td className="col-num">
-                        {t.open_comment_count > 0 ? (
-                          <span className="open-count">{t.open_comment_count}</span>
-                        ) : (
-                          "0"
-                        )}
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                        {tut.completed_step_count}/{tut.step_count}
                       </td>
-                      <td className="col-num muted-cell">{formatDate(t.updated_at)}</td>
-                      <td className="col-actions" onClick={(e) => e.stopPropagation()}>
-                        <div className="row-actions-group">
-                          {canRetry ? (
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                        {tut.open_comment_count}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums text-[var(--text-muted)] whitespace-nowrap">
+                        {formatDate(tut.updated_at)}
+                      </td>
+                      <td
+                        className="px-4 py-3 text-right whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="inline-flex items-center gap-1.5">
+                          {tut.status === "failed" || tut.status === "cancelled" ? (
                             <button
                               type="button"
-                              className="icon-btn"
-                              disabled={busyIDs.has(t.id)}
-                              title="Retry generation"
-                              aria-label={`Retry ${t.title}`}
-                              onClick={() => void handleAction(t, "retry")}
+                              className={btnSecondarySm}
+                              disabled={busy}
+                              onClick={() => void handleAction(tut, "retry")}
                             >
-                              <RotateCw size={14} />
+                              <RotateCw size={12} />
+                              <span>Retry</span>
                             </button>
                           ) : null}
-                          {canCancel ? (
+                          {tut.status === "requested" || tut.status === "generating" ? (
                             <button
                               type="button"
-                              className="icon-btn"
-                              disabled={busyIDs.has(t.id)}
-                              title="Cancel generation"
-                              aria-label={`Cancel ${t.title}`}
-                              onClick={() => void handleAction(t, "cancel")}
+                              className={btnDangerSm}
+                              disabled={busy}
+                              onClick={() => void handleAction(tut, "cancel")}
                             >
-                              <XCircle size={14} />
+                              <XCircle size={12} />
+                              <span>Cancel</span>
                             </button>
                           ) : null}
                         </div>
