@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import {
   canAskAuditFinding,
+  collectGroupedFindingMessages,
   groupFindingsByDuplicate,
   isFindingMessageAwaitingReply,
   type GroupedFinding,
@@ -215,7 +216,15 @@ function DrawerFindingCard({
       : primary.file_path
     : "General";
 
+  const threadEntries = useMemo(
+    () => collectGroupedFindingMessages(grouped),
+    [grouped],
+  );
+
   async function handleAskSubmit(body: string) {
+    if (!canAsk) {
+      return;
+    }
     setAskBusy(true);
     setAskError(null);
     try {
@@ -312,12 +321,13 @@ function DrawerFindingCard({
         </div>
       ) : null}
 
-      {primary.messages && primary.messages.length > 0 ? (
+      {threadEntries.length > 0 ? (
         <div className="audit-finding-messages">
-          {primary.messages.map((msg) => {
+          {threadEntries.map(({ message: msg, finding: sourceFinding }) => {
             const waitingForReply = isFindingMessageAwaitingReply(
               auditStatus,
-              primary.messages,
+              sourceFinding.triage_status,
+              sourceFinding.messages,
               msg,
             );
             return (
@@ -340,7 +350,7 @@ function DrawerFindingCard({
                     ) : (
                       <>
                         <Bot size={11} />
-                        <span>{msg.reviewer || primary.reviewer}</span>
+                        <span>{msg.reviewer || sourceFinding.reviewer}</span>
                       </>
                     )}
                   </span>
@@ -352,7 +362,7 @@ function DrawerFindingCard({
                   {waitingForReply ? (
                     <span className="audit-msg-waiting" role="status">
                       <Loader2 size={11} className="spin" />
-                      <span>Waiting for {primary.reviewer}...</span>
+                      <span>Waiting for {sourceFinding.reviewer}...</span>
                     </span>
                   ) : null}
                 </div>
@@ -363,7 +373,8 @@ function DrawerFindingCard({
                     allFiles,
                     msg.references,
                     {
-                      currentFilePath: primary.file_path || undefined,
+                      currentFilePath:
+                        sourceFinding.file_path || primary.file_path || undefined,
                       symbolIndex,
                     },
                   );
@@ -400,7 +411,7 @@ function DrawerFindingCard({
         </div>
       ) : null}
 
-      {canAsk && askOpen ? (
+      {askOpen ? (
         <div className="audit-ask-wrap">
           <CommentComposer
             compact
@@ -408,7 +419,14 @@ function DrawerFindingCard({
             placeholder={`Ask ${primary.reviewer} to clarify or verify a code path...`}
             submitLabel={`Send to ${primary.reviewer}`}
             submittingLabel="Sending..."
+            hint={canAsk ? undefined : "Questions closed"}
             submitting={askBusy}
+            submitDisabled={!canAsk}
+            disabledNotice={
+              !canAsk
+                ? `${primary.reviewer} is no longer accepting questions on this audit. Copy your draft or close this box.`
+                : undefined
+            }
             error={askError}
             onSubmit={handleAskSubmit}
             onCancel={() => {

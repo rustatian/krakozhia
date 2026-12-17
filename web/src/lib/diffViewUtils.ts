@@ -6,6 +6,7 @@ import type {
   ReviewAuditStatus,
   ReviewFinding,
   ReviewFindingMessage,
+  ReviewFindingTriageStatus,
 } from "../types";
 import { splitContentLines } from "./reviewUtils";
 
@@ -62,6 +63,11 @@ export interface GroupedFinding {
   primary: ReviewFinding;
   reviewers: string[];
   duplicates: ReviewFinding[];
+}
+
+export interface GroupedFindingMessageEntry {
+  message: ReviewFindingMessage;
+  finding: ReviewFinding;
 }
 
 export interface LineRangeSelection {
@@ -572,19 +578,70 @@ export function canAskAuditFinding(
   );
 }
 
+export function collectGroupedFindingMessages(
+  grouped: GroupedFinding,
+): GroupedFindingMessageEntry[] {
+  const entries: GroupedFindingMessageEntry[] = [];
+  for (const finding of [grouped.primary, ...grouped.duplicates]) {
+    for (const message of finding.messages ?? []) {
+      entries.push({ message, finding });
+    }
+  }
+  entries.sort((a, b) => a.message.id - b.message.id);
+  return entries;
+}
+
 export function isFindingMessageAwaitingReply(
   auditStatus: ReviewAuditStatus | undefined,
+  triageStatus: ReviewFindingTriageStatus | undefined,
   messages: readonly ReviewFindingMessage[] | undefined,
   message: ReviewFindingMessage,
 ): boolean {
   if (isTerminalAuditStatus(auditStatus) || message.author === "reviewer") {
     return false;
   }
+  if (
+    message.author === "main_agent" &&
+    (auditStatus !== "rebuttal_running" || triageStatus !== "disputed")
+  ) {
+    return false;
+  }
+
   const list = messages ?? [];
-  return !list.some(
-    (candidate) =>
-      candidate.author === "reviewer" &&
-      (candidate.reply_to_message_id === message.id ||
-        (!candidate.reply_to_message_id && candidate.id > message.id)),
-  );
+  const prompts: ReviewFindingMessage[] = [];
+  const replies: ReviewFindingMessage[] = [];
+  for (const candidate of list) {
+    if (candidate.author === "reviewer") {
+      replies.push(candidate);
+    } else {
+      prompts.push(candidate);
+    }
+  }
+  prompts.sort((a, b) => a.id - b.id);
+  replies.sort((a, b) => a.id - b.id);
+
+  const answeredIDs = new Set<number>();
+  const unlinkedReplies: ReviewFindingMessage[] = [];
+  for (const reply of replies) {
+    if (reply.reply_to_message_id) {
+      answeredIDs.add(reply.reply_to_message_id);
+    } else {
+      unlinkedReplies.push(reply);
+    }
+  }
+
+  if (answeredIDs.has(message.id)) {
+    return false;
+  }
+
+  for (const reply of unlinkedReplies) {
+    const match = prompts.find(
+      (prompt) => !answeredIDs.has(prompt.id) && prompt.id < reply.id,
+    );
+    if (match) {
+      answeredIDs.add(match.id);
+    }
+  }
+
+  return !answeredIDs.has(message.id);
 }

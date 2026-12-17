@@ -11,6 +11,7 @@ import {
   buildRawDiffRows,
   buildSplitRows,
   canAskAuditFinding,
+  collectGroupedFindingMessages,
   groupFindingsByDuplicate,
   isFindingMessageAwaitingReply,
   isLineInSelection,
@@ -169,7 +170,7 @@ describe("diffViewUtils", () => {
     }
   });
 
-  it("detects unanswered questions and challenges while hiding waiting state on terminal audits", () => {
+  it("detects unanswered questions and challenges with triage, failure, and 1-to-1 unlinked matching", () => {
     const q1: ReviewFindingMessage = {
       id: 1,
       finding_id: 3,
@@ -196,23 +197,144 @@ describe("diffViewUtils", () => {
       body_md: "Second queued question",
       created_at: "2026-12-16T00:02:00Z",
     };
-    const c1: ReviewFindingMessage = {
+    const q3Failed: ReviewFindingMessage = {
       id: 4,
+      finding_id: 3,
+      author: "human",
+      stance: "question",
+      body_md: "Question whose activity failed",
+      created_at: "2026-12-16T00:02:30Z",
+    };
+    const r3Failed: ReviewFindingMessage = {
+      id: 5,
+      finding_id: 3,
+      reply_to_message_id: 4,
+      author: "reviewer",
+      reviewer: "codex",
+      stance: "failed",
+      body_md: "Follow-up failed: token expired",
+      created_at: "2026-12-16T00:02:45Z",
+    };
+    const c1: ReviewFindingMessage = {
+      id: 6,
       finding_id: 3,
       author: "main_agent",
       stance: "challenge",
       body_md: "Challenge waiting for reply",
       created_at: "2026-12-16T00:03:00Z",
     };
-    const messages = [q1, r1, q2, c1];
+    const messages = [q1, r1, q2, q3Failed, r3Failed, c1];
 
-    expect(isFindingMessageAwaitingReply("awaiting_human", messages, q1)).toBe(false);
-    expect(isFindingMessageAwaitingReply("awaiting_human", messages, r1)).toBe(false);
-    expect(isFindingMessageAwaitingReply("awaiting_human", messages, q2)).toBe(true);
-    expect(isFindingMessageAwaitingReply("rebuttal_running", messages, c1)).toBe(true);
-    expect(isFindingMessageAwaitingReply("reviewing", [q2], q2)).toBe(true);
-    expect(isFindingMessageAwaitingReply("completed", messages, q2)).toBe(false);
-    expect(isFindingMessageAwaitingReply("cancelled", messages, q2)).toBe(false);
-    expect(isFindingMessageAwaitingReply("failed", messages, q2)).toBe(false);
+    expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", messages, q1)).toBe(false);
+    expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", messages, r1)).toBe(false);
+    expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", messages, q2)).toBe(true);
+    expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", messages, q3Failed)).toBe(false);
+    expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", messages, r3Failed)).toBe(false);
+    expect(isFindingMessageAwaitingReply("rebuttal_running", "disputed", messages, c1)).toBe(true);
+    expect(isFindingMessageAwaitingReply("rebuttal_running", "pending", messages, c1)).toBe(false);
+    expect(isFindingMessageAwaitingReply("awaiting_triage", "pending", messages, c1)).toBe(false);
+    expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", messages, c1)).toBe(false);
+    expect(isFindingMessageAwaitingReply("reviewing", "pending", [q2], q2)).toBe(true);
+    expect(isFindingMessageAwaitingReply("completed", "confirmed", messages, q2)).toBe(false);
+    expect(isFindingMessageAwaitingReply("cancelled", "confirmed", messages, q2)).toBe(false);
+    expect(isFindingMessageAwaitingReply("failed", "confirmed", messages, q2)).toBe(false);
+
+    const u1: ReviewFindingMessage = {
+      id: 10,
+      finding_id: 4,
+      author: "human",
+      stance: "question",
+      body_md: "First unlinked question",
+      created_at: "2026-12-16T00:00:00Z",
+    };
+    const u2: ReviewFindingMessage = {
+      id: 11,
+      finding_id: 4,
+      author: "human",
+      stance: "question",
+      body_md: "Second unlinked question",
+      created_at: "2026-12-16T00:01:00Z",
+    };
+    const unlinkedReply1: ReviewFindingMessage = {
+      id: 12,
+      finding_id: 4,
+      author: "reviewer",
+      reviewer: "codex",
+      stance: "maintained",
+      body_md: "First legacy unlinked reply",
+      created_at: "2026-12-16T00:02:00Z",
+    };
+    const unlinkedReply2: ReviewFindingMessage = {
+      id: 13,
+      finding_id: 4,
+      author: "reviewer",
+      reviewer: "codex",
+      stance: "revised",
+      body_md: "Second legacy unlinked reply",
+      created_at: "2026-12-16T00:03:00Z",
+    };
+    expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", [u1, u2, unlinkedReply1], u1)).toBe(false);
+    expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", [u1, u2, unlinkedReply1], u2)).toBe(true);
+    expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", [u1, u2, unlinkedReply1, unlinkedReply2], u2)).toBe(false);
+
+    const explicitReplyToU2: ReviewFindingMessage = {
+      id: 14,
+      finding_id: 4,
+      reply_to_message_id: 11,
+      author: "reviewer",
+      reviewer: "codex",
+      stance: "maintained",
+      body_md: "Explicit reply to second question",
+      created_at: "2026-12-16T00:02:00Z",
+    };
+    expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", [u1, u2, explicitReplyToU2, unlinkedReply2], u1)).toBe(false);
+    expect(isFindingMessageAwaitingReply("awaiting_human", "confirmed", [u1, u2, explicitReplyToU2, unlinkedReply2], u2)).toBe(false);
+  });
+
+  it("collects grouped finding messages from primary and duplicate findings chronologically", () => {
+    const dupQ: ReviewFindingMessage = {
+      id: 5,
+      finding_id: 20,
+      author: "human",
+      stance: "question",
+      body_md: "Early question on codex finding",
+      created_at: "2026-12-16T00:00:00Z",
+    };
+    const primaryQ: ReviewFindingMessage = {
+      id: 8,
+      finding_id: 10,
+      author: "human",
+      stance: "question",
+      body_md: "Later question on agy finding",
+      created_at: "2026-12-16T00:01:00Z",
+    };
+    const dupReply: ReviewFindingMessage = {
+      id: 9,
+      finding_id: 20,
+      reply_to_message_id: 5,
+      author: "reviewer",
+      reviewer: "codex",
+      stance: "maintained",
+      body_md: "Codex reply on duplicate finding",
+      created_at: "2026-12-16T00:02:00Z",
+    };
+
+    const primary = makeFinding({ id: 10, reviewer: "agy", messages: [primaryQ] });
+    const dup = makeFinding({
+      id: 20,
+      reviewer: "codex",
+      duplicate_of_id: 10,
+      messages: [dupQ, dupReply],
+    });
+    const [grouped] = groupFindingsByDuplicate([primary, dup]);
+    const entries = collectGroupedFindingMessages(grouped);
+
+    expect(entries.map((e) => [e.message.id, e.finding.id, e.finding.reviewer])).toEqual([
+      [5, 20, "codex"],
+      [8, 10, "agy"],
+      [9, 20, "codex"],
+    ]);
+    expect(isFindingMessageAwaitingReply("awaiting_human", entries[0].finding.triage_status, entries[0].finding.messages, entries[0].message)).toBe(false);
+    expect(isFindingMessageAwaitingReply("awaiting_human", entries[1].finding.triage_status, entries[1].finding.messages, entries[1].message)).toBe(true);
   });
 });

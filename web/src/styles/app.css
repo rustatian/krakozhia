@@ -820,6 +820,16 @@ button:disabled {
   font-size: 12px;
 }
 
+.inline-notice {
+  margin: 6px 0 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  background-color: var(--amber-bg);
+  border: 1px solid var(--amber);
+  color: var(--text);
+}
+
 /* IDE workspace */
 
 .ide-body {
@@ -5748,6 +5758,11 @@ button:disabled {
 .audit-stance--revised {
   background-color: var(--yellow-bg);
   color: var(--yellow);
+}
+
+.audit-stance--failed {
+  background-color: var(--red-bg);
+  color: var(--sev-high-text);
 }
 
 .audit-msg-waiting {
