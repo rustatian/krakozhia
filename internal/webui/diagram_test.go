@@ -76,3 +76,34 @@ func TestReviewDiagramViewRendersSVGGraphPreviewToggleAndFlowConnections(t *test
 		t.Fatalf("fallback mermaid missing lazy block markers:\n%s", fb)
 	}
 }
+
+func TestBuildDiagramSVGLayoutHandlesBidirectionalCyclesCompactly(t *testing.T) {
+	t.Parallel()
+
+	diagram := &store.ReviewDiagram{
+		Direction: "lr",
+		Nodes: []store.ReviewDiagramNode{
+			{ID: "a", Label: "Client"},
+			{ID: "b", Label: "FutureSlot"},
+			{ID: "c", Label: "RedisDriver"},
+		},
+		Edges: []store.ReviewDiagramEdge{
+			{From: "a", To: "b", Label: "pending"},
+			{From: "b", To: "c", Label: "spawn"},
+			{From: "c", To: "b", Label: "complete"},
+		},
+	}
+	layout := buildDiagramSVGLayout(diagram, nil)
+	if len(layout.Nodes) != 3 {
+		t.Fatalf("len(Nodes) = %d, want 3", len(layout.Nodes))
+	}
+	maxCol := 0
+	for _, n := range layout.Nodes {
+		if n.Col > maxCol {
+			maxCol = n.Col
+		}
+	}
+	if maxCol != 2 {
+		t.Fatalf("bidirectional cycle expanded columns to %d, want 2", maxCol)
+	}
+}
