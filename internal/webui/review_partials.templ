@@ -353,6 +353,16 @@ templ ReviewAuditStrip(page store.ReviewPageData, compareRev int, agentOnline bo
 			}
 		</div>
 		<div class="row">
+			if audit != nil {
+				<button
+					type="button"
+					class="btn btn--xs"
+					hx-get={ fmt.Sprintf("/reviews/%s/partials/audit-prompts?audit=%s", url.PathEscape(page.Review.ID), url.PathEscape(audit.Audit.ID)) }
+					hx-target="#audit-prompts-body"
+					hx-swap="innerHTML"
+					hx-on::after-request="if(event.detail.successful){document.getElementById('audit-prompts-dialog').showModal();}"
+				>Prompts</button>
+			}
 			if audit != nil && !store.IsTerminalAuditStatus(audit.Audit.Status) {
 				<button
 					type="button"
@@ -755,6 +765,62 @@ templ ReviewFixQueueBar(page store.ReviewPageData, compareRev int, agentOnline b
 					>Approve fix queue ({ fmt.Sprintf("%d", approved) })</button>
 				</div>
 			</div>
+		}
+	</div>
+}
+
+templ AuditPromptsPartial(auditID string, runs []store.ReviewAuditRunPrompt) {
+	<div class="stack">
+		<p class="muted" style="margin:0;font-size:12.5px">
+			Read-only snapshot of prompts and krakozhia-injected context sent to each reviewer for audit <span class="mono">{ auditID }</span> (host disk skills are excluded).
+		</p>
+		if len(runs) == 0 {
+			<div class="empty"><p style="margin:0">No reviewer runs recorded for this audit.</p></div>
+		} else {
+			for _, run := range runs {
+				<section class="card stack stack--sm">
+					<div class="row row--between">
+						<div class="row">
+							<span class="badge badge--ai">{ run.Reviewer }</span>
+							<span class={ auditStatusBadgeClass(run.Status) }>{ run.Status }</span>
+						</div>
+						if run.StartedAt != nil {
+							<span class="subtle" style="font-size:11.5px">Started { FormatTimeShort(*run.StartedAt) }</span>
+						}
+					</div>
+					if strings.TrimSpace(run.PromptMD) == "" && len(run.InjectedContext) == 0 {
+						<div class="banner">
+							<span>Prompt snapshot was not recorded for this run. View the static base templates on <a href="/prompts" style="color:var(--info);text-decoration:underline">/prompts</a>.</span>
+						</div>
+					} else {
+						if strings.TrimSpace(run.PromptMD) != "" {
+							<details open>
+								<summary style="cursor:pointer;font-weight:600;font-size:13px">Rendered prompt ({ fmt.Sprintf("%d chars", len(run.PromptMD)) })</summary>
+								<pre class="prompt-pre" style="margin-top:8px">{ run.PromptMD }</pre>
+							</details>
+						}
+						if len(run.InjectedContext) > 0 {
+							<div class="stack stack--sm">
+								<span class="subtle" style="font-size:11.5px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em">Injected Context &amp; Skills ({ fmt.Sprintf("%d", len(run.InjectedContext)) })</span>
+								for _, item := range run.InjectedContext {
+									<details class="card card--tight">
+										<summary class="row row--between" style="cursor:pointer;list-style:none">
+											<span class="row">
+												<span class="badge">{ item.Kind }</span>
+												<strong class="mono" style="font-size:12.5px">{ item.Name }</strong>
+											</span>
+											if item.Description != "" {
+												<span class="muted" style="font-size:12px">{ item.Description }</span>
+											}
+										</summary>
+										<pre class="prompt-pre" style="margin-top:8px">{ item.ContentMD }</pre>
+									</details>
+								}
+							</div>
+						}
+					}
+				</section>
+			}
 		}
 	</div>
 }

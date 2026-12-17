@@ -50,6 +50,8 @@ type reviewConfigDTO struct {
 	Annotations     []annotationDescriptorDTO `json:"annotations"`
 	InitialTab      string                    `json:"initial_tab,omitempty"`
 	InitialFile     string                    `json:"initial_file,omitempty"`
+	InitialView     string                    `json:"initial_view,omitempty"`
+	InitialDiff     string                    `json:"initial_diff,omitempty"`
 }
 
 type reviewAnnotationsResponseDTO struct {
@@ -78,6 +80,7 @@ func (h *Handler) registerReviewRoutes() {
 	h.mux.HandleFunc("GET /reviews/{id}/partials/findings", h.handleReviewPartialFindings)
 	h.mux.HandleFunc("GET /reviews/{id}/partials/discussion", h.handleReviewPartialDiscussion)
 	h.mux.HandleFunc("GET /reviews/{id}/partials/annotations", h.handleReviewPartialAnnotations)
+	h.mux.HandleFunc("GET /reviews/{id}/partials/audit-prompts", h.handleReviewPartialAuditPrompts)
 
 	h.mux.HandleFunc("POST /reviews/{id}/htmx/status", h.handleHTMXReviewStatus)
 	h.mux.HandleFunc("POST /reviews/{id}/htmx/inbox-status", h.handleHTMXReviewInboxStatus)
@@ -329,6 +332,15 @@ func (h *Handler) handleReviewWorkbenchPage(w http.ResponseWriter, r *http.Reque
 		annotations = buildReviewAnnotations(ctx, &page, compareRev, agentOnline, "")
 	}
 
+	initialView := strings.TrimSpace(r.URL.Query().Get("view"))
+	if initialView != "focused" && initialView != "stream" {
+		initialView = ""
+	}
+	initialDiff := strings.TrimSpace(r.URL.Query().Get("diff"))
+	if initialDiff != "unified" && initialDiff != "split" {
+		initialDiff = ""
+	}
+
 	cfg := reviewConfigDTO{
 		ReviewID:        page.Review.ID,
 		Revision:        page.Revision.Revision,
@@ -339,6 +351,8 @@ func (h *Handler) handleReviewWorkbenchPage(w http.ResponseWriter, r *http.Reque
 		Annotations:     annotations,
 		InitialTab:      initialTab,
 		InitialFile:     initialFile,
+		InitialView:     initialView,
+		InitialDiff:     initialDiff,
 	}
 
 	viewData := ReviewWorkbenchViewData{
@@ -386,6 +400,17 @@ func (h *Handler) handleReviewPartialAudit(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	renderOK(w, r, ReviewAuditStrip(page, parseIntQuery(r, "compare"), h.reviewAgentOnline(reviewID)))
+}
+
+func (h *Handler) handleReviewPartialAuditPrompts(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	auditID := strings.TrimSpace(r.URL.Query().Get("audit"))
+	runs, err := h.actions.Store.ListReviewAuditRunPrompts(r.Context(), reviewID, auditID)
+	if err != nil {
+		writeHTMXError(w, err)
+		return
+	}
+	renderOK(w, r, AuditPromptsPartial(auditID, runs))
 }
 
 func (h *Handler) handleReviewPartialFixQueue(w http.ResponseWriter, r *http.Request) {

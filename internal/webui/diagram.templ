@@ -2,94 +2,53 @@ package webui
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-type diagramLaneView struct {
-	ID    string
-	Title string
-	Tone  string
-	Nodes []store.ReviewDiagramNode
-}
-
-func buildDiagramLanes(d *store.ReviewDiagram) []diagramLaneView {
-	if d == nil || len(d.Nodes) == 0 {
-		return nil
-	}
-	if len(d.Groups) == 0 {
-		return []diagramLaneView{{
-			ID:    "flow",
-			Title: "Flow",
-			Tone:  "neutral",
-			Nodes: d.Nodes,
-		}}
-	}
-	byGroup := make(map[string][]store.ReviewDiagramNode, len(d.Groups)+1)
-	known := make(map[string]struct{}, len(d.Groups))
-	for _, g := range d.Groups {
-		known[g.ID] = struct{}{}
-	}
+func diagramNodeMap(d *store.ReviewDiagram) map[string]store.ReviewDiagramNode {
+	m := make(map[string]store.ReviewDiagramNode, len(d.Nodes))
 	for _, n := range d.Nodes {
-		gid := n.Group
-		if _, ok := known[gid]; !ok {
-			gid = "__ungrouped__"
-		}
-		byGroup[gid] = append(byGroup[gid], n)
-	}
-	lanes := make([]diagramLaneView, 0, len(d.Groups)+1)
-	for _, g := range d.Groups {
-		if nodes := byGroup[g.ID]; len(nodes) > 0 {
-			lanes = append(lanes, diagramLaneView{
-				ID:    g.ID,
-				Title: g.Title,
-				Tone:  g.Tone,
-				Nodes: nodes,
-			})
-		}
-	}
-	if extra := byGroup["__ungrouped__"]; len(extra) > 0 {
-		lanes = append(lanes, diagramLaneView{
-			ID:    "ungrouped",
-			Title: "Other",
-			Tone:  "neutral",
-			Nodes: extra,
-		})
-	}
-	return lanes
-}
-
-func diagramRoleBadgeClass(role string) string {
-	switch role {
-	case "entry":
-		return "badge badge--info"
-	case "guard", "warn":
-		return "badge badge--warn"
-	case "io":
-		return "badge badge--ok"
-	case "error":
-		return "badge badge--danger"
-	case "shutdown":
-		return "badge badge--ai"
-	default:
-		return "badge"
-	}
-}
-
-func diagramNodeLabelMap(d *store.ReviewDiagram) map[string]string {
-	m := make(map[string]string, len(d.Nodes))
-	for _, n := range d.Nodes {
-		m[n.ID] = n.Label
+		m[n.ID] = n
 	}
 	return m
 }
 
+templ diagramFlowNodeChip(node store.ReviewDiagramNode, refHref func(filePath string, line int) string) {
+	if len(node.References) > 0 {
+		{{ ref := node.References[0] }}
+		if refHref != nil {
+			if href := refHref(ref.FilePath, ref.StartLine); href != "" {
+				<a class="badge mono" href={ templ.SafeURL(href) }>{ node.Label }</a>
+			} else {
+				<button
+					type="button"
+					class="badge mono"
+					data-jump-file={ ref.FilePath }
+					data-jump-line={ fmt.Sprintf("%d", ref.StartLine) }
+				>{ node.Label }</button>
+			}
+		} else {
+			<button
+				type="button"
+				class="badge mono"
+				data-jump-file={ ref.FilePath }
+				data-jump-line={ fmt.Sprintf("%d", ref.StartLine) }
+			>{ node.Label }</button>
+		}
+	} else {
+		<span class="mono">{ node.Label }</span>
+	}
+}
+
 templ ReviewDiagramView(d *store.ReviewDiagram, fallbackMermaid string, refHref func(filePath string, line int) string) {
 	if d != nil && len(d.Nodes) > 0 {
-		{{ lanes := buildDiagramLanes(d) }}
-		{{ labels := diagramNodeLabelMap(d) }}
-		<section class="card stack">
-			if d.Title != "" || d.Subtitle != "" {
+		{{ nodeMap := diagramNodeMap(d) }}
+		{{ svgMarkup := renderDiagramSVGString(d, refHref) }}
+		{{ codeText := orDefault(strings.TrimSpace(fallbackMermaid), renderStructuredDiagramCode(d)) }}
+		<section class="card stack" data-diagram-card>
+			<div class="diagram-toolbar">
 				<div>
 					if d.Title != "" {
 						<h3 style="margin:0;font-size:14.5px;font-weight:600">{ d.Title }</h3>
@@ -98,79 +57,29 @@ templ ReviewDiagramView(d *store.ReviewDiagram, fallbackMermaid string, refHref 
 						<p class="muted" style="margin:3px 0 0;font-size:12.5px">{ d.Subtitle }</p>
 					}
 				</div>
-			}
-			<div class="diagram-lanes">
-				for _, lane := range lanes {
-					<div class="diagram-lane">
-						<h4 class="diagram-lane__title">{ lane.Title }</h4>
-						for _, node := range lane.Nodes {
-							<div class="diagram-node">
-								<div class="row row--between">
-									<span class="mono" style="font-size:12.5px">{ node.Label }</span>
-									if node.Role != "" && node.Role != "default" {
-										<span class={ diagramRoleBadgeClass(node.Role) }>{ node.Role }</span>
-									}
-								</div>
-								if node.Detail != "" {
-									<p class="muted" style="margin:2px 0 0;font-size:12px">{ node.Detail }</p>
-								}
-								if len(node.References) > 0 {
-									<div class="row" style="margin-top:4px">
-										for _, ref := range node.References {
-											if refHref != nil {
-												if href := refHref(ref.FilePath, ref.StartLine); href != "" {
-													<a class="badge" href={ templ.SafeURL(href) }>
-														{ ref.FilePath }
-														if ref.StartLine > 0 {
-															{ fmt.Sprintf(":%d", ref.StartLine) }
-														}
-													</a>
-												} else {
-													<button
-														type="button"
-														class="badge"
-														data-jump-file={ ref.FilePath }
-														data-jump-line={ fmt.Sprintf("%d", ref.StartLine) }
-													>
-														{ ref.FilePath }
-														if ref.StartLine > 0 {
-															{ fmt.Sprintf(":%d", ref.StartLine) }
-														}
-													</button>
-												}
-											} else {
-												<button
-													type="button"
-													class="badge"
-													data-jump-file={ ref.FilePath }
-													data-jump-line={ fmt.Sprintf("%d", ref.StartLine) }
-												>
-													{ ref.FilePath }
-													if ref.StartLine > 0 {
-														{ fmt.Sprintf(":%d", ref.StartLine) }
-													}
-												</button>
-											}
-										}
-									</div>
-								}
-							</div>
-						}
-					</div>
-				}
+				<div class="btn-group" role="tablist" aria-label="Diagram view mode">
+					<button type="button" class="seg-btn is-active" data-diagram-toggle="preview" aria-selected="true">Preview</button>
+					<button type="button" class="seg-btn" data-diagram-toggle="code" aria-selected="false">Code</button>
+				</div>
 			</div>
+			<div class="diagram-surface" data-diagram-preview>
+				<div class="diagram-svg-wrap">
+					@templ.Raw(svgMarkup)
+				</div>
+			</div>
+			<pre class="prompt-pre" data-diagram-code hidden><code>{ codeText }</code></pre>
 			if len(d.Edges) > 0 {
 				<div class="diagram-edges">
 					<span class="subtle" style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.05em">Flow connections</span>
 					for _, edge := range d.Edges {
 						<div class="diagram-edge">
-							<span class="mono">{ labels[edge.From] }</span>
+							@diagramFlowNodeChip(nodeMap[edge.From], refHref)
 							if edge.Style == "dashed" {
 								<span class="subtle">- - -&gt;</span>
 							} else {
 								<span class="subtle">-&gt;</span>
 							}
-							<span class="mono">{ labels[edge.To] }</span>
+							@diagramFlowNodeChip(nodeMap[edge.To], refHref)
 							if edge.Label != "" {
 								<span class="muted">({ edge.Label })</span>
 							}
@@ -179,11 +88,19 @@ templ ReviewDiagramView(d *store.ReviewDiagram, fallbackMermaid string, refHref 
 				</div>
 			}
 		</section>
-	} else if fallbackMermaid != "" {
-		<section class="card">
-			<div class="prose">
-				<pre><code>{ fallbackMermaid }</code></pre>
+	} else if strings.TrimSpace(fallbackMermaid) != "" {
+		<section class="mermaid-block" data-mermaid-block>
+			<div class="mermaid-block__head">
+				<div class="btn-group" role="tablist" aria-label="Diagram view mode">
+					<button type="button" class="seg-btn is-active" data-diagram-toggle="preview" aria-selected="true">Preview</button>
+					<button type="button" class="seg-btn" data-diagram-toggle="code" aria-selected="false">Code</button>
+				</div>
+				<span class="subtle mono" style="font-size:11px">mermaid</span>
 			</div>
+			<div class="mermaid-block__preview" data-diagram-preview>
+				<span class="muted" style="font-size:12px">Rendering diagram...</span>
+			</div>
+			<pre class="mermaid-block__code" data-diagram-code hidden><code class="language-mermaid">{ fallbackMermaid }</code></pre>
 		</section>
 	}
 }

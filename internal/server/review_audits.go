@@ -507,13 +507,15 @@ func (s *Server) handleUpdateReviewAuditRunStatus(w http.ResponseWriter, r *http
 		return
 	}
 	run, err := s.store.UpdateReviewAuditRunStatus(r.Context(), &store.UpdateReviewAuditRunInput{
-		ReviewID:     reviewID,
-		AuditID:      auditID,
-		Reviewer:     reviewer,
-		Status:       req.Status,
-		StageMessage: req.StageMessage,
-		SessionID:    req.SessionID,
-		ErrorMessage: req.ErrorMessage,
+		ReviewID:        reviewID,
+		AuditID:         auditID,
+		Reviewer:        reviewer,
+		Status:          req.Status,
+		StageMessage:    req.StageMessage,
+		SessionID:       req.SessionID,
+		ErrorMessage:    req.ErrorMessage,
+		PromptMD:        req.PromptMD,
+		InjectedContext: req.InjectedContext,
 	})
 	if err != nil {
 		writeError(w, err)

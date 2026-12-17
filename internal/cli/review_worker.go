@@ -379,6 +379,17 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 
 	prompt := buildReviewerAuditPrompt(&detail, string(in.Mode), in.BaseRevision, ws)
 	hb.Update(ctx, resumeSession, "Running "+reviewer)
+	{
+		snapCtx, snapCancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
+		_, _ = a.client.UpdateReviewAuditRunStatus(snapCtx, in.ReviewID, in.AuditID, reviewer, &server.UpdateReviewAuditRunRequest{
+			Status:          store.AuditRunStatusRunning,
+			StageMessage:    "Running " + reviewer,
+			SessionID:       resumeSession,
+			PromptMD:        prompt,
+			InjectedContext: ws.injectedContext,
+		})
+		snapCancel()
+	}
 	cliRes, stopRequested, runErr := executeCLIWithWorkerStop(ctx, hb, &reviewerRunOptions{
 		Reviewer:        reviewer,
 		Binary:          bin,
@@ -960,6 +971,7 @@ type auditWorkspace struct {
 	hasProjectBrief    bool
 	learningCount      int
 	hasPriorTriage     bool
+	injectedContext    []store.InjectedContextItem
 }
 
 func (ws *auditWorkspace) Close() error {
@@ -1025,6 +1037,52 @@ func materializeReviewAuditWorkspace(
 	}
 	skillDirs, hostSkills := discoverHostSkills(defaultHostSkillRoots(extraSkillDirs))
 
+	injected := make([]store.InjectedContextItem, 0, 5)
+	if globalInstructions != "" {
+		desc := "Global AGENTS.md instructions"
+		if bundle.GlobalInstructions != nil && bundle.GlobalInstructions.Revision > 0 {
+			desc = fmt.Sprintf("Global AGENTS.md (revision r%d)", bundle.GlobalInstructions.Revision)
+		}
+		injected = append(injected, store.InjectedContextItem{
+			Name:        "AGENTS.md",
+			Kind:        "instructions",
+			Description: desc,
+			ContentMD:   globalInstructions,
+		})
+	}
+	if briefMD != "" {
+		injected = append(injected, store.InjectedContextItem{
+			Name:        "PROJECT_BRIEF.md",
+			Kind:        "brief",
+			Description: fmt.Sprintf("Project brief for %s", detail.Review.Project),
+			ContentMD:   briefMD,
+		})
+	}
+	if learningsMD := strings.TrimSpace(renderActiveLearningsMD(detail.Review.Project, bundle.Learnings)); learningsMD != "" {
+		injected = append(injected, store.InjectedContextItem{
+			Name:        "LEARNINGS.md",
+			Kind:        "learnings",
+			Description: fmt.Sprintf("%d active krakozhia learning rule(s)", len(bundle.Learnings)),
+			ContentMD:   learningsMD,
+		})
+	}
+	if priorMD := strings.TrimSpace(renderPriorTriageMD(bundle.PriorAudit)); priorMD != "" {
+		injected = append(injected, store.InjectedContextItem{
+			Name:        "PRIOR_TRIAGE.md",
+			Kind:        "prior_triage",
+			Description: fmt.Sprintf("Prior revision r%d audit triage verdicts", bundle.PriorAudit.Audit.Revision),
+			ContentMD:   priorMD,
+		})
+	}
+	for _, sk := range reviewwf.BuiltinInjectedSkills() {
+		injected = append(injected, store.InjectedContextItem{
+			Name:        sk.Name,
+			Kind:        "skill",
+			Description: sk.Description,
+			ContentMD:   strings.TrimSpace(sk.ContentMD),
+		})
+	}
+
 	ws := &auditWorkspace{
 		jobDir:             jobDir,
 		workDir:            stableReviewDir,
@@ -1036,6 +1094,7 @@ func materializeReviewAuditWorkspace(
 		hasProjectBrief:    briefMD != "",
 		learningCount:      len(bundle.Learnings),
 		hasPriorTriage:     bundle.PriorAudit != nil,
+		injectedContext:    injected,
 	}
 
 	reviewWorkspaceMu.Lock()

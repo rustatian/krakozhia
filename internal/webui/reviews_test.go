@@ -254,8 +254,41 @@ func TestLearningsPageHasNoNestedForms(t *testing.T) {
 	if !strings.Contains(out, `form="learnings-merge-form"`) {
 		t.Fatalf("expected checkboxes bound via form=\"learnings-merge-form\"")
 	}
+	if !strings.Contains(out, `class="floating-merge-bar"`) || !strings.Contains(out, `data-merge-max="6"`) {
+		t.Fatalf("expected sticky floating merge bar on learnings page:\n%s", out)
+	}
 	if !strings.Contains(out, `<option value="untracked-proj" selected>untracked-proj</option>`) {
 		t.Fatalf("expected learning's own project option preserved in scope selector")
+	}
+}
+
+func TestAuditPromptsPartialRendersPromptAndInjectedContext(t *testing.T) {
+	t.Parallel()
+
+	runs := []store.ReviewAuditRunPrompt{
+		{
+			Reviewer: store.ReviewerAgy,
+			Status:   store.AuditRunStatusCompleted,
+			PromptMD: "Perform an independent review.",
+			InjectedContext: []store.InjectedContextItem{
+				{Name: "AGENTS.md", Kind: "instructions", Description: "Global AGENTS.md (r2)", ContentMD: "Use STE."},
+				{Name: "krakozhia", Kind: "skill", Description: "Bundled skill", ContentMD: "# Krakozhia"},
+			},
+		},
+		{
+			Reviewer: store.ReviewerCodex,
+			Status:   store.AuditRunStatusCompleted,
+		},
+	}
+	var buf bytes.Buffer
+	if err := AuditPromptsPartial("aud_prompt_1", runs).Render(t.Context(), &buf); err != nil {
+		t.Fatalf("render AuditPromptsPartial: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{"aud_prompt_1", "Perform an independent review.", "AGENTS.md", "krakozhia", "Prompt snapshot was not recorded for this run"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("AuditPromptsPartial missing %q:\n%s", want, out)
+		}
 	}
 }
 

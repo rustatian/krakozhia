@@ -46,6 +46,18 @@ func TestRenderMarkdownHTMLSanitizesXSS(t *testing.T) {
 			wantSub:   "<pre>",
 			forbidSub: "<script",
 		},
+		{
+			name:      "upgrades mermaid fence to lazy preview container safely",
+			input:     "```mermaid\nsequenceDiagram\nA->>B: <script>alert(1)</script>\n```",
+			wantSub:   `data-mermaid-block`,
+			forbidSub: "<script>",
+		},
+		{
+			name:      "wraps language code fence with copy header",
+			input:     "```rust\npub struct FutureSlot {}\n```",
+			wantSub:   `data-copy-code`,
+			forbidSub: "<script",
+		},
 	}
 
 	for _, tc := range cases {
@@ -58,6 +70,25 @@ func TestRenderMarkdownHTMLSanitizesXSS(t *testing.T) {
 				t.Fatalf("got %q, must not contain %q", got, tc.forbidSub)
 			}
 		})
+	}
+}
+
+func TestExtractMarkdownTOCAndHeadingIDs(t *testing.T) {
+	t.Parallel()
+
+	src := "# Design: KV Plugin\n\n## 1. Context\n\n### Deep Dive `FutureSlot`\n\n#### Ignored H4\n"
+	toc := ExtractMarkdownTOC(src)
+	if len(toc) != 3 {
+		t.Fatalf("len(toc) = %d, want 3 (%+v)", len(toc), toc)
+	}
+	if toc[0].Level != 1 || toc[1].Level != 2 || toc[2].Level != 3 || toc[2].Text != "Deep Dive FutureSlot" {
+		t.Fatalf("unexpected toc entries: %+v", toc)
+	}
+	rendered := RenderMarkdownHTML(src)
+	for _, h := range toc {
+		if !strings.Contains(rendered, `id="`+h.ID+`"`) {
+			t.Fatalf("rendered HTML missing heading anchor id=%q:\n%s", h.ID, rendered)
+		}
 	}
 }
 

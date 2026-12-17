@@ -13,18 +13,20 @@ import (
 
 // AssetManifest holds versioned URLs for embedded CSS, JS, and worker assets.
 type AssetManifest struct {
-	AppJS        string `json:"app_js"`
-	DiffIslandJS string `json:"diff_island_js"`
-	DiffWorkerJS string `json:"diff_worker_js"`
-	AppCSS       string `json:"app_css"`
+	AppJS           string `json:"app_js"`
+	DiffIslandJS    string `json:"diff_island_js"`
+	DiffWorkerJS    string `json:"diff_worker_js"`
+	MermaidIslandJS string `json:"mermaid_island_js"`
+	AppCSS          string `json:"app_css"`
 }
 
 func loadAssetManifest(distFS fs.FS) AssetManifest {
 	m := AssetManifest{
-		AppJS:        "/assets/app.js",
-		DiffIslandJS: "/assets/diff-island.js",
-		DiffWorkerJS: "/assets/diff-worker.js",
-		AppCSS:       "/assets/app.css",
+		AppJS:           "/assets/app.js",
+		DiffIslandJS:    "/assets/diff-island.js",
+		DiffWorkerJS:    "/assets/diff-worker.js",
+		MermaidIslandJS: "/assets/mermaid-island.js",
+		AppCSS:          "/assets/app.css",
 	}
 	raw, err := fs.ReadFile(distFS, "manifest.json")
 	if err != nil {
@@ -42,6 +44,9 @@ func loadAssetManifest(distFS fs.FS) AssetManifest {
 	}
 	if parsed.DiffWorkerJS != "" {
 		m.DiffWorkerJS = parsed.DiffWorkerJS
+	}
+	if parsed.MermaidIslandJS != "" {
+		m.MermaidIslandJS = parsed.MermaidIslandJS
 	}
 	if parsed.AppCSS != "" {
 		m.AppCSS = parsed.AppCSS

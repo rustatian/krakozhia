@@ -8,13 +8,16 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-func TestReviewDiagramViewRendersLanesRolesAndJumpButtons(t *testing.T) {
+func TestReviewDiagramViewRendersSVGGraphPreviewToggleAndFlowConnections(t *testing.T) {
+	t.Parallel()
+
 	diagram := &store.ReviewDiagram{
-		Title:    "Audit Lifecycle",
-		Subtitle: "How multi-agent review executes.",
+		Title:     "Audit Lifecycle",
+		Subtitle:  "How multi-agent review executes.",
+		Direction: "lr",
 		Groups: []store.ReviewDiagramGroup{
-			{ID: "api", Title: "HTTP API"},
-			{ID: "wf", Title: "Temporal Worker"},
+			{ID: "api", Title: "HTTP API", Tone: "blue"},
+			{ID: "wf", Title: "Temporal Worker", Tone: "green"},
 		},
 		Nodes: []store.ReviewDiagramNode{
 			{
@@ -47,16 +50,29 @@ func TestReviewDiagramViewRendersLanesRolesAndJumpButtons(t *testing.T) {
 	out := buf.String()
 	for _, want := range []string{
 		"Audit Lifecycle",
-		"HTTP API",
-		"Temporal Worker",
+		`<svg class="diagram-svg"`,
+		`stroke-dasharray="5 5"`,
 		"ApproveReview",
-		"shutdown",
+		"SignalComplete",
 		`data-jump-file="internal/server/reviews.go"`,
 		`data-jump-line="142"`,
+		`data-diagram-toggle="preview"`,
+		`data-diagram-toggle="code"`,
+		"Flow connections",
 		"async signal",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("rendered diagram missing %q:\n%s", want, out)
 		}
+	}
+
+	// Fallback Mermaid-only diagram must emit lazy mermaid-block with Preview/Code toggles.
+	buf.Reset()
+	if err := ReviewDiagramView(nil, "sequenceDiagram\nA->>B: ping", nil).Render(t.Context(), &buf); err != nil {
+		t.Fatalf("render fallback mermaid: %v", err)
+	}
+	fb := buf.String()
+	if !strings.Contains(fb, `data-mermaid-block`) || !strings.Contains(fb, `class="language-mermaid"`) {
+		t.Fatalf("fallback mermaid missing lazy block markers:\n%s", fb)
 	}
 }

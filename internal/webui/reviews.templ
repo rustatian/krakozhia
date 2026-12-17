@@ -197,73 +197,84 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 				@ReviewFindingsPanel(data.Page, data.CompareRevision, data.AgentOnline)
 			</section>
 			<section id="wb-panel-overview" class="wb-panel" role="tabpanel" aria-labelledby="wb-tab-overview" data-wb-panel="overview" hidden>
-				<div class="wb-panel__inner stack stack--lg">
-					if data.CompareMode {
-						<div class="banner banner--info">
-							Comparing revision r{ fmt.Sprintf("%d", data.CompareRevision) } against r{ fmt.Sprintf("%d", data.Page.Revision.Revision) } ({ fmt.Sprintf("%d", len(data.Files)) } changed files).
-						</div>
-						for _, revInfo := range data.Page.Revisions {
-							if revInfo.Revision > data.CompareRevision && revInfo.Revision <= data.Page.Revision.Revision && strings.TrimSpace(revInfo.StepSummaryMD) != "" {
-								<section class="card stack stack--sm">
-									<h2 style="margin:0;font-size:14.5px">Revision r{ fmt.Sprintf("%d", revInfo.Revision) } Changes ({ ShortSHA(revInfo.HeadSHA) })</h2>
-									<div class="prose">@MarkdownComponent(revInfo.StepSummaryMD)</div>
+				{{ var toc []MarkdownHeading }}
+				{{
+					if !data.CompareMode && strings.TrimSpace(data.Page.Revision.SummaryMD) != "" {
+						toc = ExtractMarkdownTOC(data.Page.Revision.SummaryMD)
+					}
+				}}
+				<div class="design-layout">
+					<div class="design-article stack stack--lg">
+						if data.CompareMode {
+							<div class="banner banner--info">
+								Comparing revision r{ fmt.Sprintf("%d", data.CompareRevision) } against r{ fmt.Sprintf("%d", data.Page.Revision.Revision) } ({ fmt.Sprintf("%d", len(data.Files)) } changed files).
+							</div>
+							{{ hasCompareNotes := false }}
+							for _, revInfo := range data.Page.Revisions {
+								if revInfo.Revision > data.CompareRevision && revInfo.Revision <= data.Page.Revision.Revision && strings.TrimSpace(revInfo.StepSummaryMD) != "" {
+									{{ hasCompareNotes = true }}
+									<article class="prose prose--doc">
+										<h2 id={ fmt.Sprintf("rev-%d-changes", revInfo.Revision) }>Revision r{ fmt.Sprintf("%d", revInfo.Revision) } Changes ({ ShortSHA(revInfo.HeadSHA) })</h2>
+										@MarkdownComponent(revInfo.StepSummaryMD)
+									</article>
+								}
+							}
+							if !hasCompareNotes {
+								<div class="empty">
+									<p class="empty__title">No step summaries recorded for this revision range</p>
+								</div>
+							}
+						} else {
+							if strings.TrimSpace(data.Page.Revision.StepSummaryMD) != "" {
+								<section class="design-delta-band stack stack--sm">
+									<span class="subtle" style="font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:0.06em">What changed in revision r{ fmt.Sprintf("%d", data.Page.Revision.Revision) } ({ ShortSHA(data.Page.Revision.HeadSHA) })</span>
+									<div class="prose">@MarkdownComponent(data.Page.Revision.StepSummaryMD)</div>
 								</section>
 							}
+							if strings.TrimSpace(data.Page.Revision.SummaryMD) != "" {
+								<article class="prose prose--doc">
+									@MarkdownComponent(data.Page.Revision.SummaryMD)
+								</article>
+							} else if strings.TrimSpace(data.Page.Revision.StepSummaryMD) == "" && data.Page.Revision.Diagram == nil && strings.TrimSpace(data.Page.Revision.DiagramMermaid) == "" {
+								<div class="empty">
+									<p class="empty__title">No design overview yet</p>
+									<p>Publish a design overview with architecture and sequence diagrams via <span class="mono">save_review_notes</span>.</p>
+								</div>
+							}
 						}
-					} else {
-						if strings.TrimSpace(data.Page.Revision.SummaryMD) != "" && data.Page.Revision.Revision == data.Page.Review.CurrentRevision {
-							<section class="card stack stack--sm">
-								<h2 style="margin:0;font-size:15px">Revision Summary (r{ fmt.Sprintf("%d", data.Page.Revision.Revision) })</h2>
-								<div class="prose">@MarkdownComponent(data.Page.Revision.SummaryMD)</div>
-							</section>
-						}
-						if strings.TrimSpace(data.Page.Revision.StepSummaryMD) != "" {
-							<section class="card stack stack--sm">
-								<h2 style="margin:0;font-size:14.5px">What Changed In Revision r{ fmt.Sprintf("%d", data.Page.Revision.Revision) }</h2>
-								<div class="prose">@MarkdownComponent(data.Page.Revision.StepSummaryMD)</div>
-							</section>
-						}
-					}
-					@ReviewDiagramView(data.Page.Revision.Diagram, data.Page.Revision.DiagramMermaid, nil)
-					if len(data.Page.Revision.ReadingOrder) > 0 {
-						<section class="card stack stack--sm">
-							<h2 style="margin:0;font-size:14.5px">Suggested Reading Order</h2>
-							<ol style="margin:0;padding-left:20px" class="stack stack--sm">
-								for _, p := range data.Page.Revision.ReadingOrder {
-									<li>
-										<button type="button" class="btn btn--ghost btn--xs mono" data-jump-file={ p }>{ p }</button>
-									</li>
-								}
-							</ol>
-						</section>
-					}
-					if len(data.Page.Revision.Tests) > 0 {
-						<section class="card stack stack--sm">
-							<h2 style="margin:0;font-size:14.5px">Verified Tests &amp; Checks</h2>
-							<div class="table-wrap">
-								<table class="table">
-									<thead>
-										<tr><th>Status</th><th>Command</th><th>Scope</th><th>Summary</th></tr>
-									</thead>
-									<tbody>
-										for _, tc := range data.Page.Revision.Tests {
-											<tr>
-												<td>
-													if tc.Passed {
-														<span class="badge badge--ok">pass</span>
-													} else {
-														<span class="badge badge--danger">fail</span>
-													}
-												</td>
-												<td class="mono">{ tc.Command }</td>
-												<td class="muted">{ tc.Scope }</td>
-												<td class="muted">{ tc.Summary }</td>
-											</tr>
+						@ReviewDiagramView(data.Page.Revision.Diagram, data.Page.Revision.DiagramMermaid, nil)
+					</div>
+					if len(toc) > 0 || len(data.Page.Revision.ReadingOrder) > 0 {
+						<aside class="design-rail" aria-label="Overview outline">
+							if len(toc) > 0 {
+								<nav class="design-rail__section" aria-label="On this page">
+									<div class="design-rail__title">On this page</div>
+									<ul class="design-toc">
+										for _, h := range toc {
+											<li>
+												<a
+													class={ "design-toc__link", templ.KV("design-toc__link--sub", h.Level >= 3) }
+													href={ templ.SafeURL("#" + h.ID) }
+													data-toc-link={ h.ID }
+												>{ h.Text }</a>
+											</li>
 										}
-									</tbody>
-								</table>
-							</div>
-						</section>
+									</ul>
+								</nav>
+							}
+							if len(data.Page.Revision.ReadingOrder) > 0 {
+								<div class="design-rail__section">
+									<div class="design-rail__title">Reading order ({ fmt.Sprintf("%d", len(data.Page.Revision.ReadingOrder)) })</div>
+									<ol class="design-reading-list">
+										for _, p := range data.Page.Revision.ReadingOrder {
+											<li>
+												<button type="button" class="design-reading-btn mono" data-jump-file={ p } title={ p }>{ p }</button>
+											</li>
+										}
+									</ol>
+								</div>
+							}
+						</aside>
 					}
 				</div>
 			</section>
@@ -271,6 +282,18 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 				@ReviewDiscussionPanel(data.Page, data.CompareRevision)
 			</section>
 			@ReviewFixQueueBar(data.Page, data.CompareRevision, data.AgentOnline)
+			<dialog id="audit-prompts-dialog" class="modal modal--wide" aria-label="Agent prompts and injected context">
+				<div class="modal__header">
+					<h2 class="modal__title">Agent Prompts &amp; Injected Context</h2>
+					<div class="row">
+						<a class="btn btn--ghost btn--xs" href="/prompts">Base templates</a>
+						<button type="button" class="btn btn--ghost btn--xs" data-close-dialog>Close</button>
+					</div>
+				</div>
+				<div id="audit-prompts-body" class="modal__body">
+					<p class="muted">Loading prompt snapshot...</p>
+				</div>
+			</dialog>
 			<dialog id="learn-pr-dialog" class="modal" aria-label="Generate Learn the PR tutorial">
 				<div class="modal__header">
 					<h2 class="modal__title">Generate Learn the PR Tutorial</h2>
