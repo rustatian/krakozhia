@@ -110,6 +110,7 @@ export function ReviewListPage({
   });
   const listSeqRef = useRef(0);
   const busyRef = useRef(new Set<string>());
+  const deletedIDsRef = useRef(new Set<string>());
 
   useEffect(() => {
     let cancelled = false;
@@ -119,10 +120,11 @@ export function ReviewListPage({
     listReviews({ project: projectFilter, status: statusFilter, limit: 100 })
       .then((rows) => {
         if (!cancelled) {
-          setReviews(rows);
+          const visibleRows = rows.filter((r) => !deletedIDsRef.current.has(r.id));
+          setReviews(visibleRows);
           setKnownProjects((prev) => {
             const merged = new Set(prev);
-            for (const row of rows) {
+            for (const row of visibleRows) {
               if (row.project) {
                 merged.add(row.project);
               }
@@ -195,10 +197,9 @@ export function ReviewListPage({
     setBusyIDs(new Set(busyRef.current));
     try {
       await deleteReview(reviewID);
-      if (listSeqRef.current === startedSeq) {
-        setReviews((prev) => prev.filter((r) => r.id !== reviewID));
-        setConfirmDeleteID(null);
-      }
+      deletedIDsRef.current.add(reviewID);
+      setReviews((prev) => prev.filter((r) => r.id !== reviewID));
+      setConfirmDeleteID((prev) => (prev === reviewID ? null : prev));
     } catch (err) {
       if (listSeqRef.current === startedSeq) {
         setError(err instanceof Error ? err.message : "Failed to delete review");

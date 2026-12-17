@@ -1,5 +1,9 @@
 import type { AgentPresenceStatus, ReviewAuditStatus } from "../types";
-import type { KBSearchHit } from "../uiTypes";
+import type {
+  KBGlobalInstructions,
+  KBSearchHit,
+  SaveUIInstructionsResponse,
+} from "../uiTypes";
 
 export function isSafeHttpURL(raw: string): boolean {
   try {
@@ -23,6 +27,7 @@ export function canInteractWithFixQueue(
   auditStatus: ReviewAuditStatus | undefined,
   agentStatus: AgentPresenceStatus,
   groupedFindingCount: number,
+  agentPresenceKnown = true,
 ): boolean {
   if (groupedFindingCount <= 0) {
     return false;
@@ -30,7 +35,39 @@ export function canInteractWithFixQueue(
   if (auditStatus === "awaiting_human") {
     return true;
   }
-  return auditStatus === "awaiting_triage" && agentStatus === "offline";
+  return auditStatus === "awaiting_triage" && agentPresenceKnown && agentStatus === "offline";
+}
+
+export function canEditInstructions(
+  loading: boolean,
+  hasInstructions: boolean,
+  hasError: boolean,
+): boolean {
+  return !loading && !(hasError && !hasInstructions);
+}
+
+export function mergeSavedInstructionsRecord(
+  saved: SaveUIInstructionsResponse,
+  draft: string,
+  previous: KBGlobalInstructions | null,
+  reloaded: KBGlobalInstructions | null,
+): KBGlobalInstructions {
+  if (reloaded) {
+    return reloaded;
+  }
+  if (saved.unchanged && previous && previous.revision === saved.revision) {
+    return {
+      ...previous,
+      content_hash: saved.content_hash,
+    };
+  }
+  return {
+    revision: saved.revision,
+    content_hash: saved.content_hash,
+    content_md: draft,
+    source_agent: "",
+    created_at: "",
+  };
 }
 
 export type SearchHitTarget =

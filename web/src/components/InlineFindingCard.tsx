@@ -45,6 +45,7 @@ interface InlineFindingCardProps {
   runsByReviewer: ReadonlyMap<string, ReviewAuditRun>;
   canMutateDecision: boolean;
   decisionBusy: boolean;
+  decisionDisabled?: boolean;
   defaultCollapsed?: boolean;
   showFileAnchor?: boolean;
   allFiles?: ReviewFile[];
@@ -160,6 +161,7 @@ export function InlineFindingCard({
   runsByReviewer,
   canMutateDecision,
   decisionBusy,
+  decisionDisabled = false,
   defaultCollapsed = false,
   showFileAnchor = false,
   allFiles = EMPTY_FILES,
@@ -319,7 +321,7 @@ export function InlineFindingCard({
             <button
               type="button"
               className={inFixQueue ? btnEmeraldSm : btnSecondarySm}
-              disabled={decisionBusy}
+              disabled={decisionBusy || decisionDisabled}
               onClick={() =>
                 void onSetDecision(primary.id, inFixQueue ? "pending" : "approved")
               }

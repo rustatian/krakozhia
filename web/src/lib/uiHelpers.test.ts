@@ -1,10 +1,15 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import type { AgentPresenceStatus, ReviewAuditStatus } from "../types";
-import { saveUIInstructions } from "../uiApi";
-import type { KBSearchHit, SaveUIInstructionsResponse } from "../uiTypes";
+import type {
+  KBGlobalInstructions,
+  KBSearchHit,
+  SaveUIInstructionsResponse,
+} from "../uiTypes";
 import {
+  canEditInstructions,
   canInteractWithFixQueue,
   isSafeHttpURL,
+  mergeSavedInstructionsRecord,
   resolveSearchHitTarget,
   slugifyLearningID,
 } from "./uiHelpers";
@@ -41,19 +46,22 @@ describe("canInteractWithFixQueue", () => {
     name: string;
     auditStatus: ReviewAuditStatus | undefined;
     agentStatus: AgentPresenceStatus;
+    presenceKnown: boolean;
     count: number;
     want: boolean;
   }>([
-    { name: "awaiting_human_with_findings", auditStatus: "awaiting_human", agentStatus: "listening", count: 2, want: true },
-    { name: "awaiting_human_zero_findings", auditStatus: "awaiting_human", agentStatus: "listening", count: 0, want: false },
-    { name: "awaiting_triage_online_blocked", auditStatus: "awaiting_triage", agentStatus: "listening", count: 3, want: false },
-    { name: "awaiting_triage_replying_blocked", auditStatus: "awaiting_triage", agentStatus: "replying", count: 3, want: false },
-    { name: "awaiting_triage_offline_allowed", auditStatus: "awaiting_triage", agentStatus: "offline", count: 3, want: true },
-    { name: "reviewing_blocked", auditStatus: "reviewing", agentStatus: "offline", count: 2, want: false },
-    { name: "fixes_approved_blocked", auditStatus: "fixes_approved", agentStatus: "offline", count: 2, want: false },
-    { name: "completed_blocked", auditStatus: "completed", agentStatus: "offline", count: 2, want: false },
-  ])("$name", ({ auditStatus, agentStatus, count, want }) => {
-    expect(canInteractWithFixQueue(auditStatus, agentStatus, count)).toBe(want);
+    { name: "awaiting_human_with_findings", auditStatus: "awaiting_human", agentStatus: "listening", presenceKnown: true, count: 2, want: true },
+    { name: "awaiting_human_unknown_presence_still_allowed", auditStatus: "awaiting_human", agentStatus: "offline", presenceKnown: false, count: 2, want: true },
+    { name: "awaiting_human_zero_findings", auditStatus: "awaiting_human", agentStatus: "listening", presenceKnown: true, count: 0, want: false },
+    { name: "awaiting_triage_online_blocked", auditStatus: "awaiting_triage", agentStatus: "listening", presenceKnown: true, count: 3, want: false },
+    { name: "awaiting_triage_replying_blocked", auditStatus: "awaiting_triage", agentStatus: "replying", presenceKnown: true, count: 3, want: false },
+    { name: "awaiting_triage_unknown_presence_blocked", auditStatus: "awaiting_triage", agentStatus: "offline", presenceKnown: false, count: 3, want: false },
+    { name: "awaiting_triage_confirmed_offline_allowed", auditStatus: "awaiting_triage", agentStatus: "offline", presenceKnown: true, count: 3, want: true },
+    { name: "reviewing_blocked", auditStatus: "reviewing", agentStatus: "offline", presenceKnown: true, count: 2, want: false },
+    { name: "fixes_approved_blocked", auditStatus: "fixes_approved", agentStatus: "offline", presenceKnown: true, count: 2, want: false },
+    { name: "completed_blocked", auditStatus: "completed", agentStatus: "offline", presenceKnown: true, count: 2, want: false },
+  ])("$name", ({ auditStatus, agentStatus, presenceKnown, count, want }) => {
+    expect(canInteractWithFixQueue(auditStatus, agentStatus, count, presenceKnown)).toBe(want);
   });
 });
 
@@ -103,37 +111,72 @@ describe("resolveSearchHitTarget", () => {
   });
 });
 
-describe("saveUIInstructions", () => {
-  afterEach(() => {
-    vi.unstubAllGlobals();
+describe("canEditInstructions", () => {
+  it.each([
+    { name: "disabled_while_loading", loading: true, hasInstructions: false, hasError: false, want: false },
+    { name: "disabled_on_load_error_with_no_record", loading: false, hasInstructions: false, hasError: true, want: false },
+    { name: "enabled_when_empty_without_error", loading: false, hasInstructions: false, hasError: false, want: true },
+    { name: "enabled_when_record_loaded_even_after_save_error", loading: false, hasInstructions: true, hasError: true, want: true },
+  ])("$name", ({ loading, hasInstructions, hasError, want }) => {
+    expect(canEditInstructions(loading, hasInstructions, hasError)).toBe(want);
   });
+});
+
+describe("mergeSavedInstructionsRecord", () => {
+  const prevCLI: KBGlobalInstructions = {
+    revision: 4,
+    content_hash: "oldhash",
+    content_md: "# Standing rules\n",
+    source_agent: "cli",
+    created_at: "2026-12-10T10:00:00Z",
+  };
+  const reloadedRev5: KBGlobalInstructions = {
+    revision: 5,
+    content_hash: "newhash",
+    content_md: "# Updated rules\n",
+    source_agent: "webui",
+    created_at: "2026-12-17T10:00:00Z",
+  };
 
   it.each<{
     name: string;
-    payload: SaveUIInstructionsResponse;
+    saved: SaveUIInstructionsResponse;
+    draft: string;
+    previous: KBGlobalInstructions | null;
+    reloaded: KBGlobalInstructions | null;
+    want: KBGlobalInstructions;
   }>([
     {
-      name: "parses_new_revision_without_content_md",
-      payload: { revision: 4, content_hash: "abc123", unchanged: false },
+      name: "prefers_reloaded_authoritative_record",
+      saved: { revision: 5, content_hash: "newhash", unchanged: false },
+      draft: "# Updated rules\n",
+      previous: prevCLI,
+      reloaded: reloadedRev5,
+      want: reloadedRev5,
     },
     {
-      name: "parses_unchanged_revision_without_content_md",
-      payload: { revision: 4, content_hash: "abc123", unchanged: true },
+      name: "preserves_prior_metadata_when_unchanged_reload_fails",
+      saved: { revision: 4, content_hash: "oldhash", unchanged: true },
+      draft: "# Standing rules\n",
+      previous: prevCLI,
+      reloaded: null,
+      want: prevCLI,
     },
-  ])("$name", async ({ payload }) => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify(payload), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      }),
-    );
-    vi.stubGlobal("fetch", fetchMock);
-
-    const got = await saveUIInstructions("# Standing rules\n");
-    expect(got).toEqual(payload);
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/ui/api/instructions",
-      expect.objectContaining({ method: "POST" }),
-    );
+    {
+      name: "omits_unavailable_metadata_when_new_revision_reload_fails",
+      saved: { revision: 5, content_hash: "newhash", unchanged: false },
+      draft: "# Updated rules\n",
+      previous: prevCLI,
+      reloaded: null,
+      want: {
+        revision: 5,
+        content_hash: "newhash",
+        content_md: "# Updated rules\n",
+        source_agent: "",
+        created_at: "",
+      },
+    },
+  ])("$name", ({ saved, draft, previous, reloaded, want }) => {
+    expect(mergeSavedInstructionsRecord(saved, draft, previous, reloaded)).toEqual(want);
   });
 });

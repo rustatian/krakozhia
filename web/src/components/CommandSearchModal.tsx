@@ -75,6 +75,12 @@ export function CommandSearchModal({
     }
     setSelectedIndex(0);
     window.setTimeout(() => inputRef.current?.focus(), 0);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
     function onWindowKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -157,11 +163,7 @@ export function CommandSearchModal({
   }
 
   function handleKeyDown(e: React.KeyboardEvent) {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      e.stopPropagation();
-      onClose();
-    } else if (e.key === "ArrowDown") {
+    if (e.key === "ArrowDown") {
       e.preventDefault();
       if (resultsCurrent && hits.length > 0) {
         setSelectedIndex((prev) => (prev + 1) % hits.length);

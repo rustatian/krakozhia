@@ -10,6 +10,7 @@ import {
   tonePill,
 } from "../components/ui";
 import type { UITheme } from "../lib/highlight";
+import { canEditInstructions, mergeSavedInstructionsRecord } from "../lib/uiHelpers";
 import { fetchInstructions, saveUIInstructions } from "../uiApi";
 import type { KBGlobalInstructions } from "../uiTypes";
 
@@ -74,7 +75,7 @@ export function InstructionsPage({
     };
   }, [requestedRevision]);
 
-  const canEdit = !loading && !(requestedRevision > 0 && !instructions && Boolean(error));
+  const canEdit = canEditInstructions(loading, Boolean(instructions), Boolean(error));
 
   async function handleSave() {
     if (!draft.trim() || saving) {
@@ -85,21 +86,14 @@ export function InstructionsPage({
     setSavedNotice(null);
     try {
       const saved = await saveUIInstructions(draft);
-      let nextRecord: KBGlobalInstructions = {
-        revision: saved.revision,
-        content_hash: saved.content_hash,
-        content_md: draft,
-        source_agent: "webui",
-        created_at: new Date().toISOString(),
-      };
+      let reloaded: KBGlobalInstructions | null = null;
       try {
-        const reloaded = await fetchInstructions(0);
-        if (reloaded.instructions) {
-          nextRecord = reloaded.instructions;
-        }
+        const res = await fetchInstructions(saved.revision);
+        reloaded = res.instructions;
       } catch {
-        // Keep the saved draft payload if the follow-up reload fails transiently.
+        // Preserve known metadata or omit unavailable metadata if the follow-up reload fails.
       }
+      const nextRecord = mergeSavedInstructionsRecord(saved, draft, instructions, reloaded);
       if (requestedRevision > 0) {
         const url = new URL(window.location.href);
         url.searchParams.delete("revision");
@@ -188,9 +182,11 @@ export function InstructionsPage({
                   agent: {instructions.source_agent}
                 </span>
               ) : null}
-              <span className="text-[var(--text-muted)]">
-                updated {fmtDate(instructions.created_at)}
-              </span>
+              {instructions.created_at ? (
+                <span className="text-[var(--text-muted)]">
+                  updated {fmtDate(instructions.created_at)}
+                </span>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -238,9 +234,11 @@ export function InstructionsPage({
             </div>
           </section>
         ) : !instructions ? (
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
-            No global instructions uploaded yet. Switch to Edit to create Revision 1.
-          </div>
+          error ? null : (
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
+              No global instructions uploaded yet. Switch to Edit to create Revision 1.
+            </div>
+          )
         ) : (
           <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
             {mode === "raw" ? (

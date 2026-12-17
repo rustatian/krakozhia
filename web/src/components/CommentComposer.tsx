@@ -13,6 +13,8 @@ interface CommentComposerProps {
   submitDisabled?: boolean;
   disabledNotice?: string;
   error: string | null;
+  value?: string;
+  onChange?: (body: string) => void;
   onSubmit: (body: string) => Promise<void>;
   onCancel: () => void;
 }
@@ -29,10 +31,21 @@ export function CommentComposer({
   submitDisabled = false,
   disabledNotice,
   error,
+  value,
+  onChange,
   onSubmit,
   onCancel,
 }: CommentComposerProps) {
-  const [body, setBody] = useState("");
+  const [internalBody, setInternalBody] = useState("");
+  const controlled = value !== undefined;
+  const body = controlled ? value : internalBody;
+
+  function setBody(next: string) {
+    if (!controlled) {
+      setInternalBody(next);
+    }
+    onChange?.(next);
+  }
 
   async function submitDraft() {
     const trimmed = body.trim();

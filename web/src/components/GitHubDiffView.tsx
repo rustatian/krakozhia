@@ -96,6 +96,7 @@ interface GitHubDiffViewProps {
   runsByReviewer?: ReadonlyMap<string, ReviewAuditRun>;
   canMutateDecision?: boolean;
   decisionBusyIDs?: ReadonlySet<number>;
+  decisionsLocked?: boolean;
   replyingCommentID: number;
   viewedBusy?: boolean;
   focusedTarget?: DiffFocusTarget | null;
@@ -241,6 +242,7 @@ interface DiffFileCardProps {
   runsByReviewer: ReadonlyMap<string, ReviewAuditRun>;
   canMutateDecision: boolean;
   decisionBusyIDs: ReadonlySet<number>;
+  decisionsLocked: boolean;
   replyingCommentID: number;
   viewedBusy: boolean;
   focusSeq: number;
@@ -285,6 +287,7 @@ const DiffFileCard = memo(function DiffFileCard({
   runsByReviewer,
   canMutateDecision,
   decisionBusyIDs,
+  decisionsLocked,
   replyingCommentID,
   viewedBusy,
   focusSeq,
@@ -303,6 +306,7 @@ const DiffFileCard = memo(function DiffFileCard({
   );
   const [expandedIndices, setExpandedIndices] = useState<Set<number>>(() => new Set());
   const [draft, setDraft] = useState<LineRangeSelection | null>(null);
+  const [draftBody, setDraftBody] = useState("");
   const [submittingComment, setSubmittingComment] = useState(false);
   const [commentError, setCommentError] = useState<string | null>(null);
   const [flashKey, setFlashKey] = useState<string | null>(null);
@@ -326,6 +330,11 @@ const DiffFileCard = memo(function DiffFileCard({
   );
 
   const hideForBuildMode = buildMode && !revealed;
+
+  const skipRiskNotes = useMemo(
+    () => notes.filter((n) => n.category === "skip_risk"),
+    [notes],
+  );
 
   const rawRows = useMemo(() => {
     if (collapsed || hideForBuildMode || file.omittedReason || file.isUnchangedInCompare) {
@@ -565,6 +574,9 @@ const DiffFileCard = memo(function DiffFileCard({
             endLine: Math.max(prev.endLine, line),
           };
         }
+        if (!prev || prev.side !== side || prev.startLine !== line || prev.endLine !== line) {
+          setDraftBody("");
+        }
         return {
           filePath: file.path,
           side,
@@ -591,6 +603,7 @@ const DiffFileCard = memo(function DiffFileCard({
         body,
       );
       setDraft(null);
+      setDraftBody("");
     } catch (err) {
       setCommentError(err instanceof Error ? err.message : "Failed to save comment");
       throw err;
@@ -608,6 +621,7 @@ const DiffFileCard = memo(function DiffFileCard({
         runsByReviewer={runsByReviewer}
         canMutateDecision={canMutateDecision}
         decisionBusy={decisionBusyIDs.has(g.primary.id)}
+        decisionDisabled={decisionsLocked}
         allFiles={allFiles}
         symbolIndex={symbolIndex}
         theme={theme}
@@ -681,9 +695,12 @@ const DiffFileCard = memo(function DiffFileCard({
                 submittingLabel="Posting..."
                 submitting={submittingComment}
                 error={commentError}
+                value={draftBody}
+                onChange={setDraftBody}
                 onSubmit={handleDraftSubmit}
                 onCancel={() => {
                   setDraft(null);
+                  setDraftBody("");
                   setCommentError(null);
                 }}
               />
@@ -1120,20 +1137,36 @@ const DiffFileCard = memo(function DiffFileCard({
       {!collapsed ? (
         <div className="overflow-hidden rounded-b-lg">
           {hideForBuildMode ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-6 text-xs text-[var(--text-secondary)]">
-              <span>
-                Build mode is on: implement <code className="font-mono text-[var(--text-primary)]">{file.path}</code> before revealing the solution.
-              </span>
-              {onToggleReveal ? (
-                <button
-                  type="button"
-                  className={btnSecondarySm}
-                  onClick={() => onToggleReveal(file.path)}
-                >
-                  <Eye size={12} />
-                  <span>Reveal solution</span>
-                </button>
+            <div className="divide-y divide-[var(--border-subtle)]">
+              {skipRiskNotes.length > 0 ? (
+                <div className="bg-[var(--bg-surface)]/50 p-3 space-y-2.5">
+                  {skipRiskNotes.map((n) => (
+                    <InlineTutorialNoteCard
+                      key={n.id}
+                      note={n}
+                      allFiles={allFiles}
+                      symbolIndex={symbolIndex}
+                      theme={theme}
+                      onJumpToFile={onJumpToFile}
+                    />
+                  ))}
+                </div>
               ) : null}
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-6 text-xs text-[var(--text-secondary)]">
+                <span>
+                  Build mode is on: implement <code className="font-mono text-[var(--text-primary)]">{file.path}</code> before revealing the solution.
+                </span>
+                {onToggleReveal ? (
+                  <button
+                    type="button"
+                    className={btnSecondarySm}
+                    onClick={() => onToggleReveal(file.path)}
+                  >
+                    <Eye size={12} />
+                    <span>Reveal solution</span>
+                  </button>
+                ) : null}
+              </div>
             </div>
           ) : (
             <>
@@ -1217,6 +1250,7 @@ export function GitHubDiffView({
   runsByReviewer = EMPTY_RUNS_MAP,
   canMutateDecision = false,
   decisionBusyIDs = EMPTY_BUSY_SET,
+  decisionsLocked = false,
   replyingCommentID,
   viewedBusy = false,
   focusedTarget = null,
@@ -1263,6 +1297,7 @@ export function GitHubDiffView({
             runsByReviewer={runsByReviewer}
             canMutateDecision={canMutateDecision}
             decisionBusyIDs={decisionBusyIDs}
+            decisionsLocked={decisionsLocked}
             replyingCommentID={replyingCommentID}
             viewedBusy={viewedBusy}
             focusSeq={isTarget ? (focusedTarget?.seq ?? 0) : 0}

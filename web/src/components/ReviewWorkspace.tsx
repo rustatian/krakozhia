@@ -50,7 +50,6 @@ import {
   countCommentsByFile,
   createReconnectRefreshTracker,
   findNewerReadyRevision,
-  getLatestOverviewRevision,
   groupFilesByFolder,
   orderReviewFiles,
   pairInterRevisionFiles,
@@ -239,13 +238,16 @@ export function ReviewWorkspace({
   const [syncing, setSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<string | null>(null);
   const [agentStatus, setAgentStatus] = useState<AgentPresenceStatus>("offline");
+  const [agentPresenceKnown, setAgentPresenceKnown] = useState(false);
   const [replyingCommentID, setReplyingCommentID] = useState(0);
   const [pendingNewRevision, setPendingNewRevision] = useState<number | null>(null);
   const [generalCommentsFolded, setGeneralCommentsFolded] = useState<boolean | null>(null);
 
   const fileSearchRef = useRef<HTMLInputElement>(null);
   const detailReqSeqRef = useRef(0);
+  const explicitLoadSeqRef = useRef(0);
   const loadingRevisionRef = useRef(false);
+  const decisionInFlightRef = useRef(false);
   const syncSeqRef = useRef(0);
   const syncingRef = useRef(false);
   const focusSeqRef = useRef(0);
@@ -265,6 +267,7 @@ export function ReviewWorkspace({
 
   const loadDetail = useCallback(
     async (rev: number) => {
+      const loadSeq = ++explicitLoadSeqRef.current;
       const reqSeq = ++detailReqSeqRef.current;
       loadingRevisionRef.current = true;
       setLoading(true);
@@ -286,7 +289,7 @@ export function ReviewWorkspace({
         }
         setError(err instanceof Error ? err.message : "Failed to load review");
       } finally {
-        if (reqSeq === detailReqSeqRef.current) {
+        if (loadSeq === explicitLoadSeqRef.current) {
           loadingRevisionRef.current = false;
           setLoading(false);
         }
@@ -328,6 +331,7 @@ export function ReviewWorkspace({
     setGeneralComposerOpen(false);
     setGeneralCommentsFolded(null);
     setAgentStatus("offline");
+    setAgentPresenceKnown(false);
     setReplyingCommentID(0);
     setPendingNewRevision(null);
     setAuditError(null);
@@ -360,6 +364,7 @@ export function ReviewWorkspace({
     const handlePresence = (e: MessageEvent<string>) => {
       const ev = parseStreamEvent(e.data);
       if (ev?.agent_status) {
+        setAgentPresenceKnown(true);
         setAgentStatus(ev.agent_status);
         setReplyingCommentID(
           ev.agent_status === "replying" ? (ev.replying_comment_id ?? 0) : 0,
@@ -417,6 +422,7 @@ export function ReviewWorkspace({
     };
     source.onerror = () => {
       reconnect.onError();
+      setAgentPresenceKnown(false);
       setAgentStatus("offline");
       setReplyingCommentID(0);
     };
@@ -654,12 +660,12 @@ export function ReviewWorkspace({
       if (q && !f.path.toLowerCase().includes(q)) {
         return false;
       }
-      if (onlyFilesWithFindings && (findingsByFile.get(f.path)?.length ?? 0) === 0) {
+      if (!compareMode && onlyFilesWithFindings && (findingsByFile.get(f.path)?.length ?? 0) === 0) {
         return false;
       }
       return true;
     });
-  }, [diffFileItems, fileQuery, onlyFilesWithFindings, findingsByFile]);
+  }, [diffFileItems, fileQuery, compareMode, onlyFilesWithFindings, findingsByFile]);
 
   const fileFolderGroups = useMemo(
     () => groupFilesByFolder(visibleDiffFiles),
@@ -712,15 +718,16 @@ export function ReviewWorkspace({
     [detail?.comments],
   );
 
-  const canInteractFixQueue = canInteractWithFixQueue(
-    activeAudit?.audit.status,
-    agentStatus,
-    groupedFindings.length,
-  );
-  const fixQueueBusy = auditBusyAction !== null || decisionBusyIDs.size > 0;
-  const canMutateDecision = Boolean(
-    activeAudit && !compareMode && auditBusyAction === null && canInteractFixQueue,
-  );
+  const canInteractFixQueue =
+    !statusBusy &&
+    canInteractWithFixQueue(
+      activeAudit?.audit.status,
+      agentStatus,
+      groupedFindings.length,
+      agentPresenceKnown,
+    );
+  const fixQueueBusy = auditBusyAction !== null || decisionBusyIDs.size > 0 || statusBusy;
+  const canMutateDecision = Boolean(activeAudit && !compareMode && canInteractFixQueue);
 
   const auditIsRunning = Boolean(
     activeAudit &&
@@ -766,6 +773,7 @@ export function ReviewWorkspace({
 
   const applyAuditDetailUpdate = useCallback(
     (updated: ReviewAuditDetail & { workflow_url?: string }) => {
+      detailReqSeqRef.current += 1;
       setDetail((prev) => {
         if (
           !prev ||
@@ -852,9 +860,10 @@ export function ReviewWorkspace({
   const handleSetDecision = useCallback(
     async (findingID: number, decision: ReviewFindingHumanDecision) => {
       const currentAudit = activeAuditRef.current;
-      if (!currentAudit) {
+      if (!currentAudit || decisionInFlightRef.current) {
         return;
       }
+      decisionInFlightRef.current = true;
       setDecisionBusyIDs((prev) => new Set(prev).add(findingID));
       setAuditError(null);
       try {
@@ -868,6 +877,7 @@ export function ReviewWorkspace({
       } catch (err) {
         setAuditError(err instanceof Error ? err.message : "Failed to update fix queue");
       } finally {
+        decisionInFlightRef.current = false;
         setDecisionBusyIDs((prev) => {
           const next = new Set(prev);
           next.delete(findingID);
@@ -879,7 +889,7 @@ export function ReviewWorkspace({
   );
 
   async function handleQueueAllConfirmed() {
-    if (!activeAudit) {
+    if (!activeAudit || decisionInFlightRef.current || auditBusyAction !== null) {
       return;
     }
     const targets = groupedFindings
@@ -893,6 +903,7 @@ export function ReviewWorkspace({
     if (targets.length === 0) {
       return;
     }
+    decisionInFlightRef.current = true;
     setAuditBusyAction("queue-confirmed");
     setAuditError(null);
     let last: ReviewAuditDetail | null = null;
@@ -906,12 +917,13 @@ export function ReviewWorkspace({
       if (last) {
         applyAuditDetailUpdate(last);
       }
+      decisionInFlightRef.current = false;
       setAuditBusyAction(null);
     }
   }
 
   async function handleSubmitFixQueue(approveQueued: boolean) {
-    if (!activeAudit || auditBusyAction !== null || decisionBusyIDs.size > 0) {
+    if (!activeAudit || statusBusy || auditBusyAction !== null || decisionBusyIDs.size > 0) {
       return;
     }
     setAuditBusyAction("fix-plan");
@@ -1040,18 +1052,10 @@ export function ReviewWorkspace({
       );
       detailReqSeqRef.current += 1;
       setDetail((prev) => (prev ? { ...prev, review: updated } : prev));
+      await silentRefresh();
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
-        const refreshed = await silentRefresh();
-        if (refreshed) {
-          const latestRev = getLatestOverviewRevision(
-            refreshed.revisions,
-            refreshed.review.current_revision,
-          );
-          if (latestRev > targetRev) {
-            setPendingNewRevision(latestRev);
-          }
-        }
+        await silentRefresh();
       }
       setError(
         err instanceof ApiError ? err.message : "Failed to update review status",
@@ -1124,7 +1128,7 @@ export function ReviewWorkspace({
             {viewedStats.viewed}/{viewedStats.total} viewed
           </span>
           <div className="flex items-center gap-1">
-            {activeAudit && groupedFindings.length > 0 ? (
+            {!compareMode && activeAudit && groupedFindings.length > 0 ? (
               <button
                 type="button"
                 className={[
@@ -1138,7 +1142,7 @@ export function ReviewWorkspace({
                 Findings only
               </button>
             ) : null}
-            {fileQuery || onlyFilesWithFindings ? (
+            {fileQuery || (!compareMode && onlyFilesWithFindings) ? (
               <button
                 type="button"
                 className="rounded px-1.5 py-0.5 text-[11px] text-[var(--accent-emerald-text)] hover:underline"
@@ -1204,7 +1208,7 @@ export function ReviewWorkspace({
                     </span>
                   </div>
                   <div className="flex shrink-0 items-center gap-1.5 font-mono text-[10.5px] tabular-nums">
-                    {fCount > 0 ? (
+                    {!compareMode && fCount > 0 ? (
                       <span className="rounded bg-[var(--accent-amber-bg)] px-1 text-[var(--accent-amber-text)]">
                         {fCount}
                       </span>
@@ -1253,6 +1257,7 @@ export function ReviewWorkspace({
     detail &&
       (detail.revision.summary_md ||
         detail.revision.step_summary_md ||
+        overviewDisplay?.kind === "base_historical" ||
         (overviewDisplay?.kind === "compare" && overviewDisplay.steps.length > 0) ||
         (detail.revision.tests && detail.revision.tests.length > 0) ||
         detail.revision.diagram ||
@@ -1532,10 +1537,9 @@ export function ReviewWorkspace({
                           (f) => f.reviewer === run.reviewer,
                         ).length;
                         const auditInteractiveForRetry =
-                          activeAudit.audit.status !== "fixes_approved" &&
-                          activeAudit.audit.status !== "completed" &&
-                          activeAudit.audit.status !== "cancelled" &&
-                          activeAudit.audit.status !== "failed";
+                          activeAudit.audit.status === "awaiting_triage" ||
+                          activeAudit.audit.status === "awaiting_human" ||
+                          activeAudit.audit.status === "failed";
                         const canRetry = run.status === "failed" && auditInteractiveForRetry;
                         return (
                           <div
@@ -1720,6 +1724,32 @@ export function ReviewWorkspace({
                           </p>
                         )}
                       </div>
+                    ) : overviewDisplay?.kind === "base_historical" ? (
+                      <div className="space-y-3">
+                        {overviewDisplay.stepSummaryMD ? (
+                          <div className="rounded-md border border-[var(--accent-emerald-border)] bg-[var(--accent-emerald-bg)]/50 p-3">
+                            <div className="mb-1 text-xs font-semibold text-[var(--accent-emerald-text)]">
+                              Changes in Revision {detail.revision.revision}
+                            </div>
+                            <MarkdownText text={overviewDisplay.stepSummaryMD} />
+                          </div>
+                        ) : null}
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+                          <span>
+                            Full review summary and architecture diagram are shown on the latest ready revision (Rev {overviewDisplay.latestRevision}).
+                          </span>
+                          <button
+                            type="button"
+                            className={btnSecondarySm}
+                            onClick={() => {
+                              setCompareRevision(0);
+                              void loadDetail(overviewDisplay.latestRevision);
+                            }}
+                          >
+                            View Rev {overviewDisplay.latestRevision}
+                          </button>
+                        </div>
+                      </div>
                     ) : (
                       <>
                         {detail.revision.step_summary_md ? (
@@ -1732,10 +1762,6 @@ export function ReviewWorkspace({
                         ) : null}
                         {detail.revision.summary_md ? (
                           <MarkdownText text={detail.revision.summary_md} />
-                        ) : overviewDisplay?.kind === "base_historical" ? (
-                          <p className="text-xs text-[var(--text-muted)]">
-                            Full summary available on Revision {overviewDisplay.latestRevision}.
-                          </p>
                         ) : null}
                       </>
                     )}
@@ -1831,7 +1857,14 @@ export function ReviewWorkspace({
                 </div>
 
                 {activeAudit.audit.status === "awaiting_triage" ? (
-                  agentStatus !== "offline" ? (
+                  !agentPresenceKnown ? (
+                    <div className="flex items-center gap-2 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+                      <Loader2 size={13} className="animate-spin shrink-0" />
+                      <span>
+                        Checking main agent connection status before enabling Fix Queue actions...
+                      </span>
+                    </div>
+                  ) : agentStatus !== "offline" ? (
                     <div className="flex items-center gap-2 rounded-md border border-[var(--accent-sky-border)] bg-[var(--accent-sky-bg)] px-3 py-2 text-xs text-[var(--accent-sky-text)]">
                       <Loader2 size={13} className="animate-spin shrink-0" />
                       <span>
@@ -1909,6 +1942,7 @@ export function ReviewWorkspace({
                         runsByReviewer={runsByReviewer}
                         canMutateDecision={canMutateDecision}
                         decisionBusy={decisionBusyIDs.has(g.primary.id)}
+                        decisionDisabled={fixQueueBusy}
                         showFileAnchor
                         allFiles={detail.files}
                         symbolIndex={symbolIndex}
@@ -1949,6 +1983,7 @@ export function ReviewWorkspace({
                             runsByReviewer={runsByReviewer}
                             canMutateDecision={canMutateDecision}
                             decisionBusy={decisionBusyIDs.has(g.primary.id)}
+                            decisionDisabled={fixQueueBusy}
                             defaultCollapsed
                             showFileAnchor
                             allFiles={detail.files}
@@ -2110,6 +2145,7 @@ export function ReviewWorkspace({
                 runsByReviewer={runsByReviewer}
                 canMutateDecision={canMutateDecision}
                 decisionBusyIDs={decisionBusyIDs}
+                decisionsLocked={fixQueueBusy}
                 replyingCommentID={replyingCommentID}
                 viewedBusy={viewedBusy}
                 focusedTarget={focusedTarget}

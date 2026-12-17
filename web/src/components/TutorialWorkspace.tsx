@@ -147,7 +147,9 @@ export function TutorialWorkspace({
   const [codeViewMode, setCodeViewMode] = useState<CodeViewMode>("guided");
   const [buildMode, setBuildMode] = useState(false);
   const [revealedFiles, setRevealedFiles] = useState<Set<string>>(() => new Set());
-  const [focusedTarget, setFocusedTarget] = useState<DiffFocusTarget | null>(null);
+  const [focusedTarget, setFocusedTarget] = useState<
+    (DiffFocusTarget & { stepIndex: number }) | null
+  >(null);
   const [workerStatus, setWorkerStatus] = useState<WorkerPresenceStatus>("offline");
   const [replyingCommentID, setReplyingCommentID] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
@@ -313,10 +315,27 @@ export function TutorialWorkspace({
     };
   }, [tutorialID, loadDetail]);
 
-  const allReviewFiles = useMemo(
-    () => (detail ? toReviewFiles(detail.files) : []),
-    [detail],
-  );
+  const activeStepIndex = typeof viewTarget === "number" ? viewTarget : null;
+
+  const allReviewFiles = useMemo(() => {
+    if (!detail) {
+      return [];
+    }
+    const latestByPath = new Map<string, TutorialFile>();
+    const orderedPaths: string[] = [];
+    const sorted = [...detail.files].sort((a, b) => a.step_index - b.step_index);
+    for (const tf of sorted) {
+      if (activeStepIndex !== null && tf.step_index > activeStepIndex) {
+        continue;
+      }
+      if (!latestByPath.has(tf.path)) {
+        orderedPaths.push(tf.path);
+      }
+      latestByPath.set(tf.path, tf);
+    }
+    return toReviewFiles(orderedPaths.map((p) => latestByPath.get(p)!));
+  }, [detail, activeStepIndex]);
+
   const symbolIndex = useMemo(
     () => buildCrossFileSymbolIndex(allReviewFiles),
     [allReviewFiles],
@@ -426,7 +445,9 @@ export function TutorialWorkspace({
   const stepGeneralThreads = stepThreads.filter(
     (c) => c.root.side === "general" || !c.root.file_path,
   );
-  const overviewGeneralThreads = detail.comments.filter((c) => c.root.step_index === 0);
+  const overviewGeneralThreads = detail.comments.filter(
+    (c) => c.root.step_index === 0 && (c.root.side === "general" || !c.root.file_path),
+  );
   const activeReplyingCommentID = workerStatus === "replying" ? replyingCommentID : 0;
   const activeArchiveStep = currentStep
     ? currentStep.step_index
@@ -434,22 +455,41 @@ export function TutorialWorkspace({
       ? steps[steps.length - 1].step_index
       : 0;
 
+  function navigateToTarget(next: ViewTarget) {
+    setFocusedTarget(null);
+    setViewTarget(next);
+    window.scrollTo({ top: 0 });
+  }
+
   function jumpToStepFile(filePath: string) {
     if (!detail) {
       return;
     }
-    const inCurrentStep =
+    let matchStep: number | null =
       currentStep && stepFilesByPath.has(filePath) ? currentStep.step_index : null;
-    const matchStep =
-      inCurrentStep ??
-      detail.files.find((f) => f.path === filePath)?.step_index ??
-      (steps[0]?.step_index ?? null);
-    if (matchStep !== null && viewTarget !== matchStep) {
+    if (matchStep === null) {
+      const matching = detail.files
+        .filter((f) => f.path === filePath)
+        .sort((a, b) => a.step_index - b.step_index);
+      if (matching.length === 0) {
+        return;
+      }
+      if (currentStep) {
+        const atOrBefore = matching.filter((f) => f.step_index <= currentStep.step_index);
+        matchStep =
+          atOrBefore.length > 0
+            ? atOrBefore[atOrBefore.length - 1].step_index
+            : matching[0].step_index;
+      } else {
+        matchStep = matching[matching.length - 1].step_index;
+      }
+    }
+    if (viewTarget !== matchStep) {
       setViewTarget(matchStep);
     }
     setCodeViewMode("diff");
     focusSeqRef.current += 1;
-    setFocusedTarget({ filePath, seq: focusSeqRef.current });
+    setFocusedTarget({ filePath, seq: focusSeqRef.current, stepIndex: matchStep });
   }
 
   function handleToggleRevealFile(filePath: string) {
@@ -610,7 +650,7 @@ export function TutorialWorkspace({
               ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
               : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]/60 hover:text-[var(--text-primary)]",
           ].join(" ")}
-          onClick={() => setViewTarget("overview")}
+          onClick={() => navigateToTarget("overview")}
         >
           <BookOpen size={13} />
           <span>Overview</span>
@@ -629,10 +669,7 @@ export function TutorialWorkspace({
                   ? "bg-[var(--bg-elevated)] text-[var(--text-primary)] font-medium"
                   : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]/60 hover:text-[var(--text-primary)]",
               ].join(" ")}
-              onClick={() => {
-                setViewTarget(step.step_index);
-                window.scrollTo({ top: 0 });
-              }}
+              onClick={() => navigateToTarget(step.step_index)}
             >
               <span className="flex min-w-0 items-center gap-2">
                 {step.completed ? (
@@ -665,7 +702,7 @@ export function TutorialWorkspace({
                 ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
                 : "text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)]/60 hover:text-[var(--text-primary)]",
             ].join(" ")}
-            onClick={() => setViewTarget("sources")}
+            onClick={() => navigateToTarget("sources")}
           >
             <span>Primary sources</span>
             <span className="font-mono text-[11px] text-[var(--text-muted)]">
@@ -717,32 +754,56 @@ export function TutorialWorkspace({
   }
 
   const guidedSections = currentStep?.sections ?? [];
-  const coveredSectionFiles = new Set<string>();
-  const coveredNoteIDs = new Set<number>();
-  if (currentStep) {
-    for (const sec of guidedSections) {
+  const activeStepFocus =
+    focusedTarget && currentStep && focusedTarget.stepIndex === currentStep.step_index
+      ? focusedTarget
+      : null;
+
+  const guidedRenderData = (() => {
+    if (!currentStep || codeViewMode !== "guided" || guidedSections.length === 0) {
+      return null;
+    }
+    const coveredFiles = new Set<string>();
+    const coveredNoteIDs = new Set<number>();
+    const items = guidedSections.map((sec) => {
+      const tf = sec.file_path ? (stepFilesByPath.get(sec.file_path) ?? null) : null;
+      const fileNotes = sec.file_path ? (stepNotesByFile.get(sec.file_path) ?? []) : [];
+      const sliceNotes =
+        sec.file_path && sec.start_line && sec.end_line
+          ? filterNotesForSlice(
+              fileNotes,
+              currentStep.step_index,
+              sec.file_path,
+              sec.start_line,
+              sec.end_line,
+            )
+          : [];
+      const sliceThreads =
+        sec.file_path && sec.start_line && sec.end_line
+          ? filterThreadsForSlice(
+              stepThreads,
+              currentStep.step_index,
+              sec.file_path,
+              sec.start_line,
+              sec.end_line,
+            )
+          : [];
       if (sec.file_path) {
-        coveredSectionFiles.add(sec.file_path);
-        if (sec.start_line && sec.end_line) {
-          for (const n of filterNotesForSlice(
-            stepNotes,
-            currentStep.step_index,
-            sec.file_path,
-            sec.start_line,
-            sec.end_line,
-          )) {
-            coveredNoteIDs.add(n.id);
-          }
+        coveredFiles.add(sec.file_path);
+        for (const n of sliceNotes) {
+          coveredNoteIDs.add(n.id);
         }
       }
-    }
-  }
-  const uncoveredStepDiffItems = stepDiffItems.filter(
-    (item) => !coveredSectionFiles.has(item.path),
-  );
-  const extraGuidedNotes = stepNotes.filter(
-    (n) => coveredSectionFiles.has(n.file_path) && !coveredNoteIDs.has(n.id),
-  );
+      return { sec, tf, sliceNotes, sliceThreads };
+    });
+    return {
+      items,
+      uncoveredStepDiffItems: stepDiffItems.filter((item) => !coveredFiles.has(item.path)),
+      extraGuidedNotes: stepNotes.filter(
+        (n) => coveredFiles.has(n.file_path) && !coveredNoteIDs.has(n.id),
+      ),
+    };
+  })();
 
   return (
     <AppShell
@@ -1008,10 +1069,7 @@ export function TutorialWorkspace({
                       key={st.step_index}
                       type="button"
                       className="flex w-full items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3.5 py-2.5 text-left hover:border-[var(--border-strong)] transition-colors duration-150"
-                      onClick={() => {
-                        setViewTarget(st.step_index);
-                        window.scrollTo({ top: 0 });
-                      }}
+                      onClick={() => navigateToTarget(st.step_index)}
                     >
                       <div className="space-y-0.5">
                         <div className="text-[13px] font-medium text-[var(--text-primary)]">
@@ -1140,7 +1198,10 @@ export function TutorialWorkspace({
                       role="tab"
                       aria-selected={codeViewMode === m}
                       className={segmentedItem(codeViewMode === m)}
-                      onClick={() => setCodeViewMode(m)}
+                      onClick={() => {
+                        setFocusedTarget(null);
+                        setCodeViewMode(m);
+                      }}
                     >
                       {m === "guided" ? "Guided" : m === "diff" ? "Diff" : "Full files"}
                     </button>
@@ -1179,109 +1240,86 @@ export function TutorialWorkspace({
               ) : null}
             </section>
 
-            {codeViewMode === "guided" && guidedSections.length > 0 ? (
+            {guidedRenderData ? (
               <div className="space-y-4">
-                {guidedSections.map((sec, idx) => {
-                  const tf = sec.file_path ? (stepFilesByPath.get(sec.file_path) ?? null) : null;
-                  const sliceNotes =
-                    sec.file_path && sec.start_line && sec.end_line
-                      ? filterNotesForSlice(
-                          stepNotes,
-                          currentStep.step_index,
-                          sec.file_path,
-                          sec.start_line,
-                          sec.end_line,
-                        )
-                      : [];
-                  const sliceThreads =
-                    sec.file_path && sec.start_line && sec.end_line
-                      ? filterThreadsForSlice(
-                          stepThreads,
-                          currentStep.step_index,
-                          sec.file_path,
-                          sec.start_line,
-                          sec.end_line,
-                        )
-                      : [];
-                  return (
-                    <section
-                      key={`${currentStep.step_index}-${sec.id || idx}`}
-                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3"
-                    >
-                      {sec.title ? (
-                        <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                          <InlineCodeText text={sec.title} />
-                        </h3>
-                      ) : null}
-                      {sec.intro_md ? <MarkdownText text={sec.intro_md} /> : null}
-                      {sec.command ? (
-                        <pre className="md-code-block">
-                          <code>{sec.command}</code>
-                        </pre>
-                      ) : null}
-                      {sec.hint_md ? (
-                        <details
-                          open={buildMode}
-                          className="rounded-lg border border-[var(--accent-amber-border)] bg-[var(--accent-amber-bg)]/50 p-3"
-                        >
-                          <summary className="cursor-pointer text-xs font-medium text-[var(--accent-amber-text)]">
-                            Build hint
-                          </summary>
-                          <div className="mt-2">
-                            <MarkdownText text={sec.hint_md} />
-                          </div>
-                        </details>
-                      ) : null}
-                      <TutorialCodeSlice
-                        section={sec}
-                        file={tf}
-                        notes={sliceNotes}
-                        threads={sliceThreads}
-                        allFiles={allReviewFiles}
-                        symbolIndex={symbolIndex}
-                        theme={theme}
-                        buildMode={buildMode}
-                        replyingCommentID={activeReplyingCommentID}
-                        onCreateQuestion={(fp, start, end, body) =>
-                          handleCreateFileQuestion(
-                            currentStep.step_index,
-                            fp,
-                            "after",
-                            start,
-                            end,
-                            body,
-                          )
-                        }
-                        onReply={handleReply}
-                        onToggleCommentStatus={handleToggleCommentStatus}
-                        onJumpToFile={jumpToStepFile}
-                      />
-                      {sec.after_md ? <MarkdownText text={sec.after_md} /> : null}
-                      {sec.callouts && sec.callouts.length > 0 ? (
-                        <div className="space-y-2">
-                          {sec.callouts.map((c, cIdx) => (
-                            <div
-                              key={cIdx}
-                              className="rounded-lg border border-[var(--border-subtle)] border-l-[3px] border-l-amber-400 bg-[var(--bg-canvas)] p-3 space-y-1"
-                            >
-                              <div className="text-xs font-semibold text-[var(--text-primary)]">
-                                {c.title}
-                              </div>
-                              <MarkdownText text={c.body_md} />
-                            </div>
-                          ))}
+                {guidedRenderData.items.map(({ sec, tf, sliceNotes, sliceThreads }, idx) => (
+                  <section
+                    key={`${currentStep.step_index}-${sec.id || idx}`}
+                    className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3"
+                  >
+                    {sec.title ? (
+                      <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                        <InlineCodeText text={sec.title} />
+                      </h3>
+                    ) : null}
+                    {sec.intro_md ? <MarkdownText text={sec.intro_md} /> : null}
+                    {sec.command ? (
+                      <pre className="md-code-block">
+                        <code>{sec.command}</code>
+                      </pre>
+                    ) : null}
+                    {sec.hint_md ? (
+                      <details
+                        open={buildMode}
+                        className="rounded-lg border border-[var(--accent-amber-border)] bg-[var(--accent-amber-bg)]/50 p-3"
+                      >
+                        <summary className="cursor-pointer text-xs font-medium text-[var(--accent-amber-text)]">
+                          Build hint
+                        </summary>
+                        <div className="mt-2">
+                          <MarkdownText text={sec.hint_md} />
                         </div>
-                      ) : null}
-                    </section>
-                  );
-                })}
+                      </details>
+                    ) : null}
+                    <TutorialCodeSlice
+                      section={sec}
+                      file={tf}
+                      notes={sliceNotes}
+                      threads={sliceThreads}
+                      allFiles={allReviewFiles}
+                      symbolIndex={symbolIndex}
+                      theme={theme}
+                      buildMode={buildMode}
+                      replyingCommentID={activeReplyingCommentID}
+                      onCreateQuestion={(fp, start, end, body) =>
+                        handleCreateFileQuestion(
+                          currentStep.step_index,
+                          fp,
+                          "after",
+                          start,
+                          end,
+                          body,
+                        )
+                      }
+                      onReply={handleReply}
+                      onToggleCommentStatus={handleToggleCommentStatus}
+                      onJumpToFile={jumpToStepFile}
+                    />
+                    {sec.after_md ? <MarkdownText text={sec.after_md} /> : null}
+                    {sec.callouts && sec.callouts.length > 0 ? (
+                      <div className="space-y-2">
+                        {sec.callouts.map((c, cIdx) => (
+                          <div
+                            key={cIdx}
+                            className="rounded-lg border border-[var(--border-subtle)] border-l-[3px] border-l-amber-400 bg-[var(--bg-canvas)] p-3 space-y-1"
+                          >
+                            <div className="text-xs font-semibold text-[var(--text-primary)]">
+                              {c.title}
+                            </div>
+                            <MarkdownText text={c.body_md} />
+                          </div>
+                        ))}
+                      </div>
+                    ) : null}
+                  </section>
+                ))}
 
-                {extraGuidedNotes.length > 0 ? (
+                {guidedRenderData.extraGuidedNotes.length > 0 ? (
                   <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
                     <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
-                      Additional step notes ({extraGuidedNotes.length})
+                      Additional step notes ({guidedRenderData.extraGuidedNotes.length})
                     </h3>
-                    {extraGuidedNotes.map((note) => {
+                    {guidedRenderData.extraGuidedNotes.map((note) => {
                       const refs = extractInlineCodeRefs(
                         note.body_md,
                         allReviewFiles,
@@ -1318,14 +1356,14 @@ export function TutorialWorkspace({
                   </section>
                 ) : null}
 
-                {uncoveredStepDiffItems.length > 0 ? (
+                {guidedRenderData.uncoveredStepDiffItems.length > 0 ? (
                   <div className="space-y-2.5">
                     <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
                       Other changed files in Step {currentStep.step_index} (
-                      {uncoveredStepDiffItems.length})
+                      {guidedRenderData.uncoveredStepDiffItems.length})
                     </h3>
                     <GitHubDiffView
-                      files={uncoveredStepDiffItems}
+                      files={guidedRenderData.uncoveredStepDiffItems}
                       allFiles={allReviewFiles}
                       symbolIndex={symbolIndex}
                       revision={currentStep.step_index}
@@ -1341,7 +1379,7 @@ export function TutorialWorkspace({
                       findingsByFile={EMPTY_FINDINGS_MAP}
                       notesByFile={stepNotesByFile}
                       replyingCommentID={activeReplyingCommentID}
-                      focusedTarget={focusedTarget}
+                      focusedTarget={activeStepFocus}
                       onSubmitComment={(fp, side, start, end, body) =>
                         handleCreateFileQuestion(currentStep.step_index, fp, side, start, end, body)
                       }
@@ -1371,7 +1409,7 @@ export function TutorialWorkspace({
                 findingsByFile={EMPTY_FINDINGS_MAP}
                 notesByFile={stepNotesByFile}
                 replyingCommentID={activeReplyingCommentID}
-                focusedTarget={focusedTarget}
+                focusedTarget={activeStepFocus}
                 onSubmitComment={(fp, side, start, end, body) =>
                   handleCreateFileQuestion(currentStep.step_index, fp, side, start, end, body)
                 }
@@ -1466,8 +1504,7 @@ export function TutorialWorkspace({
                   const idx = steps.findIndex(
                     (s) => s.step_index === currentStep.step_index,
                   );
-                  setViewTarget(idx <= 0 ? "overview" : steps[idx - 1].step_index);
-                  window.scrollTo({ top: 0 });
+                  navigateToTarget(idx <= 0 ? "overview" : steps[idx - 1].step_index);
                 }}
               >
                 Previous
@@ -1495,10 +1532,7 @@ export function TutorialWorkspace({
                     <button
                       type="button"
                       className={btnPrimarySm}
-                      onClick={() => {
-                        setViewTarget(nextStep.step_index);
-                        window.scrollTo({ top: 0 });
-                      }}
+                      onClick={() => navigateToTarget(nextStep.step_index)}
                     >
                       Next: Step {nextStep.step_index}
                     </button>
@@ -1509,10 +1543,7 @@ export function TutorialWorkspace({
                     <button
                       type="button"
                       className={btnPrimarySm}
-                      onClick={() => {
-                        setViewTarget("sources");
-                        window.scrollTo({ top: 0 });
-                      }}
+                      onClick={() => navigateToTarget("sources")}
                     >
                       Primary sources
                     </button>

@@ -69,6 +69,15 @@ function readInitialWidth(): number {
   return 268;
 }
 
+const DESKTOP_MEDIA_QUERY = "(min-width: 1024px)";
+
+function readIsDesktop(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return true;
+  }
+  return window.matchMedia(DESKTOP_MEDIA_QUERY).matches;
+}
+
 export function AppShell({
   activeSite,
   theme,
@@ -82,12 +91,31 @@ export function AppShell({
   children,
 }: AppShellProps) {
   const hasSidebar = Boolean(sidebarContent);
+  const [isDesktop, setIsDesktop] = useState<boolean>(() => readIsDesktop());
   const [collapsed, setCollapsed] = useState<boolean>(() => readInitialCollapsed());
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => readInitialWidth());
   const [searchOpen, setSearchOpen] = useState(false);
   const shellRef = useRef<HTMLDivElement>(null);
   const topbarRef = useRef<HTMLElement>(null);
+  const closeSearch = useCallback(() => setSearchOpen(false), []);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mql = window.matchMedia(DESKTOP_MEDIA_QUERY);
+    const sync = (matches: boolean) => {
+      setIsDesktop(matches);
+      if (matches) {
+        setMobileDrawerOpen(false);
+      }
+    };
+    sync(mql.matches);
+    const onChange = (ev: MediaQueryListEvent) => sync(ev.matches);
+    mql.addEventListener("change", onChange);
+    return () => mql.removeEventListener("change", onChange);
+  }, []);
 
   const toggleCollapsed = useCallback(() => {
     setCollapsed((prev) => {
@@ -319,10 +347,10 @@ export function AppShell({
       </header>
 
       <div className="flex flex-1 min-h-0">
-        {hasSidebar && !collapsed ? (
+        {hasSidebar && isDesktop && !collapsed ? (
           <>
             <aside
-              className="hidden lg:flex flex-col shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] sticky top-[var(--sticky-topbar-offset)] h-[calc(100vh-var(--sticky-topbar-offset))]"
+              className="flex flex-col shrink-0 border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] sticky top-[var(--sticky-topbar-offset)] h-[calc(100vh-var(--sticky-topbar-offset))]"
               style={{ width: sidebarWidth }}
               aria-label={sidebarTitle}
             >
@@ -353,7 +381,7 @@ export function AppShell({
               role="separator"
               aria-orientation="vertical"
               aria-label="Resize sidebar"
-              className="hidden lg:block w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[var(--accent-emerald)]/40 transition-colors duration-150"
+              className="w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-[var(--accent-emerald)]/40 transition-colors duration-150"
               onMouseDown={(e) => {
                 e.preventDefault();
                 startResize(e.clientX);
@@ -365,9 +393,9 @@ export function AppShell({
         <main className="min-w-0 flex-1">{children}</main>
       </div>
 
-      {hasSidebar && mobileDrawerOpen ? (
+      {hasSidebar && !isDesktop && mobileDrawerOpen ? (
         <div
-          className="fixed inset-0 z-40 flex lg:hidden bg-black/60 backdrop-blur-xs"
+          className="fixed inset-0 z-40 flex bg-black/60 backdrop-blur-xs"
           onClick={() => setMobileDrawerOpen(false)}
         >
           <aside
@@ -404,7 +432,7 @@ export function AppShell({
 
       <CommandSearchModal
         open={searchOpen}
-        onClose={() => setSearchOpen(false)}
+        onClose={closeSearch}
         onNavigate={onNavigate}
       />
     </div>

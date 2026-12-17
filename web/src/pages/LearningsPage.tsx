@@ -702,7 +702,10 @@ export function LearningsPage({
                           <button
                             type="button"
                             className={btnSecondarySm}
-                            disabled={isBusy}
+                            disabled={
+                              isBusy ||
+                              (!groupAllSelected && selectedIds.length >= MAX_MERGE_LEARNINGS)
+                            }
                             onClick={() =>
                               setSelectedIds((prev) =>
                                 toggleCardOverlapGroup(prev, l.id, mergeableOverlapIds),

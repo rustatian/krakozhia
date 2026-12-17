@@ -47,45 +47,6 @@ function shikiThemeName(theme: UITheme): string {
   return theme === "light" ? SHIKI_LIGHT_THEME : SHIKI_DARK_THEME;
 }
 
-const SUPPORTED_LANGUAGES = [
-  "bash",
-  "c",
-  "cpp",
-  "css",
-  "diff",
-  "docker",
-  "fish",
-  "go",
-  "graphql",
-  "hcl",
-  "html",
-  "ini",
-  "java",
-  "javascript",
-  "json",
-  "jsx",
-  "kotlin",
-  "lua",
-  "make",
-  "markdown",
-  "nix",
-  "php",
-  "proto",
-  "python",
-  "ruby",
-  "rust",
-  "sql",
-  "swift",
-  "toml",
-  "tsx",
-  "typescript",
-  "xml",
-  "yaml",
-  "zig",
-] as const;
-
-const SUPPORTED_LANG_SET = new Set<string>(SUPPORTED_LANGUAGES);
-
 const EXT_TO_LANG: Record<string, string> = {
   go: "go",
   rs: "rust",
@@ -147,32 +108,7 @@ const EXT_TO_LANG: Record<string, string> = {
   graphql: "graphql",
 };
 
-const LANG_ALIAS: Record<string, string> = {
-  golang: "go",
-  rs: "rust",
-  ts: "typescript",
-  js: "javascript",
-  py: "python",
-  sh: "bash",
-  shell: "bash",
-  shellscript: "bash",
-  dockerfile: "docker",
-  terraform: "hcl",
-  protobuf: "proto",
-  makefile: "make",
-  yml: "yaml",
-  md: "markdown",
-  "c++": "cpp",
-};
-
-function resolveLanguageId(filePath: string, explicitLang?: string): string {
-  if (explicitLang) {
-    const clean = explicitLang.trim().toLowerCase();
-    const mapped = LANG_ALIAS[clean] ?? clean;
-    if (SUPPORTED_LANG_SET.has(mapped)) {
-      return mapped;
-    }
-  }
+function resolveLanguageId(filePath: string): string {
   const base = (filePath.split("/").pop() ?? "").toLowerCase();
   if (base === "dockerfile" || base.startsWith("dockerfile.")) {
     return "docker";
