@@ -346,6 +346,7 @@ func materializeAuditKBContext(
 	reviewSnapshotDir string,
 	project string,
 	designDocMD string,
+	bundlesMD string,
 	learnings []store.Learning,
 	priorAudit *store.ReviewAuditDetail,
 ) error {
@@ -358,6 +359,9 @@ func materializeAuditKBContext(
 		return safeWriteUnderRoot(reviewSnapshotDir, name, []byte(trimmed+"\n"), 0o400)
 	}
 	if err := writeOrRemove("DESIGN_DOC.md", designDocMD); err != nil {
+		return err
+	}
+	if err := writeOrRemove("BUNDLES.md", bundlesMD); err != nil {
 		return err
 	}
 	if err := writeOrRemove("LEARNINGS.md", renderActiveLearningsMD(project, learnings)); err != nil {

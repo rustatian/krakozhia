@@ -969,6 +969,7 @@ type auditWorkspace struct {
 	hostSkillCount     int
 	globalInstructions string
 	designDocID        string
+	bundleCount        int
 	learningCount      int
 	hasPriorTriage     bool
 	injectedContext    []store.InjectedContextItem
@@ -1040,8 +1041,22 @@ func materializeReviewAuditWorkspace(
 		}
 	}
 	skillDirs, hostSkills := discoverHostSkills(defaultHostSkillRoots(extraSkillDirs))
+	bundles, skippedFiles := buildReviewFileBundles(detail.Files)
+	bundlesMD := strings.TrimSpace(renderReviewBundlesMD(bundles, skippedFiles))
 
-	injected := make([]store.InjectedContextItem, 0, 6)
+	injected := make([]store.InjectedContextItem, 0, 7)
+	if bundlesMD != "" {
+		reviewableFiles := 0
+		for i := range bundles {
+			reviewableFiles += len(bundles[i].Files)
+		}
+		injected = append(injected, store.InjectedContextItem{
+			Name:        "BUNDLES.md",
+			Kind:        "bundles",
+			Description: fmt.Sprintf("%d logical file bundle(s) covering %d file(s)", len(bundles), reviewableFiles),
+			ContentMD:   bundlesMD,
+		})
+	}
 	if globalInstructions != "" {
 		desc := "Global AGENTS.md instructions"
 		if bundle.GlobalInstructions != nil && bundle.GlobalInstructions.Revision > 0 {
@@ -1100,6 +1115,7 @@ func materializeReviewAuditWorkspace(
 		hostSkillCount:     len(hostSkills) + 1,
 		globalInstructions: globalInstructions,
 		designDocID:        designDocID,
+		bundleCount:        len(bundles),
 		learningCount:      len(bundle.Learnings),
 		hasPriorTriage:     bundle.PriorAudit != nil,
 		injectedContext:    injected,
@@ -1111,7 +1127,7 @@ func materializeReviewAuditWorkspace(
 		writeErr = materializeInstructionsAndSkills(stableReviewDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
 	}
 	if writeErr == nil {
-		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, designDocMD, bundle.Learnings, bundle.PriorAudit)
+		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, designDocMD, bundlesMD, bundle.Learnings, bundle.PriorAudit)
 	}
 	if writeErr == nil && bundle.BaseDetail != nil {
 		_ = writeReviewSnapshotDir(filepath.Join(refDir, "base_revision"), bundle.BaseDetail, 0o400, false)

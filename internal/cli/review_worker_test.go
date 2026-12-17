@@ -926,10 +926,25 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 		skillDirs:          dirs,
 		hostSkillCount:     len(entries) + 1,
 		globalInstructions: globalInst,
+		bundleCount:        2,
 		learningCount:      3,
 		hasPriorTriage:     true,
 	})
-	for _, want := range []string{"## Global Instructions (from krakozhia)", globalInst, "GLOBAL_AGENTS.md", "LEARNINGS.md", "PRIOR_TRIAGE.md", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md", "simplification", "dead_test", "search_knowledge"} {
+	for _, want := range []string{
+		"## Global Instructions (from krakozhia)",
+		globalInst,
+		"BUNDLES.md",
+		"File review bundles (2 bundle(s), max 10 files each)",
+		"GLOBAL_AGENTS.md",
+		"LEARNINGS.md",
+		"PRIOR_TRIAGE.md",
+		"KRAKOZHIA_SKILL.md",
+		"HOST_SKILLS.md",
+		"simplification",
+		"dead_test",
+		"search_knowledge",
+		"self-reflection and verification pass",
+	} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("audit prompt missing %q:\n%s", want, prompt)
 		}

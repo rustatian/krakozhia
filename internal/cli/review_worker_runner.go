@@ -549,6 +549,9 @@ func buildReviewerAuditPrompt(
 	fmt.Fprintf(&b, "Metadata:\n- Project: %s\n- Branch: %s -> %s\n- Revision: %d\n",
 		detail.Review.Project, detail.Review.Branch, detail.Review.BaseRef, detail.Revision.Revision)
 	fmt.Fprintf(&b, "- Materialized snapshot (read-only): %s\n", reviewSnapshotDir)
+	if ws.bundleCount > 0 {
+		fmt.Fprintf(&b, "- File review bundles (%d bundle(s), max %d files each): %s\n", ws.bundleCount, maxFilesPerReviewBundle, filepath.Join(reviewSnapshotDir, "BUNDLES.md"))
+	}
 	if ws.globalInstructions != "" {
 		fmt.Fprintf(&b, "- Global instructions (AGENTS.md): %s\n", filepath.Join(reviewSnapshotDir, "GLOBAL_AGENTS.md"))
 	}
