@@ -880,13 +880,27 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	}
 	var savedLearning server.SaveLearningResponse
 	if status := h.doJSON(http.MethodPost, "/ui/api/learnings", "", server.SaveLearningRequest{
-		ID:       "ui-created-rule",
-		Project:  "krakozhia",
-		Category: "style",
-		Title:    "UI created rule",
-		Content:  "Keep buttons crisp.",
+		ID:         "ui-created-rule",
+		Project:    "krakozhia",
+		Category:   "style",
+		Title:      "UI created rule",
+		Content:    "Keep buttons crisp.",
+		CreateOnly: true,
 	}, &savedLearning); status != http.StatusOK || savedLearning.ID != "ui-created-rule" || savedLearning.SourceAgent != "webui" {
 		t.Fatalf("POST /ui/api/learnings status=%d resp=%+v", status, savedLearning)
+	}
+	if status := h.doJSON(http.MethodPost, "/ui/api/learnings", "", server.SaveLearningRequest{
+		ID:         "ui-created-rule",
+		Project:    "krakozhia",
+		Category:   "style",
+		Title:      "Conflicting overwrite",
+		Content:    "Should not replace original.",
+		CreateOnly: true,
+	}, nil); status != http.StatusConflict {
+		t.Fatalf("POST duplicate create_only learning status = %d, want 409", status)
+	}
+	if got, err := h.store.GetLearning(ctx, "ui-created-rule"); err != nil || got.Title != "UI created rule" {
+		t.Fatalf("expected original learning preserved after create_only collision, got=%+v err=%v", got, err)
 	}
 	if status := h.doJSON(http.MethodDelete, "/ui/api/learnings/ui-created-rule", "", nil, nil); status != http.StatusOK {
 		t.Fatalf("DELETE /ui/api/learnings/ui-created-rule status = %d, want 200", status)

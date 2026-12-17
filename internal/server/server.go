@@ -783,6 +783,7 @@ type SaveLearningRequest struct {
 	Evidence    string               `json:"evidence,omitempty"`
 	Status      store.LearningStatus `json:"status,omitempty"`
 	SourceAgent string               `json:"source_agent,omitempty"`
+	CreateOnly  bool                 `json:"create_only,omitzero"`
 }
 
 // SaveLearningResponse wraps a persisted learning with an optional length or overlap warning.
@@ -866,6 +867,7 @@ func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (Sav
 		Status:      req.Status,
 		SourceAgent: req.SourceAgent,
 		Deduplicate: true,
+		CreateOnly:  req.CreateOnly,
 	}
 	if err := s.prepareLearningWrite(ctx, &in); err != nil {
 		return SaveLearningResponse{}, err
