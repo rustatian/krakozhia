@@ -821,6 +821,17 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	}, &decided); status != http.StatusOK || decided.Findings[0].HumanDecision != store.FindingHumanApproved {
 		t.Fatalf("POST browser finding decision status=%d finding=%+v", status, decided.Findings)
 	}
+	if _, err := h.store.CompleteActiveReviewAudits(ctx, created.ReviewID); err != nil {
+		t.Fatalf("CompleteActiveReviewAudits: %v", err)
+	}
+	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "", server.SubmitReviewFixPlanRequest{
+		ApprovedFindingIDs: []int64{afterAgy.Findings[0].ID},
+	}, nil); status != http.StatusConflict {
+		t.Fatalf("POST fix-plan on completed audit status = %d, want 409", status)
+	}
+	if gotCompleted, err := h.store.GetReviewAudit(ctx, created.ReviewID, auditID); err != nil || gotCompleted.Audit.Status != store.AuditStatusCompleted {
+		t.Fatalf("expected audit to remain completed after rejected fix-plan, got=%+v err=%v", gotCompleted.Audit, err)
+	}
 
 	// Push Rev 2 and fetch unified audit-context bundle for Rev 2 with base_revision=1.
 	if status := h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
