@@ -51,7 +51,7 @@
   <!-- A2 -->
   <rect x="292" y="106" width="232" height="92" rx="9" fill="#ffffff" stroke="#ddb775" stroke-width="1.6"/>
   <path d="M 292 115 Q 292 106 301 106 L 515 106 Q 524 106 524 115 L 524 130 L 292 130 Z" fill="#fcf3e3"/>
-  <text x="304" y="122" class="sans card-title" fill="#8f5a0d">2. enrich_doc (Gemma 4)</text>
+  <text x="304" y="122" class="sans card-title" fill="#8f5a0d">2. enrich_doc (Gemini 4)</text>
   <text x="304" y="149" class="sans body">Top-12 nearest-neighbor peer docs</text>
   <text x="304" y="166" class="sans body">Writes summary + &lt;=8 tags</text>
   <text x="304" y="185" class="mono" font-size="9.5" fill="#a83c24">possible_supersedes + related_to</text>
@@ -64,7 +64,7 @@
   <path d="M 556 115 Q 556 106 565 106 L 779 106 Q 788 106 788 115 L 788 130 L 556 130 Z" fill="#e7f0fb"/>
   <text x="568" y="122" class="sans card-title" fill="#1c559c">3. Multi-Hop Graph &amp; Index</text>
   <text x="568" y="149" class="mono" font-size="9.5" fill="#141918">record_links (6-hop cycle-safe CTE)</text>
-  <text x="568" y="166" class="sans body">tsvector + pg_trgm + qwen3 vec</text>
+  <text x="568" y="166" class="sans body">tsvector + pg_trgm + gemini vec</text>
   <text x="568" y="185" class="sans muted">0.65x supersede; 1.08x related boost</text>
 
   <!-- Arrow A3 -> A4 -->
@@ -101,7 +101,7 @@
   <rect x="238" y="256" width="186" height="114" rx="9" fill="#ffffff" stroke="#185c56" stroke-width="1.75"/>
   <path d="M 238 265 Q 238 256 247 256 L 415 256 Q 424 256 424 265 L 424 280 L 238 280 Z" fill="#e4f1ef"/>
   <text x="250" y="272" class="sans card-title" fill="#185c56">2. Stage 1 Extract</text>
-  <text x="250" y="299" class="mono code">gemma-4-12b-it JSON</text>
+  <text x="250" y="299" class="mono code">gemini-4-hydrogen JSON</text>
   <text x="250" y="316" class="sans body">&lt;=3 candidates / chat</text>
   <text x="250" y="333" class="mono code">scope + languages[]</text>
   <text x="250" y="352" class="sans muted">Go: verbatim user quote</text>
@@ -113,7 +113,7 @@
   <rect x="448" y="256" width="186" height="114" rx="9" fill="#ffffff" stroke="#185c56" stroke-width="1.75"/>
   <path d="M 448 265 Q 448 256 457 256 L 625 256 Q 634 256 634 265 L 634 280 L 448 280 Z" fill="#e4f1ef"/>
   <text x="460" y="272" class="sans card-title" fill="#185c56">3. Vector Fast-Path</text>
-  <text x="460" y="299" class="mono code">qwen3 cosine vs DB</text>
+  <text x="460" y="299" class="mono code">gemini-emb-2 vs DB</text>
   <text x="460" y="316" class="mono code">exact ID or d &lt;= 0.14</text>
   <text x="460" y="333" class="mono code">same-chat d &lt;= 0.24</text>
   <text x="460" y="352" class="sans muted">0 LLM judge calls on hit</text>
@@ -128,7 +128,7 @@
   <text x="670" y="299" class="mono code">band 0.14 .. 0.42</text>
   <text x="670" y="316" class="sans body">Top 5 learning neighbors</text>
   <text x="670" y="333" class="mono code">+ top 3 GI (&lt;= 0.34)</text>
-  <text x="670" y="352" class="sans muted">gemma-4-12b-it verdict</text>
+  <text x="670" y="352" class="sans muted">gemini-4-hydrogen judge</text>
 
   <!-- Arrow G4 -> G5 -->
   <line x1="844" y1="313" x2="864" y2="313" stroke="#1b6e42" stroke-width="1.7" marker-end="url(#arr-green)"/>

@@ -61,11 +61,12 @@ func runServe() error {
 	if err != nil {
 		return err
 	}
-	infURL := cmp.Or(os.Getenv("KRAKOZHIA_INFERENCE_URL"), "http://llama-server.inference.svc.cluster.local:8080")
-	embedModel := cmp.Or(os.Getenv("KRAKOZHIA_EMBED_MODEL"), "qwen3-embedding-0.6b")
-	chatModel := cmp.Or(os.Getenv("KRAKOZHIA_CHAT_MODEL"), "gemma-4-12b-it")
-	rerankModel := cmp.Or(os.Getenv("KRAKOZHIA_RERANK_MODEL"), "bge-reranker-v2-m3")
-	infTimeout := 180 * time.Second
+	vertexProject := strings.TrimSpace(os.Getenv("KRAKOZHIA_VERTEX_PROJECT"))
+	vertexLocation := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_VERTEX_LOCATION")), inference.DefaultLocation)
+	embedModel := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_EMBED_MODEL")), inference.DefaultEmbedModel)
+	chatModel := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_CHAT_MODEL")), inference.DefaultChatModel)
+	rerankModel := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_RERANK_MODEL")), inference.DefaultRerankModel)
+	infTimeout := 60 * time.Second
 	if raw := os.Getenv("KRAKOZHIA_INFERENCE_TIMEOUT"); raw != "" {
 		d, err := time.ParseDuration(raw)
 		if err != nil || d <= 0 {
@@ -90,13 +91,20 @@ func runServe() error {
 		return fmt.Errorf("reclaim running jobs: %w", err)
 	}
 
-	inf := inference.New(inference.Config{
-		BaseURL:     infURL,
-		EmbedModel:  embedModel,
-		ChatModel:   chatModel,
-		RerankModel: rerankModel,
-		Timeout:     infTimeout,
-	})
+	var inf *inference.Client
+	if vertexProject != "" {
+		inf, err = inference.New(ctx, inference.Config{
+			Project:     vertexProject,
+			Location:    vertexLocation,
+			EmbedModel:  embedModel,
+			ChatModel:   chatModel,
+			RerankModel: rerankModel,
+			Timeout:     infTimeout,
+		})
+		if err != nil {
+			return fmt.Errorf("init vertex AI inference: %w", err)
+		}
+	}
 
 	ghSyncer, err := buildGitHubSyncer(st)
 	if err != nil {
@@ -117,9 +125,8 @@ func runServe() error {
 		defer func() { _ = auditWF.Close() }()
 	}
 
-	srv := server.New(server.Config{
+	srvCfg := server.Config{
 		Store:              st,
-		Inference:          inf,
 		GitHubSyncer:       ghSyncer,
 		ReviewBranchSyncer: ghBranchClient,
 		AuditWorkflow:      auditWF,
@@ -127,7 +134,11 @@ func runServe() error {
 		Token:              token,
 		Version:            "0.1.0",
 		PublicURL:          publicURL,
-	})
+	}
+	if inf != nil {
+		srvCfg.Inference = inf
+	}
+	srv := server.New(srvCfg)
 	defer srv.Close()
 
 	workers := 1
@@ -140,16 +151,18 @@ func runServe() error {
 	}
 
 	var wg sync.WaitGroup
-	for range workers {
-		w := enrich.New(enrich.Config{
-			Store:       st,
-			Inference:   inf,
-			GlobalRules: globalRules,
-			Logger:      slog.Default(),
-		})
-		wg.Go(func() {
-			w.Run(ctx)
-		})
+	if inf != nil {
+		for range workers {
+			w := enrich.New(enrich.Config{
+				Store:       st,
+				Inference:   inf,
+				GlobalRules: globalRules,
+				Logger:      slog.Default(),
+			})
+			wg.Go(func() {
+				w.Run(ctx)
+			})
+		}
 	}
 	if ghSyncer != nil {
 		wg.Go(func() {

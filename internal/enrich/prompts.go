@@ -126,25 +126,6 @@ func buildNoteMetaPrompt(n store.Note) string {
 		n.ID, n.Name, n.NoteType, n.Description, truncateRunes(n.Content, 6000))
 }
 
-func buildGitHubItemEmbedText(it store.GitHubItem) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "%s #%d (%s, %s): %s\n", it.RepoFullName, it.Number, it.Kind, it.State, it.Title)
-	if it.IssueType != "" {
-		fmt.Fprintf(&b, "Type: %s\n", it.IssueType)
-	}
-	if it.MilestoneTitle != "" {
-		fmt.Fprintf(&b, "Milestone: %s\n", it.MilestoneTitle)
-	}
-	if len(it.Labels) > 0 {
-		fmt.Fprintf(&b, "Labels: %s\n", strings.Join(it.Labels, ", "))
-	}
-	if it.Body != "" {
-		b.WriteString("\n")
-		b.WriteString(truncateRunes(it.Body, 2500))
-	}
-	return strings.TrimSpace(b.String())
-}
-
 func truncateRunes(s string, limit int) string {
 	if r := []rune(s); len(r) > limit {
 		return string(r[:limit])

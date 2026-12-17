@@ -133,6 +133,18 @@ func NewGlobalRuleCache() *GlobalRuleCache {
 	return &GlobalRuleCache{}
 }
 
+// Reset drops cached global rule embeddings so the next Match re-embeds with the active embedding model.
+func (c *GlobalRuleCache) Reset() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.loaded = false
+	c.hash = ""
+	c.rules = nil
+	c.mu.Unlock()
+}
+
 // Match embeds global instructions on cache miss and returns up to limit rules within maxDistance ordered by distance.
 func (c *GlobalRuleCache) Match(
 	ctx context.Context,

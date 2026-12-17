@@ -626,3 +626,27 @@ func HashGitHubItem(it GitHubItem) string {
 		it.SubIssuesTotal, it.SubIssuesCompleted, it.Body)
 	return hex.EncodeToString(h.Sum(nil))
 }
+
+// GitHubItemEmbedText formats a GitHub issue, pull request, or discussion for vector embedding.
+func GitHubItemEmbedText(it GitHubItem) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s #%d (%s, %s): %s\n", it.RepoFullName, it.Number, it.Kind, it.State, it.Title)
+	if it.IssueType != "" {
+		fmt.Fprintf(&b, "Type: %s\n", it.IssueType)
+	}
+	if it.MilestoneTitle != "" {
+		fmt.Fprintf(&b, "Milestone: %s\n", it.MilestoneTitle)
+	}
+	if len(it.Labels) > 0 {
+		fmt.Fprintf(&b, "Labels: %s\n", strings.Join(it.Labels, ", "))
+	}
+	if it.Body != "" {
+		b.WriteString("\n")
+		if r := []rune(it.Body); len(r) > 2500 {
+			b.WriteString(string(r[:2500]))
+		} else {
+			b.WriteString(it.Body)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}

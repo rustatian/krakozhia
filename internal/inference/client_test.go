@@ -1,7 +1,10 @@
 package inference_test
 
 import (
-	"encoding/json"
+	"context"
+	json "encoding/json/v2"
+	"errors"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -10,8 +13,128 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/auth"
+
 	"github.com/rustatian/krakozhia/internal/inference"
 )
+
+type staticTokenProvider struct {
+	token string
+	err   error
+	calls *atomic.Int32
+}
+
+func (p staticTokenProvider) Token(_ context.Context) (*auth.Token, error) {
+	if p.calls != nil {
+		p.calls.Add(1)
+	}
+	if p.err != nil {
+		return nil, p.err
+	}
+	return &auth.Token{Value: p.token, Type: "Bearer", Expiry: time.Now().Add(time.Hour)}, nil
+}
+
+func testCredentials(token string) *auth.Credentials {
+	return auth.NewCredentials(&auth.CredentialsOptions{
+		TokenProvider: staticTokenProvider{token: token},
+	})
+}
+
+func TestNewValidation(t *testing.T) {
+	t.Parallel()
+
+	if _, err := inference.New(t.Context(), inference.Config{Credentials: testCredentials("tok")}); err == nil {
+		t.Fatalf("expected error when Project is empty")
+	}
+}
+
+func TestProbToLogit(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		prob    float64
+		want    float64
+		wantErr bool
+	}{
+		{name: "midpoint maps to zero", prob: 0.5, want: 0},
+		{name: "high confidence positive logit", prob: 0.9, want: math.Log(0.9 / 0.1)},
+		{name: "low confidence negative logit", prob: 0.1, want: math.Log(0.1 / 0.9)},
+		{name: "zero clamped to lower bound", prob: 0.0, want: math.Log(1e-4 / (1 - 1e-4))},
+		{name: "one clamped to upper bound", prob: 1.0, want: math.Log((1 - 1e-4) / 1e-4)},
+		{name: "below zero clamped to lower bound", prob: -0.5, want: math.Log(1e-4 / (1 - 1e-4))},
+		{name: "above one clamped to upper bound", prob: 1.5, want: math.Log((1 - 1e-4) / 1e-4)},
+		{name: "NaN rejected", prob: math.NaN(), wantErr: true},
+		{name: "Inf rejected", prob: math.Inf(1), wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := inference.ProbToLogit(tc.prob)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for %v, got %v", tc.prob, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("ProbToLogit(%v) = %v", tc.prob, err)
+			}
+			if math.Abs(got-tc.want) > 1e-9 {
+				t.Fatalf("ProbToLogit(%v) = %v, want %v", tc.prob, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHealthIsNonBillable(t *testing.T) {
+	t.Parallel()
+
+	var httpCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		httpCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	var tokenCalls atomic.Int32
+	okClient, err := inference.New(t.Context(), inference.Config{
+		Project:       "rustatian",
+		VertexBaseURL: srv.URL,
+		RerankBaseURL: srv.URL,
+		Credentials: auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: staticTokenProvider{token: "gcp-token", calls: &tokenCalls},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New() = %v", err)
+	}
+	if err := okClient.Health(t.Context()); err != nil {
+		t.Fatalf("Health() = %v", err)
+	}
+	if httpCalls.Load() != 0 {
+		t.Fatalf("Health issued %d HTTP calls, want 0", httpCalls.Load())
+	}
+	if tokenCalls.Load() != 1 {
+		t.Fatalf("Health token calls = %d, want 1", tokenCalls.Load())
+	}
+
+	badClient, err := inference.New(t.Context(), inference.Config{
+		Project:       "rustatian",
+		VertexBaseURL: srv.URL,
+		RerankBaseURL: srv.URL,
+		Credentials: auth.NewCredentials(&auth.CredentialsOptions{
+			TokenProvider: staticTokenProvider{err: errors.New("expired service account key")},
+		}),
+	})
+	if err != nil {
+		t.Fatalf("New(bad) = %v", err)
+	}
+	if err := badClient.Health(t.Context()); err == nil {
+		t.Fatalf("expected Health error when token fetch fails")
+	}
+}
 
 func TestEmbedQueryAndDocument(t *testing.T) {
 	t.Parallel()
@@ -27,29 +150,29 @@ func TestEmbedQueryAndDocument(t *testing.T) {
 		wantErr   bool
 	}{
 		{
-			name:      "query adds instruction prefix",
+			name:      "query adds gemini-embedding-2 query prompt prefix",
 			isQuery:   true,
 			input:     "pgvector tuning",
-			wantInput: inference.QueryInstruction + "pgvector tuning",
+			wantInput: inference.QueryPromptPrefix + "pgvector tuning",
 			status:    http.StatusOK,
-			respBody:  `{"data":[{"embedding":[0.1,0.2,0.3]}]}`,
+			respBody:  `{"embedding":{"values":[0.1,0.2,0.3]}}`,
 			wantVec:   []float32{0.1, 0.2, 0.3},
 		},
 		{
-			name:      "document uses raw input",
+			name:      "document adds gemini-embedding-2 document prompt prefix",
 			isQuery:   false,
 			input:     "chunk text",
-			wantInput: "chunk text",
+			wantInput: inference.DocumentPromptPrefix + "chunk text",
 			status:    http.StatusOK,
-			respBody:  `{"data":[{"embedding":[0.4,0.5]}]}`,
+			respBody:  `{"embedding":{"values":[0.4,0.5]}}`,
 			wantVec:   []float32{0.4, 0.5},
 		},
 		{
-			name:     "non-200 status fails",
+			name:     "400 error fails",
 			isQuery:  true,
 			input:    "fail",
-			status:   http.StatusBadGateway,
-			respBody: `upstream error`,
+			status:   http.StatusBadRequest,
+			respBody: `{"error":{"code":400,"message":"bad request"}}`,
 			wantErr:  true,
 		},
 		{
@@ -57,7 +180,7 @@ func TestEmbedQueryAndDocument(t *testing.T) {
 			isQuery:  false,
 			input:    "empty",
 			status:   http.StatusOK,
-			respBody: `{"data":[{"embedding":[]}]}`,
+			respBody: `{"embedding":{"values":[]}}`,
 			wantErr:  true,
 		},
 		{
@@ -74,39 +197,49 @@ func TestEmbedQueryAndDocument(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/v1/embeddings" || r.Method != http.MethodPost {
-					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+				wantPath := "/v1beta1/projects/rustatian/locations/global/publishers/google/models/gemini-embedding-2:embedContent"
+				if r.Method != http.MethodPost || r.URL.Path != wantPath {
+					t.Errorf("unexpected request: %s %s, want POST %s", r.Method, r.URL.Path, wantPath)
+				}
+				if gotAuth := r.Header.Get("Authorization"); gotAuth != "Bearer test-token" {
+					t.Errorf("Authorization = %q, want Bearer test-token", gotAuth)
 				}
 				var req struct {
-					Model string `json:"model"`
-					Input string `json:"input"`
+					Content struct {
+						Parts []struct {
+							Text string `json:"text"`
+						} `json:"parts"`
+					} `json:"content"`
+					EmbedContentConfig struct {
+						OutputDimensionality int `json:"outputDimensionality"`
+					} `json:"embedContentConfig"`
 				}
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-					t.Fatalf("decode request: %v", err)
+				if err := json.UnmarshalRead(r.Body, &req); err != nil {
+					t.Errorf("decode request: %v", err)
 				}
-				if req.Model != "qwen3-embedding-0.6b" {
-					t.Fatalf("model = %q, want qwen3-embedding-0.6b", req.Model)
+				if req.EmbedContentConfig.OutputDimensionality != 1024 {
+					t.Errorf("outputDimensionality = %d, want 1024", req.EmbedContentConfig.OutputDimensionality)
 				}
-				if tc.wantInput != "" && req.Input != tc.wantInput {
-					t.Fatalf("input = %q, want %q", req.Input, tc.wantInput)
+				if len(req.Content.Parts) != 1 || (tc.wantInput != "" && req.Content.Parts[0].Text != tc.wantInput) {
+					t.Errorf("content parts = %+v, want %q", req.Content.Parts, tc.wantInput)
 				}
+				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.respBody))
 			}))
 			defer srv.Close()
 
-			c := inference.New(inference.Config{
-				BaseURL:     srv.URL,
-				EmbedModel:  "qwen3-embedding-0.6b",
-				ChatModel:   "qwen3-4b-instruct",
-				RerankModel: "bge-reranker-v2-m3",
-				Timeout:     2 * time.Second,
+			c, err := inference.New(t.Context(), inference.Config{
+				Project:       "rustatian",
+				VertexBaseURL: srv.URL,
+				Credentials:   testCredentials("test-token"),
+				Timeout:       2 * time.Second,
 			})
+			if err != nil {
+				t.Fatalf("New() = %v", err)
+			}
 
-			var (
-				got []float32
-				err error
-			)
+			var got []float32
 			if tc.isQuery {
 				got, err = c.EmbedQuery(t.Context(), tc.input)
 			} else {
@@ -153,25 +286,44 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 			wantVecs:  nil,
 		},
 		{
-			name:   "batches small texts in one request and respects out-of-order indices",
+			name:   "batches small texts in one batchEmbedContents request",
 			inputs: []string{"doc a", "doc b", "doc c"},
 			handler: func(t *testing.T, calls *atomic.Int32) http.HandlerFunc {
 				t.Helper()
 				return func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
+					wantPath := "/v1beta1/projects/rustatian/locations/global/publishers/google/models/gemini-embedding-2:batchEmbedContents"
+					if r.URL.Path != wantPath {
+						t.Errorf("path = %q, want %q", r.URL.Path, wantPath)
+					}
 					var req struct {
-						Model string   `json:"model"`
-						Input []string `json:"input"`
+						Requests []struct {
+							Content struct {
+								Parts []struct {
+									Text string `json:"text"`
+								} `json:"parts"`
+							} `json:"content"`
+							EmbedContentConfig struct {
+								OutputDimensionality int `json:"outputDimensionality"`
+							} `json:"embedContentConfig"`
+						} `json:"requests"`
 					}
-					if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					if err := json.UnmarshalRead(r.Body, &req); err != nil {
 						t.Errorf("decode batch request: %v", err)
-						w.WriteHeader(http.StatusBadRequest)
-						return
 					}
-					if req.Model != "qwen3-embedding-0.6b" || !slices.Equal(req.Input, []string{"doc a", "doc b", "doc c"}) {
-						t.Errorf("unexpected batch payload: %+v", req)
+					if len(req.Requests) != 3 {
+						t.Errorf("len(requests) = %d, want 3", len(req.Requests))
 					}
-					_, _ = w.Write([]byte(`{"data":[{"index":2,"embedding":[0.3]},{"index":0,"embedding":[0.1]},{"index":1,"embedding":[0.2]}]}`))
+					for i, want := range []string{"doc a", "doc b", "doc c"} {
+						if len(req.Requests[i].Content.Parts) != 1 || req.Requests[i].Content.Parts[0].Text != inference.DocumentPromptPrefix+want {
+							t.Errorf("req[%d].text = %+v, want %q", i, req.Requests[i].Content.Parts, inference.DocumentPromptPrefix+want)
+						}
+						if req.Requests[i].EmbedContentConfig.OutputDimensionality != 1024 {
+							t.Errorf("req[%d].outputDimensionality = %d, want 1024", i, req.Requests[i].EmbedContentConfig.OutputDimensionality)
+						}
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"embeddings":[{"values":[0.1]},{"values":[0.2]},{"values":[0.3]}]}`))
 				}
 			},
 			wantCalls: 1,
@@ -179,62 +331,47 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 		},
 		{
 			name:   "splits large rune inputs into multiple bounded batches",
-			inputs: []string{strings.Repeat("a", 2500), strings.Repeat("b", 2500), strings.Repeat("c", 1000)},
+			inputs: []string{strings.Repeat("a", 20000), strings.Repeat("b", 20000), strings.Repeat("c", 5000)},
 			handler: func(_ *testing.T, calls *atomic.Int32) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
-					var raw struct {
-						Input json.RawMessage `json:"input"`
-					}
-					if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
-						w.WriteHeader(http.StatusBadRequest)
+					w.Header().Set("Content-Type", "application/json")
+					if strings.HasSuffix(r.URL.Path, ":embedContent") {
+						_, _ = w.Write([]byte(`{"embedding":{"values":[1.0]}}`))
 						return
 					}
-					var single string
-					if json.Unmarshal(raw.Input, &single) == nil {
-						_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1.0]}]}`))
-						return
-					}
-					var list []string
-					if err := json.Unmarshal(raw.Input, &list); err != nil {
-						w.WriteHeader(http.StatusBadRequest)
-						return
-					}
-					data := make([]map[string]any, len(list))
-					for i := range list {
-						data[i] = map[string]any{"index": i, "embedding": []float32{float32(i + 2)}}
-					}
-					_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+					_, _ = w.Write([]byte(`{"embeddings":[{"values":[2.0]},{"values":[3.0]}]}`))
 				}
 			},
 			wantCalls: 2,
 			wantVecs:  [][]float32{{1.0}, {2.0}, {3.0}},
 		},
 		{
-			name:   "falls back to single-item calls when batch endpoint rejects array input",
+			name:   "falls back to single-item embedContent when batchEmbedContents returns 400",
 			inputs: []string{"one", "two"},
 			handler: func(_ *testing.T, calls *atomic.Int32) http.HandlerFunc {
 				return func(w http.ResponseWriter, r *http.Request) {
 					calls.Add(1)
-					var raw struct {
-						Input json.RawMessage `json:"input"`
-					}
-					if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
+					w.Header().Set("Content-Type", "application/json")
+					if strings.HasSuffix(r.URL.Path, ":batchEmbedContents") {
 						w.WriteHeader(http.StatusBadRequest)
+						_, _ = w.Write([]byte(`{"error":{"code":400,"message":"batch too large"}}`))
 						return
 					}
-					var single string
-					if json.Unmarshal(raw.Input, &single) != nil {
-						w.WriteHeader(http.StatusBadRequest)
-						_, _ = w.Write([]byte(`batch input unsupported`))
-						return
+					var req struct {
+						Content struct {
+							Parts []struct {
+								Text string `json:"text"`
+							} `json:"parts"`
+						} `json:"content"`
 					}
+					_ = json.UnmarshalRead(r.Body, &req)
 					val := float32(0.5)
-					if single == "two" {
+					if len(req.Content.Parts) > 0 && strings.HasSuffix(req.Content.Parts[0].Text, "two") {
 						val = 0.9
 					}
-					_ = json.NewEncoder(w).Encode(map[string]any{
-						"data": []map[string]any{{"index": 0, "embedding": []float32{val}}},
+					_ = json.MarshalWrite(w, map[string]any{
+						"embedding": map[string]any{"values": []float32{val}},
 					})
 				}
 			},
@@ -247,11 +384,11 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 			handler: func(_ *testing.T, calls *atomic.Int32) http.HandlerFunc {
 				return func(w http.ResponseWriter, _ *http.Request) {
 					calls.Add(1)
-					time.Sleep(120 * time.Millisecond)
+					time.Sleep(150 * time.Millisecond)
 					w.WriteHeader(http.StatusOK)
 				}
 			},
-			timeout:   30 * time.Millisecond,
+			timeout:   40 * time.Millisecond,
 			wantCalls: 1,
 			wantErr:   true,
 		},
@@ -261,8 +398,9 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 			handler: func(_ *testing.T, calls *atomic.Int32) http.HandlerFunc {
 				return func(w http.ResponseWriter, _ *http.Request) {
 					calls.Add(1)
+					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusBadRequest)
-					_, _ = w.Write([]byte(`bad request`))
+					_, _ = w.Write([]byte(`{"error":{"code":400,"message":"bad input"}}`))
 				}
 			},
 			wantCalls: 2,
@@ -281,11 +419,15 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 			if timeout == 0 {
 				timeout = 2 * time.Second
 			}
-			c := inference.New(inference.Config{
-				BaseURL:    srv.URL,
-				EmbedModel: "qwen3-embedding-0.6b",
-				Timeout:    timeout,
+			c, err := inference.New(t.Context(), inference.Config{
+				Project:       "rustatian",
+				VertexBaseURL: srv.URL,
+				Credentials:   testCredentials("test-token"),
+				Timeout:       timeout,
 			})
+			if err != nil {
+				t.Fatalf("New() = %v", err)
+			}
 			got, err := c.EmbedDocuments(t.Context(), tc.inputs)
 			if tc.wantErr {
 				if err == nil {
@@ -314,168 +456,40 @@ func TestEmbedDocumentsBatchingAndFallback(t *testing.T) {
 	}
 }
 
-func TestChatAndRerankAndHealth(t *testing.T) {
-	t.Parallel()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/health":
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
-		case "/v1/chat/completions":
-			var req struct {
-				Model           string  `json:"model"`
-				Temperature     float64 `json:"temperature"`
-				TopP            float64 `json:"top_p"`
-				MaxTokens       int     `json:"max_tokens"`
-				ReasoningEffort string  `json:"reasoning_effort"`
-				Grammar         string  `json:"grammar"`
-				ResponseFormat  *struct {
-					Type string `json:"type"`
-				} `json:"response_format"`
-				Messages []struct {
-					Role    string `json:"role"`
-					Content string `json:"content"`
-				} `json:"messages"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				t.Fatalf("decode chat: %v", err)
-			}
-			if req.Model != "qwen3-4b-instruct" || req.MaxTokens != 64 || req.Temperature != 0.2 || req.TopP != 0.95 || req.ReasoningEffort != "none" || len(req.Messages) != 2 {
-				t.Fatalf("unexpected chat payload: %+v", req)
-			}
-			if req.ResponseFormat != nil {
-				t.Fatalf("unexpected response_format: %+v", req.ResponseFormat)
-			}
-			if req.Grammar != "" {
-				_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"{\"ok\":true}"}}]}`))
-				return
-			}
-			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"content":"  Summary line.  "}}]}`))
-		case "/v1/rerank":
-			var req struct {
-				Model     string   `json:"model"`
-				Query     string   `json:"query"`
-				Documents []string `json:"documents"`
-			}
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				t.Fatalf("decode rerank: %v", err)
-			}
-			if req.Model != "bge-reranker-v2-m3" || req.Query != "pgvector" || len(req.Documents) != 2 {
-				t.Fatalf("unexpected rerank payload: %+v", req)
-			}
-			_, _ = w.Write([]byte(`{"results":[{"index":1,"relevance_score":0.12},{"index":0,"relevance_score":0.95}]}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
-
-	c := inference.New(inference.Config{
-		BaseURL:     srv.URL,
-		EmbedModel:  "qwen3-embedding-0.6b",
-		ChatModel:   "qwen3-4b-instruct",
-		RerankModel: "bge-reranker-v2-m3",
-		Timeout:     2 * time.Second,
-	})
-
-	if err := c.Health(t.Context()); err != nil {
-		t.Fatalf("Health() = %v", err)
-	}
-	reply, err := c.Chat(t.Context(), "sys", "usr", 64)
-	if err != nil {
-		t.Fatalf("Chat() = %v", err)
-	}
-	if reply != "Summary line." {
-		t.Fatalf("Chat() = %q, want %q", reply, "Summary line.")
-	}
-	jsonReply, err := c.ChatJSON(t.Context(), "sys", "usr", 64)
-	if err != nil {
-		t.Fatalf("ChatJSON() = %v", err)
-	}
-	if jsonReply != `{"ok":true}` {
-		t.Fatalf("ChatJSON() = %q, want %q", jsonReply, `{"ok":true}`)
-	}
-	ranked, err := c.Rerank(t.Context(), "pgvector", []string{"doc a", "doc b"})
-	if err != nil {
-		t.Fatalf("Rerank() = %v", err)
-	}
-	wantRanked := []inference.RerankResult{{Index: 0, Score: 0.95}, {Index: 1, Score: 0.12}}
-	if !slices.Equal(ranked, wantRanked) {
-		t.Fatalf("Rerank() = %+v, want %+v", ranked, wantRanked)
-	}
-}
-
-func TestClientTimeout(t *testing.T) {
-	t.Parallel()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(150 * time.Millisecond)
-		_, _ = w.Write([]byte(`{"status":"ok"}`))
-	}))
-	defer srv.Close()
-
-	c := inference.New(inference.Config{
-		BaseURL: srv.URL,
-		Timeout: 30 * time.Millisecond,
-	})
-	err := c.Health(t.Context())
-	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "deadline") && !strings.Contains(strings.ToLower(err.Error()), "timeout") {
-		t.Fatalf("expected timeout error, got %v", err)
-	}
-}
-
-func TestChatJSONGrammarAndTruncation(t *testing.T) {
+func TestChatJSON(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
 		name         string
-		jsonMode     bool
+		maxTokens    int
 		finishReason string
-		content      string
-		wantGrammar  bool
+		parts        []map[string]any
 		wantReply    string
 		wantErr      bool
 	}{
 		{
-			name:         "ChatJSON enforces UTF-8 JSON object GBNF without unicode escapes",
-			jsonMode:     true,
-			finishReason: "stop",
-			content:      `{"summary":"bound \\(\\lfloor \\log_2 h \\rfloor\\)"}`,
-			wantGrammar:  true,
-			wantReply:    `{"summary":"bound \\(\\lfloor \\log_2 h \\rfloor\\)"}`,
+			name:         "skips thought parts and returns JSON text",
+			maxTokens:    256,
+			finishReason: "STOP",
+			parts: []map[string]any{
+				{"text": "internal thought", "thought": true},
+				{"text": `  {"summary":"bound \\(\\lfloor \\log_2 h \\rfloor\\)"}  `},
+			},
+			wantReply: `{"summary":"bound \\(\\lfloor \\log_2 h \\rfloor\\)"}`,
 		},
 		{
-			name:         "ChatJSON unwraps optional json code fence",
-			jsonMode:     true,
-			finishReason: "stop",
-			content:      "```json\n{\n  \"ok\": true\n}\n```",
-			wantGrammar:  true,
-			wantReply:    "{\n  \"ok\": true\n}",
-		},
-		{
-			name:         "ChatJSON succeeds when finish_reason is omitted",
-			jsonMode:     true,
-			finishReason: "",
-			content:      `{"ok":true}`,
-			wantGrammar:  true,
+			name:         "unwraps optional json markdown fence",
+			maxTokens:    512,
+			finishReason: "STOP",
+			parts:        []map[string]any{{"text": "```json\n{\"ok\":true}\n```"}},
 			wantReply:    `{"ok":true}`,
 		},
 		{
-			name:         "ChatJSON fails when llama-server truncates at max_tokens",
-			jsonMode:     true,
-			finishReason: "length",
-			content:      `{"summary":"truncated`,
-			wantGrammar:  true,
+			name:         "fails on MAX_TOKENS truncation",
+			maxTokens:    256,
+			finishReason: "MAX_TOKENS",
+			parts:        []map[string]any{{"text": `{"summary":"cut off`}},
 			wantErr:      true,
-		},
-		{
-			name:         "Chat omits grammar and returns reply even on length finish_reason",
-			jsonMode:     false,
-			finishReason: "length",
-			content:      "  plain markdown body  ",
-			wantGrammar:  false,
-			wantReply:    "plain markdown body",
 		},
 	}
 
@@ -483,71 +497,67 @@ func TestChatJSONGrammarAndTruncation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				wantPath := "/v1beta1/projects/rustatian/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent"
+				if r.Method != http.MethodPost || r.URL.Path != wantPath {
+					t.Errorf("unexpected request: %s %s, want POST %s", r.Method, r.URL.Path, wantPath)
+				}
 				var req struct {
-					Temperature     float64 `json:"temperature"`
-					TopP            float64 `json:"top_p"`
-					ReasoningEffort string  `json:"reasoning_effort"`
-					Grammar         string  `json:"grammar"`
-					ResponseFormat  any     `json:"response_format"`
+					SystemInstruction struct {
+						Parts []struct {
+							Text string `json:"text"`
+						} `json:"parts"`
+					} `json:"systemInstruction"`
+					GenerationConfig struct {
+						Temperature      float32 `json:"temperature"`
+						TopP             float32 `json:"topP"`
+						MaxOutputTokens  int32   `json:"maxOutputTokens"`
+						ResponseMIMEType string  `json:"responseMimeType"`
+						ThinkingConfig   struct {
+							ThinkingLevel string `json:"thinkingLevel"`
+						} `json:"thinkingConfig"`
+					} `json:"generationConfig"`
 				}
-				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-					t.Errorf("decode request: %v", err)
-					http.Error(w, err.Error(), http.StatusBadRequest)
-					return
+				if err := json.UnmarshalRead(r.Body, &req); err != nil {
+					t.Errorf("decode generateContent: %v", err)
 				}
-				if req.Temperature != 0.2 || req.TopP != 0.95 || req.ReasoningEffort != "none" {
-					t.Errorf("sampling/reasoning = (temp=%v top_p=%v reasoning_effort=%q), want (0.2, 0.95, none)", req.Temperature, req.TopP, req.ReasoningEffort)
+				if len(req.SystemInstruction.Parts) != 1 || req.SystemInstruction.Parts[0].Text != "sys prompt" {
+					t.Errorf("systemInstruction = %+v", req.SystemInstruction)
 				}
-				if req.ResponseFormat != nil {
-					t.Errorf("response_format = %#v, want nil", req.ResponseFormat)
+				if req.GenerationConfig.ThinkingConfig.ThinkingLevel != "LOW" {
+					t.Errorf("thinkingLevel = %q, want LOW", req.GenerationConfig.ThinkingConfig.ThinkingLevel)
 				}
-				if tc.wantGrammar {
-					if req.Grammar == "" {
-						t.Errorf("expected non-empty grammar")
-					}
-					wantRoot := `root   ::= ("` + "```json\\n" + `" object "` + "```" + `" ws) | object`
-					if !strings.Contains(req.Grammar, wantRoot) {
-						t.Errorf("grammar missing fence-optional object root %q: %s", wantRoot, req.Grammar)
-					}
-					if !strings.Contains(req.Grammar, `["\\nt]`) {
-						t.Errorf("grammar missing restricted escape class: %s", req.Grammar)
-					}
-					if strings.Contains(req.Grammar, "[0-9a-fA-F]") {
-						t.Errorf("grammar must not allow \\uXXXX escapes: %s", req.Grammar)
-					}
-				} else if req.Grammar != "" {
-					t.Errorf("unexpected grammar for Chat: %q", req.Grammar)
+				if req.GenerationConfig.ResponseMIMEType != "application/json" {
+					t.Errorf("responseMimeType = %q, want application/json", req.GenerationConfig.ResponseMIMEType)
 				}
-
-				resp := map[string]any{
-					"choices": []map[string]any{
+				if wantMax := int32(tc.maxTokens + 1024); req.GenerationConfig.MaxOutputTokens != wantMax {
+					t.Errorf("maxOutputTokens = %d, want %d", req.GenerationConfig.MaxOutputTokens, wantMax)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.MarshalWrite(w, map[string]any{
+					"candidates": []map[string]any{
 						{
-							"finish_reason": tc.finishReason,
-							"message":       map[string]string{"content": tc.content},
+							"finishReason": tc.finishReason,
+							"content": map[string]any{
+								"role":  "model",
+								"parts": tc.parts,
+							},
 						},
 					},
-				}
-				if err := json.NewEncoder(w).Encode(resp); err != nil {
-					t.Errorf("encode response: %v", err)
-				}
+				})
 			}))
 			defer srv.Close()
 
-			c := inference.New(inference.Config{
-				BaseURL:   srv.URL,
-				ChatModel: "gemma-4-12b-it",
-				Timeout:   2 * time.Second,
+			c, err := inference.New(t.Context(), inference.Config{
+				Project:       "rustatian",
+				VertexBaseURL: srv.URL,
+				Credentials:   testCredentials("test-token"),
+				Timeout:       2 * time.Second,
 			})
-
-			var (
-				got string
-				err error
-			)
-			if tc.jsonMode {
-				got, err = c.ChatJSON(t.Context(), "sys", "usr", 256)
-			} else {
-				got, err = c.Chat(t.Context(), "sys", "usr", 256)
+			if err != nil {
+				t.Fatalf("New() = %v", err)
 			}
+
+			got, err := c.ChatJSON(t.Context(), "sys prompt", "usr prompt", tc.maxTokens)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got %q", got)
@@ -558,7 +568,139 @@ func TestChatJSONGrammarAndTruncation(t *testing.T) {
 				t.Fatalf("unexpected error: %v", err)
 			}
 			if got != tc.wantReply {
-				t.Fatalf("got %q, want %q", got, tc.wantReply)
+				t.Fatalf("reply = %q, want %q", got, tc.wantReply)
+			}
+		})
+	}
+}
+
+func TestRerankDiscoveryEngine(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		docs      []string
+		status    int
+		respBody  string
+		wantOrder []int
+		wantErr   bool
+	}{
+		{
+			name:   "converts calibrated scores to logits and sorts highest first",
+			docs:   []string{"PGVector Spec\nUses HNSW cosine indexes.", "Single line snippet without heading"},
+			status: http.StatusOK,
+			respBody: `{"records":[
+				{"id":"1","score":0.2},
+				{"id":"0","score":0.9}
+			]}`,
+			wantOrder: []int{0, 1},
+		},
+		{
+			name:      "empty docs skips request",
+			docs:      nil,
+			status:    http.StatusInternalServerError,
+			wantOrder: nil,
+		},
+		{
+			name:     "non-200 status fails",
+			docs:     []string{"Title\nBody"},
+			status:   http.StatusForbidden,
+			respBody: `{"error":{"code":403,"message":"permission denied"}}`,
+			wantErr:  true,
+		},
+		{
+			name:     "out of range record id fails",
+			docs:     []string{"Title\nBody"},
+			status:   http.StatusOK,
+			respBody: `{"records":[{"id":"5","score":0.8}]}`,
+			wantErr:  true,
+		},
+		{
+			name:     "duplicate record id fails",
+			docs:     []string{"A\nOne", "B\nTwo"},
+			status:   http.StatusOK,
+			respBody: `{"records":[{"id":"0","score":0.8},{"id":"0","score":0.5}]}`,
+			wantErr:  true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				wantPath := "/v1/projects/rustatian/locations/global/rankingConfigs/default_ranking_config:rank"
+				if r.Method != http.MethodPost || r.URL.Path != wantPath {
+					t.Errorf("unexpected request: %s %s, want POST %s", r.Method, r.URL.Path, wantPath)
+				}
+				if gotAuth := r.Header.Get("Authorization"); gotAuth != "Bearer rank-token" {
+					t.Errorf("Authorization = %q, want Bearer rank-token", gotAuth)
+				}
+				var req struct {
+					Model                         string `json:"model"`
+					TopN                          int    `json:"topN"`
+					Query                         string `json:"query"`
+					IgnoreRecordDetailsInResponse bool   `json:"ignoreRecordDetailsInResponse"`
+					Records                       []struct {
+						ID      string `json:"id"`
+						Title   string `json:"title"`
+						Content string `json:"content"`
+					} `json:"records"`
+				}
+				if err := json.UnmarshalRead(r.Body, &req); err != nil {
+					t.Errorf("decode rank request: %v", err)
+				}
+				if req.Model != "semantic-ranker-default-004" || req.TopN != len(tc.docs) || !req.IgnoreRecordDetailsInResponse {
+					t.Errorf("unexpected rank request: %+v", req)
+				}
+				if len(tc.docs) == 2 && tc.status == http.StatusOK && len(tc.wantOrder) == 2 {
+					if req.Records[0].Title != "PGVector Spec" || req.Records[0].Content != "Uses HNSW cosine indexes." {
+						t.Errorf("record[0] = %+v", req.Records[0])
+					}
+					if req.Records[1].Title != "" || req.Records[1].Content != "Single line snippet without heading" {
+						t.Errorf("record[1] = %+v", req.Records[1])
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.respBody))
+			}))
+			defer srv.Close()
+
+			c, err := inference.New(t.Context(), inference.Config{
+				Project:       "rustatian",
+				VertexBaseURL: srv.URL,
+				RerankBaseURL: srv.URL,
+				Credentials:   testCredentials("rank-token"),
+				Timeout:       2 * time.Second,
+			})
+			if err != nil {
+				t.Fatalf("New() = %v", err)
+			}
+
+			got, err := c.Rerank(t.Context(), "pgvector", tc.docs)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got %+v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Rerank() = %v", err)
+			}
+			if len(got) != len(tc.wantOrder) {
+				t.Fatalf("len(got) = %d, want %d", len(got), len(tc.wantOrder))
+			}
+			for i, wantIdx := range tc.wantOrder {
+				if got[i].Index != wantIdx {
+					t.Fatalf("got[%d].Index = %d, want %d", i, got[i].Index, wantIdx)
+				}
+			}
+			if len(got) == 2 {
+				want0, _ := inference.ProbToLogit(0.9)
+				want1, _ := inference.ProbToLogit(0.2)
+				if math.Abs(got[0].Score-want0) > 1e-9 || math.Abs(got[1].Score-want1) > 1e-9 {
+					t.Fatalf("logits = [%v, %v], want [%v, %v]", got[0].Score, got[1].Score, want0, want1)
+				}
 			}
 		})
 	}

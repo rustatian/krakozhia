@@ -17,11 +17,10 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-// InferenceClient abstracts LLM chat and document embedding operations.
+// InferenceClient abstracts LLM JSON chat and document embedding operations.
 type InferenceClient interface {
 	EmbedDocument(ctx context.Context, text string) ([]float32, error)
 	EmbedDocuments(ctx context.Context, texts []string) ([][]float32, error)
-	Chat(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error)
 	ChatJSON(ctx context.Context, systemPrompt, userPrompt string, maxTokens int) (string, error)
 }
 
@@ -304,7 +303,7 @@ func (w *Worker) embedGitHubItem(ctx context.Context, itemID string) error {
 	if err != nil {
 		return err
 	}
-	vec, err := w.inf.EmbedDocument(ctx, buildGitHubItemEmbedText(item))
+	vec, err := w.inf.EmbedDocument(ctx, store.GitHubItemEmbedText(item))
 	if err != nil {
 		return err
 	}

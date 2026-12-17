@@ -278,7 +278,7 @@ func TestUIAPILearningMergeDraft(t *testing.T) {
 		{
 			name:       "inference failure returns 503",
 			body:       map[string]any{"ids": []string{"cand-1", "act-1"}},
-			inf:        &fakeUIInference{chatErr: errors.New("llama-server offline")},
+			inf:        &fakeUIInference{chatErr: errors.New("vertex AI offline")},
 			wantStatus: http.StatusServiceUnavailable,
 		},
 		{
