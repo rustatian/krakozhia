@@ -282,7 +282,7 @@ func TestStoreReviewAuditLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ChallengeReviewFinding(human): %v", err)
 	}
-	if err := s.RevertReviewFindingChallenge(ctx, rev.ID, auditID, agySpeculativeID, humanAsk.Message.ID, store.FindingMessageAuthorHuman); err != nil {
+	if err := s.RevertReviewFindingChallenge(ctx, rev.ID, auditID, agySpeculativeID, humanAsk.Message.ID, store.FindingMessageAuthorHuman, humanAsk.PreviousAuditError); err != nil {
 		t.Fatalf("RevertReviewFindingChallenge(human): %v", err)
 	}
 
@@ -1160,9 +1160,10 @@ func TestStoreClearAuditErrorMessageOnAdvance(t *testing.T) {
 	}
 
 	cases := []struct {
-		name       string
-		advance    func(revID, auditID string, findingID, secondFindingID int64) (store.ReviewAuditDetail, error)
-		wantStatus string
+		name         string
+		advance      func(revID, auditID string, findingID, secondFindingID int64) (store.ReviewAuditDetail, error)
+		wantStatus   string
+		wantErrorSub string
 	}{
 		{
 			name: "challenge_clears_rebuttal_error",
@@ -1179,6 +1180,78 @@ func TestStoreClearAuditErrorMessageOnAdvance(t *testing.T) {
 				return s.GetReviewAudit(ctx, revID, auditID)
 			},
 			wantStatus: store.AuditStatusRebuttalRunning,
+		},
+		{
+			name: "revert_challenge_restores_previous_rebuttal_error",
+			advance: func(revID, auditID string, _, secondFindingID int64) (store.ReviewAuditDetail, error) {
+				ch, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+					ReviewID:  revID,
+					AuditID:   auditID,
+					FindingID: secondFindingID,
+					Author:    store.FindingMessageAuthorMainAgent,
+					BodyMD:    "Check caller on second finding.",
+				})
+				if err != nil {
+					return store.ReviewAuditDetail{}, err
+				}
+				if err := s.RevertReviewFindingChallenge(ctx, revID, auditID, secondFindingID, ch.Message.ID, store.FindingMessageAuthorMainAgent, ch.PreviousAuditError); err != nil {
+					return store.ReviewAuditDetail{}, err
+				}
+				return s.GetReviewAudit(ctx, revID, auditID)
+			},
+			wantStatus:   store.AuditStatusAwaitingTriage,
+			wantErrorSub: "rebuttal failed: agy stream failed",
+		},
+		{
+			name: "reply_completing_last_rebuttal_clears_error",
+			advance: func(revID, auditID string, _, secondFindingID int64) (store.ReviewAuditDetail, error) {
+				ch, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+					ReviewID:  revID,
+					AuditID:   auditID,
+					FindingID: secondFindingID,
+					Author:    store.FindingMessageAuthorMainAgent,
+					BodyMD:    "Check caller on second finding.",
+				})
+				if err != nil {
+					return store.ReviewAuditDetail{}, err
+				}
+				return s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+					ReviewID:         revID,
+					AuditID:          auditID,
+					FindingID:        secondFindingID,
+					ReplyToMessageID: ch.Message.ID,
+					Reviewer:         store.ReviewerAgy,
+					Stance:           store.FindingStanceMaintained,
+					BodyMD:           "Confirmed reachable.",
+				})
+			},
+			wantStatus: store.AuditStatusAwaitingTriage,
+		},
+		{
+			name: "human_reply_in_awaiting_triage_preserves_rebuttal_error",
+			advance: func(revID, auditID string, _, secondFindingID int64) (store.ReviewAuditDetail, error) {
+				ask, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+					ReviewID:  revID,
+					AuditID:   auditID,
+					FindingID: secondFindingID,
+					Author:    store.FindingMessageAuthorHuman,
+					BodyMD:    "Explain this finding.",
+				})
+				if err != nil {
+					return store.ReviewAuditDetail{}, err
+				}
+				return s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+					ReviewID:         revID,
+					AuditID:          auditID,
+					FindingID:        secondFindingID,
+					ReplyToMessageID: ask.Message.ID,
+					Reviewer:         store.ReviewerAgy,
+					Stance:           store.FindingStanceMaintained,
+					BodyMD:           "Here is the trace.",
+				})
+			},
+			wantStatus:   store.AuditStatusAwaitingTriage,
+			wantErrorSub: "rebuttal failed: agy stream failed",
 		},
 		{
 			name: "triage_clears_rebuttal_error",
@@ -1221,6 +1294,29 @@ func TestStoreClearAuditErrorMessageOnAdvance(t *testing.T) {
 			},
 			wantStatus: store.AuditStatusFixesApproved,
 		},
+		{
+			name: "mark_findings_fixed_completes_without_error",
+			advance: func(revID, auditID string, findingID, _ int64) (store.ReviewAuditDetail, error) {
+				if _, err := s.SubmitReviewFixPlan(ctx, &store.SubmitReviewFixPlanInput{
+					ReviewID:           revID,
+					AuditID:            auditID,
+					ApprovedFindingIDs: []int64{findingID},
+				}); err != nil {
+					return store.ReviewAuditDetail{}, err
+				}
+				rev2, err := s.AddReviewRevision(ctx, &store.AddReviewRevisionInput{
+					ReviewID: revID,
+					Files: []store.ReviewFileInput{
+						{Path: "main.go", ChangeType: store.FileChangeModified, BeforeContent: "package main\nfunc main() {}\n", AfterContent: "package main\nfunc main() { _ = 1 }\n", UnifiedDiff: "--- a/main.go\n+++ b/main.go\n@@ -1,2 +1,2 @@\n package main\n-func main() {}\n+func main() { _ = 1 }\n"},
+					},
+				})
+				if err != nil {
+					return store.ReviewAuditDetail{}, err
+				}
+				return s.MarkReviewFindingsFixed(ctx, revID, []int64{findingID}, rev2.Revision)
+			},
+			wantStatus: store.AuditStatusCompleted,
+		},
 	}
 
 	for _, tc := range cases {
@@ -1233,8 +1329,11 @@ func TestStoreClearAuditErrorMessageOnAdvance(t *testing.T) {
 			if got.Audit.Status != tc.wantStatus {
 				t.Fatalf("status = %q, want %q", got.Audit.Status, tc.wantStatus)
 			}
-			if got.Audit.ErrorMessage != "" {
+			if tc.wantErrorSub == "" && got.Audit.ErrorMessage != "" {
 				t.Fatalf("ErrorMessage = %q, want empty", got.Audit.ErrorMessage)
+			}
+			if tc.wantErrorSub != "" && !strings.Contains(got.Audit.ErrorMessage, tc.wantErrorSub) {
+				t.Fatalf("ErrorMessage = %q, want substring %q", got.Audit.ErrorMessage, tc.wantErrorSub)
 			}
 		})
 	}

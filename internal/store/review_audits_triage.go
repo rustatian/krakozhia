@@ -21,12 +21,14 @@ type ChallengeReviewFindingInput struct {
 	References []ReviewCodeReference
 }
 
-// ChallengeReviewFindingResult returns the recorded message, finding, audit, and reviewer session ID for workflow signaling.
+// ChallengeReviewFindingResult returns the recorded message, finding, audit, reviewer session ID,
+// and any previous audit error cleared when entering rebuttal_running so callers can roll back cleanly.
 type ChallengeReviewFindingResult struct {
-	Audit     ReviewAudit
-	Finding   ReviewFinding
-	Message   ReviewFindingMessage
-	SessionID string
+	Audit              ReviewAudit
+	Finding            ReviewFinding
+	Message            ReviewFindingMessage
+	SessionID          string
+	PreviousAuditError string
 }
 
 // RecordReviewFindingReplyInput records a reviewer's response to a rebuttal challenge or human follow-up question.
@@ -183,6 +185,7 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 		)
 	}
 
+	var prevAuditError string
 	if author == FindingMessageAuthorMainAgent {
 		if finding.MainAgentRebuttals >= MaxMainAgentRebuttalsPerFinding {
 			return ChallengeReviewFindingResult{}, fmt.Errorf(
@@ -200,6 +203,7 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 		}
 		finding.TriageStatus = FindingTriageDisputed
 		finding.MainAgentRebuttals++
+		prevAuditError = audit.ErrorMessage
 		if _, err := tx.Exec(ctx, `
 			UPDATE review_audits
 			SET status = $2, error_message = '', updated_at = NOW()
@@ -224,15 +228,16 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 	}
 	finding.Messages = append(finding.Messages, msg)
 	return ChallengeReviewFindingResult{
-		Audit:     audit,
-		Finding:   finding,
-		Message:   msg,
-		SessionID: sessionID,
+		Audit:              audit,
+		Finding:            finding,
+		Message:            msg,
+		SessionID:          sessionID,
+		PreviousAuditError: prevAuditError,
 	}, nil
 }
 
 // RevertReviewFindingChallenge rolls back a recorded main-agent rebuttal or human question if delivering the Temporal Update fails.
-func (s *Store) RevertReviewFindingChallenge(ctx context.Context, reviewID, auditID string, findingID, messageID int64, author string) error {
+func (s *Store) RevertReviewFindingChallenge(ctx context.Context, reviewID, auditID string, findingID, messageID int64, author, previousAuditError string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -270,8 +275,12 @@ func (s *Store) RevertReviewFindingChallenge(ctx context.Context, reviewID, audi
 			}
 			if disputedCount == 0 {
 				if _, err := tx.Exec(ctx, `
-					UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
-					auditID, AuditStatusAwaitingTriage); err != nil {
+					UPDATE review_audits
+					SET status = $2,
+					    error_message = CASE WHEN $3 <> '' THEN $3 ELSE error_message END,
+					    updated_at = NOW()
+					WHERE id = $1`,
+					auditID, AuditStatusAwaitingTriage, sanitizeAuditError(previousAuditError)); err != nil {
 					return err
 				}
 			}
@@ -464,7 +473,7 @@ func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFi
 			nextAuditStatus = AuditStatusAwaitingTriage
 		}
 	}
-	clearError := nextAuditStatus == AuditStatusAwaitingTriage && stance != FindingStanceFailed
+	clearError := auditStatus == AuditStatusRebuttalRunning && nextAuditStatus == AuditStatusAwaitingTriage && stance != FindingStanceFailed
 	if _, err := tx.Exec(ctx, `
 		UPDATE review_audits
 		SET status = $2,
