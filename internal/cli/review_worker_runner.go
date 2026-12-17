@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -578,16 +579,8 @@ func buildReviewerAuditPrompt(
 		b.WriteString("\n")
 	}
 
-	b.WriteString("\nReview Rules:\n")
-	b.WriteString("1. Read manifest.md, review.json (summary, tests, comments), diffs/, files/, and before/ under the materialized snapshot. Use your subagents freely to inspect callers, tests, and specs.\n")
-	b.WriteString("2. Read LEARNINGS.md and PROJECT_BRIEF.md when present, and use the full krakozhia knowledge base via MCP (search_knowledge, get_document, get_note, list_documents, find_related, get_learnings, get_project_brief) or the krakozhia CLI to verify specs, prior decisions, operational facts, and standing rules.\n")
-	b.WriteString("3. Inspect HOST_SKILLS.md and read the SKILL.md (and relevant references/) for every installed host skill that applies to the touched languages, frameworks, or domains (for example use-modern-go, temporal-developer, code-security, rust-review, postgres-best-practices) and treat those skills and krakozhia learnings as binding review standards.\n")
-	b.WriteString("4. Actively review for simplification and dead code under our krakozhia rules (code-review-principles, unslop): flag dead code, unused helpers, unnecessary wrappers or abstractions, overdefensive validations, duplicated logic, and overly complex flows using category \"simplification\".\n")
-	b.WriteString("5. Actively review tests under our krakozhia rules (test-design-and-table-style): flag dead tests, trivial smoke tests, tautological or mock-only tests, and redundant test bloat using category \"dead_test\".\n")
-	b.WriteString("6. If PRIOR_TRIAGE.md is present (delta review), verify that prior confirmed findings are fixed cleanly and do not re-raise dismissed verdicts or policy decisions unless new code in this delta directly contradicts the dismissal.\n")
-	b.WriteString("7. Validate every potential finding against real code paths before reporting it: state the exact trigger, preconditions, likelihood (high/medium/low), and real user or operator impact. Skip speculative nits, synthetic API misuse without a realistic caller, and unchanged base-branch behavior.\n")
-	b.WriteString("8. Never modify repository files, workspace files, or git state.\n")
-	b.WriteString("9. Return ONLY valid JSON matching the required output schema. Write all English prose in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.\n")
+	b.WriteByte('\n')
+	b.WriteString(reviewwf.AuditReviewRules)
 	return b.String()
 }
 
@@ -695,10 +688,7 @@ func buildReviewerFollowupPrompt(
 	if ws.repoMapDir != "" {
 		fmt.Fprintf(&b, "Read-only local checkout: %s\n", ws.repoMapDir)
 	}
-	b.WriteString("\nRe-verify the claim against real code paths. Choose stance:\n")
-	b.WriteString("- \"withdrawn\": if the challenge proves the finding is not reachable or is a false positive.\n")
-	b.WriteString("- \"revised\": if the issue exists but its severity, likelihood, or scope needs adjustment.\n")
-	b.WriteString("- \"maintained\": if the issue still holds, citing concrete code paths and trigger evidence.\n")
-	b.WriteString("Return ONLY valid JSON matching the required output schema, in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.\n")
+	b.WriteByte('\n')
+	b.WriteString(reviewwf.FollowupReviewRules)
 	return b.String()
 }

@@ -1,0 +1,105 @@
+package reviewwf
+
+import "github.com/rustatian/krakozhia/skills"
+
+// PromptTemplate describes one static read-only prompt blueprint sent to review CLI agents.
+type PromptTemplate struct {
+	ID          string
+	Title       string
+	Description string
+	BodyMD      string
+}
+
+// BuiltinInjectedSkill describes one skill bundled in krakozhia and materialized for reviewer agents.
+type BuiltinInjectedSkill struct {
+	Name        string
+	Description string
+	ContentMD   string
+}
+
+// AuditReviewRules is the exact numbered instruction list appended to every Pass 1 reviewer audit prompt.
+const AuditReviewRules = `Review Rules:
+1. Read manifest.md, review.json (summary, tests, comments), diffs/, files/, and before/ under the materialized snapshot. Use your subagents freely to inspect callers, tests, and specs.
+2. Read LEARNINGS.md and PROJECT_BRIEF.md when present, and use the full krakozhia knowledge base via MCP (search_knowledge, get_document, get_note, list_documents, find_related, get_learnings, get_project_brief) or the krakozhia CLI to verify specs, prior decisions, operational facts, and standing rules.
+3. Inspect HOST_SKILLS.md and read the SKILL.md (and relevant references/) for every installed host skill that applies to the touched languages, frameworks, or domains (for example use-modern-go, temporal-developer, code-security, rust-review, postgres-best-practices) and treat those skills and krakozhia learnings as binding review standards.
+4. Actively review for simplification and dead code under our krakozhia rules (code-review-principles, unslop): flag dead code, unused helpers, unnecessary wrappers or abstractions, overdefensive validations, duplicated logic, and overly complex flows using category "simplification".
+5. Actively review tests under our krakozhia rules (test-design-and-table-style): flag dead tests, trivial smoke tests, tautological or mock-only tests, and redundant test bloat using category "dead_test".
+6. If PRIOR_TRIAGE.md is present (delta review), verify that prior confirmed findings are fixed cleanly and do not re-raise dismissed verdicts or policy decisions unless new code in this delta directly contradicts the dismissal.
+7. Validate every potential finding against real code paths before reporting it: state the exact trigger, preconditions, likelihood (high/medium/low), and real user or operator impact. Skip speculative nits, synthetic API misuse without a realistic caller, and unchanged base-branch behavior.
+8. Never modify repository files, workspace files, or git state.
+9. Return ONLY valid JSON matching the required output schema. Write all English prose in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.
+`
+
+// FollowupReviewRules is the exact stance-selection instruction list appended to every reviewer follow-up prompt.
+const FollowupReviewRules = `Re-verify the claim against real code paths. Choose stance:
+- "withdrawn": if the challenge proves the finding is not reachable or is a false positive.
+- "revised": if the issue exists but its severity, likelihood, or scope needs adjustment.
+- "maintained": if the issue still holds, citing concrete code paths and trigger evidence.
+Return ONLY valid JSON matching the required output schema, in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.
+`
+
+// BasePromptTemplates returns the read-only prompt blueprints used by the review worker.
+func BasePromptTemplates() []PromptTemplate {
+	return []PromptTemplate{
+		{
+			ID:          "full-audit",
+			Title:       "Pass 1 Full Audit Prompt (agy + codex)",
+			Description: "Sent to each independent CLI reviewer on a full review audit alongside materialized snapshot files, AGENTS.md, project brief, active learnings, and injected skills.",
+			BodyMD: `Perform an independent, thorough, read-only code review of krakozhia review "<review_id>" (<title>), Revision <revision>.
+
+Metadata:
+- Project: <project>
+- Branch: <branch> -> <base_ref>
+- Revision: <revision>
+- Materialized snapshot (read-only): <snapshot_dir>
+- Global instructions (AGENTS.md): <snapshot_dir>/GLOBAL_AGENTS.md
+- Project brief (from krakozhia): <snapshot_dir>/PROJECT_BRIEF.md
+- Active krakozhia learnings (<N> rules): <snapshot_dir>/LEARNINGS.md
+- Krakozhia skill: <snapshot_dir>/KRAKOZHIA_SKILL.md
+- Available host skills catalog (<M> skills): <snapshot_dir>/HOST_SKILLS.md
+
+## Global Instructions (from krakozhia)
+<inlined AGENTS.md>
+
+` + AuditReviewRules,
+		},
+		{
+			ID:          "delta-audit",
+			Title:       "Pass 1 Delta Audit Prompt (agy + codex)",
+			Description: "Sent on Revision 2+ delta re-checks with the previous revision snapshot and PRIOR_TRIAGE.md.",
+			BodyMD: `Perform a read-only delta code review of krakozhia review "<review_id>" (<title>), verifying changes from Revision <base_revision> to Revision <revision>.
+
+Metadata:
+- Previous revision <base_revision> snapshot (read-only): <ref_dir>/base_revision
+- Prior revision triage decisions: <snapshot_dir>/PRIOR_TRIAGE.md
+(Plus all full-audit metadata and inlined AGENTS.md)
+
+` + AuditReviewRules,
+		},
+		{
+			ID:          "finding-followup",
+			Title:       "Pass 2 Rebuttal / Human Follow-up Prompt",
+			Description: "Sent when the main agent challenges a finding or a human asks a question on a finding.",
+			BodyMD: `Respond to a follow-up <author> on finding #<id> (<title>) in krakozhia review "<review_id>" (Revision <revision>).
+
+Finding Location: <file_path> (<side> L<start>-<end>)
+Original Finding (<severity> / <likelihood>): <body_md>
+Original Trigger: <trigger_md>
+Prior Discussion: <messages>
+New <author> Message: <question>
+
+` + FollowupReviewRules,
+		},
+	}
+}
+
+// BuiltinInjectedSkills returns the skills bundled inside krakozhia and injected into reviewer workspaces.
+func BuiltinInjectedSkills() []BuiltinInjectedSkill {
+	return []BuiltinInjectedSkill{
+		{
+			Name:        "krakozhia",
+			Description: "Bundled skill materialized into every reviewer workspace (.agents/skills/krakozhia/SKILL.md and KRAKOZHIA_SKILL.md).",
+			ContentMD:   skills.KrakozhiaSkillMD,
+		},
+	}
+}

@@ -3,6 +3,7 @@ package store
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -83,7 +84,7 @@ const (
 	maxAuditErrorExcerpt            = 800
 
 	reviewAuditColumns = `id, review_id, revision, mode, base_revision, workflow_id, workflow_run_id, status, triage_summary_md, error_message, created_at, updated_at`
-	reviewRunColumns   = `id, audit_id, reviewer, status, stage_message, session_id, summary_md, error_message, started_at, finished_at, updated_at`
+	reviewRunColumns   = `id, audit_id, reviewer, status, stage_message, session_id, summary_md, error_message, (prompt_md <> ''), started_at, finished_at, updated_at`
 	reviewFindColumns  = `id, audit_id, review_id, revision, reviewer, duplicate_of_id, severity, likelihood, category, file_path, side, start_line, end_line, code_snippet, title, body_md, trigger_md, suggested_fix_md, references_json, triage_status, main_agent_note, main_agent_rebuttals, human_decision, fixed_in_revision, created_at, updated_at`
 	reviewMsgColumns   = `id, finding_id, COALESCE(reply_to_message_id, 0), author, reviewer, stance, body_md, references_json, created_at`
 )
@@ -122,6 +123,24 @@ type ReviewAuditSummary struct {
 	FixedCount       int    `json:"fixed_count"`
 }
 
+// InjectedContextItem records one krakozhia-injected file or skill materialized for a reviewer run (excluding host disk skills).
+type InjectedContextItem struct {
+	Name        string `json:"name"`
+	Kind        string `json:"kind"`
+	Description string `json:"description,omitempty"`
+	ContentMD   string `json:"content_md"`
+}
+
+// ReviewAuditRunPrompt carries the read-only prompt and injected krakozhia context snapshot recorded for one reviewer run.
+type ReviewAuditRunPrompt struct {
+	Reviewer        string                `json:"reviewer"`
+	Status          string                `json:"status"`
+	PromptMD        string                `json:"prompt_md"`
+	InjectedContext []InjectedContextItem `json:"injected_context"`
+	StartedAt       *time.Time            `json:"started_at,omitempty"`
+	FinishedAt      *time.Time            `json:"finished_at,omitempty"`
+}
+
 // ReviewAuditRun tracks one independent reviewer execution (for example agy or codex) within an audit.
 type ReviewAuditRun struct {
 	ID           int64      `json:"id"`
@@ -132,6 +151,7 @@ type ReviewAuditRun struct {
 	SessionID    string     `json:"session_id,omitempty"`
 	SummaryMD    string     `json:"summary_md,omitempty"`
 	ErrorMessage string     `json:"error_message,omitempty"`
+	HasPrompt    bool       `json:"has_prompt,omitzero"`
 	StartedAt    *time.Time `json:"started_at,omitempty"`
 	FinishedAt   *time.Time `json:"finished_at,omitempty"`
 	UpdatedAt    time.Time  `json:"updated_at"`
@@ -207,13 +227,15 @@ type CreateReviewAuditResult struct {
 
 // UpdateReviewAuditRunInput updates live progress metadata for one reviewer run.
 type UpdateReviewAuditRunInput struct {
-	ReviewID     string
-	AuditID      string
-	Reviewer     string
-	Status       string
-	StageMessage string
-	SessionID    string
-	ErrorMessage string
+	ReviewID        string
+	AuditID         string
+	Reviewer        string
+	Status          string
+	StageMessage    string
+	SessionID       string
+	ErrorMessage    string
+	PromptMD        string
+	InjectedContext []InjectedContextItem
 }
 
 // ReviewFindingInput defines one finding submitted by a reviewer CLI activity.
@@ -563,6 +585,14 @@ func (s *Store) UpdateReviewAuditRunStatus(ctx context.Context, in *UpdateReview
 	stage := sanitizeAuditError(in.StageMessage)
 	errMsg := sanitizeAuditError(in.ErrorMessage)
 	sessionID := strings.TrimSpace(in.SessionID)
+	promptMD := strings.TrimSpace(in.PromptMD)
+	var injectedJSON []byte
+	if len(in.InjectedContext) > 0 {
+		injectedJSON, err = json.Marshal(in.InjectedContext)
+		if err != nil {
+			return ReviewAuditRun{}, fmt.Errorf("marshal injected context: %w", err)
+		}
+	}
 
 	run, err := scanReviewAuditRun(tx.QueryRow(ctx, `
 		UPDATE review_audit_runs
@@ -570,12 +600,14 @@ func (s *Store) UpdateReviewAuditRunStatus(ctx context.Context, in *UpdateReview
 		    stage_message = CASE WHEN $4 <> '' THEN $4 ELSE stage_message END,
 		    session_id = CASE WHEN $5 <> '' THEN $5 ELSE session_id END,
 		    error_message = CASE WHEN $6 <> '' THEN $6 ELSE error_message END,
+		    prompt_md = CASE WHEN $7 <> '' THEN $7 ELSE prompt_md END,
+		    injected_context_json = CASE WHEN $8::jsonb IS NOT NULL THEN $8::jsonb ELSE injected_context_json END,
 		    started_at = CASE WHEN $3 = 'running' AND started_at IS NULL THEN NOW() ELSE started_at END,
 		    finished_at = CASE WHEN $3 IN ('completed', 'failed', 'cancelled') THEN NOW() ELSE finished_at END,
 		    updated_at = NOW()
 		WHERE audit_id = $1 AND reviewer = $2
 		RETURNING `+reviewRunColumns,
-		auditID, reviewer, cleanStatus, stage, sessionID, errMsg))
+		auditID, reviewer, cleanStatus, stage, sessionID, errMsg, promptMD, injectedJSON))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ReviewAuditRun{}, ErrNotFound
 	}
@@ -1595,11 +1627,54 @@ func scanReviewAudit(row pgx.Row) (ReviewAudit, error) {
 	return a, err
 }
 
+// ListReviewAuditRunPrompts returns the stored prompt and injected context snapshots for every reviewer run of an audit.
+func (s *Store) ListReviewAuditRunPrompts(ctx context.Context, reviewID, auditID string) ([]ReviewAuditRunPrompt, error) {
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	if cleanReview == "" || cleanAudit == "" {
+		return nil, fmt.Errorf("%w: review_id and audit_id are required", ErrInvalidInput)
+	}
+	var exists bool
+	if err := s.pool.QueryRow(ctx, `
+		SELECT EXISTS (SELECT 1 FROM review_audits WHERE id = $1 AND review_id = $2)`,
+		cleanAudit, cleanReview).Scan(&exists); err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, ErrNotFound
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT reviewer, status, prompt_md, injected_context_json, started_at, finished_at
+		FROM review_audit_runs
+		WHERE audit_id = $1
+		ORDER BY id ASC`, cleanAudit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []ReviewAuditRunPrompt{}
+	for rows.Next() {
+		var p ReviewAuditRunPrompt
+		var rawInjected []byte
+		if err := rows.Scan(&p.Reviewer, &p.Status, &p.PromptMD, &rawInjected, &p.StartedAt, &p.FinishedAt); err != nil {
+			return nil, err
+		}
+		if len(rawInjected) > 0 {
+			if err := json.Unmarshal(rawInjected, &p.InjectedContext); err != nil {
+				return nil, fmt.Errorf("unmarshal injected_context_json for %s: %w", p.Reviewer, err)
+			}
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 func scanReviewAuditRun(row pgx.Row) (ReviewAuditRun, error) {
 	var r ReviewAuditRun
 	err := row.Scan(
 		&r.ID, &r.AuditID, &r.Reviewer, &r.Status, &r.StageMessage,
-		&r.SessionID, &r.SummaryMD, &r.ErrorMessage,
+		&r.SessionID, &r.SummaryMD, &r.ErrorMessage, &r.HasPrompt,
 		&r.StartedAt, &r.FinishedAt, &r.UpdatedAt,
 	)
 	return r, err

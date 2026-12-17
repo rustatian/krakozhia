@@ -426,7 +426,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 func (s *Server) registerReviewMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_review_notes",
-		Description: "Attach summary, step summary, test matrix, reading order, optional diagram, and optional legacy WHY notes to a review revision and mark it ready. Promoting Revision 1 automatically starts the multi-agent review audit when Temporal is configured. Update summary_md for the full Base -> HEAD diff on revision 2+ and set step_summary_md to explain Rev N-1 -> Rev N.",
+		Description: "Publish a design-doc style review overview (Markdown with headings, tables, code snippets, and fenced mermaid flowchart/sequence diagrams), optional step summary, reading order, and optional structured diagram to mark a review revision ready. Promoting Revision 1 automatically starts the multi-agent review audit when Temporal is configured. Update summary_md for the full Base -> HEAD diff on revision 2+ and set step_summary_md to explain Rev N-1 -> Rev N.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveReviewNotesRequest) (*mcp.CallToolResult, SaveReviewNotesResponse, error) {
 		res, err := s.saveReviewNotes(ctx, &in)
 		return nil, res, err

@@ -10,12 +10,14 @@ type StartReviewAuditRequest struct {
 	Reviewers    []string `json:"reviewers,omitempty"`
 }
 
-// UpdateReviewAuditRunRequest reports live heartbeat stage and session ID updates from the worker.
+// UpdateReviewAuditRunRequest reports live heartbeat stage, session ID, and optional prompt snapshot updates from the worker.
 type UpdateReviewAuditRunRequest struct {
-	Status       string `json:"status,omitempty"`
-	StageMessage string `json:"stage_message,omitempty"`
-	SessionID    string `json:"session_id,omitempty"`
-	ErrorMessage string `json:"error_message,omitempty"`
+	Status          string                      `json:"status,omitempty"`
+	StageMessage    string                      `json:"stage_message,omitempty"`
+	SessionID       string                      `json:"session_id,omitempty"`
+	ErrorMessage    string                      `json:"error_message,omitempty"`
+	PromptMD        string                      `json:"prompt_md,omitempty"`
+	InjectedContext []store.InjectedContextItem `json:"injected_context,omitempty"`
 }
 
 // CompleteReviewAuditRunRequest submits one reviewer's finished summary and structured findings.
