@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -395,7 +396,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		fakeAgy := filepath.Join(tmpDir, "fake-agy-followup")
 		script := "#!/bin/sh\n" +
 			"printf '%s\\n' \"$*\" >> \"" + argsLog + "\"\n" +
-			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-f2\",\"status\":\"SUCCESS\",\"structured_output\":{\"stance\":\"withdrawn\",\"body_md\":\"Checked caller guard.\",\"updated_severity\":\"\",\"updated_likelihood\":\"\",\"references\":[]}}}'\n"
+			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-f2\",\"status\":\"SUCCESS\",\"structured_output\":{\"stance\":\"withdrawn\",\"body_md\":\"Checked caller guard.\",\"updated_severity\":\"unchanged\",\"updated_likelihood\":\"unchanged\",\"references\":[]}}}'\n"
 		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
 			t.Fatalf("write fake followup agy: %v", err)
 		}
@@ -500,6 +501,9 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		if !firstReplied || firstReq.ReplyToMessageID != 77 || res.SessionID != "agy-f2" {
 			t.Fatalf("unexpected followup reply: replied=%v req=%+v res=%+v", firstReplied, firstReq, res)
 		}
+		if firstReq.UpdatedSeverity != "" || firstReq.UpdatedLikelihood != "" {
+			t.Fatalf("expected unchanged overrides normalized to empty, got severity=%q likelihood=%q", firstReq.UpdatedSeverity, firstReq.UpdatedLikelihood)
+		}
 		if baseRevSeen != "1" {
 			t.Fatalf("expected delta follow-up to request base_revision=1, got %q", baseRevSeen)
 		}
@@ -590,6 +594,110 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 		if replyCalls.Load() != 0 {
 			t.Fatalf("expected reply API not called on unsupported stance, got %d calls", replyCalls.Load())
+		}
+	})
+
+	t.Run("run_reviewer_followup_surfaces_stream_error_and_rejects_empty_body_locally", func(t *testing.T) {
+		t.Parallel()
+
+		cases := []struct {
+			name        string
+			stdoutLines string
+			wantErrSub  string
+		}{
+			{
+				name:        "agy_single_line_result_error_with_exit_zero",
+				stdoutLines: `{"event":"result","result":{"conversation_id":"agy-f4","status":"ERROR","error":"GenerateContentRequest enum[0]: cannot be empty"}}`,
+				wantErrSub:  "cannot be empty",
+			},
+			{
+				name: "codex_turn_failed_with_exit_zero",
+				stdoutLines: `{"type":"thread.started","thread_id":"codex-f4"}` + "\n" +
+					`{"type":"turn.failed","error":{"message":"context limit exceeded"}}`,
+				wantErrSub: "context limit exceeded",
+			},
+			{
+				name:        "agy_init_only_no_assistant_output",
+				stdoutLines: `{"event":"init","conversation_id":"agy-f5"}`,
+				wantErrSub:  "empty output",
+			},
+			{
+				name:        "empty_followup_body_md",
+				stdoutLines: `{"event":"result","result":{"conversation_id":"agy-f6","status":"SUCCESS","structured_output":{"stance":"maintained","body_md":"   ","updated_severity":"unchanged","updated_likelihood":"unchanged","references":[]}}}`,
+				wantErrSub:  "empty follow-up body_md",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				tmpDir := t.TempDir()
+				fakeAgy := filepath.Join(tmpDir, "fake-agy")
+				script := "#!/bin/sh\ncat <<'EOF'\n" + tc.stdoutLines + "\nEOF\n"
+				if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
+					t.Fatalf("write fake agy: %v", err)
+				}
+
+				var replyCalls atomic.Int32
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					switch {
+					case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/audits/aud_err"):
+						_ = json.MarshalWrite(w, store.ReviewAuditDetail{
+							Audit: store.ReviewAudit{ID: "aud_err", ReviewID: "rev_1", Revision: 1},
+							Findings: []store.ReviewFinding{
+								{
+									ID: 12, AuditID: "aud_err", ReviewID: "rev_1", Reviewer: store.ReviewerAgy,
+									Title: "Overflow", Severity: "high", Likelihood: "high", BodyMD: "Wraps.",
+									Messages: []store.ReviewFindingMessage{
+										{ID: 88, FindingID: 12, Author: store.FindingMessageAuthorMainAgent, Stance: store.FindingStanceChallenge, BodyMD: "Check guard."},
+									},
+								},
+							},
+						})
+					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
+						var revDetail server.ReviewDetailResponse
+						revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
+						revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
+						revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
+						_ = json.MarshalWrite(w, server.ReviewAuditContextResponse{ReviewDetail: revDetail})
+					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reply"):
+						replyCalls.Add(1)
+						http.Error(w, "invalid input: reply body_md is required", http.StatusBadRequest)
+					default:
+						_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+					}
+				}))
+				t.Cleanup(ts.Close)
+
+				acts := &reviewWorkerActivities{
+					client:       apiclient.New(ts.URL, "tok"),
+					cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
+					resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
+				}
+				var suite testsuite.WorkflowTestSuite
+				env := suite.NewTestActivityEnvironment()
+				env.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
+
+				_, err := env.ExecuteActivity(reviewwf.ActivityRunReviewerFollowup, reviewwf.FollowupTaskInput{
+					AuditID:   "aud_err",
+					ReviewID:  "rev_1",
+					Revision:  1,
+					FindingID: 12,
+					Reviewer:  reviewwf.ReviewerAgy,
+					Author:    reviewwf.FollowupAuthorMainAgent,
+					MessageID: 88,
+				})
+				if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+					t.Fatalf("error = %v, want substring %q", err, tc.wantErrSub)
+				}
+				if replyCalls.Load() != 0 {
+					t.Fatalf("expected reply API not called, got %d calls", replyCalls.Load())
+				}
+				if appErr, ok := errors.AsType[*temporal.ApplicationError](err); ok && appErr.NonRetryable() {
+					t.Fatalf("expected retryable activity error, got non-retryable %v", appErr)
+				}
+			})
 		}
 	})
 
@@ -949,5 +1057,150 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("audit prompt missing %q:\n%s", want, prompt)
 		}
+	}
+}
+
+func TestReviewOutputSchemasForbidEmptyEnums(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		schema string
+	}{
+		{name: "audit_schema", schema: reviewAuditOutputSchemaJSON},
+		{name: "followup_schema", schema: reviewFollowupOutputSchemaJSON},
+	}
+
+	var checkNode func(t *testing.T, path string, node any)
+	checkNode = func(t *testing.T, path string, node any) {
+		t.Helper()
+		switch v := node.(type) {
+		case map[string]any:
+			if rawEnum, ok := v["enum"].([]any); ok {
+				if len(rawEnum) == 0 {
+					t.Errorf("%s.enum must not be empty", path)
+				}
+				for i, item := range rawEnum {
+					if s, isStr := item.(string); isStr && strings.TrimSpace(s) == "" {
+						t.Errorf("%s.enum[%d] is empty string; Gemini GenerateContentRequest rejects empty enum entries", path, i)
+					}
+				}
+			}
+			for k, child := range v {
+				checkNode(t, path+"."+k, child)
+			}
+		case []any:
+			for i, child := range v {
+				checkNode(t, path+"["+strconv.Itoa(i)+"]", child)
+			}
+		}
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var root any
+			if err := json.Unmarshal([]byte(tc.schema), &root); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.name, err)
+			}
+			checkNode(t, tc.name, root)
+		})
+	}
+
+	if !strings.Contains(reviewwf.FollowupReviewRules, `"unchanged"`) {
+		t.Fatalf("FollowupReviewRules must document the \"unchanged\" sentinel:\n%s", reviewwf.FollowupReviewRules)
+	}
+}
+
+func TestParseReviewerJSONLStreamErrorsAndFallback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		stream      string
+		wantSession string
+		wantFinal   string
+		wantErrSub  string
+	}{
+		{
+			name: "agy_result_error_clears_final_text",
+			stream: `{"event":"init","conversation_id":"agy-e1"}` + "\n" +
+				`{"event":"result","result":{"conversation_id":"agy-e1","status":"ERROR","error":"schema rejected"}}`,
+			wantSession: "agy-e1",
+			wantFinal:   "",
+			wantErrSub:  "schema rejected",
+		},
+		{
+			name:        "agy_result_error_message_field",
+			stream:      `{"event":"result","result":{"conversation_id":"agy-e4","status":"ERROR","message":"bad request"}}`,
+			wantSession: "agy-e4",
+			wantFinal:   "",
+			wantErrSub:  "bad request",
+		},
+		{
+			name:        "agy_init_only_does_not_leak_envelope",
+			stream:      `{"event":"init","conversation_id":"agy-e2"}`,
+			wantSession: "agy-e2",
+			wantFinal:   "",
+		},
+		{
+			name: "codex_turn_failed_extracts_nested_message",
+			stream: `{"type":"thread.started","thread_id":"codex-e1"}` + "\n" +
+				`{"type":"turn.failed","error":{"message":"rate limit reached"}}`,
+			wantSession: "codex-e1",
+			wantFinal:   "",
+			wantErrSub:  "rate limit reached",
+		},
+		{
+			name: "stale_agent_text_cleared_on_terminal_error",
+			stream: strings.Join([]string{
+				`{"type":"thread.started","thread_id":"codex-e2"}`,
+				`{"type":"item.completed","item":{"type":"agent_message","text":"partial draft"}}`,
+				`{"type":"turn.failed","error":{"message":"connection lost"}}`,
+			}, "\n"),
+			wantSession: "codex-e2",
+			wantFinal:   "",
+			wantErrSub:  "connection lost",
+		},
+		{
+			name:       "codex_top_level_error_extracts_message",
+			stream:     `{"type":"error","message":"invalid schema"}`,
+			wantFinal:  "",
+			wantErrSub: "invalid schema",
+		},
+		{
+			name: "recoverable_step_error_does_not_fail_successful_result",
+			stream: strings.Join([]string{
+				`{"event":"init","conversation_id":"agy-e3"}`,
+				`{"event":"step_update","step_type":"TOOL_CALL","tool_name":"grep","status":"ERROR","error":"exit status 1","result":{"status":"ERROR","error":"exit status 1"}}`,
+				`{"event":"result","result":{"conversation_id":"agy-e3","status":"SUCCESS","structured_output":{"summary_md":"Clean.","findings":[]}}}`,
+			}, "\n"),
+			wantSession: "agy-e3",
+			wantFinal:   `{"summary_md":"Clean.","findings":[]}`,
+		},
+		{
+			name:      "plain_json_without_jsonl_event_preserves_body",
+			stream:    `{"stance":"maintained","body_md":"Still holds.","updated_severity":"unchanged","updated_likelihood":"unchanged","references":[]}`,
+			wantFinal: `{"stance":"maintained","body_md":"Still holds.","updated_severity":"unchanged","updated_likelihood":"unchanged","references":[]}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := parseReviewerJSONLStream(strings.NewReader(tc.stream), nil)
+			if got.SessionID != tc.wantSession {
+				t.Errorf("SessionID = %q, want %q", got.SessionID, tc.wantSession)
+			}
+			if got.FinalText != tc.wantFinal {
+				t.Errorf("FinalText = %q, want %q", got.FinalText, tc.wantFinal)
+			}
+			if tc.wantErrSub == "" && got.StreamError != "" {
+				t.Errorf("StreamError = %q, want empty", got.StreamError)
+			}
+			if tc.wantErrSub != "" && !strings.Contains(got.StreamError, tc.wantErrSub) {
+				t.Errorf("StreamError = %q, want substring %q", got.StreamError, tc.wantErrSub)
+			}
+		})
 	}
 }

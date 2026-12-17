@@ -35,6 +35,7 @@ const FollowupReviewRules = `Re-verify the claim against real code paths. Choose
 - "withdrawn": if the challenge proves the finding is not reachable or is a false positive.
 - "revised": if the issue exists but its severity, likelihood, or scope needs adjustment.
 - "maintained": if the issue still holds, citing concrete code paths and trigger evidence.
+Set "updated_severity" and "updated_likelihood" to "unchanged" unless the stance revises them.
 Return ONLY valid JSON matching the required output schema, in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.
 `
 

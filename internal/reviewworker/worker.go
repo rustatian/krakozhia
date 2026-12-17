@@ -296,9 +296,15 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, errors.New(errText), hints)
 	}
 
+	redactedOutputErr := func(err error) error {
+		return errors.New(secrets.FormatRedactedError(err, cmp.Or(cliRes.FinalText, cliRes.Stderr), secrets.DefaultErrorExcerptRunes))
+	}
 	payload, err := decodeStructuredJSON[reviewerAuditPayload](cliRes.FinalText)
 	if err != nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, errors.New(secrets.FormatRedactedError(err, cliRes.FinalText, secrets.DefaultErrorExcerptRunes)), reviewerErrorHints{})
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, redactedOutputErr(err), reviewerErrorHints{})
+	}
+	if strings.TrimSpace(payload.SummaryMD) == "" && payload.Findings == nil {
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, redactedOutputErr(errors.New("reviewer returned incomplete audit payload")), reviewerErrorHints{})
 	}
 
 	hb.Update(ctx, sessionID, "Uploading findings")
@@ -441,15 +447,22 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		return reviewwf.FollowupTaskResult{}, wrapCLIFailureError(errText, runErr, classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText))
 	}
 
+	redactedOutputErr := func(err error) error {
+		return errors.New(secrets.FormatRedactedError(err, cmp.Or(cliRes.FinalText, cliRes.Stderr), secrets.DefaultErrorExcerptRunes))
+	}
 	payload, err := decodeStructuredJSON[reviewerFollowupPayload](cliRes.FinalText)
 	if err != nil {
-		return reviewwf.FollowupTaskResult{}, errors.New(secrets.FormatRedactedError(err, cliRes.FinalText, secrets.DefaultErrorExcerptRunes))
+		return reviewwf.FollowupTaskResult{}, redactedOutputErr(err)
 	}
-	stance := cmp.Or(strings.ToLower(strings.TrimSpace(payload.Stance)), store.FindingStanceMaintained)
+	stance := strings.ToLower(strings.TrimSpace(payload.Stance))
 	switch stance {
 	case store.FindingStanceMaintained, store.FindingStanceRevised, store.FindingStanceWithdrawn:
 	default:
-		return reviewwf.FollowupTaskResult{}, fmt.Errorf("reviewer returned unsupported follow-up stance %q", payload.Stance)
+		return reviewwf.FollowupTaskResult{}, redactedOutputErr(fmt.Errorf("reviewer returned unsupported follow-up stance %q", payload.Stance))
+	}
+	bodyMD := strings.TrimSpace(payload.BodyMD)
+	if bodyMD == "" {
+		return reviewwf.FollowupTaskResult{}, redactedOutputErr(errors.New("reviewer returned empty follow-up body_md"))
 	}
 	hb.Update(ctx, sessionID, "Uploading follow-up reply")
 	if _, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &server.ReplyReviewFindingRequest{
@@ -457,9 +470,9 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		Reviewer:          reviewer,
 		SessionID:         sessionID,
 		Stance:            stance,
-		BodyMD:            strings.TrimSpace(payload.BodyMD),
-		UpdatedSeverity:   strings.TrimSpace(payload.UpdatedSeverity),
-		UpdatedLikelihood: strings.TrimSpace(payload.UpdatedLikelihood),
+		BodyMD:            bodyMD,
+		UpdatedSeverity:   normalizeFollowupOverride(payload.UpdatedSeverity),
+		UpdatedLikelihood: normalizeFollowupOverride(payload.UpdatedLikelihood),
 		References:        payload.References,
 	}); err != nil {
 		return reviewwf.FollowupTaskResult{}, classifyAPIError(ctx, err)
@@ -469,6 +482,14 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		Reviewer:  in.Reviewer,
 		SessionID: sessionID,
 	}, nil
+}
+
+func normalizeFollowupOverride(raw string) string {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if clean == "" || clean == followupFieldUnchanged {
+		return ""
+	}
+	return clean
 }
 
 func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.FinalizeAuditInput) (reviewwf.FinalizeAuditResult, error) {

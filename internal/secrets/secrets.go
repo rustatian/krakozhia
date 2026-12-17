@@ -78,10 +78,13 @@ func Redact(text string) (string, int) {
 // DefaultErrorExcerptRunes caps redacted agent error excerpts returned to API status fields and logs.
 const DefaultErrorExcerptRunes = 400
 
-// FormatRedactedError combines runErr with a trimmed output excerpt, replacing output that matches
-// any secret rule, and truncates the result to at most maxRunes Unicode runes.
+// FormatRedactedError combines runErr with a trimmed output excerpt, replacing any runErr text or
+// output that matches a secret rule, and truncates the result to at most maxRunes Unicode runes.
 func FormatRedactedError(runErr error, output string, maxRunes int) string {
 	msg := runErr.Error()
+	if len(Scan(msg)) > 0 {
+		msg = "[error redacted: matched secret rule]"
+	}
 	cleanOut := strings.TrimSpace(output)
 	if cleanOut != "" {
 		if len(Scan(cleanOut)) > 0 {

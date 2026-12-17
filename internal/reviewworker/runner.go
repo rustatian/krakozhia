@@ -28,6 +28,7 @@ import (
 const (
 	maxReviewerJSONLLineBytes = 4 << 20
 	maxReviewerStderrBytes    = 64 << 10
+	followupFieldUnchanged    = "unchanged"
 )
 
 // Strict JSON Schema for Pass 1 and delta code review output.
@@ -98,8 +99,8 @@ const reviewFollowupOutputSchemaJSON = `{
   "properties": {
     "stance": { "type": "string", "enum": ["maintained", "revised", "withdrawn"] },
     "body_md": { "type": "string" },
-    "updated_severity": { "type": "string", "enum": ["", "critical", "high", "medium", "low"] },
-    "updated_likelihood": { "type": "string", "enum": ["", "high", "medium", "low"] },
+    "updated_severity": { "type": "string", "enum": ["unchanged", "critical", "high", "medium", "low"] },
+    "updated_likelihood": { "type": "string", "enum": ["unchanged", "high", "medium", "low"] },
     "references": {
       "type": "array",
       "items": {
@@ -262,7 +263,13 @@ func runReviewerCLI(
 		Stderr:    strings.TrimSpace(stderrBuf.String()),
 	}
 	if waitErr != nil {
+		if res.Stderr == "" && parsed.StreamError != "" {
+			res.Stderr = parsed.StreamError
+		}
 		return res, waitErr
+	}
+	if parsed.StreamError != "" {
+		return res, errors.New(parsed.StreamError)
 	}
 	return res, nil
 }
@@ -292,6 +299,10 @@ type streamJSONLResultObject struct {
 	ConversationID   string         `json:"conversation_id"`
 	CamelConvID      string         `json:"conversationId"`
 	SessionID        string         `json:"session_id"`
+	Status           string         `json:"status"`
+	IsError          bool           `json:"is_error"`
+	Error            jsontext.Value `json:"error"`
+	Message          jsontext.Value `json:"message"`
 	Response         string         `json:"response"`
 	Text             string         `json:"text"`
 	StructuredOutput jsontext.Value `json:"structured_output"`
@@ -301,6 +312,9 @@ type streamJSONLEvent struct {
 	Type             string         `json:"type"`
 	Event            string         `json:"event"`
 	StepType         string         `json:"step_type"`
+	Status           string         `json:"status"`
+	IsError          bool           `json:"is_error"`
+	Error            jsontext.Value `json:"error"`
 	ThreadID         string         `json:"thread_id"`
 	ConversationID   string         `json:"conversation_id"`
 	CamelConvID      string         `json:"conversationId"`
@@ -322,8 +336,9 @@ type streamJSONLEvent struct {
 }
 
 type parsedStreamResult struct {
-	SessionID string
-	FinalText string
+	SessionID   string
+	FinalText   string
+	StreamError string
 }
 
 func parseReviewerJSONLStream(r io.Reader, onProgress func(sessionID, stage string)) parsedStreamResult {
@@ -333,6 +348,8 @@ func parseReviewerJSONLStream(r io.Reader, onProgress func(sessionID, stage stri
 	var (
 		sessionID     string
 		lastAgentText string
+		streamError   string
+		sawJSONLEvent bool
 		rawLines      []string
 	)
 	for scanner.Scan() {
@@ -350,7 +367,10 @@ func parseReviewerJSONLStream(r io.Reader, onProgress func(sessionID, stage stri
 		if err := json.Unmarshal([]byte(line), &ev); err != nil {
 			continue
 		}
-		resSessionID, resText := parseEventResult(ev.Result)
+		if ev.Type != "" || ev.Event != "" {
+			sawJSONLEvent = true
+		}
+		resSessionID, resText, resErr := parseEventResult(ev.Result)
 		if sid := cmp.Or(
 			strings.TrimSpace(ev.ThreadID),
 			strings.TrimSpace(ev.ConversationID),
@@ -361,6 +381,12 @@ func parseReviewerJSONLStream(r io.Reader, onProgress func(sessionID, stage stri
 			sessionID = sid
 		}
 
+		if errText := extractEventError(&ev, resErr, resText); errText != "" {
+			streamError = errText
+			lastAgentText = ""
+			continue
+		}
+
 		stage := stageLabelForEvent(&ev)
 		if stage != "" && onProgress != nil {
 			onProgress(sessionID, stage)
@@ -369,32 +395,99 @@ func parseReviewerJSONLStream(r io.Reader, onProgress func(sessionID, stage stri
 		if txt := extractEventText(&ev, resText); txt != "" {
 			lastAgentText = txt
 		}
+		if isTerminalResultEvent(&ev) && lastAgentText != "" {
+			streamError = ""
+		}
 	}
 	// Drain any remaining stdout if scanning stopped early (for example on an oversized line) so cmd.Wait never deadlocks.
 	if scanner.Err() != nil {
 		_, _ = io.Copy(io.Discard, r)
 	}
 
-	if lastAgentText == "" && len(rawLines) > 0 {
+	if !sawJSONLEvent && lastAgentText == "" && streamError == "" && len(rawLines) > 0 {
 		lastAgentText = strings.Join(rawLines, "\n")
 	}
 	return parsedStreamResult{
-		SessionID: sessionID,
-		FinalText: lastAgentText,
+		SessionID:   sessionID,
+		FinalText:   lastAgentText,
+		StreamError: streamError,
 	}
 }
 
-func parseEventResult(raw jsontext.Value) (sessionID, text string) {
+func isErrorStatus(status string) bool {
+	return strings.EqualFold(strings.TrimSpace(status), "error") ||
+		strings.EqualFold(strings.TrimSpace(status), "failed")
+}
+
+func isTerminalResultEvent(ev *streamJSONLEvent) bool {
+	kind := cmp.Or(strings.TrimSpace(ev.Type), strings.TrimSpace(ev.Event))
+	return kind == "result" || kind == "turn.completed"
+}
+
+func extractJSONErrorText(raw jsontext.Value) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte("{}")) {
+		return ""
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	case '{':
+		var obj struct {
+			Message string `json:"message"`
+			Error   string `json:"error"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err == nil {
+			if msg := cmp.Or(strings.TrimSpace(obj.Message), strings.TrimSpace(obj.Error)); msg != "" {
+				return msg
+			}
+		}
+		return string(trimmed)
+	default:
+		return string(trimmed)
+	}
+}
+
+func extractEventError(ev *streamJSONLEvent, resErr, resText string) string {
+	kind := cmp.Or(strings.TrimSpace(ev.Type), strings.TrimSpace(ev.Event))
+	switch kind {
+	case "step_update", "tool_use", "tool_call", "item.started", "item.completed":
+		return ""
+	}
+	if resErr != "" {
+		return resErr
+	}
+	evErr := extractJSONErrorText(ev.Error)
+	isErrEvent := ev.IsError || evErr != "" || isErrorStatus(ev.Status) || kind == "error" || kind == "turn.failed"
+	if !isErrEvent {
+		return ""
+	}
+	return cmp.Or(
+		evErr,
+		extractJSONErrorText(ev.Message),
+		resText,
+		strings.TrimSpace(ev.Response),
+		strings.TrimSpace(ev.Text),
+		strings.TrimSpace(ev.Content),
+		"reviewer stream reported error",
+	)
+}
+
+func parseEventResult(raw jsontext.Value) (sessionID, text, errText string) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return "", ""
+		return "", "", ""
 	}
 	if trimmed[0] == '"' {
 		var s string
 		if err := json.Unmarshal(trimmed, &s); err == nil {
-			return "", strings.TrimSpace(s)
+			return "", strings.TrimSpace(s), ""
 		}
-		return "", ""
+		return "", "", ""
 	}
 	if trimmed[0] == '{' {
 		var obj streamJSONLResultObject
@@ -404,13 +497,23 @@ func parseEventResult(raw jsontext.Value) (sessionID, text string) {
 				strings.TrimSpace(obj.CamelConvID),
 				strings.TrimSpace(obj.SessionID),
 			)
-			if so := rawJSONObjectString(obj.StructuredOutput); so != "" {
-				return sid, so
+			objErr := extractJSONErrorText(obj.Error)
+			if obj.IsError || isErrorStatus(obj.Status) || objErr != "" {
+				return sid, "", cmp.Or(
+					objErr,
+					extractJSONErrorText(obj.Message),
+					strings.TrimSpace(obj.Response),
+					strings.TrimSpace(obj.Text),
+					"reviewer reported "+strings.ToLower(strings.TrimSpace(cmp.Or(obj.Status, "error"))),
+				)
 			}
-			return sid, cmp.Or(strings.TrimSpace(obj.Response), strings.TrimSpace(obj.Text))
+			if so := rawJSONObjectString(obj.StructuredOutput); so != "" {
+				return sid, so, ""
+			}
+			return sid, cmp.Or(strings.TrimSpace(obj.Response), strings.TrimSpace(obj.Text)), ""
 		}
 	}
-	return "", ""
+	return "", "", ""
 }
 
 func rawJSONObjectString(raw jsontext.Value) string {
