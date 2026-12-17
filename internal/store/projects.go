@@ -32,7 +32,6 @@ type MergeProjectResult struct {
 	DocumentsMoved        int64             `json:"documents_moved"`
 	DocumentsDeduplicated int64             `json:"documents_deduplicated"`
 	DocumentsRenamed      []RenamedDocument `json:"documents_renamed,omitempty"`
-	RoadmapsDropped       int64             `json:"roadmaps_dropped"`
 	NotesMoved            int64             `json:"notes_moved"`
 	BenchmarksMoved       int64             `json:"benchmarks_moved"`
 	ChatsMoved            int64             `json:"chats_moved"`
@@ -44,7 +43,6 @@ type MergeProjectResult struct {
 	ReviewsMoved          int64             `json:"reviews_moved"`
 	TutorialsMoved        int64             `json:"tutorials_moved"`
 	JobsMoved             int64             `json:"jobs_moved"`
-	BriefDeleted          bool              `json:"brief_deleted"`
 }
 
 type queryRower interface {
@@ -288,7 +286,6 @@ func (s *Store) MergeProject(ctx context.Context, from, to string) (MergeProject
 	}
 	rows.Close()
 
-	needRoadmapRefresh := false
 	for _, d := range srcDocs {
 		var existing docRow
 		err := tx.QueryRow(ctx, `
@@ -311,18 +308,6 @@ func (s *Store) MergeProject(ctx context.Context, from, to string) (MergeProject
 			}
 			res.DocumentsMoved++
 			res.JobsMoved += jobsMoved
-			continue
-		}
-
-		if isGeneratedRoadmap(d.name, d.docType, d.sourceAgent) &&
-			isGeneratedRoadmap(existing.name, existing.docType, existing.sourceAgent) {
-			jobsMoved, err := dropDuplicateDocumentTx(ctx, tx, d.id, existing.id, target)
-			if err != nil {
-				return MergeProjectResult{}, err
-			}
-			res.RoadmapsDropped++
-			res.JobsMoved += jobsMoved
-			needRoadmapRefresh = true
 			continue
 		}
 
@@ -433,67 +418,11 @@ func (s *Store) MergeProject(ctx context.Context, from, to string) (MergeProject
 	}
 	res.TutorialsMoved = tag.RowsAffected()
 
-	tag, err = tx.Exec(ctx, `DELETE FROM project_briefs WHERE project = $1`, src)
-	if err != nil {
-		return MergeProjectResult{}, err
-	}
-	res.BriefDeleted = tag.RowsAffected() > 0
-
-	if _, err := tx.Exec(ctx, `
-		DELETE FROM enrichment_jobs j
-		WHERE j.target_kind = 'project' AND j.target_id = $1 AND j.status = 'pending'
-		  AND EXISTS (
-			SELECT 1 FROM enrichment_jobs e
-			WHERE e.job_type = j.job_type
-			  AND e.target_kind = 'project'
-			  AND e.target_id = $2
-			  AND e.status = 'pending'
-		  )`, src, target); err != nil {
-		return MergeProjectResult{}, err
-	}
-	tag, err = tx.Exec(ctx, `
-		UPDATE enrichment_jobs
-		SET target_id = $2, project = $2
-		WHERE target_kind = 'project' AND target_id = $1`, src, target)
+	tag, err = tx.Exec(ctx, `UPDATE enrichment_jobs SET project = $2 WHERE project = $1`, src, target)
 	if err != nil {
 		return MergeProjectResult{}, err
 	}
 	res.JobsMoved += tag.RowsAffected()
-
-	tag, err = tx.Exec(ctx, `UPDATE enrichment_jobs SET project = $2 WHERE project = $1 AND target_kind <> 'org'`, src, target)
-	if err != nil {
-		return MergeProjectResult{}, err
-	}
-	res.JobsMoved += tag.RowsAffected()
-
-	hasContent := res.DocumentsMoved > 0 || res.DocumentsDeduplicated > 0 || res.RoadmapsDropped > 0 ||
-		res.NotesMoved > 0 || res.BenchmarksMoved > 0 || res.ChatsMoved > 0 ||
-		res.GitHubReposMoved > 0 || res.ProjectReposMoved > 0 || res.GitHubItemsMoved > 0 || res.BriefDeleted
-	if hasContent {
-		if err := enqueueJobTx(ctx, tx, "refresh_brief", "project", target, target); err != nil {
-			return MergeProjectResult{}, err
-		}
-	}
-
-	if !needRoadmapRefresh && (res.ProjectReposMoved > 0 || res.GitHubReposMoved > 0) {
-		if err := tx.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1 FROM github_repos r
-				LEFT JOIN project_repos pr ON pr.repo_full_name = r.full_name
-				WHERE (pr.project = $1 OR r.project = $1)
-				  AND NOT r.is_archived
-				  AND r.sync_hash <> ''
-			) AND NOT EXISTS (
-				SELECT 1 FROM documents WHERE id = $2
-			)`, target, target+"/roadmap").Scan(&needRoadmapRefresh); err != nil {
-			return MergeProjectResult{}, err
-		}
-	}
-	if needRoadmapRefresh {
-		if err := enqueueJobTx(ctx, tx, "distill_project_roadmap", "project", target, target); err != nil {
-			return MergeProjectResult{}, err
-		}
-	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return MergeProjectResult{}, err
@@ -530,10 +459,6 @@ func moveDocumentTx(ctx context.Context, tx pgx.Tx, oldID, newID, targetProject,
 		return 0, err
 	}
 	return jobsMoved, nil
-}
-
-func isGeneratedRoadmap(name, docType, sourceAgent string) bool {
-	return name == "roadmap" && docType == "roadmap" && sourceAgent == "githubsync"
 }
 
 type docRevisionSig struct {
@@ -589,9 +514,6 @@ func dropDuplicateDocumentTx(ctx context.Context, tx pgx.Tx, oldID, keepID, targ
 
 func repointDocRefsTx(ctx context.Context, tx pgx.Tx, oldID, newID, targetProject string, dropPendingJobs bool) (int64, error) {
 	if _, err := tx.Exec(ctx, `UPDATE benchmarks SET document_id = $2 WHERE document_id = $1`, oldID, newID); err != nil {
-		return 0, err
-	}
-	if _, err := tx.Exec(ctx, `UPDATE chat_sessions SET document_id = $2 WHERE document_id = $1`, oldID, newID); err != nil {
 		return 0, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE reviews SET design_doc_id = $2 WHERE design_doc_id = $1`, oldID, newID); err != nil {

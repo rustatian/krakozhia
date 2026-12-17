@@ -272,14 +272,6 @@ func TestAliasResolutionAcrossReadsAndWrites(t *testing.T) {
 		t.Fatalf("UpdateGitHubItemEmbedding = (%v, %v)", updated, err)
 	}
 
-	if err := s.UpsertProjectBrief(ctx, "core", "# Rapira Brief", "briefhash"); err != nil {
-		t.Fatalf("UpsertProjectBrief: %v", err)
-	}
-
-	if err := s.EnqueueJob(ctx, "distill_project_roadmap", "project", "core"); err != nil {
-		t.Fatalf("EnqueueJob: %v", err)
-	}
-
 	// Read paths resolve alias names transparently.
 	if doc, err := s.GetDocument(ctx, "rapira-core/arch", 0); err != nil || doc.ID != "rapira/arch" {
 		t.Fatalf("GetDocument(rapira-core/arch) = (%q, %v), want (rapira/arch, nil)", doc.ID, err)
@@ -299,14 +291,8 @@ func TestAliasResolutionAcrossReadsAndWrites(t *testing.T) {
 	if cmpRows, err := s.CompareBenchmarks(ctx, "rapira-core", "ring", "throughput", 10); err != nil || len(cmpRows) != 1 {
 		t.Fatalf("CompareBenchmarks(rapira-core) = (%d, %v), want 1", len(cmpRows), err)
 	}
-	if brief, err := s.GetProjectBrief(ctx, "rapira-core"); err != nil || brief.Project != "rapira" {
-		t.Fatalf("GetProjectBrief(rapira-core) = (%+v, %v), want project=rapira", brief, err)
-	}
 	if repos, err := s.ListReposForProject(ctx, "rapira-core"); err != nil || len(repos) != 1 {
 		t.Fatalf("ListReposForProject(rapira-core) = (%d, %v), want 1", len(repos), err)
-	}
-	if owners, err := s.ListOwnersForProject(ctx, "core"); err != nil || !slices.Equal(owners, []string{"rapira-rs"}) {
-		t.Fatalf("ListOwnersForProject(core) = (%v, %v), want [rapira-rs]", owners, err)
 	}
 	if items, err := s.ListGitHubItems(ctx, store.GitHubItemFilter{Project: "core"}); err != nil || len(items) != 1 {
 		t.Fatalf("ListGitHubItems(core) = (%d, %v), want 1", len(items), err)
@@ -372,12 +358,6 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 	}
 
 	// Seed target project "rapira".
-	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project: "rapira", Name: "roadmap", DocType: "roadmap", Title: "Rapira Roadmap", SourceAgent: "githubsync",
-		Content: "# Rapira Roadmap\n\nExisting roadmap.", Chunks: makeChunks("Rapira Roadmap", "# Rapira Roadmap\n\nExisting roadmap."),
-	}); err != nil {
-		t.Fatalf("seed rapira/roadmap: %v", err)
-	}
 	sameBody := "# Identical Doc\n\nExact same body."
 	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
 		Project: "rapira", Name: "same-doc", DocType: "spec", Title: "Identical Doc",
@@ -397,7 +377,7 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 		t.Fatalf("seed rapira github repo: %v", err)
 	}
 
-	// Seed source project "core" with unique doc (2 revisions), colliding roadmap, identical doc, differing doc, and existing suffixed doc.
+	// Seed source project "core" with unique doc (2 revisions), identical doc, differing doc, and existing suffixed doc.
 	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
 		Project: "core", Name: "design", DocType: "spec", Title: "Core Design v1",
 		Content: "# Core Design\n\nRevision 1.", Chunks: makeChunks("Core Design v1", "# Core Design\n\nRevision 1."),
@@ -409,12 +389,6 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 		Content: "# Core Design\n\nRevision 2.", Chunks: makeChunks("Core Design v2", "# Core Design\n\nRevision 2."),
 	}); err != nil {
 		t.Fatalf("seed core/design rev2: %v", err)
-	}
-	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project: "core", Name: "roadmap", DocType: "roadmap", Title: "Core Roadmap", SourceAgent: "githubsync",
-		Content: "# Core Roadmap\n\nOld roadmap.", Chunks: makeChunks("Core Roadmap", "# Core Roadmap\n\nOld roadmap."),
-	}); err != nil {
-		t.Fatalf("seed core/roadmap: %v", err)
 	}
 	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
 		Project: "core", Name: "same-doc", DocType: "spec", Title: "Identical Doc",
@@ -433,9 +407,6 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 		Content: "# Core Suffixed\n\nSeparate doc.", Chunks: makeChunks("Core Suffixed", "# Core Suffixed\n\nSeparate doc."),
 	}); err != nil {
 		t.Fatalf("seed core/shared-diff-core: %v", err)
-	}
-	if err := s.EnqueueJob(ctx, "distill_org_roadmap", "org", "core"); err != nil {
-		t.Fatalf("seed org roadmap job: %v", err)
 	}
 	if err := s.AddRecordLink(ctx, store.RecordLink{
 		SourceKind: "doc", SourceID: "core/design",
@@ -475,9 +446,6 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed core chat: %v", err)
 	}
-	if err := s.MarkChatDistilled(ctx, "claude:core-chat-1", "core/design", "h1"); err != nil {
-		t.Fatalf("MarkChatDistilled: %v", err)
-	}
 
 	if err := s.UpsertGitHubRepo(ctx, store.GitHubRepo{
 		FullName: "rapira-rs/extra", Project: "core", SyncHash: "sync2",
@@ -490,9 +458,6 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("seed extra github item: %v", err)
 	}
-	if err := s.UpsertProjectBrief(ctx, "core", "# Core Brief", "corehash"); err != nil {
-		t.Fatalf("seed core brief: %v", err)
-	}
 
 	// Merge core -> rapira.
 	res, err := s.MergeProject(ctx, "core", "rapira")
@@ -502,15 +467,15 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 	if res.From != "core" || res.To != "rapira" {
 		t.Fatalf("MergeProject From/To = %q -> %q, want core -> rapira", res.From, res.To)
 	}
-	if res.DocumentsMoved != 3 || res.DocumentsDeduplicated != 1 || res.RoadmapsDropped != 1 {
-		t.Fatalf("doc counts = moved:%d dedup:%d roadmaps:%d, want 3, 1, 1",
-			res.DocumentsMoved, res.DocumentsDeduplicated, res.RoadmapsDropped)
+	if res.DocumentsMoved != 3 || res.DocumentsDeduplicated != 1 {
+		t.Fatalf("doc counts = moved:%d dedup:%d, want 3, 1",
+			res.DocumentsMoved, res.DocumentsDeduplicated)
 	}
 	if len(res.DocumentsRenamed) != 1 || res.DocumentsRenamed[0].FromID != "core/shared-diff" || res.DocumentsRenamed[0].ToID != "rapira/shared-diff-core-2" {
 		t.Fatalf("DocumentsRenamed = %+v, want [core/shared-diff -> rapira/shared-diff-core-2]", res.DocumentsRenamed)
 	}
 	if res.NotesMoved != 1 || res.BenchmarksMoved != 2 || res.ChatsMoved != 1 ||
-		res.GitHubReposMoved != 1 || res.ProjectReposMoved != 2 || res.GitHubItemsMoved != 1 || !res.BriefDeleted {
+		res.GitHubReposMoved != 1 || res.ProjectReposMoved != 2 || res.GitHubItemsMoved != 1 {
 		t.Fatalf("unexpected merge counts: %+v", res)
 	}
 
@@ -554,18 +519,8 @@ func TestMergeProjectAllTablesAndCollisions(t *testing.T) {
 	if err != nil || len(links) != 1 || links[0].SourceID != "rapira/design" {
 		t.Fatalf("ListRecordLinks(rapira/shared-diff-core-2) = (%+v, %v), want source rapira/design", links, err)
 	}
-	// Org roadmap jobs are untouched by project merge.
-	rapiraJobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: "rapira", Limit: 50})
-	if err != nil {
-		t.Fatalf("ListEnrichmentJobs(rapira): %v", err)
-	}
-	for _, j := range rapiraJobs {
-		if j.TargetKind == "org" {
-			t.Fatalf("org job unexpectedly moved to rapira: %+v", j)
-		}
-	}
 	cs, err := s.GetChatSession(ctx, "claude:core-chat-1")
-	if err != nil || cs.Project != "rapira" || cs.DocumentID == nil || *cs.DocumentID != "rapira/design" {
+	if err != nil || cs.Project != "rapira" {
 		t.Fatalf("merged chat session = (%+v, %v)", cs, err)
 	}
 	benches, err := s.QueryBenchmarks(ctx, store.BenchmarkFilter{Project: "rapira", Limit: 10})
@@ -725,8 +680,8 @@ func TestMergeProjectPreservesHistoryAuthorshipAndUserRoadmaps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("MergeProject user roadmaps: %v", err)
 		}
-		if res.RoadmapsDropped != 0 || res.DocumentsMoved != 1 || len(res.DocumentsRenamed) != 1 {
-			t.Fatalf("user roadmap merge = %+v, want RoadmapsDropped=0 DocumentsMoved=1 Renamed=1", res)
+		if res.DocumentsMoved != 1 || len(res.DocumentsRenamed) != 1 {
+			t.Fatalf("user roadmap merge = %+v, want DocumentsMoved=1 Renamed=1", res)
 		}
 		srcSaved, err := s.GetDocument(ctx, "dst-plan/roadmap-src-plan", 1)
 		if err != nil || srcSaved.ContentMD != "# Q1 Plan\n\nSource user plan." {
@@ -735,29 +690,6 @@ func TestMergeProjectPreservesHistoryAuthorshipAndUserRoadmaps(t *testing.T) {
 		dstSaved, err := s.GetDocument(ctx, "dst-plan/roadmap", 1)
 		if err != nil || dstSaved.ContentMD != "# Q2 Plan\n\nTarget user plan." {
 			t.Fatalf("target user roadmap = (%q, %v)", dstSaved.ContentMD, err)
-		}
-	})
-
-	t.Run("drops_colliding_generated_githubsync_roadmaps_control", func(t *testing.T) {
-		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-			Project: "src-gen", Name: "roadmap", DocType: "roadmap", Title: "Generated Source Roadmap",
-			SourceAgent: "githubsync", Content: "# Generated\n\nOld roadmap.",
-		}); err != nil {
-			t.Fatalf("seed src generated roadmap: %v", err)
-		}
-		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-			Project: "dst-gen", Name: "roadmap", DocType: "roadmap", Title: "Generated Target Roadmap",
-			SourceAgent: "githubsync", Content: "# Generated\n\nTarget roadmap.",
-		}); err != nil {
-			t.Fatalf("seed dst generated roadmap: %v", err)
-		}
-
-		res, err := s.MergeProject(ctx, "src-gen", "dst-gen")
-		if err != nil {
-			t.Fatalf("MergeProject generated roadmaps: %v", err)
-		}
-		if res.RoadmapsDropped != 1 || res.DocumentsMoved != 0 {
-			t.Fatalf("generated roadmap merge = %+v, want RoadmapsDropped=1 DocumentsMoved=0", res)
 		}
 	})
 }

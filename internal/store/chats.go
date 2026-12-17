@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// ChatSession tracks an ingested client chat transcript and its distilled chat document.
+// ChatSession tracks an ingested client chat transcript pending learning extraction.
 type ChatSession struct {
 	ID             string    `json:"id"`
 	SourceAgent    string    `json:"source_agent"`
@@ -21,12 +21,10 @@ type ChatSession struct {
 	RawExcerpt     string    `json:"raw_excerpt,omitempty"`
 	StartedAt      time.Time `json:"started_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
-	DocumentID     *string   `json:"document_id,omitempty"`
-	DistilledHash  string    `json:"distilled_hash"`
 	LearningsHash  string    `json:"learnings_hash"`
 }
 
-// IngestChatInput specifies a chat session transcript ready for async GPU distillation.
+// IngestChatInput specifies a chat session transcript ready for async learning extraction.
 type IngestChatInput struct {
 	ID             string     `json:"id,omitempty"`
 	SourceAgent    string     `json:"source_agent"`
@@ -45,8 +43,8 @@ type IngestChatInput struct {
 // ExtractLearningsCooldown defers learning extraction after the last chat turn so active sessions are not re-extracted repeatedly.
 const ExtractLearningsCooldown = 30 * time.Minute
 
-// UpsertChatSession stores a pending chat excerpt after secret scanning and queues distill_chat when changed.
-// It returns true when a distillation job was queued and false when the transcript hash is unchanged.
+// UpsertChatSession stores a pending chat excerpt after secret scanning and queues extract_learnings when changed.
+// It returns true when a learning extraction job was queued and false when the transcript hash is unchanged.
 func (s *Store) UpsertChatSession(ctx context.Context, in IngestChatInput) (bool, error) {
 	agent := strings.TrimSpace(in.SourceAgent)
 	extID := strings.TrimSpace(in.ExternalID)
@@ -86,37 +84,28 @@ func (s *Store) UpsertChatSession(ctx context.Context, in IngestChatInput) (bool
 		return false, err
 	}
 
-	var prevHash, prevDistilled, prevLearnings, prevExcerpt string
+	var prevHash, prevLearnings, prevExcerpt string
 	err = tx.QueryRow(ctx, `
-		SELECT transcript_hash, distilled_hash, learnings_hash, raw_excerpt
+		SELECT transcript_hash, learnings_hash, raw_excerpt
 		FROM chat_sessions
 		WHERE id = $1
-		FOR UPDATE`, id).Scan(&prevHash, &prevDistilled, &prevLearnings, &prevExcerpt)
+		FOR UPDATE`, id).Scan(&prevHash, &prevLearnings, &prevExcerpt)
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return false, err
 	}
-	var (
-		needDistill   bool
-		needLearnings bool
-		unchanged     = err == nil && prevHash == hash
-	)
+	unchanged := err == nil && prevHash == hash
 	if unchanged {
-		if (prevDistilled == hash && prevLearnings == hash) || (!in.RetryFailed && prevExcerpt != "") {
+		if prevLearnings == hash || (!in.RetryFailed && prevExcerpt != "") {
 			if err := upsertProjectRepoTx(ctx, tx, project, in.RepoFullName); err != nil {
 				return false, err
 			}
 			return false, tx.Commit(ctx)
 		}
-		var errActive error
-		needDistill, errActive = needsChatStageRetryTx(ctx, tx, prevDistilled != hash, "distill_chat", id)
+		needRetry, errActive := needsChatLearningsRetryTx(ctx, tx, id)
 		if errActive != nil {
 			return false, errActive
 		}
-		needLearnings, errActive = needsChatStageRetryTx(ctx, tx, prevLearnings != hash, "extract_learnings", id)
-		if errActive != nil {
-			return false, errActive
-		}
-		if !needDistill && !needLearnings {
+		if !needRetry {
 			if err := upsertProjectRepoTx(ctx, tx, project, in.RepoFullName); err != nil {
 				return false, err
 			}
@@ -128,8 +117,6 @@ func (s *Store) UpsertChatSession(ctx context.Context, in IngestChatInput) (bool
 			}
 		}
 	} else {
-		needDistill = errors.Is(err, pgx.ErrNoRows) || prevHash != hash || prevDistilled != hash
-		needLearnings = errors.Is(err, pgx.ErrNoRows) || prevHash != hash || prevLearnings != hash
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO chat_sessions (
 				id, source_agent, external_id, project, workspace_path, title,
@@ -150,16 +137,9 @@ func (s *Store) UpsertChatSession(ctx context.Context, in IngestChatInput) (bool
 	if err := upsertProjectRepoTx(ctx, tx, project, in.RepoFullName); err != nil {
 		return false, err
 	}
-	if needDistill {
-		if err := enqueueJobTx(ctx, tx, "distill_chat", "chat", id, project); err != nil {
-			return false, err
-		}
-	}
-	if needLearnings {
-		runAfter := updatedAt.Add(ExtractLearningsCooldown)
-		if err := enqueueJobAtTx(ctx, tx, "extract_learnings", "chat", id, project, runAfter, ExtractLearningsCooldown); err != nil {
-			return false, err
-		}
+	runAfter := updatedAt.Add(ExtractLearningsCooldown)
+	if err := enqueueJobAtTx(ctx, tx, "extract_learnings", "chat", id, project, runAfter, ExtractLearningsCooldown); err != nil {
+		return false, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
@@ -191,52 +171,38 @@ func (s *Store) GetChatSession(ctx context.Context, id string) (ChatSession, err
 	var cs ChatSession
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, source_agent, external_id, project, workspace_path, title,
-		       transcript_hash, raw_excerpt, started_at, updated_at, document_id, distilled_hash, learnings_hash
+		       transcript_hash, raw_excerpt, started_at, updated_at, learnings_hash
 		FROM chat_sessions
 		WHERE id = $1`, id).Scan(
 		&cs.ID, &cs.SourceAgent, &cs.ExternalID, &cs.Project, &cs.WorkspacePath, &cs.Title,
-		&cs.TranscriptHash, &cs.RawExcerpt, &cs.StartedAt, &cs.UpdatedAt, &cs.DocumentID, &cs.DistilledHash, &cs.LearningsHash)
+		&cs.TranscriptHash, &cs.RawExcerpt, &cs.StartedAt, &cs.UpdatedAt, &cs.LearningsHash)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ChatSession{}, ErrNotFound
 	}
 	return cs, err
 }
 
-// MarkChatDistilled links a distilled chat document and clears raw_excerpt once both distillation and learning extraction match transcript_hash.
-func (s *Store) MarkChatDistilled(ctx context.Context, id, documentID, distilledHash string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE chat_sessions
-		SET document_id = CASE WHEN transcript_hash = $3 THEN $2 ELSE document_id END,
-		    distilled_hash = CASE WHEN transcript_hash = $3 THEN $3 ELSE distilled_hash END,
-		    raw_excerpt = CASE WHEN transcript_hash = $3 AND learnings_hash = $3 THEN '' ELSE raw_excerpt END
-		WHERE id = $1`, id, documentID, distilledHash)
-	return err
-}
-
-// MarkChatLearningsExtracted records learning extraction completion and clears raw_excerpt once both distillation and learning extraction match transcript_hash.
+// MarkChatLearningsExtracted records learning extraction completion and clears raw_excerpt once learnings_hash matches transcript_hash.
 func (s *Store) MarkChatLearningsExtracted(ctx context.Context, id, learningsHash string) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE chat_sessions
 		SET learnings_hash = $2,
-		    raw_excerpt = CASE WHEN distilled_hash = $2 THEN '' ELSE raw_excerpt END
+		    raw_excerpt = ''
 		WHERE id = $1 AND transcript_hash = $2`, id, learningsHash)
 	return err
 }
 
-func needsChatStageRetryTx(ctx context.Context, tx pgx.Tx, stageIncomplete bool, jobType, targetID string) (bool, error) {
-	if !stageIncomplete {
-		return false, nil
-	}
+func needsChatLearningsRetryTx(ctx context.Context, tx pgx.Tx, targetID string) (bool, error) {
 	var exists bool
 	err := tx.QueryRow(ctx, `
 		SELECT EXISTS (
 			SELECT 1
 			FROM enrichment_jobs
-			WHERE job_type = $1
+			WHERE job_type = 'extract_learnings'
 			  AND target_kind = 'chat'
-			  AND target_id = $2
+			  AND target_id = $1
 			  AND status IN ('pending', 'running')
-		)`, jobType, targetID).Scan(&exists)
+		)`, targetID).Scan(&exists)
 	return !exists, err
 }
 

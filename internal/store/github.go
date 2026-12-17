@@ -100,7 +100,6 @@ func ParseGitHubRepo(fullName string) (owner, name string, ok bool) {
 }
 
 // UpsertProjectRepo binds a krakozhia project name to a GitHub owner/repo slug.
-// When the project has at least one chat session, the repository is already synced, and the project lacks a roadmap document, it queues distill_project_roadmap.
 func (s *Store) UpsertProjectRepo(ctx context.Context, project, repoFullName string) error {
 	owner, name, ok := ParseGitHubRepo(repoFullName)
 	if strings.TrimSpace(project) == "" || !ok {
@@ -125,24 +124,6 @@ func (s *Store) UpsertProjectRepo(ctx context.Context, project, repoFullName str
 			owner = EXCLUDED.owner,
 			updated_at = NOW()`, resolved, full, owner); err != nil {
 		return err
-	}
-
-	var shouldQueue bool
-	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM chat_sessions WHERE project = $2
-		) AND EXISTS (
-			SELECT 1 FROM github_repos
-			WHERE full_name = $1 AND NOT is_archived AND sync_hash <> ''
-		) AND NOT EXISTS (
-			SELECT 1 FROM documents WHERE id = $3
-		)`, full, resolved, resolved+"/roadmap").Scan(&shouldQueue); err != nil {
-		return err
-	}
-	if shouldQueue {
-		if err := enqueueJobTx(ctx, tx, "distill_project_roadmap", "project", resolved, resolved); err != nil {
-			return err
-		}
 	}
 	return tx.Commit(ctx)
 }
@@ -232,21 +213,6 @@ func (s *Store) GetGitHubRepo(ctx context.Context, fullName string) (GitHubRepo,
 	return r, err
 }
 
-// ListGitHubReposByOwner returns tracked non-archived repositories for an owner.
-func (s *Store) ListGitHubReposByOwner(ctx context.Context, owner string) ([]GitHubRepo, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT full_name, owner, name, project, description, is_private, is_archived,
-		       has_discussions, pushed_at, last_synced_at, sync_hash, updated_at
-		FROM github_repos
-		WHERE owner = $1 AND NOT is_archived
-		ORDER BY pushed_at DESC NULLS LAST, full_name ASC`, owner)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanGitHubRepos(rows)
-}
-
 // ListReposForProject returns tracked GitHub repositories linked to a krakozhia project.
 func (s *Store) ListReposForProject(ctx context.Context, project string) ([]GitHubRepo, error) {
 	resolved, err := resolveProjectName(ctx, s.pool, project)
@@ -278,44 +244,6 @@ func (s *Store) ListProjectsForRepo(ctx context.Context, repoFullName string) ([
 			SELECT project FROM github_repos WHERE full_name = $1
 		) p
 		ORDER BY project ASC`, repoFullName)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanStrings(rows)
-}
-
-// ListProjectsForOwner returns all distinct krakozhia project names mapped to repositories under owner.
-func (s *Store) ListProjectsForOwner(ctx context.Context, owner string) ([]string, error) {
-	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT project
-		FROM (
-			SELECT project FROM project_repos WHERE owner = $1
-			UNION
-			SELECT project FROM github_repos WHERE owner = $1 AND NOT is_archived
-		) p
-		ORDER BY project ASC`, owner)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanStrings(rows)
-}
-
-// ListOwnersForProject returns distinct GitHub owners associated with project.
-func (s *Store) ListOwnersForProject(ctx context.Context, project string) ([]string, error) {
-	resolved, err := resolveProjectName(ctx, s.pool, project)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := s.pool.Query(ctx, `
-		SELECT DISTINCT owner
-		FROM (
-			SELECT owner FROM project_repos WHERE project = $1
-			UNION
-			SELECT owner FROM github_repos WHERE (project = $1 OR name = $1) AND NOT is_archived
-		) o
-		ORDER BY owner ASC`, resolved)
 	if err != nil {
 		return nil, err
 	}
@@ -643,18 +571,6 @@ func (s *Store) ListGitHubItems(ctx context.Context, filter GitHubItemFilter) ([
 		out = append(out, it)
 	}
 	return out, rows.Err()
-}
-
-// EnqueueJob inserts a pending enrichment job unless an identical pending job exists.
-func (s *Store) EnqueueJob(ctx context.Context, jobType, targetKind, targetID string) error {
-	if targetKind == "project" {
-		resolved, err := resolveProjectName(ctx, s.pool, targetID)
-		if err != nil {
-			return err
-		}
-		targetID = resolved
-	}
-	return enqueueJob(ctx, s.pool, jobType, targetKind, targetID, "")
 }
 
 func scanGitHubRepos(rows pgx.Rows) ([]GitHubRepo, error) {

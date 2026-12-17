@@ -2035,27 +2035,25 @@ func TestStoreReviewDesignDocLinkLifecycle(t *testing.T) {
 	ctx := t.Context()
 
 	docA, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "rapira",
-		Name:             "kv-design",
-		DocType:          "spec",
-		Title:            "KV Plugin Design",
-		Content:          "# KV Design v1\n\n## Architecture\n\nInitial design.",
-		SourceAgent:      "test",
-		SkipEnrichDoc:    true,
-		SkipRefreshBrief: true,
+		Project:       "rapira",
+		Name:          "kv-design",
+		DocType:       "spec",
+		Title:         "KV Plugin Design",
+		Content:       "# KV Design v1\n\n## Architecture\n\nInitial design.",
+		SourceAgent:   "test",
+		SkipEnrichDoc: true,
 	})
 	if err != nil {
 		t.Fatalf("SaveDocument docA: %v", err)
 	}
 	docB, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "rapira",
-		Name:             "kv-design-v2",
-		DocType:          "spec",
-		Title:            "KV Plugin Design Replacement",
-		Content:          "# Replacement Spec\n\n## Details\n\nReplacement content.",
-		SourceAgent:      "test",
-		SkipEnrichDoc:    true,
-		SkipRefreshBrief: true,
+		Project:       "rapira",
+		Name:          "kv-design-v2",
+		DocType:       "spec",
+		Title:         "KV Plugin Design Replacement",
+		Content:       "# Replacement Spec\n\n## Details\n\nReplacement content.",
+		SourceAgent:   "test",
+		SkipEnrichDoc: true,
 	})
 	if err != nil {
 		t.Fatalf("SaveDocument docB: %v", err)
@@ -2097,14 +2095,13 @@ func TestStoreReviewDesignDocLinkLifecycle(t *testing.T) {
 
 	// Updating the linked document automatically serves the newer revision on GetReviewPageData.
 	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "rapira",
-		Name:             "kv-design",
-		DocType:          "spec",
-		Title:            "KV Plugin Design",
-		Content:          "# KV Design v2\n\n## Architecture\n\nUpdated design.",
-		SourceAgent:      "test",
-		SkipEnrichDoc:    true,
-		SkipRefreshBrief: true,
+		Project:       "rapira",
+		Name:          "kv-design",
+		DocType:       "spec",
+		Title:         "KV Plugin Design",
+		Content:       "# KV Design v2\n\n## Architecture\n\nUpdated design.",
+		SourceAgent:   "test",
+		SkipEnrichDoc: true,
 	}); err != nil {
 		t.Fatalf("SaveDocument docA rev 2: %v", err)
 	}

@@ -308,20 +308,6 @@ func (s *Store) ReplaceAutoRecordLinks(ctx context.Context, sourceKind, sourceID
 	return true, nil
 }
 
-// ListSupersededDocs resolves multi-hop supersede chains (up to 6 hops, cycle-guarded)
-// and returns a map of superseded document ID to the newest terminal superseding document ID.
-func (s *Store) ListSupersededDocs(ctx context.Context, docIDs []string) (map[string]string, error) {
-	detailed, err := s.ListSupersededDocsDetailed(ctx, docIDs)
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]string, len(detailed))
-	for id, info := range detailed {
-		out[id] = info.SupersededBy
-	}
-	return out, nil
-}
-
 // ListSupersededDocsDetailed resolves multi-hop supersede chains (up to 6 hops, cycle-guarded),
 // prioritizing confirmed supersedes chains over speculative possible_supersedes chains.
 func (s *Store) ListSupersededDocsDetailed(ctx context.Context, docIDs []string) (map[string]SupersededInfo, error) {
