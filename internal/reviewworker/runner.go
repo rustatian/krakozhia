@@ -263,8 +263,8 @@ func runReviewerCLI(
 		Stderr:    strings.TrimSpace(stderrBuf.String()),
 	}
 	if waitErr != nil {
-		if res.Stderr == "" && parsed.StreamError != "" {
-			res.Stderr = parsed.StreamError
+		if parsed.StreamError != "" {
+			return res, fmt.Errorf("%w: %s", waitErr, parsed.StreamError)
 		}
 		return res, waitErr
 	}
@@ -357,7 +357,7 @@ func parseReviewerJSONLStream(r io.Reader, onProgress func(sessionID, stage stri
 		if line == "" {
 			continue
 		}
-		if len(rawLines) < 32 {
+		if !sawJSONLEvent && len(rawLines) < 32 {
 			rawLines = append(rawLines, line)
 		}
 		if line[0] != '{' {
@@ -369,6 +369,7 @@ func parseReviewerJSONLStream(r io.Reader, onProgress func(sessionID, stage stri
 		}
 		if ev.Type != "" || ev.Event != "" {
 			sawJSONLEvent = true
+			rawLines = nil
 		}
 		resSessionID, resText, resErr := parseEventResult(ev.Result)
 		if sid := cmp.Or(

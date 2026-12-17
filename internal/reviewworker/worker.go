@@ -443,8 +443,9 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		if ctx.Err() != nil {
 			return reviewwf.FollowupTaskResult{}, ctx.Err()
 		}
+		hints := classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText)
 		errText := secrets.FormatRedactedError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText), secrets.DefaultErrorExcerptRunes)
-		return reviewwf.FollowupTaskResult{}, wrapCLIFailureError(errText, runErr, classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText))
+		return reviewwf.FollowupTaskResult{}, wrapCLIFailureError(errText, nil, hints)
 	}
 
 	redactedOutputErr := func(err error) error {
