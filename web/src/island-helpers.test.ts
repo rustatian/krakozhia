@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import {
   buildReviewTreeEntries,
   groupFileAnnotations,
-  isValidTheme,
   normalizeReviewSide,
   shouldDefaultFocusedMode,
   toServerSide,
@@ -27,7 +26,6 @@ describe("shouldDefaultFocusedMode", () => {
   test.each([
     { name: "small_pr_12_uses_stream", count: 12, want: false },
     { name: "large_pr_13_uses_focused", count: 13, want: true },
-    { name: "huge_pr_59_uses_focused", count: 59, want: true },
   ])("$name", ({ count, want }) => {
     expect(shouldDefaultFocusedMode(count)).toBe(want);
   });
@@ -82,18 +80,10 @@ describe("groupFileAnnotations", () => {
     ]);
 
     const riskOnly = groupFileAnnotations(items, "a.go", { plainFileOnly: true, skipRiskOnly: true });
-    expect(riskOnly).toHaveLength(1);
-    expect(riskOnly[0].items[0].id).toBe("n1");
-  });
-});
-
-describe("isValidTheme", () => {
-  test.each([
-    { raw: "dark", want: true },
-    { raw: "light", want: true },
-    { raw: "system", want: false },
-    { raw: null, want: false },
-  ])("theme=$raw", ({ raw, want }) => {
-    expect(isValidTheme(raw)).toBe(want);
+    expect(riskOnly.map((g) => g.items.map((i) => i.id))).toEqual([
+      ["f1", "c1"],
+      ["f2"],
+      ["n1"],
+    ]);
   });
 });

@@ -87,7 +87,7 @@ export function groupFileAnnotations(
     if (item.file_path !== filePath) {
       continue;
     }
-    if (opts?.skipRiskOnly && item.category !== "skip_risk") {
+    if (opts?.skipRiskOnly && item.kind === "note" && item.category !== "skip_risk") {
       continue;
     }
     const side: DiffSide = opts?.plainFileOnly

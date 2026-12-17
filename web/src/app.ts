@@ -123,8 +123,8 @@ function isSearchResultsFresh(dlg: HTMLDialogElement): boolean {
   if (!input || !results) {
     return false;
   }
-  const wantKey = `${kind}\0${input.value.trim()}`;
-  return Boolean(input.value.trim()) && results.dataset.resultKey === wantKey;
+  const query = input.value.trim();
+  return Boolean(query) && results.dataset.resultKind === kind && results.dataset.resultQuery === query;
 }
 
 function showToast(message: string, tone: "error" | "info" = "error"): void {
@@ -345,7 +345,7 @@ function wireAppChrome(): void {
   });
 
   document.body.addEventListener("htmx:afterSwap", (ev) => {
-    const detail = (ev as CustomEvent).detail as { target?: HTMLElement } | undefined;
+    const detail = (ev as CustomEvent<{ target?: HTMLElement }>).detail;
     if (detail?.target?.id === "cmd-search-results") {
       const first = detail.target.querySelector<HTMLAnchorElement>("[data-cmd-hit]");
       if (first) {
@@ -354,6 +354,73 @@ function wireAppChrome(): void {
       }
     }
   });
+
+  // Lightweight live SSE for Tutorial Overview and Step pages (status, worker presence, comments).
+  const tutRoot = document.querySelector<HTMLElement>("[data-tutorial-sse-id]");
+  if (tutRoot?.dataset.tutorialSseId && typeof EventSource !== "undefined") {
+    const tutorialId = tutRoot.dataset.tutorialSseId;
+    const sse = new EventSource(`/tutorials/api/tutorials/${encodeURIComponent(tutorialId)}/events`);
+    sse.addEventListener("presence", (ev: MessageEvent) => {
+      try {
+        const msg = JSON.parse(ev.data) as { worker_status?: string };
+        const online = msg.worker_status === "online" || msg.worker_status === "replying";
+        tutRoot.querySelectorAll<HTMLElement>("[data-worker-presence]").forEach((el) => {
+          el.classList.toggle("badge--ok", online);
+          el.classList.toggle("badge--warn", !online);
+          el.textContent =
+            msg.worker_status === "replying"
+              ? "Worker replying"
+              : online
+                ? "Worker online"
+                : "Worker offline";
+        });
+      } catch {
+        // Ignore malformed SSE payload.
+      }
+    });
+    const reloadOnLifecycle = () => {
+      const hasDraft = Array.from(tutRoot.querySelectorAll<HTMLTextAreaElement>("textarea")).some(
+        (ta) => ta.value.trim().length > 0,
+      );
+      if (!hasDraft) {
+        window.location.reload();
+      }
+    };
+    sse.addEventListener("tutorial.status", reloadOnLifecycle);
+    sse.addEventListener("tutorial.requested", reloadOnLifecycle);
+    sse.addEventListener("tutorial.cancelled", reloadOnLifecycle);
+    sse.addEventListener("step.completed", reloadOnLifecycle);
+    sse.addEventListener("tutorial.deleted", () => {
+      window.location.href = "/tutorials";
+    });
+    const refreshTutorialComments = () => {
+      const qPanel = document.getElementById("tutorial-questions");
+      if (qPanel?.dataset.partialUrl) {
+        const drafts = new Map<string, string>();
+        qPanel.querySelectorAll<HTMLTextAreaElement>("textarea").forEach((ta, i) => {
+          if (ta.value.trim()) drafts.set(ta.closest("form")?.getAttribute("data-form-key") || String(i), ta.value);
+        });
+        void htmx.ajax("get", qPanel.dataset.partialUrl, {
+          source: qPanel,
+          target: qPanel,
+          swap: "outerHTML",
+        }).then(() => {
+          if (drafts.size === 0) return;
+          const next = document.getElementById("tutorial-questions");
+          next?.querySelectorAll<HTMLTextAreaElement>("textarea").forEach((ta, i) => {
+            const key = ta.closest("form")?.getAttribute("data-form-key") || String(i);
+            const saved = drafts.get(key);
+            if (saved) ta.value = saved;
+          });
+        });
+      }
+      document.body.dispatchEvent(new CustomEvent("krakozhia:refresh-tutorial-annotations", { detail: {} }));
+    };
+    sse.addEventListener("tutorial.comment.created", refreshTutorialComments);
+    sse.addEventListener("comment.replied", refreshTutorialComments);
+    sse.addEventListener("comment.status", refreshTutorialComments);
+    window.addEventListener("pagehide", () => sse.close(), { once: true });
+  }
 }
 
 if (document.readyState === "loading") {
