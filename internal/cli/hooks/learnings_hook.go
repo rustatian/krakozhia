@@ -1,4 +1,4 @@
-package cli
+package hooks
 
 import (
 	"bufio"
@@ -24,6 +24,7 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/chats"
+	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/safefs"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -235,7 +236,8 @@ func resolveRealPath(raw string) string {
 	return clean
 }
 
-func newLearningsHookCmd(env *cliEnv) *cobra.Command {
+// NewLearningsHookCmd builds the "learnings hook" CLI subcommand.
+func NewLearningsHookCmd(env *clibase.Env) *cobra.Command {
 	var (
 		formatFlag string
 		dirFlag    string
@@ -250,9 +252,9 @@ When KRAKOZHIA_TRACK_CHATS is set, appends active chat or session IDs to that fi
 		Example: `  krakozhia learnings hook --format antigravity
   krakozhia learnings hook --format claude
   krakozhia learnings hook --format text --dir /path/to/repo`,
-		Args: noArgsUsage,
+		Args: clibase.NoArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return runLearningsHook(formatFlag, dirFlag, env.stdin, env.stdout)
+			return runLearningsHook(formatFlag, dirFlag, env.Stdin, env.Stdout)
 		},
 	}
 	cmd.Flags().StringVar(&formatFlag, "format", "auto", "Output format: auto, antigravity, claude, or text")
@@ -284,7 +286,7 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 		}
 	}
 
-	stateDir, stateErr := StateDir()
+	stateDir, stateErr := clibase.StateDir()
 	eventName := strings.TrimSpace(in.HookEventName)
 	if strings.EqualFold(eventName, "PreInvocation") {
 		if stateErr != nil {
@@ -303,10 +305,10 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 		// Advance cursor even if injection fails offline so subsequent turns do not re-trigger timeout waits.
 		defer saveCompactionCursor(stateDir, in.conversationKey(), nextOffset)
 	} else if stateErr == nil && strings.EqualFold(eventName, "SessionStart") {
-		pruneOldSessions(filepath.Join(stateDir, compactionCursorSubdir), sessionRetention)
+		clibase.PruneOldSessions(filepath.Join(stateDir, compactionCursorSubdir), clibase.SessionRetention)
 	}
 
-	cfg, err := LoadConfig()
+	cfg, err := clibase.LoadConfig()
 	if err != nil {
 		return writeHookEmptyOrError(stdout, format, err)
 	}
@@ -438,7 +440,7 @@ func resolveHookProject(primaryDir, transcriptPath, homeDir string) string {
 	if cwd := chats.FirstClaudeCwd(transcriptPath); cwd != "" {
 		return chats.ResolveProject(cwd, homeDir)
 	}
-	if projectsDir, err := ProjectsDir(); err == nil {
+	if projectsDir, err := clibase.ProjectsDir(); err == nil {
 		folder := filepath.Base(filepath.Dir(transcriptPath))
 		return chats.ResolveClaudeFolderProject(projectsDir, folder, homeDir)
 	}

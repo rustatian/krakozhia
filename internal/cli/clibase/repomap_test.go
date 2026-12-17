@@ -1,4 +1,4 @@
-package cli
+package clibase
 
 import (
 	"path/filepath"
@@ -46,7 +46,7 @@ func TestRepoMapFlagSet(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			var flagVal repoMapFlag
+			var flagVal RepoMapFlag
 			var err error
 			for _, in := range tc.inputs {
 				err = flagVal.Set(in)

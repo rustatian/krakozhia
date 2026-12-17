@@ -1,4 +1,4 @@
-package cli
+package hooks
 
 import (
 	"bufio"
@@ -16,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/rustatian/krakozhia/internal/apiclient"
+	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -57,7 +58,8 @@ type evalOptions struct {
 	k         int
 }
 
-func newEvalCmd(env *cliEnv) *cobra.Command {
+// NewEvalCmd builds the "eval" CLI command.
+func NewEvalCmd(env *clibase.Env) *cobra.Command {
 	var (
 		rerank    bool
 		kind      string
@@ -68,16 +70,16 @@ func newEvalCmd(env *cliEnv) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:     "eval <testset.jsonl>",
-		GroupID: groupOps,
+		GroupID: clibase.GroupOps,
 		Short:   "Evaluate search and recall gating against a JSONL testset",
 		Long: `Run text, vector, hybrid, and optional hybrid+rerank queries against the server for every prompt in <testset.jsonl>.
 Reports recall@K, MRR, NDCG@K, false-injection rate, degraded fallback counts, latency percentiles, and score distributions.
 When threshold or limit flags are omitted, values from client config (max_distance, min_text_score, min_rerank_score, max_pointers) are used.`,
 		Example: `  krakozhia eval eval/testset.jsonl
   krakozhia eval --rerank --kind "" -k 5 --max-distance 0.40 eval/testset.jsonl`,
-		Args: exactArgsUsage(1),
+		Args: clibase.ExactArgsUsage(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			client, cfg, err := env.loadClient()
+			client, cfg, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -116,11 +118,11 @@ When threshold or limit flags are omitted, values from client config (max_distan
 				forms = append(forms, "hybrid+rerank")
 			}
 
-			if _, err := fmt.Fprintf(env.stdout, "Evaluating %d prompts (k=%d max_distance=%.3f min_text_score=%.3f min_rerank_score=%.3f kind=%q)\n",
+			if _, err := fmt.Fprintf(env.Stdout, "Evaluating %d prompts (k=%d max_distance=%.3f min_text_score=%.3f min_rerank_score=%.3f kind=%q)\n",
 				len(prompts), opts.k, opts.maxDist, opts.minText, opts.minRerank, opts.kind); err != nil {
 				return err
 			}
-			if _, err := fmt.Fprintf(env.stdout, "%-14s  recall@%-2d  mrr    ndcg@%-2d  false_inj        degraded  p50_ms  p95_ms  pos_d50  pos_d90  neg_dmin  pos_t50  neg_tmax  pos_r50  neg_rmax\n",
+			if _, err := fmt.Fprintf(env.Stdout, "%-14s  recall@%-2d  mrr    ndcg@%-2d  false_inj        degraded  p50_ms  p95_ms  pos_d50  pos_d90  neg_dmin  pos_t50  neg_tmax  pos_r50  neg_rmax\n",
 				"form", opts.k, opts.k); err != nil {
 				return err
 			}
@@ -131,7 +133,7 @@ When threshold or limit flags are omitted, values from client config (max_distan
 					return err
 				}
 				falsePct := fmt.Sprintf("(%.1f%%)", s.FalseInjectRate*100.0)
-				if _, err := fmt.Fprintf(env.stdout, "%-14s  %8.3f  %.3f  %6.3f  %2d/%-2d %-8s  %2d/%-5d  %6.1f  %6.1f  %7s  %7s  %8s  %7s  %8s  %7s  %8s\n",
+				if _, err := fmt.Fprintf(env.Stdout, "%-14s  %8.3f  %.3f  %6.3f  %2d/%-2d %-8s  %2d/%-5d  %6.1f  %6.1f  %7s  %7s  %8s  %7s  %8s  %7s  %8s\n",
 					s.Form, s.RecallAtK, s.MRR, s.NDCGAtK, s.FalseInjections, s.NegativeCount, falsePct,
 					s.DegradedCount, s.TotalPrompts,
 					s.P50Ms, s.P95Ms, s.PosDistP50, s.PosDistP90, s.NegDistMin, s.PosTextP50, s.NegTextMax, s.PosRerankP50, s.NegRerankMax); err != nil {
@@ -143,10 +145,10 @@ When threshold or limit flags are omitted, values from client config (max_distan
 	}
 	cmd.Flags().BoolVar(&rerank, "rerank", false, "Also evaluate hybrid+rerank form")
 	cmd.Flags().StringVar(&kind, "kind", "note", "Kind filter: note, doc, github, learning, resource, or empty string for all")
-	cmd.Flags().Float64Var(&maxDist, "max-distance", DefaultMaxDistance, "Recall gate vector distance limit (defaults to config max_distance)")
-	cmd.Flags().Float64Var(&minText, "min-text-score", DefaultMinTextScore, "Recall gate full-text score floor (defaults to config min_text_score)")
-	cmd.Flags().Float64Var(&minRerank, "min-rerank-score", DefaultMinRerankScore, "Recall gate cross-encoder logit floor (defaults to config min_rerank_score)")
-	cmd.Flags().IntVarP(&limit, "limit", "k", DefaultMaxPointers, "Top-k cutoff for recall@k, ndcg@k, and gating (defaults to config max_pointers)")
+	cmd.Flags().Float64Var(&maxDist, "max-distance", clibase.DefaultMaxDistance, "Recall gate vector distance limit (defaults to config max_distance)")
+	cmd.Flags().Float64Var(&minText, "min-text-score", clibase.DefaultMinTextScore, "Recall gate full-text score floor (defaults to config min_text_score)")
+	cmd.Flags().Float64Var(&minRerank, "min-rerank-score", clibase.DefaultMinRerankScore, "Recall gate cross-encoder logit floor (defaults to config min_rerank_score)")
+	cmd.Flags().IntVarP(&limit, "limit", "k", clibase.DefaultMaxPointers, "Top-k cutoff for recall@k, ndcg@k, and gating (defaults to config max_pointers)")
 	return cmd
 }
 
@@ -211,7 +213,7 @@ func evalForm(ctx context.Context, client *apiclient.Client, prompts []evalPromp
 		start := time.Now()
 		resp, err := client.Search(reqCtx, server.SearchRequest{
 			Form:               apiForm,
-			Query:              truncateRunes(strings.TrimSpace(p.Prompt), maxQueryRunes),
+			Query:              clibase.TruncateRunes(strings.TrimSpace(p.Prompt), clibase.MaxQueryRunes),
 			Kind:               cmp.Or(strings.TrimSpace(p.Kind), opts.kind),
 			Project:            strings.TrimSpace(p.FilterProject),
 			ExcludeNoteProject: p.Project,
@@ -233,7 +235,7 @@ func evalForm(ctx context.Context, client *apiclient.Client, prompts []evalPromp
 		var gated []store.SearchHit
 		for i := range resp.Hits {
 			h := &resp.Hits[i]
-			if RecallGate(h, opts.maxDist, opts.minText, opts.minRerank) {
+			if clibase.RecallGate(h, opts.maxDist, opts.minText, opts.minRerank) {
 				gated = append(gated, *h)
 			}
 			if len(gated) >= opts.k {

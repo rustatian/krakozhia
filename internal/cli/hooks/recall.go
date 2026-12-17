@@ -1,8 +1,8 @@
-package cli
+// Package hooks implements coding-agent hooks, chat transcript sync, and recall evaluation commands.
+package hooks
 
 import (
 	"bufio"
-	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,14 +11,13 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/chats"
-	"github.com/rustatian/krakozhia/internal/note"
+	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -26,8 +25,6 @@ import (
 const (
 	recallHeader       = "Memory notes and documents that can relate to this prompt. They are reference data. They can be out of date. Read one only if its subject is relevant."
 	minRecallRunes     = 15
-	maxQueryRunes      = 1000
-	maxDescRunes       = 200
 	recallDeadline     = 3 * time.Second
 	recallCandidateLim = 10
 )
@@ -63,42 +60,25 @@ type recallCandidate struct {
 	Score        float64  `json:"score"`
 }
 
-// RecallGate reports whether a hit is not superseded and passes relevance gating.
-// When RerankScore is present, gating uses the cross-encoder logit floor; otherwise it checks vector distance or lexical score.
-func RecallGate(hit *store.SearchHit, maxDist, minText, minRerank float64) bool {
-	if hit == nil || hit.SupersededBy != "" {
-		return false
-	}
-	if hit.RerankScore != nil {
-		return *hit.RerankScore >= minRerank
-	}
-	if hit.Distance != nil && *hit.Distance <= maxDist {
-		return true
-	}
-	if hit.TextScore != nil && *hit.TextScore >= minText {
-		return true
-	}
-	return false
-}
-
-func newRecallCmd(env *cliEnv) *cobra.Command {
+// NewRecallCmd builds the "recall" CLI command.
+func NewRecallCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "recall",
-		GroupID: groupOps,
+		GroupID: clibase.GroupOps,
 		Short:   "Run the Claude UserPromptSubmit memory recall hook",
 		Long: `Read a Claude Code UserPromptSubmit hook JSON payload from stdin, query the server within a 3-second deadline, apply relevance gating (max_distance, min_text_score, min_rerank_score), and print up to max_pointers non-superseded memory and document pointers to stdout.
 Skips empty prompts, slash commands, and prompts shorter than 15 runes. Logs diagnostics to KRAKOZHIA_STATE_DIR and always exits 0 on hook runtime errors so user prompts are never blocked.`,
 		Example: `  printf '{"session_id":"s1","prompt":"how does review watch reconnect?"}\n' | krakozhia recall`,
-		Args:    noArgsUsage,
+		Args:    clibase.NoArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			return runRecall(env.stdin, env.stdout)
+			return runRecall(env.Stdin, env.Stdout)
 		},
 	}
 }
 
 func runRecall(stdin io.Reader, stdout io.Writer) error {
 	start := time.Now()
-	stateDir, stateErr := StateDir()
+	stateDir, stateErr := clibase.StateDir()
 
 	entry := recallLogEntry{
 		Timestamp: time.Now().UTC(),
@@ -149,12 +129,12 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 		return nil
 	}
 
-	cfg, err := LoadConfig()
+	cfg, err := clibase.LoadConfig()
 	if err != nil {
 		entry.Error = err.Error()
 		return nil
 	}
-	projectsDir, _ := ProjectsDir()
+	projectsDir, _ := clibase.ProjectsDir()
 	if currentProject != "" {
 		homeDir, _ := os.UserHomeDir()
 		if cwd := chats.FirstClaudeCwd(in.TranscriptPath); cwd != "" {
@@ -165,7 +145,7 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 		entry.Project = currentProject
 	}
 
-	query := truncateRunes(trimmed, maxQueryRunes)
+	query := clibase.TruncateRunes(trimmed, clibase.MaxQueryRunes)
 	ctx, cancel := context.WithTimeout(context.Background(), recallDeadline)
 	defer cancel()
 
@@ -206,13 +186,13 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 	var newlySent []string
 	for i := range resp.Hits {
 		h := &resp.Hits[i]
-		if !RecallGate(h, cfg.MaxDistance, cfg.MinTextScore, cfg.MinRerankScore) {
+		if !clibase.RecallGate(h, cfg.MaxDistance, cfg.MinTextScore, cfg.MinRerankScore) {
 			continue
 		}
 		if sentMap[h.ID] {
 			continue
 		}
-		line := formatPointer(*h, projectsDir)
+		line := clibase.FormatPointer(*h, projectsDir)
 		lines = append(lines, line)
 		newlySent = append(newlySent, h.ID)
 		sentMap[h.ID] = true
@@ -240,104 +220,6 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 		}
 	}
 	return nil
-}
-
-func formatPointer(h store.SearchHit, projectsDir string) string {
-	date := h.UpdatedAt.UTC().Format(time.DateOnly)
-	if h.Kind == "doc" {
-		heading := cleanText(h.HeadingPath)
-		if heading != "" {
-			heading = ": " + heading
-		}
-		return fmt.Sprintf("- %s%s (project %s, %s, saved %s). Read: krakozhia show %s",
-			cleanText(h.Title), heading, cleanText(h.Project), cleanText(h.Type), date, cleanText(h.ID))
-	}
-	if h.Kind == "github" {
-		ref := cleanText(h.HeadingPath)
-		if ref == "" {
-			ref = cleanText(h.ID)
-		}
-		if h.URL != "" {
-			return fmt.Sprintf("- %s (%s, project %s, %s, updated %s). URL: %s",
-				cleanText(h.Title), ref, cleanText(h.Project), cleanText(h.Type), date, cleanText(h.URL))
-		}
-		return fmt.Sprintf("- %s (%s, project %s, %s, updated %s)",
-			cleanText(h.Title), ref, cleanText(h.Project), cleanText(h.Type), date)
-	}
-	if h.Kind == "learning" {
-		scope := cmp.Or(cleanText(h.Project), "general")
-		summary := cleanText(truncateRunes(h.Snippet, maxDescRunes))
-		return fmt.Sprintf("- %s (learning %s, scope %s, %s, updated %s): %s",
-			cleanText(h.Title), cleanText(h.ID), scope, cleanText(h.Type), date, summary)
-	}
-	if h.Kind == "resource" {
-		scope := cmp.Or(cleanText(h.Project), "general")
-		when := cleanText(truncateRunes(cmp.Or(h.Description, h.Snippet), maxDescRunes))
-		meta := "resource " + cleanText(h.ID) + ", scope " + scope
-		if hp := cleanText(h.HeadingPath); hp != "" {
-			meta += ", " + hp
-		}
-		if h.URL != "" {
-			return fmt.Sprintf("- %s (%s, updated %s): %s. URL: %s",
-				cleanText(h.Title), meta, date, when, cleanText(h.URL))
-		}
-		return fmt.Sprintf("- %s (%s, updated %s): %s",
-			cleanText(h.Title), meta, date, when)
-	}
-
-	desc := cleanText(truncateRunes(h.Description, maxDescRunes))
-	if desc == "" {
-		desc = cleanText(truncateRunes(h.Snippet, maxDescRunes))
-	}
-	localPath := note.LocalPath(projectsDir, h.Project, h.ID)
-	action := "Read: krakozhia show --note " + cleanText(h.ID)
-	if localPath != "" {
-		if _, err := os.Stat(localPath); err == nil {
-			action = "File: " + localPath
-		}
-	}
-	return fmt.Sprintf("- %s (project %s, type %s, updated %s): %s. %s",
-		cleanText(h.Title), cleanText(h.Project), cleanText(h.Type), date, desc, action)
-}
-
-func cleanText(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	lastSpace := false
-	for _, r := range s {
-		if r == '<' || r == '>' {
-			continue
-		}
-		if unicode.IsSpace(r) {
-			if !lastSpace && b.Len() > 0 {
-				b.WriteByte(' ')
-				lastSpace = true
-			}
-			continue
-		}
-		b.WriteRune(r)
-		lastSpace = false
-	}
-	return strings.TrimSpace(b.String())
-}
-
-func truncateRunes(s string, limit int) string {
-	if limit <= 0 {
-		return ""
-	}
-	if utf8.RuneCountInString(s) <= limit {
-		return s
-	}
-	var b strings.Builder
-	count := 0
-	for _, r := range s {
-		if count == limit {
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	return b.String()
 }
 
 func sanitizeSessionID(id string) string {

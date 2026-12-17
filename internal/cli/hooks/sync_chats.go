@@ -1,4 +1,4 @@
-package cli
+package hooks
 
 import (
 	"cmp"
@@ -17,6 +17,7 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/chats"
+	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -27,7 +28,8 @@ const (
 	defaultChatMinIdle  = 2 * time.Minute
 )
 
-func newSyncChatsCmd(env *cliEnv) *cobra.Command {
+// NewSyncChatsCmd builds the "sync-chats" CLI command.
+func NewSyncChatsCmd(env *clibase.Env) *cobra.Command {
 	var (
 		sinceRaw    string
 		all         bool
@@ -39,7 +41,7 @@ func newSyncChatsCmd(env *cliEnv) *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:     "sync-chats",
-		GroupID: groupOps,
+		GroupID: clibase.GroupOps,
 		Short:   "Scan and upload local agent chat transcripts",
 		Long: `Scan local chat transcripts from Claude Code, Antigravity, Codex, and OpenCode, redact secrets, and upload new or modified finished sessions for async learning extraction.
 Sessions modified within the last 2 minutes are skipped unless targeted with --id.
@@ -48,7 +50,7 @@ Pass --id repeatedly to ingest specific sessions regardless of age and to re-que
   krakozhia sync-chats --agent antigravity --limit 20
   krakozhia sync-chats --id antigravity:abc123 --id claude:def456
   krakozhia sync-chats --all --retry-failed`,
-		Args: noArgsUsage,
+		Args: clibase.NoArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {
 			ids := make(map[string]struct{}, len(rawIDs))
 			for _, val := range rawIDs {
@@ -61,7 +63,7 @@ Pass --id repeatedly to ingest specific sessions regardless of age and to re-que
 			if limit < 0 {
 				return fmt.Errorf("invalid --limit %d: must be non-negative", limit)
 			}
-			return runSyncChats(sinceRaw, all, agent, limit, dryRun, retryFailed, ids, env.stdout, env.stderr)
+			return runSyncChats(sinceRaw, all, agent, limit, dryRun, retryFailed, ids, env.Stdout, env.Stderr)
 		},
 	}
 	cmd.Flags().StringVar(&sinceRaw, "since", defaultChatSince, "Only include chats modified within this duration (for example 7d, 30d, 24h)")
@@ -95,7 +97,7 @@ func runSyncChats(sinceRaw string, all bool, agent string, limit int, dryRun, re
 	if err != nil {
 		return err
 	}
-	projectsDir, err := ProjectsDir()
+	projectsDir, err := clibase.ProjectsDir()
 	if err != nil {
 		return err
 	}
@@ -151,7 +153,7 @@ func runSyncChats(sinceRaw string, all bool, agent string, limit int, dryRun, re
 		return err
 	}
 
-	cfg, err := LoadConfig()
+	cfg, err := clibase.LoadConfig()
 	if err != nil {
 		return err
 	}

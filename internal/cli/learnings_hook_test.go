@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/rustatian/krakozhia/internal/cli"
+	"github.com/rustatian/krakozhia/internal/cli/hooks"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -127,7 +128,7 @@ func TestDetectWorkspaceLanguages(t *testing.T) {
 			if tc.requiresSymlink && symlinkErr != nil {
 				t.Skipf("symlink unavailable on Windows: %v", symlinkErr)
 			}
-			got := cli.DetectWorkspaceLanguages(tc.roots, homeDir)
+			got := hooks.DetectWorkspaceLanguages(tc.roots, homeDir)
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("DetectWorkspaceLanguages() = %v, want %v", got, tc.want)
 			}

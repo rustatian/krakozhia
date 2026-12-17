@@ -1,4 +1,5 @@
-package cli
+// Package tutorial implements interactive tutorial CLI commands.
+package tutorial
 
 import (
 	"cmp"
@@ -16,16 +17,18 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/tutorialworker"
 )
 
-func newTutorialCmd(env *cliEnv) *cobra.Command {
+// NewCmd builds the "tutorial" CLI command group.
+func NewCmd(env *clibase.Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "tutorial",
-		GroupID: groupReviews,
+		GroupID: clibase.GroupReviews,
 		Short:   "Publish, list, watch, delete, and process interactive tutorials",
 		Long: `Manage Learn the PR interactive step-by-step tutorials in Krakozhia.
 
@@ -37,7 +40,7 @@ Tutorial Workflow:
   krakozhia tutorial list --project krakozhia
   krakozhia tutorial watch --timeout 0 tut_123
   krakozhia tutorial worker --agent-cmd agy --repo-map krakozhia=/abs/path/to/krakozhia`,
-		RunE: runCommandGroup,
+		RunE: clibase.RunCommandGroup,
 	}
 
 	cmd.AddCommand(
@@ -50,7 +53,7 @@ Tutorial Workflow:
 	return cmd
 }
 
-func newTutorialPushCmd(env *cliEnv) *cobra.Command {
+func newTutorialPushCmd(env *clibase.Env) *cobra.Command {
 	var (
 		tutorialID string
 		repoDir    string
@@ -69,9 +72,9 @@ func newTutorialPushCmd(env *cliEnv) *cobra.Command {
 When --tutorial is omitted, creates a new manual tutorial first; when --tutorial is provided, uploads steps into that existing tutorial (passing KRAKOZHIA_TUTORIAL_CLAIM_TOKEN if set).`,
 		Example: `  krakozhia tutorial push --repo ./tutorial-repo --project rapira --title "Build a Parser" --language rust
   krakozhia tutorial push --tutorial tut_123 --repo ./tutorial-repo --json`,
-		Args: noArgsUsage,
+		Args: clibase.NoArgsUsage,
 		RunE: func(c *cobra.Command, _ []string) error {
-			client, cfg, err := env.loadClient()
+			client, cfg, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -115,9 +118,9 @@ When --tutorial is omitted, creates a new manual tutorial first; when --tutorial
 			}
 
 			if jsonOut {
-				return encodeIndentedJSON(env.stdout, res)
+				return encodeIndentedJSON(env.Stdout, res)
 			}
-			return printTutorialPushSummary(env.stdout, &res)
+			return printTutorialPushSummary(env.Stdout, &res)
 		},
 	}
 	cmd.Flags().StringVar(&tutorialID, "tutorial", "", "Existing tutorial ID to upload steps into")
@@ -152,7 +155,7 @@ func printTutorialPushSummary(stdout io.Writer, res *server.PushTutorialStepsRes
 	return nil
 }
 
-func newTutorialListCmd(env *cliEnv) *cobra.Command {
+func newTutorialListCmd(env *clibase.Env) *cobra.Command {
 	var (
 		project string
 		status  string
@@ -164,9 +167,9 @@ func newTutorialListCmd(env *cliEnv) *cobra.Command {
 		Short:   "List stored tutorials",
 		Long:    "List tutorials with optional project, status, and JSON formatting flags.",
 		Example: "  krakozhia tutorial list --project krakozhia --status ready -k 20",
-		Args:    noArgsUsage,
+		Args:    clibase.NoArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -175,16 +178,16 @@ func newTutorialListCmd(env *cliEnv) *cobra.Command {
 				return err
 			}
 			if jsonOut {
-				return encodeIndentedJSON(env.stdout, rows)
+				return encodeIndentedJSON(env.Stdout, rows)
 			}
 			if len(rows) == 0 {
-				_, err = fmt.Fprintln(env.stdout, "No tutorials.")
+				_, err = fmt.Fprintln(env.Stdout, "No tutorials.")
 				return err
 			}
 			for i := range rows {
 				row := &rows[i]
 				tutURL := cmp.Or(row.URL, client.BaseURL()+"/tutorials/"+row.ID)
-				if _, err := fmt.Fprintf(env.stdout, "%s  [%s %s steps=%d/%d open=%d]  %s  %s\n",
+				if _, err := fmt.Fprintf(env.Stdout, "%s  [%s %s steps=%d/%d open=%d]  %s  %s\n",
 					row.ID, row.Project, row.Status, row.CompletedStepCount, row.StepCount, row.OpenCommentCount, row.Title, tutURL); err != nil {
 					return err
 				}
@@ -199,7 +202,7 @@ func newTutorialListCmd(env *cliEnv) *cobra.Command {
 	return cmd
 }
 
-func newTutorialWatchCmd(env *cliEnv) *cobra.Command {
+func newTutorialWatchCmd(env *clibase.Env) *cobra.Command {
 	var (
 		afterComment int64
 		timeout      time.Duration
@@ -211,7 +214,7 @@ func newTutorialWatchCmd(env *cliEnv) *cobra.Command {
 Pass --timeout 0 to wait indefinitely.`,
 		Example: `  krakozhia tutorial watch --timeout 0 tut_123
   krakozhia tutorial watch --after-comment 15 --timeout 10m tut_123`,
-		Args: exactArgsUsage(1),
+		Args: clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			if afterComment < 0 {
 				return errors.New("--after-comment must be non-negative")
@@ -219,7 +222,7 @@ Pass --timeout 0 to wait indefinitely.`,
 			if timeout < 0 {
 				return errors.New("--timeout must be non-negative")
 			}
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -246,7 +249,7 @@ Pass --timeout 0 to wait indefinitely.`,
 					AfterComment: afterComment,
 				}
 			}
-			return encodeIndentedJSON(env.stdout, ev)
+			return encodeIndentedJSON(env.Stdout, ev)
 		},
 	}
 	cmd.Flags().Int64Var(&afterComment, "after-comment", 0, "Only return comments created after this comment ID")
@@ -254,15 +257,15 @@ Pass --timeout 0 to wait indefinitely.`,
 	return cmd
 }
 
-func newTutorialDeleteCmd(env *cliEnv) *cobra.Command {
+func newTutorialDeleteCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "delete <id>",
 		Short:   "Permanently delete a tutorial",
 		Long:    "Delete a tutorial, its commit steps, notes, and comments from the server.",
 		Example: "  krakozhia tutorial delete tut_123",
-		Args:    exactArgsUsage(1),
+		Args:    clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -270,13 +273,13 @@ func newTutorialDeleteCmd(env *cliEnv) *cobra.Command {
 			if err := client.DeleteTutorial(context.Background(), id); err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(env.stdout, "deleted tutorial %s\n", id)
+			_, err = fmt.Fprintf(env.Stdout, "deleted tutorial %s\n", id)
 			return err
 		},
 	}
 }
 
-func newTutorialWorkerCmd(env *cliEnv) *cobra.Command {
+func newTutorialWorkerCmd(env *clibase.Env) *cobra.Command {
 	var (
 		workerID     string
 		agentCmd     string
@@ -286,7 +289,7 @@ func newTutorialWorkerCmd(env *cliEnv) *cobra.Command {
 		jobTimeout   time.Duration
 		afterComment int64
 		once         bool
-		repoMaps     repoMapFlag
+		repoMaps     clibase.RepoMapFlag
 	)
 	cmd := &cobra.Command{
 		Use:   "worker",
@@ -296,9 +299,9 @@ Pass --repo-map repeatedly to map project slugs to read-only local checkouts for
 Pass --once to drain pending tutorials and open learner comments and exit.`,
 		Example: `  krakozhia tutorial worker --agent-cmd agy --repo-map krakozhia=/abs/path/to/krakozhia
   krakozhia tutorial worker --once --work-root /tmp/tutorial-work`,
-		Args: noArgsUsage,
+		Args: clibase.NoArgsUsage,
 		RunE: func(c *cobra.Command, _ []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -316,7 +319,7 @@ Pass --once to drain pending tutorials and open learner comments and exit.`,
 				JobTimeout:   jobTimeout,
 				AfterComment: afterComment,
 				Once:         once,
-				Stdout:       env.stdout,
+				Stdout:       env.Stdout,
 			}
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 			defer stop()

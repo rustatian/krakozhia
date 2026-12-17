@@ -1,4 +1,4 @@
-package cli
+package clibase
 
 import (
 	"fmt"
@@ -10,9 +10,10 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-type repoMapFlag map[string]string
+// RepoMapFlag implements pflag.Value for repeatable project=/abs/path repository mappings.
+type RepoMapFlag map[string]string
 
-func (m *repoMapFlag) String() string {
+func (m *RepoMapFlag) String() string {
 	if m == nil || len(*m) == 0 {
 		return ""
 	}
@@ -23,7 +24,7 @@ func (m *repoMapFlag) String() string {
 	return strings.Join(parts, ",")
 }
 
-func (m *repoMapFlag) Set(raw string) error {
+func (m *RepoMapFlag) Set(raw string) error {
 	projectPart, pathPart, ok := strings.Cut(raw, "=")
 	if !ok {
 		return fmt.Errorf("invalid --repo-map %q: expected project=/abs/path", raw)
@@ -43,6 +44,6 @@ func (m *repoMapFlag) Set(raw string) error {
 	return nil
 }
 
-func (m *repoMapFlag) Type() string {
+func (m *RepoMapFlag) Type() string {
 	return "project=/abs/path"
 }

@@ -1,4 +1,5 @@
-package cli
+// Package review implements interactive code review CLI commands.
+package review
 
 import (
 	"cmp"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/reviewworker"
@@ -22,10 +24,11 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-func newReviewCmd(env *cliEnv) *cobra.Command {
+// NewCmd builds the "review" CLI command group.
+func NewCmd(env *clibase.Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "review",
-		GroupID: groupReviews,
+		GroupID: clibase.GroupReviews,
 		Short:   "Publish, list, watch, and delete interactive code reviews",
 		Long: `Manage interactive pre-push code reviews in Krakozhia.
 
@@ -38,7 +41,7 @@ Standard Pre-Push Review Workflow:
   krakozhia review push --review rev_123
   krakozhia review watch --timeout 0 rev_123
   krakozhia review list --project krakozhia --status open`,
-		RunE: runCommandGroup,
+		RunE: clibase.RunCommandGroup,
 	}
 
 	cmd.AddCommand(
@@ -52,7 +55,7 @@ Standard Pre-Push Review Workflow:
 	return cmd
 }
 
-func newReviewPushCmd(env *cliEnv) *cobra.Command {
+func newReviewPushCmd(env *clibase.Env) *cobra.Command {
 	var (
 		reviewID    string
 		project     string
@@ -76,9 +79,9 @@ Pushing a new revision to an existing review resets any prior approved status to
   krakozhia review push --review rev_123
   krakozhia review push --working-tree --context "internal/cli/config.go,main.go" --json
   krakozhia review push --range HEAD~3..HEAD --title "feat(cli): migrate to cobra"`,
-		Args: noArgsUsage,
+		Args: clibase.NoArgsUsage,
 		RunE: func(c *cobra.Command, _ []string) error {
-			client, cfg, err := env.loadClient()
+			client, cfg, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -141,11 +144,11 @@ Pushing a new revision to an existing review resets any prior approved status to
 			}
 
 			if jsonOut {
-				enc := json.NewEncoder(env.stdout)
+				enc := json.NewEncoder(env.Stdout)
 				enc.SetIndent("", "  ")
 				return enc.Encode(res)
 			}
-			return printReviewPushSummary(env.stdout, &res)
+			return printReviewPushSummary(env.Stdout, &res)
 		},
 	}
 	cmd.Flags().StringVar(&reviewID, "review", "", "Existing review ID to upload revision N+1 into")
@@ -186,7 +189,7 @@ func printReviewPushSummary(stdout io.Writer, res *server.CreateReviewResponse) 
 	return nil
 }
 
-func newReviewListCmd(env *cliEnv) *cobra.Command {
+func newReviewListCmd(env *clibase.Env) *cobra.Command {
 	var (
 		project string
 		status  string
@@ -197,9 +200,9 @@ func newReviewListCmd(env *cliEnv) *cobra.Command {
 		Short:   "List stored code reviews",
 		Long:    "List code reviews with optional project and status filters.",
 		Example: "  krakozhia review list --project krakozhia --status open -k 20",
-		Args:    noArgsUsage,
+		Args:    clibase.NoArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -208,13 +211,13 @@ func newReviewListCmd(env *cliEnv) *cobra.Command {
 				return err
 			}
 			if len(rows) == 0 {
-				_, err = fmt.Fprintln(env.stdout, "No reviews.")
+				_, err = fmt.Fprintln(env.Stdout, "No reviews.")
 				return err
 			}
 			for i := range rows {
 				r := &rows[i]
 				reviewURL := cmp.Or(r.URL, client.BaseURL()+"/reviews/"+r.ID)
-				if _, err := fmt.Fprintf(env.stdout, "%s  [%s rev=%d %s]  %s  (+%d -%d open_comments=%d)  %s  %s\n",
+				if _, err := fmt.Fprintf(env.Stdout, "%s  [%s rev=%d %s]  %s  (+%d -%d open_comments=%d)  %s  %s\n",
 					r.ID, r.Project, r.CurrentRevision, r.Status, r.Title, r.AddedLines, r.DeletedLines, r.OpenCommentCount, r.Branch, reviewURL); err != nil {
 					return err
 				}
@@ -228,7 +231,7 @@ func newReviewListCmd(env *cliEnv) *cobra.Command {
 	return cmd
 }
 
-func newReviewWatchCmd(env *cliEnv) *cobra.Command {
+func newReviewWatchCmd(env *clibase.Env) *cobra.Command {
 	var (
 		afterComment   int64
 		timeout        time.Duration
@@ -244,7 +247,7 @@ Omit --ignore-approved after pushing a new revision; use --ignore-approved only 
 		Example: `  krakozhia review watch --timeout 0 rev_123
   krakozhia review watch --after-comment 42 --timeout 0 rev_123
   krakozhia review watch --after-comment 42 --ignore-approved --timeout 0 rev_123`,
-		Args: exactArgsUsage(1),
+		Args: clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			if afterComment < 0 {
 				return errors.New("--after-comment must be non-negative")
@@ -252,7 +255,7 @@ Omit --ignore-approved after pushing a new revision; use --ignore-approved only 
 			if timeout < 0 {
 				return errors.New("--timeout must be non-negative")
 			}
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -280,7 +283,7 @@ Omit --ignore-approved after pushing a new revision; use --ignore-approved only 
 				}
 			}
 
-			enc := json.NewEncoder(env.stdout)
+			enc := json.NewEncoder(env.Stdout)
 			enc.SetIndent("", "  ")
 			return enc.Encode(ev)
 		},
@@ -291,15 +294,15 @@ Omit --ignore-approved after pushing a new revision; use --ignore-approved only 
 	return cmd
 }
 
-func newReviewDeleteCmd(env *cliEnv) *cobra.Command {
+func newReviewDeleteCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "delete <id>",
 		Short:   "Permanently delete a code review",
 		Long:    "Delete a code review, all of its revisions, notes, and comments from the server.",
 		Example: "  krakozhia review delete rev_123",
-		Args:    exactArgsUsage(1),
+		Args:    clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -307,13 +310,13 @@ func newReviewDeleteCmd(env *cliEnv) *cobra.Command {
 			if err := client.DeleteReview(context.Background(), id); err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(env.stdout, "deleted review %s\n", id)
+			_, err = fmt.Fprintf(env.Stdout, "deleted review %s\n", id)
 			return err
 		},
 	}
 }
 
-func newReviewWorkerCmd(env *cliEnv) *cobra.Command {
+func newReviewWorkerCmd(env *clibase.Env) *cobra.Command {
 	var (
 		temporalAddr        string
 		temporalNamespace   string
@@ -326,7 +329,7 @@ func newReviewWorkerCmd(env *cliEnv) *cobra.Command {
 		agyConcurrency      int
 		codexConcurrency    int
 		workRoot            string
-		repoMaps            repoMapFlag
+		repoMaps            clibase.RepoMapFlag
 		skillsDirs          []string
 	)
 
@@ -338,9 +341,9 @@ Runs subscription-backed CLI reviewers (agy and codex) in read-only mode against
 Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-token rotation.`,
 		Example: `  krakozhia review worker --temporal-address 10.5.0.30:7233 --repo-map krakozhia=/abs/path/to/krakozhia
   KRAKOZHIA_TEMPORAL_ADDRESS=10.5.0.30:7233 krakozhia review worker`,
-		Args: noArgsUsage,
+		Args: clibase.NoArgsUsage,
 		RunE: func(c *cobra.Command, _ []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -377,7 +380,7 @@ Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-
 				WorkRoot:            strings.TrimSpace(workRoot),
 				RepoMap:             repoMaps,
 				SkillsDirs:          skillsDirs,
-				Stdout:              env.stdout,
+				Stdout:              env.Stdout,
 			}
 
 			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -402,7 +405,7 @@ Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-
 	return cmd
 }
 
-func newReviewAuditCmd(env *cliEnv) *cobra.Command {
+func newReviewAuditCmd(env *clibase.Env) *cobra.Command {
 	var (
 		mode         string
 		revision     int
@@ -417,9 +420,9 @@ func newReviewAuditCmd(env *cliEnv) *cobra.Command {
 Use --mode delta on Revision 2+ to resume prior reviewer sessions and verify only Rev N -> Rev N+1.`,
 		Example: `  krakozhia review audit rev_123
   krakozhia review audit rev_123 --mode delta`,
-		Args: exactArgsUsage(1),
+		Args: clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -443,13 +446,13 @@ Use --mode delta on Revision 2+ to resume prior reviewer sessions and verify onl
 				if err != nil {
 					return err
 				}
-				_, err = fmt.Fprintln(env.stdout, string(raw))
+				_, err = fmt.Fprintln(env.Stdout, string(raw))
 				return err
 			}
-			_, err = fmt.Fprintf(env.stdout, "Audit ID: %s\nReview ID: %s\nRevision: %d (%s)\nStatus: %s\nWorkflow ID: %s\n",
+			_, err = fmt.Fprintf(env.Stdout, "Audit ID: %s\nReview ID: %s\nRevision: %d (%s)\nStatus: %s\nWorkflow ID: %s\n",
 				res.Audit.ID, res.Audit.ReviewID, res.Audit.Revision, res.Audit.Mode, res.Audit.Status, res.Audit.WorkflowID)
 			if err == nil && res.WorkflowURL != "" {
-				_, err = fmt.Fprintf(env.stdout, "Temporal UI: %s\n", res.WorkflowURL)
+				_, err = fmt.Fprintf(env.Stdout, "Temporal UI: %s\n", res.WorkflowURL)
 			}
 			return err
 		},

@@ -1,4 +1,4 @@
-package cli
+package kb
 
 import (
 	"cmp"
@@ -12,14 +12,16 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/rustatian/krakozhia/internal/apiclient"
+	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-func newLearningsCmd(env *cliEnv) *cobra.Command {
+// NewLearningsCmd builds the "learnings" CLI command group.
+func NewLearningsCmd(env *clibase.Env, extra ...*cobra.Command) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "learnings",
-		GroupID: groupWriting,
+		GroupID: clibase.GroupWriting,
 		Short:   "Manage durable rules, preferences, and session hook injection",
 		Long: `Manage long-lived coding style, engineering, workflow, and collaboration rules stored in Krakozhia.
 
@@ -33,7 +35,7 @@ Learnings Policy:
   krakozhia learnings save --id prefer-switch --project general --languages go --category style --title "Prefer switch over if-else" --content "Use switch statements with a default block for dispatch." --status candidate
   krakozhia learnings approve prefer-switch
   krakozhia learnings hook --format text --dir .`,
-		RunE: runCommandGroup,
+		RunE: clibase.RunCommandGroup,
 	}
 
 	cmd.AddCommand(
@@ -43,13 +45,13 @@ Learnings Policy:
 		newLearningsRejectCmd(env),
 		newLearningsProjectCmd(env),
 		newLearningsLanguagesCmd(env),
-		newLearningsHookCmd(env),
 		newLearningsDeleteCmd(env),
 	)
+	cmd.AddCommand(extra...)
 	return cmd
 }
 
-func newLearningsListCmd(env *cliEnv) *cobra.Command {
+func newLearningsListCmd(env *clibase.Env) *cobra.Command {
 	var (
 		project         string
 		includeGeneral  bool
@@ -67,9 +69,9 @@ Combine --project with --include-general and --languages with --include-agnostic
 		Example: `  krakozhia learnings list --project krakozhia --include-general --languages go --include-agnostic
   krakozhia learnings list --status candidate -k 50
   krakozhia learnings list --project general --languages none`,
-		Args: noArgsUsage,
+		Args: clibase.NoArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -92,17 +94,17 @@ Combine --project with --include-general and --languages with --include-agnostic
 				if len(l.Languages) > 0 {
 					langSuffix = " langs=" + strings.Join(l.Languages, ",")
 				}
-				if _, err := fmt.Fprintf(env.stdout, "- [%s/%s%s] %s (%s, %s): %s\n",
+				if _, err := fmt.Fprintf(env.Stdout, "- [%s/%s%s] %s (%s, %s): %s\n",
 					scope, l.Category, langSuffix, l.ID, l.Status, l.UpdatedAt.UTC().Format(time.DateOnly), l.Title); err != nil {
 					return err
 				}
 				if body := strings.TrimSpace(l.Content); body != "" {
-					if _, err := fmt.Fprintf(env.stdout, "  %s\n", body); err != nil {
+					if _, err := fmt.Fprintf(env.Stdout, "  %s\n", body); err != nil {
 						return err
 					}
 				}
 				if ev := strings.TrimSpace(l.Evidence); ev != "" {
-					if _, err := fmt.Fprintf(env.stdout, "  Evidence: %s\n", ev); err != nil {
+					if _, err := fmt.Fprintf(env.Stdout, "  Evidence: %s\n", ev); err != nil {
 						return err
 					}
 				}
@@ -120,7 +122,7 @@ Combine --project with --include-general and --languages with --include-agnostic
 	return cmd
 }
 
-func newLearningsSaveCmd(env *cliEnv) *cobra.Command {
+func newLearningsSaveCmd(env *clibase.Env) *cobra.Command {
 	var (
 		id            string
 		project       string
@@ -141,7 +143,7 @@ Required flags: --id, --category, --title, and exactly one of --content or --fil
 Agents should pass --status candidate unless the user explicitly asks to save an active learning directly.`,
 		Example: `  krakozhia learnings save --id prefer-switch --project general --languages go --category style --title "Prefer switch over if-else" --content "Use switch statements with a default block." --status candidate
   krakozhia learnings save --id deploy-rule --project krakozhia --category workflow --title "Wait for image build" --file rule.txt --evidence "PR #42"`,
-		Args: noArgsUsage,
+		Args: clibase.NoArgsUsage,
 		RunE: func(c *cobra.Command, _ []string) error {
 			if content != "" && filePath != "" {
 				return errors.New("specify only one of --content or --file")
@@ -162,7 +164,7 @@ Agents should pass --status candidate unless the user explicitly asks to save an
 			if err != nil {
 				return err
 			}
-			client, cfg, err := env.loadClient()
+			client, cfg, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -185,11 +187,11 @@ Agents should pass --status candidate unless the user explicitly asks to save an
 				return err
 			}
 			scope := cmp.Or(l.Project, "general")
-			if _, err := fmt.Fprintf(env.stdout, "saved learning %s (%s, %s, %s)\n", l.ID, scope, l.Category, l.Status); err != nil {
+			if _, err := fmt.Fprintf(env.Stdout, "saved learning %s (%s, %s, %s)\n", l.ID, scope, l.Category, l.Status); err != nil {
 				return err
 			}
 			if l.Warning != "" {
-				if _, err := fmt.Fprintf(env.stderr, "warning: %s\n", l.Warning); err != nil {
+				if _, err := fmt.Fprintf(env.Stderr, "warning: %s\n", l.Warning); err != nil {
 					return err
 				}
 			}
@@ -209,15 +211,15 @@ Agents should pass --status candidate unless the user explicitly asks to save an
 	return cmd
 }
 
-func newLearningsApproveCmd(env *cliEnv) *cobra.Command {
+func newLearningsApproveCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "approve <id>",
 		Short:   "Set a learning status to active",
 		Long:    "Approve a candidate or inactive learning by setting its status to active.",
 		Example: "  krakozhia learnings approve prefer-switch-over-if-else",
-		Args:    exactArgsUsage(1),
+		Args:    clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -225,21 +227,21 @@ func newLearningsApproveCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(env.stdout, "approved learning %s (%s)\n", l.ID, l.Status)
+			_, err = fmt.Fprintf(env.Stdout, "approved learning %s (%s)\n", l.ID, l.Status)
 			return err
 		},
 	}
 }
 
-func newLearningsRejectCmd(env *cliEnv) *cobra.Command {
+func newLearningsRejectCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "reject <id>",
 		Short:   "Set a learning status to rejected",
 		Long:    "Reject a learning by setting its status to rejected so hooks and queries exclude it.",
 		Example: "  krakozhia learnings reject noisy-candidate",
-		Args:    exactArgsUsage(1),
+		Args:    clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -247,21 +249,21 @@ func newLearningsRejectCmd(env *cliEnv) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(env.stdout, "rejected learning %s (%s)\n", l.ID, l.Status)
+			_, err = fmt.Fprintf(env.Stdout, "rejected learning %s (%s)\n", l.ID, l.Status)
 			return err
 		},
 	}
 }
 
-func newLearningsProjectCmd(env *cliEnv) *cobra.Command {
+func newLearningsProjectCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "project <id> <project|general>",
 		Short:   "Reassign a learning to a project or general scope",
 		Long:    "Update the project scope of a learning. Pass a short repository slug or \"general\" for cross-repository rules.",
 		Example: "  krakozhia learnings project prefer-switch general",
-		Args:    exactArgsUsage(2),
+		Args:    clibase.ExactArgsUsage(2),
 		RunE: func(_ *cobra.Command, args []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -270,19 +272,19 @@ func newLearningsProjectCmd(env *cliEnv) *cobra.Command {
 				return err
 			}
 			scope := cmp.Or(l.Project, "general")
-			_, err = fmt.Fprintf(env.stdout, "updated learning %s (project=%s)\n", l.ID, scope)
+			_, err = fmt.Fprintf(env.Stdout, "updated learning %s (project=%s)\n", l.ID, scope)
 			return err
 		},
 	}
 }
 
-func newLearningsLanguagesCmd(env *cliEnv) *cobra.Command {
+func newLearningsLanguagesCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "languages <id> <lang1,lang2|none>",
 		Short:   "Set or clear the language scope of a learning",
 		Long:    "Update the language tags of a learning. Pass a comma-separated list of language slugs (for example go,rust) or \"none\" to make the learning language-agnostic.",
 		Example: "  krakozhia learnings languages prefer-switch go\n  krakozhia learnings languages prefer-switch none",
-		Args:    exactArgsUsage(2),
+		Args:    clibase.ExactArgsUsage(2),
 		RunE: func(_ *cobra.Command, args []string) error {
 			langs := []string{}
 			if !strings.EqualFold(strings.TrimSpace(args[1]), "none") {
@@ -292,7 +294,7 @@ func newLearningsLanguagesCmd(env *cliEnv) *cobra.Command {
 					return err
 				}
 			}
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -304,28 +306,28 @@ func newLearningsLanguagesCmd(env *cliEnv) *cobra.Command {
 			if len(l.Languages) > 0 {
 				label = strings.Join(l.Languages, ",")
 			}
-			_, err = fmt.Fprintf(env.stdout, "updated learning %s (languages=%s)\n", l.ID, label)
+			_, err = fmt.Fprintf(env.Stdout, "updated learning %s (languages=%s)\n", l.ID, label)
 			return err
 		},
 	}
 }
 
-func newLearningsDeleteCmd(env *cliEnv) *cobra.Command {
+func newLearningsDeleteCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "delete <id>",
 		Short:   "Permanently delete a learning",
 		Long:    "Delete a learning entry from the server by its slug ID.",
 		Example: "  krakozhia learnings delete obsolete-rule",
-		Args:    exactArgsUsage(1),
+		Args:    clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
 			if err := client.DeleteLearning(context.Background(), args[0]); err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(env.stdout, "deleted learning %s\n", args[0])
+			_, err = fmt.Fprintf(env.Stdout, "deleted learning %s\n", args[0])
 			return err
 		},
 	}

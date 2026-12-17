@@ -1,5 +1,5 @@
-// Package cli implements the thin krakozhia client commands.
-package cli
+// Package clibase provides shared configuration, environment, formatting, and Cobra helpers for CLI subpackages.
+package clibase
 
 import (
 	"bytes"

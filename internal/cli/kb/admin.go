@@ -1,4 +1,4 @@
-package cli
+package kb
 
 import (
 	"cmp"
@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/server"
 )
 
@@ -20,19 +21,20 @@ var defaultReembedTargets = []server.ReembedTarget{
 	server.ReembedTargetResources,
 }
 
-func newAdminCmd(env *cliEnv) *cobra.Command {
+// NewAdminCmd builds the "admin" CLI command group.
+func NewAdminCmd(env *clibase.Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "admin",
-		GroupID: groupOps,
+		GroupID: clibase.GroupOps,
 		Short:   "Run knowledge base maintenance operations",
 		Long:    "Run authenticated maintenance operations against the krakozhia server.",
-		RunE:    runCommandGroup,
+		RunE:    clibase.RunCommandGroup,
 	}
 	cmd.AddCommand(newAdminReembedCmd(env))
 	return cmd
 }
 
-func newAdminReembedCmd(env *cliEnv) *cobra.Command {
+func newAdminReembedCmd(env *clibase.Env) *cobra.Command {
 	var (
 		target    string
 		afterID   string
@@ -48,13 +50,13 @@ By default all five tables are processed in cursor-paginated batches.`,
 
   # Backfill only document chunks with a custom batch size
   krakozhia admin reembed --target chunks --batch-size 64`,
-		Args: noArgsUsage,
+		Args: clibase.NoArgsUsage,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			targets, err := resolveReembedTargets(target, afterID)
 			if err != nil {
 				return err
 			}
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -83,7 +85,7 @@ By default all five tables are processed in cursor-paginated batches.`,
 					}
 					cursor = page.NextAfterID
 				}
-				_, _ = fmt.Fprintf(env.stdout, "%s: processed=%d updated=%d\n", t, processed, updated)
+				_, _ = fmt.Fprintf(env.Stdout, "%s: processed=%d updated=%d\n", t, processed, updated)
 			}
 			return nil
 		},

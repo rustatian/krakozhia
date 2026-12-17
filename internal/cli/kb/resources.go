@@ -1,4 +1,4 @@
-package cli
+package kb
 
 import (
 	"cmp"
@@ -13,21 +13,23 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/rustatian/krakozhia/internal/apiclient"
+	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-func newResourcesCmd(env *cliEnv) *cobra.Command {
+// NewResourcesCmd builds the "resources" CLI command group.
+func NewResourcesCmd(env *clibase.Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:     "resources",
-		GroupID: groupWriting,
+		GroupID: clibase.GroupWriting,
 		Short:   "Manage curated external references and documentation links",
 		Long: `Manage curated reading resources (authoritative documentation, specifications, and guides) scoped by project, language, and topic.
 SessionStart hooks inject matching resources alongside active learnings so agents know when to consult primary references.`,
 		Example: `  krakozhia resources list --project rapira --include-general --languages rust --include-agnostic
   krakozhia resources get rust-perf-book-benchmarking
   krakozhia resources save --id go-memory-model --languages go --topics concurrency --title "The Go Memory Model" --url "https://go.dev/ref/mem" --when "Read before auditing lock-free Go code."`,
-		RunE: runCommandGroup,
+		RunE: clibase.RunCommandGroup,
 	}
 
 	cmd.AddCommand(
@@ -39,7 +41,7 @@ SessionStart hooks inject matching resources alongside active learnings so agent
 	return cmd
 }
 
-func newResourcesListCmd(env *cliEnv) *cobra.Command {
+func newResourcesListCmd(env *clibase.Env) *cobra.Command {
 	var (
 		project         string
 		includeGeneral  bool
@@ -55,9 +57,9 @@ func newResourcesListCmd(env *cliEnv) *cobra.Command {
 		Long:  "List curated external resources filtered by project, languages, topics, or text query.",
 		Example: `  krakozhia resources list --project krakozhia --include-general --languages go --include-agnostic
   krakozhia resources list --topics benchmarking,performance --q cachegrind -k 25`,
-		Args: noArgsUsage,
+		Args: clibase.NoArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -74,11 +76,11 @@ func newResourcesListCmd(env *cliEnv) *cobra.Command {
 				return err
 			}
 			if len(rows) == 0 {
-				_, err = fmt.Fprintln(env.stdout, "No curated resources.")
+				_, err = fmt.Fprintln(env.Stdout, "No curated resources.")
 				return err
 			}
 			for i := range rows {
-				if err := printResourceSummary(env.stdout, &rows[i]); err != nil {
+				if err := printResourceSummary(env.Stdout, &rows[i]); err != nil {
 					return err
 				}
 			}
@@ -95,15 +97,15 @@ func newResourcesListCmd(env *cliEnv) *cobra.Command {
 	return cmd
 }
 
-func newResourcesGetCmd(env *cliEnv) *cobra.Command {
+func newResourcesGetCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "get <id>",
 		Short:   "Display full metadata and notes for one curated resource",
 		Long:    "Fetch and display a single curated resource by its slug ID.",
 		Example: "  krakozhia resources get rust-perf-book-benchmarking",
-		Args:    exactArgsUsage(1),
+		Args:    clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -112,27 +114,27 @@ func newResourcesGetCmd(env *cliEnv) *cobra.Command {
 				return err
 			}
 			scope := cmp.Or(r.Project, "general")
-			if _, err := fmt.Fprintf(env.stdout, "%s (%s)\n", r.Title, r.ID); err != nil {
+			if _, err := fmt.Fprintf(env.Stdout, "%s (%s)\n", r.Title, r.ID); err != nil {
 				return err
 			}
-			if _, err := fmt.Fprintf(env.stdout, "URL: %s\nScope: %s\n", r.URL, scope); err != nil {
+			if _, err := fmt.Fprintf(env.Stdout, "URL: %s\nScope: %s\n", r.URL, scope); err != nil {
 				return err
 			}
 			if len(r.Languages) > 0 {
-				if _, err := fmt.Fprintf(env.stdout, "Languages: %s\n", strings.Join(r.Languages, ", ")); err != nil {
+				if _, err := fmt.Fprintf(env.Stdout, "Languages: %s\n", strings.Join(r.Languages, ", ")); err != nil {
 					return err
 				}
 			}
 			if len(r.Topics) > 0 {
-				if _, err := fmt.Fprintf(env.stdout, "Topics: %s\n", strings.Join(r.Topics, ", ")); err != nil {
+				if _, err := fmt.Fprintf(env.Stdout, "Topics: %s\n", strings.Join(r.Topics, ", ")); err != nil {
 					return err
 				}
 			}
-			if _, err := fmt.Fprintf(env.stdout, "When to read: %s\n", r.WhenToRead); err != nil {
+			if _, err := fmt.Fprintf(env.Stdout, "When to read: %s\n", r.WhenToRead); err != nil {
 				return err
 			}
 			if notes := strings.TrimSpace(r.Notes); notes != "" {
-				if _, err := fmt.Fprintf(env.stdout, "Notes: %s\n", notes); err != nil {
+				if _, err := fmt.Fprintf(env.Stdout, "Notes: %s\n", notes); err != nil {
 					return err
 				}
 			}
@@ -141,7 +143,7 @@ func newResourcesGetCmd(env *cliEnv) *cobra.Command {
 	}
 }
 
-func newResourcesSaveCmd(env *cliEnv) *cobra.Command {
+func newResourcesSaveCmd(env *clibase.Env) *cobra.Command {
 	var (
 		id            string
 		project       string
@@ -161,7 +163,7 @@ func newResourcesSaveCmd(env *cliEnv) *cobra.Command {
 Required flags: --id, --title, --url (http or https), and --when.
 Optional notes can be provided inline with --notes or loaded from a file with --notes-file (mutually exclusive).`,
 		Example: `  krakozhia resources save --id rust-perf-book-benchmarking --languages rust --topics benchmarking,performance --title "The Rust Performance Book: Benchmarking" --url "https://nnethercote.github.io/perf-book/benchmarking.html" --when "Read before writing or interpreting Rust benchmarks." --notes "Check instruction counts and cachegrind."`,
-		Args:    noArgsUsage,
+		Args:    clibase.NoArgsUsage,
 		RunE: func(c *cobra.Command, _ []string) error {
 			if notes != "" && notesFile != "" {
 				return errors.New("use either --notes or --notes-file, not both")
@@ -182,7 +184,7 @@ Optional notes can be provided inline with --notes or loaded from a file with --
 			if err != nil {
 				return err
 			}
-			client, cfg, err := env.loadClient()
+			client, cfg, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
@@ -219,7 +221,7 @@ Optional notes can be provided inline with --notes or loaded from a file with --
 				return err
 			}
 			scope := cmp.Or(saved.Project, "general")
-			_, err = fmt.Fprintf(env.stdout, "saved resource %s (%s) %s\n", saved.ID, scope, saved.URL)
+			_, err = fmt.Fprintf(env.Stdout, "saved resource %s (%s) %s\n", saved.ID, scope, saved.URL)
 			return err
 		},
 	}
@@ -236,22 +238,22 @@ Optional notes can be provided inline with --notes or loaded from a file with --
 	return cmd
 }
 
-func newResourcesDeleteCmd(env *cliEnv) *cobra.Command {
+func newResourcesDeleteCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "delete <id>",
 		Short:   "Permanently delete a curated resource",
 		Long:    "Delete a curated reading resource from the server by its slug ID.",
 		Example: "  krakozhia resources delete obsolete-link",
-		Args:    exactArgsUsage(1),
+		Args:    clibase.ExactArgsUsage(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			client, _, err := env.loadClient()
+			client, _, err := env.LoadClient()
 			if err != nil {
 				return err
 			}
 			if err := client.DeleteResource(context.Background(), args[0]); err != nil {
 				return err
 			}
-			_, err = fmt.Fprintf(env.stdout, "deleted resource %s\n", strings.TrimSpace(args[0]))
+			_, err = fmt.Fprintf(env.Stdout, "deleted resource %s\n", strings.TrimSpace(args[0]))
 			return err
 		},
 	}
