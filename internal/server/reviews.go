@@ -379,6 +379,162 @@ func (s *Server) handleGetReview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ReviewCompareFileResponse returns the before/after snapshots for one file compared between two revisions.
+type ReviewCompareFileResponse struct {
+	Path          string `json:"path"`
+	OldPath       string `json:"old_path,omitempty"`
+	ChangeType    string `json:"change_type"`
+	Language      string `json:"language,omitempty"`
+	BeforeContent string `json:"before_content"`
+	AfterContent  string `json:"after_content"`
+	OmittedReason string `json:"omitted_reason,omitempty"`
+	Unchanged     bool   `json:"unchanged,omitzero"`
+}
+
+func (s *Server) handleGetReviewFile(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	fileID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("fileID")), 10, 64)
+	if err != nil || fileID <= 0 {
+		writeError(w, badRequestError{msg: "fileID must be a positive integer"})
+		return
+	}
+	file, err := s.store.GetReviewFile(r.Context(), id, fileID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	writeJSON(w, http.StatusOK, file)
+}
+
+func (s *Server) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	q := r.URL.Query()
+	baseRev, err := strconv.Atoi(strings.TrimSpace(q.Get("base")))
+	if err != nil || baseRev <= 0 {
+		writeError(w, badRequestError{msg: "base revision must be a positive integer"})
+		return
+	}
+	headRev, err := strconv.Atoi(strings.TrimSpace(q.Get("head")))
+	if err != nil || headRev <= baseRev {
+		writeError(w, badRequestError{msg: "head revision must be greater than base revision"})
+		return
+	}
+	filePath := strings.TrimSpace(q.Get("path"))
+	if filePath == "" {
+		writeError(w, badRequestError{msg: "path is required"})
+		return
+	}
+
+	baseFile, baseErr := s.store.GetReviewFileByPath(r.Context(), id, baseRev, filePath)
+	if baseErr != nil && !errors.Is(baseErr, store.ErrNotFound) {
+		writeError(w, baseErr)
+		return
+	}
+	headFile, headErr := s.store.GetReviewFileByPath(r.Context(), id, headRev, filePath)
+	if headErr != nil && !errors.Is(headErr, store.ErrNotFound) {
+		writeError(w, headErr)
+		return
+	}
+	hasBase := baseErr == nil
+	hasHead := headErr == nil
+	if !hasBase && !hasHead {
+		writeError(w, store.ErrNotFound)
+		return
+	}
+
+	var resp ReviewCompareFileResponse
+	switch {
+	case hasBase && hasHead:
+		bfDeleted := baseFile.ChangeType == store.FileChangeDeleted
+		hfDeleted := headFile.ChangeType == store.FileChangeDeleted
+		before := baseFile.AfterContent
+		if bfDeleted {
+			before = ""
+		}
+		after := headFile.AfterContent
+		if hfDeleted {
+			after = ""
+		}
+		omitted := headFile.OmittedReason
+		if omitted == "" {
+			omitted = baseFile.OmittedReason
+		}
+		changeType := store.FileChangeModified
+		switch {
+		case bfDeleted && !hfDeleted:
+			changeType = store.FileChangeAdded
+		case hfDeleted:
+			changeType = store.FileChangeDeleted
+		}
+		unchanged := false
+		switch {
+		case omitted == "":
+			unchanged = before == after && bfDeleted == hfDeleted
+		case bfDeleted && hfDeleted:
+			unchanged = true
+		case baseFile.AfterSHA != "" && headFile.AfterSHA != "":
+			unchanged = baseFile.AfterSHA == headFile.AfterSHA && bfDeleted == hfDeleted
+		}
+		resp = ReviewCompareFileResponse{
+			Path:          headFile.Path,
+			ChangeType:    changeType,
+			Language:      headFile.Language,
+			BeforeContent: before,
+			AfterContent:  after,
+			OmittedReason: omitted,
+			Unchanged:     unchanged,
+		}
+	case hasHead:
+		before := headFile.BeforeContent
+		if headFile.ChangeType == store.FileChangeAdded {
+			before = ""
+		}
+		after := headFile.AfterContent
+		if headFile.ChangeType == store.FileChangeDeleted {
+			after = ""
+		}
+		resp = ReviewCompareFileResponse{
+			Path:          headFile.Path,
+			OldPath:       headFile.OldPath,
+			ChangeType:    headFile.ChangeType,
+			Language:      headFile.Language,
+			BeforeContent: before,
+			AfterContent:  after,
+			OmittedReason: headFile.OmittedReason,
+		}
+	default:
+		// File existed in base revision diff and was reverted back to base_sha in head revision.
+		before := baseFile.AfterContent
+		if baseFile.ChangeType == store.FileChangeDeleted {
+			before = ""
+		}
+		after := baseFile.BeforeContent
+		if baseFile.ChangeType == store.FileChangeAdded {
+			after = ""
+		}
+		revertType := store.FileChangeModified
+		switch baseFile.ChangeType {
+		case store.FileChangeAdded:
+			revertType = store.FileChangeDeleted
+		case store.FileChangeDeleted:
+			revertType = store.FileChangeAdded
+		}
+		resp = ReviewCompareFileResponse{
+			Path:          baseFile.Path,
+			OldPath:       baseFile.OldPath,
+			ChangeType:    revertType,
+			Language:      baseFile.Language,
+			BeforeContent: before,
+			AfterContent:  after,
+			OmittedReason: baseFile.OmittedReason,
+		}
+	}
+
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleDeleteReview(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {

@@ -227,6 +227,33 @@ type ReviewCommentThread struct {
 	NearbyWhyNotes []ReviewWhyNote `json:"nearby_why_notes"`
 }
 
+// ReviewFileMeta holds metadata for one file in a review revision without its full text contents.
+type ReviewFileMeta struct {
+	ID            int64  `json:"id"`
+	ReviewID      string `json:"review_id"`
+	Revision      int    `json:"revision"`
+	Path          string `json:"path"`
+	OldPath       string `json:"old_path,omitempty"`
+	ChangeType    string `json:"change_type"`
+	Language      string `json:"language,omitempty"`
+	AddedLines    int    `json:"added_lines"`
+	DeletedLines  int    `json:"deleted_lines"`
+	BeforeSHA     string `json:"before_sha,omitempty"`
+	AfterSHA      string `json:"after_sha,omitempty"`
+	OmittedReason string `json:"omitted_reason,omitempty"`
+	Viewed        bool   `json:"viewed"`
+}
+
+// ReviewPageData contains lightweight metadata for rendering the review workbench without file bodies.
+type ReviewPageData struct {
+	Review      Review                `json:"review"`
+	Revisions   []ReviewRevisionInfo  `json:"revisions"`
+	Revision    ReviewRevision        `json:"revision"`
+	Files       []ReviewFileMeta      `json:"files"`
+	Comments    []ReviewCommentThread `json:"comments"`
+	LatestAudit *ReviewAuditDetail    `json:"latest_audit,omitempty"`
+}
+
 // ReviewDetail contains the complete payload for rendering one review revision.
 type ReviewDetail struct {
 	Review      Review                `json:"review"`
@@ -1578,6 +1605,148 @@ func (s *Store) GetReview(ctx context.Context, id string, revision int) (ReviewD
 	}, nil
 }
 
+// GetReviewPageData fetches review metadata, file index entries (without file bodies), comments, and the latest audit.
+func (s *Store) GetReviewPageData(ctx context.Context, id string, revision int) (ReviewPageData, error) {
+	reviewID := strings.TrimSpace(id)
+	if reviewID == "" {
+		return ReviewPageData{}, fmt.Errorf("%w: review id is required", ErrInvalidInput)
+	}
+	if revision < 0 {
+		return ReviewPageData{}, fmt.Errorf("%w: revision must be non-negative", ErrInvalidInput)
+	}
+
+	var r Review
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, project, repo_full_name, title, branch, base_ref, base_sha, status, current_revision, created_at, updated_at
+		FROM reviews
+		WHERE id = $1`, reviewID).Scan(
+		&r.ID, &r.Project, &r.RepoFullName, &r.Title, &r.Branch, &r.BaseRef, &r.BaseSHA,
+		&r.Status, &r.CurrentRevision, &r.CreatedAt, &r.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewPageData{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewPageData{}, err
+	}
+
+	revisions, err := s.listReviewRevisionsInfo(ctx, reviewID)
+	if err != nil {
+		return ReviewPageData{}, err
+	}
+
+	targetRev := revision
+	if targetRev == 0 {
+		targetRev = latestReadyRevision(revisions, r.CurrentRevision)
+	}
+
+	rev, err := s.getReviewRevision(ctx, reviewID, targetRev)
+	if err != nil {
+		return ReviewPageData{}, err
+	}
+
+	files, err := s.GetReviewFilesMeta(ctx, reviewID, targetRev)
+	if err != nil {
+		return ReviewPageData{}, err
+	}
+	comments, err := s.listReviewCommentThreadsNoWhy(ctx, reviewID, 0, "")
+	if err != nil {
+		return ReviewPageData{}, err
+	}
+	latestAudit, err := s.GetLatestReviewAudit(ctx, reviewID, targetRev)
+	if err != nil {
+		return ReviewPageData{}, err
+	}
+	if latestAudit == nil {
+		latestAudit, err = s.GetLatestReviewAudit(ctx, reviewID, 0)
+		if err != nil {
+			return ReviewPageData{}, err
+		}
+	}
+
+	return ReviewPageData{
+		Review:      r,
+		Revisions:   revisions,
+		Revision:    rev,
+		Files:       files,
+		Comments:    comments,
+		LatestAudit: latestAudit,
+	}, nil
+}
+
+// GetReviewFilesMeta fetches metadata-only file rows for one review revision.
+func (s *Store) GetReviewFilesMeta(ctx context.Context, reviewID string, revision int) ([]ReviewFileMeta, error) {
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" || revision <= 0 {
+		return nil, fmt.Errorf("%w: review_id and positive revision are required", ErrInvalidInput)
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, review_id, revision, path, old_path, change_type, language,
+		       added_lines, deleted_lines, before_sha, after_sha, omitted_reason, viewed
+		FROM review_files
+		WHERE review_id = $1 AND revision = $2
+		ORDER BY id ASC`, cleanID, revision)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []ReviewFileMeta{}
+	for rows.Next() {
+		var f ReviewFileMeta
+		if err := rows.Scan(
+			&f.ID, &f.ReviewID, &f.Revision, &f.Path, &f.OldPath, &f.ChangeType, &f.Language,
+			&f.AddedLines, &f.DeletedLines, &f.BeforeSHA, &f.AfterSHA, &f.OmittedReason, &f.Viewed,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// GetReviewFile fetches one file snapshot (before and after contents) by primary key.
+func (s *Store) GetReviewFile(ctx context.Context, reviewID string, fileID int64) (ReviewFile, error) {
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" || fileID <= 0 {
+		return ReviewFile{}, fmt.Errorf("%w: review_id and positive file_id are required", ErrInvalidInput)
+	}
+	var f ReviewFile
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, review_id, revision, path, old_path, change_type, language,
+		       added_lines, deleted_lines, before_content, after_content, before_sha, after_sha, omitted_reason, viewed
+		FROM review_files
+		WHERE id = $1 AND review_id = $2`, fileID, cleanID).Scan(
+		&f.ID, &f.ReviewID, &f.Revision, &f.Path, &f.OldPath, &f.ChangeType, &f.Language,
+		&f.AddedLines, &f.DeletedLines, &f.BeforeContent, &f.AfterContent, &f.BeforeSHA, &f.AfterSHA, &f.OmittedReason, &f.Viewed,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewFile{}, ErrNotFound
+	}
+	return f, err
+}
+
+// GetReviewFileByPath fetches one file snapshot for a specific revision and repository path.
+func (s *Store) GetReviewFileByPath(ctx context.Context, reviewID string, revision int, filePath string) (ReviewFile, error) {
+	cleanID := strings.TrimSpace(reviewID)
+	cleanPath := strings.TrimSpace(filePath)
+	if cleanID == "" || revision <= 0 || cleanPath == "" {
+		return ReviewFile{}, fmt.Errorf("%w: review_id, positive revision, and path are required", ErrInvalidInput)
+	}
+	var f ReviewFile
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, review_id, revision, path, old_path, change_type, language,
+		       added_lines, deleted_lines, before_content, after_content, before_sha, after_sha, omitted_reason, viewed
+		FROM review_files
+		WHERE review_id = $1 AND revision = $2 AND path = $3`, cleanID, revision, cleanPath).Scan(
+		&f.ID, &f.ReviewID, &f.Revision, &f.Path, &f.OldPath, &f.ChangeType, &f.Language,
+		&f.AddedLines, &f.DeletedLines, &f.BeforeContent, &f.AfterContent, &f.BeforeSHA, &f.AfterSHA, &f.OmittedReason, &f.Viewed,
+	)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewFile{}, ErrNotFound
+	}
+	return f, err
+}
+
 // DeleteReview removes a review and all child revisions, files, WHY notes, and comments.
 func (s *Store) DeleteReview(ctx context.Context, id string) error {
 	tag, err := s.pool.Exec(ctx, `DELETE FROM reviews WHERE id = $1`, strings.TrimSpace(id))
@@ -2257,6 +2426,58 @@ func (s *Store) listReviewCommentThreads(ctx context.Context, reviewID string, r
 			Root:           *root,
 			Replies:        replies,
 			NearbyWhyNotes: nearby,
+		})
+	}
+	return threads, nil
+}
+
+func (s *Store) listReviewCommentThreadsNoWhy(ctx context.Context, reviewID string, revision int, statusFilter string) ([]ReviewCommentThread, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+reviewCommentColumns+`
+		FROM review_comments
+		WHERE review_id = $1
+		  AND parent_id IS NULL
+		  AND ($2 = 0 OR revision = $2)
+		  AND ($3 = '' OR $3 = 'all' OR status = $3)
+		ORDER BY id ASC`, reviewID, revision, statusFilter)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	roots := []ReviewComment{}
+	rootIDs := []int64{}
+	for rows.Next() {
+		c, err := scanReviewComment(rows)
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, c)
+		rootIDs = append(rootIDs, c.ID)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(roots) == 0 {
+		return []ReviewCommentThread{}, nil
+	}
+
+	repliesByParent, err := s.listReviewCommentReplies(ctx, rootIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	threads := make([]ReviewCommentThread, 0, len(roots))
+	for i := range roots {
+		root := &roots[i]
+		replies := repliesByParent[root.ID]
+		if replies == nil {
+			replies = []ReviewComment{}
+		}
+		threads = append(threads, ReviewCommentThread{
+			Root:           *root,
+			Replies:        replies,
+			NearbyWhyNotes: []ReviewWhyNote{},
 		})
 	}
 	return threads, nil

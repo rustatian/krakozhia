@@ -28,22 +28,26 @@ type startedAuditCall struct {
 }
 
 type fakeAuditWorkflowClient struct {
-	mu          sync.Mutex
-	started     []startedAuditCall
-	followups   []reviewwf.FollowupRequest
-	retries     []string
-	completes   []string
-	cancelled   []string
-	followupErr error
-	retryErr    error
-	startNotify chan startedAuditCall
-	uiURL       string
+	mu             sync.Mutex
+	started        []startedAuditCall
+	followups      []reviewwf.FollowupRequest
+	retries        []string
+	completes      []string
+	cancelled      []string
+	followupErr    error
+	retryErr       error
+	startNotify    chan startedAuditCall
+	cancelNotify   chan string
+	completeNotify chan string
+	uiURL          string
 }
 
 func newFakeAuditWorkflowClient() *fakeAuditWorkflowClient {
 	return &fakeAuditWorkflowClient{
-		startNotify: make(chan startedAuditCall, 8),
-		uiURL:       "https://temporal.example.com",
+		startNotify:    make(chan startedAuditCall, 8),
+		cancelNotify:   make(chan string, 8),
+		completeNotify: make(chan string, 8),
+		uiURL:          "https://temporal.example.com",
 	}
 }
 
@@ -82,15 +86,23 @@ func (f *fakeAuditWorkflowClient) RequestRetryReviewer(_ context.Context, _, _ s
 
 func (f *fakeAuditWorkflowClient) SignalComplete(_ context.Context, _, _, reason string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.completes = append(f.completes, reason)
+	f.mu.Unlock()
+	select {
+	case f.completeNotify <- reason:
+	default:
+	}
 	return nil
 }
 
 func (f *fakeAuditWorkflowClient) CancelAudit(_ context.Context, workflowID, _ string) error {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.cancelled = append(f.cancelled, workflowID)
+	f.mu.Unlock()
+	select {
+	case f.cancelNotify <- workflowID:
+	default:
+	}
 	return nil
 }
 
@@ -720,15 +732,27 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 		t.Fatalf("push rev 3 status = %d", status)
 	}
 
+	// CancelAudit dispatches asynchronously in the server background pool.
+	deadline := time.After(3 * time.Second)
+	for {
+		h.wf.mu.Lock()
+		cancelled := append([]string(nil), h.wf.cancelled...)
+		h.wf.mu.Unlock()
+		if len(cancelled) > 0 && cancelled[len(cancelled)-1] == deltaResp.Audit.WorkflowID {
+			break
+		}
+		select {
+		case <-h.wf.cancelNotify:
+		case <-deadline:
+			t.Fatalf("timed out waiting for stale delta workflow %s cancel, got %v", deltaResp.Audit.WorkflowID, cancelled)
+		}
+	}
+
 	h.wf.mu.Lock()
 	retries := append([]string(nil), h.wf.retries...)
-	cancelled := append([]string(nil), h.wf.cancelled...)
 	h.wf.mu.Unlock()
 	if len(retries) != 1 || retries[0] != store.ReviewerCodex {
 		t.Fatalf("expected codex retry signal, got %v", retries)
-	}
-	if len(cancelled) == 0 || cancelled[len(cancelled)-1] != deltaResp.Audit.WorkflowID {
-		t.Fatalf("expected stale delta workflow cancelled on Rev 3 push, got %v (want %s)", cancelled, deltaResp.Audit.WorkflowID)
 	}
 }
 
@@ -841,6 +865,23 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		},
 	}, nil); status != http.StatusOK {
 		t.Fatalf("push rev 2 status = %d", status)
+	}
+
+	// Verify granular page data (no file bodies), single-file endpoint, and compare-file endpoint.
+	pageData, err := h.store.GetReviewPageData(ctx, created.ReviewID, 2)
+	if err != nil {
+		t.Fatalf("GetReviewPageData: %v", err)
+	}
+	if len(pageData.Files) != 1 || pageData.Files[0].Path != "worker.go" {
+		t.Fatalf("unexpected pageData.Files: %+v", pageData.Files)
+	}
+	var fetchedFile store.ReviewFile
+	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/reviews/api/reviews/%s/files/%d", created.ReviewID, pageData.Files[0].ID), "", nil, &fetchedFile); status != http.StatusOK || !strings.Contains(fetchedFile.AfterContent, "func Run") {
+		t.Fatalf("GET single review file status=%d file=%+v", status, fetchedFile)
+	}
+	var comparedFile server.ReviewCompareFileResponse
+	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/reviews/api/reviews/%s/compare-file?base=1&head=2&path=worker.go", created.ReviewID), "", nil, &comparedFile); status != http.StatusOK || comparedFile.ChangeType != store.FileChangeModified || comparedFile.Unchanged {
+		t.Fatalf("GET compare-file status=%d resp=%+v", status, comparedFile)
 	}
 
 	var bundle server.ReviewAuditContextResponse

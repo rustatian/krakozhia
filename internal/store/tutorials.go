@@ -1355,6 +1355,138 @@ func (s *Store) GetTutorial(ctx context.Context, tutorialID string) (TutorialDet
 	}, nil
 }
 
+// TutorialFileMeta holds metadata for one file in a tutorial step without its text contents.
+type TutorialFileMeta struct {
+	ID           int64  `json:"id"`
+	TutorialID   string `json:"tutorial_id"`
+	StepIndex    int    `json:"step_index"`
+	Path         string `json:"path"`
+	ChangeType   string `json:"change_type"`
+	Language     string `json:"language,omitempty"`
+	AddedLines   int    `json:"added_lines"`
+	DeletedLines int    `json:"deleted_lines"`
+}
+
+// TutorialPageData returns tutorial metadata, steps, file index entries, notes, and comments without step file bodies.
+type TutorialPageData struct {
+	Tutorial Tutorial                `json:"tutorial"`
+	Steps    []TutorialStep          `json:"steps"`
+	Files    []TutorialFileMeta      `json:"files"`
+	Notes    []TutorialNote          `json:"notes"`
+	Comments []TutorialCommentThread `json:"comments"`
+}
+
+// GetTutorialPageData returns lightweight tutorial data for initial HTML rendering without loading all step file bodies.
+func (s *Store) GetTutorialPageData(ctx context.Context, tutorialID string) (TutorialPageData, error) {
+	id := strings.TrimSpace(tutorialID)
+	if id == "" {
+		return TutorialPageData{}, fmt.Errorf("%w: tutorial_id is required", ErrInvalidInput)
+	}
+
+	row := s.pool.QueryRow(ctx, `SELECT `+tutorialColumns+` FROM tutorials WHERE id = $1`, id)
+	tut, err := scanTutorialRow(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return TutorialPageData{}, ErrNotFound
+	}
+	if err != nil {
+		return TutorialPageData{}, err
+	}
+
+	stepRows, err := s.pool.Query(ctx, `
+		SELECT id, tutorial_id, step_index, title, summary_md, commit_sha, completed, visuals_json, sections_json, checks_json, created_at
+		FROM tutorial_steps
+		WHERE tutorial_id = $1
+		ORDER BY step_index ASC`, id)
+	if err != nil {
+		return TutorialPageData{}, err
+	}
+	defer stepRows.Close()
+
+	steps := []TutorialStep{}
+	for stepRows.Next() {
+		st, scanErr := scanTutorialStepRow(stepRows)
+		if scanErr != nil {
+			return TutorialPageData{}, scanErr
+		}
+		steps = append(steps, st)
+	}
+	if err := stepRows.Err(); err != nil {
+		return TutorialPageData{}, err
+	}
+
+	fileRows, err := s.pool.Query(ctx, `
+		SELECT id, tutorial_id, step_index, path, change_type, language, added_lines, deleted_lines
+		FROM tutorial_files
+		WHERE tutorial_id = $1
+		ORDER BY step_index ASC, path ASC`, id)
+	if err != nil {
+		return TutorialPageData{}, err
+	}
+	defer fileRows.Close()
+
+	files := []TutorialFileMeta{}
+	for fileRows.Next() {
+		var f TutorialFileMeta
+		if err := fileRows.Scan(
+			&f.ID, &f.TutorialID, &f.StepIndex, &f.Path, &f.ChangeType, &f.Language,
+			&f.AddedLines, &f.DeletedLines,
+		); err != nil {
+			return TutorialPageData{}, err
+		}
+		files = append(files, f)
+	}
+	if err := fileRows.Err(); err != nil {
+		return TutorialPageData{}, err
+	}
+
+	notes, err := listTutorialNotes(ctx, s.pool, id)
+	if err != nil {
+		return TutorialPageData{}, err
+	}
+	comments, err := s.ListTutorialComments(ctx, &TutorialCommentFilter{TutorialID: id})
+	if err != nil {
+		return TutorialPageData{}, err
+	}
+
+	return TutorialPageData{
+		Tutorial: tut,
+		Steps:    steps,
+		Files:    files,
+		Notes:    notes,
+		Comments: comments,
+	}, nil
+}
+
+// GetTutorialStepFiles fetches full file snapshots for a single tutorial step.
+func (s *Store) GetTutorialStepFiles(ctx context.Context, tutorialID string, stepIndex int) ([]TutorialFile, error) {
+	id := strings.TrimSpace(tutorialID)
+	if id == "" || stepIndex < 0 {
+		return nil, fmt.Errorf("%w: tutorial_id and non-negative step_index are required", ErrInvalidInput)
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, tutorial_id, step_index, path, change_type, language, added_lines, deleted_lines, before_content, after_content
+		FROM tutorial_files
+		WHERE tutorial_id = $1 AND step_index = $2
+		ORDER BY path ASC`, id, stepIndex)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := []TutorialFile{}
+	for rows.Next() {
+		var f TutorialFile
+		if err := rows.Scan(
+			&f.ID, &f.TutorialID, &f.StepIndex, &f.Path, &f.ChangeType, &f.Language,
+			&f.AddedLines, &f.DeletedLines, &f.BeforeContent, &f.AfterContent,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
 // ListTutorials returns matching tutorial summaries ordered by most recent update.
 func (s *Store) ListTutorials(ctx context.Context, filter *TutorialFilter) ([]TutorialSummary, error) {
 	f := TutorialFilter{}

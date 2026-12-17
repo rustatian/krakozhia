@@ -35,6 +35,33 @@ type TutorialDetailResponse struct {
 	store.TutorialDetail
 }
 
+// TutorialStepFilesResponse returns the file snapshots for a single tutorial step.
+type TutorialStepFilesResponse struct {
+	TutorialID string               `json:"tutorial_id"`
+	StepIndex  int                  `json:"step_index"`
+	Files      []store.TutorialFile `json:"files"`
+}
+
+func (s *Server) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	stepIndex, err := strconv.Atoi(strings.TrimSpace(r.PathValue("stepIndex")))
+	if err != nil || stepIndex < 0 {
+		writeError(w, badRequestError{msg: "stepIndex must be a non-negative integer"})
+		return
+	}
+	files, err := s.store.GetTutorialStepFiles(r.Context(), id, stepIndex)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	writeJSON(w, http.StatusOK, TutorialStepFilesResponse{
+		TutorialID: id,
+		StepIndex:  stepIndex,
+		Files:      files,
+	})
+}
+
 // PushTutorialStepsRequest uploads deterministic git-commit steps for a tutorial.
 type PushTutorialStepsRequest struct {
 	ClaimToken string                          `json:"claim_token,omitempty"`

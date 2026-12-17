@@ -199,17 +199,28 @@ func (s *Server) cancelActiveAuditsForReview(ctx context.Context, reviewID strin
 		slog.Warn("cancel active review audits in store", "review_id", reviewID, "error", err)
 		return
 	}
+	var toCancel []store.ReviewAudit
 	for i := range cancelled {
 		a := &cancelled[i]
+		s.publishAuditEvent("audit.updated", a.ReviewID, a.Revision, a.ID, a.Status, 0)
 		if s.auditWF != nil && a.WorkflowID != "" {
-			cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			toCancel = append(toCancel, *a)
+		}
+	}
+	if len(toCancel) == 0 {
+		return
+	}
+	// Detached from the HTTP request context so status updates return immediately; cancelled via Server.Close.
+	s.startBackground(func(bgCtx context.Context) { //nolint:contextcheck // uses Server lifecycle bgCtx intentionally
+		for i := range toCancel {
+			a := &toCancel[i]
+			cancelCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
 			if err := s.auditWF.CancelAudit(cancelCtx, a.WorkflowID, a.WorkflowRunID); err != nil {
 				slog.Warn("cancel temporal audit workflow", "audit_id", a.ID, "workflow_id", a.WorkflowID, "error", err)
 			}
 			cancel()
 		}
-		s.publishAuditEvent("audit.updated", a.ReviewID, a.Revision, a.ID, a.Status, 0)
-	}
+	})
 }
 
 func (s *Server) completeActiveAuditsForReview(ctx context.Context, reviewID, reason string) {
@@ -221,17 +232,28 @@ func (s *Server) completeActiveAuditsForReview(ctx context.Context, reviewID, re
 		slog.Warn("complete active review audits in store", "review_id", reviewID, "error", err)
 		return
 	}
+	var toComplete []store.ReviewAudit
 	for i := range completed {
 		a := &completed[i]
+		s.publishAuditEvent("audit.updated", a.ReviewID, a.Revision, a.ID, a.Status, 0)
 		if s.auditWF != nil && a.WorkflowID != "" {
-			sigCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			toComplete = append(toComplete, *a)
+		}
+	}
+	if len(toComplete) == 0 {
+		return
+	}
+	// Detached from the HTTP request context so approval returns immediately; cancelled via Server.Close.
+	s.startBackground(func(bgCtx context.Context) { //nolint:contextcheck // uses Server lifecycle bgCtx intentionally
+		for i := range toComplete {
+			a := &toComplete[i]
+			sigCtx, cancel := context.WithTimeout(bgCtx, 5*time.Second)
 			if sigErr := s.auditWF.SignalComplete(sigCtx, a.WorkflowID, a.WorkflowRunID, reason); sigErr != nil {
 				slog.Warn("signal temporal audit complete", "audit_id", a.ID, "workflow_id", a.WorkflowID, "reason", reason, "error", sigErr)
 			}
 			cancel()
 		}
-		s.publishAuditEvent("audit.updated", a.ReviewID, a.Revision, a.ID, a.Status, 0)
-	}
+	})
 }
 
 func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) error {
