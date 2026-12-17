@@ -19,13 +19,13 @@ type BuiltinInjectedSkill struct {
 
 // AuditReviewRules is the exact numbered instruction list appended to every Pass 1 reviewer audit prompt.
 const AuditReviewRules = `Review Rules:
-1. Read manifest.md, review.json (summary, tests, comments), diffs/, files/, and before/ under the materialized snapshot. Use your subagents freely to inspect callers, tests, and specs.
+1. Read manifest.md, BUNDLES.md (when present), review.json (summary, tests, comments), diffs/, files/, and before/ under the materialized snapshot. Cover every bundle listed in BUNDLES.md without skipping files on large diffs; dispatch parallel subagents across bundles when multiple bundles exist, and inspect callers, tests, and specs across bundle boundaries.
 2. Read DESIGN_DOC.md and LEARNINGS.md when present, and use the full krakozhia knowledge base via MCP (search_knowledge, get_document, get_note, list_documents, find_related, get_learnings) or the krakozhia CLI to verify specs, prior decisions, operational facts, and standing rules.
 3. Inspect HOST_SKILLS.md and read the SKILL.md (and relevant references/) for every installed host skill that applies to the touched languages, frameworks, or domains (for example use-modern-go, temporal-developer, code-security, rust-review, postgres-best-practices) and treat those skills and krakozhia learnings as binding review standards.
 4. Actively review for simplification and dead code under our krakozhia rules (code-review-principles, unslop): flag dead code, unused helpers, unnecessary wrappers or abstractions, overdefensive validations, duplicated logic, and overly complex flows using category "simplification".
 5. Actively review tests under our krakozhia rules (test-design-and-table-style): flag dead tests, trivial smoke tests, tautological or mock-only tests, and redundant test bloat using category "dead_test".
 6. If PRIOR_TRIAGE.md is present (delta review), verify that prior confirmed findings are fixed cleanly and do not re-raise dismissed verdicts or policy decisions unless new code in this delta directly contradicts the dismissal.
-7. Validate every potential finding against real code paths before reporting it: state the exact trigger, preconditions, likelihood (high/medium/low), and real user or operator impact. Skip speculative nits, synthetic API misuse without a realistic caller, and unchanged base-branch behavior.
+7. Before emitting final JSON, run a mandatory self-reflection and verification pass over every candidate finding: (a) verify exact file_path, side (after, before, or general), start_line, and end_line directly against files/<path>, before/<path>, and diffs/<path>.patch, fixing or dropping any misaligned anchor; (b) verify reachability against real callers and preconditions, stating exact trigger, likelihood (high/medium/low), and real user or operator impact; (c) drop false positives, speculative nits, synthetic API misuse without a realistic caller, duplicates across bundles, and unchanged base-branch behavior.
 8. Never modify repository files, workspace files, or git state.
 9. Return ONLY valid JSON matching the required output schema. Write all English prose in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.
 `
@@ -52,6 +52,7 @@ Metadata:
 - Branch: <branch> -> <base_ref>
 - Revision: <revision>
 - Materialized snapshot (read-only): <snapshot_dir>
+- File review bundles (<K> bundle(s), max 10 files each): <snapshot_dir>/BUNDLES.md
 - Global instructions (AGENTS.md): <snapshot_dir>/GLOBAL_AGENTS.md
 - Linked design document (when attached): <snapshot_dir>/DESIGN_DOC.md
 - Active krakozhia learnings (<N> rules): <snapshot_dir>/LEARNINGS.md
