@@ -12,30 +12,102 @@ import (
 	"github.com/a-h/templ"
 	"github.com/microcosm-cc/bluemonday"
 	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
 	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/parser"
 	"github.com/yuin/goldmark/renderer/html"
+	"github.com/yuin/goldmark/text"
 
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
+// MarkdownHeading represents one heading entry extracted for an auto-generated Table of Contents.
+type MarkdownHeading struct {
+	Level int
+	Text  string
+	ID    string
+}
+
 var (
 	mdEngine = goldmark.New(
 		goldmark.WithExtensions(extension.GFM),
+		goldmark.WithParserOptions(parser.WithAutoHeadingID()),
 		goldmark.WithRendererOptions(html.WithHardWraps()),
 	)
-	htmlSanitizer = newSanitizer()
-	slugStripRe   = regexp.MustCompile(`[^a-z0-9-]+`)
-	slugMultiDash = regexp.MustCompile(`-+`)
+	htmlSanitizer     = newSanitizer()
+	slugStripRe       = regexp.MustCompile(`[^a-z0-9-]+`)
+	slugMultiDash     = regexp.MustCompile(`-+`)
+	mermaidCodeBlockR = regexp.MustCompile(`(?s)<pre><code class="language-mermaid">(.*?)</code></pre>`)
+	langCodeBlockR    = regexp.MustCompile(`(?s)<pre><code class="language-([a-zA-Z0-9_+-]+)">(.*?)</code></pre>`)
 )
 
 func newSanitizer() *bluemonday.Policy {
 	p := bluemonday.UGCPolicy()
-	p.AllowAttrs("class").Matching(regexp.MustCompile(`^[a-zA-Z0-9 _-]+$`)).OnElements("code", "pre", "span")
+	p.AllowAttrs("class").Matching(regexp.MustCompile(`^[a-zA-Z0-9 _+-]+$`)).OnElements("code", "pre", "span")
+	p.AllowAttrs("id").Matching(regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)).OnElements("h1", "h2", "h3", "h4", "h5", "h6")
 	p.AllowElements("details", "summary")
 	return p
 }
 
-// RenderMarkdownHTML converts Markdown into XSS-sanitized HTML.
+// ExtractMarkdownTOC parses Markdown headings (levels 1-3) with their auto-generated goldmark anchor IDs.
+func ExtractMarkdownTOC(src string) []MarkdownHeading {
+	if strings.TrimSpace(src) == "" {
+		return nil
+	}
+	raw := []byte(src)
+	doc := mdEngine.Parser().Parse(text.NewReader(raw))
+	var out []MarkdownHeading
+	_ = ast.Walk(doc, func(n ast.Node, entering bool) (ast.WalkStatus, error) {
+		if !entering {
+			return ast.WalkContinue, nil
+		}
+		h, ok := n.(*ast.Heading)
+		if !ok || h.Level < 1 || h.Level > 3 {
+			return ast.WalkContinue, nil
+		}
+		idVal, hasID := h.AttributeString("id")
+		if !hasID {
+			return ast.WalkContinue, nil
+		}
+		idStr := ""
+		switch v := idVal.(type) {
+		case []byte:
+			idStr = string(v)
+		case string:
+			idStr = v
+		}
+		if idStr == "" {
+			return ast.WalkContinue, nil
+		}
+		var txt strings.Builder
+		_ = ast.Walk(h, func(child ast.Node, childEnter bool) (ast.WalkStatus, error) {
+			if !childEnter {
+				return ast.WalkContinue, nil
+			}
+			switch t := child.(type) {
+			case *ast.Text:
+				txt.Write(t.Segment.Value(raw))
+			case *ast.CodeSpan:
+				for c := t.FirstChild(); c != nil; c = c.NextSibling() {
+					if ct, ok := c.(*ast.Text); ok {
+						txt.Write(ct.Segment.Value(raw))
+					}
+				}
+				return ast.WalkSkipChildren, nil
+			}
+			return ast.WalkContinue, nil
+		})
+		label := strings.TrimSpace(txt.String())
+		if label != "" {
+			out = append(out, MarkdownHeading{Level: h.Level, Text: label, ID: idStr})
+		}
+		return ast.WalkSkipChildren, nil
+	})
+	return out
+}
+
+// RenderMarkdownHTML converts Markdown into XSS-sanitized HTML, upgrading fenced mermaid blocks
+// into lazy preview containers and language-tagged code blocks with copy headers.
 func RenderMarkdownHTML(src string) string {
 	if strings.TrimSpace(src) == "" {
 		return ""
@@ -44,7 +116,14 @@ func RenderMarkdownHTML(src string) string {
 	if err := mdEngine.Convert([]byte(src), &buf); err != nil {
 		return htmlSanitizer.Sanitize(src)
 	}
-	return htmlSanitizer.Sanitize(buf.String())
+	sanitized := htmlSanitizer.Sanitize(buf.String())
+	if strings.Contains(sanitized, `class="language-mermaid"`) {
+		sanitized = mermaidCodeBlockR.ReplaceAllString(sanitized, `<div class="mermaid-block" data-mermaid-block><div class="mermaid-block__head"><div class="btn-group" role="tablist" aria-label="Diagram view mode"><button type="button" class="seg-btn is-active" data-diagram-toggle="preview" aria-selected="true">Preview</button><button type="button" class="seg-btn" data-diagram-toggle="code" aria-selected="false">Code</button></div><span class="subtle mono" style="font-size:11px">mermaid</span></div><div class="mermaid-block__preview" data-diagram-preview><span class="muted" style="font-size:12px">Rendering diagram...</span></div><pre class="mermaid-block__code" data-diagram-code hidden><code class="language-mermaid">$1</code></pre></div>`)
+	}
+	if strings.Contains(sanitized, `<pre><code class="language-`) {
+		sanitized = langCodeBlockR.ReplaceAllString(sanitized, `<div class="code-block"><div class="code-block__head"><span class="mono subtle" style="font-size:11px">$1</span><button type="button" class="btn btn--ghost btn--xs" data-copy-code>Copy</button></div><pre><code class="language-$1">$2</code></pre></div>`)
+	}
+	return sanitized
 }
 
 // MarkdownComponent renders sanitized Markdown HTML as a templ component.

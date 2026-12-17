@@ -25,12 +25,12 @@ func navLinkClass(active, key string) string {
 
 templ Layout(meta PageMeta) {
 	<!DOCTYPE html>
-	<html lang="en" data-theme="dark" data-diff-worker-url={ meta.Assets.DiffWorkerJS }>
+	<html lang="en" data-theme="dark" data-diff-worker-url={ meta.Assets.DiffWorkerJS } data-mermaid-island-url={ meta.Assets.MermaidIslandJS }>
 		<head>
 			<meta charset="utf-8"/>
 			<meta name="viewport" content="width=device-width, initial-scale=1"/>
 			<title>{ meta.Title } - Krakozhia</title>
-			<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2318181b'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='monospace' font-size='18' font-weight='700' fill='%23f4f4f5'%3EK%3C/text%3E%3C/svg%3E"/>
+			<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23282828'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='monospace' font-size='18' font-weight='700' fill='%23ebdbb2'%3EK%3C/text%3E%3C/svg%3E"/>
 			<script>
 				(function () {
 					try {
@@ -76,11 +76,15 @@ templ Layout(meta PageMeta) {
 							<svg class="app-rail__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
 							<span class="app-rail__label">Resources</span>
 						</a>
-						<a class={ navLinkClass(meta.ActiveNav, "instructions") } href="/instructions" title="Global Rules">
+						<a class={ navLinkClass(meta.ActiveNav, "instructions") } href="/instructions" title="AGENTS.md">
 							<svg class="app-rail__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
-							<span class="app-rail__label">Rules</span>
+							<span class="app-rail__label">AGENTS.md</span>
 						</a>
 						<div class="app-rail__section">Operations</div>
+						<a class={ navLinkClass(meta.ActiveNav, "prompts") } href="/prompts" title="Agent Prompts &amp; Skills">
+							<svg class="app-rail__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+							<span class="app-rail__label">Prompts</span>
+						</a>
 						<a class={ navLinkClass(meta.ActiveNav, "jobs") } href="/jobs" title="Background Jobs">
 							<svg class="app-rail__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
 							<span class="app-rail__label">Jobs</span>

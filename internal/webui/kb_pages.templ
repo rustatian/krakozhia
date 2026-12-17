@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -489,8 +490,8 @@ templ InstructionsPage(meta PageMeta, data InstructionsPageData) {
 		<div class="page stack stack--lg">
 			<div class="page-header" style="margin-bottom:0">
 				<div>
-					<h1 class="page-title">Global Rules &amp; Instructions</h1>
-					<p class="page-subtitle">Shared instructions loaded by all agents across projects.</p>
+					<h1 class="page-title">AGENTS.md</h1>
+					<p class="page-subtitle">Global instructions loaded by all agents across projects.</p>
 				</div>
 				<div class="row">
 					if data.LatestRev > 0 {
@@ -643,4 +644,47 @@ templ JobsTablePartial(data JobsPageData) {
 			</div>
 		}
 	</div>
+}
+
+templ PromptsPage(meta PageMeta, templates []reviewwf.PromptTemplate, injectedSkills []reviewwf.BuiltinInjectedSkill) {
+	@Layout(meta) {
+		<div class="page stack stack--lg">
+			<div class="page-header" style="margin-bottom:0">
+				<div>
+					<h1 class="page-title">Agent Prompts &amp; Injected Skills</h1>
+					<p class="page-subtitle">Read-only view of base prompts and krakozhia-injected skills sent to CLI review agents (agy and codex). Per-audit resolved prompts and learnings are visible via the Prompts button inside each review.</p>
+				</div>
+				<a class="btn" href="/instructions">Edit AGENTS.md</a>
+			</div>
+			<section class="stack">
+				<h2 style="margin:0;font-size:15px">Base Reviewer Prompt Templates</h2>
+				for i, tpl := range templates {
+					<details class="card stack stack--sm" open?={ i == 0 }>
+						<summary class="row row--between" style="cursor:pointer;list-style:none">
+							<strong>{ tpl.Title }</strong>
+							<span class="badge mono">{ tpl.ID }</span>
+						</summary>
+						<p class="muted" style="margin:8px 0 0;font-size:12.5px">{ tpl.Description }</p>
+						<pre class="prompt-pre" style="margin-top:8px">{ tpl.BodyMD }</pre>
+					</details>
+				}
+			</section>
+			<section class="stack">
+				<h2 style="margin:0;font-size:15px">Injected Skills (Bundled in Krakozhia)</h2>
+				<p class="muted" style="margin:0;font-size:12.5px">These skills are materialized directly from Krakozhia into each reviewer workspace. Local host disk skills under ~/.agents/skills are intentionally excluded here.</p>
+				for _, sk := range injectedSkills {
+					<details class="card stack stack--sm">
+						<summary class="row row--between" style="cursor:pointer;list-style:none">
+							<span class="row">
+								<span class="badge badge--ai">skill</span>
+								<strong class="mono">{ sk.Name }</strong>
+							</span>
+							<span class="muted" style="font-size:12px">{ sk.Description }</span>
+						</summary>
+						<pre class="prompt-pre" style="margin-top:8px">{ sk.ContentMD }</pre>
+					</details>
+				}
+			</section>
+		</div>
+	}
 }

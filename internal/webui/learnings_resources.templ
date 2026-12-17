@@ -80,17 +80,9 @@ templ LearningsPage(meta PageMeta, data LearningsPageData) {
 					<button type="submit" class="btn">Filter</button>
 				</div>
 			</form>
-			<form
-				id="learnings-merge-form"
-				hx-post="/ui/htmx/learnings/merge-draft"
-				hx-target="#merge-learning-body"
-				hx-swap="innerHTML"
-				hx-on::after-request="if(event.detail.successful){document.getElementById('merge-learning-dialog').showModal();}"
-				class="row row--between"
-			>
-				<span class="muted" style="font-size:12.5px">{ fmt.Sprintf("%d learnings (select 2 to %d candidate/active learnings to merge with AI)", len(data.Learnings), store.MaxMergeLearnings) }</span>
-				<button type="submit" class="btn">Merge selected (AI)</button>
-			</form>
+			<div class="row row--between">
+				<span class="muted" style="font-size:12.5px">{ fmt.Sprintf("%d learnings (check 2 to %d candidate/active learnings to open the floating merge bar)", len(data.Learnings), store.MaxMergeLearnings) }</span>
+			</div>
 			if len(data.Learnings) == 0 {
 				<div class="empty"><p style="margin:0">No learnings match the current filter.</p></div>
 			} else {
@@ -100,6 +92,25 @@ templ LearningsPage(meta PageMeta, data LearningsPageData) {
 					}
 				</div>
 			}
+			<form
+				id="learnings-merge-form"
+				hx-post="/ui/htmx/learnings/merge-draft"
+				hx-target="#merge-learning-body"
+				hx-swap="innerHTML"
+				hx-on::after-request="if(event.detail.successful){document.getElementById('merge-learning-dialog').showModal();}"
+				class="floating-merge-bar"
+				data-merge-max={ fmt.Sprintf("%d", store.MaxMergeLearnings) }
+				hidden
+			>
+				<div class="row">
+					<span class="badge badge--info" data-merge-count>0 selected</span>
+					<span class="muted" style="font-size:12.5px" data-merge-hint>{ fmt.Sprintf("Select 2 to %d candidate/active learnings to consolidate.", store.MaxMergeLearnings) }</span>
+				</div>
+				<div class="row">
+					<button type="button" class="btn btn--xs" data-clear-merge-selection>Clear</button>
+					<button type="submit" id="learnings-merge-submit" class="btn btn--primary btn--xs" disabled>Merge selected (AI)</button>
+				</div>
+			</form>
 			@CreateLearningDialog(data.Projects)
 			<dialog id="merge-learning-dialog" class="modal" aria-label="Merge learnings">
 				<div class="modal__header">

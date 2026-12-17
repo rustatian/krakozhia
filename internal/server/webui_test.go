@@ -181,7 +181,8 @@ func TestWebUIServerEndToEndSSRAndHTMX(t *testing.T) {
 		{name: "tutorial step 0 loads diff island", route: "/tutorials/" + tut.ID + "?step=0", wantSnippets: []string{"Step 0: Bootstrap package", "data-tutorial-workbench", "tutorial-workbench-config"}},
 		{name: "learnings page renders seeded candidate", route: "/learnings", wantSnippets: []string{"Verify atomic learning scope", "learnings-merge-form"}},
 		{name: "resources page renders seeded resource", route: "/resources", wantSnippets: []string{"Pierre Diffs Reference"}},
-		{name: "instructions page renders editor controls", route: "/instructions", wantSnippets: []string{"Global Rules &amp; Instructions", "mode=edit"}},
+		{name: "instructions page renders AGENTS.md controls", route: "/instructions", wantSnippets: []string{"AGENTS.md", "mode=edit"}},
+		{name: "prompts page renders read-only base templates and bundled skill", route: "/prompts", wantSnippets: []string{"Agent Prompts &amp; Injected Skills", "full-audit", "krakozhia"}},
 		{name: "jobs page renders polling table", route: "/jobs", wantSnippets: []string{`hx-get="/ui/htmx/jobs/table?`}},
 	}
 	for _, tc := range pageCases {
@@ -245,5 +246,39 @@ func TestWebUIServerEndToEndSSRAndHTMX(t *testing.T) {
 	}
 	if !strings.Contains(postRec.Body.String(), "Reopen") || !strings.Contains(postRec.Body.String(), "approved") {
 		t.Fatalf("expected approved header partial with Reopen button, got:\n%s", postRec.Body.String())
+	}
+
+	// Verify audit run prompt persistence and read-only partial rendering.
+	createdAudit, err := st.CreateReviewAudit(t.Context(), &store.CreateReviewAuditInput{
+		ReviewID:  rev.ID,
+		Revision:  1,
+		Mode:      store.AuditModeFull,
+		Reviewers: []string{store.ReviewerAgy},
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit: %v", err)
+	}
+	if _, err := st.UpdateReviewAuditRunStatus(t.Context(), &store.UpdateReviewAuditRunInput{
+		ReviewID:     rev.ID,
+		AuditID:      createdAudit.Detail.Audit.ID,
+		Reviewer:     store.ReviewerAgy,
+		Status:       store.AuditRunStatusRunning,
+		StageMessage: "Running agy",
+		PromptMD:     "Review prompt snapshot for test.",
+		InjectedContext: []store.InjectedContextItem{
+			{Name: "LEARNINGS.md", Kind: "learnings", Description: "1 active rule", ContentMD: "- Rule A"},
+		},
+	}); err != nil {
+		t.Fatalf("UpdateReviewAuditRunStatus: %v", err)
+	}
+	promptReq := httptest.NewRequest(http.MethodGet, "/reviews/"+rev.ID+"/partials/audit-prompts?audit="+createdAudit.Detail.Audit.ID, http.NoBody)
+	promptRec := httptest.NewRecorder()
+	h.ServeHTTP(promptRec, promptReq)
+	if promptRec.Code != http.StatusOK {
+		t.Fatalf("GET audit-prompts status = %d, want 200 (body=%q)", promptRec.Code, promptRec.Body.String())
+	}
+	promptBody := promptRec.Body.String()
+	if !strings.Contains(promptBody, "Review prompt snapshot for test.") || !strings.Contains(promptBody, "LEARNINGS.md") {
+		t.Fatalf("audit-prompts partial missing persisted prompt or injected context:\n%s", promptBody)
 	}
 }

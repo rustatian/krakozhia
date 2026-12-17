@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/chunk"
+	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -25,6 +26,7 @@ func (h *Handler) registerKBRoutes() {
 	h.mux.HandleFunc("GET /learnings", h.handleLearningsPage)
 	h.mux.HandleFunc("GET /resources", h.handleResourcesPage)
 	h.mux.HandleFunc("GET /instructions", h.handleInstructionsPage)
+	h.mux.HandleFunc("GET /prompts", h.handlePromptsPage)
 	h.mux.HandleFunc("GET /jobs", h.handleJobsPage)
 
 	h.mux.HandleFunc("POST /ui/htmx/search", h.handleHTMXSearch)
@@ -627,7 +629,7 @@ func (h *Handler) handleInstructionsPage(w http.ResponseWriter, r *http.Request)
 		LoadErr:   loadErr,
 		CanEdit:   CanEditInstructions(loadErr != "", current.Revision, latest.Revision),
 	}
-	meta := h.pageMeta("Rules", "instructions", []Breadcrumb{{Label: "Rules"}})
+	meta := h.pageMeta("AGENTS.md", "instructions", []Breadcrumb{{Label: "AGENTS.md"}})
 	renderOK(w, r, InstructionsPage(meta, data))
 }
 
@@ -690,6 +692,11 @@ func (h *Handler) buildJobsPageData(r *http.Request, includeProjects bool) (Jobs
 		Jobs:          jobs,
 		Now:           time.Now().UTC(),
 	}, nil
+}
+
+func (h *Handler) handlePromptsPage(w http.ResponseWriter, r *http.Request) {
+	meta := h.pageMeta("Agent Prompts", "prompts", []Breadcrumb{{Label: "Prompts"}})
+	renderOK(w, r, PromptsPage(meta, reviewwf.BasePromptTemplates(), reviewwf.BuiltinInjectedSkills()))
 }
 
 func (h *Handler) handleJobsPage(w http.ResponseWriter, r *http.Request) {
