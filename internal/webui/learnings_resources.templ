@@ -1,0 +1,506 @@
+package webui
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+type LearningsPageData struct {
+	StatusFilter   string
+	ProjectFilter  string
+	LanguageFilter string
+	CategoryFilter string
+	Query          string
+	Projects       []string
+	Languages      []string
+	Learnings      []store.Learning
+	Overlaps       map[string][]store.SimilarLearningRef
+	Now            time.Time
+}
+
+func learningStatusBadgeClass(status store.LearningStatus) string {
+	switch status {
+	case store.LearningStatusActive, store.LearningStatusPromoted:
+		return "badge badge--ok"
+	case store.LearningStatusCandidate:
+		return "badge badge--warn"
+	case store.LearningStatusRejected:
+		return "badge badge--danger"
+	default:
+		return "badge"
+	}
+}
+
+templ LearningsPage(meta PageMeta, data LearningsPageData) {
+	@Layout(meta) {
+		<div class="page stack">
+			<div class="page-header" style="margin-bottom:0">
+				<div>
+					<h1 class="page-title">Learnings</h1>
+					<p class="page-subtitle">Reusable engineering, style, workflow, and communication rules injected into every agent session.</p>
+				</div>
+				<div class="row">
+					<button type="button" class="btn btn--primary" data-open-dialog="create-learning-dialog">New learning</button>
+				</div>
+			</div>
+			<form method="get" action="/learnings" class="toolbar">
+				<div class="toolbar__group">
+					<select name="status" class="select select--sm" onchange="this.form.submit()" aria-label="Filter status">
+						<option value="">All statuses</option>
+						for _, st := range []string{"active", "candidate", "promoted", "archived", "rejected"} {
+							<option value={ st } selected?={ st == data.StatusFilter }>{ st }</option>
+						}
+					</select>
+					<select name="project" class="select select--sm" onchange="this.form.submit()" aria-label="Filter project">
+						<option value="">All projects</option>
+						<option value="__general__" selected?={ data.ProjectFilter == "__general__" }>General only</option>
+						for _, p := range data.Projects {
+							<option value={ p } selected?={ p == data.ProjectFilter }>{ p }</option>
+						}
+					</select>
+					<select name="language" class="select select--sm" onchange="this.form.submit()" aria-label="Filter language">
+						<option value="">All languages</option>
+						for _, lang := range data.Languages {
+							<option value={ lang } selected?={ lang == data.LanguageFilter }>{ lang }</option>
+						}
+					</select>
+					<select name="category" class="select select--sm" onchange="this.form.submit()" aria-label="Filter category">
+						<option value="">All categories</option>
+						for _, c := range []string{"engineering", "workflow", "style", "communication"} {
+							<option value={ c } selected?={ c == data.CategoryFilter }>{ c }</option>
+						}
+					</select>
+				</div>
+				<div class="toolbar__group">
+					<input type="search" name="q" value={ data.Query } class="input input--sm" placeholder="Filter learnings..."/>
+					<button type="submit" class="btn">Filter</button>
+				</div>
+			</form>
+			<form
+				id="learnings-merge-form"
+				hx-post="/ui/htmx/learnings/merge-draft"
+				hx-target="#merge-learning-body"
+				hx-swap="innerHTML"
+				hx-on::after-request="if(event.detail.successful){document.getElementById('merge-learning-dialog').showModal();}"
+				class="stack"
+			>
+				<div class="row row--between">
+					<span class="muted" style="font-size:12.5px">{ fmt.Sprintf("%d learnings", len(data.Learnings)) } (select 2 to 10 to merge with AI)</span>
+					<button type="submit" class="btn">Merge selected (AI)</button>
+				</div>
+				if len(data.Learnings) == 0 {
+					<div class="empty"><p style="margin:0">No learnings match the current filter.</p></div>
+				} else {
+					<div id="learnings-list" class="stack">
+						for _, l := range data.Learnings {
+							@LearningCard(l, data.Overlaps[l.ID], data.Projects, data.Now)
+						}
+					</div>
+				}
+			</form>
+			@CreateLearningDialog(data.Projects)
+			<dialog id="merge-learning-dialog" class="modal" aria-label="Merge learnings">
+				<div class="modal__header">
+					<h2 class="modal__title">AI Learning Consolidation</h2>
+					<button type="button" class="btn btn--ghost btn--xs" data-close-dialog>Close</button>
+				</div>
+				<div id="merge-learning-body" class="modal__body">
+					<p class="muted">Select 2 to 10 learnings and click Merge selected.</p>
+				</div>
+			</dialog>
+		</div>
+	}
+}
+
+templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projects []string, now time.Time) {
+	<article id={ "learning-card-" + l.ID } class="card stack stack--sm">
+		<div class="row row--between">
+			<div class="row">
+				<input type="checkbox" name="source_ids" value={ l.ID } aria-label={ "Select " + l.Title }/>
+				<span style="font-weight:600;font-size:14px">{ l.Title }</span>
+				<span class={ learningStatusBadgeClass(l.Status) }>{ string(l.Status) }</span>
+				<span class="badge">{ l.Category }</span>
+				if l.Project != "" {
+					<span class="badge badge--info">{ l.Project }</span>
+				} else {
+					<span class="badge">general</span>
+				}
+				for _, lang := range l.Languages {
+					<span class="badge badge--ai">{ lang }</span>
+				}
+			</div>
+			<span class="mono subtle" style="font-size:11.5px">{ l.ID }</span>
+		</div>
+		<div class="prose">
+			@MarkdownComponent(l.Content)
+		</div>
+		if strings.TrimSpace(l.Evidence) != "" {
+			<details>
+				<summary class="muted" style="cursor:pointer;font-size:12px">Evidence</summary>
+				<div class="prose" style="margin-top:6px;padding:8px 10px;background:var(--surface-2);border-radius:var(--radius-sm)">
+					@MarkdownComponent(l.Evidence)
+				</div>
+			</details>
+		}
+		if len(overlaps) > 0 {
+			<div class="row">
+				<span class="subtle" style="font-size:11.5px">Overlaps:</span>
+				for _, ov := range overlaps {
+					<span class="badge badge--warn" title={ fmt.Sprintf("distance %.2f", ov.Distance) }>{ ov.ID }</span>
+				}
+			</div>
+		}
+		<div class="row row--between" style="padding-top:6px;border-top:1px solid var(--border)">
+			<div class="row">
+				if l.Status != store.LearningStatusActive {
+					<button
+						type="button"
+						class="btn btn--ok btn--xs"
+						hx-post={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) + "/status" }
+						hx-vals='{"status":"active"}'
+						hx-target={ "#learning-card-" + l.ID }
+						hx-swap="outerHTML"
+					>Approve</button>
+				}
+				if l.Status != store.LearningStatusArchived {
+					<button
+						type="button"
+						class="btn btn--xs"
+						hx-post={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) + "/status" }
+						hx-vals='{"status":"archived"}'
+						hx-target={ "#learning-card-" + l.ID }
+						hx-swap="outerHTML"
+					>Archive</button>
+				}
+				if l.Status != store.LearningStatusRejected {
+					<button
+						type="button"
+						class="btn btn--xs"
+						hx-post={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) + "/status" }
+						hx-vals='{"status":"rejected"}'
+						hx-target={ "#learning-card-" + l.ID }
+						hx-swap="outerHTML"
+					>Reject</button>
+				}
+				<button
+					type="button"
+					class="btn btn--danger btn--xs"
+					hx-delete={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) }
+					hx-confirm={ "Delete learning " + l.ID + "?" }
+					hx-target={ "#learning-card-" + l.ID }
+					hx-swap="delete"
+				>Delete</button>
+			</div>
+			<details>
+				<summary class="btn btn--ghost btn--xs" style="list-style:none">Edit scope</summary>
+				<div style="margin-top:8px" class="card card--tight">
+					<form
+						hx-post={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) + "/meta" }
+						hx-target={ "#learning-card-" + l.ID }
+						hx-swap="outerHTML"
+						class="row"
+					>
+						<select name="project" class="select select--sm" aria-label="Project">
+							<option value="">General</option>
+							for _, p := range projects {
+								<option value={ p } selected?={ p == l.Project }>{ p }</option>
+							}
+						</select>
+						<input type="text" name="languages" class="input input--sm" value={ strings.Join(l.Languages, ", ") } placeholder="go, rust, typescript"/>
+						<button type="submit" class="btn btn--primary btn--xs">Save</button>
+					</form>
+				</div>
+			</details>
+		</div>
+	</article>
+}
+
+templ CreateLearningDialog(projects []string) {
+	<dialog id="create-learning-dialog" class="modal" aria-label="Create learning">
+		<div class="modal__header">
+			<h2 class="modal__title">Create learning</h2>
+			<button type="button" class="btn btn--ghost btn--xs" data-close-dialog>Close</button>
+		</div>
+		<form
+			hx-post="/ui/htmx/learnings"
+			hx-target="#create-learning-feedback"
+			hx-swap="innerHTML"
+		>
+			<div class="modal__body">
+				<div id="create-learning-feedback" style="margin-bottom:10px"></div>
+				<div class="field">
+					<label class="field__label" for="nl-title">Title</label>
+					<input id="nl-title" class="input" name="title" required placeholder="Short actionable title"/>
+				</div>
+				<div class="field">
+					<label class="field__label" for="nl-id">ID slug (optional, ASCII lowercase)</label>
+					<input id="nl-id" class="input mono" name="id" placeholder="auto-generated-from-title"/>
+				</div>
+				<div class="row">
+					<div class="field" style="flex:1">
+						<label class="field__label" for="nl-project">Project</label>
+						<select id="nl-project" class="select" name="project">
+							<option value="">General (all projects)</option>
+							for _, p := range projects {
+								<option value={ p }>{ p }</option>
+							}
+						</select>
+					</div>
+					<div class="field" style="flex:1">
+						<label class="field__label" for="nl-category">Category</label>
+						<select id="nl-category" class="select" name="category">
+							<option value="engineering">engineering</option>
+							<option value="workflow">workflow</option>
+							<option value="style">style</option>
+							<option value="communication">communication</option>
+						</select>
+					</div>
+				</div>
+				<div class="row">
+					<div class="field" style="flex:1">
+						<label class="field__label" for="nl-langs">Languages (comma-separated)</label>
+						<input id="nl-langs" class="input mono" name="languages" placeholder="go, rust, typescript"/>
+					</div>
+					<div class="field" style="flex:1">
+						<label class="field__label" for="nl-status">Status</label>
+						<select id="nl-status" class="select" name="status">
+							<option value="active">active</option>
+							<option value="candidate">candidate</option>
+						</select>
+					</div>
+				</div>
+				<div class="field">
+					<label class="field__label" for="nl-content">Rule content (Markdown)</label>
+					<textarea id="nl-content" class="textarea" name="content" rows="5" required></textarea>
+				</div>
+				<div class="field">
+					<label class="field__label" for="nl-evidence">Evidence (optional)</label>
+					<textarea id="nl-evidence" class="textarea" name="evidence" rows="2"></textarea>
+				</div>
+			</div>
+			<div class="modal__footer">
+				<button type="button" class="btn" data-close-dialog>Cancel</button>
+				<button type="submit" class="btn btn--primary">Create learning</button>
+			</div>
+		</form>
+	</dialog>
+}
+
+templ MergeLearningDraftPartial(draft LearningMergeDraft, projects []string) {
+	<form
+		hx-post="/ui/htmx/learnings/merge-apply"
+		hx-target="#merge-learning-body"
+		hx-swap="innerHTML"
+		class="stack"
+	>
+		for _, sid := range draft.SourceIDs {
+			<input type="hidden" name="source_ids" value={ sid }/>
+		}
+		if len(draft.Warnings) > 0 {
+			<div class="banner banner--warn">
+				{ strings.Join(draft.Warnings, " ") }
+			</div>
+		}
+		<div class="field">
+			<label class="field__label">Target ID</label>
+			<input class="input mono" name="id" value={ draft.ID } required/>
+		</div>
+		<div class="field">
+			<label class="field__label">Title</label>
+			<input class="input" name="title" value={ draft.Title } required/>
+		</div>
+		<div class="row">
+			<div class="field" style="flex:1">
+				<label class="field__label">Project</label>
+				<select class="select" name="project">
+					<option value="">General</option>
+					for _, p := range projects {
+						<option value={ p } selected?={ p == draft.Project }>{ p }</option>
+					}
+				</select>
+			</div>
+			<div class="field" style="flex:1">
+				<label class="field__label">Category</label>
+				<select class="select" name="category">
+					for _, c := range []string{"engineering", "workflow", "style", "communication"} {
+						<option value={ c } selected?={ c == draft.Category }>{ c }</option>
+					}
+				</select>
+			</div>
+		</div>
+		<div class="field">
+			<label class="field__label">Languages</label>
+			<input class="input mono" name="languages" value={ strings.Join(draft.Languages, ", ") }/>
+		</div>
+		<div class="field">
+			<label class="field__label">Consolidated content</label>
+			<textarea class="textarea" name="content" rows="7" required>{ draft.Content }</textarea>
+		</div>
+		<div class="field">
+			<label class="field__label">Evidence</label>
+			<textarea class="textarea" name="evidence" rows="2">{ draft.Evidence }</textarea>
+		</div>
+		<div class="row row--between">
+			<span class="subtle" style="font-size:12px">Replaces { fmt.Sprintf("%d", len(draft.SourceIDs)) } source learnings</span>
+			<div class="row">
+				<button type="button" class="btn" data-close-dialog>Cancel</button>
+				<button type="submit" class="btn btn--primary">Apply merge</button>
+			</div>
+		</div>
+	</form>
+}
+
+type ResourcesPageData struct {
+	ProjectFilter  string
+	LanguageFilter string
+	TopicFilter    string
+	Query          string
+	Projects       []string
+	Languages      []string
+	Topics         []string
+	Resources      []store.Resource
+}
+
+templ ResourcesPage(meta PageMeta, data ResourcesPageData) {
+	@Layout(meta) {
+		<div class="page stack">
+			<div class="page-header" style="margin-bottom:0">
+				<div>
+					<h1 class="page-title">Curated Resources</h1>
+					<p class="page-subtitle">Reading links, references, and engineering guides surfaced automatically by topic.</p>
+				</div>
+				<button type="button" class="btn btn--primary" data-open-dialog="create-resource-dialog">Add resource</button>
+			</div>
+			<form method="get" action="/resources" class="toolbar">
+				<div class="toolbar__group">
+					<select name="project" class="select select--sm" onchange="this.form.submit()" aria-label="Filter project">
+						<option value="">All projects</option>
+						for _, p := range data.Projects {
+							<option value={ p } selected?={ p == data.ProjectFilter }>{ p }</option>
+						}
+					</select>
+					<select name="language" class="select select--sm" onchange="this.form.submit()" aria-label="Filter language">
+						<option value="">All languages</option>
+						for _, lang := range data.Languages {
+							<option value={ lang } selected?={ lang == data.LanguageFilter }>{ lang }</option>
+						}
+					</select>
+					<select name="topic" class="select select--sm" onchange="this.form.submit()" aria-label="Filter topic">
+						<option value="">All topics</option>
+						for _, t := range data.Topics {
+							<option value={ t } selected?={ t == data.TopicFilter }>{ t }</option>
+						}
+					</select>
+				</div>
+				<div class="toolbar__group">
+					<input type="search" name="q" value={ data.Query } class="input input--sm" placeholder="Filter resources..."/>
+					<button type="submit" class="btn">Filter</button>
+				</div>
+			</form>
+			if len(data.Resources) == 0 {
+				<div class="empty"><p style="margin:0">No curated resources match the current filter.</p></div>
+			} else {
+				<div id="resources-list" class="stack">
+					for _, r := range data.Resources {
+						<article id={ "resource-card-" + r.ID } class="card stack stack--sm">
+							<div class="row row--between">
+								<div class="row">
+									if IsSafeHTTPURL(r.URL) {
+										<a href={ templ.SafeURL(r.URL) } target="_blank" rel="noopener noreferrer" style="font-weight:600;color:var(--info)">{ r.Title }</a>
+									} else {
+										<span style="font-weight:600">{ r.Title }</span>
+									}
+									if r.Project != "" {
+										<span class="badge badge--info">{ r.Project }</span>
+									}
+									for _, lang := range r.Languages {
+										<span class="badge badge--ai">{ lang }</span>
+									}
+									for _, topic := range r.Topics {
+										<span class="badge">{ topic }</span>
+									}
+								</div>
+								<button
+									type="button"
+									class="btn btn--danger btn--xs"
+									hx-delete={ "/ui/htmx/resources/" + url.PathEscape(r.ID) }
+									hx-confirm={ "Delete resource " + r.Title + "?" }
+									hx-target={ "#resource-card-" + r.ID }
+									hx-swap="delete"
+								>Delete</button>
+							</div>
+							if r.WhenToRead != "" {
+								<p class="muted" style="margin:0;font-size:12.5px"><strong>When to read:</strong> { r.WhenToRead }</p>
+							}
+							if strings.TrimSpace(r.Notes) != "" {
+								<div class="prose">
+									@MarkdownComponent(r.Notes)
+								</div>
+							}
+						</article>
+					}
+				</div>
+			}
+			<dialog id="create-resource-dialog" class="modal" aria-label="Add curated resource">
+				<div class="modal__header">
+					<h2 class="modal__title">Add curated resource</h2>
+					<button type="button" class="btn btn--ghost btn--xs" data-close-dialog>Close</button>
+				</div>
+				<form hx-post="/ui/htmx/resources" hx-target="#create-resource-feedback" hx-swap="innerHTML">
+					<div class="modal__body">
+						<div id="create-resource-feedback" style="margin-bottom:10px"></div>
+						<div class="field">
+							<label class="field__label" for="nr-title">Title</label>
+							<input id="nr-title" class="input" name="title" required/>
+						</div>
+						<div class="field">
+							<label class="field__label" for="nr-url">URL</label>
+							<input id="nr-url" class="input mono" name="url" type="url" required placeholder="https://..."/>
+						</div>
+						<div class="row">
+							<div class="field" style="flex:1">
+								<label class="field__label" for="nr-project">Project</label>
+								<select id="nr-project" class="select" name="project">
+									<option value="">General (all projects)</option>
+									for _, p := range data.Projects {
+										<option value={ p }>{ p }</option>
+									}
+								</select>
+							</div>
+							<div class="field" style="flex:1">
+								<label class="field__label" for="nr-id">ID slug (optional)</label>
+								<input id="nr-id" class="input mono" name="id" placeholder="auto-generated"/>
+							</div>
+						</div>
+						<div class="row">
+							<div class="field" style="flex:1">
+								<label class="field__label" for="nr-langs">Languages</label>
+								<input id="nr-langs" class="input mono" name="languages" placeholder="go, rust"/>
+							</div>
+							<div class="field" style="flex:1">
+								<label class="field__label" for="nr-topics">Topics</label>
+								<input id="nr-topics" class="input mono" name="topics" placeholder="performance, sql"/>
+							</div>
+						</div>
+						<div class="field">
+							<label class="field__label" for="nr-when">When to read</label>
+							<textarea id="nr-when" class="textarea" name="when_to_read" rows="2" required></textarea>
+						</div>
+						<div class="field">
+							<label class="field__label" for="nr-notes">Notes (Markdown, optional)</label>
+							<textarea id="nr-notes" class="textarea" name="notes" rows="4"></textarea>
+						</div>
+					</div>
+					<div class="modal__footer">
+						<button type="button" class="btn" data-close-dialog>Cancel</button>
+						<button type="submit" class="btn btn--primary">Save resource</button>
+					</div>
+				</form>
+			</dialog>
+		</div>
+	}
+}
