@@ -118,7 +118,7 @@ func (h *Handler) handleProjectDetailPage(w http.ResponseWriter, r *http.Request
 func (h *Handler) handleDocumentPage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := strings.TrimSpace(r.PathValue("id"))
-	rev := parseIntQuery(r, "revision", 0)
+	rev := parseIntQuery(r, "revision")
 	doc, err := h.actions.Store.GetDocument(ctx, id, rev)
 	if err != nil {
 		writeHTMXError(w, err)
@@ -504,7 +504,7 @@ func (h *Handler) handleHTMXDeleteResource(w http.ResponseWriter, r *http.Reques
 
 func (h *Handler) handleInstructionsPage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	requestedRev := parseIntQuery(r, "revision", 0)
+	requestedRev := parseIntQuery(r, "revision")
 	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
 	switch mode {
 	case "raw", "edit":

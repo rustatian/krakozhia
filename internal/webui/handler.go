@@ -1,8 +1,11 @@
 package webui
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -137,14 +140,65 @@ func writeHTMXError(w http.ResponseWriter, err error) {
 	http.Error(w, err.Error(), status)
 }
 
-func parseIntQuery(r *http.Request, key string, fallback int) int {
+func writeJSON(w http.ResponseWriter, v any) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(true)
+	if err := enc.Encode(v); err != nil {
+		http.Error(w, "failed to encode response", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func marshalSafeScriptJSON(v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return "{}"
+	}
+	return string(raw)
+}
+
+func setHXTrigger(w http.ResponseWriter, payload any) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	w.Header().Set("Hx-Trigger", string(raw))
+}
+
+func parseIntQuery(r *http.Request, key string) int {
 	raw := strings.TrimSpace(r.URL.Query().Get(key))
 	if raw == "" {
-		return fallback
+		return 0
 	}
 	v, err := strconv.Atoi(raw)
 	if err != nil {
-		return fallback
+		return 0
 	}
 	return v
+}
+
+func parseIntForm(r *http.Request, key string) int {
+	raw := strings.TrimSpace(r.FormValue(key))
+	if raw == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func parseInt64Path(r *http.Request, key string) (int64, error) {
+	raw := strings.TrimSpace(r.PathValue(key))
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%w: invalid %s", store.ErrInvalidInput, key)
+	}
+	return v, nil
 }

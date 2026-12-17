@@ -1,0 +1,647 @@
+package webui
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+type ReviewWorkbenchViewData struct {
+	Page            store.ReviewPageData
+	Files           []store.ReviewFileMeta
+	CompareRevision int
+	CompareMode     bool
+	AgentOnline     bool
+	InitialTab      string
+	InitialFile     string
+	ConfigJSON      string
+	Now             time.Time
+}
+
+func reviewStatusBadgeClass(status string) string {
+	switch status {
+	case store.ReviewStatusApproved:
+		return "badge badge--ok"
+	case store.ReviewStatusChangesRequested:
+		return "badge badge--warn"
+	case store.ReviewStatusArchived:
+		return "badge"
+	case store.ReviewStatusDraft:
+		return "badge badge--ai"
+	default:
+		return "badge badge--info"
+	}
+}
+
+func auditStatusBadgeClass(status string) string {
+	switch status {
+	case store.AuditStatusCompleted, store.AuditStatusFixesApproved:
+		return "badge badge--ok"
+	case store.AuditStatusAwaitingHuman, store.AuditStatusAwaitingTriage:
+		return "badge badge--warn"
+	case store.AuditStatusFailed:
+		return "badge badge--danger"
+	case store.AuditStatusQueued, store.AuditStatusReviewing, store.AuditStatusRebuttalRunning:
+		return "badge badge--info"
+	default:
+		return "badge"
+	}
+}
+
+func findingCardClass(sev string) string {
+	switch sev {
+	case store.FindingSeverityCritical:
+		return "finding-card finding-card--critical"
+	case store.FindingSeverityHigh:
+		return "finding-card finding-card--high"
+	case store.FindingSeverityMedium:
+		return "finding-card finding-card--medium"
+	default:
+		return "finding-card finding-card--low"
+	}
+}
+
+func severityBadgeClass(sev string) string {
+	switch sev {
+	case store.FindingSeverityCritical:
+		return "badge badge--danger"
+	case store.FindingSeverityHigh:
+		return "badge badge--warn"
+	case store.FindingSeverityMedium:
+		return "badge badge--info"
+	default:
+		return "badge"
+	}
+}
+
+func triageBadgeClass(st string) string {
+	switch st {
+	case store.FindingTriageConfirmed:
+		return "badge badge--ok"
+	case store.FindingTriageDisputed:
+		return "badge badge--warn"
+	case store.FindingTriageDismissed:
+		return "badge"
+	default:
+		return "badge badge--info"
+	}
+}
+
+func countOpenComments(threads []store.ReviewCommentThread) int {
+	n := 0
+	for i := range threads {
+		if threads[i].Root.Status == store.CommentStatusOpen {
+			n++
+		}
+	}
+	return n
+}
+
+func countActionableFindings(audit *store.ReviewAuditDetail) (actionable, confirmed, approved int) {
+	if audit == nil {
+		return 0, 0, 0
+	}
+	for i := range audit.Findings {
+		f := &audit.Findings[i]
+		if f.DuplicateOfID != nil || f.TriageStatus == store.FindingTriageDismissed || f.FixedInRevision > 0 {
+			continue
+		}
+		actionable++
+		if f.TriageStatus == store.FindingTriageConfirmed {
+			confirmed++
+		}
+		if f.HumanDecision == store.FindingHumanApproved {
+			approved++
+		}
+	}
+	return actionable, confirmed, approved
+}
+
+func approveDisabledReason(review store.Review, rev store.ReviewRevision, threads []store.ReviewCommentThread, audit *store.ReviewAuditDetail) string {
+	if rev.Status == store.RevisionStatusDraft {
+		return "Draft revisions cannot be approved until marked ready."
+	}
+	if open := countOpenComments(threads); open > 0 {
+		return fmt.Sprintf("Resolve %d open comment(s) before approving.", open)
+	}
+	if audit != nil && !store.IsTerminalAuditStatus(audit.Audit.Status) &&
+		audit.Audit.Status != store.AuditStatusAwaitingHuman &&
+		audit.Audit.Status != store.AuditStatusFixesApproved {
+		return fmt.Sprintf("Wait for or cancel the active audit (%s) before approving.", audit.Audit.Status)
+	}
+	if review.Status == store.ReviewStatusArchived {
+		return "Reopen an archived review before approving."
+	}
+	return ""
+}
+
+func canRetryAuditRun(audit *store.ReviewAuditDetail, run store.ReviewAuditRun) bool {
+	if audit == nil || run.Status != store.AuditRunStatusFailed {
+		return false
+	}
+	switch audit.Audit.Status {
+	case store.AuditStatusAwaitingTriage, store.AuditStatusAwaitingHuman, store.AuditStatusFailed:
+		return true
+	default:
+		return false
+	}
+}
+
+templ ReviewHeaderActions(page store.ReviewPageData, compareRev int) {
+	{{ openComments := countOpenComments(page.Comments) }}
+	{{ approveBlock := approveDisabledReason(page.Review, page.Revision, page.Comments, page.LatestAudit) }}
+	<div
+		id="review-header-actions"
+		class="wb-header"
+		data-partial-url={ fmt.Sprintf("/reviews/%s/partials/header?revision=%d&compare=%d", url.PathEscape(page.Review.ID), page.Revision.Revision, compareRev) }
+	>
+		<div class="row" style="min-width:0">
+			<h1 class="wb-header__title">
+				<span>{ page.Review.Title }</span>
+				<span class={ reviewStatusBadgeClass(page.Review.Status) }>{ page.Review.Status }</span>
+				if page.Revision.Status == store.RevisionStatusDraft {
+					<span class="badge badge--ai">draft</span>
+				}
+			</h1>
+			<a class="badge" href={ templ.SafeURL("/projects/" + url.PathEscape(page.Review.Project)) }>{ page.Review.Project }</a>
+			<span class="mono muted" style="font-size:12px">{ page.Review.Branch } &lt;- { page.Review.BaseRef }</span>
+			if openComments > 0 {
+				<span class="badge badge--warn">{ fmt.Sprintf("%d open", openComments) }</span>
+			}
+		</div>
+		<div class="row">
+			if len(page.Revisions) > 1 {
+				<form method="get" action={ templ.SafeURL("/reviews/" + url.PathEscape(page.Review.ID)) } class="row">
+					<select name="revision" class="select select--sm" onchange="this.form.submit()" aria-label="Revision">
+						for _, rev := range page.Revisions {
+							<option value={ fmt.Sprintf("%d", rev.Revision) } selected?={ rev.Revision == page.Revision.Revision }>
+								r{ fmt.Sprintf("%d", rev.Revision) } ({ ShortSHA(rev.HeadSHA) })
+							</option>
+						}
+					</select>
+					<select name="compare" class="select select--sm" onchange="this.form.submit()" aria-label="Compare against revision">
+						<option value="0" selected?={ compareRev == 0 }>Base diff</option>
+						for _, rev := range page.Revisions {
+							if rev.Revision < page.Revision.Revision {
+								<option value={ fmt.Sprintf("%d", rev.Revision) } selected?={ rev.Revision == compareRev }>
+									vs r{ fmt.Sprintf("%d", rev.Revision) }
+								</option>
+							}
+						}
+					</select>
+				</form>
+			}
+			<button
+				type="button"
+				class="btn btn--xs"
+				hx-post={ "/reviews/" + url.PathEscape(page.Review.ID) + "/htmx/sync" }
+				hx-swap="none"
+			>Sync branch</button>
+			<button type="button" class="btn btn--xs" data-open-dialog="learn-pr-dialog">Learn PR</button>
+			if page.Review.Status == store.ReviewStatusApproved || page.Review.Status == store.ReviewStatusArchived {
+				<button
+					type="button"
+					class="btn btn--xs"
+					hx-post={ "/reviews/" + url.PathEscape(page.Review.ID) + "/htmx/status" }
+					hx-vals={ fmt.Sprintf(`{"status":"open","expected_revision":%d}`, page.Review.CurrentRevision) }
+					hx-target="#review-header-actions"
+					hx-swap="outerHTML"
+				>Reopen</button>
+			} else {
+				<button
+					type="button"
+					class="btn btn--ok btn--xs"
+					disabled?={ approveBlock != "" }
+					title={ approveBlock }
+					hx-post={ "/reviews/" + url.PathEscape(page.Review.ID) + "/htmx/status" }
+					hx-vals={ fmt.Sprintf(`{"status":"approved","expected_revision":%d}`, page.Review.CurrentRevision) }
+					hx-target="#review-header-actions"
+					hx-swap="outerHTML"
+				>Approve</button>
+			}
+			if page.Review.Status != store.ReviewStatusArchived {
+				<button
+					type="button"
+					class="btn btn--xs"
+					hx-post={ "/reviews/" + url.PathEscape(page.Review.ID) + "/htmx/status" }
+					hx-vals={ fmt.Sprintf(`{"status":"archived","expected_revision":%d}`, page.Review.CurrentRevision) }
+					hx-target="#review-header-actions"
+					hx-swap="outerHTML"
+				>Archive</button>
+			}
+			<button
+				type="button"
+				class="btn btn--danger btn--xs"
+				hx-delete={ "/reviews/" + url.PathEscape(page.Review.ID) + "/htmx" }
+				hx-confirm={ "Delete review " + page.Review.Title + "?" }
+			>Delete</button>
+		</div>
+	</div>
+}
+
+templ ReviewAuditStrip(page store.ReviewPageData, agentOnline bool) {
+	{{ audit := page.LatestAudit }}
+	{{ isDraft := page.Revision.Status == store.RevisionStatusDraft }}
+	<div
+		id="audit-strip"
+		class="wb-audit-strip"
+		data-partial-url={ fmt.Sprintf("/reviews/%s/partials/audit?revision=%d", url.PathEscape(page.Review.ID), page.Revision.Revision) }
+	>
+		<div class="row">
+			<span class={ "badge", templ.KV("badge--ok", agentOnline), templ.KV("badge--warn", !agentOnline) } data-presence-dot>
+				<span data-presence-label>
+					if agentOnline {
+						Agent online
+					} else {
+						Agent offline
+					}
+				</span>
+			</span>
+			if audit == nil {
+				<span class="muted">No multi-agent audit run for r{ fmt.Sprintf("%d", page.Revision.Revision) }.</span>
+			} else {
+				<span class={ auditStatusBadgeClass(audit.Audit.Status) }>Audit: { audit.Audit.Status }</span>
+				for _, run := range audit.Runs {
+					<span class={ auditStatusBadgeClass(run.Status) } title={ run.StageMessage + " " + run.ErrorMessage }>
+						{ run.Reviewer }: { run.Status }
+					</span>
+					if canRetryAuditRun(audit, run) {
+						<button
+							type="button"
+							class="btn btn--xs"
+							hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/runs/%s/retry", url.PathEscape(page.Review.ID), url.PathEscape(audit.Audit.ID), url.PathEscape(run.Reviewer)) }
+							hx-target="#audit-strip"
+							hx-swap="outerHTML"
+						>Retry { run.Reviewer }</button>
+					}
+				}
+				if audit.Audit.ErrorMessage != "" {
+					<span style="color:var(--danger)" title={ audit.Audit.ErrorMessage }>{ audit.Audit.ErrorMessage }</span>
+				}
+			}
+		</div>
+		<div class="row">
+			if audit != nil && !store.IsTerminalAuditStatus(audit.Audit.Status) {
+				<button
+					type="button"
+					class="btn btn--danger btn--xs"
+					hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/cancel", url.PathEscape(page.Review.ID), url.PathEscape(audit.Audit.ID)) }
+					hx-target="#audit-strip"
+					hx-swap="outerHTML"
+				>Cancel audit</button>
+			}
+			if audit == nil || store.IsTerminalAuditStatus(audit.Audit.Status) || audit.Audit.Status == store.AuditStatusAwaitingHuman {
+				<button
+					type="button"
+					class="btn btn--xs"
+					disabled?={ isDraft }
+					if isDraft {
+						title="Mark revision ready before starting an audit."
+					}
+					hx-post={ "/reviews/" + url.PathEscape(page.Review.ID) + "/htmx/audits/start" }
+					hx-vals={ fmt.Sprintf(`{"revision":%d,"mode":"full"}`, page.Revision.Revision) }
+					hx-target="#audit-strip"
+					hx-swap="outerHTML"
+				>Run full audit</button>
+				if page.Revision.Revision > 1 {
+					<button
+						type="button"
+						class="btn btn--xs"
+						disabled?={ isDraft }
+						if isDraft {
+							title="Mark revision ready before starting a delta audit."
+						}
+						hx-post={ "/reviews/" + url.PathEscape(page.Review.ID) + "/htmx/audits/start" }
+						hx-vals={ fmt.Sprintf(`{"revision":%d,"mode":"delta"}`, page.Revision.Revision) }
+						hx-target="#audit-strip"
+						hx-swap="outerHTML"
+					>Re-check delta</button>
+				}
+			}
+		</div>
+	</div>
+}
+
+templ ReviewFindingCard(reviewID, auditID string, f store.ReviewFinding, canDecide bool, showFileJump bool) {
+	<article id={ fmt.Sprintf("finding-%d", f.ID) } class={ findingCardClass(f.Severity) } data-finding-category={ f.Category }>
+		<div class="finding-card__head">
+			<div class="finding-card__meta">
+				<span class={ severityBadgeClass(f.Severity) }>{ f.Severity }</span>
+				<span class="badge">{ f.Category }</span>
+				<span class="badge badge--ai">{ f.Reviewer }</span>
+				<span class={ triageBadgeClass(f.TriageStatus) }>{ f.TriageStatus }</span>
+				if f.HumanDecision == store.FindingHumanApproved {
+					<span class="badge badge--ok">queued for fix</span>
+				} else if f.HumanDecision == store.FindingHumanRejected {
+					<span class="badge">skipped</span>
+				}
+				if f.FixedInRevision > 0 {
+					<span class="badge badge--ok">fixed in r{ fmt.Sprintf("%d", f.FixedInRevision) }</span>
+				}
+			</div>
+			if showFileJump && f.FilePath != "" {
+				<button
+					type="button"
+					class="badge"
+					data-jump-file={ f.FilePath }
+					data-jump-line={ fmt.Sprintf("%d", f.StartLine) }
+				>
+					{ f.FilePath }
+					if f.StartLine > 0 {
+						{ fmt.Sprintf(":%d", f.StartLine) }
+					}
+				</button>
+			}
+		</div>
+		<div class="finding-card__title">{ f.Title }</div>
+		<div class="prose" style="margin-top:4px">
+			@MarkdownComponent(f.BodyMD)
+		</div>
+		if strings.TrimSpace(f.TriggerMD) != "" {
+			<div class="finding-card__triage">
+				<strong>Trigger:</strong>
+				<div class="prose">@MarkdownComponent(f.TriggerMD)</div>
+			</div>
+		}
+		if strings.TrimSpace(f.SuggestedFixMD) != "" {
+			<div class="finding-card__triage">
+				<strong>Suggested fix:</strong>
+				<div class="prose">@MarkdownComponent(f.SuggestedFixMD)</div>
+			</div>
+		}
+		if strings.TrimSpace(f.MainAgentNote) != "" {
+			<div class="finding-card__triage">
+				<strong>Main agent ({ f.TriageStatus }):</strong>
+				<div class="prose">@MarkdownComponent(f.MainAgentNote)</div>
+			</div>
+		}
+		for _, msg := range f.Messages {
+			<div class="thread-msg">
+				<div class="row" style="margin-bottom:3px">
+					<span class="badge">{ msg.Author }</span>
+					if msg.Reviewer != "" {
+						<span class="badge badge--ai">{ msg.Reviewer }</span>
+					}
+					if msg.Stance != "" {
+						<span class="badge">{ msg.Stance }</span>
+					}
+					<span class="subtle" style="font-size:11px">{ FormatTimeShort(msg.CreatedAt) }</span>
+				</div>
+				<div class="prose">@MarkdownComponent(msg.BodyMD)</div>
+			</div>
+		}
+		if f.DuplicateOfID == nil && f.FixedInRevision == 0 {
+			<div class="finding-card__actions">
+				<div class="row">
+					if canDecide {
+						<button
+							type="button"
+							class={ "btn btn--xs", templ.KV("btn--ok", f.HumanDecision == store.FindingHumanApproved) }
+							hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/decision", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
+							hx-vals='{"decision":"approved"}'
+							hx-swap="none"
+						>Queue fix</button>
+						<button
+							type="button"
+							class={ "btn btn--xs", templ.KV("btn--danger", f.HumanDecision == store.FindingHumanRejected) }
+							hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/decision", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
+							hx-vals='{"decision":"rejected"}'
+							hx-swap="none"
+						>Skip</button>
+						if f.HumanDecision != store.FindingHumanPending {
+							<button
+								type="button"
+								class="btn btn--ghost btn--xs"
+								hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/decision", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
+								hx-vals='{"decision":"pending"}'
+								hx-swap="none"
+							>Reset</button>
+						}
+					}
+				</div>
+				<details>
+					<summary class="btn btn--ghost btn--xs" style="list-style:none">Ask { f.Reviewer }</summary>
+					<form
+						class="inline-composer stack stack--sm"
+						hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/ask", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
+						hx-swap="none"
+					>
+						<textarea class="textarea" name="body_md" rows="2" required placeholder={ "Ask " + f.Reviewer + " a follow-up question..." }></textarea>
+						<div class="row row--between">
+							<span class="subtle" style="font-size:11px">Dispatches a durable reviewer reply</span>
+							<button type="submit" class="btn btn--primary btn--xs">Send to { f.Reviewer }</button>
+						</div>
+					</form>
+				</details>
+			</div>
+		}
+	</article>
+}
+
+templ ReviewCommentThreadCard(reviewID string, thread store.ReviewCommentThread, showFileJump bool) {
+	<article id={ fmt.Sprintf("comment-thread-%d", thread.Root.ID) } class="finding-card finding-card--note">
+		<div class="finding-card__head">
+			<div class="finding-card__meta">
+				<span class="badge">{ thread.Root.Author }</span>
+				<span class={ "badge", templ.KV("badge--warn", thread.Root.Status == store.CommentStatusOpen), templ.KV("badge--info", thread.Root.Status == store.CommentStatusAddressed), templ.KV("badge--ok", thread.Root.Status == store.CommentStatusResolved) }>{ thread.Root.Status }</span>
+				<span class="subtle" style="font-size:11px">{ FormatTimeShort(thread.Root.CreatedAt) }</span>
+			</div>
+			<div class="row">
+				if showFileJump && thread.Root.FilePath != "" {
+					<button
+						type="button"
+						class="badge"
+						data-jump-file={ thread.Root.FilePath }
+						data-jump-line={ fmt.Sprintf("%d", thread.Root.StartLine) }
+					>
+						{ thread.Root.FilePath }
+						if thread.Root.StartLine > 0 {
+							{ fmt.Sprintf(":%d", thread.Root.StartLine) }
+						}
+					</button>
+				}
+				if thread.Root.Status != store.CommentStatusResolved {
+					<button
+						type="button"
+						class="btn btn--ok btn--xs"
+						hx-post={ fmt.Sprintf("/reviews/%s/htmx/comments/%d/status", url.PathEscape(reviewID), thread.Root.ID) }
+						hx-vals='{"status":"resolved"}'
+						hx-swap="none"
+					>Resolve</button>
+				} else {
+					<button
+						type="button"
+						class="btn btn--xs"
+						hx-post={ fmt.Sprintf("/reviews/%s/htmx/comments/%d/status", url.PathEscape(reviewID), thread.Root.ID) }
+						hx-vals='{"status":"open"}'
+						hx-swap="none"
+					>Reopen</button>
+				}
+			</div>
+		</div>
+		<div class="prose">@MarkdownComponent(thread.Root.Body)</div>
+		for _, reply := range thread.Replies {
+			<div class="thread-msg">
+				<div class="row" style="margin-bottom:3px">
+					<span class="badge">{ reply.Author }</span>
+					<span class="subtle" style="font-size:11px">{ FormatTimeShort(reply.CreatedAt) }</span>
+				</div>
+				<div class="prose">@MarkdownComponent(reply.Body)</div>
+			</div>
+		}
+		<details style="margin-top:8px">
+			<summary class="btn btn--ghost btn--xs" style="list-style:none">Reply</summary>
+			<form
+				class="inline-composer stack stack--sm"
+				hx-post={ "/reviews/" + url.PathEscape(reviewID) + "/htmx/comments" }
+				hx-swap="none"
+			>
+				<input type="hidden" name="parent_id" value={ fmt.Sprintf("%d", thread.Root.ID) }/>
+				<input type="hidden" name="file_path" value={ thread.Root.FilePath }/>
+				<input type="hidden" name="side" value={ thread.Root.Side }/>
+				<input type="hidden" name="start_line" value={ fmt.Sprintf("%d", thread.Root.StartLine) }/>
+				<input type="hidden" name="end_line" value={ fmt.Sprintf("%d", thread.Root.EndLine) }/>
+				<textarea class="textarea" name="body" rows="2" required placeholder="Write a reply..."></textarea>
+				<div class="row" style="justify-content:flex-end">
+					<button type="submit" class="btn btn--primary btn--xs">Reply</button>
+				</div>
+			</form>
+		</details>
+	</article>
+}
+
+templ ReviewFindingsPanel(page store.ReviewPageData) {
+	{{ audit := page.LatestAudit }}
+	{{ actionable, _, _ := countActionableFindings(audit) }}
+	{{ canDecide := audit != nil && CanInteractWithFixQueue(page.Review.Status, audit.Audit.Status, actionable) }}
+	<div
+		id="findings-panel"
+		class="wb-panel__inner stack"
+		data-partial-url={ fmt.Sprintf("/reviews/%s/partials/findings?revision=%d", url.PathEscape(page.Review.ID), page.Revision.Revision) }
+	>
+		if audit == nil {
+			<div class="empty">
+				<p class="empty__title">No audit findings yet</p>
+				<p>Run a multi-agent audit from the top bar to inspect this revision with agy and codex.</p>
+			</div>
+		} else {
+			if strings.TrimSpace(audit.Audit.TriageSummaryMD) != "" {
+				<section class="card stack stack--sm">
+					<h2 style="margin:0;font-size:14.5px">Main Agent Triage Summary</h2>
+					<div class="prose">@MarkdownComponent(audit.Audit.TriageSummaryMD)</div>
+				</section>
+			}
+			{{ var activeFindings, dismissedFindings []store.ReviewFinding }}
+			{{
+				for _, f := range audit.Findings {
+					if f.DuplicateOfID != nil || f.TriageStatus == store.FindingTriageDismissed {
+						dismissedFindings = append(dismissedFindings, f)
+					} else {
+						activeFindings = append(activeFindings, f)
+					}
+				}
+			}}
+			if len(activeFindings) == 0 {
+				<div class="empty">
+					<p class="empty__title">Zero active findings</p>
+					<p>All findings are resolved or dismissed for this revision.</p>
+				</div>
+			} else {
+				<div class="stack">
+					for _, f := range activeFindings {
+						@ReviewFindingCard(page.Review.ID, audit.Audit.ID, f, canDecide, true)
+					}
+				</div>
+			}
+			if len(dismissedFindings) > 0 {
+				<details class="card">
+					<summary style="cursor:pointer;font-weight:500">Dismissed &amp; duplicate findings ({ fmt.Sprintf("%d", len(dismissedFindings)) })</summary>
+					<div class="stack" style="margin-top:12px">
+						for _, f := range dismissedFindings {
+							@ReviewFindingCard(page.Review.ID, audit.Audit.ID, f, false, true)
+						}
+					</div>
+				</details>
+			}
+		}
+	</div>
+}
+
+templ ReviewDiscussionPanel(page store.ReviewPageData) {
+	<div
+		id="discussion-panel"
+		class="wb-panel__inner stack"
+		data-partial-url={ fmt.Sprintf("/reviews/%s/partials/discussion?revision=%d", url.PathEscape(page.Review.ID), page.Revision.Revision) }
+	>
+		<form
+			class="card stack stack--sm"
+			hx-post={ "/reviews/" + url.PathEscape(page.Review.ID) + "/htmx/comments" }
+			hx-swap="none"
+		>
+			<input type="hidden" name="side" value="general"/>
+			<label class="field__label" for="general-comment-body">Ask a general review question</label>
+			<textarea id="general-comment-body" class="textarea" name="body" rows="3" required placeholder="Ask about architecture, edge cases, or rollout risks (Ctrl+Enter to submit)..."></textarea>
+			<div class="row" style="justify-content:flex-end">
+				<button type="submit" class="btn btn--primary btn--xs">Post question</button>
+			</div>
+		</form>
+		if len(page.Comments) == 0 {
+			<div class="empty">
+				<p class="empty__title">No discussion threads yet</p>
+				<p>Ask a general question above or click the gutter + icon on any diff line to start a thread.</p>
+			</div>
+		} else {
+			<div class="stack">
+				for _, thread := range page.Comments {
+					@ReviewCommentThreadCard(page.Review.ID, thread, true)
+				}
+			</div>
+		}
+	</div>
+}
+
+templ ReviewFixQueueBar(page store.ReviewPageData) {
+	{{ audit := page.LatestAudit }}
+	{{ actionable, confirmed, approved := countActionableFindings(audit) }}
+	{{ show := audit != nil && CanInteractWithFixQueue(page.Review.Status, audit.Audit.Status, actionable) }}
+	<div
+		id="fix-queue-bar"
+		data-partial-url={ fmt.Sprintf("/reviews/%s/partials/fix-queue?revision=%d", url.PathEscape(page.Review.ID), page.Revision.Revision) }
+	>
+		if show {
+			<div class="fix-bar">
+				<div class="row">
+					<span class="badge badge--ok">{ fmt.Sprintf("%d queued", approved) }</span>
+					<span class="muted" style="font-size:12.5px">{ fmt.Sprintf("%d confirmed / %d actionable findings", confirmed, actionable) }</span>
+				</div>
+				<div class="row">
+					<button
+						type="button"
+						class="btn btn--xs"
+						hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/fix-plan", url.PathEscape(page.Review.ID), url.PathEscape(audit.Audit.ID)) }
+						hx-vals='{"preset":"confirmed"}'
+						hx-swap="none"
+					>Queue all confirmed</button>
+					<button
+						type="button"
+						class="btn btn--xs"
+						hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/fix-plan", url.PathEscape(page.Review.ID), url.PathEscape(audit.Audit.ID)) }
+						hx-vals='{"preset":"none"}'
+						hx-swap="none"
+					>No fixes needed</button>
+					<button
+						type="button"
+						class="btn btn--primary btn--xs"
+						disabled?={ approved == 0 }
+						hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/fix-plan", url.PathEscape(page.Review.ID), url.PathEscape(audit.Audit.ID)) }
+						hx-vals='{"preset":"queued"}'
+						hx-swap="none"
+					>Approve fix queue ({ fmt.Sprintf("%d", approved) })</button>
+				</div>
+			</div>
+		}
+	</div>
+}
