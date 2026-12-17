@@ -192,7 +192,6 @@ var expectedMCPTools = []string{
 	"get_global_instructions",
 	"get_learnings",
 	"get_note",
-	"get_project_brief",
 	"get_resources",
 	"get_review",
 	"get_review_comments",
@@ -1158,17 +1157,6 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP record_benchmark = %+v, err=%v", benchRes, err)
 	}
 
-	if err := st.UpsertProjectBrief(ctx, "krakozhia", "# Krakozhia\nReady.", "h1"); err != nil {
-		t.Fatalf("UpsertProjectBrief: %v", err)
-	}
-	briefRes, err := session.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "get_project_brief",
-		Arguments: map[string]any{"project": "krakozhia"},
-	})
-	if err != nil || briefRes.IsError {
-		t.Fatalf("MCP get_project_brief = %+v, err=%v", briefRes, err)
-	}
-
 	// REST and MCP find_related end-to-end (including linked benchmark and semantic neighbor).
 	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/related?kind=doc&id=krakozhia/arch&depth=2&limit=5", nil)
 	if code != http.StatusOK || !strings.Contains(string(body), `"evidenced_by"`) || !strings.Contains(string(body), "infra/gpu-note") {
@@ -1391,9 +1379,6 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("SaveDocument %s: %v", item.name, err)
 		}
-		if ok, err := st.UpdateChunkEnrichment(ctx, "krakozhia/"+item.name+"#0", 0, item.prefix, vec); err != nil || !ok {
-			t.Fatalf("UpdateChunkEnrichment %s: ok=%v err=%v", item.name, ok, err)
-		}
 	}
 	if err := st.AddRecordLink(ctx, store.RecordLink{
 		SourceKind: "doc",
@@ -1465,9 +1450,6 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 	for _, p := range inf.lastRerankDocs {
 		if len([]rune(p)) > 2000 {
 			t.Fatalf("rerank passage rune length = %d, want <= 2000", len([]rune(p)))
-		}
-		if strings.Contains(p, "Alpha Rerank") && !strings.Contains(p, "Prefix alpha context.") {
-			t.Fatalf("rerank passage missing context prefix: %q", p)
 		}
 	}
 
@@ -2153,7 +2135,7 @@ func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {
 		}
 	}
 
-	// Second ingest with Chats + ProjectRepos for an already-synced repo skips SyncRepo and queues distill_project_roadmap.
+	// Second ingest with Chats and ProjectRepos for an already-synced repo skips SyncRepo and queues extract_learnings.
 	reqsBefore := len(reqs)
 	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/chats/ingest", map[string]any{
 		"project_repos": []map[string]any{
@@ -2169,7 +2151,7 @@ func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {
 				"project":        "core",
 				"repo_full_name": "rustatian/krakozhia",
 				"title":          "Map synced repo to new chat project",
-				"raw_excerpt":    "User: Link core to synced repo.\nAssistant: Roadmap queued.",
+				"raw_excerpt":    "User: Link core to synced repo.\nAssistant: Linked.",
 			},
 		},
 	})
@@ -2181,9 +2163,9 @@ func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {
 		t.Fatalf("ListEnrichmentJobs(core): %v", err)
 	}
 	if !slices.ContainsFunc(jobs, func(j store.EnrichmentJob) bool {
-		return j.JobType == "distill_project_roadmap" && j.TargetID == "core"
+		return j.JobType == "extract_learnings" && j.TargetID == "claude:sync-3"
 	}) {
-		t.Fatalf("expected distill_project_roadmap job for core after chats-before-project_repos ingest, got %+v", jobs)
+		t.Fatalf("expected extract_learnings job for core chat ingest, got %+v", jobs)
 	}
 	mu.Lock()
 	reqsAfter := len(requestedRepos)

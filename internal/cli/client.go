@@ -300,15 +300,6 @@ func (c *Client) CompareBenchmarks(ctx context.Context, project, suite, metric s
 	return out.Benchmarks, err
 }
 
-// GetBrief calls GET /api/v1/briefs.
-func (c *Client) GetBrief(ctx context.Context, project string) (store.ProjectBrief, error) {
-	q := url.Values{}
-	q.Set("project", project)
-	var out store.ProjectBrief
-	err := c.doJSON(ctx, http.MethodGet, "/api/v1/briefs?"+q.Encode(), nil, &out)
-	return out, err
-}
-
 // GetGlobalInstructions calls GET /api/v1/instructions.
 func (c *Client) GetGlobalInstructions(ctx context.Context, revision int) (store.GlobalInstructions, error) {
 	path := "/api/v1/instructions"

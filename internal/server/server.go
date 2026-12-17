@@ -192,7 +192,6 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "POST /api/v1/benchmarks", s.handleRecordBenchmark)
 	s.handleAuthed(mux, "GET /api/v1/benchmarks", s.handleQueryBenchmarks)
 	s.handleAuthed(mux, "GET /api/v1/benchmarks/compare", s.handleCompareBenchmarks)
-	s.handleAuthed(mux, "GET /api/v1/briefs", s.handleGetBrief)
 	s.handleAuthed(mux, "GET /api/v1/instructions", s.handleGetGlobalInstructions)
 	s.handleAuthed(mux, "POST /api/v1/instructions", s.handleSaveGlobalInstructions)
 	s.handleAuthed(mux, "GET /api/v1/learnings", s.handleListLearnings)
@@ -472,9 +471,6 @@ func buildRerankPassage(h *store.SearchHit) string {
 	var parts []string
 	if header := strings.TrimSpace(h.Title + " " + h.HeadingPath); header != "" {
 		parts = append(parts, header)
-	}
-	if prefix := strings.TrimSpace(h.ContextPrefix); prefix != "" {
-		parts = append(parts, prefix)
 	}
 	if snippet := strings.TrimSpace(h.Snippet); snippet != "" {
 		parts = append(parts, snippet)
@@ -1131,7 +1127,7 @@ func (s *Server) handleGetNote(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, n)
 }
 
-// IngestChatsRequest submits a batch of redacted chat excerpts for async distillation.
+// IngestChatsRequest submits a batch of redacted chat excerpts for async learning extraction.
 type IngestChatsRequest struct {
 	Chats        []store.IngestChatInput  `json:"chats"`
 	ProjectRepos []store.ProjectRepoInput `json:"project_repos,omitempty"`
@@ -1290,20 +1286,6 @@ func (s *Server) handleCompareBenchmarks(w http.ResponseWriter, r *http.Request)
 		rows = []store.Benchmark{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"benchmarks": rows})
-}
-
-func (s *Server) handleGetBrief(w http.ResponseWriter, r *http.Request) {
-	project := r.URL.Query().Get("project")
-	if strings.TrimSpace(project) == "" {
-		writeError(w, badRequestError{msg: "project is required"})
-		return
-	}
-	brief, err := s.store.GetProjectBrief(r.Context(), project)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, brief)
 }
 
 func (s *Server) handleGetGlobalInstructions(w http.ResponseWriter, r *http.Request) {

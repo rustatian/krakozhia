@@ -28,7 +28,6 @@ type uiStore interface {
 	ListNotes(ctx context.Context, project, noteType string, limit int) ([]store.Note, error)
 	GetNote(ctx context.Context, id string) (store.Note, error)
 	QueryBenchmarks(ctx context.Context, filter store.BenchmarkFilter) ([]store.Benchmark, error)
-	GetProjectBrief(ctx context.Context, project string) (store.ProjectBrief, error)
 	ListRecordLinks(ctx context.Context, targetKind, targetID string) ([]store.RecordLink, error)
 	ListReposForProject(ctx context.Context, project string) ([]store.GitHubRepo, error)
 	ListGitHubItems(ctx context.Context, filter store.GitHubItemFilter) ([]store.GitHubItem, error)
@@ -253,13 +252,6 @@ func (a *uiAPI) handleProject(w http.ResponseWriter, r *http.Request) {
 	docType := strings.TrimSpace(q.Get("type"))
 	jobStatus := normalizeUIJobStatus(q.Get("status"))
 
-	var brief *store.ProjectBrief
-	if b, err := a.store.GetProjectBrief(ctx, project); err == nil {
-		brief = &b
-	} else if !errors.Is(err, store.ErrNotFound) {
-		writeError(w, err)
-		return
-	}
 	allDocs, err := a.store.ListDocuments(ctx, project, "", 100)
 	if err != nil {
 		writeError(w, err)
@@ -324,7 +316,7 @@ func (a *uiAPI) handleProject(w http.ResponseWriter, r *http.Request) {
 	}
 
 	totalJobs := jobCounts["running"] + jobCounts["pending"] + jobCounts["failed"] + jobCounts["done"]
-	if brief == nil && len(allDocs) == 0 && len(notes) == 0 && len(benchmarks) == 0 && len(resources) == 0 && len(reviews) == 0 && len(tutorials) == 0 && len(repos) == 0 && len(ghItems) == 0 && totalJobs == 0 {
+	if len(allDocs) == 0 && len(notes) == 0 && len(benchmarks) == 0 && len(resources) == 0 && len(reviews) == 0 && len(tutorials) == 0 && len(repos) == 0 && len(ghItems) == 0 && totalJobs == 0 {
 		writeError(w, store.ErrNotFound)
 		return
 	}
@@ -332,11 +324,10 @@ func (a *uiAPI) handleProject(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"project":           project,
 		"requested_project": requested,
-		"brief":             brief,
 		"documents":         nonNilSlice(docs),
 		"doc_count":         len(allDocs),
 		"doc_type":          docType,
-		"doc_types":         []string{"chat", "spec", "plan", "report", "roadmap", "decision", "guide"},
+		"doc_types":         []string{"spec", "plan", "report", "decision", "guide"},
 		"notes":             nonNilSlice(notes),
 		"benchmarks":        nonNilSlice(benchmarks),
 		"resources":         nonNilSlice(resources),

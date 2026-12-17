@@ -71,14 +71,13 @@ type SetReviewFindingDecisionRequest struct {
 	Decision string `json:"decision"`
 }
 
-// ReviewAuditContextResponse bundles review snapshots, global instructions, project brief,
+// ReviewAuditContextResponse bundles review snapshots, global instructions,
 // active learnings, and prior revision triage verdicts in one call for review workers.
 type ReviewAuditContextResponse struct {
 	ReviewDetail       ReviewDetailResponse      `json:"review_detail"`
 	BaseDetail         *ReviewDetailResponse     `json:"base_detail,omitempty"`
 	DesignDoc          *store.Document           `json:"design_doc,omitempty"`
 	GlobalInstructions *store.GlobalInstructions `json:"global_instructions,omitempty"`
-	ProjectBrief       *store.ProjectBrief       `json:"project_brief,omitempty"`
 	Learnings          []store.Learning          `json:"learnings"`
 	PriorAudit         *store.ReviewAuditDetail  `json:"prior_audit,omitempty"`
 }

@@ -283,7 +283,6 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 					ReviewDetail:       revDetail,
 					DesignDoc:          &store.Document{ID: "krakozhia/kv-design", Revision: 2, ContentMD: "# KV Plugin Design\n\nLinked design contract."},
 					GlobalInstructions: &store.GlobalInstructions{Revision: 3, ContentMD: "## Core rules\nUse STE English."},
-					ProjectBrief:       &store.ProjectBrief{Project: "krakozhia", BriefMD: "# Krakozhia Brief\nSingle-user KB."},
 					Learnings: []store.Learning{
 						{ID: "code-review-principles", Category: "workflow", Title: "Simplification", Content: "Remove dead code.", Status: store.LearningStatusActive},
 					},
@@ -355,7 +354,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		if !strings.Contains(string(rawArgs), "-r agy-hb-1") {
 			t.Fatalf("expected heartbeat session resumed (-r agy-hb-1), got args: %q", string(rawArgs))
 		}
-		for _, want := range []string{"Use STE English.", "DESIGN_DOC.md", "krakozhia/kv-design", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md", "LEARNINGS.md", "PROJECT_BRIEF.md", "PRIOR_TRIAGE.md", "simplification", "dead_test"} {
+		for _, want := range []string{"Use STE English.", "DESIGN_DOC.md", "krakozhia/kv-design", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md", "LEARNINGS.md", "PRIOR_TRIAGE.md", "simplification", "dead_test"} {
 			if !strings.Contains(string(rawArgs), want) {
 				t.Fatalf("expected %q in prompt args, got: %q", want, string(rawArgs))
 			}
@@ -364,10 +363,9 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 			t.Fatalf("expected materialized AGENTS.md in stableReviewDir: %v", err)
 		}
 		for fileName, wantSubstr := range map[string]string{
-			"DESIGN_DOC.md":    "Linked design contract.",
-			"LEARNINGS.md":     "code-review-principles",
-			"PROJECT_BRIEF.md": "Single-user KB.",
-			"PRIOR_TRIAGE.md":  "No workflow versioning needed.",
+			"DESIGN_DOC.md":   "Linked design contract.",
+			"LEARNINGS.md":    "code-review-principles",
+			"PRIOR_TRIAGE.md": "No workflow versioning needed.",
 		} {
 			raw, err := os.ReadFile(filepath.Join(tmpDir, "work", "rev_1", "rev-2", "review", fileName))
 			if err != nil {
@@ -928,11 +926,10 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 		skillDirs:          dirs,
 		hostSkillCount:     len(entries) + 1,
 		globalInstructions: globalInst,
-		hasProjectBrief:    true,
 		learningCount:      3,
 		hasPriorTriage:     true,
 	})
-	for _, want := range []string{"## Global Instructions (from krakozhia)", globalInst, "GLOBAL_AGENTS.md", "PROJECT_BRIEF.md", "LEARNINGS.md", "PRIOR_TRIAGE.md", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md", "simplification", "dead_test", "search_knowledge"} {
+	for _, want := range []string{"## Global Instructions (from krakozhia)", globalInst, "GLOBAL_AGENTS.md", "LEARNINGS.md", "PRIOR_TRIAGE.md", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md", "simplification", "dead_test", "search_knowledge"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("audit prompt missing %q:\n%s", want, prompt)
 		}

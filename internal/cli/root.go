@@ -61,7 +61,7 @@ func newRootCmd(env *cliEnv) *cobra.Command {
 		Use:   "krakozhia",
 		Short: "Self-hosted knowledge base, code review, and tutorial CLI for coding agents",
 		Long: `krakozhia is the CLI and server for the self-hosted Krakozhia knowledge base.
-Use it to read project briefs, search notes and documents, save versioned documents, manage durable learnings and curated resources, record benchmarks, publish interactive code reviews, and build or run tutorials.
+Use it to search notes and documents, save versioned documents, manage durable learnings and curated resources, record benchmarks, publish interactive code reviews, and build or run tutorials.
 
 Agent Quick Start:
 - Run "krakozhia help --all" to print the full command, argument, flag, and environment variable reference in one output.
@@ -83,8 +83,7 @@ Client Configuration:
 		Example: `  # Print the complete CLI reference for an agent session
   krakozhia help --all
 
-  # Load a project brief and search stored knowledge
-  krakozhia brief krakozhia
+  # Search stored knowledge
   krakozhia search --project krakozhia --kind doc "review watcher"
 
   # List active learnings for a project and language
@@ -107,7 +106,6 @@ Client Configuration:
 
 	root.AddCommand(
 		// Knowledge reading
-		newBriefCmd(env),
 		newSearchCmd(env),
 		newShowCmd(env),
 		newListCmd(env),
@@ -240,8 +238,8 @@ Optional server and inference environment variables:
   KRAKOZHIA_ENRICH_WORKERS              Background GPU enrichment worker count (default "1", 0 disables workers)
 
 Optional GitHub sync environment variables:
-  KRAKOZHIA_GITHUB_OWNERS               Comma-separated GitHub orgs or users to sync with roadmaps
-  KRAKOZHIA_GITHUB_REPOS                Comma-separated owner/repo entries to sync without org roadmaps
+  KRAKOZHIA_GITHUB_OWNERS               Comma-separated GitHub orgs or users to sync
+  KRAKOZHIA_GITHUB_REPOS                Comma-separated owner/repo entries to sync
   KRAKOZHIA_GITHUB_TOKEN                Default GitHub read-only token
   KRAKOZHIA_GITHUB_TOKENS               Per-owner owner=token overrides
   KRAKOZHIA_GITHUB_SYNC_INTERVAL        Polling interval for GitHub sync (default "2h")

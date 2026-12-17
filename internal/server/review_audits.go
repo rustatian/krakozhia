@@ -439,13 +439,6 @@ func (s *Server) handleGetReviewAuditContext(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if brief, briefErr := s.store.GetProjectBrief(ctx, detail.Review.Project); briefErr == nil {
-		resp.ProjectBrief = &brief
-	} else if !errors.Is(briefErr, store.ErrNotFound) {
-		writeError(w, briefErr)
-		return
-	}
-
 	langs := collectReviewLanguages(detail.Files)
 	filter := store.LearningFilter{
 		Status:         store.LearningStatusActive,

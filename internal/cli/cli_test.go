@@ -31,7 +31,6 @@ type fakeServerState struct {
 	lastRelatedQuery  string
 	savedDocs         []server.SaveDocumentRequest
 	recordedBench     []store.RecordBenchmarkInput
-	brief             store.ProjectBrief
 	docResp           server.GetDocumentResponse
 	noteResp          store.Note
 	listDocs          []store.Document
@@ -141,8 +140,6 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 			})
 		case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/benchmarks" || r.URL.Path == "/api/v1/benchmarks/compare"):
 			_ = json.NewEncoder(w).Encode(map[string]any{"benchmarks": st.benchRows})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/briefs":
-			_ = json.NewEncoder(w).Encode(st.brief)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/instructions":
 			_ = json.NewEncoder(w).Encode(st.instructions)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/instructions":
@@ -625,7 +622,7 @@ func TestSyncDefaultsSourceAgentToClaude(t *testing.T) {
 	}
 }
 
-func TestSaveShowListBenchBriefAndEval(t *testing.T) {
+func TestSaveShowListBenchAndEval(t *testing.T) {
 	dHit := 0.20
 	dMiss := 0.70
 	tHit := 0.30
@@ -644,7 +641,6 @@ func TestSaveShowListBenchBriefAndEval(t *testing.T) {
 		benchRows: []store.Benchmark{
 			{ID: 1, Project: "proj", Suite: "eval", Metric: "recall", Value: 0.9, Unit: "ratio", Status: "baseline", RecordedAt: now},
 		},
-		brief: store.ProjectBrief{Project: "proj", BriefMD: "# proj brief\nReady."},
 		searchResponse: server.SearchResponse{
 			Hits: []store.SearchHit{
 				{Kind: "note", ID: "-p/rel", Distance: &dHit, TextScore: &tHit, UpdatedAt: now},
@@ -717,14 +713,6 @@ func TestSaveShowListBenchBriefAndEval(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "0.9") {
 		t.Fatalf("bench compare = %q", out.String())
-	}
-
-	out.Reset()
-	if err := cli.Run([]string{"brief", "proj"}, nil, &out, &errBuf); err != nil {
-		t.Fatalf("brief: %v", err)
-	}
-	if !strings.Contains(out.String(), "# proj brief") {
-		t.Fatalf("brief = %q", out.String())
 	}
 
 	testset := filepath.Join(t.TempDir(), "test.jsonl")
@@ -1291,7 +1279,6 @@ func TestCLIProjectCommands(t *testing.T) {
 				DocumentsRenamed: []store.RenamedDocument{
 					{FromID: req.From + "/design", ToID: req.To + "/design-" + req.From},
 				},
-				RoadmapsDropped:   1,
 				NotesMoved:        3,
 				BenchmarksMoved:   1,
 				ChatsMoved:        4,
@@ -1299,7 +1286,6 @@ func TestCLIProjectCommands(t *testing.T) {
 				ProjectReposMoved: 1,
 				GitHubItemsMoved:  5,
 				JobsMoved:         6,
-				BriefDeleted:      true,
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/aliases":
 			_ = json.NewEncoder(w).Encode(map[string]any{

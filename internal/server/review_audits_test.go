@@ -754,15 +754,12 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	h := newAuditTestHarness(t)
 	ctx := t.Context()
 
-	// Seed global instructions, project brief, and scoped active/candidate learnings.
+	// Seed global instructions and scoped active/candidate learnings.
 	if _, err := h.store.SaveGlobalInstructions(ctx, store.SaveGlobalInstructionsInput{
 		ContentMD:   "## Core rules\nKeep code simple.",
 		SourceAgent: "webui",
 	}); err != nil {
 		t.Fatalf("SaveGlobalInstructions: %v", err)
-	}
-	if err := h.store.UpsertProjectBrief(ctx, "krakozhia", "# Krakozhia Brief\nSingle-user Go and TypeScript knowledge base.", "hash-1"); err != nil {
-		t.Fatalf("UpsertProjectBrief: %v", err)
 	}
 	for _, in := range []store.SaveLearningInput{
 		{ID: "go-rule", Project: "", Languages: []string{"go"}, Category: "engineering", Title: "Go rule", Content: "Use errors.AsType.", Status: store.LearningStatusActive},
@@ -887,9 +884,6 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	}
 	if bundle.GlobalInstructions == nil || !strings.Contains(bundle.GlobalInstructions.ContentMD, "Keep code simple") {
 		t.Fatalf("expected GlobalInstructions in bundle, got %+v", bundle.GlobalInstructions)
-	}
-	if bundle.ProjectBrief == nil || !strings.Contains(bundle.ProjectBrief.BriefMD, "Krakozhia Brief") {
-		t.Fatalf("expected ProjectBrief in bundle, got %+v", bundle.ProjectBrief)
 	}
 	if bundle.PriorAudit == nil || bundle.PriorAudit.Audit.ID != auditID || len(bundle.PriorAudit.Findings) != 2 {
 		t.Fatalf("expected PriorAudit with 2 triaged findings, got %+v", bundle.PriorAudit)

@@ -31,36 +31,6 @@ type localManifest struct {
 	Hashes map[string]string `json:"hashes"`
 }
 
-func newBriefCmd(env *cliEnv) *cobra.Command {
-	return &cobra.Command{
-		Use:     "brief <project>",
-		GroupID: groupReading,
-		Short:   "Print the compiled project brief for a project",
-		Long: `Fetch and print the synthesized Markdown project brief for <project>.
-Use the short repository name (for example krakozhia, rapira, or infrastructure) as <project>.`,
-		Example: "  krakozhia brief krakozhia",
-		Args:    exactArgsUsage(1),
-		RunE: func(_ *cobra.Command, args []string) error {
-			client, _, err := env.loadClient()
-			if err != nil {
-				return err
-			}
-			b, err := client.GetBrief(context.Background(), args[0])
-			if err != nil {
-				return err
-			}
-			if _, err := fmt.Fprint(env.stdout, b.BriefMD); err != nil {
-				return err
-			}
-			if !strings.HasSuffix(b.BriefMD, "\n") {
-				_, err = fmt.Fprintln(env.stdout)
-				return err
-			}
-			return nil
-		},
-	}
-}
-
 func newSearchCmd(env *cliEnv) *cobra.Command {
 	var (
 		project string
@@ -236,7 +206,7 @@ func newListCmd(env *cliEnv) *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&project, "project", "", "Filter by project slug")
-	cmd.Flags().StringVar(&docType, "type", "", "Filter by document type (for example spec, plan, report, guide, decision, roadmap, or chat)")
+	cmd.Flags().StringVar(&docType, "type", "", "Filter by document type (for example spec, plan, report, guide, or decision)")
 	cmd.Flags().IntVarP(&limit, "limit", "k", 50, "Maximum number of documents to return")
 	return cmd
 }
@@ -552,7 +522,7 @@ func newSyncGitHubCmd(env *cliEnv) *cobra.Command {
 		Use:     "sync-github",
 		GroupID: groupOps,
 		Short:   "Trigger an immediate GitHub issues and PRs sync on the server",
-		Long:    "Trigger a synchronous GitHub ingestion and roadmap synthesis pass on the server (uses a 10-minute client timeout).",
+		Long:    "Trigger a synchronous GitHub issues, pull requests, and discussions ingestion pass on the server (uses a 10-minute client timeout).",
 		Example: "  krakozhia sync-github",
 		Args:    noArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {
@@ -989,8 +959,8 @@ func newProjectMergeCmd(env *cliEnv) *cobra.Command {
 				return err
 			}
 			if _, err := fmt.Fprintf(env.stdout,
-				"merged %s -> %s (docs=%d dedup=%d roadmaps=%d notes=%d benches=%d chats=%d gh_repos=%d proj_repos=%d items=%d learnings=%d resources=%d reviews=%d jobs=%d)\n",
-				res.From, res.To, res.DocumentsMoved, res.DocumentsDeduplicated, res.RoadmapsDropped,
+				"merged %s -> %s (docs=%d dedup=%d notes=%d benches=%d chats=%d gh_repos=%d proj_repos=%d items=%d learnings=%d resources=%d reviews=%d jobs=%d)\n",
+				res.From, res.To, res.DocumentsMoved, res.DocumentsDeduplicated,
 				res.NotesMoved, res.BenchmarksMoved, res.ChatsMoved,
 				res.GitHubReposMoved, res.ProjectReposMoved, res.GitHubItemsMoved, res.LearningsMoved, res.ResourcesMoved, res.ReviewsMoved, res.JobsMoved); err != nil {
 				return err

@@ -39,7 +39,6 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 				"help --all",
 				"KRAKOZHIA_CONFIG",
 				"KRAKOZHIA_API_TOKEN",
-				"brief",
 				"search",
 				"learnings",
 				"resources",
@@ -411,7 +410,7 @@ func TestCLIHelpNeverCallsHTTP(t *testing.T) {
 		name string
 		args []string
 	}{
-		{name: "brief_help", args: []string{"brief", "--help"}},
+		{name: "search_help", args: []string{"search", "--help"}},
 		{name: "learnings_approve_help", args: []string{"learnings", "approve", "--help"}},
 		{name: "learnings_reject_help", args: []string{"learnings", "reject", "--help"}},
 		{name: "learnings_delete_help", args: []string{"learnings", "delete", "--help"}},
@@ -469,7 +468,6 @@ func TestCLIHelpAll(t *testing.T) {
 		}
 		out := stdout.String()
 		requiredSections := []string{
-			"krakozhia brief",
 			"krakozhia search",
 			"krakozhia show",
 			"krakozhia list",
@@ -555,7 +553,7 @@ func TestCLIUnknownCommandsAndFlagsReturnError(t *testing.T) {
 		{name: "unknown_project_subcmd", args: []string{"project", "nonexistent"}},
 		{name: "unknown_help_topic", args: []string{"help", "nonexistent"}},
 		{name: "unknown_nested_help_topic", args: []string{"help", "learnings", "nonexistent"}},
-		{name: "extra_leaf_help_topic", args: []string{"help", "brief", "extra"}},
+		{name: "extra_leaf_help_topic", args: []string{"help", "show", "extra"}},
 		{name: "unknown_help_all_topic", args: []string{"help", "--all", "nonexistent"}},
 		{name: "unknown_flag", args: []string{"search", "--does-not-exist", "query"}},
 		{name: "unknown_project_merge_flag", args: []string{"project", "merge", "--does-not-exist", "a", "b"}},

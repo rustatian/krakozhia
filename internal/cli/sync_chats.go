@@ -40,9 +40,9 @@ func newSyncChatsCmd(env *cliEnv) *cobra.Command {
 		Use:     "sync-chats",
 		GroupID: groupOps,
 		Short:   "Scan and upload local agent chat transcripts",
-		Long: `Scan local chat transcripts from Claude Code, Antigravity, Codex, and OpenCode, redact secrets, and upload new or modified finished sessions for async GPU distillation and learning extraction.
+		Long: `Scan local chat transcripts from Claude Code, Antigravity, Codex, and OpenCode, redact secrets, and upload new or modified finished sessions for async learning extraction.
 Sessions modified within the last 2 minutes are skipped unless targeted with --id.
-Pass --id repeatedly to ingest specific sessions regardless of age and to re-queue failed distillation jobs.`,
+Pass --id repeatedly to ingest specific sessions regardless of age and to re-queue failed learning extraction jobs.`,
 		Example: `  krakozhia sync-chats --since 7d --dry-run
   krakozhia sync-chats --agent antigravity --limit 20
   krakozhia sync-chats --id antigravity:abc123 --id claude:def456
@@ -68,7 +68,7 @@ Pass --id repeatedly to ingest specific sessions regardless of age and to re-que
 	cmd.Flags().StringVar(&agent, "agent", "", "Limit scan to one client: claude, antigravity, codex, or opencode")
 	cmd.Flags().IntVar(&limit, "limit", 0, "Maximum new or changed chats to ingest (0 for unlimited)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "List matched sessions without uploading them")
-	cmd.Flags().BoolVar(&retryFailed, "retry-failed", false, "Re-queue exhausted distillation or learning jobs for matching unchanged sessions")
+	cmd.Flags().BoolVar(&retryFailed, "retry-failed", false, "Re-queue exhausted learning extraction jobs for matching unchanged sessions")
 	cmd.Flags().StringArrayVar(&rawIDs, "id", nil, "Sync only the specified session ID (repeatable; raw external ID or <agent>:<id>)")
 	return cmd
 }

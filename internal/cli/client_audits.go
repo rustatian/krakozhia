@@ -12,7 +12,7 @@ import (
 )
 
 // GetReviewAuditContext calls GET /api/v1/reviews/{id}/audit-context to load review snapshots,
-// global instructions, project brief, active learnings, and prior revision triage verdicts.
+// global instructions, active learnings, and prior revision triage verdicts.
 func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int) (server.ReviewAuditContextResponse, error) {
 	var res server.ReviewAuditContextResponse
 	q := url.Values{}
