@@ -1,27 +1,16 @@
 # Kubernetes Deployment Examples
 
-These Kustomize manifests deploy `krakozhia` and a local GPU `llama-server` on Kubernetes.
+These Kustomize manifests deploy `krakozhia` on Kubernetes using PostgreSQL with `pgvector` and Google Cloud Vertex AI inference.
 
 ## Prerequisites
 
 - A PostgreSQL 18 database (PostgreSQL 17 is also supported) with `pgvector` and `pg_trgm` enabled.
-- A GPU node with a Kubernetes device plugin (this example uses AMD Vulkan `amd.com/gpu`; for NVIDIA, switch the image to a CUDA build and change `amd.com/gpu` to `nvidia.com/gpu`).
-- A `ReadWriteOnce` StorageClass with at least `20Gi` available for model weights.
-
-## Deploy Inference (`llama-server`)
-
-Review [inference/deployment.yaml](inference/deployment.yaml) and [inference/pvc.yaml](inference/pvc.yaml) to set your GPU `nodeSelector` and `storageClassName` if needed, then apply:
-
-```sh
-kubectl apply -k deploy/k8s/inference
-kubectl -n inference rollout status deploy/llama-server --timeout=600s
-```
-
-The `model-downloader` init container downloads `Qwen3-Embedding-0.6B-Q8_0.gguf`, `gemma-4-12B-it-qat-UD-Q4_K_XL.gguf`, and `bge-reranker-v2-m3-Q8_0.gguf` into the `llama-models` PVC on first start.
+- A Google Cloud project with `aiplatform.googleapis.com` and `discoveryengine.googleapis.com` enabled.
+- A least-privilege GCP service account with `roles/aiplatform.user` and `roles/discoveryengine.viewer` (or Workload Identity Federation).
 
 ## Deploy `krakozhia`
 
-Create the namespace and `krakozhia-config` Secret (or manage it with SOPS/KSOPS or External Secrets using [krakozhia/secret.example.yaml](krakozhia/secret.example.yaml) as a template):
+Create the namespace, the `krakozhia-config` Secret, and the `krakozhia-gcp-credentials` Secret (or manage them with SOPS/KSOPS or External Secrets using [krakozhia/secret.example.yaml](krakozhia/secret.example.yaml) as a template):
 
 ```sh
 kubectl apply -f deploy/k8s/krakozhia/namespace.yaml
@@ -29,9 +18,11 @@ kubectl -n krakozhia create secret generic krakozhia-config \
   --from-literal=KRAKOZHIA_DB_DSN='postgres://krakozhia:CHANGE_ME@postgres.database.svc.cluster.local:5432/krakozhia?sslmode=require' \
   --from-literal=KRAKOZHIA_API_TOKEN="$(openssl rand -hex 32)" \
   --from-literal=KRAKOZHIA_GITHUB_TOKEN='CHANGE_ME_OPTIONAL_READONLY_PAT'
+kubectl -n krakozhia create secret generic krakozhia-gcp-credentials \
+  --from-file=credentials.json=/path/to/krakozhia-sa-key.json
 ```
 
-Edit [krakozhia/deployment.yaml](krakozhia/deployment.yaml) to pin an immutable `sha-<commit>` image tag and set `KRAKOZHIA_GITHUB_OWNERS` or `KRAKOZHIA_GITHUB_REPOS` if you want GitHub issues and PRs sync, then apply:
+Edit [krakozhia/deployment.yaml](krakozhia/deployment.yaml) to set `KRAKOZHIA_VERTEX_PROJECT`, pin an immutable `sha-<commit>` image tag, and optionally set `KRAKOZHIA_GITHUB_OWNERS` or `KRAKOZHIA_GITHUB_REPOS`, then apply:
 
 ```sh
 kubectl apply -k deploy/k8s/krakozhia
@@ -43,8 +34,9 @@ To expose `krakozhia` through Gateway API, copy [krakozhia/httproute.example.yam
 ## Verify
 
 ```sh
-kubectl -n inference get pods
 kubectl -n krakozhia get pods,svc
 kubectl -n krakozhia port-forward svc/krakozhia 8080:8080 &
 curl -fsS http://127.0.0.1:8080/healthz
 ```
+
+After changing the embedding model, run `krakozhia admin reembed` to recompute stored vectors and reset the global rule cache.

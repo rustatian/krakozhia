@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 580" width="1120" height="580" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, the Temporal review worker running unsandboxed agy and codex sessions, and the Go templ + HTMX + Pierre Diffs Web UI talking to krakozhia serve, backed by PostgreSQL 18 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, local GPU llama-server inference, and GitHub GraphQL.</desc>
+  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, the Temporal review worker running unsandboxed agy and codex sessions, and the Go templ + HTMX + Pierre Diffs Web UI talking to krakozhia serve, backed by PostgreSQL 18 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, Vertex AI inference and Discovery Engine reranking, and GitHub GraphQL.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -36,7 +36,7 @@
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">System Architecture</text>
-  <text x="28" y="53" class="sans subtitle">MCP clients, lifecycle hooks, HTMX + Pierre Web UI, and Temporal review workers talk to krakozhia serve, backed by PostgreSQL 18, Temporal, and local GPU inference.</text>
+  <text x="28" y="53" class="sans subtitle">MCP clients, lifecycle hooks, HTMX + Pierre Web UI, and Temporal review workers talk to krakozhia serve, backed by PostgreSQL 18, Temporal, and Vertex AI inference.</text>
   <line x1="28" y1="66" x2="1092" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column 1 Header -->
@@ -149,17 +149,17 @@
   <text x="792" y="336" class="mono code">ReviewAuditWorkflow + 3 task queues</text>
   <text x="792" y="354" class="sans muted">Pass 1 parallel audits, rebuttals, follow-ups</text>
 
-  <!-- Card 3C: Local GPU llama-server -->
+  <!-- Card 3C: Vertex AI Inference -->
   <rect x="778" y="384" width="314" height="100" rx="10" fill="#ffffff" stroke="#8f5a0d" stroke-width="1.6"/>
   <path d="M 778 394 Q 778 384 788 384 L 1082 384 Q 1092 384 1092 394 L 1092 412 L 778 412 Z" fill="#fcf3e3"/>
-  <text x="792" y="402" class="sans card-title" fill="#8f5a0d">Local GPU llama-server</text>
-  <text x="1078" y="402" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">cluster</text>
-  <text x="792" y="430" class="mono code">qwen3-embedding-0.6b</text>
-  <text x="954" y="430" class="sans muted">1024-dim embed</text>
-  <text x="792" y="450" class="mono code">gemma-4-12b-it</text>
-  <text x="954" y="450" class="sans muted">enrich &amp; judge</text>
-  <text x="792" y="470" class="mono code">bge-reranker-v2-m3</text>
-  <text x="954" y="470" class="sans muted">MCP default rerank</text>
+  <text x="792" y="402" class="sans card-title" fill="#8f5a0d">Vertex AI (locations/global)</text>
+  <text x="1078" y="402" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">GCP</text>
+  <text x="792" y="430" class="mono code">gemini-embedding-2</text>
+  <text x="954" y="430" class="sans muted">1024-dim MRL embed</text>
+  <text x="792" y="450" class="mono code">gemini-4-hydrogen</text>
+  <text x="954" y="450" class="sans muted">enrich &amp; judge (low)</text>
+  <text x="792" y="470" class="mono code">semantic-ranker-default-004</text>
+  <text x="974" y="470" class="sans muted">Discovery rank</text>
 
   <!-- Card 3D: GitHub GraphQL API -->
   <rect x="778" y="494" width="314" height="58" rx="10" fill="#ffffff" stroke="#b8c3bc" stroke-width="1.4"/>
@@ -182,7 +182,7 @@
   <text x="760" y="324" text-anchor="middle" class="sans edge-lbl">gRPC</text>
 
   <path d="M 708 398 L 742 398 L 742 434 L 776 434" fill="none" stroke="#8f5a0d" stroke-width="1.6" marker-end="url(#arr-amber)"/>
-  <text x="742" y="391" text-anchor="middle" class="sans edge-lbl">HTTP</text>
+  <text x="742" y="391" text-anchor="middle" class="sans edge-lbl">HTTPS</text>
 
   <path d="M 708 214 L 758 214 L 758 416 L 776 416" fill="none" stroke="#8f5a0d" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-amber)"/>
 
