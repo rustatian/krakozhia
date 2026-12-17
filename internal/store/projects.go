@@ -594,6 +594,9 @@ func repointDocRefsTx(ctx context.Context, tx pgx.Tx, oldID, newID, targetProjec
 	if _, err := tx.Exec(ctx, `UPDATE chat_sessions SET document_id = $2 WHERE document_id = $1`, oldID, newID); err != nil {
 		return 0, err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE reviews SET design_doc_id = $2 WHERE design_doc_id = $1`, oldID, newID); err != nil {
+		return 0, err
+	}
 
 	if err := repointRecordLinksTx(ctx, tx, "doc", oldID, newID); err != nil {
 		return 0, err
