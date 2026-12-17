@@ -2,7 +2,7 @@
 package webui
 
 import (
-	"encoding/json"
+	json "encoding/json/v2"
 	"io/fs"
 	"net/http"
 	"path"
@@ -88,6 +88,7 @@ func newAssetsHandlerFromFS(distFS fs.FS) (AssetManifest, http.Handler) {
 		case ".wasm":
 			w.Header().Set("Content-Type", "application/wasm")
 		}
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		http.ServeFileFS(w, r, distFS, clean) //nolint:gosec // clean is validated via path.Clean, hasDotSegment, and fs.ValidPath against the embedded distFS root.
 	})

@@ -47,7 +47,7 @@ func jobStatusBadgeClass(status string) string {
 }
 
 templ SearchResultsPartial(query, kind string, hits []store.SearchHit, errMsg string) {
-	<div id="cmd-search-results" class="cmd-search-results" data-result-key={ kind + "\x00" + strings.TrimSpace(query) }>
+	<div id="cmd-search-results" class="cmd-search-results" role="listbox" aria-label="Search results" data-result-key={ kind + "\x00" + strings.TrimSpace(query) }>
 		if errMsg != "" {
 			<div class="banner banner--danger" style="margin:6px">{ errMsg }</div>
 		} else if strings.TrimSpace(query) == "" {
@@ -70,6 +70,7 @@ templ SearchResultsPartial(query, kind string, hits []store.SearchHit, errMsg st
 						rel="noopener noreferrer"
 					}
 					data-cmd-hit
+					role="option"
 					aria-selected={ fmt.Sprintf("%t", i == 0) }
 				>
 					<div class="cmd-hit__title">
@@ -267,6 +268,16 @@ templ ProjectDetailPage(meta PageMeta, data ProjectDetailData) {
 					</div>
 				</section>
 			}
+			if len(data.Repos) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">GitHub Repositories ({ fmt.Sprintf("%d", len(data.Repos)) })</h2>
+					<div class="row">
+						for _, repo := range data.Repos {
+							<span class="badge mono">{ repo.FullName }</span>
+						}
+					</div>
+				</section>
+			}
 			if len(data.GitHubItems) > 0 {
 				<section class="stack stack--sm">
 					<h2 style="margin:0;font-size:15px">GitHub Issues &amp; PRs ({ fmt.Sprintf("%d", len(data.GitHubItems)) })</h2>
@@ -289,6 +300,27 @@ templ ProjectDetailPage(meta PageMeta, data ProjectDetailData) {
 										<td><span class="badge">{ item.Kind }</span></td>
 										<td><span class="badge">{ item.State }</span></td>
 										<td class="subtle">{ FormatRelativeTime(item.GitHubUpdatedAt, data.Now) }</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			}
+			if len(data.Jobs) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">Recent Enrichment Jobs ({ fmt.Sprintf("%d", len(data.Jobs)) })</h2>
+					<div class="table-wrap">
+						<table class="table">
+							<thead><tr><th>ID</th><th>Type</th><th>Target</th><th>Status</th><th>Updated</th></tr></thead>
+							<tbody>
+								for _, j := range data.Jobs {
+									<tr>
+										<td class="mono">#{ fmt.Sprintf("%d", j.ID) }</td>
+										<td class="mono">{ j.JobType }</td>
+										<td class="mono muted">{ j.TargetKind }:{ j.TargetID }</td>
+										<td><span class={ jobStatusBadgeClass(j.Status) }>{ j.Status }</span></td>
+										<td class="subtle">{ FormatRelativeTime(j.UpdatedAt, data.Now) }</td>
 									</tr>
 								}
 							</tbody>
@@ -432,7 +464,7 @@ templ InstructionsPage(meta PageMeta, data InstructionsPageData) {
 					hx-target="#instructions-feedback"
 					hx-swap="innerHTML"
 				>
-					<textarea class="textarea textarea--mono" name="content_md" rows="24" disabled?={ !data.CanEdit }>{ data.Current.ContentMD }</textarea>
+					<textarea class="textarea textarea--mono" name="content_md" aria-label="Global instructions Markdown" rows="24" disabled?={ !data.CanEdit }>{ data.Current.ContentMD }</textarea>
 					<div class="row row--between">
 						<span class="subtle" style="font-size:12px">Revision r{ fmt.Sprintf("%d", data.Current.Revision) } - { FormatTimeShort(data.Current.CreatedAt) }</span>
 						<button type="submit" class="btn btn--primary" disabled?={ !data.CanEdit }>Save new revision</button>

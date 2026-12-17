@@ -70,13 +70,13 @@ templ LearningsPage(meta PageMeta, data LearningsPageData) {
 					</select>
 					<select name="category" class="select select--sm" onchange="this.form.submit()" aria-label="Filter category">
 						<option value="">All categories</option>
-						for _, c := range []string{"engineering", "workflow", "style", "communication"} {
+						for _, c := range []string{"engineering", "workflow", "style", "communication", "discussion"} {
 							<option value={ c } selected?={ c == data.CategoryFilter }>{ c }</option>
 						}
 					</select>
 				</div>
 				<div class="toolbar__group">
-					<input type="search" name="q" value={ data.Query } class="input input--sm" placeholder="Filter learnings..."/>
+					<input type="search" name="q" value={ data.Query } class="input input--sm" aria-label="Search learnings" placeholder="Filter learnings..."/>
 					<button type="submit" class="btn">Filter</button>
 				</div>
 			</form>
@@ -162,7 +162,7 @@ templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projec
 						class="btn btn--ok btn--xs"
 						hx-post={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) + "/status" }
 						hx-vals='{"status":"active"}'
-						hx-target={ "#learning-card-" + l.ID }
+						hx-target="closest article"
 						hx-swap="outerHTML"
 					>Approve</button>
 				}
@@ -172,7 +172,7 @@ templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projec
 						class="btn btn--xs"
 						hx-post={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) + "/status" }
 						hx-vals='{"status":"archived"}'
-						hx-target={ "#learning-card-" + l.ID }
+						hx-target="closest article"
 						hx-swap="outerHTML"
 					>Archive</button>
 				}
@@ -182,7 +182,7 @@ templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projec
 						class="btn btn--xs"
 						hx-post={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) + "/status" }
 						hx-vals='{"status":"rejected"}'
-						hx-target={ "#learning-card-" + l.ID }
+						hx-target="closest article"
 						hx-swap="outerHTML"
 					>Reject</button>
 				}
@@ -200,7 +200,7 @@ templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projec
 				<div style="margin-top:8px" class="card card--tight">
 					<form
 						hx-post={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) + "/meta" }
-						hx-target={ "#learning-card-" + l.ID }
+						hx-target="closest article"
 						hx-swap="outerHTML"
 						class="row"
 					>
@@ -210,7 +210,7 @@ templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projec
 								<option value={ p } selected?={ p == l.Project }>{ p }</option>
 							}
 						</select>
-						<input type="text" name="languages" class="input input--sm" value={ strings.Join(l.Languages, ", ") } placeholder="go, rust, typescript"/>
+						<input type="text" name="languages" class="input input--sm" aria-label="Languages" value={ strings.Join(l.Languages, ", ") } placeholder="go, rust, typescript"/>
 						<button type="submit" class="btn btn--primary btn--xs">Save</button>
 					</form>
 				</div>
@@ -257,6 +257,7 @@ templ CreateLearningDialog(projects []string) {
 							<option value="workflow">workflow</option>
 							<option value="style">style</option>
 							<option value="communication">communication</option>
+							<option value="discussion">discussion</option>
 						</select>
 					</div>
 				</div>
@@ -306,17 +307,17 @@ templ MergeLearningDraftPartial(draft LearningMergeDraft, projects []string) {
 			</div>
 		}
 		<div class="field">
-			<label class="field__label">Target ID</label>
-			<input class="input mono" name="id" value={ draft.ID } required/>
+			<label class="field__label" for="ml-id">Target ID</label>
+			<input id="ml-id" class="input mono" name="id" value={ draft.ID } required/>
 		</div>
 		<div class="field">
-			<label class="field__label">Title</label>
-			<input class="input" name="title" value={ draft.Title } required/>
+			<label class="field__label" for="ml-title">Title</label>
+			<input id="ml-title" class="input" name="title" value={ draft.Title } required/>
 		</div>
 		<div class="row">
 			<div class="field" style="flex:1">
-				<label class="field__label">Project</label>
-				<select class="select" name="project">
+				<label class="field__label" for="ml-project">Project</label>
+				<select id="ml-project" class="select" name="project">
 					<option value="">General</option>
 					for _, p := range projects {
 						<option value={ p } selected?={ p == draft.Project }>{ p }</option>
@@ -324,25 +325,25 @@ templ MergeLearningDraftPartial(draft LearningMergeDraft, projects []string) {
 				</select>
 			</div>
 			<div class="field" style="flex:1">
-				<label class="field__label">Category</label>
-				<select class="select" name="category">
-					for _, c := range []string{"engineering", "workflow", "style", "communication"} {
+				<label class="field__label" for="ml-category">Category</label>
+				<select id="ml-category" class="select" name="category">
+					for _, c := range []string{"engineering", "workflow", "style", "communication", "discussion"} {
 						<option value={ c } selected?={ c == draft.Category }>{ c }</option>
 					}
 				</select>
 			</div>
 		</div>
 		<div class="field">
-			<label class="field__label">Languages</label>
-			<input class="input mono" name="languages" value={ strings.Join(draft.Languages, ", ") }/>
+			<label class="field__label" for="ml-langs">Languages</label>
+			<input id="ml-langs" class="input mono" name="languages" value={ strings.Join(draft.Languages, ", ") }/>
 		</div>
 		<div class="field">
-			<label class="field__label">Consolidated content</label>
-			<textarea class="textarea" name="content" rows="7" required>{ draft.Content }</textarea>
+			<label class="field__label" for="ml-content">Consolidated content</label>
+			<textarea id="ml-content" class="textarea" name="content" rows="7" required>{ draft.Content }</textarea>
 		</div>
 		<div class="field">
-			<label class="field__label">Evidence</label>
-			<textarea class="textarea" name="evidence" rows="2">{ draft.Evidence }</textarea>
+			<label class="field__label" for="ml-evidence">Evidence</label>
+			<textarea id="ml-evidence" class="textarea" name="evidence" rows="2">{ draft.Evidence }</textarea>
 		</div>
 		<div class="row row--between">
 			<span class="subtle" style="font-size:12px">Replaces { fmt.Sprintf("%d", len(draft.SourceIDs)) } source learnings</span>
@@ -397,7 +398,7 @@ templ ResourcesPage(meta PageMeta, data ResourcesPageData) {
 					</select>
 				</div>
 				<div class="toolbar__group">
-					<input type="search" name="q" value={ data.Query } class="input input--sm" placeholder="Filter resources..."/>
+					<input type="search" name="q" value={ data.Query } class="input input--sm" aria-label="Search resources" placeholder="Filter resources..."/>
 					<button type="submit" class="btn">Filter</button>
 				</div>
 			</form>
@@ -429,7 +430,7 @@ templ ResourcesPage(meta PageMeta, data ResourcesPageData) {
 									class="btn btn--danger btn--xs"
 									hx-delete={ "/ui/htmx/resources/" + url.PathEscape(r.ID) }
 									hx-confirm={ "Delete resource " + r.Title + "?" }
-									hx-target={ "#resource-card-" + r.ID }
+									hx-target="closest article"
 									hx-swap="delete"
 								>Delete</button>
 							</div>

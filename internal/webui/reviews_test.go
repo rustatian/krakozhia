@@ -116,3 +116,26 @@ func TestReviewFixQueueBarRendersOnlyWhenActionable(t *testing.T) {
 		t.Fatalf("approved review must not show fix queue controls:\n%s", buf.String())
 	}
 }
+
+func TestReviewWorkbenchJSONScriptIsValidJSON(t *testing.T) {
+	data := ReviewWorkbenchViewData{
+		Page: store.ReviewPageData{
+			Review: store.Review{ID: "rev_json", Project: "demo", Title: "Check </script>"},
+		},
+		Config: reviewConfigDTO{
+			ReviewID: "rev_json",
+			Revision: 1,
+		},
+	}
+	var buf bytes.Buffer
+	if err := ReviewWorkbenchPage(PageMeta{Title: "Check"}, data).Render(t.Context(), &buf); err != nil {
+		t.Fatalf("render workbench: %v", err)
+	}
+	out := buf.String()
+	if strings.Contains(out, "@templ.Raw") {
+		t.Fatalf("rendered workbench contains literal @templ.Raw")
+	}
+	if !strings.Contains(out, `<script id="review-workbench-config" type="application/json">{"review_id":"rev_json"`) {
+		t.Fatalf("missing valid JSON script tag in rendered workbench")
+	}
+}

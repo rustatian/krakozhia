@@ -3,7 +3,6 @@ package webui
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"html"
 	"net/http"
@@ -58,7 +57,7 @@ type hxRefreshAnnotationsEvent struct {
 }
 
 type hxReviewTriggers struct {
-	RefreshAnnotations *hxRefreshAnnotationsEvent `json:"krakozhia:refresh-annotations,omitempty"`
+	RefreshAnnotations *hxRefreshAnnotationsEvent `json:"krakozhia:refresh-annotations,omitzero"`
 }
 
 func (h *Handler) registerReviewRoutes() {
@@ -127,7 +126,7 @@ func buildCompareFilesMeta(baseFiles, headFiles []store.ReviewFileMeta) []store.
 		baseByPath[baseFiles[i].Path] = baseFiles[i]
 	}
 	headByPath := make(map[string]store.ReviewFileMeta, len(headFiles))
-	var out []store.ReviewFileMeta
+	out := make([]store.ReviewFileMeta, 0, len(headFiles))
 	for i := range headFiles {
 		hf := headFiles[i]
 		headByPath[hf.Path] = hf
@@ -145,7 +144,11 @@ func buildCompareFilesMeta(baseFiles, headFiles []store.ReviewFileMeta) []store.
 	for i := range baseFiles {
 		bf := baseFiles[i]
 		if _, exists := headByPath[bf.Path]; !exists {
-			bf.ChangeType = store.FileChangeDeleted
+			if bf.ChangeType == store.FileChangeDeleted {
+				bf.ChangeType = store.FileChangeAdded
+			} else {
+				bf.ChangeType = store.FileChangeDeleted
+			}
 			out = append(out, bf)
 		}
 	}
@@ -164,7 +167,7 @@ func renderComponentToString(ctx context.Context, c templ.Component) string {
 }
 
 func buildReviewAnnotations(ctx context.Context, page *store.ReviewPageData, onlyFile string) []annotationDescriptorDTO {
-	var out []annotationDescriptorDTO
+	out := []annotationDescriptorDTO{}
 	audit := page.LatestAudit
 	actionable, _, _ := countActionableFindings(audit)
 	canDecide := audit != nil && CanInteractWithFixQueue(page.Review.Status, audit.Audit.Status, actionable)
@@ -179,7 +182,7 @@ func buildReviewAnnotations(ctx context.Context, page *store.ReviewPageData, onl
 				continue
 			}
 			line := max(f.EndLine, f.StartLine)
-			rendered := renderComponentToString(ctx, ReviewFindingCard(page.Review.ID, audit.Audit.ID, *f, canDecide, false))
+			rendered := renderComponentToString(ctx, ReviewFindingCard(page.Review.ID, audit.Audit.ID, audit.Audit.Status, page.Revision.Revision, *f, canDecide, false))
 			out = append(out, annotationDescriptorDTO{
 				ID:       fmt.Sprintf("finding-%d", f.ID),
 				Kind:     "finding",
@@ -201,7 +204,7 @@ func buildReviewAnnotations(ctx context.Context, page *store.ReviewPageData, onl
 			continue
 		}
 		line := max(th.Root.EndLine, th.Root.StartLine)
-		rendered := renderComponentToString(ctx, ReviewCommentThreadCard(page.Review.ID, *th, false))
+		rendered := renderComponentToString(ctx, ReviewCommentThreadCard(page.Review.ID, page.Revision.Revision, *th, false))
 		out = append(out, annotationDescriptorDTO{
 			ID:       fmt.Sprintf("comment-%d", th.Root.ID),
 			Kind:     "comment",
@@ -277,7 +280,7 @@ func (h *Handler) handleReviewWorkbenchPage(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	var annotations []annotationDescriptorDTO
+	annotations := []annotationDescriptorDTO{}
 	if !compareMode {
 		annotations = buildReviewAnnotations(ctx, &page, "")
 	}
@@ -301,7 +304,7 @@ func (h *Handler) handleReviewWorkbenchPage(w http.ResponseWriter, r *http.Reque
 		AgentOnline:     h.reviewAgentOnline(page.Review.ID),
 		InitialTab:      initialTab,
 		InitialFile:     initialFile,
-		ConfigJSON:      marshalSafeScriptJSON(cfg),
+		Config:          cfg,
 		Now:             time.Now().UTC(),
 	}
 
@@ -385,8 +388,8 @@ func (h *Handler) handleReviewPartialAnnotations(w http.ResponseWriter, r *http.
 	writeJSON(w, anns)
 }
 
-func (h *Handler) writeReviewOOBRefresh(w http.ResponseWriter, r *http.Request, reviewID, filePath, closeComposer string) {
-	page, err := h.actions.Store.GetReviewPageData(r.Context(), reviewID, 0)
+func (h *Handler) writeReviewOOBRefresh(w http.ResponseWriter, r *http.Request, reviewID string, viewRev, compareRev int, filePath, closeComposer string) {
+	page, err := h.actions.Store.GetReviewPageData(r.Context(), reviewID, viewRev)
 	if err != nil {
 		writeHTMXError(w, err)
 		return
@@ -403,7 +406,7 @@ func (h *Handler) writeReviewOOBRefresh(w http.ResponseWriter, r *http.Request, 
 
 	ctx := r.Context()
 	parts := []templ.Component{
-		ReviewHeaderActions(page, 0),
+		ReviewHeaderActions(page, compareRev),
 		ReviewAuditStrip(page, h.reviewAgentOnline(reviewID)),
 		ReviewFindingsPanel(page),
 		ReviewDiscussionPanel(page),
@@ -411,7 +414,6 @@ func (h *Handler) writeReviewOOBRefresh(w http.ResponseWriter, r *http.Request, 
 	}
 	for _, p := range parts {
 		htmlStr := renderComponentToString(ctx, p)
-		// Inject hx-swap-oob="true" onto the root element of each partial so one response updates all panels cleanly.
 		if idx := strings.IndexByte(htmlStr, '>'); idx > 0 {
 			_, _ = w.Write([]byte(htmlStr[:idx] + ` hx-swap-oob="true"` + htmlStr[idx:]))
 		}
@@ -422,6 +424,8 @@ func (h *Handler) handleHTMXReviewStatus(w http.ResponseWriter, r *http.Request)
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	status := strings.TrimSpace(r.FormValue("status"))
 	expectedRev := parseIntForm(r, "expected_revision")
+	viewRev := parseIntForm(r, "revision")
+	compareRev := parseIntForm(r, "compare")
 
 	var err error
 	if h.actions.UpdateReviewStatus != nil {
@@ -433,17 +437,16 @@ func (h *Handler) handleHTMXReviewStatus(w http.ResponseWriter, r *http.Request)
 		writeHTMXError(w, err)
 		return
 	}
-	page, err := h.actions.Store.GetReviewPageData(r.Context(), reviewID, 0)
+	page, err := h.actions.Store.GetReviewPageData(r.Context(), reviewID, viewRev)
 	if err != nil {
 		writeHTMXError(w, err)
 		return
 	}
-	// Also refresh audit strip and fix queue bar via OOB when status transitions.
 	ctx := r.Context()
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_ = ReviewHeaderActions(page, 0).Render(ctx, w)
+	_ = ReviewHeaderActions(page, compareRev).Render(ctx, w)
 	for _, p := range []templ.Component{ReviewAuditStrip(page, h.reviewAgentOnline(reviewID)), ReviewFixQueueBar(page)} {
 		htmlStr := renderComponentToString(ctx, p)
 		if idx := strings.IndexByte(htmlStr, '>'); idx > 0 {
@@ -501,7 +504,7 @@ func (h *Handler) handleHTMXDeleteReview(w http.ResponseWriter, r *http.Request)
 func (h *Handler) handleHTMXSyncReview(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	if h.actions.SyncReviewBranch == nil {
-		writeHTMXError(w, errors.New("branch sync is not configured"))
+		writeHTMXError(w, fmt.Errorf("%w: branch sync is not configured", ErrServiceUnavailable))
 		return
 	}
 	newRev, err := h.actions.SyncReviewBranch(r.Context(), reviewID)
@@ -546,14 +549,17 @@ func (h *Handler) handleHTMXCreateReviewComment(w http.ResponseWriter, r *http.R
 			side = store.SideAfter
 		}
 	}
+	viewRev := parseIntForm(r, "revision")
+	compareRev := parseIntForm(r, "compare")
 	var parentID *int64
 	if rawParent := strings.TrimSpace(r.FormValue("parent_id")); rawParent != "" {
 		if v, err := strconv.ParseInt(rawParent, 10, 64); err == nil && v > 0 {
-			parentID = &v
+			parentID = new(v)
 		}
 	}
 	in := &store.AddReviewCommentInput{
 		ReviewID:  reviewID,
+		Revision:  viewRev,
 		ParentID:  parentID,
 		FilePath:  filePath,
 		Side:      side,
@@ -572,11 +578,12 @@ func (h *Handler) handleHTMXCreateReviewComment(w http.ResponseWriter, r *http.R
 		writeHTMXError(w, err)
 		return
 	}
-	h.writeReviewOOBRefresh(w, r, reviewID, filePath, filePath)
+	h.writeReviewOOBRefresh(w, r, reviewID, viewRev, compareRev, filePath, filePath)
 }
 
 func (h *Handler) handleHTMXReviewCommentStatus(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
+	viewRev := parseIntForm(r, "revision")
 	commentID, err := parseInt64Path(r, "commentID")
 	if err != nil {
 		writeHTMXError(w, err)
@@ -593,13 +600,13 @@ func (h *Handler) handleHTMXReviewCommentStatus(w http.ResponseWriter, r *http.R
 		writeHTMXError(w, err)
 		return
 	}
-	h.writeReviewOOBRefresh(w, r, reviewID, updated.FilePath, "")
+	h.writeReviewOOBRefresh(w, r, reviewID, viewRev, 0, updated.FilePath, "")
 }
 
 func (h *Handler) handleHTMXStartReviewAudit(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	if h.actions.StartReviewAudit == nil {
-		writeHTMXError(w, errors.New("review audits are not configured"))
+		writeHTMXError(w, fmt.Errorf("%w: review audits are not configured", ErrServiceUnavailable))
 		return
 	}
 	rev := parseIntForm(r, "revision")
@@ -620,7 +627,7 @@ func (h *Handler) handleHTMXCancelReviewAudit(w http.ResponseWriter, r *http.Req
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
 	if h.actions.CancelReviewAudit == nil {
-		writeHTMXError(w, errors.New("review audits are not configured"))
+		writeHTMXError(w, fmt.Errorf("%w: review audits are not configured", ErrServiceUnavailable))
 		return
 	}
 	if _, err := h.actions.CancelReviewAudit(r.Context(), reviewID, auditID, "cancelled from web ui"); err != nil {
@@ -640,7 +647,7 @@ func (h *Handler) handleHTMXRetryReviewAuditRun(w http.ResponseWriter, r *http.R
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
 	reviewer := strings.TrimSpace(r.PathValue("reviewer"))
 	if h.actions.RetryReviewAuditRun == nil {
-		writeHTMXError(w, errors.New("review audits are not configured"))
+		writeHTMXError(w, fmt.Errorf("%w: review audits are not configured", ErrServiceUnavailable))
 		return
 	}
 	if _, err := h.actions.RetryReviewAuditRun(r.Context(), reviewID, auditID, reviewer); err != nil {
@@ -658,6 +665,7 @@ func (h *Handler) handleHTMXRetryReviewAuditRun(w http.ResponseWriter, r *http.R
 func (h *Handler) handleHTMXFindingDecision(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
+	viewRev := parseIntForm(r, "revision")
 	findingID, err := parseInt64Path(r, "findingID")
 	if err != nil {
 		writeHTMXError(w, err)
@@ -686,12 +694,13 @@ func (h *Handler) handleHTMXFindingDecision(w http.ResponseWriter, r *http.Reque
 			break
 		}
 	}
-	h.writeReviewOOBRefresh(w, r, reviewID, filePath, "")
+	h.writeReviewOOBRefresh(w, r, reviewID, viewRev, 0, filePath, "")
 }
 
 func (h *Handler) handleHTMXAskFinding(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
+	viewRev := parseIntForm(r, "revision")
 	findingID, err := parseInt64Path(r, "findingID")
 	if err != nil {
 		writeHTMXError(w, err)
@@ -699,7 +708,7 @@ func (h *Handler) handleHTMXAskFinding(w http.ResponseWriter, r *http.Request) {
 	}
 	bodyMD := strings.TrimSpace(r.FormValue("body_md"))
 	if h.actions.AskReviewFinding == nil {
-		writeHTMXError(w, errors.New("finding Q&A is not configured"))
+		writeHTMXError(w, fmt.Errorf("%w: finding Q&A is not configured", ErrServiceUnavailable))
 		return
 	}
 	detail, err := h.actions.AskReviewFinding(r.Context(), reviewID, auditID, findingID, bodyMD)
@@ -714,12 +723,13 @@ func (h *Handler) handleHTMXAskFinding(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	h.writeReviewOOBRefresh(w, r, reviewID, filePath, "")
+	h.writeReviewOOBRefresh(w, r, reviewID, viewRev, 0, filePath, "")
 }
 
 func (h *Handler) handleHTMXSubmitFixPlan(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
+	viewRev := parseIntForm(r, "revision")
 	preset := strings.TrimSpace(r.FormValue("preset"))
 
 	audit, err := h.actions.Store.GetReviewAudit(r.Context(), reviewID, auditID)
@@ -763,5 +773,5 @@ func (h *Handler) handleHTMXSubmitFixPlan(w http.ResponseWriter, r *http.Request
 		writeHTMXError(w, err)
 		return
 	}
-	h.writeReviewOOBRefresh(w, r, reviewID, "", "")
+	h.writeReviewOOBRefresh(w, r, reviewID, viewRev, 0, "", "")
 }

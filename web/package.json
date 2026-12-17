@@ -10,7 +10,6 @@
   "dependencies": {
     "@pierre/diffs": "^1.7.3",
     "@pierre/trees": "^1.4.0",
-    "htmx-ext-sse": "^2.2.4",
     "htmx.org": "^2.0.11"
   },
   "devDependencies": {

@@ -1,14 +1,9 @@
 import htmx from "htmx.org";
-import "htmx-ext-sse";
 import { isValidTheme } from "./island-helpers";
 
 declare global {
   interface Window {
     htmx: typeof htmx;
-    krakozhiaTheme: () => "dark" | "light";
-    krakozhiaSetTheme: (next: "dark" | "light") => void;
-    krakozhiaOpenSearch: () => void;
-    krakozhiaCloseModal: (id: string) => void;
   }
 }
 
@@ -38,8 +33,16 @@ function setTheme(next: "dark" | "light"): void {
   window.dispatchEvent(new CustomEvent("krakozhia:theme", { detail: { theme: next } }));
 }
 
-window.krakozhiaTheme = getTheme;
-window.krakozhiaSetTheme = setTheme;
+function setMobileRailOpen(shell: HTMLElement, open: boolean): void {
+  shell.classList.toggle("rail-mobile-open", open);
+  const toggleBtn = document.querySelector<HTMLButtonElement>("[data-rail-toggle]");
+  toggleBtn?.setAttribute("aria-expanded", open ? "true" : "false");
+  if (open) {
+    shell.querySelector<HTMLAnchorElement>(".app-rail a")?.focus();
+  } else {
+    toggleBtn?.focus();
+  }
+}
 
 function toggleRail(): void {
   const shell = document.querySelector<HTMLElement>(".app-shell");
@@ -49,13 +52,16 @@ function toggleRail(): void {
   const isDesktop = window.matchMedia("(min-width: 1024px)").matches;
   if (isDesktop) {
     const collapsed = shell.classList.toggle("rail-collapsed");
+    document
+      .querySelector<HTMLButtonElement>("[data-rail-toggle]")
+      ?.setAttribute("aria-expanded", collapsed ? "false" : "true");
     try {
       localStorage.setItem(RAIL_KEY, collapsed ? "1" : "0");
     } catch {
       // Ignore storage errors.
     }
   } else {
-    shell.classList.toggle("rail-mobile-open");
+    setMobileRailOpen(shell, !shell.classList.contains("rail-mobile-open"));
   }
 }
 
@@ -79,15 +85,6 @@ function openSearchDialog(): void {
     input.select();
   }
 }
-
-window.krakozhiaOpenSearch = openSearchDialog;
-
-window.krakozhiaCloseModal = (id: string) => {
-  const dlg = document.getElementById(id) as HTMLDialogElement | null;
-  if (dlg?.open) {
-    dlg.close();
-  }
-};
 
 function isTextEditingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
@@ -181,7 +178,10 @@ function wireAppChrome(): void {
       return;
     }
     if (target.closest("[data-rail-backdrop]")) {
-      document.querySelector(".app-shell")?.classList.remove("rail-mobile-open");
+      const shellEl = document.querySelector<HTMLElement>(".app-shell");
+      if (shellEl) {
+        setMobileRailOpen(shellEl, false);
+      }
       return;
     }
     if (target.closest("[data-open-search]")) {
@@ -225,7 +225,7 @@ function wireAppChrome(): void {
       return;
     }
     const dlgBackdrop = target instanceof HTMLDialogElement ? target : null;
-    if (dlgBackdrop) {
+    if (dlgBackdrop && ev.detail > 0) {
       const rect = dlgBackdrop.getBoundingClientRect();
       const inside =
         ev.clientX >= rect.left &&
@@ -268,10 +268,26 @@ function wireAppChrome(): void {
       return;
     }
 
+    if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+      const activeTab = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[role="tab"]');
+      const tablist = activeTab?.closest<HTMLElement>('[role="tablist"]');
+      if (activeTab && tablist) {
+        const tabs = Array.from(tablist.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+        const idx = tabs.indexOf(activeTab);
+        if (idx >= 0 && tabs.length > 1) {
+          ev.preventDefault();
+          const next = tabs[(idx + (ev.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length];
+          next.focus();
+          next.click();
+          return;
+        }
+      }
+    }
+
     if (ev.key === "Escape") {
-      const shellEl = document.querySelector(".app-shell.rail-mobile-open");
+      const shellEl = document.querySelector<HTMLElement>(".app-shell.rail-mobile-open");
       if (shellEl) {
-        shellEl.classList.remove("rail-mobile-open");
+        setMobileRailOpen(shellEl, false);
       }
       return;
     }

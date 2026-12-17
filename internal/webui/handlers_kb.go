@@ -1,11 +1,13 @@
 package webui
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"html"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -92,10 +94,15 @@ func (h *Handler) handleProjectDetailPage(w http.ResponseWriter, r *http.Request
 	}
 	docs, _ := h.actions.Store.ListDocuments(ctx, project, "", 100)
 	notes, _ := h.actions.Store.ListNotes(ctx, project, "", 100)
-	benches, _ := h.actions.Store.QueryBenchmarks(ctx, store.BenchmarkFilter{Project: project, Limit: 30})
+	benches, _ := h.actions.Store.QueryBenchmarks(ctx, store.BenchmarkFilter{Project: project, LatestOnly: true, Limit: 30})
 	repos, _ := h.actions.Store.ListReposForProject(ctx, project)
-	ghItems, _ := h.actions.Store.ListGitHubItems(ctx, store.GitHubItemFilter{Project: project, Limit: 50})
+	ghItems, _ := h.actions.Store.ListGitHubItems(ctx, store.GitHubItemFilter{Project: project, State: "open", Limit: 50})
 	jobs, _ := h.actions.Store.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: project, Limit: 25})
+
+	if briefPtr == nil && len(docs) == 0 && len(notes) == 0 && len(benches) == 0 && len(repos) == 0 && len(ghItems) == 0 && len(jobs) == 0 {
+		writeHTMXError(w, fmt.Errorf("%w: project %q not found", store.ErrNotFound, project))
+		return
+	}
 
 	data := ProjectDetailData{
 		Project:     project,
@@ -125,10 +132,10 @@ func (h *Handler) handleDocumentPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chunks, _ := h.actions.Store.ListChunks(ctx, doc.ID)
-	links, _ := h.actions.Store.ListRecordLinks(ctx, "document", doc.ID)
+	links, _ := h.actions.Store.ListRecordLinks(ctx, "doc", doc.ID)
 	meta := h.pageMeta(doc.Title, "projects", []Breadcrumb{
 		{Label: "Projects", Href: "/projects"},
-		{Label: doc.Project, Href: "/projects/" + doc.Project},
+		{Label: doc.Project, Href: "/projects/" + url.PathEscape(doc.Project)},
 		{Label: doc.Title},
 	})
 	renderOK(w, r, DocumentPage(meta, doc, chunks, links))
@@ -144,7 +151,7 @@ func (h *Handler) handleNotePage(w http.ResponseWriter, r *http.Request) {
 	}
 	meta := h.pageMeta(note.Name, "projects", []Breadcrumb{
 		{Label: "Projects", Href: "/projects"},
-		{Label: note.Project, Href: "/projects/" + note.Project},
+		{Label: note.Project, Href: "/projects/" + url.PathEscape(note.Project)},
 		{Label: note.Name},
 	})
 	renderOK(w, r, NotePage(meta, note))
@@ -253,10 +260,7 @@ func (h *Handler) handleHTMXCreateLearning(w http.ResponseWriter, r *http.Reques
 			return
 		}
 	}
-	status := store.LearningStatus(strings.TrimSpace(r.FormValue("status")))
-	if status == "" {
-		status = store.LearningStatusActive
-	}
+	status := cmp.Or(store.LearningStatus(strings.TrimSpace(r.FormValue("status"))), store.LearningStatusActive)
 	in := store.SaveLearningInput{
 		ID:          id,
 		Project:     strings.TrimSpace(r.FormValue("project")),
@@ -367,7 +371,7 @@ func (h *Handler) handleHTMXMergeLearningsDraft(w http.ResponseWriter, r *http.R
 		return
 	}
 	if h.actions.DraftLearningMerge == nil {
-		writeHTMXError(w, errors.New("AI learning merge is not configured"))
+		writeHTMXError(w, fmt.Errorf("%w: AI learning merge is not configured", ErrServiceUnavailable))
 		return
 	}
 	draft, err := h.actions.DraftLearningMerge(r.Context(), sourceIDs)

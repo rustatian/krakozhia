@@ -76,14 +76,14 @@ func Layout(meta PageMeta) templ.Component {
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 3, " - Krakozhia</title><script>\n\t\t\t\t(function () {\n\t\t\t\t\ttry {\n\t\t\t\t\t\tvar t = localStorage.getItem(\"krakozhia.ui.theme\");\n\t\t\t\t\t\tif (t === \"light\" || t === \"dark\") {\n\t\t\t\t\t\t\tdocument.documentElement.setAttribute(\"data-theme\", t);\n\t\t\t\t\t\t}\n\t\t\t\t\t} catch (e) {}\n\t\t\t\t})();\n\t\t\t</script><link rel=\"stylesheet\" href=\"")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 3, " - Krakozhia</title><link rel=\"icon\" type=\"image/svg+xml\" href=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2318181b'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='monospace' font-size='18' font-weight='700' fill='%23f4f4f5'%3EK%3C/text%3E%3C/svg%3E\"><script>\n\t\t\t\t(function () {\n\t\t\t\t\ttry {\n\t\t\t\t\t\tvar t = localStorage.getItem(\"krakozhia.ui.theme\");\n\t\t\t\t\t\tif (t === \"light\" || t === \"dark\") {\n\t\t\t\t\t\t\tdocument.documentElement.setAttribute(\"data-theme\", t);\n\t\t\t\t\t\t}\n\t\t\t\t\t} catch (e) {}\n\t\t\t\t})();\n\t\t\t</script><link rel=\"stylesheet\" href=\"")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
 		var templ_7745c5c3_Var4 string
 		templ_7745c5c3_Var4, templ_7745c5c3_Err = templruntime.NewAttributeExpression(meta.Assets.AppCSS).ResolveURL(ctx)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 43, Col: 51}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 44, Col: 51}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var4)
 		if templ_7745c5c3_Err != nil {
@@ -96,7 +96,7 @@ func Layout(meta PageMeta) templ.Component {
 		var templ_7745c5c3_Var5 string
 		templ_7745c5c3_Var5, templ_7745c5c3_Err = templruntime.NewAttributeExpression(meta.Assets.AppJS).ResolveURL(ctx)
 		if templ_7745c5c3_Err != nil {
-			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 44, Col: 48}
+			return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 45, Col: 48}
 		}
 		_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var5)
 		if templ_7745c5c3_Err != nil {
@@ -114,7 +114,7 @@ func Layout(meta PageMeta) templ.Component {
 			var templ_7745c5c3_Var6 string
 			templ_7745c5c3_Var6, templ_7745c5c3_Err = templruntime.NewAttributeExpression(meta.Assets.DiffIslandJS).ResolveURL(ctx)
 			if templ_7745c5c3_Err != nil {
-				return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 46, Col: 56}
+				return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 47, Col: 56}
 			}
 			_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var6)
 			if templ_7745c5c3_Err != nil {
@@ -125,7 +125,7 @@ func Layout(meta PageMeta) templ.Component {
 				return templ_7745c5c3_Err
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 8, "</head><body><div class=\"app-shell\"><aside class=\"app-rail\" aria-label=\"Primary navigation\"><a class=\"app-rail__brand\" href=\"/reviews\"><span class=\"app-rail__logo\">K</span> <span class=\"app-rail__brand-text\">Krakozhia</span></a><nav class=\"app-rail__nav\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 8, "</head><body><div class=\"app-shell\"><aside id=\"app-rail\" class=\"app-rail\" aria-label=\"Primary navigation\"><a class=\"app-rail__brand\" href=\"/reviews\"><span class=\"app-rail__logo\">K</span> <span class=\"app-rail__brand-text\">Krakozhia</span></a><nav class=\"app-rail__nav\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -405,7 +405,7 @@ func Layout(meta PageMeta) templ.Component {
 			}
 			templ.ReleaseBuffer(templ_7745c5c3_Buffer)
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 29, "><svg class=\"app-rail__icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\"><polyline points=\"22 12 18 12 15 21 9 3 6 12 2 12\"></polyline></svg> <span class=\"app-rail__label\">Jobs</span></a></nav><div class=\"app-rail__footer\"><span class=\"app-rail__label mono\">HTMX + Pierre</span> <span class=\"kbd\">[</span></div></aside><div class=\"app-rail-backdrop\" data-rail-backdrop></div><header class=\"app-topbar\"><div class=\"app-topbar__left\"><button type=\"button\" class=\"btn btn--ghost btn--icon\" data-rail-toggle aria-label=\"Toggle navigation rail\" title=\"Toggle navigation ([)\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"></rect><line x1=\"9\" y1=\"3\" x2=\"9\" y2=\"21\"></line></svg></button><nav class=\"breadcrumbs\" aria-label=\"Breadcrumb\">")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 29, "><svg class=\"app-rail__icon\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\"><polyline points=\"22 12 18 12 15 21 9 3 6 12 2 12\"></polyline></svg> <span class=\"app-rail__label\">Jobs</span></a></nav><div class=\"app-rail__footer\"><button type=\"button\" class=\"btn btn--ghost btn--xs\" data-rail-toggle style=\"width:100%;justify-content:space-between\"><span class=\"app-rail__label\">Collapse</span> <span class=\"kbd\">[</span></button></div></aside><div class=\"app-rail-backdrop\" data-rail-backdrop></div><header class=\"app-topbar\"><div class=\"app-topbar__left\"><button type=\"button\" class=\"btn btn--ghost btn--icon\" data-rail-toggle aria-controls=\"app-rail\" aria-expanded=\"false\" aria-label=\"Toggle navigation rail\" title=\"Toggle navigation ([)\"><svg width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><rect x=\"3\" y=\"3\" width=\"18\" height=\"18\" rx=\"2\"></rect><line x1=\"9\" y1=\"3\" x2=\"9\" y2=\"21\"></line></svg></button><nav class=\"breadcrumbs\" aria-label=\"Breadcrumb\">")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -428,7 +428,7 @@ func Layout(meta PageMeta) templ.Component {
 				var templ_7745c5c3_Var21 string
 				templ_7745c5c3_Var21, templ_7745c5c3_Err = templruntime.NewAttributeExpression(templ.SafeURL(crumb.Href)).ResolveURL(ctx)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 105, Col: 44}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 108, Col: 44}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ_7745c5c3_Var21)
 				if templ_7745c5c3_Err != nil {
@@ -441,7 +441,7 @@ func Layout(meta PageMeta) templ.Component {
 				var templ_7745c5c3_Var22 string
 				templ_7745c5c3_Var22, templ_7745c5c3_Err = templ.JoinStringErrs(crumb.Label)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 105, Col: 60}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 108, Col: 60}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var22))
 				if templ_7745c5c3_Err != nil {
@@ -459,7 +459,7 @@ func Layout(meta PageMeta) templ.Component {
 				var templ_7745c5c3_Var23 string
 				templ_7745c5c3_Var23, templ_7745c5c3_Err = templ.JoinStringErrs(crumb.Label)
 				if templ_7745c5c3_Err != nil {
-					return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 107, Col: 57}
+					return templ.Error{Err: templ_7745c5c3_Err, FileName: `layout.templ`, Line: 110, Col: 57}
 				}
 				_, templ_7745c5c3_Err = templ_7745c5c3_Buffer.WriteString(templ.EscapeString(templ_7745c5c3_Var23))
 				if templ_7745c5c3_Err != nil {
@@ -471,7 +471,7 @@ func Layout(meta PageMeta) templ.Component {
 				}
 			}
 		}
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 37, "</nav></div><div class=\"app-topbar__right\"><button type=\"button\" class=\"search-trigger\" data-open-search aria-label=\"Search knowledge\"><span>Search knowledge...</span> <span class=\"kbd\">⌘K</span></button> <button type=\"button\" class=\"btn btn--ghost btn--icon\" data-theme-toggle aria-label=\"Toggle theme\" title=\"Toggle theme\"><span class=\"icon-sun\" aria-hidden=\"true\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"4\"></circle><path d=\"M12 2v2\"></path><path d=\"M12 20v2\"></path><path d=\"m4.93 4.93 1.41 1.41\"></path><path d=\"m17.66 17.66 1.41 1.41\"></path><path d=\"M2 12h2\"></path><path d=\"M20 12h2\"></path><path d=\"m6.34 17.66-1.41 1.41\"></path><path d=\"m19.07 4.93-1.41 1.41\"></path></svg></span> <span class=\"icon-moon\" aria-hidden=\"true\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\"></path></svg></span></button></div></header>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 37, "</nav></div><div class=\"app-topbar__right\"><button type=\"button\" class=\"search-trigger\" data-open-search aria-label=\"Search knowledge\"><span class=\"search-trigger__label\">Search knowledge...</span> <span class=\"kbd\">⌘K</span></button> <button type=\"button\" class=\"btn btn--ghost btn--icon\" data-theme-toggle aria-label=\"Toggle theme\" title=\"Toggle theme\"><span class=\"icon-sun\" aria-hidden=\"true\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><circle cx=\"12\" cy=\"12\" r=\"4\"></circle><path d=\"M12 2v2\"></path><path d=\"M12 20v2\"></path><path d=\"m4.93 4.93 1.41 1.41\"></path><path d=\"m17.66 17.66 1.41 1.41\"></path><path d=\"M2 12h2\"></path><path d=\"M20 12h2\"></path><path d=\"m6.34 17.66-1.41 1.41\"></path><path d=\"m19.07 4.93-1.41 1.41\"></path></svg></span> <span class=\"icon-moon\" aria-hidden=\"true\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\"><path d=\"M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z\"></path></svg></span></button></div></header>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}
@@ -535,7 +535,7 @@ func CommandSearchDialog() templ.Component {
 		}
 		ctx = templ.InitializeContext(ctx)
 		ctx = templ.ClearChildren(ctx)
-		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 44, "<dialog id=\"cmd-search-dialog\" class=\"modal\" aria-label=\"Search knowledge base\"><form hx-post=\"/ui/htmx/search\" hx-target=\"#cmd-search-results\" hx-swap=\"outerHTML\" hx-trigger=\"submit, input changed delay:180ms from:[data-cmd-search-input]\"><input type=\"hidden\" name=\"kind\" value=\"\" data-cmd-search-kind><div class=\"cmd-search-bar\"><input type=\"search\" name=\"q\" data-cmd-search-input placeholder=\"Search documents, notes, learnings, resources, GitHub...\" autocomplete=\"off\"> <button type=\"button\" class=\"btn btn--ghost btn--xs\" data-close-dialog>Esc</button></div><div class=\"cmd-search-kinds\" role=\"tablist\"><button type=\"button\" class=\"btn btn--xs is-active\" data-cmd-kind=\"\" role=\"tab\" aria-selected=\"true\">All</button> <button type=\"button\" class=\"btn btn--xs\" data-cmd-kind=\"document\" role=\"tab\" aria-selected=\"false\">Docs</button> <button type=\"button\" class=\"btn btn--xs\" data-cmd-kind=\"note\" role=\"tab\" aria-selected=\"false\">Notes</button> <button type=\"button\" class=\"btn btn--xs\" data-cmd-kind=\"learning\" role=\"tab\" aria-selected=\"false\">Learnings</button> <button type=\"button\" class=\"btn btn--xs\" data-cmd-kind=\"resource\" role=\"tab\" aria-selected=\"false\">Resources</button> <button type=\"button\" class=\"btn btn--xs\" data-cmd-kind=\"github\" role=\"tab\" aria-selected=\"false\">GitHub</button></div></form><div id=\"cmd-search-results\" class=\"cmd-search-results\" data-result-key=\"\"><div class=\"empty\" style=\"border:0;padding:24px 12px\"><p style=\"margin:0\">Type to search across your knowledge base.</p></div></div></dialog>")
+		templ_7745c5c3_Err = templruntime.WriteString(templ_7745c5c3_Buffer, 44, "<dialog id=\"cmd-search-dialog\" class=\"modal\" aria-label=\"Search knowledge base\"><form hx-post=\"/ui/htmx/search\" hx-target=\"#cmd-search-results\" hx-swap=\"outerHTML\" hx-trigger=\"submit, input changed delay:180ms from:[data-cmd-search-input]\"><input type=\"hidden\" name=\"kind\" value=\"\" data-cmd-search-kind><div class=\"cmd-search-bar\"><input type=\"search\" name=\"q\" data-cmd-search-input aria-label=\"Search knowledge base\" placeholder=\"Search documents, notes, learnings, resources, GitHub...\" autocomplete=\"off\"> <button type=\"button\" class=\"btn btn--ghost btn--xs\" data-close-dialog>Esc</button></div><div class=\"cmd-search-kinds\" role=\"tablist\"><button type=\"button\" class=\"btn btn--xs is-active\" data-cmd-kind=\"\" role=\"tab\" aria-selected=\"true\">All</button> <button type=\"button\" class=\"btn btn--xs\" data-cmd-kind=\"document\" role=\"tab\" aria-selected=\"false\">Docs</button> <button type=\"button\" class=\"btn btn--xs\" data-cmd-kind=\"note\" role=\"tab\" aria-selected=\"false\">Notes</button> <button type=\"button\" class=\"btn btn--xs\" data-cmd-kind=\"learning\" role=\"tab\" aria-selected=\"false\">Learnings</button> <button type=\"button\" class=\"btn btn--xs\" data-cmd-kind=\"resource\" role=\"tab\" aria-selected=\"false\">Resources</button> <button type=\"button\" class=\"btn btn--xs\" data-cmd-kind=\"github\" role=\"tab\" aria-selected=\"false\">GitHub</button></div></form><div id=\"cmd-search-results\" class=\"cmd-search-results\" data-result-key=\"\"><div class=\"empty\" style=\"border:0;padding:24px 12px\"><p style=\"margin:0\">Type to search across your knowledge base.</p></div></div></dialog>")
 		if templ_7745c5c3_Err != nil {
 			return templ_7745c5c3_Err
 		}

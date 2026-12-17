@@ -17,7 +17,7 @@ type ReviewWorkbenchViewData struct {
 	AgentOnline     bool
 	InitialTab      string
 	InitialFile     string
-	ConfigJSON      string
+	Config          reviewConfigDTO
 	Now             time.Time
 }
 
@@ -206,7 +206,7 @@ templ ReviewHeaderActions(page store.ReviewPageData, compareRev int) {
 					type="button"
 					class="btn btn--xs"
 					hx-post={ "/reviews/" + url.PathEscape(page.Review.ID) + "/htmx/status" }
-					hx-vals={ fmt.Sprintf(`{"status":"open","expected_revision":%d}`, page.Review.CurrentRevision) }
+					hx-vals={ fmt.Sprintf(`{"status":"open","expected_revision":%d,"revision":%d,"compare":%d}`, page.Review.CurrentRevision, page.Revision.Revision, compareRev) }
 					hx-target="#review-header-actions"
 					hx-swap="outerHTML"
 				>Reopen</button>
@@ -217,7 +217,7 @@ templ ReviewHeaderActions(page store.ReviewPageData, compareRev int) {
 					disabled?={ approveBlock != "" }
 					title={ approveBlock }
 					hx-post={ "/reviews/" + url.PathEscape(page.Review.ID) + "/htmx/status" }
-					hx-vals={ fmt.Sprintf(`{"status":"approved","expected_revision":%d}`, page.Review.CurrentRevision) }
+					hx-vals={ fmt.Sprintf(`{"status":"approved","expected_revision":%d,"revision":%d,"compare":%d}`, page.Review.CurrentRevision, page.Revision.Revision, compareRev) }
 					hx-target="#review-header-actions"
 					hx-swap="outerHTML"
 				>Approve</button>
@@ -227,7 +227,7 @@ templ ReviewHeaderActions(page store.ReviewPageData, compareRev int) {
 					type="button"
 					class="btn btn--xs"
 					hx-post={ "/reviews/" + url.PathEscape(page.Review.ID) + "/htmx/status" }
-					hx-vals={ fmt.Sprintf(`{"status":"archived","expected_revision":%d}`, page.Review.CurrentRevision) }
+					hx-vals={ fmt.Sprintf(`{"status":"archived","expected_revision":%d,"revision":%d,"compare":%d}`, page.Review.CurrentRevision, page.Revision.Revision, compareRev) }
 					hx-target="#review-header-actions"
 					hx-swap="outerHTML"
 				>Archive</button>
@@ -325,7 +325,7 @@ templ ReviewAuditStrip(page store.ReviewPageData, agentOnline bool) {
 	</div>
 }
 
-templ ReviewFindingCard(reviewID, auditID string, f store.ReviewFinding, canDecide bool, showFileJump bool) {
+templ ReviewFindingCard(reviewID, auditID, auditStatus string, viewRev int, f store.ReviewFinding, canDecide bool, showFileJump bool) {
 	<article id={ fmt.Sprintf("finding-%d", f.ID) } class={ findingCardClass(f.Severity) } data-finding-category={ f.Category }>
 		<div class="finding-card__head">
 			<div class="finding-card__meta">
@@ -401,14 +401,14 @@ templ ReviewFindingCard(reviewID, auditID string, f store.ReviewFinding, canDeci
 							type="button"
 							class={ "btn btn--xs", templ.KV("btn--ok", f.HumanDecision == store.FindingHumanApproved) }
 							hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/decision", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
-							hx-vals='{"decision":"approved"}'
+							hx-vals={ fmt.Sprintf(`{"decision":"approved","revision":%d}`, viewRev) }
 							hx-swap="none"
 						>Queue fix</button>
 						<button
 							type="button"
 							class={ "btn btn--xs", templ.KV("btn--danger", f.HumanDecision == store.FindingHumanRejected) }
 							hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/decision", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
-							hx-vals='{"decision":"rejected"}'
+							hx-vals={ fmt.Sprintf(`{"decision":"rejected","revision":%d}`, viewRev) }
 							hx-swap="none"
 						>Skip</button>
 						if f.HumanDecision != store.FindingHumanPending {
@@ -416,32 +416,35 @@ templ ReviewFindingCard(reviewID, auditID string, f store.ReviewFinding, canDeci
 								type="button"
 								class="btn btn--ghost btn--xs"
 								hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/decision", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
-								hx-vals='{"decision":"pending"}'
+								hx-vals={ fmt.Sprintf(`{"decision":"pending","revision":%d}`, viewRev) }
 								hx-swap="none"
 							>Reset</button>
 						}
 					}
 				</div>
-				<details>
-					<summary class="btn btn--ghost btn--xs" style="list-style:none">Ask { f.Reviewer }</summary>
-					<form
-						class="inline-composer stack stack--sm"
-						hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/ask", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
-						hx-swap="none"
-					>
-						<textarea class="textarea" name="body_md" rows="2" required placeholder={ "Ask " + f.Reviewer + " a follow-up question..." }></textarea>
-						<div class="row row--between">
-							<span class="subtle" style="font-size:11px">Dispatches a durable reviewer reply</span>
-							<button type="submit" class="btn btn--primary btn--xs">Send to { f.Reviewer }</button>
-						</div>
-					</form>
-				</details>
+				if !store.IsTerminalAuditStatus(auditStatus) {
+					<details>
+						<summary class="btn btn--ghost btn--xs" style="list-style:none">Ask { f.Reviewer }</summary>
+						<form
+							class="inline-composer stack stack--sm"
+							hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/findings/%d/ask", url.PathEscape(reviewID), url.PathEscape(auditID), f.ID) }
+							hx-swap="none"
+						>
+							<input type="hidden" name="revision" value={ fmt.Sprintf("%d", viewRev) }/>
+							<textarea class="textarea" name="body_md" rows="2" required aria-label={ "Ask " + f.Reviewer + " about this finding" } placeholder={ "Ask " + f.Reviewer + " a follow-up question..." }></textarea>
+							<div class="row row--between">
+								<span class="subtle" style="font-size:11px">Dispatches a durable reviewer reply</span>
+								<button type="submit" class="btn btn--primary btn--xs">Send to { f.Reviewer }</button>
+							</div>
+						</form>
+					</details>
+				}
 			</div>
 		}
 	</article>
 }
 
-templ ReviewCommentThreadCard(reviewID string, thread store.ReviewCommentThread, showFileJump bool) {
+templ ReviewCommentThreadCard(reviewID string, viewRev int, thread store.ReviewCommentThread, showFileJump bool) {
 	<article id={ fmt.Sprintf("comment-thread-%d", thread.Root.ID) } class="finding-card finding-card--note">
 		<div class="finding-card__head">
 			<div class="finding-card__meta">
@@ -468,7 +471,7 @@ templ ReviewCommentThreadCard(reviewID string, thread store.ReviewCommentThread,
 						type="button"
 						class="btn btn--ok btn--xs"
 						hx-post={ fmt.Sprintf("/reviews/%s/htmx/comments/%d/status", url.PathEscape(reviewID), thread.Root.ID) }
-						hx-vals='{"status":"resolved"}'
+						hx-vals={ fmt.Sprintf(`{"status":"resolved","revision":%d}`, viewRev) }
 						hx-swap="none"
 					>Resolve</button>
 				} else {
@@ -476,7 +479,7 @@ templ ReviewCommentThreadCard(reviewID string, thread store.ReviewCommentThread,
 						type="button"
 						class="btn btn--xs"
 						hx-post={ fmt.Sprintf("/reviews/%s/htmx/comments/%d/status", url.PathEscape(reviewID), thread.Root.ID) }
-						hx-vals='{"status":"open"}'
+						hx-vals={ fmt.Sprintf(`{"status":"open","revision":%d}`, viewRev) }
 						hx-swap="none"
 					>Reopen</button>
 				}
@@ -500,11 +503,12 @@ templ ReviewCommentThreadCard(reviewID string, thread store.ReviewCommentThread,
 				hx-swap="none"
 			>
 				<input type="hidden" name="parent_id" value={ fmt.Sprintf("%d", thread.Root.ID) }/>
+				<input type="hidden" name="revision" value={ fmt.Sprintf("%d", viewRev) }/>
 				<input type="hidden" name="file_path" value={ thread.Root.FilePath }/>
 				<input type="hidden" name="side" value={ thread.Root.Side }/>
 				<input type="hidden" name="start_line" value={ fmt.Sprintf("%d", thread.Root.StartLine) }/>
 				<input type="hidden" name="end_line" value={ fmt.Sprintf("%d", thread.Root.EndLine) }/>
-				<textarea class="textarea" name="body" rows="2" required placeholder="Write a reply..."></textarea>
+				<textarea class="textarea" name="body" rows="2" required aria-label="Reply to review comment" placeholder="Write a reply..."></textarea>
 				<div class="row" style="justify-content:flex-end">
 					<button type="submit" class="btn btn--primary btn--xs">Reply</button>
 				</div>
@@ -552,7 +556,7 @@ templ ReviewFindingsPanel(page store.ReviewPageData) {
 			} else {
 				<div class="stack">
 					for _, f := range activeFindings {
-						@ReviewFindingCard(page.Review.ID, audit.Audit.ID, f, canDecide, true)
+						@ReviewFindingCard(page.Review.ID, audit.Audit.ID, audit.Audit.Status, page.Revision.Revision, f, canDecide, true)
 					}
 				</div>
 			}
@@ -561,7 +565,7 @@ templ ReviewFindingsPanel(page store.ReviewPageData) {
 					<summary style="cursor:pointer;font-weight:500">Dismissed &amp; duplicate findings ({ fmt.Sprintf("%d", len(dismissedFindings)) })</summary>
 					<div class="stack" style="margin-top:12px">
 						for _, f := range dismissedFindings {
-							@ReviewFindingCard(page.Review.ID, audit.Audit.ID, f, false, true)
+							@ReviewFindingCard(page.Review.ID, audit.Audit.ID, audit.Audit.Status, page.Revision.Revision, f, false, true)
 						}
 					</div>
 				</details>
@@ -582,6 +586,7 @@ templ ReviewDiscussionPanel(page store.ReviewPageData) {
 			hx-swap="none"
 		>
 			<input type="hidden" name="side" value="general"/>
+			<input type="hidden" name="revision" value={ fmt.Sprintf("%d", page.Revision.Revision) }/>
 			<label class="field__label" for="general-comment-body">Ask a general review question</label>
 			<textarea id="general-comment-body" class="textarea" name="body" rows="3" required placeholder="Ask about architecture, edge cases, or rollout risks (Ctrl+Enter to submit)..."></textarea>
 			<div class="row" style="justify-content:flex-end">
@@ -596,7 +601,7 @@ templ ReviewDiscussionPanel(page store.ReviewPageData) {
 		} else {
 			<div class="stack">
 				for _, thread := range page.Comments {
-					@ReviewCommentThreadCard(page.Review.ID, thread, true)
+					@ReviewCommentThreadCard(page.Review.ID, page.Revision.Revision, thread, true)
 				}
 			</div>
 		}
@@ -622,14 +627,14 @@ templ ReviewFixQueueBar(page store.ReviewPageData) {
 						type="button"
 						class="btn btn--xs"
 						hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/fix-plan", url.PathEscape(page.Review.ID), url.PathEscape(audit.Audit.ID)) }
-						hx-vals='{"preset":"confirmed"}'
+						hx-vals={ fmt.Sprintf(`{"preset":"confirmed","revision":%d}`, page.Revision.Revision) }
 						hx-swap="none"
 					>Queue all confirmed</button>
 					<button
 						type="button"
 						class="btn btn--xs"
 						hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/fix-plan", url.PathEscape(page.Review.ID), url.PathEscape(audit.Audit.ID)) }
-						hx-vals='{"preset":"none"}'
+						hx-vals={ fmt.Sprintf(`{"preset":"none","revision":%d}`, page.Revision.Revision) }
 						hx-swap="none"
 					>No fixes needed</button>
 					<button
@@ -637,7 +642,7 @@ templ ReviewFixQueueBar(page store.ReviewPageData) {
 						class="btn btn--primary btn--xs"
 						disabled?={ approved == 0 }
 						hx-post={ fmt.Sprintf("/reviews/%s/htmx/audits/%s/fix-plan", url.PathEscape(page.Review.ID), url.PathEscape(audit.Audit.ID)) }
-						hx-vals='{"preset":"queued"}'
+						hx-vals={ fmt.Sprintf(`{"preset":"queued","revision":%d}`, page.Revision.Revision) }
 						hx-swap="none"
 					>Approve fix queue ({ fmt.Sprintf("%d", approved) })</button>
 				</div>

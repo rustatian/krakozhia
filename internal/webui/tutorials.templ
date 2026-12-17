@@ -24,7 +24,15 @@ type TutorialWorkbenchViewData struct {
 	ViewMode     string
 	BuildMode    bool
 	WorkerOnline bool
-	ConfigJSON   string
+	Config       tutorialConfigDTO
+}
+
+func tutorialStepURL(tutorialID string, step int, mode string, build bool) string {
+	u := fmt.Sprintf("/tutorials/%s?step=%d&mode=%s", url.PathEscape(tutorialID), step, url.QueryEscape(mode))
+	if build {
+		u += "&build=1"
+	}
+	return u
 }
 
 func tutorialStatusBadgeClass(status string) string {
@@ -182,7 +190,7 @@ templ TutorialCommentThreadCard(tutorialID string, thread store.TutorialCommentT
 				<input type="hidden" name="side" value={ thread.Root.Side }/>
 				<input type="hidden" name="start_line" value={ fmt.Sprintf("%d", thread.Root.StartLine) }/>
 				<input type="hidden" name="end_line" value={ fmt.Sprintf("%d", thread.Root.EndLine) }/>
-				<textarea class="textarea" name="body" rows="2" required placeholder="Write a reply..."></textarea>
+				<textarea class="textarea" name="body" rows="2" required aria-label="Reply to tutorial comment" placeholder="Write a reply..."></textarea>
 				<div class="row" style="justify-content:flex-end">
 					<button type="submit" class="btn btn--primary btn--xs">Reply</button>
 				</div>
@@ -206,7 +214,7 @@ templ TutorialQuestionsPanel(tutorialID string, stepIndex int, threads []store.T
 		>
 			<input type="hidden" name="step_index" value={ fmt.Sprintf("%d", stepIndex) }/>
 			<input type="hidden" name="side" value="general"/>
-			<textarea class="textarea" name="body" rows="2" required placeholder="Ask a question about this step or the design..."></textarea>
+			<textarea class="textarea" name="body" rows="2" required aria-label="Ask a question about this step" placeholder="Ask a question about this step or the design..."></textarea>
 			<div class="row" style="justify-content:flex-end">
 				<button type="submit" class="btn btn--primary btn--xs">Ask question</button>
 			</div>
@@ -222,9 +230,7 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 	@Layout(meta) {
 		<div class="workbench" if data.ActiveStep > 0 { data-tutorial-workbench }>
 			if data.ActiveStep > 0 {
-				<script type="application/json" data-tutorial-config>
-					@templ.Raw(data.ConfigJSON)
-				</script>
+				@templ.JSONScript("tutorial-workbench-config", data.Config)
 			}
 			<div class="wb-header">
 				<div class="row" style="min-width:0">
@@ -232,6 +238,13 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 						<span>{ tut.Title }</span>
 						<span class={ tutorialStatusBadgeClass(tut.Status) }>{ tut.Status }</span>
 					</h1>
+					<span class={ "badge", templ.KV("badge--ok", data.WorkerOnline), templ.KV("badge--warn", !data.WorkerOnline) }>
+						if data.WorkerOnline {
+							Worker online
+						} else {
+							Worker offline
+						}
+					</span>
 					<a class="badge" href={ templ.SafeURL("/projects/" + url.PathEscape(tut.Project)) }>{ tut.Project }</a>
 					if tut.ReviewID != nil && *tut.ReviewID != "" {
 						<a class="btn btn--xs" href={ templ.SafeURL("/reviews/" + url.PathEscape(*tut.ReviewID)) }>Open PR Review</a>
@@ -283,20 +296,22 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 							<span class="subtle" style="font-size:11.5px">Design map and primary sources</span>
 						</a>
 						for _, st := range data.Page.Steps {
-							<a
-								class={ "step-item", templ.KV("is-active", data.ActiveStep == st.StepIndex) }
-								href={ templ.SafeURL(fmt.Sprintf("/tutorials/%s?step=%d&mode=%s", url.PathEscape(tut.ID), st.StepIndex, data.ViewMode)) }
-							>
-								<div class="row row--between">
-									<span style="font-weight:500">{ fmt.Sprintf("%d. %s", st.StepIndex, st.Title) }</span>
-									if st.Completed {
-										<span class="badge badge--ok">done</span>
+							if st.StepIndex > 0 {
+								<a
+									class={ "step-item", templ.KV("is-active", data.ActiveStep == st.StepIndex) }
+									href={ templ.SafeURL(tutorialStepURL(tut.ID, st.StepIndex, data.ViewMode, data.BuildMode)) }
+								>
+									<div class="row row--between">
+										<span style="font-weight:500">{ fmt.Sprintf("%d. %s", st.StepIndex, st.Title) }</span>
+										if st.Completed {
+											<span class="badge badge--ok">done</span>
+										}
+									</div>
+									if st.CommitSHA != "" {
+										<span class="mono subtle" style="font-size:11px">{ ShortSHA(st.CommitSHA) }</span>
 									}
-								</div>
-								if st.CommitSHA != "" {
-									<span class="mono subtle" style="font-size:11px">{ ShortSHA(st.CommitSHA) }</span>
-								}
-							</a>
+								</a>
+							}
 						}
 					</div>
 				</aside>
@@ -403,7 +418,7 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 										type="button"
 										class={ "btn btn--xs", templ.KV("btn--ok", data.CurrentStep.Completed) }
 										hx-post={ fmt.Sprintf("/tutorials/%s/htmx/steps/%d/completed", url.PathEscape(tut.ID), data.CurrentStep.StepIndex) }
-										hx-vals={ fmt.Sprintf(`{"completed":%t}`, !data.CurrentStep.Completed) }
+										hx-vals={ fmt.Sprintf(`{"completed":%t,"mode":%q,"build":%t}`, !data.CurrentStep.Completed, data.ViewMode, data.BuildMode) }
 										hx-swap="none"
 									>
 										if data.CurrentStep.Completed {
@@ -443,6 +458,33 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 										</div>
 									</section>
 								}
+								if vis.Explorer != nil && len(vis.Explorer.Items) > 0 {
+									<section class="card stack stack--sm">
+										if vis.Title != "" {
+											<h3 style="margin:0;font-size:14.5px">{ vis.Title }</h3>
+										}
+										if vis.Explorer.Prompt != "" {
+											<p class="muted" style="margin:0">{ vis.Explorer.Prompt }</p>
+										}
+										for _, item := range vis.Explorer.Items {
+											<details class="card card--tight">
+												<summary style="cursor:pointer;font-weight:500">{ item.Label }
+													if item.Meta != "" {
+														<span class="badge" style="margin-left:6px">{ item.Meta }</span>
+													}
+												</summary>
+												<div class="prose" style="margin-top:8px">@MarkdownComponent(item.DetailMD)</div>
+												if len(item.Steps) > 0 {
+													<ol style="margin:6px 0 0;padding-left:20px">
+														for _, s := range item.Steps {
+															<li>{ s }</li>
+														}
+													</ol>
+												}
+											</details>
+										}
+									</section>
+								}
 							}
 							if len(data.CurrentStep.Sections) > 0 {
 								<section class="stack">
@@ -456,6 +498,17 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 											</div>
 											if strings.TrimSpace(sec.IntroMD) != "" {
 												<div class="prose">@MarkdownComponent(sec.IntroMD)</div>
+											}
+											for _, co := range sec.Callouts {
+												<div class={ tutorialNoteCardClass(co.Kind) }>
+													<div class="finding-card__head">
+														<span class="badge">{ strings.ToUpper(strings.ReplaceAll(co.Kind, "_", " ")) }</span>
+														if co.Title != "" {
+															<strong>{ co.Title }</strong>
+														}
+													</div>
+													<div class="prose">@MarkdownComponent(co.BodyMD)</div>
+												</div>
 											}
 											if strings.TrimSpace(sec.Command) != "" {
 												<div class="prose"><pre><code>{ sec.Command }</code></pre></div>

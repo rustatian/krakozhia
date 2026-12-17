@@ -143,21 +143,19 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 	{{ actionable, _, _ := countActionableFindings(data.Page.LatestAudit) }}
 	@Layout(meta) {
 		<div class="workbench" data-review-workbench>
-			<script type="application/json" data-review-config>
-				@templ.Raw(data.ConfigJSON)
-			</script>
+			@templ.JSONScript("review-workbench-config", data.Config)
 			@ReviewHeaderActions(data.Page, data.CompareRevision)
 			@ReviewAuditStrip(data.Page, data.AgentOnline)
 			<div class="wb-subbar">
-				<div class="tabs" role="tablist">
-					<button type="button" class="tab is-active" data-wb-tab="changes" role="tab" aria-selected="true">
+				<div class="tabs" role="tablist" aria-label="Review sections">
+					<button id="wb-tab-changes" type="button" class="tab is-active" data-wb-tab="changes" role="tab" aria-selected="true" aria-controls="wb-panel-changes">
 						Changes <span class="tab__count">{ fmt.Sprintf("%d", len(data.Files)) }</span>
 					</button>
-					<button type="button" class="tab" data-wb-tab="findings" role="tab" aria-selected="false">
+					<button id="wb-tab-findings" type="button" class="tab" data-wb-tab="findings" role="tab" aria-selected="false" aria-controls="wb-panel-findings">
 						Findings <span class="tab__count">{ fmt.Sprintf("%d", actionable) }</span>
 					</button>
-					<button type="button" class="tab" data-wb-tab="overview" role="tab" aria-selected="false">Overview</button>
-					<button type="button" class="tab" data-wb-tab="discussion" role="tab" aria-selected="false">
+					<button id="wb-tab-overview" type="button" class="tab" data-wb-tab="overview" role="tab" aria-selected="false" aria-controls="wb-panel-overview">Overview</button>
+					<button id="wb-tab-discussion" type="button" class="tab" data-wb-tab="discussion" role="tab" aria-selected="false" aria-controls="wb-panel-discussion">
 						Discussion <span class="tab__count">{ fmt.Sprintf("%d", len(data.Page.Comments)) }</span>
 					</button>
 				</div>
@@ -175,10 +173,10 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 					<span class="badge" data-viewed-counter>Viewed 0/{ fmt.Sprintf("%d", len(data.Files)) }</span>
 				</div>
 			</div>
-			<section class="wb-split" data-wb-panel="changes" data-wb-split>
+			<section id="wb-panel-changes" class="wb-split" role="tabpanel" aria-labelledby="wb-tab-changes" data-wb-panel="changes" data-wb-split>
 				<aside class="wb-tree-pane" aria-label="Changed files">
 					<div class="wb-tree-controls">
-						<input type="search" class="input input--sm" style="width:100%" data-file-filter placeholder="Filter files (/)..."/>
+						<input type="search" class="input input--sm" style="width:100%" data-file-filter aria-label="Filter changed files" placeholder="Filter files (/)..."/>
 						if !data.CompareMode {
 							<div class="btn-group" style="width:100%">
 								<button type="button" class="seg-btn is-active" style="flex:1;justify-content:center" data-tree-mode="all">All files</button>
@@ -192,10 +190,10 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 					<div data-diff-stream></div>
 				</div>
 			</section>
-			<section class="wb-panel" data-wb-panel="findings" hidden>
+			<section id="wb-panel-findings" class="wb-panel" role="tabpanel" aria-labelledby="wb-tab-findings" data-wb-panel="findings" hidden>
 				@ReviewFindingsPanel(data.Page)
 			</section>
-			<section class="wb-panel" data-wb-panel="overview" hidden>
+			<section id="wb-panel-overview" class="wb-panel" role="tabpanel" aria-labelledby="wb-tab-overview" data-wb-panel="overview" hidden>
 				<div class="wb-panel__inner stack stack--lg">
 					if data.CompareMode {
 						<div class="banner banner--info">
@@ -257,7 +255,7 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 					}
 				</div>
 			</section>
-			<section class="wb-panel" data-wb-panel="discussion" hidden>
+			<section id="wb-panel-discussion" class="wb-panel" role="tabpanel" aria-labelledby="wb-tab-discussion" data-wb-panel="discussion" hidden>
 				@ReviewDiscussionPanel(data.Page)
 			</section>
 			@ReviewFixQueueBar(data.Page)

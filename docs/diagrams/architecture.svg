@@ -101,7 +101,7 @@
   <text x="422" y="180" class="sans body">CAS (409), fence-aware chunks, alias merge</text>
   <text x="422" y="198" class="mono code">Parallel HNSW + cov FTS + graph boost + rerank</text>
   <text x="422" y="216" class="mono code">/api/v1/reviews/{id}/audit-context</text>
-  <text x="422" y="234" class="mono code">/reviews/api/*  /tutorials/api/*  /ui/api/*</text>
+  <text x="422" y="234" class="mono code">/reviews/api/*  /tutorials/api/*  /ui/htmx/*</text>
   <text x="422" y="254" class="sans muted">Starts Temporal audits, streams SSE updates,</text>
   <text x="422" y="270" class="sans muted">persists finding decisions and KB edits</text>
 

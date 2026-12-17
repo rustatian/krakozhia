@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -124,7 +123,7 @@ func (s *Server) webuiHandler() http.Handler {
 
 func (s *Server) draftLearningMergeForWebUI(ctx context.Context, sourceIDs []string) (webui.LearningMergeDraft, error) {
 	if s.inf == nil {
-		return webui.LearningMergeDraft{}, errors.New("LLM inference client is not configured")
+		return webui.LearningMergeDraft{}, fmt.Errorf("%w: LLM inference client is not configured", webui.ErrServiceUnavailable)
 	}
 	ids, err := store.NormalizeMergeSourceIDs(sourceIDs)
 	if err != nil {
@@ -136,9 +135,12 @@ func (s *Server) draftLearningMergeForWebUI(ctx context.Context, sourceIDs []str
 		if err != nil {
 			return webui.LearningMergeDraft{}, err
 		}
+		if l.Status != store.LearningStatusActive && l.Status != store.LearningStatusCandidate {
+			return webui.LearningMergeDraft{}, fmt.Errorf("%w: learning %q has status %q (only active and candidate learnings can be merged)", store.ErrInvalidInput, l.ID, l.Status)
+		}
 		sources = append(sources, l)
 	}
-	chatCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	chatCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	raw, err := s.inf.ChatJSON(chatCtx, learningMergeSystemPrompt, buildLearningMergePrompt(sources, ""), learningMergeMaxTokens)
 	if err != nil {
@@ -204,7 +206,7 @@ func (s *Server) cancelReviewAuditForWebUI(ctx context.Context, reviewID, auditI
 
 func (s *Server) retryReviewAuditRunForWebUI(ctx context.Context, reviewID, auditID, reviewer string) (store.ReviewAuditDetail, error) {
 	if s.auditWF == nil {
-		return store.ReviewAuditDetail{}, errors.New("temporal audit workflow is not configured")
+		return store.ReviewAuditDetail{}, fmt.Errorf("%w: temporal audit workflow is not configured", webui.ErrServiceUnavailable)
 	}
 	resetRes, err := s.store.ResetReviewAuditRunForRetry(ctx, reviewID, auditID, reviewer)
 	if err != nil {
@@ -225,7 +227,7 @@ func (s *Server) retryReviewAuditRunForWebUI(ctx context.Context, reviewID, audi
 
 func (s *Server) askReviewFindingForWebUI(ctx context.Context, reviewID, auditID string, findingID int64, bodyMD string) (store.ReviewAuditDetail, error) {
 	if s.auditWF == nil {
-		return store.ReviewAuditDetail{}, errors.New("temporal audit workflow is not configured")
+		return store.ReviewAuditDetail{}, fmt.Errorf("%w: temporal audit workflow is not configured", webui.ErrServiceUnavailable)
 	}
 	res, err := s.store.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
 		ReviewID:  reviewID,
@@ -330,6 +332,9 @@ func (s *Server) deleteReviewForWebUI(ctx context.Context, reviewID string) erro
 }
 
 func (s *Server) createReviewCommentForWebUI(ctx context.Context, in *store.AddReviewCommentInput) (store.ReviewComment, error) {
+	if in.ParentID != nil {
+		in.SetParentStatus = store.CommentStatusOpen
+	}
 	created, err := s.store.AddReviewComment(ctx, in)
 	if err != nil {
 		return store.ReviewComment{}, err
@@ -364,7 +369,7 @@ func (s *Server) updateReviewCommentStatusForWebUI(ctx context.Context, reviewID
 
 func (s *Server) syncReviewBranchForWebUI(ctx context.Context, reviewID string) (int, error) {
 	if s.reviewBranchSyncer == nil {
-		return 0, errors.New("branch sync is not configured")
+		return 0, fmt.Errorf("%w: branch sync is not configured", webui.ErrServiceUnavailable)
 	}
 	state, err := s.store.GetReviewSyncState(ctx, reviewID)
 	if err != nil {
@@ -468,13 +473,23 @@ func (s *Server) setTutorialStepCompletedForWebUI(ctx context.Context, tutorialI
 	s.tutorialHub.publish(&TutorialEvent{
 		Event:      "step.completed",
 		TutorialID: tutorialID,
-		StepIndex:  &stepIndex,
-		Completed:  &completed,
+		StepIndex:  new(stepIndex),
+		Completed:  new(completed),
 	})
 	return updated, nil
 }
 
 func (s *Server) createTutorialCommentForWebUI(ctx context.Context, in *store.AddTutorialCommentInput) (store.TutorialComment, error) {
+	if in.ParentID != nil {
+		in.SetParentStatus = store.CommentStatusOpen
+	}
+	if in.Side == "" {
+		if in.FilePath == "" {
+			in.Side = store.SideGeneral
+		} else {
+			in.Side = store.SideAfter
+		}
+	}
 	created, err := s.store.AddTutorialComment(ctx, in)
 	if err != nil {
 		return store.TutorialComment{}, err
@@ -486,6 +501,7 @@ func (s *Server) createTutorialCommentForWebUI(ctx context.Context, in *store.Ad
 	s.tutorialHub.publish(&TutorialEvent{
 		Event:        evName,
 		TutorialID:   created.TutorialID,
+		StepIndex:    new(created.StepIndex),
 		Comment:      &created,
 		AfterComment: created.ID,
 	})
@@ -500,6 +516,8 @@ func (s *Server) updateTutorialCommentStatusForWebUI(ctx context.Context, tutori
 	s.tutorialHub.publish(&TutorialEvent{
 		Event:      "comment.status",
 		TutorialID: updated.TutorialID,
+		StepIndex:  new(updated.StepIndex),
+		Status:     updated.Status,
 		Comment:    &updated,
 	})
 	return updated, nil

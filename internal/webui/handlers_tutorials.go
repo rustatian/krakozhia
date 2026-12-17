@@ -15,9 +15,13 @@ import (
 type tutorialFileConfigDTO struct {
 	Path        string `json:"path"`
 	ChangeType  string `json:"change_type"`
-	StartLine   int    `json:"start_line,omitempty"`
-	EndLine     int    `json:"end_line,omitempty"`
+	StartLine   int    `json:"start_line,omitzero"`
+	EndLine     int    `json:"end_line,omitzero"`
 	Explanation string `json:"explanation,omitempty"`
+}
+
+type hxTutorialTriggers struct {
+	RefreshAnnotations *hxRefreshAnnotationsEvent `json:"krakozhia:refresh-tutorial-annotations,omitzero"`
 }
 
 type tutorialConfigDTO struct {
@@ -60,7 +64,7 @@ func filterStepComments(threads []store.TutorialCommentThread, stepIndex int) []
 }
 
 func buildTutorialAnnotations(ctx context.Context, page *store.TutorialPageData, stepIndex int) []annotationDescriptorDTO {
-	var out []annotationDescriptorDTO
+	out := []annotationDescriptorDTO{}
 	for i := range page.Notes {
 		n := &page.Notes[i]
 		if n.StepIndex != stepIndex || n.FilePath == "" {
@@ -146,7 +150,7 @@ func (h *Handler) handleTutorialWorkbenchPage(w http.ResponseWriter, r *http.Req
 		}
 	}
 
-	var stepFiles []tutorialFileConfigDTO
+	stepFiles := []tutorialFileConfigDTO{}
 	if currentStep != nil {
 		sectionByPath := make(map[string]store.TutorialSection)
 		for i := range currentStep.Sections {
@@ -194,7 +198,7 @@ func (h *Handler) handleTutorialWorkbenchPage(w http.ResponseWriter, r *http.Req
 		ViewMode:     viewMode,
 		BuildMode:    buildMode,
 		WorkerOnline: workerOnline,
-		ConfigJSON:   marshalSafeScriptJSON(cfg),
+		Config:       cfg,
 	}
 
 	meta := PageMeta{
@@ -287,8 +291,31 @@ func (h *Handler) handleHTMXTutorialStepCompleted(w http.ResponseWriter, r *http
 		writeHTMXError(w, err)
 		return
 	}
-	w.Header().Set("Hx-Redirect", fmt.Sprintf("/tutorials/%s?step=%d", url.PathEscape(tutorialID), stepIdx64))
+	mode := strings.TrimSpace(r.FormValue("mode"))
+	if mode == "" {
+		mode = "guided"
+	}
+	build := strings.EqualFold(strings.TrimSpace(r.FormValue("build")), "true")
+	w.Header().Set("Hx-Redirect", tutorialStepURL(tutorialID, int(stepIdx64), mode, build))
 	w.WriteHeader(http.StatusOK)
+}
+
+func (h *Handler) writeTutorialQuestionsOOB(w http.ResponseWriter, r *http.Request, tutorialID string, stepIndex int, closeComposer string) {
+	page, err := h.actions.Store.GetTutorialPageData(r.Context(), tutorialID)
+	if err != nil {
+		writeHTMXError(w, err)
+		return
+	}
+	setHXTrigger(w, hxTutorialTriggers{
+		RefreshAnnotations: &hxRefreshAnnotationsEvent{CloseComposer: closeComposer},
+	})
+	htmlStr := renderComponentToString(r.Context(), TutorialQuestionsPanel(tutorialID, stepIndex, filterStepComments(page.Comments, stepIndex)))
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if idx := strings.IndexByte(htmlStr, '>'); idx > 0 {
+		_, _ = w.Write([]byte(htmlStr[:idx] + ` hx-swap-oob="true"` + htmlStr[idx:]))
+	}
 }
 
 func (h *Handler) handleHTMXCreateTutorialComment(w http.ResponseWriter, r *http.Request) {
@@ -306,7 +333,7 @@ func (h *Handler) handleHTMXCreateTutorialComment(w http.ResponseWriter, r *http
 	var parentID *int64
 	if rawParent := strings.TrimSpace(r.FormValue("parent_id")); rawParent != "" {
 		if v, err := strconv.ParseInt(rawParent, 10, 64); err == nil && v > 0 {
-			parentID = &v
+			parentID = new(v)
 		}
 	}
 	in := &store.AddTutorialCommentInput{
@@ -330,12 +357,7 @@ func (h *Handler) handleHTMXCreateTutorialComment(w http.ResponseWriter, r *http
 		writeHTMXError(w, err)
 		return
 	}
-	page, err := h.actions.Store.GetTutorialPageData(r.Context(), tutorialID)
-	if err != nil {
-		writeHTMXError(w, err)
-		return
-	}
-	renderOK(w, r, TutorialQuestionsPanel(tutorialID, stepIndex, filterStepComments(page.Comments, stepIndex)))
+	h.writeTutorialQuestionsOOB(w, r, tutorialID, stepIndex, filePath)
 }
 
 func (h *Handler) handleHTMXTutorialCommentStatus(w http.ResponseWriter, r *http.Request) {
@@ -356,10 +378,5 @@ func (h *Handler) handleHTMXTutorialCommentStatus(w http.ResponseWriter, r *http
 		writeHTMXError(w, err)
 		return
 	}
-	page, err := h.actions.Store.GetTutorialPageData(r.Context(), tutorialID)
-	if err != nil {
-		writeHTMXError(w, err)
-		return
-	}
-	renderOK(w, r, TutorialQuestionsPanel(tutorialID, updated.StepIndex, filterStepComments(page.Comments, updated.StepIndex)))
+	h.writeTutorialQuestionsOOB(w, r, tutorialID, updated.StepIndex, "")
 }

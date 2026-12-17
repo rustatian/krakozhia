@@ -1,9 +1,9 @@
 package webui
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,8 +12,12 @@ import (
 
 	"github.com/a-h/templ"
 
+	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 )
+
+// ErrServiceUnavailable marks an optional backend dependency (LLM, Temporal, GitHub sync) as unconfigured.
+var ErrServiceUnavailable = errors.New("service unavailable")
 
 // LearningSaveOutcome summarizes the result of saving a learning from the web UI.
 type LearningSaveOutcome struct {
@@ -143,30 +147,32 @@ func writeHTMXError(w http.ResponseWriter, err error) {
 		status = http.StatusBadRequest
 	case errors.Is(err, store.ErrConflict):
 		status = http.StatusConflict
+	case errors.Is(err, ErrServiceUnavailable):
+		status = http.StatusServiceUnavailable
 	default:
 		if _, ok := errors.AsType[*store.LearningConflictError](err); ok {
 			status = http.StatusConflict
+		} else if _, ok := errors.AsType[*secrets.FindingsError](err); ok {
+			status = http.StatusUnprocessableEntity
 		}
 	}
 	http.Error(w, err.Error(), status)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(true)
-	if err := enc.Encode(v); err != nil {
+	raw, err := json.Marshal(v, jsontext.EscapeForHTML(true))
+	if err != nil {
 		http.Error(w, "failed to encode response", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(buf.Bytes())
+	_, _ = w.Write(raw)
 }
 
 func marshalSafeScriptJSON(v any) string {
-	raw, err := json.Marshal(v)
+	raw, err := json.Marshal(v, jsontext.EscapeForHTML(true))
 	if err != nil {
 		return "{}"
 	}
