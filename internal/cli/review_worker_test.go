@@ -38,7 +38,7 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 		wantLack []string
 	}{
 		{
-			name: "codex_full_read_only",
+			name: "codex_full_unsandboxed",
 			opts: reviewerRunOptions{
 				Reviewer:   "codex",
 				Binary:     "/usr/local/bin/codex",
@@ -47,10 +47,11 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 				SchemaPath: "/tmp/schema.json",
 				OutFile:    "/tmp/out.json",
 			},
-			wantHas: []string{"exec", "--sandbox", "read-only", "--json", "--skip-git-repo-check", "-C", "/tmp/work", "--output-schema", "/tmp/schema.json", "-o", "/tmp/out.json", "review this"},
+			wantHas:  []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "-C", "/tmp/work", "--output-schema", "/tmp/schema.json", "-o", "/tmp/out.json", "review this"},
+			wantLack: []string{"--sandbox"},
 		},
 		{
-			name: "codex_resume_omits_sandbox_and_cd",
+			name: "codex_resume_unsandboxed_omits_cd",
 			opts: reviewerRunOptions{
 				Reviewer:        "codex",
 				Binary:          "codex.cmd",
@@ -60,7 +61,7 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 				OutFile:         "/tmp/out.json",
 				ResumeSessionID: "thread-99",
 			},
-			wantHas:  []string{"exec", "resume", "--json", "--skip-git-repo-check", "--output-schema", "/tmp/schema.json", "-o", "/tmp/out.json", "thread-99", "verify delta"},
+			wantHas:  []string{"exec", "resume", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "--output-schema", "/tmp/schema.json", "-o", "/tmp/out.json", "thread-99", "verify delta"},
 			wantLack: []string{"--sandbox", "-C", "--add-dir"},
 		},
 		{
@@ -75,8 +76,8 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 				SkillDirs:  []string{"/home/user/.agents/skills", "/home/user/.gemini/config/skills"},
 				SchemaPath: "/tmp/schema.json",
 			},
-			wantHas:  []string{"-p", "review this", "--output-format", "stream-json", "--sandbox", "--mode", "plan", "--add-dir", "/tmp/ref", "/repo/krakozhia", "/home/user/.agents/skills", "/home/user/.gemini/config/skills", "--json-schema", "/tmp/schema.json"},
-			wantLack: []string{"-r"},
+			wantHas:  []string{"-p", "review this", "--output-format", "stream-json", "--mode", "plan", "--add-dir", "/tmp/ref", "/repo/krakozhia", "/home/user/.agents/skills", "/home/user/.gemini/config/skills", "--json-schema", "/tmp/schema.json"},
+			wantLack: []string{"-r", "--sandbox"},
 		},
 		{
 			name: "agy_resume_includes_r_flag",
@@ -87,7 +88,8 @@ func TestBuildReviewerCommandArgs(t *testing.T) {
 				RefDir:          "/tmp/ref",
 				ResumeSessionID: "conv-123",
 			},
-			wantHas: []string{"-p", "recheck", "--output-format", "stream-json", "--sandbox", "--mode", "plan", "-r", "conv-123"},
+			wantHas:  []string{"-p", "recheck", "--output-format", "stream-json", "--mode", "plan", "-r", "conv-123"},
+			wantLack: []string{"--sandbox"},
 		},
 	}
 
@@ -272,13 +274,24 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/instructions":
-				_ = json.MarshalWrite(w, store.GlobalInstructions{Revision: 3, ContentMD: "## Core rules\nUse STE English."})
-			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/reviews/rev_1"):
-				_ = json.MarshalWrite(w, server.ReviewDetailResponse{
-					Review:   store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen},
-					Revision: store.ReviewRevision{ReviewID: "rev_1", Revision: 1},
-					Files:    []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
+				var revDetail server.ReviewDetailResponse
+				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
+				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 2}
+				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, Language: "go", AfterContent: "package main\n"}}
+				_ = json.MarshalWrite(w, server.ReviewAuditContextResponse{
+					ReviewDetail:       revDetail,
+					GlobalInstructions: &store.GlobalInstructions{Revision: 3, ContentMD: "## Core rules\nUse STE English."},
+					ProjectBrief:       &store.ProjectBrief{Project: "krakozhia", BriefMD: "# Krakozhia Brief\nSingle-user KB."},
+					Learnings: []store.Learning{
+						{ID: "code-review-principles", Category: "workflow", Title: "Simplification", Content: "Remove dead code.", Status: store.LearningStatusActive},
+					},
+					PriorAudit: &store.ReviewAuditDetail{
+						Audit: store.ReviewAudit{ID: "aud_0", ReviewID: "rev_1", Revision: 1, Status: store.AuditStatusCompleted, TriageSummaryMD: "Dismissed policy noise."},
+						Findings: []store.ReviewFinding{
+							{ID: 1, Reviewer: store.ReviewerCodex, Severity: store.FindingSeverityMedium, Likelihood: store.FindingLikelihoodLow, Category: store.FindingCategoryBug, Title: "Old versioning finding", TriageStatus: store.FindingTriageDismissed, MainAgentNote: "No workflow versioning needed."},
+						},
+					},
 				})
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/complete"):
 				completed.Store(true)
@@ -318,8 +331,9 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		val, err := env.ExecuteActivity(reviewwf.ActivityRunReviewer, reviewwf.ReviewerTaskInput{
 			AuditID:        "aud_1",
 			ReviewID:       "rev_1",
-			Revision:       1,
-			Mode:           reviewwf.AuditModeFull,
+			Revision:       2,
+			Mode:           reviewwf.AuditModeDelta,
+			BaseRevision:   1,
 			Reviewer:       reviewwf.ReviewerAgy,
 			PriorSessionID: "agy-old-0",
 		})
@@ -340,11 +354,26 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		if !strings.Contains(string(rawArgs), "-r agy-hb-1") {
 			t.Fatalf("expected heartbeat session resumed (-r agy-hb-1), got args: %q", string(rawArgs))
 		}
-		if !strings.Contains(string(rawArgs), "Use STE English.") || !strings.Contains(string(rawArgs), "KRAKOZHIA_SKILL.md") || !strings.Contains(string(rawArgs), "HOST_SKILLS.md") {
-			t.Fatalf("expected global instructions and skill catalog paths in prompt args, got: %q", string(rawArgs))
+		for _, want := range []string{"Use STE English.", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md", "LEARNINGS.md", "PROJECT_BRIEF.md", "PRIOR_TRIAGE.md", "simplification", "dead_test"} {
+			if !strings.Contains(string(rawArgs), want) {
+				t.Fatalf("expected %q in prompt args, got: %q", want, string(rawArgs))
+			}
 		}
 		if _, err := os.Stat(filepath.Join(tmpDir, "work", "rev_1", "AGENTS.md")); err != nil {
 			t.Fatalf("expected materialized AGENTS.md in stableReviewDir: %v", err)
+		}
+		for fileName, wantSubstr := range map[string]string{
+			"LEARNINGS.md":     "code-review-principles",
+			"PROJECT_BRIEF.md": "Single-user KB.",
+			"PRIOR_TRIAGE.md":  "No workflow versioning needed.",
+		} {
+			raw, err := os.ReadFile(filepath.Join(tmpDir, "work", "rev_1", "rev-2", "review", fileName))
+			if err != nil {
+				t.Fatalf("read materialized %s: %v", fileName, err)
+			}
+			if !strings.Contains(string(raw), wantSubstr) {
+				t.Fatalf("expected %q in %s, got: %q", wantSubstr, fileName, string(raw))
+			}
 		}
 		if _, err := os.Stat(filepath.Join(tmpDir, "work", "rev_1", ".agents", "skills", "krakozhia", "SKILL.md")); err != nil {
 			t.Fatalf("expected materialized bundled krakozhia SKILL.md for codex: %v", err)
@@ -371,10 +400,11 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 
 		var (
-			mu        sync.Mutex
-			replied   bool
-			gotReq    server.ReplyReviewFindingRequest
-			auditMsgs = []store.ReviewFindingMessage{
+			mu         sync.Mutex
+			replied    bool
+			gotReq     server.ReplyReviewFindingRequest
+			gotBaseRev string
+			auditMsgs  = []store.ReviewFindingMessage{
 				{ID: 77, FindingID: 12, Author: store.FindingMessageAuthorMainAgent, Stance: store.FindingStanceChallenge, BodyMD: "Check caller guard at line 5."},
 			}
 		)
@@ -387,17 +417,26 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 				msgs := slices.Clone(auditMsgs)
 				mu.Unlock()
 				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{
-					Audit: store.ReviewAudit{ID: "aud_f", ReviewID: "rev_1", Revision: 1},
+					Audit: store.ReviewAudit{ID: "aud_f", ReviewID: "rev_1", Revision: 2, Mode: store.AuditModeDelta, BaseRevision: 1},
 					Findings: []store.ReviewFinding{
 						{ID: 12, AuditID: "aud_f", ReviewID: "rev_1", Reviewer: store.ReviewerAgy, Title: "Overflow", Severity: "high", Likelihood: "high", BodyMD: "Wraps.", Messages: msgs},
 					},
 				})
-			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/reviews/rev_1"):
-				_ = json.MarshalWrite(w, server.ReviewDetailResponse{
-					Review:   store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen},
-					Revision: store.ReviewRevision{ReviewID: "rev_1", Revision: 1},
-					Files:    []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
-				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
+				mu.Lock()
+				gotBaseRev = r.URL.Query().Get("base_revision")
+				mu.Unlock()
+				var revDetail server.ReviewDetailResponse
+				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
+				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 2}
+				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
+				bundle := server.ReviewAuditContextResponse{ReviewDetail: revDetail}
+				if r.URL.Query().Get("base_revision") == "1" {
+					bundle.PriorAudit = &store.ReviewAuditDetail{
+						Audit: store.ReviewAudit{ID: "aud_0", ReviewID: "rev_1", Revision: 1, Status: store.AuditStatusCompleted, TriageSummaryMD: "Prior delta summary."},
+					}
+				}
+				_ = json.MarshalWrite(w, bundle)
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reply"):
 				var req server.ReplyReviewFindingRequest
 				_ = json.UnmarshalRead(r.Body, &req)
@@ -437,7 +476,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		in := reviewwf.FollowupTaskInput{
 			AuditID:   "aud_f",
 			ReviewID:  "rev_1",
-			Revision:  1,
+			Revision:  2,
 			FindingID: 12,
 			Reviewer:  reviewwf.ReviewerAgy,
 			Author:    reviewwf.FollowupAuthorMainAgent,
@@ -455,16 +494,24 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		mu.Lock()
 		firstReplied := replied
 		firstReq := gotReq
+		baseRevSeen := gotBaseRev
 		mu.Unlock()
 		if !firstReplied || firstReq.ReplyToMessageID != 77 || res.SessionID != "agy-f2" {
 			t.Fatalf("unexpected followup reply: replied=%v req=%+v res=%+v", firstReplied, firstReq, res)
+		}
+		if baseRevSeen != "1" {
+			t.Fatalf("expected delta follow-up to request base_revision=1, got %q", baseRevSeen)
+		}
+		priorRaw, err := os.ReadFile(filepath.Join(tmpDir, "work", "rev_1", "rev-2", "review", "PRIOR_TRIAGE.md"))
+		if err != nil || !strings.Contains(string(priorRaw), "Prior delta summary.") {
+			t.Fatalf("expected delta follow-up to preserve PRIOR_TRIAGE.md, err=%v content=%q", err, string(priorRaw))
 		}
 		rawArgs, err := os.ReadFile(argsLog)
 		if err != nil {
 			t.Fatalf("read followup args log: %v", err)
 		}
-		if !strings.Contains(string(rawArgs), "-r agy-hb-followup") {
-			t.Fatalf("expected heartbeat session resumed (-r agy-hb-followup), got args: %q", string(rawArgs))
+		if !strings.Contains(string(rawArgs), "-r agy-hb-followup") || !strings.Contains(string(rawArgs), "PRIOR_TRIAGE.md") {
+			t.Fatalf("expected heartbeat session resumed and PRIOR_TRIAGE.md referenced, got args: %q", string(rawArgs))
 		}
 
 		// Second execution (Temporal retry after DB commit) must skip CLI invocation via ReplyToMessageID check.
@@ -504,12 +551,12 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 						},
 					},
 				})
-			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/reviews/rev_1"):
-				_ = json.MarshalWrite(w, server.ReviewDetailResponse{
-					Review:   store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen},
-					Revision: store.ReviewRevision{ReviewID: "rev_1", Revision: 1},
-					Files:    []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
-				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
+				var revDetail server.ReviewDetailResponse
+				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
+				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
+				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
+				_ = json.MarshalWrite(w, server.ReviewAuditContextResponse{ReviewDetail: revDetail})
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reply"):
 				replyCalls.Add(1)
 				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
@@ -558,12 +605,12 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
-			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/reviews/rev_1"):
-				_ = json.MarshalWrite(w, server.ReviewDetailResponse{
-					Review:   store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen},
-					Revision: store.ReviewRevision{ReviewID: "rev_1", Revision: 1},
-					Files:    []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
-				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
+				var revDetail server.ReviewDetailResponse
+				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
+				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
+				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
+				_ = json.MarshalWrite(w, server.ReviewAuditContextResponse{ReviewDetail: revDetail})
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/fail"):
 				failCalls.Add(1)
 				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
@@ -624,12 +671,12 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
-			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/reviews/rev_1"):
-				_ = json.MarshalWrite(w, server.ReviewDetailResponse{
-					Review:   store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen},
-					Revision: store.ReviewRevision{ReviewID: "rev_1", Revision: 1},
-					Files:    []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
-				})
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
+				var revDetail server.ReviewDetailResponse
+				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
+				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
+				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
+				_ = json.MarshalWrite(w, server.ReviewAuditContextResponse{ReviewDetail: revDetail})
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/runs/agy/status"):
 				var req server.UpdateReviewAuditRunRequest
 				if err := json.UnmarshalRead(r.Body, &req); err == nil && req.SessionID != "" {
@@ -879,8 +926,11 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 		skillDirs:          dirs,
 		hostSkillCount:     len(entries) + 1,
 		globalInstructions: globalInst,
+		hasProjectBrief:    true,
+		learningCount:      3,
+		hasPriorTriage:     true,
 	})
-	for _, want := range []string{"## Global Instructions (from krakozhia)", globalInst, "GLOBAL_AGENTS.md", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md"} {
+	for _, want := range []string{"## Global Instructions (from krakozhia)", globalInst, "GLOBAL_AGENTS.md", "PROJECT_BRIEF.md", "LEARNINGS.md", "PRIOR_TRIAGE.md", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md", "simplification", "dead_test", "search_knowledge"} {
 		if !strings.Contains(prompt, want) {
 			t.Fatalf("audit prompt missing %q:\n%s", want, prompt)
 		}

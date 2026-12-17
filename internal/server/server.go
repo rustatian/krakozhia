@@ -215,6 +215,7 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/sync", s.handleSyncReviewBranch)
 	s.handleAuthed(mux, "GET /api/v1/reviews", s.handleListReviews)
 	s.handleAuthed(mux, "GET /api/v1/reviews/{id}", s.handleGetReview)
+	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/audit-context", s.handleGetReviewAuditContext)
 	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/events", s.handleWatchReviewEvents)
 	s.handleAuthed(mux, "DELETE /api/v1/reviews/{id}", s.handleDeleteReview)
 	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits", s.handleStartReviewAudit)
@@ -224,8 +225,12 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/status", s.handleUpdateReviewAuditRunStatus)
 	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/complete", s.handleCompleteReviewAuditRun)
 	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/fail", s.handleFailReviewAuditRun)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/retry", s.handleRetryReviewAuditRun)
 	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/finalize", s.handleFinalizeReviewAudit)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/ask", s.handleAskReviewFinding)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/decision", s.handleSetReviewFindingDecision)
 	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/reply", s.handleReplyReviewFinding)
+	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/fix-plan", s.handleSubmitReviewFixPlan)
 	s.handleAuthed(mux, "POST /api/v1/tutorials", s.handleCreateTutorial)
 	s.handleAuthed(mux, "GET /api/v1/tutorials", s.handleListTutorials)
 	s.handleAuthed(mux, "GET /api/v1/tutorials/events", s.handleWatchGlobalTutorialEvents)
@@ -243,6 +248,7 @@ func (s *Server) Handler() http.Handler {
 	}
 	handleBrowser("GET /reviews/api/reviews", s.handleListReviews)
 	handleBrowser("GET /reviews/api/reviews/{id}", s.handleGetReview)
+	handleBrowser("DELETE /reviews/api/reviews/{id}", s.handleDeleteReview)
 	handleBrowser("GET /reviews/api/reviews/{id}/events", s.handleBrowserReviewEvents)
 	handleBrowser("POST /reviews/api/reviews/{id}/comments", s.handleBrowserCreateComment)
 	handleBrowser("POST /reviews/api/reviews/{id}/comments/{commentID}/status", s.handleBrowserUpdateCommentStatus)
@@ -251,9 +257,11 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser("POST /reviews/api/reviews/{id}/sync", s.handleSyncReviewBranch)
 	handleBrowser("POST /reviews/api/reviews/{id}/audits", s.handleStartReviewAudit)
 	handleBrowser("GET /reviews/api/reviews/{id}/audits", s.handleListReviewAudits)
+	handleBrowser("GET /reviews/api/reviews/{id}/audits/{auditID}", s.handleGetReviewAudit)
 	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/cancel", s.handleCancelReviewAudit)
 	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/runs/{reviewer}/retry", s.handleRetryReviewAuditRun)
 	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/findings/{findingID}/ask", s.handleAskReviewFinding)
+	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/findings/{findingID}/decision", s.handleSetReviewFindingDecision)
 	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/fix-plan", s.handleSubmitReviewFixPlan)
 	handleBrowser("GET /tutorials/api/tutorials", s.handleListTutorials)
 	handleBrowser("GET /tutorials/api/tutorials/{id}", s.handleGetTutorial)
@@ -267,6 +275,10 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser("GET /tutorials/api/tutorials/{id}/archive.tar.gz", s.handleDownloadTutorialArchive)
 
 	if s.store != nil {
+		handleBrowser("POST /ui/api/search", s.handleSearch)
+		handleBrowser("POST /ui/api/instructions", s.handleSaveGlobalInstructions)
+		handleBrowser("POST /ui/api/learnings", s.handleBrowserSaveLearning)
+		handleBrowser("DELETE /ui/api/learnings/{id}", s.handleBrowserDeleteLearning)
 		mux.Handle("/ui/api/", s.wrapRoute("/ui/api/", newUIAPI(s.store, s.inf)))
 	}
 	mux.Handle("/", s.wrapRoute("UI", s.rootSPAHandler()))
@@ -1413,6 +1425,30 @@ func (s *Server) handleMergeLearnings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteLearning(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
+	if err := s.deleteLearning(r.Context(), id); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+func (s *Server) handleBrowserSaveLearning(w http.ResponseWriter, r *http.Request) {
+	var req SaveLearningRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	req.SourceAgent = cmp.Or(strings.TrimSpace(req.SourceAgent), "webui")
+	l, err := s.saveLearning(r.Context(), req)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, l)
+}
+
+func (s *Server) handleBrowserDeleteLearning(w http.ResponseWriter, r *http.Request) {
+	id := cmp.Or(strings.TrimSpace(r.PathValue("id")), strings.TrimSpace(r.URL.Query().Get("id")))
 	if err := s.deleteLearning(r.Context(), id); err != nil {
 		writeError(w, err)
 		return

@@ -5,10 +5,30 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
+
+// GetReviewAuditContext calls GET /api/v1/reviews/{id}/audit-context to load review snapshots,
+// global instructions, project brief, active learnings, and prior revision triage verdicts.
+func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int) (server.ReviewAuditContextResponse, error) {
+	var res server.ReviewAuditContextResponse
+	q := url.Values{}
+	if revision > 0 {
+		q.Set("revision", strconv.Itoa(revision))
+	}
+	if baseRevision > 0 {
+		q.Set("base_revision", strconv.Itoa(baseRevision))
+	}
+	path := "/api/v1/reviews/" + url.PathEscape(reviewID) + "/audit-context"
+	if encoded := q.Encode(); encoded != "" {
+		path += "?" + encoded
+	}
+	err := c.doJSON(ctx, http.MethodGet, path, nil, &res)
+	return res, err
+}
 
 // StartReviewAudit calls POST /api/v1/reviews/{id}/audits to launch a multi-agent review workflow.
 func (c *Client) StartReviewAudit(ctx context.Context, reviewID string, req *server.StartReviewAuditRequest) (server.ReviewAuditDetailResponse, error) {

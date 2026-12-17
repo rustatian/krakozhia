@@ -10,6 +10,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -301,6 +303,143 @@ func (s *Server) handleGetReviewAudit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
+func parseNonNegativeIntQuery(raw string) (int, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0, nil
+	}
+	v, err := strconv.Atoi(trimmed)
+	if err != nil || v < 0 {
+		return 0, badRequestError{msg: "query parameter must be a non-negative integer"}
+	}
+	return v, nil
+}
+
+func collectReviewLanguages(files []store.ReviewFile) []string {
+	var langs []string
+	addToken := func(raw string) {
+		norm, err := store.NormalizeLearningLanguage(raw)
+		if err != nil {
+			return
+		}
+		langs = append(langs, norm)
+	}
+	for i := range files {
+		f := &files[i]
+		if f.Language != "" {
+			addToken(f.Language)
+			continue
+		}
+		base := strings.ToLower(path.Base(f.Path))
+		if base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") {
+			addToken("docker")
+			continue
+		}
+		if ext := strings.TrimPrefix(strings.ToLower(path.Ext(base)), "."); ext != "" {
+			addToken(ext)
+		}
+	}
+	slices.Sort(langs)
+	return slices.Compact(langs)
+}
+
+func (s *Server) buildReviewDetailResponse(r *http.Request, reviewID string, detail store.ReviewDetail) ReviewDetailResponse {
+	var auditWFURL string
+	if detail.LatestAudit != nil {
+		auditWFURL = s.auditWorkflowURL(detail.LatestAudit.Audit.WorkflowID, detail.LatestAudit.Audit.WorkflowRunID)
+	}
+	return ReviewDetailResponse{
+		URL:              s.reviewURL(r.Context(), r, reviewID),
+		AuditWorkflowURL: auditWFURL,
+		ReviewDetail:     detail,
+	}
+}
+
+func (s *Server) handleGetReviewAuditContext(w http.ResponseWriter, r *http.Request) {
+	if s.store == nil {
+		writeError(w, serviceUnavailableError{msg: "store unavailable"})
+		return
+	}
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	q := r.URL.Query()
+	revision, err := parseNonNegativeIntQuery(q.Get("revision"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	baseRevision, err := parseNonNegativeIntQuery(q.Get("base_revision"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	ctx := r.Context()
+	detail, err := s.store.GetReview(ctx, reviewID, revision)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+
+	resp := ReviewAuditContextResponse{
+		ReviewDetail: s.buildReviewDetailResponse(r, reviewID, detail),
+		Learnings:    []store.Learning{},
+	}
+
+	if baseRevision > 0 && baseRevision != detail.Revision.Revision {
+		if baseDetail, baseErr := s.store.GetReview(ctx, reviewID, baseRevision); baseErr == nil {
+			baseResp := s.buildReviewDetailResponse(r, reviewID, baseDetail)
+			resp.BaseDetail = &baseResp
+		} else if !errors.Is(baseErr, store.ErrNotFound) {
+			writeError(w, baseErr)
+			return
+		}
+		if priorAudit, priorErr := s.store.GetLatestReviewAudit(ctx, reviewID, baseRevision); priorErr == nil && priorAudit != nil {
+			resp.PriorAudit = priorAudit
+		} else if priorErr != nil && !errors.Is(priorErr, store.ErrNotFound) {
+			writeError(w, priorErr)
+			return
+		}
+	}
+
+	if gi, giErr := s.store.GetGlobalInstructions(ctx, 0); giErr == nil {
+		resp.GlobalInstructions = &gi
+	} else if !errors.Is(giErr, store.ErrNotFound) {
+		writeError(w, giErr)
+		return
+	}
+
+	if brief, briefErr := s.store.GetProjectBrief(ctx, detail.Review.Project); briefErr == nil {
+		resp.ProjectBrief = &brief
+	} else if !errors.Is(briefErr, store.ErrNotFound) {
+		writeError(w, briefErr)
+		return
+	}
+
+	langs := collectReviewLanguages(detail.Files)
+	filter := store.LearningFilter{
+		Status:         store.LearningStatusActive,
+		Project:        detail.Review.Project,
+		IncludeGeneral: true,
+		Limit:          200,
+	}
+	if len(langs) > 0 {
+		filter.Languages = langs
+		filter.IncludeLanguageAgnostic = true
+	} else {
+		filter.LanguageAgnosticOnly = true
+	}
+	learnings, err := s.store.ListLearnings(ctx, filter)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if learnings != nil {
+		resp.Learnings = learnings
+	}
+
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func (s *Server) handleCancelReviewAudit(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
@@ -530,6 +669,33 @@ func (s *Server) handleReplyReviewFinding(w http.ResponseWriter, r *http.Request
 	if detail.Audit.Status == store.AuditStatusAwaitingTriage {
 		s.publishAuditEvent("agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, findingID)
 	}
+	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
+}
+
+func (s *Server) handleSetReviewFindingDecision(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	auditID := strings.TrimSpace(r.PathValue("auditID"))
+	findingID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("findingID")), 10, 64)
+	if err != nil || findingID <= 0 {
+		writeError(w, badRequestError{msg: "valid findingID is required"})
+		return
+	}
+	var req SetReviewFindingDecisionRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	detail, err := s.store.SetReviewFindingHumanDecision(r.Context(), &store.SetReviewFindingDecisionInput{
+		ReviewID:  reviewID,
+		AuditID:   auditID,
+		FindingID: findingID,
+		Decision:  req.Decision,
+	})
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, findingID)
 	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 

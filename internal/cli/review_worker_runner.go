@@ -60,7 +60,7 @@ const reviewAuditOutputSchemaJSON = `{
           "title": { "type": "string" },
           "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
           "likelihood": { "type": "string", "enum": ["high", "medium", "low"] },
-          "category": { "type": "string", "enum": ["bug", "security", "concurrency", "data_loss", "standards", "spec", "test", "performance", "other"] },
+          "category": { "type": "string", "enum": ["bug", "security", "concurrency", "data_loss", "standards", "spec", "test", "performance", "simplification", "dead_test", "other"] },
           "file_path": { "type": "string" },
           "side": { "type": "string", "enum": ["after", "before", "general"] },
           "start_line": { "type": "integer" },
@@ -169,9 +169,9 @@ func buildReviewerCommandArgs(opts *reviewerRunOptions) []string {
 	kind := normalizeAgentKind(opts.Reviewer, opts.Binary)
 	switch kind {
 	case store.ReviewerCodex:
-		// codex exec resume inherits sandbox and cwd from the stored thread and does not accept -s/-C/--add-dir.
+		// codex exec resume inherits cwd from the stored thread and does not accept -C/--add-dir.
 		if opts.ResumeSessionID != "" {
-			args := []string{"exec", "resume", "--json", "--skip-git-repo-check"}
+			args := []string{"exec", "resume", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check"}
 			if opts.SchemaPath != "" {
 				args = append(args, "--output-schema", opts.SchemaPath)
 			}
@@ -180,7 +180,7 @@ func buildReviewerCommandArgs(opts *reviewerRunOptions) []string {
 			}
 			return append(args, opts.ResumeSessionID, opts.Prompt)
 		}
-		args := []string{"exec", "--sandbox", "read-only", "--json", "--skip-git-repo-check", "-C", opts.WorkDir}
+		args := []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--json", "--skip-git-repo-check", "-C", opts.WorkDir}
 		if opts.SchemaPath != "" {
 			args = append(args, "--output-schema", opts.SchemaPath)
 		}
@@ -204,7 +204,7 @@ func buildReviewerCommandArgs(opts *reviewerRunOptions) []string {
 		return args
 	default:
 		mode := cmp.Or(strings.TrimSpace(opts.AgyMode), "plan")
-		args := []string{"-p", opts.Prompt, "--output-format", "stream-json", "--sandbox", "--mode", mode, "--add-dir", opts.RefDir}
+		args := []string{"-p", opts.Prompt, "--output-format", "stream-json", "--mode", mode, "--add-dir", opts.RefDir}
 		if opts.SchemaPath != "" {
 			args = append(args, "--json-schema", opts.SchemaPath)
 		}
@@ -551,6 +551,15 @@ func buildReviewerAuditPrompt(
 	if ws.globalInstructions != "" {
 		fmt.Fprintf(&b, "- Global instructions (AGENTS.md): %s\n", filepath.Join(reviewSnapshotDir, "GLOBAL_AGENTS.md"))
 	}
+	if ws.hasProjectBrief {
+		fmt.Fprintf(&b, "- Project brief (from krakozhia): %s\n", filepath.Join(reviewSnapshotDir, "PROJECT_BRIEF.md"))
+	}
+	if ws.learningCount > 0 {
+		fmt.Fprintf(&b, "- Active krakozhia learnings (%d rules): %s\n", ws.learningCount, filepath.Join(reviewSnapshotDir, "LEARNINGS.md"))
+	}
+	if ws.hasPriorTriage {
+		fmt.Fprintf(&b, "- Prior revision triage decisions: %s\n", filepath.Join(reviewSnapshotDir, "PRIOR_TRIAGE.md"))
+	}
 	fmt.Fprintf(&b, "- Krakozhia skill: %s\n", filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"))
 	fmt.Fprintf(&b, "- Available host skills catalog (%d skills): %s\n", ws.hostSkillCount, filepath.Join(reviewSnapshotDir, "HOST_SKILLS.md"))
 	if len(ws.skillDirs) > 0 {
@@ -571,12 +580,14 @@ func buildReviewerAuditPrompt(
 
 	b.WriteString("\nReview Rules:\n")
 	b.WriteString("1. Read manifest.md, review.json (summary, tests, comments), diffs/, files/, and before/ under the materialized snapshot. Use your subagents freely to inspect callers, tests, and specs.\n")
-	b.WriteString("2. Read KRAKOZHIA_SKILL.md and query krakozhia MCP (get_learnings, get_project_brief, search_knowledge) or krakozhia CLI for project standards, specs, and active engineering learnings.\n")
-	b.WriteString("3. Inspect HOST_SKILLS.md and read the SKILL.md (and relevant references/) for every installed host skill that applies to the touched languages, frameworks, or domains (for example use-modern-go, temporal-developer, code-security, rust-review, postgres-best-practices) and treat those skills as binding review standards.\n")
-	b.WriteString("4. Validate every potential finding against real code paths before reporting it: state the exact trigger, preconditions, likelihood (high/medium/low), and real user or operator impact.\n")
-	b.WriteString("5. Report only genuine bugs, data loss risks, security vulnerabilities, concurrency hazards, spec mismatches, or violations of documented project/language standards. Skip speculative nits and unchanged base-branch behavior.\n")
-	b.WriteString("6. Never modify files or git state.\n")
-	b.WriteString("7. Return ONLY valid JSON matching the required output schema. Write all English prose in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.\n")
+	b.WriteString("2. Read LEARNINGS.md and PROJECT_BRIEF.md when present, and use the full krakozhia knowledge base via MCP (search_knowledge, get_document, get_note, list_documents, find_related, get_learnings, get_project_brief) or the krakozhia CLI to verify specs, prior decisions, operational facts, and standing rules.\n")
+	b.WriteString("3. Inspect HOST_SKILLS.md and read the SKILL.md (and relevant references/) for every installed host skill that applies to the touched languages, frameworks, or domains (for example use-modern-go, temporal-developer, code-security, rust-review, postgres-best-practices) and treat those skills and krakozhia learnings as binding review standards.\n")
+	b.WriteString("4. Actively review for simplification and dead code under our krakozhia rules (code-review-principles, unslop): flag dead code, unused helpers, unnecessary wrappers or abstractions, overdefensive validations, duplicated logic, and overly complex flows using category \"simplification\".\n")
+	b.WriteString("5. Actively review tests under our krakozhia rules (test-design-and-table-style): flag dead tests, trivial smoke tests, tautological or mock-only tests, and redundant test bloat using category \"dead_test\".\n")
+	b.WriteString("6. If PRIOR_TRIAGE.md is present (delta review), verify that prior confirmed findings are fixed cleanly and do not re-raise dismissed verdicts or policy decisions unless new code in this delta directly contradicts the dismissal.\n")
+	b.WriteString("7. Validate every potential finding against real code paths before reporting it: state the exact trigger, preconditions, likelihood (high/medium/low), and real user or operator impact. Skip speculative nits, synthetic API misuse without a realistic caller, and unchanged base-branch behavior.\n")
+	b.WriteString("8. Never modify repository files, workspace files, or git state.\n")
+	b.WriteString("9. Return ONLY valid JSON matching the required output schema. Write all English prose in ASD-STE100 Simplified Technical English without em-dashes or en-dashes.\n")
 	return b.String()
 }
 
@@ -669,6 +680,15 @@ func buildReviewerFollowupPrompt(
 	fmt.Fprintf(&b, "\nRead-only snapshot: %s\n", reviewSnapshotDir)
 	if ws.globalInstructions != "" {
 		fmt.Fprintf(&b, "Global instructions (AGENTS.md): %s\n", filepath.Join(reviewSnapshotDir, "GLOBAL_AGENTS.md"))
+	}
+	if ws.hasProjectBrief {
+		fmt.Fprintf(&b, "Project brief: %s\n", filepath.Join(reviewSnapshotDir, "PROJECT_BRIEF.md"))
+	}
+	if ws.learningCount > 0 {
+		fmt.Fprintf(&b, "Active krakozhia learnings (%d rules): %s\n", ws.learningCount, filepath.Join(reviewSnapshotDir, "LEARNINGS.md"))
+	}
+	if ws.hasPriorTriage {
+		fmt.Fprintf(&b, "Prior revision triage verdicts: %s\n", filepath.Join(reviewSnapshotDir, "PRIOR_TRIAGE.md"))
 	}
 	fmt.Fprintf(&b, "Krakozhia skill: %s\n", filepath.Join(reviewSnapshotDir, "KRAKOZHIA_SKILL.md"))
 	fmt.Fprintf(&b, "Available host skills catalog (%d skills): %s\n", ws.hostSkillCount, filepath.Join(reviewSnapshotDir, "HOST_SKILLS.md"))
