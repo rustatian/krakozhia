@@ -33,6 +33,70 @@ function setTheme(next: "dark" | "light"): void {
   window.dispatchEvent(new CustomEvent("krakozhia:theme", { detail: { theme: next } }));
 }
 
+interface MermaidIslandModule {
+  renderMermaidBlocks(scope?: ParentNode, force?: boolean): Promise<void>;
+}
+
+let mermaidModulePromise: Promise<MermaidIslandModule> | null = null;
+
+function hasVisibleMermaidBlocks(scope: ParentNode): boolean {
+  const blocks = scope.querySelectorAll<HTMLElement>("[data-mermaid-block]");
+  for (const el of blocks) {
+    if (el.offsetParent !== null && !el.closest("[hidden]")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function ensureMermaidRendered(scope: ParentNode = document, force = false): void {
+  if (!hasVisibleMermaidBlocks(scope)) {
+    return;
+  }
+  if (!mermaidModulePromise) {
+    const url = document.documentElement.dataset.mermaidIslandUrl || "/assets/mermaid-island.js";
+    mermaidModulePromise = import(url) as Promise<MermaidIslandModule>;
+  }
+  void mermaidModulePromise
+    .then((mod) => mod.renderMermaidBlocks(scope, force))
+    .catch((err) => {
+      console.error("Failed to load mermaid island:", err);
+    });
+}
+
+function syncLearningsMergeBar(): void {
+  const form = document.getElementById("learnings-merge-form") as HTMLFormElement | null;
+  if (!form) {
+    return;
+  }
+  const max = Number.parseInt(form.dataset.mergeMax || "6", 10) || 6;
+  const checked = document.querySelectorAll<HTMLInputElement>(
+    'input[type="checkbox"][form="learnings-merge-form"]:checked',
+  );
+  const count = checked.length;
+  form.hidden = count === 0;
+  const badge = form.querySelector<HTMLElement>("[data-merge-count]");
+  if (badge) {
+    badge.textContent = `${count} of ${max} selected`;
+    badge.classList.toggle("badge--danger", count > max);
+    badge.classList.toggle("badge--info", count <= max);
+  }
+  const hint = form.querySelector<HTMLElement>("[data-merge-hint]");
+  if (hint) {
+    if (count < 2) {
+      hint.textContent = `Select at least ${2 - count} more learning to merge.`;
+    } else if (count > max) {
+      hint.textContent = `Too many selected: choose at most ${max} learnings.`;
+    } else {
+      hint.textContent = "Ready to generate an AI consolidation draft.";
+    }
+  }
+  const submit = document.getElementById("learnings-merge-submit") as HTMLButtonElement | null;
+  if (submit) {
+    submit.disabled = count < 2 || count > max;
+  }
+}
+
 function setMobileRailOpen(shell: HTMLElement, open: boolean): void {
   shell.classList.toggle("rail-mobile-open", open);
   const toggleBtn = document.querySelector<HTMLButtonElement>("[data-rail-toggle]");
@@ -224,6 +288,65 @@ function wireAppChrome(): void {
       }
       return;
     }
+    const diagToggle = target.closest<HTMLButtonElement>("[data-diagram-toggle]");
+    if (diagToggle?.dataset.diagramToggle) {
+      const container = diagToggle.closest<HTMLElement>("[data-diagram-card], [data-mermaid-block]");
+      if (container) {
+        const showCode = diagToggle.dataset.diagramToggle === "code";
+        container.querySelectorAll<HTMLButtonElement>("[data-diagram-toggle]").forEach((btn) => {
+          const active = btn === diagToggle;
+          btn.classList.toggle("is-active", active);
+          btn.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        const previewEl = container.querySelector<HTMLElement>("[data-diagram-preview]");
+        const codeEl = container.querySelector<HTMLElement>("[data-diagram-code]");
+        if (previewEl) {
+          previewEl.hidden = showCode;
+        }
+        if (codeEl) {
+          codeEl.hidden = !showCode;
+        }
+        if (!showCode && container.hasAttribute("data-mermaid-block")) {
+          ensureMermaidRendered(container, false);
+        }
+      }
+      return;
+    }
+    if (target.closest("[data-clear-merge-selection]")) {
+      document
+        .querySelectorAll<HTMLInputElement>(
+          'input[type="checkbox"][form="learnings-merge-form"]:checked',
+        )
+        .forEach((cb) => {
+          cb.checked = false;
+        });
+      syncLearningsMergeBar();
+      return;
+    }
+    const copyBtn = target.closest<HTMLButtonElement>("[data-copy-code]");
+    if (copyBtn) {
+      const block = copyBtn.closest(".code-block");
+      const text = block?.querySelector("code")?.textContent ?? "";
+      if (text && navigator.clipboard) {
+        void navigator.clipboard.writeText(text).then(() => {
+          const prev = copyBtn.textContent;
+          copyBtn.textContent = "Copied";
+          window.setTimeout(() => {
+            copyBtn.textContent = prev || "Copy";
+          }, 1500);
+        });
+      }
+      return;
+    }
+    const tocLink = target.closest<HTMLAnchorElement>("[data-toc-link]");
+    if (tocLink?.dataset.tocLink) {
+      const heading = document.getElementById(tocLink.dataset.tocLink);
+      if (heading) {
+        ev.preventDefault();
+        heading.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      return;
+    }
     const dlgBackdrop = target instanceof HTMLDialogElement ? target : null;
     if (dlgBackdrop && ev.detail > 0) {
       const rect = dlgBackdrop.getBoundingClientRect();
@@ -353,7 +476,30 @@ function wireAppChrome(): void {
         first.classList.add("is-selected");
       }
     }
+    syncLearningsMergeBar();
+    ensureMermaidRendered(detail?.target ?? document, false);
   });
+
+  document.addEventListener("change", (ev) => {
+    const target = ev.target;
+    if (
+      target instanceof HTMLInputElement &&
+      target.type === "checkbox" &&
+      target.getAttribute("form") === "learnings-merge-form"
+    ) {
+      syncLearningsMergeBar();
+    }
+  });
+
+  window.addEventListener("krakozhia:theme", () => {
+    ensureMermaidRendered(document, true);
+  });
+  window.addEventListener("krakozhia:render-diagrams", () => {
+    ensureMermaidRendered(document, false);
+  });
+
+  syncLearningsMergeBar();
+  ensureMermaidRendered(document, false);
 
   // Lightweight live SSE for Tutorial Overview and Step pages (status, worker presence, comments).
   const tutRoot = document.querySelector<HTMLElement>("[data-tutorial-sse-id]");

@@ -30,6 +30,8 @@ interface ReviewWorkbenchConfig {
   annotations: ServerAnnotationDescriptor[];
   initial_tab?: string;
   initial_file?: string;
+  initial_view?: string;
+  initial_diff?: string;
 }
 
 interface ReviewAnnotationsResponse {
@@ -145,8 +147,8 @@ function getWorkerPool(): WorkerPoolManager | undefined {
       },
       highlighterOptions: {
         theme: {
-          dark: "pierre-dark",
-          light: "pierre-light",
+          dark: "gruvbox-dark-medium",
+          light: "gruvbox-light-medium",
         },
         lineDiffType: "word-alt",
         preferredHighlighter: "shiki-js",
@@ -255,15 +257,51 @@ function mountReviewWorkbench(root: HTMLElement): void {
     { side: DiffSide; startLine: number; endLine: number; draft: string }
   >();
 
-  let currentTab = config.initial_tab || "changes";
-  let viewMode: "focused" | "stream" = shouldDefaultFocusedMode(config.files.length)
-    ? "focused"
-    : "stream";
-  let diffStyle: "unified" | "split" = "unified";
+  const posStorageKey = `krakozhia.review.pos:${config.review_id}:${config.revision}:${config.compare_revision}`;
+  interface SavedReviewPos {
+    tab?: string;
+    file?: string;
+    view?: "focused" | "stream";
+    diff?: "unified" | "split";
+    canvasScroll?: number;
+    treeScroll?: number;
+    overviewScroll?: number;
+  }
+  function loadSavedPos(): SavedReviewPos | null {
+    try {
+      const raw = sessionStorage.getItem(posStorageKey);
+      return raw ? (JSON.parse(raw) as SavedReviewPos) : null;
+    } catch {
+      return null;
+    }
+  }
+  const savedPos = loadSavedPos();
+  const initialSearch = new URLSearchParams(window.location.search);
+
+  let currentTab =
+    (initialSearch.get("tab") || config.initial_tab) ||
+    savedPos?.tab ||
+    "changes";
+  let viewMode: "focused" | "stream" =
+    config.initial_view === "focused" || config.initial_view === "stream"
+      ? config.initial_view
+      : savedPos?.view === "focused" || savedPos?.view === "stream"
+        ? savedPos.view
+        : shouldDefaultFocusedMode(config.files.length)
+          ? "focused"
+          : "stream";
+  let diffStyle: "unified" | "split" =
+    config.initial_diff === "split" || config.initial_diff === "unified"
+      ? config.initial_diff
+      : savedPos?.diff === "split" || savedPos?.diff === "unified"
+        ? savedPos.diff
+        : "unified";
   let expandUnchanged = false;
   let findingsOnly = false;
+  const candidateInitialFile =
+    initialSearch.get("file") || config.initial_file || savedPos?.file || "";
   let activeFilePath =
-    (config.initial_file && fileByPath.has(config.initial_file) ? config.initial_file : "") ||
+    (candidateInitialFile && fileByPath.has(candidateInitialFile) ? candidateInitialFile : "") ||
     config.files[0]?.path ||
     "";
 
@@ -271,6 +309,75 @@ function mountReviewWorkbench(root: HTMLElement): void {
   const streamRoot = root.querySelector<HTMLElement>("[data-diff-stream]");
   const treeHost = root.querySelector<HTMLElement>("[data-file-tree]");
   const splitEl = root.querySelector<HTMLElement>("[data-wb-split]");
+  const overviewPanel = root.querySelector<HTMLElement>('[data-wb-panel="overview"]');
+
+  let scrollSaveTimer: number | null = null;
+  function saveReviewPos(): void {
+    try {
+      const payload: SavedReviewPos = {
+        tab: currentTab,
+        file: activeFilePath,
+        view: viewMode,
+        diff: diffStyle,
+        canvasScroll: canvas?.scrollTop ?? 0,
+        treeScroll: treeHost?.scrollTop ?? 0,
+        overviewScroll: overviewPanel?.scrollTop ?? 0,
+      };
+      sessionStorage.setItem(posStorageKey, JSON.stringify(payload));
+    } catch {
+      // Ignore storage quota or private mode errors.
+    }
+  }
+  function scheduleSavePos(): void {
+    if (scrollSaveTimer !== null) {
+      return;
+    }
+    scrollSaveTimer = window.setTimeout(() => {
+      scrollSaveTimer = null;
+      saveReviewPos();
+    }, 120);
+  }
+
+  function buildReviewStateURL(): string {
+    const u = new URL(window.location.href);
+    if (currentTab && currentTab !== "changes") {
+      u.searchParams.set("tab", currentTab);
+    } else {
+      u.searchParams.delete("tab");
+    }
+    if (activeFilePath) {
+      u.searchParams.set("file", activeFilePath);
+    } else {
+      u.searchParams.delete("file");
+    }
+    u.searchParams.set("view", viewMode);
+    if (diffStyle === "split") {
+      u.searchParams.set("diff", "split");
+    } else {
+      u.searchParams.delete("diff");
+    }
+    return u.toString();
+  }
+
+  function syncHistory(mode: "push" | "replace"): void {
+    const nextURL = buildReviewStateURL();
+    const state = {
+      tab: currentTab,
+      file: activeFilePath,
+      view: viewMode,
+      diff: diffStyle,
+    };
+    try {
+      if (mode === "push" && nextURL !== window.location.href) {
+        window.history.pushState(state, "", nextURL);
+      } else {
+        window.history.replaceState(state, "", nextURL);
+      }
+    } catch {
+      // Ignore history API errors in restricted contexts.
+    }
+    saveReviewPos();
+  }
 
   const virtualizer = new Virtualizer({
     overscrollSize: 800,
@@ -461,7 +568,7 @@ function mountReviewWorkbench(root: HTMLElement): void {
       entry.diffHost.innerHTML = "";
       const instance = new VirtualizedFileDiff<AnnotationPayload>(
         {
-          theme: { dark: "pierre-dark", light: "pierre-light" },
+          theme: { dark: "gruvbox-dark-medium", light: "gruvbox-light-medium" },
           themeType: getCurrentTheme(),
           diffStyle,
           diffIndicators: "classic",
@@ -730,13 +837,21 @@ function mountReviewWorkbench(root: HTMLElement): void {
     }
   }
 
-  function selectFile(path: string, line?: number, side?: DiffSide): void {
+  function selectFile(
+    path: string,
+    line?: number,
+    side?: DiffSide,
+    historyMode: "push" | "replace" | "none" = "push",
+  ): void {
     if (!fileByPath.has(path)) {
       return;
     }
     const prevPath = activeFilePath;
     activeFilePath = path;
     syncTreeSelection(path, prevPath);
+    if (historyMode !== "none") {
+      syncHistory(historyMode);
+    }
 
     if (viewMode === "focused") {
       renderDiffCanvas(line, side);
@@ -765,7 +880,7 @@ function mountReviewWorkbench(root: HTMLElement): void {
     }
   }
 
-  function setTab(nextTab: string): void {
+  function setTab(nextTab: string, historyMode: "push" | "replace" | "none" = "push"): void {
     currentTab = nextTab;
     root.querySelectorAll<HTMLButtonElement>("[data-wb-tab]").forEach((btn) => {
       const active = btn.dataset.wbTab === nextTab;
@@ -775,6 +890,10 @@ function mountReviewWorkbench(root: HTMLElement): void {
     root.querySelectorAll<HTMLElement>("[data-wb-panel]").forEach((panel) => {
       panel.hidden = panel.dataset.wbPanel !== nextTab;
     });
+    if (historyMode !== "none") {
+      syncHistory(historyMode);
+    }
+    window.dispatchEvent(new CustomEvent("krakozhia:render-diagrams"));
   }
 
   function syncTree(): void {
@@ -938,7 +1057,7 @@ function mountReviewWorkbench(root: HTMLElement): void {
         continue;
       }
       entry.instance.setOptions({
-        theme: { dark: "pierre-dark", light: "pierre-light" },
+        theme: { dark: "gruvbox-dark-medium", light: "gruvbox-light-medium" },
         themeType: getCurrentTheme(),
         diffStyle,
         diffIndicators: "classic",
@@ -954,32 +1073,39 @@ function mountReviewWorkbench(root: HTMLElement): void {
     }
   }
 
+  function triggerJumpElement(jumpEl: Element): void {
+    const targetFile = jumpEl.getAttribute("data-jump-file") || "";
+    if (!targetFile) {
+      return;
+    }
+    const lineNum = Number.parseInt(jumpEl.getAttribute("data-jump-line") || "0", 10);
+    const rawSide = jumpEl.getAttribute("data-jump-side") || "";
+    const jumpSide = rawSide ? normalizeReviewSide(rawSide) : undefined;
+    saveReviewPos();
+    setTab("changes", "none");
+    if (findingsOnly && !visibleFiles().some((f) => f.path === targetFile)) {
+      findingsOnly = false;
+      syncToolbarButtons();
+      syncTree();
+    }
+    selectFile(targetFile, Number.isFinite(lineNum) ? lineNum : undefined, jumpSide, "push");
+  }
+
   const onRootClick = (ev: Event) => {
-    const target = ev.target as HTMLElement | null;
+    const target = ev.target as Element | null;
     if (!target) {
       return;
     }
 
     const tabBtn = target.closest<HTMLButtonElement>("[data-wb-tab]");
     if (tabBtn?.dataset.wbTab) {
-      setTab(tabBtn.dataset.wbTab);
+      setTab(tabBtn.dataset.wbTab, "push");
       return;
     }
 
-    const jumpBtn = target.closest<HTMLElement>("[data-jump-file]");
-    if (jumpBtn?.dataset.jumpFile) {
-      const targetFile = jumpBtn.dataset.jumpFile;
-      const lineNum = Number.parseInt(jumpBtn.dataset.jumpLine || "0", 10);
-      const jumpSide = jumpBtn.dataset.jumpSide
-        ? normalizeReviewSide(jumpBtn.dataset.jumpSide)
-        : undefined;
-      setTab("changes");
-      if (findingsOnly && !visibleFiles().some((f) => f.path === targetFile)) {
-        findingsOnly = false;
-        syncToolbarButtons();
-        syncTree();
-      }
-      selectFile(targetFile, Number.isFinite(lineNum) ? lineNum : undefined, jumpSide);
+    const jumpBtn = target.closest("[data-jump-file]");
+    if (jumpBtn) {
+      triggerJumpElement(jumpBtn);
       return;
     }
 
@@ -987,6 +1113,7 @@ function mountReviewWorkbench(root: HTMLElement): void {
     if (viewBtn?.dataset.viewMode === "focused" || viewBtn?.dataset.viewMode === "stream") {
       viewMode = viewBtn.dataset.viewMode;
       syncToolbarButtons();
+      syncHistory("replace");
       renderDiffCanvas();
       return;
     }
@@ -995,6 +1122,7 @@ function mountReviewWorkbench(root: HTMLElement): void {
     if (styleBtn?.dataset.diffStyle === "unified" || styleBtn?.dataset.diffStyle === "split") {
       diffStyle = styleBtn.dataset.diffStyle;
       syncToolbarButtons();
+      syncHistory("replace");
       rerenderMountedDiffs();
       return;
     }
@@ -1231,18 +1359,107 @@ function mountReviewWorkbench(root: HTMLElement): void {
     });
   }
 
-  setTab(currentTab);
+  const onRootKeyDown = (ev: KeyboardEvent) => {
+    if (ev.key !== "Enter" && ev.key !== " ") {
+      return;
+    }
+    const target = ev.target as Element | null;
+    const jumpNode = target?.closest(".diagram-svg-node[data-jump-file]");
+    if (jumpNode) {
+      ev.preventDefault();
+      triggerJumpElement(jumpNode);
+    }
+  };
+  root.addEventListener("keydown", onRootKeyDown);
+
+  const onPopState = () => {
+    const params = new URLSearchParams(window.location.search);
+    const nextTab = params.get("tab") || "changes";
+    const nextView = params.get("view");
+    const nextDiff = params.get("diff");
+    const nextFile = params.get("file") || "";
+
+    let needsCanvasRerender = false;
+    if ((nextView === "focused" || nextView === "stream") && nextView !== viewMode) {
+      viewMode = nextView;
+      needsCanvasRerender = true;
+    }
+    if ((nextDiff === "unified" || nextDiff === "split") && nextDiff !== diffStyle) {
+      diffStyle = nextDiff;
+      syncToolbarButtons();
+      rerenderMountedDiffs();
+    } else if (nextDiff === null && diffStyle !== "unified") {
+      diffStyle = "unified";
+      syncToolbarButtons();
+      rerenderMountedDiffs();
+    }
+    syncToolbarButtons();
+    setTab(nextTab, "none");
+
+    if (nextFile && fileByPath.has(nextFile) && (nextFile !== activeFilePath || needsCanvasRerender)) {
+      selectFile(nextFile, undefined, undefined, "none");
+    } else if (needsCanvasRerender) {
+      renderDiffCanvas();
+    }
+    if (nextTab === "overview" && overviewPanel) {
+      const latestSaved = loadSavedPos();
+      if (latestSaved?.overviewScroll) {
+        overviewPanel.scrollTop = latestSaved.overviewScroll;
+      }
+    }
+  };
+  window.addEventListener("popstate", onPopState);
+  canvas?.addEventListener("scroll", scheduleSavePos, { passive: true });
+  treeHost?.addEventListener("scroll", scheduleSavePos, { passive: true });
+  overviewPanel?.addEventListener("scroll", scheduleSavePos, { passive: true });
+  window.addEventListener("pagehide", saveReviewPos);
+
+  setTab(currentTab, "none");
   syncToolbarButtons();
   updateViewedCounter();
   syncTree();
   renderDiffCanvas();
+  syncHistory("replace");
+
+  if (savedPos) {
+    requestAnimationFrame(() => {
+      if (treeHost && typeof savedPos.treeScroll === "number" && savedPos.treeScroll > 0) {
+        treeHost.scrollTop = savedPos.treeScroll;
+      }
+      if (
+        canvas &&
+        savedPos.file === activeFilePath &&
+        typeof savedPos.canvasScroll === "number" &&
+        savedPos.canvasScroll > 0
+      ) {
+        canvas.scrollTop = savedPos.canvasScroll;
+      }
+      if (
+        overviewPanel &&
+        currentTab === "overview" &&
+        typeof savedPos.overviewScroll === "number" &&
+        savedPos.overviewScroll > 0
+      ) {
+        overviewPanel.scrollTop = savedPos.overviewScroll;
+      }
+    });
+  }
 
   CLEANUPS.set(root, () => {
     if (refreshTimer !== null) {
       window.clearTimeout(refreshTimer);
     }
+    if (scrollSaveTimer !== null) {
+      window.clearTimeout(scrollSaveTimer);
+    }
     sse?.close();
     root.removeEventListener("click", onRootClick);
+    root.removeEventListener("keydown", onRootKeyDown);
+    window.removeEventListener("popstate", onPopState);
+    canvas?.removeEventListener("scroll", scheduleSavePos);
+    treeHost?.removeEventListener("scroll", scheduleSavePos);
+    overviewPanel?.removeEventListener("scroll", scheduleSavePos);
+    window.removeEventListener("pagehide", saveReviewPos);
     filterInput?.removeEventListener("input", onFilterInput);
     window.removeEventListener("krakozhia:theme", onThemeChange);
     document.body.removeEventListener("krakozhia:refresh-annotations", onRefreshAnnotations);
@@ -1503,7 +1720,7 @@ function mountTutorialWorkbench(root: HTMLElement): void {
         }
         const diff = new VirtualizedFileDiff<AnnotationPayload>(
           {
-            theme: { dark: "pierre-dark", light: "pierre-light" },
+            theme: { dark: "gruvbox-dark-medium", light: "gruvbox-light-medium" },
             themeType: getCurrentTheme(),
             diffStyle: "unified",
             disableFileHeader: true,
@@ -1577,7 +1794,7 @@ function mountTutorialWorkbench(root: HTMLElement): void {
         }
         const fileView = new VirtualizedFile<AnnotationPayload>(
           {
-            theme: { dark: "pierre-dark", light: "pierre-light" },
+            theme: { dark: "gruvbox-dark-medium", light: "gruvbox-light-medium" },
             themeType: getCurrentTheme(),
             disableFileHeader: true,
             enableLineSelection: true,
