@@ -29,6 +29,8 @@ type tutorialConfigDTO struct {
 	StepIndex   int                       `json:"step_index"`
 	ViewMode    string                    `json:"view_mode"`
 	BuildMode   bool                      `json:"build_mode"`
+	InitialFile string                    `json:"initial_file,omitempty"`
+	InitialLine int                       `json:"initial_line,omitzero"`
 	Files       []tutorialFileConfigDTO   `json:"files"`
 	Annotations []annotationDescriptorDTO `json:"annotations"`
 }
@@ -46,12 +48,12 @@ func (h *Handler) registerTutorialRoutes() {
 	h.mux.HandleFunc("POST /tutorials/{id}/htmx/comments/{commentID}/status", h.handleHTMXTutorialCommentStatus)
 }
 
-func filterStepComments(threads []store.TutorialCommentThread, stepIndex int) []store.TutorialCommentThread {
+func filterStepComments(threads []store.TutorialCommentThread, stepIndex int, isOverview bool) []store.TutorialCommentThread {
 	var out []store.TutorialCommentThread
 	for i := range threads {
 		th := threads[i]
-		if stepIndex == 0 {
-			if th.Root.StepIndex == 0 || th.Root.Side == store.SideGeneral {
+		if isOverview {
+			if th.Root.StepIndex == 0 && th.Root.Side == store.SideGeneral {
 				out = append(out, th)
 			}
 			continue
@@ -93,7 +95,7 @@ func buildTutorialAnnotations(ctx context.Context, page *store.TutorialPageData,
 			FilePath: th.Root.FilePath,
 			Side:     th.Root.Side,
 			Line:     line,
-			HTML:     renderComponentToString(ctx, TutorialCommentThreadCard(page.Tutorial.ID, *th)),
+			HTML:     renderComponentToString(ctx, TutorialCommentThreadCard(page.Tutorial.ID, stepIndex, false, *th)),
 		})
 	}
 	return out
@@ -133,7 +135,17 @@ func (h *Handler) handleTutorialWorkbenchPage(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	activeStep := parseIntQuery(r, "step")
+	rawStep := strings.TrimSpace(r.URL.Query().Get("step"))
+	isOverview := rawStep == "" || strings.EqualFold(rawStep, "overview")
+	activeStep := -1
+	if !isOverview {
+		if parsed, err := strconv.Atoi(rawStep); err == nil && parsed >= 0 {
+			activeStep = parsed
+		} else {
+			isOverview = true
+		}
+	}
+
 	viewMode := strings.TrimSpace(r.URL.Query().Get("mode"))
 	switch viewMode {
 	case "diff", "full":
@@ -143,38 +155,89 @@ func (h *Handler) handleTutorialWorkbenchPage(w http.ResponseWriter, r *http.Req
 	buildMode := r.URL.Query().Get("build") == "1"
 
 	var currentStep *store.TutorialStep
-	for i := range page.Steps {
-		if page.Steps[i].StepIndex == activeStep {
-			currentStep = &page.Steps[i]
-			break
+	if !isOverview {
+		for i := range page.Steps {
+			if page.Steps[i].StepIndex == activeStep {
+				currentStep = &page.Steps[i]
+				break
+			}
+		}
+		if currentStep == nil {
+			isOverview = true
+			activeStep = -1
+		}
+	}
+
+	// Build file-to-first-step map across the whole tutorial for diagram navigation.
+	fileToStep := make(map[string]int, len(page.Files))
+	for i := range page.Files {
+		f := &page.Files[i]
+		if _, exists := fileToStep[f.Path]; !exists {
+			fileToStep[f.Path] = f.StepIndex
 		}
 	}
 
 	stepFiles := []tutorialFileConfigDTO{}
+	currentStepFileSet := make(map[string]struct{})
 	if currentStep != nil {
-		sectionByPath := make(map[string]store.TutorialSection)
-		for i := range currentStep.Sections {
-			sec := currentStep.Sections[i]
-			if sec.FilePath != "" {
-				if _, exists := sectionByPath[sec.FilePath]; !exists {
-					sectionByPath[sec.FilePath] = sec
-				}
-			}
-		}
+		stepFileMetaByPath := make(map[string]store.TutorialFileMeta)
+		var orderedStepFiles []store.TutorialFileMeta
 		for i := range page.Files {
 			f := &page.Files[i]
 			if f.StepIndex != activeStep {
 				continue
 			}
-			sec := sectionByPath[f.Path]
+			stepFileMetaByPath[f.Path] = *f
+			orderedStepFiles = append(orderedStepFiles, *f)
+			currentStepFileSet[f.Path] = struct{}{}
+		}
+
+		// Emit every guided section in order (including multiple sections per file),
+		// then append remaining step files not referenced by any explicit section.
+		coveredPaths := make(map[string]struct{}, len(currentStep.Sections))
+		for i := range currentStep.Sections {
+			sec := currentStep.Sections[i]
+			if sec.FilePath == "" {
+				continue
+			}
+			fm, ok := stepFileMetaByPath[sec.FilePath]
+			if !ok {
+				continue
+			}
+			coveredPaths[sec.FilePath] = struct{}{}
 			stepFiles = append(stepFiles, tutorialFileConfigDTO{
-				Path:        f.Path,
-				ChangeType:  f.ChangeType,
+				Path:        fm.Path,
+				ChangeType:  fm.ChangeType,
 				StartLine:   sec.StartLine,
 				EndLine:     sec.EndLine,
 				Explanation: sec.Title,
 			})
 		}
+		for i := range orderedStepFiles {
+			fm := orderedStepFiles[i]
+			if _, done := coveredPaths[fm.Path]; done {
+				continue
+			}
+			stepFiles = append(stepFiles, tutorialFileConfigDTO{
+				Path:       fm.Path,
+				ChangeType: fm.ChangeType,
+			})
+		}
+	}
+
+	diagramRefHref := func(filePath string, line int) string {
+		if !isOverview {
+			if _, onCurrentStep := currentStepFileSet[filePath]; onCurrentStep {
+				return ""
+			}
+		}
+		if stepIdx, ok := fileToStep[filePath]; ok {
+			return tutorialStepFileURL(page.Tutorial.ID, stepIdx, viewMode, buildMode, filePath, line)
+		}
+		if page.Tutorial.ReviewID != nil && *page.Tutorial.ReviewID != "" && filePath != "" {
+			return fmt.Sprintf("/reviews/%s?file=%s", url.PathEscape(*page.Tutorial.ReviewID), url.QueryEscape(filePath))
+		}
+		return ""
 	}
 
 	cfg := tutorialConfigDTO{
@@ -182,8 +245,13 @@ func (h *Handler) handleTutorialWorkbenchPage(w http.ResponseWriter, r *http.Req
 		StepIndex:   activeStep,
 		ViewMode:    viewMode,
 		BuildMode:   buildMode,
+		InitialFile: strings.TrimSpace(r.URL.Query().Get("file")),
+		InitialLine: parseIntQuery(r, "line"),
 		Files:       stepFiles,
-		Annotations: buildTutorialAnnotations(ctx, &page, activeStep),
+		Annotations: []annotationDescriptorDTO{},
+	}
+	if !isOverview && currentStep != nil {
+		cfg.Annotations = buildTutorialAnnotations(ctx, &page, activeStep)
 	}
 
 	workerOnline := false
@@ -192,13 +260,15 @@ func (h *Handler) handleTutorialWorkbenchPage(w http.ResponseWriter, r *http.Req
 	}
 
 	viewData := TutorialWorkbenchViewData{
-		Page:         page,
-		ActiveStep:   activeStep,
-		CurrentStep:  currentStep,
-		ViewMode:     viewMode,
-		BuildMode:    buildMode,
-		WorkerOnline: workerOnline,
-		Config:       cfg,
+		Page:           page,
+		IsOverview:     isOverview,
+		ActiveStep:     activeStep,
+		CurrentStep:    currentStep,
+		ViewMode:       viewMode,
+		BuildMode:      buildMode,
+		WorkerOnline:   workerOnline,
+		DiagramRefHref: diagramRefHref,
+		Config:         cfg,
 	}
 
 	meta := PageMeta{
@@ -211,7 +281,7 @@ func (h *Handler) handleTutorialWorkbenchPage(w http.ResponseWriter, r *http.Req
 		},
 		Assets:         h.assets,
 		Workbench:      true,
-		LoadDiffIsland: activeStep > 0,
+		LoadDiffIsland: !isOverview && currentStep != nil,
 	}
 	renderOK(w, r, TutorialWorkbenchPage(meta, viewData))
 }
@@ -233,13 +303,17 @@ func (h *Handler) handleTutorialPartialAnnotations(w http.ResponseWriter, r *htt
 
 func (h *Handler) handleTutorialPartialQuestions(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
+	isOverview := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("view")), "overview")
 	stepIndex := parseIntQuery(r, "step")
+	if isOverview {
+		stepIndex = 0
+	}
 	page, err := h.actions.Store.GetTutorialPageData(r.Context(), tutorialID)
 	if err != nil {
 		writeHTMXError(w, err)
 		return
 	}
-	renderOK(w, r, TutorialQuestionsPanel(tutorialID, stepIndex, filterStepComments(page.Comments, stepIndex)))
+	renderOK(w, r, TutorialQuestionsPanel(tutorialID, stepIndex, isOverview, filterStepComments(page.Comments, stepIndex, isOverview)))
 }
 
 func (h *Handler) handleHTMXRetryTutorial(w http.ResponseWriter, r *http.Request) {
@@ -300,7 +374,7 @@ func (h *Handler) handleHTMXTutorialStepCompleted(w http.ResponseWriter, r *http
 	w.WriteHeader(http.StatusOK)
 }
 
-func (h *Handler) writeTutorialQuestionsOOB(w http.ResponseWriter, r *http.Request, tutorialID string, stepIndex int, closeComposer string) {
+func (h *Handler) writeTutorialQuestionsOOB(w http.ResponseWriter, r *http.Request, tutorialID string, viewStepIndex int, viewIsOverview bool, closeComposer string) {
 	page, err := h.actions.Store.GetTutorialPageData(r.Context(), tutorialID)
 	if err != nil {
 		writeHTMXError(w, err)
@@ -309,13 +383,27 @@ func (h *Handler) writeTutorialQuestionsOOB(w http.ResponseWriter, r *http.Reque
 	setHXTrigger(w, hxTutorialTriggers{
 		RefreshAnnotations: &hxRefreshAnnotationsEvent{CloseComposer: closeComposer},
 	})
-	htmlStr := renderComponentToString(r.Context(), TutorialQuestionsPanel(tutorialID, stepIndex, filterStepComments(page.Comments, stepIndex)))
+	htmlStr := renderComponentToString(r.Context(), TutorialQuestionsPanel(tutorialID, viewStepIndex, viewIsOverview, filterStepComments(page.Comments, viewStepIndex, viewIsOverview)))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	if idx := strings.IndexByte(htmlStr, '>'); idx > 0 {
 		_, _ = w.Write([]byte(htmlStr[:idx] + ` hx-swap-oob="true"` + htmlStr[idx:]))
 	}
+}
+
+func parseTutorialViewContext(r *http.Request, fallbackStep int) (viewStep int, viewOverview bool) {
+	viewOverview = strings.EqualFold(strings.TrimSpace(r.FormValue("view_overview")), "true") ||
+		strings.TrimSpace(r.FormValue("view_overview")) == "1"
+	if viewOverview {
+		return 0, true
+	}
+	if raw := strings.TrimSpace(r.FormValue("view_step")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil && v >= 0 {
+			return v, false
+		}
+	}
+	return fallbackStep, false
 }
 
 func (h *Handler) handleHTMXCreateTutorialComment(w http.ResponseWriter, r *http.Request) {
@@ -327,7 +415,7 @@ func (h *Handler) handleHTMXCreateTutorialComment(w http.ResponseWriter, r *http
 		if filePath == "" {
 			side = store.SideGeneral
 		} else {
-			side = store.SideAfter
+			side = store.TutorialCommentSideFile
 		}
 	}
 	var parentID *int64
@@ -357,7 +445,8 @@ func (h *Handler) handleHTMXCreateTutorialComment(w http.ResponseWriter, r *http
 		writeHTMXError(w, err)
 		return
 	}
-	h.writeTutorialQuestionsOOB(w, r, tutorialID, stepIndex, filePath)
+	viewStep, viewOverview := parseTutorialViewContext(r, stepIndex)
+	h.writeTutorialQuestionsOOB(w, r, tutorialID, viewStep, viewOverview, filePath)
 }
 
 func (h *Handler) handleHTMXTutorialCommentStatus(w http.ResponseWriter, r *http.Request) {
@@ -378,5 +467,6 @@ func (h *Handler) handleHTMXTutorialCommentStatus(w http.ResponseWriter, r *http
 		writeHTMXError(w, err)
 		return
 	}
-	h.writeTutorialQuestionsOOB(w, r, tutorialID, updated.StepIndex, "")
+	viewStep, viewOverview := parseTutorialViewContext(r, updated.StepIndex)
+	h.writeTutorialQuestionsOOB(w, r, tutorialID, viewStep, viewOverview, "")
 }

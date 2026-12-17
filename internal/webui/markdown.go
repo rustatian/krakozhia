@@ -84,7 +84,7 @@ func SlugifyLearningID(title string) string {
 }
 
 // CanInteractWithFixQueue reports whether human fix-queue decisions are allowed for the review state.
-func CanInteractWithFixQueue(reviewStatus, auditState string, actionableCount int) bool {
+func CanInteractWithFixQueue(reviewStatus, auditState string, actionableCount int, agentOnline bool) bool {
 	if actionableCount <= 0 {
 		return false
 	}
@@ -92,8 +92,10 @@ func CanInteractWithFixQueue(reviewStatus, auditState string, actionableCount in
 		return false
 	}
 	switch auditState {
-	case store.AuditStatusAwaitingHuman, store.AuditStatusAwaitingTriage, store.AuditStatusFixesApproved:
+	case store.AuditStatusAwaitingHuman:
 		return true
+	case store.AuditStatusAwaitingTriage:
+		return !agentOnline
 	default:
 		return false
 	}

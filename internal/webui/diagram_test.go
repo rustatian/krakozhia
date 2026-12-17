@@ -41,7 +41,7 @@ func TestReviewDiagramViewRendersLanesRolesAndJumpButtons(t *testing.T) {
 	}
 
 	var buf bytes.Buffer
-	if err := ReviewDiagramView(diagram, "").Render(t.Context(), &buf); err != nil {
+	if err := ReviewDiagramView(diagram, "", nil).Render(t.Context(), &buf); err != nil {
 		t.Fatalf("render diagram: %v", err)
 	}
 	out := buf.String()

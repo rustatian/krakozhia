@@ -84,7 +84,7 @@ func diagramNodeLabelMap(d *store.ReviewDiagram) map[string]string {
 	return m
 }
 
-templ ReviewDiagramView(d *store.ReviewDiagram, fallbackMermaid string) {
+templ ReviewDiagramView(d *store.ReviewDiagram, fallbackMermaid string, refHref func(filePath string, line int) string) {
 	if d != nil && len(d.Nodes) > 0 {
 		{{ lanes := buildDiagramLanes(d) }}
 		{{ labels := diagramNodeLabelMap(d) }}
@@ -117,17 +117,40 @@ templ ReviewDiagramView(d *store.ReviewDiagram, fallbackMermaid string) {
 								if len(node.References) > 0 {
 									<div class="row" style="margin-top:4px">
 										for _, ref := range node.References {
-											<button
-												type="button"
-												class="badge"
-												data-jump-file={ ref.FilePath }
-												data-jump-line={ fmt.Sprintf("%d", ref.StartLine) }
-											>
-												{ ref.FilePath }
-												if ref.StartLine > 0 {
-													{ fmt.Sprintf(":%d", ref.StartLine) }
+											if refHref != nil {
+												if href := refHref(ref.FilePath, ref.StartLine); href != "" {
+													<a class="badge" href={ templ.SafeURL(href) }>
+														{ ref.FilePath }
+														if ref.StartLine > 0 {
+															{ fmt.Sprintf(":%d", ref.StartLine) }
+														}
+													</a>
+												} else {
+													<button
+														type="button"
+														class="badge"
+														data-jump-file={ ref.FilePath }
+														data-jump-line={ fmt.Sprintf("%d", ref.StartLine) }
+													>
+														{ ref.FilePath }
+														if ref.StartLine > 0 {
+															{ fmt.Sprintf(":%d", ref.StartLine) }
+														}
+													</button>
 												}
-											</button>
+											} else {
+												<button
+													type="button"
+													class="badge"
+													data-jump-file={ ref.FilePath }
+													data-jump-line={ fmt.Sprintf("%d", ref.StartLine) }
+												>
+													{ ref.FilePath }
+													if ref.StartLine > 0 {
+														{ fmt.Sprintf(":%d", ref.StartLine) }
+													}
+												</button>
+											}
 										}
 									</div>
 								}

@@ -12,10 +12,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/chunk"
 	"github.com/rustatian/krakozhia/internal/store"
 )
-
-const maxMergeLearnings = 10
 
 func (h *Handler) registerKBRoutes() {
 	h.mux.HandleFunc("GET /{$}", h.handleProjectsPage)
@@ -50,15 +49,37 @@ func (h *Handler) pageMeta(title, activeNav string, crumbs []Breadcrumb) PageMet
 	}
 }
 
-func (h *Handler) listProjectNames(ctx context.Context) []string {
-	summaries, err := h.actions.Store.ListProjectSummaries(ctx)
-	if err != nil {
-		return nil
+func ensureProjectOption(projects []string, current string) []string {
+	if current == "" || slices.Contains(projects, current) {
+		return projects
 	}
-	out := make([]string, 0, len(summaries))
-	for _, s := range summaries {
-		if s.Project != "" {
-			out = append(out, s.Project)
+	out := make([]string, 0, len(projects)+1)
+	out = append(out, projects...)
+	out = append(out, current)
+	slices.Sort(out)
+	return out
+}
+
+func (h *Handler) listProjectNames(ctx context.Context) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	if summaries, err := h.actions.Store.ListProjectSummaries(ctx); err == nil {
+		for _, s := range summaries {
+			add(s.Project)
+		}
+	}
+	if lProjects, err := h.actions.Store.ListLearningProjects(ctx); err == nil {
+		for _, p := range lProjects {
+			add(p)
 		}
 	}
 	slices.Sort(out)
@@ -91,15 +112,59 @@ func (h *Handler) handleProjectDetailPage(w http.ResponseWriter, r *http.Request
 	var briefPtr *store.ProjectBrief
 	if brief, err := h.actions.Store.GetProjectBrief(ctx, project); err == nil {
 		briefPtr = &brief
+	} else if !errors.Is(err, store.ErrNotFound) {
+		writeHTMXError(w, err)
+		return
 	}
-	docs, _ := h.actions.Store.ListDocuments(ctx, project, "", 100)
-	notes, _ := h.actions.Store.ListNotes(ctx, project, "", 100)
-	benches, _ := h.actions.Store.QueryBenchmarks(ctx, store.BenchmarkFilter{Project: project, LatestOnly: true, Limit: 30})
-	repos, _ := h.actions.Store.ListReposForProject(ctx, project)
-	ghItems, _ := h.actions.Store.ListGitHubItems(ctx, store.GitHubItemFilter{Project: project, State: "open", Limit: 50})
-	jobs, _ := h.actions.Store.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: project, Limit: 25})
+	docs, err := h.actions.Store.ListDocuments(ctx, project, "", 100)
+	if err != nil {
+		writeHTMXError(w, err)
+		return
+	}
+	notes, err := h.actions.Store.ListNotes(ctx, project, "", 100)
+	if err != nil {
+		writeHTMXError(w, err)
+		return
+	}
+	benches, err := h.actions.Store.QueryBenchmarks(ctx, store.BenchmarkFilter{Project: project, LatestOnly: true, Limit: 30})
+	if err != nil {
+		writeHTMXError(w, err)
+		return
+	}
+	repos, err := h.actions.Store.ListReposForProject(ctx, project)
+	if err != nil {
+		writeHTMXError(w, err)
+		return
+	}
+	ghItems, err := h.actions.Store.ListGitHubItems(ctx, store.GitHubItemFilter{Project: project, State: "open", Limit: 50})
+	if err != nil {
+		writeHTMXError(w, err)
+		return
+	}
+	reviews, err := h.actions.Store.ListReviews(ctx, &store.ReviewFilter{Project: project, Status: "all", Limit: 50})
+	if err != nil {
+		writeHTMXError(w, err)
+		return
+	}
+	tutorials, err := h.actions.Store.ListTutorials(ctx, &store.TutorialFilter{Project: project, Limit: 50})
+	if err != nil {
+		writeHTMXError(w, err)
+		return
+	}
+	resources, err := h.actions.Store.ListResources(ctx, &store.ResourceFilter{Project: project, Limit: 50})
+	if err != nil {
+		writeHTMXError(w, err)
+		return
+	}
+	jobs, err := h.actions.Store.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: project, Limit: 25})
+	if err != nil {
+		writeHTMXError(w, err)
+		return
+	}
 
-	if briefPtr == nil && len(docs) == 0 && len(notes) == 0 && len(benches) == 0 && len(repos) == 0 && len(ghItems) == 0 && len(jobs) == 0 {
+	if briefPtr == nil && len(docs) == 0 && len(notes) == 0 && len(benches) == 0 &&
+		len(repos) == 0 && len(ghItems) == 0 && len(reviews) == 0 &&
+		len(tutorials) == 0 && len(resources) == 0 && len(jobs) == 0 {
 		writeHTMXError(w, fmt.Errorf("%w: project %q not found", store.ErrNotFound, project))
 		return
 	}
@@ -112,6 +177,9 @@ func (h *Handler) handleProjectDetailPage(w http.ResponseWriter, r *http.Request
 		Benchmarks:  benches,
 		Repos:       repos,
 		GitHubItems: ghItems,
+		Reviews:     reviews,
+		Tutorials:   tutorials,
+		Resources:   resources,
 		Jobs:        jobs,
 		Now:         time.Now().UTC(),
 	}
@@ -131,14 +199,21 @@ func (h *Handler) handleDocumentPage(w http.ResponseWriter, r *http.Request) {
 		writeHTMXError(w, err)
 		return
 	}
-	chunks, _ := h.actions.Store.ListChunks(ctx, doc.ID)
+	chunkCount := 0
+	if doc.Revision == doc.CurrentRevision {
+		if chunks, err := h.actions.Store.ListChunks(ctx, doc.ID); err == nil {
+			chunkCount = len(chunks)
+		}
+	} else {
+		chunkCount = len(chunk.Split(doc.ContentMD, doc.Title))
+	}
 	links, _ := h.actions.Store.ListRecordLinks(ctx, "doc", doc.ID)
 	meta := h.pageMeta(doc.Title, "projects", []Breadcrumb{
 		{Label: "Projects", Href: "/projects"},
 		{Label: doc.Project, Href: "/projects/" + url.PathEscape(doc.Project)},
 		{Label: doc.Title},
 	})
-	renderOK(w, r, DocumentPage(meta, doc, chunks, links))
+	renderOK(w, r, DocumentPage(meta, doc, chunkCount, links))
 }
 
 func (h *Handler) handleNotePage(w http.ResponseWriter, r *http.Request) {
@@ -303,7 +378,15 @@ func (h *Handler) handleHTMXCreateLearning(w http.ResponseWriter, r *http.Reques
 func (h *Handler) handleHTMXLearningStatus(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	status := store.LearningStatus(strings.TrimSpace(r.FormValue("status")))
-	updated, err := h.actions.Store.UpdateLearningStatus(r.Context(), id, status)
+	var (
+		updated store.Learning
+		err     error
+	)
+	if h.actions.UpdateLearningStatus != nil {
+		updated, err = h.actions.UpdateLearningStatus(r.Context(), id, status)
+	} else {
+		updated, err = h.actions.Store.UpdateLearningStatus(r.Context(), id, status)
+	}
 	if err != nil {
 		writeHTMXError(w, err)
 		return
@@ -325,11 +408,15 @@ func (h *Handler) handleHTMXLearningMeta(w http.ResponseWriter, r *http.Request)
 	project := strings.TrimSpace(r.FormValue("project"))
 	langs := ParseCSVTokens(r.FormValue("languages"))
 
-	if _, err := h.actions.Store.UpdateLearningProject(ctx, id, project); err != nil {
-		writeHTMXError(w, err)
-		return
+	var (
+		updated store.Learning
+		err     error
+	)
+	if h.actions.UpdateLearningScope != nil {
+		updated, err = h.actions.UpdateLearningScope(ctx, id, project, langs)
+	} else {
+		updated, err = h.actions.Store.UpdateLearningScope(ctx, id, project, langs)
 	}
-	updated, err := h.actions.Store.UpdateLearningLanguages(ctx, id, langs)
 	if err != nil {
 		writeHTMXError(w, err)
 		return
@@ -366,8 +453,8 @@ func (h *Handler) handleHTMXMergeLearningsDraft(w http.ResponseWriter, r *http.R
 		return
 	}
 	sourceIDs := r.Form["source_ids"]
-	if len(sourceIDs) < 2 || len(sourceIDs) > maxMergeLearnings {
-		writeHTMXError(w, fmt.Errorf("%w: select between 2 and %d learnings to merge", store.ErrInvalidInput, maxMergeLearnings))
+	if len(sourceIDs) < 2 || len(sourceIDs) > store.MaxMergeLearnings {
+		writeHTMXError(w, fmt.Errorf("%w: select between 2 and %d learnings to merge", store.ErrInvalidInput, store.MaxMergeLearnings))
 		return
 	}
 	if h.actions.DraftLearningMerge == nil {
@@ -388,9 +475,13 @@ func (h *Handler) handleHTMXMergeLearningsApply(w http.ResponseWriter, r *http.R
 		return
 	}
 	sourceIDs := r.Form["source_ids"]
-	if len(sourceIDs) < 2 || len(sourceIDs) > maxMergeLearnings {
-		writeHTMXError(w, fmt.Errorf("%w: select between 2 and %d learnings", store.ErrInvalidInput, maxMergeLearnings))
+	if len(sourceIDs) < 2 || len(sourceIDs) > store.MaxMergeLearnings {
+		writeHTMXError(w, fmt.Errorf("%w: select between 2 and %d learnings", store.ErrInvalidInput, store.MaxMergeLearnings))
 		return
+	}
+	targetStatus := cmp.Or(store.LearningStatus(strings.TrimSpace(r.FormValue("status"))), store.LearningStatusActive)
+	if targetStatus != store.LearningStatusActive && targetStatus != store.LearningStatusCandidate {
+		targetStatus = store.LearningStatusActive
 	}
 	in := store.ConsolidateLearningsInput{
 		SourceIDs: sourceIDs,
@@ -402,7 +493,7 @@ func (h *Handler) handleHTMXMergeLearningsApply(w http.ResponseWriter, r *http.R
 			Title:       strings.TrimSpace(r.FormValue("title")),
 			Content:     strings.TrimSpace(r.FormValue("content")),
 			Evidence:    strings.TrimSpace(r.FormValue("evidence")),
-			Status:      store.LearningStatusActive,
+			Status:      targetStatus,
 			SourceAgent: "human",
 		},
 	}
@@ -563,10 +654,11 @@ func (h *Handler) handleHTMXSaveInstructions(w http.ResponseWriter, r *http.Requ
 		_, _ = fmt.Fprintf(w, `<div class="banner banner--info">No changes detected. Global instructions remain at r%d.</div>`, res.Revision)
 		return
 	}
-	_, _ = fmt.Fprintf(w, `<div class="banner banner--ok">Saved global instructions revision r%d. <a class="btn btn--xs" href="/instructions">View rendered</a></div>`, res.Revision)
+	w.Header().Set("Hx-Redirect", fmt.Sprintf("/instructions?revision=%d&mode=edit", res.Revision))
+	w.WriteHeader(http.StatusOK)
 }
 
-func (h *Handler) buildJobsPageData(r *http.Request) (JobsPageData, error) {
+func (h *Handler) buildJobsPageData(r *http.Request, includeProjects bool) (JobsPageData, error) {
 	ctx := r.Context()
 	q := r.URL.Query()
 	projectFilter := strings.TrimSpace(q.Get("project"))
@@ -585,11 +677,15 @@ func (h *Handler) buildJobsPageData(r *http.Request) (JobsPageData, error) {
 	if err != nil {
 		return JobsPageData{}, err
 	}
+	var projects []string
+	if includeProjects {
+		projects = h.listProjectNames(ctx)
+	}
 	return JobsPageData{
 		ProjectFilter: projectFilter,
 		StatusFilter:  statusFilter,
 		Paused:        paused,
-		Projects:      h.listProjectNames(ctx),
+		Projects:      projects,
 		Stats:         stats,
 		Jobs:          jobs,
 		Now:           time.Now().UTC(),
@@ -597,7 +693,7 @@ func (h *Handler) buildJobsPageData(r *http.Request) (JobsPageData, error) {
 }
 
 func (h *Handler) handleJobsPage(w http.ResponseWriter, r *http.Request) {
-	data, err := h.buildJobsPageData(r)
+	data, err := h.buildJobsPageData(r, true)
 	if err != nil {
 		writeHTMXError(w, err)
 		return
@@ -607,7 +703,7 @@ func (h *Handler) handleJobsPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleHTMXJobsTable(w http.ResponseWriter, r *http.Request) {
-	data, err := h.buildJobsPageData(r)
+	data, err := h.buildJobsPageData(r, false)
 	if err != nil {
 		writeHTMXError(w, err)
 		return

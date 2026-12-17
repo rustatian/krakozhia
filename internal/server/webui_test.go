@@ -100,17 +100,108 @@ func TestWebUIServerEndToEndSSRAndHTMX(t *testing.T) {
 		t.Fatalf("SaveReviewNotes: %v", err)
 	}
 
-	// Verify all top-level SSR pages render HTTP 200 HTML.
-	for _, route := range []string{"/", "/projects", "/reviews", "/tutorials", "/learnings", "/resources", "/instructions", "/jobs"} {
-		req := httptest.NewRequest(http.MethodGet, route, http.NoBody)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("GET %s status = %d, want 200 (body=%q)", route, rec.Code, rec.Body.String())
-		}
-		if !strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
-			t.Fatalf("GET %s Content-Type = %q, want text/html", route, rec.Header().Get("Content-Type"))
-		}
+	// Seed domain entities across KB pages so each route test verifies real domain output.
+	if _, err := st.SaveDocument(t.Context(), store.SaveDocumentInput{
+		Project: "demo",
+		Name:    "doc-ssr-check",
+		DocType: "spec",
+		Title:   "SSR Architecture Spec",
+		Content: "# Spec\n\nBody text.",
+	}); err != nil {
+		t.Fatalf("SaveDocument: %v", err)
+	}
+	if _, err := st.SaveLearning(t.Context(), store.SaveLearningInput{
+		ID:       "learn-ssr-check",
+		Project:  "demo",
+		Category: "engineering",
+		Title:    "Verify atomic learning scope",
+		Content:  "Always validate languages before saving project scope.",
+		Status:   store.LearningStatusCandidate,
+	}); err != nil {
+		t.Fatalf("SaveLearning: %v", err)
+	}
+	if _, err := st.SaveResource(t.Context(), &store.SaveResourceInput{
+		ID:         "res-ssr-check",
+		Title:      "Pierre Diffs Reference",
+		URL:        "https://diffs.com",
+		WhenToRead: "When modifying diff rendering.",
+		Project:    "demo",
+	}); err != nil {
+		t.Fatalf("SaveResource: %v", err)
+	}
+	tut, err := st.CreateTutorial(t.Context(), &store.CreateTutorialInput{
+		Project: "demo",
+		Title:   "Step Zero Walkthrough",
+		Manual:  true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTutorial: %v", err)
+	}
+	if _, err := st.ReplaceTutorialSteps(t.Context(), tut.ID, "", []store.TutorialStepUploadInput{
+		{
+			StepIndex: 0,
+			Title:     "Bootstrap package",
+			Files: []store.TutorialStepFileInput{
+				{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("ReplaceTutorialSteps: %v", err)
+	}
+
+	// Verify invalid language input does not partially mutate learning project scope.
+	scopeForm := url.Values{}
+	scopeForm.Set("project", "other-proj")
+	scopeForm.Set("languages", "go rust")
+	scopeReq := httptest.NewRequest(http.MethodPost, "/ui/htmx/learnings/learn-ssr-check/meta", strings.NewReader(scopeForm.Encode()))
+	scopeReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	scopeRec := httptest.NewRecorder()
+	h.ServeHTTP(scopeRec, scopeReq)
+	if scopeRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST invalid learning meta status = %d, want 400 (body=%q)", scopeRec.Code, scopeRec.Body.String())
+	}
+	gotLearning, err := st.GetLearning(t.Context(), "learn-ssr-check")
+	if err != nil {
+		t.Fatalf("GetLearning: %v", err)
+	}
+	if gotLearning.Project != "demo" {
+		t.Fatalf("invalid language update must not commit project change: got %q, want %q", gotLearning.Project, "demo")
+	}
+
+	pageCases := []struct {
+		name         string
+		route        string
+		wantSnippets []string
+	}{
+		{name: "home projects overview", route: "/", wantSnippets: []string{"<h1 class=\"page-title\">Projects</h1>", "Open Reviews", "Documents"}},
+		{name: "projects list with stats", route: "/projects", wantSnippets: []string{"<h1 class=\"page-title\">Projects</h1>", "Learnings", "Resources"}},
+		{name: "project detail with reviews tutorials resources", route: "/projects/demo", wantSnippets: []string{"SSR Architecture Spec", "HTMX Workbench Smoke Review", "Step Zero Walkthrough", "Pierre Diffs Reference"}},
+		{name: "reviews inbox", route: "/reviews", wantSnippets: []string{"HTMX Workbench Smoke Review", `value="all"`}},
+		{name: "tutorials overview renders step 0 and archive without step param", route: "/tutorials/" + tut.ID, wantSnippets: []string{"0. Bootstrap package", `archive.tar.gz"`}},
+		{name: "tutorial step 0 loads diff island", route: "/tutorials/" + tut.ID + "?step=0", wantSnippets: []string{"Step 0: Bootstrap package", "data-tutorial-workbench", "tutorial-workbench-config"}},
+		{name: "learnings page renders seeded candidate", route: "/learnings", wantSnippets: []string{"Verify atomic learning scope", "learnings-merge-form"}},
+		{name: "resources page renders seeded resource", route: "/resources", wantSnippets: []string{"Pierre Diffs Reference"}},
+		{name: "instructions page renders editor controls", route: "/instructions", wantSnippets: []string{"Global Rules &amp; Instructions", "mode=edit"}},
+		{name: "jobs page renders polling table", route: "/jobs", wantSnippets: []string{`hx-get="/ui/htmx/jobs/table?`}},
+	}
+	for _, tc := range pageCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.route, http.NoBody)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET %s status = %d, want 200 (body=%q)", tc.route, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Header().Get("Content-Type"), "text/html") {
+				t.Fatalf("GET %s Content-Type = %q, want text/html", tc.route, rec.Header().Get("Content-Type"))
+			}
+			body := rec.Body.String()
+			for _, want := range tc.wantSnippets {
+				if !strings.Contains(body, want) {
+					t.Errorf("GET %s missing expected snippet %q", tc.route, want)
+				}
+			}
+		})
 	}
 
 	// Verify Review Workbench is gzipped and omits raw file bodies from HTML.

@@ -35,10 +35,16 @@ func TestRenderMarkdownHTMLSanitizesXSS(t *testing.T) {
 			forbidSub: "<script",
 		},
 		{
+			name:      "strips img onerror handler",
+			input:     `<img src=x onerror="alert(1)"> safe`,
+			wantSub:   "safe",
+			forbidSub: "onerror",
+		},
+		{
 			name:      "preserves fenced code block",
 			input:     "```go\nfmt.Println(1)\n```",
 			wantSub:   "<pre>",
-			forbidSub: "onerror",
+			forbidSub: "<script",
 		},
 	}
 
@@ -97,9 +103,13 @@ func TestCanInteractWithFixQueue(t *testing.T) {
 		reviewStatus    string
 		auditState      string
 		actionableCount int
+		agentOnline     bool
 		want            bool
 	}{
-		{name: "awaiting human with findings", reviewStatus: store.ReviewStatusOpen, auditState: store.AuditStatusAwaitingHuman, actionableCount: 2, want: true},
+		{name: "awaiting human with findings", reviewStatus: store.ReviewStatusOpen, auditState: store.AuditStatusAwaitingHuman, actionableCount: 2, agentOnline: true, want: true},
+		{name: "awaiting triage offline allows human override", reviewStatus: store.ReviewStatusOpen, auditState: store.AuditStatusAwaitingTriage, actionableCount: 2, agentOnline: false, want: true},
+		{name: "awaiting triage online blocks mutations", reviewStatus: store.ReviewStatusOpen, auditState: store.AuditStatusAwaitingTriage, actionableCount: 2, agentOnline: true, want: false},
+		{name: "fixes approved is read-only", reviewStatus: store.ReviewStatusOpen, auditState: store.AuditStatusFixesApproved, actionableCount: 2, agentOnline: false, want: false},
 		{name: "approved review blocks fix queue", reviewStatus: store.ReviewStatusApproved, auditState: store.AuditStatusAwaitingHuman, actionableCount: 2, want: false},
 		{name: "archived review blocks fix queue", reviewStatus: store.ReviewStatusArchived, auditState: store.AuditStatusAwaitingHuman, actionableCount: 2, want: false},
 		{name: "reviewing audit blocks fix queue", reviewStatus: store.ReviewStatusOpen, auditState: store.AuditStatusReviewing, actionableCount: 2, want: false},
@@ -107,7 +117,7 @@ func TestCanInteractWithFixQueue(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := CanInteractWithFixQueue(tc.reviewStatus, tc.auditState, tc.actionableCount); got != tc.want {
+			if got := CanInteractWithFixQueue(tc.reviewStatus, tc.auditState, tc.actionableCount, tc.agentOnline); got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
 		})

@@ -35,6 +35,7 @@ type LearningMergeDraft struct {
 	Title     string
 	Content   string
 	Evidence  string
+	Status    store.LearningStatus
 	Warnings  []string
 }
 
@@ -45,6 +46,8 @@ type Actions struct {
 	SearchKnowledge        func(ctx context.Context, query, kind, project string, limit int) ([]store.SearchHit, error)
 	SaveGlobalInstructions func(ctx context.Context, contentMD string) (store.SaveGlobalInstructionsResult, error)
 	SaveLearning           func(ctx context.Context, in store.SaveLearningInput) (LearningSaveOutcome, error)
+	UpdateLearningStatus   func(ctx context.Context, id string, status store.LearningStatus) (store.Learning, error)
+	UpdateLearningScope    func(ctx context.Context, id, project string, languages []string) (store.Learning, error)
 	DeleteLearning         func(ctx context.Context, id string) error
 	DraftLearningMerge     func(ctx context.Context, sourceIDs []string) (LearningMergeDraft, error)
 	ApplyLearningMerge     func(ctx context.Context, in store.ConsolidateLearningsInput) (store.ConsolidateLearningsResult, error)
@@ -56,7 +59,8 @@ type Actions struct {
 	CancelReviewAudit         func(ctx context.Context, reviewID, auditID, reason string) (store.ReviewAuditDetail, error)
 	AskReviewFinding          func(ctx context.Context, reviewID, auditID string, findingID int64, bodyMD string) (store.ReviewAuditDetail, error)
 	SetReviewFindingDecision  func(ctx context.Context, reviewID, auditID string, findingID int64, decision string) (store.ReviewAuditDetail, error)
-	SubmitReviewFixPlan       func(ctx context.Context, reviewID, auditID string, approvedIDs []int64) (store.ReviewAuditDetail, error)
+	StageConfirmedFindings    func(ctx context.Context, reviewID, auditID string) (store.ReviewAuditDetail, error)
+	SubmitReviewFixPlan       func(ctx context.Context, reviewID, auditID string, approvedIDs []int64, useQueued bool) (store.ReviewAuditDetail, error)
 	UpdateReviewStatus        func(ctx context.Context, reviewID, status string, expectedRev int) (store.Review, error)
 	DeleteReview              func(ctx context.Context, reviewID string) error
 	CreateReviewComment       func(ctx context.Context, in *store.AddReviewCommentInput) (store.ReviewComment, error)
@@ -169,14 +173,6 @@ func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(raw)
-}
-
-func marshalSafeScriptJSON(v any) string {
-	raw, err := json.Marshal(v, jsontext.EscapeForHTML(true))
-	if err != nil {
-		return "{}"
-	}
-	return string(raw)
 }
 
 func setHXTrigger(w http.ResponseWriter, payload any) {

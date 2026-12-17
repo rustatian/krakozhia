@@ -11,10 +11,10 @@ import (
 
 func searchHitHref(hit store.SearchHit) (string, bool) {
 	switch hit.Kind {
-	case "document", "chunk":
+	case "doc", "document", "chunk":
 		docID := hit.DocumentID
 		if docID == "" {
-			docID = hit.ID
+			docID, _, _ = strings.Cut(hit.ID, "#")
 		}
 		return "/documents/" + url.PathEscape(docID), false
 	case "note":
@@ -47,7 +47,14 @@ func jobStatusBadgeClass(status string) string {
 }
 
 templ SearchResultsPartial(query, kind string, hits []store.SearchHit, errMsg string) {
-	<div id="cmd-search-results" class="cmd-search-results" role="listbox" aria-label="Search results" data-result-key={ kind + "\x00" + strings.TrimSpace(query) }>
+	<div
+		id="cmd-search-results"
+		class="cmd-search-results"
+		role="listbox"
+		aria-label="Search results"
+		data-result-kind={ kind }
+		data-result-query={ strings.TrimSpace(query) }
+	>
 		if errMsg != "" {
 			<div class="banner banner--danger" style="margin:6px">{ errMsg }</div>
 		} else if strings.TrimSpace(query) == "" {
@@ -154,6 +161,9 @@ type ProjectDetailData struct {
 	Benchmarks  []store.Benchmark
 	Repos       []store.GitHubRepo
 	GitHubItems []store.GitHubItem
+	Reviews     []store.ReviewSummary
+	Tutorials   []store.TutorialSummary
+	Resources   []store.Resource
 	Jobs        []store.EnrichmentJob
 	Now         time.Time
 }
@@ -165,7 +175,7 @@ templ ProjectDetailPage(meta PageMeta, data ProjectDetailData) {
 				<div>
 					<h1 class="page-title mono">{ data.Project }</h1>
 					<p class="page-subtitle">
-						{ fmt.Sprintf("%d documents, %d notes, %d benchmarks, %d GitHub items", len(data.Documents), len(data.Notes), len(data.Benchmarks), len(data.GitHubItems)) }
+						{ fmt.Sprintf("%d documents, %d notes, %d reviews, %d tutorials, %d resources", len(data.Documents), len(data.Notes), len(data.Reviews), len(data.Tutorials), len(data.Resources)) }
 					</p>
 				</div>
 				<div class="row">
@@ -307,6 +317,63 @@ templ ProjectDetailPage(meta PageMeta, data ProjectDetailData) {
 					</div>
 				</section>
 			}
+			if len(data.Reviews) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">Code Reviews ({ fmt.Sprintf("%d", len(data.Reviews)) })</h2>
+					<div class="table-wrap">
+						<table class="table">
+							<thead><tr><th>Review</th><th>Branch</th><th>Status</th><th>Updated</th></tr></thead>
+							<tbody>
+								for _, rv := range data.Reviews {
+									<tr>
+										<td><a href={ templ.SafeURL("/reviews/" + url.PathEscape(rv.ID)) } style="font-weight:500">{ rv.Title }</a></td>
+										<td class="mono muted">{ rv.Branch }</td>
+										<td><span class={ reviewStatusBadgeClass(rv.Status) }>{ rv.Status }</span></td>
+										<td class="subtle">{ FormatRelativeTime(rv.UpdatedAt, data.Now) }</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			}
+			if len(data.Tutorials) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">Tutorials ({ fmt.Sprintf("%d", len(data.Tutorials)) })</h2>
+					<div class="table-wrap">
+						<table class="table">
+							<thead><tr><th>Tutorial</th><th>Status</th><th>Progress</th><th>Updated</th></tr></thead>
+							<tbody>
+								for _, tut := range data.Tutorials {
+									<tr>
+										<td><a href={ templ.SafeURL("/tutorials/" + url.PathEscape(tut.ID)) } style="font-weight:500">{ tut.Title }</a></td>
+										<td><span class={ tutorialStatusBadgeClass(tut.Status) }>{ tut.Status }</span></td>
+										<td class="mono">{ fmt.Sprintf("%d/%d steps", tut.CompletedStepCount, tut.StepCount) }</td>
+										<td class="subtle">{ FormatRelativeTime(tut.UpdatedAt, data.Now) }</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			}
+			if len(data.Resources) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">Curated Resources ({ fmt.Sprintf("%d", len(data.Resources)) })</h2>
+					<div class="stack stack--sm">
+						for _, res := range data.Resources {
+							<div class="card card--tight row row--between">
+								if IsSafeHTTPURL(res.URL) {
+									<a href={ templ.SafeURL(res.URL) } target="_blank" rel="noopener noreferrer" style="color:var(--info);font-weight:500">{ res.Title }</a>
+								} else {
+									<span>{ res.Title }</span>
+								}
+								<span class="muted" style="font-size:12px">{ res.WhenToRead }</span>
+							</div>
+						}
+					</div>
+				</section>
+			}
 			if len(data.Jobs) > 0 {
 				<section class="stack stack--sm">
 					<h2 style="margin:0;font-size:15px">Recent Enrichment Jobs ({ fmt.Sprintf("%d", len(data.Jobs)) })</h2>
@@ -332,7 +399,7 @@ templ ProjectDetailPage(meta PageMeta, data ProjectDetailData) {
 	}
 }
 
-templ DocumentPage(meta PageMeta, doc store.Document, chunks []store.Chunk, links []store.RecordLink) {
+templ DocumentPage(meta PageMeta, doc store.Document, chunkCount int, links []store.RecordLink) {
 	@Layout(meta) {
 		<div class="page stack stack--lg">
 			<div class="page-header" style="margin-bottom:0">
@@ -342,7 +409,7 @@ templ DocumentPage(meta PageMeta, doc store.Document, chunks []store.Chunk, link
 						<a class="badge" href={ templ.SafeURL("/projects/" + url.PathEscape(doc.Project)) }>{ doc.Project }</a>
 						<span class="badge">{ doc.DocType }</span>
 						<span class="badge">r{ fmt.Sprintf("%d", doc.Revision) } / { fmt.Sprintf("%d", doc.CurrentRevision) }</span>
-						<span class="badge">{ fmt.Sprintf("%d chunks", len(chunks)) }</span>
+						<span class="badge">{ fmt.Sprintf("%d chunks", chunkCount) }</span>
 						for _, tag := range doc.Tags {
 							<span class="badge">{ tag }</span>
 						}

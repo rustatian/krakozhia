@@ -18,19 +18,32 @@ type TutorialsInboxData struct {
 }
 
 type TutorialWorkbenchViewData struct {
-	Page         store.TutorialPageData
-	ActiveStep   int
-	CurrentStep  *store.TutorialStep
-	ViewMode     string
-	BuildMode    bool
-	WorkerOnline bool
-	Config       tutorialConfigDTO
+	Page           store.TutorialPageData
+	IsOverview     bool
+	ActiveStep     int
+	CurrentStep    *store.TutorialStep
+	ViewMode       string
+	BuildMode      bool
+	WorkerOnline   bool
+	DiagramRefHref func(filePath string, line int) string
+	Config         tutorialConfigDTO
 }
 
 func tutorialStepURL(tutorialID string, step int, mode string, build bool) string {
 	u := fmt.Sprintf("/tutorials/%s?step=%d&mode=%s", url.PathEscape(tutorialID), step, url.QueryEscape(mode))
 	if build {
 		u += "&build=1"
+	}
+	return u
+}
+
+func tutorialStepFileURL(tutorialID string, step int, mode string, build bool, filePath string, line int) string {
+	u := tutorialStepURL(tutorialID, step, mode, build)
+	if filePath != "" {
+		u += "&file=" + url.QueryEscape(filePath)
+	}
+	if line > 0 {
+		u += fmt.Sprintf("&line=%d", line)
 	}
 	return u
 }
@@ -132,17 +145,24 @@ templ TutorialNoteCard(note store.TutorialNote) {
 			<span class="mono subtle" style="font-size:11px">{ fmt.Sprintf("L%d", note.StartLine) }</span>
 		</div>
 		<div class="prose">@MarkdownComponent(note.BodyMD)</div>
+		@CodeReferencesChips(note.References)
 	</article>
 }
 
-templ TutorialCommentThreadCard(tutorialID string, thread store.TutorialCommentThread) {
+templ TutorialCommentThreadCard(tutorialID string, viewStepIndex int, viewIsOverview bool, thread store.TutorialCommentThread) {
 	<article id={ fmt.Sprintf("tut-comment-%d", thread.Root.ID) } class="finding-card finding-card--note">
 		<div class="finding-card__head">
 			<div class="finding-card__meta">
 				<span class="badge">{ thread.Root.Author }</span>
 				<span class={ "badge", templ.KV("badge--warn", thread.Root.Status == store.CommentStatusOpen), templ.KV("badge--ok", thread.Root.Status == store.CommentStatusResolved) }>{ thread.Root.Status }</span>
 				if thread.Root.FilePath != "" {
-					<span class="badge mono">{ thread.Root.FilePath }:{ fmt.Sprintf("%d", thread.Root.StartLine) }</span>
+					<button
+						type="button"
+						class="badge mono"
+						data-jump-file={ thread.Root.FilePath }
+						data-jump-line={ fmt.Sprintf("%d", thread.Root.StartLine) }
+						data-jump-side={ thread.Root.Side }
+					>{ thread.Root.FilePath }:{ fmt.Sprintf("%d", thread.Root.StartLine) }</button>
 				}
 				<span class="subtle" style="font-size:11px">{ FormatTimeShort(thread.Root.CreatedAt) }</span>
 			</div>
@@ -151,22 +171,24 @@ templ TutorialCommentThreadCard(tutorialID string, thread store.TutorialCommentT
 					type="button"
 					class="btn btn--ok btn--xs"
 					hx-post={ fmt.Sprintf("/tutorials/%s/htmx/comments/%d/status", url.PathEscape(tutorialID), thread.Root.ID) }
-					hx-vals='{"status":"resolved"}'
-					hx-target="#tutorial-questions"
-					hx-swap="outerHTML"
+					hx-vals={ fmt.Sprintf(`{"status":"resolved","view_step":%d,"view_overview":%t}`, viewStepIndex, viewIsOverview) }
+					hx-swap="none"
 				>Resolve</button>
 			} else {
 				<button
 					type="button"
 					class="btn btn--xs"
 					hx-post={ fmt.Sprintf("/tutorials/%s/htmx/comments/%d/status", url.PathEscape(tutorialID), thread.Root.ID) }
-					hx-vals='{"status":"open"}'
-					hx-target="#tutorial-questions"
-					hx-swap="outerHTML"
+					hx-vals={ fmt.Sprintf(`{"status":"open","view_step":%d,"view_overview":%t}`, viewStepIndex, viewIsOverview) }
+					hx-swap="none"
 				>Reopen</button>
 			}
 		</div>
+		if strings.TrimSpace(thread.Root.CodeSnippet) != "" {
+			<div class="prose" style="margin-bottom:6px"><pre><code>{ thread.Root.CodeSnippet }</code></pre></div>
+		}
 		<div class="prose">@MarkdownComponent(thread.Root.Body)</div>
+		@CodeReferencesChips(thread.Root.References)
 		for _, rep := range thread.Replies {
 			<div class="thread-msg">
 				<div class="row" style="margin-bottom:3px">
@@ -174,18 +196,23 @@ templ TutorialCommentThreadCard(tutorialID string, thread store.TutorialCommentT
 					<span class="subtle" style="font-size:11px">{ FormatTimeShort(rep.CreatedAt) }</span>
 				</div>
 				<div class="prose">@MarkdownComponent(rep.Body)</div>
+				@CodeReferencesChips(rep.References)
 			</div>
 		}
 		<details style="margin-top:8px">
 			<summary class="btn btn--ghost btn--xs" style="list-style:none">Reply</summary>
 			<form
 				class="inline-composer stack stack--sm"
+				data-form-key={ fmt.Sprintf("tut-reply-%d", thread.Root.ID) }
 				hx-post={ "/tutorials/" + url.PathEscape(tutorialID) + "/htmx/comments" }
-				hx-target="#tutorial-questions"
-				hx-swap="outerHTML"
+				hx-swap="none"
 			>
 				<input type="hidden" name="parent_id" value={ fmt.Sprintf("%d", thread.Root.ID) }/>
 				<input type="hidden" name="step_index" value={ fmt.Sprintf("%d", thread.Root.StepIndex) }/>
+				<input type="hidden" name="view_step" value={ fmt.Sprintf("%d", viewStepIndex) }/>
+				if viewIsOverview {
+					<input type="hidden" name="view_overview" value="true"/>
+				}
 				<input type="hidden" name="file_path" value={ thread.Root.FilePath }/>
 				<input type="hidden" name="side" value={ thread.Root.Side }/>
 				<input type="hidden" name="start_line" value={ fmt.Sprintf("%d", thread.Root.StartLine) }/>
@@ -199,20 +226,31 @@ templ TutorialCommentThreadCard(tutorialID string, thread store.TutorialCommentT
 	</article>
 }
 
-templ TutorialQuestionsPanel(tutorialID string, stepIndex int, threads []store.TutorialCommentThread) {
+func tutorialQuestionsPartialURL(tutorialID string, stepIndex int, isOverview bool) string {
+	if isOverview {
+		return fmt.Sprintf("/tutorials/%s/partials/questions?view=overview", url.PathEscape(tutorialID))
+	}
+	return fmt.Sprintf("/tutorials/%s/partials/questions?step=%d", url.PathEscape(tutorialID), stepIndex)
+}
+
+templ TutorialQuestionsPanel(tutorialID string, stepIndex int, isOverview bool, threads []store.TutorialCommentThread) {
 	<section
 		id="tutorial-questions"
 		class="stack"
-		data-partial-url={ fmt.Sprintf("/tutorials/%s/partials/questions?step=%d", url.PathEscape(tutorialID), stepIndex) }
+		data-partial-url={ tutorialQuestionsPartialURL(tutorialID, stepIndex, isOverview) }
 	>
 		<h2 style="margin:0;font-size:14.5px">Questions ({ fmt.Sprintf("%d", len(threads)) })</h2>
 		<form
 			class="card stack stack--sm"
+			data-form-key="tut-question"
 			hx-post={ "/tutorials/" + url.PathEscape(tutorialID) + "/htmx/comments" }
-			hx-target="#tutorial-questions"
-			hx-swap="outerHTML"
+			hx-swap="none"
 		>
 			<input type="hidden" name="step_index" value={ fmt.Sprintf("%d", stepIndex) }/>
+			<input type="hidden" name="view_step" value={ fmt.Sprintf("%d", stepIndex) }/>
+			if isOverview {
+				<input type="hidden" name="view_overview" value="true"/>
+			}
 			<input type="hidden" name="side" value="general"/>
 			<textarea class="textarea" name="body" rows="2" required aria-label="Ask a question about this step" placeholder="Ask a question about this step or the design..."></textarea>
 			<div class="row" style="justify-content:flex-end">
@@ -220,7 +258,7 @@ templ TutorialQuestionsPanel(tutorialID string, stepIndex int, threads []store.T
 			</div>
 		</form>
 		for _, th := range threads {
-			@TutorialCommentThreadCard(tutorialID, th)
+			@TutorialCommentThreadCard(tutorialID, stepIndex, isOverview, th)
 		}
 	</section>
 }
@@ -228,8 +266,8 @@ templ TutorialQuestionsPanel(tutorialID string, stepIndex int, threads []store.T
 templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 	{{ tut := data.Page.Tutorial }}
 	@Layout(meta) {
-		<div class="workbench" if data.ActiveStep > 0 { data-tutorial-workbench }>
-			if data.ActiveStep > 0 {
+		<div class="workbench" data-tutorial-sse-id={ tut.ID } data-tutorial-workbench?={ !data.IsOverview && data.CurrentStep != nil }>
+			if !data.IsOverview && data.CurrentStep != nil {
 				@templ.JSONScript("tutorial-workbench-config", data.Config)
 			}
 			<div class="wb-header">
@@ -238,7 +276,7 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 						<span>{ tut.Title }</span>
 						<span class={ tutorialStatusBadgeClass(tut.Status) }>{ tut.Status }</span>
 					</h1>
-					<span class={ "badge", templ.KV("badge--ok", data.WorkerOnline), templ.KV("badge--warn", !data.WorkerOnline) }>
+					<span class={ "badge", templ.KV("badge--ok", data.WorkerOnline), templ.KV("badge--warn", !data.WorkerOnline) } data-worker-presence>
 						if data.WorkerOnline {
 							Worker online
 						} else {
@@ -251,15 +289,24 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 					}
 				</div>
 				<div class="row">
-					<a
-						class="btn btn--xs"
-						href={ templ.SafeURL(fmt.Sprintf("/tutorials/api/tutorials/%s/archive.tar.gz?step=%d", url.PathEscape(tut.ID), data.ActiveStep)) }
-					>Download .tar.gz</a>
-					if data.ActiveStep > 0 {
-						if data.BuildMode {
-							<a class="btn btn--ok btn--xs" href={ templ.SafeURL(fmt.Sprintf("/tutorials/%s?step=%d&mode=%s", url.PathEscape(tut.ID), data.ActiveStep, data.ViewMode)) }>Build Mode: On</a>
+					if len(data.Page.Steps) > 0 {
+						if data.IsOverview {
+							<a
+								class="btn btn--xs"
+								href={ templ.SafeURL(fmt.Sprintf("/tutorials/api/tutorials/%s/archive.tar.gz", url.PathEscape(tut.ID))) }
+							>Download .tar.gz</a>
 						} else {
-							<a class="btn btn--xs" href={ templ.SafeURL(fmt.Sprintf("/tutorials/%s?step=%d&mode=%s&build=1", url.PathEscape(tut.ID), data.ActiveStep, data.ViewMode)) }>Build Mode: Off</a>
+							<a
+								class="btn btn--xs"
+								href={ templ.SafeURL(fmt.Sprintf("/tutorials/api/tutorials/%s/archive.tar.gz?step=%d", url.PathEscape(tut.ID), data.ActiveStep)) }
+							>Download .tar.gz</a>
+						}
+					}
+					if !data.IsOverview && data.CurrentStep != nil {
+						if data.BuildMode {
+							<a class="btn btn--ok btn--xs" href={ templ.SafeURL(tutorialStepURL(tut.ID, data.ActiveStep, data.ViewMode, false)) }>Build Mode: On</a>
+						} else {
+							<a class="btn btn--xs" href={ templ.SafeURL(tutorialStepURL(tut.ID, data.ActiveStep, data.ViewMode, true)) }>Build Mode: Off</a>
 						}
 					}
 					if tut.Status == store.TutorialStatusFailed || tut.Status == store.TutorialStatusCancelled {
@@ -289,35 +336,33 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 				<aside class="wb-tree-pane" aria-label="Tutorial steps">
 					<div class="step-rail">
 						<a
-							class={ "step-item", templ.KV("is-active", data.ActiveStep == 0) }
-							href={ templ.SafeURL("/tutorials/" + url.PathEscape(tut.ID) + "?step=0") }
+							class={ "step-item", templ.KV("is-active", data.IsOverview) }
+							href={ templ.SafeURL("/tutorials/" + url.PathEscape(tut.ID)) }
 						>
-							<span style="font-weight:600">0. Overview &amp; Scope</span>
+							<span style="font-weight:600">Overview &amp; Scope</span>
 							<span class="subtle" style="font-size:11.5px">Design map and primary sources</span>
 						</a>
 						for _, st := range data.Page.Steps {
-							if st.StepIndex > 0 {
-								<a
-									class={ "step-item", templ.KV("is-active", data.ActiveStep == st.StepIndex) }
-									href={ templ.SafeURL(tutorialStepURL(tut.ID, st.StepIndex, data.ViewMode, data.BuildMode)) }
-								>
-									<div class="row row--between">
-										<span style="font-weight:500">{ fmt.Sprintf("%d. %s", st.StepIndex, st.Title) }</span>
-										if st.Completed {
-											<span class="badge badge--ok">done</span>
-										}
-									</div>
-									if st.CommitSHA != "" {
-										<span class="mono subtle" style="font-size:11px">{ ShortSHA(st.CommitSHA) }</span>
+							<a
+								class={ "step-item", templ.KV("is-active", !data.IsOverview && data.ActiveStep == st.StepIndex) }
+								href={ templ.SafeURL(tutorialStepURL(tut.ID, st.StepIndex, data.ViewMode, data.BuildMode)) }
+							>
+								<div class="row row--between">
+									<span style="font-weight:500">{ fmt.Sprintf("%d. %s", st.StepIndex, st.Title) }</span>
+									if st.Completed {
+										<span class="badge badge--ok">done</span>
 									}
-								</a>
-							}
+								</div>
+								if st.CommitSHA != "" {
+									<span class="mono subtle" style="font-size:11px">{ ShortSHA(st.CommitSHA) }</span>
+								}
+							</a>
 						}
 					</div>
 				</aside>
 				<div class="wb-canvas" data-tutorial-canvas>
 					<div class="wb-panel__inner stack stack--lg">
-						if data.ActiveStep == 0 || data.CurrentStep == nil {
+						if data.IsOverview || data.CurrentStep == nil {
 							if tut.Subtitle != "" || tut.FocusPrompt != "" {
 								<section class="card stack stack--sm">
 									if tut.Subtitle != "" {
@@ -331,7 +376,7 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 							if strings.TrimSpace(tut.OverviewMD) != "" {
 								<section class="card prose">@MarkdownComponent(tut.OverviewMD)</section>
 							}
-							@ReviewDiagramView(tut.Diagram, "")
+							@ReviewDiagramView(tut.Diagram, "", data.DiagramRefHref)
 							if len(tut.Scope.Included) > 0 || len(tut.Scope.Omitted) > 0 {
 								<section class="card stack">
 									<h2 style="margin:0;font-size:15px">20-30% Scope Budget</h2>
@@ -396,7 +441,7 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 									}
 								</section>
 							}
-							@TutorialQuestionsPanel(tut.ID, 0, filterStepComments(data.Page.Comments, 0))
+							@TutorialQuestionsPanel(tut.ID, 0, true, filterStepComments(data.Page.Comments, 0, true))
 						} else {
 							<div class="row row--between">
 								<div>
@@ -412,7 +457,7 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 										<button type="button" class={ "seg-btn", templ.KV("is-active", data.ViewMode == "full") } data-tutorial-mode="full">Full files</button>
 									</div>
 									if data.BuildMode {
-										<button type="button" class="btn btn--xs" data-tutorial-reveal>Reveal walkthrough notes</button>
+										<button type="button" class="btn btn--xs" data-tutorial-reveal>Reveal code &amp; notes</button>
 									}
 									<button
 										type="button"
@@ -434,7 +479,7 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 							}
 							for _, vis := range data.CurrentStep.Visuals {
 								if vis.Diagram != nil {
-									@ReviewDiagramView(vis.Diagram, "")
+									@ReviewDiagramView(vis.Diagram, "", data.DiagramRefHref)
 								}
 								if len(vis.Cards) > 0 {
 									<section class="card stack stack--sm">
@@ -552,7 +597,7 @@ templ TutorialWorkbenchPage(meta PageMeta, data TutorialWorkbenchViewData) {
 									</div>
 								</section>
 							}
-							@TutorialQuestionsPanel(tut.ID, data.CurrentStep.StepIndex, filterStepComments(data.Page.Comments, data.CurrentStep.StepIndex))
+							@TutorialQuestionsPanel(tut.ID, data.CurrentStep.StepIndex, false, filterStepComments(data.Page.Comments, data.CurrentStep.StepIndex, false))
 						}
 					</div>
 				</div>

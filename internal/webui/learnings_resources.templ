@@ -86,22 +86,20 @@ templ LearningsPage(meta PageMeta, data LearningsPageData) {
 				hx-target="#merge-learning-body"
 				hx-swap="innerHTML"
 				hx-on::after-request="if(event.detail.successful){document.getElementById('merge-learning-dialog').showModal();}"
-				class="stack"
+				class="row row--between"
 			>
-				<div class="row row--between">
-					<span class="muted" style="font-size:12.5px">{ fmt.Sprintf("%d learnings", len(data.Learnings)) } (select 2 to 10 to merge with AI)</span>
-					<button type="submit" class="btn">Merge selected (AI)</button>
-				</div>
-				if len(data.Learnings) == 0 {
-					<div class="empty"><p style="margin:0">No learnings match the current filter.</p></div>
-				} else {
-					<div id="learnings-list" class="stack">
-						for _, l := range data.Learnings {
-							@LearningCard(l, data.Overlaps[l.ID], data.Projects, data.Now)
-						}
-					</div>
-				}
+				<span class="muted" style="font-size:12.5px">{ fmt.Sprintf("%d learnings (select 2 to %d candidate/active learnings to merge with AI)", len(data.Learnings), store.MaxMergeLearnings) }</span>
+				<button type="submit" class="btn">Merge selected (AI)</button>
 			</form>
+			if len(data.Learnings) == 0 {
+				<div class="empty"><p style="margin:0">No learnings match the current filter.</p></div>
+			} else {
+				<div id="learnings-list" class="stack">
+					for _, l := range data.Learnings {
+						@LearningCard(l, data.Overlaps[l.ID], data.Projects, data.Now)
+					}
+				</div>
+			}
 			@CreateLearningDialog(data.Projects)
 			<dialog id="merge-learning-dialog" class="modal" aria-label="Merge learnings">
 				<div class="modal__header">
@@ -109,7 +107,7 @@ templ LearningsPage(meta PageMeta, data LearningsPageData) {
 					<button type="button" class="btn btn--ghost btn--xs" data-close-dialog>Close</button>
 				</div>
 				<div id="merge-learning-body" class="modal__body">
-					<p class="muted">Select 2 to 10 learnings and click Merge selected.</p>
+					<p class="muted">{ fmt.Sprintf("Select 2 to %d candidate or active learnings and click Merge selected.", store.MaxMergeLearnings) }</p>
 				</div>
 			</dialog>
 		</div>
@@ -117,10 +115,13 @@ templ LearningsPage(meta PageMeta, data LearningsPageData) {
 }
 
 templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projects []string, now time.Time) {
+	{{ isEditable := l.Status == store.LearningStatusCandidate || l.Status == store.LearningStatusActive }}
 	<article id={ "learning-card-" + l.ID } class="card stack stack--sm">
 		<div class="row row--between">
 			<div class="row">
-				<input type="checkbox" name="source_ids" value={ l.ID } aria-label={ "Select " + l.Title }/>
+				if isEditable {
+					<input type="checkbox" form="learnings-merge-form" name="source_ids" value={ l.ID } aria-label={ "Select " + l.Title }/>
+				}
 				<span style="font-weight:600;font-size:14px">{ l.Title }</span>
 				<span class={ learningStatusBadgeClass(l.Status) }>{ string(l.Status) }</span>
 				<span class="badge">{ l.Category }</span>
@@ -156,7 +157,7 @@ templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projec
 		}
 		<div class="row row--between" style="padding-top:6px;border-top:1px solid var(--border)">
 			<div class="row">
-				if l.Status != store.LearningStatusActive {
+				if l.Status == store.LearningStatusCandidate {
 					<button
 						type="button"
 						class="btn btn--ok btn--xs"
@@ -166,7 +167,7 @@ templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projec
 						hx-swap="outerHTML"
 					>Approve</button>
 				}
-				if l.Status != store.LearningStatusArchived {
+				if l.Status == store.LearningStatusActive {
 					<button
 						type="button"
 						class="btn btn--xs"
@@ -176,7 +177,7 @@ templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projec
 						hx-swap="outerHTML"
 					>Archive</button>
 				}
-				if l.Status != store.LearningStatusRejected {
+				if isEditable {
 					<button
 						type="button"
 						class="btn btn--xs"
@@ -191,30 +192,32 @@ templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projec
 					class="btn btn--danger btn--xs"
 					hx-delete={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) }
 					hx-confirm={ "Delete learning " + l.ID + "?" }
-					hx-target={ "#learning-card-" + l.ID }
+					hx-target="closest article"
 					hx-swap="delete"
 				>Delete</button>
 			</div>
-			<details>
-				<summary class="btn btn--ghost btn--xs" style="list-style:none">Edit scope</summary>
-				<div style="margin-top:8px" class="card card--tight">
-					<form
-						hx-post={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) + "/meta" }
-						hx-target="closest article"
-						hx-swap="outerHTML"
-						class="row"
-					>
-						<select name="project" class="select select--sm" aria-label="Project">
-							<option value="">General</option>
-							for _, p := range projects {
-								<option value={ p } selected?={ p == l.Project }>{ p }</option>
-							}
-						</select>
-						<input type="text" name="languages" class="input input--sm" aria-label="Languages" value={ strings.Join(l.Languages, ", ") } placeholder="go, rust, typescript"/>
-						<button type="submit" class="btn btn--primary btn--xs">Save</button>
-					</form>
-				</div>
-			</details>
+			if isEditable {
+				<details>
+					<summary class="btn btn--ghost btn--xs" style="list-style:none">Edit scope</summary>
+					<div style="margin-top:8px" class="card card--tight">
+						<form
+							hx-post={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) + "/meta" }
+							hx-target="closest article"
+							hx-swap="outerHTML"
+							class="row"
+						>
+							<select name="project" class="select select--sm" aria-label="Project">
+								<option value="">General</option>
+								for _, p := range ensureProjectOption(projects, l.Project) {
+									<option value={ p } selected?={ p == l.Project }>{ p }</option>
+								}
+							</select>
+							<input type="text" name="languages" class="input input--sm" aria-label="Languages" value={ strings.Join(l.Languages, ", ") } placeholder="go, rust, typescript"/>
+							<button type="submit" class="btn btn--primary btn--xs">Save</button>
+						</form>
+					</div>
+				</details>
+			}
 		</div>
 	</article>
 }
@@ -294,10 +297,11 @@ templ CreateLearningDialog(projects []string) {
 templ MergeLearningDraftPartial(draft LearningMergeDraft, projects []string) {
 	<form
 		hx-post="/ui/htmx/learnings/merge-apply"
-		hx-target="#merge-learning-body"
+		hx-target="#merge-learning-feedback"
 		hx-swap="innerHTML"
 		class="stack"
 	>
+		<div id="merge-learning-feedback"></div>
 		for _, sid := range draft.SourceIDs {
 			<input type="hidden" name="source_ids" value={ sid }/>
 		}
@@ -319,7 +323,7 @@ templ MergeLearningDraftPartial(draft LearningMergeDraft, projects []string) {
 				<label class="field__label" for="ml-project">Project</label>
 				<select id="ml-project" class="select" name="project">
 					<option value="">General</option>
-					for _, p := range projects {
+					for _, p := range ensureProjectOption(projects, draft.Project) {
 						<option value={ p } selected?={ p == draft.Project }>{ p }</option>
 					}
 				</select>
@@ -330,6 +334,13 @@ templ MergeLearningDraftPartial(draft LearningMergeDraft, projects []string) {
 					for _, c := range []string{"engineering", "workflow", "style", "communication", "discussion"} {
 						<option value={ c } selected?={ c == draft.Category }>{ c }</option>
 					}
+				</select>
+			</div>
+			<div class="field" style="flex:1">
+				<label class="field__label" for="ml-status">Status</label>
+				<select id="ml-status" class="select" name="status">
+					<option value="active" selected?={ draft.Status == store.LearningStatusActive || draft.Status == "" }>active</option>
+					<option value="candidate" selected?={ draft.Status == store.LearningStatusCandidate }>candidate</option>
 				</select>
 			</div>
 		</div>

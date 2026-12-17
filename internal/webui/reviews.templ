@@ -33,7 +33,8 @@ templ ReviewsInboxPage(meta PageMeta, data ReviewsInboxData) {
 						}
 					</select>
 					<select name="status" class="select select--sm" onchange="this.form.submit()" aria-label="Filter status">
-						<option value="">All statuses</option>
+						<option value="" selected?={ data.StatusFilter == "" }>Active (non-archived)</option>
+						<option value="all" selected?={ data.StatusFilter == "all" }>All statuses</option>
 						for _, st := range []string{"open", "changes_requested", "approved", "archived", "draft"} {
 							<option value={ st } selected?={ st == data.StatusFilter }>{ st }</option>
 						}
@@ -104,8 +105,9 @@ templ ReviewInboxRow(rev store.ReviewSummary, now time.Time) {
 		</td>
 		<td class="subtle" style="white-space:nowrap">{ FormatRelativeTime(rev.UpdatedAt, now) }</td>
 		<td>
+			{{ auditBlocking := rev.AuditSummary != nil && isBlockingAuditStatus(rev.AuditSummary.Status) }}
 			<div class="row row--nowrap">
-				if rev.Status != store.ReviewStatusApproved && rev.Status != store.ReviewStatusArchived && rev.OpenCommentCount == 0 && rev.LatestRevisionStatus != store.RevisionStatusDraft {
+				if rev.Status != store.ReviewStatusApproved && rev.Status != store.ReviewStatusArchived && rev.OpenCommentCount == 0 && rev.LatestRevisionStatus != store.RevisionStatusDraft && !auditBlocking {
 					<button
 						type="button"
 						class="btn btn--ok btn--xs"
@@ -144,19 +146,20 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 	@Layout(meta) {
 		<div class="workbench" data-review-workbench>
 			@templ.JSONScript("review-workbench-config", data.Config)
+			<div id="revision-notice-bar" hidden class="wb-audit-strip" style="background:var(--info-bg);color:var(--info)"></div>
 			@ReviewHeaderActions(data.Page, data.CompareRevision)
-			@ReviewAuditStrip(data.Page, data.AgentOnline)
+			@ReviewAuditStrip(data.Page, data.CompareRevision, data.AgentOnline)
 			<div class="wb-subbar">
 				<div class="tabs" role="tablist" aria-label="Review sections">
 					<button id="wb-tab-changes" type="button" class="tab is-active" data-wb-tab="changes" role="tab" aria-selected="true" aria-controls="wb-panel-changes">
-						Changes <span class="tab__count">{ fmt.Sprintf("%d", len(data.Files)) }</span>
+						Changes <span class="tab__count" data-tab-count="changes">{ fmt.Sprintf("%d", len(data.Files)) }</span>
 					</button>
 					<button id="wb-tab-findings" type="button" class="tab" data-wb-tab="findings" role="tab" aria-selected="false" aria-controls="wb-panel-findings">
-						Findings <span class="tab__count">{ fmt.Sprintf("%d", actionable) }</span>
+						Findings <span class="tab__count" data-tab-count="findings">{ fmt.Sprintf("%d", actionable) }</span>
 					</button>
 					<button id="wb-tab-overview" type="button" class="tab" data-wb-tab="overview" role="tab" aria-selected="false" aria-controls="wb-panel-overview">Overview</button>
 					<button id="wb-tab-discussion" type="button" class="tab" data-wb-tab="discussion" role="tab" aria-selected="false" aria-controls="wb-panel-discussion">
-						Discussion <span class="tab__count">{ fmt.Sprintf("%d", len(data.Page.Comments)) }</span>
+						Discussion <span class="tab__count" data-tab-count="discussion">{ fmt.Sprintf("%d", len(data.Page.Comments)) }</span>
 					</button>
 				</div>
 				<div class="row" style="padding:4px 0">
@@ -191,7 +194,7 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 				</div>
 			</section>
 			<section id="wb-panel-findings" class="wb-panel" role="tabpanel" aria-labelledby="wb-tab-findings" data-wb-panel="findings" hidden>
-				@ReviewFindingsPanel(data.Page)
+				@ReviewFindingsPanel(data.Page, data.CompareRevision, data.AgentOnline)
 			</section>
 			<section id="wb-panel-overview" class="wb-panel" role="tabpanel" aria-labelledby="wb-tab-overview" data-wb-panel="overview" hidden>
 				<div class="wb-panel__inner stack stack--lg">
@@ -199,20 +202,29 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 						<div class="banner banner--info">
 							Comparing revision r{ fmt.Sprintf("%d", data.CompareRevision) } against r{ fmt.Sprintf("%d", data.Page.Revision.Revision) } ({ fmt.Sprintf("%d", len(data.Files)) } changed files).
 						</div>
+						for _, revInfo := range data.Page.Revisions {
+							if revInfo.Revision > data.CompareRevision && revInfo.Revision <= data.Page.Revision.Revision && strings.TrimSpace(revInfo.StepSummaryMD) != "" {
+								<section class="card stack stack--sm">
+									<h2 style="margin:0;font-size:14.5px">Revision r{ fmt.Sprintf("%d", revInfo.Revision) } Changes ({ ShortSHA(revInfo.HeadSHA) })</h2>
+									<div class="prose">@MarkdownComponent(revInfo.StepSummaryMD)</div>
+								</section>
+							}
+						}
+					} else {
+						if strings.TrimSpace(data.Page.Revision.SummaryMD) != "" && data.Page.Revision.Revision == data.Page.Review.CurrentRevision {
+							<section class="card stack stack--sm">
+								<h2 style="margin:0;font-size:15px">Revision Summary (r{ fmt.Sprintf("%d", data.Page.Revision.Revision) })</h2>
+								<div class="prose">@MarkdownComponent(data.Page.Revision.SummaryMD)</div>
+							</section>
+						}
+						if strings.TrimSpace(data.Page.Revision.StepSummaryMD) != "" {
+							<section class="card stack stack--sm">
+								<h2 style="margin:0;font-size:14.5px">What Changed In Revision r{ fmt.Sprintf("%d", data.Page.Revision.Revision) }</h2>
+								<div class="prose">@MarkdownComponent(data.Page.Revision.StepSummaryMD)</div>
+							</section>
+						}
 					}
-					if strings.TrimSpace(data.Page.Revision.SummaryMD) != "" {
-						<section class="card stack stack--sm">
-							<h2 style="margin:0;font-size:15px">Revision Summary (r{ fmt.Sprintf("%d", data.Page.Revision.Revision) })</h2>
-							<div class="prose">@MarkdownComponent(data.Page.Revision.SummaryMD)</div>
-						</section>
-					}
-					if strings.TrimSpace(data.Page.Revision.StepSummaryMD) != "" {
-						<section class="card stack stack--sm">
-							<h2 style="margin:0;font-size:14.5px">What Changed In This Revision</h2>
-							<div class="prose">@MarkdownComponent(data.Page.Revision.StepSummaryMD)</div>
-						</section>
-					}
-					@ReviewDiagramView(data.Page.Revision.Diagram, data.Page.Revision.DiagramMermaid)
+					@ReviewDiagramView(data.Page.Revision.Diagram, data.Page.Revision.DiagramMermaid, nil)
 					if len(data.Page.Revision.ReadingOrder) > 0 {
 						<section class="card stack stack--sm">
 							<h2 style="margin:0;font-size:14.5px">Suggested Reading Order</h2>
@@ -256,9 +268,9 @@ templ ReviewWorkbenchPage(meta PageMeta, data ReviewWorkbenchViewData) {
 				</div>
 			</section>
 			<section id="wb-panel-discussion" class="wb-panel" role="tabpanel" aria-labelledby="wb-tab-discussion" data-wb-panel="discussion" hidden>
-				@ReviewDiscussionPanel(data.Page)
+				@ReviewDiscussionPanel(data.Page, data.CompareRevision)
 			</section>
-			@ReviewFixQueueBar(data.Page)
+			@ReviewFixQueueBar(data.Page, data.CompareRevision, data.AgentOnline)
 			<dialog id="learn-pr-dialog" class="modal" aria-label="Generate Learn the PR tutorial">
 				<div class="modal__header">
 					<h2 class="modal__title">Generate Learn the PR Tutorial</h2>

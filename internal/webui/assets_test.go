@@ -38,6 +38,9 @@ func TestAssetsHandlerSecurityAndHeaders(t *testing.T) {
 		wantCache    string
 	}{
 		{name: "js asset", method: http.MethodGet, target: "/assets/app.js?v=abc", wantStatus: http.StatusOK, wantCTPrefix: "text/javascript", wantCache: "immutable"},
+		{name: "head js asset", method: http.MethodHead, target: "/assets/app.js?v=abc", wantStatus: http.StatusOK, wantCTPrefix: "text/javascript", wantCache: "immutable"},
+		{name: "post asset rejected", method: http.MethodPost, target: "/assets/app.js?v=abc", wantStatus: http.StatusNotFound},
+		{name: "lazy chunk js asset", method: http.MethodGet, target: "/assets/chunks/go-123.js", wantStatus: http.StatusOK, wantCTPrefix: "text/javascript", wantCache: "immutable"},
 		{name: "mjs asset", method: http.MethodGet, target: "/assets/worker-sample.mjs", wantStatus: http.StatusOK, wantCTPrefix: "text/javascript", wantCache: "immutable"},
 		{name: "css asset", method: http.MethodGet, target: "/assets/app.css?v=jkl", wantStatus: http.StatusOK, wantCTPrefix: "text/css", wantCache: "immutable"},
 		{name: "woff2 font", method: http.MethodGet, target: "/assets/fonts/font.woff2", wantStatus: http.StatusOK, wantCTPrefix: "font/woff2", wantCache: "immutable"},
