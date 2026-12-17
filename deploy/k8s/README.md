@@ -31,7 +31,7 @@ kubectl -n krakozhia create secret generic krakozhia-config \
   --from-literal=KRAKOZHIA_GITHUB_TOKEN='CHANGE_ME_OPTIONAL_READONLY_PAT'
 ```
 
-Edit [krakozhia/deployment.yaml](krakozhia/deployment.yaml) to pin an immutable `sha-<commit>` image tag and set `KRAKOZHIA_GITHUB_OWNERS` or `KRAKOZHIA_GITHUB_REPOS` if you want GitHub roadmap sync, then apply:
+Edit [krakozhia/deployment.yaml](krakozhia/deployment.yaml) to pin an immutable `sha-<commit>` image tag and set `KRAKOZHIA_GITHUB_OWNERS` or `KRAKOZHIA_GITHUB_REPOS` if you want GitHub issues and PRs sync, then apply:
 
 ```sh
 kubectl apply -k deploy/k8s/krakozhia

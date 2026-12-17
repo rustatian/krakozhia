@@ -53,10 +53,10 @@ spec:
               value: bge-reranker-v2-m3
             - name: KRAKOZHIA_ENRICH_WORKERS
               value: "1"
-            # Optional: whole GitHub orgs (synthesizes org and project roadmaps).
+            # Optional: whole GitHub orgs to sync into raw github_items and milestones.
             # - name: KRAKOZHIA_GITHUB_OWNERS
             #   value: "your-org-1,your-org-2"
-            # Optional: standalone owner/repo entries (synthesizes project roadmaps only).
+            # Optional: standalone owner/repo entries to sync into raw github_items and milestones.
             # - name: KRAKOZHIA_GITHUB_REPOS
             #   value: "your-user/repo-1,your-user/repo-2"
             - name: KRAKOZHIA_GITHUB_SYNC_INTERVAL
