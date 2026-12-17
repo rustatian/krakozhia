@@ -1,3 +1,4 @@
+// Package cli wires the krakozhia root Cobra command tree.
 package cli
 
 import (
@@ -7,29 +8,13 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/rustatian/krakozhia/internal/cli/clibase"
+	"github.com/rustatian/krakozhia/internal/cli/hooks"
+	"github.com/rustatian/krakozhia/internal/cli/kb"
+	"github.com/rustatian/krakozhia/internal/cli/review"
+	"github.com/rustatian/krakozhia/internal/cli/tutorial"
 )
-
-const (
-	groupReading = "reading"
-	groupWriting = "writing"
-	groupReviews = "reviews"
-	groupOps     = "ops"
-)
-
-type cliEnv struct {
-	stdin   io.Reader
-	stdout  io.Writer
-	stderr  io.Writer
-	serveFn func() error
-}
-
-func (e *cliEnv) loadClient() (*Client, Config, error) {
-	cfg, err := LoadConfig()
-	if err != nil {
-		return nil, Config{}, err
-	}
-	return NewClient(cfg.URL, cfg.Token), cfg, nil
-}
 
 // Run dispatches a CLI command and returns errors to the caller so main exits with code 1, never 2.
 func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -38,11 +23,11 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 
 // RunWithServe dispatches a CLI command with an optional runner for the "serve" subcommand.
 func RunWithServe(args []string, stdin io.Reader, stdout, stderr io.Writer, serveFn func() error) error {
-	env := &cliEnv{
-		stdin:   stdin,
-		stdout:  stdout,
-		stderr:  stderr,
-		serveFn: serveFn,
+	env := &clibase.Env{
+		Stdin:   stdin,
+		Stdout:  stdout,
+		Stderr:  stderr,
+		ServeFn: serveFn,
 	}
 	root := newRootCmd(env)
 	// Cobra falls back to os.Args[1:] when SetArgs receives nil, so normalize nil to an empty slice.
@@ -56,7 +41,7 @@ func RunWithServe(args []string, stdin io.Reader, stdout, stderr io.Writer, serv
 	return root.Execute()
 }
 
-func newRootCmd(env *cliEnv) *cobra.Command {
+func newRootCmd(env *clibase.Env) *cobra.Command {
 	root := &cobra.Command{
 		Use:   "krakozhia",
 		Short: "Self-hosted knowledge base, code review, and tutorial CLI for coding agents",
@@ -98,35 +83,35 @@ Client Configuration:
 	root.CompletionOptions.HiddenDefaultCmd = true
 
 	root.AddGroup(
-		&cobra.Group{ID: groupReading, Title: "Knowledge Reading Commands:"},
-		&cobra.Group{ID: groupWriting, Title: "Knowledge Writing & Curation Commands:"},
-		&cobra.Group{ID: groupReviews, Title: "Reviews & Tutorials Commands:"},
-		&cobra.Group{ID: groupOps, Title: "Sync, Hooks & Operations Commands:"},
+		&cobra.Group{ID: clibase.GroupReading, Title: "Knowledge Reading Commands:"},
+		&cobra.Group{ID: clibase.GroupWriting, Title: "Knowledge Writing & Curation Commands:"},
+		&cobra.Group{ID: clibase.GroupReviews, Title: "Reviews & Tutorials Commands:"},
+		&cobra.Group{ID: clibase.GroupOps, Title: "Sync, Hooks & Operations Commands:"},
 	)
 
 	root.AddCommand(
 		// Knowledge reading
-		newSearchCmd(env),
-		newShowCmd(env),
-		newListCmd(env),
-		newRelatedCmd(env),
+		kb.NewSearchCmd(env),
+		kb.NewShowCmd(env),
+		kb.NewListCmd(env),
+		kb.NewRelatedCmd(env),
 		// Knowledge writing and curation
-		newSaveCmd(env),
-		newInstructionsCmd(env),
-		newLearningsCmd(env),
-		newResourcesCmd(env),
-		newBenchCmd(env),
+		kb.NewSaveCmd(env),
+		kb.NewInstructionsCmd(env),
+		kb.NewLearningsCmd(env, hooks.NewLearningsHookCmd(env)),
+		kb.NewResourcesCmd(env),
+		kb.NewBenchCmd(env),
 		// Reviews and tutorials
-		newReviewCmd(env),
-		newTutorialCmd(env),
+		review.NewCmd(env),
+		tutorial.NewCmd(env),
 		// Sync, hooks, and operations
-		newSyncCmd(env),
-		newSyncChatsCmd(env),
-		newSyncGitHubCmd(env),
-		newProjectCmd(env),
-		newRecallCmd(env),
-		newEvalCmd(env),
-		newAdminCmd(env),
+		kb.NewSyncCmd(env),
+		hooks.NewSyncChatsCmd(env),
+		kb.NewSyncGitHubCmd(env),
+		kb.NewProjectCmd(env),
+		hooks.NewRecallCmd(env),
+		hooks.NewEvalCmd(env),
+		kb.NewAdminCmd(env),
 		newServeCmd(env),
 	)
 
@@ -216,10 +201,10 @@ func orderedAvailableChildren(parent *cobra.Command) []*cobra.Command {
 	return out
 }
 
-func newServeCmd(env *cliEnv) *cobra.Command {
+func newServeCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "serve",
-		GroupID: groupOps,
+		GroupID: clibase.GroupOps,
 		Short:   "Start the krakozhia HTTP API, web UI, and MCP server",
 		Long: `Start the krakozhia HTTP API, web UI, MCP server (/mcp), background enrichment workers, and optional GitHub syncer.
 Configure the server with environment variables:
@@ -254,41 +239,13 @@ Optional Temporal review audit environment variables:
   KRAKOZHIA_TEMPORAL_TASK_QUEUE         Temporal workflow task queue (default "krakozhia-review-workflow")
   KRAKOZHIA_TEMPORAL_UI_URL             Optional Temporal Web UI base URL for deep links`,
 		Example: `  KRAKOZHIA_DB_DSN="postgres://..." KRAKOZHIA_API_TOKEN="secret" krakozhia serve`,
-		Args:    noArgsUsage,
+		Args:    clibase.NoArgsUsage,
 		RunE: func(_ *cobra.Command, _ []string) error {
-			if env.serveFn == nil {
+			if env.ServeFn == nil {
 				return errors.New("serve command is not configured in this context")
 			}
-			return env.serveFn()
+			return env.ServeFn()
 		},
-	}
-}
-
-func runCommandGroup(cmd *cobra.Command, args []string) error {
-	if len(args) > 0 {
-		return fmt.Errorf("unknown command %q for %q", args[0], cmd.CommandPath())
-	}
-	return cmd.Help()
-}
-
-func noArgsUsage(cmd *cobra.Command, args []string) error {
-	if len(args) != 0 {
-		return fmt.Errorf("usage: %s", cmd.UseLine())
-	}
-	return nil
-}
-
-func exactArgsUsage(n int) cobra.PositionalArgs {
-	return func(cmd *cobra.Command, args []string) error {
-		if len(args) != n {
-			return fmt.Errorf("usage: %s", cmd.UseLine())
-		}
-		for _, a := range args {
-			if strings.TrimSpace(a) == "" {
-				return fmt.Errorf("usage: %s", cmd.UseLine())
-			}
-		}
-		return nil
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/cli"
+	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -339,11 +340,11 @@ func TestConfigValidation(t *testing.T) {
 			t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 			t.Setenv("KRAKOZHIA_API_TOKEN", tc.envTok)
 
-			cfg, err := cli.LoadConfig()
+			cfg, err := clibase.LoadConfig()
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("LoadConfig error = %v, wantErr %v", err, tc.wantErr)
 			}
-			if !tc.wantErr && (cfg.URL != cli.DefaultURL || cfg.MaxDistance != cli.DefaultMaxDistance || cfg.MinTextScore != cli.DefaultMinTextScore || cfg.SourceAgent != tc.wantSourceAgent || strings.TrimSpace(cfg.Token) != cfg.Token) {
+			if !tc.wantErr && (cfg.URL != clibase.DefaultURL || cfg.MaxDistance != clibase.DefaultMaxDistance || cfg.MinTextScore != clibase.DefaultMinTextScore || cfg.SourceAgent != tc.wantSourceAgent || strings.TrimSpace(cfg.Token) != cfg.Token) {
 				t.Fatalf("defaults or trimming mismatch: %+v (want source_agent=%q)", cfg, tc.wantSourceAgent)
 			}
 		})
@@ -1004,14 +1005,14 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	t.Setenv("KRAKOZHIA_INSTRUCTIONS_FILE", "")
 
 	// Default instructions path resolves to ~/.gemini/AGENTS.md unless overridden by env.
-	gotDefault, err := cli.DefaultInstructionsPath()
+	gotDefault, err := clibase.DefaultInstructionsPath()
 	wantDefault := filepath.Join(fakeHome, ".gemini", "AGENTS.md")
 	if err != nil || gotDefault != wantDefault {
 		t.Fatalf("DefaultInstructionsPath() = %q, %v; want %q", gotDefault, err, wantDefault)
 	}
 	overridePath := filepath.Join(fakeHome, "custom-agents.md")
 	t.Setenv("KRAKOZHIA_INSTRUCTIONS_FILE", overridePath)
-	gotOverride, err := cli.DefaultInstructionsPath()
+	gotOverride, err := clibase.DefaultInstructionsPath()
 	if err != nil || gotOverride != overridePath {
 		t.Fatalf("DefaultInstructionsPath() override = %q, %v; want %q", gotOverride, err, overridePath)
 	}
@@ -1698,7 +1699,7 @@ func TestRecallGate(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			if got := cli.RecallGate(&tc.hit, tc.maxDist, tc.minText, tc.minRerank); got != tc.want {
+			if got := clibase.RecallGate(&tc.hit, tc.maxDist, tc.minText, tc.minRerank); got != tc.want {
 				t.Fatalf("RecallGate() = %v, want %v", got, tc.want)
 			}
 		})

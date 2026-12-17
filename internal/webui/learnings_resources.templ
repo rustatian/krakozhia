@@ -208,8 +208,8 @@ templ LearningCard(l store.Learning, overlaps []store.SimilarLearningRef, projec
 				>Delete</button>
 			</div>
 			if isEditable {
-				<details>
-					<summary class="btn btn--ghost btn--xs" style="list-style:none">Edit scope</summary>
+				<details class="inline-disclosure">
+					<summary class="btn btn--ghost btn--xs">Edit scope</summary>
 					<div style="margin-top:8px" class="card card--tight">
 						<form
 							hx-post={ "/ui/htmx/learnings/" + url.PathEscape(l.ID) + "/meta" }
