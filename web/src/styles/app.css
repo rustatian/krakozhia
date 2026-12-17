@@ -107,44 +107,65 @@
   :root,
   :root[data-theme="dark"] {
     color-scheme: dark;
-    /* zed-gruvbox Dark Medium */
+    /* rustatian/zed-gruvbox (Gruvbox Dark Medium) */
     --bg: #282828;
     --surface: #1d2021;
-    --surface-2: #32302f;
+    --surface-2: #2c2a29;
     --surface-3: #3c3836;
     --hover: #504945;
     --border: #3c3836;
     --border-strong: #504945;
     --input-border: #665c54;
     --fg: #ebdbb2;
-    --fg-muted: #d5c4a1;
-    --fg-subtle: #bdae93;
+    --fg-muted: #a89984;
+    --fg-subtle: #9d8f7c;
     --accent: #83a598;
     --accent-fg: #282828;
-    --ring: #8ec07c;
+    --ring: #689d6a;
 
     --ok: #b8bb26;
-    --ok-bg: rgba(184, 187, 38, 0.14);
-    --ok-border: rgba(184, 187, 38, 0.38);
+    --ok-bg: rgba(152, 151, 26, 0.14);
+    --ok-border: rgba(184, 187, 38, 0.34);
 
-    --warn: #fabd2f;
-    --warn-bg: rgba(250, 189, 47, 0.14);
-    --warn-border: rgba(250, 189, 47, 0.38);
+    --warn: #d79921;
+    --warn-bg: rgba(215, 153, 33, 0.14);
+    --warn-border: rgba(215, 153, 33, 0.36);
 
-    --danger: #fe8676;
-    --danger-bg: rgba(204, 36, 29, 0.22);
-    --danger-border: rgba(251, 73, 52, 0.42);
+    --danger: #fb4934;
+    --danger-bg: rgba(204, 36, 29, 0.18);
+    --danger-border: rgba(251, 73, 52, 0.38);
 
     --info: #83a598;
-    --info-bg: rgba(69, 133, 136, 0.2);
-    --info-border: rgba(131, 165, 152, 0.42);
+    --info-bg: rgba(69, 133, 136, 0.18);
+    --info-border: rgba(131, 165, 152, 0.36);
 
     --ai: #d3869b;
-    --ai-bg: rgba(211, 134, 155, 0.16);
-    --ai-border: rgba(211, 134, 155, 0.38);
+    --ai-bg: rgba(177, 98, 134, 0.16);
+    --ai-border: rgba(211, 134, 155, 0.34);
 
     --orange: #fe8019;
     --aqua: #8ec07c;
+
+    /* @pierre/diffs dark overrides aligned to rustatian/zed-gruvbox.
+       Pierre mixes --diffs-bg-addition-override and --diffs-bg-deletion-override
+       at 20% (15% in gutter) with #282828, so supply zed-gruvbox dim ANSI tones. */
+    --diffs-bg-context-override: #282828;
+    --diffs-bg-context-gutter-override: #282828;
+    --diffs-bg-buffer-override: #242424;
+    --diffs-bg-separator-override: #32302f;
+    --diffs-bg-hover-override: #32302f;
+    --diffs-fg-number-override: #665c54;
+    --diffs-addition-color-override: #b8bb26;
+    --diffs-deletion-color-override: #fb4934;
+    --diffs-modified-color-override: #83a598;
+    --diffs-bg-addition-override: #606021;
+    --diffs-bg-addition-number-override: #606021;
+    --diffs-bg-addition-emphasis-override: rgba(152, 151, 26, 0.34);
+    --diffs-fg-number-addition-override: #98971a;
+    --diffs-bg-deletion-override: #7a2622;
+    --diffs-bg-deletion-number-override: #7a2622;
+    --diffs-bg-deletion-emphasis-override: rgba(204, 36, 29, 0.36);
+    --diffs-fg-number-deletion-override: #cc241d;
 
     /* Gruvbox architecture diagram node fills */
     --diag-node-fg: #1d2021;
@@ -217,6 +238,25 @@
 
     --orange: #af3a03;
     --aqua: #427b58;
+
+    /* @pierre/diffs light overrides aligned to Gruvbox Light Medium */
+    --diffs-bg-context-override: #fbf1c7;
+    --diffs-bg-context-gutter-override: #f2e5bc;
+    --diffs-bg-buffer-override: #f2e5bc;
+    --diffs-bg-separator-override: #ebdbb2;
+    --diffs-bg-hover-override: #f2e5bc;
+    --diffs-fg-number-override: #928374;
+    --diffs-addition-color-override: #79740e;
+    --diffs-deletion-color-override: #9d0006;
+    --diffs-modified-color-override: #076678;
+    --diffs-bg-addition-override: #98971a;
+    --diffs-bg-addition-number-override: #98971a;
+    --diffs-bg-addition-emphasis-override: rgba(121, 116, 14, 0.24);
+    --diffs-fg-number-addition-override: #79740e;
+    --diffs-bg-deletion-override: #cc241d;
+    --diffs-bg-deletion-number-override: #cc241d;
+    --diffs-bg-deletion-emphasis-override: rgba(157, 0, 6, 0.22);
+    --diffs-fg-number-deletion-override: #9d0006;
 
     /* Gruvbox Light architecture diagram node fills */
     --diag-node-fg: #282828;
