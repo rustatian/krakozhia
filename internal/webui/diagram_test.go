@@ -107,3 +107,101 @@ func TestBuildDiagramSVGLayoutHandlesBidirectionalCyclesCompactly(t *testing.T) 
 		t.Fatalf("bidirectional cycle expanded columns to %d, want 2", maxCol)
 	}
 }
+
+func TestReviewWorkbenchOverviewRendersLinkedDesignDoc(t *testing.T) {
+	t.Parallel()
+
+	designMD := strings.Join([]string{
+		"# Design: KV Plugin",
+		"",
+		"## 1. Architecture",
+		"",
+		"```mermaid",
+		"flowchart LR",
+		"  A --> B",
+		"```",
+		"",
+		"## 2. Decisions",
+		"",
+		"Keep it simple.",
+	}, "\n")
+
+	basePage := store.ReviewPageData{
+		Review: store.Review{
+			ID:              "rev_test123",
+			Project:         "rapira",
+			Title:           "feat(kv): add KV plugin",
+			Branch:          "feat/kv",
+			BaseRef:         "main",
+			DesignDocID:     "rapira/issue-365-kv-plugin-design",
+			Status:          store.ReviewStatusOpen,
+			CurrentRevision: 2,
+		},
+		DesignDoc: &store.Document{
+			ID:        "rapira/issue-365-kv-plugin-design",
+			Project:   "rapira",
+			Name:      "issue-365-kv-plugin-design",
+			Title:     "Design: KV Plugin",
+			Revision:  2,
+			ContentMD: designMD,
+		},
+		Revision: store.ReviewRevision{
+			ReviewID:      "rev_test123",
+			Revision:      2,
+			HeadSHA:       "abcdef1234567",
+			SummaryMD:     "## 1. Architecture\n\nShort branch summary.",
+			StepSummaryMD: "## 1. Architecture\n\nFixed audit findings.",
+			ReadingOrder:  []string{"src/server.rs"},
+			Status:        store.RevisionStatusReady,
+		},
+	}
+
+	var buf bytes.Buffer
+	err := ReviewWorkbenchPage(PageMeta{Title: "Review"}, ReviewWorkbenchViewData{
+		Page: basePage,
+	}).Render(t.Context(), &buf)
+	if err != nil {
+		t.Fatalf("render workbench with linked design doc: %v", err)
+	}
+	out := buf.String()
+	for _, want := range []string{
+		`class="design-doc-bar"`,
+		`/documents/rapira%2Fissue-365-kv-plugin-design`,
+		`>r2<`,
+		`Branch implementation summary`,
+		`Short branch summary.`,
+		`Fixed audit findings.`,
+		`data-toc-link="1-architecture"`,
+		`data-toc-link="2-decisions"`,
+		`data-mermaid-block`,
+		`class="language-mermaid"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("rendered linked-doc overview missing %q", want)
+		}
+	}
+	if got := strings.Count(out, `id="1-architecture"`); got != 1 {
+		t.Fatalf("id=\"1-architecture\" count = %d, want 1 (secondary summary headings must not collide with design doc TOC anchors)", got)
+	}
+
+	// Without a linked design doc, Overview must fall back to Revision.SummaryMD directly.
+	basePage.DesignDoc = nil
+	basePage.Review.DesignDocID = ""
+	basePage.Revision.SummaryMD = "## Summary Heading\n\nFallback summary body."
+	buf.Reset()
+	err = ReviewWorkbenchPage(PageMeta{Title: "Review"}, ReviewWorkbenchViewData{
+		Page: basePage,
+	}).Render(t.Context(), &buf)
+	if err != nil {
+		t.Fatalf("render workbench without design doc: %v", err)
+	}
+	fallbackOut := buf.String()
+	if strings.Contains(fallbackOut, `class="design-doc-bar"`) || strings.Contains(fallbackOut, `Branch implementation summary`) {
+		t.Fatalf("fallback overview should not render linked design doc chrome")
+	}
+	for _, want := range []string{`data-toc-link="summary-heading"`, `Fallback summary body.`} {
+		if !strings.Contains(fallbackOut, want) {
+			t.Fatalf("fallback overview missing %q", want)
+		}
+	}
+}

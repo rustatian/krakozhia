@@ -34,6 +34,10 @@ var (
 		goldmark.WithParserOptions(parser.WithAutoHeadingID()),
 		goldmark.WithRendererOptions(html.WithHardWraps()),
 	)
+	mdEngineNoIDs = goldmark.New(
+		goldmark.WithExtensions(extension.GFM),
+		goldmark.WithRendererOptions(html.WithHardWraps()),
+	)
 	htmlSanitizer     = newSanitizer()
 	slugStripRe       = regexp.MustCompile(`[^a-z0-9-]+`)
 	slugMultiDash     = regexp.MustCompile(`-+`)
@@ -109,11 +113,15 @@ func ExtractMarkdownTOC(src string) []MarkdownHeading {
 // RenderMarkdownHTML converts Markdown into XSS-sanitized HTML, upgrading fenced mermaid blocks
 // into lazy preview containers and language-tagged code blocks with copy headers.
 func RenderMarkdownHTML(src string) string {
+	return renderMarkdownHTMLWithEngine(mdEngine, src)
+}
+
+func renderMarkdownHTMLWithEngine(engine goldmark.Markdown, src string) string {
 	if strings.TrimSpace(src) == "" {
 		return ""
 	}
 	var buf bytes.Buffer
-	if err := mdEngine.Convert([]byte(src), &buf); err != nil {
+	if err := engine.Convert([]byte(src), &buf); err != nil {
 		return htmlSanitizer.Sanitize(src)
 	}
 	sanitized := htmlSanitizer.Sanitize(buf.String())
@@ -129,6 +137,12 @@ func RenderMarkdownHTML(src string) string {
 // MarkdownComponent renders sanitized Markdown HTML as a templ component.
 func MarkdownComponent(src string) templ.Component {
 	return templ.Raw(RenderMarkdownHTML(src))
+}
+
+// MarkdownPlainComponent renders sanitized Markdown HTML without auto-generated heading IDs,
+// keeping secondary summary panels from colliding with primary document TOC anchors.
+func MarkdownPlainComponent(src string) templ.Component {
+	return templ.Raw(renderMarkdownHTMLWithEngine(mdEngineNoIDs, src))
 }
 
 // IsSafeHTTPURL reports whether raw is an http or https URL suitable for external links.
