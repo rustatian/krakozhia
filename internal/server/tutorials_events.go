@@ -128,6 +128,25 @@ func (h *tutorialEventHub) getOrCreateRoomLocked(tutorialID string) *tutorialRoo
 	return room
 }
 
+func (h *tutorialEventHub) isWorkerOnline(tutorialID string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	if len(h.globalWorkers) > 0 {
+		return true
+	}
+	room := h.rooms[tutorialID]
+	if room == nil {
+		return false
+	}
+	return room.presenceStatus(0, time.Now()) != WorkerStatusOffline
+}
+
 func (h *tutorialEventHub) buildPresenceLocked(tutorialID string, room *tutorialRoom, now time.Time) TutorialEvent {
 	workers := len(h.globalWorkers) + room.watchers
 	status := room.presenceStatus(len(h.globalWorkers), now)

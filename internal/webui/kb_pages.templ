@@ -1,0 +1,646 @@
+package webui
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+func searchHitHref(hit store.SearchHit) (string, bool) {
+	switch hit.Kind {
+	case "doc", "document", "chunk":
+		docID := hit.DocumentID
+		if docID == "" {
+			docID, _, _ = strings.Cut(hit.ID, "#")
+		}
+		return "/documents/" + url.PathEscape(docID), false
+	case "note":
+		return "/notes/" + url.PathEscape(hit.ID), false
+	case "learning":
+		return "/learnings?q=" + url.QueryEscape(hit.Title), false
+	case "resource":
+		return "/resources?q=" + url.QueryEscape(hit.Title), false
+	case "github":
+		if IsSafeHTTPURL(hit.URL) {
+			return hit.URL, true
+		}
+		return "/projects/" + url.PathEscape(hit.Project), false
+	default:
+		return "/projects", false
+	}
+}
+
+func jobStatusBadgeClass(status string) string {
+	switch status {
+	case "done", "completed":
+		return "badge badge--ok"
+	case "running", "processing":
+		return "badge badge--info"
+	case "failed", "error":
+		return "badge badge--danger"
+	default:
+		return "badge badge--warn"
+	}
+}
+
+templ SearchResultsPartial(query, kind string, hits []store.SearchHit, errMsg string) {
+	<div
+		id="cmd-search-results"
+		class="cmd-search-results"
+		role="listbox"
+		aria-label="Search results"
+		data-result-kind={ kind }
+		data-result-query={ strings.TrimSpace(query) }
+	>
+		if errMsg != "" {
+			<div class="banner banner--danger" style="margin:6px">{ errMsg }</div>
+		} else if strings.TrimSpace(query) == "" {
+			<div class="empty" style="border:0;padding:24px 12px">
+				<p style="margin:0">Type to search across documents, notes, learnings, resources, and GitHub.</p>
+			</div>
+		} else if len(hits) == 0 {
+			<div class="empty" style="border:0;padding:24px 12px">
+				<p class="empty__title">No matches</p>
+				<p style="margin:0">Try a broader keyword or switch the kind filter.</p>
+			</div>
+		} else {
+			for i, hit := range hits {
+				{{ href, external := searchHitHref(hit) }}
+				<a
+					class={ "cmd-hit", templ.KV("is-selected", i == 0) }
+					href={ templ.SafeURL(href) }
+					if external {
+						target="_blank"
+						rel="noopener noreferrer"
+					}
+					data-cmd-hit
+					role="option"
+					aria-selected={ fmt.Sprintf("%t", i == 0) }
+				>
+					<div class="cmd-hit__title">
+						<span class="badge">{ hit.Kind }</span>
+						<span>{ hit.Title }</span>
+						if hit.Project != "" {
+							<span class="mono subtle" style="font-size:11.5px;margin-left:auto">{ hit.Project }</span>
+						}
+					</div>
+					if hit.Snippet != "" {
+						<div class="cmd-hit__snippet">{ hit.Snippet }</div>
+					} else if hit.HeadingPath != "" {
+						<div class="cmd-hit__snippet mono">{ hit.HeadingPath }</div>
+					}
+				</a>
+			}
+		}
+	</div>
+}
+
+templ ProjectsPage(meta PageMeta, stats store.StoreStats, projects []store.ProjectSummary, now time.Time) {
+	@Layout(meta) {
+		<div class="page">
+			<div class="page-header">
+				<div>
+					<h1 class="page-title">Projects</h1>
+					<p class="page-subtitle">Knowledge base briefs, documents, notes, benchmarks, and synced GitHub items.</p>
+				</div>
+				<div class="row">
+					<a class="btn" href="/reviews">Open Reviews</a>
+					<a class="btn" href="/learnings">Learnings</a>
+				</div>
+			</div>
+			<div class="stat-row">
+				<div class="stat-pill"><span class="stat-pill__val">{ fmt.Sprintf("%d", len(projects)) }</span><span class="stat-pill__label">Projects</span></div>
+				<div class="stat-pill"><span class="stat-pill__val">{ fmt.Sprintf("%d", stats.Documents) }</span><span class="stat-pill__label">Documents</span></div>
+				<div class="stat-pill"><span class="stat-pill__val">{ fmt.Sprintf("%d", stats.Notes) }</span><span class="stat-pill__label">Notes</span></div>
+				<div class="stat-pill"><span class="stat-pill__val">{ fmt.Sprintf("%d", stats.Learnings) }</span><span class="stat-pill__label">Learnings</span></div>
+				<div class="stat-pill"><span class="stat-pill__val">{ fmt.Sprintf("%d", stats.Resources) }</span><span class="stat-pill__label">Resources</span></div>
+				<div class="stat-pill"><span class="stat-pill__val">{ fmt.Sprintf("%d", stats.Reviews) }</span><span class="stat-pill__label">Reviews</span></div>
+			</div>
+			if len(projects) == 0 {
+				<div class="empty">
+					<p class="empty__title">No projects indexed yet</p>
+					<p>Save a document or note via MCP or CLI to populate the knowledge base.</p>
+				</div>
+			} else {
+				<div class="card-grid">
+					for _, p := range projects {
+						<a class="card stack stack--sm" href={ templ.SafeURL("/projects/" + url.PathEscape(p.Project)) }>
+							<div class="row row--between">
+								<span class="mono" style="font-size:14.5px;font-weight:600">{ p.Project }</span>
+								if p.HasBrief {
+									<span class="badge badge--ok">brief</span>
+								}
+							</div>
+							<div class="row">
+								<span class="badge">{ fmt.Sprintf("%d docs", p.Documents) }</span>
+								<span class="badge">{ fmt.Sprintf("%d notes", p.Notes) }</span>
+								if p.ActiveJobs > 0 {
+									<span class="badge badge--info">{ fmt.Sprintf("%d active", p.ActiveJobs) }</span>
+								}
+								if p.FailedJobs > 0 {
+									<span class="badge badge--danger">{ fmt.Sprintf("%d failed", p.FailedJobs) }</span>
+								}
+							</div>
+							<span class="subtle" style="font-size:11.5px">Updated { FormatRelativeTime(p.LastUpdatedAt, now) }</span>
+						</a>
+					}
+				</div>
+			}
+		</div>
+	}
+}
+
+type ProjectDetailData struct {
+	Project     string
+	Brief       *store.ProjectBrief
+	Documents   []store.Document
+	Notes       []store.Note
+	Benchmarks  []store.Benchmark
+	Repos       []store.GitHubRepo
+	GitHubItems []store.GitHubItem
+	Reviews     []store.ReviewSummary
+	Tutorials   []store.TutorialSummary
+	Resources   []store.Resource
+	Jobs        []store.EnrichmentJob
+	Now         time.Time
+}
+
+templ ProjectDetailPage(meta PageMeta, data ProjectDetailData) {
+	@Layout(meta) {
+		<div class="page stack stack--lg">
+			<div class="page-header" style="margin-bottom:0">
+				<div>
+					<h1 class="page-title mono">{ data.Project }</h1>
+					<p class="page-subtitle">
+						{ fmt.Sprintf("%d documents, %d notes, %d reviews, %d tutorials, %d resources", len(data.Documents), len(data.Notes), len(data.Reviews), len(data.Tutorials), len(data.Resources)) }
+					</p>
+				</div>
+				<div class="row">
+					<a class="btn" href={ templ.SafeURL("/reviews?project=" + url.QueryEscape(data.Project)) }>Project Reviews</a>
+					<a class="btn" href={ templ.SafeURL("/learnings?project=" + url.QueryEscape(data.Project)) }>Project Learnings</a>
+					<a class="btn" href={ templ.SafeURL("/resources?project=" + url.QueryEscape(data.Project)) }>Project Resources</a>
+				</div>
+			</div>
+			if data.Brief != nil && strings.TrimSpace(data.Brief.BriefMD) != "" {
+				<section class="card stack stack--sm">
+					<div class="row row--between">
+						<h2 style="margin:0;font-size:15px">Project Brief</h2>
+						<span class="subtle" style="font-size:11.5px">Updated { FormatTimeShort(data.Brief.UpdatedAt) }</span>
+					</div>
+					<div class="prose">
+						@MarkdownComponent(data.Brief.BriefMD)
+					</div>
+				</section>
+			}
+			<section class="stack stack--sm">
+				<h2 style="margin:0;font-size:15px">Documents ({ fmt.Sprintf("%d", len(data.Documents)) })</h2>
+				if len(data.Documents) == 0 {
+					<div class="empty"><p style="margin:0">No documents saved for this project.</p></div>
+				} else {
+					<div class="table-wrap">
+						<table class="table">
+							<thead>
+								<tr><th>Title</th><th>Type</th><th>Rev</th><th>Updated</th></tr>
+							</thead>
+							<tbody>
+								for _, d := range data.Documents {
+									<tr>
+										<td>
+											<a href={ templ.SafeURL("/documents/" + url.PathEscape(d.ID)) } style="font-weight:500">{ d.Title }</a>
+											if d.Summary != "" {
+												<div class="muted" style="font-size:12px">{ d.Summary }</div>
+											}
+										</td>
+										<td><span class="badge">{ d.DocType }</span></td>
+										<td class="mono muted">r{ fmt.Sprintf("%d", d.CurrentRevision) }</td>
+										<td class="subtle">{ FormatRelativeTime(d.UpdatedAt, data.Now) }</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				}
+			</section>
+			<section class="stack stack--sm">
+				<h2 style="margin:0;font-size:15px">Notes ({ fmt.Sprintf("%d", len(data.Notes)) })</h2>
+				if len(data.Notes) == 0 {
+					<div class="empty"><p style="margin:0">No notes saved for this project.</p></div>
+				} else {
+					<div class="table-wrap">
+						<table class="table">
+							<thead>
+								<tr><th>Name</th><th>Type</th><th>Description</th><th>Updated</th></tr>
+							</thead>
+							<tbody>
+								for _, n := range data.Notes {
+									<tr>
+										<td><a class="mono" href={ templ.SafeURL("/notes/" + url.PathEscape(n.ID)) }>{ n.Name }</a></td>
+										<td><span class="badge">{ n.NoteType }</span></td>
+										<td class="muted">{ n.Description }</td>
+										<td class="subtle">{ FormatRelativeTime(n.UpdatedAt, data.Now) }</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				}
+			</section>
+			if len(data.Benchmarks) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">Recent Benchmarks ({ fmt.Sprintf("%d", len(data.Benchmarks)) })</h2>
+					<div class="table-wrap">
+						<table class="table">
+							<thead>
+								<tr><th>Suite</th><th>Metric</th><th>Value</th><th>Delta</th><th>Commit</th><th>Recorded</th></tr>
+							</thead>
+							<tbody>
+								for _, b := range data.Benchmarks {
+									<tr>
+										<td class="mono">{ b.Suite }</td>
+										<td class="mono">{ b.Metric }</td>
+										<td class="mono">{ fmt.Sprintf("%.3g %s", b.Value, b.Unit) }</td>
+										<td class="mono">
+											if b.DeltaPct != nil {
+												{ fmt.Sprintf("%+.1f%%", *b.DeltaPct) }
+											} else {
+												<span class="subtle">-</span>
+											}
+										</td>
+										<td class="mono muted">{ ShortSHA(b.GitCommit) }</td>
+										<td class="subtle">{ FormatRelativeTime(b.RecordedAt, data.Now) }</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			}
+			if len(data.Repos) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">GitHub Repositories ({ fmt.Sprintf("%d", len(data.Repos)) })</h2>
+					<div class="row">
+						for _, repo := range data.Repos {
+							<span class="badge mono">{ repo.FullName }</span>
+						}
+					</div>
+				</section>
+			}
+			if len(data.GitHubItems) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">GitHub Issues &amp; PRs ({ fmt.Sprintf("%d", len(data.GitHubItems)) })</h2>
+					<div class="table-wrap">
+						<table class="table">
+							<thead>
+								<tr><th>#</th><th>Title</th><th>Kind</th><th>State</th><th>Updated</th></tr>
+							</thead>
+							<tbody>
+								for _, item := range data.GitHubItems {
+									<tr>
+										<td class="mono">#{ fmt.Sprintf("%d", item.Number) }</td>
+										<td>
+											if IsSafeHTTPURL(item.URL) {
+												<a href={ templ.SafeURL(item.URL) } target="_blank" rel="noopener noreferrer">{ item.Title }</a>
+											} else {
+												<span>{ item.Title }</span>
+											}
+										</td>
+										<td><span class="badge">{ item.Kind }</span></td>
+										<td><span class="badge">{ item.State }</span></td>
+										<td class="subtle">{ FormatRelativeTime(item.GitHubUpdatedAt, data.Now) }</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			}
+			if len(data.Reviews) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">Code Reviews ({ fmt.Sprintf("%d", len(data.Reviews)) })</h2>
+					<div class="table-wrap">
+						<table class="table">
+							<thead><tr><th>Review</th><th>Branch</th><th>Status</th><th>Updated</th></tr></thead>
+							<tbody>
+								for _, rv := range data.Reviews {
+									<tr>
+										<td><a href={ templ.SafeURL("/reviews/" + url.PathEscape(rv.ID)) } style="font-weight:500">{ rv.Title }</a></td>
+										<td class="mono muted">{ rv.Branch }</td>
+										<td><span class={ reviewStatusBadgeClass(rv.Status) }>{ rv.Status }</span></td>
+										<td class="subtle">{ FormatRelativeTime(rv.UpdatedAt, data.Now) }</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			}
+			if len(data.Tutorials) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">Tutorials ({ fmt.Sprintf("%d", len(data.Tutorials)) })</h2>
+					<div class="table-wrap">
+						<table class="table">
+							<thead><tr><th>Tutorial</th><th>Status</th><th>Progress</th><th>Updated</th></tr></thead>
+							<tbody>
+								for _, tut := range data.Tutorials {
+									<tr>
+										<td><a href={ templ.SafeURL("/tutorials/" + url.PathEscape(tut.ID)) } style="font-weight:500">{ tut.Title }</a></td>
+										<td><span class={ tutorialStatusBadgeClass(tut.Status) }>{ tut.Status }</span></td>
+										<td class="mono">{ fmt.Sprintf("%d/%d steps", tut.CompletedStepCount, tut.StepCount) }</td>
+										<td class="subtle">{ FormatRelativeTime(tut.UpdatedAt, data.Now) }</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			}
+			if len(data.Resources) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">Curated Resources ({ fmt.Sprintf("%d", len(data.Resources)) })</h2>
+					<div class="stack stack--sm">
+						for _, res := range data.Resources {
+							<div class="card card--tight row row--between">
+								if IsSafeHTTPURL(res.URL) {
+									<a href={ templ.SafeURL(res.URL) } target="_blank" rel="noopener noreferrer" style="color:var(--info);font-weight:500">{ res.Title }</a>
+								} else {
+									<span>{ res.Title }</span>
+								}
+								<span class="muted" style="font-size:12px">{ res.WhenToRead }</span>
+							</div>
+						}
+					</div>
+				</section>
+			}
+			if len(data.Jobs) > 0 {
+				<section class="stack stack--sm">
+					<h2 style="margin:0;font-size:15px">Recent Enrichment Jobs ({ fmt.Sprintf("%d", len(data.Jobs)) })</h2>
+					<div class="table-wrap">
+						<table class="table">
+							<thead><tr><th>ID</th><th>Type</th><th>Target</th><th>Status</th><th>Updated</th></tr></thead>
+							<tbody>
+								for _, j := range data.Jobs {
+									<tr>
+										<td class="mono">#{ fmt.Sprintf("%d", j.ID) }</td>
+										<td class="mono">{ j.JobType }</td>
+										<td class="mono muted">{ j.TargetKind }:{ j.TargetID }</td>
+										<td><span class={ jobStatusBadgeClass(j.Status) }>{ j.Status }</span></td>
+										<td class="subtle">{ FormatRelativeTime(j.UpdatedAt, data.Now) }</td>
+									</tr>
+								}
+							</tbody>
+						</table>
+					</div>
+				</section>
+			}
+		</div>
+	}
+}
+
+templ DocumentPage(meta PageMeta, doc store.Document, chunkCount int, links []store.RecordLink) {
+	@Layout(meta) {
+		<div class="page stack stack--lg">
+			<div class="page-header" style="margin-bottom:0">
+				<div>
+					<h1 class="page-title">{ doc.Title }</h1>
+					<div class="row" style="margin-top:6px">
+						<a class="badge" href={ templ.SafeURL("/projects/" + url.PathEscape(doc.Project)) }>{ doc.Project }</a>
+						<span class="badge">{ doc.DocType }</span>
+						<span class="badge">r{ fmt.Sprintf("%d", doc.Revision) } / { fmt.Sprintf("%d", doc.CurrentRevision) }</span>
+						<span class="badge">{ fmt.Sprintf("%d chunks", chunkCount) }</span>
+						for _, tag := range doc.Tags {
+							<span class="badge">{ tag }</span>
+						}
+					</div>
+				</div>
+				if doc.CurrentRevision > 1 {
+					<form method="get" action={ templ.SafeURL("/documents/" + url.PathEscape(doc.ID)) } class="row">
+						<label class="field__label" for="doc-rev-select">Revision</label>
+						<select id="doc-rev-select" name="revision" class="select select--sm" onchange="this.form.submit()">
+							for rev := doc.CurrentRevision; rev >= 1; rev-- {
+								<option value={ fmt.Sprintf("%d", rev) } selected?={ rev == doc.Revision }>
+									r{ fmt.Sprintf("%d", rev) }
+								</option>
+							}
+						</select>
+					</form>
+				}
+			</div>
+			<article class="card prose">
+				@MarkdownComponent(doc.ContentMD)
+			</article>
+			if len(links) > 0 {
+				<section class="card stack stack--sm">
+					<h2 style="margin:0;font-size:14px">Linked Records ({ fmt.Sprintf("%d", len(links)) })</h2>
+					for _, l := range links {
+						<div class="row">
+							<span class="badge">{ l.Relation }</span>
+							<span class="mono">{ l.SourceKind }:{ l.SourceID }</span>
+							if l.Note != "" {
+								<span class="muted">{ l.Note }</span>
+							}
+						</div>
+					}
+				</section>
+			}
+		</div>
+	}
+}
+
+templ NotePage(meta PageMeta, note store.Note) {
+	@Layout(meta) {
+		<div class="page stack stack--lg">
+			<div class="page-header" style="margin-bottom:0">
+				<div>
+					<h1 class="page-title mono">{ note.Name }</h1>
+					if note.Description != "" {
+						<p class="page-subtitle">{ note.Description }</p>
+					}
+					<div class="row" style="margin-top:6px">
+						<a class="badge" href={ templ.SafeURL("/projects/" + url.PathEscape(note.Project)) }>{ note.Project }</a>
+						<span class="badge">{ note.NoteType }</span>
+						for _, tag := range note.Tags {
+							<span class="badge">{ tag }</span>
+						}
+					</div>
+				</div>
+				<span class="subtle" style="font-size:12px">Updated { FormatTimeShort(note.UpdatedAt) }</span>
+			</div>
+			<article class="card prose">
+				@MarkdownComponent(note.Content)
+			</article>
+		</div>
+	}
+}
+
+type InstructionsPageData struct {
+	Current    store.GlobalInstructions
+	LatestRev  int
+	Mode       string
+	LoadErr    string
+	Notice     string
+	CanEdit    bool
+}
+
+templ InstructionsPage(meta PageMeta, data InstructionsPageData) {
+	@Layout(meta) {
+		<div class="page stack stack--lg">
+			<div class="page-header" style="margin-bottom:0">
+				<div>
+					<h1 class="page-title">Global Rules &amp; Instructions</h1>
+					<p class="page-subtitle">Shared instructions loaded by all agents across projects.</p>
+				</div>
+				<div class="row">
+					if data.LatestRev > 0 {
+						<form method="get" action="/instructions" class="row">
+							<input type="hidden" name="mode" value={ data.Mode }/>
+							<select name="revision" class="select select--sm" onchange="this.form.submit()" aria-label="Revision">
+								for rev := data.LatestRev; rev >= 1; rev-- {
+									<option value={ fmt.Sprintf("%d", rev) } selected?={ rev == data.Current.Revision }>
+										r{ fmt.Sprintf("%d", rev) }
+										if rev == data.LatestRev {
+											 (latest)
+										}
+									</option>
+								}
+							</select>
+						</form>
+					}
+					<div class="btn-group">
+						<a class={ "seg-btn", templ.KV("is-active", data.Mode == "rendered") } href={ templ.SafeURL(fmt.Sprintf("/instructions?revision=%d&mode=rendered", data.Current.Revision)) }>Rendered</a>
+						<a class={ "seg-btn", templ.KV("is-active", data.Mode == "raw") } href={ templ.SafeURL(fmt.Sprintf("/instructions?revision=%d&mode=raw", data.Current.Revision)) }>Raw</a>
+						<a class={ "seg-btn", templ.KV("is-active", data.Mode == "edit") } href={ templ.SafeURL(fmt.Sprintf("/instructions?revision=%d&mode=edit", data.Current.Revision)) }>Edit</a>
+					</div>
+				</div>
+			</div>
+			<div id="instructions-feedback">
+				if data.LoadErr != "" {
+					<div class="banner banner--danger">{ data.LoadErr }</div>
+				} else if data.Notice != "" {
+					<div class="banner banner--ok">{ data.Notice }</div>
+				} else if !data.CanEdit {
+					<div class="banner banner--warn">Viewing historical revision r{ fmt.Sprintf("%d", data.Current.Revision) }. Switch to r{ fmt.Sprintf("%d", data.LatestRev) } to edit.</div>
+				}
+			</div>
+			if data.Mode == "edit" {
+				<form
+					class="card stack"
+					hx-post="/ui/htmx/instructions"
+					hx-target="#instructions-feedback"
+					hx-swap="innerHTML"
+				>
+					<textarea class="textarea textarea--mono" name="content_md" aria-label="Global instructions Markdown" rows="24" disabled?={ !data.CanEdit }>{ data.Current.ContentMD }</textarea>
+					<div class="row row--between">
+						<span class="subtle" style="font-size:12px">Revision r{ fmt.Sprintf("%d", data.Current.Revision) } - { FormatTimeShort(data.Current.CreatedAt) }</span>
+						<button type="submit" class="btn btn--primary" disabled?={ !data.CanEdit }>Save new revision</button>
+					</div>
+				</form>
+			} else if data.Mode == "raw" {
+				<pre class="card mono" style="overflow-x:auto;margin:0;white-space:pre-wrap">{ data.Current.ContentMD }</pre>
+			} else {
+				<article class="card prose">
+					@MarkdownComponent(data.Current.ContentMD)
+				</article>
+			}
+		</div>
+	}
+}
+
+type JobsPageData struct {
+	ProjectFilter string
+	StatusFilter  string
+	Paused        bool
+	Projects      []string
+	Stats         map[string]int64
+	Jobs          []store.EnrichmentJob
+	Now           time.Time
+}
+
+templ JobsPage(meta PageMeta, data JobsPageData) {
+	@Layout(meta) {
+		<div class="page stack">
+			<div class="page-header" style="margin-bottom:0">
+				<div>
+					<h1 class="page-title">Background Jobs</h1>
+					<p class="page-subtitle">Document chunking, embedding, and enrichment worker queue.</p>
+				</div>
+				<div class="row">
+					<form method="get" action="/jobs" class="row">
+						<select name="project" class="select select--sm" onchange="this.form.submit()" aria-label="Filter by project">
+							<option value="">All projects</option>
+							for _, p := range data.Projects {
+								<option value={ p } selected?={ p == data.ProjectFilter }>{ p }</option>
+							}
+						</select>
+						<select name="status" class="select select--sm" onchange="this.form.submit()" aria-label="Filter by status">
+							<option value="">All statuses</option>
+							for _, st := range []string{"pending", "running", "done", "failed"} {
+								<option value={ st } selected?={ st == data.StatusFilter }>{ st }</option>
+							}
+						</select>
+					</form>
+					if data.Paused {
+						<a class="btn" href={ templ.SafeURL(fmt.Sprintf("/jobs?project=%s&status=%s", url.QueryEscape(data.ProjectFilter), url.QueryEscape(data.StatusFilter))) }>Resume auto-refresh</a>
+					} else {
+						<a class="btn" href={ templ.SafeURL(fmt.Sprintf("/jobs?project=%s&status=%s&paused=1", url.QueryEscape(data.ProjectFilter), url.QueryEscape(data.StatusFilter))) }>Pause auto-refresh</a>
+					}
+				</div>
+			</div>
+			@JobsTablePartial(data)
+		</div>
+	}
+}
+
+templ JobsTablePartial(data JobsPageData) {
+	<div
+		id="jobs-live-region"
+		if !data.Paused {
+			hx-get={ fmt.Sprintf("/ui/htmx/jobs/table?project=%s&status=%s", url.QueryEscape(data.ProjectFilter), url.QueryEscape(data.StatusFilter)) }
+			hx-trigger="every 3s"
+			hx-swap="outerHTML"
+		}
+		class="stack"
+	>
+		<div class="stat-row" style="margin-bottom:0">
+			for _, st := range []string{"pending", "running", "done", "failed"} {
+				<div class="stat-pill">
+					<span class="stat-pill__val">{ fmt.Sprintf("%d", data.Stats[st]) }</span>
+					<span class="stat-pill__label">{ st }</span>
+				</div>
+			}
+		</div>
+		if len(data.Jobs) == 0 {
+			<div class="empty"><p style="margin:0">No background jobs match the current filter.</p></div>
+		} else {
+			<div class="table-wrap">
+				<table class="table">
+					<thead>
+						<tr><th>ID</th><th>Type</th><th>Target</th><th>Project</th><th>Status</th><th>Attempts</th><th>Updated</th><th>Error</th></tr>
+					</thead>
+					<tbody>
+						for _, j := range data.Jobs {
+							<tr>
+								<td class="mono">#{ fmt.Sprintf("%d", j.ID) }</td>
+								<td class="mono">{ j.JobType }</td>
+								<td class="mono muted">{ j.TargetKind }:{ j.TargetID }</td>
+								<td class="mono">{ j.Project }</td>
+								<td><span class={ jobStatusBadgeClass(j.Status) }>{ j.Status }</span></td>
+								<td class="mono">{ fmt.Sprintf("%d", j.Attempts) }</td>
+								<td class="subtle">{ FormatRelativeTime(j.UpdatedAt, data.Now) }</td>
+								<td class="muted" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title={ j.LastError }>
+									if j.LastError != "" {
+										<span style="color:var(--danger)">{ j.LastError }</span>
+									} else {
+										<span class="subtle">-</span>
+									}
+								</td>
+							</tr>
+						}
+					</tbody>
+				</table>
+			</div>
+		}
+	</div>
+}

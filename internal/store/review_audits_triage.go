@@ -627,7 +627,7 @@ func (s *Store) SetReviewFindingHumanDecision(ctx context.Context, in *SetReview
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
-	if IsTerminalAuditStatus(auditStatus) {
+	if IsTerminalAuditStatus(auditStatus) || auditStatus == AuditStatusFixesApproved {
 		return ReviewAuditDetail{}, fmt.Errorf("%w: cannot update finding decision on %s audit", ErrConflict, auditStatus)
 	}
 
@@ -709,7 +709,7 @@ func (s *Store) SubmitReviewFixPlan(ctx context.Context, in *SubmitReviewFixPlan
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
-	if IsTerminalAuditStatus(auditStatus) {
+	if IsTerminalAuditStatus(auditStatus) || auditStatus == AuditStatusFixesApproved {
 		return ReviewAuditDetail{}, fmt.Errorf("%w: cannot submit fix plan for %s audit", ErrConflict, auditStatus)
 	}
 
@@ -759,6 +759,149 @@ func (s *Store) SubmitReviewFixPlan(ctx context.Context, in *SubmitReviewFixPlan
 	}
 
 	detail, err := loadReviewAuditDetailTx(ctx, tx, auditID)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	return detail, nil
+}
+
+// StageConfirmedReviewFindings marks all non-duplicate, unfixed confirmed findings as approved in the fix queue
+// without advancing audit status or dispatching fixes to the main agent.
+func (s *Store) StageConfirmedReviewFindings(ctx context.Context, reviewID, auditID string) (ReviewAuditDetail, error) {
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	if cleanReview == "" || cleanAudit == "" {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: review_id and audit_id are required", ErrInvalidInput)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var auditStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT status FROM review_audits WHERE id = $1 AND review_id = $2 FOR UPDATE`,
+		cleanAudit, cleanReview).Scan(&auditStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewAuditDetail{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if IsTerminalAuditStatus(auditStatus) || auditStatus == AuditStatusFixesApproved {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: cannot stage findings for %s audit", ErrConflict, auditStatus)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE review_findings
+		SET human_decision = $2, updated_at = NOW()
+		WHERE audit_id = $1
+		  AND review_id = $3
+		  AND duplicate_of_id IS NULL
+		  AND fixed_in_revision = 0
+		  AND triage_status = $4`,
+		cleanAudit, FindingHumanApproved, cleanReview, FindingTriageConfirmed); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if _, err := tx.Exec(ctx, `UPDATE review_audits SET updated_at = NOW() WHERE id = $1`, cleanAudit); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	detail, err := loadReviewAuditDetailTx(ctx, tx, cleanAudit)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	return detail, nil
+}
+
+// SubmitQueuedReviewFixPlan atomically snapshots currently queued (human_decision='approved') findings
+// inside a FOR UPDATE transaction and advances the audit to fixes_approved or completed.
+func (s *Store) SubmitQueuedReviewFixPlan(ctx context.Context, reviewID, auditID string) (ReviewAuditDetail, error) {
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	if cleanReview == "" || cleanAudit == "" {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: review_id and audit_id are required", ErrInvalidInput)
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var auditStatus string
+	err = tx.QueryRow(ctx, `
+		SELECT status FROM review_audits WHERE id = $1 AND review_id = $2 FOR UPDATE`,
+		cleanAudit, cleanReview).Scan(&auditStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewAuditDetail{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	if IsTerminalAuditStatus(auditStatus) || auditStatus == AuditStatusFixesApproved {
+		return ReviewAuditDetail{}, fmt.Errorf("%w: cannot submit fix plan for %s audit", ErrConflict, auditStatus)
+	}
+
+	rows, err := tx.Query(ctx, `
+		SELECT id FROM review_findings
+		WHERE audit_id = $1 AND review_id = $2
+		  AND duplicate_of_id IS NULL
+		  AND fixed_in_revision = 0
+		  AND human_decision = $3
+		ORDER BY id ASC`, cleanAudit, cleanReview, FindingHumanApproved)
+	if err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	var approvedIDs []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return ReviewAuditDetail{}, err
+		}
+		approvedIDs = append(approvedIDs, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+
+	if len(approvedIDs) > 0 {
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_findings
+			SET human_decision = $2, updated_at = NOW()
+			WHERE audit_id = $1 AND NOT (id = ANY($3)) AND duplicate_of_id IS NULL`,
+			cleanAudit, FindingHumanRejected, approvedIDs); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+	} else {
+		if _, err := tx.Exec(ctx, `
+			UPDATE review_findings
+			SET human_decision = $2, updated_at = NOW()
+			WHERE audit_id = $1 AND duplicate_of_id IS NULL`,
+			cleanAudit, FindingHumanRejected); err != nil {
+			return ReviewAuditDetail{}, err
+		}
+	}
+
+	nextStatus := AuditStatusCompleted
+	if len(approvedIDs) > 0 {
+		nextStatus = AuditStatusFixesApproved
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
+		cleanAudit, nextStatus); err != nil {
+		return ReviewAuditDetail{}, err
+	}
+	detail, err := loadReviewAuditDetailTx(ctx, tx, cleanAudit)
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}

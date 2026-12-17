@@ -1772,6 +1772,66 @@ func (s *Store) UpdateLearningLanguages(ctx context.Context, id string, language
 	return normalizeScannedLearning(l), err
 }
 
+// UpdateLearningScope atomically updates both project and languages for a candidate or active learning.
+func (s *Store) UpdateLearningScope(ctx context.Context, id, project string, languages []string) (Learning, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return Learning{}, fmt.Errorf("%w: id is required", ErrInvalidInput)
+	}
+	normProject, err := NormalizeLearningProject(project)
+	if err != nil {
+		return Learning{}, err
+	}
+	normLangs, err := NormalizeLearningLanguages(languages)
+	if err != nil {
+		return Learning{}, err
+	}
+
+	var curStatus LearningStatus
+	if err := s.pool.QueryRow(ctx, `SELECT status FROM learnings WHERE id = $1`, id).Scan(&curStatus); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Learning{}, ErrNotFound
+		}
+		return Learning{}, err
+	}
+	if curStatus != LearningStatusCandidate && curStatus != LearningStatusActive {
+		return Learning{}, fmt.Errorf("%w: only candidate or active learnings can change scope", ErrConflict)
+	}
+
+	var l Learning
+	err = s.pool.QueryRow(ctx, `
+		UPDATE learnings
+		SET project = $2,
+		    languages = $3,
+		    updated_at = NOW()
+		WHERE id = $1
+		RETURNING id, project, languages, category, title, content, evidence, status, source_agent, created_at, updated_at`,
+		id, normProject, normLangs).Scan(
+		&l.ID, &l.Project, &l.Languages, &l.Category, &l.Title, &l.Content, &l.Evidence, &l.Status, &l.SourceAgent, &l.CreatedAt, &l.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Learning{}, ErrNotFound
+	}
+	return normalizeScannedLearning(l), err
+}
+
+// ListLearningProjects returns sorted distinct non-empty project names referenced by learnings.
+func (s *Store) ListLearningProjects(ctx context.Context) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT DISTINCT project FROM learnings WHERE project <> '' ORDER BY project ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
+}
+
 // ListLearningLanguages returns sorted distinct language tags currently stored across learnings.
 func (s *Store) ListLearningLanguages(ctx context.Context) ([]string, error) {
 	return s.listDistinctArrayColumn(ctx, `SELECT DISTINCT unnest(languages) AS token FROM learnings ORDER BY token ASC`)

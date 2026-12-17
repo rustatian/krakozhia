@@ -35,6 +35,37 @@ type TutorialDetailResponse struct {
 	store.TutorialDetail
 }
 
+// TutorialStepFilesResponse returns the file snapshots for a single tutorial step.
+type TutorialStepFilesResponse struct {
+	TutorialID string               `json:"tutorial_id"`
+	StepIndex  int                  `json:"step_index"`
+	Files      []store.TutorialFile `json:"files"`
+}
+
+func (s *Server) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	stepIndex, err := strconv.Atoi(strings.TrimSpace(r.PathValue("stepIndex")))
+	if err != nil || stepIndex < 0 {
+		writeError(w, badRequestError{msg: "stepIndex must be a non-negative integer"})
+		return
+	}
+	files, status, err := s.store.GetTutorialStepFiles(r.Context(), id, stepIndex)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if status == store.TutorialStatusReady {
+		w.Header().Set("Cache-Control", "private, max-age=300")
+	} else {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	writeJSON(w, http.StatusOK, TutorialStepFilesResponse{
+		TutorialID: id,
+		StepIndex:  stepIndex,
+		Files:      files,
+	})
+}
+
 // PushTutorialStepsRequest uploads deterministic git-commit steps for a tutorial.
 type PushTutorialStepsRequest struct {
 	ClaimToken string                          `json:"claim_token,omitempty"`
@@ -368,17 +399,10 @@ func (s *Server) handleDeleteTutorial(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
-func (s *Server) handleBrowserRequestTutorialFromReview(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("reviewID"))
-	var req RequestTutorialFromReviewRequest
-	if err := decodeTutorialJSON(w, r, &req, true); err != nil {
-		writeError(w, err)
-		return
-	}
-	created, err := s.store.RequestTutorialFromReview(r.Context(), reviewID, req.FocusPrompt)
+func (s *Server) requestTutorialFromReview(ctx context.Context, reviewID, focusPrompt string) (store.Tutorial, error) {
+	created, err := s.store.RequestTutorialFromReview(ctx, reviewID, focusPrompt)
 	if err != nil {
-		writeError(w, err)
-		return
+		return store.Tutorial{}, err
 	}
 	s.tutorialHub.publish(&TutorialEvent{
 		Event:         "tutorial.requested",
@@ -388,18 +412,31 @@ func (s *Server) handleBrowserRequestTutorialFromReview(w http.ResponseWriter, r
 		Status:        created.Status,
 		StatusMessage: created.StatusMessage,
 	})
+	return created, nil
+}
+
+func (s *Server) handleBrowserRequestTutorialFromReview(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("reviewID"))
+	var req RequestTutorialFromReviewRequest
+	if err := decodeTutorialJSON(w, r, &req, true); err != nil {
+		writeError(w, err)
+		return
+	}
+	created, err := s.requestTutorialFromReview(r.Context(), reviewID, req.FocusPrompt)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, TutorialSummaryResponse{
 		URL:      s.tutorialURL(r.Context(), r, created.ID),
 		Tutorial: created,
 	})
 }
 
-func (s *Server) handleBrowserRetryTutorial(w http.ResponseWriter, r *http.Request) {
-	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	updated, err := s.store.RetryTutorial(r.Context(), tutorialID)
+func (s *Server) retryTutorial(ctx context.Context, tutorialID string) (store.Tutorial, error) {
+	updated, err := s.store.RetryTutorial(ctx, tutorialID)
 	if err != nil {
-		writeError(w, err)
-		return
+		return store.Tutorial{}, err
 	}
 	s.tutorialHub.publish(&TutorialEvent{
 		Event:         "tutorial.requested",
@@ -409,15 +446,22 @@ func (s *Server) handleBrowserRetryTutorial(w http.ResponseWriter, r *http.Reque
 		Status:        updated.Status,
 		StatusMessage: updated.StatusMessage,
 	})
-	writeJSON(w, http.StatusOK, updated)
+	return updated, nil
 }
 
-func (s *Server) handleBrowserCancelTutorial(w http.ResponseWriter, r *http.Request) {
-	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	updated, err := s.store.CancelTutorial(r.Context(), tutorialID)
+func (s *Server) handleBrowserRetryTutorial(w http.ResponseWriter, r *http.Request) {
+	updated, err := s.retryTutorial(r.Context(), strings.TrimSpace(r.PathValue("id")))
 	if err != nil {
 		writeError(w, err)
 		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) cancelTutorial(ctx context.Context, tutorialID string) (store.Tutorial, error) {
+	updated, err := s.store.CancelTutorial(ctx, tutorialID)
+	if err != nil {
+		return store.Tutorial{}, err
 	}
 	s.tutorialHub.publish(&TutorialEvent{
 		Event:         "tutorial.cancelled",
@@ -427,7 +471,30 @@ func (s *Server) handleBrowserCancelTutorial(w http.ResponseWriter, r *http.Requ
 		Status:        updated.Status,
 		StatusMessage: updated.StatusMessage,
 	})
+	return updated, nil
+}
+
+func (s *Server) handleBrowserCancelTutorial(w http.ResponseWriter, r *http.Request) {
+	updated, err := s.cancelTutorial(r.Context(), strings.TrimSpace(r.PathValue("id")))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) setTutorialStepCompleted(ctx context.Context, tutorialID string, stepIndex int, completed bool) (store.TutorialStep, error) {
+	step, err := s.store.SetTutorialStepCompleted(ctx, tutorialID, stepIndex, completed)
+	if err != nil {
+		return store.TutorialStep{}, err
+	}
+	s.tutorialHub.publish(&TutorialEvent{
+		Event:      "step.completed",
+		TutorialID: tutorialID,
+		StepIndex:  new(step.StepIndex),
+		Completed:  new(step.Completed),
+	})
+	return step, nil
 }
 
 func (s *Server) handleBrowserSetTutorialStepCompleted(w http.ResponseWriter, r *http.Request) {
@@ -442,18 +509,42 @@ func (s *Server) handleBrowserSetTutorialStepCompleted(w http.ResponseWriter, r 
 		writeError(w, err)
 		return
 	}
-	step, err := s.store.SetTutorialStepCompleted(r.Context(), tutorialID, stepIndex, req.Completed)
+	step, err := s.setTutorialStepCompleted(r.Context(), tutorialID, stepIndex, req.Completed)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	s.tutorialHub.publish(&TutorialEvent{
-		Event:      "step.completed",
-		TutorialID: tutorialID,
-		StepIndex:  new(step.StepIndex),
-		Completed:  new(step.Completed),
-	})
 	writeJSON(w, http.StatusOK, step)
+}
+
+func (s *Server) createTutorialComment(ctx context.Context, in *store.AddTutorialCommentInput) (store.TutorialComment, error) {
+	if in.ParentID != nil {
+		in.SetParentStatus = store.CommentStatusOpen
+	}
+	if strings.TrimSpace(in.Side) == "" {
+		if strings.TrimSpace(in.FilePath) == "" {
+			in.Side = store.TutorialCommentSideGeneral
+		} else {
+			in.Side = store.TutorialCommentSideFile
+		}
+	}
+	in.Author = store.CommentAuthorHuman
+	created, err := s.store.AddTutorialComment(ctx, in)
+	if err != nil {
+		return store.TutorialComment{}, err
+	}
+	evType := "tutorial.comment.created"
+	if in.ParentID != nil {
+		evType = "comment.replied"
+	}
+	s.tutorialHub.publish(&TutorialEvent{
+		Event:        evType,
+		TutorialID:   created.TutorialID,
+		StepIndex:    new(created.StepIndex),
+		Comment:      &created,
+		AfterComment: created.ID,
+	})
+	return created, nil
 }
 
 func (s *Server) handleBrowserCreateTutorialComment(w http.ResponseWriter, r *http.Request) {
@@ -463,39 +554,40 @@ func (s *Server) handleBrowserCreateTutorialComment(w http.ResponseWriter, r *ht
 		writeError(w, err)
 		return
 	}
-	setParentStatus := ""
-	if req.ParentID != nil {
-		setParentStatus = store.CommentStatusOpen
-	}
-	side := cmp.Or(strings.TrimSpace(req.Side), store.TutorialCommentSideFile)
-	created, err := s.store.AddTutorialComment(r.Context(), &store.AddTutorialCommentInput{
-		TutorialID:      tutorialID,
-		StepIndex:       req.StepIndex,
-		ParentID:        req.ParentID,
-		FilePath:        req.FilePath,
-		Side:            side,
-		StartLine:       req.StartLine,
-		EndLine:         req.EndLine,
-		Author:          store.CommentAuthorHuman,
-		Body:            req.Body,
-		SetParentStatus: setParentStatus,
+	created, err := s.createTutorialComment(r.Context(), &store.AddTutorialCommentInput{
+		TutorialID: tutorialID,
+		StepIndex:  req.StepIndex,
+		ParentID:   req.ParentID,
+		FilePath:   req.FilePath,
+		Side:       cmp.Or(strings.TrimSpace(req.Side), store.TutorialCommentSideFile),
+		StartLine:  req.StartLine,
+		EndLine:    req.EndLine,
+		Body:       req.Body,
 	})
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	evType := "tutorial.comment.created"
-	if req.ParentID != nil {
-		evType = "comment.replied"
+	writeJSON(w, http.StatusOK, created)
+}
+
+func (s *Server) updateTutorialCommentStatus(ctx context.Context, tutorialID string, commentID int64, status string) (store.TutorialComment, error) {
+	cleanStatus := strings.TrimSpace(status)
+	if cleanStatus != store.CommentStatusResolved && cleanStatus != store.CommentStatusOpen {
+		return store.TutorialComment{}, fmt.Errorf("%w: status must be resolved or open", store.ErrInvalidInput)
+	}
+	updated, err := s.store.UpdateTutorialCommentStatus(ctx, tutorialID, commentID, cleanStatus)
+	if err != nil {
+		return store.TutorialComment{}, err
 	}
 	s.tutorialHub.publish(&TutorialEvent{
-		Event:        evType,
-		TutorialID:   tutorialID,
-		StepIndex:    new(created.StepIndex),
-		Comment:      &created,
-		AfterComment: created.ID,
+		Event:      "comment.status",
+		TutorialID: tutorialID,
+		StepIndex:  new(updated.StepIndex),
+		Status:     updated.Status,
+		Comment:    &updated,
 	})
-	writeJSON(w, http.StatusOK, created)
+	return updated, nil
 }
 
 func (s *Server) handleBrowserUpdateTutorialCommentStatus(w http.ResponseWriter, r *http.Request) {
@@ -510,23 +602,11 @@ func (s *Server) handleBrowserUpdateTutorialCommentStatus(w http.ResponseWriter,
 		writeError(w, err)
 		return
 	}
-	status := strings.TrimSpace(req.Status)
-	if status != store.CommentStatusResolved && status != store.CommentStatusOpen {
-		writeError(w, badRequestError{msg: "status must be resolved or open"})
-		return
-	}
-	updated, err := s.store.UpdateTutorialCommentStatus(r.Context(), tutorialID, commentID, status)
+	updated, err := s.updateTutorialCommentStatus(r.Context(), tutorialID, commentID, req.Status)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	s.tutorialHub.publish(&TutorialEvent{
-		Event:      "comment.status",
-		TutorialID: tutorialID,
-		StepIndex:  new(updated.StepIndex),
-		Status:     updated.Status,
-		Comment:    &updated,
-	})
 	writeJSON(w, http.StatusOK, updated)
 }
 

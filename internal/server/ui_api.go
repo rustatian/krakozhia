@@ -590,10 +590,8 @@ func (a *uiAPI) handleLearningStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	allowed := (current.Status == store.LearningStatusCandidate && (status == store.LearningStatusActive || status == store.LearningStatusRejected)) ||
-		(current.Status == store.LearningStatusActive && (status == store.LearningStatusArchived || status == store.LearningStatusRejected))
-	if !allowed {
-		writeError(w, fmt.Errorf("invalid learning status transition: %w", store.ErrConflict))
+	if err := validateLearningStatusTransition(current.Status, status); err != nil {
+		writeError(w, err)
 		return
 	}
 	updated, err := a.store.UpdateLearningStatus(ctx, id, status)
@@ -755,14 +753,25 @@ func (a *uiAPI) handleResources(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *uiAPI) pickUniqueResourceID(ctx context.Context, base, normURL string) (string, error) {
+func validateLearningStatusTransition(current, next store.LearningStatus) error {
+	allowed := (current == store.LearningStatusCandidate && (next == store.LearningStatusActive || next == store.LearningStatusRejected)) ||
+		(current == store.LearningStatusActive && (next == store.LearningStatusArchived || next == store.LearningStatusRejected))
+	if !allowed {
+		return fmt.Errorf("invalid learning status transition: %w", store.ErrConflict)
+	}
+	return nil
+}
+
+func pickUniqueResourceID(ctx context.Context, st interface {
+	GetResource(ctx context.Context, id string) (store.Resource, error)
+}, base, normURL string) (string, error) {
 	const maxSuffix = 100
 	for n := 1; n <= maxSuffix; n++ {
 		candidate := base
 		if n > 1 {
 			candidate = fmt.Sprintf("%s-%d", base, n)
 		}
-		existing, err := a.store.GetResource(ctx, candidate)
+		existing, err := st.GetResource(ctx, candidate)
 		if errors.Is(err, store.ErrNotFound) {
 			return candidate, nil
 		}
@@ -774,6 +783,10 @@ func (a *uiAPI) pickUniqueResourceID(ctx context.Context, base, normURL string) 
 		}
 	}
 	return fmt.Sprintf("%s-%d", base, time.Now().UTC().Unix()), nil
+}
+
+func (a *uiAPI) pickUniqueResourceID(ctx context.Context, base, normURL string) (string, error) {
+	return pickUniqueResourceID(ctx, a.store, base, normURL)
 }
 
 func (a *uiAPI) handleResourceSave(w http.ResponseWriter, r *http.Request) {

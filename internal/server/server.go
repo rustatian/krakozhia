@@ -248,6 +248,8 @@ func (s *Server) Handler() http.Handler {
 	}
 	handleBrowser("GET /reviews/api/reviews", s.handleListReviews)
 	handleBrowser("GET /reviews/api/reviews/{id}", s.handleGetReview)
+	handleBrowser("GET /reviews/api/reviews/{id}/files/{fileID}", s.handleGetReviewFile)
+	handleBrowser("GET /reviews/api/reviews/{id}/compare-file", s.handleGetReviewCompareFile)
 	handleBrowser("DELETE /reviews/api/reviews/{id}", s.handleDeleteReview)
 	handleBrowser("GET /reviews/api/reviews/{id}/events", s.handleBrowserReviewEvents)
 	handleBrowser("POST /reviews/api/reviews/{id}/comments", s.handleBrowserCreateComment)
@@ -265,6 +267,7 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/fix-plan", s.handleSubmitReviewFixPlan)
 	handleBrowser("GET /tutorials/api/tutorials", s.handleListTutorials)
 	handleBrowser("GET /tutorials/api/tutorials/{id}", s.handleGetTutorial)
+	handleBrowser("GET /tutorials/api/tutorials/{id}/steps/{stepIndex}/files", s.handleGetTutorialStepFiles)
 	handleBrowser("POST /tutorials/api/reviews/{reviewID}/tutorials", s.handleBrowserRequestTutorialFromReview)
 	handleBrowser("POST /tutorials/api/tutorials/{id}/retry", s.handleBrowserRetryTutorial)
 	handleBrowser("POST /tutorials/api/tutorials/{id}/cancel", s.handleBrowserCancelTutorial)
@@ -281,8 +284,8 @@ func (s *Server) Handler() http.Handler {
 		handleBrowser("DELETE /ui/api/learnings/{id}", s.handleBrowserDeleteLearning)
 		mux.Handle("/ui/api/", s.wrapRoute("/ui/api/", newUIAPI(s.store, s.inf)))
 	}
-	mux.Handle("/", s.wrapRoute("UI", s.rootSPAHandler()))
-	return mux
+	mux.Handle("/", s.wrapRoute("UI", s.webuiHandler()))
+	return gzipMiddleware(mux)
 }
 
 func (s *Server) handleAuthed(mux *http.ServeMux, pattern string, fn http.HandlerFunc) {

@@ -379,22 +379,208 @@ func (s *Server) handleGetReview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ReviewCompareFileResponse returns the before/after snapshots for one file compared between two revisions.
+type ReviewCompareFileResponse struct {
+	Path          string `json:"path"`
+	OldPath       string `json:"old_path,omitempty"`
+	ChangeType    string `json:"change_type"`
+	Language      string `json:"language,omitempty"`
+	BeforeContent string `json:"before_content"`
+	AfterContent  string `json:"after_content"`
+	OmittedReason string `json:"omitted_reason,omitempty"`
+	Unchanged     bool   `json:"unchanged,omitzero"`
+}
+
+func (s *Server) handleGetReviewFile(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	fileID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("fileID")), 10, 64)
+	if err != nil || fileID <= 0 {
+		writeError(w, badRequestError{msg: "fileID must be a positive integer"})
+		return
+	}
+	file, err := s.store.GetReviewFile(r.Context(), id, fileID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	writeJSON(w, http.StatusOK, file)
+}
+
+func (s *Server) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	q := r.URL.Query()
+	baseRev, err := strconv.Atoi(strings.TrimSpace(q.Get("base")))
+	if err != nil || baseRev <= 0 {
+		writeError(w, badRequestError{msg: "base revision must be a positive integer"})
+		return
+	}
+	headRev, err := strconv.Atoi(strings.TrimSpace(q.Get("head")))
+	if err != nil || headRev <= baseRev {
+		writeError(w, badRequestError{msg: "head revision must be greater than base revision"})
+		return
+	}
+	filePath := strings.TrimSpace(q.Get("path"))
+	if filePath == "" {
+		writeError(w, badRequestError{msg: "path is required"})
+		return
+	}
+
+	baseFile, baseErr := s.store.GetReviewFileByPath(r.Context(), id, baseRev, filePath)
+	if baseErr != nil && !errors.Is(baseErr, store.ErrNotFound) {
+		writeError(w, baseErr)
+		return
+	}
+	headFile, headErr := s.store.GetReviewFileByPath(r.Context(), id, headRev, filePath)
+	if headErr != nil && !errors.Is(headErr, store.ErrNotFound) {
+		writeError(w, headErr)
+		return
+	}
+	hasBase := baseErr == nil
+	hasHead := headErr == nil
+	if !hasBase && !hasHead {
+		writeError(w, store.ErrNotFound)
+		return
+	}
+
+	var resp ReviewCompareFileResponse
+	switch {
+	case hasBase && hasHead:
+		bfDeleted := baseFile.ChangeType == store.FileChangeDeleted
+		hfDeleted := headFile.ChangeType == store.FileChangeDeleted
+		before := baseFile.AfterContent
+		if bfDeleted {
+			before = ""
+		}
+		after := headFile.AfterContent
+		if hfDeleted {
+			after = ""
+		}
+		omitted := headFile.OmittedReason
+		if omitted == "" {
+			omitted = baseFile.OmittedReason
+		}
+		changeType := store.FileChangeModified
+		switch {
+		case bfDeleted && !hfDeleted:
+			changeType = store.FileChangeAdded
+		case hfDeleted:
+			changeType = store.FileChangeDeleted
+		}
+		unchanged := false
+		switch {
+		case omitted == "":
+			unchanged = before == after && bfDeleted == hfDeleted
+		case bfDeleted && hfDeleted:
+			unchanged = true
+		case baseFile.AfterSHA != "" && headFile.AfterSHA != "":
+			unchanged = baseFile.AfterSHA == headFile.AfterSHA && bfDeleted == hfDeleted
+		}
+		resp = ReviewCompareFileResponse{
+			Path:          headFile.Path,
+			ChangeType:    changeType,
+			Language:      headFile.Language,
+			BeforeContent: before,
+			AfterContent:  after,
+			OmittedReason: omitted,
+			Unchanged:     unchanged,
+		}
+	case hasHead:
+		before := headFile.BeforeContent
+		if headFile.ChangeType == store.FileChangeAdded {
+			before = ""
+		}
+		after := headFile.AfterContent
+		if headFile.ChangeType == store.FileChangeDeleted {
+			after = ""
+		}
+		resp = ReviewCompareFileResponse{
+			Path:          headFile.Path,
+			OldPath:       headFile.OldPath,
+			ChangeType:    headFile.ChangeType,
+			Language:      headFile.Language,
+			BeforeContent: before,
+			AfterContent:  after,
+			OmittedReason: headFile.OmittedReason,
+		}
+	default:
+		// File existed in base revision diff and was reverted back to base_sha in head revision.
+		before := baseFile.AfterContent
+		if baseFile.ChangeType == store.FileChangeDeleted {
+			before = ""
+		}
+		after := baseFile.BeforeContent
+		if baseFile.ChangeType == store.FileChangeAdded {
+			after = ""
+		}
+		revertType := store.FileChangeModified
+		switch baseFile.ChangeType {
+		case store.FileChangeAdded:
+			revertType = store.FileChangeDeleted
+		case store.FileChangeDeleted:
+			revertType = store.FileChangeAdded
+		}
+		resp = ReviewCompareFileResponse{
+			Path:          baseFile.Path,
+			OldPath:       baseFile.OldPath,
+			ChangeType:    revertType,
+			Language:      baseFile.Language,
+			BeforeContent: before,
+			AfterContent:  after,
+			OmittedReason: baseFile.OmittedReason,
+		}
+	}
+
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) deleteReview(ctx context.Context, id string) error {
+	s.cancelActiveAuditsForReview(ctx, id, 0, "review deleted")
+	if err := s.store.DeleteReview(ctx, id); err != nil {
+		return err
+	}
+	s.reviewHub.publish(&ReviewEvent{
+		Event:    "review.deleted",
+		ReviewID: id,
+	})
+	return nil
+}
+
 func (s *Server) handleDeleteReview(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeError(w, badRequestError{msg: "review id is required"})
 		return
 	}
-	s.cancelActiveAuditsForReview(r.Context(), id, 0, "review deleted")
-	if err := s.store.DeleteReview(r.Context(), id); err != nil {
+	if err := s.deleteReview(r.Context(), id); err != nil {
 		writeError(w, err)
 		return
 	}
-	s.reviewHub.publish(&ReviewEvent{
-		Event:    "review.deleted",
-		ReviewID: id,
-	})
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+func (s *Server) createReviewComment(ctx context.Context, in *store.AddReviewCommentInput) (store.ReviewComment, error) {
+	if in.ParentID != nil {
+		in.SetParentStatus = store.CommentStatusOpen
+	}
+	in.Author = store.CommentAuthorHuman
+	created, err := s.store.AddReviewComment(ctx, in)
+	if err != nil {
+		return store.ReviewComment{}, err
+	}
+	evType := "comment.created"
+	if in.ParentID != nil {
+		evType = "comment.replied"
+	}
+	s.reviewHub.publish(&ReviewEvent{
+		Event:        evType,
+		ReviewID:     created.ReviewID,
+		Revision:     created.Revision,
+		Comment:      &created,
+		AfterComment: created.ID,
+	})
+	return created, nil
 }
 
 func (s *Server) handleBrowserCreateComment(w http.ResponseWriter, r *http.Request) {
@@ -404,38 +590,40 @@ func (s *Server) handleBrowserCreateComment(w http.ResponseWriter, r *http.Reque
 		writeError(w, err)
 		return
 	}
-	setParentStatus := ""
-	if req.ParentID != nil {
-		setParentStatus = store.CommentStatusOpen
-	}
-	created, err := s.store.AddReviewComment(r.Context(), &store.AddReviewCommentInput{
-		ReviewID:        reviewID,
-		Revision:        req.Revision,
-		ParentID:        req.ParentID,
-		FilePath:        req.FilePath,
-		Side:            req.Side,
-		StartLine:       req.StartLine,
-		EndLine:         req.EndLine,
-		Author:          store.CommentAuthorHuman,
-		Body:            req.Body,
-		SetParentStatus: setParentStatus,
+	created, err := s.createReviewComment(r.Context(), &store.AddReviewCommentInput{
+		ReviewID:  reviewID,
+		Revision:  req.Revision,
+		ParentID:  req.ParentID,
+		FilePath:  req.FilePath,
+		Side:      req.Side,
+		StartLine: req.StartLine,
+		EndLine:   req.EndLine,
+		Body:      req.Body,
 	})
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	evType := "comment.created"
-	if req.ParentID != nil {
-		evType = "comment.replied"
+	writeJSON(w, http.StatusOK, created)
+}
+
+func (s *Server) updateReviewCommentStatus(ctx context.Context, reviewID string, commentID int64, status string) (store.ReviewComment, error) {
+	cleanStatus := strings.TrimSpace(status)
+	if cleanStatus != store.CommentStatusResolved && cleanStatus != store.CommentStatusOpen {
+		return store.ReviewComment{}, fmt.Errorf("%w: status must be resolved or open", store.ErrInvalidInput)
+	}
+	updated, err := s.store.UpdateReviewCommentStatus(ctx, reviewID, commentID, cleanStatus)
+	if err != nil {
+		return store.ReviewComment{}, err
 	}
 	s.reviewHub.publish(&ReviewEvent{
-		Event:        evType,
-		ReviewID:     reviewID,
-		Revision:     created.Revision,
-		Comment:      &created,
-		AfterComment: created.ID,
+		Event:    "comment.status",
+		ReviewID: reviewID,
+		Revision: updated.Revision,
+		Status:   updated.Status,
+		Comment:  &updated,
 	})
-	writeJSON(w, http.StatusOK, created)
+	return updated, nil
 }
 
 func (s *Server) handleBrowserUpdateCommentStatus(w http.ResponseWriter, r *http.Request) {
@@ -450,23 +638,11 @@ func (s *Server) handleBrowserUpdateCommentStatus(w http.ResponseWriter, r *http
 		writeError(w, err)
 		return
 	}
-	status := strings.TrimSpace(req.Status)
-	if status != store.CommentStatusResolved && status != store.CommentStatusOpen {
-		writeError(w, badRequestError{msg: "status must be resolved or open"})
-		return
-	}
-	updated, err := s.store.UpdateReviewCommentStatus(r.Context(), reviewID, commentID, status)
+	updated, err := s.updateReviewCommentStatus(r.Context(), reviewID, commentID, req.Status)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	s.reviewHub.publish(&ReviewEvent{
-		Event:    "comment.status",
-		ReviewID: reviewID,
-		Revision: updated.Revision,
-		Status:   updated.Status,
-		Comment:  &updated,
-	})
 	writeJSON(w, http.StatusOK, updated)
 }
 
@@ -496,23 +672,16 @@ func (s *Server) handleBrowserSetFileViewed(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"file_id": fileID, "viewed": viewed})
 }
 
-func (s *Server) handleBrowserUpdateReviewStatus(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("id"))
-	var req BrowserReviewStatusRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
-		return
-	}
-	updated, err := s.store.UpdateReviewStatus(r.Context(), reviewID, req.Status, req.ExpectedRevision)
+func (s *Server) updateReviewStatus(ctx context.Context, reviewID, status string, expectedRev int) (store.Review, error) {
+	updated, err := s.store.UpdateReviewStatus(ctx, reviewID, status, expectedRev)
 	if err != nil {
-		writeError(w, err)
-		return
+		return store.Review{}, err
 	}
 	switch updated.Status {
 	case store.ReviewStatusApproved:
-		s.completeActiveAuditsForReview(r.Context(), reviewID, "review_approved")
+		s.completeActiveAuditsForReview(ctx, reviewID, "review_approved")
 	case store.ReviewStatusArchived:
-		s.cancelActiveAuditsForReview(r.Context(), reviewID, 0, "review archived")
+		s.cancelActiveAuditsForReview(ctx, reviewID, 0, "review archived")
 	}
 	s.reviewHub.publish(&ReviewEvent{
 		Event:    "review.status",
@@ -520,37 +689,39 @@ func (s *Server) handleBrowserUpdateReviewStatus(w http.ResponseWriter, r *http.
 		Revision: updated.CurrentRevision,
 		Status:   updated.Status,
 	})
+	return updated, nil
+}
+
+func (s *Server) handleBrowserUpdateReviewStatus(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	var req BrowserReviewStatusRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	updated, err := s.updateReviewStatus(r.Context(), reviewID, req.Status, req.ExpectedRevision)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
-func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("id"))
-	if reviewID == "" {
-		writeError(w, badRequestError{msg: "review id is required"})
-		return
-	}
+func (s *Server) syncReviewBranch(ctx context.Context, reviewID string) (store.SyncReviewRevisionResult, int, string, error) {
 	if s.store == nil || s.reviewBranchSyncer == nil {
-		writeError(w, serviceUnavailableError{msg: "branch sync is not configured"})
-		return
+		return store.SyncReviewRevisionResult{}, 0, "", serviceUnavailableError{msg: "branch sync is not configured"}
 	}
-
-	ctx := r.Context()
 	state, err := s.store.GetReviewSyncState(ctx, reviewID)
 	if err != nil {
-		writeError(w, err)
-		return
+		return store.SyncReviewRevisionResult{}, 0, "", err
 	}
 	if state.Review.Status == store.ReviewStatusArchived {
-		writeError(w, fmt.Errorf("%w: review is archived, reopen it before syncing", store.ErrConflict))
-		return
+		return store.SyncReviewRevisionResult{}, 0, "", fmt.Errorf("%w: review is archived, reopen it before syncing", store.ErrConflict)
 	}
-
 	repoFullName, err := s.store.ResolveReviewRepo(ctx, state.Review.Project, state.Review.RepoFullName)
 	if err != nil {
-		writeError(w, err)
-		return
+		return store.SyncReviewRevisionResult{}, 0, "", err
 	}
-
 	snap, err := s.reviewBranchSyncer.FetchBranchSnapshot(ctx, &githubsync.BranchSnapshotRequest{
 		RepoFullName:       repoFullName,
 		Branch:             state.Review.Branch,
@@ -561,26 +732,18 @@ func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) 
 		PrevFiles:          state.Files,
 	})
 	if err != nil {
-		writeError(w, err)
-		return
+		return store.SyncReviewRevisionResult{}, 0, "", err
 	}
-
-	reviewURL := s.reviewURL(ctx, r, reviewID)
 	if snap.UpToDate {
-		writeJSON(w, http.StatusOK, SyncReviewResponse{
-			ReviewID: reviewID,
+		return store.SyncReviewRevisionResult{
+			ID:       reviewID,
 			Revision: state.Review.CurrentRevision,
 			HeadSHA:  snap.HeadSHA,
 			BaseSHA:  snap.BaseSHA,
 			Status:   state.Review.Status,
-			Synced:   false,
 			UpToDate: true,
-			Message:  fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(snap.HeadSHA)),
-			URL:      reviewURL,
-		})
-		return
+		}, 0, fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(snap.HeadSHA)), nil
 	}
-
 	res, err := s.store.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
 		ReviewID:      reviewID,
 		RepoFullName:  snap.RepoFullName,
@@ -591,10 +754,8 @@ func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) 
 		Files:         snap.Files,
 	})
 	if err != nil {
-		writeError(w, err)
-		return
+		return store.SyncReviewRevisionResult{}, 0, "", err
 	}
-
 	if res.Synced {
 		s.cancelActiveAuditsForReview(ctx, res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
 		s.reviewHub.publish(&ReviewEvent{
@@ -603,31 +764,33 @@ func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) 
 			Revision: res.Revision,
 			Status:   res.Status,
 		})
-		writeJSON(w, http.StatusOK, SyncReviewResponse{
-			ReviewID:    res.ID,
-			Revision:    res.Revision,
-			HeadSHA:     res.HeadSHA,
-			BaseSHA:     res.BaseSHA,
-			Status:      res.Status,
-			Synced:      true,
-			UpToDate:    false,
-			CommitCount: snap.CommitCount,
-			Message:     fmt.Sprintf("Synced Rev %d from branch %s (%s).", res.Revision, state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)),
-			URL:         reviewURL,
-		})
+		return res, snap.CommitCount, fmt.Sprintf("Synced Rev %d from branch %s (%s).", res.Revision, state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)), nil
+	}
+	return res, 0, fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)), nil
+}
+
+func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	if reviewID == "" {
+		writeError(w, badRequestError{msg: "review id is required"})
 		return
 	}
-
+	res, commitCount, msg, err := s.syncReviewBranch(r.Context(), reviewID)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, SyncReviewResponse{
-		ReviewID: res.ID,
-		Revision: res.Revision,
-		HeadSHA:  res.HeadSHA,
-		BaseSHA:  res.BaseSHA,
-		Status:   res.Status,
-		Synced:   false,
-		UpToDate: true,
-		Message:  fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)),
-		URL:      reviewURL,
+		ReviewID:    res.ID,
+		Revision:    res.Revision,
+		HeadSHA:     res.HeadSHA,
+		BaseSHA:     res.BaseSHA,
+		Status:      res.Status,
+		Synced:      res.Synced,
+		UpToDate:    !res.Synced,
+		CommitCount: commitCount,
+		Message:     msg,
+		URL:         s.reviewURL(r.Context(), r, reviewID),
 	})
 }
 
