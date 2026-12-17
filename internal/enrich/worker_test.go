@@ -161,11 +161,7 @@ func (m *mockInference) EmbedDocuments(ctx context.Context, texts []string) ([][
 	return out, nil
 }
 
-func (m *mockInference) ChatJSON(ctx context.Context, sys, user string, maxTokens int) (string, error) {
-	return m.Chat(ctx, sys, user, maxTokens)
-}
-
-func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int) (string, error) {
+func (m *mockInference) ChatJSON(_ context.Context, sys, user string, maxTokens int) (string, error) {
 	if m.failChat {
 		return "", errors.New("gpu offline")
 	}
@@ -1472,17 +1468,17 @@ func TestWorkerExtractLearningsStage2Verification(t *testing.T) {
 	}
 }
 
-func TestWorkerLiveGPU(t *testing.T) {
-	infURL := os.Getenv("KRAKOZHIA_TEST_INFERENCE_URL")
-	if infURL == "" {
-		t.Skip("KRAKOZHIA_TEST_INFERENCE_URL is not set")
+func TestWorkerLiveVertex(t *testing.T) {
+	project := os.Getenv("KRAKOZHIA_TEST_VERTEX_PROJECT")
+	if project == "" {
+		t.Skip("KRAKOZHIA_TEST_VERTEX_PROJECT is not set")
 	}
 	st := openEnrichTestStore(t)
 	ctx := t.Context()
 
 	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
 		Project: "krakozhia",
-		Name:    "gpu-design",
+		Name:    "vertex-design",
 		DocType: "spec",
 		Title:   "Krakozhia Knowledge Base",
 		Content: "# Krakozhia Knowledge Base\n\n## Storage\nUses PostgreSQL 18.7 with pgvector 0.8.7 on CloudNativePG.\n",
@@ -1493,17 +1489,15 @@ func TestWorkerLiveGPU(t *testing.T) {
 		t.Fatalf("SaveDocument: %v", err)
 	}
 
-	chatModel := os.Getenv("KRAKOZHIA_CHAT_MODEL")
-	if chatModel == "" {
-		chatModel = "gemma-4-12b-it"
-	}
-	inf := inference.New(inference.Config{
-		BaseURL:     infURL,
-		EmbedModel:  "qwen3-embedding-0.6b",
-		ChatModel:   chatModel,
-		RerankModel: "bge-reranker-v2-m3",
-		Timeout:     180 * time.Second,
+	inf, err := inference.New(ctx, inference.Config{
+		Project:   project,
+		Location:  os.Getenv("KRAKOZHIA_VERTEX_LOCATION"),
+		ChatModel: os.Getenv("KRAKOZHIA_CHAT_MODEL"),
+		Timeout:   60 * time.Second,
 	})
+	if err != nil {
+		t.Fatalf("inference.New: %v", err)
+	}
 	w := enrich.New(enrich.Config{
 		Store:        st,
 		Inference:    inf,
@@ -1523,15 +1517,15 @@ func TestWorkerLiveGPU(t *testing.T) {
 	}
 	elapsed := time.Since(start)
 
-	doc, err := st.GetDocument(ctx, "krakozhia/gpu-design", 0)
+	doc, err := st.GetDocument(ctx, "krakozhia/vertex-design", 0)
 	if err != nil || doc.Summary == "" || len(doc.Tags) == 0 {
 		t.Fatalf("live enriched doc = %+v, err=%v", doc, err)
 	}
-	chunks, err := st.ListChunks(ctx, "krakozhia/gpu-design")
+	chunks, err := st.ListChunks(ctx, "krakozhia/vertex-design")
 	if err != nil || len(chunks) != 1 || !chunks[0].HasEmbedding {
 		t.Fatalf("live enriched chunks = %+v, err=%v", chunks, err)
 	}
-	t.Logf("live GPU enrichment elapsed=%s summary=%q tags=%v", elapsed, doc.Summary, doc.Tags)
+	t.Logf("live Vertex AI enrichment elapsed=%s summary=%q tags=%v", elapsed, doc.Summary, doc.Tags)
 }
 
 func TestEnrichDocUsesNearestNeighborPeersAndWritesRelatedLinks(t *testing.T) {
