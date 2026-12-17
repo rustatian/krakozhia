@@ -1,13 +1,15 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import "./styles/app.css";
+import "./styles/theme.css";
 import { App } from "./App";
 
-const rootElement = document.getElementById("root");
-if (rootElement) {
-  createRoot(rootElement).render(
-    <StrictMode>
-      <App />
-    </StrictMode>,
-  );
+const rootEl = document.getElementById("root");
+if (!rootEl) {
+  throw new Error("Missing #root mount node");
 }
+
+createRoot(rootEl).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+);

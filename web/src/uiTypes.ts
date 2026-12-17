@@ -294,3 +294,59 @@ export interface UIResourcesResponse {
   query: string;
   resources: KBResource[];
 }
+
+export interface KBSearchRelatedRef {
+  kind: string;
+  id: string;
+  title?: string;
+  relation: string;
+}
+
+export interface KBSearchHit {
+  kind: "doc" | "note" | "github" | "learning" | "resource" | string;
+  id: string;
+  project: string;
+  title: string;
+  heading_path?: string;
+  doc_type?: string;
+  snippet: string;
+  score: number;
+  distance?: number;
+  rerank_score?: number;
+  url?: string;
+  state?: string;
+  updated_at?: string;
+  superseded_by?: string;
+  related?: KBSearchRelatedRef[];
+}
+
+export interface KBSearchRequest {
+  query: string;
+  project?: string;
+  kind?: "" | "doc" | "note" | "github" | "learning" | "resource";
+  limit?: number;
+  rerank?: boolean;
+}
+
+export interface KBSearchResponse {
+  hits: KBSearchHit[];
+  embed_ms: number;
+  query_ms: number;
+  rerank_ms: number;
+  degraded: boolean;
+}
+
+export interface SaveUILearningPayload {
+  id?: string;
+  project?: string;
+  languages?: string[];
+  category: string;
+  title: string;
+  content: string;
+  evidence?: string;
+  status?: "candidate" | "active";
+}
+
+export interface SaveUILearningResponse extends KBLearning {
+  warning?: string;
+}

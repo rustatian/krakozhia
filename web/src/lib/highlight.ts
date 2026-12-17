@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { createHighlighterCore, type HighlighterCore, type ThemedToken } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
-import gruvboxDarkMedium from "shiki/themes/gruvbox-dark-medium.mjs";
-import gruvboxLightMedium from "shiki/themes/gruvbox-light-medium.mjs";
+import githubDarkDefault from "shiki/themes/github-dark-default.mjs";
+import githubLightDefault from "shiki/themes/github-light-default.mjs";
 import langBash from "shiki/langs/bash.mjs";
 import langC from "shiki/langs/c.mjs";
 import langCpp from "shiki/langs/cpp.mjs";
@@ -40,11 +40,11 @@ import langZig from "shiki/langs/zig.mjs";
 
 export type UITheme = "dark" | "light";
 
-export const GRUVBOX_DARK_THEME = "gruvbox-dark-medium";
-export const GRUVBOX_LIGHT_THEME = "gruvbox-light-medium";
+export const SHIKI_DARK_THEME = "github-dark-default";
+export const SHIKI_LIGHT_THEME = "github-light-default";
 
 export function shikiThemeName(theme: UITheme): string {
-  return theme === "light" ? GRUVBOX_LIGHT_THEME : GRUVBOX_DARK_THEME;
+  return theme === "light" ? SHIKI_LIGHT_THEME : SHIKI_DARK_THEME;
 }
 
 export const SUPPORTED_LANGUAGES = [
@@ -203,7 +203,7 @@ export function getSharedShikiHighlighter(): Promise<HighlighterCore> {
   }
   if (!sharedHighlighterPromise) {
     sharedHighlighterPromise = createHighlighterCore({
-      themes: [gruvboxDarkMedium, gruvboxLightMedium],
+      themes: [githubDarkDefault, githubLightDefault],
       langs: [
         langBash,
         langC,

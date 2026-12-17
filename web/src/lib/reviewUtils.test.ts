@@ -12,6 +12,7 @@ import {
   findNewerReadyRevision,
   formatThreadReplyCount,
   getLatestOverviewRevision,
+  groupFilesByFolder,
   normalizeCodeReferenceSnippet,
   normalizeEscapedNamespaces,
   orderReviewFiles,
@@ -20,7 +21,6 @@ import {
   shouldFoldCommentSectionByDefault,
   shouldFoldThreadByDefault,
   splitAutoCodeTokens,
-  summarizeCommentThreads,
 } from "./reviewUtils";
 import type {
   Review,
@@ -1628,13 +1628,11 @@ describe("comment folding helpers", () => {
     {
       name: "empty_threads",
       threads: [],
-      wantSummary: { total: 0, open: 0, addressed: 0, resolved: 0 },
       wantSectionFolded: false,
     },
     {
       name: "all_resolved_threads",
       threads: [threadWithStatus(1, "resolved"), threadWithStatus(2, "resolved")],
-      wantSummary: { total: 2, open: 0, addressed: 0, resolved: 2 },
       wantSectionFolded: true,
     },
     {
@@ -1645,17 +1643,14 @@ describe("comment folding helpers", () => {
         threadWithStatus(3, "resolved"),
         threadWithStatus(4, "open"),
       ],
-      wantSummary: { total: 4, open: 2, addressed: 1, resolved: 1 },
       wantSectionFolded: false,
     },
     {
       name: "addressed_and_resolved_only_keeps_section_open",
       threads: [threadWithStatus(1, "addressed"), threadWithStatus(2, "resolved")],
-      wantSummary: { total: 2, open: 0, addressed: 1, resolved: 1 },
       wantSectionFolded: false,
     },
-  ])("summarizeAndSectionDefault/$name", ({ threads, wantSummary, wantSectionFolded }) => {
-    expect(summarizeCommentThreads(threads)).toEqual(wantSummary);
+  ])("sectionFoldDefault/$name", ({ threads, wantSectionFolded }) => {
     expect(shouldFoldCommentSectionByDefault(threads)).toBe(wantSectionFolded);
   });
 });
@@ -1795,5 +1790,21 @@ describe("createLatestRequestGuard", () => {
     guard.abort();
     expect(second.signal.aborted).toBe(true);
     expect(second.isCurrent()).toBe(false);
+  });
+});
+
+describe("groupFilesByFolder", () => {
+  it("groups files by parent folder while preserving input order", () => {
+    const grouped = groupFilesByFolder([
+      { path: "README.md" },
+      { path: "internal/server/review_audits.go" },
+      { path: "internal/cli/review_worker.go" },
+      { path: "internal/server/server.go" },
+    ]);
+    expect(grouped.map((g) => g.folder)).toEqual(["", "internal/server", "internal/cli"]);
+    expect(grouped[1].entries.map((e) => [e.baseName, e.orderIndex])).toEqual([
+      ["review_audits.go", 2],
+      ["server.go", 4],
+    ]);
   });
 });

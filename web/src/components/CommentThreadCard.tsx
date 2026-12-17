@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Loader2,
   MessageSquare,
   RotateCcw,
   User,
@@ -18,6 +19,7 @@ import type { ReviewComment, ReviewCommentThread, ReviewFile } from "../types";
 import { CodeReferenceChips } from "./CodeReferenceChips";
 import { CommentComposer } from "./CommentComposer";
 import { MarkdownText } from "./MarkdownText";
+import { btnEmeraldSm, btnGhostSm, tonePill } from "./ui";
 
 interface CommentThreadCardProps {
   thread: ReviewCommentThread;
@@ -35,15 +37,15 @@ interface CommentThreadCardProps {
 
 const STATUS_LABELS: Record<string, string> = {
   open: "Open",
-  addressed: "Addressed by agent",
+  addressed: "Addressed",
   resolved: "Resolved",
 };
 
 function AuthorBadge({ author }: { author: "human" | "agent" }) {
   return (
-    <span className={author === "agent" ? "author-badge author-badge--agent" : "author-badge author-badge--human"}>
+    <span className={tonePill(author === "agent" ? "emerald" : "neutral")}>
       {author === "agent" ? <Bot size={11} /> : <User size={11} />}
-      <span>{author === "agent" ? "Agent" : "You"}</span>
+      <span>{author === "agent" ? "Main agent" : "You"}</span>
     </span>
   );
 }
@@ -80,35 +82,27 @@ function ReplyTurn({
     [reply.body, allFiles, reply.references, currentFilePath, symbolIndex],
   );
   return (
-    <div
-      className={
-        reply.author === "agent"
-          ? "thread-turn thread-turn--agent"
-          : "thread-turn thread-turn--human"
-      }
-    >
-      <div className="thread-reply-meta">
-        <AuthorBadge author={reply.author} />
-        <span className="thread-anchor">
-          {revisionLabelPrefix} {reply.revision}
-        </span>
+    <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-3.5 py-2.5 space-y-1.5">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <AuthorBadge author={reply.author} />
+          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+            {revisionLabelPrefix} {reply.revision}
+          </span>
+        </div>
         {showReplyAction && onToggleReply ? (
           <button
             type="button"
-            className="btn-ghost btn-sm thread-reply-btn"
+            className={btnGhostSm}
             onClick={onToggleReply}
             disabled={replyDisabled}
           >
-            <MessageSquare size={13} />
+            <MessageSquare size={12} />
             <span>Reply</span>
           </button>
         ) : null}
       </div>
-      <MarkdownText
-        text={reply.body}
-        className="thread-body"
-        normalizeNamespaces={reply.author === "agent"}
-      />
+      <MarkdownText text={reply.body} normalizeNamespaces={reply.author === "agent"} />
       <CodeReferenceChips refs={refs} theme={theme} onJumpToFile={onJumpToFile} />
     </div>
   );
@@ -127,9 +121,7 @@ export function CommentThreadCard({
   onToggleStatus,
   onJumpToFile,
 }: CommentThreadCardProps) {
-  const [folded, setFolded] = useState(() =>
-    shouldFoldThreadByDefault(thread.root.status),
-  );
+  const [folded, setFolded] = useState(() => shouldFoldThreadByDefault(thread.root.status));
   const [prevStatus, setPrevStatus] = useState(thread.root.status);
   const [replyOpen, setReplyOpen] = useState(false);
   if (thread.root.status !== prevStatus) {
@@ -213,32 +205,21 @@ export function CommentThreadCard({
     }
   }
 
-  const cardClass = [
-    "thread-card",
-    isResolved
-      ? "thread-card--resolved"
-      : root.status === "addressed"
-        ? "thread-card--addressed"
-        : "",
-    folded ? "thread-card--folded" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
-
   return (
-    <div className={cardClass}>
-      <div
-        className={
-          root.author === "agent"
-            ? "thread-turn thread-turn--agent"
-            : "thread-turn thread-turn--human"
-        }
-      >
-        <div className="thread-header">
-          <div className="thread-meta">
+    <div
+      className={[
+        "overflow-hidden rounded-lg border",
+        isResolved
+          ? "border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70"
+          : "border-[var(--border-strong)] bg-[var(--bg-surface)]",
+      ].join(" ")}
+    >
+      <div className="px-3.5 py-2.5 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              className="thread-fold-btn"
+              className="rounded p-0.5 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors duration-150"
               aria-expanded={!folded}
               aria-label={folded ? "Expand comment thread" : "Collapse comment thread"}
               onClick={() => setFolded((v) => !v)}
@@ -246,46 +227,51 @@ export function CommentThreadCard({
               {folded ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
             </button>
             <AuthorBadge author={root.author} />
-            <span className="thread-anchor">
+            <span className="font-mono text-[11px] text-[var(--text-muted)]">
               {revisionLabelPrefix} {root.revision} · {lineLabel}
             </span>
-            <span className={`thread-status thread-status--${root.status}`}>
+            <span
+              className={tonePill(
+                isResolved ? "emerald" : root.status === "addressed" ? "sky" : "amber",
+              )}
+            >
               {STATUS_LABELS[root.status] ?? root.status}
             </span>
             {replyCountLabel ? (
-              <span className="thread-reply-count">{replyCountLabel}</span>
+              <span className="text-[11px] text-[var(--text-muted)]">{replyCountLabel}</span>
             ) : null}
             {!folded && root.code_snippet ? (
               <button
                 type="button"
-                className="btn-link"
+                className="text-xs text-[var(--accent-emerald-text)] hover:underline"
                 onClick={() => setShowSnippet((v) => !v)}
               >
                 {showSnippet ? "Hide snippet" : "Show snippet"}
               </button>
             ) : null}
           </div>
+
           {showHeaderReply || !hideStatusAction ? (
-            <div className="thread-actions">
+            <div className="flex items-center gap-1.5">
               {showHeaderReply ? (
                 <button
                   type="button"
-                  className="btn-ghost btn-sm"
+                  className={btnGhostSm}
                   onClick={handleToggleReply}
                   disabled={submitting}
                 >
-                  <MessageSquare size={13} />
+                  <MessageSquare size={12} />
                   <span>Reply</span>
                 </button>
               ) : null}
               {!hideStatusAction ? (
                 <button
                   type="button"
-                  className={isResolved ? "btn-ghost btn-sm" : "btn-resolve btn-sm"}
+                  className={isResolved ? btnGhostSm : btnEmeraldSm}
                   onClick={() => void handleStatusToggle()}
                   disabled={submitting}
                 >
-                  {isResolved ? <RotateCcw size={13} /> : <CheckCircle2 size={13} />}
+                  {isResolved ? <RotateCcw size={12} /> : <CheckCircle2 size={12} />}
                   <span>{isResolved ? "Reopen" : "Resolve"}</span>
                 </button>
               ) : null}
@@ -294,25 +280,21 @@ export function CommentThreadCard({
         </div>
 
         {!folded && showSnippet && root.code_snippet ? (
-          <pre className="thread-snippet">
+          <pre className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 font-mono text-xs overflow-x-auto">
             <code>{root.code_snippet}</code>
           </pre>
         ) : null}
 
         {!folded ? (
           <>
-            <MarkdownText
-              text={root.body}
-              className="thread-body"
-              normalizeNamespaces={root.author === "agent"}
-            />
+            <MarkdownText text={root.body} normalizeNamespaces={root.author === "agent"} />
             <CodeReferenceChips refs={rootRefs} theme={theme} onJumpToFile={onJumpToFile} />
           </>
         ) : null}
       </div>
 
       {!folded && (thread.replies.length > 0 || showTyping) ? (
-        <div className="thread-replies">
+        <div>
           {thread.replies.map((reply, idx) => (
             <ReplyTurn
               key={reply.id}
@@ -330,34 +312,29 @@ export function CommentThreadCard({
           ))}
           {showTyping ? (
             <div
-              className="thread-turn thread-turn--agent thread-reply--typing"
+              className="flex items-center gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-3.5 py-2 text-xs text-[var(--text-secondary)]"
               role="status"
               aria-live="polite"
             >
-              <div className="thread-reply-meta">
-                <AuthorBadge author="agent" />
-                <span className="typing-label">Responding</span>
-                <span className="typing-dots" aria-hidden="true">
-                  <span />
-                  <span />
-                  <span />
-                </span>
-              </div>
+              <Loader2 size={12} className="animate-spin text-[var(--accent-emerald-text)]" />
+              <span>Main agent is responding...</span>
             </div>
           ) : null}
         </div>
       ) : null}
 
-      {error && !replyComposerVisible ? <div className="inline-error">{error}</div> : null}
+      {error && !replyComposerVisible ? (
+        <div className="border-t border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3.5 py-2 text-xs text-[var(--accent-rose-text)]">
+          {error}
+        </div>
+      ) : null}
 
       {replyComposerVisible ? (
-        <div className="thread-reply-composer">
+        <div className="border-t border-[var(--border-subtle)] p-2.5 bg-[var(--bg-canvas)]/40">
           <CommentComposer
             compact
             rows={2}
-            placeholder={
-              lastAuthor === "agent" ? "Reply to agent..." : "Add a follow-up..."
-            }
+            placeholder={lastAuthor === "agent" ? "Reply to agent..." : "Add a follow-up..."}
             submitLabel="Send"
             submittingLabel="Sending..."
             hint="Ctrl+Enter to send"
