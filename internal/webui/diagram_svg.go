@@ -159,21 +159,59 @@ func buildDiagramSVGLayout(d *store.ReviewDiagram, refHref func(filePath string,
 		idxByID[n.ID] = i
 	}
 
-	// Compute longest-path topological layer for each node (cycle-safe bounded relaxation).
+	// Compute longest-path topological layer using DFS back-edge detection
+	// so bidirectional flows (A -> B and B -> A) stay in compact adjacent columns.
 	layer := make([]int, len(d.Nodes))
-	hasEdges := len(d.Edges) > 0
-	if hasEdges {
-		maxIter := min(len(d.Nodes), 16)
-		for range maxIter {
-			changed := false
-			for _, e := range d.Edges {
-				fi, okF := idxByID[e.From]
-				ti, okT := idxByID[e.To]
-				if !okF || !okT || fi == ti {
-					continue
+	if len(d.Edges) > 0 {
+		type edgePair struct{ from, to int }
+		adj := make([][]int, len(d.Nodes))
+		for _, e := range d.Edges {
+			fi, okF := idxByID[e.From]
+			ti, okT := idxByID[e.To]
+			if !okF || !okT || fi == ti {
+				continue
+			}
+			adj[fi] = append(adj[fi], ti)
+		}
+		const (
+			visitUnseen  = 0
+			visitInStack = 1
+			visitDone    = 2
+		)
+		visitState := make([]int, len(d.Nodes))
+		isBackEdge := make(map[edgePair]bool)
+		var dfs func(u int)
+		dfs = func(u int) {
+			visitState[u] = visitInStack
+			for _, v := range adj[u] {
+				switch visitState[v] {
+				case visitInStack:
+					isBackEdge[edgePair{u, v}] = true
+				case visitUnseen:
+					dfs(v)
 				}
-				if layer[ti] < layer[fi]+1 {
-					layer[ti] = layer[fi] + 1
+			}
+			visitState[u] = visitDone
+		}
+		for i := range d.Nodes {
+			if visitState[i] == visitUnseen {
+				dfs(i)
+			}
+		}
+		forwardEdges := make([]edgePair, 0, len(d.Edges))
+		for _, e := range d.Edges {
+			fi, okF := idxByID[e.From]
+			ti, okT := idxByID[e.To]
+			if !okF || !okT || fi == ti || isBackEdge[edgePair{fi, ti}] {
+				continue
+			}
+			forwardEdges = append(forwardEdges, edgePair{fi, ti})
+		}
+		for range len(d.Nodes) {
+			changed := false
+			for _, ep := range forwardEdges {
+				if layer[ep.to] < layer[ep.from]+1 {
+					layer[ep.to] = layer[ep.from] + 1
 					changed = true
 				}
 			}
@@ -361,30 +399,38 @@ func buildDiagramSVGLayout(d *store.ReviewDiagram, refHref func(filePath string,
 			lx = (x1 + x2) / 2
 			ly = (y1 + y2) / 2
 		} else {
-			x1 := src.X + src.W
-			y1 := src.Y + src.H/2
-			x2 := dst.X
-			y2 := dst.Y + dst.H/2
-			if dst.X < src.X {
-				x1 = src.X
-				x2 = dst.X + dst.W
-			} else if dst.X == src.X {
-				x1 = src.X + src.W
-				x2 = dst.X + dst.W
+			switch {
+			case dst.X < src.X:
+				// Return/back-edge: route underneath both nodes so bidirectional arrows stay distinct.
+				x1 := src.X + src.W/2
+				y1 := src.Y + src.H
+				x2 := dst.X + dst.W/2
+				y2 := dst.Y + dst.H
+				cy := max(y1, y2) + 36
+				if cy+20 > totalH {
+					totalH = cy + 20
+				}
+				pathD = fmt.Sprintf("M %d %d C %d %d, %d %d, %d %d", x1, y1, x1, cy, x2, cy, x2, y2)
+				lx = (x1 + x2) / 2
+				ly = cy - 4
+			case dst.X == src.X:
+				x1 := src.X + src.W
+				y1 := src.Y + src.H/2
+				x2 := dst.X + dst.W
+				y2 := dst.Y + dst.H/2
+				pathD = fmt.Sprintf("M %d %d C %d %d, %d %d, %d %d", x1, y1, x1+48, y1, x2+48, y2, x2, y2)
+				lx = x1 + 44
+				ly = (y1 + y2) / 2
+			default:
+				x1 := src.X + src.W
+				y1 := src.Y + src.H/2
+				x2 := dst.X
+				y2 := dst.Y + dst.H/2
+				dx := max(absInt(x2-x1)/2, 42)
+				pathD = fmt.Sprintf("M %d %d C %d %d, %d %d, %d %d", x1, y1, x1+dx, y1, x2-dx, y2, x2, y2)
+				lx = (x1 + x2) / 2
+				ly = (y1+y2)/2 - 6
 			}
-			dx := max(absInt(x2-x1)/2, 42)
-			c1x := x1 + dx
-			c2x := x2 - dx
-			if dst.X < src.X {
-				c1x = x1 - dx
-				c2x = x2 + dx
-			} else if dst.X == src.X {
-				c1x = x1 + 48
-				c2x = x2 + 48
-			}
-			pathD = fmt.Sprintf("M %d %d C %d %d, %d %d, %d %d", x1, y1, c1x, y1, c2x, y2, x2, y2)
-			lx = (x1 + x2) / 2
-			ly = (y1+y2)/2 - 6
 		}
 		edges = append(edges, svgEdgeCurve{
 			FromID: e.From,
