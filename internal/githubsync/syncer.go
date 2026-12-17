@@ -42,7 +42,6 @@ type Store interface {
 	ListProjectsForRepo(ctx context.Context, repoFullName string) ([]string, error)
 	ListChatProjects(ctx context.Context) (map[string]bool, error)
 	ResolveProjectAlias(ctx context.Context, project string) (string, error)
-	EnqueueJob(ctx context.Context, jobType, targetKind, targetID string) error
 }
 
 // Config configures a GitHub Syncer.
@@ -69,7 +68,7 @@ type SyncSummary struct {
 	Errors        []string `json:"errors,omitempty"`
 }
 
-// Syncer polls allowlisted GitHub owners and standalone repos and updates PostgreSQL roadmap tables.
+// Syncer polls allowlisted GitHub owners and standalone repos and updates PostgreSQL GitHub tables.
 type Syncer struct {
 	store          Store
 	owners         []string
@@ -231,7 +230,7 @@ func (s *Syncer) runOnceLogged(ctx context.Context) {
 	)
 }
 
-// SyncAll synchronizes allowlisted owners and standalone repos sequentially and queues roadmap jobs for changes.
+// SyncAll synchronizes allowlisted owners and standalone repos sequentially.
 func (s *Syncer) SyncAll(ctx context.Context) (SyncSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -256,7 +255,7 @@ func (s *Syncer) SyncAll(ctx context.Context) (SyncSummary, error) {
 			continue
 		}
 		sum.Owners++
-		ownerSum, changedProjects, err := s.syncOwner(ctx, owner, tok, activeProjects, syncedRepos)
+		ownerSum, err := s.syncOwner(ctx, owner, tok, activeProjects, syncedRepos)
 		sum.ReposScanned += ownerSum.ReposScanned
 		sum.ItemsUpserted += ownerSum.ItemsUpserted
 		sum.ItemsChanged += ownerSum.ItemsChanged
@@ -268,13 +267,11 @@ func (s *Syncer) SyncAll(ctx context.Context) (SyncSummary, error) {
 			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: %v", owner, err))
 			continue
 		}
-		s.enqueueRoadmapJobs(ctx, owner, changedProjects, true, &sum.Errors)
 	}
 
-	// Sync standalone allowlisted repos without generating an org-level roadmap across unrelated repositories.
-	seenStandaloneProj := map[string]bool{}
+	// Sync standalone allowlisted repos.
 	for _, fullName := range s.repos {
-		repoSum, err := s.syncSingleRepoLocked(ctx, fullName, activeProjects, syncedRepos, seenStandaloneProj)
+		repoSum, err := s.syncSingleRepoLocked(ctx, fullName, activeProjects, syncedRepos)
 		sum.ReposScanned += repoSum.ReposScanned
 		sum.ItemsUpserted += repoSum.ItemsUpserted
 		sum.ItemsChanged += repoSum.ItemsChanged
@@ -322,7 +319,7 @@ func (s *Syncer) SyncRepo(ctx context.Context, fullName string) (SyncSummary, er
 	if len(activeProjects) == 0 {
 		return SyncSummary{}, nil
 	}
-	return s.syncSingleRepoLocked(ctx, fullName, activeProjects, map[string]bool{}, map[string]bool{})
+	return s.syncSingleRepoLocked(ctx, fullName, activeProjects, map[string]bool{})
 }
 
 func (s *Syncer) configuredOwner(owner string) (string, bool) {
@@ -344,7 +341,6 @@ func (s *Syncer) syncSingleRepoLocked(
 	fullName string,
 	activeProjects map[string]bool,
 	syncedRepos map[string]bool,
-	seenProj map[string]bool,
 ) (SyncSummary, error) {
 	var sum SyncSummary
 	if ctx.Err() != nil {
@@ -386,30 +382,12 @@ func (s *Syncer) syncSingleRepoLocked(
 		return sum, nil
 	}
 	syncedRepos[strings.ToLower(node.NameWithOwner)] = true
-	repoSum, changedProjects := s.syncRepoNode(ctx, owner, node, s.now().Add(-s.closedLookback), tok, activeProjects, eligible, seenProj)
+	repoSum := s.syncRepoNode(ctx, owner, node, s.now().Add(-s.closedLookback), tok, activeProjects, eligible)
 	sum.ReposScanned += repoSum.ReposScanned
 	sum.ItemsUpserted += repoSum.ItemsUpserted
 	sum.ItemsChanged += repoSum.ItemsChanged
 	sum.Errors = append(sum.Errors, repoSum.Errors...)
-	s.enqueueRoadmapJobs(ctx, owner, changedProjects, s.hasOwner(owner), &sum.Errors)
 	return sum, nil
-}
-
-func (s *Syncer) enqueueRoadmapJobs(ctx context.Context, owner string, changedProjects []string, includeOrg bool, errs *[]string) {
-	if len(changedProjects) == 0 {
-		return
-	}
-	if includeOrg {
-		// Enqueue the org roadmap before project roadmaps so project synthesis sees the updated org direction.
-		if err := s.store.EnqueueJob(ctx, "distill_org_roadmap", "org", owner); err != nil {
-			*errs = append(*errs, fmt.Sprintf("%s enqueue org roadmap: %v", owner, err))
-		}
-	}
-	for _, proj := range changedProjects {
-		if err := s.store.EnqueueJob(ctx, "distill_project_roadmap", "project", proj); err != nil {
-			*errs = append(*errs, fmt.Sprintf("%s enqueue roadmap %s: %v", owner, proj, err))
-		}
-	}
 }
 
 func (s *Syncer) activeProjectsForRepo(ctx context.Context, fullName, defaultProject string, activeProjects map[string]bool) ([]string, error) {
@@ -461,33 +439,30 @@ type gqlRepoNode struct {
 	} `json:"pullRequests"`
 }
 
-func (s *Syncer) syncOwner(ctx context.Context, owner, token string, activeProjects, syncedRepos map[string]bool) (SyncSummary, []string, error) {
+func (s *Syncer) syncOwner(ctx context.Context, owner, token string, activeProjects, syncedRepos map[string]bool) (SyncSummary, error) {
 	repos, err := s.listOwnerRepos(ctx, owner, token)
 	if err != nil {
-		return SyncSummary{}, nil, err
+		return SyncSummary{}, err
 	}
 
 	var sum SyncSummary
-	var changedProjects []string
-	seenProj := map[string]bool{}
 	cutoff := s.now().Add(-s.closedLookback)
 
 	for _, r := range repos {
 		if ctx.Err() != nil {
-			return sum, changedProjects, ctx.Err()
+			return sum, ctx.Err()
 		}
 		syncedRepos[strings.ToLower(r.NameWithOwner)] = true
-		repoSum, projects := s.syncRepoNode(ctx, owner, r, cutoff, token, activeProjects, nil, seenProj)
+		repoSum := s.syncRepoNode(ctx, owner, r, cutoff, token, activeProjects, nil)
 		sum.ReposScanned += repoSum.ReposScanned
 		sum.ItemsUpserted += repoSum.ItemsUpserted
 		sum.ItemsChanged += repoSum.ItemsChanged
 		sum.Errors = append(sum.Errors, repoSum.Errors...)
-		changedProjects = append(changedProjects, projects...)
 	}
 	if ctx.Err() != nil {
-		return sum, changedProjects, ctx.Err()
+		return sum, ctx.Err()
 	}
-	return sum, changedProjects, nil
+	return sum, nil
 }
 
 func (s *Syncer) syncRepoNode(
@@ -498,10 +473,8 @@ func (s *Syncer) syncRepoNode(
 	token string,
 	activeProjects map[string]bool,
 	preEligible []string,
-	seenProj map[string]bool,
-) (SyncSummary, []string) {
+) SyncSummary {
 	var sum SyncSummary
-	var changedProjects []string
 
 	pushedAt := parseOptionalTime(r.PushedAt)
 	if r.IsArchived {
@@ -509,7 +482,7 @@ func (s *Syncer) syncRepoNode(
 			existing.IsArchived = true
 			_ = s.store.UpsertGitHubRepo(ctx, existing)
 		}
-		return sum, nil
+		return sum
 	}
 
 	eligible := preEligible
@@ -518,18 +491,18 @@ func (s *Syncer) syncRepoNode(
 		eligible, err = s.activeProjectsForRepo(ctx, r.NameWithOwner, r.Name, activeProjects)
 		if err != nil {
 			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: active projects: %v", r.NameWithOwner, err))
-			return sum, nil
+			return sum
 		}
 	}
 	if len(eligible) == 0 {
-		return sum, nil
+		return sum
 	}
 
 	sum.ReposScanned++
 	existing, getErr := s.store.GetGitHubRepo(ctx, r.NameWithOwner)
 	if getErr != nil && !errors.Is(getErr, store.ErrNotFound) {
 		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: load repo: %v", r.NameWithOwner, getErr))
-		return sum, nil
+		return sum
 	}
 
 	now := s.now()
@@ -549,7 +522,7 @@ func (s *Syncer) syncRepoNode(
 	if errors.Is(getErr, store.ErrNotFound) {
 		if err := s.store.UpsertGitHubRepo(ctx, repoRecord); err != nil {
 			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: upsert repo: %v", r.NameWithOwner, err))
-			return sum, nil
+			return sum
 		}
 	}
 
@@ -560,7 +533,7 @@ func (s *Syncer) syncRepoNode(
 		if !errors.Is(getErr, store.ErrNotFound) {
 			_ = s.store.UpsertGitHubRepo(ctx, repoRecord)
 		}
-		return sum, nil
+		return sum
 	}
 
 	fetched := s.fetchRepoData(ctx, owner, r.Name, r.NameWithOwner, r.HasDiscussionsEnabled, cutoff, token)
@@ -572,7 +545,7 @@ func (s *Syncer) syncRepoNode(
 		if err := s.store.UpsertGitHubRepo(ctx, repoRecord); err != nil {
 			sum.Errors = append(sum.Errors, fmt.Sprintf("%s: refresh repo: %v", r.NameWithOwner, err))
 		}
-		return sum, nil
+		return sum
 	}
 
 	writeFailed := false
@@ -620,17 +593,7 @@ func (s *Syncer) syncRepoNode(
 	if err := s.store.UpsertGitHubRepo(ctx, repoRecord); err != nil {
 		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: save sync hash: %v", r.NameWithOwner, err))
 	}
-
-	hasStoredChange := sum.ItemsChanged > 0 || (len(fetched.errs) == 0 && (len(fetched.items) > 0 || len(fetched.milestones) > 0 || existing.SyncHash != ""))
-	if hasStoredChange {
-		for _, proj := range eligible {
-			if !seenProj[proj] {
-				seenProj[proj] = true
-				changedProjects = append(changedProjects, proj)
-			}
-		}
-	}
-	return sum, changedProjects
+	return sum
 }
 
 const getRepoQuery = `

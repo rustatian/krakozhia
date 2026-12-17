@@ -64,7 +64,6 @@ type SearchHit struct {
 	State               string       `json:"state,omitempty"`
 	Title               string       `json:"title"`
 	HeadingPath         string       `json:"heading_path,omitempty"`
-	ContextPrefix       string       `json:"context_prefix,omitempty"`
 	Description         string       `json:"description,omitempty"`
 	Snippet             string       `json:"snippet"`
 	URL                 string       `json:"url,omitempty"`
@@ -431,7 +430,7 @@ func (s *Store) loadTerminalSupersederHits(ctx context.Context, q *SearchQuery, 
 	rows, err := s.pool.Query(ctx, `
 		SELECT DISTINCT ON (d.id)
 		       'doc'::text, c.id, c.document_id, d.project, d.doc_type, ''::text,
-		       d.title, c.heading_path, c.context_prefix, d.summary, c.content, ''::text, d.updated_at,
+		       d.title, c.heading_path, d.summary, c.content, ''::text, d.updated_at,
 		       CASE WHEN $5::vector IS NOT NULL AND c.embedding IS NOT NULL THEN (c.embedding <=> $5::vector) ELSE NULL END AS distance
 		FROM documents d
 		JOIN chunks c ON c.document_id = d.id
@@ -454,7 +453,7 @@ func (s *Store) loadTerminalSupersederHits(ctx context.Context, q *SearchQuery, 
 		var dist *float64
 		if err := rows.Scan(
 			&h.Kind, &h.ID, &h.DocumentID, &h.Project, &h.Type, &h.State,
-			&h.Title, &h.HeadingPath, &h.ContextPrefix, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &dist); err != nil {
+			&h.Title, &h.HeadingPath, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &dist); err != nil {
 			return nil, err
 		}
 		h.Distance = dist
@@ -605,7 +604,7 @@ func (s *Store) searchVectorDoc(ctx context.Context, vec pgvector.Vector, q *Sea
 	rows, err := s.pool.Query(ctx, `
 		WITH raw_vec AS MATERIALIZED (
 			SELECT c.id, c.document_id, d.project, d.doc_type AS item_type,
-			       d.title, c.heading_path, c.context_prefix, d.summary AS description, c.content AS snippet,
+			       d.title, c.heading_path, d.summary AS description, c.content AS snippet,
 			       d.updated_at, (c.embedding <=> $1) AS distance
 			FROM chunks c
 			JOIN documents d ON d.id = c.document_id
@@ -618,13 +617,13 @@ func (s *Store) searchVectorDoc(ctx context.Context, vec pgvector.Vector, q *Sea
 		),
 		capped AS (
 			SELECT id, document_id, project, item_type,
-			       title, heading_path, context_prefix, description, snippet,
+			       title, heading_path, description, snippet,
 			       updated_at, distance,
 			       ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY distance ASC, id ASC) AS doc_rn
 			FROM raw_vec
 		)
 		SELECT 'doc'::text, id, document_id, project, item_type, ''::text,
-		       title, heading_path, context_prefix, description, snippet, ''::text, updated_at, distance
+		       title, heading_path, description, snippet, ''::text, updated_at, distance
 		FROM capped
 		WHERE doc_rn <= $6
 		ORDER BY distance ASC, id ASC
@@ -639,7 +638,7 @@ func (s *Store) searchVectorDoc(ctx context.Context, vec pgvector.Vector, q *Sea
 func (s *Store) searchVectorNote(ctx context.Context, vec pgvector.Vector, q *SearchQuery, limit int) ([]SearchHit, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT 'note'::text, n.id, ''::text, n.project, n.note_type, ''::text,
-		       n.name, ''::text, ''::text, n.description, n.content, ''::text, n.updated_at, (n.embedding <=> $1) AS distance
+		       n.name, ''::text, n.description, n.content, ''::text, n.updated_at, (n.embedding <=> $1) AS distance
 		FROM notes n
 		WHERE ($2 = '' OR n.project = $2)
 		  AND ($3 = '' OR n.project <> $3)
@@ -659,7 +658,7 @@ func (s *Store) searchVectorGitHub(ctx context.Context, vec pgvector.Vector, q *
 	rows, err := s.pool.Query(ctx, `
 		SELECT 'github'::text, g.id, ''::text, g.project, g.kind, g.state,
 		       g.title, (g.repo_full_name || '#' || g.number || ' [' || g.state || ']'),
-		       ''::text, g.milestone_title,
+		       g.milestone_title,
 		       CASE WHEN g.body <> '' THEN g.body ELSE g.title END,
 		       g.url, g.github_updated_at, (g.embedding <=> $1) AS distance
 		FROM github_items g
@@ -683,7 +682,7 @@ func (s *Store) searchVectorGitHub(ctx context.Context, vec pgvector.Vector, q *
 func (s *Store) searchVectorLearning(ctx context.Context, vec pgvector.Vector, q *SearchQuery, limit int) ([]SearchHit, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT 'learning'::text, l.id, ''::text, l.project, l.category, l.status,
-		       l.title, ''::text, ''::text, l.evidence, l.content, ''::text, l.updated_at, (l.embedding <=> $1) AS distance
+		       l.title, ''::text, l.evidence, l.content, ''::text, l.updated_at, (l.embedding <=> $1) AS distance
 		FROM learnings l
 		WHERE l.status = 'active'
 		  AND ($2 = '' OR l.project = '' OR l.project = $2)
@@ -703,7 +702,7 @@ func (s *Store) searchVectorResource(ctx context.Context, vec pgvector.Vector, q
 	rows, err := s.pool.Query(ctx, `
 		SELECT 'resource'::text, r.id, ''::text, r.project, 'resource'::text, ''::text,
 		       r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))),
-		       ''::text, r.when_to_read,
+		       r.when_to_read,
 		       CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END,
 		       r.url, r.updated_at, (r.embedding <=> $1) AS distance
 		FROM resources r
@@ -885,7 +884,7 @@ func (s *Store) searchFTSDoc(ctx context.Context, lq *lexicalQuery, q *SearchQue
 		),
 		scored AS (
 			SELECT c.id, c.document_id, d.project, d.doc_type AS item_type,
-			       d.title, c.heading_path, c.context_prefix, d.summary AS description, c.content AS snippet,
+			       d.title, c.heading_path, d.summary AS description, c.content AS snippet,
 			       d.updated_at,
 			       (
 					GREATEST(
@@ -926,13 +925,13 @@ func (s *Store) searchFTSDoc(ctx context.Context, lq *lexicalQuery, q *SearchQue
 		),
 		capped AS (
 			SELECT id, document_id, project, item_type,
-			       title, heading_path, context_prefix, description, snippet,
+			       title, heading_path, description, snippet,
 			       updated_at, score,
 			       ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY score DESC, id ASC) AS doc_rn
 			FROM scored
 		)
 		SELECT 'doc'::text, id, document_id, project, item_type, ''::text,
-		       title, heading_path, context_prefix, description, snippet, ''::text, updated_at, score
+		       title, heading_path, description, snippet, ''::text, updated_at, score
 		FROM capped
 		WHERE doc_rn <= $11
 		ORDER BY score DESC, id ASC
@@ -949,7 +948,7 @@ func (s *Store) searchFTSDoc(ctx context.Context, lq *lexicalQuery, q *SearchQue
 func (s *Store) searchFTSNote(ctx context.Context, lq *lexicalQuery, q *SearchQuery, limit int) ([]SearchHit, error) {
 	query := `
 		SELECT 'note'::text, n.id, ''::text, n.project, n.note_type, ''::text,
-		       n.name, ''::text, ''::text, n.description, n.content, ''::text, n.updated_at,
+		       n.name, ''::text, n.description, n.content, ''::text, n.updated_at,
 		       ` + singleTableFTSScoreExpr("n") + ` AS score
 		FROM notes n
 		WHERE ($8 = '' OR n.project = $8)
@@ -973,7 +972,7 @@ func (s *Store) searchFTSGitHub(ctx context.Context, lq *lexicalQuery, q *Search
 	query := `
 		SELECT 'github'::text, g.id, ''::text, g.project, g.kind, g.state,
 		       g.title, (g.repo_full_name || '#' || g.number || ' [' || g.state || ']'),
-		       ''::text, g.milestone_title,
+		       g.milestone_title,
 		       CASE WHEN g.body <> '' THEN g.body ELSE g.title END,
 		       g.url, g.github_updated_at,
 		       ` + singleTableFTSScoreExpr("g") + ` AS score
@@ -1001,7 +1000,7 @@ func (s *Store) searchFTSGitHub(ctx context.Context, lq *lexicalQuery, q *Search
 func (s *Store) searchFTSLearning(ctx context.Context, lq *lexicalQuery, q *SearchQuery, limit int) ([]SearchHit, error) {
 	query := `
 		SELECT 'learning'::text, l.id, ''::text, l.project, l.category, l.status,
-		       l.title, ''::text, ''::text, l.evidence, l.content, ''::text, l.updated_at,
+		       l.title, ''::text, l.evidence, l.content, ''::text, l.updated_at,
 		       ` + singleTableFTSScoreExpr("l") + ` AS score
 		FROM learnings l
 		WHERE l.status = 'active'
@@ -1025,7 +1024,7 @@ func (s *Store) searchFTSResource(ctx context.Context, lq *lexicalQuery, q *Sear
 	query := `
 		SELECT 'resource'::text, r.id, ''::text, r.project, 'resource'::text, ''::text,
 		       r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))),
-		       ''::text, r.when_to_read,
+		       r.when_to_read,
 		       CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END,
 		       r.url, r.updated_at,
 		       ` + singleTableFTSScoreExpr("r") + ` AS score
@@ -1079,7 +1078,7 @@ func (s *Store) searchTrgmDoc(ctx context.Context, q *SearchQuery, limit int) ([
 	rows, err := s.pool.Query(ctx, `
 		WITH matched AS (
 			SELECT c.id, c.document_id, d.project, d.doc_type AS item_type,
-			       d.title, c.heading_path, c.context_prefix, d.summary AS description, c.content AS snippet,
+			       d.title, c.heading_path, d.summary AS description, c.content AS snippet,
 			       d.updated_at,
 			       (0.5 * word_similarity($1, c.heading_path || ' ' || c.content) + 0.25 * word_similarity($1, c.heading_path))::double precision AS score
 			FROM chunks c
@@ -1091,13 +1090,13 @@ func (s *Store) searchTrgmDoc(ctx context.Context, q *SearchQuery, limit int) ([
 		),
 		capped AS (
 			SELECT id, document_id, project, item_type,
-			       title, heading_path, context_prefix, description, snippet,
+			       title, heading_path, description, snippet,
 			       updated_at, score,
 			       ROW_NUMBER() OVER (PARTITION BY document_id ORDER BY score DESC, id ASC) AS doc_rn
 			FROM matched
 		)
 		SELECT 'doc'::text, id, document_id, project, item_type, ''::text,
-		       title, heading_path, context_prefix, description, snippet, ''::text, updated_at, score
+		       title, heading_path, description, snippet, ''::text, updated_at, score
 		FROM capped
 		WHERE doc_rn <= $5
 		ORDER BY score DESC, id ASC
@@ -1112,7 +1111,7 @@ func (s *Store) searchTrgmDoc(ctx context.Context, q *SearchQuery, limit int) ([
 func (s *Store) searchTrgmNote(ctx context.Context, q *SearchQuery, limit int) ([]SearchHit, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT 'note'::text, n.id, ''::text, n.project, n.note_type, ''::text,
-		       n.name, ''::text, ''::text, n.description, n.content, ''::text, n.updated_at,
+		       n.name, ''::text, n.description, n.content, ''::text, n.updated_at,
 		       (0.5 * word_similarity($1, n.name || ' ' || n.description || ' ' || n.content) + 0.25 * word_similarity($1, n.name))::double precision AS score
 		FROM notes n
 		WHERE ($2 = '' OR n.project = $2)
@@ -1133,7 +1132,7 @@ func (s *Store) searchTrgmGitHub(ctx context.Context, q *SearchQuery, state stri
 	rows, err := s.pool.Query(ctx, `
 		SELECT 'github'::text, g.id, ''::text, g.project, g.kind, g.state,
 		       g.title, (g.repo_full_name || '#' || g.number || ' [' || g.state || ']'),
-		       ''::text, g.milestone_title,
+		       g.milestone_title,
 		       CASE WHEN g.body <> '' THEN g.body ELSE g.title END,
 		       g.url, g.github_updated_at,
 		       (0.5 * word_similarity($1, g.repo_full_name || ' ' || g.title || ' ' || g.body) + 0.25 * word_similarity($1, g.title))::double precision AS score
@@ -1158,7 +1157,7 @@ func (s *Store) searchTrgmGitHub(ctx context.Context, q *SearchQuery, state stri
 func (s *Store) searchTrgmLearning(ctx context.Context, q *SearchQuery, limit int) ([]SearchHit, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT 'learning'::text, l.id, ''::text, l.project, l.category, l.status,
-		       l.title, ''::text, ''::text, l.evidence, l.content, ''::text, l.updated_at,
+		       l.title, ''::text, l.evidence, l.content, ''::text, l.updated_at,
 		       (0.5 * word_similarity($1, l.title || ' ' || l.content) + 0.25 * word_similarity($1, l.title))::double precision AS score
 		FROM learnings l
 		WHERE l.status = 'active'
@@ -1179,7 +1178,7 @@ func (s *Store) searchTrgmResource(ctx context.Context, q *SearchQuery, limit in
 	rows, err := s.pool.Query(ctx, `
 		SELECT 'resource'::text, r.id, ''::text, r.project, 'resource'::text, ''::text,
 		       r.title, trim(concat_ws(' | ', nullif(r.languages_text, ''), nullif(r.topics_text, ''))),
-		       ''::text, r.when_to_read,
+		       r.when_to_read,
 		       CASE WHEN r.notes <> '' THEN r.when_to_read || E'\n' || r.notes ELSE r.when_to_read END,
 		       r.url, r.updated_at,
 		       (0.5 * word_similarity($1, r.title || ' ' || r.topics_text || ' ' || r.languages_text || ' ' || r.when_to_read || ' ' || r.notes) + 0.25 * word_similarity($1, r.title || ' ' || r.topics_text))::double precision AS score
@@ -1204,7 +1203,7 @@ func scanSearchHits(rows pgx.Rows, isDistance bool) ([]SearchHit, error) {
 		var metric float64
 		if err := rows.Scan(
 			&h.Kind, &h.ID, &h.DocumentID, &h.Project, &h.Type, &h.State,
-			&h.Title, &h.HeadingPath, &h.ContextPrefix, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &metric); err != nil {
+			&h.Title, &h.HeadingPath, &h.Description, &h.Snippet, &h.URL, &h.UpdatedAt, &metric); err != nil {
 			return nil, err
 		}
 		if isDistance {

@@ -36,7 +36,7 @@ type mcpGetDocInput struct {
 
 type mcpListDocsInput struct {
 	Project string `json:"project,omitempty" jsonschema:"Optional project filter"`
-	DocType string `json:"doc_type,omitempty" jsonschema:"Optional document type filter (roadmap, chat, spec, plan, report)"`
+	DocType string `json:"doc_type,omitempty" jsonschema:"Optional document type filter (spec, plan, report, decision, guide)"`
 	Limit   int    `json:"limit,omitzero" jsonschema:"Maximum documents to list (default 50)"`
 }
 
@@ -92,10 +92,6 @@ type mcpCompareBenchmarksInput struct {
 }
 
 const mcpServerInstructions = "At session start, call get_global_instructions if your system prompt does not include global user rules. Call get_learnings and get_resources with the current project name and detected workspace languages (for example [\"go\"] or [\"rust\", \"c\"]) if active learnings and curated reading resources were not already injected by a session hook. Open and read matching curated resources when working on their topics. Call save_learning only when the user states a long-lived coding style, engineering, review, workflow, or collaboration rule that stays valid across future tasks and releases (for example, preferring private named structs over multi-field tuples in Rust). Never call save_learning for tasks, follow-up PRs, ticket or milestone triage, release holds, feature design choices, error recovery, or anything that expires after a task, PR, or release; save those with save_document (decision, plan, spec, report) or save_note instead. Never duplicate one learning across multiple projects; use project=\"general\" for cross-repo rules. MCP save_learning always creates a candidate entry for human approval."
-
-type mcpGetBriefInput struct {
-	Project string `json:"project" jsonschema:"Project name"`
-}
 
 type mcpGetGlobalInstructionsInput struct {
 	Revision int `json:"revision,omitzero" jsonschema:"Optional revision number; 0 returns the latest revision"`
@@ -178,7 +174,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search_knowledge",
-		Description: "Hybrid vector and full-text search across project documents, distilled chats, roadmaps, memory notes, synced GitHub items, and curated reading resources by default. Pass kind=\"learning\" (or call get_learnings) to search active learnings.",
+		Description: "Hybrid vector and full-text search across project documents, memory notes, synced GitHub items, and curated reading resources by default. Pass kind=\"learning\" (or call get_learnings) to search active learnings.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSearchInput) (*mcp.CallToolResult, SearchResponse, error) {
 		rerank := true
 		if in.Rerank != nil {
@@ -308,17 +304,6 @@ func (s *Server) newMCPServer() *mcp.Server {
 			rows = []store.Benchmark{}
 		}
 		return nil, mcpBenchmarksOutput{Benchmarks: rows}, err
-	})
-
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "get_project_brief",
-		Description: "Fetch the auto-maintained Markdown brief for a project, including architecture, planned GitHub roadmap and future extension points, recent chat outcomes, and memory notes.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetBriefInput) (*mcp.CallToolResult, store.ProjectBrief, error) {
-		if strings.TrimSpace(in.Project) == "" {
-			return nil, store.ProjectBrief{}, badRequestError{msg: "project is required"}
-		}
-		b, err := s.store.GetProjectBrief(ctx, in.Project)
-		return nil, b, err
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{

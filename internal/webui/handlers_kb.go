@@ -111,13 +111,6 @@ func (h *Handler) handleProjectDetailPage(w http.ResponseWriter, r *http.Request
 		project = resolved
 	}
 
-	var briefPtr *store.ProjectBrief
-	if brief, err := h.actions.Store.GetProjectBrief(ctx, project); err == nil {
-		briefPtr = &brief
-	} else if !errors.Is(err, store.ErrNotFound) {
-		writeHTMXError(w, err)
-		return
-	}
 	docs, err := h.actions.Store.ListDocuments(ctx, project, "", 100)
 	if err != nil {
 		writeHTMXError(w, err)
@@ -164,7 +157,7 @@ func (h *Handler) handleProjectDetailPage(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	if briefPtr == nil && len(docs) == 0 && len(notes) == 0 && len(benches) == 0 &&
+	if len(docs) == 0 && len(notes) == 0 && len(benches) == 0 &&
 		len(repos) == 0 && len(ghItems) == 0 && len(reviews) == 0 &&
 		len(tutorials) == 0 && len(resources) == 0 && len(jobs) == 0 {
 		writeHTMXError(w, fmt.Errorf("%w: project %q not found", store.ErrNotFound, project))
@@ -173,7 +166,6 @@ func (h *Handler) handleProjectDetailPage(w http.ResponseWriter, r *http.Request
 
 	data := ProjectDetailData{
 		Project:     project,
-		Brief:       briefPtr,
 		Documents:   docs,
 		Notes:       notes,
 		Benchmarks:  benches,

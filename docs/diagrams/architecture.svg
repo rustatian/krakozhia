@@ -110,10 +110,10 @@
   <path d="M 408 314 Q 408 304 418 304 L 698 304 Q 708 304 708 314 L 708 332 L 408 332 Z" fill="#fcf3e3"/>
   <text x="422" y="322" class="sans card-title" fill="#8f5a0d">Async Enrichment Workers</text>
   <text x="694" y="322" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">SKIP LOCKED</text>
-  <text x="422" y="350" class="mono code">enrich_doc -&gt; NN peers, supersedes/rel</text>
-  <text x="422" y="368" class="mono code">distill_chat -&gt; structured Markdown</text>
+  <text x="422" y="350" class="mono code">enrich_doc -&gt; meta, NN links, vec recovery</text>
+  <text x="422" y="368" class="mono code">enrich_note -&gt; summary, tags, embedding</text>
   <text x="422" y="386" class="mono code">extract_learnings -&gt; 30m debounce + gate</text>
-  <text x="422" y="404" class="mono code">refresh_brief &amp; org/repo roadmaps</text>
+  <text x="422" y="404" class="mono code">embed_github_item -&gt; GitHub vector sync</text>
   <text x="422" y="424" class="sans muted">Exponential backoff (30s..15m, 5 attempts)</text>
 
   <!-- Card 2C: GitHub GraphQL Syncer -->
@@ -122,7 +122,7 @@
   <text x="422" y="482" class="sans card-title" fill="#1c559c">GitHub GraphQL Syncer</text>
   <text x="694" y="482" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">every 2h</text>
   <text x="422" y="512" class="sans body">Syncs org/repo issues, PRs, and discussions</text>
-  <text x="422" y="528" class="sans muted">Seeds project roadmaps and cross-record links</text>
+  <text x="422" y="528" class="sans muted">Stores raw GitHub items and queues embeddings</text>
 
   <!-- Column 3 Header -->
   <rect x="778" y="76" width="256" height="22" rx="11" fill="#e7f0fb" stroke="#9bbbe6" stroke-width="1"/>
@@ -137,7 +137,7 @@
   <text x="792" y="170" class="mono code">notes, github_items, benchmarks, links</text>
   <text x="792" y="188" class="mono code">learnings, resources, global_instructions</text>
   <text x="792" y="206" class="mono code">reviews, review_audits, review_findings</text>
-  <text x="792" y="224" class="mono code">tutorials, enrichment_jobs, project_briefs</text>
+  <text x="792" y="224" class="mono code">tutorials, enrichment_jobs, chat_sessions</text>
   <text x="792" y="246" class="sans muted">HNSW (&lt;=&gt;), cov tsvector, selective pg_trgm</text>
   <text x="792" y="262" class="sans muted">Row locks for CAS, triage, and finding decisions</text>
 

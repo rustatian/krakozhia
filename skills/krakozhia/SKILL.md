@@ -1,6 +1,6 @@
 ---
 name: krakozhia
-description: Query and update the krakozhia knowledge base, publish interactive pre-push code reviews with multi-agent Temporal audits, and author or answer Learn the PR tutorials using MCP tools or the krakozhia CLI. Use when loading project briefs, specs, prior decisions, learnings, curated resources, or benchmarks, when saving documents, notes, learnings, resources, or benchmark results, when creating, triaging, or replying to interactive code reviews (`krakozhia review push`, `save_review_notes`, `get_review`, `get_review_comments`, `reply_review_comment`, `get_review_findings`, `challenge_review_finding`, `triage_review_findings`, `mark_findings_fixed`), or when building or answering Learn the PR tutorials (`krakozhia tutorial push`, `save_tutorial_notes`, `get_tutorial`, `get_tutorial_comments`, `reply_tutorial_comment`).
+description: Query and update the krakozhia knowledge base, publish interactive pre-push code reviews with multi-agent Temporal audits, and author or answer Learn the PR tutorials using MCP tools or the krakozhia CLI. Use when loading specs, prior decisions, learnings, curated resources, or benchmarks, when saving documents, notes, learnings, resources, or benchmark results, when creating, triaging, or replying to interactive code reviews (`krakozhia review push`, `save_review_notes`, `get_review`, `get_review_comments`, `reply_review_comment`, `get_review_findings`, `challenge_review_finding`, `triage_review_findings`, `mark_findings_fixed`), or when building or answering Learn the PR tutorials (`krakozhia tutorial push`, `save_tutorial_notes`, `get_tutorial`, `get_tutorial_comments`, `reply_tutorial_comment`).
 ---
 
 # Krakozhia Knowledge Base
@@ -13,8 +13,7 @@ When calling lazy-loaded MCP tools with nested payloads (such as `save_review_no
 
 ## Reading Knowledge
 
-- **MCP tools:** `get_project_brief`, `search_knowledge`, `list_documents`, `get_document`, `find_related`, `get_note`, `get_global_instructions`, `get_learnings`, `get_resources`, `query_benchmarks`, `compare_benchmarks`.
-- **Project brief:** `krakozhia brief <project>`
+- **MCP tools:** `search_knowledge`, `list_documents`, `get_document`, `find_related`, `get_note`, `get_global_instructions`, `get_learnings`, `get_resources`, `query_benchmarks`, `compare_benchmarks`.
 - **Hybrid search:** `krakozhia search [--project P] [--kind note|doc|github|learning|resource] [--type T] [--tag G] [--state S] [-k N] [--rerank] "<query>"`
 - **List documents:** `krakozhia list [--project P] [--type T] [-k N]`
 - **Read document, section, or note:** `krakozhia show [--revision N] [--note] <id>`

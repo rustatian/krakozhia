@@ -105,7 +105,7 @@ templ ProjectsPage(meta PageMeta, stats store.StoreStats, projects []store.Proje
 			<div class="page-header">
 				<div>
 					<h1 class="page-title">Projects</h1>
-					<p class="page-subtitle">Knowledge base briefs, documents, notes, benchmarks, and synced GitHub items.</p>
+					<p class="page-subtitle">Knowledge base documents, notes, benchmarks, and synced GitHub items.</p>
 				</div>
 				<div class="row">
 					<a class="btn" href="/reviews">Open Reviews</a>
@@ -131,9 +131,6 @@ templ ProjectsPage(meta PageMeta, stats store.StoreStats, projects []store.Proje
 						<a class="card stack stack--sm" href={ templ.SafeURL("/projects/" + url.PathEscape(p.Project)) }>
 							<div class="row row--between">
 								<span class="mono" style="font-size:14.5px;font-weight:600">{ p.Project }</span>
-								if p.HasBrief {
-									<span class="badge badge--ok">brief</span>
-								}
 							</div>
 							<div class="row">
 								<span class="badge">{ fmt.Sprintf("%d docs", p.Documents) }</span>
@@ -156,7 +153,6 @@ templ ProjectsPage(meta PageMeta, stats store.StoreStats, projects []store.Proje
 
 type ProjectDetailData struct {
 	Project     string
-	Brief       *store.ProjectBrief
 	Documents   []store.Document
 	Notes       []store.Note
 	Benchmarks  []store.Benchmark
@@ -185,17 +181,6 @@ templ ProjectDetailPage(meta PageMeta, data ProjectDetailData) {
 					<a class="btn" href={ templ.SafeURL("/resources?project=" + url.QueryEscape(data.Project)) }>Project Resources</a>
 				</div>
 			</div>
-			if data.Brief != nil && strings.TrimSpace(data.Brief.BriefMD) != "" {
-				<section class="card stack stack--sm">
-					<div class="row row--between">
-						<h2 style="margin:0;font-size:15px">Project Brief</h2>
-						<span class="subtle" style="font-size:11.5px">Updated { FormatTimeShort(data.Brief.UpdatedAt) }</span>
-					</div>
-					<div class="prose">
-						@MarkdownComponent(data.Brief.BriefMD)
-					</div>
-				</section>
-			}
 			<section class="stack stack--sm">
 				<h2 style="margin:0;font-size:15px">Documents ({ fmt.Sprintf("%d", len(data.Documents)) })</h2>
 				if len(data.Documents) == 0 {

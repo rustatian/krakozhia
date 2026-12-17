@@ -369,15 +369,8 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/vector-design", 0, "Summary text.", []string{"postgres", "pgvector"}); err != nil || !ok {
 		t.Fatalf("UpdateDocumentEnrichment: ok=%v err=%v", ok, err)
 	}
-	if ok, err := s.UpdateChunkEnrichment(ctx, "krakozhia/vector-design#0", 0, "Context prefix.", v0); err != nil || !ok {
-		t.Fatalf("UpdateChunkEnrichment: ok=%v err=%v", ok, err)
-	}
-	if err := s.UpsertProjectBrief(ctx, "krakozhia", "# Brief\nUses pgvector.", "hash123"); err != nil {
-		t.Fatalf("UpsertProjectBrief: %v", err)
-	}
-	brief, err := s.GetProjectBrief(ctx, "krakozhia")
-	if err != nil || brief.BriefMD != "# Brief\nUses pgvector." {
-		t.Fatalf("GetProjectBrief = %+v, %v", brief, err)
+	if ok, err := s.UpdateChunkEmbedding(ctx, "krakozhia/vector-design#0", 0, v0); err != nil || !ok {
+		t.Fatalf("UpdateChunkEmbedding: ok=%v err=%v", ok, err)
 	}
 	if err := s.AddRecordLink(ctx, store.RecordLink{
 		SourceKind: "doc",
@@ -395,7 +388,7 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 		t.Fatalf("enriched doc = %+v, %v", gotEnriched, err)
 	}
 	chunks, err := s.ListChunks(ctx, "krakozhia/vector-design")
-	if err != nil || len(chunks) != 1 || chunks[0].ContextPrefix != "Context prefix." {
+	if err != nil || len(chunks) != 1 || !chunks[0].HasEmbedding {
 		t.Fatalf("ListChunks = %+v, %v", chunks, err)
 	}
 	notes, err := s.ListNotes(ctx, "infra", "", 10)
@@ -403,13 +396,12 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 		t.Fatalf("ListNotes = %+v, %v", notes, err)
 	}
 	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "ghost-proj",
-		Name:             "zero-chat-doc",
-		DocType:          "note",
-		Title:            "Zero-chat project document",
-		Content:          "# Ghost\n\nShould stay hidden with 0 chats.\n",
-		SkipEnrichDoc:    true,
-		SkipRefreshBrief: true,
+		Project:       "ghost-proj",
+		Name:          "zero-chat-doc",
+		DocType:       "note",
+		Title:         "Zero-chat project document",
+		Content:       "# Ghost\n\nShould stay hidden with 0 chats.\n",
+		SkipEnrichDoc: true,
 		Chunks: []store.ChunkInput{
 			{Section: chunk.Section{Index: 0, HeadingPath: "Ghost", Content: "Should stay hidden with 0 chats."}},
 		},
@@ -585,70 +577,16 @@ func TestChatSessionStoreLifecycle(t *testing.T) {
 		t.Fatalf("GetChatSession = %+v, %v", cs, err)
 	}
 
-	// Save a chat document and mark session distilled, clearing raw_excerpt.
-	docRes, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:       "krakozhia",
-		Name:          "chat-claude-abc-123",
-		DocType:       "chat",
-		Title:         "Chat design",
-		Summary:       "Decided to distill sessions on GPU.",
-		Tags:          []string{"chat", "gpu"},
-		Content:       "# Chat design\n\n## Decisions Made\nDistill sessions on GPU.\n",
-		SourceAgent:   "claude",
-		SkipEnrichDoc: true,
-		Chunks: []store.ChunkInput{
-			{Section: chunk.Section{Index: 0, HeadingPath: "Chat design > Decisions Made", Content: "Distill sessions on GPU."}},
-		},
-	})
-	if err != nil || docRes.ID != "krakozhia/chat-claude-abc-123" {
-		t.Fatalf("SaveDocument chat = %+v, %v", docRes, err)
-	}
-	if err := s.MarkChatDistilled(ctx, cs.ID, docRes.ID, cs.TranscriptHash); err != nil {
-		t.Fatalf("MarkChatDistilled: %v", err)
-	}
-	afterDistill, err := s.GetChatSession(ctx, cs.ID)
-	if err != nil || afterDistill.RawExcerpt == "" || afterDistill.DistilledHash != cs.TranscriptHash || afterDistill.DocumentID == nil || *afterDistill.DocumentID != docRes.ID {
-		t.Fatalf("after MarkChatDistilled = %+v, %v (expected raw_excerpt retained until learnings extracted)", afterDistill, err)
-	}
+	// Mark learnings extracted and confirm raw_excerpt is cleared immediately.
 	if err := s.MarkChatLearningsExtracted(ctx, cs.ID, cs.TranscriptHash); err != nil {
 		t.Fatalf("MarkChatLearningsExtracted: %v", err)
 	}
 	after, err := s.GetChatSession(ctx, cs.ID)
-	if err != nil || after.RawExcerpt != "" || after.DistilledHash != cs.TranscriptHash || after.LearningsHash != cs.TranscriptHash {
-		t.Fatalf("after both chat markers = %+v, %v", after, err)
+	if err != nil || after.RawExcerpt != "" || after.LearningsHash != cs.TranscriptHash {
+		t.Fatalf("after MarkChatLearningsExtracted = %+v, %v", after, err)
 	}
 
-	// Verify reverse completion order (learnings extracted before distillation) also clears raw_excerpt once both finish.
-	queuedRev, err := s.UpsertChatSession(ctx, store.IngestChatInput{
-		SourceAgent: "codex",
-		ExternalID:  "rev-456",
-		Project:     "krakozhia",
-		Title:       "Reverse order session",
-		RawExcerpt:  "User: Keep functions short.\nAssistant: Understood.",
-	})
-	if err != nil || !queuedRev {
-		t.Fatalf("UpsertChatSession rev = %v, %v", queuedRev, err)
-	}
-	csRev, err := s.GetChatSession(ctx, "codex:rev-456")
-	if err != nil {
-		t.Fatalf("GetChatSession rev: %v", err)
-	}
-	if err := s.MarkChatLearningsExtracted(ctx, csRev.ID, csRev.TranscriptHash); err != nil {
-		t.Fatalf("MarkChatLearningsExtracted rev: %v", err)
-	}
-	afterLearnOnly, err := s.GetChatSession(ctx, csRev.ID)
-	if err != nil || afterLearnOnly.RawExcerpt == "" || afterLearnOnly.LearningsHash != csRev.TranscriptHash {
-		t.Fatalf("after learnings only = %+v, %v (expected raw_excerpt retained until distilled)", afterLearnOnly, err)
-	}
-	if err := s.MarkChatDistilled(ctx, csRev.ID, docRes.ID, csRev.TranscriptHash); err != nil {
-		t.Fatalf("MarkChatDistilled rev: %v", err)
-	}
-	afterRevBoth, err := s.GetChatSession(ctx, csRev.ID)
-	if err != nil || afterRevBoth.RawExcerpt != "" || afterRevBoth.DistilledHash != csRev.TranscriptHash {
-		t.Fatalf("after rev both = %+v, %v", afterRevBoth, err)
-	}
-
-	// Verify stale MarkChatDistilled and MarkChatLearningsExtracted do not clear a newer pending raw_excerpt or overwrite hashes.
+	// Verify stale MarkChatLearningsExtracted does not clear a newer pending raw_excerpt or overwrite learnings_hash.
 	if _, err := s.UpsertChatSession(ctx, store.IngestChatInput{
 		SourceAgent: "claude",
 		ExternalID:  "abc-123",
@@ -662,18 +600,19 @@ func TestChatSessionStoreLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetChatSession updated: %v", err)
 	}
-	if err := s.MarkChatLearningsExtracted(ctx, cs.ID, csNew.TranscriptHash); err != nil {
-		t.Fatalf("current MarkChatLearningsExtracted: %v", err)
-	}
-	if err := s.MarkChatDistilled(ctx, cs.ID, docRes.ID, cs.TranscriptHash); err != nil {
-		t.Fatalf("stale MarkChatDistilled: %v", err)
-	}
 	if err := s.MarkChatLearningsExtracted(ctx, cs.ID, cs.TranscriptHash); err != nil {
 		t.Fatalf("stale MarkChatLearningsExtracted: %v", err)
 	}
 	afterStale, err := s.GetChatSession(ctx, cs.ID)
-	if err != nil || afterStale.RawExcerpt == "" || afterStale.LearningsHash != csNew.TranscriptHash {
-		t.Fatalf("stale chat markers corrupted newer session: %+v, err=%v", afterStale, err)
+	if err != nil || afterStale.RawExcerpt == "" || afterStale.LearningsHash != cs.TranscriptHash {
+		t.Fatalf("stale chat marker corrupted newer session: %+v, err=%v", afterStale, err)
+	}
+	if err := s.MarkChatLearningsExtracted(ctx, cs.ID, csNew.TranscriptHash); err != nil {
+		t.Fatalf("current MarkChatLearningsExtracted: %v", err)
+	}
+	afterCurrent, err := s.GetChatSession(ctx, cs.ID)
+	if err != nil || afterCurrent.RawExcerpt != "" || afterCurrent.LearningsHash != csNew.TranscriptHash {
+		t.Fatalf("current MarkChatLearningsExtracted failed to clear excerpt: %+v, err=%v", afterCurrent, err)
 	}
 }
 
@@ -745,31 +684,6 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 		t.Fatalf("expected superseded doc penalized and annotated, got %+v", hits)
 	}
 
-	// Saving an org roadmap with SkipRefreshBrief must not pollute ListProjects or enqueue refresh_brief.
-	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "rapira-rs",
-		Name:             "org-roadmap",
-		DocType:          "roadmap",
-		Title:            "Org Roadmap",
-		Content:          "# Org Roadmap\n\nDirection.\n",
-		SkipEnrichDoc:    true,
-		SkipRefreshBrief: true,
-		Chunks: []store.ChunkInput{
-			{Section: chunk.Section{Index: 0, HeadingPath: "Org Roadmap", Content: "Direction."}},
-		},
-	}); err != nil {
-		t.Fatalf("SaveDocument org-roadmap: %v", err)
-	}
-	preSummaries, err := s.ListProjectSummaries(ctx)
-	if err != nil {
-		t.Fatalf("ListProjectSummaries: %v", err)
-	}
-	for _, ps := range preSummaries {
-		if ps.Project == "rapira-rs" {
-			t.Fatalf("ListProjectSummaries should exclude org-roadmap-only owners, got %+v", preSummaries)
-		}
-	}
-
 	// Drain existing jobs, then test concurrent follow-up enqueue while running and startup ReclaimRunningJobs.
 	for {
 		j, err := s.ClaimNextJob(ctx)
@@ -783,16 +697,16 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 			t.Fatalf("drain CompleteJob: %v", err)
 		}
 	}
-	if err := s.EnqueueJob(ctx, "refresh_brief", "project", "krakozhia"); err != nil {
-		t.Fatalf("EnqueueJob #1: %v", err)
+	if err := s.Exec(ctx, `INSERT INTO enrichment_jobs (job_type, target_kind, target_id, project) VALUES ('enrich_doc', 'doc', 'krakozhia/old-design', 'krakozhia')`); err != nil {
+		t.Fatalf("insert enrich_doc #1: %v", err)
 	}
 	j1, err := s.ClaimNextJob(ctx)
-	if err != nil || j1 == nil || j1.JobType != "refresh_brief" || j1.LeaseOwner == "" || j1.LeaseExpiresAt == nil {
+	if err != nil || j1 == nil || j1.JobType != "enrich_doc" || j1.LeaseOwner == "" || j1.LeaseExpiresAt == nil {
 		t.Fatalf("ClaimNextJob #1 = %+v, err=%v", j1, err)
 	}
 	// Enqueue follow-up while j1 is running; 004_job_queue.sql allows one pending row alongside running.
-	if err := s.EnqueueJob(ctx, "refresh_brief", "project", "krakozhia"); err != nil {
-		t.Fatalf("EnqueueJob while running: %v", err)
+	if err := s.Exec(ctx, `INSERT INTO enrichment_jobs (job_type, target_kind, target_id, project) VALUES ('enrich_doc', 'doc', 'krakozhia/old-design', 'krakozhia')`); err != nil {
+		t.Fatalf("insert enrich_doc while running: %v", err)
 	}
 	// Concurrent startup reclaim must NOT steal an unexpired running job.
 	if err := s.ReclaimRunningJobs(ctx); err != nil {
@@ -826,14 +740,14 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 	}
 
 	// Verify ListEnrichmentJobs orders running -> pending -> failed -> done and supports status and project filters.
-	if err := s.EnqueueJob(ctx, "enrich_doc", "doc", "krakozhia/new-design"); err != nil {
-		t.Fatalf("EnqueueJob pending: %v", err)
+	if err := s.Exec(ctx, `INSERT INTO enrichment_jobs (job_type, target_kind, target_id, project) VALUES ('enrich_doc', 'doc', 'krakozhia/new-design', 'krakozhia')`); err != nil {
+		t.Fatalf("insert enrich_doc pending: %v", err)
 	}
 	if err := s.Exec(ctx, `INSERT INTO enrichment_jobs (job_type, target_kind, target_id, project, status, attempts, last_error) VALUES ('enrich_note', 'note', 'krakozhia/bad', 'krakozhia', 'failed', 5, 'gpu timeout')`); err != nil {
 		t.Fatalf("insert failed job: %v", err)
 	}
-	if err := s.EnqueueJob(ctx, "refresh_brief", "project", "other-proj"); err != nil {
-		t.Fatalf("EnqueueJob other-proj: %v", err)
+	if err := s.Exec(ctx, `INSERT INTO enrichment_jobs (job_type, target_kind, target_id, project) VALUES ('enrich_doc', 'doc', 'other-proj/spec', 'other-proj')`); err != nil {
+		t.Fatalf("insert enrich_doc other-proj: %v", err)
 	}
 	allJobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Limit: 10})
 	if err != nil || len(allJobs) < 5 {
@@ -867,8 +781,16 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 			('claude:sum-other', 'claude', 'sum-other', 'other-proj', 'hash-sum-o', '')`); err != nil {
 		t.Fatalf("seed chat_sessions for summaries: %v", err)
 	}
-	if err := s.UpsertProjectBrief(ctx, "no-chat-brief", "# No chat brief", "hash-no-chat"); err != nil {
-		t.Fatalf("UpsertProjectBrief no-chat-brief: %v", err)
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project:       "no-chat-proj",
+		Name:          "spec",
+		DocType:       "spec",
+		Title:         "Zero-chat spec",
+		Content:       "# Zero-chat spec\n\nHidden without chats.\n",
+		SkipEnrichDoc: true,
+		Chunks:        []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Spec", Content: "Hidden."}}},
+	}); err != nil {
+		t.Fatalf("SaveDocument no-chat-proj: %v", err)
 	}
 	summaries, err := s.ListProjectSummaries(ctx)
 	if err != nil {
@@ -878,11 +800,8 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 	for _, ps := range summaries {
 		byProj[ps.Project] = ps
 	}
-	if _, hasOrg := byProj["rapira-rs"]; hasOrg {
-		t.Fatalf("ListProjectSummaries should exclude org-roadmap-only owner rapira-rs: %+v", summaries)
-	}
-	if _, hasNoChat := byProj["no-chat-brief"]; hasNoChat {
-		t.Fatalf("ListProjectSummaries should exclude zero-chat brief project no-chat-brief: %+v", summaries)
+	if _, hasNoChat := byProj["no-chat-proj"]; hasNoChat {
+		t.Fatalf("ListProjectSummaries should exclude zero-chat project no-chat-proj: %+v", summaries)
 	}
 	kSum, ok := byProj["krakozhia"]
 	if !ok || kSum.Documents != 2 || kSum.ActiveJobs != 2 || kSum.FailedJobs != 1 {
@@ -965,24 +884,18 @@ func TestUpsertChatSessionExtractLearningsDebounce(t *testing.T) {
 				}
 			}
 
-			// distill_chat must always be immediately claimable regardless of session recency.
 			j1, err := s.ClaimNextJob(ctx)
-			if err != nil || j1 == nil || j1.JobType != "distill_chat" {
-				t.Fatalf("first ClaimNextJob = %+v, err=%v; want distill_chat", j1, err)
-			}
-
-			j2, err := s.ClaimNextJob(ctx)
 			if err != nil {
-				t.Fatalf("second ClaimNextJob: %v", err)
+				t.Fatalf("ClaimNextJob: %v", err)
 			}
 			if tc.wantClaimLearnings {
-				if j2 == nil || j2.JobType != "extract_learnings" {
-					t.Fatalf("second ClaimNextJob = %+v, want extract_learnings", j2)
+				if j1 == nil || j1.JobType != "extract_learnings" {
+					t.Fatalf("ClaimNextJob = %+v, want extract_learnings", j1)
 				}
 				return
 			}
-			if j2 != nil {
-				t.Fatalf("expected extract_learnings to stay deferred, but ClaimNextJob returned %+v", j2)
+			if j1 != nil {
+				t.Fatalf("expected extract_learnings to stay deferred, but ClaimNextJob returned %+v", j1)
 			}
 
 			pending, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "pending", Limit: 10})
@@ -1037,12 +950,6 @@ func TestWeightedFTSPgTrgmStateAndLearningSearch(t *testing.T) {
 	}
 	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/heading-hit", 0, "Covers xylophone summary metadata.", []string{"search"}); err != nil || !ok {
 		t.Fatalf("UpdateDocumentEnrichment: ok=%v err=%v", ok, err)
-	}
-	if ok, err := s.UpdateChunkEnrichment(ctx, "krakozhia/heading-hit#0", 0, "Storage architecture prefix.", vMatch); err != nil || !ok {
-		t.Fatalf("UpdateChunkEnrichment heading-hit: ok=%v err=%v", ok, err)
-	}
-	if ok, err := s.UpdateChunkEnrichment(ctx, "krakozhia/body-hit#0", 0, "Storage architecture prefix.", vOrth); err != nil || !ok {
-		t.Fatalf("UpdateChunkEnrichment body-hit: ok=%v err=%v", ok, err)
 	}
 
 	// Note with compound identifier for pg_trgm substring and typo matching.
@@ -1127,12 +1034,11 @@ func TestWeightedFTSPgTrgmStateAndLearningSearch(t *testing.T) {
 	}
 
 	cases := []struct {
-		name              string
-		query             store.SearchQuery
-		wantTopID         string
-		wantCount         int
-		wantContextPrefix string
-		wantState         string
+		name      string
+		query     store.SearchQuery
+		wantTopID string
+		wantCount int
+		wantState string
 	}{
 		{
 			name: "heading match outranks equal-length body match via setweight",
@@ -1142,9 +1048,8 @@ func TestWeightedFTSPgTrgmStateAndLearningSearch(t *testing.T) {
 				Kind:  "doc",
 				Limit: 5,
 			},
-			wantTopID:         "krakozhia/heading-hit#0",
-			wantCount:         2,
-			wantContextPrefix: "Storage architecture prefix.",
+			wantTopID: "krakozhia/heading-hit#0",
+			wantCount: 2,
 		},
 		{
 			name: "document summary matches chunk full-text search",
@@ -1243,9 +1148,6 @@ func TestWeightedFTSPgTrgmStateAndLearningSearch(t *testing.T) {
 			}
 			if tc.wantTopID != "" && hits[0].ID != tc.wantTopID {
 				t.Fatalf("top hit ID = %q, want %q (hits=%+v)", hits[0].ID, tc.wantTopID, hits)
-			}
-			if tc.wantContextPrefix != "" && hits[0].ContextPrefix != tc.wantContextPrefix {
-				t.Fatalf("ContextPrefix = %q, want %q", hits[0].ContextPrefix, tc.wantContextPrefix)
 			}
 			if tc.wantState != "" && hits[0].State != tc.wantState {
 				t.Fatalf("State = %q, want %q", hits[0].State, tc.wantState)
@@ -1638,26 +1540,18 @@ func TestClaimNextJobPriorityOrder(t *testing.T) {
 	enqueueOrder := [][3]string{
 		{"embed_github_item", "github", "rustatian/krakozhia#issue:1"},
 		{"extract_learnings", "chat", "claude:s1"},
-		{"refresh_brief", "project", "krakozhia"},
-		{"distill_project_roadmap", "project", "krakozhia"},
-		{"distill_org_roadmap", "org", "rustatian"},
-		{"distill_chat", "chat", "claude:s2"},
 		{"enrich_note", "note", "krakozhia/n1"},
 		{"enrich_doc", "doc", "krakozhia/d1"},
 	}
 	for _, spec := range enqueueOrder {
-		if err := s.EnqueueJob(ctx, spec[0], spec[1], spec[2]); err != nil {
-			t.Fatalf("EnqueueJob(%s): %v", spec[0], err)
+		if err := s.Exec(ctx, `INSERT INTO enrichment_jobs (job_type, target_kind, target_id, project) VALUES ($1, $2, $3, 'krakozhia')`, spec[0], spec[1], spec[2]); err != nil {
+			t.Fatalf("insert job %s: %v", spec[0], err)
 		}
 	}
 
 	wantOrder := []string{
 		"enrich_note",
 		"enrich_doc",
-		"distill_chat",
-		"distill_org_roadmap",
-		"distill_project_roadmap",
-		"refresh_brief",
 		"embed_github_item",
 		"extract_learnings",
 	}
@@ -1677,52 +1571,84 @@ func TestClaimNextJobPriorityOrder(t *testing.T) {
 	}
 }
 
-func TestDeleteOrgRoadmapRefreshesChildProjectsNotOwner(t *testing.T) {
+func TestMigration035RemovesNoisyEnrichmentArtifacts(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
 
-	if _, err := s.UpsertChatSession(ctx, store.IngestChatInput{
-		SourceAgent: "claude",
-		ExternalID:  "org-del-chat",
-		Project:     "child-proj",
-		Title:       "Child session",
-		RawExcerpt:  "User: Track child-proj.\nAssistant: Done.",
+	// Seed retired records and user-authored records, then replay migration 035 to verify cleanup and preservation.
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia", Name: "chat-claude-old", DocType: "chat", Title: "Distilled Chat",
+		SourceAgent: "claude", Content: "# Distilled Chat\n\nOld summary.\n", SkipEnrichDoc: true,
+		Chunks: []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Distilled Chat", Content: "Old summary."}}},
 	}); err != nil {
-		t.Fatalf("UpsertChatSession: %v", err)
-	}
-	if err := s.UpsertGitHubRepo(ctx, store.GitHubRepo{
-		FullName: "my-org/child-repo",
-		Owner:    "my-org",
-		Name:     "child-repo",
-		Project:  "child-proj",
-	}); err != nil {
-		t.Fatalf("UpsertGitHubRepo: %v", err)
+		t.Fatalf("SaveDocument chat: %v", err)
 	}
 	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "my-org",
-		Name:             "org-roadmap",
-		DocType:          "roadmap",
-		Title:            "my-org Roadmap",
-		Content:          "# my-org Roadmap\n\nDirection.\n",
-		SkipEnrichDoc:    true,
-		SkipRefreshBrief: true,
-		Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Roadmap", Content: "Direction."}}},
+		Project: "krakozhia", Name: "roadmap", DocType: "roadmap", Title: "Generated Roadmap",
+		SourceAgent: "githubsync", Content: "# Generated Roadmap\n\nAuto roadmap.\n", SkipEnrichDoc: true,
+		Chunks: []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Generated Roadmap", Content: "Auto roadmap."}}},
 	}); err != nil {
-		t.Fatalf("SaveDocument org-roadmap: %v", err)
+		t.Fatalf("SaveDocument generated roadmap: %v", err)
 	}
-	if err := s.Exec(ctx, `DELETE FROM enrichment_jobs`); err != nil {
-		t.Fatalf("clear jobs: %v", err)
+	if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
+		Project: "krakozhia", Name: "keep-spec", DocType: "spec", Title: "Keep Spec",
+		SourceAgent: "claude", Content: "# Keep Spec\n\nHand-authored spec.\n", SkipEnrichDoc: true,
+		Chunks: []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Keep Spec", Content: "Hand-authored spec."}}},
+	}); err != nil {
+		t.Fatalf("SaveDocument keep-spec: %v", err)
+	}
+	if err := s.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "doc", SourceID: "krakozhia/chat-claude-old",
+		TargetKind: "doc", TargetID: "krakozhia/keep-spec",
+		Relation: "related_to", Source: "auto",
+	}); err != nil {
+		t.Fatalf("AddRecordLink: %v", err)
+	}
+	if err := s.Exec(ctx, `UPDATE chunks SET context_prefix = 'noisy LLM prefix' WHERE document_id = 'krakozhia/keep-spec'`); err != nil {
+		t.Fatalf("seed chunk context_prefix: %v", err)
+	}
+	if err := s.Exec(ctx, `
+		INSERT INTO chat_sessions (id, source_agent, external_id, project, transcript_hash, learnings_hash, raw_excerpt)
+		VALUES ('claude:done-chat', 'claude', 'done-chat', 'krakozhia', 'h-done', 'h-done', 'stale excerpt')`); err != nil {
+		t.Fatalf("seed chat_session: %v", err)
+	}
+	if err := s.Exec(ctx, `
+		INSERT INTO enrichment_jobs (job_type, target_kind, target_id, project) VALUES
+		('distill_chat', 'chat', 'claude:done-chat', 'krakozhia'),
+		('distill_org_roadmap', 'org', 'rustatian', 'rustatian'),
+		('distill_project_roadmap', 'project', 'krakozhia', 'krakozhia'),
+		('refresh_brief', 'project', 'krakozhia', 'krakozhia')`); err != nil {
+		t.Fatalf("seed retired enrichment jobs: %v", err)
+	}
+	if err := s.Exec(ctx, `DELETE FROM schema_migrations WHERE version = '035_remove_noisy_enrichment.sql'`); err != nil {
+		t.Fatalf("reset migration 35 record: %v", err)
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("replay Migrate(35): %v", err)
 	}
 
-	if err := s.DeleteDocument(ctx, "my-org/org-roadmap"); err != nil {
-		t.Fatalf("DeleteDocument org-roadmap: %v", err)
+	if _, err := s.GetDocument(ctx, "krakozhia/chat-claude-old", 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected chat doc deleted by migration 35, got err=%v", err)
 	}
-	jobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "pending", Limit: 10})
-	if err != nil {
-		t.Fatalf("ListEnrichmentJobs: %v", err)
+	if _, err := s.GetDocument(ctx, "krakozhia/roadmap", 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected githubsync roadmap deleted by migration 35, got err=%v", err)
 	}
-	if len(jobs) != 1 || jobs[0].JobType != "refresh_brief" || jobs[0].TargetID != "child-proj" {
-		t.Fatalf("pending jobs after deleting org-roadmap = %+v, want single refresh_brief for child-proj", jobs)
+	if doc, err := s.GetDocument(ctx, "krakozhia/keep-spec", 0); err != nil || doc.ID != "krakozhia/keep-spec" {
+		t.Fatalf("expected user spec preserved by migration 35, got %+v err=%v", doc, err)
+	}
+	if links, err := s.ListRecordLinks(ctx, "doc", "krakozhia/keep-spec"); err != nil || len(links) != 0 {
+		t.Fatalf("expected orphaned link to deleted chat doc removed, got %+v err=%v", links, err)
+	}
+	cs, err := s.GetChatSession(ctx, "claude:done-chat")
+	if err != nil || cs.RawExcerpt != "" {
+		t.Fatalf("expected completed chat raw_excerpt cleared, got %+v err=%v", cs, err)
+	}
+	if hits, err := s.SearchKnowledge(ctx, store.SearchQuery{Form: store.FormText, Text: "noisy", Kind: "doc", Limit: 5}); err != nil || len(hits) != 0 {
+		t.Fatalf("expected cleared context_prefix removed from FTS, got %+v err=%v", hits, err)
+	}
+	jobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: "krakozhia", Limit: 20})
+	if err != nil || len(jobs) != 0 {
+		t.Fatalf("expected retired jobs deleted by migration 35, got %+v err=%v", jobs, err)
 	}
 }
 
@@ -1736,25 +1662,26 @@ func TestUpsertChatSessionRetryFailedStages(t *testing.T) {
 		Project:     "krakozhia",
 		Title:       "Exhausted chat",
 		RawExcerpt:  "User: Fix retries.\nAssistant: Checking.",
+		UpdatedAt:   new(time.Now().UTC().Add(-2 * time.Hour)),
 	}
 	queued, err := s.UpsertChatSession(ctx, in)
 	if err != nil || !queued {
 		t.Fatalf("initial UpsertChatSession = (%v, %v), want (true, nil)", queued, err)
 	}
 
-	// Exhaust distill_chat after 5 attempts while leaving extract_learnings pending.
+	// Exhaust extract_learnings after 5 attempts.
 	for range 5 {
 		j, err := s.ClaimNextJob(ctx)
-		if err != nil || j == nil || j.JobType != "distill_chat" {
-			t.Fatalf("ClaimNextJob distill_chat = (%+v, %v)", j, err)
+		if err != nil || j == nil || j.JobType != "extract_learnings" {
+			t.Fatalf("ClaimNextJob extract_learnings = (%+v, %v)", j, err)
 		}
-		if err := s.FailJob(ctx, j.ID, j.LeaseOwner, j.Attempts, "gpu outage", 0); err != nil {
+		if err := s.FailJob(ctx, j.ID, j.LeaseOwner, j.Attempts, "inference outage", 0); err != nil {
 			t.Fatalf("FailJob: %v", err)
 		}
 	}
 	failedJobs, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "failed", Limit: 10})
-	if err != nil || len(failedJobs) != 1 || failedJobs[0].JobType != "distill_chat" {
-		t.Fatalf("expected 1 failed distill_chat job, got %+v, err=%v", failedJobs, err)
+	if err != nil || len(failedJobs) != 1 || failedJobs[0].JobType != "extract_learnings" {
+		t.Fatalf("expected 1 failed extract_learnings job, got %+v, err=%v", failedJobs, err)
 	}
 
 	// Duplicate normal sync remains unchanged.
@@ -1763,45 +1690,29 @@ func TestUpsertChatSessionRetryFailedStages(t *testing.T) {
 		t.Fatalf("normal re-upsert = (%v, %v), want (false, nil)", queued, err)
 	}
 
-	// RetryFailed re-queues only the exhausted distill_chat stage.
+	// RetryFailed re-queues the exhausted extract_learnings stage.
 	retryIn := in
 	retryIn.RetryFailed = true
 	queued, err = s.UpsertChatSession(ctx, retryIn)
 	if err != nil || !queued {
 		t.Fatalf("RetryFailed UpsertChatSession = (%v, %v), want (true, nil)", queued, err)
 	}
-	// Duplicate retry while distill_chat is already pending must be a no-op.
+	// Duplicate retry while extract_learnings is already pending must be a no-op.
 	queued, err = s.UpsertChatSession(ctx, retryIn)
 	if err != nil || queued {
 		t.Fatalf("duplicate RetryFailed while pending = (%v, %v), want (false, nil)", queued, err)
 	}
 
-	// Mark both stages completed and confirm RetryFailed does not re-queue finished transcripts.
+	// Mark learnings extracted and confirm RetryFailed does not re-queue finished transcripts.
 	cs, err := s.GetChatSession(ctx, "codex:retry-exhausted")
 	if err != nil {
 		t.Fatalf("GetChatSession: %v", err)
-	}
-	savedDoc, err := s.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "krakozhia",
-		Name:             "chat-codex-retry-exhausted",
-		DocType:          "chat",
-		Title:            "Exhausted chat",
-		Content:          "# Exhausted chat\n\nDistilled summary.\n",
-		SourceAgent:      "codex",
-		SkipEnrichDoc:    true,
-		SkipRefreshBrief: true,
-	})
-	if err != nil {
-		t.Fatalf("SaveDocument: %v", err)
-	}
-	if err := s.MarkChatDistilled(ctx, cs.ID, savedDoc.ID, cs.TranscriptHash); err != nil {
-		t.Fatalf("MarkChatDistilled: %v", err)
 	}
 	if err := s.MarkChatLearningsExtracted(ctx, cs.ID, cs.TranscriptHash); err != nil {
 		t.Fatalf("MarkChatLearningsExtracted: %v", err)
 	}
 	queued, err = s.UpsertChatSession(ctx, retryIn)
 	if err != nil || queued {
-		t.Fatalf("RetryFailed on already distilled transcript = (%v, %v), want (false, nil)", queued, err)
+		t.Fatalf("RetryFailed on already extracted transcript = (%v, %v), want (false, nil)", queued, err)
 	}
 }

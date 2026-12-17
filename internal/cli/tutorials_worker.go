@@ -1067,12 +1067,12 @@ func buildTutorialGenerationPrompt(tut *store.Tutorial, refDir, repoMapDir, clai
 	}
 	b.WriteString("\nInstructions:\n")
 	if tut.ReviewID != nil {
-		fmt.Fprintf(&b, "1. Read %s, %s, and %s to understand the source PR design, invariants, and edge cases. Also query krakozhia MCP tools for project brief, specs, or learnings.\n",
+		fmt.Fprintf(&b, "1. Read %s, %s, and %s to understand the source PR design, invariants, and edge cases. Also query krakozhia MCP tools for specs, notes, or learnings.\n",
 			filepath.Join(refDir, "review", "manifest.md"),
 			filepath.Join(refDir, "review", "review.json"),
 			filepath.Join(refDir, "review", "files"))
 	} else {
-		fmt.Fprintf(&b, "1. Read %s and query krakozhia MCP tools for project brief, specs, or learnings.\n",
+		fmt.Fprintf(&b, "1. Read %s and query krakozhia MCP tools for specs, notes, or learnings.\n",
 			filepath.Join(refDir, "tutorial_request.json"))
 	}
 	b.WriteString("2. Build a standalone 20-30% scope implementation inside the current directory (do not copy reference files here; do not re-implement the full PR).\n")

@@ -155,16 +155,16 @@ func TestMultiHopSupersedeFindRelatedAndGraphBoost(t *testing.T) {
 		t.Fatalf("RecordBenchmark: %v", err)
 	}
 
-	// 1. Multi-hop ListSupersededDocs resolves spec-v1 all the way to spec-v3 (not spec-v2).
-	sup, err := s.ListSupersededDocs(ctx, []string{"krakozhia/spec-v1", "krakozhia/spec-v2", "krakozhia/spec-v3"})
+	// 1. Multi-hop ListSupersededDocsDetailed resolves spec-v1 all the way to spec-v3 (not spec-v2).
+	sup, err := s.ListSupersededDocsDetailed(ctx, []string{"krakozhia/spec-v1", "krakozhia/spec-v2", "krakozhia/spec-v3"})
 	if err != nil {
-		t.Fatalf("ListSupersededDocs: %v", err)
+		t.Fatalf("ListSupersededDocsDetailed: %v", err)
 	}
-	if sup["krakozhia/spec-v1"] != "krakozhia/spec-v3" {
-		t.Fatalf("sup[spec-v1] = %q, want krakozhia/spec-v3", sup["krakozhia/spec-v1"])
+	if sup["krakozhia/spec-v1"].SupersededBy != "krakozhia/spec-v3" || !sup["krakozhia/spec-v1"].Confirmed {
+		t.Fatalf("sup[spec-v1] = %+v, want krakozhia/spec-v3 confirmed", sup["krakozhia/spec-v1"])
 	}
-	if sup["krakozhia/spec-v2"] != "krakozhia/spec-v3" {
-		t.Fatalf("sup[spec-v2] = %q, want krakozhia/spec-v3", sup["krakozhia/spec-v2"])
+	if sup["krakozhia/spec-v2"].SupersededBy != "krakozhia/spec-v3" || !sup["krakozhia/spec-v2"].Confirmed {
+		t.Fatalf("sup[spec-v2] = %+v, want krakozhia/spec-v3 confirmed", sup["krakozhia/spec-v2"])
 	}
 	if _, ok := sup["krakozhia/spec-v3"]; ok {
 		t.Fatalf("spec-v3 should not be superseded: %+v", sup)
@@ -245,7 +245,7 @@ func TestMultiHopSupersedeFindRelatedAndGraphBoost(t *testing.T) {
 		t.Fatalf("expected spec-v3 search hit to carry Related graph pointers: %+v", hits)
 	}
 
-	// 4. Cycle guard: mutual supersedes links terminate in both ListSupersededDocs and FindRelated.
+	// 4. Cycle guard: mutual supersedes links terminate in both ListSupersededDocsDetailed and FindRelated.
 	for _, name := range []string{"cyc-a", "cyc-b"} {
 		if _, err := s.SaveDocument(ctx, store.SaveDocumentInput{
 			Project: "krakozhia",
@@ -268,11 +268,11 @@ func TestMultiHopSupersedeFindRelatedAndGraphBoost(t *testing.T) {
 			t.Fatalf("AddRecordLink cycle %+v: %v", link, err)
 		}
 	}
-	cycSup, err := s.ListSupersededDocs(ctx, []string{"krakozhia/cyc-a", "krakozhia/cyc-b"})
+	cycSup, err := s.ListSupersededDocsDetailed(ctx, []string{"krakozhia/cyc-a", "krakozhia/cyc-b"})
 	if err != nil {
-		t.Fatalf("ListSupersededDocs cycle: %v", err)
+		t.Fatalf("ListSupersededDocsDetailed cycle: %v", err)
 	}
-	if cycSup["krakozhia/cyc-a"] != "krakozhia/cyc-b" || cycSup["krakozhia/cyc-b"] != "krakozhia/cyc-a" {
+	if cycSup["krakozhia/cyc-a"].SupersededBy != "krakozhia/cyc-b" || cycSup["krakozhia/cyc-b"].SupersededBy != "krakozhia/cyc-a" {
 		t.Fatalf("unexpected cycle supersede result: %+v", cycSup)
 	}
 	cycRel, err := s.FindRelated(ctx, "doc", "krakozhia/cyc-a", 4, 5)

@@ -114,7 +114,6 @@ type fakeSyncStore struct {
 	projByRepo    map[string][]string
 	chatProjects  map[string]bool
 	aliases       map[string]string
-	jobs          []string
 	failItemWrite bool
 }
 
@@ -185,11 +184,6 @@ func (f *fakeSyncStore) ListProjectsForRepo(_ context.Context, repoFullName stri
 		return nil, nil
 	}
 	return []string{name}, nil
-}
-
-func (f *fakeSyncStore) EnqueueJob(_ context.Context, jobType, targetKind, targetID string) error {
-	f.jobs = append(f.jobs, jobType+":"+targetKind+":"+targetID)
-	return nil
 }
 
 func (f *fakeSyncStore) ListChatProjects(context.Context) (map[string]bool, error) {
@@ -600,28 +594,18 @@ func TestSyncAllGraphQLAndIdempotency(t *testing.T) {
 	if st.items["rapira-rs/rapira#pr:402"].State != "merged" {
 		t.Fatalf("merged PR state = %q, want merged", st.items["rapira-rs/rapira#pr:402"].State)
 	}
-	// Verify org roadmap job is enqueued before mapped project roadmap jobs.
-	wantJobs := []string{
-		"distill_org_roadmap:org:rapira-rs",
-		"distill_project_roadmap:project:core",
-		"distill_project_roadmap:project:rapira",
-	}
-	if !slices.Equal(st.jobs, wantJobs) {
-		t.Fatalf("enqueued jobs = %v, want %v", st.jobs, wantJobs)
-	}
 
-	// Second identical sync must enqueue zero new roadmap jobs.
-	st.jobs = nil
+	// Second identical sync must be idempotent with zero changed items.
 	sum2, err := syncer.SyncAll(t.Context())
 	if err != nil {
 		t.Fatalf("SyncAll #2: %v", err)
 	}
-	if len(st.jobs) != 0 || sum2.ItemsChanged != 0 {
-		t.Fatalf("second identical sync not idempotent: jobs=%v summary=%+v", st.jobs, sum2)
+	if sum2.ItemsChanged != 0 {
+		t.Fatalf("second identical sync not idempotent: summary=%+v", sum2)
 	}
 }
 
-func TestSyncStandaloneReposSkipsOrgRoadmap(t *testing.T) {
+func TestSyncStandaloneRepos(t *testing.T) {
 	t.Parallel()
 
 	now := time.Date(2026, 11, 28, 13, 0, 0, 0, time.UTC)
@@ -729,10 +713,6 @@ func TestSyncStandaloneReposSkipsOrgRoadmap(t *testing.T) {
 	}
 	if sum.Owners != 0 || sum.ReposScanned != 1 || sum.ItemsChanged != 1 || len(sum.Errors) != 0 {
 		t.Fatalf("unexpected summary: %+v", sum)
-	}
-	wantJobs := []string{"distill_project_roadmap:project:krakozhia"}
-	if !slices.Equal(st.jobs, wantJobs) {
-		t.Fatalf("enqueued jobs = %v, want %v (must not enqueue org roadmap)", st.jobs, wantJobs)
 	}
 }
 
@@ -872,15 +852,14 @@ func TestSyncRepoRetriesAfterPartialFailureAndMilestoneEdits(t *testing.T) {
 	// 3. Updating milestone description/dueOn must change sync_hash and re-sync milestones.
 	milestoneDesc = "Updated scope"
 	milestoneDue = "2027-02-01T00:00:00Z"
-	st.jobs = nil
 	if _, err := syncer.SyncAll(t.Context()); err != nil {
 		t.Fatalf("SyncAll #3: %v", err)
 	}
 	if st.repos["rustatian/krakozhia"].SyncHash == hashBefore {
 		t.Fatalf("sync_hash unchanged after milestone description and dueOn update")
 	}
-	if len(st.jobs) == 0 {
-		t.Fatalf("expected roadmap job enqueued after milestone update")
+	if len(st.milestones["rustatian/krakozhia"]) != 1 || st.milestones["rustatian/krakozhia"][0].Description != "Updated scope" {
+		t.Fatalf("milestone update not persisted: %+v", st.milestones["rustatian/krakozhia"])
 	}
 }
 
@@ -902,7 +881,6 @@ func TestSyncChatsGatingAndSyncRepo(t *testing.T) {
 		wantScanned      int
 		wantRepos        []string
 		wantSkippedRepos []string
-		wantJobs         []string
 	}{
 		{
 			name:         "sync all skips all GraphQL requests when no chat projects exist",
@@ -919,10 +897,6 @@ func TestSyncChatsGatingAndSyncRepo(t *testing.T) {
 			wantScanned:      1,
 			wantRepos:        []string{"rapira-rs/rapira"},
 			wantSkippedRepos: []string{"rapira-rs/dormant-unused"},
-			wantJobs: []string{
-				"distill_org_roadmap:org:rapira-rs",
-				"distill_project_roadmap:project:rapira",
-			},
 		},
 		{
 			name:         "sync all skips standalone repo without chats before fetchRepoMeta",
@@ -938,10 +912,6 @@ func TestSyncChatsGatingAndSyncRepo(t *testing.T) {
 			chatProjects: map[string]bool{"rapira": true},
 			wantScanned:  1,
 			wantRepos:    []string{"alias-org/rapira-core"},
-			wantJobs: []string{
-				"distill_org_roadmap:org:alias-org",
-				"distill_project_roadmap:project:rapira",
-			},
 		},
 		{
 			name:             "sync all skips allowlisted repo when only unmapped projects have chats",
@@ -951,22 +921,14 @@ func TestSyncChatsGatingAndSyncRepo(t *testing.T) {
 			wantScanned:      1,
 			wantRepos:        []string{"rapira-rs/dormant-unused"},
 			wantSkippedRepos: []string{"rapira-rs/rapira"},
-			wantJobs: []string{
-				"distill_org_roadmap:org:rapira-rs",
-				"distill_project_roadmap:project:custom-proj",
-			},
 		},
 		{
-			name:           "sync repo syncs allowlisted org repo with chats and enqueues org and project roadmaps",
+			name:           "sync repo syncs allowlisted org repo with chats",
 			owners:         []string{"rapira-rs"},
 			syncRepoTarget: "rapira-rs/rapira",
 			chatProjects:   map[string]bool{"rapira": true},
 			wantScanned:    1,
 			wantRepos:      []string{"rapira-rs/rapira"},
-			wantJobs: []string{
-				"distill_org_roadmap:org:rapira-rs",
-				"distill_project_roadmap:project:rapira",
-			},
 		},
 		{
 			name:           "sync repo normalizes mixed-case owner to configured owner",
@@ -975,19 +937,14 @@ func TestSyncChatsGatingAndSyncRepo(t *testing.T) {
 			chatProjects:   map[string]bool{"rapira": true},
 			wantScanned:    1,
 			wantRepos:      []string{"rapira-rs/rapira"},
-			wantJobs: []string{
-				"distill_org_roadmap:org:rapira-rs",
-				"distill_project_roadmap:project:rapira",
-			},
 		},
 		{
-			name:           "sync repo syncs allowlisted standalone repo with chats without org roadmap",
+			name:           "sync repo syncs allowlisted standalone repo with chats",
 			repos:          []string{"rustatian/krakozhia"},
 			syncRepoTarget: "rustatian/krakozhia",
 			chatProjects:   map[string]bool{"krakozhia": true},
 			wantScanned:    1,
 			wantRepos:      []string{"rustatian/krakozhia"},
-			wantJobs:       []string{"distill_project_roadmap:project:krakozhia"},
 		},
 		{
 			name:           "sync repo skips non-allowlisted repo",
@@ -1222,9 +1179,6 @@ func TestSyncChatsGatingAndSyncRepo(t *testing.T) {
 				if gotItemQueries[skippedRepo] {
 					t.Fatalf("zero-chat repo %q triggered GraphQL item queries", skippedRepo)
 				}
-			}
-			if !slices.Equal(st.jobs, tc.wantJobs) {
-				t.Fatalf("jobs = %v, want %v", st.jobs, tc.wantJobs)
 			}
 		})
 	}

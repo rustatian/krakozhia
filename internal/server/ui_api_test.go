@@ -19,7 +19,6 @@ type fakeUIStore struct {
 	stats        store.StoreStats
 	projects     []store.ProjectSummary
 	aliases      map[string]string
-	briefs       map[string]store.ProjectBrief
 	docs         map[string]store.Document
 	chunks       map[string][]store.Chunk
 	links        map[string][]store.RecordLink
@@ -51,14 +50,11 @@ func newFakeUIStore() *fakeUIStore {
 			JobsByStatus:       map[string]int64{"running": 1, "pending": 2, "failed": 0, "done": 5},
 		},
 		projects: []store.ProjectSummary{
-			{Project: "krakozhia", Documents: 2, Notes: 1, ActiveJobs: 1, HasBrief: true, LastUpdatedAt: now},
-			{Project: "rapira", Documents: 1, Notes: 0, ActiveJobs: 0, HasBrief: false, LastUpdatedAt: now},
+			{Project: "krakozhia", Documents: 2, Notes: 1, ActiveJobs: 1, LastUpdatedAt: now},
+			{Project: "rapira", Documents: 1, Notes: 0, ActiveJobs: 0, LastUpdatedAt: now},
 		},
 		aliases: map[string]string{
 			"krak-alias": "krakozhia",
-		},
-		briefs: map[string]store.ProjectBrief{
-			"krakozhia": {Project: "krakozhia", BriefMD: "# Brief", UpdatedAt: now},
 		},
 		docs: map[string]store.Document{
 			"krakozhia/design": {
@@ -101,7 +97,7 @@ func newFakeUIStore() *fakeUIStore {
 		},
 		jobs: []store.EnrichmentJob{
 			{ID: 11, JobType: "enrich_doc", TargetKind: "doc", TargetID: "krakozhia/design", Project: "krakozhia", Status: "running", Attempts: 1, UpdatedAt: now},
-			{ID: 12, JobType: "refresh_brief", TargetKind: "project", TargetID: "krakozhia", Project: "krakozhia", Status: "done", Attempts: 1, UpdatedAt: now},
+			{ID: 12, JobType: "enrich_note", TargetKind: "note", TargetID: "krakozhia/ops", Project: "krakozhia", Status: "done", Attempts: 1, UpdatedAt: now},
 		},
 		jobCounts: map[string]int64{"running": 1, "pending": 0, "failed": 0, "done": 1},
 		instructions: &store.GlobalInstructions{
@@ -237,13 +233,6 @@ func (f *fakeUIStore) QueryBenchmarks(_ context.Context, filter store.BenchmarkF
 		out = append(out, b)
 	}
 	return out, nil
-}
-func (f *fakeUIStore) GetProjectBrief(_ context.Context, project string) (store.ProjectBrief, error) {
-	b, ok := f.briefs[project]
-	if !ok {
-		return store.ProjectBrief{}, store.ErrNotFound
-	}
-	return b, nil
 }
 func (f *fakeUIStore) ListRecordLinks(_ context.Context, targetKind, targetID string) ([]store.RecordLink, error) {
 	return slices.Clone(f.links[targetKind+":"+targetID]), nil

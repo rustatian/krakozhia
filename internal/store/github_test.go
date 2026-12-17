@@ -1,7 +1,6 @@
 package store_test
 
 import (
-	"slices"
 	"testing"
 	"time"
 
@@ -40,7 +39,7 @@ func TestParseGitHubRepo(t *testing.T) {
 	}
 }
 
-func TestGitHubRoadmapStoreLifecycle(t *testing.T) {
+func TestGitHubStoreLifecycle(t *testing.T) {
 	s := openTestStore(t)
 	ctx := t.Context()
 
@@ -95,27 +94,13 @@ func TestGitHubRoadmapStoreLifecycle(t *testing.T) {
 	if err := s.UpsertProjectRepo(ctx, "core", "rapira-rs/rapira"); err != nil {
 		t.Fatalf("UpsertProjectRepo: %v", err)
 	}
-	// Because core has a chat session, rapira-rs/rapira has a sync_hash, and core/roadmap does not exist yet,
-	// UpsertProjectRepo must enqueue distill_project_roadmap for "core".
-	aliasJob, err := s.ClaimNextJob(ctx)
-	if err != nil || aliasJob == nil || aliasJob.JobType != "distill_project_roadmap" || aliasJob.TargetID != "core" {
-		t.Fatalf("expected distill_project_roadmap for core, got %+v, err=%v", aliasJob, err)
-	}
-	if err := s.CompleteJob(ctx, aliasJob.ID, aliasJob.LeaseOwner, aliasJob.Attempts); err != nil {
-		t.Fatalf("CompleteJob aliasJob: %v", err)
+	if aliasJob, err := s.ClaimNextJob(ctx); err != nil || aliasJob != nil {
+		t.Fatalf("expected no job queued on UpsertProjectRepo, got %+v, err=%v", aliasJob, err)
 	}
 
 	repos, err := s.ListReposForProject(ctx, "core")
 	if err != nil || len(repos) != 1 || repos[0].FullName != "rapira-rs/rapira" {
 		t.Fatalf("ListReposForProject(core) = %+v, err=%v", repos, err)
-	}
-	owners, err := s.ListOwnersForProject(ctx, "core")
-	if err != nil || !slices.Equal(owners, []string{"rapira-rs"}) {
-		t.Fatalf("ListOwnersForProject(core) = %v, err=%v", owners, err)
-	}
-	projects, err := s.ListProjectsForOwner(ctx, "rapira-rs")
-	if err != nil || !slices.Contains(projects, "core") || !slices.Contains(projects, "rapira") {
-		t.Fatalf("ListProjectsForOwner(rapira-rs) = %v, err=%v", projects, err)
 	}
 
 	due := now.Add(30 * 24 * time.Hour)

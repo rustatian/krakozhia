@@ -555,9 +555,6 @@ func buildReviewerAuditPrompt(
 	if ws.designDocID != "" {
 		fmt.Fprintf(&b, "- Linked design document (%s): %s\n", ws.designDocID, filepath.Join(reviewSnapshotDir, "DESIGN_DOC.md"))
 	}
-	if ws.hasProjectBrief {
-		fmt.Fprintf(&b, "- Project brief (from krakozhia): %s\n", filepath.Join(reviewSnapshotDir, "PROJECT_BRIEF.md"))
-	}
 	if ws.learningCount > 0 {
 		fmt.Fprintf(&b, "- Active krakozhia learnings (%d rules): %s\n", ws.learningCount, filepath.Join(reviewSnapshotDir, "LEARNINGS.md"))
 	}
@@ -679,9 +676,6 @@ func buildReviewerFollowupPrompt(
 	}
 	if ws.designDocID != "" {
 		fmt.Fprintf(&b, "Linked design document (%s): %s\n", ws.designDocID, filepath.Join(reviewSnapshotDir, "DESIGN_DOC.md"))
-	}
-	if ws.hasProjectBrief {
-		fmt.Fprintf(&b, "Project brief: %s\n", filepath.Join(reviewSnapshotDir, "PROJECT_BRIEF.md"))
 	}
 	if ws.learningCount > 0 {
 		fmt.Fprintf(&b, "Active krakozhia learnings (%d rules): %s\n", ws.learningCount, filepath.Join(reviewSnapshotDir, "LEARNINGS.md"))

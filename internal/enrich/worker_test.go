@@ -59,6 +59,14 @@ func TestParseDocMeta(t *testing.T) {
 			wantTags: []string{"go", "postgres", "pgvector"},
 		},
 		{
+			name:        "accepts quoted or bracketed index strings and skips non-numeric indices",
+			raw:         `{"summary":"String index test.","tags":["go"],"possible_supersedes":[{"index":"1","reason":"quoted"}],"related_docs":[{"index":"[2]","reason":"bracketed"},{"index":"abc","reason":"ignored"}]}`,
+			wantSum:     "String index test.",
+			wantTags:    []string{"go"},
+			wantLinks:   []enrich.SupersedeHint{{ID: "krakozhia/old-spec", Reason: "quoted"}},
+			wantRelated: []enrich.SupersedeHint{{ID: "krakozhia/related-doc", Reason: "bracketed"}},
+		},
+		{
 			name:    "invalid json fails",
 			raw:     "not json at all",
 			wantErr: true,
@@ -90,70 +98,6 @@ func TestParseDocMeta(t *testing.T) {
 	}
 }
 
-func TestParseDocLinks(t *testing.T) {
-	t.Parallel()
-
-	peers := []string{
-		"krakozhia/doc-1",
-		"krakozhia/doc-2",
-		"krakozhia/doc-3",
-		"krakozhia/doc-4",
-		"krakozhia/doc-5",
-		"krakozhia/doc-6",
-		"krakozhia/doc-7",
-		"krakozhia/self-doc",
-	}
-
-	cases := []struct {
-		name        string
-		raw         string
-		wantSup     []enrich.SupersedeHint
-		wantRelated []enrich.SupersedeHint
-		wantErr     bool
-	}{
-		{
-			name:        "resolves indices enforces supersede precedence and caps related at five",
-			raw:         `{"possible_supersedes":[{"index":1,"reason":" replaces doc 1 "},{"index":1,"reason":"dup"},{"index":8,"reason":"self"},{"index":0,"reason":"zero"}],"related_docs":[{"index":1,"reason":"already superseded"},{"index":2,"reason":"r2"},{"index":3,"reason":"r3"},{"index":4,"reason":"r4"},{"index":5,"reason":"r5"},{"index":6,"reason":"r6"},{"index":7,"reason":"over cap"},{"index":99,"reason":"oob"}]}`,
-			wantSup:     []enrich.SupersedeHint{{ID: "krakozhia/doc-1", Reason: "replaces doc 1"}},
-			wantRelated: []enrich.SupersedeHint{{ID: "krakozhia/doc-2", Reason: "r2"}, {ID: "krakozhia/doc-3", Reason: "r3"}, {ID: "krakozhia/doc-4", Reason: "r4"}, {ID: "krakozhia/doc-5", Reason: "r5"}, {ID: "krakozhia/doc-6", Reason: "r6"}},
-		},
-		{
-			name:        "accepts quoted or bracketed index strings and skips non-numeric indices",
-			raw:         `{"possible_supersedes":[{"index":"1","reason":"quoted"}],"related_docs":[{"index":"[2]","reason":"bracketed"},{"index":"abc","reason":"ignored"}]}`,
-			wantSup:     []enrich.SupersedeHint{{ID: "krakozhia/doc-1", Reason: "quoted"}},
-			wantRelated: []enrich.SupersedeHint{{ID: "krakozhia/doc-2", Reason: "bracketed"}},
-		},
-		{
-			name: "empty link arrays succeed",
-			raw:  `{"possible_supersedes":[],"related_docs":[]}`,
-		},
-		{
-			name:    "invalid json fails",
-			raw:     `{not json`,
-			wantErr: true,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			sup, rel, err := enrich.ParseDocLinks(tc.raw, peers, "krakozhia/self-doc")
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got sup=%+v rel=%+v", sup, rel)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("ParseDocLinks() = %v", err)
-			}
-			if !slices.Equal(sup, tc.wantSup) || !slices.Equal(rel, tc.wantRelated) {
-				t.Fatalf("got sup=%+v rel=%+v, want sup=%+v rel=%+v", sup, rel, tc.wantSup, tc.wantRelated)
-			}
-		})
-	}
-}
-
 func TestBackoff(t *testing.T) {
 	t.Parallel()
 
@@ -179,34 +123,24 @@ func TestBackoff(t *testing.T) {
 }
 
 type mockInference struct {
-	chatCalls         int
-	embedCalls        int
-	failChat          bool
-	extractPrompt     string
-	extractJSONReply  string
-	extractChatCalls  int
-	verifyPrompts     []string
-	verifyReplyFn     func(userPrompt string) string
-	verifyChatCalls   int
-	docMetaPrompt     string
-	docMetaReply      string
-	docMetaErr        func() error
-	noteMetaReply     string
-	noteMetaErr       func() error
-	docLinksPrompt    string
-	docLinksReply     string
-	docMetaMaxTokens  int
-	docLinksMaxTokens int
-	briefPrompts      []string
-	briefReplyFn      func(userPrompt string) string
-	briefMaxTokens    int
-	onDocMetaChat     func()
-	onDocLinksChat    func()
-	embedFn           func(text string) []float32
+	failChat         bool
+	extractPrompt    string
+	extractJSONReply string
+	extractChatCalls int
+	verifyPrompts    []string
+	verifyReplyFn    func(userPrompt string) string
+	verifyChatCalls  int
+	docMetaPrompt    string
+	docMetaReply     string
+	docMetaErr       func() error
+	noteMetaReply    string
+	noteMetaErr      func() error
+	docMetaMaxTokens int
+	onDocMetaChat    func()
+	embedFn          func(text string) []float32
 }
 
 func (m *mockInference) EmbedDocument(_ context.Context, text string) ([]float32, error) {
-	m.embedCalls++
 	if m.embedFn != nil {
 		return m.embedFn(text), nil
 	}
@@ -228,14 +162,10 @@ func (m *mockInference) EmbedDocuments(ctx context.Context, texts []string) ([][
 }
 
 func (m *mockInference) ChatJSON(ctx context.Context, sys, user string, maxTokens int) (string, error) {
-	if strings.Contains(sys, "conversation") && !strings.Contains(sys, "collaboration learnings") {
-		return "", errors.New("distill_chat must use Chat instead of ChatJSON")
-	}
 	return m.Chat(ctx, sys, user, maxTokens)
 }
 
 func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int) (string, error) {
-	m.chatCalls++
 	if m.failChat {
 		return "", errors.New("gpu offline")
 	}
@@ -254,40 +184,6 @@ func (m *mockInference) Chat(_ context.Context, sys, user string, maxTokens int)
 			return m.extractJSONReply, nil
 		}
 		return `{"learnings":[]}`, nil
-	}
-	if strings.Contains(sys, "contextual") {
-		return "<think>reasoning about chunk</think>\nThis section covers storage details in Vector Design.", nil
-	}
-	if strings.Contains(sys, "project brief") {
-		m.briefPrompts = append(m.briefPrompts, user)
-		m.briefMaxTokens = maxTokens
-		if m.briefReplyFn != nil {
-			return m.briefReplyFn(user), nil
-		}
-		if strings.Contains(user, "Project Roadmap") || strings.Contains(user, "Organization Direction Map") {
-			return "# core\n\nUses Rust ZTS runtime. Planned roadmap includes message brokers and streams (rapira-rs/rapira#37).", nil
-		}
-		return "# krakozhia\n\nUses PostgreSQL with pgvector 0.8.7. Latest p95 recall: 42.5 ms.", nil
-	}
-	if strings.Contains(sys, "organization-wide GitHub roadmap") {
-		return "## Ecosystem Overview\nRapira Rust ecosystem.\n\n## Planned Features and Active Epics\n- rapira-rs/rapira#37: Unified transport interface for HTTP, gRPC, brokers, and streams.\n\n## Architectural Directions and Extension Points\nKeep core runtime traits transport-agnostic for future message queues and streams.", nil
-	}
-	if strings.Contains(sys, "project GitHub roadmap") {
-		return "## Current Scope\nHTTP and gRPC PHP worker server.\n\n## Planned Features and Epics\n- rapira-rs/rapira#37: Add broker and stream transports.\n\n## Future Directions and Design Constraints\nAvoid HTTP-only assumptions in request traits.", nil
-	}
-	if strings.Contains(sys, "conversation") {
-		return "Title: Chat History Design\nSummary: Decided to distill transcripts asynchronously on RX 9070 XT.\nTags: chat, gpu, postgres\n\n---\n## Context and Goal\nStore cross-model chat history.\n\n## Decisions Made\nDistill transcripts into versioned chat documents.\n\n## Changes and Outcomes\nAdded chat_sessions table.\n\n## Open Questions\nNone.", nil
-	}
-	if strings.Contains(sys, "graph links between a knowledge document") {
-		m.docLinksPrompt = user
-		m.docLinksMaxTokens = maxTokens
-		if m.onDocLinksChat != nil {
-			m.onDocLinksChat()
-		}
-		if m.docLinksReply != "" {
-			return m.docLinksReply, nil
-		}
-		return `{"possible_supersedes":[],"related_docs":[]}`, nil
 	}
 	if strings.Contains(user, "Existing documents") {
 		m.docMetaPrompt = user
@@ -442,7 +338,7 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 		t.Fatalf("enriched doc = %+v, err=%v", doc, err)
 	}
 	chunks, err := st.ListChunks(ctx, "krakozhia/pg-spec")
-	if err != nil || len(chunks) != 1 || chunks[0].ContextPrefix != "This section covers storage details in Vector Design." {
+	if err != nil || len(chunks) != 1 || !chunks[0].HasEmbedding {
 		t.Fatalf("enriched chunks = %+v, err=%v", chunks, err)
 	}
 	links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/old-spec")
@@ -453,38 +349,15 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 	if err != nil || note.Summary != "GPU note summary." {
 		t.Fatalf("enriched note = %+v, err=%v", note, err)
 	}
-	brief, err := st.GetProjectBrief(ctx, "krakozhia")
-	if err != nil || !strings.Contains(brief.BriefMD, "42.5 ms") {
-		t.Fatalf("brief = %+v, err=%v", brief, err)
-	}
 
-	// Refresh once so the brief reflects all newly enriched summaries, then verify a repeat refresh is a no-op.
-	if err := st.Exec(ctx, `INSERT INTO enrichment_jobs (job_type, target_kind, target_id) VALUES ('refresh_brief', 'project', 'krakozhia')`); err != nil {
-		t.Fatalf("insert refresh_brief 1: %v", err)
-	}
-	if _, err := w.ProcessOnce(ctx); err != nil {
-		t.Fatalf("ProcessOnce refresh_brief 1: %v", err)
-	}
-	chatsBefore := inf.chatCalls
-	if err := st.Exec(ctx, `INSERT INTO enrichment_jobs (job_type, target_kind, target_id) VALUES ('refresh_brief', 'project', 'krakozhia')`); err != nil {
-		t.Fatalf("insert refresh_brief 2: %v", err)
-	}
-	worked, err := w.ProcessOnce(ctx)
-	if err != nil || !worked {
-		t.Fatalf("idempotent refresh_brief = worked:%v err:%v", worked, err)
-	}
-	if inf.chatCalls != chatsBefore {
-		t.Fatalf("expected 0 chat calls when source_hash matches, got %d", inf.chatCalls-chatsBefore)
-	}
-
-	// Verify distill_chat creates a doc_type=chat document with summary/tags, preserves session updated_at, clears raw_excerpt, and updates brief.
+	// Verify UpsertChatSession runs extract_learnings and clears raw_excerpt without creating a chat document.
 	chatTime := time.Date(2026, 11, 18, 18, 0, 0, 0, time.UTC)
 	queued, err := st.UpsertChatSession(ctx, store.IngestChatInput{
 		SourceAgent: "antigravity",
 		ExternalID:  "97826401-98c5-47d1-911c-e5ce4b7fa8d6",
 		Project:     "krakozhia",
 		Title:       "Chat History Session",
-		RawExcerpt:  "User: Store all chat histories.\nAssistant: We will distill them into versioned chat documents.",
+		RawExcerpt:  "User: Store all chat histories.\nAssistant: We extract durable learnings from transcripts.",
 		UpdatedAt:   &chatTime,
 	})
 	if err != nil || !queued {
@@ -493,37 +366,18 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 	for i := range 10 {
 		w2, err := w.ProcessOnce(ctx)
 		if err != nil {
-			t.Fatalf("ProcessOnce distill step %d: %v", i, err)
+			t.Fatalf("ProcessOnce chat step %d: %v", i, err)
 		}
 		if !w2 {
 			break
 		}
 	}
 	chatSession, err := st.GetChatSession(ctx, "antigravity:97826401-98c5-47d1-911c-e5ce4b7fa8d6")
-	if err != nil || chatSession.RawExcerpt != "" || chatSession.DocumentID == nil {
-		t.Fatalf("distilled chat session = %+v, err=%v", chatSession, err)
-	}
-	chatDoc, err := st.GetDocument(ctx, *chatSession.DocumentID, 0)
-	if err != nil || chatDoc.DocType != "chat" || chatDoc.Summary == "" || len(chatDoc.Tags) == 0 {
-		t.Fatalf("distilled chat doc = %+v, err=%v", chatDoc, err)
-	}
-	if gotDate := chatDoc.UpdatedAt.UTC().Format(time.DateOnly); gotDate != "2026-11-18" {
-		t.Fatalf("distilled chat doc updated_at = %q, want 2026-11-18", gotDate)
+	if err != nil || chatSession.RawExcerpt != "" || chatSession.LearningsHash != chatSession.TranscriptHash {
+		t.Fatalf("processed chat session = %+v, err=%v", chatSession, err)
 	}
 
-	// Verify GitHub roadmap distillation (embed_github_item, distill_org_roadmap, distill_project_roadmap)
-	// flows into the project brief for an active chat project alias ("core" -> "rapira-rs/rapira")
-	// while skipping zero-chat sibling project ("rapira").
-	if _, err := st.UpsertChatSession(ctx, store.IngestChatInput{
-		SourceAgent: "codex",
-		ExternalID:  "core-roadmap-chat",
-		Project:     "core",
-		Title:       "Core transport planning",
-		RawExcerpt:  "User: Plan broker trait.\nAssistant: Unify queues and streams.",
-		UpdatedAt:   &chatTime,
-	}); err != nil {
-		t.Fatalf("UpsertChatSession core: %v", err)
-	}
+	// Verify embed_github_item indexes raw GitHub issues for vector search.
 	if err := st.UpsertGitHubRepo(ctx, store.GitHubRepo{
 		FullName:    "rapira-rs/rapira",
 		Owner:       "rapira-rs",
@@ -532,9 +386,6 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 		Description: "Rust PHP application server",
 	}); err != nil {
 		t.Fatalf("UpsertGitHubRepo: %v", err)
-	}
-	if err := st.UpsertProjectRepo(ctx, "core", "rapira-rs/rapira"); err != nil {
-		t.Fatalf("UpsertProjectRepo: %v", err)
 	}
 	if _, err := st.UpsertGitHubItem(ctx, store.GitHubItem{
 		ID:             "rapira-rs/rapira#issue:37",
@@ -552,184 +403,26 @@ func TestWorkerIntegrationAndIdempotency(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertGitHubItem: %v", err)
 	}
-	if err := st.EnqueueJob(ctx, "distill_org_roadmap", "org", "rapira-rs"); err != nil {
-		t.Fatalf("EnqueueJob org roadmap: %v", err)
-	}
-	if err := st.EnqueueJob(ctx, "distill_project_roadmap", "project", "core"); err != nil {
-		t.Fatalf("EnqueueJob project roadmap: %v", err)
-	}
-	for i := range 20 {
+	for i := range 10 {
 		worked, err := w.ProcessOnce(ctx)
 		if err != nil {
-			t.Fatalf("ProcessOnce roadmap step %d: %v", i, err)
+			t.Fatalf("ProcessOnce github step %d: %v", i, err)
 		}
 		if !worked {
 			break
 		}
 	}
-	orgDoc, err := st.GetDocument(ctx, "rapira-rs/org-roadmap", 0)
-	if err != nil || orgDoc.DocType != "roadmap" || !strings.Contains(orgDoc.ContentMD, "rapira-rs/rapira#37") {
-		t.Fatalf("org roadmap = %+v, err=%v", orgDoc, err)
-	}
-	projDoc, err := st.GetDocument(ctx, "core/roadmap", 0)
-	if err != nil || projDoc.DocType != "roadmap" || !strings.Contains(projDoc.ContentMD, "broker and stream") {
-		t.Fatalf("project roadmap = %+v, err=%v", projDoc, err)
-	}
-	coreBrief, err := st.GetProjectBrief(ctx, "core")
-	if err != nil || !strings.Contains(coreBrief.BriefMD, "rapira-rs/rapira#37") {
-		t.Fatalf("core brief missing roadmap context: %+v, err=%v", coreBrief, err)
-	}
-	if _, err := st.GetProjectBrief(ctx, "rapira-rs"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("expected no project brief for org owner rapira-rs, got err=%v", err)
-	}
-	if _, err := st.GetProjectBrief(ctx, "rapira"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("expected no project brief for zero-chat repo project rapira, got err=%v", err)
-	}
-}
-
-func TestParseChatDistill(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		name      string
-		raw       string
-		fallback  string
-		wantTitle string
-		wantSum   string
-		wantTags  []string
-		wantMD    string
-		wantErr   bool
-	}{
-		{
-			name:      "parses structured markdown with latex backslashes",
-			raw:       "Title: Verify heap push path length bound\nSummary: Check whether \\(\\lfloor \\log_2 h \\rfloor\\) includes the added element.\nTags: GPU, Talos, Heaps\n\n---\n## Context and Goal\nVerify \\(\\lfloor \\log_2 h \\rfloor\\) in `chapter2.html`.\n\n---\n## Decisions Made\nKeep explicit derivation.",
-			fallback:  "Fallback",
-			wantTitle: "Verify heap push path length bound",
-			wantSum:   `Check whether \(\lfloor \log_2 h \rfloor\) includes the added element.`,
-			wantTags:  []string{"gpu", "talos", "heaps"},
-			wantMD:    "## Context and Goal\nVerify \\(\\lfloor \\log_2 h \\rfloor\\) in `chapter2.html`.\n\n---\n## Decisions Made\nKeep explicit derivation.",
-		},
-		{
-			name:      "parses hyphen-separated string tags",
-			raw:       "Title: Editorial Review\nSummary: Checked cost analysis.\nTags: rust - python - cost-analysis - review\n---\n## Context and Goal\nVerify editorial.",
-			fallback:  "Fallback",
-			wantTitle: "Editorial Review",
-			wantSum:   "Checked cost analysis.",
-			wantTags:  []string{"rust", "python", "cost-analysis", "review"},
-			wantMD:    "## Context and Goal\nVerify editorial.",
-		},
-		{
-			name:      "parses space-and-comma-separated string tags",
-			raw:       "Title: Fixer Pass\nSummary: Fixed claims.\nTags: rust, html python\n---\n## Changes and Outcomes\nUpdated claims.",
-			fallback:  "Fallback",
-			wantTitle: "Fixer Pass",
-			wantSum:   "Fixed claims.",
-			wantTags:  []string{"rust", "html", "python"},
-			wantMD:    "## Changes and Outcomes\nUpdated claims.",
-		},
-		{
-			name:      "parses header without rule separator before first heading",
-			raw:       "Title: Direct Heading\nSummary: Model omitted rule separator.\nTags: go\n\n## Decisions Made\nProceed with heading.",
-			fallback:  "Fallback",
-			wantTitle: "Direct Heading",
-			wantSum:   "Model omitted rule separator.",
-			wantTags:  []string{"go"},
-			wantMD:    "## Decisions Made\nProceed with heading.",
-		},
-		{
-			name:      "parses yaml frontmatter delimited by opening and closing rules",
-			raw:       "---\nTitle: Frontmatter Style\nSummary: Wrapped in rules.\nTags: k8s, helm\n---\n## Context and Goal\nDeploy update.",
-			fallback:  "Fallback",
-			wantTitle: "Frontmatter Style",
-			wantSum:   "Wrapped in rules.",
-			wantTags:  []string{"k8s", "helm"},
-			wantMD:    "## Context and Goal\nDeploy update.",
-		},
-		{
-			name:      "parses bold header keys while preserving bold summary values",
-			raw:       "- **Title:** GPU Setup\n**Summary**: **Switched** to Gemma 4 12B.\n- Tags: gpu, gemma4\n---\n## Decisions Made\nUse Gemma 4.",
-			fallback:  "Fallback",
-			wantTitle: "GPU Setup",
-			wantSum:   "**Switched** to Gemma 4 12B.",
-			wantTags:  []string{"gpu", "gemma4"},
-			wantMD:    "## Decisions Made\nUse Gemma 4.",
-		},
-		{
-			name:      "strips think block and outer markdown fence",
-			raw:       "<think>reasoning here</think>\n```markdown\nTitle: GPU Setup\nSummary: Switched to Gemma 4 12B.\nTags: gpu, gemma4\n---\n## Decisions Made\nUse Gemma 4.\n```",
-			fallback:  "Fallback",
-			wantTitle: "GPU Setup",
-			wantSum:   "Switched to Gemma 4 12B.",
-			wantTags:  []string{"gpu", "gemma4"},
-			wantMD:    "## Decisions Made\nUse Gemma 4.",
-		},
-		{
-			name:      "preserves trailing code fence inside markdown body",
-			raw:       "Title: Test Run\nSummary: Verified tests pass.\nTags: go\n---\n## Changes and Outcomes\n```sh\ngo test ./...\n```",
-			fallback:  "Fallback",
-			wantTitle: "Test Run",
-			wantSum:   "Verified tests pass.",
-			wantTags:  []string{"go"},
-			wantMD:    "## Changes and Outcomes\n```sh\ngo test ./...\n```",
-		},
-		{
-			name:      "falls back title summary and tags when header values are blank",
-			raw:       "Title:\nSummary:\nTags:\n---\n## Decisions Made\nKept defaults.",
-			fallback:  "Original Chat Title",
-			wantTitle: "Original Chat Title",
-			wantSum:   "Original Chat Title",
-			wantTags:  []string{"chat"},
-			wantMD:    "## Decisions Made\nKept defaults.",
-		},
-		{
-			name:     "raw json object rejected for retry",
-			raw:      `{"title":"GPU Setup","summary":"Summary","tags":["gpu"],"markdown":"## Decisions Made\nUse VFIO."}`,
-			fallback: "Fallback",
-			wantErr:  true,
-		},
-		{
-			name:     "truncated json object rejected for retry",
-			raw:      `{"title":"Truncated","summary":"bound \u2080\u2081`,
-			fallback: "Fallback",
-			wantErr:  true,
-		},
-		{
-			name:     "plain markdown without metadata header rejected for retry",
-			raw:      "# Plain Markdown Title\n\n## Decisions Made\nKept simple config.\n",
-			fallback: "Fallback",
-			wantErr:  true,
-		},
-		{
-			name:     "header without markdown body fails",
-			raw:      "Title: Empty Body\nSummary: Only header.\nTags: go\n---\n   ",
-			fallback: "Fallback",
-			wantErr:  true,
-		},
-		{
-			name:     "empty response fails",
-			raw:      "   ",
-			fallback: "Fallback",
-			wantErr:  true,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got, err := enrich.ParseChatDistill(tc.raw, tc.fallback)
-			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("expected error, got %+v", got)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("ParseChatDistill() err = %v", err)
-			}
-			if got.Title != tc.wantTitle || got.Summary != tc.wantSum || !slices.Equal(got.Tags, tc.wantTags) || got.Markdown != tc.wantMD {
-				t.Fatalf("ParseChatDistill() = %+v, want title=%q sum=%q tags=%v md=%q", got, tc.wantTitle, tc.wantSum, tc.wantTags, tc.wantMD)
-			}
-		})
+	queryVec := make([]float32, 1024)
+	queryVec[0] = 1.0
+	ghHits, err := st.SearchKnowledge(ctx, store.SearchQuery{
+		Form:        store.FormVector,
+		QueryVector: queryVec,
+		Kind:        "github",
+		Project:     "rapira",
+		Limit:       5,
+	})
+	if err != nil || len(ghHits) != 1 || ghHits[0].ID != "rapira-rs/rapira#issue:37" {
+		t.Fatalf("github vector hits = %+v, err=%v", ghHits, err)
 	}
 }
 
@@ -1184,7 +877,7 @@ func TestWorkerExtractLearnings(t *testing.T) {
 	}
 
 	cs, err := st.GetChatSession(ctx, "antigravity:sess-learn-1")
-	if err != nil || cs.RawExcerpt != "" || cs.DistilledHash != cs.TranscriptHash || cs.LearningsHash != cs.TranscriptHash {
+	if err != nil || cs.RawExcerpt != "" || cs.LearningsHash != cs.TranscriptHash {
 		t.Fatalf("chat session after drain = %+v, err=%v", cs, err)
 	}
 
@@ -1219,8 +912,8 @@ func TestWorkerExtractLearnings(t *testing.T) {
 	}
 
 	// Re-queuing extract_learnings for an already-extracted session makes 0 extra LLM calls.
-	if err := st.EnqueueJob(ctx, "extract_learnings", "chat", cs.ID); err != nil {
-		t.Fatalf("EnqueueJob extract_learnings repeat: %v", err)
+	if err := st.Exec(ctx, `INSERT INTO enrichment_jobs (job_type, target_kind, target_id, project) VALUES ('extract_learnings', 'chat', $1, $2)`, cs.ID, cs.Project); err != nil {
+		t.Fatalf("insert extract_learnings repeat: %v", err)
 	}
 	worked, err := w.ProcessOnce(ctx)
 	if err != nil || !worked || inf.extractChatCalls != 1 {
@@ -1835,14 +1528,10 @@ func TestWorkerLiveGPU(t *testing.T) {
 		t.Fatalf("live enriched doc = %+v, err=%v", doc, err)
 	}
 	chunks, err := st.ListChunks(ctx, "krakozhia/gpu-design")
-	if err != nil || len(chunks) != 1 || chunks[0].ContextPrefix == "" {
+	if err != nil || len(chunks) != 1 || !chunks[0].HasEmbedding {
 		t.Fatalf("live enriched chunks = %+v, err=%v", chunks, err)
 	}
-	brief, err := st.GetProjectBrief(ctx, "krakozhia")
-	if err != nil || brief.BriefMD == "" {
-		t.Fatalf("live brief = %+v, err=%v", brief, err)
-	}
-	t.Logf("live GPU enrichment elapsed=%s summary=%q tags=%v prefix=%q", elapsed, doc.Summary, doc.Tags, chunks[0].ContextPrefix)
+	t.Logf("live GPU enrichment elapsed=%s summary=%q tags=%v", elapsed, doc.Summary, doc.Tags)
 }
 
 func TestEnrichDocUsesNearestNeighborPeersAndWritesRelatedLinks(t *testing.T) {
@@ -1890,8 +1579,8 @@ func TestEnrichDocUsesNearestNeighborPeersAndWritesRelatedLinks(t *testing.T) {
 		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
 			Project:       "krakozhia",
 			Name:          name,
-			DocType:       "chat",
-			Title:         "Unrelated Chat " + name,
+			DocType:       "guide",
+			Title:         "Unrelated Guide " + name,
 			Summary:       "Discussed CSS grid spacing.",
 			Content:       "# Unrelated\n\nDiscussed CSS grid spacing.\n",
 			SkipEnrichDoc: true,
@@ -1904,22 +1593,16 @@ func TestEnrichDocUsesNearestNeighborPeersAndWritesRelatedLinks(t *testing.T) {
 	}
 
 	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "krakozhia",
-		Name:             "new-vector-spec",
-		DocType:          "spec",
-		Title:            "PGVector Storage Spec",
-		Content:          "# PGVector Storage Spec\n\nReplaced S3 Vectors with PostgreSQL pgvector.\n",
-		SkipRefreshBrief: true,
+		Project: "krakozhia",
+		Name:    "new-vector-spec",
+		DocType: "spec",
+		Title:   "PGVector Storage Spec",
+		Content: "# PGVector Storage Spec\n\nReplaced S3 Vectors with PostgreSQL pgvector.\n",
 		Chunks: []store.ChunkInput{
 			{Section: chunk.Section{Index: 0, HeadingPath: "PGVector Storage Spec", Content: "Replaced S3 Vectors with PostgreSQL pgvector."}, Embedding: vTopic},
 		},
 	}); err != nil {
 		t.Fatalf("SaveDocument new-vector-spec: %v", err)
-	}
-
-	// Clear unrelated refresh_brief jobs so we only process enrich_doc for new-vector-spec.
-	if err := st.Exec(ctx, `DELETE FROM enrichment_jobs WHERE job_type <> 'enrich_doc'`); err != nil {
-		t.Fatalf("delete non-enrich_doc jobs: %v", err)
 	}
 
 	inf := &mockInference{
@@ -1960,7 +1643,7 @@ func TestEnrichDocUsesNearestNeighborPeersAndWritesRelatedLinks(t *testing.T) {
 	}
 }
 
-func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *testing.T) {
+func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndVectorRecovery(t *testing.T) {
 	st := openEnrichTestStore(t)
 	ctx := t.Context()
 
@@ -1968,14 +1651,13 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 	baseTime := time.Now().UTC().Truncate(time.Second)
 	for i, name := range []string{"peer-a", "peer-b", "peer-manual"} {
 		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-			Project:          "krakozhia",
-			Name:             name,
-			DocType:          "spec",
-			Title:            name,
-			Content:          "# " + name + "\n\nPeer body.\n",
-			UpdatedAt:        new(baseTime.Add(-time.Duration(i+1) * time.Minute)),
-			SkipEnrichDoc:    true,
-			SkipRefreshBrief: true,
+			Project:       "krakozhia",
+			Name:          name,
+			DocType:       "spec",
+			Title:         name,
+			Content:       "# " + name + "\n\nPeer body.\n",
+			UpdatedAt:     new(baseTime.Add(-time.Duration(i+1) * time.Minute)),
+			SkipEnrichDoc: true,
 			Chunks: []store.ChunkInput{
 				{Section: chunk.Section{Index: 0, HeadingPath: name, Content: "Peer body."}},
 			},
@@ -1986,13 +1668,12 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 
 	// 1. Stale auto link pruning across revisions while preserving manual links.
 	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "krakozhia",
-		Name:             "evolving-doc",
-		DocType:          "spec",
-		Title:            "Evolving Doc",
-		Content:          "# Evolving Doc\n\nRevision one references peer-a.\n",
-		UpdatedAt:        new(baseTime.Add(-10 * time.Minute)),
-		SkipRefreshBrief: true,
+		Project:   "krakozhia",
+		Name:      "evolving-doc",
+		DocType:   "spec",
+		Title:     "Evolving Doc",
+		Content:   "# Evolving Doc\n\nRevision one references peer-a.\n",
+		UpdatedAt: new(baseTime.Add(-10 * time.Minute)),
 		Chunks: []store.ChunkInput{
 			{Section: chunk.Section{Index: 0, HeadingPath: "Evolving Doc", Content: "Revision one references peer-a."}},
 		},
@@ -2014,11 +1695,10 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 		docMetaReply: `{"summary":"Rev 1 summary.","tags":["v1"],"possible_supersedes":[],"related_docs":[{"index":1,"reason":"rev1 peer"}]}`,
 	}
 	w := enrich.New(enrich.Config{
-		Store:           st,
-		Inference:       inf,
-		MaxChunksPerDoc: 3,
-		PollInterval:    10 * time.Millisecond,
-		Logger:          slog.New(slog.DiscardHandler),
+		Store:        st,
+		Inference:    inf,
+		PollInterval: 10 * time.Millisecond,
+		Logger:       slog.New(slog.DiscardHandler),
 	})
 	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
 		t.Fatalf("ProcessOnce rev1 = worked:%v err:%v", worked, err)
@@ -2029,13 +1709,12 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 
 	// Save rev 2 and enrich with peer-b only: stale peer-a auto link must be pruned, manual peer-manual must remain.
 	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "krakozhia",
-		Name:             "evolving-doc",
-		DocType:          "spec",
-		Title:            "Evolving Doc",
-		Content:          "# Evolving Doc\n\nRevision two references peer-b.\n",
-		UpdatedAt:        new(baseTime.Add(-10 * time.Minute)),
-		SkipRefreshBrief: true,
+		Project:   "krakozhia",
+		Name:      "evolving-doc",
+		DocType:   "spec",
+		Title:     "Evolving Doc",
+		Content:   "# Evolving Doc\n\nRevision two references peer-b.\n",
+		UpdatedAt: new(baseTime.Add(-10 * time.Minute)),
 		Chunks: []store.ChunkInput{
 			{Section: chunk.Section{Index: 0, HeadingPath: "Evolving Doc", Content: "Revision two references peer-b."}},
 		},
@@ -2056,7 +1735,7 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 		t.Fatalf("manual link peer-manual lost: %+v, err=%v", links, err)
 	}
 
-	// 2. Tail chunk vector recovery beyond MaxChunksPerDoc (3 prefix chunks + 3 tail chunks with nil embeddings).
+	// 2. Chunk vector recovery for all 6 chunks saved with nil embeddings during a write-time outage.
 	sixChunks := make([]store.ChunkInput, 6)
 	for i := range 6 {
 		sixChunks[i] = store.ChunkInput{
@@ -2064,14 +1743,13 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 		}
 	}
 	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "krakozhia",
-		Name:             "tail-recovery",
-		DocType:          "spec",
-		Title:            "Tail Recovery",
-		Content:          "# Tail Recovery\n\nSix sections saved during inference outage.\n",
-		UpdatedAt:        new(baseTime.Add(-20 * time.Minute)),
-		SkipRefreshBrief: true,
-		Chunks:           sixChunks,
+		Project:   "krakozhia",
+		Name:      "tail-recovery",
+		DocType:   "spec",
+		Title:     "Tail Recovery",
+		Content:   "# Tail Recovery\n\nSix sections saved during inference outage.\n",
+		UpdatedAt: new(baseTime.Add(-20 * time.Minute)),
+		Chunks:    sixChunks,
 	}); err != nil {
 		t.Fatalf("SaveDocument tail-recovery: %v", err)
 	}
@@ -2087,22 +1765,15 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 		if !ch.HasEmbedding {
 			t.Fatalf("chunk %d still missing embedding after enrich_doc recovery", i)
 		}
-		if i < 3 && ch.ContextPrefix == "" {
-			t.Fatalf("chunk %d missing context_prefix within MaxChunksPerDoc", i)
-		}
-		if i >= 3 && ch.ContextPrefix != "" {
-			t.Fatalf("chunk %d unexpectedly generated context_prefix past MaxChunksPerDoc: %q", i, ch.ContextPrefix)
-		}
 	}
 
 	// 3. Revision guard: if rev 2 lands while rev 1 enrich_doc is running, rev 1 must not overwrite rev 2 metadata or chunks.
 	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "krakozhia",
-		Name:             "race-doc",
-		DocType:          "spec",
-		Title:            "Race Doc",
-		Content:          "# Race Doc\n\nRevision one text.\n",
-		SkipRefreshBrief: true,
+		Project: "krakozhia",
+		Name:    "race-doc",
+		DocType: "spec",
+		Title:   "Race Doc",
+		Content: "# Race Doc\n\nRevision one text.\n",
 		Chunks: []store.ChunkInput{
 			{Section: chunk.Section{Index: 0, HeadingPath: "Race Doc", Content: "Revision one text."}},
 		},
@@ -2116,14 +1787,13 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 		}
 		raced = true
 		_, _ = st.SaveDocument(ctx, store.SaveDocumentInput{
-			Project:          "krakozhia",
-			Name:             "race-doc",
-			DocType:          "spec",
-			Title:            "Race Doc",
-			Summary:          "Authoritative rev 2 summary.",
-			Content:          "# Race Doc\n\nRevision two text.\n",
-			SkipEnrichDoc:    true,
-			SkipRefreshBrief: true,
+			Project:       "krakozhia",
+			Name:          "race-doc",
+			DocType:       "spec",
+			Title:         "Race Doc",
+			Summary:       "Authoritative rev 2 summary.",
+			Content:       "# Race Doc\n\nRevision two text.\n",
+			SkipEnrichDoc: true,
 			Chunks: []store.ChunkInput{
 				{Section: chunk.Section{Index: 0, HeadingPath: "Race Doc", Content: "Revision two text."}},
 			},
@@ -2142,413 +1812,11 @@ func TestEnrichDocRevisionGuardStaleAutoLinkPruningAndTailVectorRecovery(t *test
 		t.Fatalf("stale rev 1 overwrote rev 2: %+v", afterRace)
 	}
 	raceChunks, err := st.ListChunks(ctx, "krakozhia/race-doc")
-	if err != nil || len(raceChunks) != 1 || raceChunks[0].ContextPrefix != "" {
-		t.Fatalf("stale rev 1 wrote context_prefix onto rev 2 chunk: %+v", raceChunks)
+	if err != nil || len(raceChunks) != 1 || raceChunks[0].HasEmbedding {
+		t.Fatalf("stale rev 1 wrote embedding onto rev 2 chunk: %+v", raceChunks)
 	}
 	if links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/peer-a"); err != nil || len(links) != 0 {
 		t.Fatalf("stale rev 1 wrote record_link after rev 2 landed: %+v", links)
-	}
-}
-
-func TestDistillChatLinksToProjectPeers(t *testing.T) {
-	st := openEnrichTestStore(t)
-	ctx := t.Context()
-
-	vec := make([]float32, 1024)
-	vec[0] = 1.0
-	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "krakozhia",
-		Name:             "legacy-cache-spec",
-		DocType:          "spec",
-		Title:            "Legacy Cache Spec",
-		Summary:          "Original in-memory cache design.",
-		Content:          "# Legacy Cache Spec\n\nOriginal in-memory cache design.\n",
-		SkipEnrichDoc:    true,
-		SkipRefreshBrief: true,
-		Chunks: []store.ChunkInput{
-			{Section: chunk.Section{Index: 0, HeadingPath: "Legacy Cache Spec", Content: "Original in-memory cache design."}, Embedding: vec},
-		},
-	}); err != nil {
-		t.Fatalf("SaveDocument legacy-cache-spec: %v", err)
-	}
-
-	if _, err := st.UpsertChatSession(ctx, store.IngestChatInput{
-		SourceAgent: "antigravity",
-		ExternalID:  "chat-link-test",
-		Project:     "krakozhia",
-		Title:       "Cache Replacement Discussion",
-		RawExcerpt:  "User: Replace the legacy cache with PostgreSQL.\nAssistant: Migrated cache state to PostgreSQL.",
-		UpdatedAt:   new(time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)),
-	}); err != nil {
-		t.Fatalf("UpsertChatSession: %v", err)
-	}
-	if err := st.Exec(ctx, `DELETE FROM enrichment_jobs WHERE job_type <> 'distill_chat'`); err != nil {
-		t.Fatalf("prune jobs: %v", err)
-	}
-
-	var briefPendingDuringLinks int
-	inf := &mockInference{
-		docLinksReply: `{"possible_supersedes":[{"index":1,"reason":"chat decides to replace legacy cache"}],"related_docs":[]}`,
-		onDocLinksChat: func() {
-			jobs, err := st.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: "krakozhia", Status: "pending", Limit: 10})
-			if err != nil {
-				return
-			}
-			for _, j := range jobs {
-				if j.JobType == "refresh_brief" {
-					briefPendingDuringLinks++
-				}
-			}
-		},
-	}
-	w := enrich.New(enrich.Config{
-		Store:        st,
-		Inference:    inf,
-		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.DiscardHandler),
-	})
-	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
-		t.Fatalf("ProcessOnce distill_chat = worked:%v err:%v", worked, err)
-	}
-	if inf.docLinksMaxTokens < 1024 {
-		t.Fatalf("docLinks maxTokens = %d, want >= 1024", inf.docLinksMaxTokens)
-	}
-	if !strings.Contains(inf.docLinksPrompt, "- [1] ") || !strings.Contains(inf.docLinksPrompt, "Legacy Cache Spec") {
-		t.Fatalf("docLinks prompt missed numbered peer entry:\n%s", inf.docLinksPrompt)
-	}
-	if strings.Contains(inf.docLinksPrompt, "krakozhia/legacy-cache-spec") {
-		t.Fatalf("docLinks prompt should omit raw peer IDs:\n%s", inf.docLinksPrompt)
-	}
-	if briefPendingDuringLinks != 0 {
-		t.Fatalf("refresh_brief was enqueued before linkDocumentPeers finished (count=%d)", briefPendingDuringLinks)
-	}
-	allPending, err := st.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: "krakozhia", Status: "pending", Limit: 10})
-	if err != nil {
-		t.Fatalf("ListEnrichmentJobs: %v", err)
-	}
-	var briefJobs []store.EnrichmentJob
-	for _, j := range allPending {
-		if j.JobType == "refresh_brief" {
-			briefJobs = append(briefJobs, j)
-		}
-	}
-	if len(briefJobs) != 1 || briefJobs[0].TargetID != "krakozhia" {
-		t.Fatalf("expected refresh_brief queued after linkDocumentPeers, got %+v", briefJobs)
-	}
-
-	links, err := st.ListRecordLinks(ctx, "doc", "krakozhia/legacy-cache-spec")
-	if err != nil || len(links) != 1 {
-		t.Fatalf("expected 1 auto link from distilled chat to legacy-cache-spec, got %+v (err=%v)", links, err)
-	}
-	if links[0].SourceKind != "doc" || !strings.HasPrefix(links[0].SourceID, "krakozhia/chat-antigravity-") || links[0].Relation != "possible_supersedes" || links[0].Source != "auto" {
-		t.Fatalf("unexpected distilled chat link: %+v", links[0])
-	}
-	chatChunks, err := st.ListChunks(ctx, links[0].SourceID)
-	if err != nil || len(chatChunks) == 0 || chatChunks[0].ContextPrefix != "" {
-		t.Fatalf("distilled chat should not generate per-chunk context prefixes: %+v, err=%v", chatChunks, err)
-	}
-}
-
-func TestRefreshBriefStratificationHashAndDeletionCleanup(t *testing.T) {
-	st := openEnrichTestStore(t)
-	ctx := t.Context()
-
-	// 1. Stratification: old foundational spec survives 25 newer chats in brief prompt.
-	oldTime := time.Now().UTC().Add(-200 * 24 * time.Hour)
-	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "stratified-proj",
-		Name:             "core-arch-spec",
-		DocType:          "spec",
-		Title:            "Core Architecture Spec",
-		Summary:          "Foundational PostgreSQL storage architecture.",
-		Content:          "# Core Architecture Spec\n\nFoundational architecture.\n",
-		UpdatedAt:        new(oldTime),
-		SkipEnrichDoc:    true,
-		SkipRefreshBrief: true,
-		Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Core", Content: "Foundational."}}},
-	}); err != nil {
-		t.Fatalf("SaveDocument core-arch-spec: %v", err)
-	}
-	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "stratified-proj",
-		Name:             "new-arch-spec",
-		DocType:          "spec",
-		Title:            "Updated Architecture Spec",
-		Summary:          "Replaces older architecture.",
-		Content:          "# Updated Architecture Spec\n\nNew architecture.\n",
-		SkipEnrichDoc:    true,
-		SkipRefreshBrief: true,
-		Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Updated", Content: "New."}}},
-	}); err != nil {
-		t.Fatalf("SaveDocument new-arch-spec: %v", err)
-	}
-	for i := range 25 {
-		if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-			Project:          "stratified-proj",
-			Name:             fmt.Sprintf("chat-%02d", i+1),
-			DocType:          "chat",
-			Title:            fmt.Sprintf("Recent Chat %02d", i+1),
-			Summary:          "Recent chat outcome.",
-			Content:          "# Recent Chat\n\nOutcome.\n",
-			SkipEnrichDoc:    true,
-			SkipRefreshBrief: true,
-			Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Chat", Content: "Outcome."}}},
-		}); err != nil {
-			t.Fatalf("SaveDocument chat-%02d: %v", i+1, err)
-		}
-	}
-
-	if err := st.EnqueueJob(ctx, "refresh_brief", "project", "stratified-proj"); err != nil {
-		t.Fatalf("EnqueueJob refresh_brief 1: %v", err)
-	}
-	inf := &mockInference{}
-	w := enrich.New(enrich.Config{
-		Store:        st,
-		Inference:    inf,
-		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.DiscardHandler),
-	})
-	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
-		t.Fatalf("ProcessOnce brief 1 = worked:%v err:%v", worked, err)
-	}
-	if inf.briefMaxTokens < 2048 {
-		t.Fatalf("brief maxTokens = %d, want >= 2048", inf.briefMaxTokens)
-	}
-	if len(inf.briefPrompts) != 1 || !strings.Contains(inf.briefPrompts[0], "stratified-proj/core-arch-spec") {
-		t.Fatalf("stratified brief prompt dropped old foundational spec:\n%v", inf.briefPrompts)
-	}
-
-	// 2. Adding a supersedes link invalidates source_hash and forces brief regeneration.
-	if err := st.AddRecordLink(ctx, store.RecordLink{
-		SourceKind: "doc",
-		SourceID:   "stratified-proj/new-arch-spec",
-		TargetKind: "doc",
-		TargetID:   "stratified-proj/core-arch-spec",
-		Relation:   "supersedes",
-	}); err != nil {
-		t.Fatalf("AddRecordLink supersedes: %v", err)
-	}
-	if err := st.EnqueueJob(ctx, "refresh_brief", "project", "stratified-proj"); err != nil {
-		t.Fatalf("EnqueueJob refresh_brief 2: %v", err)
-	}
-	if worked, err := w.ProcessOnce(ctx); err != nil || !worked {
-		t.Fatalf("ProcessOnce brief 2 = worked:%v err:%v", worked, err)
-	}
-	if len(inf.briefPrompts) != 2 || !strings.Contains(inf.briefPrompts[1], "[superseded by stratified-proj/new-arch-spec]") {
-		t.Fatalf("supersession link did not invalidate brief source_hash (calls=%d)", len(inf.briefPrompts))
-	}
-
-	// 3. Deleting the only note queues refresh_brief and clears the stale brief when inputs become empty.
-	if err := st.UpsertNote(ctx, store.UpsertNoteInput{
-		ID:          "ephemeral/only-note",
-		Project:     "ephemeral",
-		NoteType:    "reference",
-		Name:        "Only Note",
-		Description: "Single fact",
-		Content:     "Temporary fact.",
-	}); err != nil {
-		t.Fatalf("UpsertNote ephemeral: %v", err)
-	}
-	for range 5 {
-		worked, err := w.ProcessOnce(ctx)
-		if err != nil {
-			t.Fatalf("drain ephemeral jobs: %v", err)
-		}
-		if !worked {
-			break
-		}
-	}
-	if _, err := st.GetProjectBrief(ctx, "ephemeral"); err != nil {
-		t.Fatalf("expected brief for ephemeral project before delete, got %v", err)
-	}
-	if err := st.DeleteNotes(ctx, []string{"ephemeral/only-note"}); err != nil {
-		t.Fatalf("DeleteNotes ephemeral: %v", err)
-	}
-	worked, err := w.ProcessOnce(ctx)
-	if err != nil || !worked {
-		t.Fatalf("expected DeleteNotes to enqueue refresh_brief for ephemeral, got worked=%v err=%v", worked, err)
-	}
-	if _, err := st.GetProjectBrief(ctx, "ephemeral"); !errors.Is(err, store.ErrNotFound) {
-		t.Fatalf("expected stale brief deleted when all inputs disappear, got err=%v", err)
-	}
-}
-
-func TestEnrichmentRetryRefreshesProjectBrief(t *testing.T) {
-	st := openEnrichTestStore(t)
-	ctx := t.Context()
-
-	// Seed revision 1 with an initial summary so revision 2 inherits it until enrich_doc succeeds.
-	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project:          "brief-retry",
-		Name:             "spec",
-		DocType:          "spec",
-		Title:            "Storage Spec",
-		Summary:          "Old v1 summary.",
-		Content:          "# Storage Spec\n\nVersion 1.\n",
-		SkipEnrichDoc:    true,
-		SkipRefreshBrief: true,
-		Chunks:           []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Storage Spec", Content: "Version 1."}}},
-	}); err != nil {
-		t.Fatalf("SaveDocument rev 1: %v", err)
-	}
-
-	// Save revision 2 without explicit summary; queues enrich_doc and refresh_brief.
-	if _, err := st.SaveDocument(ctx, store.SaveDocumentInput{
-		Project: "brief-retry",
-		Name:    "spec",
-		DocType: "spec",
-		Title:   "Storage Spec",
-		Content: "# Storage Spec\n\nVersion 2 replaces storage engine.\n",
-		Chunks:  []store.ChunkInput{{Section: chunk.Section{Index: 0, HeadingPath: "Storage Spec", Content: "Version 2 replaces storage engine."}}},
-	}); err != nil {
-		t.Fatalf("SaveDocument rev 2: %v", err)
-	}
-
-	failDocOnce := true
-	inf := &mockInference{
-		docMetaReply: `{"summary":"Updated v2 architecture summary.","tags":["storage"]}`,
-		docMetaErr: func() error {
-			if failDocOnce {
-				failDocOnce = false
-				return errors.New("temporary gpu timeout")
-			}
-			return nil
-		},
-		briefReplyFn: func(userPrompt string) string {
-			switch {
-			case strings.Contains(userPrompt, "Concurrent v3 summary."):
-				return "# brief-retry\n\nReflects Concurrent v3 summary."
-			case strings.Contains(userPrompt, "Updated v2 architecture summary."):
-				return "# brief-retry\n\nReflects Updated v2 architecture summary."
-			default:
-				return "# brief-retry\n\nReflects Old v1 summary."
-			}
-		},
-	}
-	w := enrich.New(enrich.Config{
-		Store:        st,
-		Inference:    inf,
-		PollInterval: 10 * time.Millisecond,
-		Logger:       slog.New(slog.DiscardHandler),
-	})
-
-	// 1. First enrich_doc fails and enters retry backoff.
-	worked, err := w.ProcessOnce(ctx)
-	if !worked || err == nil {
-		t.Fatalf("expected failed enrich_doc attempt, got worked=%v err=%v", worked, err)
-	}
-
-	// 2. refresh_brief runs during the retry delay using the inherited v1 summary.
-	worked, err = w.ProcessOnce(ctx)
-	if !worked || err != nil {
-		t.Fatalf("ProcessOnce refresh_brief during backoff = (%v, %v)", worked, err)
-	}
-	earlyBrief, err := st.GetProjectBrief(ctx, "brief-retry")
-	if err != nil || !strings.Contains(earlyBrief.BriefMD, "Old v1 summary.") {
-		t.Fatalf("early brief = %+v, err=%v", earlyBrief, err)
-	}
-
-	// 3. Make the delayed enrich_doc ready, then drain the queue.
-	if err := st.Exec(ctx, `UPDATE enrichment_jobs SET run_after = NOW() - INTERVAL '1 second' WHERE status = 'pending'`); err != nil {
-		t.Fatalf("make retry runnable: %v", err)
-	}
-	for range 10 {
-		worked, err = w.ProcessOnce(ctx)
-		if err != nil {
-			t.Fatalf("drain after retry: %v", err)
-		}
-		if !worked {
-			break
-		}
-	}
-	finalBrief, err := st.GetProjectBrief(ctx, "brief-retry")
-	if err != nil {
-		t.Fatalf("GetProjectBrief final: %v", err)
-	}
-	if !strings.Contains(finalBrief.BriefMD, "Updated v2 architecture summary.") {
-		t.Fatalf("brief after enrich_doc retry stayed stale: %q", finalBrief.BriefMD)
-	}
-
-	// 4. Verify refreshBrief discards stale output when enrichment commits concurrently mid-synthesis.
-	if err := st.EnqueueJob(ctx, "refresh_brief", "project", "brief-retry"); err != nil {
-		t.Fatalf("EnqueueJob refresh_brief: %v", err)
-	}
-	// Trigger a real source hash change before calling refreshBrief by updating a note summary concurrently during synthesis.
-	if err := st.UpsertNote(ctx, store.UpsertNoteInput{
-		ID:          "brief-retry/note",
-		Project:     "brief-retry",
-		NoteType:    "reference",
-		Name:        "Storage Note",
-		Description: "Initial note",
-		Content:     "Initial note content.",
-	}); err != nil {
-		t.Fatalf("UpsertNote: %v", err)
-	}
-	// Fail enrich_note once so refresh_brief runs while note enrichment is in backoff.
-	failNoteOnce := true
-	inf.noteMetaReply = `{"summary":"Fresh note summary.","tags":["storage"]}`
-	inf.noteMetaErr = func() error {
-		if failNoteOnce {
-			failNoteOnce = false
-			return errors.New("temporary note gpu timeout")
-		}
-		return nil
-	}
-	worked, err = w.ProcessOnce(ctx)
-	if !worked || err == nil {
-		t.Fatalf("expected failed enrich_note attempt, got worked=%v err=%v", worked, err)
-	}
-
-	mutatedOnce := false
-	inf.briefReplyFn = func(userPrompt string) string {
-		if !mutatedOnce {
-			mutatedOnce = true
-			if _, uErr := st.UpdateDocumentEnrichment(ctx, "brief-retry/spec", 2, "Concurrent v3 summary.", []string{"storage"}); uErr != nil {
-				t.Errorf("concurrent UpdateDocumentEnrichment: %v", uErr)
-			}
-			return "# brief-retry\n\nStale pre-v3 brief."
-		}
-		if strings.Contains(userPrompt, "Concurrent v3 summary.") && strings.Contains(userPrompt, "Fresh note summary.") {
-			return "# brief-retry\n\nReflects Concurrent v3 summary and Fresh note summary."
-		}
-		if strings.Contains(userPrompt, "Concurrent v3 summary.") {
-			return "# brief-retry\n\nReflects Concurrent v3 summary."
-		}
-		return "# brief-retry\n\nUnexpected prompt."
-	}
-
-	// Run the interrupted refresh_brief first: it must NOT overwrite the brief with "Stale pre-v3 brief.".
-	worked, err = w.ProcessOnce(ctx)
-	if !worked || err != nil {
-		t.Fatalf("ProcessOnce interrupted refresh_brief = (%v, %v)", worked, err)
-	}
-	midBrief, err := st.GetProjectBrief(ctx, "brief-retry")
-	if err != nil {
-		t.Fatalf("GetProjectBrief mid: %v", err)
-	}
-	if strings.Contains(midBrief.BriefMD, "Stale pre-v3 brief.") {
-		t.Fatalf("refreshBrief published stale brief despite concurrent input change: %q", midBrief.BriefMD)
-	}
-
-	// Now make enrich_note retry runnable and drain queue; final brief must reflect both v3 and Fresh note summary.
-	if err := st.Exec(ctx, `UPDATE enrichment_jobs SET run_after = NOW() - INTERVAL '1 second' WHERE status = 'pending'`); err != nil {
-		t.Fatalf("make note retry runnable: %v", err)
-	}
-	for range 10 {
-		worked, err = w.ProcessOnce(ctx)
-		if err != nil {
-			t.Fatalf("drain after note retry: %v", err)
-		}
-		if !worked {
-			break
-		}
-	}
-	afterNoteBrief, err := st.GetProjectBrief(ctx, "brief-retry")
-	if err != nil {
-		t.Fatalf("GetProjectBrief after note retry: %v", err)
-	}
-	if !strings.Contains(afterNoteBrief.BriefMD, "Concurrent v3 summary") || !strings.Contains(afterNoteBrief.BriefMD, "Fresh note summary.") {
-		t.Fatalf("final brief = %q, want both Concurrent v3 summary and Fresh note summary", afterNoteBrief.BriefMD)
 	}
 }
 

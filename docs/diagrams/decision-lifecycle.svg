@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 518" width="1080" height="518" role="img" aria-labelledby="life-title life-desc">
   <title id="life-title">How Decisions and Learnings Are Made in Krakozhia</title>
-  <desc id="life-desc">Two-track lifecycle diagram: Track A shows how saved specs and distilled chats create possible_supersedes links and newest-first project briefs; Track B shows the 5-gate learning extraction, vector fast-path deduplication, Stage 2 LLM verifier judge, review curation, and automatic SessionStart language-scoped injection.</desc>
+  <desc id="life-desc">Two-track lifecycle diagram: Track A shows how saved specs create possible_supersedes links and active truth in search and find_related; Track B shows the 5-gate learning extraction, vector fast-path deduplication, Stage 2 LLM verifier judge, review curation, and automatic SessionStart language-scoped injection.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -40,9 +40,9 @@
   <!-- A1 -->
   <rect x="28" y="106" width="232" height="92" rx="9" fill="#ffffff" stroke="#8fc4be" stroke-width="1.5"/>
   <path d="M 28 115 Q 28 106 37 106 L 251 106 Q 260 106 260 115 L 260 130 L 28 130 Z" fill="#e4f1ef"/>
-  <text x="40" y="122" class="sans card-title" fill="#185c56">1. Save or Distill</text>
+  <text x="40" y="122" class="sans card-title" fill="#185c56">1. Save Document</text>
   <text x="40" y="149" class="mono code">save_document (expected_revision)</text>
-  <text x="40" y="166" class="mono code">distill_chat (Markdown)</text>
+  <text x="40" y="166" class="mono code">secret scan + revision history</text>
   <text x="40" y="185" class="sans muted">H1-H4 2000-rune chunks + 200 overlap</text>
 
   <!-- Arrow A1 -> A2 -->
@@ -73,8 +73,8 @@
   <!-- A4 -->
   <rect x="820" y="106" width="232" height="92" rx="9" fill="#ffffff" stroke="#96c7b1" stroke-width="1.6"/>
   <path d="M 820 115 Q 820 106 829 106 L 1043 106 Q 1052 106 1052 115 L 1052 130 L 820 130 Z" fill="#e7f5ed"/>
-  <text x="832" y="122" class="sans card-title" fill="#1b6e42">4. Briefs &amp; Active Truth</text>
-  <text x="832" y="149" class="mono code">refresh_brief + find_related</text>
+  <text x="832" y="122" class="sans card-title" fill="#1b6e42">4. Search &amp; Active Truth</text>
+  <text x="832" y="149" class="mono code">search_knowledge + find_related</text>
   <text x="832" y="166" class="mono code">returns terminal superseded_by</text>
   <text x="832" y="185" class="sans muted">Agents see current truth &amp; neighbors</text>
 
