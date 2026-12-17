@@ -423,6 +423,15 @@ func (s *Server) handleGetReviewAuditContext(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	if detail.Review.DesignDocID != "" {
+		if doc, docErr := s.store.GetDocument(ctx, detail.Review.DesignDocID, 0); docErr == nil {
+			resp.DesignDoc = &doc
+		} else if !errors.Is(docErr, store.ErrNotFound) {
+			writeError(w, docErr)
+			return
+		}
+	}
+
 	if gi, giErr := s.store.GetGlobalInstructions(ctx, 0); giErr == nil {
 		resp.GlobalInstructions = &gi
 	} else if !errors.Is(giErr, store.ErrNotFound) {

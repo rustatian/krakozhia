@@ -76,6 +76,7 @@ type SetReviewFindingDecisionRequest struct {
 type ReviewAuditContextResponse struct {
 	ReviewDetail       ReviewDetailResponse      `json:"review_detail"`
 	BaseDetail         *ReviewDetailResponse     `json:"base_detail,omitempty"`
+	DesignDoc          *store.Document           `json:"design_doc,omitempty"`
 	GlobalInstructions *store.GlobalInstructions `json:"global_instructions,omitempty"`
 	ProjectBrief       *store.ProjectBrief       `json:"project_brief,omitempty"`
 	Learnings          []store.Learning          `json:"learnings"`

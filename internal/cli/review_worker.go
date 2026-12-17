@@ -968,6 +968,7 @@ type auditWorkspace struct {
 	skillDirs          []string
 	hostSkillCount     int
 	globalInstructions string
+	designDocID        string
 	hasProjectBrief    bool
 	learningCount      int
 	hasPriorTriage     bool
@@ -1035,9 +1036,17 @@ func materializeReviewAuditWorkspace(
 	if bundle.ProjectBrief != nil {
 		briefMD = strings.TrimSpace(bundle.ProjectBrief.BriefMD)
 	}
+	designDocID := ""
+	designDocMD := ""
+	if bundle.DesignDoc != nil {
+		designDocMD = strings.TrimSpace(bundle.DesignDoc.ContentMD)
+		if designDocMD != "" {
+			designDocID = strings.TrimSpace(bundle.DesignDoc.ID)
+		}
+	}
 	skillDirs, hostSkills := discoverHostSkills(defaultHostSkillRoots(extraSkillDirs))
 
-	injected := make([]store.InjectedContextItem, 0, 5)
+	injected := make([]store.InjectedContextItem, 0, 6)
 	if globalInstructions != "" {
 		desc := "Global AGENTS.md instructions"
 		if bundle.GlobalInstructions != nil && bundle.GlobalInstructions.Revision > 0 {
@@ -1048,6 +1057,18 @@ func materializeReviewAuditWorkspace(
 			Kind:        "instructions",
 			Description: desc,
 			ContentMD:   globalInstructions,
+		})
+	}
+	if designDocMD != "" {
+		desc := fmt.Sprintf("Linked design document %s", designDocID)
+		if bundle.DesignDoc.Revision > 0 {
+			desc = fmt.Sprintf("Linked design document %s (revision r%d)", designDocID, bundle.DesignDoc.Revision)
+		}
+		injected = append(injected, store.InjectedContextItem{
+			Name:        "DESIGN_DOC.md",
+			Kind:        "design_doc",
+			Description: desc,
+			ContentMD:   designDocMD,
 		})
 	}
 	if briefMD != "" {
@@ -1091,6 +1112,7 @@ func materializeReviewAuditWorkspace(
 		skillDirs:          skillDirs,
 		hostSkillCount:     len(hostSkills) + 1,
 		globalInstructions: globalInstructions,
+		designDocID:        designDocID,
 		hasProjectBrief:    briefMD != "",
 		learningCount:      len(bundle.Learnings),
 		hasPriorTriage:     bundle.PriorAudit != nil,
@@ -1103,7 +1125,7 @@ func materializeReviewAuditWorkspace(
 		writeErr = materializeInstructionsAndSkills(stableReviewDir, reviewSnapshotDir, globalInstructions, skillDirs, hostSkills)
 	}
 	if writeErr == nil {
-		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, briefMD, bundle.Learnings, bundle.PriorAudit)
+		writeErr = materializeAuditKBContext(reviewSnapshotDir, detail.Review.Project, designDocMD, briefMD, bundle.Learnings, bundle.PriorAudit)
 	}
 	if writeErr == nil && bundle.BaseDetail != nil {
 		_ = writeReviewSnapshotDir(filepath.Join(refDir, "base_revision"), bundle.BaseDetail, 0o400, false)

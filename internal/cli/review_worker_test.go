@@ -281,6 +281,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, Language: "go", AfterContent: "package main\n"}}
 				_ = json.MarshalWrite(w, server.ReviewAuditContextResponse{
 					ReviewDetail:       revDetail,
+					DesignDoc:          &store.Document{ID: "krakozhia/kv-design", Revision: 2, ContentMD: "# KV Plugin Design\n\nLinked design contract."},
 					GlobalInstructions: &store.GlobalInstructions{Revision: 3, ContentMD: "## Core rules\nUse STE English."},
 					ProjectBrief:       &store.ProjectBrief{Project: "krakozhia", BriefMD: "# Krakozhia Brief\nSingle-user KB."},
 					Learnings: []store.Learning{
@@ -354,7 +355,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		if !strings.Contains(string(rawArgs), "-r agy-hb-1") {
 			t.Fatalf("expected heartbeat session resumed (-r agy-hb-1), got args: %q", string(rawArgs))
 		}
-		for _, want := range []string{"Use STE English.", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md", "LEARNINGS.md", "PROJECT_BRIEF.md", "PRIOR_TRIAGE.md", "simplification", "dead_test"} {
+		for _, want := range []string{"Use STE English.", "DESIGN_DOC.md", "krakozhia/kv-design", "KRAKOZHIA_SKILL.md", "HOST_SKILLS.md", "LEARNINGS.md", "PROJECT_BRIEF.md", "PRIOR_TRIAGE.md", "simplification", "dead_test"} {
 			if !strings.Contains(string(rawArgs), want) {
 				t.Fatalf("expected %q in prompt args, got: %q", want, string(rawArgs))
 			}
@@ -363,6 +364,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 			t.Fatalf("expected materialized AGENTS.md in stableReviewDir: %v", err)
 		}
 		for fileName, wantSubstr := range map[string]string{
+			"DESIGN_DOC.md":    "Linked design contract.",
 			"LEARNINGS.md":     "code-review-principles",
 			"PROJECT_BRIEF.md": "Single-user KB.",
 			"PRIOR_TRIAGE.md":  "No workflow versioning needed.",

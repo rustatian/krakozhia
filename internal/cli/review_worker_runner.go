@@ -552,6 +552,9 @@ func buildReviewerAuditPrompt(
 	if ws.globalInstructions != "" {
 		fmt.Fprintf(&b, "- Global instructions (AGENTS.md): %s\n", filepath.Join(reviewSnapshotDir, "GLOBAL_AGENTS.md"))
 	}
+	if ws.designDocID != "" {
+		fmt.Fprintf(&b, "- Linked design document (%s): %s\n", ws.designDocID, filepath.Join(reviewSnapshotDir, "DESIGN_DOC.md"))
+	}
 	if ws.hasProjectBrief {
 		fmt.Fprintf(&b, "- Project brief (from krakozhia): %s\n", filepath.Join(reviewSnapshotDir, "PROJECT_BRIEF.md"))
 	}
@@ -673,6 +676,9 @@ func buildReviewerFollowupPrompt(
 	fmt.Fprintf(&b, "\nRead-only snapshot: %s\n", reviewSnapshotDir)
 	if ws.globalInstructions != "" {
 		fmt.Fprintf(&b, "Global instructions (AGENTS.md): %s\n", filepath.Join(reviewSnapshotDir, "GLOBAL_AGENTS.md"))
+	}
+	if ws.designDocID != "" {
+		fmt.Fprintf(&b, "Linked design document (%s): %s\n", ws.designDocID, filepath.Join(reviewSnapshotDir, "DESIGN_DOC.md"))
 	}
 	if ws.hasProjectBrief {
 		fmt.Fprintf(&b, "Project brief: %s\n", filepath.Join(reviewSnapshotDir, "PROJECT_BRIEF.md"))

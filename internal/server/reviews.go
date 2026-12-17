@@ -34,6 +34,7 @@ type CreateReviewRequest struct {
 	BaseRef        string                  `json:"base_ref,omitempty"`
 	BaseSHA        string                  `json:"base_sha,omitempty"`
 	HeadSHA        string                  `json:"head_sha,omitempty"`
+	DesignDocID    string                  `json:"design_doc_id,omitempty"`
 	SnapshotOrigin string                  `json:"snapshot_origin,omitempty"`
 	SourceAgent    string                  `json:"source_agent,omitempty"`
 	Files          []store.ReviewFileInput `json:"files"`
@@ -44,6 +45,7 @@ type AddReviewRevisionRequest struct {
 	RepoFullName   string                  `json:"repo_full_name,omitempty"`
 	Title          string                  `json:"title,omitempty"`
 	HeadSHA        string                  `json:"head_sha,omitempty"`
+	DesignDocID    string                  `json:"design_doc_id,omitempty"`
 	SnapshotOrigin string                  `json:"snapshot_origin,omitempty"`
 	SourceAgent    string                  `json:"source_agent,omitempty"`
 	Files          []store.ReviewFileInput `json:"files"`
@@ -84,7 +86,8 @@ type SaveReviewNotesRequest struct {
 	ReviewID       string                     `json:"review_id"`
 	Revision       int                        `json:"revision,omitzero"`
 	Title          string                     `json:"title,omitempty"`
-	SummaryMD      string                     `json:"summary_md" jsonschema:"Structured technical design overview of the full branch diff (Base -> HEAD): sections for context/requirements, core entities or schema, high-level architecture with fenced mermaid flowchart and sequenceDiagram blocks, technical deep dives with trade-off tables and short code snippets, and key decisions. Rendered as the primary Overview document."`
+	DesignDocID    string                     `json:"design_doc_id,omitempty" jsonschema:"Optional krakozhia document ID (for example rapira/issue-365-kv-plugin-design) to render directly in the Overview tab across all revisions without duplicating Markdown. Omit to preserve an already linked design document."`
+	SummaryMD      string                     `json:"summary_md" jsonschema:"Structured technical design overview of the full branch diff (Base -> HEAD) with headings, tables, code snippets, and fenced mermaid flowchart/sequence diagrams. When design_doc_id is linked, summary_md serves as a concise implementation summary alongside the rendered design document."`
 	StepSummaryMD  string                     `json:"step_summary_md,omitempty" jsonschema:"Concise Markdown explanation of changes in this step (Rev N-1 -> Rev N) and their reason. Required for revision 2 and later. Revision compare views display it."`
 	Tests          []store.ReviewTestEntry    `json:"tests,omitempty"`
 	ReadingOrder   []string                   `json:"reading_order"`
@@ -270,6 +273,7 @@ func (s *Server) handleCreateReview(w http.ResponseWriter, r *http.Request) {
 		BaseRef:        req.BaseRef,
 		BaseSHA:        req.BaseSHA,
 		HeadSHA:        req.HeadSHA,
+		DesignDocID:    req.DesignDocID,
 		SnapshotOrigin: req.SnapshotOrigin,
 		SourceAgent:    req.SourceAgent,
 		Files:          req.Files,
@@ -300,6 +304,7 @@ func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request)
 		RepoFullName:   req.RepoFullName,
 		Title:          req.Title,
 		HeadSHA:        req.HeadSHA,
+		DesignDocID:    req.DesignDocID,
 		SnapshotOrigin: req.SnapshotOrigin,
 		SourceAgent:    req.SourceAgent,
 		Files:          req.Files,
@@ -802,6 +807,7 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesReques
 		ReviewID:       req.ReviewID,
 		Revision:       req.Revision,
 		Title:          req.Title,
+		DesignDocID:    req.DesignDocID,
 		SummaryMD:      req.SummaryMD,
 		StepSummaryMD:  req.StepSummaryMD,
 		Tests:          req.Tests,
