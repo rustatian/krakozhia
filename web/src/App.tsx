@@ -99,8 +99,15 @@ export function App() {
   switch (route.kind) {
     case "review_detail":
       return (
-        <Suspense fallback={<div className="empty-state">Loading workspace...</div>}>
+        <Suspense
+          fallback={
+            <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-[13px] text-[var(--text-secondary)]">
+              Loading workspace...
+            </div>
+          }
+        >
           <ReviewWorkspace
+            key={route.id}
             reviewID={route.id}
             theme={theme}
             onToggleTheme={toggleTheme}
@@ -122,8 +129,15 @@ export function App() {
       );
     case "tutorial_detail":
       return (
-        <Suspense fallback={<div className="empty-state">Loading workspace...</div>}>
+        <Suspense
+          fallback={
+            <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-[13px] text-[var(--text-secondary)]">
+              Loading workspace...
+            </div>
+          }
+        >
           <TutorialWorkspace
+            key={route.id}
             tutorialID={route.id}
             theme={theme}
             onToggleTheme={toggleTheme}

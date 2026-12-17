@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { createHighlighterCore, type HighlighterCore, type ThemedToken } from "shiki/core";
 import { createJavaScriptRegexEngine } from "shiki/engine/javascript";
-import gruvboxDarkMedium from "shiki/themes/gruvbox-dark-medium.mjs";
-import gruvboxLightMedium from "shiki/themes/gruvbox-light-medium.mjs";
+import githubDarkDefault from "shiki/themes/github-dark-default.mjs";
+import githubLightDefault from "shiki/themes/github-light-default.mjs";
 import langBash from "shiki/langs/bash.mjs";
 import langC from "shiki/langs/c.mjs";
 import langCpp from "shiki/langs/cpp.mjs";
@@ -40,51 +40,12 @@ import langZig from "shiki/langs/zig.mjs";
 
 export type UITheme = "dark" | "light";
 
-export const GRUVBOX_DARK_THEME = "gruvbox-dark-medium";
-export const GRUVBOX_LIGHT_THEME = "gruvbox-light-medium";
+const SHIKI_DARK_THEME = "github-dark-default";
+const SHIKI_LIGHT_THEME = "github-light-default";
 
-export function shikiThemeName(theme: UITheme): string {
-  return theme === "light" ? GRUVBOX_LIGHT_THEME : GRUVBOX_DARK_THEME;
+function shikiThemeName(theme: UITheme): string {
+  return theme === "light" ? SHIKI_LIGHT_THEME : SHIKI_DARK_THEME;
 }
-
-export const SUPPORTED_LANGUAGES = [
-  "bash",
-  "c",
-  "cpp",
-  "css",
-  "diff",
-  "docker",
-  "fish",
-  "go",
-  "graphql",
-  "hcl",
-  "html",
-  "ini",
-  "java",
-  "javascript",
-  "json",
-  "jsx",
-  "kotlin",
-  "lua",
-  "make",
-  "markdown",
-  "nix",
-  "php",
-  "proto",
-  "python",
-  "ruby",
-  "rust",
-  "sql",
-  "swift",
-  "toml",
-  "tsx",
-  "typescript",
-  "xml",
-  "yaml",
-  "zig",
-] as const;
-
-const SUPPORTED_LANG_SET = new Set<string>(SUPPORTED_LANGUAGES);
 
 const EXT_TO_LANG: Record<string, string> = {
   go: "go",
@@ -147,32 +108,7 @@ const EXT_TO_LANG: Record<string, string> = {
   graphql: "graphql",
 };
 
-const LANG_ALIAS: Record<string, string> = {
-  golang: "go",
-  rs: "rust",
-  ts: "typescript",
-  js: "javascript",
-  py: "python",
-  sh: "bash",
-  shell: "bash",
-  shellscript: "bash",
-  dockerfile: "docker",
-  terraform: "hcl",
-  protobuf: "proto",
-  makefile: "make",
-  yml: "yaml",
-  md: "markdown",
-  "c++": "cpp",
-};
-
-export function resolveLanguageId(filePath: string, explicitLang?: string): string {
-  if (explicitLang) {
-    const clean = explicitLang.trim().toLowerCase();
-    const mapped = LANG_ALIAS[clean] ?? clean;
-    if (SUPPORTED_LANG_SET.has(mapped)) {
-      return mapped;
-    }
-  }
+function resolveLanguageId(filePath: string): string {
   const base = (filePath.split("/").pop() ?? "").toLowerCase();
   if (base === "dockerfile" || base.startsWith("dockerfile.")) {
     return "docker";
@@ -197,13 +133,13 @@ export function resolveLanguageId(filePath: string, explicitLang?: string): stri
 let sharedHighlighterPromise: Promise<HighlighterCore> | null = null;
 let loadedHighlighter: HighlighterCore | null = null;
 
-export function getSharedShikiHighlighter(): Promise<HighlighterCore> {
+function getSharedShikiHighlighter(): Promise<HighlighterCore> {
   if (loadedHighlighter) {
     return Promise.resolve(loadedHighlighter);
   }
   if (!sharedHighlighterPromise) {
     sharedHighlighterPromise = createHighlighterCore({
-      themes: [gruvboxDarkMedium, gruvboxLightMedium],
+      themes: [githubDarkDefault, githubLightDefault],
       langs: [
         langBash,
         langC,

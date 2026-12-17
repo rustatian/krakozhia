@@ -1,12 +1,28 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArchiveRestore, Bot, GitPullRequest, GraduationCap } from "lucide-react";
-import { listReviews, updateReviewStatus } from "../api";
+import {
+  Archive,
+  ArchiveRestore,
+  Bot,
+  GitPullRequest,
+  GraduationCap,
+  Trash2,
+} from "lucide-react";
+import { deleteReview, listReviews, updateReviewStatus } from "../api";
 import type { UITheme } from "../lib/highlight";
 import { applyReviewListStatusUpdate } from "../lib/reviewUtils";
 import { isReviewTutorialEligible } from "../lib/tutorialUtils";
 import type { ReviewAuditSummary, ReviewSummaryResponse } from "../types";
 import { AppShell } from "./AppShell";
 import { LearnPRModal } from "./LearnPRModal";
+import {
+  btnDangerSm,
+  btnGhostSm,
+  segmentedItem,
+  segmentedWrap,
+  selectCls,
+  tonePill,
+  type SemanticTone,
+} from "./ui";
 
 interface ReviewListPageProps {
   theme: UITheme;
@@ -25,12 +41,12 @@ const STATUS_OPTIONS = [
   { value: "all", label: "All" },
 ];
 
-const STATUS_DISPLAY: Record<string, string> = {
-  draft: "Draft",
-  open: "Open",
-  changes_requested: "Changes requested",
-  approved: "Approved",
-  archived: "Archived",
+const STATUS_META: Record<string, { label: string; tone: SemanticTone }> = {
+  draft: { label: "Draft", tone: "neutral" },
+  open: { label: "Open", tone: "sky" },
+  changes_requested: { label: "Changes requested", tone: "amber" },
+  approved: { label: "Approved", tone: "emerald" },
+  archived: { label: "Archived", tone: "neutral" },
 };
 
 function formatDate(raw: string): string {
@@ -41,7 +57,9 @@ function formatDate(raw: string): string {
   return d.toISOString().slice(0, 16).replace("T", " ");
 }
 
-function formatAuditSummaryPill(audit?: ReviewAuditSummary): { label: string; tone: string } | null {
+function formatAuditBadge(
+  audit?: ReviewAuditSummary,
+): { label: string; tone: SemanticTone } | null {
   if (!audit) {
     return null;
   }
@@ -49,22 +67,22 @@ function formatAuditSummaryPill(audit?: ReviewAuditSummary): { label: string; to
     case "queued":
     case "reviewing":
     case "rebuttal_running":
-      return { label: "Reviewing", tone: "running" };
+      return { label: "Reviewing", tone: "sky" };
     case "awaiting_triage":
-      return { label: `Triage (${audit.total_findings})`, tone: "triage" };
+      return { label: `Triage (${audit.total_findings})`, tone: "amber" };
     case "awaiting_human":
-      return { label: `Confirm (${audit.confirmed_count})`, tone: "action" };
+      return { label: `Decision (${audit.confirmed_count})`, tone: "amber" };
     case "fixes_approved":
-      return { label: `Fixing (${audit.approved_fix_count})`, tone: "fixing" };
+      return { label: `Fixing (${audit.approved_fix_count})`, tone: "amber" };
     case "completed":
       return {
         label: audit.fixed_count > 0 ? `${audit.fixed_count} fixed` : "Clean",
-        tone: "done",
+        tone: "emerald",
       };
     case "failed":
-      return { label: "Failed", tone: "failed" };
+      return { label: "Failed", tone: "rose" };
     case "cancelled":
-      return { label: "Cancelled", tone: "idle" };
+      return { label: "Cancelled", tone: "neutral" };
     default:
       return null;
   }
@@ -81,6 +99,7 @@ export function ReviewListPage({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyIDs, setBusyIDs] = useState<Set<string>>(() => new Set());
+  const [confirmDeleteID, setConfirmDeleteID] = useState<string | null>(null);
   const [learnTarget, setLearnTarget] = useState<ReviewSummaryResponse | null>(null);
   const [knownProjects, setKnownProjects] = useState<string[]>([]);
   const [projectFilter, setProjectFilter] = useState(() => {
@@ -91,18 +110,21 @@ export function ReviewListPage({
   });
   const listSeqRef = useRef(0);
   const busyRef = useRef(new Set<string>());
+  const deletedIDsRef = useRef(new Set<string>());
 
   useEffect(() => {
     let cancelled = false;
     listSeqRef.current += 1;
+    setConfirmDeleteID(null);
     setLoading(true);
     listReviews({ project: projectFilter, status: statusFilter, limit: 100 })
       .then((rows) => {
         if (!cancelled) {
-          setReviews(rows);
+          const visibleRows = rows.filter((r) => !deletedIDsRef.current.has(r.id));
+          setReviews(visibleRows);
           setKnownProjects((prev) => {
             const merged = new Set(prev);
-            for (const row of rows) {
+            for (const row of visibleRows) {
               if (row.project) {
                 merged.add(row.project);
               }
@@ -165,32 +187,51 @@ export function ReviewListPage({
     }
   }
 
+  async function handleDelete(reviewID: string) {
+    if (busyRef.current.has(reviewID)) {
+      return;
+    }
+    const startedSeq = listSeqRef.current;
+    busyRef.current.add(reviewID);
+    setError(null);
+    setBusyIDs(new Set(busyRef.current));
+    try {
+      await deleteReview(reviewID);
+      deletedIDsRef.current.add(reviewID);
+      setReviews((prev) => prev.filter((r) => r.id !== reviewID));
+      setConfirmDeleteID((prev) => (prev === reviewID ? null : prev));
+    } catch (err) {
+      if (listSeqRef.current === startedSeq) {
+        setError(err instanceof Error ? err.message : "Failed to delete review");
+      }
+    } finally {
+      busyRef.current.delete(reviewID);
+      setBusyIDs(new Set(busyRef.current));
+    }
+  }
+
   return (
     <AppShell
       activeSite="reviews"
       theme={theme}
       onToggleTheme={onToggleTheme}
       onNavigate={onNavigate}
-      topbarLeft={
-        <>
-          <span className="crumb-sep">/</span>
-          <span className="topbar-title">Code reviews</span>
-        </>
-      }
     >
-      <div className="page-container">
-        <div className="list-header-row">
-          <div>
-            <h1 className="list-h1">Code reviews</h1>
-            <p className="list-subtitle">
-              Inspect pre-push GitHub-style diffs with inline questions and durable multi-agent reviews.
+      <div className="mx-auto max-w-6xl px-4 sm:px-6 py-8 space-y-6">
+        <div className="flex flex-wrap items-end justify-between gap-4">
+          <div className="space-y-1">
+            <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+              Code reviews
+            </h1>
+            <p className="text-[13px] text-[var(--text-secondary)]">
+              Pre-push unified diffs with inline multi-agent audits, chat, and durable fix queues.
             </p>
           </div>
 
-          <div className="list-filters">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               aria-label="Filter by project"
-              className="control-select"
+              className={selectCls}
               value={projectFilter}
               onChange={(e) => setProjectFilter(e.target.value)}
             >
@@ -202,18 +243,14 @@ export function ReviewListPage({
               ))}
             </select>
 
-            <div className="segmented" role="tablist" aria-label="Filter by status">
+            <div className={segmentedWrap} role="tablist" aria-label="Filter by status">
               {STATUS_OPTIONS.map((opt) => (
                 <button
                   key={opt.value || "active"}
                   type="button"
                   role="tab"
                   aria-selected={statusFilter === opt.value}
-                  className={
-                    statusFilter === opt.value
-                      ? "segmented-item active"
-                      : "segmented-item"
-                  }
+                  className={segmentedItem(statusFilter === opt.value)}
                   onClick={() => setStatusFilter(opt.value)}
                 >
                   {opt.label}
@@ -223,134 +260,172 @@ export function ReviewListPage({
           </div>
         </div>
 
-        {error ? <div className="banner-error">{error}</div> : null}
+        {error ? (
+          <div className="rounded-lg border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3.5 py-2.5 text-[13px] text-[var(--accent-rose-text)]">
+            {error}
+          </div>
+        ) : null}
 
         {loading ? (
-          <div className="empty-state">Loading reviews...</div>
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
+            Loading reviews...
+          </div>
         ) : reviews.length === 0 ? (
-          <div className="empty-state">
-            <GitPullRequest size={20} />
-            <div>No code reviews match the active filters.</div>
-            <code>krakozhia review push --base main</code>
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center space-y-2">
+            <GitPullRequest size={20} className="mx-auto text-[var(--text-muted)]" />
+            <div className="text-[13px] text-[var(--text-secondary)]">
+              No code reviews match the active filters.
+            </div>
+            <code className="inline-block rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 font-mono text-xs text-[var(--text-primary)]">
+              krakozhia review push --base main
+            </code>
           </div>
         ) : (
-          <div className="table-surface">
-            <table className="reviews-table">
+          <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            <table className="w-full border-collapse text-left text-[13px]">
               <thead>
-                <tr>
-                  <th>Review</th>
-                  <th>Project</th>
-                  <th>Branch</th>
-                  <th>Status</th>
-                  <th>AI Audit</th>
-                  <th className="col-num">Rev</th>
-                  <th className="col-num">Changes</th>
-                  <th className="col-num">Open</th>
-                  <th className="col-num">Updated (UTC)</th>
-                  <th className="col-actions" aria-label="Actions" />
+                <tr className="border-b border-[var(--border-subtle)] text-xs font-medium text-[var(--text-muted)]">
+                  <th className="px-4 py-2.5">Review</th>
+                  <th className="px-3 py-2.5">Project</th>
+                  <th className="px-3 py-2.5">Status</th>
+                  <th className="px-3 py-2.5">AI audit</th>
+                  <th className="px-3 py-2.5 text-right">Rev</th>
+                  <th className="px-3 py-2.5 text-right">Changes</th>
+                  <th className="px-3 py-2.5 text-right">Open</th>
+                  <th className="px-3 py-2.5 text-right">Updated</th>
+                  <th className="px-4 py-2.5 text-right" aria-label="Actions" />
                 </tr>
               </thead>
-              <tbody>
-                {reviews.map((r) => {
-                  const isArchived = r.status === "archived";
+              <tbody className="divide-y divide-[var(--border-subtle)]">
+                {reviews.map((rev) => {
+                  const busy = busyIDs.has(rev.id);
+                  const auditBadge = formatAuditBadge(rev.audit_summary);
+                  const statusMeta = STATUS_META[rev.status] ?? {
+                    label: rev.status,
+                    tone: "neutral" as SemanticTone,
+                  };
+                  const canLearn = isReviewTutorialEligible(
+                    rev.status,
+                    rev.latest_revision_status,
+                  );
+                  const href = `/reviews/${encodeURIComponent(rev.id)}`;
+
                   return (
                     <tr
-                      key={r.id}
-                      className="review-row"
-                      onClick={() => onOpenReview(r.id)}
+                      key={rev.id}
+                      className="hover:bg-[var(--bg-elevated)]/55 transition-colors duration-150 cursor-pointer"
+                      onClick={() => onOpenReview(rev.id)}
                     >
-                      <td>
+                      <td className="px-4 py-3">
                         <a
-                          href={`/reviews/${encodeURIComponent(r.id)}`}
-                          className="review-link"
+                          href={href}
+                          className="font-medium text-[var(--text-primary)] hover:text-[var(--accent-emerald-text)] transition-colors duration-150"
                           onClick={(e) => {
                             e.stopPropagation();
-                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                              return;
+                            if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                              e.preventDefault();
+                              onOpenReview(rev.id);
                             }
-                            e.preventDefault();
-                            onOpenReview(r.id);
                           }}
                         >
-                          {r.title}
+                          {rev.title}
                         </a>
-                        <div className="review-id-sub">{r.id}</div>
+                        <div className="mt-0.5 font-mono text-[11px] text-[var(--text-muted)]">
+                          {rev.branch} → {rev.base_ref}
+                        </div>
                       </td>
-                      <td>
-                        <a
-                          href={`/projects/${encodeURIComponent(r.project)}?tab=reviews`}
-                          className="project-link"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
-                              return;
-                            }
-                            e.preventDefault();
-                            onNavigate(`/projects/${encodeURIComponent(r.project)}?tab=reviews`);
-                          }}
-                        >
-                          {r.project}
-                        </a>
+                      <td className="px-3 py-3 font-mono text-xs text-[var(--text-secondary)]">
+                        {rev.project}
                       </td>
-                      <td className="mono-cell">
-                        {r.branch || "-"}
-                        {r.base_ref ? ` -> ${r.base_ref}` : ""}
+                      <td className="px-3 py-3">
+                        <span className={tonePill(statusMeta.tone)}>{statusMeta.label}</span>
                       </td>
-                      <td>
-                        <span className={`status-pill status-pill--${r.status}`}>
-                          {STATUS_DISPLAY[r.status] ?? r.status}
-                        </span>
-                      </td>
-                      <td>
-                        {(() => {
-                          const pill = formatAuditSummaryPill(r.audit_summary);
-                          if (!pill) {
-                            return <span className="muted-cell">-</span>;
-                          }
-                          return (
-                            <span className={`audit-list-pill audit-list-pill--${pill.tone}`}>
-                              <Bot size={11} />
-                              <span>{pill.label}</span>
-                            </span>
-                          );
-                        })()}
-                      </td>
-                      <td className="col-num">v{r.current_revision}</td>
-                      <td className="col-num">
-                        <span className="stat-add">+{r.added_lines}</span>{" "}
-                        <span className="stat-del">-{r.deleted_lines}</span>
-                      </td>
-                      <td className="col-num">
-                        {r.open_comment_count > 0 ? (
-                          <span className="open-count">{r.open_comment_count}</span>
+                      <td className="px-3 py-3">
+                        {auditBadge ? (
+                          <span className={tonePill(auditBadge.tone)}>
+                            <Bot size={11} />
+                            <span>{auditBadge.label}</span>
+                          </span>
                         ) : (
-                          "0"
+                          <span className="text-xs text-[var(--text-muted)]">-</span>
                         )}
                       </td>
-                      <td className="col-num muted-cell">{formatDate(r.updated_at)}</td>
-                      <td className="col-actions" onClick={(e) => e.stopPropagation()}>
-                        <div className="row-actions-group">
-                          {isReviewTutorialEligible(r.status, r.latest_revision_status) ? (
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                        v{rev.current_revision}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums whitespace-nowrap">
+                        <span className="text-[var(--accent-emerald-text)]">
+                          +{rev.added_lines}
+                        </span>{" "}
+                        <span className="text-[var(--accent-rose-text)]">
+                          -{rev.deleted_lines}
+                        </span>
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                        {rev.open_comment_count}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono text-xs tabular-nums text-[var(--text-muted)] whitespace-nowrap">
+                        {formatDate(rev.updated_at)}
+                      </td>
+                      <td
+                        className="px-4 py-3 text-right whitespace-nowrap"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="inline-flex items-center gap-1">
+                          {canLearn ? (
                             <button
                               type="button"
-                              className="icon-btn"
-                              title="Learn this PR (generate standalone tutorial)"
-                              aria-label={`Learn this PR for ${r.title}`}
-                              onClick={() => setLearnTarget(r)}
+                              className={btnGhostSm}
+                              title="Generate Learn the PR tutorial"
+                              onClick={() => setLearnTarget(rev)}
                             >
-                              <GraduationCap size={14} />
+                              <GraduationCap size={13} />
                             </button>
                           ) : null}
                           <button
                             type="button"
-                            className="icon-btn"
-                            disabled={busyIDs.has(r.id)}
-                            title={isArchived ? "Reopen review" : "Archive review"}
-                            aria-label={isArchived ? `Reopen ${r.title}` : `Archive ${r.title}`}
-                            onClick={() => void handleToggleArchive(r)}
+                            className={btnGhostSm}
+                            disabled={busy}
+                            title={rev.status === "archived" ? "Reopen review" : "Archive review"}
+                            onClick={() => void handleToggleArchive(rev)}
                           >
-                            {isArchived ? <ArchiveRestore size={14} /> : <Archive size={14} />}
+                            {rev.status === "archived" ? (
+                              <ArchiveRestore size={13} />
+                            ) : (
+                              <Archive size={13} />
+                            )}
                           </button>
+                          {confirmDeleteID === rev.id ? (
+                            <>
+                              <button
+                                type="button"
+                                className={btnDangerSm}
+                                disabled={busy}
+                                onClick={() => void handleDelete(rev.id)}
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                className={btnGhostSm}
+                                disabled={busy}
+                                onClick={() => setConfirmDeleteID(null)}
+                              >
+                                Cancel
+                              </button>
+                            </>
+                          ) : (
+                            <button
+                              type="button"
+                              className={btnGhostSm}
+                              disabled={busy}
+                              aria-label={`Delete ${rev.title}`}
+                              title="Delete review"
+                              onClick={() => setConfirmDeleteID(rev.id)}
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

@@ -4,6 +4,7 @@ import type {
   ReviewAuditMode,
   ReviewComment,
   ReviewDetailResponse,
+  ReviewFindingHumanDecision,
   ReviewSummaryResponse,
   SyncReviewResponse,
   Tutorial,
@@ -157,6 +158,13 @@ export async function syncReviewBranch(
   );
 }
 
+export async function deleteReview(reviewID: string): Promise<{ deleted: string }> {
+  return requestJSON<{ deleted: string }>(
+    `/reviews/api/reviews/${encodeURIComponent(reviewID)}`,
+    { method: "DELETE" },
+  );
+}
+
 export interface StartReviewAuditPayload {
   revision?: number;
   mode?: ReviewAuditMode;
@@ -213,6 +221,21 @@ export async function askReviewFinding(
     {
       method: "POST",
       body: JSON.stringify({ body_md: bodyMD }),
+    },
+  );
+}
+
+export async function setReviewFindingDecision(
+  reviewID: string,
+  auditID: string,
+  findingID: number,
+  decision: ReviewFindingHumanDecision,
+): Promise<ReviewAuditDetailResponse> {
+  return requestJSON<ReviewAuditDetailResponse>(
+    `/reviews/api/reviews/${encodeURIComponent(reviewID)}/audits/${encodeURIComponent(auditID)}/findings/${findingID}/decision`,
+    {
+      method: "POST",
+      body: JSON.stringify({ decision }),
     },
   );
 }

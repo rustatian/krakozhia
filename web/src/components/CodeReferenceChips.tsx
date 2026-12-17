@@ -32,26 +32,27 @@ export function CodeReferenceChip({
     ? refItem.filePath.slice(refItem.filePath.lastIndexOf("/") + 1)
     : refItem.filePath;
   const iconSize = compact ? 11 : 12;
-  const classes = [
-    "code-ref-chip",
-    compact ? "code-ref-chip--compact" : "",
-    isOpen ? "code-ref-chip--open" : "",
-  ]
-    .filter(Boolean)
-    .join(" ");
 
   return (
     <button
       type="button"
-      className={classes}
+      className={[
+        "inline-flex items-center gap-1 rounded-md border font-mono transition-colors duration-150",
+        compact ? "px-1.5 py-0.5 text-[11px]" : "px-2 py-0.5 text-xs",
+        isOpen
+          ? "border-[var(--accent-emerald-border)] bg-[var(--accent-emerald-bg)] text-[var(--accent-emerald-text)]"
+          : "border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]",
+      ].join(" ")}
       aria-expanded={isOpen}
       title={refItem.filePath}
       onClick={onToggle}
     >
       {isOpen ? <ChevronDown size={iconSize} /> : <ChevronRight size={iconSize} />}
-      <span className="code-ref-path">{baseName}</span>
-      {refItem.symbol ? <span className="code-ref-symbol">{refItem.symbol}</span> : null}
-      {lineLabel ? <span className="code-ref-lines">{lineLabel}</span> : null}
+      <span>{baseName}</span>
+      {refItem.symbol ? (
+        <span className="text-[var(--text-primary)]">{refItem.symbol}</span>
+      ) : null}
+      {lineLabel ? <span className="text-[var(--text-muted)]">{lineLabel}</span> : null}
     </button>
   );
 }
@@ -70,29 +71,29 @@ export function CodeReferenceDrawer({
   const lineTokens = useHighlightedLines(activeRef.snippet, activeRef.filePath, theme);
 
   return (
-    <div className="code-ref-drawer">
-      <div className="code-ref-drawer-head">
-        <div className="code-ref-drawer-title">
-          <span className="code-ref-drawer-path">{activeRef.filePath}</span>
+    <div className="mt-2 overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-1.5 text-xs">
+        <div className="flex flex-wrap items-center gap-2 font-mono">
+          <span className="text-[var(--text-primary)]">{activeRef.filePath}</span>
           {activeRef.symbol ? (
-            <span className="code-ref-drawer-sym">{activeRef.symbol}</span>
+            <span className="text-[var(--accent-emerald-text)]">{activeRef.symbol}</span>
           ) : null}
           {activeRef.startLine > 0 ? (
-            <span className="code-ref-drawer-loc">
+            <span className="text-[var(--text-muted)]">
               L{activeRef.startLine}
-              {activeRef.endLine > activeRef.startLine
-                ? `-${activeRef.endLine}`
-                : ""}
+              {activeRef.endLine > activeRef.startLine ? `-${activeRef.endLine}` : ""}
             </span>
           ) : null}
           {!activeRef.inReview ? (
-            <span className="code-ref-drawer-badge">Context snippet</span>
+            <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)] border border-[var(--border-subtle)]">
+              Context
+            </span>
           ) : null}
         </div>
         {activeRef.inReview && onJumpToFile ? (
           <button
             type="button"
-            className="btn-link code-ref-jump"
+            className="inline-flex items-center gap-1 text-xs text-[var(--accent-emerald-text)] hover:underline"
             onClick={() => onJumpToFile(activeRef.filePath)}
           >
             <ExternalLink size={11} />
@@ -100,7 +101,7 @@ export function CodeReferenceDrawer({
           </button>
         ) : null}
       </div>
-      <div className="code-ref-code">
+      <div className="overflow-x-auto py-1 font-mono text-[12px] leading-[1.55]">
         {activeRef.snippet.split("\n").map((line, idx) => {
           const lineNo = activeRef.startLine > 0 ? activeRef.startLine + idx : 0;
           const isHighlighted =
@@ -113,16 +114,17 @@ export function CodeReferenceDrawer({
           return (
             <div
               key={idx}
-              className={
-                isHighlighted
-                  ? "code-ref-line code-ref-line--hl"
-                  : "code-ref-line"
-              }
+              className={[
+                "flex px-3",
+                isHighlighted ? "bg-[var(--diff-sel-bg)]" : "",
+              ].join(" ")}
             >
               {lineNo > 0 ? (
-                <span className="code-ref-ln">{lineNo}</span>
+                <span className="w-10 shrink-0 select-none pr-3 text-right text-[var(--text-muted)] tabular-nums">
+                  {lineNo}
+                </span>
               ) : null}
-              <code className="code-ref-text">
+              <code className="whitespace-pre text-[var(--text-primary)]">
                 {tokens && tokens.length > 0
                   ? tokens.map((tok, tIdx) => {
                       const style = tok.content.trim() ? tokenStyle(tok) : undefined;
@@ -158,16 +160,14 @@ export function CodeReferenceChips({
   const activeRef = refs.find((r) => r.key === expandedKey) ?? null;
 
   return (
-    <div className="code-refs">
-      <div className="code-ref-list">
+    <div className="pt-1">
+      <div className="flex flex-wrap gap-1.5">
         {refs.map((ref) => (
           <CodeReferenceChip
             key={ref.key}
             refItem={ref}
             isOpen={expandedKey === ref.key}
-            onToggle={() =>
-              setExpandedKey((prev) => (prev === ref.key ? null : ref.key))
-            }
+            onToggle={() => setExpandedKey((prev) => (prev === ref.key ? null : ref.key))}
           />
         ))}
       </div>

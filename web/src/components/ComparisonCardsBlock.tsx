@@ -1,4 +1,4 @@
-import type { TutorialComparisonCard } from "../types";
+import type { ReviewDiagramTone, TutorialComparisonCard } from "../types";
 import { InlineCodeText, MarkdownText } from "./MarkdownText";
 
 interface ComparisonCardsBlockProps {
@@ -6,6 +6,15 @@ interface ComparisonCardsBlockProps {
   subtitle?: string;
   cards: TutorialComparisonCard[];
 }
+
+const TONE_BORDER: Partial<Record<ReviewDiagramTone, string>> = {
+  green: "border-t-emerald-500",
+  red: "border-t-rose-500",
+  amber: "border-t-amber-400",
+  blue: "border-t-sky-500",
+  purple: "border-t-violet-500",
+  neutral: "border-t-[var(--border-strong)]",
+};
 
 export function ComparisonCardsBlock({
   title,
@@ -17,29 +26,32 @@ export function ComparisonCardsBlock({
   }
 
   return (
-    <section className="visual-block">
+    <section className="space-y-3">
       {title ? (
-        <h4 className="visual-block-title">
+        <h4 className="text-sm font-semibold text-[var(--text-primary)]">
           <InlineCodeText text={title} />
         </h4>
       ) : null}
       {subtitle ? (
-        <p className="visual-block-sub">
+        <p className="text-xs text-[var(--text-secondary)]">
           <InlineCodeText text={subtitle} />
         </p>
       ) : null}
-      <div className="comparison-grid">
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
         {cards.map((card, idx) => (
           <article
             key={`${card.title}-${idx}`}
-            className={`comparison-card comparison-card--${card.tone || "neutral"}`}
+            className={[
+              "rounded-lg border border-[var(--border-subtle)] border-t-2 bg-[var(--bg-canvas)] p-3.5 space-y-2",
+              (card.tone ? TONE_BORDER[card.tone] : undefined) ?? "border-t-[var(--border-strong)]",
+            ].join(" ")}
           >
-            <div className="comparison-card-title">
+            <div className="text-[13px] font-semibold text-[var(--text-primary)]">
               <InlineCodeText text={card.title} />
             </div>
-            <MarkdownText text={card.summary} className="comparison-card-summary" />
+            <MarkdownText text={card.summary} />
             {card.points && card.points.length > 0 ? (
-              <ul className="comparison-card-points">
+              <ul className="list-disc space-y-1 pl-4 text-xs text-[var(--text-secondary)]">
                 {card.points.map((pt, pIdx) => (
                   <li key={pIdx}>
                     <MarkdownText text={pt} />

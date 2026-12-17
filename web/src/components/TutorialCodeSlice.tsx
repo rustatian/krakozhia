@@ -2,12 +2,14 @@ import { Fragment, useMemo, useState } from "react";
 import { Eye, EyeOff, MessageSquarePlus } from "lucide-react";
 import { tokenStyle, useHighlightedLines } from "../lib/highlight";
 import {
+  extractInlineCodeRefs,
+  type SymbolDeclaration,
+} from "../lib/reviewUtils";
+import {
   normalizeTutorialNoteCategoryLabel,
   sliceFileLines,
   toReviewCommentThread,
-  toReviewWhyNote,
 } from "../lib/tutorialUtils";
-import type { SymbolDeclaration } from "../lib/reviewUtils";
 import type {
   ReviewFile,
   TutorialCommentThread,
@@ -15,9 +17,11 @@ import type {
   TutorialNote,
   TutorialSection,
 } from "../types";
+import { CodeReferenceChips } from "./CodeReferenceChips";
 import { CommentComposer } from "./CommentComposer";
 import { CommentThreadCard } from "./CommentThreadCard";
-import { WhyCard } from "./WhyCard";
+import { MarkdownText } from "./MarkdownText";
+import { btnGhostSm, tonePill } from "./ui";
 
 interface TutorialCodeSliceProps {
   section: TutorialSection;
@@ -137,34 +141,39 @@ export function TutorialCodeSlice({
   }
 
   return (
-    <div className="tut-slice">
-      <div className="tut-slice-head">
-        <div className="tut-slice-meta">
-          <span className="tut-slice-path">{filePath}</span>
-          <span className="tut-slice-range">
+    <div className="overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2">
+        <div className="flex items-center gap-2 font-mono text-xs">
+          <span className="font-medium text-[var(--text-primary)]">{filePath}</span>
+          <span className="text-[var(--text-muted)]">
             L{startLine}-{lines[lines.length - 1]?.lineNumber ?? endLine}
           </span>
         </div>
-        <div className="tut-slice-actions">
+        <div className="flex items-center gap-1.5">
           {buildMode ? (
             <button
               type="button"
-              className="btn-ghost btn-sm"
+              className={btnGhostSm}
               onClick={() => setRevealed((v) => !v)}
             >
               {revealed ? <EyeOff size={13} /> : <Eye size={13} />}
-              <span>{revealed ? "Hide implementation" : `Reveal implementation (${lines.length} lines)`}</span>
+              <span>
+                {revealed ? "Hide implementation" : `Reveal (${lines.length} lines)`}
+              </span>
             </button>
           ) : null}
           {showCode ? (
             <button
               type="button"
-              className="btn-ghost btn-sm"
+              className={btnGhostSm}
               onClick={() =>
                 setSelection((prev) =>
                   prev
                     ? null
-                    : { start: startLine, end: lines[lines.length - 1]?.lineNumber ?? endLine },
+                    : {
+                        start: startLine,
+                        end: lines[lines.length - 1]?.lineNumber ?? endLine,
+                      },
                 )
               }
             >
@@ -176,14 +185,18 @@ export function TutorialCodeSlice({
       </div>
 
       {!showCode ? (
-        <div className="tut-build-placeholder">
-          <span>
-            Build Mode active: implement lines {startLine}-{lines[lines.length - 1]?.lineNumber ?? endLine} of{" "}
-            <code>{filePath}</code> using the goal and hints above, then reveal to compare.
-          </span>
+        <div className="px-4 py-6 text-xs text-[var(--text-secondary)]">
+          Build Mode active: implement lines {startLine}-
+          {lines[lines.length - 1]?.lineNumber ?? endLine} of{" "}
+          <code className="inline-code">{filePath}</code> using the goal and hints above, then
+          reveal to compare.
         </div>
       ) : (
-        <div className="tut-slice-code" role="region" aria-label={`${filePath} lines ${startLine}-${endLine}`}>
+        <div
+          className="overflow-x-auto py-1 font-mono font-medium text-[12.5px] leading-[1.55]"
+          role="region"
+          aria-label={`${filePath} lines ${startLine}-${endLine}`}
+        >
           {lines.map((line, idx) => {
             const isSelected =
               selection !== null &&
@@ -196,22 +209,16 @@ export function TutorialCodeSlice({
 
             return (
               <Fragment key={line.lineNumber}>
-                <div
-                  className={
-                    isSelected
-                      ? "tut-code-line tut-code-line--selected"
-                      : "tut-code-line"
-                  }
-                >
+                <div className={["flex px-2", isSelected ? "diff-row-selected" : ""].join(" ")}>
                   <button
                     type="button"
-                    className="tut-ln"
+                    className="w-11 shrink-0 select-none pr-3 text-right text-[11px] tabular-nums text-[var(--text-muted)] hover:text-[var(--accent-emerald-text)] transition-colors duration-150"
                     onClick={(e) => handleLineClick(line.lineNumber, e.shiftKey)}
                     title="Click to ask about this line; Shift+click to select a range"
                   >
                     {line.lineNumber}
                   </button>
-                  <code className="tut-lc">
+                  <code className="whitespace-pre text-[var(--text-primary)]">
                     {tokens && tokens.length > 0
                       ? tokens.map((tok, tIdx) => (
                           <span key={tIdx} style={tokenStyle(tok)}>
@@ -222,21 +229,29 @@ export function TutorialCodeSlice({
                   </code>
                 </div>
 
-                {anchoredNotes.map((n) => (
-                  <div key={`note-${n.id}`} className="tut-inline-annotation">
-                    <WhyCard
-                      note={toReviewWhyNote(n)}
-                      tagLabel={normalizeTutorialNoteCategoryLabel(n.category)}
-                      allFiles={allFiles}
-                      symbolIndex={symbolIndex}
-                      theme={theme}
-                      onJumpToFile={onJumpToFile}
-                    />
-                  </div>
-                ))}
+                {anchoredNotes.map((n) => {
+                  const refs = extractInlineCodeRefs(n.body_md, allFiles, n.references, {
+                    currentFilePath: n.file_path,
+                    symbolIndex,
+                  });
+                  return (
+                    <div
+                      key={`note-${n.id}`}
+                      className="my-2 mx-3 rounded-lg border border-[var(--border-subtle)] border-l-[3px] border-l-emerald-500 bg-[var(--bg-surface)] p-3 font-sans space-y-1.5"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className={tonePill("emerald")}>
+                          {normalizeTutorialNoteCategoryLabel(n.category)}
+                        </span>
+                      </div>
+                      <MarkdownText text={n.body_md} />
+                      <CodeReferenceChips refs={refs} theme={theme} onJumpToFile={onJumpToFile} />
+                    </div>
+                  );
+                })}
 
                 {anchoredThreads.map((t) => (
-                  <div key={`thread-${t.root.id}`} className="tut-inline-annotation">
+                  <div key={`thread-${t.root.id}`} className="my-2 mx-3 font-sans">
                     <CommentThreadCard
                       thread={toReviewCommentThread(t)}
                       currentRevision={t.root.step_index}
@@ -253,14 +268,14 @@ export function TutorialCodeSlice({
                 ))}
 
                 {showComposerHere && selection ? (
-                  <div className="tut-inline-annotation">
+                  <div className="my-2 mx-3 font-sans">
                     <CommentComposer
                       label={
                         selection.start === selection.end
                           ? `Ask about ${filePath}:${selection.start}`
                           : `Ask about ${filePath}:${selection.start}-${selection.end}`
                       }
-                      placeholder="Ask a question about these lines (your local worker will answer)..."
+                      placeholder="Ask a question about these lines..."
                       submitLabel="Ask question"
                       submittingLabel="Sending..."
                       submitting={submitting}

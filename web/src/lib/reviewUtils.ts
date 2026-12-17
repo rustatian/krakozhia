@@ -2060,14 +2060,6 @@ export function applyReviewListStatusUpdate(
   );
 }
 
-/** Counts of root comment threads grouped by lifecycle status. */
-export interface CommentThreadSummary {
-  total: number;
-  open: number;
-  addressed: number;
-  resolved: number;
-}
-
 /** Returns true when a comment thread card should start folded based on root status. */
 export function shouldFoldThreadByDefault(status: string): boolean {
   return status === "resolved";
@@ -2079,32 +2071,6 @@ export function formatThreadReplyCount(replyCount: number): string {
     return "";
   }
   return replyCount === 1 ? "1 reply" : `${replyCount} replies`;
-}
-
-/** Computes aggregate status counts across a list of comment threads. */
-export function summarizeCommentThreads(
-  threads: Pick<ReviewCommentThread, "root">[],
-): CommentThreadSummary {
-  const summary: CommentThreadSummary = {
-    total: threads.length,
-    open: 0,
-    addressed: 0,
-    resolved: 0,
-  };
-  for (const thread of threads) {
-    switch (thread.root.status) {
-      case "open":
-        summary.open += 1;
-        break;
-      case "addressed":
-        summary.addressed += 1;
-        break;
-      case "resolved":
-        summary.resolved += 1;
-        break;
-    }
-  }
-  return summary;
 }
 
 /** Returns true when a non-empty comment section contains only resolved threads. */
@@ -2203,4 +2169,34 @@ export function createLatestRequestGuard(): LatestRequestGuard {
       controller = null;
     },
   };
+}
+
+export interface FileFolderGroup<T extends { path: string }> {
+  folder: string;
+  entries: Array<{
+    file: T;
+    baseName: string;
+  }>;
+}
+
+export function groupFilesByFolder<T extends { path: string }>(
+  files: T[],
+): FileFolderGroup<T>[] {
+  const byFolder = new Map<string, FileFolderGroup<T>>();
+  const ordered: FileFolderGroup<T>[] = [];
+
+  for (const file of files) {
+    const slash = file.path.lastIndexOf("/");
+    const folder = slash >= 0 ? file.path.slice(0, slash) : "";
+    const baseName = slash >= 0 ? file.path.slice(slash + 1) : file.path;
+    let group = byFolder.get(folder);
+    if (!group) {
+      group = { folder, entries: [] };
+      byFolder.set(folder, group);
+      ordered.push(group);
+    }
+    group.entries.push({ file, baseName });
+  }
+
+  return ordered;
 }

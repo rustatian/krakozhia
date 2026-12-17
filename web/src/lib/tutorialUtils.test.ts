@@ -13,7 +13,6 @@ import {
   sliceFileLines,
   toReviewComment,
   tutorialCompletionStats,
-  tutorialFileCodeMode,
 } from "./tutorialUtils";
 
 describe("parseAppRoute", () => {
@@ -180,12 +179,6 @@ describe("tutorial metadata helpers", () => {
     ];
     expect(tutorialCompletionStats(steps)).toEqual({ completed: 2, total: 3, percent: 67 });
     expect(tutorialCompletionStats([])).toEqual({ completed: 0, total: 0, percent: 0 });
-  });
-
-  it("maps tutorial step view mode to FileReviewSection canvas mode", () => {
-    expect(tutorialFileCodeMode("diff")).toBe("diff");
-    expect(tutorialFileCodeMode("full")).toBe("final");
-    expect(tutorialFileCodeMode("guided")).toBe("final");
   });
 
   it("preserves before and after sides when adapting tutorial comments", () => {

@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { GraduationCap, X } from "lucide-react";
 import { requestTutorialFromReview } from "../api";
+import { btnGhost, btnPrimary, textareaCls } from "./ui";
 
 interface LearnPRModalProps {
   reviewID: string;
@@ -46,7 +47,7 @@ export function LearnPRModal({
 
   return (
     <div
-      className="modal-backdrop"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
       role="presentation"
       onClick={() => {
         if (!submitting) {
@@ -55,20 +56,20 @@ export function LearnPRModal({
       }}
     >
       <div
-        className="modal-card"
+        className="w-full max-w-lg overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl"
         role="dialog"
         aria-modal="true"
         aria-labelledby="learn-pr-modal-title"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="modal-head">
-          <div className="modal-title-group">
-            <GraduationCap size={16} />
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+            <GraduationCap size={16} className="text-[var(--accent-emerald-text)]" />
             <h2 id="learn-pr-modal-title">Learn this PR</h2>
           </div>
           <button
             type="button"
-            className="icon-btn"
+            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors duration-150"
             onClick={onClose}
             disabled={submitting}
             aria-label="Close modal"
@@ -77,42 +78,39 @@ export function LearnPRModal({
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="modal-body">
-          <p className="modal-desc">
-            Generate a standalone 20-30% guided tutorial for{" "}
-            <strong className="modal-strong">{reviewTitle}</strong>{" "}
-            <span className="modal-project">({project})</span>. Your workstation worker builds,
-            compiles, tests, and publishes each step from project initialization through verification.
+        <form onSubmit={(e) => void handleSubmit(e)} className="p-4 space-y-4">
+          <p className="text-[13px] text-[var(--text-secondary)] leading-relaxed">
+            Generate a standalone guided tutorial for{" "}
+            <strong className="font-semibold text-[var(--text-primary)]">{reviewTitle}</strong>{" "}
+            <span className="font-mono text-xs text-[var(--text-muted)]">({project})</span>. Your
+            workstation worker builds, tests, and publishes each step.
           </p>
 
-          <label className="modal-field">
-            <span className="modal-label">Focus / scope (optional)</span>
+          <label className="block space-y-1.5">
+            <span className="block text-xs font-medium text-[var(--text-secondary)]">
+              Focus or scope (optional)
+            </span>
             <textarea
               rows={3}
-              className="composer-input"
-              placeholder="Leave blank for the default 20-30% core concepts walkthrough, or narrow the focus (for example: focus on VFS lookup and C stream hooks)."
+              className={textareaCls}
+              placeholder="Leave blank for the default core concepts walkthrough, or narrow the focus."
               value={focusPrompt}
               onChange={(e) => setFocusPrompt(e.target.value)}
               disabled={submitting}
             />
           </label>
 
-          {error ? <div className="inline-error">{error}</div> : null}
+          {error ? (
+            <div className="rounded-md border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3 py-2 text-xs text-[var(--accent-rose-text)]">
+              {error}
+            </div>
+          ) : null}
 
-          <div className="modal-actions">
-            <button
-              type="button"
-              className="btn-ghost"
-              onClick={onClose}
-              disabled={submitting}
-            >
+          <div className="flex items-center justify-end gap-2 pt-1">
+            <button type="button" className={btnGhost} onClick={onClose} disabled={submitting}>
               Cancel
             </button>
-            <button
-              type="submit"
-              className="btn-primary"
-              disabled={submitting}
-            >
+            <button type="submit" className={btnPrimary} disabled={submitting}>
               {submitting ? "Queueing..." : "Generate tutorial"}
             </button>
           </div>

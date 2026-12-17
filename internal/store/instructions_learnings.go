@@ -82,6 +82,7 @@ type SaveLearningInput struct {
 	SourceAgent string         `json:"source_agent,omitempty"`
 	Embedding   []float32      `json:"-"`
 	Deduplicate bool           `json:"-"`
+	CreateOnly  bool           `json:"-"`
 }
 
 // SimilarLearning pairs one stored learning with its cosine distance to a query vector.
@@ -746,12 +747,21 @@ func (s *Store) SaveLearning(ctx context.Context, in SaveLearningInput) (Learnin
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	if in.Deduplicate {
+	if in.Deduplicate || in.CreateOnly {
 		if err := lockLearningsWriteTx(ctx, tx); err != nil {
 			return Learning{}, err
 		}
-		if err := rejectDuplicateLearningTx(ctx, tx, id, title, in.Content, in.Evidence, in.Embedding); err != nil {
-			return Learning{}, err
+		if in.CreateOnly {
+			if _, err := getLearningTx(ctx, tx, id); err == nil {
+				return Learning{}, fmt.Errorf("%w: learning %q already exists", ErrConflict, id)
+			} else if !errors.Is(err, ErrNotFound) {
+				return Learning{}, err
+			}
+		}
+		if in.Deduplicate {
+			if err := rejectDuplicateLearningTx(ctx, tx, id, title, in.Content, in.Evidence, in.Embedding); err != nil {
+				return Learning{}, err
+			}
 		}
 	}
 

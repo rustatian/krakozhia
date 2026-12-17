@@ -2,6 +2,11 @@ import { ApiError } from "./api";
 import type {
   KBLearning,
   KBResource,
+  KBSearchRequest,
+  KBSearchResponse,
+  SaveUIInstructionsResponse,
+  SaveUILearningPayload,
+  SaveUILearningResponse,
   UIDocumentResponse,
   UIInstructionsResponse,
   UIJobsResponse,
@@ -104,6 +109,24 @@ export function fetchInstructions(revision = 0): Promise<UIInstructionsResponse>
   return uiRequest<UIInstructionsResponse>(`/instructions${qs}`);
 }
 
+export function saveUIInstructions(contentMD: string): Promise<SaveUIInstructionsResponse> {
+  return uiRequest<SaveUIInstructionsResponse>("/instructions", {
+    method: "POST",
+    body: JSON.stringify({ content_md: contentMD, source_agent: "webui" }),
+  });
+}
+
+export function searchKnowledgeUI(
+  payload: KBSearchRequest,
+  signal?: AbortSignal,
+): Promise<KBSearchResponse> {
+  return uiRequest<KBSearchResponse>("/search", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    signal,
+  });
+}
+
 export function fetchLearnings(opts?: {
   status?: string;
   project?: string;
@@ -179,6 +202,21 @@ export function applyUILearningMerge(
   return uiRequest<UILearningMergeApplyResponse>("/learnings/merge/apply", {
     method: "POST",
     body: JSON.stringify(payload),
+  });
+}
+
+export function saveUILearning(
+  payload: SaveUILearningPayload,
+): Promise<SaveUILearningResponse> {
+  return uiRequest<SaveUILearningResponse>("/learnings", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteUILearning(id: string): Promise<{ deleted: string }> {
+  return uiRequest<{ deleted: string }>(`/learnings/${encodeURIComponent(id)}`, {
+    method: "DELETE",
   });
 }
 

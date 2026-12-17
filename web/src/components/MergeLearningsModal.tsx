@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { RefreshCw, Sparkles, X } from "lucide-react";
+import { Loader2, RefreshCw, Sparkles, X } from "lucide-react";
 import {
   LEARNING_CATEGORIES,
   MAX_RECOMMENDED_LEARNING_RUNES,
@@ -9,6 +9,17 @@ import {
 } from "../lib/learningMergeUtils";
 import { applyUILearningMerge, draftUILearningMerge } from "../uiApi";
 import type { KBLearning, UILearningMergeApplyResponse } from "../uiTypes";
+import {
+  btnGhost,
+  btnGhostSm,
+  btnPrimary,
+  btnSecondary,
+  btnSecondarySm,
+  inputCls,
+  selectCls,
+  textareaCls,
+  tonePill,
+} from "./ui";
 
 interface MergeLearningsModalProps {
   sourceIds: string[];
@@ -140,7 +151,7 @@ export function MergeLearningsModal({
 
   return (
     <div
-      className="modal-backdrop"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
       role="presentation"
       onClick={() => {
         if (!applying) {
@@ -150,22 +161,22 @@ export function MergeLearningsModal({
       }}
     >
       <div
-        className="modal-card modal-card--wide"
+        className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl"
         role="dialog"
         aria-modal="true"
         aria-labelledby="merge-learnings-modal-title"
         onClick={(e) => e.stopPropagation()}
       >
-        <div className="modal-head">
-          <div className="modal-title-group">
-            <Sparkles size={16} />
+        <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-3">
+          <div className="flex items-center gap-2 text-sm font-semibold text-[var(--text-primary)]">
+            <Sparkles size={15} className="text-[var(--accent-emerald-text)]" />
             <h2 id="merge-learnings-modal-title">
               Merge {sourceIds.length} learnings with local AI
             </h2>
           </div>
           <button
             type="button"
-            className="icon-btn"
+            className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors duration-150"
             onClick={() => {
               draftAbortRef.current?.abort();
               onClose();
@@ -177,24 +188,27 @@ export function MergeLearningsModal({
           </button>
         </div>
 
-        <form onSubmit={(e) => void handleApply(e)} className="modal-body modal-body--scroll">
+        <form
+          onSubmit={(e) => void handleApply(e)}
+          className="flex-1 overflow-y-auto p-4 space-y-4"
+        >
           {loadingDraft && !form ? (
-            <div className="merge-loading-state">
-              <p className="modal-desc">
-                Synthesizing 1 merged learning from{" "}
-                <span className="mono">{sourceIds.join(", ")}</span> using the local AI model...
-              </p>
+            <div className="flex items-center gap-2.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 py-6 text-[13px] text-[var(--text-secondary)]">
+              <Loader2 size={15} className="animate-spin text-[var(--accent-emerald-text)]" />
+              <span>
+                Synthesizing one merged learning from{" "}
+                <span className="font-mono text-[var(--text-primary)]">{sourceIds.join(", ")}</span>...
+              </span>
             </div>
           ) : null}
 
           {error ? (
-            <div className="inline-error">
+            <div className="flex items-center justify-between gap-2 rounded-md border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3 py-2 text-xs text-[var(--accent-rose-text)]">
               <span>{error}</span>
               {!form ? (
                 <button
                   type="button"
-                  className="btn-ghost btn-sm"
-                  style={{ marginLeft: 10 }}
+                  className={btnGhostSm}
                   onClick={() => void requestDraft(instructions)}
                   disabled={loadingDraft}
                 >
@@ -205,30 +219,32 @@ export function MergeLearningsModal({
           ) : null}
 
           {sources.length > 0 ? (
-            <details className="merge-sources" open>
-              <summary className="merge-sources-summary">
+            <details className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]" open>
+              <summary className="cursor-pointer px-3 py-2 text-xs font-semibold text-[var(--text-secondary)] select-none">
                 Source learnings ({sources.length})
               </summary>
-              <div className="merge-source-list">
+              <div className="divide-y divide-[var(--border-subtle)] border-t border-[var(--border-subtle)]">
                 {sources.map((src) => (
-                  <div key={src.id} className="merge-source-item">
-                    <div className="kb-pill-row" style={{ marginTop: 0 }}>
-                      <span className={`status-pill status-pill--learn-${src.status}`}>
+                  <div key={src.id} className="p-3 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className={tonePill(src.status === "active" ? "emerald" : "amber")}>
                         {src.status}
                       </span>
-                      <span className="meta-chip">{src.category}</span>
-                      <span className="status-pill status-pill--open">
-                        {src.project || "general"}
-                      </span>
+                      <span className={tonePill("neutral")}>{src.category}</span>
+                      <span className={tonePill("sky")}>{src.project || "general"}</span>
                       {(src.languages ?? []).map((lang) => (
-                        <span key={lang} className="meta-chip">
+                        <span key={lang} className={tonePill("neutral")}>
                           {lang}
                         </span>
                       ))}
-                      <span className="mono-cell">{src.id}</span>
+                      <span className="font-mono text-[11px] text-[var(--text-muted)]">
+                        {src.id}
+                      </span>
                     </div>
-                    <div className="merge-source-title">{src.title}</div>
-                    <div className="merge-source-content">{src.content}</div>
+                    <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                      {src.title}
+                    </div>
+                    <div className="text-xs text-[var(--text-secondary)]">{src.content}</div>
                   </div>
                 ))}
               </div>
@@ -237,30 +253,33 @@ export function MergeLearningsModal({
 
           {form ? (
             <>
-              <div className="kb-form-grid">
-                <div className="kb-field kb-field--wide">
-                  <label htmlFor="merge-learning-id" className="kb-field-label">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="sm:col-span-2 space-y-1.5">
+                  <label
+                    htmlFor="merge-learning-id"
+                    className="block text-xs font-medium text-[var(--text-secondary)]"
+                  >
                     ID (slug)
                   </label>
                   <input
                     id="merge-learning-id"
                     type="text"
-                    className="control-input mono"
+                    className={`${inputCls} w-full font-mono`}
                     required
                     disabled={busy}
                     value={form.id}
                     onChange={(e) => setForm((f) => (f ? { ...f, id: e.target.value } : f))}
                   />
-                  <div className="merge-id-picks">
-                    <span className="muted-cell">Reuse ID:</span>
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                    <span>Reuse ID:</span>
                     {sourceIds.map((srcId) => (
                       <button
                         key={srcId}
                         type="button"
                         className={
                           form.id.trim() === srcId
-                            ? "btn-ghost btn-sm active-toggle mono"
-                            : "btn-ghost btn-sm mono"
+                            ? `${btnSecondarySm} font-mono border-[var(--accent-emerald-border)] text-[var(--accent-emerald-text)]`
+                            : `${btnGhostSm} font-mono`
                         }
                         disabled={busy}
                         onClick={() => setForm((f) => (f ? { ...f, id: srcId } : f))}
@@ -271,10 +290,12 @@ export function MergeLearningsModal({
                   </div>
                 </div>
 
-                <label className="kb-field">
-                  <span className="kb-field-label">Status</span>
+                <label className="space-y-1">
+                  <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                    Status
+                  </span>
                   <select
-                    className="control-select"
+                    className={`${selectCls} w-full`}
                     disabled={busy}
                     value={form.status}
                     onChange={(e) =>
@@ -290,10 +311,12 @@ export function MergeLearningsModal({
                   </select>
                 </label>
 
-                <label className="kb-field">
-                  <span className="kb-field-label">Category</span>
+                <label className="space-y-1">
+                  <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                    Category
+                  </span>
                   <select
-                    className="control-select"
+                    className={`${selectCls} w-full`}
                     disabled={busy}
                     value={form.category}
                     onChange={(e) => setForm((f) => (f ? { ...f, category: e.target.value } : f))}
@@ -306,10 +329,12 @@ export function MergeLearningsModal({
                   </select>
                 </label>
 
-                <label className="kb-field">
-                  <span className="kb-field-label">Project</span>
+                <label className="space-y-1">
+                  <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                    Project
+                  </span>
                   <select
-                    className="control-select"
+                    className={`${selectCls} w-full`}
                     disabled={busy}
                     value={form.project}
                     onChange={(e) => setForm((f) => (f ? { ...f, project: e.target.value } : f))}
@@ -323,11 +348,13 @@ export function MergeLearningsModal({
                   </select>
                 </label>
 
-                <label className="kb-field">
-                  <span className="kb-field-label">Languages</span>
+                <label className="space-y-1">
+                  <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                    Languages
+                  </span>
                   <input
                     type="text"
-                    className="control-input mono"
+                    className={`${inputCls} w-full font-mono`}
                     placeholder="go, rust (empty = all)"
                     disabled={busy}
                     value={form.languages}
@@ -335,11 +362,13 @@ export function MergeLearningsModal({
                   />
                 </label>
 
-                <label className="kb-field kb-field--wide">
-                  <span className="kb-field-label">Title</span>
+                <label className="sm:col-span-2 space-y-1">
+                  <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                    Title
+                  </span>
                   <input
                     type="text"
-                    className="control-input"
+                    className={`${inputCls} w-full`}
                     required
                     disabled={busy}
                     value={form.title}
@@ -347,19 +376,21 @@ export function MergeLearningsModal({
                   />
                 </label>
 
-                <label className="kb-field kb-field--wide">
-                  <div className="merge-content-head">
-                    <span className="kb-field-label">Content</span>
+                <label className="sm:col-span-2 space-y-1">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-[var(--text-secondary)]">Content</span>
                     <span
                       className={
-                        overBudget ? "merge-char-count merge-char-count--warn" : "merge-char-count"
+                        overBudget
+                          ? "font-mono text-[var(--accent-amber-text)]"
+                          : "font-mono text-[var(--text-muted)]"
                       }
                     >
                       {charCount} / {MAX_RECOMMENDED_LEARNING_RUNES} chars
                     </span>
                   </div>
                   <textarea
-                    className="composer-textarea"
+                    className={textareaCls}
                     rows={5}
                     required
                     disabled={busy}
@@ -370,17 +401,19 @@ export function MergeLearningsModal({
               </div>
 
               {form.evidence ? (
-                <div className="kb-subbox">
-                  <div className="kb-subbox-label">Combined evidence (preserved automatically)</div>
-                  <div className="kb-subbox-body">{form.evidence}</div>
+                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 space-y-1">
+                  <div className="text-[11px] font-medium text-[var(--text-muted)]">
+                    Combined evidence (preserved automatically)
+                  </div>
+                  <div className="text-xs text-[var(--text-secondary)]">{form.evidence}</div>
                 </div>
               ) : null}
 
-              <div className="merge-regen-row">
+              <div className="flex flex-wrap items-center gap-2">
                 <input
                   type="text"
-                  className="control-input merge-regen-input"
-                  placeholder="Optional instruction for AI regeneration (for example: keep gh pr ready flag)..."
+                  className={`${inputCls} flex-1 min-w-[220px]`}
+                  placeholder="Optional instruction for AI regeneration..."
                   aria-label="Optional instruction for AI regeneration"
                   maxLength={500}
                   disabled={busy}
@@ -397,29 +430,31 @@ export function MergeLearningsModal({
                 />
                 <button
                   type="button"
-                  className="btn-ghost"
+                  className={btnSecondary}
                   disabled={busy}
                   onClick={() => void requestDraft(instructions)}
                 >
-                  <RefreshCw size={13} />
+                  <RefreshCw size={13} className={loadingDraft ? "animate-spin" : undefined} />
                   <span>{loadingDraft ? "Generating..." : "Regenerate"}</span>
                 </button>
               </div>
 
               {deletedIds.length > 0 ? (
-                <p className="merge-delete-note">
+                <p className="text-xs text-[var(--text-secondary)]">
                   Applying deletes {deletedIds.length} superseded{" "}
                   {deletedIds.length === 1 ? "learning" : "learnings"} and repoints their links:{" "}
-                  <span className="mono">{deletedIds.join(", ")}</span>
+                  <span className="font-mono text-[var(--text-primary)]">
+                    {deletedIds.join(", ")}
+                  </span>
                 </p>
               ) : null}
             </>
           ) : null}
 
-          <div className="modal-actions">
+          <div className="flex items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-3">
             <button
               type="button"
-              className="btn-ghost"
+              className={btnGhost}
               onClick={() => {
                 draftAbortRef.current?.abort();
                 onClose();
@@ -430,7 +465,7 @@ export function MergeLearningsModal({
             </button>
             <button
               type="submit"
-              className="btn-primary"
+              className={btnPrimary}
               disabled={busy || !form || !form.id.trim() || !form.title.trim() || !form.content.trim()}
             >
               {applying ? "Applying..." : "Apply merge"}

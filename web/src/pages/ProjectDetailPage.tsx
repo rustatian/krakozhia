@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Pause, Play } from "lucide-react";
+import { ExternalLink, Pause, Play } from "lucide-react";
 import { AppShell } from "../components/AppShell";
 import { MarkdownText } from "../components/MarkdownText";
+import {
+  btnSecondarySm,
+  isSafeHttpURL,
+  segmentedItem,
+  segmentedWrap,
+  selectCls,
+  tonePill,
+  type SemanticTone,
+} from "../components/ui";
 import type { UITheme } from "../lib/highlight";
 import { createLatestRequestGuard, type LatestRequestGuard } from "../lib/reviewUtils";
 import { fetchJobs, fetchProjectDetail } from "../uiApi";
@@ -16,14 +25,14 @@ interface ProjectDetailPageProps {
 
 type ProjectTab =
   | "overview"
-  | "jobs"
   | "documents"
   | "notes"
+  | "reviews"
+  | "tutorials"
+  | "resources"
   | "github"
   | "benchmarks"
-  | "resources"
-  | "reviews"
-  | "tutorials";
+  | "jobs";
 
 function readInitialTab(): ProjectTab {
   const raw = new URLSearchParams(window.location.search).get("tab") ?? "overview";
@@ -59,12 +68,18 @@ function fmtTime(raw: string): string {
   return d.toISOString().slice(0, 19).replace("T", " ");
 }
 
-function isSafeHttpURL(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
+function jobTone(status: string): SemanticTone {
+  switch (status) {
+    case "running":
+      return "sky";
+    case "pending":
+      return "amber";
+    case "done":
+      return "emerald";
+    case "failed":
+      return "rose";
+    default:
+      return "neutral";
   }
 }
 
@@ -124,7 +139,6 @@ export function ProjectDetailPage({
     return () => guard.abort();
   }, [load]);
 
-  // Live poll jobs every 3s while on the project Jobs tab.
   useEffect(() => {
     if (tab !== "jobs" || jobsPaused || !data) {
       return;
@@ -153,7 +167,7 @@ export function ProjectDetailPage({
           );
         })
         .catch(() => {
-          // Keep current rows on transient poll failures.
+          // Ignore transient polling failures.
         });
     }, 3000);
     return () => {
@@ -174,7 +188,11 @@ export function ProjectDetailPage({
     if (job.target_kind === "doc") {
       const href = `/document?id=${encodeURIComponent(job.target_id)}`;
       return (
-        <a href={href} className="project-link mono" onClick={(e) => openLink(e, href)}>
+        <a
+          href={href}
+          className="font-mono text-xs text-[var(--accent-emerald-text)] hover:underline"
+          onClick={(e) => openLink(e, href)}
+        >
           {job.target_id}
         </a>
       );
@@ -182,29 +200,35 @@ export function ProjectDetailPage({
     if (job.target_kind === "note") {
       const href = `/note?id=${encodeURIComponent(job.target_id)}`;
       return (
-        <a href={href} className="project-link mono" onClick={(e) => openLink(e, href)}>
-          {job.target_id}
-        </a>
-      );
-    }
-    if (job.target_kind === "project") {
-      const href = `/projects/${encodeURIComponent(job.target_id)}`;
-      return (
-        <a href={href} className="project-link" onClick={(e) => openLink(e, href)}>
+        <a
+          href={href}
+          className="font-mono text-xs text-[var(--accent-emerald-text)] hover:underline"
+          onClick={(e) => openLink(e, href)}
+        >
           {job.target_id}
         </a>
       );
     }
     return (
-      <code className="mono">
+      <code className="font-mono text-xs text-[var(--text-secondary)]">
         {job.target_kind}:{job.target_id}
       </code>
     );
   }
 
-  const displayProject = data?.project ?? project;
-  const activeJobs = (data?.job_counts?.running ?? 0) + (data?.job_counts?.pending ?? 0);
-  const failedJobs = data?.job_counts?.failed ?? 0;
+  const tabs: Array<{ id: ProjectTab; label: string; count?: number }> = [
+    { id: "overview", label: "Brief" },
+    { id: "documents", label: "Documents", count: data?.doc_count },
+    { id: "notes", label: "Notes", count: data?.notes.length },
+    { id: "reviews", label: "Reviews", count: data?.reviews.length },
+    { id: "tutorials", label: "Tutorials", count: data?.tutorials.length },
+    { id: "resources", label: "Resources", count: data?.resources.length },
+    { id: "github", label: "GitHub", count: data?.github_items.length },
+    { id: "benchmarks", label: "Benchmarks", count: data?.benchmarks.length },
+    { id: "jobs", label: "Jobs", count: data?.jobs.length },
+  ];
+
+  const activeProjectName = data?.project ?? project;
 
   return (
     <AppShell
@@ -212,347 +236,200 @@ export function ProjectDetailPage({
       theme={theme}
       onToggleTheme={onToggleTheme}
       onNavigate={onNavigate}
-      topbarLeft={
-        <>
-          <span className="crumb-sep">/</span>
-          <a href="/" className="crumb-link" onClick={(e) => openLink(e, "/")}>
-            Projects
-          </a>
-          <span className="crumb-sep">/</span>
-          <span className="topbar-title">{displayProject}</span>
-        </>
+      topbarRight={
+        tab === "jobs" ? (
+          <button
+            type="button"
+            className={btnSecondarySm}
+            onClick={() => setJobsPaused((v) => !v)}
+          >
+            {jobsPaused ? <Play size={12} /> : <Pause size={12} />}
+            <span>{jobsPaused ? "Resume" : "Pause"}</span>
+          </button>
+        ) : null
       }
     >
-      <div className="page-container">
-        {error ? <div className="banner-error">{error}</div> : null}
-
-        {loading && !data ? (
-          <div className="empty-state">Loading project...</div>
-        ) : !data ? (
-          <div className="empty-state">
-            <div>Project not found.</div>
-            <button type="button" className="btn-ghost" onClick={() => onNavigate("/")}>
-              Back to projects
-            </button>
+      <div className="mx-auto max-w-6xl px-4 sm:px-6 py-8 space-y-6">
+        <header className="space-y-2">
+          <div className="flex items-center gap-1.5 text-xs text-[var(--text-muted)]">
+            <a
+              href="/"
+              className="hover:text-[var(--text-primary)]"
+              onClick={(e) => openLink(e, "/")}
+            >
+              Projects
+            </a>
+            <span>/</span>
+            <span className="font-mono text-[var(--text-secondary)]">{activeProjectName}</span>
           </div>
-        ) : (
-          <>
-            <div className="list-header-row">
-              <div>
-                <h1 className="list-h1">{data.project}</h1>
-                <div className="kb-pill-row">
-                  <span className="meta-chip">{data.doc_count} docs</span>
-                  <span className="meta-chip">{data.notes.length} notes</span>
-                  {activeJobs > 0 ? (
-                    <span className="status-pill status-pill--open">{activeJobs} active jobs</span>
-                  ) : null}
-                  {failedJobs > 0 ? (
-                    <span className="status-pill status-pill--changes_requested">
-                      {failedJobs} failed
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h1 className="font-mono text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+              {activeProjectName}
+            </h1>
+            <div className="flex items-center gap-2 text-xs">
+              <a
+                href={`/learnings?project=${encodeURIComponent(activeProjectName)}`}
+                className={btnSecondarySm}
+                onClick={(e) =>
+                  openLink(e, `/learnings?project=${encodeURIComponent(activeProjectName)}`)
+                }
+              >
+                Project learnings
+              </a>
+            </div>
+          </div>
+        </header>
+
+        <div className="overflow-x-auto border-b border-[var(--border-subtle)]">
+          <div className="flex items-center gap-1" role="tablist" aria-label="Project sections">
+            {tabs.map((t) => {
+              const active = tab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  className={[
+                    "relative flex items-center gap-1.5 px-3 py-2 text-[13px] font-medium whitespace-nowrap border-b-2 transition-colors duration-150",
+                    active
+                      ? "border-[var(--accent-emerald)] text-[var(--text-primary)]"
+                      : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]",
+                  ].join(" ")}
+                  onClick={() => setTab(t.id)}
+                >
+                  <span>{t.label}</span>
+                  {t.count !== undefined ? (
+                    <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                      {t.count}
                     </span>
                   ) : null}
-                </div>
-              </div>
-            </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
 
-            <div className="segmented kb-tabs" role="tablist" aria-label="Project sections">
-              <button
-                type="button"
-                className={tab === "overview" ? "segmented-item active" : "segmented-item"}
-                onClick={() => setTab("overview")}
-              >
-                Overview
-              </button>
-              <button
-                type="button"
-                className={tab === "jobs" ? "segmented-item active" : "segmented-item"}
-                onClick={() => setTab("jobs")}
-              >
-                Jobs{activeJobs > 0 ? ` (${activeJobs})` : ""}
-              </button>
-              <button
-                type="button"
-                className={tab === "documents" ? "segmented-item active" : "segmented-item"}
-                onClick={() => setTab("documents")}
-              >
-                Documents ({data.doc_count})
-              </button>
-              <button
-                type="button"
-                className={tab === "notes" ? "segmented-item active" : "segmented-item"}
-                onClick={() => setTab("notes")}
-              >
-                Notes ({data.notes.length})
-              </button>
-              {data.github_repos.length > 0 || data.github_items.length > 0 ? (
-                <button
-                  type="button"
-                  className={tab === "github" ? "segmented-item active" : "segmented-item"}
-                  onClick={() => setTab("github")}
-                >
-                  GitHub ({data.github_items.length})
-                </button>
-              ) : null}
-              {data.benchmarks.length > 0 ? (
-                <button
-                  type="button"
-                  className={tab === "benchmarks" ? "segmented-item active" : "segmented-item"}
-                  onClick={() => setTab("benchmarks")}
-                >
-                  Benchmarks ({data.benchmarks.length})
-                </button>
-              ) : null}
-              {data.resources.length > 0 ? (
-                <button
-                  type="button"
-                  className={tab === "resources" ? "segmented-item active" : "segmented-item"}
-                  onClick={() => setTab("resources")}
-                >
-                  Resources ({data.resources.length})
-                </button>
-              ) : null}
-              {data.reviews.length > 0 ? (
-                <button
-                  type="button"
-                  className={tab === "reviews" ? "segmented-item active" : "segmented-item"}
-                  onClick={() => setTab("reviews")}
-                >
-                  Reviews ({data.reviews.length})
-                </button>
-              ) : null}
-              {data.tutorials.length > 0 ? (
-                <button
-                  type="button"
-                  className={tab === "tutorials" ? "segmented-item active" : "segmented-item"}
-                  onClick={() => setTab("tutorials")}
-                >
-                  Tutorials ({data.tutorials.length})
-                </button>
-              ) : null}
-            </div>
+        {error ? (
+          <div className="rounded-lg border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3.5 py-2.5 text-[13px] text-[var(--accent-rose-text)]">
+            {error}
+          </div>
+        ) : null}
 
+        {loading && !data ? (
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
+            Loading project...
+          </div>
+        ) : data ? (
+          <>
             {tab === "overview" ? (
-              <div className="kb-stack">
-                <section className="kb-card">
-                  <div className="kb-card-head">
-                    <h2>Project Brief</h2>
-                    {data.brief ? (
-                      <span className="muted-cell">updated {fmtDate(data.brief.updated_at)}</span>
-                    ) : null}
-                  </div>
-                  {data.brief ? (
+              <div className="space-y-5">
+                {data.brief ? (
+                  <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
+                    <div className="flex items-center justify-between text-xs text-[var(--text-muted)]">
+                      <span className="font-semibold text-[var(--text-primary)]">
+                        Synthesized project brief
+                      </span>
+                      <span className="font-mono">updated {fmtDate(data.brief.updated_at)}</span>
+                    </div>
                     <MarkdownText text={data.brief.brief_md} />
-                  ) : (
-                    <p className="muted-copy">No project brief synthesized yet.</p>
-                  )}
-                </section>
-
-                {data.github_repos.length > 0 ? (
-                  <section className="kb-card">
-                    <div className="kb-card-head">
-                      <h2>Linked GitHub Repositories</h2>
-                    </div>
-                    <ul className="kb-repo-list">
-                      {data.github_repos.map((r) => (
-                        <li key={r.full_name}>
-                          <code className="mono">{r.full_name}</code>
-                          {r.description ? (
-                            <span className="muted-cell"> - {r.description}</span>
-                          ) : null}
-                        </li>
-                      ))}
-                    </ul>
                   </section>
-                ) : null}
-
-                {data.jobs.length > 0 ? (
-                  <section className="kb-card">
-                    <div className="kb-card-head">
-                      <h2>Recent Jobs</h2>
-                      <button
-                        type="button"
-                        className="btn-link"
-                        onClick={() => setTab("jobs")}
-                      >
-                        Open live jobs
-                      </button>
-                    </div>
-                    <div className="table-surface">
-                      <table className="reviews-table">
-                        <thead>
-                          <tr>
-                            <th>ID</th>
-                            <th>Status</th>
-                            <th>Job</th>
-                            <th>Target</th>
-                            <th className="col-num">Updated (UTC)</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {data.jobs.slice(0, 8).map((j) => (
-                            <tr key={j.id}>
-                              <td className="mono-cell">{j.id}</td>
-                              <td>
-                                <span className={`job-badge job-badge--${j.status}`}>
-                                  {j.status}
-                                </span>
-                              </td>
-                              <td className="mono-cell">{j.job_type}</td>
-                              <td>{renderJobTarget(j)}</td>
-                              <td className="col-num muted-cell">{fmtTime(j.updated_at)}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </section>
-                ) : null}
-              </div>
-            ) : null}
-
-            {tab === "jobs" ? (
-              <div className="kb-stack">
-                <div className="kb-toolbar">
-                  <div className="segmented">
-                    {(["", "running", "pending", "failed", "done"] as const).map((st) => (
-                      <button
-                        key={st || "all"}
-                        type="button"
-                        className={
-                          jobStatus === st ? "segmented-item active" : "segmented-item"
-                        }
-                        onClick={() => setJobStatus(st)}
-                      >
-                        {st === "" ? "All" : `${data.job_counts?.[st] ?? 0} ${st}`}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="action-group">
-                    <span className="muted-cell mono">updated {fmtTime(data.rendered_at)} UTC</span>
-                    <button
-                      type="button"
-                      className={jobsPaused ? "btn-ghost btn-sm active-toggle" : "btn-ghost btn-sm"}
-                      onClick={() => setJobsPaused((v) => !v)}
-                    >
-                      {jobsPaused ? <Play size={12} /> : <Pause size={12} />}
-                      <span>{jobsPaused ? "Resume live" : "Pause live"}</span>
-                    </button>
-                  </div>
-                </div>
-                {data.jobs.length === 0 ? (
-                  <div className="empty-state">No matching jobs for {data.project}.</div>
                 ) : (
-                  <div className="table-surface">
-                    <table className="reviews-table">
-                      <thead>
-                        <tr>
-                          <th>ID</th>
-                          <th>Status</th>
-                          <th>Job</th>
-                          <th>Target</th>
-                          <th className="col-num">Attempts</th>
-                          <th className="col-num">Updated (UTC)</th>
-                          <th>Error</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {data.jobs.map((j) => (
-                          <tr key={j.id}>
-                            <td className="mono-cell">{j.id}</td>
-                            <td>
-                              <span className={`job-badge job-badge--${j.status}`}>{j.status}</span>
-                            </td>
-                            <td className="mono-cell">{j.job_type}</td>
-                            <td>{renderJobTarget(j)}</td>
-                            <td className="col-num">{j.attempts}</td>
-                            <td className="col-num muted-cell">{fmtTime(j.updated_at)}</td>
-                            <td className="muted-cell">{j.last_error || "-"}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-12 text-center text-[13px] text-[var(--text-secondary)]">
+                    No synthesized brief stored for this project yet.
                   </div>
                 )}
+
+                {data.github_repos.length > 0 ? (
+                  <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2">
+                    <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                      Linked repositories
+                    </h2>
+                    <div className="space-y-1.5">
+                      {data.github_repos.map((repo) => (
+                        <div key={repo.full_name} className="text-xs">
+                          <span className="font-mono font-medium text-[var(--text-primary)]">
+                            {repo.full_name}
+                          </span>
+                          {repo.description ? (
+                            <span className="ml-2 text-[var(--text-secondary)]">
+                              {repo.description}
+                            </span>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                ) : null}
               </div>
             ) : null}
 
             {tab === "documents" ? (
-              <div className="kb-stack">
-                <div className="segmented">
-                  <button
-                    type="button"
-                    className={docType === "" ? "segmented-item active" : "segmented-item"}
-                    onClick={() => setDocType("")}
+              <div className="space-y-3">
+                {data.doc_types.length > 0 ? (
+                  <select
+                    aria-label="Filter documents by type"
+                    className={selectCls}
+                    value={docType}
+                    onChange={(e) => setDocType(e.target.value)}
                   >
-                    All
-                  </button>
-                  {data.doc_types.map((dt) => (
-                    <button
-                      key={dt}
-                      type="button"
-                      className={docType === dt ? "segmented-item active" : "segmented-item"}
-                      onClick={() => setDocType(dt)}
-                    >
-                      {dt}
-                    </button>
-                  ))}
-                </div>
+                    <option value="">All document types</option>
+                    {data.doc_types.map((dt) => (
+                      <option key={dt} value={dt}>
+                        {dt}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+
                 {data.documents.length === 0 ? (
-                  <div className="empty-state">No matching documents.</div>
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-12 text-center text-[13px] text-[var(--text-secondary)]">
+                    No documents found.
+                  </div>
                 ) : (
-                  <div className="table-surface">
-                    <table className="reviews-table">
+                  <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                    <table className="w-full border-collapse text-left text-[13px]">
                       <thead>
-                        <tr>
-                          <th>ID</th>
-                          <th>Type</th>
-                          <th className="col-num">Rev</th>
-                          <th>Title &amp; Summary</th>
-                          <th>Tags</th>
-                          <th className="col-num">Updated</th>
+                        <tr className="border-b border-[var(--border-subtle)] text-xs font-medium text-[var(--text-muted)]">
+                          <th className="px-4 py-2.5">Title</th>
+                          <th className="px-3 py-2.5">Type</th>
+                          <th className="px-3 py-2.5 text-right">Rev</th>
+                          <th className="px-4 py-2.5 text-right">Updated</th>
                         </tr>
                       </thead>
-                      <tbody>
+                      <tbody className="divide-y divide-[var(--border-subtle)]">
                         {data.documents.map((doc) => {
                           const href = `/document?id=${encodeURIComponent(doc.id)}`;
                           return (
                             <tr
                               key={doc.id}
-                              className="review-row"
+                              className="cursor-pointer hover:bg-[var(--bg-elevated)]/50 transition-colors duration-150"
                               onClick={() => onNavigate(href)}
                             >
-                              <td className="mono-cell">
+                              <td className="px-4 py-2.5">
                                 <a
                                   href={href}
-                                  className="project-link"
+                                  className="font-medium text-[var(--text-primary)] hover:text-[var(--accent-emerald-text)]"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     openLink(e, href);
                                   }}
                                 >
-                                  {doc.id}
+                                  {doc.title}
                                 </a>
-                              </td>
-                              <td>
-                                <span className="meta-chip">{doc.doc_type}</span>
-                              </td>
-                              <td className="col-num">{doc.current_revision}</td>
-                              <td>
-                                <div className="review-link">{doc.title}</div>
-                                {doc.summary ? (
-                                  <div className="muted-cell">{doc.summary}</div>
-                                ) : null}
-                              </td>
-                              <td>
-                                <div className="kb-tag-wrap">
-                                  {(doc.tags ?? []).map((t) => (
-                                    <span key={t} className="why-category">
-                                      {t}
-                                    </span>
-                                  ))}
+                                <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                                  {doc.id}
                                 </div>
                               </td>
-                              <td className="col-num muted-cell">{fmtDate(doc.updated_at)}</td>
+                              <td className="px-3 py-2.5">
+                                <span className={tonePill("neutral")}>{doc.doc_type}</span>
+                              </td>
+                              <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                                v{doc.current_revision}
+                              </td>
+                              <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                                {fmtDate(doc.updated_at)}
+                              </td>
                             </tr>
                           );
                         })}
@@ -565,44 +442,51 @@ export function ProjectDetailPage({
 
             {tab === "notes" ? (
               data.notes.length === 0 ? (
-                <div className="empty-state">No memory notes for {data.project}.</div>
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-12 text-center text-[13px] text-[var(--text-secondary)]">
+                  No notes found.
+                </div>
               ) : (
-                <div className="table-surface">
-                  <table className="reviews-table">
+                <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                  <table className="w-full border-collapse text-left text-[13px]">
                     <thead>
-                      <tr>
-                        <th>ID</th>
-                        <th>Type</th>
-                        <th>Description</th>
-                        <th className="col-num">Updated</th>
+                      <tr className="border-b border-[var(--border-subtle)] text-xs font-medium text-[var(--text-muted)]">
+                        <th className="px-4 py-2.5">Note</th>
+                        <th className="px-3 py-2.5">Type</th>
+                        <th className="px-4 py-2.5 text-right">Updated</th>
                       </tr>
                     </thead>
-                    <tbody>
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
                       {data.notes.map((n) => {
                         const href = `/note?id=${encodeURIComponent(n.id)}`;
                         return (
                           <tr
                             key={n.id}
-                            className="review-row"
+                            className="cursor-pointer hover:bg-[var(--bg-elevated)]/50 transition-colors duration-150"
                             onClick={() => onNavigate(href)}
                           >
-                            <td className="mono-cell">
+                            <td className="px-4 py-2.5">
                               <a
                                 href={href}
-                                className="project-link"
+                                className="font-medium text-[var(--text-primary)] hover:text-[var(--accent-emerald-text)]"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   openLink(e, href);
                                 }}
                               >
-                                {n.id}
+                                {n.name}
                               </a>
+                              {n.summary ? (
+                                <div className="text-xs text-[var(--text-muted)] line-clamp-1">
+                                  {n.summary}
+                                </div>
+                              ) : null}
                             </td>
-                            <td>
-                              <span className="meta-chip">{n.note_type}</span>
+                            <td className="px-3 py-2.5">
+                              <span className={tonePill("neutral")}>{n.note_type}</span>
                             </td>
-                            <td className="muted-cell">{n.summary || n.description}</td>
-                            <td className="col-num muted-cell">{fmtDate(n.updated_at)}</td>
+                            <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                              {fmtDate(n.updated_at)}
+                            </td>
                           </tr>
                         );
                       })}
@@ -612,54 +496,323 @@ export function ProjectDetailPage({
               )
             ) : null}
 
+            {tab === "reviews" ? (
+              data.reviews.length === 0 ? (
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-12 text-center text-[13px] text-[var(--text-secondary)]">
+                  No code reviews for this project.
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                  <table className="w-full border-collapse text-left text-[13px]">
+                    <thead>
+                      <tr className="border-b border-[var(--border-subtle)] text-xs font-medium text-[var(--text-muted)]">
+                        <th className="px-4 py-2.5">Review</th>
+                        <th className="px-3 py-2.5">Status</th>
+                        <th className="px-3 py-2.5 text-right">Rev</th>
+                        <th className="px-4 py-2.5 text-right">Updated</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
+                      {data.reviews.map((r) => {
+                        const href = `/reviews/${encodeURIComponent(r.id)}`;
+                        return (
+                          <tr
+                            key={r.id}
+                            className="cursor-pointer hover:bg-[var(--bg-elevated)]/50 transition-colors duration-150"
+                            onClick={() => onNavigate(href)}
+                          >
+                            <td className="px-4 py-2.5">
+                              <a
+                                href={href}
+                                className="font-medium text-[var(--text-primary)] hover:text-[var(--accent-emerald-text)]"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openLink(e, href);
+                                }}
+                              >
+                                {r.title}
+                              </a>
+                              <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                                {r.branch} → {r.base_ref}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <span className={tonePill("neutral")}>{r.status}</span>
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                              v{r.current_revision}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                              {fmtDate(r.updated_at)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            ) : null}
+
+            {tab === "tutorials" ? (
+              data.tutorials.length === 0 ? (
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-12 text-center text-[13px] text-[var(--text-secondary)]">
+                  No tutorials for this project.
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                  <table className="w-full border-collapse text-left text-[13px]">
+                    <thead>
+                      <tr className="border-b border-[var(--border-subtle)] text-xs font-medium text-[var(--text-muted)]">
+                        <th className="px-4 py-2.5">Tutorial</th>
+                        <th className="px-3 py-2.5">Status</th>
+                        <th className="px-3 py-2.5 text-right">Steps</th>
+                        <th className="px-4 py-2.5 text-right">Updated</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
+                      {data.tutorials.map((t) => {
+                        const href = `/tutorials/${encodeURIComponent(t.id)}`;
+                        return (
+                          <tr
+                            key={t.id}
+                            className="cursor-pointer hover:bg-[var(--bg-elevated)]/50 transition-colors duration-150"
+                            onClick={() => onNavigate(href)}
+                          >
+                            <td className="px-4 py-2.5">
+                              <a
+                                href={href}
+                                className="font-medium text-[var(--text-primary)] hover:text-[var(--accent-emerald-text)]"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openLink(e, href);
+                                }}
+                              >
+                                {t.title}
+                              </a>
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <span className={tonePill("neutral")}>{t.status}</span>
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                              {t.completed_step_count}/{t.step_count}
+                            </td>
+                            <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                              {fmtDate(t.updated_at)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            ) : null}
+
+            {tab === "resources" ? (
+              data.resources.length === 0 ? (
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-12 text-center text-[13px] text-[var(--text-secondary)]">
+                  No curated resources for this project.
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {data.resources.map((r) => (
+                    <div
+                      key={r.id}
+                      className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-1"
+                    >
+                      {isSafeHttpURL(r.url) ? (
+                        <a
+                          href={r.url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-sm font-semibold text-[var(--text-primary)] hover:text-[var(--accent-emerald-text)]"
+                        >
+                          <span>{r.title}</span>
+                          <ExternalLink size={12} />
+                        </a>
+                      ) : (
+                        <div className="text-sm font-semibold text-[var(--text-primary)]">
+                          {r.title}
+                        </div>
+                      )}
+                      <p className="text-xs text-[var(--text-secondary)]">{r.when_to_read}</p>
+                    </div>
+                  ))}
+                </div>
+              )
+            ) : null}
+
             {tab === "github" ? (
-              <div className="kb-stack">
-                {data.github_items.length === 0 ? (
-                  <div className="empty-state">No open GitHub items for {data.project}.</div>
+              data.github_items.length === 0 ? (
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-12 text-center text-[13px] text-[var(--text-secondary)]">
+                  No synced GitHub items.
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                  <table className="w-full border-collapse text-left text-[13px]">
+                    <thead>
+                      <tr className="border-b border-[var(--border-subtle)] text-xs font-medium text-[var(--text-muted)]">
+                        <th className="px-4 py-2.5">Item</th>
+                        <th className="px-3 py-2.5">Kind</th>
+                        <th className="px-3 py-2.5">State</th>
+                        <th className="px-4 py-2.5 text-right">Updated</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
+                      {data.github_items.map((item) => (
+                        <tr key={item.id} className="hover:bg-[var(--bg-elevated)]/40">
+                          <td className="px-4 py-2.5">
+                            {isSafeHttpURL(item.url) ? (
+                              <a
+                                href={item.url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 font-medium text-[var(--text-primary)] hover:text-[var(--accent-emerald-text)]"
+                              >
+                                <span className="font-mono text-xs text-[var(--text-muted)]">
+                                  #{item.number}
+                                </span>
+                                <span>{item.title}</span>
+                                <ExternalLink size={11} />
+                              </a>
+                            ) : (
+                              <span>
+                                #{item.number} {item.title}
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <span className={tonePill("neutral")}>{item.kind}</span>
+                          </td>
+                          <td className="px-3 py-2.5">
+                            <span
+                              className={tonePill(
+                                item.state.toLowerCase() === "open" ? "emerald" : "neutral",
+                              )}
+                            >
+                              {item.state}
+                            </span>
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                            {fmtDate(item.github_updated_at)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            ) : null}
+
+            {tab === "benchmarks" ? (
+              data.benchmarks.length === 0 ? (
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-12 text-center text-[13px] text-[var(--text-secondary)]">
+                  No benchmarks recorded.
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                  <table className="w-full border-collapse text-left text-[13px]">
+                    <thead>
+                      <tr className="border-b border-[var(--border-subtle)] text-xs font-medium text-[var(--text-muted)]">
+                        <th className="px-4 py-2.5">Suite / Metric</th>
+                        <th className="px-3 py-2.5 text-right">Value</th>
+                        <th className="px-3 py-2.5 text-right">Delta</th>
+                        <th className="px-3 py-2.5">Commit</th>
+                        <th className="px-4 py-2.5 text-right">Recorded</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
+                      {data.benchmarks.map((b) => (
+                        <tr key={b.id}>
+                          <td className="px-4 py-2.5">
+                            <div className="font-mono text-xs font-medium text-[var(--text-primary)]">
+                              {b.suite} / {b.metric}
+                            </div>
+                            {b.notes ? (
+                              <div className="text-xs text-[var(--text-muted)]">{b.notes}</div>
+                            ) : null}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-primary)]">
+                            {b.value} {b.unit}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                            {b.delta_pct !== undefined && b.delta_pct !== null
+                              ? `${b.delta_pct > 0 ? "+" : ""}${b.delta_pct.toFixed(1)}%`
+                              : "-"}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-xs text-[var(--text-muted)]">
+                            {b.git_commit ? b.git_commit.slice(0, 7) : "-"}
+                          </td>
+                          <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                            {fmtDate(b.recorded_at)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )
+            ) : null}
+
+            {tab === "jobs" ? (
+              <div className="space-y-3">
+                <div className={segmentedWrap} role="tablist" aria-label="Filter project jobs">
+                  {(["", "running", "pending", "failed", "done"] as const).map((st) => (
+                    <button
+                      key={st || "all"}
+                      type="button"
+                      role="tab"
+                      aria-selected={jobStatus === st}
+                      className={segmentedItem(jobStatus === st)}
+                      onClick={() => setJobStatus(st)}
+                    >
+                      {st === "" ? "All" : `${data.job_counts?.[st] ?? 0} ${st}`}
+                    </button>
+                  ))}
+                </div>
+                {data.jobs.length === 0 ? (
+                  <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-12 text-center text-[13px] text-[var(--text-secondary)]">
+                    No matching jobs.
+                  </div>
                 ) : (
-                  <div className="table-surface">
-                    <table className="reviews-table">
+                  <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+                    <table className="w-full border-collapse text-left text-[13px]">
                       <thead>
-                        <tr>
-                          <th>Ref</th>
-                          <th>Kind</th>
-                          <th>Title</th>
-                          <th>Milestone</th>
-                          <th className="col-num">Sub-issues</th>
-                          <th className="col-num">Updated</th>
+                        <tr className="border-b border-[var(--border-subtle)] text-xs font-medium text-[var(--text-muted)]">
+                          <th className="px-4 py-2.5">ID</th>
+                          <th className="px-3 py-2.5">Status</th>
+                          <th className="px-3 py-2.5">Type</th>
+                          <th className="px-3 py-2.5">Target</th>
+                          <th className="px-3 py-2.5 text-right">Attempts</th>
+                          <th className="px-3 py-2.5 text-right">Updated</th>
+                          <th className="px-4 py-2.5">Error</th>
                         </tr>
                       </thead>
-                      <tbody>
-                        {data.github_items.map((item) => (
-                          <tr key={item.id}>
-                            <td className="mono-cell">
-                              {item.url && isSafeHttpURL(item.url) ? (
-                                <a
-                                  href={item.url}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  className="project-link"
-                                >
-                                  {item.repo_full_name}#{item.number}
-                                </a>
-                              ) : (
-                                `${item.repo_full_name}#${item.number}`
-                              )}
+                      <tbody className="divide-y divide-[var(--border-subtle)]">
+                        {data.jobs.map((j) => (
+                          <tr key={j.id}>
+                            <td className="px-4 py-2.5 font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                              {j.id}
                             </td>
-                            <td>
-                              <span className="meta-chip">
-                                {item.kind} ({item.state})
-                              </span>
+                            <td className="px-3 py-2.5">
+                              <span className={tonePill(jobTone(j.status))}>{j.status}</span>
                             </td>
-                            <td>{item.title}</td>
-                            <td className="muted-cell">{item.milestone_title || "-"}</td>
-                            <td className="col-num muted-cell">
-                              {item.sub_issues_total > 0
-                                ? `${item.sub_issues_completed}/${item.sub_issues_total}`
-                                : "-"}
+                            <td className="px-3 py-2.5 font-mono text-xs text-[var(--text-primary)]">
+                              {j.job_type}
                             </td>
-                            <td className="col-num muted-cell">
-                              {fmtDate(item.github_updated_at)}
+                            <td className="px-3 py-2.5">{renderJobTarget(j)}</td>
+                            <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
+                              {j.attempts}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-muted)] whitespace-nowrap">
+                              {fmtTime(j.updated_at)}
+                            </td>
+                            <td
+                              className="px-4 py-2.5 text-xs text-[var(--text-secondary)] max-w-xs truncate"
+                              title={j.last_error || undefined}
+                            >
+                              {j.last_error || "-"}
                             </td>
                           </tr>
                         ))}
@@ -669,196 +822,11 @@ export function ProjectDetailPage({
                 )}
               </div>
             ) : null}
-
-            {tab === "benchmarks" ? (
-              <div className="table-surface">
-                <table className="reviews-table">
-                  <thead>
-                    <tr>
-                      <th>Suite</th>
-                      <th>Metric</th>
-                      <th className="col-num">Value</th>
-                      <th className="col-num">Delta</th>
-                      <th>Status</th>
-                      <th>Commit</th>
-                      <th>Notes</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.benchmarks.map((b) => (
-                      <tr key={b.id}>
-                        <td>{b.suite}</td>
-                        <td>{b.metric}</td>
-                        <td className="col-num mono-cell">
-                          {b.value} {b.unit}
-                        </td>
-                        <td className="col-num mono-cell">
-                          {b.delta_pct !== null && b.delta_pct !== undefined
-                            ? `${b.delta_pct >= 0 ? "+" : ""}${b.delta_pct.toFixed(2)}%`
-                            : "-"}
-                        </td>
-                        <td>
-                          <span className="meta-chip">{b.status}</span>
-                        </td>
-                        <td className="mono-cell">{b.git_commit || "-"}</td>
-                        <td className="muted-cell">{b.notes || "-"}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            ) : null}
-
-            {tab === "resources" ? (
-              <div className="kb-card-list">
-                {data.resources.map((res) => (
-                  <article key={res.id} className="kb-card">
-                    <div className="kb-pill-row">
-                      {(res.languages ?? []).map((l) => (
-                        <span key={l} className="meta-chip">
-                          {l}
-                        </span>
-                      ))}
-                      {(res.topics ?? []).map((t) => (
-                        <span key={t} className="why-category">
-                          {t}
-                        </span>
-                      ))}
-                      <span className="mono-cell">{res.id}</span>
-                    </div>
-                    <div className="kb-item-title">
-                      {isSafeHttpURL(res.url) ? (
-                        <a
-                          href={res.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="project-link"
-                        >
-                          {res.title}
-                        </a>
-                      ) : (
-                        res.title
-                      )}
-                    </div>
-                    <p className="muted-copy">{res.when_to_read}</p>
-                    {res.notes ? <p className="muted-cell">{res.notes}</p> : null}
-                  </article>
-                ))}
-              </div>
-            ) : null}
-
-            {tab === "reviews" ? (
-              <div className="table-surface">
-                <table className="reviews-table">
-                  <thead>
-                    <tr>
-                      <th>Review</th>
-                      <th>Branch</th>
-                      <th>Status</th>
-                      <th className="col-num">Rev</th>
-                      <th className="col-num">Changes</th>
-                      <th className="col-num">Open</th>
-                      <th className="col-num">Updated</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.reviews.map((r) => {
-                      const href = `/reviews/${encodeURIComponent(r.id)}`;
-                      return (
-                        <tr
-                          key={r.id}
-                          className="review-row"
-                          onClick={() => onNavigate(href)}
-                        >
-                          <td>
-                            <a
-                              href={href}
-                              className="review-link"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                openLink(e, href);
-                              }}
-                            >
-                              {r.title}
-                            </a>
-                          </td>
-                          <td className="mono-cell">
-                            {r.branch || "-"}
-                            {r.base_ref ? ` -> ${r.base_ref}` : ""}
-                          </td>
-                          <td>
-                            <span className={`status-pill status-pill--${r.status}`}>
-                              {r.status}
-                            </span>
-                          </td>
-                          <td className="col-num">v{r.current_revision}</td>
-                          <td className="col-num">
-                            <span className="stat-add">+{r.added_lines}</span>{" "}
-                            <span className="stat-del">-{r.deleted_lines}</span>
-                          </td>
-                          <td className="col-num">{r.open_comment_count}</td>
-                          <td className="col-num muted-cell">{fmtDate(r.updated_at)}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            ) : null}
-
-            {tab === "tutorials" ? (
-              <div className="table-surface">
-                <table className="reviews-table">
-                  <thead>
-                    <tr>
-                      <th>Tutorial</th>
-                      <th>Source PR</th>
-                      <th>Status</th>
-                      <th className="col-num">Progress</th>
-                      <th className="col-num">Open Q&amp;A</th>
-                      <th className="col-num">Updated</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.tutorials.map((t) => {
-                      const href = `/tutorials/${encodeURIComponent(t.id)}`;
-                      return (
-                        <tr
-                          key={t.id}
-                          className="review-row"
-                          onClick={() => onNavigate(href)}
-                        >
-                          <td>
-                            <a
-                              href={href}
-                              className="review-link"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                openLink(e, href);
-                              }}
-                            >
-                              {t.title}
-                            </a>
-                          </td>
-                          <td className="mono-cell">{t.review_id || "Standalone"}</td>
-                          <td>
-                            <span className={`status-pill status-pill--tut-${t.status}`}>
-                              {t.status}
-                            </span>
-                          </td>
-                          <td className="col-num">
-                            {t.completed_step_count}/{t.step_count}
-                          </td>
-                          <td className="col-num">{t.open_comment_count}</td>
-                          <td className="col-num muted-cell">{fmtDate(t.updated_at)}</td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            ) : null}
           </>
+        ) : (
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
+            Project not found.
+          </div>
         )}
       </div>
     </AppShell>

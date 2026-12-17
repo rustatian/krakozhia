@@ -709,7 +709,7 @@ func (s *Store) SubmitReviewFixPlan(ctx context.Context, in *SubmitReviewFixPlan
 	if err != nil {
 		return ReviewAuditDetail{}, err
 	}
-	if auditStatus == AuditStatusCancelled || auditStatus == AuditStatusFailed {
+	if IsTerminalAuditStatus(auditStatus) {
 		return ReviewAuditDetail{}, fmt.Errorf("%w: cannot submit fix plan for %s audit", ErrConflict, auditStatus)
 	}
 

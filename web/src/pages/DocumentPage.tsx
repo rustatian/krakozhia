@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AppShell } from "../components/AppShell";
 import { MarkdownText } from "../components/MarkdownText";
+import { segmentedItem, segmentedWrap, tonePill } from "../components/ui";
 import type { UITheme } from "../lib/highlight";
 import { fetchDocument } from "../uiApi";
 import type { UIDocumentResponse } from "../uiTypes";
@@ -76,43 +77,19 @@ export function DocumentPage({
       theme={theme}
       onToggleTheme={onToggleTheme}
       onNavigate={onNavigate}
-      topbarLeft={
-        <>
-          <span className="crumb-sep">/</span>
-          <a href="/" className="crumb-link" onClick={(e) => openLink(e, "/")}>
-            Projects
-          </a>
-          {doc ? (
-            <>
-              <span className="crumb-sep">/</span>
-              <a
-                href={`/projects/${encodeURIComponent(doc.project)}?tab=documents`}
-                className="crumb-link"
-                onClick={(e) =>
-                  openLink(e, `/projects/${encodeURIComponent(doc.project)}?tab=documents`)
-                }
-              >
-                {doc.project}
-              </a>
-              <span className="crumb-sep">/</span>
-              <span className="topbar-title">{doc.name}</span>
-            </>
-          ) : null}
-        </>
-      }
       topbarRight={
         doc ? (
-          <div className="segmented" role="group" aria-label="Document view mode">
+          <div className={segmentedWrap} role="group" aria-label="Document view mode">
             <button
               type="button"
-              className={!rawMode ? "segmented-item active" : "segmented-item"}
+              className={segmentedItem(!rawMode)}
               onClick={() => setRawMode(false)}
             >
               Rendered
             </button>
             <button
               type="button"
-              className={rawMode ? "segmented-item active" : "segmented-item"}
+              className={segmentedItem(rawMode)}
               onClick={() => setRawMode(true)}
             >
               Raw
@@ -121,56 +98,89 @@ export function DocumentPage({
         ) : null
       }
     >
-      <div className="page-container">
-        {error ? <div className="banner-error">{error}</div> : null}
+      <div className="mx-auto max-w-4xl px-4 sm:px-6 py-8 space-y-6">
+        {error ? (
+          <div className="rounded-lg border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3.5 py-2.5 text-[13px] text-[var(--accent-rose-text)]">
+            {error}
+          </div>
+        ) : null}
+
         {loading && !data ? (
-          <div className="empty-state">Loading document...</div>
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
+            Loading document...
+          </div>
         ) : doc ? (
-          <div className="kb-stack">
-            <div>
-              <h1 className="list-h1">{doc.title}</h1>
-              <div className="kb-pill-row">
-                <span className="mono-chip">{doc.id}</span>
-                <span className="meta-chip">{doc.doc_type}</span>
-                <span className="meta-chip">
+          <>
+            <header className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--text-muted)]">
+                <a
+                  href="/"
+                  className="hover:text-[var(--text-primary)]"
+                  onClick={(e) => openLink(e, "/")}
+                >
+                  Projects
+                </a>
+                <span>/</span>
+                <a
+                  href={`/projects/${encodeURIComponent(doc.project)}?tab=documents`}
+                  className="font-mono hover:text-[var(--text-primary)]"
+                  onClick={(e) =>
+                    openLink(e, `/projects/${encodeURIComponent(doc.project)}?tab=documents`)
+                  }
+                >
+                  {doc.project}
+                </a>
+              </div>
+
+              <h1 className="text-2xl font-semibold tracking-tight text-[var(--text-primary)]">
+                {doc.title}
+              </h1>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <span className="font-mono text-[var(--text-muted)]">{doc.id}</span>
+                <span className={tonePill("neutral")}>{doc.doc_type}</span>
+                <span className={tonePill("sky")}>
                   Rev {doc.revision}/{doc.current_revision}
                 </span>
                 {doc.source_agent ? (
-                  <span className="mono-chip">agent: {doc.source_agent}</span>
+                  <span className="font-mono text-[var(--text-muted)]">
+                    agent: {doc.source_agent}
+                  </span>
                 ) : null}
-                <span className="muted-cell">updated {fmtDate(doc.updated_at)}</span>
+                <span className="text-[var(--text-muted)]">updated {fmtDate(doc.updated_at)}</span>
               </div>
+
               {doc.tags && doc.tags.length > 0 ? (
-                <div className="kb-tag-wrap" style={{ marginTop: 8 }}>
+                <div className="flex flex-wrap gap-1.5 pt-1">
                   {doc.tags.map((t) => (
-                    <span key={t} className="why-category">
+                    <span key={t} className={tonePill("neutral")}>
                       {t}
                     </span>
                   ))}
                 </div>
               ) : null}
-            </div>
+            </header>
 
             {doc.summary ? (
-              <section className="kb-card">
-                <strong>Summary: </strong>
-                <span>{doc.summary}</span>
+              <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-[13px] text-[var(--text-secondary)]">
+                <strong className="font-semibold text-[var(--text-primary)]">Summary: </strong>
+                {doc.summary}
               </section>
             ) : null}
 
             {data.links.length > 0 ? (
-              <section className="kb-card">
-                <div className="kb-card-head">
-                  <h2>Advisory Links</h2>
-                </div>
-                <ul className="kb-repo-list">
+              <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                  Knowledge graph links
+                </h2>
+                <ul className="space-y-1.5 text-xs">
                   {data.links.map((l) => (
-                    <li key={l.id}>
-                      <span className="meta-chip">{l.relation}</span>{" "}
+                    <li key={l.id} className="flex flex-wrap items-center gap-2">
+                      <span className={tonePill("neutral")}>{l.relation}</span>
                       {l.source_kind === "doc" ? (
                         <a
                           href={`/document?id=${encodeURIComponent(l.source_id)}`}
-                          className="project-link mono"
+                          className="font-mono text-[var(--accent-emerald-text)] hover:underline"
                           onClick={(e) =>
                             openLink(e, `/document?id=${encodeURIComponent(l.source_id)}`)
                           }
@@ -180,7 +190,7 @@ export function DocumentPage({
                       ) : l.source_kind === "note" ? (
                         <a
                           href={`/note?id=${encodeURIComponent(l.source_id)}`}
-                          className="project-link mono"
+                          className="font-mono text-[var(--accent-emerald-text)] hover:underline"
                           onClick={(e) =>
                             openLink(e, `/note?id=${encodeURIComponent(l.source_id)}`)
                           }
@@ -188,48 +198,55 @@ export function DocumentPage({
                           {l.source_id}
                         </a>
                       ) : (
-                        <code className="mono">
+                        <code className="font-mono text-[var(--text-secondary)]">
                           {l.source_kind}:{l.source_id}
                         </code>
                       )}
-                      {l.note ? <span className="muted-cell"> ({l.note})</span> : null}
+                      {l.note ? (
+                        <span className="text-[var(--text-muted)]">({l.note})</span>
+                      ) : null}
                     </li>
                   ))}
                 </ul>
               </section>
             ) : null}
 
-            <section className="kb-card">
-              <div className="kb-card-head">
-                <h2>Content</h2>
-              </div>
+            <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
               {rawMode ? (
-                <pre className="kb-prose-pre mono">{doc.content_md}</pre>
+                <pre className="overflow-x-auto whitespace-pre-wrap font-mono text-xs leading-relaxed text-[var(--text-primary)]">
+                  {doc.content_md}
+                </pre>
               ) : (
                 <MarkdownText text={doc.content_md} />
               )}
             </section>
 
             {data.chunks.length > 0 ? (
-              <section className="kb-card">
-                <div className="kb-card-head">
-                  <h2>Indexed Chunks ({data.chunks.length})</h2>
+              <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
+                <div className="border-b border-[var(--border-subtle)] px-4 py-3 text-sm font-semibold text-[var(--text-primary)]">
+                  Indexed chunks ({data.chunks.length})
                 </div>
-                <div className="table-surface">
-                  <table className="reviews-table">
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-xs">
                     <thead>
-                      <tr>
-                        <th className="col-num">#</th>
-                        <th>Heading</th>
-                        <th>Context Prefix</th>
+                      <tr className="border-b border-[var(--border-subtle)] text-[var(--text-muted)]">
+                        <th className="px-4 py-2 text-right w-12">#</th>
+                        <th className="px-3 py-2">Heading</th>
+                        <th className="px-4 py-2">Context prefix</th>
                       </tr>
                     </thead>
-                    <tbody>
+                    <tbody className="divide-y divide-[var(--border-subtle)]">
                       {data.chunks.map((c) => (
                         <tr key={c.id}>
-                          <td className="col-num mono-cell">{c.section_index}</td>
-                          <td>{c.heading_path}</td>
-                          <td className="muted-cell">{c.context_prefix || "-"}</td>
+                          <td className="px-4 py-2 text-right font-mono tabular-nums text-[var(--text-muted)]">
+                            {c.section_index}
+                          </td>
+                          <td className="px-3 py-2 text-[var(--text-primary)]">
+                            {c.heading_path}
+                          </td>
+                          <td className="px-4 py-2 text-[var(--text-secondary)]">
+                            {c.context_prefix || "-"}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -237,7 +254,7 @@ export function DocumentPage({
                 </div>
               </section>
             ) : null}
-          </div>
+          </>
         ) : null}
       </div>
     </AppShell>

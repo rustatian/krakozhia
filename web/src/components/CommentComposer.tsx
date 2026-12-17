@@ -1,4 +1,5 @@
 import { useState, type FormEvent, type KeyboardEvent } from "react";
+import { btnGhost, btnGhostSm, btnPrimary, btnPrimarySm, textareaCls } from "./ui";
 
 interface CommentComposerProps {
   label?: string;
@@ -12,13 +13,15 @@ interface CommentComposerProps {
   submitDisabled?: boolean;
   disabledNotice?: string;
   error: string | null;
+  value?: string;
+  onChange?: (body: string) => void;
   onSubmit: (body: string) => Promise<void>;
   onCancel: () => void;
 }
 
 export function CommentComposer({
   label,
-  placeholder = "Write a review comment...",
+  placeholder = "Write a question or comment...",
   submitLabel = "Post comment",
   submittingLabel = "Saving...",
   hint = "Ctrl+Enter to submit",
@@ -28,10 +31,21 @@ export function CommentComposer({
   submitDisabled = false,
   disabledNotice,
   error,
+  value,
+  onChange,
   onSubmit,
   onCancel,
 }: CommentComposerProps) {
-  const [body, setBody] = useState("");
+  const [internalBody, setInternalBody] = useState("");
+  const controlled = value !== undefined;
+  const body = controlled ? value : internalBody;
+
+  function setBody(next: string) {
+    if (!controlled) {
+      setInternalBody(next);
+    }
+    onChange?.(next);
+  }
 
   async function submitDraft() {
     const trimmed = body.trim();
@@ -42,7 +56,7 @@ export function CommentComposer({
       await onSubmit(trimmed);
       setBody("");
     } catch {
-      // The parent component displays the failure message through the error prop.
+      // Parent displays the failure via error prop while preserving draft text.
     }
   }
 
@@ -63,36 +77,52 @@ export function CommentComposer({
 
   return (
     <form
-      className={compact ? "comment-composer comment-composer--compact" : "comment-composer"}
+      className={[
+        "rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]",
+        compact ? "p-2.5 space-y-2" : "p-3 space-y-2.5",
+      ].join(" ")}
       onSubmit={handleSubmit}
     >
       {!compact && label ? (
-        <div className="composer-header">
-          <span className="composer-target">{label}</span>
-          <span className="composer-hint">{hint}</span>
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <span className="font-mono font-medium text-[var(--text-primary)]">{label}</span>
+          <span className="text-[var(--text-muted)]">{hint}</span>
         </div>
       ) : null}
+
       <textarea
         autoFocus
         rows={rows}
-        className="composer-textarea"
+        className={textareaCls}
         placeholder={placeholder}
         value={body}
         onChange={(e) => setBody(e.target.value)}
         onKeyDown={handleKeyDown}
         disabled={submitting}
       />
+
       {disabledNotice ? (
-        <div className="inline-notice" role="status">
+        <div
+          className="rounded-md border border-[var(--accent-amber-border)] bg-[var(--accent-amber-bg)] px-2.5 py-1.5 text-xs text-[var(--accent-amber-text)]"
+          role="status"
+        >
           {disabledNotice}
         </div>
       ) : null}
-      {error ? <div className="inline-error">{error}</div> : null}
-      <div className="composer-actions">
-        {compact ? <span className="composer-hint">{hint}</span> : null}
+
+      {error ? (
+        <div className="rounded-md border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-2.5 py-1.5 text-xs text-[var(--accent-rose-text)]">
+          {error}
+        </div>
+      ) : null}
+
+      <div className="flex items-center justify-end gap-2">
+        {compact ? (
+          <span className="mr-auto text-[11px] text-[var(--text-muted)]">{hint}</span>
+        ) : null}
         <button
           type="button"
-          className={compact ? "btn-ghost btn-sm" : "btn-ghost"}
+          className={compact ? btnGhostSm : btnGhost}
           onClick={onCancel}
           disabled={submitting}
         >
@@ -100,7 +130,7 @@ export function CommentComposer({
         </button>
         <button
           type="submit"
-          className={compact ? "btn-primary btn-sm" : "btn-primary"}
+          className={compact ? btnPrimarySm : btnPrimary}
           disabled={submitting || submitDisabled || body.trim() === ""}
         >
           {submitting ? submittingLabel : submitLabel}

@@ -25,25 +25,25 @@ export function InteractiveExplorerBlock({
     explorer.items.find((it) => it.id === selectedID) ?? explorer.items[0];
 
   return (
-    <section className="visual-block">
+    <section className="space-y-3">
       {title ? (
-        <h4 className="visual-block-title">
+        <h4 className="text-sm font-semibold text-[var(--text-primary)]">
           <InlineCodeText text={title} />
         </h4>
       ) : null}
       {subtitle ? (
-        <p className="visual-block-sub">
+        <p className="text-xs text-[var(--text-secondary)]">
           <InlineCodeText text={subtitle} />
         </p>
       ) : null}
       {explorer.prompt ? (
-        <p className="explorer-prompt">
+        <p className="text-xs font-medium text-[var(--text-secondary)]">
           <InlineCodeText text={explorer.prompt} />
         </p>
       ) : null}
 
       <div
-        className={`explorer-bar explorer-bar--${explorer.mode}`}
+        className="flex flex-wrap gap-1.5"
         role="tablist"
         aria-label={title || "Interactive explorer"}
       >
@@ -56,37 +56,36 @@ export function InteractiveExplorerBlock({
               role="tab"
               aria-selected={isActive}
               className={[
-                "explorer-pill",
-                item.tone ? `explorer-pill--${item.tone}` : "",
-                isActive ? "explorer-pill--active" : "",
-              ]
-                .filter(Boolean)
-                .join(" ")}
+                "inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-medium transition-colors duration-150",
+                isActive
+                  ? "border-[var(--accent-emerald-border)] bg-[var(--accent-emerald-bg)] text-[var(--accent-emerald-text)]"
+                  : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]",
+              ].join(" ")}
               onClick={() => setSelectedID(item.id)}
             >
-              <span className="explorer-pill-label">
+              <span>
                 <InlineCodeText text={item.label} />
               </span>
               {item.meta ? (
-                <span className="explorer-pill-meta">{item.meta}</span>
+                <span className="font-mono text-[10.5px]">{item.meta}</span>
               ) : null}
             </button>
           );
         })}
       </div>
 
-      <div className="explorer-detail">
-        <div className="explorer-detail-head">
-          <span className="explorer-detail-title">
+      <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
+          <span className="text-[13px] font-semibold text-[var(--text-primary)]">
             <InlineCodeText text={active.label} />
           </span>
           {active.meta ? (
-            <span className="explorer-detail-meta">{active.meta}</span>
+            <span className="font-mono text-xs text-[var(--text-muted)]">{active.meta}</span>
           ) : null}
         </div>
-        <MarkdownText text={active.detail_md} className="explorer-detail-body" />
+        <MarkdownText text={active.detail_md} />
         {active.steps && active.steps.length > 0 ? (
-          <ol className="explorer-steps">
+          <ol className="list-decimal space-y-1 pl-5 text-xs text-[var(--text-secondary)]">
             {active.steps.map((step, idx) => (
               <li key={idx}>
                 <MarkdownText text={step} />

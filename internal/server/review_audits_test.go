@@ -821,6 +821,17 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	}, &decided); status != http.StatusOK || decided.Findings[0].HumanDecision != store.FindingHumanApproved {
 		t.Fatalf("POST browser finding decision status=%d finding=%+v", status, decided.Findings)
 	}
+	if _, err := h.store.CompleteActiveReviewAudits(ctx, created.ReviewID); err != nil {
+		t.Fatalf("CompleteActiveReviewAudits: %v", err)
+	}
+	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "", server.SubmitReviewFixPlanRequest{
+		ApprovedFindingIDs: []int64{afterAgy.Findings[0].ID},
+	}, nil); status != http.StatusConflict {
+		t.Fatalf("POST fix-plan on completed audit status = %d, want 409", status)
+	}
+	if gotCompleted, err := h.store.GetReviewAudit(ctx, created.ReviewID, auditID); err != nil || gotCompleted.Audit.Status != store.AuditStatusCompleted {
+		t.Fatalf("expected audit to remain completed after rejected fix-plan, got=%+v err=%v", gotCompleted.Audit, err)
+	}
 
 	// Push Rev 2 and fetch unified audit-context bundle for Rev 2 with base_revision=1.
 	if status := h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", server.AddReviewRevisionRequest{
@@ -880,13 +891,27 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	}
 	var savedLearning server.SaveLearningResponse
 	if status := h.doJSON(http.MethodPost, "/ui/api/learnings", "", server.SaveLearningRequest{
-		ID:       "ui-created-rule",
-		Project:  "krakozhia",
-		Category: "style",
-		Title:    "UI created rule",
-		Content:  "Keep buttons crisp.",
+		ID:         "ui-created-rule",
+		Project:    "krakozhia",
+		Category:   "style",
+		Title:      "UI created rule",
+		Content:    "Keep buttons crisp.",
+		CreateOnly: true,
 	}, &savedLearning); status != http.StatusOK || savedLearning.ID != "ui-created-rule" || savedLearning.SourceAgent != "webui" {
 		t.Fatalf("POST /ui/api/learnings status=%d resp=%+v", status, savedLearning)
+	}
+	if status := h.doJSON(http.MethodPost, "/ui/api/learnings", "", server.SaveLearningRequest{
+		ID:         "ui-created-rule",
+		Project:    "krakozhia",
+		Category:   "style",
+		Title:      "Conflicting overwrite",
+		Content:    "Should not replace original.",
+		CreateOnly: true,
+	}, nil); status != http.StatusConflict {
+		t.Fatalf("POST duplicate create_only learning status = %d, want 409", status)
+	}
+	if got, err := h.store.GetLearning(ctx, "ui-created-rule"); err != nil || got.Title != "UI created rule" {
+		t.Fatalf("expected original learning preserved after create_only collision, got=%+v err=%v", got, err)
 	}
 	if status := h.doJSON(http.MethodDelete, "/ui/api/learnings/ui-created-rule", "", nil, nil); status != http.StatusOK {
 		t.Fatalf("DELETE /ui/api/learnings/ui-created-rule status = %d, want 200", status)
