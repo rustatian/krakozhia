@@ -72,6 +72,7 @@ const (
 	FindingStanceMaintained = "maintained"
 	FindingStanceRevised    = "revised"
 	FindingStanceWithdrawn  = "withdrawn"
+	FindingStanceFailed     = "failed"
 
 	ReviewerAgy   = "agy"
 	ReviewerCodex = "codex"

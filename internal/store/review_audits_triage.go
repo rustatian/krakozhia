@@ -287,16 +287,21 @@ func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFi
 	}
 	stance := strings.ToLower(strings.TrimSpace(cmp.Or(in.Stance, FindingStanceMaintained)))
 	switch stance {
-	case FindingStanceMaintained, FindingStanceRevised, FindingStanceWithdrawn:
+	case FindingStanceMaintained, FindingStanceRevised, FindingStanceWithdrawn, FindingStanceFailed:
 	default:
 		return ReviewAuditDetail{}, fmt.Errorf("%w: invalid reviewer stance %q", ErrInvalidInput, in.Stance)
 	}
-	body := strings.TrimSpace(normalizeEscapedNamespaces(in.BodyMD))
-	if body == "" {
-		return ReviewAuditDetail{}, fmt.Errorf("%w: reply body_md is required", ErrInvalidInput)
-	}
-	if err := scanLabeledSecrets("body_md", body); err != nil {
-		return ReviewAuditDetail{}, err
+	var body string
+	if stance == FindingStanceFailed {
+		body = cmp.Or(sanitizeAuditError(in.BodyMD), "Follow-up failed.")
+	} else {
+		body = strings.TrimSpace(normalizeEscapedNamespaces(in.BodyMD))
+		if body == "" {
+			return ReviewAuditDetail{}, fmt.Errorf("%w: reply body_md is required", ErrInvalidInput)
+		}
+		if err := scanLabeledSecrets("body_md", body); err != nil {
+			return ReviewAuditDetail{}, err
+		}
 	}
 	refs, err := normalizeReviewCodeReferences(in.References)
 	if err != nil {
@@ -341,8 +346,22 @@ func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFi
 		return ReviewAuditDetail{}, err
 	}
 
-	var replyTo *int64
+	var (
+		replyTo      *int64
+		parentAuthor string
+	)
 	if in.ReplyToMessageID > 0 {
+		err = tx.QueryRow(ctx, `
+			SELECT author
+			FROM review_finding_messages
+			WHERE id = $1 AND finding_id = $2`,
+			in.ReplyToMessageID, in.FindingID).Scan(&parentAuthor)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ReviewAuditDetail{}, fmt.Errorf("%w: reply_to_message_id %d not found on finding %d", ErrInvalidInput, in.ReplyToMessageID, in.FindingID)
+		}
+		if err != nil {
+			return ReviewAuditDetail{}, err
+		}
 		replyTo = new(in.ReplyToMessageID)
 	}
 
@@ -379,19 +398,23 @@ func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFi
 		if nextNote == "" {
 			nextNote = fmt.Sprintf("Withdrawn by %s after re-check.", reviewer)
 		}
+	case FindingStanceFailed:
+		// Keep triage status, severity, likelihood, and note unchanged when a follow-up fails.
 	default:
-		if triageStatus == FindingTriageDisputed {
+		if triageStatus == FindingTriageDisputed && (in.ReplyToMessageID == 0 || parentAuthor == FindingMessageAuthorMainAgent) {
 			nextTriage = FindingTriagePending
 		}
 	}
 
 	nextSeverity := severity
-	if strings.TrimSpace(in.UpdatedSeverity) != "" {
-		nextSeverity = normalizeFindingSeverity(in.UpdatedSeverity)
-	}
 	nextLikelihood := likelihood
-	if strings.TrimSpace(in.UpdatedLikelihood) != "" {
-		nextLikelihood = normalizeFindingLikelihood(in.UpdatedLikelihood)
+	if stance != FindingStanceFailed {
+		if strings.TrimSpace(in.UpdatedSeverity) != "" {
+			nextSeverity = normalizeFindingSeverity(in.UpdatedSeverity)
+		}
+		if strings.TrimSpace(in.UpdatedLikelihood) != "" {
+			nextLikelihood = normalizeFindingLikelihood(in.UpdatedLikelihood)
+		}
 	}
 
 	if _, err := tx.Exec(ctx, `
@@ -416,6 +439,7 @@ func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFi
 		}
 	}
 
+	nextAuditStatus := auditStatus
 	if auditStatus == AuditStatusRebuttalRunning {
 		var disputedLeft int
 		if err := tx.QueryRow(ctx, `
@@ -424,16 +448,13 @@ func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFi
 			return ReviewAuditDetail{}, err
 		}
 		if disputedLeft == 0 {
-			if _, err := tx.Exec(ctx, `
-				UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
-				auditID, AuditStatusAwaitingTriage); err != nil {
-				return ReviewAuditDetail{}, err
-			}
+			nextAuditStatus = AuditStatusAwaitingTriage
 		}
-	} else {
-		if _, err := tx.Exec(ctx, `UPDATE review_audits SET updated_at = NOW() WHERE id = $1`, auditID); err != nil {
-			return ReviewAuditDetail{}, err
-		}
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
+		auditID, nextAuditStatus); err != nil {
+		return ReviewAuditDetail{}, err
 	}
 
 	detail, err := loadReviewAuditDetailTx(ctx, tx, auditID)
