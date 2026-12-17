@@ -46,7 +46,6 @@ export interface DiffGapBlock {
 export interface DiffHunkBlock {
   type: "hunk";
   id: string;
-  header: string;
   rows: DiffRow[];
 }
 
@@ -254,29 +253,6 @@ export function buildRawDiffRows(
   return rows;
 }
 
-function formatHunkHeader(rows: DiffRow[]): string {
-  let oldStart = 0;
-  let oldCount = 0;
-  let newStart = 0;
-  let newCount = 0;
-
-  for (const row of rows) {
-    if (row.beforeLine !== null) {
-      if (oldStart === 0) {
-        oldStart = row.beforeLine;
-      }
-      oldCount += 1;
-    }
-    if (row.afterLine !== null) {
-      if (newStart === 0) {
-        newStart = row.afterLine;
-      }
-      newCount += 1;
-    }
-  }
-  return `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`;
-}
-
 export interface BuildDiffBlocksOptions {
   rows: DiffRow[];
   changeType: FileChangeType;
@@ -307,7 +283,6 @@ export function buildDiffBlocks(opts: BuildDiffBlocksOptions): DiffBlock[] {
       {
         type: "hunk",
         id: "hunk-0",
-        header: changeType === "context" ? "" : formatHunkHeader(rows),
         rows,
       },
     ];
@@ -343,7 +318,6 @@ export function buildDiffBlocks(opts: BuildDiffBlocksOptions): DiffBlock[] {
       {
         type: "hunk",
         id: "hunk-0",
-        header: "",
         rows,
       },
     ];
@@ -381,7 +355,6 @@ export function buildDiffBlocks(opts: BuildDiffBlocksOptions): DiffBlock[] {
       blocks.push({
         type: "hunk",
         id: `hunk-${hunkSeq}`,
-        header: formatHunkHeader(slice),
         rows: slice,
       });
       hunkSeq += 1;

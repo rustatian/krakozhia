@@ -13,6 +13,8 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsUpDown,
+  Eye,
+  EyeOff,
   FileCode2,
   MessageSquare,
   Plus,
@@ -31,7 +33,12 @@ import {
   type LineRangeSelection,
 } from "../lib/diffViewUtils";
 import { tokenStyle, useHighlightedLines, type UITheme } from "../lib/highlight";
-import type { SymbolDeclaration } from "../lib/reviewUtils";
+import {
+  extractInlineCodeRefs,
+  splitContentLines,
+  type SymbolDeclaration,
+} from "../lib/reviewUtils";
+import { normalizeTutorialNoteCategoryLabel } from "../lib/tutorialUtils";
 import type {
   FileChangeType,
   ReviewAuditRun,
@@ -39,17 +46,19 @@ import type {
   ReviewCommentThread,
   ReviewFile,
   ReviewFindingHumanDecision,
+  TutorialNote,
 } from "../types";
+import { CodeReferenceChips } from "./CodeReferenceChips";
 import { CommentComposer } from "./CommentComposer";
 import { CommentThreadCard } from "./CommentThreadCard";
 import { InlineFindingCard } from "./InlineFindingCard";
-import { tonePill, type SemanticTone } from "./ui";
+import { MarkdownText } from "./MarkdownText";
+import { btnGhostSm, btnSecondarySm, tonePill, type SemanticTone } from "./ui";
 
 export interface DiffFileItem {
   path: string;
   oldPath?: string;
   changeType: FileChangeType;
-  language?: string;
   addedLines: number;
   deletedLines: number;
   beforeContent: string;
@@ -75,9 +84,14 @@ interface GitHubDiffViewProps {
   theme: UITheme;
   diffLayout: DiffLayoutMode;
   showFull: boolean;
+  plainFileMode?: boolean;
   compareMode: boolean;
+  buildMode?: boolean;
+  revealedFiles?: ReadonlySet<string>;
+  onToggleRevealFile?: (filePath: string) => void;
   threadsByFile: Map<string, ReviewCommentThread[]>;
   findingsByFile: Map<string, GroupedFinding[]>;
+  notesByFile?: ReadonlyMap<string, TutorialNote[]>;
   auditStatus?: ReviewAuditStatus;
   runsByReviewer?: ReadonlyMap<string, ReviewAuditRun>;
   canMutateDecision?: boolean;
@@ -106,6 +120,61 @@ interface GitHubDiffViewProps {
 const EXPAND_STEP = 20;
 const EMPTY_RUNS_MAP: ReadonlyMap<string, ReviewAuditRun> = new Map();
 const EMPTY_BUSY_SET: ReadonlySet<number> = new Set();
+const EMPTY_THREADS: ReviewCommentThread[] = [];
+const EMPTY_FINDINGS: GroupedFinding[] = [];
+const EMPTY_NOTES: TutorialNote[] = [];
+const NOOP_DECISION = async () => {};
+const NOOP_ASK = async () => {};
+
+function InlineTutorialNoteCard({
+  note,
+  allFiles,
+  symbolIndex,
+  theme,
+  onJumpToFile,
+}: {
+  note: TutorialNote;
+  allFiles: ReviewFile[];
+  symbolIndex: Map<string, SymbolDeclaration[]>;
+  theme: UITheme;
+  onJumpToFile?: (filePath: string) => void;
+}) {
+  const refs = useMemo(
+    () =>
+      extractInlineCodeRefs(note.body_md, allFiles, note.references, {
+        currentFilePath: note.file_path,
+        symbolIndex,
+      }),
+    [note.body_md, allFiles, note.references, note.file_path, symbolIndex],
+  );
+  const lineRange =
+    note.start_line > 0
+      ? note.end_line > note.start_line
+        ? `L${note.start_line}-${note.end_line}`
+        : `L${note.start_line}`
+      : "File";
+  const tone: SemanticTone =
+    note.category === "skip_risk"
+      ? "rose"
+      : note.category === "gotcha"
+        ? "amber"
+        : note.category === "invariant"
+          ? "sky"
+          : "emerald";
+
+  return (
+    <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-2.5 space-y-1.5">
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <span className={tonePill(tone)}>
+          {normalizeTutorialNoteCategoryLabel(note.category)}
+        </span>
+        <span className="font-mono text-[11px] text-[var(--text-muted)]">{lineRange}</span>
+      </div>
+      <MarkdownText text={note.body_md} />
+      <CodeReferenceChips refs={refs} theme={theme} onJumpToFile={onJumpToFile} />
+    </div>
+  );
+}
 
 const CHANGE_BADGE: Record<FileChangeType, { label: string; tone: SemanticTone }> = {
   added: { label: "Added", tone: "emerald" },
@@ -160,9 +229,14 @@ interface DiffFileCardProps {
   theme: UITheme;
   diffLayout: DiffLayoutMode;
   showFull: boolean;
+  plainFileMode: boolean;
   compareMode: boolean;
+  buildMode: boolean;
+  revealed: boolean;
+  onToggleReveal?: (filePath: string) => void;
   threads: ReviewCommentThread[];
   findings: GroupedFinding[];
+  notes: TutorialNote[];
   auditStatus: ReviewAuditStatus;
   runsByReviewer: ReadonlyMap<string, ReviewAuditRun>;
   canMutateDecision: boolean;
@@ -199,9 +273,14 @@ const DiffFileCard = memo(function DiffFileCard({
   theme,
   diffLayout,
   showFull,
+  plainFileMode,
   compareMode,
+  buildMode,
+  revealed,
+  onToggleReveal,
   threads,
   findings,
+  notes,
   auditStatus,
   runsByReviewer,
   canMutateDecision,
@@ -246,13 +325,30 @@ const DiffFileCard = memo(function DiffFileCard({
     [threads],
   );
 
+  const hideForBuildMode = buildMode && !revealed;
+
   const rawRows = useMemo(() => {
-    if (collapsed || file.omittedReason || file.isUnchangedInCompare) {
+    if (collapsed || hideForBuildMode || file.omittedReason || file.isUnchangedInCompare) {
       return [];
+    }
+    if (plainFileMode) {
+      if (!file.afterContent) {
+        return [];
+      }
+      return splitContentLines(file.afterContent).map((text, idx) => ({
+        key: `plain-${idx + 1}`,
+        kind: "ctx" as const,
+        beforeLine: null,
+        afterLine: idx + 1,
+        text,
+        intralineSpans: [],
+      }));
     }
     return buildRawDiffRows(file.beforeContent, file.afterContent, file.changeType);
   }, [
     collapsed,
+    hideForBuildMode,
+    plainFileMode,
     file.beforeContent,
     file.afterContent,
     file.changeType,
@@ -265,6 +361,8 @@ const DiffFileCard = memo(function DiffFileCard({
     unanchoredThreads,
     findingsByAnchor,
     fileFindings,
+    notesByAnchor,
+    fileNotes,
     pinnedBeforeLines,
     pinnedAfterLines,
   } = useMemo(() => {
@@ -272,6 +370,8 @@ const DiffFileCard = memo(function DiffFileCard({
     const unanchored: ReviewCommentThread[] = [];
     const fMap = new Map<string, GroupedFinding[]>();
     const fileLevelFindings: GroupedFinding[] = [];
+    const nMap = new Map<string, TutorialNote[]>();
+    const fileLevelNotes: TutorialNote[] = [];
     const pinBefore = new Set<number>();
     const pinAfter = new Set<number>();
 
@@ -334,6 +434,19 @@ const DiffFileCard = memo(function DiffFileCard({
       }
     }
 
+    for (const note of notes) {
+      const line = note.end_line || note.start_line;
+      if (line > 0 && afterLineSet.has(line)) {
+        pinAfter.add(line);
+        const key = `after:${line}`;
+        const list = nMap.get(key) ?? [];
+        list.push(note);
+        nMap.set(key, list);
+      } else {
+        fileLevelNotes.push(note);
+      }
+    }
+
     if (draft) {
       if (draft.side === "before") {
         pinBefore.add(draft.endLine);
@@ -347,23 +460,26 @@ const DiffFileCard = memo(function DiffFileCard({
       unanchoredThreads: unanchored,
       findingsByAnchor: fMap,
       fileFindings: fileLevelFindings,
+      notesByAnchor: nMap,
+      fileNotes: fileLevelNotes,
       pinnedBeforeLines: pinBefore,
       pinnedAfterLines: pinAfter,
     };
-  }, [rawRows, threads, visibleFindings, draft, focusSide, focusLineNum]);
+  }, [rawRows, threads, visibleFindings, notes, draft, focusSide, focusLineNum]);
 
   const blocks = useMemo(
     () =>
       buildDiffBlocks({
         rows: rawRows,
-        changeType: file.changeType,
-        showFull,
+        changeType: plainFileMode ? "context" : file.changeType,
+        showFull: showFull || plainFileMode,
         pinnedBeforeLines,
         pinnedAfterLines,
         expandedIndices,
       }),
     [
       rawRows,
+      plainFileMode,
       file.changeType,
       showFull,
       pinnedBeforeLines,
@@ -373,12 +489,12 @@ const DiffFileCard = memo(function DiffFileCard({
   );
 
   const beforeTokens = useHighlightedLines(
-    collapsed ? "" : file.beforeContent,
+    collapsed || hideForBuildMode || plainFileMode ? "" : file.beforeContent,
     file.oldPath || file.path,
     theme,
   );
   const afterTokens = useHighlightedLines(
-    collapsed ? "" : file.afterContent,
+    collapsed || hideForBuildMode ? "" : file.afterContent,
     file.path,
     theme,
   );
@@ -492,8 +608,12 @@ const DiffFileCard = memo(function DiffFileCard({
         runsByReviewer={runsByReviewer}
         canMutateDecision={canMutateDecision}
         decisionBusy={decisionBusyIDs.has(g.primary.id)}
-        onSetDecision={onSetDecision ?? (async () => {})}
-        onAskFinding={onAskFinding ?? (async () => {})}
+        allFiles={allFiles}
+        symbolIndex={symbolIndex}
+        theme={theme}
+        onSetDecision={onSetDecision ?? NOOP_DECISION}
+        onAskFinding={onAskFinding ?? NOOP_ASK}
+        onJumpToFile={onJumpToFile}
       />
     ));
   }
@@ -502,6 +622,7 @@ const DiffFileCard = memo(function DiffFileCard({
     const key = `${side}:${line}`;
     const lineThreads = compareMode ? [] : (threadsByAnchor.get(key) ?? []);
     const lineFindings = compareMode ? [] : (findingsByAnchor.get(key) ?? []);
+    const lineNotes = compareMode ? [] : (notesByAnchor.get(key) ?? []);
     const showComposer =
       !compareMode &&
       draft !== null &&
@@ -509,7 +630,12 @@ const DiffFileCard = memo(function DiffFileCard({
       draft.side === side &&
       draft.endLine === line;
 
-    if (lineThreads.length === 0 && lineFindings.length === 0 && !showComposer) {
+    if (
+      lineThreads.length === 0 &&
+      lineFindings.length === 0 &&
+      lineNotes.length === 0 &&
+      !showComposer
+    ) {
       return null;
     }
 
@@ -518,6 +644,16 @@ const DiffFileCard = memo(function DiffFileCard({
         <td colSpan={colSpan} className="p-3">
           <div className="max-w-4xl space-y-2.5 font-sans">
             {renderFindingCards(lineFindings)}
+            {lineNotes.map((n) => (
+              <InlineTutorialNoteCard
+                key={n.id}
+                note={n}
+                allFiles={allFiles}
+                symbolIndex={symbolIndex}
+                theme={theme}
+                onJumpToFile={onJumpToFile}
+              />
+            ))}
             {lineThreads.map((t) => (
               <CommentThreadCard
                 key={t.root.id}
@@ -574,23 +710,23 @@ const DiffFileCard = memo(function DiffFileCard({
               </span>
             </span>
             <div className="flex items-center gap-1.5">
-              {showSplitButtons ? (
-                <>
-                  <button
-                    type="button"
-                    className="rounded px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors duration-150"
-                    onClick={() => expandGap(gap, "down")}
-                  >
-                    Expand {EXPAND_STEP} down
-                  </button>
-                  <button
-                    type="button"
-                    className="rounded px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors duration-150"
-                    onClick={() => expandGap(gap, "up")}
-                  >
-                    Expand {EXPAND_STEP} up
-                  </button>
-                </>
+              {showSplitButtons && gap.position !== "top" ? (
+                <button
+                  type="button"
+                  className="rounded px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors duration-150"
+                  onClick={() => expandGap(gap, "down")}
+                >
+                  Expand {EXPAND_STEP} down
+                </button>
+              ) : null}
+              {showSplitButtons && gap.position !== "bottom" ? (
+                <button
+                  type="button"
+                  className="rounded px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors duration-150"
+                  onClick={() => expandGap(gap, "up")}
+                >
+                  Expand {EXPAND_STEP} up
+                </button>
               ) : null}
               <button
                 type="button"
@@ -607,13 +743,14 @@ const DiffFileCard = memo(function DiffFileCard({
   }
 
   function renderUnifiedTable() {
+    const colSpan = plainFileMode ? 3 : 4;
     return (
       <div className="overflow-x-auto">
         <table className="w-full border-collapse font-mono font-medium text-[12.5px] leading-[1.55]">
           <tbody>
             {blocks.map((block) => {
               if (block.type === "gap") {
-                return renderGapRow(block, 4);
+                return renderGapRow(block, colSpan);
               }
               return (
                 <Fragment key={block.id}>
@@ -662,42 +799,48 @@ const DiffFileCard = memo(function DiffFileCard({
                           ].join(" ")}
                           data-anchor-key={anchorKey}
                         >
-                          <td
-                            className={`w-12 select-none px-2 text-right align-top text-[11px] tabular-nums text-[var(--text-secondary)] border-r border-[var(--border-subtle)]/60 ${gutterBg}`}
-                          >
-                            {row.beforeLine ?? ""}
-                          </td>
+                          {!plainFileMode ? (
+                            <td
+                              className={`w-12 select-none px-2 text-right align-top text-[11px] tabular-nums text-[var(--text-secondary)] border-r border-[var(--border-subtle)]/60 ${gutterBg}`}
+                            >
+                              {row.beforeLine ?? ""}
+                            </td>
+                          ) : null}
                           <td
                             className={`w-12 select-none px-2 text-right align-top text-[11px] tabular-nums text-[var(--text-secondary)] border-r border-[var(--border-subtle)]/60 ${gutterBg}`}
                           >
                             {row.afterLine ?? ""}
                           </td>
                           <td
-                            className={`w-6 select-none text-center align-top text-xs ${gutterBg}`}
+                            className={`relative w-6 select-none text-center align-top text-xs ${gutterBg}`}
                           >
+                            {!plainFileMode ? (
+                              <span
+                                className={[
+                                  !compareMode && commentLine !== null
+                                    ? "transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0"
+                                    : "",
+                                  row.kind === "add"
+                                    ? "text-[var(--diff-add-sign)]"
+                                    : row.kind === "del"
+                                      ? "text-[var(--diff-del-sign)]"
+                                      : "text-transparent",
+                                ].join(" ")}
+                              >
+                                {row.kind === "add" ? "+" : row.kind === "del" ? "-" : " "}
+                              </span>
+                            ) : null}
                             {!compareMode && commentLine !== null ? (
                               <button
                                 type="button"
-                                className="inline-flex h-4 w-4 items-center justify-center rounded bg-[var(--accent-emerald)] text-zinc-950 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity duration-150"
+                                className="absolute inset-0 m-auto inline-flex h-4 w-4 items-center justify-center rounded bg-[var(--accent-emerald)] text-zinc-950 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity duration-150"
                                 title={`Comment on ${commentSide} line ${commentLine} (Shift-click to select range)`}
                                 aria-label={`Comment on ${file.path} ${commentSide} line ${commentLine}`}
                                 onClick={(e) => handleLineCommentClick(e, commentSide, commentLine)}
                               >
                                 <Plus size={11} />
                               </button>
-                            ) : (
-                              <span
-                                className={
-                                  row.kind === "add"
-                                    ? "text-[var(--diff-add-sign)]"
-                                    : row.kind === "del"
-                                      ? "text-[var(--diff-del-sign)]"
-                                      : "text-transparent"
-                                }
-                              >
-                                {row.kind === "add" ? "+" : row.kind === "del" ? "-" : " "}
-                              </span>
-                            )}
+                            ) : null}
                           </td>
                           <td className="px-3 py-0 align-top whitespace-pre text-[var(--text-primary)]">
                             <RenderedDiffCode row={row} tokens={tokens} />
@@ -708,10 +851,10 @@ const DiffFileCard = memo(function DiffFileCard({
                           threadsByAnchor.has(`before:${row.beforeLine}`) ||
                           findingsByAnchor.has(`before:${row.beforeLine}`) ||
                           (draft?.side === "before" && draft.endLine === row.beforeLine))
-                          ? renderInlineSlot("before", row.beforeLine, 4)
+                          ? renderInlineSlot("before", row.beforeLine, colSpan)
                           : null}
                         {row.afterLine !== null
-                          ? renderInlineSlot("after", row.afterLine, 4)
+                          ? renderInlineSlot("after", row.afterLine, colSpan)
                           : null}
                       </Fragment>
                     );
@@ -774,26 +917,46 @@ const DiffFileCard = memo(function DiffFileCard({
                           ? "bg-[var(--bg-surface)]/50"
                           : "";
 
-                    const anchorKey =
-                      rightLine !== null
-                        ? `after:${rightLine}`
-                        : leftLine !== null
-                          ? `before:${leftLine}`
-                          : undefined;
+                    const leftAnchorKey =
+                      leftLine !== null ? `before:${leftLine}` : undefined;
+                    const rightAnchorKey =
+                      rightLine !== null ? `after:${rightLine}` : undefined;
+                    const leftFlashed =
+                      leftAnchorKey !== undefined && flashKey === leftAnchorKey;
+                    const rightFlashed =
+                      rightAnchorKey !== undefined && flashKey === rightAnchorKey;
+                    const leftFlashCls = leftFlashed
+                      ? "ring-1 ring-inset ring-emerald-500/70"
+                      : "";
+                    const rightFlashCls = rightFlashed
+                      ? "ring-1 ring-inset ring-emerald-500/70"
+                      : "";
 
                     return (
                       <Fragment key={pair.key}>
-                        <tr className="group" data-anchor-key={anchorKey}>
+                        <tr className="group">
                           <td
-                            className={`select-none px-2 text-right align-top text-[11px] tabular-nums text-[var(--text-secondary)] border-r border-[var(--border-subtle)]/60 ${leftBg}`}
+                            data-anchor-key={leftAnchorKey}
+                            className={`select-none px-2 text-right align-top text-[11px] tabular-nums text-[var(--text-secondary)] border-r border-[var(--border-subtle)]/60 ${leftBg} ${leftFlashCls}`}
                           >
                             {leftLine ?? ""}
                           </td>
-                          <td className={`select-none text-center align-top ${leftBg}`}>
+                          <td className={`relative select-none text-center align-top ${leftBg} ${leftFlashCls}`}>
+                            {left?.kind === "del" ? (
+                              <span
+                                className={
+                                  !compareMode && leftLine !== null
+                                    ? "text-[var(--diff-del-sign)] transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0"
+                                    : "text-[var(--diff-del-sign)]"
+                                }
+                              >
+                                -
+                              </span>
+                            ) : null}
                             {!compareMode && leftLine !== null ? (
                               <button
                                 type="button"
-                                className="inline-flex h-4 w-4 items-center justify-center rounded bg-[var(--accent-emerald)] text-zinc-950 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity duration-150"
+                                className="absolute inset-0 m-auto inline-flex h-4 w-4 items-center justify-center rounded bg-[var(--accent-emerald)] text-zinc-950 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity duration-150"
                                 title={`Comment on before line ${leftLine}`}
                                 aria-label={`Comment on ${file.path} before line ${leftLine}`}
                                 onClick={(e) => handleLineCommentClick(e, "before", leftLine)}
@@ -803,20 +966,32 @@ const DiffFileCard = memo(function DiffFileCard({
                             ) : null}
                           </td>
                           <td
-                            className={`px-2.5 align-top whitespace-pre-wrap break-all border-r border-[var(--border-subtle)] text-[var(--text-primary)] ${leftBg}`}
+                            className={`px-2.5 align-top whitespace-pre-wrap break-all border-r border-[var(--border-subtle)] text-[var(--text-primary)] ${leftBg} ${leftFlashCls}`}
                           >
                             {left ? <RenderedDiffCode row={left} tokens={leftTokens} /> : null}
                           </td>
                           <td
-                            className={`select-none px-2 text-right align-top text-[11px] tabular-nums text-[var(--text-secondary)] border-r border-[var(--border-subtle)]/60 ${rightBg}`}
+                            data-anchor-key={rightAnchorKey}
+                            className={`select-none px-2 text-right align-top text-[11px] tabular-nums text-[var(--text-secondary)] border-r border-[var(--border-subtle)]/60 ${rightBg} ${rightFlashCls}`}
                           >
                             {rightLine ?? ""}
                           </td>
-                          <td className={`select-none text-center align-top ${rightBg}`}>
+                          <td className={`relative select-none text-center align-top ${rightBg} ${rightFlashCls}`}>
+                            {right?.kind === "add" ? (
+                              <span
+                                className={
+                                  !compareMode && rightLine !== null
+                                    ? "text-[var(--diff-add-sign)] transition-opacity duration-150 group-hover:opacity-0 group-focus-within:opacity-0"
+                                    : "text-[var(--diff-add-sign)]"
+                                }
+                              >
+                                +
+                              </span>
+                            ) : null}
                             {!compareMode && rightLine !== null ? (
                               <button
                                 type="button"
-                                className="inline-flex h-4 w-4 items-center justify-center rounded bg-[var(--accent-emerald)] text-zinc-950 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity duration-150"
+                                className="absolute inset-0 m-auto inline-flex h-4 w-4 items-center justify-center rounded bg-[var(--accent-emerald)] text-zinc-950 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity duration-150"
                                 title={`Comment on after line ${rightLine}`}
                                 aria-label={`Comment on ${file.path} after line ${rightLine}`}
                                 onClick={(e) => handleLineCommentClick(e, "after", rightLine)}
@@ -826,7 +1001,7 @@ const DiffFileCard = memo(function DiffFileCard({
                             ) : null}
                           </td>
                           <td
-                            className={`px-2.5 align-top whitespace-pre-wrap break-all text-[var(--text-primary)] ${rightBg}`}
+                            className={`px-2.5 align-top whitespace-pre-wrap break-all text-[var(--text-primary)] ${rightBg} ${rightFlashCls}`}
                           >
                             {right ? <RenderedDiffCode row={right} tokens={rightTokens} /> : null}
                           </td>
@@ -886,6 +1061,21 @@ const DiffFileCard = memo(function DiffFileCard({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          {buildMode && onToggleReveal ? (
+            <button
+              type="button"
+              className={btnGhostSm}
+              onClick={() => onToggleReveal(file.path)}
+            >
+              {revealed ? <EyeOff size={12} /> : <Eye size={12} />}
+              <span>{revealed ? "Hide solution" : "Reveal solution"}</span>
+            </button>
+          ) : null}
+          {notes.length > 0 ? (
+            <span className={tonePill("emerald")}>
+              {notes.length} {notes.length === 1 ? "note" : "notes"}
+            </span>
+          ) : null}
           {visibleFindings.length > 0 ? (
             <span className={tonePill("amber")}>
               {visibleFindings.length} AI {visibleFindings.length === 1 ? "finding" : "findings"}
@@ -929,43 +1119,76 @@ const DiffFileCard = memo(function DiffFileCard({
 
       {!collapsed ? (
         <div className="overflow-hidden rounded-b-lg">
-          {!compareMode && (fileFindings.length > 0 || unanchoredThreads.length > 0) ? (
-            <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 p-3 space-y-2.5">
-              {renderFindingCards(fileFindings)}
-              {unanchoredThreads.map((t) => (
-                <CommentThreadCard
-                  key={t.root.id}
-                  thread={t}
-                  currentRevision={revision}
-                  revisionLabelPrefix={revisionLabelPrefix}
-                  allFiles={allFiles}
-                  symbolIndex={symbolIndex}
-                  theme={theme}
-                  agentReplying={replyingCommentID === t.root.id}
-                  onReply={onReply}
-                  onToggleStatus={onToggleCommentStatus}
-                  onJumpToFile={onJumpToFile}
-                />
-              ))}
+          {hideForBuildMode ? (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-6 text-xs text-[var(--text-secondary)]">
+              <span>
+                Build mode is on: implement <code className="font-mono text-[var(--text-primary)]">{file.path}</code> before revealing the solution.
+              </span>
+              {onToggleReveal ? (
+                <button
+                  type="button"
+                  className={btnSecondarySm}
+                  onClick={() => onToggleReveal(file.path)}
+                >
+                  <Eye size={12} />
+                  <span>Reveal solution</span>
+                </button>
+              ) : null}
             </div>
-          ) : null}
-
-          {file.omittedReason ? (
-            <div className="px-4 py-6 text-center text-xs text-[var(--text-muted)]">
-              Content omitted: {file.omittedReason}
-            </div>
-          ) : file.isUnchangedInCompare ? (
-            <div className="px-4 py-6 text-center text-xs text-[var(--text-muted)]">
-              No changes in this revision range.
-            </div>
-          ) : blocks.length === 0 ? (
-            <div className="px-4 py-6 text-center text-xs text-[var(--text-muted)]">
-              Empty file.
-            </div>
-          ) : diffLayout === "split" ? (
-            renderSplitTable()
           ) : (
-            renderUnifiedTable()
+            <>
+              {!compareMode &&
+              (fileFindings.length > 0 || fileNotes.length > 0 || unanchoredThreads.length > 0) ? (
+                <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/50 p-3 space-y-2.5">
+                  {renderFindingCards(fileFindings)}
+                  {fileNotes.map((n) => (
+                    <InlineTutorialNoteCard
+                      key={n.id}
+                      note={n}
+                      allFiles={allFiles}
+                      symbolIndex={symbolIndex}
+                      theme={theme}
+                      onJumpToFile={onJumpToFile}
+                    />
+                  ))}
+                  {unanchoredThreads.map((t) => (
+                    <CommentThreadCard
+                      key={t.root.id}
+                      thread={t}
+                      currentRevision={revision}
+                      revisionLabelPrefix={revisionLabelPrefix}
+                      allFiles={allFiles}
+                      symbolIndex={symbolIndex}
+                      theme={theme}
+                      agentReplying={replyingCommentID === t.root.id}
+                      onReply={onReply}
+                      onToggleStatus={onToggleCommentStatus}
+                      onJumpToFile={onJumpToFile}
+                    />
+                  ))}
+                </div>
+              ) : null}
+
+              {file.omittedReason ? (
+                <div className="px-4 py-6 text-center text-xs text-[var(--text-muted)]">
+                  Content omitted: {file.omittedReason}
+                </div>
+              ) : file.isUnchangedInCompare ? (
+                <div className="px-4 py-6 text-center text-xs text-[var(--text-muted)]">
+                  No changes in this revision range.
+                </div>
+              ) : blocks.length === 0 ? (
+                <div className="px-4 py-6 text-center text-xs text-[var(--text-muted)]">
+                  {plainFileMode && file.changeType === "deleted"
+                    ? "File deleted in this step."
+                    : "Empty file."}
+                </div>
+              ) : !plainFileMode && diffLayout === "split" ? (
+                renderSplitTable()
+              ) : (
+                renderUnifiedTable()
+              )}
+            </>
           )}
         </div>
       ) : null}
@@ -982,9 +1205,14 @@ export function GitHubDiffView({
   theme,
   diffLayout,
   showFull,
+  plainFileMode = false,
   compareMode,
+  buildMode = false,
+  revealedFiles,
+  onToggleRevealFile,
   threadsByFile,
   findingsByFile,
+  notesByFile,
   auditStatus = "completed",
   runsByReviewer = EMPTY_RUNS_MAP,
   canMutateDecision = false,
@@ -1023,9 +1251,14 @@ export function GitHubDiffView({
             theme={theme}
             diffLayout={diffLayout}
             showFull={showFull}
+            plainFileMode={plainFileMode}
             compareMode={compareMode}
-            threads={threadsByFile.get(file.path) ?? []}
-            findings={findingsByFile.get(file.path) ?? []}
+            buildMode={buildMode}
+            revealed={Boolean(revealedFiles?.has(file.path))}
+            onToggleReveal={onToggleRevealFile}
+            threads={threadsByFile.get(file.path) ?? EMPTY_THREADS}
+            findings={findingsByFile.get(file.path) ?? EMPTY_FINDINGS}
+            notes={notesByFile?.get(file.path) ?? EMPTY_NOTES}
             auditStatus={auditStatus}
             runsByReviewer={runsByReviewer}
             canMutateDecision={canMutateDecision}

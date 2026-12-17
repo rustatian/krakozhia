@@ -265,7 +265,10 @@ export function JobsPage({
                     <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-muted)] whitespace-nowrap">
                       {fmtTime(j.updated_at)}
                     </td>
-                    <td className="px-4 py-2.5 text-xs text-[var(--text-secondary)] max-w-xs truncate">
+                    <td
+                      className="px-4 py-2.5 text-xs text-[var(--text-secondary)] max-w-xs truncate"
+                      title={j.last_error || undefined}
+                    >
                       {j.last_error || "-"}
                     </td>
                   </tr>

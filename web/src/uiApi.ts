@@ -1,10 +1,10 @@
 import { ApiError } from "./api";
 import type {
-  KBGlobalInstructions,
   KBLearning,
   KBResource,
   KBSearchRequest,
   KBSearchResponse,
+  SaveUIInstructionsResponse,
   SaveUILearningPayload,
   SaveUILearningResponse,
   UIDocumentResponse,
@@ -109,8 +109,8 @@ export function fetchInstructions(revision = 0): Promise<UIInstructionsResponse>
   return uiRequest<UIInstructionsResponse>(`/instructions${qs}`);
 }
 
-export function saveUIInstructions(contentMD: string): Promise<KBGlobalInstructions> {
-  return uiRequest<KBGlobalInstructions>("/instructions", {
+export function saveUIInstructions(contentMD: string): Promise<SaveUIInstructionsResponse> {
+  return uiRequest<SaveUIInstructionsResponse>("/instructions", {
     method: "POST",
     body: JSON.stringify({ content_md: contentMD, source_agent: "webui" }),
   });

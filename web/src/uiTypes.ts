@@ -305,6 +305,7 @@ export interface KBSearchRelatedRef {
 export interface KBSearchHit {
   kind: "doc" | "note" | "github" | "learning" | "resource" | string;
   id: string;
+  document_id?: string;
   project: string;
   title: string;
   heading_path?: string;
@@ -336,6 +337,12 @@ export interface KBSearchResponse {
   degraded: boolean;
 }
 
+export interface SaveUIInstructionsResponse {
+  revision: number;
+  content_hash: string;
+  unchanged: boolean;
+}
+
 export interface SaveUILearningPayload {
   id?: string;
   project?: string;
@@ -345,6 +352,7 @@ export interface SaveUILearningPayload {
   content: string;
   evidence?: string;
   status?: "candidate" | "active";
+  create_only?: boolean;
 }
 
 export interface SaveUILearningResponse extends KBLearning {

@@ -5,6 +5,7 @@ import { tonePill } from "./ui";
 interface CommentSectionProps {
   title: string;
   openCount: number;
+  addressedCount?: number;
   totalCount: number;
   folded: boolean;
   onToggleFolded: () => void;
@@ -15,12 +16,23 @@ interface CommentSectionProps {
 export function CommentSection({
   title,
   openCount,
+  addressedCount = 0,
   totalCount,
   folded,
   onToggleFolded,
   actions,
   children,
 }: CommentSectionProps) {
+  const statusTone = openCount > 0 ? "amber" : addressedCount > 0 ? "sky" : "emerald";
+  const statusLabel =
+    openCount > 0
+      ? addressedCount > 0
+        ? `${openCount} open · ${addressedCount} addressed · ${totalCount}`
+        : `${openCount} open · ${totalCount}`
+      : addressedCount > 0
+        ? `${addressedCount} addressed · ${totalCount}`
+        : `${totalCount} resolved`;
+
   return (
     <section className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
       <div className="flex items-center justify-between gap-2 px-3.5 py-2.5">
@@ -37,11 +49,7 @@ export function CommentSection({
           )}
           <MessageSquare size={14} className="text-[var(--text-muted)]" />
           <span>{title}</span>
-          {totalCount > 0 ? (
-            <span className={tonePill(openCount > 0 ? "amber" : "emerald")}>
-              {openCount > 0 ? `${openCount} open · ${totalCount}` : `${totalCount} resolved`}
-            </span>
-          ) : null}
+          {totalCount > 0 ? <span className={tonePill(statusTone)}>{statusLabel}</span> : null}
         </button>
         {actions ? <div className="flex items-center gap-2">{actions}</div> : null}
       </div>

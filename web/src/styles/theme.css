@@ -520,6 +520,10 @@
   border-left: 2.5px solid var(--accent-sky-border);
 }
 
+.diagram-node--shutdown {
+  border-left: 2.5px solid var(--accent-violet-border);
+}
+
 .diagram-node-top {
   display: flex;
   align-items: center;

@@ -1,4 +1,4 @@
-import type { TutorialComparisonCard } from "../types";
+import type { ReviewDiagramTone, TutorialComparisonCard } from "../types";
 import { InlineCodeText, MarkdownText } from "./MarkdownText";
 
 interface ComparisonCardsBlockProps {
@@ -7,13 +7,13 @@ interface ComparisonCardsBlockProps {
   cards: TutorialComparisonCard[];
 }
 
-const TONE_BORDER: Record<string, string> = {
-  positive: "border-t-emerald-500",
-  good: "border-t-emerald-500",
-  negative: "border-t-rose-500",
-  bad: "border-t-rose-500",
-  warn: "border-t-amber-400",
-  caution: "border-t-amber-400",
+const TONE_BORDER: Partial<Record<ReviewDiagramTone, string>> = {
+  green: "border-t-emerald-500",
+  red: "border-t-rose-500",
+  amber: "border-t-amber-400",
+  blue: "border-t-sky-500",
+  purple: "border-t-violet-500",
+  neutral: "border-t-[var(--border-strong)]",
 };
 
 export function ComparisonCardsBlock({
@@ -43,7 +43,7 @@ export function ComparisonCardsBlock({
             key={`${card.title}-${idx}`}
             className={[
               "rounded-lg border border-[var(--border-subtle)] border-t-2 bg-[var(--bg-canvas)] p-3.5 space-y-2",
-              TONE_BORDER[card.tone || ""] ?? "border-t-[var(--border-strong)]",
+              (card.tone ? TONE_BORDER[card.tone] : undefined) ?? "border-t-[var(--border-strong)]",
             ].join(" ")}
           >
             <div className="text-[13px] font-semibold text-[var(--text-primary)]">

@@ -5,6 +5,7 @@ import {
   PanelLeftOpen,
   Search,
   Sun,
+  X,
 } from "lucide-react";
 import type { UITheme } from "../lib/highlight";
 import { CommandSearchModal } from "./CommandSearchModal";
@@ -28,7 +29,6 @@ interface AppShellProps {
   sidebarTitle?: string;
   sidebarContent?: ReactNode;
   sidebarBadge?: string;
-  fullHeight?: boolean;
   children: ReactNode;
 }
 
@@ -83,6 +83,7 @@ export function AppShell({
 }: AppShellProps) {
   const hasSidebar = Boolean(sidebarContent);
   const [collapsed, setCollapsed] = useState<boolean>(() => readInitialCollapsed());
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => readInitialWidth());
   const [searchOpen, setSearchOpen] = useState(false);
   const shellRef = useRef<HTMLDivElement>(null);
@@ -103,11 +104,19 @@ export function AppShell({
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        if (!searchOpen && document.querySelector('[aria-modal="true"]')) {
+          return;
+        }
         e.preventDefault();
         setSearchOpen((prev) => !prev);
         return;
       }
-      if (!hasSidebar || searchOpen || document.querySelector('[aria-modal="true"]')) {
+      if (e.key === "Escape" && mobileDrawerOpen && !searchOpen) {
+        e.preventDefault();
+        setMobileDrawerOpen(false);
+        return;
+      }
+      if (!hasSidebar || searchOpen || mobileDrawerOpen || document.querySelector('[aria-modal="true"]')) {
         return;
       }
       const target = e.target as HTMLElement | null;
@@ -129,7 +138,7 @@ export function AppShell({
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [hasSidebar, searchOpen, toggleCollapsed]);
+  }, [hasSidebar, mobileDrawerOpen, searchOpen, toggleCollapsed]);
 
   useEffect(() => {
     const shell = shellRef.current;
@@ -189,15 +198,27 @@ export function AppShell({
         <div className="flex h-[52px] items-center justify-between gap-3 px-4">
           <div className="flex min-w-0 items-center gap-3">
             {hasSidebar ? (
-              <button
-                type="button"
-                className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-transparent text-[var(--text-secondary)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors duration-150"
-                onClick={toggleCollapsed}
-                aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-                title={collapsed ? "Expand sidebar ([ or Ctrl+B)" : "Collapse sidebar ([ or Ctrl+B)"}
-              >
-                {collapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="hidden lg:inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-transparent text-[var(--text-secondary)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors duration-150"
+                  onClick={toggleCollapsed}
+                  aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
+                  title={collapsed ? "Expand sidebar ([ or Ctrl+B)" : "Collapse sidebar ([ or Ctrl+B)"}
+                >
+                  {collapsed ? <PanelLeftOpen size={15} /> : <PanelLeftClose size={15} />}
+                </button>
+                <button
+                  type="button"
+                  className="inline-flex lg:hidden h-7 w-7 shrink-0 items-center justify-center rounded-md border border-transparent text-[var(--text-secondary)] hover:border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors duration-150"
+                  onClick={() => setMobileDrawerOpen((v) => !v)}
+                  aria-label={mobileDrawerOpen ? "Close sidebar" : "Expand sidebar"}
+                  aria-expanded={mobileDrawerOpen}
+                  title={mobileDrawerOpen ? "Close sidebar" : "Open sidebar"}
+                >
+                  {mobileDrawerOpen ? <PanelLeftClose size={15} /> : <PanelLeftOpen size={15} />}
+                </button>
+              </>
             ) : null}
 
             <a
@@ -343,6 +364,43 @@ export function AppShell({
 
         <main className="min-w-0 flex-1">{children}</main>
       </div>
+
+      {hasSidebar && mobileDrawerOpen ? (
+        <div
+          className="fixed inset-0 z-40 flex lg:hidden bg-black/60 backdrop-blur-xs"
+          onClick={() => setMobileDrawerOpen(false)}
+        >
+          <aside
+            className="flex h-full w-80 max-w-[85vw] flex-col border-r border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl"
+            role="dialog"
+            aria-modal="true"
+            aria-label={sidebarTitle}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-2.5">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  {sidebarTitle}
+                </span>
+                {sidebarBadge ? (
+                  <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
+                    {sidebarBadge}
+                  </span>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                className="rounded p-1 text-[var(--text-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)] transition-colors duration-150"
+                onClick={() => setMobileDrawerOpen(false)}
+                aria-label="Close sidebar"
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-2">{sidebarContent}</div>
+          </aside>
+        </div>
+      ) : null}
 
       <CommandSearchModal
         open={searchOpen}

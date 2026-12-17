@@ -4,25 +4,29 @@ import { btnGhostSm, btnPrimarySm } from "./ui";
 
 interface FixQueueBarProps {
   auditStatus: ReviewAuditStatus;
+  canSubmit: boolean;
   queuedCount: number;
   confirmedCount: number;
   dismissedCount: number;
   fixedCount: number;
   submitting: boolean;
+  busy?: boolean;
   onSubmitFixQueue: (approveQueued: boolean) => Promise<void>;
 }
 
 export function FixQueueBar({
   auditStatus,
+  canSubmit,
   queuedCount,
   confirmedCount,
   dismissedCount,
   fixedCount,
   submitting,
+  busy = false,
   onSubmitFixQueue,
 }: FixQueueBarProps) {
-  const canSubmit = auditStatus === "awaiting_human" || auditStatus === "awaiting_triage";
   const isFixing = auditStatus === "fixes_approved";
+  const actionsDisabled = submitting || busy;
 
   if (!canSubmit && !isFixing) {
     return null;
@@ -66,7 +70,7 @@ export function FixQueueBar({
             <button
               type="button"
               className={btnGhostSm}
-              disabled={submitting}
+              disabled={actionsDisabled}
               onClick={() => void onSubmitFixQueue(false)}
             >
               <CheckCircle2 size={13} />
@@ -75,7 +79,7 @@ export function FixQueueBar({
             <button
               type="button"
               className={btnPrimarySm}
-              disabled={submitting || queuedCount === 0}
+              disabled={actionsDisabled || queuedCount === 0}
               onClick={() => void onSubmitFixQueue(true)}
             >
               {submitting ? (

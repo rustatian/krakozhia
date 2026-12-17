@@ -29,7 +29,6 @@ interface CommentThreadCardProps {
   theme?: "dark" | "light";
   revisionLabelPrefix?: string;
   agentReplying?: boolean;
-  hideStatusAction?: boolean;
   onReply: (parentID: number, body: string) => Promise<void>;
   onToggleStatus: (commentID: number, nextStatus: "resolved" | "open") => Promise<void>;
   onJumpToFile?: (filePath: string) => void;
@@ -116,7 +115,6 @@ export function CommentThreadCard({
   theme = "dark",
   revisionLabelPrefix = "Rev",
   agentReplying = false,
-  hideStatusAction = false,
   onReply,
   onToggleStatus,
   onJumpToFile,
@@ -251,32 +249,28 @@ export function CommentThreadCard({
             ) : null}
           </div>
 
-          {showHeaderReply || !hideStatusAction ? (
-            <div className="flex items-center gap-1.5">
-              {showHeaderReply ? (
-                <button
-                  type="button"
-                  className={btnGhostSm}
-                  onClick={handleToggleReply}
-                  disabled={submitting}
-                >
-                  <MessageSquare size={12} />
-                  <span>Reply</span>
-                </button>
-              ) : null}
-              {!hideStatusAction ? (
-                <button
-                  type="button"
-                  className={isResolved ? btnGhostSm : btnEmeraldSm}
-                  onClick={() => void handleStatusToggle()}
-                  disabled={submitting}
-                >
-                  {isResolved ? <RotateCcw size={12} /> : <CheckCircle2 size={12} />}
-                  <span>{isResolved ? "Reopen" : "Resolve"}</span>
-                </button>
-              ) : null}
-            </div>
-          ) : null}
+          <div className="flex items-center gap-1.5">
+            {showHeaderReply ? (
+              <button
+                type="button"
+                className={btnGhostSm}
+                onClick={handleToggleReply}
+                disabled={submitting}
+              >
+                <MessageSquare size={12} />
+                <span>Reply</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={isResolved ? btnGhostSm : btnEmeraldSm}
+              onClick={() => void handleStatusToggle()}
+              disabled={submitting}
+            >
+              {isResolved ? <RotateCcw size={12} /> : <CheckCircle2 size={12} />}
+              <span>{isResolved ? "Reopen" : "Resolve"}</span>
+            </button>
+          </div>
         </div>
 
         {!folded && showSnippet && root.code_snippet ? (

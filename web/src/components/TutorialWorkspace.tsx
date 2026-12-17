@@ -23,10 +23,12 @@ import type { UITheme } from "../lib/highlight";
 import {
   buildCrossFileSymbolIndex,
   createReconnectRefreshTracker,
+  extractInlineCodeRefs,
 } from "../lib/reviewUtils";
 import {
   filterNotesForSlice,
   filterThreadsForSlice,
+  normalizeTutorialNoteCategoryLabel,
   toReviewCommentThread,
   toReviewFiles,
   tutorialCompletionStats,
@@ -37,14 +39,20 @@ import type {
   TutorialCommentThread,
   TutorialDetailResponse,
   TutorialFile,
+  TutorialNote,
   TutorialStreamEvent,
   WorkerPresenceStatus,
 } from "../types";
 import { AppShell } from "./AppShell";
+import { CodeReferenceChips } from "./CodeReferenceChips";
 import { CommentComposer } from "./CommentComposer";
 import { CommentThreadCard } from "./CommentThreadCard";
 import { ComparisonCardsBlock } from "./ComparisonCardsBlock";
-import { GitHubDiffView, type DiffFileItem } from "./GitHubDiffView";
+import {
+  GitHubDiffView,
+  type DiffFileItem,
+  type DiffFocusTarget,
+} from "./GitHubDiffView";
 import { InteractiveExplorerBlock } from "./InteractiveExplorerBlock";
 import { InlineCodeText, MarkdownText } from "./MarkdownText";
 import { ReviewDiagram } from "./ReviewDiagram";
@@ -138,6 +146,8 @@ export function TutorialWorkspace({
   const [viewTarget, setViewTarget] = useState<ViewTarget>("overview");
   const [codeViewMode, setCodeViewMode] = useState<CodeViewMode>("guided");
   const [buildMode, setBuildMode] = useState(false);
+  const [revealedFiles, setRevealedFiles] = useState<Set<string>>(() => new Set());
+  const [focusedTarget, setFocusedTarget] = useState<DiffFocusTarget | null>(null);
   const [workerStatus, setWorkerStatus] = useState<WorkerPresenceStatus>("offline");
   const [replyingCommentID, setReplyingCommentID] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
@@ -147,6 +157,7 @@ export function TutorialWorkspace({
   const [generalError, setGeneralError] = useState<string | null>(null);
 
   const detailReqSeqRef = useRef(0);
+  const focusSeqRef = useRef(0);
 
   const loadDetail = useCallback(
     async (silent = false) => {
@@ -180,6 +191,8 @@ export function TutorialWorkspace({
 
   useEffect(() => {
     setViewTarget("overview");
+    setRevealedFiles(new Set());
+    setFocusedTarget(null);
     setGeneralComposerOpen(false);
     setGeneralError(null);
     setReplyingCommentID(0);
@@ -413,7 +426,47 @@ export function TutorialWorkspace({
   const stepGeneralThreads = stepThreads.filter(
     (c) => c.root.side === "general" || !c.root.file_path,
   );
+  const overviewGeneralThreads = detail.comments.filter((c) => c.root.step_index === 0);
   const activeReplyingCommentID = workerStatus === "replying" ? replyingCommentID : 0;
+  const activeArchiveStep = currentStep
+    ? currentStep.step_index
+    : steps.length > 0
+      ? steps[steps.length - 1].step_index
+      : 0;
+
+  function jumpToStepFile(filePath: string) {
+    if (!detail) {
+      return;
+    }
+    const inCurrentStep =
+      currentStep && stepFilesByPath.has(filePath) ? currentStep.step_index : null;
+    const matchStep =
+      inCurrentStep ??
+      detail.files.find((f) => f.path === filePath)?.step_index ??
+      (steps[0]?.step_index ?? null);
+    if (matchStep !== null && viewTarget !== matchStep) {
+      setViewTarget(matchStep);
+    }
+    setCodeViewMode("diff");
+    focusSeqRef.current += 1;
+    setFocusedTarget({ filePath, seq: focusSeqRef.current });
+  }
+
+  function handleToggleRevealFile(filePath: string) {
+    if (!currentStep) {
+      return;
+    }
+    const key = `${currentStep.step_index}:${filePath}`;
+    setRevealedFiles((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) {
+        next.delete(key);
+      } else {
+        next.add(key);
+      }
+      return next;
+    });
+  }
 
   async function handleRetry() {
     setActionBusy(true);
@@ -624,11 +677,10 @@ export function TutorialWorkspace({
     </div>
   );
 
-  // Build GitHubDiffView items & threads for Diff / Full code modes inside the active step.
+  // Build GitHubDiffView items, notes, reveal state, and threads for Diff / Full code modes.
   const stepDiffItems: DiffFileItem[] = stepFiles.map((tf) => ({
     path: tf.path,
     changeType: tf.change_type,
-    language: tf.language,
     addedLines: tf.added_lines,
     deletedLines: tf.deleted_lines,
     beforeContent: tf.before_content ?? "",
@@ -646,6 +698,51 @@ export function TutorialWorkspace({
     list.push(toReviewCommentThread(t));
     stepThreadsByFile.set(t.root.file_path, list);
   }
+
+  const stepNotesByFile = new Map<string, TutorialNote[]>();
+  for (const note of stepNotes) {
+    const list = stepNotesByFile.get(note.file_path) ?? [];
+    list.push(note);
+    stepNotesByFile.set(note.file_path, list);
+  }
+
+  const stepRevealedFiles = new Set<string>();
+  if (currentStep) {
+    const prefix = `${currentStep.step_index}:`;
+    for (const key of revealedFiles) {
+      if (key.startsWith(prefix)) {
+        stepRevealedFiles.add(key.slice(prefix.length));
+      }
+    }
+  }
+
+  const guidedSections = currentStep?.sections ?? [];
+  const coveredSectionFiles = new Set<string>();
+  const coveredNoteIDs = new Set<number>();
+  if (currentStep) {
+    for (const sec of guidedSections) {
+      if (sec.file_path) {
+        coveredSectionFiles.add(sec.file_path);
+        if (sec.start_line && sec.end_line) {
+          for (const n of filterNotesForSlice(
+            stepNotes,
+            currentStep.step_index,
+            sec.file_path,
+            sec.start_line,
+            sec.end_line,
+          )) {
+            coveredNoteIDs.add(n.id);
+          }
+        }
+      }
+    }
+  }
+  const uncoveredStepDiffItems = stepDiffItems.filter(
+    (item) => !coveredSectionFiles.has(item.path),
+  );
+  const extraGuidedNotes = stepNotes.filter(
+    (n) => coveredSectionFiles.has(n.file_path) && !coveredNoteIDs.has(n.id),
+  );
 
   return (
     <AppShell
@@ -688,14 +785,24 @@ export function TutorialWorkspace({
               ) : null}
               {tut.status === "ready" ? (
                 <a
-                  href={`/tutorials/api/tutorials/${encodeURIComponent(tut.id)}/export`}
+                  href={`/tutorials/api/tutorials/${encodeURIComponent(tut.id)}/archive.tar.gz?step=${activeArchiveStep}`}
+                  download
                   className="inline-flex items-center gap-1 text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 >
                   <Download size={12} />
-                  <span>Export Markdown</span>
+                  <span>Download archive (.tar.gz)</span>
                 </a>
               ) : null}
             </div>
+            {tut.subtitle ? (
+              <p className="text-[13px] text-[var(--text-secondary)]">{tut.subtitle}</p>
+            ) : null}
+            {tut.focus_prompt ? (
+              <p className="text-xs text-[var(--text-muted)]">
+                <strong className="font-medium text-[var(--text-secondary)]">Focus: </strong>
+                {tut.focus_prompt}
+              </p>
+            ) : null}
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -759,6 +866,125 @@ export function TutorialWorkspace({
               </section>
             ) : null}
 
+            {tut.scope &&
+            ((tut.scope.included && tut.scope.included.length > 0) ||
+              (tut.scope.omitted && tut.scope.omitted.length > 0)) ? (
+              <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
+                <div className="space-y-0.5">
+                  <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                    20-30% Scope Budget
+                  </h2>
+                  <p className="text-xs text-[var(--text-secondary)]">
+                    Core mechanics built in this runnable project versus production details omitted from the walkthrough.
+                  </p>
+                </div>
+
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                  {tut.scope.included && tut.scope.included.length > 0 ? (
+                    <div className="space-y-2.5">
+                      <h3 className="text-xs font-semibold text-[var(--accent-emerald-text)]">
+                        Implemented in tutorial ({tut.scope.included.length})
+                      </h3>
+                      <div className="space-y-2">
+                        {tut.scope.included.map((item, idx) => (
+                          <div
+                            key={`${item.title}-${idx}`}
+                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 space-y-1.5"
+                          >
+                            <div className="text-[13px] font-medium text-[var(--text-primary)]">
+                              <InlineCodeText text={item.title} />
+                            </div>
+                            <MarkdownText text={item.summary} />
+                            {item.files && item.files.length > 0 ? (
+                              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                {item.files.map((fp) => (
+                                  <button
+                                    key={fp}
+                                    type="button"
+                                    className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--accent-emerald-text)] hover:border-[var(--border-strong)] transition-colors duration-150"
+                                    onClick={() => jumpToStepFile(fp)}
+                                  >
+                                    {fp}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {tut.scope.omitted && tut.scope.omitted.length > 0 ? (
+                    <div className="space-y-2.5">
+                      <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                        Omitted from standalone build ({tut.scope.omitted.length})
+                      </h3>
+                      <div className="space-y-2">
+                        {tut.scope.omitted.map((item, idx) => {
+                          const explicitRefs =
+                            item.review_file_path && item.snippet
+                              ? [
+                                  {
+                                    file_path: item.review_file_path,
+                                    start_line: item.review_start_line ?? 1,
+                                    end_line: item.review_end_line ?? item.review_start_line ?? 1,
+                                    snippet: item.snippet,
+                                  },
+                                ]
+                              : undefined;
+                          const refs = explicitRefs
+                            ? extractInlineCodeRefs(item.reason, allReviewFiles, explicitRefs, {
+                                symbolIndex,
+                              })
+                            : [];
+                          return (
+                            <div
+                              key={`${item.title}-${idx}`}
+                              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 space-y-1.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="text-[13px] font-medium text-[var(--text-primary)]">
+                                  <InlineCodeText text={item.title} />
+                                </span>
+                                {tut.review_id ? (
+                                  <button
+                                    type="button"
+                                    className="text-[11px] text-[var(--accent-emerald-text)] hover:underline"
+                                    onClick={() => onOpenReview(tut.review_id!)}
+                                  >
+                                    View in PR
+                                  </button>
+                                ) : null}
+                              </div>
+                              <MarkdownText text={item.reason} />
+                              {item.review_file_path && !item.snippet ? (
+                                <div className="font-mono text-[11px] text-[var(--text-muted)]">
+                                  {item.review_file_path}
+                                  {item.review_start_line ? `:${item.review_start_line}` : ""}
+                                  {item.review_end_line &&
+                                  item.review_end_line !== item.review_start_line
+                                    ? `-${item.review_end_line}`
+                                    : ""}
+                                </div>
+                              ) : null}
+                              {refs.length > 0 ? (
+                                <CodeReferenceChips
+                                  refs={refs}
+                                  theme={theme}
+                                  onJumpToFile={jumpToStepFile}
+                                />
+                              ) : null}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              </section>
+            ) : null}
+
             {tut.diagram ? (
               <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5">
                 <ReviewDiagram
@@ -766,6 +992,7 @@ export function TutorialWorkspace({
                   allFiles={allReviewFiles}
                   symbolIndex={symbolIndex}
                   theme={theme}
+                  onJumpToFile={jumpToStepFile}
                 />
               </section>
             ) : null}
@@ -806,6 +1033,57 @@ export function TutorialWorkspace({
                 </div>
               </section>
             ) : null}
+
+            <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                  General questions
+                </h2>
+                <button
+                  type="button"
+                  className={btnGhostSm}
+                  onClick={() => setGeneralComposerOpen((v) => !v)}
+                >
+                  Ask general question
+                </button>
+              </div>
+              {generalComposerOpen ? (
+                <CommentComposer
+                  label="General question · Overview"
+                  placeholder="Ask a general question about this tutorial..."
+                  submitLabel="Post question"
+                  submittingLabel="Posting..."
+                  submitting={submittingGeneral}
+                  error={generalError}
+                  onSubmit={(body) => handleCreateGeneralQuestion(0, body)}
+                  onCancel={() => {
+                    setGeneralComposerOpen(false);
+                    setGeneralError(null);
+                  }}
+                />
+              ) : null}
+              {overviewGeneralThreads.length > 0 ? (
+                <div className="space-y-2.5">
+                  {overviewGeneralThreads.map((t) => (
+                    <CommentThreadCard
+                      key={`overview-${t.root.id}`}
+                      thread={toReviewCommentThread(t)}
+                      currentRevision={0}
+                      revisionLabelPrefix="Step"
+                      allFiles={allReviewFiles}
+                      symbolIndex={symbolIndex}
+                      theme={theme}
+                      agentReplying={activeReplyingCommentID === t.root.id}
+                      onReply={handleReply}
+                      onToggleStatus={handleToggleCommentStatus}
+                      onJumpToFile={jumpToStepFile}
+                    />
+                  ))}
+                </div>
+              ) : !generalComposerOpen ? (
+                <p className="text-xs text-[var(--text-muted)]">No general questions yet.</p>
+              ) : null}
+            </section>
           </div>
         ) : viewTarget === "sources" ? (
           <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-4">
@@ -848,7 +1126,7 @@ export function TutorialWorkspace({
             </div>
           </section>
         ) : currentStep ? (
-          <div className="space-y-5">
+          <div key={`step-${currentStep.step_index}`} className="space-y-5">
             <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-base font-semibold text-[var(--text-primary)]">
@@ -873,13 +1151,14 @@ export function TutorialWorkspace({
               {currentStep.visuals && currentStep.visuals.length > 0 ? (
                 <div className="space-y-4 pt-1">
                   {currentStep.visuals.map((vis, vIdx) => (
-                    <div key={vIdx}>
+                    <div key={`${currentStep.step_index}-v-${vIdx}`}>
                       {vis.kind === "diagram" && vis.diagram ? (
                         <ReviewDiagram
                           diagram={vis.diagram}
                           allFiles={allReviewFiles}
                           symbolIndex={symbolIndex}
                           theme={theme}
+                          onJumpToFile={jumpToStepFile}
                         />
                       ) : vis.kind === "comparison" && vis.cards ? (
                         <ComparisonCardsBlock
@@ -900,9 +1179,9 @@ export function TutorialWorkspace({
               ) : null}
             </section>
 
-            {codeViewMode === "guided" && currentStep.sections && currentStep.sections.length > 0 ? (
+            {codeViewMode === "guided" && guidedSections.length > 0 ? (
               <div className="space-y-4">
-                {currentStep.sections.map((sec, idx) => {
+                {guidedSections.map((sec, idx) => {
                   const tf = sec.file_path ? (stepFilesByPath.get(sec.file_path) ?? null) : null;
                   const sliceNotes =
                     sec.file_path && sec.start_line && sec.end_line
@@ -926,7 +1205,7 @@ export function TutorialWorkspace({
                       : [];
                   return (
                     <section
-                      key={sec.id || idx}
+                      key={`${currentStep.step_index}-${sec.id || idx}`}
                       className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 space-y-3"
                     >
                       {sec.title ? (
@@ -940,8 +1219,11 @@ export function TutorialWorkspace({
                           <code>{sec.command}</code>
                         </pre>
                       ) : null}
-                      {buildMode && sec.hint_md ? (
-                        <details className="rounded-lg border border-[var(--accent-amber-border)] bg-[var(--accent-amber-bg)]/50 p-3">
+                      {sec.hint_md ? (
+                        <details
+                          open={buildMode}
+                          className="rounded-lg border border-[var(--accent-amber-border)] bg-[var(--accent-amber-bg)]/50 p-3"
+                        >
                           <summary className="cursor-pointer text-xs font-medium text-[var(--accent-amber-text)]">
                             Build hint
                           </summary>
@@ -972,6 +1254,7 @@ export function TutorialWorkspace({
                         }
                         onReply={handleReply}
                         onToggleCommentStatus={handleToggleCommentStatus}
+                        onJumpToFile={jumpToStepFile}
                       />
                       {sec.after_md ? <MarkdownText text={sec.after_md} /> : null}
                       {sec.callouts && sec.callouts.length > 0 ? (
@@ -992,6 +1275,82 @@ export function TutorialWorkspace({
                     </section>
                   );
                 })}
+
+                {extraGuidedNotes.length > 0 ? (
+                  <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 space-y-2.5">
+                    <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                      Additional step notes ({extraGuidedNotes.length})
+                    </h3>
+                    {extraGuidedNotes.map((note) => {
+                      const refs = extractInlineCodeRefs(
+                        note.body_md,
+                        allReviewFiles,
+                        note.references,
+                        { currentFilePath: note.file_path, symbolIndex },
+                      );
+                      return (
+                        <div
+                          key={note.id}
+                          className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 space-y-1.5"
+                        >
+                          <div className="flex flex-wrap items-center gap-2 text-xs">
+                            <span className={tonePill("emerald")}>
+                              {normalizeTutorialNoteCategoryLabel(note.category)}
+                            </span>
+                            <button
+                              type="button"
+                              className="font-mono text-[11px] text-[var(--accent-emerald-text)] hover:underline"
+                              onClick={() => jumpToStepFile(note.file_path)}
+                            >
+                              {note.file_path}:L{note.start_line}
+                              {note.end_line > note.start_line ? `-${note.end_line}` : ""}
+                            </button>
+                          </div>
+                          <MarkdownText text={note.body_md} />
+                          <CodeReferenceChips
+                            refs={refs}
+                            theme={theme}
+                            onJumpToFile={jumpToStepFile}
+                          />
+                        </div>
+                      );
+                    })}
+                  </section>
+                ) : null}
+
+                {uncoveredStepDiffItems.length > 0 ? (
+                  <div className="space-y-2.5">
+                    <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
+                      Other changed files in Step {currentStep.step_index} (
+                      {uncoveredStepDiffItems.length})
+                    </h3>
+                    <GitHubDiffView
+                      files={uncoveredStepDiffItems}
+                      allFiles={allReviewFiles}
+                      symbolIndex={symbolIndex}
+                      revision={currentStep.step_index}
+                      revisionLabelPrefix="Step"
+                      theme={theme}
+                      diffLayout="unified"
+                      showFull={false}
+                      compareMode={false}
+                      buildMode={buildMode}
+                      revealedFiles={stepRevealedFiles}
+                      onToggleRevealFile={handleToggleRevealFile}
+                      threadsByFile={stepThreadsByFile}
+                      findingsByFile={EMPTY_FINDINGS_MAP}
+                      notesByFile={stepNotesByFile}
+                      replyingCommentID={activeReplyingCommentID}
+                      focusedTarget={focusedTarget}
+                      onSubmitComment={(fp, side, start, end, body) =>
+                        handleCreateFileQuestion(currentStep.step_index, fp, side, start, end, body)
+                      }
+                      onReply={handleReply}
+                      onToggleCommentStatus={handleToggleCommentStatus}
+                      onJumpToFile={jumpToStepFile}
+                    />
+                  </div>
+                ) : null}
               </div>
             ) : stepDiffItems.length > 0 ? (
               <GitHubDiffView
@@ -1003,15 +1362,22 @@ export function TutorialWorkspace({
                 theme={theme}
                 diffLayout="unified"
                 showFull={codeViewMode === "full"}
+                plainFileMode={codeViewMode === "full"}
                 compareMode={false}
+                buildMode={buildMode}
+                revealedFiles={stepRevealedFiles}
+                onToggleRevealFile={handleToggleRevealFile}
                 threadsByFile={stepThreadsByFile}
                 findingsByFile={EMPTY_FINDINGS_MAP}
+                notesByFile={stepNotesByFile}
                 replyingCommentID={activeReplyingCommentID}
+                focusedTarget={focusedTarget}
                 onSubmitComment={(fp, side, start, end, body) =>
                   handleCreateFileQuestion(currentStep.step_index, fp, side, start, end, body)
                 }
                 onReply={handleReply}
                 onToggleCommentStatus={handleToggleCommentStatus}
+                onJumpToFile={jumpToStepFile}
               />
             ) : null}
 
@@ -1085,6 +1451,7 @@ export function TutorialWorkspace({
                       agentReplying={activeReplyingCommentID === t.root.id}
                       onReply={handleReply}
                       onToggleStatus={handleToggleCommentStatus}
+                      onJumpToFile={jumpToStepFile}
                     />
                   ))}
                 </div>

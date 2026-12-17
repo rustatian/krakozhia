@@ -16,12 +16,16 @@ import {
   collectGroupedFindingMessages,
   isFindingMessageAwaitingReply,
   type GroupedFinding,
+  type GroupedFindingMessageEntry,
 } from "../lib/diffViewUtils";
+import { extractInlineCodeRefs, type SymbolDeclaration } from "../lib/reviewUtils";
 import type {
   ReviewAuditRun,
   ReviewAuditStatus,
+  ReviewFile,
   ReviewFindingHumanDecision,
 } from "../types";
+import { CodeReferenceChips } from "./CodeReferenceChips";
 import { CommentComposer } from "./CommentComposer";
 import { MarkdownText } from "./MarkdownText";
 import {
@@ -43,9 +47,13 @@ interface InlineFindingCardProps {
   decisionBusy: boolean;
   defaultCollapsed?: boolean;
   showFileAnchor?: boolean;
+  allFiles?: ReviewFile[];
+  symbolIndex?: Map<string, SymbolDeclaration[]>;
+  theme?: "dark" | "light";
   onSetDecision: (findingID: number, decision: ReviewFindingHumanDecision) => Promise<void>;
   onAskFinding: (findingID: number, bodyMD: string) => Promise<void>;
   onJumpToLocation?: (filePath: string, side: "before" | "after" | "general", line?: number) => void;
+  onJumpToFile?: (filePath: string) => void;
 }
 
 const SEVERITY_ACCENT_BORDER: Record<string, string> = {
@@ -64,6 +72,88 @@ const STANCE_LABELS: Record<string, string> = {
   failed: "failed",
 };
 
+const EMPTY_FILES: ReviewFile[] = [];
+
+function FindingMessageTurn({
+  entry,
+  auditStatus,
+  allFiles,
+  symbolIndex,
+  theme,
+  onJumpToFile,
+}: {
+  entry: GroupedFindingMessageEntry;
+  auditStatus: ReviewAuditStatus;
+  allFiles: ReviewFile[];
+  symbolIndex?: Map<string, SymbolDeclaration[]>;
+  theme: "dark" | "light";
+  onJumpToFile?: (filePath: string) => void;
+}) {
+  const msg = entry.message;
+  const awaiting = isFindingMessageAwaitingReply(
+    auditStatus,
+    entry.finding.triage_status,
+    entry.finding.messages,
+    msg,
+  );
+  const isHuman = msg.author === "human";
+  const isMainAgent = msg.author === "main_agent";
+  const label = isHuman
+    ? "You"
+    : isMainAgent
+      ? "Main agent"
+      : msg.reviewer || entry.finding.reviewer;
+
+  const refs = useMemo(
+    () =>
+      extractInlineCodeRefs(msg.body_md, allFiles, msg.references, {
+        currentFilePath: entry.finding.file_path || undefined,
+        symbolIndex,
+      }),
+    [msg.body_md, allFiles, msg.references, entry.finding.file_path, symbolIndex],
+  );
+
+  return (
+    <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 px-3 py-2 space-y-1">
+      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+        {isHuman ? (
+          <span className={tonePill("neutral")}>
+            <User size={10} />
+            <span>{label}</span>
+          </span>
+        ) : isMainAgent ? (
+          <span className={tonePill("emerald")}>
+            <Bot size={10} />
+            <span>{label}</span>
+          </span>
+        ) : (
+          <span className={tonePill(reviewerTone(label))}>
+            <Bot size={10} />
+            <span>{label}</span>
+          </span>
+        )}
+        {msg.stance ? (
+          <span className="font-mono text-[11px] text-[var(--text-muted)]">
+            {STANCE_LABELS[msg.stance] ?? msg.stance}
+          </span>
+        ) : null}
+      </div>
+      <MarkdownText text={msg.body_md} />
+      <CodeReferenceChips refs={refs} theme={theme} onJumpToFile={onJumpToFile} />
+      {awaiting ? (
+        <div
+          className="flex items-center gap-1.5 pt-1 text-xs text-[var(--accent-sky-text)]"
+          role="status"
+          aria-live="polite"
+        >
+          <Loader2 size={12} className="animate-spin" />
+          <span>Waiting for {entry.finding.reviewer} reply...</span>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 export function InlineFindingCard({
   grouped,
   auditStatus,
@@ -72,9 +162,13 @@ export function InlineFindingCard({
   decisionBusy,
   defaultCollapsed = false,
   showFileAnchor = false,
+  allFiles = EMPTY_FILES,
+  symbolIndex,
+  theme = "dark",
   onSetDecision,
   onAskFinding,
   onJumpToLocation,
+  onJumpToFile,
 }: InlineFindingCardProps) {
   const { primary, reviewers } = grouped;
   const [collapsed, setCollapsed] = useState(defaultCollapsed);
@@ -94,12 +188,16 @@ export function InlineFindingCard({
   const inFixQueue = primary.human_decision === "approved";
   const isDismissed = primary.triage_status === "dismissed";
 
+  const startLine = primary.start_line ?? 0;
+  const endLine = primary.end_line ?? startLine;
   const lineLabel =
-    primary.side === "general" || primary.start_line <= 0
-      ? "General"
-      : primary.start_line === primary.end_line
-        ? `L${primary.start_line}`
-        : `L${primary.start_line}-${primary.end_line}`;
+    primary.side === "general" || !(startLine > 0)
+      ? primary.file_path
+        ? "File"
+        : "General"
+      : startLine === endLine
+        ? `L${startLine}`
+        : `L${startLine}-${endLine}`;
 
   const accentBorder = isFixed || inFixQueue
     ? "border-l-emerald-500"
@@ -173,7 +271,7 @@ export function InlineFindingCard({
                   onJumpToLocation(
                     primary.file_path ?? "",
                     primary.side,
-                    primary.start_line > 0 ? primary.start_line : undefined,
+                    endLine > 0 ? endLine : startLine > 0 ? startLine : undefined,
                   )
                 }
               >
@@ -298,63 +396,17 @@ export function InlineFindingCard({
 
           {messages.length > 0 ? (
             <div className="space-y-1.5 pt-0.5">
-              {messages.map((entry) => {
-                const msg = entry.message;
-                const awaiting = isFindingMessageAwaitingReply(
-                  auditStatus,
-                  entry.finding.triage_status,
-                  entry.finding.messages,
-                  msg,
-                );
-                const isHuman = msg.author === "human";
-                const isMainAgent = msg.author === "main_agent";
-                const label = isHuman
-                  ? "You"
-                  : isMainAgent
-                    ? "Main agent"
-                    : msg.reviewer || entry.finding.reviewer;
-                return (
-                  <div
-                    key={msg.id}
-                    className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/75 px-3 py-2 space-y-1"
-                  >
-                    <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                      {isHuman ? (
-                        <span className={tonePill("neutral")}>
-                          <User size={10} />
-                          <span>{label}</span>
-                        </span>
-                      ) : isMainAgent ? (
-                        <span className={tonePill("emerald")}>
-                          <Bot size={10} />
-                          <span>{label}</span>
-                        </span>
-                      ) : (
-                        <span className={tonePill(reviewerTone(label))}>
-                          <Bot size={10} />
-                          <span>{label}</span>
-                        </span>
-                      )}
-                      {msg.stance ? (
-                        <span className="font-mono text-[11px] text-[var(--text-muted)]">
-                          {STANCE_LABELS[msg.stance] ?? msg.stance}
-                        </span>
-                      ) : null}
-                    </div>
-                    <MarkdownText text={msg.body_md} />
-                    {awaiting ? (
-                      <div
-                        className="flex items-center gap-1.5 pt-1 text-xs text-[var(--accent-sky-text)]"
-                        role="status"
-                        aria-live="polite"
-                      >
-                        <Loader2 size={12} className="animate-spin" />
-                        <span>Waiting for {entry.finding.reviewer} reply...</span>
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
+              {messages.map((entry) => (
+                <FindingMessageTurn
+                  key={entry.message.id}
+                  entry={entry}
+                  auditStatus={auditStatus}
+                  allFiles={allFiles}
+                  symbolIndex={symbolIndex}
+                  theme={theme}
+                  onJumpToFile={onJumpToFile}
+                />
+              ))}
             </div>
           ) : null}
 

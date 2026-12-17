@@ -114,6 +114,7 @@ export function ReviewListPage({
   useEffect(() => {
     let cancelled = false;
     listSeqRef.current += 1;
+    setConfirmDeleteID(null);
     setLoading(true);
     listReviews({ project: projectFilter, status: statusFilter, limit: 100 })
       .then((rows) => {
@@ -188,15 +189,20 @@ export function ReviewListPage({
     if (busyRef.current.has(reviewID)) {
       return;
     }
+    const startedSeq = listSeqRef.current;
     busyRef.current.add(reviewID);
     setError(null);
     setBusyIDs(new Set(busyRef.current));
     try {
       await deleteReview(reviewID);
-      setReviews((prev) => prev.filter((r) => r.id !== reviewID));
-      setConfirmDeleteID(null);
+      if (listSeqRef.current === startedSeq) {
+        setReviews((prev) => prev.filter((r) => r.id !== reviewID));
+        setConfirmDeleteID(null);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to delete review");
+      if (listSeqRef.current === startedSeq) {
+        setError(err instanceof Error ? err.message : "Failed to delete review");
+      }
     } finally {
       busyRef.current.delete(reviewID);
       setBusyIDs(new Set(busyRef.current));
@@ -297,7 +303,10 @@ export function ReviewListPage({
                     label: rev.status,
                     tone: "neutral" as SemanticTone,
                   };
-                  const canLearn = isReviewTutorialEligible(rev.status, "ready");
+                  const canLearn = isReviewTutorialEligible(
+                    rev.status,
+                    rev.latest_revision_status,
+                  );
                   const href = `/reviews/${encodeURIComponent(rev.id)}`;
 
                   return (
@@ -386,14 +395,24 @@ export function ReviewListPage({
                             )}
                           </button>
                           {confirmDeleteID === rev.id ? (
-                            <button
-                              type="button"
-                              className={btnDangerSm}
-                              disabled={busy}
-                              onClick={() => void handleDelete(rev.id)}
-                            >
-                              Delete
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className={btnDangerSm}
+                                disabled={busy}
+                                onClick={() => void handleDelete(rev.id)}
+                              >
+                                Delete
+                              </button>
+                              <button
+                                type="button"
+                                className={btnGhostSm}
+                                disabled={busy}
+                                onClick={() => setConfirmDeleteID(null)}
+                              >
+                                Cancel
+                              </button>
+                            </>
                           ) : (
                             <button
                               type="button"

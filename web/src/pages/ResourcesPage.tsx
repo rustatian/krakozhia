@@ -223,6 +223,39 @@ export function ResourcesPage({
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="space-y-1">
                 <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                  ID (optional)
+                </span>
+                <input
+                  type="text"
+                  disabled={form.editing}
+                  className={`${inputCls} w-full font-mono disabled:opacity-60`}
+                  placeholder="auto-generated-from-title"
+                  value={form.id}
+                  onChange={(e) => setForm((f) => ({ ...f, id: e.target.value }))}
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                  Project
+                </span>
+                <select
+                  className={`${selectCls} w-full`}
+                  value={form.project}
+                  onChange={(e) => setForm((f) => ({ ...f, project: e.target.value }))}
+                >
+                  <option value="">general</option>
+                  {form.project && !(data?.projects ?? []).includes(form.project) ? (
+                    <option value={form.project}>{form.project}</option>
+                  ) : null}
+                  {(data?.projects ?? []).map((p) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="block text-xs font-medium text-[var(--text-secondary)]">
                   Title
                 </span>
                 <input
@@ -243,18 +276,6 @@ export function ResourcesPage({
                   className={`${inputCls} w-full font-mono`}
                   value={form.url}
                   onChange={(e) => setForm((f) => ({ ...f, url: e.target.value }))}
-                />
-              </label>
-              <label className="space-y-1">
-                <span className="block text-xs font-medium text-[var(--text-secondary)]">
-                  Project
-                </span>
-                <input
-                  type="text"
-                  className={`${inputCls} w-full font-mono`}
-                  placeholder="empty = general"
-                  value={form.project}
-                  onChange={(e) => setForm((f) => ({ ...f, project: e.target.value }))}
                 />
               </label>
               <label className="space-y-1">
@@ -281,20 +302,21 @@ export function ResourcesPage({
                   onChange={(e) => setForm((f) => ({ ...f, topics: e.target.value }))}
                 />
               </label>
-              <label className="space-y-1">
-                <span className="block text-xs font-medium text-[var(--text-secondary)]">
-                  When to read
-                </span>
-                <input
-                  type="text"
-                  required
-                  className={`${inputCls} w-full`}
-                  placeholder="Read when optimizing hot Go loops"
-                  value={form.whenToRead}
-                  onChange={(e) => setForm((f) => ({ ...f, whenToRead: e.target.value }))}
-                />
-              </label>
             </div>
+
+            <label className="block space-y-1">
+              <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                When to read
+              </span>
+              <textarea
+                rows={2}
+                required
+                className={textareaCls}
+                placeholder="Read when optimizing hot Go loops"
+                value={form.whenToRead}
+                onChange={(e) => setForm((f) => ({ ...f, whenToRead: e.target.value }))}
+              />
+            </label>
 
             <label className="block space-y-1">
               <span className="block text-xs font-medium text-[var(--text-secondary)]">

@@ -27,6 +27,7 @@ import {
   toggleOverlapSelection,
 } from "../lib/learningMergeUtils";
 import { createLatestRequestGuard, type LatestRequestGuard } from "../lib/reviewUtils";
+import { slugifyLearningID } from "../lib/uiHelpers";
 import {
   deleteUILearning,
   fetchLearnings,
@@ -79,16 +80,6 @@ function fmtDate(raw: string): string {
   return Number.isNaN(d.getTime()) ? "-" : d.toISOString().slice(0, 10);
 }
 
-function slugifyLearningID(title: string): string {
-  const slug = title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64)
-    .replace(/-+$/g, "");
-  return slug || "learning";
-}
-
 function fmtSimPct(dist: number): string {
   const pct = Math.max(0, Math.min(100, Math.round((1 - dist) * 100)));
   return `${pct}% similar`;
@@ -124,6 +115,7 @@ export function LearningsPage({
   const [busyId, setBusyId] = useState<string | null>(null);
   const [confirmDeleteID, setConfirmDeleteID] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [warningNotice, setWarningNotice] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [mergeModalIds, setMergeModalIds] = useState<string[] | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -196,11 +188,17 @@ export function LearningsPage({
     if (!createForm.title.trim() || !createForm.content.trim() || creating) {
       return;
     }
+    const targetID = createForm.id.trim() || slugifyLearningID(createForm.title);
+    if (!targetID) {
+      setError("Enter an explicit ASCII ID slug because the title contains no ASCII letters or digits.");
+      return;
+    }
     setCreating(true);
     setError(null);
+    setWarningNotice(null);
     try {
-      await saveUILearning({
-        id: createForm.id.trim() || slugifyLearningID(createForm.title),
+      const saved = await saveUILearning({
+        id: targetID,
         project: createForm.project,
         languages: parseLanguageInput(createForm.languages),
         category: createForm.category,
@@ -208,7 +206,11 @@ export function LearningsPage({
         content: createForm.content.trim(),
         evidence: createForm.evidence.trim() || undefined,
         status: createForm.status,
+        create_only: true,
       });
+      if (saved.warning) {
+        setWarningNotice(saved.warning);
+      }
       setCreateForm(EMPTY_NEW_FORM);
       setCreateOpen(false);
       await load();
@@ -372,6 +374,19 @@ export function LearningsPage({
               />
             </label>
 
+            <label className="block space-y-1">
+              <span className="block text-xs font-medium text-[var(--text-secondary)]">
+                Evidence (optional)
+              </span>
+              <input
+                type="text"
+                className={`${inputCls} w-full`}
+                placeholder="Incident, PR, or commit reference supporting this rule"
+                value={createForm.evidence}
+                onChange={(e) => setCreateForm((f) => ({ ...f, evidence: e.target.value }))}
+              />
+            </label>
+
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
@@ -486,6 +501,20 @@ export function LearningsPage({
           </div>
         ) : null}
 
+        {warningNotice ? (
+          <div className="flex items-start justify-between gap-3 rounded-lg border border-[var(--accent-amber-border)] bg-[var(--accent-amber-bg)] px-3.5 py-2.5 text-[13px] text-[var(--accent-amber-text)]">
+            <span>{warningNotice}</span>
+            <button
+              type="button"
+              className="rounded p-0.5 hover:bg-black/10 transition-colors duration-150"
+              aria-label="Dismiss warning"
+              onClick={() => setWarningNotice(null)}
+            >
+              <X size={14} />
+            </button>
+          </div>
+        ) : null}
+
         {error ? (
           <div className="rounded-lg border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3.5 py-2.5 text-[13px] text-[var(--accent-rose-text)]">
             {error}
@@ -535,7 +564,8 @@ export function LearningsPage({
                           aria-label={`Select ${l.id} for AI merge`}
                           checked={selectedSet.has(l.id)}
                           disabled={
-                            !selectedSet.has(l.id) && selectedIds.length >= MAX_MERGE_LEARNINGS
+                            isBusy ||
+                            (!selectedSet.has(l.id) && selectedIds.length >= MAX_MERGE_LEARNINGS)
                           }
                           onChange={() =>
                             setSelectedIds((prev) => toggleMergeSelection(prev, l.id))
@@ -568,7 +598,7 @@ export function LearningsPage({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5">
-                      {l.status === "candidate" || l.status === "archived" ? (
+                      {l.status === "candidate" ? (
                         <button
                           type="button"
                           className={btnEmeraldSm}
@@ -598,7 +628,7 @@ export function LearningsPage({
                           <span>Archive</span>
                         </button>
                       ) : null}
-                      {l.status === "candidate" ? (
+                      {l.status === "candidate" || l.status === "active" ? (
                         <button
                           type="button"
                           className={btnDangerSm}
@@ -616,16 +646,26 @@ export function LearningsPage({
                         </button>
                       ) : null}
                       {confirmDeleteID === l.id ? (
-                        <button
-                          type="button"
-                          className={btnDangerSm}
-                          disabled={isBusy}
-                          onClick={() =>
-                            void runAction(l.id, () => deleteUILearning(l.id), true)
-                          }
-                        >
-                          Confirm delete
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            className={btnDangerSm}
+                            disabled={isBusy}
+                            onClick={() =>
+                              void runAction(l.id, () => deleteUILearning(l.id), true)
+                            }
+                          >
+                            Confirm delete
+                          </button>
+                          <button
+                            type="button"
+                            className={btnGhostSm}
+                            disabled={isBusy}
+                            onClick={() => setConfirmDeleteID(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
                       ) : (
                         <button
                           type="button"
@@ -662,6 +702,7 @@ export function LearningsPage({
                           <button
                             type="button"
                             className={btnSecondarySm}
+                            disabled={isBusy}
                             onClick={() =>
                               setSelectedIds((prev) =>
                                 toggleCardOverlapGroup(prev, l.id, mergeableOverlapIds),
@@ -675,6 +716,12 @@ export function LearningsPage({
                       <div className="space-y-1">
                         {overlaps.map((ov) => {
                           const canSelectOv = isMergeableLearningStatus(ov.status);
+                          const ovChecked = selectedSet.has(ov.id);
+                          const ovDisabled =
+                            isBusy ||
+                            (!ovChecked &&
+                              selectedIds.length + (selectedSet.has(l.id) ? 1 : 2) >
+                                MAX_MERGE_LEARNINGS);
                           return (
                             <div
                               key={ov.id}
@@ -685,7 +732,9 @@ export function LearningsPage({
                                   <input
                                     type="checkbox"
                                     className="h-3.5 w-3.5 accent-emerald-500"
-                                    checked={selectedSet.has(ov.id)}
+                                    aria-label={`Select overlapping learning ${ov.id} for AI merge`}
+                                    checked={ovChecked}
+                                    disabled={ovDisabled}
                                     onChange={() =>
                                       setSelectedIds((prev) =>
                                         toggleOverlapSelection(prev, l.id, ov.id),
@@ -710,57 +759,60 @@ export function LearningsPage({
                     </div>
                   ) : null}
 
-                  <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border-subtle)] pt-2.5 text-xs">
-                    <label className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
-                      <span>Project:</span>
-                      <select
-                        className={`${selectCls} h-7 text-xs`}
-                        disabled={isBusy}
-                        value={l.project}
-                        onChange={(e) =>
-                          void runAction(l.id, () =>
-                            updateUILearningProject(l.id, e.target.value),
-                          )
-                        }
-                      >
-                        <option value="">general</option>
-                        {(data.projects ?? []).map((p) => (
-                          <option key={p} value={p}>
-                            {p}
-                          </option>
-                        ))}
-                      </select>
-                    </label>
+                  {editable ? (
+                    <div className="flex flex-wrap items-center gap-3 border-t border-[var(--border-subtle)] pt-2.5 text-xs">
+                      <label className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
+                        <span>Project:</span>
+                        <select
+                          className={`${selectCls} h-7 text-xs`}
+                          disabled={isBusy}
+                          value={l.project}
+                          onChange={(e) =>
+                            void runAction(l.id, () =>
+                              updateUILearningProject(l.id, e.target.value),
+                            )
+                          }
+                        >
+                          <option value="">general</option>
+                          {(data.projects ?? []).map((p) => (
+                            <option key={p} value={p}>
+                              {p}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
 
-                    <div className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
-                      <span>Languages:</span>
-                      <input
-                        type="text"
-                        className={`${inputCls} h-7 w-44 font-mono text-xs`}
-                        placeholder="all"
-                        disabled={isBusy}
-                        value={langDrafts[l.id] ?? ""}
-                        onChange={(e) =>
-                          setLangDrafts((prev) => ({ ...prev, [l.id]: e.target.value }))
-                        }
-                      />
-                      <button
-                        type="button"
-                        className={btnSecondarySm}
-                        disabled={isBusy}
-                        onClick={() =>
-                          void runAction(l.id, () =>
-                            updateUILearningLanguages(
-                              l.id,
-                              parseLanguageInput(langDrafts[l.id] ?? ""),
-                            ),
-                          )
-                        }
-                      >
-                        Save
-                      </button>
+                      <div className="inline-flex items-center gap-1.5 text-[var(--text-muted)]">
+                        <span>Languages:</span>
+                        <input
+                          type="text"
+                          aria-label={`Languages for ${l.id}`}
+                          className={`${inputCls} h-7 w-44 font-mono text-xs`}
+                          placeholder="all"
+                          disabled={isBusy}
+                          value={langDrafts[l.id] ?? ""}
+                          onChange={(e) =>
+                            setLangDrafts((prev) => ({ ...prev, [l.id]: e.target.value }))
+                          }
+                        />
+                        <button
+                          type="button"
+                          className={btnSecondarySm}
+                          disabled={isBusy}
+                          onClick={() =>
+                            void runAction(l.id, () =>
+                              updateUILearningLanguages(
+                                l.id,
+                                parseLanguageInput(langDrafts[l.id] ?? ""),
+                              ),
+                            )
+                          }
+                        >
+                          Save
+                        </button>
+                      </div>
                     </div>
-                  </div>
+                  ) : null}
                 </article>
               );
             })}

@@ -2176,7 +2176,6 @@ export interface FileFolderGroup<T extends { path: string }> {
   entries: Array<{
     file: T;
     baseName: string;
-    orderIndex: number;
   }>;
 }
 
@@ -2186,7 +2185,7 @@ export function groupFilesByFolder<T extends { path: string }>(
   const byFolder = new Map<string, FileFolderGroup<T>>();
   const ordered: FileFolderGroup<T>[] = [];
 
-  files.forEach((file, idx) => {
+  for (const file of files) {
     const slash = file.path.lastIndexOf("/");
     const folder = slash >= 0 ? file.path.slice(0, slash) : "";
     const baseName = slash >= 0 ? file.path.slice(slash + 1) : file.path;
@@ -2196,8 +2195,8 @@ export function groupFilesByFolder<T extends { path: string }>(
       byFolder.set(folder, group);
       ordered.push(group);
     }
-    group.entries.push({ file, baseName, orderIndex: idx + 1 });
-  });
+    group.entries.push({ file, baseName });
+  }
 
   return ordered;
 }

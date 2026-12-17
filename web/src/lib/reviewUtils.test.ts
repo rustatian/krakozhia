@@ -1802,9 +1802,9 @@ describe("groupFilesByFolder", () => {
       { path: "internal/server/server.go" },
     ]);
     expect(grouped.map((g) => g.folder)).toEqual(["", "internal/server", "internal/cli"]);
-    expect(grouped[1].entries.map((e) => [e.baseName, e.orderIndex])).toEqual([
-      ["review_audits.go", 2],
-      ["server.go", 4],
+    expect(grouped[1].entries.map((e) => e.baseName)).toEqual([
+      "review_audits.go",
+      "server.go",
     ]);
   });
 });

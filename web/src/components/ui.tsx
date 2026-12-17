@@ -1,4 +1,4 @@
-export const btnBase =
+const btnBase =
   "inline-flex items-center justify-center gap-1.5 rounded-md font-medium transition-colors duration-150 disabled:opacity-45 disabled:pointer-events-none select-none";
 
 export const btnPrimary = `${btnBase} px-3 py-1.5 text-[13px] bg-zinc-950 text-zinc-50 hover:bg-zinc-800 dark:bg-zinc-50 dark:text-zinc-950 dark:hover:bg-zinc-200`;
@@ -109,11 +109,4 @@ export function formatCategoryLabel(category: string): string {
   }
 }
 
-export function isSafeHttpURL(raw: string): boolean {
-  try {
-    const parsed = new URL(raw);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
-  } catch {
-    return false;
-  }
-}
+export { isSafeHttpURL } from "../lib/uiHelpers";

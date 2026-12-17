@@ -11,9 +11,10 @@ import {
   X,
 } from "lucide-react";
 import { createLatestRequestGuard, type LatestRequestGuard } from "../lib/reviewUtils";
+import { resolveSearchHitTarget } from "../lib/uiHelpers";
 import { searchKnowledgeUI } from "../uiApi";
 import type { KBSearchHit, KBSearchRequest } from "../uiTypes";
-import { isSafeHttpURL, segmentedItem, segmentedWrap, tonePill } from "./ui";
+import { segmentedItem, segmentedWrap, tonePill } from "./ui";
 
 interface CommandSearchModalProps {
   open: boolean;
@@ -55,6 +56,7 @@ export function CommandSearchModal({
   const [query, setQuery] = useState("");
   const [kind, setKind] = useState<NonNullable<KBSearchRequest["kind"]>>("");
   const [hits, setHits] = useState<KBSearchHit[]>([]);
+  const [resultKey, setResultKey] = useState("");
   const [meta, setMeta] = useState<{ queryMs: number; degraded: boolean } | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -63,37 +65,54 @@ export function CommandSearchModal({
   const guardRef = useRef<LatestRequestGuard | null>(null);
   guardRef.current ??= createLatestRequestGuard();
 
+  const trimmedQuery = query.trim();
+  const currentKey = trimmedQuery ? `${kind}\0${trimmedQuery}` : "";
+  const resultsCurrent = Boolean(currentKey) && !loading && resultKey === currentKey;
+
   useEffect(() => {
     if (!open) {
       return;
     }
     setSelectedIndex(0);
     window.setTimeout(() => inputRef.current?.focus(), 0);
-  }, [open]);
+    function onWindowKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        onClose();
+      }
+    }
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => window.removeEventListener("keydown", onWindowKeyDown, true);
+  }, [open, onClose]);
 
   useEffect(() => {
     if (!open) {
       return;
     }
-    const trimmed = query.trim();
     const guard = guardRef.current!;
-    if (!trimmed) {
+    if (!trimmedQuery) {
       guard.abort();
       setHits([]);
+      setResultKey("");
       setMeta(null);
       setError(null);
       setLoading(false);
       return;
     }
+    setSelectedIndex(0);
+    const requestKey = `${kind}\0${trimmedQuery}`;
     const timer = window.setTimeout(() => {
       const req = guard.next();
       setLoading(true);
-      searchKnowledgeUI({ query: trimmed, kind, limit: 12 }, req.signal)
+      searchKnowledgeUI({ query: trimmedQuery, kind, limit: 12 }, req.signal)
         .then((res) => {
           if (!req.isCurrent()) {
             return;
           }
           setHits(res.hits ?? []);
+          setResultKey(requestKey);
           setMeta({ queryMs: res.query_ms, degraded: res.degraded });
           setSelectedIndex(0);
           setError(null);
@@ -102,6 +121,9 @@ export function CommandSearchModal({
           if (!req.isCurrent()) {
             return;
           }
+          setHits([]);
+          setResultKey("");
+          setMeta(null);
           setError(err instanceof Error ? err.message : "Search failed");
         })
         .finally(() => {
@@ -115,57 +137,41 @@ export function CommandSearchModal({
       window.clearTimeout(timer);
       guard.abort();
     };
-  }, [open, query, kind]);
+  }, [open, trimmedQuery, kind]);
 
   if (!open) {
     return null;
   }
 
   function openHit(hit: KBSearchHit) {
-    if (hit.kind === "doc") {
-      onNavigate(`/document?id=${encodeURIComponent(hit.id)}`);
-      onClose();
+    const target = resolveSearchHitTarget(hit);
+    if (!target) {
       return;
     }
-    if (hit.kind === "note") {
-      onNavigate(`/note?id=${encodeURIComponent(hit.id)}`);
-      onClose();
-      return;
+    if (target.kind === "external") {
+      window.open(target.href, "_blank", "noopener,noreferrer");
+    } else {
+      onNavigate(target.href);
     }
-    if (hit.kind === "learning") {
-      onNavigate(`/learnings?q=${encodeURIComponent(hit.id)}`);
-      onClose();
-      return;
-    }
-    if (hit.kind === "resource") {
-      onNavigate(`/resources?q=${encodeURIComponent(hit.title || hit.id)}`);
-      onClose();
-      return;
-    }
-    if (hit.kind === "github" && hit.url && isSafeHttpURL(hit.url)) {
-      window.open(hit.url, "_blank", "noopener,noreferrer");
-      onClose();
-      return;
-    }
-    if (hit.project) {
-      onNavigate(`/projects/${encodeURIComponent(hit.project)}`);
-      onClose();
-    }
+    onClose();
   }
 
   function handleKeyDown(e: React.KeyboardEvent) {
     if (e.key === "Escape") {
       e.preventDefault();
+      e.stopPropagation();
       onClose();
     } else if (e.key === "ArrowDown") {
       e.preventDefault();
-      setSelectedIndex((prev) => (hits.length > 0 ? (prev + 1) % hits.length : 0));
+      if (resultsCurrent && hits.length > 0) {
+        setSelectedIndex((prev) => (prev + 1) % hits.length);
+      }
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
-      setSelectedIndex((prev) =>
-        hits.length > 0 ? (prev - 1 + hits.length) % hits.length : 0,
-      );
-    } else if (e.key === "Enter" && hits[selectedIndex]) {
+      if (resultsCurrent && hits.length > 0) {
+        setSelectedIndex((prev) => (prev - 1 + hits.length) % hits.length);
+      }
+    } else if (e.key === "Enter" && resultsCurrent && hits[selectedIndex]) {
       e.preventDefault();
       openHit(hits[selectedIndex]);
     }
@@ -229,7 +235,7 @@ export function CommandSearchModal({
               </button>
             ))}
           </div>
-          {meta ? (
+          {resultsCurrent && meta ? (
             <span className="font-mono text-[11px] tabular-nums text-[var(--text-muted)]">
               {hits.length} results · {Math.round(meta.queryMs)}ms
               {meta.degraded ? " (lexical)" : ""}
@@ -242,11 +248,11 @@ export function CommandSearchModal({
             <div className="rounded-md border border-[var(--accent-rose-border)] bg-[var(--accent-rose-bg)] px-3 py-2 text-xs text-[var(--accent-rose-text)]">
               {error}
             </div>
-          ) : !query.trim() ? (
+          ) : !trimmedQuery ? (
             <div className="px-3 py-8 text-center text-[13px] text-[var(--text-secondary)]">
               Type to search hybrid vector, full-text, and knowledge graph records.
             </div>
-          ) : loading && hits.length === 0 ? (
+          ) : !resultsCurrent ? (
             <div className="px-3 py-8 text-center text-[13px] text-[var(--text-secondary)]">
               Searching knowledge base...
             </div>

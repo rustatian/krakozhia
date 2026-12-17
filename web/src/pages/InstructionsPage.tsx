@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Loader2, Save } from "lucide-react";
 import { AppShell } from "../components/AppShell";
 import { MarkdownText } from "../components/MarkdownText";
@@ -31,7 +31,9 @@ export function InstructionsPage({
   onToggleTheme,
   onNavigate,
 }: InstructionsPageProps) {
-  const revision = Number(new URLSearchParams(window.location.search).get("revision") ?? "0") || 0;
+  const [requestedRevision, setRequestedRevision] = useState(
+    () => Number(new URLSearchParams(window.location.search).get("revision") ?? "0") || 0,
+  );
   const [instructions, setInstructions] = useState<KBGlobalInstructions | null>(null);
   const [mode, setMode] = useState<ViewMode>("rendered");
   const [draft, setDraft] = useState("");
@@ -39,11 +41,16 @@ export function InstructionsPage({
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const skipNextFetchRef = useRef(false);
 
   useEffect(() => {
+    if (skipNextFetchRef.current) {
+      skipNextFetchRef.current = false;
+      return;
+    }
     let cancelled = false;
     setLoading(true);
-    fetchInstructions(revision)
+    fetchInstructions(requestedRevision)
       .then((res) => {
         if (!cancelled) {
           setInstructions(res.instructions);
@@ -53,6 +60,7 @@ export function InstructionsPage({
       })
       .catch((err) => {
         if (!cancelled) {
+          setInstructions(null);
           setError(err instanceof Error ? err.message : "Failed to load instructions");
         }
       })
@@ -64,7 +72,9 @@ export function InstructionsPage({
     return () => {
       cancelled = true;
     };
-  }, [revision]);
+  }, [requestedRevision]);
+
+  const canEdit = !loading && !(requestedRevision > 0 && !instructions && Boolean(error));
 
   async function handleSave() {
     if (!draft.trim() || saving) {
@@ -74,10 +84,36 @@ export function InstructionsPage({
     setError(null);
     setSavedNotice(null);
     try {
-      const updated = await saveUIInstructions(draft);
-      setInstructions(updated);
-      setDraft(updated.content_md);
-      setSavedNotice(`Saved Revision ${updated.revision}.`);
+      const saved = await saveUIInstructions(draft);
+      let nextRecord: KBGlobalInstructions = {
+        revision: saved.revision,
+        content_hash: saved.content_hash,
+        content_md: draft,
+        source_agent: "webui",
+        created_at: new Date().toISOString(),
+      };
+      try {
+        const reloaded = await fetchInstructions(0);
+        if (reloaded.instructions) {
+          nextRecord = reloaded.instructions;
+        }
+      } catch {
+        // Keep the saved draft payload if the follow-up reload fails transiently.
+      }
+      if (requestedRevision > 0) {
+        const url = new URL(window.location.href);
+        url.searchParams.delete("revision");
+        window.history.replaceState(null, "", `${url.pathname}${url.search}${url.hash}`);
+        skipNextFetchRef.current = true;
+        setRequestedRevision(0);
+      }
+      setInstructions(nextRecord);
+      setDraft(nextRecord.content_md);
+      setSavedNotice(
+        saved.unchanged
+          ? `Revision ${saved.revision} is already up to date (unchanged).`
+          : `Saved Revision ${saved.revision}.`,
+      );
       setMode("rendered");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save global instructions");
@@ -116,8 +152,12 @@ export function InstructionsPage({
             type="button"
             role="tab"
             aria-selected={mode === "edit"}
-            className={segmentedItem(mode === "edit")}
+            disabled={!canEdit}
+            className={`${segmentedItem(mode === "edit")} disabled:opacity-40 disabled:cursor-not-allowed`}
             onClick={() => {
+              if (!canEdit) {
+                return;
+              }
               if (instructions && !draft) {
                 setDraft(instructions.content_md);
               }

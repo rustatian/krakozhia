@@ -156,7 +156,7 @@ export function ProjectDetailPage({
             return;
           }
           setData((prev) =>
-            prev
+            prev && prev.project === pollProject
               ? {
                   ...prev,
                   jobs: res.jobs,
@@ -785,7 +785,8 @@ export function ProjectDetailPage({
                           <th className="px-3 py-2.5">Type</th>
                           <th className="px-3 py-2.5">Target</th>
                           <th className="px-3 py-2.5 text-right">Attempts</th>
-                          <th className="px-4 py-2.5 text-right">Updated</th>
+                          <th className="px-3 py-2.5 text-right">Updated</th>
+                          <th className="px-4 py-2.5">Error</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -804,8 +805,14 @@ export function ProjectDetailPage({
                             <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-secondary)]">
                               {j.attempts}
                             </td>
-                            <td className="px-4 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-muted)]">
+                            <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums text-[var(--text-muted)] whitespace-nowrap">
                               {fmtTime(j.updated_at)}
+                            </td>
+                            <td
+                              className="px-4 py-2.5 text-xs text-[var(--text-secondary)] max-w-xs truncate"
+                              title={j.last_error || undefined}
+                            >
+                              {j.last_error || "-"}
                             </td>
                           </tr>
                         ))}
@@ -816,7 +823,11 @@ export function ProjectDetailPage({
               </div>
             ) : null}
           </>
-        ) : null}
+        ) : (
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-14 text-center text-[13px] text-[var(--text-secondary)]">
+            Project not found.
+          </div>
+        )}
       </div>
     </AppShell>
   );

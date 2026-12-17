@@ -40,14 +40,14 @@ import langZig from "shiki/langs/zig.mjs";
 
 export type UITheme = "dark" | "light";
 
-export const SHIKI_DARK_THEME = "github-dark-default";
-export const SHIKI_LIGHT_THEME = "github-light-default";
+const SHIKI_DARK_THEME = "github-dark-default";
+const SHIKI_LIGHT_THEME = "github-light-default";
 
-export function shikiThemeName(theme: UITheme): string {
+function shikiThemeName(theme: UITheme): string {
   return theme === "light" ? SHIKI_LIGHT_THEME : SHIKI_DARK_THEME;
 }
 
-export const SUPPORTED_LANGUAGES = [
+const SUPPORTED_LANGUAGES = [
   "bash",
   "c",
   "cpp",
@@ -165,7 +165,7 @@ const LANG_ALIAS: Record<string, string> = {
   "c++": "cpp",
 };
 
-export function resolveLanguageId(filePath: string, explicitLang?: string): string {
+function resolveLanguageId(filePath: string, explicitLang?: string): string {
   if (explicitLang) {
     const clean = explicitLang.trim().toLowerCase();
     const mapped = LANG_ALIAS[clean] ?? clean;
@@ -197,7 +197,7 @@ export function resolveLanguageId(filePath: string, explicitLang?: string): stri
 let sharedHighlighterPromise: Promise<HighlighterCore> | null = null;
 let loadedHighlighter: HighlighterCore | null = null;
 
-export function getSharedShikiHighlighter(): Promise<HighlighterCore> {
+function getSharedShikiHighlighter(): Promise<HighlighterCore> {
   if (loadedHighlighter) {
     return Promise.resolve(loadedHighlighter);
   }
