@@ -89,21 +89,32 @@ func New(actions Actions) *Handler {
 	}
 	h.registerRoutes()
 	csrf := http.NewCrossOriginProtection()
-	h.handler = csrf.Handler(h.mux)
+	h.handler = csrf.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if h.actions.Store == nil {
+			http.Error(w, "knowledge store is not initialized", http.StatusServiceUnavailable)
+			return
+		}
+		h.mux.ServeHTTP(w, r)
+	}))
 	return h
 }
 
 // ServeHTTP dispatches incoming browser page, HTMX, and asset requests.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if strings.HasPrefix(r.URL.Path, "/assets/") {
+	if hasDotSegment(strings.TrimPrefix(r.URL.Path, "/")) {
+		http.NotFound(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/assets/") || r.URL.Path == "/assets" {
 		h.assetsHandler.ServeHTTP(w, r)
 		return
 	}
-	// Never hijack unknown API endpoints with HTML responses.
-	if strings.HasPrefix(r.URL.Path, "/api/") ||
-		strings.HasPrefix(r.URL.Path, "/ui/api/") ||
-		strings.HasPrefix(r.URL.Path, "/reviews/api/") ||
-		strings.HasPrefix(r.URL.Path, "/tutorials/api/") {
+	// Never hijack unknown API or MCP endpoints with HTML responses.
+	if r.URL.Path == "/mcp" || strings.HasPrefix(r.URL.Path, "/mcp/") ||
+		r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") ||
+		r.URL.Path == "/ui/api" || strings.HasPrefix(r.URL.Path, "/ui/api/") ||
+		r.URL.Path == "/reviews/api" || strings.HasPrefix(r.URL.Path, "/reviews/api/") ||
+		r.URL.Path == "/tutorials/api" || strings.HasPrefix(r.URL.Path, "/tutorials/api/") {
 		http.NotFound(w, r)
 		return
 	}

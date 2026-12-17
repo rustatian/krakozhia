@@ -284,7 +284,7 @@ func (s *Server) Handler() http.Handler {
 		handleBrowser("DELETE /ui/api/learnings/{id}", s.handleBrowserDeleteLearning)
 		mux.Handle("/ui/api/", s.wrapRoute("/ui/api/", newUIAPI(s.store, s.inf)))
 	}
-	mux.Handle("/", s.wrapRoute("UI", s.rootSPAHandler()))
+	mux.Handle("/", s.wrapRoute("UI", s.webuiHandler()))
 	return gzipMiddleware(mux)
 }
 

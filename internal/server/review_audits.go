@@ -744,11 +744,14 @@ func (s *Server) handleSubmitReviewFixPlan(w http.ResponseWriter, r *http.Reques
 		s.publishAuditEvent("findings.fix_approved", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
 	case store.AuditStatusCompleted:
 		if s.auditWF != nil && detail.Audit.WorkflowID != "" {
-			sigCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-			if sigErr := s.auditWF.SignalComplete(sigCtx, detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, "no_fixes_needed"); sigErr != nil {
-				slog.Warn("signal temporal audit complete", "audit_id", detail.Audit.ID, "workflow_id", detail.Audit.WorkflowID, "reason", "no_fixes_needed", "error", sigErr)
-			}
-			cancel()
+			wfID, runID, audID := detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, detail.Audit.ID
+			s.startBackground(func(bgCtx context.Context) { //nolint:contextcheck // background Temporal completion signal intentionally uses server lifecycle context instead of request context.
+				sigCtx, cancel := context.WithTimeout(bgCtx, 5*time.Second)
+				defer cancel()
+				if sigErr := s.auditWF.SignalComplete(sigCtx, wfID, runID, "no_fixes_needed"); sigErr != nil {
+					slog.Warn("signal temporal audit complete", "audit_id", audID, "workflow_id", wfID, "reason", "no_fixes_needed", "error", sigErr)
+				}
+			})
 		}
 	}
 	writeJSON(w, http.StatusOK, s.auditDetailResponse(&detail))

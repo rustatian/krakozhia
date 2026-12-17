@@ -945,47 +945,58 @@ function mountReviewWorkbench(root: HTMLElement): void {
 
   if (typeof EventSource !== "undefined") {
     sse = new EventSource(`/reviews/api/reviews/${encodeURIComponent(config.review_id)}/events`);
-    sse.addEventListener("message", (ev) => {
+    const onPresence = (ev: MessageEvent) => {
       try {
-        const msg = JSON.parse(ev.data) as {
-          type?: string;
-          agent_online?: boolean;
-          revision?: number;
-        };
-        if (msg.type === "connected" || msg.type === "presence") {
-          if (typeof msg.agent_online === "boolean") {
-            root.dataset.agentOnline = msg.agent_online ? "true" : "false";
-            root.querySelectorAll<HTMLElement>("[data-presence-label]").forEach((el) => {
-              el.textContent = msg.agent_online ? "Agent online" : "Agent offline";
-            });
-            root.querySelectorAll<HTMLElement>("[data-presence-dot]").forEach((el) => {
-              el.classList.toggle("badge--ok", msg.agent_online);
-              el.classList.toggle("badge--warn", !msg.agent_online);
-            });
-          }
-          return;
-        }
-        if (msg.type === "review.updated" && msg.revision && msg.revision !== config.revision) {
+        const msg = JSON.parse(ev.data) as { agent_status?: string };
+        const online = msg.agent_status === "listening" || msg.agent_status === "replying";
+        root.dataset.agentOnline = online ? "true" : "false";
+        root.querySelectorAll<HTMLElement>("[data-presence-label]").forEach((el) => {
+          el.textContent =
+            msg.agent_status === "replying"
+              ? "Agent replying"
+              : online
+                ? "Agent online"
+                : "Agent offline";
+        });
+        root.querySelectorAll<HTMLElement>("[data-presence-dot]").forEach((el) => {
+          el.classList.toggle("badge--ok", online);
+          el.classList.toggle("badge--warn", !online);
+        });
+      } catch {
+        // Ignore malformed SSE payload.
+      }
+    };
+    sse.addEventListener("presence", onPresence);
+    sse.addEventListener("audit.updated", () => {
+      schedulePartialRefresh(
+        ["review-header-actions", "audit-strip", "fix-queue-bar", "findings-panel"],
+        true,
+      );
+    });
+    sse.addEventListener("findings.fix_approved", () => {
+      schedulePartialRefresh(["review-header-actions", "audit-strip", "fix-queue-bar"], false);
+    });
+    const onComment = () => {
+      schedulePartialRefresh(["review-header-actions", "discussion-panel"], true);
+    };
+    sse.addEventListener("comment.created", onComment);
+    sse.addEventListener("comment.replied", onComment);
+    sse.addEventListener("comment.status", onComment);
+    sse.addEventListener("review.status", () => {
+      schedulePartialRefresh(["review-header-actions", "audit-strip", "fix-queue-bar"], false);
+    });
+    sse.addEventListener("revision.ready", (ev: MessageEvent) => {
+      try {
+        const msg = JSON.parse(ev.data) as { revision?: number };
+        if (msg.revision && msg.revision !== config.revision) {
           window.location.reload();
-          return;
-        }
-        if (msg.type === "audit.updated" || msg.type === "finding.updated") {
-          schedulePartialRefresh(
-            ["review-header-actions", "audit-strip", "fix-queue-bar", "findings-panel"],
-            true,
-          );
-          return;
-        }
-        if (msg.type === "comment.created" || msg.type === "comment.updated") {
-          schedulePartialRefresh(["review-header-actions", "discussion-panel"], true);
-          return;
-        }
-        if (msg.type === "review.approved" || msg.type === "review.archived" || msg.type === "review.reopened") {
-          schedulePartialRefresh(["review-header-actions", "audit-strip", "fix-queue-bar"], false);
         }
       } catch {
-        // Ignore malformed SSE heartbeats.
+        // Ignore malformed SSE payload.
       }
+    });
+    sse.addEventListener("review.deleted", () => {
+      window.location.href = "/reviews";
     });
   }
 
@@ -1305,28 +1316,33 @@ function mountTutorialWorkbench(root: HTMLElement): void {
     sse = new EventSource(
       `/tutorials/api/tutorials/${encodeURIComponent(config.tutorial_id)}/events`,
     );
-    sse.addEventListener("message", async (ev) => {
-      try {
-        const msg = JSON.parse(ev.data) as { type?: string };
-        if (msg.type === "comment.created" || msg.type === "comment.updated") {
-          const res = await fetch(
-            `/tutorials/${encodeURIComponent(config.tutorial_id)}/partials/annotations?step=${config.step_index}`,
-          );
-          if (res.ok) {
-            annotations = (await res.json()) as ServerAnnotationDescriptor[];
-            renderFiles();
-          }
-          const qPanel = document.getElementById("tutorial-questions");
-          if (qPanel && window.htmx && qPanel.dataset.partialUrl) {
-            void window.htmx.ajax("get", qPanel.dataset.partialUrl, {
-              target: qPanel,
-              swap: "outerHTML",
-            });
-          }
-        }
-      } catch {
-        // Ignore heartbeat frames.
+    const refreshTutorialComments = async () => {
+      const res = await fetch(
+        `/tutorials/${encodeURIComponent(config.tutorial_id)}/partials/annotations?step=${config.step_index}`,
+      );
+      if (res.ok) {
+        annotations = (await res.json()) as ServerAnnotationDescriptor[];
+        renderFiles();
       }
+      const qPanel = document.getElementById("tutorial-questions");
+      if (qPanel && window.htmx && qPanel.dataset.partialUrl) {
+        void window.htmx.ajax("get", qPanel.dataset.partialUrl, {
+          target: qPanel,
+          swap: "outerHTML",
+        });
+      }
+    };
+    sse.addEventListener("tutorial.comment.created", () => {
+      void refreshTutorialComments();
+    });
+    sse.addEventListener("comment.replied", () => {
+      void refreshTutorialComments();
+    });
+    sse.addEventListener("comment.status", () => {
+      void refreshTutorialComments();
+    });
+    sse.addEventListener("tutorial.updated", () => {
+      window.location.reload();
     });
   }
 

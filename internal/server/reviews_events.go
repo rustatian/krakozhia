@@ -189,6 +189,23 @@ func fanOutReviewEvent(subs []*reviewSubscriber, ev *ReviewEvent) {
 	}
 }
 
+func (h *reviewEventHub) isAgentOnline(reviewID string) bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	room := h.rooms[reviewID]
+	if room == nil {
+		return false
+	}
+	st := room.presenceStatus(time.Now())
+	return st == AgentStatusListening || st == AgentStatusReplying
+}
+
 func (h *reviewEventHub) subscribe(reviewID string, isAgent bool) (*reviewSubscriber, ReviewEvent) {
 	h.mu.Lock()
 	if h.closed {

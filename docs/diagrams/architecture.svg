@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 580" width="1120" height="580" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, the Temporal review worker running unsandboxed agy and codex sessions, and the React SPA talking to krakozhia serve, backed by PostgreSQL 18 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, local GPU llama-server inference, and GitHub GraphQL.</desc>
+  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, the Temporal review worker running unsandboxed agy and codex sessions, and the Go templ + HTMX + Pierre Diffs Web UI talking to krakozhia serve, backed by PostgreSQL 18 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, local GPU llama-server inference, and GitHub GraphQL.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -36,7 +36,7 @@
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">System Architecture</text>
-  <text x="28" y="53" class="sans subtitle">MCP clients, lifecycle hooks, React SPA, and Temporal review workers talk to krakozhia serve, backed by PostgreSQL 18, Temporal, and local GPU inference.</text>
+  <text x="28" y="53" class="sans subtitle">MCP clients, lifecycle hooks, HTMX + Pierre Web UI, and Temporal review workers talk to krakozhia serve, backed by PostgreSQL 18, Temporal, and local GPU inference.</text>
   <line x1="28" y1="66" x2="1092" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column 1 Header -->
@@ -79,14 +79,14 @@
   <text x="152" y="400.5" class="mono code">agy + codex (no sandbox)</text>
   <text x="42" y="419" class="sans muted">Fetches audit-context bundle + live KB MCP/CLI</text>
 
-  <!-- Card 1C: React Web SPA -->
+  <!-- Card 1C: HTMX + Pierre Web UI -->
   <rect x="28" y="446" width="314" height="106" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
   <path d="M 28 456 Q 28 446 38 446 L 332 446 Q 342 446 342 456 L 342 474 L 28 474 Z" fill="#e7f0fb"/>
-  <text x="42" y="464" class="sans card-title" fill="#1c559c">React Web SPA</text>
-  <text x="328" y="464" text-anchor="end" class="mono" font-size="10" fill="#1c559c">SPA + SSE</text>
+  <text x="42" y="464" class="sans card-title" fill="#1c559c">HTMX + Pierre Web UI</text>
+  <text x="328" y="464" text-anchor="end" class="mono" font-size="10" fill="#1c559c">templ + SSE</text>
   <text x="42" y="492" class="mono code">/reviews  /tutorials  /projects/{p}</text>
   <text x="42" y="510" class="mono code">/learnings  /resources  /instructions  /jobs</text>
-  <text x="42" y="530" class="sans muted">Inline diff audits, fix queue, KB search &amp; CRUD</text>
+  <text x="42" y="530" class="sans muted">Virtualized diffs, inline audits, fix queue, KB CRUD</text>
 
   <!-- Column 2 Container: krakozhia serve -->
   <rect x="394" y="78" width="328" height="474" rx="12" fill="#edf4f2" stroke="#8fc4be" stroke-width="1.4" stroke-dasharray="6 4"/>

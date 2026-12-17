@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io/fs"
 	"net/http"
+	"path"
 	"strings"
 
 	"github.com/rustatian/krakozhia/web"
@@ -48,23 +49,54 @@ func loadAssetManifest(distFS fs.FS) AssetManifest {
 	return m
 }
 
+func hasDotSegment(p string) bool {
+	for seg := range strings.SplitSeq(p, "/") {
+		if strings.HasPrefix(seg, ".") {
+			return true
+		}
+	}
+	return false
+}
+
+func newAssetsHandlerFromFS(distFS fs.FS) (AssetManifest, http.Handler) {
+	manifest := loadAssetManifest(distFS)
+	return manifest, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.NotFound(w, r)
+			return
+		}
+		clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if clean == "assets" || !strings.HasPrefix(clean, "assets/") || hasDotSegment(clean) || !fs.ValidPath(clean) {
+			http.NotFound(w, r)
+			return
+		}
+		info, err := fs.Stat(distFS, clean)
+		if err != nil || info.IsDir() {
+			http.NotFound(w, r)
+			return
+		}
+		// Set explicit MIME types so minimal OS MIME registries never misclassify JS, CSS, font, or WASM files.
+		switch strings.ToLower(path.Ext(clean)) {
+		case ".js", ".mjs":
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		case ".css":
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		case ".woff2":
+			w.Header().Set("Content-Type", "font/woff2")
+		case ".ttf":
+			w.Header().Set("Content-Type", "font/ttf")
+		case ".wasm":
+			w.Header().Set("Content-Type", "application/wasm")
+		}
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		http.ServeFileFS(w, r, distFS, clean) //nolint:gosec // clean is validated via path.Clean, hasDotSegment, and fs.ValidPath against the embedded distFS root.
+	})
+}
+
 func newAssetsHandler() (AssetManifest, http.Handler) {
 	distSub, err := fs.Sub(web.DistFS, "dist")
 	if err != nil {
 		return loadAssetManifest(web.DistFS), http.NotFoundHandler()
 	}
-	manifest := loadAssetManifest(distSub)
-	assetsSub, err := fs.Sub(distSub, "assets")
-	if err != nil {
-		return manifest, http.NotFoundHandler()
-	}
-	fileServer := http.StripPrefix("/assets/", http.FileServerFS(assetsSub))
-	return manifest, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.RawQuery != "" || strings.HasPrefix(r.URL.Path, "/assets/chunks/") || strings.HasPrefix(r.URL.Path, "/assets/fonts/") {
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-		} else {
-			w.Header().Set("Cache-Control", "public, max-age=3600")
-		}
-		fileServer.ServeHTTP(w, r)
-	})
+	return newAssetsHandlerFromFS(distSub)
 }
