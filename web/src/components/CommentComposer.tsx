@@ -9,6 +9,8 @@ interface CommentComposerProps {
   rows?: number;
   compact?: boolean;
   submitting: boolean;
+  submitDisabled?: boolean;
+  disabledNotice?: string;
   error: string | null;
   onSubmit: (body: string) => Promise<void>;
   onCancel: () => void;
@@ -23,6 +25,8 @@ export function CommentComposer({
   rows = 3,
   compact = false,
   submitting,
+  submitDisabled = false,
+  disabledNotice,
   error,
   onSubmit,
   onCancel,
@@ -31,7 +35,7 @@ export function CommentComposer({
 
   async function submitDraft() {
     const trimmed = body.trim();
-    if (!trimmed || submitting) {
+    if (!trimmed || submitting || submitDisabled) {
       return;
     }
     try {
@@ -78,6 +82,11 @@ export function CommentComposer({
         onKeyDown={handleKeyDown}
         disabled={submitting}
       />
+      {disabledNotice ? (
+        <div className="inline-notice" role="status">
+          {disabledNotice}
+        </div>
+      ) : null}
       {error ? <div className="inline-error">{error}</div> : null}
       <div className="composer-actions">
         {compact ? <span className="composer-hint">{hint}</span> : null}
@@ -92,7 +101,7 @@ export function CommentComposer({
         <button
           type="submit"
           className={compact ? "btn-primary btn-sm" : "btn-primary"}
-          disabled={submitting || body.trim() === ""}
+          disabled={submitting || submitDisabled || body.trim() === ""}
         >
           {submitting ? submittingLabel : submitLabel}
         </button>

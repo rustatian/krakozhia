@@ -17,7 +17,10 @@ import {
   XCircle,
 } from "lucide-react";
 import {
+  canAskAuditFinding,
+  collectGroupedFindingMessages,
   groupFindingsByDuplicate,
+  isFindingMessageAwaitingReply,
   type GroupedFinding,
 } from "../lib/diffViewUtils";
 import type { UITheme } from "../lib/highlight";
@@ -166,6 +169,7 @@ function ReviewerRunCard({
 
 function DrawerFindingCard({
   grouped,
+  auditStatus,
   allFiles,
   symbolIndex,
   checked,
@@ -179,6 +183,7 @@ function DrawerFindingCard({
   onJumpToFile,
 }: {
   grouped: GroupedFinding;
+  auditStatus: ReviewAuditStatus | undefined;
   allFiles: ReviewFile[];
   symbolIndex: Map<string, SymbolDeclaration[]>;
   checked: boolean;
@@ -211,7 +216,15 @@ function DrawerFindingCard({
       : primary.file_path
     : "General";
 
+  const threadEntries = useMemo(
+    () => collectGroupedFindingMessages(grouped),
+    [grouped],
+  );
+
   async function handleAskSubmit(body: string) {
+    if (!canAsk) {
+      return;
+    }
     setAskBusy(true);
     setAskError(null);
     try {
@@ -308,62 +321,77 @@ function DrawerFindingCard({
         </div>
       ) : null}
 
-      {primary.messages && primary.messages.length > 0 ? (
+      {threadEntries.length > 0 ? (
         <div className="audit-finding-messages">
-          {primary.messages.map((msg) => (
-            <div
-              key={msg.id}
-              className={`audit-msg audit-msg--${msg.author}`}
-            >
-              <div className="audit-msg-meta">
-                <span className="audit-msg-author">
-                  {msg.author === "human" ? (
-                    <>
-                      <User size={11} />
-                      <span>You</span>
-                    </>
-                  ) : msg.author === "main_agent" ? (
-                    <>
-                      <Bot size={11} />
-                      <span>Main agent</span>
-                    </>
-                  ) : (
-                    <>
-                      <Bot size={11} />
-                      <span>{msg.reviewer || primary.reviewer}</span>
-                    </>
-                  )}
-                </span>
-                {msg.stance ? (
-                  <span className={`audit-stance audit-stance--${msg.stance}`}>
-                    {msg.stance}
+          {threadEntries.map(({ message: msg, finding: sourceFinding }) => {
+            const waitingForReply = isFindingMessageAwaitingReply(
+              auditStatus,
+              sourceFinding.triage_status,
+              sourceFinding.messages,
+              msg,
+            );
+            return (
+              <div
+                key={msg.id}
+                className={`audit-msg audit-msg--${msg.author}`}
+              >
+                <div className="audit-msg-meta">
+                  <span className="audit-msg-author">
+                    {msg.author === "human" ? (
+                      <>
+                        <User size={11} />
+                        <span>You</span>
+                      </>
+                    ) : msg.author === "main_agent" ? (
+                      <>
+                        <Bot size={11} />
+                        <span>Main agent</span>
+                      </>
+                    ) : (
+                      <>
+                        <Bot size={11} />
+                        <span>{msg.reviewer || sourceFinding.reviewer}</span>
+                      </>
+                    )}
                   </span>
-                ) : null}
+                  {msg.stance ? (
+                    <span className={`audit-stance audit-stance--${msg.stance}`}>
+                      {msg.stance}
+                    </span>
+                  ) : null}
+                  {waitingForReply ? (
+                    <span className="audit-msg-waiting" role="status">
+                      <Loader2 size={11} className="spin" />
+                      <span>Waiting for {sourceFinding.reviewer}...</span>
+                    </span>
+                  ) : null}
+                </div>
+                <MarkdownText text={msg.body_md} className="audit-msg-body" />
+                {(() => {
+                  const resolvedRefs = extractInlineCodeRefs(
+                    msg.body_md,
+                    allFiles,
+                    msg.references,
+                    {
+                      currentFilePath:
+                        sourceFinding.file_path || primary.file_path || undefined,
+                      symbolIndex,
+                    },
+                  );
+                  if (resolvedRefs.length === 0) {
+                    return null;
+                  }
+                  return (
+                    <CodeReferenceChips
+                      refs={resolvedRefs}
+                      theme={theme}
+                      onJumpToFile={onJumpToFile}
+                    />
+                  );
+                })()}
               </div>
-              <MarkdownText text={msg.body_md} className="audit-msg-body" />
-              {(() => {
-                const resolvedRefs = extractInlineCodeRefs(
-                  msg.body_md,
-                  allFiles,
-                  msg.references,
-                  {
-                    currentFilePath: primary.file_path || undefined,
-                    symbolIndex,
-                  },
-                );
-                if (resolvedRefs.length === 0) {
-                  return null;
-                }
-                return (
-                  <CodeReferenceChips
-                    refs={resolvedRefs}
-                    theme={theme}
-                    onJumpToFile={onJumpToFile}
-                  />
-                );
-              })()}
-            </div>
-          ))}
+            );
+          })}
         </div>
       ) : null}
 
@@ -391,7 +419,14 @@ function DrawerFindingCard({
             placeholder={`Ask ${primary.reviewer} to clarify or verify a code path...`}
             submitLabel={`Send to ${primary.reviewer}`}
             submittingLabel="Sending..."
+            hint={canAsk ? undefined : "Questions closed"}
             submitting={askBusy}
+            submitDisabled={!canAsk}
+            disabledNotice={
+              !canAsk
+                ? `${primary.reviewer} is no longer accepting questions on this audit. Copy your draft or close this box.`
+                : undefined
+            }
             error={askError}
             onSubmit={handleAskSubmit}
             onCancel={() => {
@@ -498,9 +533,6 @@ export function ReviewAuditDrawer({
       grouped.length > 0 &&
       (audit.status === "awaiting_human" ||
         (audit.status === "awaiting_triage" && agentStatus === "offline")),
-  );
-  const canAsk = Boolean(
-    audit && audit.status !== "cancelled" && audit.status !== "failed",
   );
   const canRunDelta = revisionReady && currentRevision > 1;
   const selectedList = [...selectedFixIDs];
@@ -663,7 +695,7 @@ export function ReviewAuditDrawer({
           {activeFindings.length > 0 ? (
             <section className="audit-findings-section">
               <div className="audit-section-label">
-                {audit?.status === "awaiting_triage"
+                {audit?.status === "reviewing" || audit?.status === "awaiting_triage"
                   ? `Raw findings (${activeFindings.length})`
                   : `Confirmed findings (${activeFindings.length})`}
               </div>
@@ -672,11 +704,12 @@ export function ReviewAuditDrawer({
                   <DrawerFindingCard
                     key={g.primary.id}
                     grouped={g}
+                    auditStatus={audit?.status}
                     allFiles={allFiles}
                     symbolIndex={symbolIndex}
                     checked={selectedFixIDs.has(g.primary.id)}
                     canToggle={canSubmitFixPlan}
-                    canAsk={canAsk}
+                    canAsk={canAskAuditFinding(audit?.status, auditDetail?.runs, g.primary.reviewer)}
                     focused={focusedFindingID === g.primary.id}
                     theme={theme}
                     onToggleFixID={onToggleFixID}
@@ -707,11 +740,12 @@ export function ReviewAuditDrawer({
                     <DrawerFindingCard
                       key={g.primary.id}
                       grouped={g}
+                      auditStatus={audit?.status}
                       allFiles={allFiles}
                       symbolIndex={symbolIndex}
                       checked={selectedFixIDs.has(g.primary.id)}
                       canToggle={canSubmitFixPlan}
-                      canAsk={canAsk}
+                      canAsk={canAskAuditFinding(audit?.status, auditDetail?.runs, g.primary.reviewer)}
                       focused={focusedFindingID === g.primary.id}
                       theme={theme}
                       onToggleFixID={onToggleFixID}

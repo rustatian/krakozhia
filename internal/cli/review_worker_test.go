@@ -477,6 +477,74 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 	})
 
+	t.Run("run_reviewer_followup_rejects_failed_stance_from_llm", func(t *testing.T) {
+		t.Parallel()
+		tmpDir := t.TempDir()
+		fakeAgy := filepath.Join(tmpDir, "fake-agy-bad-stance")
+		script := "#!/bin/sh\n" +
+			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-f3\",\"status\":\"SUCCESS\",\"structured_output\":{\"stance\":\"failed\",\"body_md\":\"Bogus stance.\",\"updated_severity\":\"\",\"updated_likelihood\":\"\",\"references\":[]}}}'\n"
+		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
+			t.Fatalf("write fake bad-stance agy: %v", err)
+		}
+
+		var replyCalls atomic.Int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/audits/aud_bad"):
+				_ = json.MarshalWrite(w, store.ReviewAuditDetail{
+					Audit: store.ReviewAudit{ID: "aud_bad", ReviewID: "rev_1", Revision: 1},
+					Findings: []store.ReviewFinding{
+						{
+							ID: 12, AuditID: "aud_bad", ReviewID: "rev_1", Reviewer: store.ReviewerAgy,
+							Title: "Overflow", Severity: "high", Likelihood: "high", BodyMD: "Wraps.",
+							Messages: []store.ReviewFindingMessage{
+								{ID: 88, FindingID: 12, Author: store.FindingMessageAuthorMainAgent, Stance: store.FindingStanceChallenge, BodyMD: "Check guard."},
+							},
+						},
+					},
+				})
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/v1/reviews/rev_1"):
+				_ = json.MarshalWrite(w, server.ReviewDetailResponse{
+					Review:   store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen},
+					Revision: store.ReviewRevision{ReviewID: "rev_1", Revision: 1},
+					Files:    []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}},
+				})
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reply"):
+				replyCalls.Add(1)
+				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+			default:
+				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+			}
+		}))
+		t.Cleanup(ts.Close)
+
+		acts := &reviewWorkerActivities{
+			client:       NewClient(ts.URL, "tok"),
+			cfg:          &reviewWorkerConfig{AgyMode: defaultAgyReviewMode, WorkRoot: filepath.Join(tmpDir, "work")},
+			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
+		}
+		var suite testsuite.WorkflowTestSuite
+		env := suite.NewTestActivityEnvironment()
+		env.RegisterActivityWithOptions(acts.RunReviewerFollowup, activity.RegisterOptions{Name: reviewwf.ActivityRunReviewerFollowup})
+
+		_, err := env.ExecuteActivity(reviewwf.ActivityRunReviewerFollowup, reviewwf.FollowupTaskInput{
+			AuditID:   "aud_bad",
+			ReviewID:  "rev_1",
+			Revision:  1,
+			FindingID: 12,
+			Reviewer:  reviewwf.ReviewerAgy,
+			Author:    reviewwf.FollowupAuthorMainAgent,
+			MessageID: 88,
+		})
+		if err == nil || !strings.Contains(err.Error(), "unsupported follow-up stance") {
+			t.Fatalf("expected unsupported follow-up stance error, got %v", err)
+		}
+		if replyCalls.Load() != 0 {
+			t.Fatalf("expected reply API not called on unsupported stance, got %d calls", replyCalls.Load())
+		}
+	})
+
 	t.Run("worker_stop_channel_aborts_cli_with_err_worker_shutdown", func(t *testing.T) {
 		t.Parallel()
 		tmpDir := t.TempDir()
@@ -633,6 +701,86 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 			t.Fatalf("expected shutdown progress heartbeat to record session agy-stop-sess-42, got %v", gotHB)
 		}
 	})
+}
+
+func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu       sync.Mutex
+		gotReply server.ReplyReviewFindingRequest
+		replyHit bool
+	)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/finalize"):
+			_ = json.MarshalWrite(w, store.ReviewAuditDetail{
+				Runs: []store.ReviewAuditRun{
+					{Reviewer: store.ReviewerAgy, Status: store.AuditRunStatusCompleted, SessionID: " agy-s1 "},
+					{Reviewer: store.ReviewerCodex, Status: store.AuditRunStatusFailed, SessionID: "codex-stale"},
+					{Reviewer: "claude", Status: store.AuditRunStatusCompleted, SessionID: ""},
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/findings/12/reply"):
+			var req server.ReplyReviewFindingRequest
+			_ = json.UnmarshalRead(r.Body, &req)
+			mu.Lock()
+			gotReply = req
+			replyHit = true
+			mu.Unlock()
+			_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	acts := &reviewWorkerActivities{client: NewClient(ts.URL, "tok")}
+
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestActivityEnvironment()
+	env.RegisterActivityWithOptions(acts.FinalizeAudit, activity.RegisterOptions{Name: reviewwf.ActivityFinalizeAudit})
+	env.RegisterActivityWithOptions(acts.FailFollowup, activity.RegisterOptions{Name: reviewwf.ActivityFailFollowup})
+
+	val, err := env.ExecuteActivity(reviewwf.ActivityFinalizeAudit, reviewwf.FinalizeAuditInput{
+		ReviewID: "rev_1",
+		AuditID:  "aud_1",
+	})
+	if err != nil {
+		t.Fatalf("ExecuteActivity(FinalizeAudit): %v", err)
+	}
+	var finRes reviewwf.FinalizeAuditResult
+	if err := val.Get(&finRes); err != nil {
+		t.Fatalf("decode FinalizeAuditResult: %v", err)
+	}
+	if finRes.CompletedSessions[reviewwf.ReviewerAgy] != "agy-s1" {
+		t.Fatalf("agy completed session = %q, want agy-s1", finRes.CompletedSessions[reviewwf.ReviewerAgy])
+	}
+	if sid, ok := finRes.CompletedSessions[reviewwf.Reviewer("claude")]; !ok || sid != "" {
+		t.Fatalf("expected completed reviewer claude with empty session key, got ok=%v sid=%q", ok, sid)
+	}
+	if _, ok := finRes.CompletedSessions[reviewwf.ReviewerCodex]; ok {
+		t.Fatalf("did not expect failed reviewer codex in CompletedSessions: %+v", finRes.CompletedSessions)
+	}
+
+	if _, err := env.ExecuteActivity(reviewwf.ActivityFailFollowup, reviewwf.FailFollowupInput{
+		ReviewID:  "rev_1",
+		AuditID:   "aud_1",
+		FindingID: 12,
+		MessageID: 77,
+		Reviewer:  reviewwf.ReviewerCodex,
+		Error:     "codex auth expired",
+	}); err != nil {
+		t.Fatalf("ExecuteActivity(FailFollowup): %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if !replyHit || gotReply.ReplyToMessageID != 77 || gotReply.Reviewer != store.ReviewerCodex ||
+		gotReply.Stance != store.FindingStanceFailed || gotReply.BodyMD != "Follow-up failed: codex auth expired" {
+		t.Fatalf("unexpected FailFollowup reply payload: hit=%v req=%+v", replyHit, gotReply)
+	}
 }
 
 func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {

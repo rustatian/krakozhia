@@ -115,30 +115,38 @@ func (r *auditWorkflowRunner) registerHandlers(ctx workflow.Context) error {
 
 func (r *auditWorkflowRunner) validateFollowup(ctx workflow.Context, req FollowupRequest) error {
 	if r.closing || ctx.Err() != nil {
-		return temporal.NewNonRetryableApplicationError("audit workflow is closing", ErrTypeInvalidInput, nil)
+		return temporal.NewNonRetryableApplicationError("audit workflow is closing", ErrTypeUpdateRejected, nil)
 	}
-	if r.state.Phase != WorkflowPhaseInteractive {
-		return temporal.NewNonRetryableApplicationError("audit is still running initial review", ErrTypeInvalidInput, nil)
+	reviewer := Reviewer(strings.TrimSpace(string(req.Reviewer)))
+	if reviewer == "" || req.FindingID <= 0 || req.MessageID <= 0 {
+		return temporal.NewNonRetryableApplicationError("reviewer, finding_id, and message_id are required", ErrTypeUpdateRejected, nil)
 	}
-	if strings.TrimSpace(string(req.Reviewer)) == "" || req.FindingID <= 0 || req.MessageID <= 0 {
-		return temporal.NewNonRetryableApplicationError("reviewer, finding_id, and message_id are required", ErrTypeInvalidInput, nil)
+	status, ok := r.state.ReviewerStatus[reviewer]
+	if !ok {
+		return temporal.NewNonRetryableApplicationError("unknown reviewer for audit", ErrTypeUpdateRejected, nil)
+	}
+	if status != ReviewerStatusCompleted {
+		return temporal.NewNonRetryableApplicationError("reviewer has not completed review yet", ErrTypeUpdateRejected, nil)
+	}
+	if req.Author != FollowupAuthorHuman && r.state.Phase != WorkflowPhaseInteractive {
+		return temporal.NewNonRetryableApplicationError("audit is still running initial review", ErrTypeUpdateRejected, nil)
 	}
 	return nil
 }
 
 func (r *auditWorkflowRunner) validateRetry(ctx workflow.Context, req RetryReviewerRequest) error {
 	if r.closing || ctx.Err() != nil {
-		return temporal.NewNonRetryableApplicationError("audit workflow is closing", ErrTypeInvalidInput, nil)
+		return temporal.NewNonRetryableApplicationError("audit workflow is closing", ErrTypeUpdateRejected, nil)
 	}
 	if r.state.Phase != WorkflowPhaseInteractive {
-		return temporal.NewNonRetryableApplicationError("audit is still running initial review", ErrTypeInvalidInput, nil)
+		return temporal.NewNonRetryableApplicationError("audit is still running initial review", ErrTypeUpdateRejected, nil)
 	}
 	reviewer := Reviewer(strings.TrimSpace(string(req.Reviewer)))
 	if reviewer == "" {
-		return temporal.NewNonRetryableApplicationError("reviewer is required", ErrTypeInvalidInput, nil)
+		return temporal.NewNonRetryableApplicationError("reviewer is required", ErrTypeUpdateRejected, nil)
 	}
 	if _, ok := r.state.ReviewerStatus[reviewer]; !ok {
-		return temporal.NewNonRetryableApplicationError("unknown reviewer for audit", ErrTypeInvalidInput, nil)
+		return temporal.NewNonRetryableApplicationError("unknown reviewer for audit", ErrTypeUpdateRejected, nil)
 	}
 	return nil
 }
@@ -152,6 +160,22 @@ func (r *auditWorkflowRunner) reviewerActivityOptions(reviewer Reviewer) workflo
 			InitialInterval:        10 * time.Second,
 			BackoffCoefficient:     2.0,
 			MaximumInterval:        2 * time.Minute,
+			MaximumAttempts:        3,
+			NonRetryableErrorTypes: []string{ErrTypeAuthExpired, ErrTypeInvalidInput},
+		},
+	}
+}
+
+func (r *auditWorkflowRunner) followupActivityOptions(reviewer Reviewer) workflow.ActivityOptions {
+	return workflow.ActivityOptions{
+		TaskQueue:              ReviewerTaskQueue(r.queuePrefix, reviewer),
+		StartToCloseTimeout:    DefaultFollowupRunTimeout,
+		ScheduleToCloseTimeout: DefaultFollowupScheduleTimeout,
+		HeartbeatTimeout:       DefaultReviewerHeartbeat,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:        5 * time.Second,
+			BackoffCoefficient:     2.0,
+			MaximumInterval:        time.Minute,
 			MaximumAttempts:        3,
 			NonRetryableErrorTypes: []string{ErrTypeAuthExpired, ErrTypeInvalidInput},
 		},
@@ -199,12 +223,58 @@ func (r *auditWorkflowRunner) finalizePass(targetCtx workflow.Context, rebuttalF
 			NonRetryableErrorTypes: []string{ErrTypeInvalidInput, ErrTypeAuthExpired},
 		},
 	})
-	return workflow.ExecuteActivity(finCtx, ActivityFinalizeAudit, FinalizeAuditInput{
+	var finRes FinalizeAuditResult
+	if err := workflow.ExecuteActivity(finCtx, ActivityFinalizeAudit, FinalizeAuditInput{
 		ReviewID:        r.in.ReviewID,
 		AuditID:         r.in.AuditID,
 		FailedReviewers: failedList,
 		RebuttalFailure: rebuttalFailure,
-	}).Get(finCtx, nil)
+	}).Get(finCtx, &finRes); err != nil {
+		return err
+	}
+	for _, reviewer := range r.reviewers {
+		if r.state.ReviewerStatus[reviewer] != ReviewerStatusFailed {
+			continue
+		}
+		sid, ok := finRes.CompletedSessions[reviewer]
+		if !ok {
+			continue
+		}
+		r.state.ReviewerStatus[reviewer] = ReviewerStatusCompleted
+		delete(r.failedErrors, reviewer)
+		if sid != "" {
+			r.state.Sessions[reviewer] = sid
+		}
+	}
+	return nil
+}
+
+func (r *auditWorkflowRunner) failHumanFollowup(targetCtx workflow.Context, req FollowupRequest, reviewer Reviewer, errMsg string) {
+	failCtx := workflow.WithActivityOptions(targetCtx, workflow.ActivityOptions{
+		StartToCloseTimeout:    DefaultFinalizeHTTPTimeout,
+		ScheduleToCloseTimeout: DefaultCancelScheduleTimeout,
+		RetryPolicy: &temporal.RetryPolicy{
+			InitialInterval:        2 * time.Second,
+			BackoffCoefficient:     2.0,
+			MaximumInterval:        30 * time.Second,
+			NonRetryableErrorTypes: []string{ErrTypeInvalidInput, ErrTypeAuthExpired},
+		},
+	})
+	if err := workflow.ExecuteActivity(failCtx, ActivityFailFollowup, FailFollowupInput{
+		ReviewID:  r.in.ReviewID,
+		AuditID:   r.in.AuditID,
+		FindingID: req.FindingID,
+		MessageID: req.MessageID,
+		Reviewer:  reviewer,
+		Error:     errMsg,
+	}).Get(failCtx, nil); err != nil {
+		workflow.GetLogger(targetCtx).Error("fail followup activity failed",
+			"audit_id", r.in.AuditID,
+			"finding_id", req.FindingID,
+			"message_id", req.MessageID,
+			"error", err,
+		)
+	}
 }
 
 func (r *auditWorkflowRunner) runInitialPass(ctx workflow.Context) error {
@@ -224,32 +294,51 @@ func (r *auditWorkflowRunner) runInitialPass(ctx workflow.Context) error {
 		})
 	}
 
+	sel := workflow.NewSelector(ctx)
+	var canceledErr error
 	for i, reviewer := range r.reviewers {
-		var res ReviewerTaskResult
-		err := futures[i].Get(ctx, &res)
-		if err != nil {
-			if temporal.IsCanceledError(ctx.Err()) {
-				r.closing = true
-				r.state.Phase = WorkflowPhaseCancelled
-				r.state.CompletedReason = "cancelled"
-				r.cancelAudit(ctx, "workflow cancelled")
-				return ctx.Err()
+		sel.AddFuture(futures[i], func(f workflow.Future) {
+			var res ReviewerTaskResult
+			err := f.Get(ctx, &res)
+			if err != nil {
+				if temporal.IsCanceledError(ctx.Err()) {
+					canceledErr = ctx.Err()
+					return
+				}
+				logger.Warn("reviewer activity failed", "reviewer", reviewer, "error", err)
+				r.state.ReviewerStatus[reviewer] = ReviewerStatusFailed
+				r.failedErrors[reviewer] = err.Error()
+				return
 			}
-			logger.Warn("reviewer activity failed", "reviewer", reviewer, "error", err)
-			r.state.ReviewerStatus[reviewer] = ReviewerStatusFailed
-			r.failedErrors[reviewer] = err.Error()
-			continue
+			if res.SessionID != "" {
+				r.state.Sessions[reviewer] = res.SessionID
+			}
+			r.state.ReviewerStatus[reviewer] = ReviewerStatusCompleted
+			delete(r.failedErrors, reviewer)
+		})
+	}
+	for range len(r.reviewers) {
+		sel.Select(ctx)
+		if canceledErr != nil {
+			r.closing = true
+			r.state.Phase = WorkflowPhaseCancelled
+			r.state.CompletedReason = "cancelled"
+			r.cancelAudit(ctx, "workflow cancelled")
+			return canceledErr
 		}
-		if res.SessionID != "" {
-			r.state.Sessions[reviewer] = res.SessionID
-		}
-		r.state.ReviewerStatus[reviewer] = ReviewerStatusCompleted
-		delete(r.failedErrors, reviewer)
 	}
 
 	if err := r.finalizePass(ctx, ""); err != nil {
+		r.closing = true
 		if temporal.IsCanceledError(ctx.Err()) {
-			r.closing = true
+			r.state.Phase = WorkflowPhaseCancelled
+			r.state.CompletedReason = "cancelled"
+			r.cancelAudit(ctx, "workflow cancelled")
+			return ctx.Err()
+		}
+		if awaitErr := workflow.Await(ctx, func() bool {
+			return workflow.AllHandlersFinished(ctx) && r.inFlight == 0
+		}); awaitErr != nil && temporal.IsCanceledError(ctx.Err()) {
 			r.state.Phase = WorkflowPhaseCancelled
 			r.state.CompletedReason = "cancelled"
 			r.cancelAudit(ctx, "workflow cancelled")
@@ -262,6 +351,7 @@ func (r *auditWorkflowRunner) runInitialPass(ctx workflow.Context) error {
 
 func (r *auditWorkflowRunner) handleFollowup(uCtx workflow.Context, req FollowupRequest) error {
 	logger := workflow.GetLogger(uCtx)
+	reviewer := Reviewer(strings.TrimSpace(string(req.Reviewer)))
 	r.inFlight++
 	r.state.PendingFollowups = r.inFlight
 	r.notifyLoop()
@@ -271,44 +361,36 @@ func (r *auditWorkflowRunner) handleFollowup(uCtx workflow.Context, req Followup
 		r.notifyLoop()
 	}()
 
-	actCtx := workflow.WithActivityOptions(uCtx, workflow.ActivityOptions{
-		TaskQueue:           ReviewerTaskQueue(r.queuePrefix, req.Reviewer),
-		StartToCloseTimeout: DefaultFollowupRunTimeout,
-		HeartbeatTimeout:    DefaultReviewerHeartbeat,
-		RetryPolicy: &temporal.RetryPolicy{
-			InitialInterval:        5 * time.Second,
-			BackoffCoefficient:     2.0,
-			MaximumInterval:        time.Minute,
-			MaximumAttempts:        3,
-			NonRetryableErrorTypes: []string{ErrTypeAuthExpired, ErrTypeInvalidInput},
-		},
-	})
+	actCtx := workflow.WithActivityOptions(uCtx, r.followupActivityOptions(reviewer))
 	var res FollowupTaskResult
 	err := workflow.ExecuteActivity(actCtx, ActivityRunReviewerFollowup, FollowupTaskInput{
 		AuditID:   r.in.AuditID,
 		ReviewID:  r.in.ReviewID,
 		Revision:  r.in.Revision,
 		FindingID: req.FindingID,
-		Reviewer:  req.Reviewer,
+		Reviewer:  reviewer,
 		Author:    req.Author,
 		MessageID: req.MessageID,
-		SessionID: cmp.Or(r.state.Sessions[req.Reviewer], req.SessionID),
+		SessionID: cmp.Or(r.state.Sessions[reviewer], req.SessionID),
 	}).Get(actCtx, &res)
 	if err != nil {
 		if temporal.IsCanceledError(uCtx.Err()) {
 			return uCtx.Err()
 		}
-		logger.Warn("followup activity failed", "reviewer", req.Reviewer, "finding_id", req.FindingID, "error", err)
-		if req.Author == FollowupAuthorMainAgent {
+		logger.Warn("followup activity failed", "reviewer", reviewer, "finding_id", req.FindingID, "error", err)
+		switch req.Author {
+		case FollowupAuthorMainAgent:
 			if finErr := r.finalizePass(uCtx, err.Error()); finErr != nil {
 				logger.Error("finalize audit after failed rebuttal failed", "audit_id", r.in.AuditID, "error", finErr)
 				return finErr
 			}
+		case FollowupAuthorHuman:
+			r.failHumanFollowup(uCtx, req, reviewer, err.Error())
 		}
 		return err
 	}
 	if res.SessionID != "" {
-		r.state.Sessions[req.Reviewer] = res.SessionID
+		r.state.Sessions[reviewer] = res.SessionID
 	}
 	return nil
 }

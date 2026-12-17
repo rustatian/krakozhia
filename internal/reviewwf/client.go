@@ -11,6 +11,7 @@ import (
 
 	"go.temporal.io/sdk/client"
 	temporallog "go.temporal.io/sdk/log"
+	"go.temporal.io/sdk/temporal"
 )
 
 // ClientConfig configures a Temporal client connection for starting and updating review audits.
@@ -135,8 +136,11 @@ func (c *Client) RequestFollowup(ctx context.Context, workflowID, firstExecution
 	if rid := strings.TrimSpace(firstExecutionRunID); rid != "" {
 		opts.FirstExecutionRunID = rid
 	}
-	_, err := c.tc.UpdateWorkflow(ctx, opts)
-	return err
+	handle, err := c.tc.UpdateWorkflow(ctx, opts)
+	if err != nil {
+		return err
+	}
+	return checkAcceptedUpdateHandle(ctx, handle)
 }
 
 // RequestRetryReviewer delivers a validated retry Update for one failed reviewer to the active run of an audit workflow chain.
@@ -153,8 +157,30 @@ func (c *Client) RequestRetryReviewer(ctx context.Context, workflowID, firstExec
 	if rid := strings.TrimSpace(firstExecutionRunID); rid != "" {
 		opts.FirstExecutionRunID = rid
 	}
-	_, err := c.tc.UpdateWorkflow(ctx, opts)
-	return err
+	handle, err := c.tc.UpdateWorkflow(ctx, opts)
+	if err != nil {
+		return err
+	}
+	return checkAcceptedUpdateHandle(ctx, handle)
+}
+
+// checkAcceptedUpdateHandle surfaces immediate validator rejections stored inside a
+// completed update handle without blocking on accepted asynchronous update handlers
+// or misclassifying completed handler/activity errors as validator rejections.
+func checkAcceptedUpdateHandle(ctx context.Context, handle client.WorkflowUpdateHandle) error {
+	if handle == nil {
+		return nil
+	}
+	probeCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	err := handle.Get(probeCtx, nil)
+	if err == nil {
+		return nil
+	}
+	if appErr, ok := errors.AsType[*temporal.ApplicationError](err); ok && appErr.Type() == ErrTypeUpdateRejected {
+		return err
+	}
+	return nil
 }
 
 // SignalComplete closes the active run of an audit workflow cleanly.

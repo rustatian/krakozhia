@@ -291,6 +291,7 @@ func runReviewTemporalWorker(ctx context.Context, apiClient *Client, cfg *review
 	wfWorker.RegisterWorkflow(reviewwf.ReviewAuditWorkflow)
 	wfWorker.RegisterActivityWithOptions(acts.FinalizeAudit, activity.RegisterOptions{Name: reviewwf.ActivityFinalizeAudit})
 	wfWorker.RegisterActivityWithOptions(acts.CancelAudit, activity.RegisterOptions{Name: reviewwf.ActivityCancelAudit})
+	wfWorker.RegisterActivityWithOptions(acts.FailFollowup, activity.RegisterOptions{Name: reviewwf.ActivityFailFollowup})
 
 	workers := []worker.Worker{wfWorker}
 	for _, reviewer := range cfg.Reviewers {
@@ -577,6 +578,11 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		return reviewwf.FollowupTaskResult{}, errors.New(formatAgentError(err, cliRes.FinalText))
 	}
 	stance := cmp.Or(strings.ToLower(strings.TrimSpace(payload.Stance)), store.FindingStanceMaintained)
+	switch stance {
+	case store.FindingStanceMaintained, store.FindingStanceRevised, store.FindingStanceWithdrawn:
+	default:
+		return reviewwf.FollowupTaskResult{}, fmt.Errorf("reviewer returned unsupported follow-up stance %q", payload.Stance)
+	}
 	hb.Update(ctx, sessionID, "Uploading follow-up reply")
 	if _, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &server.ReplyReviewFindingRequest{
 		ReplyToMessageID:  in.MessageID,
@@ -597,7 +603,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 	}, nil
 }
 
-func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.FinalizeAuditInput) error {
+func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.FinalizeAuditInput) (reviewwf.FinalizeAuditResult, error) {
 	failed := make([]store.FailedReviewerRun, 0, len(in.FailedReviewers))
 	for _, fr := range in.FailedReviewers {
 		failed = append(failed, store.FailedReviewerRun{
@@ -605,9 +611,36 @@ func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.
 			Error:    fr.Error,
 		})
 	}
-	_, err := a.client.FinalizeReviewAudit(ctx, in.ReviewID, in.AuditID, &server.FinalizeReviewAuditRequest{
+	res, err := a.client.FinalizeReviewAudit(ctx, in.ReviewID, in.AuditID, &server.FinalizeReviewAuditRequest{
 		FailedReviewers: failed,
 		RebuttalFailure: in.RebuttalFailure,
+	})
+	if err != nil {
+		return reviewwf.FinalizeAuditResult{}, classifyAPIError(ctx, err)
+	}
+	var completedSessions map[reviewwf.Reviewer]string
+	for i := range res.Runs {
+		run := &res.Runs[i]
+		if run.Status != store.AuditRunStatusCompleted {
+			continue
+		}
+		if completedSessions == nil {
+			completedSessions = make(map[reviewwf.Reviewer]string, len(res.Runs))
+		}
+		completedSessions[reviewwf.Reviewer(run.Reviewer)] = strings.TrimSpace(run.SessionID)
+	}
+	return reviewwf.FinalizeAuditResult{
+		CompletedSessions: completedSessions,
+	}, nil
+}
+
+func (a *reviewWorkerActivities) FailFollowup(ctx context.Context, in reviewwf.FailFollowupInput) error {
+	errText := cmp.Or(strings.TrimSpace(in.Error), "reviewer follow-up activity failed")
+	_, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &server.ReplyReviewFindingRequest{
+		ReplyToMessageID: in.MessageID,
+		Reviewer:         string(in.Reviewer),
+		Stance:           store.FindingStanceFailed,
+		BodyMD:           "Follow-up failed: " + errText,
 	})
 	return classifyAPIError(ctx, err)
 }

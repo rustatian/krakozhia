@@ -548,3 +548,393 @@ func TestStoreReviewAuditDeltaRetryAndCompleteOnApprove(t *testing.T) {
 		t.Fatalf("CompleteActiveReviewAudits = %+v err=%v", completed, err)
 	}
 }
+
+func TestChallengeReviewFindingStateGuards(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Follow-up guard test",
+		Branch:  "feat/guard",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   3,
+				AfterContent: "package main\n\nfunc main() {}\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1,3 @@\n+package main\n+\n+func main() {}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, SummaryMD: "Ready."}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+	aud, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID: rev.ID,
+		Revision: 1,
+		Mode:     store.AuditModeFull,
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit: %v", err)
+	}
+	auditID := aud.Detail.Audit.ID
+
+	// Mark agy still running while codex completes Pass 1 with one finding.
+	if _, err := s.UpdateReviewAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
+		ReviewID: rev.ID,
+		AuditID:  auditID,
+		Reviewer: store.ReviewerAgy,
+		Status:   store.AuditRunStatusRunning,
+	}); err != nil {
+		t.Fatalf("UpdateReviewAuditRunStatus(agy): %v", err)
+	}
+	afterCodex, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerCodex,
+		SessionID: "codex-sess-1",
+		SummaryMD: "Found one issue.",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityMedium, Title: "Codex finding", BodyMD: "Check nil."},
+		},
+	})
+	if err != nil || len(afterCodex.Findings) != 1 {
+		t.Fatalf("CompleteReviewAuditRun(codex) = %+v err=%v", afterCodex, err)
+	}
+	codexFindingID := afterCodex.Findings[0].ID
+
+	// During reviewing: human can ask completed codex, but main_agent rebuttal is blocked until Pass 1 finishes.
+	if _, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: codexFindingID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Can you confirm this path?",
+	}); err != nil {
+		t.Fatalf("expected human question on completed codex during reviewing to succeed, got %v", err)
+	}
+	if _, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: codexFindingID,
+		Author:    store.FindingMessageAuthorMainAgent,
+		BodyMD:    "Rebuttal before Pass 1 finishes.",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict for main_agent rebuttal during reviewing, got %v", err)
+	}
+
+	// If codex is moved back to running (e.g. during retry), human questions on codex must be rejected.
+	if _, err := s.UpdateReviewAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
+		ReviewID: rev.ID,
+		AuditID:  auditID,
+		Reviewer: store.ReviewerCodex,
+		Status:   store.AuditRunStatusRunning,
+	}); err != nil {
+		t.Fatalf("UpdateReviewAuditRunStatus(codex running): %v", err)
+	}
+	if _, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: codexFindingID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Question while codex is running.",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict when target reviewer run is running, got %v", err)
+	}
+
+	// Complete both runs, finalize, and complete audit -> asking on a completed audit must be rejected.
+	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerCodex,
+		SessionID: "codex-sess-2",
+		SummaryMD: "Done.",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityMedium, Title: "Codex finding 2", BodyMD: "Check nil."},
+		},
+	}); err != nil {
+		t.Fatalf("CompleteReviewAuditRun(codex 2): %v", err)
+	}
+	if _, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "agy-sess-1",
+		SummaryMD: "Done.",
+	}); err != nil {
+		t.Fatalf("CompleteReviewAuditRun(agy): %v", err)
+	}
+	fin, err := s.FinalizeReviewAuditPass(ctx, rev.ID, auditID)
+	if err != nil {
+		t.Fatalf("FinalizeReviewAuditPass: %v", err)
+	}
+	if _, err := s.CompleteActiveReviewAudits(ctx, rev.ID); err != nil {
+		t.Fatalf("CompleteActiveReviewAudits: %v", err)
+	}
+	if _, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: fin.Findings[0].ID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Question after audit completed.",
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict on completed audit, got %v", err)
+	}
+}
+
+func TestRecordReviewFindingReplyRebuttalGuardAndFailedStance(t *testing.T) {
+	s := openTestStore(t)
+	ctx := t.Context()
+
+	rev, err := s.CreateReview(ctx, &store.CreateReviewInput{
+		Project: "krakozhia",
+		Title:   "Reply rebuttal guard test",
+		Branch:  "feat/reply-guard",
+		BaseRef: "main",
+		Files: []store.ReviewFileInput{
+			{
+				Path:         "main.go",
+				ChangeType:   store.FileChangeAdded,
+				Language:     "go",
+				AddedLines:   3,
+				AfterContent: "package main\n\nfunc main() {}\n",
+				UnifiedDiff:  "--- /dev/null\n+++ b/main.go\n@@ -0,0 +1,3 @@\n+package main\n+\n+func main() {}\n",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := s.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{ReviewID: rev.ID, SummaryMD: "Ready."}); err != nil {
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+	aud, err := s.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
+		ReviewID:  rev.ID,
+		Revision:  1,
+		Mode:      store.AuditModeFull,
+		Reviewers: []string{store.ReviewerAgy},
+	})
+	if err != nil {
+		t.Fatalf("CreateReviewAudit: %v", err)
+	}
+	auditID := aud.Detail.Audit.ID
+	comp, err := s.CompleteReviewAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerAgy,
+		SessionID: "agy-sess-1",
+		SummaryMD: "Found one issue.",
+		Findings: []store.ReviewFindingInput{
+			{Severity: store.FindingSeverityHigh, Likelihood: store.FindingLikelihoodMedium, Title: "Guard finding", BodyMD: "Check nil."},
+		},
+	})
+	if err != nil || len(comp.Findings) != 1 {
+		t.Fatalf("CompleteReviewAuditRun = %+v err=%v", comp, err)
+	}
+	findingID := comp.Findings[0].ID
+	if _, err := s.FinalizeReviewAuditPass(ctx, rev.ID, auditID); err != nil {
+		t.Fatalf("FinalizeReviewAuditPass: %v", err)
+	}
+
+	// Main agent challenges finding -> finding becomes disputed, audit becomes rebuttal_running.
+	mainChallenge, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: findingID,
+		Author:    store.FindingMessageAuthorMainAgent,
+		BodyMD:    "Caller already validates non-nil.",
+	})
+	if err != nil {
+		t.Fatalf("ChallengeReviewFinding(main_agent): %v", err)
+	}
+
+	// Human asks three questions while the main-agent rebuttal is still running.
+	humanAsk1, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: findingID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Which caller triggers this?",
+	})
+	if err != nil {
+		t.Fatalf("ChallengeReviewFinding(human 1): %v", err)
+	}
+	humanAsk2, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: findingID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Is there a retry path?",
+	})
+	if err != nil {
+		t.Fatalf("ChallengeReviewFinding(human 2): %v", err)
+	}
+	humanAsk3, err := s.ChallengeReviewFinding(ctx, &store.ChallengeReviewFindingInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: findingID,
+		Author:    store.FindingMessageAuthorHuman,
+		BodyMD:    "Does the caller guard this?",
+	})
+	if err != nil {
+		t.Fatalf("ChallengeReviewFinding(human 3): %v", err)
+	}
+
+	// Reviewer answering humanAsk1 (maintained) or humanAsk3 (withdrawn) must NOT clear disputed status or leave rebuttal_running.
+	afterHumanReply, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:         rev.ID,
+		AuditID:          auditID,
+		FindingID:        findingID,
+		ReplyToMessageID: humanAsk1.Message.ID,
+		Reviewer:         store.ReviewerAgy,
+		Stance:           store.FindingStanceMaintained,
+		BodyMD:           "HTTP handler calls it directly.",
+	})
+	if err != nil {
+		t.Fatalf("RecordReviewFindingReply(human 1): %v", err)
+	}
+	if afterHumanReply.Audit.Status != store.AuditStatusRebuttalRunning {
+		t.Fatalf("audit status after human reply = %q, want rebuttal_running", afterHumanReply.Audit.Status)
+	}
+	if afterHumanReply.Findings[0].TriageStatus != store.FindingTriageDisputed {
+		t.Fatalf("finding triage_status after human reply = %q, want disputed", afterHumanReply.Findings[0].TriageStatus)
+	}
+	afterHumanWithdraw, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:         rev.ID,
+		AuditID:          auditID,
+		FindingID:        findingID,
+		ReplyToMessageID: humanAsk3.Message.ID,
+		Reviewer:         store.ReviewerAgy,
+		Stance:           store.FindingStanceWithdrawn,
+		BodyMD:           "Withdrawn on human question while main challenge is still pending.",
+	})
+	if err != nil {
+		t.Fatalf("RecordReviewFindingReply(human 3 withdrawn): %v", err)
+	}
+	if afterHumanWithdraw.Audit.Status != store.AuditStatusRebuttalRunning {
+		t.Fatalf("audit status after human withdrawn reply = %q, want rebuttal_running", afterHumanWithdraw.Audit.Status)
+	}
+	if afterHumanWithdraw.Findings[0].TriageStatus != store.FindingTriageDisputed {
+		t.Fatalf("finding triage_status after human withdrawn reply = %q, want disputed", afterHumanWithdraw.Findings[0].TriageStatus)
+	}
+
+	// Failed stance must be rejected for main_agent challenges and unlinked replies.
+	if _, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:         rev.ID,
+		AuditID:          auditID,
+		FindingID:        findingID,
+		ReplyToMessageID: mainChallenge.Message.ID,
+		Reviewer:         store.ReviewerAgy,
+		Stance:           store.FindingStanceFailed,
+		BodyMD:           "Follow-up failed on main challenge.",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for failed stance on main_agent challenge, got %v", err)
+	}
+	if _, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:  rev.ID,
+		AuditID:   auditID,
+		FindingID: findingID,
+		Reviewer:  store.ReviewerAgy,
+		Stance:    store.FindingStanceFailed,
+		BodyMD:    "Unlinked failed reply.",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unlinked failed stance, got %v", err)
+	}
+
+	// Failed human follow-up records a sanitized failed reply idempotently without mutating triage/severity.
+	secretErr := "Follow-up failed: token=" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
+	afterFailReply, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:          rev.ID,
+		AuditID:           auditID,
+		FindingID:         findingID,
+		ReplyToMessageID:  humanAsk2.Message.ID,
+		Reviewer:          store.ReviewerAgy,
+		Stance:            store.FindingStanceFailed,
+		BodyMD:            secretErr,
+		UpdatedSeverity:   store.FindingSeverityLow,
+		UpdatedLikelihood: store.FindingLikelihoodLow,
+	})
+	if err != nil {
+		t.Fatalf("RecordReviewFindingReply(failed): %v", err)
+	}
+	if afterFailReply.Audit.Status != store.AuditStatusRebuttalRunning {
+		t.Fatalf("audit status after failed human reply = %q, want rebuttal_running", afterFailReply.Audit.Status)
+	}
+	if afterFailReply.Findings[0].TriageStatus != store.FindingTriageDisputed ||
+		afterFailReply.Findings[0].Severity != store.FindingSeverityHigh ||
+		afterFailReply.Findings[0].Likelihood != store.FindingLikelihoodMedium {
+		t.Fatalf("failed reply must not mutate finding fields: %+v", afterFailReply.Findings[0])
+	}
+	var failMsg *store.ReviewFindingMessage
+	for i := range afterFailReply.Findings[0].Messages {
+		m := &afterFailReply.Findings[0].Messages[i]
+		if m.ReplyToMessageID == humanAsk2.Message.ID {
+			failMsg = m
+		}
+	}
+	if failMsg == nil || failMsg.Stance != store.FindingStanceFailed || strings.Contains(failMsg.BodyMD, "ghp_") {
+		t.Fatalf("expected redacted failed reply message for humanAsk2, got %+v", failMsg)
+	}
+
+	// Duplicate failed reply for the same ReplyToMessageID is idempotent.
+	afterDupFail, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:         rev.ID,
+		AuditID:          auditID,
+		FindingID:        findingID,
+		ReplyToMessageID: humanAsk2.Message.ID,
+		Reviewer:         store.ReviewerAgy,
+		Stance:           store.FindingStanceFailed,
+		BodyMD:           "Follow-up failed: duplicate",
+	})
+	if err != nil {
+		t.Fatalf("RecordReviewFindingReply(duplicate failed): %v", err)
+	}
+	dupCount := 0
+	for _, m := range afterDupFail.Findings[0].Messages {
+		if m.Author == store.FindingMessageAuthorReviewer && m.ReplyToMessageID == humanAsk2.Message.ID {
+			dupCount++
+		}
+	}
+	if dupCount != 1 {
+		t.Fatalf("expected 1 failed reply for humanAsk2, got %d", dupCount)
+	}
+
+	// Unknown reply_to_message_id on this finding returns ErrInvalidInput.
+	if _, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:         rev.ID,
+		AuditID:          auditID,
+		FindingID:        findingID,
+		ReplyToMessageID: 999999,
+		Reviewer:         store.ReviewerAgy,
+		Stance:           store.FindingStanceMaintained,
+		BodyMD:           "Orphan reply.",
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for unknown reply_to_message_id, got %v", err)
+	}
+
+	// Reviewer answering mainChallenge DOES clear disputed and moves audit back to awaiting_triage.
+	afterMainReply, err := s.RecordReviewFindingReply(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:         rev.ID,
+		AuditID:          auditID,
+		FindingID:        findingID,
+		ReplyToMessageID: mainChallenge.Message.ID,
+		Reviewer:         store.ReviewerAgy,
+		Stance:           store.FindingStanceMaintained,
+		BodyMD:           "Confirmed caller does not check nil on this branch.",
+	})
+	if err != nil {
+		t.Fatalf("RecordReviewFindingReply(main_agent): %v", err)
+	}
+	if afterMainReply.Audit.Status != store.AuditStatusAwaitingTriage {
+		t.Fatalf("audit status after main_agent reply = %q, want awaiting_triage", afterMainReply.Audit.Status)
+	}
+	if afterMainReply.Findings[0].TriageStatus != store.FindingTriagePending {
+		t.Fatalf("finding triage_status after main_agent reply = %q, want pending", afterMainReply.Findings[0].TriageStatus)
+	}
+}

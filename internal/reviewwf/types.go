@@ -72,18 +72,21 @@ const (
 	ActivityRunReviewerFollowup = "RunReviewerFollowup"
 	ActivityFinalizeAudit       = "FinalizeAudit"
 	ActivityCancelAudit         = "CancelAudit"
+	ActivityFailFollowup        = "FailFollowup"
 
 	DefaultAuditIdleTimeout        = 7 * 24 * time.Hour
 	DefaultReviewerRunTimeout      = 30 * time.Minute
 	DefaultReviewerHeartbeat       = 45 * time.Second
 	DefaultFollowupRunTimeout      = 15 * time.Minute
+	DefaultFollowupScheduleTimeout = 45 * time.Minute
 	DefaultFinalizeHTTPTimeout     = time.Minute
 	DefaultFinalizeScheduleTimeout = 30 * time.Minute
 	DefaultCancelScheduleTimeout   = 5 * time.Minute
 
-	ErrTypeAuthExpired  = "AuthExpired"
-	ErrTypeInvalidInput = "InvalidInput"
-	ErrTypeRateLimited  = "RateLimited"
+	ErrTypeAuthExpired    = "AuthExpired"
+	ErrTypeInvalidInput   = "InvalidInput"
+	ErrTypeRateLimited    = "RateLimited"
+	ErrTypeUpdateRejected = "UpdateRejected"
 )
 
 // DefaultReviewers returns the default list of independent reviewers when none are specified.
@@ -182,6 +185,22 @@ type FinalizeAuditInput struct {
 	AuditID         string                `json:"audit_id"`
 	FailedReviewers []FailedReviewerError `json:"failed_reviewers,omitempty"`
 	RebuttalFailure string                `json:"rebuttal_failure,omitempty"`
+}
+
+// FinalizeAuditResult returns reconciled completed reviewer sessions from Krakozhia so workflow
+// state stays aligned if a reviewer committed results before a Temporal activity timeout.
+type FinalizeAuditResult struct {
+	CompletedSessions map[Reviewer]string `json:"completed_sessions,omitempty"`
+}
+
+// FailFollowupInput records a terminal human follow-up activity failure in Krakozhia.
+type FailFollowupInput struct {
+	ReviewID  string   `json:"review_id"`
+	AuditID   string   `json:"audit_id"`
+	FindingID int64    `json:"finding_id"`
+	MessageID int64    `json:"message_id"`
+	Reviewer  Reviewer `json:"reviewer"`
+	Error     string   `json:"error,omitempty"`
 }
 
 // CancelAuditInput marks the audit cancelled in Krakozhia on workflow cancellation or idle expiration.

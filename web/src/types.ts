@@ -210,7 +210,8 @@ export type ReviewFindingStance =
   | "question"
   | "maintained"
   | "revised"
-  | "withdrawn";
+  | "withdrawn"
+  | "failed";
 
 export interface ReviewAudit {
   id: string;
