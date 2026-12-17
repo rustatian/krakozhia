@@ -200,43 +200,6 @@ func fakeTestSecret() string {
 	return "ghp_" + strings.Repeat("a", 36)
 }
 
-func TestFormatAgentErrorRedactsSecrets(t *testing.T) {
-	t.Parallel()
-
-	sec := fakeTestSecret()
-	cases := []struct {
-		name   string
-		output string
-		want   string
-		forbid string
-	}{
-		{
-			name:   "plain_error_excerpt",
-			output: "build failed on step 1",
-			want:   "invalid argument: build failed on step 1",
-		},
-		{
-			name:   "secret_bearing_output_redacted",
-			output: "Bearer " + sec + " leaked",
-			want:   "[output redacted: matched secret rule]",
-			forbid: sec,
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			got := formatAgentError(os.ErrInvalid, tc.output)
-			if !strings.Contains(got, tc.want) {
-				t.Fatalf("got %q, want %q", got, tc.want)
-			}
-			if tc.forbid != "" && strings.Contains(got, tc.forbid) {
-				t.Fatalf("got %q contains forbidden secret", got)
-			}
-		})
-	}
-}
-
 func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 	t.Parallel()
 

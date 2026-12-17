@@ -23,6 +23,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
+	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -39,7 +40,6 @@ const (
 	reviewStatusPushTimeout    = 3 * time.Second
 	reviewWorkerStopTimeout    = 15 * time.Second
 	defaultReviewerMaxAttempts = int32(3)
-	maxWorkerErrorExcerpt      = 400
 )
 
 // Config configures the local Temporal multi-agent review worker.
@@ -292,13 +292,13 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 			return reviewwf.ReviewerTaskResult{}, ctx.Err()
 		}
 		hints := classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText)
-		errText := formatAgentError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText))
+		errText := secrets.FormatRedactedError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText), secrets.DefaultErrorExcerptRunes)
 		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, errors.New(errText), hints)
 	}
 
 	payload, err := decodeStructuredJSON[reviewerAuditPayload](cliRes.FinalText)
 	if err != nil {
-		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, errors.New(formatAgentError(err, cliRes.FinalText)), reviewerErrorHints{})
+		return a.handleReviewerError(ctx, in.ReviewID, in.AuditID, reviewer, sessionID, errors.New(secrets.FormatRedactedError(err, cliRes.FinalText, secrets.DefaultErrorExcerptRunes)), reviewerErrorHints{})
 	}
 
 	hb.Update(ctx, sessionID, "Uploading findings")
@@ -437,13 +437,13 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		if ctx.Err() != nil {
 			return reviewwf.FollowupTaskResult{}, ctx.Err()
 		}
-		errText := formatAgentError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText))
+		errText := secrets.FormatRedactedError(runErr, cmp.Or(cliRes.Stderr, cliRes.FinalText), secrets.DefaultErrorExcerptRunes)
 		return reviewwf.FollowupTaskResult{}, wrapCLIFailureError(errText, runErr, classifyCLIFailureHints(runErr, cliRes.Stderr, cliRes.FinalText))
 	}
 
 	payload, err := decodeStructuredJSON[reviewerFollowupPayload](cliRes.FinalText)
 	if err != nil {
-		return reviewwf.FollowupTaskResult{}, errors.New(formatAgentError(err, cliRes.FinalText))
+		return reviewwf.FollowupTaskResult{}, errors.New(secrets.FormatRedactedError(err, cliRes.FinalText, secrets.DefaultErrorExcerptRunes))
 	}
 	stance := cmp.Or(strings.ToLower(strings.TrimSpace(payload.Stance)), store.FindingStanceMaintained)
 	switch stance {

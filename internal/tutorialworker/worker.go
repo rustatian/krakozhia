@@ -20,7 +20,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
@@ -38,10 +37,7 @@ const (
 	DefaultJobTimeout = 30 * time.Minute
 )
 
-const (
-	defaultWorkerOnceQuiet = 750 * time.Millisecond
-	maxWorkerErrorExcerpt  = 400
-)
+const defaultWorkerOnceQuiet = 750 * time.Millisecond
 
 // Config configures the local tutorial generation and learner Q&A worker.
 type Config struct {
@@ -422,7 +418,7 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 	after, getErr := w.client.GetTutorial(ctx, tutorialID)
 	if getErr != nil {
 		if runErr != nil {
-			w.reportFailure(ctx, tutorialID, claimToken, result.conversationID, formatAgentError(runErr, result.output))
+			w.reportFailure(ctx, tutorialID, claimToken, result.conversationID, secrets.FormatRedactedError(runErr, result.output, secrets.DefaultErrorExcerptRunes))
 			return
 		}
 		w.logf("worker: reload tutorial %s after agent run: %v", tutorialID, getErr)
@@ -437,7 +433,7 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 	}
 
 	if runErr != nil {
-		w.reportFailure(ctx, tutorialID, claimToken, result.conversationID, formatAgentError(runErr, result.output))
+		w.reportFailure(ctx, tutorialID, claimToken, result.conversationID, secrets.FormatRedactedError(runErr, result.output, secrets.DefaultErrorExcerptRunes))
 		return
 	}
 	if after.Tutorial.Status != store.TutorialStatusReady {
@@ -503,7 +499,7 @@ func (w *tutorialWorker) processQAJob(ctx context.Context, tutorialID string, co
 
 afterQA:
 	if runErr != nil {
-		w.logf("worker: Q&A failed for %s comment %d: %s", tutorialID, thread.Root.ID, formatAgentError(runErr, result.output))
+		w.logf("worker: Q&A failed for %s comment %d: %s", tutorialID, thread.Root.ID, secrets.FormatRedactedError(runErr, result.output, secrets.DefaultErrorExcerptRunes))
 		return
 	}
 	if result.conversationID != "" &&
@@ -852,37 +848,6 @@ func decodeConvIDObject(data []byte) string {
 		return ""
 	}
 	return cmp.Or(strings.TrimSpace(p.ConversationID), strings.TrimSpace(p.CamelConvID), strings.TrimSpace(p.SessionID))
-}
-
-func formatAgentError(runErr error, output string) string {
-	msg := runErr.Error()
-	cleanOut := strings.TrimSpace(output)
-	if cleanOut != "" {
-		if len(secrets.Scan(cleanOut)) > 0 {
-			cleanOut = "[output redacted: matched secret rule]"
-		}
-		msg = msg + ": " + cleanOut
-	}
-	return truncateRunes(msg, maxWorkerErrorExcerpt)
-}
-
-func truncateRunes(s string, limit int) string {
-	if limit <= 0 {
-		return ""
-	}
-	if utf8.RuneCountInString(s) <= limit {
-		return s
-	}
-	var b strings.Builder
-	count := 0
-	for _, r := range s {
-		if count == limit {
-			break
-		}
-		b.WriteRune(r)
-		count++
-	}
-	return b.String()
 }
 
 func findTutorialCommentThread(threads []store.TutorialCommentThread, commentID int64) (store.TutorialCommentThread, bool) {

@@ -18,12 +18,10 @@ const maxTutorialPushCommits = 50
 
 // TutorialOptions configures git commit snapshot collection for a tutorial repository.
 type TutorialOptions struct {
-	RepoDir  string
-	Project  string
-	Title    string
-	Subtitle string
-	Language string
-	Range    string
+	RepoDir string
+	Project string
+	Title   string
+	Range   string
 }
 
 // TutorialSnapshot holds ordered commit steps ready to upload to the tutorial API.

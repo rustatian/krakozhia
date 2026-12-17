@@ -12,7 +12,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/rustatian/krakozhia/internal/safefs"
-	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/skills"
 )
@@ -461,16 +460,4 @@ func truncateRunes(s string, limit int) string {
 		count++
 	}
 	return b.String()
-}
-
-func formatAgentError(runErr error, output string) string {
-	msg := runErr.Error()
-	cleanOut := strings.TrimSpace(output)
-	if cleanOut != "" {
-		if len(secrets.Scan(cleanOut)) > 0 {
-			cleanOut = "[output redacted: matched secret rule]"
-		}
-		msg = msg + ": " + cleanOut
-	}
-	return truncateRunes(msg, maxWorkerErrorExcerpt)
 }

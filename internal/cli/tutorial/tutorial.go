@@ -85,12 +85,10 @@ When --tutorial is omitted, creates a new manual tutorial first; when --tutorial
 
 			ctx := context.Background()
 			snap, err := gitdiff.CollectTutorialSnapshot(ctx, &gitdiff.TutorialOptions{
-				RepoDir:  repoDir,
-				Project:  project,
-				Title:    title,
-				Subtitle: subtitle,
-				Language: language,
-				Range:    revRange,
+				RepoDir: repoDir,
+				Project: project,
+				Title:   title,
+				Range:   revRange,
 			})
 			if err != nil {
 				return err

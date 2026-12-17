@@ -78,7 +78,7 @@ Pass --working-tree to include staged, unstaged, and untracked changes against -
 Pushing a new revision to an existing review resets any prior approved status to open.`,
 		Example: `  krakozhia review push
   krakozhia review push --review rev_123
-  krakozhia review push --working-tree --context "internal/cli/config.go,main.go" --json
+  krakozhia review push --working-tree --context "internal/cli/clibase/config.go,main.go" --json
   krakozhia review push --range HEAD~3..HEAD --title "feat(cli): migrate to cobra"`,
 		Args: clibase.NoArgsUsage,
 		RunE: func(c *cobra.Command, _ []string) error {

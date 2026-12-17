@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Finding describes one secret pattern match in a line of text.
@@ -72,4 +73,40 @@ func Redact(text string) (string, int) {
 		})
 	}
 	return out, total
+}
+
+// DefaultErrorExcerptRunes caps redacted agent error excerpts returned to API status fields and logs.
+const DefaultErrorExcerptRunes = 400
+
+// FormatRedactedError combines runErr with a trimmed output excerpt, replacing output that matches
+// any secret rule, and truncates the result to at most maxRunes Unicode runes.
+func FormatRedactedError(runErr error, output string, maxRunes int) string {
+	msg := runErr.Error()
+	cleanOut := strings.TrimSpace(output)
+	if cleanOut != "" {
+		if len(Scan(cleanOut)) > 0 {
+			cleanOut = "[output redacted: matched secret rule]"
+		}
+		msg = msg + ": " + cleanOut
+	}
+	return truncateRunes(msg, maxRunes)
+}
+
+func truncateRunes(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count == limit {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
 }
