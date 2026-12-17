@@ -202,11 +202,12 @@ func (s *Store) ChallengeReviewFinding(ctx context.Context, in *ChallengeReviewF
 		finding.MainAgentRebuttals++
 		if _, err := tx.Exec(ctx, `
 			UPDATE review_audits
-			SET status = $2, updated_at = NOW()
+			SET status = $2, error_message = '', updated_at = NOW()
 			WHERE id = $1`, audit.ID, AuditStatusRebuttalRunning); err != nil {
 			return ChallengeReviewFindingResult{}, err
 		}
 		audit.Status = AuditStatusRebuttalRunning
+		audit.ErrorMessage = ""
 	}
 
 	msg, err := scanReviewFindingMessage(tx.QueryRow(ctx, `
@@ -463,9 +464,14 @@ func (s *Store) RecordReviewFindingReply(ctx context.Context, in *RecordReviewFi
 			nextAuditStatus = AuditStatusAwaitingTriage
 		}
 	}
+	clearError := nextAuditStatus == AuditStatusAwaitingTriage && stance != FindingStanceFailed
 	if _, err := tx.Exec(ctx, `
-		UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
-		auditID, nextAuditStatus); err != nil {
+		UPDATE review_audits
+		SET status = $2,
+		    error_message = CASE WHEN $3 THEN '' ELSE error_message END,
+		    updated_at = NOW()
+		WHERE id = $1`,
+		auditID, nextAuditStatus, clearError); err != nil {
 		return ReviewAuditDetail{}, err
 	}
 
@@ -577,6 +583,7 @@ func (s *Store) TriageReviewFindings(ctx context.Context, in *TriageReviewFindin
 	if _, err := tx.Exec(ctx, `
 		UPDATE review_audits
 		SET status = $2,
+		    error_message = '',
 		    triage_summary_md = CASE WHEN $3 <> '' THEN $3 ELSE triage_summary_md END,
 		    updated_at = NOW()
 		WHERE id = $1`,
@@ -753,7 +760,7 @@ func (s *Store) SubmitReviewFixPlan(ctx context.Context, in *SubmitReviewFixPlan
 		nextStatus = AuditStatusFixesApproved
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
+		UPDATE review_audits SET status = $2, error_message = '', updated_at = NOW() WHERE id = $1`,
 		auditID, nextStatus); err != nil {
 		return ReviewAuditDetail{}, err
 	}
@@ -897,7 +904,7 @@ func (s *Store) SubmitQueuedReviewFixPlan(ctx context.Context, reviewID, auditID
 		nextStatus = AuditStatusFixesApproved
 	}
 	if _, err := tx.Exec(ctx, `
-		UPDATE review_audits SET status = $2, updated_at = NOW() WHERE id = $1`,
+		UPDATE review_audits SET status = $2, error_message = '', updated_at = NOW() WHERE id = $1`,
 		cleanAudit, nextStatus); err != nil {
 		return ReviewAuditDetail{}, err
 	}
@@ -1003,7 +1010,7 @@ func (s *Store) MarkReviewFindingsFixed(ctx context.Context, reviewID string, fi
 		if remaining == 0 {
 			if _, err := tx.Exec(ctx, `
 				UPDATE review_audits
-				SET status = $2, updated_at = NOW()
+				SET status = $2, error_message = '', updated_at = NOW()
 				WHERE id = $1 AND status = $3`,
 				aid, AuditStatusCompleted, AuditStatusFixesApproved); err != nil {
 				return ReviewAuditDetail{}, err
