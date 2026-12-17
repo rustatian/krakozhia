@@ -1,4 +1,4 @@
-package cli
+package reviewworker
 
 import (
 	"cmp"
@@ -9,8 +9,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/rustatian/krakozhia/internal/safefs"
+	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/skills"
 )
@@ -440,4 +442,35 @@ func storeValidateSkillDirName(name string) (string, error) {
 		return "", fmt.Errorf("invalid skill directory name %q", name)
 	}
 	return name, nil
+}
+
+func truncateRunes(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count == limit {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
+}
+
+func formatAgentError(runErr error, output string) string {
+	msg := runErr.Error()
+	cleanOut := strings.TrimSpace(output)
+	if cleanOut != "" {
+		if len(secrets.Scan(cleanOut)) > 0 {
+			cleanOut = "[output redacted: matched secret rule]"
+		}
+		msg = msg + ": " + cleanOut
+	}
+	return truncateRunes(msg, maxWorkerErrorExcerpt)
 }

@@ -1,24 +1,21 @@
-package cli
+// Package reviewworker implements the local Temporal worker for multi-agent code reviews.
+package reviewworker
 
 import (
 	"cmp"
 	"context"
-	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
-	"github.com/spf13/cobra"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
@@ -30,17 +27,23 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
+// Default workstation review worker settings.
 const (
-	defaultReviewTemporalAddr  = "127.0.0.1:7233"
-	defaultAgyReviewMode       = "plan"
+	DefaultTemporalAddr = "127.0.0.1:7233"
+	DefaultAgyMode      = "plan"
+)
+
+const (
 	reviewHeartbeatInterval    = 15 * time.Second
 	reviewStatusPushMinGap     = 5 * time.Second
 	reviewStatusPushTimeout    = 3 * time.Second
 	reviewWorkerStopTimeout    = 15 * time.Second
 	defaultReviewerMaxAttempts = int32(3)
+	maxWorkerErrorExcerpt      = 400
 )
 
-type reviewWorkerConfig struct {
+// Config configures the local Temporal multi-agent review worker.
+type Config struct {
 	TemporalAddress     string
 	TemporalNamespace   string
 	WorkflowTaskQueue   string
@@ -57,156 +60,7 @@ type reviewWorkerConfig struct {
 	Stdout              io.Writer
 }
 
-func newReviewWorkerCmd(env *cliEnv) *cobra.Command {
-	var (
-		temporalAddr        string
-		temporalNamespace   string
-		workflowQueue       string
-		reviewerQueuePrefix string
-		reviewersRaw        string
-		agyCmd              string
-		agyMode             string
-		codexCmd            string
-		agyConcurrency      int
-		codexConcurrency    int
-		workRoot            string
-		repoMaps            repoMapFlag
-		skillsDirs          []string
-	)
-
-	cmd := &cobra.Command{
-		Use:   "worker",
-		Short: "Run the local Temporal worker for multi-agent code reviews",
-		Long: `Connect to the Temporal cluster from this workstation and poll workflow and per-reviewer activity task queues.
-Runs subscription-backed CLI reviewers (agy and codex) in read-only mode against materialized review snapshots and optional --repo-map checkouts, streaming heartbeats and stage updates back to Krakozhia.
-Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-token rotation.`,
-		Example: `  krakozhia review worker --temporal-address 10.5.0.30:7233 --repo-map krakozhia=/abs/path/to/krakozhia
-  KRAKOZHIA_TEMPORAL_ADDRESS=10.5.0.30:7233 krakozhia review worker`,
-		Args: noArgsUsage,
-		RunE: func(c *cobra.Command, _ []string) error {
-			client, _, err := env.loadClient()
-			if err != nil {
-				return err
-			}
-			addr := strings.TrimSpace(temporalAddr)
-			if !c.Flags().Changed("temporal-address") {
-				addr = cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_TEMPORAL_ADDRESS")), defaultReviewTemporalAddr)
-			}
-			ns := strings.TrimSpace(temporalNamespace)
-			if !c.Flags().Changed("temporal-namespace") {
-				ns = cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_TEMPORAL_NAMESPACE")), "default")
-			}
-			wfQueue := strings.TrimSpace(workflowQueue)
-			if !c.Flags().Changed("workflow-task-queue") {
-				wfQueue = cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_TEMPORAL_TASK_QUEUE")), reviewwf.DefaultWorkflowTaskQueue)
-			}
-			var reviewers []string
-			for item := range strings.SplitSeq(reviewersRaw, ",") {
-				if trimmed := strings.TrimSpace(item); trimmed != "" {
-					reviewers = append(reviewers, trimmed)
-				}
-			}
-
-			cfg := &reviewWorkerConfig{
-				TemporalAddress:     addr,
-				TemporalNamespace:   ns,
-				WorkflowTaskQueue:   wfQueue,
-				ReviewerQueuePrefix: strings.TrimSpace(reviewerQueuePrefix),
-				Reviewers:           reviewers,
-				AgyCmd:              strings.TrimSpace(agyCmd),
-				AgyMode:             strings.TrimSpace(agyMode),
-				CodexCmd:            strings.TrimSpace(codexCmd),
-				AgyConcurrency:      agyConcurrency,
-				CodexConcurrency:    codexConcurrency,
-				WorkRoot:            strings.TrimSpace(workRoot),
-				RepoMap:             repoMaps,
-				SkillsDirs:          skillsDirs,
-				Stdout:              env.stdout,
-			}
-
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-			return runReviewTemporalWorker(ctx, client, cfg)
-		},
-	}
-
-	cmd.Flags().StringVar(&temporalAddr, "temporal-address", defaultReviewTemporalAddr, "Temporal frontend host:port (or KRAKOZHIA_TEMPORAL_ADDRESS)")
-	cmd.Flags().StringVar(&temporalNamespace, "temporal-namespace", "default", "Temporal namespace (or KRAKOZHIA_TEMPORAL_NAMESPACE)")
-	cmd.Flags().StringVar(&workflowQueue, "workflow-task-queue", reviewwf.DefaultWorkflowTaskQueue, "Temporal workflow task queue")
-	cmd.Flags().StringVar(&reviewerQueuePrefix, "reviewer-queue-prefix", reviewwf.ReviewerTaskQueuePrefix, "Prefix for per-reviewer activity task queues")
-	cmd.Flags().StringVar(&reviewersRaw, "reviewers", "agy,codex", "Comma-separated reviewers to poll on this workstation")
-	cmd.Flags().StringVar(&agyCmd, "agy-cmd", "agy", "Path or executable name for the Antigravity CLI")
-	cmd.Flags().StringVar(&agyMode, "agy-mode", defaultAgyReviewMode, "Permission mode passed to agy --mode (plan or auto)")
-	cmd.Flags().StringVar(&codexCmd, "codex-cmd", "codex", "Path or executable name for the Codex CLI")
-	cmd.Flags().IntVar(&agyConcurrency, "agy-concurrency", 1, "Maximum concurrent agy review activities on this host")
-	cmd.Flags().IntVar(&codexConcurrency, "codex-concurrency", 1, "Maximum concurrent codex review activities on this host (keep 1 to protect OAuth token rotation)")
-	cmd.Flags().StringVar(&workRoot, "work-root", "", "Optional base directory for temporary read-only audit workspaces")
-	cmd.Flags().Var(&repoMaps, "repo-map", "Repeatable read-only local checkout mapping in project=/abs/path format")
-	cmd.Flags().StringArrayVar(&skillsDirs, "skills-dir", nil, "Repeatable extra host skill directory to expose read-only alongside ~/.agents/skills and ~/.gemini/config/skills")
-	return cmd
-}
-
-func newReviewAuditCmd(env *cliEnv) *cobra.Command {
-	var (
-		mode         string
-		revision     int
-		baseRevision int
-		reviewersRaw string
-		jsonOut      bool
-	)
-	cmd := &cobra.Command{
-		Use:   "audit <review-id>",
-		Short: "Trigger a multi-agent review audit (full or delta)",
-		Long: `Start a Temporal multi-agent review audit for a ready review revision.
-Use --mode delta on Revision 2+ to resume prior reviewer sessions and verify only Rev N -> Rev N+1.`,
-		Example: `  krakozhia review audit rev_123
-  krakozhia review audit rev_123 --mode delta`,
-		Args: exactArgsUsage(1),
-		RunE: func(_ *cobra.Command, args []string) error {
-			client, _, err := env.loadClient()
-			if err != nil {
-				return err
-			}
-			var reviewers []string
-			for item := range strings.SplitSeq(reviewersRaw, ",") {
-				if trimmed := strings.TrimSpace(item); trimmed != "" {
-					reviewers = append(reviewers, trimmed)
-				}
-			}
-			res, err := client.StartReviewAudit(context.Background(), strings.TrimSpace(args[0]), &server.StartReviewAuditRequest{
-				Revision:     revision,
-				Mode:         strings.TrimSpace(mode),
-				BaseRevision: baseRevision,
-				Reviewers:    reviewers,
-			})
-			if err != nil {
-				return err
-			}
-			if jsonOut {
-				raw, err := json.Marshal(res)
-				if err != nil {
-					return err
-				}
-				_, err = fmt.Fprintln(env.stdout, string(raw))
-				return err
-			}
-			_, err = fmt.Fprintf(env.stdout, "Audit ID: %s\nReview ID: %s\nRevision: %d (%s)\nStatus: %s\nWorkflow ID: %s\n",
-				res.Audit.ID, res.Audit.ReviewID, res.Audit.Revision, res.Audit.Mode, res.Audit.Status, res.Audit.WorkflowID)
-			if err == nil && res.WorkflowURL != "" {
-				_, err = fmt.Fprintf(env.stdout, "Temporal UI: %s\n", res.WorkflowURL)
-			}
-			return err
-		},
-	}
-	cmd.Flags().StringVar(&mode, "mode", store.AuditModeFull, "Audit mode: full or delta")
-	cmd.Flags().IntVar(&revision, "revision", 0, "Target revision (0 uses latest ready revision)")
-	cmd.Flags().IntVar(&baseRevision, "base-revision", 0, "Base revision for delta mode (0 uses revision-1)")
-	cmd.Flags().StringVar(&reviewersRaw, "reviewers", "", "Optional comma-separated reviewer list override")
-	cmd.Flags().BoolVar(&jsonOut, "json", false, "Print JSON response")
-	return cmd
-}
-
-func validateReviewWorkerConfig(cfg *reviewWorkerConfig) (map[string]string, error) {
+func validateConfig(cfg *Config) (map[string]string, error) {
 	if cfg == nil {
 		return nil, errors.New("worker config is required")
 	}
@@ -263,8 +117,9 @@ func validateReviewWorkerConfig(cfg *reviewWorkerConfig) (map[string]string, err
 	return resolvedBins, nil
 }
 
-func runReviewTemporalWorker(ctx context.Context, apiClient *apiclient.Client, cfg *reviewWorkerConfig) error {
-	resolvedBins, err := validateReviewWorkerConfig(cfg)
+// Run connects to Temporal and polls the review workflow and per-reviewer activity queues until ctx is canceled.
+func Run(ctx context.Context, apiClient *apiclient.Client, cfg *Config) error {
+	resolvedBins, err := validateConfig(cfg)
 	if err != nil {
 		return err
 	}
@@ -347,7 +202,7 @@ func runReviewTemporalWorker(ctx context.Context, apiClient *apiclient.Client, c
 
 type reviewWorkerActivities struct {
 	client       *apiclient.Client
-	cfg          *reviewWorkerConfig
+	cfg          *Config
 	resolvedBins map[string]string
 }
 

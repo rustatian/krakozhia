@@ -1,6 +1,6 @@
 //go:build windows
 
-package cli
+package tutorialworker
 
 import (
 	json "encoding/json/v2"

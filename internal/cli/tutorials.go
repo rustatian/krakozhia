@@ -19,6 +19,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/gitdiff"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/tutorialworker"
 )
 
 func newTutorialCmd(env *cliEnv) *cobra.Command {
@@ -273,6 +274,66 @@ func newTutorialDeleteCmd(env *cliEnv) *cobra.Command {
 			return err
 		},
 	}
+}
+
+func newTutorialWorkerCmd(env *cliEnv) *cobra.Command {
+	var (
+		workerID     string
+		agentCmd     string
+		workRoot     string
+		heartbeat    time.Duration
+		staleAfter   time.Duration
+		jobTimeout   time.Duration
+		afterComment int64
+		once         bool
+		repoMaps     repoMapFlag
+	)
+	cmd := &cobra.Command{
+		Use:   "worker",
+		Short: "Run the local tutorial generation and learner Q&A worker",
+		Long: `Connect to Krakozhia over SSE, claim requested tutorials, materialize read-only PR context in a temporary workspace, run the local coding agent to generate commit steps and notes, and answer learner Q&A comment threads.
+Pass --repo-map repeatedly to map project slugs to read-only local checkouts for extra source context.
+Pass --once to drain pending tutorials and open learner comments and exit.`,
+		Example: `  krakozhia tutorial worker --agent-cmd agy --repo-map krakozhia=/abs/path/to/krakozhia
+  krakozhia tutorial worker --once --work-root /tmp/tutorial-work`,
+		Args: noArgsUsage,
+		RunE: func(c *cobra.Command, _ []string) error {
+			client, _, err := env.loadClient()
+			if err != nil {
+				return err
+			}
+			resolvedWorkerID := workerID
+			if !c.Flags().Changed("worker-id") {
+				resolvedWorkerID = tutorialworker.DefaultWorkerID()
+			}
+			cfg := tutorialworker.Config{
+				WorkerID:     strings.TrimSpace(resolvedWorkerID),
+				AgentCmd:     strings.TrimSpace(agentCmd),
+				WorkRoot:     strings.TrimSpace(workRoot),
+				RepoMap:      repoMaps,
+				Heartbeat:    heartbeat,
+				StaleAfter:   staleAfter,
+				JobTimeout:   jobTimeout,
+				AfterComment: afterComment,
+				Once:         once,
+				Stdout:       env.stdout,
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			return tutorialworker.Run(ctx, client, &cfg)
+		},
+	}
+	cmd.Flags().StringVar(&workerID, "worker-id", "", "Unique worker identifier (defaults to <hostname>-<pid>)")
+	cmd.Flags().StringVar(&agentCmd, "agent-cmd", tutorialworker.DefaultAgentCmd, "Local coding agent executable name or path")
+	cmd.Flags().StringVar(&workRoot, "work-root", "", "Base directory for temporary tutorial workspaces")
+	cmd.Flags().DurationVar(&heartbeat, "heartbeat", tutorialworker.DefaultHeartbeat, "Lease heartbeat interval while a tutorial is generating")
+	cmd.Flags().DurationVar(&staleAfter, "stale-after", tutorialworker.DefaultStaleAfter, "Threshold before reclaiming a stale worker claim")
+	cmd.Flags().DurationVar(&jobTimeout, "job-timeout", tutorialworker.DefaultJobTimeout, "Maximum runtime per coding agent invocation")
+	cmd.Flags().Int64Var(&afterComment, "after-comment", 0, "Replay learner comments created after this comment ID")
+	cmd.Flags().BoolVar(&once, "once", false, "Process pending tutorials and open comments, then exit")
+	cmd.Flags().Var(&repoMaps, "repo-map", "Repeatable read-only local checkout mapping in project=/abs/path format")
+	return cmd
 }
 
 func encodeIndentedJSON(w io.Writer, v any) error {

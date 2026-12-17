@@ -1,4 +1,4 @@
-package cli
+package tutorialworker
 
 import (
 	"bytes"
@@ -18,75 +18,6 @@ import (
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
-
-func TestRepoMapFlagSet(t *testing.T) {
-	t.Parallel()
-
-	krakozhiaDir := filepath.Join(t.TempDir(), "krakozhia")
-	rapiraDir := filepath.Join(t.TempDir(), "rapira")
-
-	cases := []struct {
-		name    string
-		inputs  []string
-		want    map[string]string
-		wantErr string
-	}{
-		{
-			name:   "valid_single_and_multiple_clean",
-			inputs: []string{"krakozhia=" + krakozhiaDir, "rapira=" + rapiraDir + "//"},
-			want: map[string]string{
-				"krakozhia": krakozhiaDir,
-				"rapira":    rapiraDir,
-			},
-		},
-		{
-			name:    "missing_equals",
-			inputs:  []string{"krakozhia"},
-			wantErr: "expected project=/abs/path",
-		},
-		{
-			name:    "relative_path_rejected",
-			inputs:  []string{"krakozhia=relative/dir"},
-			wantErr: "must be an absolute path",
-		},
-		{
-			name:    "invalid_project_rejected",
-			inputs:  []string{"bad/project=/tmp/dir"},
-			wantErr: "invalid --repo-map project",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			var flagVal repoMapFlag
-			var err error
-			for _, in := range tc.inputs {
-				err = flagVal.Set(in)
-				if err != nil {
-					break
-				}
-			}
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected err: %v", err)
-			}
-			if len(flagVal) != len(tc.want) {
-				t.Fatalf("len = %d, want %d", len(flagVal), len(tc.want))
-			}
-			for k, wantV := range tc.want {
-				if flagVal[k] != wantV {
-					t.Fatalf("flagVal[%q] = %q, want %q", k, flagVal[k], wantV)
-				}
-			}
-		})
-	}
-}
 
 func TestValidateWorkerConfig(t *testing.T) {
 	t.Parallel()
@@ -124,14 +55,14 @@ func TestValidateWorkerConfig(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			cfg := workerConfig{
+			cfg := Config{
 				WorkerID:   "w-1",
 				AgentCmd:   tc.agentCmd,
 				Heartbeat:  time.Second,
 				StaleAfter: time.Minute,
 				JobTimeout: time.Minute,
 			}
-			err := validateWorkerConfig(&cfg)
+			err := validateConfig(&cfg)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
@@ -351,7 +282,7 @@ func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	w := newTutorialWorker(apiclient.New(srv.URL, "tok"), &workerConfig{})
+	w := newTutorialWorker(apiclient.New(srv.URL, "tok"), &Config{})
 	if err := w.materializeReviewReference(t.Context(), t.TempDir(), "rev_bad"); err == nil {
 		t.Fatal("expected traversal path rejection, got nil")
 	}
@@ -447,7 +378,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			"KRK_HELPER_TUT_ID": tutID,
 		})
 
-		cfg := workerConfig{
+		cfg := Config{
 			WorkerID:        "test-worker-1",
 			AgentCmd:        scriptPath,
 			Heartbeat:       20 * time.Millisecond,
@@ -456,7 +387,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			Once:            true,
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
-		if err := runWorkerLoop(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
+		if err := Run(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 		if claims.Load() != 1 {
@@ -517,7 +448,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 		scriptPath := writeHelperAgentScript(t, map[string]string{
 			"KRK_HELPER_MODE": "gen_fail",
 		})
-		cfg := workerConfig{
+		cfg := Config{
 			WorkerID:        "test-worker-2",
 			AgentCmd:        scriptPath,
 			Heartbeat:       time.Second,
@@ -526,7 +457,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			Once:            true,
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
-		if err := runWorkerLoop(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
+		if err := Run(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 		mu.Lock()
@@ -596,7 +527,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 		scriptPath := writeHelperAgentScript(t, map[string]string{
 			"KRK_HELPER_MODE": "gen_sleep",
 		})
-		cfg := workerConfig{
+		cfg := Config{
 			WorkerID:        "worker-a",
 			AgentCmd:        scriptPath,
 			Heartbeat:       30 * time.Millisecond,
@@ -606,7 +537,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
 		start := time.Now()
-		if err := runWorkerLoop(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
+		if err := Run(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 		if elapsed := time.Since(start); elapsed > 3*time.Second {
@@ -688,7 +619,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			"KRK_HELPER_REPO_SEEN": repoSeenFile,
 		})
 
-		cfg := workerConfig{
+		cfg := Config{
 			WorkerID:        "test-worker-qa",
 			AgentCmd:        scriptPath,
 			Heartbeat:       time.Second,
@@ -697,7 +628,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			Once:            true,
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
-		if err := runWorkerLoop(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
+		if err := Run(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 

@@ -1,4 +1,4 @@
-package cli
+package reviewworker
 
 import (
 	json "encoding/json/v2"
@@ -306,8 +306,8 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		apiClient := apiclient.New(ts.URL, "tok")
 		acts := &reviewWorkerActivities{
 			client: apiClient,
-			cfg: &reviewWorkerConfig{
-				AgyMode:  defaultAgyReviewMode,
+			cfg: &Config{
+				AgyMode:  DefaultAgyMode,
 				WorkRoot: filepath.Join(tmpDir, "work"),
 			},
 			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
@@ -465,7 +465,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		apiClient := apiclient.New(ts.URL, "tok")
 		acts := &reviewWorkerActivities{
 			client:       apiClient,
-			cfg:          &reviewWorkerConfig{AgyMode: defaultAgyReviewMode, WorkRoot: filepath.Join(tmpDir, "work")},
+			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
 			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 		}
 
@@ -569,7 +569,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 
 		acts := &reviewWorkerActivities{
 			client:       apiclient.New(ts.URL, "tok"),
-			cfg:          &reviewWorkerConfig{AgyMode: defaultAgyReviewMode, WorkRoot: filepath.Join(tmpDir, "work")},
+			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
 			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 		}
 		var suite testsuite.WorkflowTestSuite
@@ -623,7 +623,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 
 		acts := &reviewWorkerActivities{
 			client:       apiclient.New(ts.URL, "tok"),
-			cfg:          &reviewWorkerConfig{AgyMode: defaultAgyReviewMode, WorkRoot: filepath.Join(tmpDir, "work")},
+			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
 			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 		}
 
@@ -694,7 +694,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 
 		acts := &reviewWorkerActivities{
 			client:       apiclient.New(ts.URL, "tok"),
-			cfg:          &reviewWorkerConfig{AgyMode: defaultAgyReviewMode, WorkRoot: filepath.Join(tmpDir, "work")},
+			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
 			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 		}
 

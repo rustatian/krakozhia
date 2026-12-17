@@ -1,4 +1,5 @@
-package cli
+// Package tutorialworker implements the local SSE tutorial generation and learner Q&A worker.
+package tutorialworker
 
 import (
 	"bytes"
@@ -9,21 +10,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"net/http"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
-
-	"github.com/spf13/cobra"
+	"unicode/utf8"
 
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
@@ -33,53 +30,21 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
+// Default tutorial worker settings.
 const (
-	defaultWorkerAgentCmd   = "agy"
-	defaultWorkerHeartbeat  = 45 * time.Second
-	defaultWorkerStaleAfter = 300 * time.Second
-	defaultWorkerJobTimeout = 30 * time.Minute
-	defaultWorkerOnceQuiet  = 750 * time.Millisecond
-	maxWorkerErrorExcerpt   = 400
+	DefaultAgentCmd   = "agy"
+	DefaultHeartbeat  = 45 * time.Second
+	DefaultStaleAfter = 300 * time.Second
+	DefaultJobTimeout = 30 * time.Minute
 )
 
-type repoMapFlag map[string]string
+const (
+	defaultWorkerOnceQuiet = 750 * time.Millisecond
+	maxWorkerErrorExcerpt  = 400
+)
 
-func (m *repoMapFlag) String() string {
-	if m == nil || len(*m) == 0 {
-		return ""
-	}
-	parts := make([]string, 0, len(*m))
-	for _, k := range slices.Sorted(maps.Keys(*m)) {
-		parts = append(parts, k+"="+(*m)[k])
-	}
-	return strings.Join(parts, ",")
-}
-
-func (m *repoMapFlag) Set(raw string) error {
-	projectPart, pathPart, ok := strings.Cut(raw, "=")
-	if !ok {
-		return fmt.Errorf("invalid --repo-map %q: expected project=/abs/path", raw)
-	}
-	project, err := store.ValidateProjectName(projectPart)
-	if err != nil {
-		return fmt.Errorf("invalid --repo-map project %q: %w", projectPart, err)
-	}
-	cleanPath := filepath.Clean(strings.TrimSpace(pathPart))
-	if cleanPath == "" || !filepath.IsAbs(cleanPath) {
-		return fmt.Errorf("invalid --repo-map path %q: must be an absolute path", pathPart)
-	}
-	if *m == nil {
-		*m = map[string]string{}
-	}
-	(*m)[project] = cleanPath
-	return nil
-}
-
-func (m *repoMapFlag) Type() string {
-	return "project=/abs/path"
-}
-
-type workerConfig struct {
+// Config configures the local tutorial generation and learner Q&A worker.
+type Config struct {
 	WorkerID        string
 	AgentCmd        string
 	WorkRoot        string
@@ -106,67 +71,7 @@ type workerJob struct {
 	commentID  int64
 }
 
-func newTutorialWorkerCmd(env *cliEnv) *cobra.Command {
-	var (
-		workerID     string
-		agentCmd     string
-		workRoot     string
-		heartbeat    time.Duration
-		staleAfter   time.Duration
-		jobTimeout   time.Duration
-		afterComment int64
-		once         bool
-		repoMaps     repoMapFlag
-	)
-	cmd := &cobra.Command{
-		Use:   "worker",
-		Short: "Run the local tutorial generation and learner Q&A worker",
-		Long: `Connect to Krakozhia over SSE, claim requested tutorials, materialize read-only PR context in a temporary workspace, run the local coding agent to generate commit steps and notes, and answer learner Q&A comment threads.
-Pass --repo-map repeatedly to map project slugs to read-only local checkouts for extra source context.
-Pass --once to drain pending tutorials and open learner comments and exit.`,
-		Example: `  krakozhia tutorial worker --agent-cmd agy --repo-map krakozhia=/abs/path/to/krakozhia
-  krakozhia tutorial worker --once --work-root /tmp/tutorial-work`,
-		Args: noArgsUsage,
-		RunE: func(c *cobra.Command, _ []string) error {
-			client, _, err := env.loadClient()
-			if err != nil {
-				return err
-			}
-			resolvedWorkerID := workerID
-			if !c.Flags().Changed("worker-id") {
-				resolvedWorkerID = defaultWorkerID()
-			}
-			cfg := workerConfig{
-				WorkerID:     strings.TrimSpace(resolvedWorkerID),
-				AgentCmd:     strings.TrimSpace(agentCmd),
-				WorkRoot:     strings.TrimSpace(workRoot),
-				RepoMap:      repoMaps,
-				Heartbeat:    heartbeat,
-				StaleAfter:   staleAfter,
-				JobTimeout:   jobTimeout,
-				AfterComment: afterComment,
-				Once:         once,
-				Stdout:       env.stdout,
-			}
-			ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-
-			return runWorkerLoop(ctx, client, &cfg)
-		},
-	}
-	cmd.Flags().StringVar(&workerID, "worker-id", "", "Unique worker identifier (defaults to <hostname>-<pid>)")
-	cmd.Flags().StringVar(&agentCmd, "agent-cmd", defaultWorkerAgentCmd, "Local coding agent executable name or path")
-	cmd.Flags().StringVar(&workRoot, "work-root", "", "Base directory for temporary tutorial workspaces")
-	cmd.Flags().DurationVar(&heartbeat, "heartbeat", defaultWorkerHeartbeat, "Lease heartbeat interval while a tutorial is generating")
-	cmd.Flags().DurationVar(&staleAfter, "stale-after", defaultWorkerStaleAfter, "Threshold before reclaiming a stale worker claim")
-	cmd.Flags().DurationVar(&jobTimeout, "job-timeout", defaultWorkerJobTimeout, "Maximum runtime per coding agent invocation")
-	cmd.Flags().Int64Var(&afterComment, "after-comment", 0, "Replay learner comments created after this comment ID")
-	cmd.Flags().BoolVar(&once, "once", false, "Process pending tutorials and open comments, then exit")
-	cmd.Flags().Var(&repoMaps, "repo-map", "Repeatable read-only local checkout mapping in project=/abs/path format")
-	return cmd
-}
-
-func validateWorkerConfig(cfg *workerConfig) error {
+func validateConfig(cfg *Config) error {
 	if cfg.WorkerID == "" {
 		return errors.New("worker-id must not be empty")
 	}
@@ -209,7 +114,8 @@ func validateWorkerConfig(cfg *workerConfig) error {
 	return nil
 }
 
-func defaultWorkerID() string {
+// DefaultWorkerID builds a host-and-pid worker identifier for tutorial leases.
+func DefaultWorkerID() string {
 	host, err := os.Hostname()
 	if err != nil || strings.TrimSpace(host) == "" {
 		host = "workstation"
@@ -219,7 +125,7 @@ func defaultWorkerID() string {
 
 type tutorialWorker struct {
 	client *apiclient.Client
-	cfg    *workerConfig
+	cfg    *Config
 
 	mu               sync.Mutex
 	queue            []workerJob
@@ -232,7 +138,7 @@ type tutorialWorker struct {
 	onceReset        chan struct{}
 }
 
-func newTutorialWorker(client *apiclient.Client, cfg *workerConfig) *tutorialWorker {
+func newTutorialWorker(client *apiclient.Client, cfg *Config) *tutorialWorker {
 	return &tutorialWorker{
 		client:    client,
 		cfg:       cfg,
@@ -243,8 +149,9 @@ func newTutorialWorker(client *apiclient.Client, cfg *workerConfig) *tutorialWor
 	}
 }
 
-func runWorkerLoop(ctx context.Context, client *apiclient.Client, cfg *workerConfig) error {
-	if err := validateWorkerConfig(cfg); err != nil {
+// Run streams tutorial events over SSE and processes generation and learner Q&A jobs until ctx is canceled.
+func Run(ctx context.Context, client *apiclient.Client, cfg *Config) error {
+	if err := validateConfig(cfg); err != nil {
 		return err
 	}
 	w := newTutorialWorker(client, cfg)
@@ -957,6 +864,25 @@ func formatAgentError(runErr error, output string) string {
 		msg = msg + ": " + cleanOut
 	}
 	return truncateRunes(msg, maxWorkerErrorExcerpt)
+}
+
+func truncateRunes(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= limit {
+		return s
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if count == limit {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
 }
 
 func findTutorialCommentThread(threads []store.TutorialCommentThread, commentID int64) (store.TutorialCommentThread, bool) {
