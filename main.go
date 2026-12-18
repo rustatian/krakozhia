@@ -136,12 +136,7 @@ func runServe() error {
 		Version:      "0.1.0",
 		PublicURL:    publicURL,
 	}
-	if ghBranchClient != nil {
-		srvCfg.ReviewBranchSyncer = ghBranchClient
-	}
-	if auditWF != nil {
-		srvCfg.AuditWorkflow = auditWF
-	}
+	setOptionalReviewDeps(&srvCfg, ghBranchClient, auditWF)
 	if inf != nil {
 		srvCfg.Inference = inf
 	}
@@ -235,6 +230,15 @@ func runServe() error {
 		return errors.Join(err, shutdownAll())
 	case <-ctx.Done():
 		return shutdownAll()
+	}
+}
+
+func setOptionalReviewDeps(cfg *server.Config, branchClient *githubsync.BranchClient, auditWF *reviewwf.Client) {
+	if branchClient != nil {
+		cfg.ReviewBranchSyncer = branchClient
+	}
+	if auditWF != nil {
+		cfg.AuditWorkflow = auditWF
 	}
 }
 
