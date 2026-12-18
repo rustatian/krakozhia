@@ -5,10 +5,8 @@ import (
 	"cmp"
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -24,7 +22,9 @@ import (
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/chunk"
 	"github.com/rustatian/krakozhia/internal/githubsync"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/inference"
+	"github.com/rustatian/krakozhia/internal/reviewsvc"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -39,18 +39,13 @@ type InferenceClient interface {
 	Rerank(ctx context.Context, query string, docs []string) ([]inference.RerankResult, error)
 }
 
-// ReviewBranchFetcher fetches updated branch snapshots from GitHub for existing reviews.
-type ReviewBranchFetcher interface {
-	FetchBranchSnapshot(ctx context.Context, req *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error)
-}
-
 // Config configures a krakozhia Server.
 type Config struct {
 	Store              *store.Store
 	Inference          InferenceClient
 	GitHubSyncer       *githubsync.Syncer
-	ReviewBranchSyncer ReviewBranchFetcher
-	AuditWorkflow      AuditWorkflowClient
+	ReviewBranchSyncer reviewsvc.BranchFetcher
+	AuditWorkflow      reviewsvc.AuditWorkflowClient
 	GlobalRules        *store.GlobalRuleCache
 	Token              string
 	Version            string
@@ -60,19 +55,17 @@ type Config struct {
 
 // Server serves REST, MCP, and unified Web UI endpoints.
 type Server struct {
-	store              *store.Store
-	inf                InferenceClient
-	ghSyncer           *githubsync.Syncer
-	reviewBranchSyncer ReviewBranchFetcher
-	auditWF            AuditWorkflowClient
-	globalRules        *store.GlobalRuleCache
-	token              string
-	version            string
-	publicURL          string
-	mcpServer          *mcp.Server
-	metrics            *metricsRegistry
-	reviewHub          *reviewEventHub
-	tutorialHub        *tutorialEventHub
+	store       *store.Store
+	inf         InferenceClient
+	ghSyncer    *githubsync.Syncer
+	reviews     *reviewsvc.Service
+	globalRules *store.GlobalRuleCache
+	token       string
+	version     string
+	publicURL   string
+	mcpServer   *mcp.Server
+	metrics     *metricsRegistry
+	tutorialHub *tutorialEventHub
 
 	bgMu     sync.Mutex
 	bgClosed bool
@@ -81,24 +74,6 @@ type Server struct {
 	bgWG     sync.WaitGroup
 }
 
-type badRequestError struct {
-	msg string
-}
-
-func (e badRequestError) Error() string { return e.msg }
-
-type serviceUnavailableError struct {
-	msg string
-}
-
-func (e serviceUnavailableError) Error() string { return e.msg }
-
-type payloadTooLargeError struct {
-	msg string
-}
-
-func (e payloadTooLargeError) Error() string { return e.msg }
-
 // New constructs a Server with its MCP tool registry.
 func New(cfg Config) *Server {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
@@ -106,21 +81,25 @@ func New(cfg Config) *Server {
 	if globalRules == nil {
 		globalRules = store.NewGlobalRuleCache()
 	}
+	publicURL := strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
 	s := &Server{
-		store:              cfg.Store,
-		inf:                cfg.Inference,
-		ghSyncer:           cfg.GitHubSyncer,
-		reviewBranchSyncer: cfg.ReviewBranchSyncer,
-		auditWF:            cfg.AuditWorkflow,
-		globalRules:        globalRules,
-		token:              cfg.Token,
-		version:            cmp.Or(cfg.Version, "dev"),
-		publicURL:          strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		metrics:            newMetricsRegistry(),
-		reviewHub:          newReviewEventHub(),
-		tutorialHub:        newTutorialEventHub(cfg.TutorialKeepalive),
-		bgCtx:              bgCtx,
-		bgCancel:           bgCancel,
+		store:    cfg.Store,
+		inf:      cfg.Inference,
+		ghSyncer: cfg.GitHubSyncer,
+		reviews: reviewsvc.New(reviewsvc.Config{
+			Store:        cfg.Store,
+			BranchSyncer: cfg.ReviewBranchSyncer,
+			AuditWF:      cfg.AuditWorkflow,
+			PublicURL:    publicURL,
+		}),
+		globalRules: globalRules,
+		token:       cfg.Token,
+		version:     cmp.Or(cfg.Version, "dev"),
+		publicURL:   publicURL,
+		metrics:     newMetricsRegistry(),
+		tutorialHub: newTutorialEventHub(cfg.TutorialKeepalive),
+		bgCtx:       bgCtx,
+		bgCancel:    bgCancel,
 	}
 	s.mcpServer = s.newMCPServer()
 	return s
@@ -143,8 +122,8 @@ func (s *Server) Close() {
 	if s == nil {
 		return
 	}
-	if s.reviewHub != nil {
-		s.reviewHub.close()
+	if s.reviews != nil {
+		s.reviews.Close()
 	}
 	if s.tutorialHub != nil {
 		s.tutorialHub.close()
@@ -175,7 +154,7 @@ func (s *Server) Handler() http.Handler {
 	}, &mcp.StreamableHTTPOptions{
 		Stateless: true,
 	})
-	mux.Handle("/mcp", s.wrapRoute("/mcp", s.requireAuth(withRequestBaseURL(mcpHandler))))
+	mux.Handle("/mcp", s.wrapRoute("/mcp", s.requireAuth(httpx.WithRequestBaseURL(mcpHandler))))
 
 	s.handleAuthed(mux, "POST /api/v1/search", s.handleSearch)
 	s.handleAuthed(mux, "GET /api/v1/related", s.handleFindRelated)
@@ -211,27 +190,9 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "DELETE /api/v1/projects/aliases", s.handleDeleteProjectAlias)
 	s.handleAuthed(mux, "POST /api/v1/projects/merge", s.handleMergeProject)
 	s.handleAuthed(mux, "POST /api/v1/admin/reembed", s.handleAdminReembed)
-	s.handleAuthed(mux, "POST /api/v1/reviews", s.handleCreateReview)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/revisions", s.handleAddReviewRevision)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/sync", s.handleSyncReviewBranch)
-	s.handleAuthed(mux, "GET /api/v1/reviews", s.handleListReviews)
-	s.handleAuthed(mux, "GET /api/v1/reviews/{id}", s.handleGetReview)
-	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/audit-context", s.handleGetReviewAuditContext)
-	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/events", s.handleWatchReviewEvents)
-	s.handleAuthed(mux, "DELETE /api/v1/reviews/{id}", s.handleDeleteReview)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits", s.handleStartReviewAudit)
-	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/audits", s.handleListReviewAudits)
-	s.handleAuthed(mux, "GET /api/v1/reviews/{id}/audits/{auditID}", s.handleGetReviewAudit)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/cancel", s.handleCancelReviewAudit)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/status", s.handleUpdateReviewAuditRunStatus)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/complete", s.handleCompleteReviewAuditRun)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/fail", s.handleFailReviewAuditRun)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/retry", s.handleRetryReviewAuditRun)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/finalize", s.handleFinalizeReviewAudit)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/ask", s.handleAskReviewFinding)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/decision", s.handleSetReviewFindingDecision)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/reply", s.handleReplyReviewFinding)
-	s.handleAuthed(mux, "POST /api/v1/reviews/{id}/audits/{auditID}/fix-plan", s.handleSubmitReviewFixPlan)
+	s.reviews.RegisterAPIRoutes(func(pattern string, fn http.HandlerFunc) {
+		s.handleAuthed(mux, pattern, fn)
+	})
 	s.handleAuthed(mux, "POST /api/v1/tutorials", s.handleCreateTutorial)
 	s.handleAuthed(mux, "GET /api/v1/tutorials", s.handleListTutorials)
 	s.handleAuthed(mux, "GET /api/v1/tutorials/events", s.handleWatchGlobalTutorialEvents)
@@ -247,10 +208,7 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser := func(pattern string, fn http.HandlerFunc) {
 		mux.Handle(pattern, s.wrapRoute(pattern, crossOrigin.Handler(fn)))
 	}
-	handleBrowser("GET /reviews/api/reviews/{id}/files/{fileID}", s.handleGetReviewFile)
-	handleBrowser("GET /reviews/api/reviews/{id}/compare-file", s.handleGetReviewCompareFile)
-	handleBrowser("GET /reviews/api/reviews/{id}/events", s.handleBrowserReviewEvents)
-	handleBrowser("POST /reviews/api/reviews/{id}/files/{fileID}/viewed", s.handleBrowserSetFileViewed)
+	s.reviews.RegisterBrowserRoutes(handleBrowser)
 	handleBrowser("GET /tutorials/api/tutorials/{id}/steps/{stepIndex}/files", s.handleGetTutorialStepFiles)
 	handleBrowser("GET /tutorials/api/tutorials/{id}/events", s.handleBrowserTutorialEvents)
 	handleBrowser("GET /tutorials/api/tutorials/{id}/archive.tar.gz", s.handleDownloadTutorialArchive)
@@ -268,7 +226,7 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 		tok, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok || s.token == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(s.token)) != 1 {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="krakozhia"`)
-			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			httpx.WriteJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -277,13 +235,13 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "database": "unconfigured"})
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "database": "unconfigured"})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 	if err := s.store.Ping(ctx); err != nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "database": err.Error()})
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "database": err.Error()})
 		return
 	}
 	infStatus := "unconfigured"
@@ -294,7 +252,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 			infStatus = "ok"
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "ok", "inference": infStatus})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "ok", "inference": infStatus})
 }
 
 const (
@@ -305,13 +263,13 @@ const (
 
 func (s *Server) searchKnowledge(ctx context.Context, req api.SearchRequest) (api.SearchResponse, error) {
 	if strings.TrimSpace(req.Query) == "" {
-		return api.SearchResponse{}, badRequestError{msg: "query is required"}
+		return api.SearchResponse{}, httpx.BadRequestError{Msg: "query is required"}
 	}
 	requestedForm := cmp.Or(strings.ToLower(strings.TrimSpace(req.Form)), store.FormHybrid)
 	switch requestedForm {
 	case store.FormHybrid, store.FormVector, store.FormText:
 	default:
-		return api.SearchResponse{}, badRequestError{msg: fmt.Sprintf("invalid search form %q", req.Form)}
+		return api.SearchResponse{}, httpx.BadRequestError{Msg: fmt.Sprintf("invalid search form %q", req.Form)}
 	}
 	limit := req.Limit
 	if limit <= 0 {
@@ -399,7 +357,7 @@ func (s *Server) embedSearchQuery(ctx context.Context, form, query string) (embe
 	}
 	if s.inf == nil {
 		if form == store.FormVector {
-			return embeddedSearchQuery{}, serviceUnavailableError{msg: "embed query: inference client is not configured"}
+			return embeddedSearchQuery{}, httpx.ServiceUnavailableError{Msg: "embed query: inference client is not configured"}
 		}
 		return embeddedSearchQuery{form: store.FormText, degraded: true}, nil
 	}
@@ -408,7 +366,7 @@ func (s *Server) embedSearchQuery(ctx context.Context, form, query string) (embe
 	embedMs := msSince(start)
 	if err != nil {
 		if form == store.FormVector {
-			return embeddedSearchQuery{}, serviceUnavailableError{msg: fmt.Sprintf("embed query: %v", err)}
+			return embeddedSearchQuery{}, httpx.ServiceUnavailableError{Msg: fmt.Sprintf("embed query: %v", err)}
 		}
 		return embeddedSearchQuery{form: store.FormText, embedMs: embedMs, degraded: true}, nil
 	}
@@ -495,18 +453,18 @@ func sigmoid(x float64) float64 {
 func (s *Server) saveDocument(ctx context.Context, req api.SaveDocumentRequest) (store.SaveDocumentResult, error) {
 	project, err := store.ValidateProjectName(req.Project)
 	if err != nil {
-		return store.SaveDocumentResult{}, badRequestError{msg: err.Error()}
+		return store.SaveDocumentResult{}, httpx.BadRequestError{Msg: err.Error()}
 	}
 	name := strings.TrimSpace(req.Name)
 	docType := strings.TrimSpace(req.DocType)
 	if name == "" || docType == "" {
-		return store.SaveDocumentResult{}, badRequestError{msg: "project, name, and doc_type are required"}
+		return store.SaveDocumentResult{}, httpx.BadRequestError{Msg: "project, name, and doc_type are required"}
 	}
 	if strings.Contains(name, "#") {
-		return store.SaveDocumentResult{}, badRequestError{msg: "document name cannot contain #"}
+		return store.SaveDocumentResult{}, httpx.BadRequestError{Msg: "document name cannot contain #"}
 	}
 	if strings.TrimSpace(req.Content) == "" {
-		return store.SaveDocumentResult{}, badRequestError{msg: "content is required"}
+		return store.SaveDocumentResult{}, httpx.BadRequestError{Msg: "content is required"}
 	}
 	if findings := secrets.Scan(req.Title + "\n" + name + "\n" + req.Content); len(findings) > 0 {
 		return store.SaveDocumentResult{}, &secrets.FindingsError{Findings: findings}
@@ -550,7 +508,7 @@ func (s *Server) saveDocument(ctx context.Context, req api.SaveDocumentRequest) 
 
 func (s *Server) getDocument(ctx context.Context, id string, revision int) (api.GetDocumentResponse, error) {
 	if strings.TrimSpace(id) == "" {
-		return api.GetDocumentResponse{}, badRequestError{msg: "id is required"}
+		return api.GetDocumentResponse{}, httpx.BadRequestError{Msg: "id is required"}
 	}
 	if docID, rawIdx, hasSection := strings.Cut(id, "#"); hasSection {
 		if revision <= 0 {
@@ -604,7 +562,7 @@ func (s *Server) getDocument(ctx context.Context, id string, revision int) (api.
 func (s *Server) saveNote(ctx context.Context, req api.SaveNoteRequest) error {
 	if strings.TrimSpace(req.ID) == "" || strings.TrimSpace(req.Project) == "" ||
 		strings.TrimSpace(req.NoteType) == "" || strings.TrimSpace(req.Name) == "" {
-		return badRequestError{msg: "id, project, note_type, and name are required"}
+		return httpx.BadRequestError{Msg: "id, project, note_type, and name are required"}
 	}
 	if findings := secrets.Scan(req.ID + "\n" + req.Name + "\n" + req.Description + "\n" + req.Content); len(findings) > 0 {
 		return &secrets.FindingsError{Findings: findings}
@@ -650,7 +608,7 @@ func (s *Server) syncNotes(ctx context.Context, req api.SyncNotesRequest) api.Sy
 
 func (s *Server) recordBenchmark(ctx context.Context, in store.RecordBenchmarkInput) (store.Benchmark, error) {
 	if err := store.ValidateBenchmarkInput(in); err != nil {
-		return store.Benchmark{}, badRequestError{msg: err.Error()}
+		return store.Benchmark{}, httpx.BadRequestError{Msg: err.Error()}
 	}
 	return s.store.RecordBenchmark(ctx, in)
 }
@@ -665,7 +623,7 @@ func (s *Server) saveGlobalInstructions(ctx context.Context, req api.SaveGlobalI
 		SourceAgent: req.SourceAgent,
 	}
 	if err := store.ValidateGlobalInstructionsInput(in); err != nil {
-		return store.SaveGlobalInstructionsResult{}, badRequestError{msg: err.Error()}
+		return store.SaveGlobalInstructionsResult{}, httpx.BadRequestError{Msg: err.Error()}
 	}
 	return s.store.SaveGlobalInstructions(ctx, in)
 }
@@ -679,7 +637,7 @@ func (s *Server) listLearnings(ctx context.Context, filter store.LearningFilter)
 		filter.Status = ""
 	default:
 		if err := store.ValidateLearningStatus(status); err != nil {
-			return nil, badRequestError{msg: err.Error()}
+			return nil, httpx.BadRequestError{Msg: err.Error()}
 		}
 		filter.Status = status
 	}
@@ -695,7 +653,7 @@ func (s *Server) listLearnings(ctx context.Context, filter store.LearningFilter)
 
 func (s *Server) prepareLearningWrite(ctx context.Context, in *store.SaveLearningInput) error {
 	if err := store.ValidateLearningInput(*in); err != nil {
-		return badRequestError{msg: err.Error()}
+		return httpx.BadRequestError{Msg: err.Error()}
 	}
 	if findings := secrets.Scan(in.ID + "\n" + in.Title + "\n" + in.Content + "\n" + in.Evidence); len(findings) > 0 {
 		return &secrets.FindingsError{Findings: findings}
@@ -815,7 +773,7 @@ func (s *Server) findSimilarLearningRefs(ctx context.Context, selfID string, vec
 
 func (s *Server) deleteLearning(ctx context.Context, id string) error {
 	if strings.TrimSpace(id) == "" {
-		return badRequestError{msg: "id is required"}
+		return httpx.BadRequestError{Msg: "id is required"}
 	}
 	return s.store.DeleteLearning(ctx, id)
 }
@@ -824,10 +782,10 @@ func (s *Server) updateLearningStatus(ctx context.Context, req api.UpdateLearnin
 	id := strings.TrimSpace(req.ID)
 	status := req.Status.TrimSpace()
 	if id == "" || status == "" {
-		return store.Learning{}, badRequestError{msg: "id and status are required"}
+		return store.Learning{}, httpx.BadRequestError{Msg: "id and status are required"}
 	}
 	if err := store.ValidateLearningStatus(status); err != nil {
-		return store.Learning{}, badRequestError{msg: err.Error()}
+		return store.Learning{}, httpx.BadRequestError{Msg: err.Error()}
 	}
 	return s.store.UpdateLearningStatus(ctx, id, status)
 }
@@ -835,11 +793,11 @@ func (s *Server) updateLearningStatus(ctx context.Context, req api.UpdateLearnin
 func (s *Server) updateLearningProject(ctx context.Context, req api.UpdateLearningProjectRequest) (store.Learning, error) {
 	id := strings.TrimSpace(req.ID)
 	if id == "" {
-		return store.Learning{}, badRequestError{msg: "id is required"}
+		return store.Learning{}, httpx.BadRequestError{Msg: "id is required"}
 	}
 	project, err := store.NormalizeLearningProject(req.Project)
 	if err != nil {
-		return store.Learning{}, badRequestError{msg: err.Error()}
+		return store.Learning{}, httpx.BadRequestError{Msg: err.Error()}
 	}
 	return s.store.UpdateLearningProject(ctx, id, project)
 }
@@ -847,153 +805,153 @@ func (s *Server) updateLearningProject(ctx context.Context, req api.UpdateLearni
 func (s *Server) updateLearningLanguages(ctx context.Context, req api.UpdateLearningLanguagesRequest) (store.Learning, error) {
 	id := strings.TrimSpace(req.ID)
 	if id == "" {
-		return store.Learning{}, badRequestError{msg: "id is required"}
+		return store.Learning{}, httpx.BadRequestError{Msg: "id is required"}
 	}
 	langs, err := store.NormalizeLearningLanguages(req.Languages)
 	if err != nil {
-		return store.Learning{}, badRequestError{msg: err.Error()}
+		return store.Learning{}, httpx.BadRequestError{Msg: err.Error()}
 	}
 	return s.store.UpdateLearningLanguages(ctx, id, langs)
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	var req api.SearchRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	res, err := s.searchKnowledge(r.Context(), req)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleFindRelated(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	kind := cmp.Or(strings.TrimSpace(q.Get("kind")), "doc")
 	id := strings.TrimSpace(q.Get("id"))
-	depth := parseIntQuery(q.Get("depth"), 2)
-	limit := parseIntQuery(q.Get("limit"), 5)
+	depth := httpx.ParseIntQuery(q.Get("depth"), 2)
+	limit := httpx.ParseIntQuery(q.Get("limit"), 5)
 	res, err := s.store.FindRelated(r.Context(), kind, id, depth, limit)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleSaveDocument(w http.ResponseWriter, r *http.Request) {
 	var req api.SaveDocumentRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	res, err := s.saveDocument(r.Context(), req)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleListDocuments(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	limit := parseIntQuery(q.Get("limit"), 50)
+	limit := httpx.ParseIntQuery(q.Get("limit"), 50)
 	docs, err := s.store.ListDocuments(r.Context(), q.Get("project"), q.Get("type"), limit)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	if docs == nil {
 		docs = []store.Document{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"documents": docs})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"documents": docs})
 }
 
 func (s *Server) handleGetDocument(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	rev := parseIntQuery(q.Get("revision"), 0)
+	rev := httpx.ParseIntQuery(q.Get("revision"), 0)
 	res, err := s.getDocument(r.Context(), q.Get("id"), rev)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	if id == "" {
-		writeError(w, badRequestError{msg: "id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "id is required"})
 		return
 	}
 	if err := s.store.DeleteDocument(r.Context(), id); err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
 func (s *Server) handleListNoteHashes(w http.ResponseWriter, r *http.Request) {
 	hashes, err := s.store.ListNoteHashes(r.Context())
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"hashes": hashes})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"hashes": hashes})
 }
 
 func (s *Server) handleSaveNote(w http.ResponseWriter, r *http.Request) {
 	var req api.SaveNoteRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	if err := s.saveNote(r.Context(), req); err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"id": req.ID})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"id": req.ID})
 }
 
 func (s *Server) handleSyncNotes(w http.ResponseWriter, r *http.Request) {
 	var req api.SyncNotesRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.syncNotes(r.Context(), req))
+	httpx.WriteJSON(w, http.StatusOK, s.syncNotes(r.Context(), req))
 }
 
 func (s *Server) handleGetNote(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("id")
 	if strings.TrimSpace(id) == "" {
-		writeError(w, badRequestError{msg: "id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "id is required"})
 		return
 	}
 	n, err := s.store.GetNote(r.Context(), id)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, n)
+	httpx.WriteJSON(w, http.StatusOK, n)
 }
 
 func (s *Server) handleListChatHashes(w http.ResponseWriter, r *http.Request) {
 	hashes, err := s.store.ListChatHashes(r.Context())
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"hashes": hashes})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"hashes": hashes})
 }
 
 func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
 	var req api.IngestChatsRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	var res api.IngestChatsResponse
@@ -1023,7 +981,7 @@ func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
 		candidateRepos = append(candidateRepos, mapping.RepoFullName)
 	}
 	s.triggerNewRepoSyncs(r.Context(), candidateRepos)
-	writeJSON(w, http.StatusOK, res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) triggerNewRepoSyncs(ctx context.Context, candidateRepos []string) {
@@ -1062,29 +1020,29 @@ func (s *Server) triggerNewRepoSyncs(ctx context.Context, candidateRepos []strin
 
 func (s *Server) handleSyncGitHub(w http.ResponseWriter, r *http.Request) {
 	if s.ghSyncer == nil {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github sync is not configured"})
+		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github sync is not configured"})
 		return
 	}
 	sum, err := s.ghSyncer.SyncAll(r.Context())
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, sum)
+	httpx.WriteJSON(w, http.StatusOK, sum)
 }
 
 func (s *Server) handleRecordBenchmark(w http.ResponseWriter, r *http.Request) {
 	var in store.RecordBenchmarkInput
-	if err := decodeJSON(w, r, &in); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &in); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	b, err := s.recordBenchmark(r.Context(), in)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, b)
+	httpx.WriteJSON(w, http.StatusOK, b)
 }
 
 func (s *Server) handleQueryBenchmarks(w http.ResponseWriter, r *http.Request) {
@@ -1097,16 +1055,16 @@ func (s *Server) handleQueryBenchmarks(w http.ResponseWriter, r *http.Request) {
 		GitCommit:  q.Get("commit"),
 		Status:     q.Get("status"),
 		LatestOnly: q.Get("latest") == "true",
-		Limit:      parseIntQuery(q.Get("limit"), 50),
+		Limit:      httpx.ParseIntQuery(q.Get("limit"), 50),
 	})
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	if rows == nil {
 		rows = []store.Benchmark{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"benchmarks": rows})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"benchmarks": rows})
 }
 
 func (s *Server) handleCompareBenchmarks(w http.ResponseWriter, r *http.Request) {
@@ -1115,49 +1073,49 @@ func (s *Server) handleCompareBenchmarks(w http.ResponseWriter, r *http.Request)
 	suite := strings.TrimSpace(q.Get("suite"))
 	metric := strings.TrimSpace(q.Get("metric"))
 	if project == "" || suite == "" || metric == "" {
-		writeError(w, badRequestError{msg: "project, suite, and metric are required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "project, suite, and metric are required"})
 		return
 	}
-	rows, err := s.store.CompareBenchmarks(r.Context(), project, suite, metric, parseIntQuery(q.Get("limit"), 50))
+	rows, err := s.store.CompareBenchmarks(r.Context(), project, suite, metric, httpx.ParseIntQuery(q.Get("limit"), 50))
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	if rows == nil {
 		rows = []store.Benchmark{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"benchmarks": rows})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"benchmarks": rows})
 }
 
 func (s *Server) handleGetGlobalInstructions(w http.ResponseWriter, r *http.Request) {
-	rev := parseIntQuery(r.URL.Query().Get("revision"), 0)
+	rev := httpx.ParseIntQuery(r.URL.Query().Get("revision"), 0)
 	gi, err := s.getGlobalInstructions(r.Context(), rev)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, gi)
+	httpx.WriteJSON(w, http.StatusOK, gi)
 }
 
 func (s *Server) handleSaveGlobalInstructions(w http.ResponseWriter, r *http.Request) {
 	var req api.SaveGlobalInstructionsRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	res, err := s.saveGlobalInstructions(r.Context(), req)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleListLearnings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	scope, err := parseHTTPScopeFilter(q)
 	if err != nil {
-		writeError(w, badRequestError{msg: err.Error()})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: err.Error()})
 		return
 	}
 	filter := store.LearningFilter{
@@ -1169,217 +1127,145 @@ func (s *Server) handleListLearnings(w http.ResponseWriter, r *http.Request) {
 		Languages:               scope.languages,
 		LanguageAgnosticOnly:    scope.languageAgnosticOnly,
 		IncludeLanguageAgnostic: scope.includeLanguageAgnostic,
-		Limit:                   parseIntQuery(q.Get("limit"), 100),
+		Limit:                   httpx.ParseIntQuery(q.Get("limit"), 100),
 	}
 	rows, err := s.listLearnings(r.Context(), filter)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, struct {
+	httpx.WriteJSON(w, http.StatusOK, struct {
 		Learnings []store.Learning `json:"learnings"`
 	}{Learnings: rows})
 }
 
 func (s *Server) handleSaveLearning(w http.ResponseWriter, r *http.Request) {
 	var req api.SaveLearningRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	l, err := s.saveLearning(r.Context(), req)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, l)
+	httpx.WriteJSON(w, http.StatusOK, l)
 }
 
 func (s *Server) handleUpdateLearningStatus(w http.ResponseWriter, r *http.Request) {
 	var req api.UpdateLearningStatusRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	l, err := s.updateLearningStatus(r.Context(), req)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, l)
+	httpx.WriteJSON(w, http.StatusOK, l)
 }
 
 func (s *Server) handleUpdateLearningProject(w http.ResponseWriter, r *http.Request) {
 	var req api.UpdateLearningProjectRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	l, err := s.updateLearningProject(r.Context(), req)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, l)
+	httpx.WriteJSON(w, http.StatusOK, l)
 }
 
 func (s *Server) handleUpdateLearningLanguages(w http.ResponseWriter, r *http.Request) {
 	var req api.UpdateLearningLanguagesRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	l, err := s.updateLearningLanguages(r.Context(), req)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, l)
+	httpx.WriteJSON(w, http.StatusOK, l)
 }
 
 func (s *Server) handleMergeLearnings(w http.ResponseWriter, r *http.Request) {
 	var req api.MergeLearningsRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	l, err := s.store.MergeAndDeleteCandidateLearning(r.Context(), req.SourceID, req.TargetID)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, l)
+	httpx.WriteJSON(w, http.StatusOK, l)
 }
 
 func (s *Server) handleDeleteLearning(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	if err := s.deleteLearning(r.Context(), id); err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
 func (s *Server) handleListProjectAliases(w http.ResponseWriter, r *http.Request) {
 	aliases, err := s.store.ListProjectAliases(r.Context())
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"aliases": aliases})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"aliases": aliases})
 }
 
 func (s *Server) handleSetProjectAlias(w http.ResponseWriter, r *http.Request) {
 	var req api.SetProjectAliasRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	pa, err := s.store.SetProjectAlias(r.Context(), req.Alias, req.Canonical)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, pa)
+	httpx.WriteJSON(w, http.StatusOK, pa)
 }
 
 func (s *Server) handleDeleteProjectAlias(w http.ResponseWriter, r *http.Request) {
 	alias := strings.TrimSpace(r.URL.Query().Get("alias"))
 	if alias == "" {
-		writeError(w, badRequestError{msg: "alias query parameter is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "alias query parameter is required"})
 		return
 	}
 	if err := s.store.DeleteProjectAlias(r.Context(), alias); err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"deleted": alias})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": alias})
 }
 
 func (s *Server) handleMergeProject(w http.ResponseWriter, r *http.Request) {
 	var req api.MergeProjectRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	res, err := s.store.MergeProject(r.Context(), req.From, req.To)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20))
-	if err := dec.Decode(dst); err != nil {
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			return payloadTooLargeError{msg: "request body too large"}
-		}
-		return badRequestError{msg: fmt.Sprintf("invalid json: %v", err)}
-	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return badRequestError{msg: "invalid json: unexpected trailing data"}
-	}
-	return nil
-}
-
-func parseIntQuery(raw string, def int) int {
-	if raw == "" {
-		return def
-	}
-	v, err := strconv.Atoi(raw)
-	if err != nil {
-		return def
-	}
-	return v
-}
-
-func writeError(w http.ResponseWriter, err error) {
-	if secErr, ok := errors.AsType[*secrets.FindingsError](err); ok {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-			"error":    secErr.Error(),
-			"findings": secErr.Findings,
-		})
-		return
-	}
-	if badReq, ok := errors.AsType[badRequestError](err); ok {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": badReq.Error()})
-		return
-	}
-	if tooLarge, ok := errors.AsType[payloadTooLargeError](err); ok {
-		writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": tooLarge.Error()})
-		return
-	}
-	if syncErr, ok := errors.AsType[*githubsync.BranchSyncError](err); ok {
-		writeJSON(w, syncErr.StatusCode, map[string]string{"error": syncErr.Message})
-		return
-	}
-	if unavail, ok := errors.AsType[serviceUnavailableError](err); ok {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": unavail.Error()})
-		return
-	}
-	if errors.Is(err, store.ErrInvalidInput) {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if errors.Is(err, store.ErrConflict) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-		return
-	}
-	if errors.Is(err, store.ErrNotFound) {
-		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
-		return
-	}
-	writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-}
-
-func writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(payload); err != nil {
-		slog.Warn("write json response failed", "status", status, "err", err)
-	}
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func msSince(start time.Time) float64 {

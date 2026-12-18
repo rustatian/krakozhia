@@ -9,6 +9,7 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/chunk"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -22,13 +23,13 @@ var allReembedTargets = []api.ReembedTarget{
 
 func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
 	if s.store == nil || s.inf == nil {
-		writeError(w, serviceUnavailableError{msg: "store and inference must be configured"})
+		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store and inference must be configured"})
 		return
 	}
 
 	var req api.ReembedRequest
-	if err := decodeOptionalJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeOptionalJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	batchSize := store.DefaultReembedBatchSize
@@ -39,19 +40,19 @@ func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
 	target := api.ReembedTarget(strings.ToLower(strings.TrimSpace(string(req.Target))))
 	if target != "" {
 		if !isValidReembedTarget(target) {
-			writeError(w, badRequestError{msg: fmt.Sprintf("unsupported reembed target %q", target)})
+			httpx.WriteError(w, httpx.BadRequestError{Msg: fmt.Sprintf("unsupported reembed target %q", target)})
 			return
 		}
 		res, err := s.reembedPage(r.Context(), target, strings.TrimSpace(req.AfterID), batchSize)
 		if err != nil {
-			writeError(w, err)
+			httpx.WriteError(w, err)
 			return
 		}
 		resetCache := res.Done
 		if resetCache {
 			s.globalRules.Reset()
 		}
-		writeJSON(w, http.StatusOK, api.ReembedResponse{
+		httpx.WriteJSON(w, http.StatusOK, api.ReembedResponse{
 			Results:          []api.ReembedTableResult{res},
 			GlobalRulesReset: resetCache,
 		})
@@ -65,7 +66,7 @@ func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
 		for {
 			page, err := s.reembedPage(r.Context(), t, afterID, batchSize)
 			if err != nil {
-				writeError(w, err)
+				httpx.WriteError(w, err)
 				return
 			}
 			agg.Processed += page.Processed
@@ -79,7 +80,7 @@ func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
 		results = append(results, agg)
 	}
 	s.globalRules.Reset()
-	writeJSON(w, http.StatusOK, api.ReembedResponse{
+	httpx.WriteJSON(w, http.StatusOK, api.ReembedResponse{
 		Results:          results,
 		GlobalRulesReset: true,
 	})
@@ -148,7 +149,7 @@ func (s *Server) reembedPage(ctx context.Context, target api.ReembedTarget, afte
 			},
 		)
 	default:
-		return api.ReembedTableResult{}, badRequestError{msg: fmt.Sprintf("unsupported reembed target %q", target)}
+		return api.ReembedTableResult{}, httpx.BadRequestError{Msg: fmt.Sprintf("unsupported reembed target %q", target)}
 	}
 }
 

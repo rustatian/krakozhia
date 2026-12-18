@@ -1,7 +1,6 @@
 package server
 
 import (
-	json "encoding/json/v2"
 	"fmt"
 	"maps"
 	"net/http"
@@ -12,7 +11,13 @@ import (
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
+)
+
+const (
+	tutorialHumanReplyGrace = 90 * time.Second
+	tutorialActivityGrace   = 15 * time.Second
 )
 
 type tutorialSubscriber struct {
@@ -63,13 +68,13 @@ type tutorialEventHub struct {
 
 func newTutorialEventHub(keepalive time.Duration) *tutorialEventHub {
 	if keepalive <= 0 {
-		keepalive = sseKeepaliveInterval
+		keepalive = httpx.SSEKeepaliveInterval
 	}
 	return &tutorialEventHub{
 		globalWorkers: map[*tutorialSubscriber]struct{}{},
 		rooms:         map[string]*tutorialRoom{},
-		humanGrace:    humanCommentReplyGrace,
-		activityTTL:   agentActivityGrace,
+		humanGrace:    tutorialHumanReplyGrace,
+		activityTTL:   tutorialActivityGrace,
 		keepaliveDur:  keepalive,
 		done:          make(chan struct{}),
 	}
@@ -496,22 +501,23 @@ func (h *tutorialEventHub) publish(ev *api.TutorialEvent) {
 }
 
 func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.Request) {
-	afterComment, ok := parseNonNegativeInt64Query(w, r, "after_comment")
-	if !ok {
+	afterComment, err := httpx.ParseNonNegativeInt64Query(r, "after_comment")
+	if err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	staleSec := defaultClaimStaleSeconds
 	if raw := strings.TrimSpace(r.URL.Query().Get("stale_after_seconds")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 1 || parsed > maxClaimStaleSeconds {
-			writeError(w, badRequestError{msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)})
+			httpx.WriteError(w, httpx.BadRequestError{Msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)})
 			return
 		}
 		staleSec = parsed
 	}
 	staleAfter := time.Duration(staleSec) * time.Second
 	if s.store == nil {
-		writeError(w, serviceUnavailableError{msg: "store unavailable"})
+		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
 		return
 	}
 
@@ -523,17 +529,17 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 
 	pending, err := s.store.ListPendingTutorials(r.Context(), staleAfter)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	missedComments, err := s.store.ListOpenHumanTutorialCommentsAfter(r.Context(), afterComment)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 
-	rc := beginReviewSSE(w)
-	if err := writeAndFlushSSE(rc, func() error {
+	rc := httpx.BeginSSE(w)
+	if err := httpx.WriteAndFlushSSE(rc, func() error {
 		_, err := fmt.Fprint(w, ": connected\n\n")
 		return err
 	}); err != nil {
@@ -552,7 +558,7 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 		if c.ParentID != nil {
 			evType = "comment.replied"
 		}
-		if err := writeTutorialSSEEvent(w, rc, &api.TutorialEvent{
+		if err := httpx.WriteSSEEvent(w, rc, evType, &api.TutorialEvent{
 			Event:        evType,
 			TutorialID:   c.TutorialID,
 			StepIndex:    new(c.StepIndex),
@@ -588,11 +594,11 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 			if ev.AfterComment == 0 && lastCursor > 0 {
 				ev.AfterComment = lastCursor
 			}
-			if err := writeTutorialSSEEvent(w, rc, &ev); err != nil {
+			if err := httpx.WriteSSEEvent(w, rc, ev.Event, &ev); err != nil {
 				return
 			}
 		case <-keepalive.C:
-			if err := writeAndFlushSSE(rc, func() error {
+			if err := httpx.WriteAndFlushSSE(rc, func() error {
 				_, err := fmt.Fprint(w, ": keepalive\n\n")
 				return err
 			}); err != nil {
@@ -613,7 +619,7 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 func writePendingTutorialsSSE(w http.ResponseWriter, rc *http.ResponseController, pending []store.Tutorial) error {
 	for i := range pending {
 		t := &pending[i]
-		if err := writeTutorialSSEEvent(w, rc, &api.TutorialEvent{
+		if err := httpx.WriteSSEEvent(w, rc, "tutorial.requested", &api.TutorialEvent{
 			Event:         "tutorial.requested",
 			TutorialID:    t.ID,
 			ReviewID:      t.ReviewID,
@@ -630,15 +636,16 @@ func writePendingTutorialsSSE(w http.ResponseWriter, rc *http.ResponseController
 func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	if tutorialID == "" {
-		writeError(w, badRequestError{msg: "tutorial_id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial_id is required"})
 		return
 	}
-	afterComment, ok := parseNonNegativeInt64Query(w, r, "after_comment")
-	if !ok {
+	afterComment, err := httpx.ParseNonNegativeInt64Query(r, "after_comment")
+	if err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	if s.store == nil {
-		writeError(w, serviceUnavailableError{msg: "store unavailable"})
+		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
 		return
 	}
 
@@ -651,18 +658,18 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 
 	detail, err := s.store.GetTutorial(r.Context(), tutorialID)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	missed, err := s.store.ListHumanTutorialCommentsAfter(r.Context(), tutorialID, afterComment)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 
 	w.Header().Set("X-Tutorial-Status", detail.Tutorial.Status)
-	rc := beginReviewSSE(w)
-	if err := writeAndFlushSSE(rc, func() error {
+	rc := httpx.BeginSSE(w)
+	if err := httpx.WriteAndFlushSSE(rc, func() error {
 		_, err := fmt.Fprint(w, ": connected\n\n")
 		return err
 	}); err != nil {
@@ -677,7 +684,7 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 		if c.ParentID != nil {
 			evType = "comment.replied"
 		}
-		if err := writeTutorialSSEEvent(w, rc, &api.TutorialEvent{
+		if err := httpx.WriteSSEEvent(w, rc, evType, &api.TutorialEvent{
 			Event:        evType,
 			TutorialID:   tutorialID,
 			StepIndex:    new(c.StepIndex),
@@ -713,14 +720,14 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 			if ev.AfterComment == 0 && lastCursor > 0 {
 				ev.AfterComment = lastCursor
 			}
-			if err := writeTutorialSSEEvent(w, rc, &ev); err != nil {
+			if err := httpx.WriteSSEEvent(w, rc, ev.Event, &ev); err != nil {
 				return
 			}
 			if ev.Event == "tutorial.deleted" {
 				return
 			}
 		case <-keepalive.C:
-			if err := writeAndFlushSSE(rc, func() error {
+			if err := httpx.WriteAndFlushSSE(rc, func() error {
 				_, err := fmt.Fprint(w, ": keepalive\n\n")
 				return err
 			}); err != nil {
@@ -733,20 +740,20 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 func (s *Server) handleBrowserTutorialEvents(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	if tutorialID == "" {
-		writeError(w, badRequestError{msg: "tutorial_id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial_id is required"})
 		return
 	}
 	if s.store == nil {
-		writeError(w, serviceUnavailableError{msg: "store unavailable"})
+		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
 		return
 	}
 	exists, err := s.store.TutorialExists(r.Context(), tutorialID)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	if !exists {
-		writeError(w, store.ErrNotFound)
+		httpx.WriteError(w, store.ErrNotFound)
 		return
 	}
 
@@ -756,8 +763,8 @@ func (s *Server) handleBrowserTutorialEvents(w http.ResponseWriter, r *http.Requ
 	}
 	defer s.tutorialHub.unsubscribeTutorial(sub)
 
-	rc := beginReviewSSE(w)
-	if err := writeTutorialSSEEvent(w, rc, &initialPresence); err != nil {
+	rc := httpx.BeginSSE(w)
+	if err := httpx.WriteSSEEvent(w, rc, initialPresence.Event, &initialPresence); err != nil {
 		return
 	}
 
@@ -771,14 +778,14 @@ func (s *Server) handleBrowserTutorialEvents(w http.ResponseWriter, r *http.Requ
 		case <-s.tutorialHub.done:
 			return
 		case ev := <-sub.ch:
-			if err := writeTutorialSSEEvent(w, rc, &ev); err != nil {
+			if err := httpx.WriteSSEEvent(w, rc, ev.Event, &ev); err != nil {
 				return
 			}
 			if ev.Event == "tutorial.deleted" {
 				return
 			}
 		case <-keepalive.C:
-			if err := writeAndFlushSSE(rc, func() error {
+			if err := httpx.WriteAndFlushSSE(rc, func() error {
 				_, err := fmt.Fprint(w, ": keepalive\n\n")
 				return err
 			}); err != nil {
@@ -786,28 +793,4 @@ func (s *Server) handleBrowserTutorialEvents(w http.ResponseWriter, r *http.Requ
 			}
 		}
 	}
-}
-
-func parseNonNegativeInt64Query(w http.ResponseWriter, r *http.Request, key string) (int64, bool) {
-	raw := strings.TrimSpace(r.URL.Query().Get(key))
-	if raw == "" {
-		return 0, true
-	}
-	parsed, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || parsed < 0 {
-		writeError(w, badRequestError{msg: key + " must be a non-negative integer"})
-		return 0, false
-	}
-	return parsed, true
-}
-
-func writeTutorialSSEEvent(w http.ResponseWriter, rc *http.ResponseController, ev *api.TutorialEvent) error {
-	payload, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	return writeAndFlushSSE(rc, func() error {
-		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, payload) //nolint:gosec // JSON-marshaled SSE payload served as text/event-stream with nosniff.
-		return err
-	})
 }

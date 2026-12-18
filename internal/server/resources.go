@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -86,7 +87,7 @@ func (s *Server) listResources(ctx context.Context, filter *store.ResourceFilter
 
 func (s *Server) saveResource(ctx context.Context, req *api.SaveResourceRequest) (store.Resource, error) {
 	if req == nil {
-		return store.Resource{}, badRequestError{msg: "resource request is required"}
+		return store.Resource{}, httpx.BadRequestError{Msg: "resource request is required"}
 	}
 	in := store.SaveResourceInput{
 		ID:          req.ID,
@@ -100,7 +101,7 @@ func (s *Server) saveResource(ctx context.Context, req *api.SaveResourceRequest)
 		SourceAgent: req.SourceAgent,
 	}
 	if err := store.ValidateResourceInput(&in); err != nil {
-		return store.Resource{}, badRequestError{msg: err.Error()}
+		return store.Resource{}, httpx.BadRequestError{Msg: err.Error()}
 	}
 	if err := store.CheckResourceSecrets(&in); err != nil {
 		return store.Resource{}, err
@@ -119,7 +120,7 @@ func (s *Server) saveResource(ctx context.Context, req *api.SaveResourceRequest)
 func (s *Server) getResource(ctx context.Context, id string) (store.Resource, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return store.Resource{}, badRequestError{msg: "id is required"}
+		return store.Resource{}, httpx.BadRequestError{Msg: "id is required"}
 	}
 	return s.store.GetResource(ctx, id)
 }
@@ -127,7 +128,7 @@ func (s *Server) getResource(ctx context.Context, id string) (store.Resource, er
 func (s *Server) deleteResource(ctx context.Context, id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
-		return badRequestError{msg: "id is required"}
+		return httpx.BadRequestError{Msg: "id is required"}
 	}
 	return s.store.DeleteResource(ctx, id)
 }
@@ -136,7 +137,7 @@ func (s *Server) handleListResources(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	scope, err := parseHTTPScopeFilter(q)
 	if err != nil {
-		writeError(w, badRequestError{msg: err.Error()})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: err.Error()})
 		return
 	}
 	filter := store.ResourceFilter{
@@ -147,12 +148,12 @@ func (s *Server) handleListResources(w http.ResponseWriter, r *http.Request) {
 		LanguageAgnosticOnly:    scope.languageAgnosticOnly,
 		IncludeLanguageAgnostic: scope.includeLanguageAgnostic,
 		Query:                   strings.TrimSpace(q.Get("q")),
-		Limit:                   parseIntQuery(q.Get("limit"), 100),
+		Limit:                   httpx.ParseIntQuery(q.Get("limit"), 100),
 	}
 	if rawTopics := strings.TrimSpace(q.Get("topics")); rawTopics != "" && !strings.EqualFold(rawTopics, "all") {
 		topics, err := store.ParseResourceTopics(rawTopics)
 		if err != nil {
-			writeError(w, badRequestError{msg: err.Error()})
+			httpx.WriteError(w, httpx.BadRequestError{Msg: err.Error()})
 			return
 		}
 		filter.Topics = topics
@@ -160,40 +161,40 @@ func (s *Server) handleListResources(w http.ResponseWriter, r *http.Request) {
 
 	rows, err := s.listResources(r.Context(), &filter)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"resources": rows})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"resources": rows})
 }
 
 func (s *Server) handleGetResource(w http.ResponseWriter, r *http.Request) {
 	res, err := s.getResource(r.Context(), r.URL.Query().Get("id"))
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleSaveResource(w http.ResponseWriter, r *http.Request) {
 	var req api.SaveResourceRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	res, err := s.saveResource(r.Context(), &req)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleDeleteResource(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	if err := s.deleteResource(r.Context(), id); err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }

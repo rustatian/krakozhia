@@ -6,8 +6,6 @@ import (
 	"cmp"
 	"compress/gzip"
 	"context"
-	json "encoding/json/v2"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -19,21 +17,26 @@ import (
 	"unicode"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
 const defaultClaimStaleSeconds = 300
 
+func (s *Server) tutorialURL(ctx context.Context, r *http.Request, tutorialID string) string {
+	return httpx.EntityURL(ctx, r, s.publicURL, "/tutorials/", tutorialID)
+}
+
 func (s *Server) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	stepIndex, err := strconv.Atoi(strings.TrimSpace(r.PathValue("stepIndex")))
 	if err != nil || stepIndex < 0 {
-		writeError(w, badRequestError{msg: "stepIndex must be a non-negative integer"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "stepIndex must be a non-negative integer"})
 		return
 	}
 	files, status, err := s.store.GetTutorialStepFiles(r.Context(), id, stepIndex)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	if status == store.TutorialStatusReady {
@@ -41,7 +44,7 @@ func (s *Server) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Reque
 	} else {
 		w.Header().Set("Cache-Control", "no-store")
 	}
-	writeJSON(w, http.StatusOK, api.TutorialStepFilesResponse{
+	httpx.WriteJSON(w, http.StatusOK, api.TutorialStepFilesResponse{
 		TutorialID: id,
 		StepIndex:  stepIndex,
 		Files:      files,
@@ -91,55 +94,15 @@ type mcpReplyTutorialCommentInput struct {
 	References []store.ReviewCodeReference `json:"references,omitempty" jsonschema:"Optional code references from the tutorial or source PR"`
 }
 
-func decodeTutorialJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	limited := http.MaxBytesReader(w, r.Body, maxReviewWireBytes)
-	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
-
-	var reader io.Reader = limited
-	switch enc {
-	case "", "identity":
-	case "gzip":
-		gz, err := gzip.NewReader(limited)
-		if err != nil {
-			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-				return payloadTooLargeError{msg: "request body too large"}
-			}
-			return badRequestError{msg: fmt.Sprintf("invalid gzip body: %v", err)}
-		}
-		defer func() { _ = gz.Close() }()
-		reader = gz
-	default:
-		return badRequestError{msg: fmt.Sprintf("unsupported Content-Encoding %q", enc)}
-	}
-
-	raw, err := io.ReadAll(io.LimitReader(reader, maxReviewUncompressedBytes+1))
-	if err != nil {
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			return payloadTooLargeError{msg: "request body too large"}
-		}
-		return badRequestError{msg: fmt.Sprintf("invalid request body: %v", err)}
-	}
-	if len(raw) > maxReviewUncompressedBytes {
-		return payloadTooLargeError{msg: "decompressed request body too large"}
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return badRequestError{msg: "invalid json: empty body"}
-	}
-	if err := json.Unmarshal(raw, dst); err != nil {
-		return badRequestError{msg: fmt.Sprintf("invalid json: %v", err)}
-	}
-	return nil
-}
-
 func (s *Server) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
 	var req store.CreateTutorialInput
-	if err := decodeTutorialJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	created, err := s.store.CreateTutorial(r.Context(), &req)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	if created.Status == store.TutorialStatusRequested {
@@ -152,7 +115,7 @@ func (s *Server) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
 			StatusMessage: created.StatusMessage,
 		})
 	}
-	writeJSON(w, http.StatusOK, api.TutorialSummaryResponse{
+	httpx.WriteJSON(w, http.StatusOK, api.TutorialSummaryResponse{
 		URL:      s.tutorialURL(r.Context(), r, created.ID),
 		Tutorial: created,
 	})
@@ -161,17 +124,17 @@ func (s *Server) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePushTutorialSteps(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	var req api.PushTutorialStepsRequest
-	if err := decodeTutorialJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	manifests, err := s.store.ReplaceTutorialSteps(r.Context(), tutorialID, req.ClaimToken, req.Steps)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	s.tutorialHub.noteWorkerActivity(tutorialID)
-	writeJSON(w, http.StatusOK, api.PushTutorialStepsResponse{
+	httpx.WriteJSON(w, http.StatusOK, api.PushTutorialStepsResponse{
 		TutorialID: tutorialID,
 		URL:        s.tutorialURL(r.Context(), r, tutorialID),
 		Steps:      manifests,
@@ -183,18 +146,18 @@ const maxClaimStaleSeconds = 24 * 60 * 60
 func (s *Server) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	var req api.ClaimTutorialRequest
-	if err := decodeTutorialJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	staleSec := cmp.Or(req.StaleAfterSeconds, defaultClaimStaleSeconds)
 	if staleSec < 1 || staleSec > maxClaimStaleSeconds {
-		writeError(w, badRequestError{msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)})
 		return
 	}
 	tut, claimed, err := s.store.ClaimTutorial(r.Context(), tutorialID, req.WorkerID, time.Duration(staleSec)*time.Second)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	if claimed {
@@ -207,7 +170,7 @@ func (s *Server) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 			StatusMessage: tut.StatusMessage,
 		})
 	}
-	writeJSON(w, http.StatusOK, api.ClaimTutorialResponse{
+	httpx.WriteJSON(w, http.StatusOK, api.ClaimTutorialResponse{
 		Claimed:  claimed,
 		Tutorial: tut,
 	})
@@ -216,12 +179,12 @@ func (s *Server) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	var req api.HeartbeatTutorialRequest
-	if err := decodeTutorialJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	if err := s.store.HeartbeatTutorial(r.Context(), tutorialID, req.WorkerID, req.ClaimToken, req.StatusMessage, req.SourceConversationID); err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	if strings.TrimSpace(req.StatusMessage) != "" {
@@ -232,23 +195,23 @@ func (s *Server) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request)
 			StatusMessage: strings.TrimSpace(req.StatusMessage),
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 func (s *Server) handleUpdateTutorialStatus(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	var req api.UpdateTutorialStatusRequest
-	if err := decodeTutorialJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	req.TutorialID = tutorialID
 	updated, err := s.updateTutorialStatus(r.Context(), &req)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, updated)
+	httpx.WriteJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleListTutorials(w http.ResponseWriter, r *http.Request) {
@@ -257,10 +220,10 @@ func (s *Server) handleListTutorials(w http.ResponseWriter, r *http.Request) {
 		Project:  strings.TrimSpace(q.Get("project")),
 		ReviewID: strings.TrimSpace(q.Get("review_id")),
 		Status:   strings.TrimSpace(q.Get("status")),
-		Limit:    parseIntQuery(q.Get("limit"), 50),
+		Limit:    httpx.ParseIntQuery(q.Get("limit"), 50),
 	})
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	out := make([]api.TutorialSummaryResponse, 0, len(rows))
@@ -271,17 +234,17 @@ func (s *Server) handleListTutorials(w http.ResponseWriter, r *http.Request) {
 			TutorialSummary: *row,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"tutorials": out})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"tutorials": out})
 }
 
 func (s *Server) handleGetTutorial(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	detail, err := s.store.GetTutorial(r.Context(), id)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, api.TutorialDetailResponse{
+	httpx.WriteJSON(w, http.StatusOK, api.TutorialDetailResponse{
 		URL:            s.tutorialURL(r.Context(), r, id),
 		TutorialDetail: detail,
 	})
@@ -290,18 +253,18 @@ func (s *Server) handleGetTutorial(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeleteTutorial(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
-		writeError(w, badRequestError{msg: "tutorial id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial id is required"})
 		return
 	}
 	if err := s.store.DeleteTutorial(r.Context(), id); err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	s.tutorialHub.publish(&api.TutorialEvent{
 		Event:      "tutorial.deleted",
 		TutorialID: id,
 	})
-	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
 func (s *Server) requestTutorialFromReview(ctx context.Context, reviewID, focusPrompt string) (store.Tutorial, error) {
@@ -419,11 +382,11 @@ func (s *Server) handleDownloadTutorialArchive(w http.ResponseWriter, r *http.Re
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	detail, err := s.store.GetTutorial(r.Context(), tutorialID)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	if len(detail.Steps) == 0 {
-		writeError(w, badRequestError{msg: "tutorial has no uploaded steps"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial has no uploaded steps"})
 		return
 	}
 
@@ -431,7 +394,7 @@ func (s *Server) handleDownloadTutorialArchive(w http.ResponseWriter, r *http.Re
 	if rawStep := strings.TrimSpace(r.URL.Query().Get("step")); rawStep != "" {
 		parsed, err := strconv.Atoi(rawStep)
 		if err != nil || parsed < 0 || parsed > detail.Steps[len(detail.Steps)-1].StepIndex {
-			writeError(w, badRequestError{msg: "invalid step query parameter"})
+			httpx.WriteError(w, httpx.BadRequestError{Msg: "invalid step query parameter"})
 			return
 		}
 		targetStep = parsed
@@ -439,7 +402,7 @@ func (s *Server) handleDownloadTutorialArchive(w http.ResponseWriter, r *http.Re
 
 	archiveBytes, filename, err := buildTutorialArchiveTarGz(&detail, targetStep)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/gzip")
@@ -533,7 +496,7 @@ func sanitizeArchiveSlug(title, fallback string) string {
 
 func (s *Server) saveTutorialNotes(ctx context.Context, req *store.SaveTutorialNotesInput) (api.SaveTutorialNotesResponse, error) {
 	if req == nil {
-		return api.SaveTutorialNotesResponse{}, badRequestError{msg: "request is required"}
+		return api.SaveTutorialNotesResponse{}, httpx.BadRequestError{Msg: "request is required"}
 	}
 	res, err := s.store.SaveTutorialNotes(ctx, req)
 	if err != nil {
@@ -558,7 +521,7 @@ func (s *Server) saveTutorialNotes(ctx context.Context, req *store.SaveTutorialN
 
 func (s *Server) updateTutorialStatus(ctx context.Context, req *api.UpdateTutorialStatusRequest) (store.Tutorial, error) {
 	if req == nil {
-		return store.Tutorial{}, badRequestError{msg: "request is required"}
+		return store.Tutorial{}, httpx.BadRequestError{Msg: "request is required"}
 	}
 	updated, err := s.store.UpdateTutorialStatus(ctx, &store.UpdateTutorialStatusInput{
 		TutorialID:           req.TutorialID,
@@ -588,10 +551,10 @@ func (s *Server) updateTutorialStatus(ctx context.Context, req *api.UpdateTutori
 
 func (s *Server) replyTutorialComment(ctx context.Context, in *mcpReplyTutorialCommentInput) (store.TutorialComment, error) {
 	if in == nil {
-		return store.TutorialComment{}, badRequestError{msg: "reply input is required"}
+		return store.TutorialComment{}, httpx.BadRequestError{Msg: "reply input is required"}
 	}
 	if in.CommentID <= 0 {
-		return store.TutorialComment{}, badRequestError{msg: "positive comment_id is required"}
+		return store.TutorialComment{}, httpx.BadRequestError{Msg: "positive comment_id is required"}
 	}
 	cleanID := strings.TrimSpace(in.TutorialID)
 	cleanStatus := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusAddressed)

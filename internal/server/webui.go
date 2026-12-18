@@ -9,13 +9,14 @@ import (
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/webui"
 )
 
 func wrapWebUIError(err error) error {
-	if _, ok := errors.AsType[serviceUnavailableError](err); ok {
+	if _, ok := errors.AsType[httpx.ServiceUnavailableError](err); ok {
 		return fmt.Errorf("%w: %s", webui.ErrServiceUnavailable, err.Error())
 	}
 	return err
@@ -111,7 +112,7 @@ func (s *Server) webuiHandler() http.Handler {
 		DeleteResource: s.deleteResource,
 
 		StartReviewAudit: func(ctx context.Context, reviewID string, revision int, mode string, reviewers []string) (store.ReviewAuditDetail, error) {
-			resp, err := s.startReviewAudit(ctx, reviewID, &api.StartReviewAuditRequest{
+			resp, err := s.reviews.StartAudit(ctx, reviewID, &api.StartReviewAuditRequest{
 				Revision:  revision,
 				Mode:      mode,
 				Reviewers: reviewers,
@@ -119,29 +120,29 @@ func (s *Server) webuiHandler() http.Handler {
 			return resp.ReviewAuditDetail, wrapWebUIError(err)
 		},
 		CancelReviewAudit: func(ctx context.Context, reviewID, auditID, reason string) (store.ReviewAuditDetail, error) {
-			d, err := s.cancelReviewAudit(ctx, reviewID, auditID, reason)
+			d, err := s.reviews.CancelAudit(ctx, reviewID, auditID, reason)
 			return d, wrapWebUIError(err)
 		},
 		RetryReviewAuditRun: func(ctx context.Context, reviewID, auditID, reviewer string) (store.ReviewAuditDetail, error) {
-			d, err := s.retryReviewAuditRun(ctx, reviewID, auditID, reviewer)
+			d, err := s.reviews.RetryAuditRun(ctx, reviewID, auditID, reviewer)
 			return d, wrapWebUIError(err)
 		},
 		AskReviewFinding: func(ctx context.Context, reviewID, auditID string, findingID int64, bodyMD string) (store.ReviewAuditDetail, error) {
-			d, err := s.askReviewFinding(ctx, reviewID, auditID, findingID, bodyMD)
+			d, err := s.reviews.AskFinding(ctx, reviewID, auditID, findingID, bodyMD)
 			return d, wrapWebUIError(err)
 		},
-		SetReviewFindingDecision:  s.setReviewFindingDecision,
-		StageConfirmedFindings:    s.stageConfirmedReviewFindings,
-		SubmitReviewFixPlan:       s.submitReviewFixPlan,
-		UpdateReviewStatus:        s.updateReviewStatus,
-		DeleteReview:              s.deleteReview,
-		CreateReviewComment:       s.createReviewComment,
-		UpdateReviewCommentStatus: s.updateReviewCommentStatus,
+		SetReviewFindingDecision:  s.reviews.SetFindingDecision,
+		StageConfirmedFindings:    s.reviews.StageConfirmedFindings,
+		SubmitReviewFixPlan:       s.reviews.SubmitFixPlan,
+		UpdateReviewStatus:        s.reviews.UpdateStatus,
+		DeleteReview:              s.reviews.Delete,
+		CreateReviewComment:       s.reviews.CreateComment,
+		UpdateReviewCommentStatus: s.reviews.UpdateCommentStatus,
 		SyncReviewBranch: func(ctx context.Context, reviewID string) (int, error) {
-			res, _, _, err := s.syncReviewBranch(ctx, reviewID)
+			res, _, _, err := s.reviews.SyncBranch(ctx, reviewID)
 			return res.Revision, wrapWebUIError(err)
 		},
-		ReviewPresence: s.reviewHub.isAgentOnline,
+		ReviewPresence: s.reviews.IsAgentOnline,
 
 		RequestTutorial:             s.requestTutorialFromReview,
 		RetryTutorial:               s.retryTutorial,

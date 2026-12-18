@@ -8,6 +8,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -140,29 +141,6 @@ type mcpDeleteResourceInput struct {
 
 type mcpDeleteResourceOutput struct {
 	Deleted string `json:"deleted"`
-}
-
-type mcpGetReviewInput struct {
-	ReviewID string `json:"review_id" jsonschema:"Review ID (for example rev_0123456789abcdef)"`
-	Revision int    `json:"revision,omitzero" jsonschema:"Optional revision number; 0 returns the current revision"`
-}
-
-type mcpGetReviewCommentsInput struct {
-	ReviewID string `json:"review_id" jsonschema:"Review ID"`
-	Revision int    `json:"revision,omitzero" jsonschema:"Optional revision filter; 0 returns comments across all revisions"`
-	Status   string `json:"status,omitempty" jsonschema:"Optional status filter: open (default), addressed, resolved, or all"`
-}
-
-type mcpGetReviewCommentsOutput struct {
-	Threads []store.ReviewCommentThread `json:"threads"`
-}
-
-type mcpReplyReviewCommentInput struct {
-	ReviewID   string                      `json:"review_id" jsonschema:"Review ID"`
-	CommentID  int64                       `json:"comment_id" jsonschema:"Root comment thread ID to reply to"`
-	Body       string                      `json:"body" jsonschema:"Reply text explaining the fix or decision"`
-	Status     string                      `json:"status,omitempty" jsonschema:"Updated status for the parent thread: addressed (default), open, or resolved"`
-	References []store.ReviewCodeReference `json:"references,omitempty" jsonschema:"Optional code excerpts for files or symbols outside the diff so reviewers can expand them inline inside the thread"`
 }
 
 func (s *Server) newMCPServer() *mcp.Server {
@@ -298,7 +276,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Description: "List chronological runs for one project, suite, and metric to compare changes.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpCompareBenchmarksInput) (*mcp.CallToolResult, mcpBenchmarksOutput, error) {
 		if strings.TrimSpace(in.Project) == "" || strings.TrimSpace(in.Suite) == "" || strings.TrimSpace(in.Metric) == "" {
-			return nil, mcpBenchmarksOutput{}, badRequestError{msg: "project, suite, and metric are required"}
+			return nil, mcpBenchmarksOutput{}, httpx.BadRequestError{Msg: "project, suite, and metric are required"}
 		}
 		rows, err := s.store.CompareBenchmarks(ctx, in.Project, in.Suite, in.Metric, in.Limit)
 		if rows == nil {
@@ -321,7 +299,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetLearningsInput) (*mcp.CallToolResult, mcpLearningsOutput, error) {
 		scope, err := buildMCPScopeFilter(in.Project, in.Languages)
 		if err != nil {
-			return nil, mcpLearningsOutput{}, badRequestError{msg: err.Error()}
+			return nil, mcpLearningsOutput{}, httpx.BadRequestError{Msg: err.Error()}
 		}
 		filter := store.LearningFilter{
 			Category:                in.Category,
@@ -359,7 +337,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetResourcesInput) (*mcp.CallToolResult, mcpResourcesOutput, error) {
 		scope, err := buildMCPScopeFilter(in.Project, in.Languages)
 		if err != nil {
-			return nil, mcpResourcesOutput{}, badRequestError{msg: err.Error()}
+			return nil, mcpResourcesOutput{}, httpx.BadRequestError{Msg: err.Error()}
 		}
 		filter := store.ResourceFilter{
 			Project:                 scope.project,
@@ -373,7 +351,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		if len(in.Topics) > 0 {
 			topics, err := store.NormalizeResourceTopics(in.Topics)
 			if err != nil {
-				return nil, mcpResourcesOutput{}, badRequestError{msg: err.Error()}
+				return nil, mcpResourcesOutput{}, httpx.BadRequestError{Msg: err.Error()}
 			}
 			filter.Topics = topics
 		}
@@ -403,87 +381,10 @@ func (s *Server) newMCPServer() *mcp.Server {
 		return nil, mcpDeleteResourceOutput{Deleted: id}, nil
 	})
 
-	s.registerReviewMCPTools(srv)
+	s.reviews.RegisterMCPTools(srv)
 	s.registerTutorialMCPTools(srv)
 
 	return srv
-}
-
-func (s *Server) registerReviewMCPTools(srv *mcp.Server) {
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "save_review_notes",
-		Description: "Publish a design-doc style review overview (link an existing krakozhia spec via design_doc_id, or author structured Markdown in summary_md with headings, tables, code snippets, and fenced mermaid flowchart/sequence diagrams), optional step summary, reading order, and optional structured diagram to mark a review revision ready. Promoting Revision 1 automatically starts the multi-agent review audit when Temporal is configured. Set step_summary_md on revision 2+ to explain Rev N-1 -> Rev N.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in api.SaveReviewNotesRequest) (*mcp.CallToolResult, api.SaveReviewNotesResponse, error) {
-		res, err := s.saveReviewNotes(ctx, &in)
-		return nil, res, err
-	})
-
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "get_review",
-		Description: "Fetch a code review's metadata, revision summary, file stats and hunks, comment threads, optional legacy WHY notes, and clickable URL.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewInput) (*mcp.CallToolResult, api.MCPGetReviewResponse, error) {
-		detail, err := s.store.GetReview(ctx, in.ReviewID, in.Revision)
-		if err != nil {
-			return nil, api.MCPGetReviewResponse{}, err
-		}
-		return nil, toMCPGetReviewResponse(s.reviewURL(ctx, nil, detail.Review.ID), &detail), nil
-	})
-
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "get_review_comments",
-		Description: "Fetch code review comment threads (defaulting to status=open) with exact code snippets and replies.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewCommentsInput) (*mcp.CallToolResult, mcpGetReviewCommentsOutput, error) {
-		status := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusOpen)
-		threads, err := s.store.ListReviewComments(ctx, &store.ReviewCommentFilter{
-			ReviewID: in.ReviewID,
-			Revision: in.Revision,
-			Status:   status,
-		})
-		if err != nil {
-			return nil, mcpGetReviewCommentsOutput{}, err
-		}
-		return nil, mcpGetReviewCommentsOutput{Threads: threads}, nil
-	})
-
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "reply_review_comment",
-		Description: "Reply to a code review comment thread as the coding agent, optionally attaching expandable code references outside the diff, and mark the parent thread addressed (default), open, or resolved.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpReplyReviewCommentInput) (*mcp.CallToolResult, store.ReviewComment, error) {
-		reply, err := s.replyReviewComment(ctx, &in)
-		return nil, reply, err
-	})
-
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "get_review_findings",
-		Description: "Fetch the latest or specified multi-agent code review audit, per-reviewer run states, findings, rebuttal threads, and human fix selections.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewFindingsInput) (*mcp.CallToolResult, api.ReviewAuditDetailResponse, error) {
-		res, err := s.getReviewFindingsMCP(ctx, &in)
-		return nil, res, err
-	})
-
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "challenge_review_finding",
-		Description: "Send an evidence-backed rebuttal to the reviewer (agy or codex) that filed a finding, resuming its durable session via Temporal (capped at 1 main-agent rebuttal round per finding).",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpChallengeReviewFindingInput) (*mcp.CallToolResult, mcpChallengeReviewFindingOutput, error) {
-		res, err := s.challengeReviewFindingMCP(ctx, &in)
-		return nil, res, err
-	})
-
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "triage_review_findings",
-		Description: "Submit the main implementing agent's triage summary and per-finding verdicts (confirmed or dismissed, optional likelihood override, optional duplicate_of_id, and main_agent_note) to present a deduplicated fix checklist to the human reviewer.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpTriageReviewFindingsInput) (*mcp.CallToolResult, api.ReviewAuditDetailResponse, error) {
-		res, err := s.triageReviewFindingsMCP(ctx, &in)
-		return nil, res, err
-	})
-
-	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "mark_findings_fixed",
-		Description: "Record which human-approved findings were fixed in a pushed review revision and close the audit once all approved findings are fixed.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpMarkFindingsFixedInput) (*mcp.CallToolResult, api.ReviewAuditDetailResponse, error) {
-		res, err := s.markFindingsFixedMCP(ctx, &in)
-		return nil, res, err
-	})
 }
 
 func (s *Server) registerTutorialMCPTools(srv *mcp.Server) {

@@ -1,129 +1,24 @@
-package server
+package reviewsvc
 
 import (
-	"bytes"
 	"cmp"
-	"compress/gzip"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/githubsync"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-const (
-	maxReviewWireBytes         = 16 << 20
-	maxReviewUncompressedBytes = 32 << 20
-)
-
-type requestBaseURLKey struct{}
-
-func withRequestBaseURL(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if base := deriveRequestBaseURL(r); base != "" {
-			r = r.WithContext(context.WithValue(r.Context(), requestBaseURLKey{}, base))
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func deriveRequestBaseURL(r *http.Request) string {
-	if r == nil || strings.TrimSpace(r.Host) == "" {
-		return ""
-	}
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	if rawProto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")); rawProto != "" {
-		first, _, _ := strings.Cut(rawProto, ",")
-		cand := strings.ToLower(strings.TrimSpace(first))
-		if cand == "http" || cand == "https" {
-			scheme = cand
-		}
-	}
-	return scheme + "://" + strings.TrimSpace(r.Host)
-}
-
-func (s *Server) entityURL(ctx context.Context, r *http.Request, prefix, id string) string {
-	rel := prefix + url.PathEscape(id)
-	if s.publicURL != "" {
-		return s.publicURL + rel
-	}
-	if base := deriveRequestBaseURL(r); base != "" {
-		return base + rel
-	}
-	if base, ok := ctx.Value(requestBaseURLKey{}).(string); ok && base != "" {
-		return base + rel
-	}
-	return rel
-}
-
-func (s *Server) reviewURL(ctx context.Context, r *http.Request, reviewID string) string {
-	return s.entityURL(ctx, r, "/reviews/", reviewID)
-}
-
-func (s *Server) tutorialURL(ctx context.Context, r *http.Request, tutorialID string) string {
-	return s.entityURL(ctx, r, "/tutorials/", tutorialID)
-}
-
-func decodeReviewJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	limited := http.MaxBytesReader(w, r.Body, maxReviewWireBytes)
-	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
-
-	var reader io.Reader = limited
-	switch enc {
-	case "", "identity":
-	case "gzip":
-		gz, err := gzip.NewReader(limited)
-		if err != nil {
-			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-				return payloadTooLargeError{msg: "request body too large"}
-			}
-			return badRequestError{msg: fmt.Sprintf("invalid gzip body: %v", err)}
-		}
-		defer func() { _ = gz.Close() }()
-
-		raw, err := io.ReadAll(io.LimitReader(gz, maxReviewUncompressedBytes+1))
-		if err != nil {
-			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-				return payloadTooLargeError{msg: "request body too large"}
-			}
-			return badRequestError{msg: fmt.Sprintf("invalid gzip body: %v", err)}
-		}
-		if len(raw) > maxReviewUncompressedBytes {
-			return payloadTooLargeError{msg: "decompressed request body too large"}
-		}
-		reader = bytes.NewReader(raw)
-	default:
-		return badRequestError{msg: fmt.Sprintf("unsupported Content-Encoding %q", enc)}
-	}
-
-	dec := json.NewDecoder(reader)
-	if err := dec.Decode(dst); err != nil {
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			return payloadTooLargeError{msg: "request body too large"}
-		}
-		return badRequestError{msg: fmt.Sprintf("invalid json: %v", err)}
-	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return badRequestError{msg: "invalid json: unexpected trailing data"}
-	}
-	return nil
-}
-
-func (s *Server) handleCreateReview(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleCreateReview(w http.ResponseWriter, r *http.Request) {
 	var req api.CreateReviewRequest
-	if err := decodeReviewJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	res, err := s.store.CreateReview(r.Context(), &store.CreateReviewInput{
@@ -140,10 +35,10 @@ func (s *Server) handleCreateReview(w http.ResponseWriter, r *http.Request) {
 		Files:          req.Files,
 	})
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, api.CreateReviewResponse{
+	httpx.WriteJSON(w, http.StatusOK, api.CreateReviewResponse{
 		ReviewID: res.ID,
 		Project:  res.Project,
 		Revision: res.Revision,
@@ -153,11 +48,11 @@ func (s *Server) handleCreateReview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleAddReviewRevision(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	var req api.AddReviewRevisionRequest
-	if err := decodeReviewJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	res, err := s.store.AddReviewRevision(r.Context(), &store.AddReviewRevisionInput{
@@ -171,17 +66,17 @@ func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request)
 		Files:          req.Files,
 	})
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	s.cancelActiveAuditsForReview(r.Context(), res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
-	s.reviewHub.publish(&api.ReviewEvent{
+	s.hub.publish(&api.ReviewEvent{
 		Event:    "revision.created",
 		ReviewID: res.ID,
 		Revision: res.Revision,
 		Status:   res.Status,
 	})
-	writeJSON(w, http.StatusOK, api.CreateReviewResponse{
+	httpx.WriteJSON(w, http.StatusOK, api.CreateReviewResponse{
 		ReviewID: res.ID,
 		Project:  res.Project,
 		Revision: res.Revision,
@@ -191,19 +86,15 @@ func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-func (s *Server) listReviewsFromQuery(r *http.Request) ([]store.ReviewSummary, error) {
+func (s *Service) handleListReviews(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	return s.store.ListReviews(r.Context(), &store.ReviewFilter{
+	rows, err := s.store.ListReviews(r.Context(), &store.ReviewFilter{
 		Project: strings.TrimSpace(q.Get("project")),
 		Status:  strings.TrimSpace(q.Get("status")),
-		Limit:   parseIntQuery(q.Get("limit"), 50),
+		Limit:   httpx.ParseIntQuery(q.Get("limit"), 50),
 	})
-}
-
-func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.listReviewsFromQuery(r)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	out := make([]api.ReviewSummaryResponse, 0, len(rows))
@@ -214,86 +105,78 @@ func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
 			ReviewSummary: *row,
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"reviews": out})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"reviews": out})
 }
 
-func (s *Server) handleGetReview(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleGetReview(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	rawRev := strings.TrimSpace(r.URL.Query().Get("revision"))
 	revision := 0
 	if rawRev != "" {
 		parsed, err := strconv.Atoi(rawRev)
 		if err != nil || parsed < 0 {
-			writeError(w, badRequestError{msg: "revision must be a non-negative integer"})
+			httpx.WriteError(w, httpx.BadRequestError{Msg: "revision must be a non-negative integer"})
 			return
 		}
 		revision = parsed
 	}
 	detail, err := s.store.GetReview(r.Context(), id, revision)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	var auditWFURL string
-	if detail.LatestAudit != nil {
-		auditWFURL = s.auditWorkflowURL(detail.LatestAudit.Audit.WorkflowID, detail.LatestAudit.Audit.WorkflowRunID)
-	}
-	writeJSON(w, http.StatusOK, api.ReviewDetailResponse{
-		URL:              s.reviewURL(r.Context(), r, id),
-		AuditWorkflowURL: auditWFURL,
-		ReviewDetail:     detail,
-	})
+	httpx.WriteJSON(w, http.StatusOK, s.buildReviewDetailResponse(r, id, detail))
 }
 
-func (s *Server) handleGetReviewFile(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleGetReviewFile(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	fileID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("fileID")), 10, 64)
 	if err != nil || fileID <= 0 {
-		writeError(w, badRequestError{msg: "fileID must be a positive integer"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "fileID must be a positive integer"})
 		return
 	}
 	file, err := s.store.GetReviewFile(r.Context(), id, fileID)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-	writeJSON(w, http.StatusOK, file)
+	httpx.WriteJSON(w, http.StatusOK, file)
 }
 
-func (s *Server) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	q := r.URL.Query()
 	baseRev, err := strconv.Atoi(strings.TrimSpace(q.Get("base")))
 	if err != nil || baseRev <= 0 {
-		writeError(w, badRequestError{msg: "base revision must be a positive integer"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "base revision must be a positive integer"})
 		return
 	}
 	headRev, err := strconv.Atoi(strings.TrimSpace(q.Get("head")))
 	if err != nil || headRev <= baseRev {
-		writeError(w, badRequestError{msg: "head revision must be greater than base revision"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "head revision must be greater than base revision"})
 		return
 	}
 	filePath := strings.TrimSpace(q.Get("path"))
 	if filePath == "" {
-		writeError(w, badRequestError{msg: "path is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "path is required"})
 		return
 	}
 
 	baseFile, baseErr := s.store.GetReviewFileByPath(r.Context(), id, baseRev, filePath)
 	if baseErr != nil && !errors.Is(baseErr, store.ErrNotFound) {
-		writeError(w, baseErr)
+		httpx.WriteError(w, baseErr)
 		return
 	}
 	headFile, headErr := s.store.GetReviewFileByPath(r.Context(), id, headRev, filePath)
 	if headErr != nil && !errors.Is(headErr, store.ErrNotFound) {
-		writeError(w, headErr)
+		httpx.WriteError(w, headErr)
 		return
 	}
 	hasBase := baseErr == nil
 	hasHead := headErr == nil
 	if !hasBase && !hasHead {
-		writeError(w, store.ErrNotFound)
+		httpx.WriteError(w, store.ErrNotFound)
 		return
 	}
 
@@ -386,35 +269,37 @@ func (s *Server) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Reque
 	}
 
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-	writeJSON(w, http.StatusOK, resp)
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) deleteReview(ctx context.Context, id string) error {
+// Delete removes a review, cancels any active audit workflows, and notifies live SSE watchers.
+func (s *Service) Delete(ctx context.Context, id string) error {
 	s.cancelActiveAuditsForReview(ctx, id, 0, "review deleted")
 	if err := s.store.DeleteReview(ctx, id); err != nil {
 		return err
 	}
-	s.reviewHub.publish(&api.ReviewEvent{
+	s.hub.publish(&api.ReviewEvent{
 		Event:    "review.deleted",
 		ReviewID: id,
 	})
 	return nil
 }
 
-func (s *Server) handleDeleteReview(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleDeleteReview(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
-		writeError(w, badRequestError{msg: "review id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "review id is required"})
 		return
 	}
-	if err := s.deleteReview(r.Context(), id); err != nil {
-		writeError(w, err)
+	if err := s.Delete(r.Context(), id); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
-func (s *Server) createReviewComment(ctx context.Context, in *store.AddReviewCommentInput) (store.ReviewComment, error) {
+// CreateComment persists a human review comment or reply and publishes a live SSE notification.
+func (s *Service) CreateComment(ctx context.Context, in *store.AddReviewCommentInput) (store.ReviewComment, error) {
 	if in.ParentID != nil {
 		in.SetParentStatus = store.CommentStatusOpen
 	}
@@ -427,7 +312,7 @@ func (s *Server) createReviewComment(ctx context.Context, in *store.AddReviewCom
 	if in.ParentID != nil {
 		evType = "comment.replied"
 	}
-	s.reviewHub.publish(&api.ReviewEvent{
+	s.hub.publish(&api.ReviewEvent{
 		Event:        evType,
 		ReviewID:     created.ReviewID,
 		Revision:     created.Revision,
@@ -437,7 +322,8 @@ func (s *Server) createReviewComment(ctx context.Context, in *store.AddReviewCom
 	return created, nil
 }
 
-func (s *Server) updateReviewCommentStatus(ctx context.Context, reviewID string, commentID int64, status string) (store.ReviewComment, error) {
+// UpdateCommentStatus updates a review comment thread's status and notifies live SSE watchers.
+func (s *Service) UpdateCommentStatus(ctx context.Context, reviewID string, commentID int64, status string) (store.ReviewComment, error) {
 	cleanStatus := strings.TrimSpace(status)
 	if cleanStatus != store.CommentStatusResolved && cleanStatus != store.CommentStatusOpen {
 		return store.ReviewComment{}, fmt.Errorf("%w: status must be resolved or open", store.ErrInvalidInput)
@@ -446,7 +332,7 @@ func (s *Server) updateReviewCommentStatus(ctx context.Context, reviewID string,
 	if err != nil {
 		return store.ReviewComment{}, err
 	}
-	s.reviewHub.publish(&api.ReviewEvent{
+	s.hub.publish(&api.ReviewEvent{
 		Event:    "comment.status",
 		ReviewID: reviewID,
 		Revision: updated.Revision,
@@ -456,33 +342,34 @@ func (s *Server) updateReviewCommentStatus(ctx context.Context, reviewID string,
 	return updated, nil
 }
 
-func (s *Server) handleBrowserSetFileViewed(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleBrowserSetFileViewed(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	fileID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("fileID")), 10, 64)
 	if err != nil || fileID <= 0 {
-		writeError(w, badRequestError{msg: "valid file_id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "valid file_id is required"})
 		return
 	}
 	var req api.BrowserFileViewedRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	viewed, err := s.store.SetReviewFileViewed(r.Context(), reviewID, fileID, req.Viewed)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	s.reviewHub.publish(&api.ReviewEvent{
+	s.hub.publish(&api.ReviewEvent{
 		Event:    "file.viewed",
 		ReviewID: reviewID,
 		FileID:   fileID,
 		Viewed:   &viewed,
 	})
-	writeJSON(w, http.StatusOK, map[string]any{"file_id": fileID, "viewed": viewed})
+	httpx.WriteJSON(w, http.StatusOK, map[string]any{"file_id": fileID, "viewed": viewed})
 }
 
-func (s *Server) updateReviewStatus(ctx context.Context, reviewID, status string, expectedRev int) (store.Review, error) {
+// UpdateStatus updates the overall review status, reconciles active audits, and publishes an SSE event.
+func (s *Service) UpdateStatus(ctx context.Context, reviewID, status string, expectedRev int) (store.Review, error) {
 	updated, err := s.store.UpdateReviewStatus(ctx, reviewID, status, expectedRev)
 	if err != nil {
 		return store.Review{}, err
@@ -493,7 +380,7 @@ func (s *Server) updateReviewStatus(ctx context.Context, reviewID, status string
 	case store.ReviewStatusArchived:
 		s.cancelActiveAuditsForReview(ctx, reviewID, 0, "review archived")
 	}
-	s.reviewHub.publish(&api.ReviewEvent{
+	s.hub.publish(&api.ReviewEvent{
 		Event:    "review.status",
 		ReviewID: reviewID,
 		Revision: updated.CurrentRevision,
@@ -502,9 +389,10 @@ func (s *Server) updateReviewStatus(ctx context.Context, reviewID, status string
 	return updated, nil
 }
 
-func (s *Server) syncReviewBranch(ctx context.Context, reviewID string) (store.SyncReviewRevisionResult, int, string, error) {
-	if s.store == nil || s.reviewBranchSyncer == nil {
-		return store.SyncReviewRevisionResult{}, 0, "", serviceUnavailableError{msg: "branch sync is not configured"}
+// SyncBranch fetches the latest branch snapshot from GitHub, creates a synced revision if changed, and broadcasts SSE updates.
+func (s *Service) SyncBranch(ctx context.Context, reviewID string) (store.SyncReviewRevisionResult, int, string, error) {
+	if s.store == nil || s.branchSyncer == nil {
+		return store.SyncReviewRevisionResult{}, 0, "", httpx.ServiceUnavailableError{Msg: "branch sync is not configured"}
 	}
 	state, err := s.store.GetReviewSyncState(ctx, reviewID)
 	if err != nil {
@@ -517,7 +405,7 @@ func (s *Server) syncReviewBranch(ctx context.Context, reviewID string) (store.S
 	if err != nil {
 		return store.SyncReviewRevisionResult{}, 0, "", err
 	}
-	snap, err := s.reviewBranchSyncer.FetchBranchSnapshot(ctx, &githubsync.BranchSnapshotRequest{
+	snap, err := s.branchSyncer.FetchBranchSnapshot(ctx, &githubsync.BranchSnapshotRequest{
 		RepoFullName:       repoFullName,
 		Branch:             state.Review.Branch,
 		BaseRef:            state.Review.BaseRef,
@@ -553,7 +441,7 @@ func (s *Server) syncReviewBranch(ctx context.Context, reviewID string) (store.S
 	}
 	if res.Synced {
 		s.cancelActiveAuditsForReview(ctx, res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
-		s.reviewHub.publish(&api.ReviewEvent{
+		s.hub.publish(&api.ReviewEvent{
 			Event:    "revision.ready",
 			ReviewID: res.ID,
 			Revision: res.Revision,
@@ -564,18 +452,18 @@ func (s *Server) syncReviewBranch(ctx context.Context, reviewID string) (store.S
 	return res, 0, fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)), nil
 }
 
-func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	if reviewID == "" {
-		writeError(w, badRequestError{msg: "review id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "review id is required"})
 		return
 	}
-	res, commitCount, msg, err := s.syncReviewBranch(r.Context(), reviewID)
+	res, commitCount, msg, err := s.SyncBranch(r.Context(), reviewID)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, api.SyncReviewResponse{
+	httpx.WriteJSON(w, http.StatusOK, api.SyncReviewResponse{
 		ReviewID:    res.ID,
 		Revision:    res.Revision,
 		HeadSHA:     res.HeadSHA,
@@ -589,9 +477,9 @@ func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesRequest) (api.SaveReviewNotesResponse, error) {
+func (s *Service) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesRequest) (api.SaveReviewNotesResponse, error) {
 	if req == nil {
-		return api.SaveReviewNotesResponse{}, badRequestError{msg: "request is required"}
+		return api.SaveReviewNotesResponse{}, httpx.BadRequestError{Msg: "request is required"}
 	}
 	res, err := s.store.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
 		ReviewID:       req.ReviewID,
@@ -610,15 +498,15 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesRe
 	if err != nil {
 		return api.SaveReviewNotesResponse{}, err
 	}
-	s.reviewHub.noteAgentActivity(res.ID)
-	s.reviewHub.publish(&api.ReviewEvent{
+	s.hub.noteAgentActivity(res.ID)
+	s.hub.publish(&api.ReviewEvent{
 		Event:    "revision.ready",
 		ReviewID: res.ID,
 		Revision: res.Revision,
 		Status:   res.Status,
 	})
 	if res.Revision == 1 {
-		s.triggerRev1AutoAudit(res.ID) //nolint:contextcheck // background audit intentionally detaches from request context and uses server lifecycle context.
+		s.triggerRev1AutoAudit(res.ID) //nolint:contextcheck // background audit intentionally detaches from request context and uses service lifecycle context.
 	}
 	return api.SaveReviewNotesResponse{
 		ReviewID: res.ID,
@@ -629,12 +517,12 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesRe
 	}, nil
 }
 
-func (s *Server) replyReviewComment(ctx context.Context, in *mcpReplyReviewCommentInput) (store.ReviewComment, error) {
+func (s *Service) replyReviewComment(ctx context.Context, in *mcpReplyReviewCommentInput) (store.ReviewComment, error) {
 	if in == nil {
-		return store.ReviewComment{}, badRequestError{msg: "reply input is required"}
+		return store.ReviewComment{}, httpx.BadRequestError{Msg: "reply input is required"}
 	}
 	if in.CommentID <= 0 {
-		return store.ReviewComment{}, badRequestError{msg: "positive comment_id is required"}
+		return store.ReviewComment{}, httpx.BadRequestError{Msg: "positive comment_id is required"}
 	}
 	cleanID := strings.TrimSpace(in.ReviewID)
 	cleanStatus := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusAddressed)
@@ -649,8 +537,8 @@ func (s *Server) replyReviewComment(ctx context.Context, in *mcpReplyReviewComme
 	if err != nil {
 		return store.ReviewComment{}, err
 	}
-	s.reviewHub.noteAgentActivity(cleanID)
-	s.reviewHub.publish(&api.ReviewEvent{
+	s.hub.noteAgentActivity(cleanID)
+	s.hub.publish(&api.ReviewEvent{
 		Event:    "comment.replied",
 		ReviewID: cleanID,
 		Revision: reply.Revision,
