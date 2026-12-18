@@ -11,6 +11,21 @@ pub use actions::{
     OpenCommandSearch, OpenSettings, QuitApp, SEARCH_CONTEXT, SHELL_CONTEXT, ToggleRail, bind_keys,
     install_menus,
 };
-pub use command_search::{CommandSearch, CommandSearchEvent, target_for_hit};
+pub use command_search::{CommandSearch, CommandSearchEvent};
 pub use settings_view::{SettingsEvent, SettingsView};
 pub use shell::AppShell;
+
+pub(crate) fn push_toast(
+    window: &mut gpui::Window,
+    kind: gpui_component::notification::NotificationType,
+    message: impl Into<String>,
+    cx: &mut gpui::App,
+) {
+    use gpui_component::WindowExt as _;
+    use gpui_component::notification::Notification;
+
+    window.push_notification(
+        Notification::new().with_type(kind).message(message.into()),
+        cx,
+    );
+}

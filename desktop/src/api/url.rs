@@ -1,4 +1,4 @@
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use url::Url;
 
@@ -13,17 +13,32 @@ pub struct NormalizedTarget {
 
 fn parse_port(raw: &str) -> Result<u16, ApiError> {
     if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ApiError::InvalidUrl(format!("invalid port {raw:?}")));
+        return Err(ApiError::InvalidUrl(
+            "invalid port: expected integer between 1 and 65535".to_string(),
+        ));
     }
     let port: u16 = raw
         .parse()
-        .map_err(|_| ApiError::InvalidUrl(format!("invalid port {raw:?}")))?;
+        .map_err(|_| ApiError::InvalidUrl("invalid port: out of range".to_string()))?;
     if port == 0 {
         return Err(ApiError::InvalidUrl(
             "port must be between 1 and 65535".to_string(),
         ));
     }
     Ok(port)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if unbracketed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    unbracketed
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 struct HostPort<'a> {
@@ -38,31 +53,29 @@ struct SchemeSpec {
 }
 
 fn parse_bare_host_port(raw: &str) -> Result<NormalizedTarget, ApiError> {
-    if raw.contains('/') || raw.contains('?') || raw.contains('#') || raw.contains('@') {
-        return Err(ApiError::InvalidUrl(format!(
-            "invalid grpc target {raw:?}: expected host:port or url"
-        )));
+    if raw.contains('/') || raw.contains('?') || raw.contains('#') {
+        return Err(ApiError::InvalidUrl(
+            "invalid grpc target: expected host:port or url".to_string(),
+        ));
     }
     let split = if let Some(rest) = raw.strip_prefix('[') {
         let (addr, port_part) = rest.split_once("]:").ok_or_else(|| {
-            ApiError::InvalidUrl(format!("invalid grpc target {raw:?}: expected [ipv6]:port"))
+            ApiError::InvalidUrl("invalid grpc target: expected [ipv6]:port".to_string())
         })?;
         addr.parse::<Ipv6Addr>()
-            .map_err(|_| ApiError::InvalidUrl(format!("invalid ipv6 host {addr:?} in {raw:?}")))?;
+            .map_err(|_| ApiError::InvalidUrl("invalid ipv6 host in target".to_string()))?;
         HostPort {
             host: format!("[{addr}]"),
             port_str: port_part,
         }
     } else {
         let (host, port_part) = raw.rsplit_once(':').ok_or_else(|| {
-            ApiError::InvalidUrl(format!(
-                "invalid grpc target {raw:?}: expected host:port or url"
-            ))
+            ApiError::InvalidUrl("invalid grpc target: expected host:port or url".to_string())
         })?;
         if host.contains(':') || host.is_empty() {
-            return Err(ApiError::InvalidUrl(format!(
-                "invalid grpc target {raw:?}: expected host:port or url"
-            )));
+            return Err(ApiError::InvalidUrl(
+                "invalid grpc target: expected host:port or url".to_string(),
+            ));
         }
         HostPort {
             host: host.to_string(),
@@ -70,7 +83,8 @@ fn parse_bare_host_port(raw: &str) -> Result<NormalizedTarget, ApiError> {
         }
     };
     let port = parse_port(split.port_str)?;
-    let use_tls = port == 443;
+    // Non-loopback bare targets default to TLS so Bearer tokens never go cleartext accidentally.
+    let use_tls = port == 443 || !is_loopback_host(&split.host);
     let scheme = if use_tls { "https" } else { "http" };
     Ok(NormalizedTarget {
         uri: format!("{scheme}://{}:{port}", split.host),
@@ -96,45 +110,50 @@ fn has_empty_explicit_port(trimmed: &str) -> bool {
 /// Validates and translates user-facing gRPC URLs into `http://` or `https://` URIs for tonic.
 ///
 /// Tonic enables TLS only when the URI scheme is `https`, so `grpcs://` is rewritten to
-/// `https://` and `grpc://` or `h2c://` are rewritten to `http://`.
+/// `https://` and `grpc://` or `h2c://` are rewritten to `http://`. Bare `host:port`
+/// targets use plaintext only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`).
 pub fn normalize_grpc_url(raw: &str) -> Result<NormalizedTarget, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(ApiError::InvalidUrl("grpc url is required".to_string()));
     }
+    if trimmed.contains('@') {
+        return Err(ApiError::InvalidUrl(
+            "userinfo is not supported".to_string(),
+        ));
+    }
     if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
-        return Err(ApiError::InvalidUrl(format!(
-            "invalid grpc url {raw:?}: whitespace is not allowed"
-        )));
+        return Err(ApiError::InvalidUrl(
+            "whitespace is not allowed".to_string(),
+        ));
     }
     if !trimmed.contains("://") {
         return parse_bare_host_port(trimmed);
     }
     if has_empty_explicit_port(trimmed) {
-        return Err(ApiError::InvalidUrl(format!(
-            "invalid grpc url {raw:?}: empty port"
-        )));
+        return Err(ApiError::InvalidUrl("empty port".to_string()));
     }
 
-    let parsed = Url::parse(trimmed)
-        .map_err(|err| ApiError::InvalidUrl(format!("invalid grpc url {raw:?}: {err}")))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() || trimmed.contains('@') {
+    let parsed =
+        Url::parse(trimmed).map_err(|err| ApiError::InvalidUrl(format!("parse error: {err}")))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ApiError::InvalidUrl(
-            "invalid grpc url: userinfo is not supported".to_string(),
+            "userinfo is not supported".to_string(),
         ));
     }
     if parsed.query().is_some()
         || parsed.fragment().is_some()
         || (!parsed.path().is_empty() && parsed.path() != "/")
     {
-        return Err(ApiError::InvalidUrl(format!(
-            "invalid grpc url {raw:?}: path, query, and fragment are not supported"
-        )));
+        return Err(ApiError::InvalidUrl(
+            "path, query, and fragment are not supported".to_string(),
+        ));
     }
 
-    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
-        ApiError::InvalidUrl(format!("invalid grpc url {raw:?}: host is required"))
-    })?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| ApiError::InvalidUrl("host is required".to_string()))?;
 
     let scheme_lower = parsed.scheme().to_ascii_lowercase();
     let spec = match scheme_lower.as_str() {
@@ -154,18 +173,17 @@ pub fn normalize_grpc_url(raw: &str) -> Result<NormalizedTarget, ApiError> {
             normalized_scheme: "http",
         },
         _ => {
-            return Err(ApiError::InvalidUrl(format!(
-                "unsupported grpc url scheme {:?}",
-                parsed.scheme()
-            )));
+            return Err(ApiError::InvalidUrl(
+                "unsupported scheme (expected grpcs, https, grpc, h2c, or http)".to_string(),
+            ));
         }
     };
 
     let port = parsed.port().unwrap_or(spec.default_port);
     if port == 0 {
-        return Err(ApiError::InvalidUrl(format!(
-            "invalid grpc url {raw:?}: port must be between 1 and 65535"
-        )));
+        return Err(ApiError::InvalidUrl(
+            "port must be between 1 and 65535".to_string(),
+        ));
     }
 
     Ok(NormalizedTarget {
@@ -262,6 +280,46 @@ mod tests {
                 expected: ExpectedUrl::Ok {
                     uri: "https://kb-grpc.lab.rustatian.me:443",
                     use_tls: true,
+                },
+            },
+            UrlCase {
+                name: "bare remote host port 9090 enables tls",
+                input: "kb-grpc.lab.rustatian.me:9090",
+                expected: ExpectedUrl::Ok {
+                    uri: "https://kb-grpc.lab.rustatian.me:9090",
+                    use_tls: true,
+                },
+            },
+            UrlCase {
+                name: "bare remote ipv6 port 9090 enables tls",
+                input: "[fd00:10:0:5::40]:9090",
+                expected: ExpectedUrl::Ok {
+                    uri: "https://[fd00:10:0:5::40]:9090",
+                    use_tls: true,
+                },
+            },
+            UrlCase {
+                name: "bare localhost port 443 enables tls",
+                input: "localhost:443",
+                expected: ExpectedUrl::Ok {
+                    uri: "https://localhost:443",
+                    use_tls: true,
+                },
+            },
+            UrlCase {
+                name: "bare localhost port 9090 plaintext",
+                input: "localhost:9090",
+                expected: ExpectedUrl::Ok {
+                    uri: "http://localhost:9090",
+                    use_tls: false,
+                },
+            },
+            UrlCase {
+                name: "bare 127.0.0.2 port 9090 plaintext",
+                input: "127.0.0.2:9090",
+                expected: ExpectedUrl::Ok {
+                    uri: "http://127.0.0.2:9090",
+                    use_tls: false,
                 },
             },
             UrlCase {
@@ -374,10 +432,59 @@ mod tests {
     }
 
     #[test]
-    fn userinfo_rejection_never_echoes_credentials() {
-        let err = normalize_grpc_url("grpcs://user:secret-pass@host:9090")
-            .expect_err("userinfo url must fail")
-            .to_string();
-        assert!(!err.contains("secret-pass"));
+    fn validation_errors_never_echo_input_or_credentials() {
+        struct SecretLeakCase {
+            name: &'static str,
+            input: &'static str,
+        }
+
+        let secret = "super-secret-value";
+        let cases = [
+            SecretLeakCase {
+                name: "scheme userinfo",
+                input: "grpcs://user:super-secret-value@host:9090",
+            },
+            SecretLeakCase {
+                name: "bare target userinfo",
+                input: "user:super-secret-value@host:9090",
+            },
+            SecretLeakCase {
+                name: "whitespace with secret",
+                input: "grpcs://super-secret-value host:9090",
+            },
+            SecretLeakCase {
+                name: "empty port with secret",
+                input: "grpcs://super-secret-value:/",
+            },
+            SecretLeakCase {
+                name: "invalid port with secret",
+                input: "host:super-secret-value",
+            },
+            SecretLeakCase {
+                name: "query token with secret",
+                input: "grpcs://host:9090?token=super-secret-value",
+            },
+            SecretLeakCase {
+                name: "fragment with secret",
+                input: "grpcs://host:9090#super-secret-value",
+            },
+            SecretLeakCase {
+                name: "invalid ipv6 with secret",
+                input: "[super-secret-value]:9090",
+            },
+            SecretLeakCase {
+                name: "unsupported scheme with secret",
+                input: "super-secret-value://host:9090",
+            },
+        ];
+
+        for case in cases {
+            let err = normalize_grpc_url(case.input).unwrap_err().to_string();
+            assert!(
+                !err.contains(secret),
+                "case '{}' leaked raw input: {err}",
+                case.name
+            );
+        }
     }
 }

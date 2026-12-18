@@ -78,7 +78,9 @@ impl DesktopSettings {
 
     /// Atomically persists settings to `path` with mode `0600`, excluding any secret tokens.
     pub fn save_to(&self, path: &Path) -> Result<(), SettingsError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent).map_err(|source| SettingsError::Io {
                 path: parent.to_path_buf(),
                 source,
@@ -107,7 +109,10 @@ impl DesktopSettings {
                 path: tmp_path.clone(),
                 source,
             })?;
-        if let Err(source) = file.write_all(encoded.as_bytes()) {
+        if let Err(source) = file
+            .write_all(encoded.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
             drop(file);
             let _ = fs::remove_file(&tmp_path);
             return Err(SettingsError::Io {
@@ -165,11 +170,9 @@ struct CliConfigFile {
     token: String,
 }
 
-/// Builds candidate CLI config paths following Go `os.UserConfigDir()` and XDG order.
-pub fn cli_config_candidates_with(
-    env_override: Option<&OsStr>,
-    home: Option<&Path>,
-) -> Vec<PathBuf> {
+/// Builds candidate CLI config paths from `KRAKOZHIA_CONFIG`,
+/// `~/Library/Application Support/krakozhia/config.json`, and `~/.config/krakozhia/config.json`.
+fn cli_config_candidates_with(env_override: Option<&OsStr>, home: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(override_path) = env_override
         && !override_path.is_empty()
@@ -201,13 +204,8 @@ pub fn cli_config_candidates() -> Vec<PathBuf> {
     cli_config_candidates_with(env_override.as_deref(), home.as_deref())
 }
 
-/// Imports `grpc_url` (or fallback `url`) and `token` from the user's CLI configuration file.
-pub fn import_cli_config() -> Result<ImportedCliConfig, SettingsError> {
-    import_cli_config_from_paths(&cli_config_candidates())
-}
-
 /// Reads and validates the first existing CLI config file from `candidates`.
-pub fn import_cli_config_from_paths(
+pub(crate) fn import_cli_config_from_paths(
     candidates: &[PathBuf],
 ) -> Result<ImportedCliConfig, SettingsError> {
     for path in candidates {
@@ -250,10 +248,12 @@ pub fn import_cli_config_from_paths(
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
 
     #[test]
-    fn settings_defaults_and_roundtrip_never_write_token() {
+    fn settings_defaults_roundtrip_permissions_and_corrupt_json() {
         let dir = tempfile::tempdir().expect("create tempdir");
         let path = dir.path().join("krakozhia").join("settings.json");
 
@@ -276,6 +276,13 @@ mod tests {
         };
         updated.save_to(&path).expect("save settings.json");
 
+        let mode = fs::metadata(&path)
+            .expect("stat settings.json")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "settings.json must keep 0600 permissions");
+
         let raw = fs::read_to_string(&path).expect("read saved settings.json");
         assert!(
             !raw.contains("token"),
@@ -284,6 +291,10 @@ mod tests {
 
         let reloaded = DesktopSettings::load_from(&path).expect("reload settings.json");
         assert_eq!(reloaded, updated);
+
+        fs::write(&path, "{not valid json").expect("write corrupt settings");
+        let corrupt = DesktopSettings::load_from(&path);
+        assert!(matches!(corrupt, Err(SettingsError::Json { .. })));
     }
 
     #[test]
@@ -313,11 +324,19 @@ mod tests {
 
     #[test]
     fn import_cli_config_precedence_and_validation_table() {
+        enum ExpectedImport {
+            Url(&'static str),
+            MissingToken,
+            MissingUrl,
+            NotFound,
+            Json,
+        }
+
         struct ImportCase {
             name: &'static str,
             first_json: Option<&'static str>,
             second_json: Option<&'static str>,
-            expected_url: Option<&'static str>,
+            expected: ExpectedImport,
         }
 
         let cases = [
@@ -327,7 +346,7 @@ mod tests {
                     r#"{"url":"https://kb.lab.rustatian.me","grpc_url":"grpcs://kb-grpc.lab.rustatian.me:9090","token":"tok-1"}"#,
                 ),
                 second_json: Some(r#"{"url":"https://fallback.example","token":"tok-2"}"#),
-                expected_url: Some("grpcs://kb-grpc.lab.rustatian.me:9090"),
+                expected: ExpectedImport::Url("grpcs://kb-grpc.lab.rustatian.me:9090"),
             },
             ImportCase {
                 name: "falls back to url when grpc_url empty",
@@ -335,7 +354,7 @@ mod tests {
                 second_json: Some(
                     r#"{"url":"https://kb.lab.rustatian.me","grpc_url":"","token":"tok-2"}"#,
                 ),
-                expected_url: Some("https://kb.lab.rustatian.me"),
+                expected: ExpectedImport::Url("https://kb.lab.rustatian.me"),
             },
             ImportCase {
                 name: "rejects missing token",
@@ -343,25 +362,25 @@ mod tests {
                     r#"{"grpc_url":"grpcs://kb-grpc.lab.rustatian.me:9090","token":""}"#,
                 ),
                 second_json: None,
-                expected_url: None,
+                expected: ExpectedImport::MissingToken,
             },
             ImportCase {
                 name: "rejects missing both urls",
                 first_json: Some(r#"{"token":"tok-3"}"#),
                 second_json: None,
-                expected_url: None,
+                expected: ExpectedImport::MissingUrl,
             },
             ImportCase {
                 name: "missing all files returns error",
                 first_json: None,
                 second_json: None,
-                expected_url: None,
+                expected: ExpectedImport::NotFound,
             },
             ImportCase {
                 name: "malformed json rejected",
                 first_json: Some("{not json"),
                 second_json: None,
-                expected_url: None,
+                expected: ExpectedImport::Json,
             },
         ];
 
@@ -377,15 +396,32 @@ mod tests {
             }
 
             let actual = import_cli_config_from_paths(&[first, second]);
-            match case.expected_url {
-                Some(want_url) => {
+            match case.expected {
+                ExpectedImport::Url(want_url) => {
                     let imported =
                         actual.unwrap_or_else(|err| panic!("case '{}' failed: {err}", case.name));
                     assert_eq!(imported.grpc_url, want_url, "case '{}'", case.name);
                 }
-                None => {
-                    assert!(actual.is_err(), "case '{}' expected error", case.name);
-                }
+                ExpectedImport::MissingToken => assert!(
+                    matches!(actual, Err(SettingsError::MissingCliToken(_))),
+                    "case '{}': expected MissingCliToken, got {actual:?}",
+                    case.name
+                ),
+                ExpectedImport::MissingUrl => assert!(
+                    matches!(actual, Err(SettingsError::MissingCliUrl(_))),
+                    "case '{}': expected MissingCliUrl, got {actual:?}",
+                    case.name
+                ),
+                ExpectedImport::NotFound => assert!(
+                    matches!(actual, Err(SettingsError::CliConfigNotFound)),
+                    "case '{}': expected CliConfigNotFound, got {actual:?}",
+                    case.name
+                ),
+                ExpectedImport::Json => assert!(
+                    matches!(actual, Err(SettingsError::Json { .. })),
+                    "case '{}': expected Json, got {actual:?}",
+                    case.name
+                ),
             }
         }
     }

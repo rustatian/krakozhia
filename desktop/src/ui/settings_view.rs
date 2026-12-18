@@ -1,64 +1,78 @@
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement as _, Render,
-    Styled as _, Task, Window, div, px,
+    Styled as _, Subscription, Task, Window, div, px,
 };
-use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputState};
-use gpui_component::notification::{Notification, NotificationType};
-use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::notification::NotificationType;
+use gpui_component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
+};
 
 use crate::api::{ConnectionConfig, GrpcClient, ServerMeta, normalize_grpc_url};
 use crate::state::{
     DesktopSettings, cli_config_candidates, delete_api_token, import_cli_config_from_paths,
-    write_api_token,
+    keychain_service_url, write_api_token,
 };
-use crate::theme::{GruvboxPalette, ThemePreference, apply_theme};
+use crate::theme::{GruvboxPalette, ThemePreference};
 
-/// Events emitted from `SettingsView` to `AppShell`.
+use super::push_toast;
+
+/// Intents and connection lifecycle notifications emitted from `SettingsView` to `AppShell`.
 #[derive(Debug, Clone)]
 pub enum SettingsEvent {
-    SettingsUpdated(DesktopSettings),
-    ConnectionSaved {
-        settings: DesktopSettings,
+    ConnectionEdited,
+    CommitConnection {
+        cfg: ConnectionConfig,
         meta: ServerMeta,
     },
     TokenCleared,
+    SetTheme(ThemePreference),
+    AddRepoMapping {
+        slug: String,
+        path: String,
+    },
+    RemoveRepoMapping {
+        slug: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnectionOp {
+    Idle,
+    TestingAndSaving,
+    ClearingToken,
 }
 
 /// Interactive Connection, Theme, and Repository Mapping settings view.
 pub struct SettingsView {
-    settings: DesktopSettings,
-    settings_path: PathBuf,
-    has_saved_token: bool,
-    testing: bool,
-    last_status: Option<Result<String, String>>,
-    grpc_url_input: Entity<InputState>,
-    token_input: Entity<InputState>,
-    repo_key_input: Entity<InputState>,
-    repo_path_input: Entity<InputState>,
+    pub(crate) saved_grpc_url: String,
+    active_theme: ThemePreference,
+    repo_map: BTreeMap<String, String>,
+    settings_path_display: String,
+    pub(crate) has_saved_token: bool,
+    op: ConnectionOp,
+    user_edited_connection: bool,
+    pub(crate) last_status: Option<Result<String, String>>,
+    pub(crate) grpc_url_input: Entity<InputState>,
+    pub(crate) token_input: Entity<InputState>,
+    pub(crate) repo_key_input: Entity<InputState>,
+    pub(crate) repo_path_input: Entity<InputState>,
     pending_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
-fn push_toast(window: &mut Window, kind: NotificationType, message: &str, cx: &mut gpui::App) {
-    window.push_notification(
-        Notification::new()
-            .with_type(kind)
-            .message(message.to_string()),
-        cx,
-    );
-}
-
 impl SettingsView {
-    /// Creates the settings form initialized with persisted non-secret settings.
+    /// Creates the settings form initialized from `AppShell`'s persisted settings.
     pub fn new(
-        settings: DesktopSettings,
-        settings_path: PathBuf,
+        settings: &DesktopSettings,
+        settings_path: &Path,
         has_saved_token: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -81,27 +95,67 @@ impl SettingsView {
             InputState::new(window, cx).placeholder("Local path (e.g. /Users/valery/projects/...)")
         });
 
+        let url_sub = cx.subscribe_in(
+            &grpc_url_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.mark_connection_edited(cx);
+                }
+            },
+        );
+        let token_sub = cx.subscribe_in(
+            &token_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.mark_connection_edited(cx);
+                }
+            },
+        );
+
         Self {
-            settings,
-            settings_path,
+            saved_grpc_url: settings.grpc_url.clone(),
+            active_theme: settings.theme,
+            repo_map: settings.repo_map.clone(),
+            settings_path_display: settings_path.display().to_string(),
             has_saved_token,
-            testing: false,
+            op: ConnectionOp::Idle,
+            user_edited_connection: false,
             last_status: None,
             grpc_url_input,
             token_input,
             repo_key_input,
             repo_path_input,
             pending_task: None,
+            _subscriptions: vec![url_sub, token_sub],
         }
     }
 
-    /// Populates the masked token input after async Keychain startup lookup.
+    fn is_busy(&self) -> bool {
+        self.op != ConnectionOp::Idle
+    }
+
+    fn mark_connection_edited(&mut self, cx: &mut Context<Self>) {
+        self.user_edited_connection = true;
+        cx.emit(SettingsEvent::ConnectionEdited);
+    }
+
+    /// Returns true once the user or a form action modified connection fields.
+    pub(crate) fn has_user_connection_edits(&self) -> bool {
+        self.user_edited_connection
+    }
+
+    /// Populates the masked token input after async Keychain startup lookup unless already edited.
     pub fn set_token_from_keychain(
         &mut self,
         token: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.user_edited_connection {
+            return;
+        }
         self.has_saved_token = token.is_some();
         if let Some(value) = token {
             self.token_input
@@ -110,31 +164,84 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Synchronizes displayed theme preference when changed from titlebar or menu actions.
-    pub fn sync_theme_preference(&mut self, pref: ThemePreference, cx: &mut Context<Self>) {
-        self.settings.theme = pref;
+    /// Synchronizes displayed settings from the single-owner `AppShell`.
+    pub(crate) fn sync_settings(&mut self, settings: &DesktopSettings, cx: &mut Context<Self>) {
+        self.saved_grpc_url = settings.grpc_url.clone();
+        self.active_theme = settings.theme;
+        self.repo_map = settings.repo_map.clone();
         cx.notify();
     }
 
-    /// Synchronizes displayed rail collapse state after a global toggle.
-    pub fn sync_rail_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
-        self.settings.rail_collapsed = collapsed;
+    /// Clears repository mapping draft inputs after `AppShell` persists the new map.
+    pub(crate) fn clear_repo_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.repo_key_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.repo_path_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
 
-    /// Returns the active gRPC URL input text.
-    pub fn grpc_url_value(&self, cx: &gpui::App) -> String {
-        self.grpc_url_input.read(cx).value().to_string()
+    /// Completes `test_and_save` after `AppShell` persists `settings.json` and configures `GrpcClient`.
+    pub(crate) fn finish_save_succeeded(
+        &mut self,
+        settings: &DesktopSettings,
+        meta: &ServerMeta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.op = ConnectionOp::Idle;
+        self.has_saved_token = true;
+        self.saved_grpc_url = settings.grpc_url.clone();
+        self.active_theme = settings.theme;
+        self.repo_map = settings.repo_map.clone();
+        let success_msg = format!(
+            "Connected to Krakozhia {} (DB: {}, inference: {})",
+            meta.version, meta.database_status, meta.inference_status
+        );
+        self.last_status = Some(Ok(success_msg.clone()));
+        push_toast(window, NotificationType::Success, success_msg, cx);
+        cx.notify();
     }
 
-    /// Returns the active token input length without revealing any secret bytes.
-    pub fn token_len(&self, cx: &gpui::App) -> usize {
-        self.token_input.read(cx).value().trim().len()
+    /// Handles a persistence or client configuration failure after writing a new Keychain token.
+    pub(crate) fn finish_save_failed(
+        &mut self,
+        error: String,
+        prev_grpc_url: &str,
+        attempted_grpc_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_error(error, window, cx);
+        let different_key = keychain_service_url(prev_grpc_url).ok()
+            != keychain_service_url(attempted_grpc_url).ok();
+        if different_key {
+            let delete_task = delete_api_token(attempted_grpc_url, cx);
+            self.pending_task = Some(cx.spawn_in(window, async move |view, cx| {
+                let rollback_res = delete_task.await;
+                let _ = view.update_in(cx, |this, window, cx| {
+                    this.op = ConnectionOp::Idle;
+                    if let Err(err) = rollback_res {
+                        push_toast(
+                            window,
+                            NotificationType::Warning,
+                            format!("Failed to roll back Keychain entry: {err}"),
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                });
+            }));
+            return;
+        }
+        self.has_saved_token = true;
+        self.op = ConnectionOp::Idle;
+        cx.notify();
     }
 
     fn show_error(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
         self.last_status = Some(Err(message.clone()));
-        push_toast(window, NotificationType::Error, &message, cx);
+        push_toast(window, NotificationType::Error, message, cx);
         cx.notify();
     }
 
@@ -143,13 +250,16 @@ impl SettingsView {
         self.import_from_cli_paths(&cli_config_candidates(), window, cx);
     }
 
-    /// Imports URL and token from an explicit candidate path slice (used by automated tests).
-    pub fn import_from_cli_paths(
+    /// Imports URL and token from an explicit candidate path slice.
+    pub(crate) fn import_from_cli_paths(
         &mut self,
         paths: &[PathBuf],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_busy() {
+            return;
+        }
         match import_cli_config_from_paths(paths) {
             Ok(imported) => self.apply_imported_config(imported, window, cx),
             Err(err) => self.show_error(err.to_string(), window, cx),
@@ -163,23 +273,24 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         self.grpc_url_input.update(cx, |input, cx| {
-            input.set_value(imported.grpc_url.clone(), window, cx);
+            input.set_value(imported.grpc_url, window, cx);
         });
         self.token_input.update(cx, |input, cx| {
             input.set_value(imported.token, window, cx);
         });
+        self.mark_connection_edited(cx);
         let summary = format!(
             "Imported CLI settings from {}",
             imported.source_path.display()
         );
         self.last_status = Some(Ok(summary.clone()));
-        push_toast(window, NotificationType::Info, &summary, cx);
+        push_toast(window, NotificationType::Info, summary, cx);
         cx.notify();
     }
 
-    /// Validates connection settings via `OpsService.GetMeta`, then persists settings and Keychain token.
+    /// Validates connection settings via `OpsService.GetMeta`, then persists Keychain and settings.
     pub fn test_and_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.testing {
+        if self.is_busy() {
             return;
         }
         let grpc_url = self.grpc_url_input.read(cx).value().trim().to_string();
@@ -194,46 +305,35 @@ impl SettingsView {
             return;
         }
 
-        self.testing = true;
+        self.op = ConnectionOp::TestingAndSaving;
+        self.mark_connection_edited(cx);
         self.last_status = None;
         cx.notify();
 
         let cfg = ConnectionConfig { grpc_url, token };
-        let rx = cx.global::<GrpcClient>().validate_connection(cfg.clone());
-        let settings_path = self.settings_path.clone();
+        let validation_call = cx.global::<GrpcClient>().validate_connection(cfg.clone());
 
         self.pending_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let validation = rx.recv().await;
-            let meta = match validation {
-                Ok(Ok(meta)) => meta,
-                Ok(Err(err)) => {
+            let meta = match validation_call.recv().await {
+                Ok(meta) => meta,
+                Err(err) => {
                     let _ = view.update_in(cx, |this, window, cx| {
-                        this.testing = false;
+                        this.op = ConnectionOp::Idle;
                         this.show_error(err.to_string(), window, cx);
                     });
                     return;
                 }
-                Err(_) => {
-                    let _ = view.update_in(cx, |this, window, cx| {
-                        this.testing = false;
-                        this.show_error(
-                            "Connection validation task closed unexpectedly".to_string(),
-                            window,
-                            cx,
-                        );
-                    });
-                    return;
-                }
             };
 
-            let keychain_result = match cx.update(|_, cx| write_api_token(&cfg.token, cx)) {
-                Ok(task) => task.await,
-                Err(err) => Err(err),
-            };
+            let keychain_result =
+                match cx.update(|_, cx| write_api_token(&cfg.grpc_url, &cfg.token, cx)) {
+                    Ok(task) => task.await,
+                    Err(err) => Err(err),
+                };
 
             let _ = view.update_in(cx, |this, window, cx| {
-                this.testing = false;
                 if let Err(err) = keychain_result {
+                    this.op = ConnectionOp::Idle;
                     this.show_error(
                         format!("Failed to save API token to Keychain: {err}"),
                         window,
@@ -241,97 +341,63 @@ impl SettingsView {
                     );
                     return;
                 }
-                let next_settings = DesktopSettings {
-                    grpc_url: cfg.grpc_url.clone(),
-                    ..this.settings.clone()
-                };
-                if let Err(err) = next_settings.save_to(&settings_path) {
-                    this.show_error(err.to_string(), window, cx);
-                    return;
-                }
-                if let Err(err) = cx.global::<GrpcClient>().configure(&cfg) {
-                    this.show_error(err.to_string(), window, cx);
-                    return;
-                }
+                cx.emit(SettingsEvent::CommitConnection { cfg, meta });
+            });
+        }));
+    }
 
-                this.settings = next_settings.clone();
-                this.has_saved_token = true;
-                let success_msg = format!(
-                    "Connected to Krakozhia {} (DB: {}, inference: {})",
-                    meta.version, meta.database_status, meta.inference_status
-                );
-                this.last_status = Some(Ok(success_msg.clone()));
-                push_toast(window, NotificationType::Success, &success_msg, cx);
-                cx.emit(SettingsEvent::ConnectionSaved {
-                    settings: next_settings,
-                    meta,
-                });
+    /// Removes the saved API token from macOS Keychain before disconnecting the active gRPC channel.
+    pub fn clear_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_busy() {
+            return;
+        }
+        self.op = ConnectionOp::ClearingToken;
+        self.mark_connection_edited(cx);
+        self.last_status = None;
+        cx.notify();
+
+        let delete_task = if keychain_service_url(&self.saved_grpc_url).is_ok() {
+            delete_api_token(&self.saved_grpc_url, cx)
+        } else {
+            Task::ready(Ok(()))
+        };
+
+        self.pending_task = Some(cx.spawn_in(window, async move |view, cx| {
+            let res = delete_task.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.op = ConnectionOp::Idle;
+                match res {
+                    Ok(()) => {
+                        this.token_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        this.has_saved_token = false;
+                        cx.global::<GrpcClient>().disconnect();
+                        let msg = "Cleared API token and disconnected".to_string();
+                        this.last_status = Some(Ok(msg.clone()));
+                        push_toast(window, NotificationType::Info, msg, cx);
+                        cx.emit(SettingsEvent::TokenCleared);
+                    }
+                    Err(err) => {
+                        this.show_error(
+                            format!("Failed to remove Keychain entry: {err}"),
+                            window,
+                            cx,
+                        );
+                    }
+                }
                 cx.notify();
             });
         }));
     }
 
-    /// Removes the saved API token from macOS Keychain and resets the active gRPC channel.
-    pub fn clear_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.testing = false;
-        self.token_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.has_saved_token = false;
-        cx.global::<GrpcClient>().disconnect();
-        let delete_task = delete_api_token(cx);
-        let msg = "Cleared API token and disconnected".to_string();
-        self.last_status = Some(Ok(msg.clone()));
-        push_toast(window, NotificationType::Info, &msg, cx);
-        cx.emit(SettingsEvent::TokenCleared);
-        cx.notify();
-
-        self.pending_task = Some(cx.spawn_in(window, async move |view, cx| {
-            if let Err(err) = delete_task.await {
-                let _ = view.update_in(cx, |this, window, cx| {
-                    let message = format!("Failed to remove Keychain entry: {err}");
-                    this.last_status = Some(Err(message.clone()));
-                    push_toast(window, NotificationType::Warning, &message, cx);
-                    cx.notify();
-                });
-            }
-        }));
+    fn request_theme(&mut self, pref: ThemePreference, cx: &mut Context<Self>) {
+        cx.emit(SettingsEvent::SetTheme(pref));
     }
 
-    /// Applies and persists a theme preference immediately.
-    pub fn set_theme(
-        &mut self,
-        pref: ThemePreference,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings.theme = pref;
-        if let Err(err) = apply_theme(pref, Some(window), cx) {
-            push_toast(
-                window,
-                NotificationType::Error,
-                &format!("Theme error: {err}"),
-                cx,
-            );
-            return;
-        }
-        if let Err(err) = self.settings.save_to(&self.settings_path) {
-            push_toast(
-                window,
-                NotificationType::Error,
-                &format!("Failed to save theme: {err}"),
-                cx,
-            );
-            return;
-        }
-        cx.emit(SettingsEvent::SettingsUpdated(self.settings.clone()));
-        cx.notify();
-    }
-
-    /// Adds or updates a local repository checkout path mapping and saves `settings.json`.
-    pub fn add_repo_mapping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let key = self.repo_key_input.read(cx).value().trim().to_string();
+    fn add_repo_mapping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let slug = self.repo_key_input.read(cx).value().trim().to_string();
         let path = self.repo_path_input.read(cx).value().trim().to_string();
-        if key.is_empty() || path.is_empty() {
+        if slug.is_empty() || path.is_empty() {
             push_toast(
                 window,
                 NotificationType::Warning,
@@ -340,52 +406,24 @@ impl SettingsView {
             );
             return;
         }
-        self.settings.repo_map.insert(key, path);
-        if let Err(err) = self.settings.save_to(&self.settings_path) {
-            push_toast(
-                window,
-                NotificationType::Error,
-                &format!("Failed to save repository map: {err}"),
-                cx,
-            );
-            return;
-        }
-        self.repo_key_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.repo_path_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        cx.emit(SettingsEvent::SettingsUpdated(self.settings.clone()));
-        push_toast(
-            window,
-            NotificationType::Success,
-            "Saved repository mapping",
-            cx,
-        );
-        cx.notify();
+        cx.emit(SettingsEvent::AddRepoMapping { slug, path });
     }
 
-    /// Deletes a local repository checkout mapping by slug and saves `settings.json`.
-    pub fn remove_repo_mapping(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.repo_map.remove(key);
-        if let Err(err) = self.settings.save_to(&self.settings_path) {
-            push_toast(
-                window,
-                NotificationType::Error,
-                &format!("Failed to save repository map: {err}"),
-                cx,
-            );
-            return;
-        }
-        cx.emit(SettingsEvent::SettingsUpdated(self.settings.clone()));
-        cx.notify();
+    fn remove_repo_mapping(&mut self, slug: &str, cx: &mut Context<Self>) {
+        cx.emit(SettingsEvent::RemoveRepoMapping {
+            slug: slug.to_string(),
+        });
     }
 }
 
 impl Render for SettingsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = GruvboxPalette::for_mode(cx.theme().mode);
-        let settings_path_display = self.settings_path.display().to_string();
-        let active_theme = self.settings.theme;
+        let settings_path_display = self.settings_path_display.clone();
+        let active_theme = self.active_theme;
+        let busy = self.is_busy();
+        let testing = self.op == ConnectionOp::TestingAndSaving;
+        let clearing = self.op == ConnectionOp::ClearingToken;
 
         struct BannerStyle {
             bg: gpui::Hsla,
@@ -431,8 +469,8 @@ impl Render for SettingsView {
             let button = Button::new(("theme-pref", pref as usize))
                 .small()
                 .label(pref.label())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.set_theme(pref, window, cx);
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.request_theme(pref, cx);
                 }));
             if selected {
                 button.primary()
@@ -441,7 +479,7 @@ impl Render for SettingsView {
             }
         });
 
-        let repo_rows = self.settings.repo_map.iter().map(|(slug, local_path)| {
+        let repo_rows = self.repo_map.iter().map(|(slug, local_path)| {
             let slug_owned = slug.clone();
             let path_owned = local_path.clone();
             let row_id = format!("remove-repo-{slug}");
@@ -479,8 +517,8 @@ impl Render for SettingsView {
                         .ghost()
                         .xsmall()
                         .icon(Icon::new(IconName::Close))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.remove_repo_mapping(&slug_owned, window, cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_repo_mapping(&slug_owned, cx);
                         })),
                 )
         });
@@ -557,7 +595,7 @@ impl Render for SettingsView {
                                     .text_color(palette.fg_muted)
                                     .child("gRPC Endpoint URL"),
                             )
-                            .child(Input::new(&self.grpc_url_input)),
+                            .child(Input::new(&self.grpc_url_input).disabled(busy)),
                     )
                     .child(
                         v_flex()
@@ -569,7 +607,7 @@ impl Render for SettingsView {
                                     .text_color(palette.fg_muted)
                                     .child("API Bearer Token"),
                             )
-                            .child(Input::new(&self.token_input)),
+                            .child(Input::new(&self.token_input).disabled(busy)),
                     )
                     .when_some(status_banner, |el, banner| el.child(banner))
                     .child(
@@ -585,7 +623,8 @@ impl Render for SettingsView {
                                         Button::new("settings-test-save")
                                             .primary()
                                             .small()
-                                            .loading(self.testing)
+                                            .disabled(busy)
+                                            .loading(testing)
                                             .label("Test & Save")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.test_and_save(window, cx);
@@ -595,6 +634,7 @@ impl Render for SettingsView {
                                         Button::new("settings-import-cli")
                                             .outline()
                                             .small()
+                                            .disabled(busy)
                                             .label("Import from CLI config")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.import_from_cli(window, cx);
@@ -605,6 +645,8 @@ impl Render for SettingsView {
                                 Button::new("settings-clear-token")
                                     .danger()
                                     .small()
+                                    .disabled(busy)
+                                    .loading(clearing)
                                     .label("Clear Token")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.clear_token(window, cx);

@@ -1,7 +1,10 @@
 use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
-use gpui::{AnyElement, App, IntoElement, ParentElement as _, Styled as _, Window, div, px};
+use gpui::{
+    AnyElement, App, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, Window,
+    div, px,
+};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 
@@ -134,6 +137,7 @@ pub fn render_rail(
             button = button.ghost();
         }
         div()
+            .debug_selector(|| entry.id.to_string())
             .rounded(px(6.))
             .when(is_active, |el| {
                 el.bg(palette.hover)

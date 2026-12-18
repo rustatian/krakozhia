@@ -2,7 +2,7 @@ use thiserror::Error;
 use tonic::Code;
 
 /// Errors returned by the desktop gRPC API client and URL normalizer.
-#[derive(Debug, Clone, Error)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ApiError {
     #[error("invalid grpc url: {0}")]
     InvalidUrl(String),
@@ -14,8 +14,6 @@ pub enum ApiError {
     Transport(String),
     #[error("rpc failed ({code}): {message}")]
     Status { code: Code, message: String },
-    #[error("response channel closed")]
-    ChannelClosed,
 }
 
 impl ApiError {
@@ -43,10 +41,7 @@ impl ApiError {
                     | Code::Unknown
                     | Code::Internal
             ),
-            Self::InvalidUrl(_)
-            | Self::NotConfigured
-            | Self::InvalidToken(_)
-            | Self::ChannelClosed => false,
+            Self::InvalidUrl(_) | Self::NotConfigured | Self::InvalidToken(_) => false,
         }
     }
 }

@@ -30,7 +30,6 @@ tokio-stream = { version = "0.1", features = ["net"] }
 
 [build-dependencies]
 prost = "0.14.6"
-prost-types = "0.14.6"
 tonic-prost-build = "0.14.11"
 
 [lints.clippy]

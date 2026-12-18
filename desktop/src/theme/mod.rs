@@ -173,27 +173,30 @@ pub fn register_bundled_fonts(cx: &App) -> anyhow::Result<()> {
 }
 
 /// Parses the bundled Gruvbox Dark Medium theme configuration.
-pub fn dark_theme_config() -> anyhow::Result<Rc<ThemeConfig>> {
+fn dark_theme_config() -> anyhow::Result<Rc<ThemeConfig>> {
     serde_json::from_str::<ThemeConfig>(GRUVBOX_DARK_JSON)
         .map(Rc::new)
         .context("parse gruvbox-dark-medium.json")
 }
 
 /// Parses the bundled Gruvbox Light Medium theme configuration.
-pub fn light_theme_config() -> anyhow::Result<Rc<ThemeConfig>> {
+fn light_theme_config() -> anyhow::Result<Rc<ThemeConfig>> {
     serde_json::from_str::<ThemeConfig>(GRUVBOX_LIGHT_JSON)
         .map(Rc::new)
         .context("parse gruvbox-light-medium.json")
 }
 
-/// Applies the requested Gruvbox theme preference to the active GPUI theme state.
-pub fn apply_theme(
+pub(crate) struct PreparedTheme {
+    mode: ThemeMode,
+    config: Rc<ThemeConfig>,
+}
+
+pub(crate) fn prepare_theme(
     pref: ThemePreference,
-    window: Option<&mut Window>,
-    cx: &mut App,
-) -> anyhow::Result<ThemeMode> {
+    window: Option<&Window>,
+    cx: &App,
+) -> anyhow::Result<PreparedTheme> {
     let appearance = window
-        .as_ref()
         .map(|w| w.appearance())
         .unwrap_or_else(|| cx.window_appearance());
     let system_mode = ThemeMode::from(appearance);
@@ -202,11 +205,29 @@ pub fn apply_theme(
         ThemeMode::Dark => dark_theme_config()?,
         ThemeMode::Light => light_theme_config()?,
     };
-    Theme::change(mode, window, cx);
+    Ok(PreparedTheme { mode, config })
+}
+
+pub(crate) fn apply_prepared_theme(
+    prepared: &PreparedTheme,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) -> ThemeMode {
+    Theme::change(prepared.mode, window, cx);
     Theme::update(cx, |theme| {
-        theme.apply_config(&config);
+        theme.apply_config(&prepared.config);
     });
-    Ok(mode)
+    prepared.mode
+}
+
+/// Applies the requested Gruvbox theme preference to the active GPUI theme state.
+pub fn apply_theme(
+    pref: ThemePreference,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) -> anyhow::Result<ThemeMode> {
+    let prepared = prepare_theme(pref, window.as_deref(), cx)?;
+    Ok(apply_prepared_theme(&prepared, window, cx))
 }
 
 #[cfg(test)]

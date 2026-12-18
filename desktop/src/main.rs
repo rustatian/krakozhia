@@ -1,4 +1,6 @@
-use gpui::{AppContext as _, WindowBounds, WindowOptions, px, size};
+use gpui::{AppContext as _, QuitMode, WindowBounds, WindowOptions, px, size};
+use gpui_component::WindowExt as _;
+use gpui_component::notification::{Notification, NotificationType};
 use krakozhia_desktop::api::GrpcClient;
 use krakozhia_desktop::state::{DesktopSettings, default_settings_path};
 use krakozhia_desktop::theme::{apply_theme, register_bundled_fonts};
@@ -12,11 +14,27 @@ fn main() -> anyhow::Result<()> {
         .try_init();
 
     let settings_path = default_settings_path()?;
-    let settings = DesktopSettings::load_from(&settings_path)?;
+    let (settings, settings_warning) = match DesktopSettings::load_from(&settings_path) {
+        Ok(settings) => (settings, None),
+        Err(err) => {
+            tracing::error!(
+                "failed to load settings from {}: {err}",
+                settings_path.display()
+            );
+            (
+                DesktopSettings::default(),
+                Some(format!(
+                    "Settings file could not be read; using defaults ({err})"
+                )),
+            )
+        }
+    };
     let grpc_client = GrpcClient::new()?;
 
     let (url_tx, url_rx) = async_channel::unbounded::<String>();
-    let app = gpui_platform::application().with_assets(gpui_kit_assets::Assets);
+    let app = gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .with_quit_mode(QuitMode::LastWindowClosed);
     app.on_open_urls(move |urls| {
         for raw_url in urls {
             let _ = url_tx.send_blocking(raw_url);
@@ -47,12 +65,24 @@ fn main() -> anyhow::Result<()> {
         let open_task = cx.open_window(window_options, move |window, cx| {
             let shell =
                 cx.new(|cx| AppShell::new(settings, settings_path, Some(url_rx), window, cx));
-            cx.new(|cx| gpui_component::Root::new(shell, window, cx))
+            let root = cx.new(|cx| gpui_component::Root::new(shell, window, cx));
+            if let Some(warning) = settings_warning {
+                window.defer(cx, move |window, cx| {
+                    window.push_notification(
+                        Notification::new()
+                            .with_type(NotificationType::Warning)
+                            .message(warning),
+                        cx,
+                    );
+                });
+            }
+            root
         });
 
-        cx.spawn(async move |_| {
+        cx.spawn(async move |cx| {
             if let Err(err) = open_task.await {
                 tracing::error!("failed to open main window: {err:#}");
+                cx.update(|cx| cx.quit());
             }
         })
         .detach();

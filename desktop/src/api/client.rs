@@ -64,22 +64,19 @@ pub struct ServerMeta {
     pub branch_sync_enabled: bool,
     pub database_status: String,
     pub inference_status: String,
-    pub stats: StoreSummary,
+    pub stats: Option<StoreSummary>,
 }
 
 impl From<GetMetaResponse> for ServerMeta {
     fn from(resp: GetMetaResponse) -> Self {
-        let stats = resp
-            .stats
-            .map(|s| StoreSummary {
-                documents: s.documents,
-                notes: s.notes,
-                learnings: s.learnings,
-                candidate_learnings: s.candidate_learnings,
-                resources: s.resources,
-                reviews: s.reviews,
-            })
-            .unwrap_or_default();
+        let stats = resp.stats.map(|s| StoreSummary {
+            documents: s.documents,
+            notes: s.notes,
+            learnings: s.learnings,
+            candidate_learnings: s.candidate_learnings,
+            resources: s.resources,
+            reviews: s.reviews,
+        });
         Self {
             version: resp.version,
             public_url: resp.public_url,
@@ -113,7 +110,7 @@ pub enum ConnectionState {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum SearchKind {
     #[default]
-    All,
+    Default,
     Doc,
     Note,
     GitHub,
@@ -124,7 +121,7 @@ pub enum SearchKind {
 impl SearchKind {
     /// Canonical tab ordering in the search overlay.
     pub const ALL_TABS: [Self; 6] = [
-        Self::All,
+        Self::Default,
         Self::Doc,
         Self::Note,
         Self::GitHub,
@@ -135,7 +132,7 @@ impl SearchKind {
     /// Display label for tab buttons and kind badges.
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
+            Self::Default => "Default",
             Self::Doc => "Docs",
             Self::Note => "Notes",
             Self::GitHub => "GitHub",
@@ -147,7 +144,7 @@ impl SearchKind {
     /// Maps the UI filter tab to the protobuf `RecordKind` enum.
     pub fn to_proto(self) -> RecordKind {
         match self {
-            Self::All => RecordKind::Unspecified,
+            Self::Default => RecordKind::Unspecified,
             Self::Doc => RecordKind::Doc,
             Self::Note => RecordKind::Note,
             Self::GitHub => RecordKind::Github,
@@ -222,23 +219,9 @@ impl From<SearchResponse> for SearchResult {
     }
 }
 
-/// Background job entry returned by `OpsService.WatchJobs`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct JobItem {
-    pub id: i64,
-    pub job_type: String,
-    pub target_kind: String,
-    pub target_id: String,
-    pub project: String,
-    pub status: JobStatus,
-    pub attempts: i32,
-    pub last_error: String,
-}
-
 /// Job stream snapshot projected from `OpsService.WatchJobsResponse`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JobWatchSnapshot {
-    pub jobs: Vec<JobItem>,
     pub pending: i64,
     pub running: i64,
     pub done: i64,
@@ -251,25 +234,7 @@ impl From<WatchJobsResponse> for JobWatchSnapshot {
         let running = *resp.counts_by_status.get("running").unwrap_or(&0);
         let done = *resp.counts_by_status.get("done").unwrap_or(&0);
         let failed = *resp.counts_by_status.get("failed").unwrap_or(&0);
-        let jobs = resp
-            .jobs
-            .into_iter()
-            .map(|job| {
-                let status = JobStatus::try_from(job.status).unwrap_or(JobStatus::Unspecified);
-                JobItem {
-                    id: job.id,
-                    job_type: job.job_type,
-                    target_kind: job.target_kind,
-                    target_id: job.target_id,
-                    project: job.project,
-                    status,
-                    attempts: job.attempts,
-                    last_error: job.last_error,
-                }
-            })
-            .collect();
         Self {
-            jobs,
             pending,
             running,
             done,
@@ -284,7 +249,29 @@ pub enum StreamEvent<T> {
     Connected,
     Item(T),
     Reconnecting { attempt: u32, error: String },
-    Failed(String),
+    Failed(ApiError),
+}
+
+/// Owns an in-flight unary gRPC task on the Tokio runtime and aborts it on drop.
+pub struct RpcCall<T> {
+    receiver: Receiver<Result<T, ApiError>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl<T> RpcCall<T> {
+    /// Awaits the unary RPC response, aborting the underlying Tokio task if dropped first.
+    pub async fn recv(self) -> Result<T, ApiError> {
+        self.receiver
+            .recv()
+            .await
+            .unwrap_or_else(|_| Err(ApiError::Transport("rpc task cancelled".to_string())))
+    }
+}
+
+impl<T> Drop for RpcCall<T> {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
 }
 
 /// Owns a `WatchJobs` stream task and aborts it on drop.
@@ -322,6 +309,7 @@ struct ActiveConnection {
 pub struct GrpcClient {
     runtime: tokio::runtime::Runtime,
     active: Arc<RwLock<Option<ActiveConnection>>>,
+    connect_timeout: Duration,
 }
 
 impl Global for GrpcClient {}
@@ -329,6 +317,10 @@ impl Global for GrpcClient {}
 impl GrpcClient {
     /// Initializes the dedicated multi-threaded Tokio runtime for desktop gRPC I/O.
     pub fn new() -> anyhow::Result<Self> {
+        Self::with_connect_timeout(CONNECT_TIMEOUT)
+    }
+
+    pub(crate) fn with_connect_timeout(connect_timeout: Duration) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("krakozhia-grpc")
@@ -337,12 +329,13 @@ impl GrpcClient {
         Ok(Self {
             runtime,
             active: Arc::new(RwLock::new(None)),
+            connect_timeout,
         })
     }
 
     /// Configures and stores the active gRPC channel and Bearer interceptor.
     pub fn configure(&self, cfg: &ConnectionConfig) -> Result<(), ApiError> {
-        let conn = build_connection(cfg, self.runtime.handle())?;
+        let conn = build_connection(cfg, self.runtime.handle(), self.connect_timeout)?;
         let mut guard = self
             .active
             .write()
@@ -361,48 +354,46 @@ impl GrpcClient {
     }
 
     /// Validates candidate connection settings by calling `OpsService.GetMeta` on an isolated channel.
-    pub fn validate_connection(
-        &self,
-        cfg: ConnectionConfig,
-    ) -> Receiver<Result<ServerMeta, ApiError>> {
-        let (tx, rx) = async_channel::bounded(1);
-        let handle = self.runtime.handle().clone();
-        self.runtime.spawn(async move {
-            let outcome = match build_connection(&cfg, &handle) {
+    pub fn validate_connection(&self, cfg: ConnectionConfig) -> RpcCall<ServerMeta> {
+        let (tx, receiver) = async_channel::bounded(1);
+        let handle_rt = self.runtime.handle().clone();
+        let connect_timeout = self.connect_timeout;
+        let handle = self.runtime.spawn(async move {
+            let outcome = match build_connection(&cfg, &handle_rt, connect_timeout) {
                 Ok(conn) => fetch_meta(conn).await,
                 Err(err) => Err(err),
             };
             let _ = tx.send(outcome).await;
         });
-        rx
+        RpcCall { receiver, handle }
     }
 
     /// Fetches live metadata from the configured server.
-    pub fn get_meta(&self) -> Receiver<Result<ServerMeta, ApiError>> {
-        let (tx, rx) = async_channel::bounded(1);
+    pub fn get_meta(&self) -> RpcCall<ServerMeta> {
+        let (tx, receiver) = async_channel::bounded(1);
         let conn = self.snapshot_connection();
-        self.runtime.spawn(async move {
+        let handle = self.runtime.spawn(async move {
             let outcome = match conn {
                 Some(conn) => fetch_meta(conn).await,
                 None => Err(ApiError::NotConfigured),
             };
             let _ = tx.send(outcome).await;
         });
-        rx
+        RpcCall { receiver, handle }
     }
 
     /// Runs hybrid vector + text search over `KnowledgeService.Search`.
-    pub fn search(&self, query: SearchQuery) -> Receiver<Result<SearchResult, ApiError>> {
-        let (tx, rx) = async_channel::bounded(1);
+    pub fn search(&self, query: SearchQuery) -> RpcCall<SearchResult> {
+        let (tx, receiver) = async_channel::bounded(1);
         let conn = self.snapshot_connection();
-        self.runtime.spawn(async move {
+        let handle = self.runtime.spawn(async move {
             let outcome = match conn {
                 Some(conn) => run_search(conn, query).await,
                 None => Err(ApiError::NotConfigured),
             };
             let _ = tx.send(outcome).await;
         });
-        rx
+        RpcCall { receiver, handle }
     }
 
     /// Subscribes to `OpsService.WatchJobs` with exponential reconnect backoff (`500ms` to `10s`).
@@ -410,8 +401,7 @@ impl GrpcClient {
         self.watch_jobs_with_backoff(poll_interval_seconds, DEFAULT_INITIAL_BACKOFF)
     }
 
-    /// Subscribes to `OpsService.WatchJobs` using a custom initial reconnect backoff duration.
-    pub fn watch_jobs_with_backoff(
+    pub(crate) fn watch_jobs_with_backoff(
         &self,
         poll_interval_seconds: i32,
         initial_backoff: Duration,
@@ -435,15 +425,17 @@ impl GrpcClient {
 fn build_connection(
     cfg: &ConnectionConfig,
     runtime: &tokio::runtime::Handle,
+    connect_timeout: Duration,
 ) -> Result<ActiveConnection, ApiError> {
     let trimmed_token = cfg.token.trim();
     if trimmed_token.is_empty() {
         return Err(ApiError::InvalidToken("api token is required".to_string()));
     }
     let bearer = format!("Bearer {trimmed_token}");
-    let header: MetadataValue<Ascii> = bearer
+    let mut header: MetadataValue<Ascii> = bearer
         .parse()
         .map_err(|err| ApiError::InvalidToken(format!("non-ascii token header: {err}")))?;
+    header.set_sensitive(true);
     let auth = BearerInterceptor { header };
 
     let target = normalize_grpc_url(&cfg.grpc_url)?;
@@ -451,9 +443,13 @@ fn build_connection(
         .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
         .keep_alive_timeout(KEEPALIVE_TIMEOUT)
         .keep_alive_while_idle(true)
-        .connect_timeout(CONNECT_TIMEOUT);
+        .connect_timeout(connect_timeout);
     if target.use_tls {
-        endpoint = endpoint.tls_config(ClientTlsConfig::new().with_native_roots())?;
+        endpoint = endpoint.tls_config(
+            ClientTlsConfig::new()
+                .with_native_roots()
+                .timeout(connect_timeout),
+        )?;
     }
     let _enter = runtime.enter();
     let channel = endpoint.connect_lazy();
@@ -516,7 +512,8 @@ async fn watch_jobs_loop(
     initial_backoff: Duration,
     tx: async_channel::Sender<StreamEvent<JobWatchSnapshot>>,
 ) {
-    let mut backoff = initial_backoff.max(Duration::from_millis(10));
+    let initial_backoff = initial_backoff.clamp(Duration::from_millis(10), MAX_RECONNECT_BACKOFF);
+    let mut backoff = initial_backoff;
     let mut attempt: u32 = 0;
 
     loop {
@@ -537,21 +534,25 @@ async fn watch_jobs_loop(
         let req = tonic::Request::new(WatchJobsRequest {
             project: String::new(),
             status: JobStatus::Unspecified as i32,
-            limit: 50,
+            limit: 1,
             poll_interval_seconds: poll_interval_seconds.max(1),
         });
 
         match client.watch_jobs(req).await {
             Ok(response) => {
-                attempt = 0;
-                backoff = initial_backoff.max(Duration::from_millis(10));
-                if tx.send(StreamEvent::Connected).await.is_err() {
-                    return;
-                }
                 let mut stream = response.into_inner();
+                let mut delivered_item = false;
                 loop {
                     match stream.message().await {
                         Ok(Some(item)) => {
+                            if !delivered_item {
+                                delivered_item = true;
+                                attempt = 0;
+                                backoff = initial_backoff;
+                                if tx.send(StreamEvent::Connected).await.is_err() {
+                                    return;
+                                }
+                            }
                             let snapshot = JobWatchSnapshot::from(item);
                             if tx.send(StreamEvent::Item(snapshot)).await.is_err() {
                                 return;
@@ -598,11 +599,11 @@ async fn emit_stream_error(
     status: tonic::Status,
 ) -> bool {
     let err = ApiError::from(status);
-    let message = err.to_string();
     if !err.is_retryable() {
-        let _ = tx.send(StreamEvent::Failed(message)).await;
+        let _ = tx.send(StreamEvent::Failed(err)).await;
         return false;
     }
+    let message = err.to_string();
     *attempt = attempt.saturating_add(1);
     tx.send(StreamEvent::Reconnecting {
         attempt: *attempt,
@@ -610,4 +611,234 @@ async fn emit_stream_error(
     })
     .await
     .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use gpui::TestAppContext;
+    use tonic::service::Interceptor as _;
+
+    use super::*;
+    use crate::pb::StoreStats;
+    use crate::test_support::{
+        MockGrpcServer, MockSearchMode, MockServerConfig, MockWatchJobsMode, TEST_BEARER_TOKEN,
+    };
+
+    #[test]
+    fn bearer_interceptor_marks_authorization_sensitive() {
+        let mut header: MetadataValue<Ascii> = "Bearer super-secret-bearer".parse().unwrap();
+        header.set_sensitive(true);
+        let mut interceptor = BearerInterceptor { header };
+
+        let req = interceptor
+            .call(tonic::Request::new(()))
+            .expect("attach authorization header");
+        let auth = req
+            .metadata()
+            .get("authorization")
+            .expect("authorization header present");
+        assert!(auth.is_sensitive());
+        let debug_str = format!("{req:?}");
+        assert!(!debug_str.contains("super-secret-bearer"));
+    }
+
+    #[test]
+    fn server_meta_distinguishes_absent_stats_from_zero_counts() {
+        let absent = ServerMeta::from(GetMetaResponse {
+            version: "1.0.0".to_string(),
+            stats: None,
+            ..Default::default()
+        });
+        assert_eq!(absent.stats, None);
+
+        let zero = ServerMeta::from(GetMetaResponse {
+            version: "1.0.0".to_string(),
+            stats: Some(StoreStats::default()),
+            ..Default::default()
+        });
+        assert_eq!(zero.stats, Some(StoreSummary::default()));
+    }
+
+    #[test]
+    fn search_kind_default_scope_and_job_snapshot_counts() {
+        assert_eq!(SearchKind::Default.label(), "Default");
+        assert_eq!(SearchKind::Default.to_proto(), RecordKind::Unspecified);
+        assert_eq!(SearchKind::Learning.to_proto(), RecordKind::Learning);
+
+        let mut counts = HashMap::new();
+        counts.insert("pending".to_string(), 2);
+        counts.insert("running".to_string(), 1);
+        counts.insert("done".to_string(), 5);
+        counts.insert("failed".to_string(), 3);
+        let snap = JobWatchSnapshot::from(WatchJobsResponse {
+            jobs: Vec::new(),
+            counts_by_status: counts,
+            sampled_at: None,
+        });
+        assert_eq!(
+            snap,
+            JobWatchSnapshot {
+                pending: 2,
+                running: 1,
+                done: 5,
+                failed: 3,
+            }
+        );
+    }
+
+    #[gpui::test]
+    async fn validate_connection_times_out_stalled_tls_handshake(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_bg = Arc::clone(&accepted);
+
+        let accept_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build tls stall runtime");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("bind listener");
+                addr_tx
+                    .send(listener.local_addr().expect("listener addr"))
+                    .expect("send addr");
+                let accepted_socket = tokio::select! {
+                    res = listener.accept() => res.ok(),
+                    _ = shutdown_rx.wait_for(|&stopped| stopped) => None,
+                };
+                if let Some((_socket, _)) = accepted_socket {
+                    accepted_bg.store(true, Ordering::SeqCst);
+                    let _ = shutdown_rx.wait_for(|&stopped| stopped).await;
+                }
+            });
+        });
+
+        let addr = addr_rx.recv().expect("receive listener addr");
+        let client = GrpcClient::with_connect_timeout(Duration::from_millis(120))
+            .expect("create GrpcClient");
+        let started = Instant::now();
+        let call = client.validate_connection(ConnectionConfig {
+            grpc_url: format!("grpcs://127.0.0.1:{}", addr.port()),
+            token: TEST_BEARER_TOKEN.to_string(),
+        });
+        let outcome = cx.spawn(async move |_| call.recv().await).await;
+        let elapsed = started.elapsed();
+
+        let _ = shutdown_tx.send(true);
+        let _ = accept_thread.join();
+
+        assert!(
+            accepted.load(Ordering::SeqCst),
+            "test server must accept TCP so the TLS handshake itself stalls"
+        );
+        assert!(
+            outcome.is_err(),
+            "stalled TLS handshake must fail instead of hanging"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "TLS handshake timeout exceeded bound: {elapsed:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn watch_jobs_early_close_keeps_incrementing_backoff_before_first_item(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let server = MockGrpcServer::start_with(MockServerConfig {
+            watch_jobs: MockWatchJobsMode::ImmediateCloseTwiceThenItem,
+            ..Default::default()
+        });
+        let client = GrpcClient::new().expect("create GrpcClient");
+        client
+            .configure(&ConnectionConfig {
+                grpc_url: server.grpc_url.clone(),
+                token: TEST_BEARER_TOKEN.to_string(),
+            })
+            .expect("configure client");
+
+        let sub = client.watch_jobs_with_backoff(1, Duration::from_millis(20));
+        let rx = sub.receiver.clone();
+        let events = cx
+            .spawn(async move |_| {
+                let mut out = Vec::new();
+                for _ in 0..4 {
+                    out.push(rx.recv().await.expect("receive WatchJobs event"));
+                }
+                out
+            })
+            .await;
+
+        assert!(
+            matches!(events[0], StreamEvent::Reconnecting { attempt: 1, .. }),
+            "expected first close to emit attempt 1, got {:?}",
+            events[0]
+        );
+        assert!(
+            matches!(events[1], StreamEvent::Reconnecting { attempt: 2, .. }),
+            "expected second early failure to increment attempt to 2, got {:?}",
+            events[1]
+        );
+        assert_eq!(events[2], StreamEvent::Connected);
+        match &events[3] {
+            StreamEvent::Item(snap) => assert_eq!(snap.done, 7),
+            other => panic!("expected first item after Connected, got {other:?}"),
+        }
+
+        drop(sub);
+    }
+
+    #[gpui::test]
+    async fn dropping_search_rpc_call_cancels_in_flight_server_handler(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let server = MockGrpcServer::start_with(MockServerConfig {
+            search: MockSearchMode {
+                hold_until_drop: Some(Arc::clone(&dropped)),
+                entered_tx: Some(entered_tx),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let client = GrpcClient::new().expect("create GrpcClient");
+        client
+            .configure(&ConnectionConfig {
+                grpc_url: server.grpc_url.clone(),
+                token: TEST_BEARER_TOKEN.to_string(),
+            })
+            .expect("configure client");
+
+        let call = client.search(SearchQuery {
+            query: "cancel-me".to_string(),
+            kind: SearchKind::Default,
+            limit: 10,
+        });
+        cx.spawn(async move |_| {
+            entered_rx.recv().await.expect("server entered search");
+        })
+        .await;
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(call);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for cancelled search RPC to drop on server"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }

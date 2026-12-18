@@ -44,16 +44,32 @@ pub enum AppRoute {
     Settings,
 }
 
-fn percent_decode_segment(input: &str) -> String {
+fn has_empty_explicit_port(trimmed: &str) -> bool {
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        after_bracket.ends_with("]:")
+    } else {
+        authority.ends_with(':')
+    }
+}
+
+fn percent_decode_strict(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let byte = u8::from_str_radix(hex, 16).ok()?;
             out.push(byte);
             i += 3;
             continue;
@@ -61,69 +77,103 @@ fn percent_decode_segment(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    String::from_utf8(out).ok()
 }
 
-fn path_segments(parsed: &Url) -> Vec<String> {
-    parsed
-        .path()
-        .trim_matches('/')
-        .split('/')
-        .filter(|seg| !seg.is_empty())
-        .map(percent_decode_segment)
-        .filter(|seg| !seg.trim().is_empty())
-        .collect()
+fn is_valid_part(part: &str) -> bool {
+    !part.trim().is_empty()
+        && part != "."
+        && part != ".."
+        && !part.contains('\\')
+        && !part.chars().any(|c| c.is_control())
+}
+
+fn raw_path_from_trimmed(trimmed: &str) -> &str {
+    let Some((_, after_scheme)) = trimmed.split_once("://") else {
+        return "";
+    };
+    match after_scheme.find('/') {
+        Some(idx) => &after_scheme[idx..],
+        None => "",
+    }
+}
+
+fn parse_path_segments(raw_path: &str) -> Option<Vec<String>> {
+    if raw_path.is_empty() || raw_path == "/" {
+        return Some(Vec::new());
+    }
+    let body = raw_path.strip_prefix('/').unwrap_or(raw_path);
+    let body = body.strip_suffix('/').unwrap_or(body);
+    if body.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    for raw_seg in body.split('/') {
+        if raw_seg.is_empty() {
+            return None;
+        }
+        let decoded = percent_decode_strict(raw_seg)?;
+        if !is_valid_part(&decoded) {
+            return None;
+        }
+        out.push(decoded);
+    }
+    Some(out)
 }
 
 impl AppRoute {
     /// Parses a `krakozhia://` deep link without triple slashes into an application route.
     pub fn parse_deep_link(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with("krakozhia:///") {
+        if trimmed.is_empty()
+            || trimmed.starts_with("krakozhia:///")
+            || has_empty_explicit_port(trimmed)
+            || trimmed.contains('?')
+            || trimmed.contains('#')
+        {
             return None;
         }
         let parsed = Url::parse(trimmed).ok()?;
         if parsed.scheme() != "krakozhia" {
             return None;
         }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
+        if !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.port().is_some()
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
             return None;
         }
         let host = parsed.host_str()?;
-        let segments = path_segments(&parsed);
+        let segments = parse_path_segments(raw_path_from_trimmed(trimmed))?;
 
         match host {
             "home" if segments.is_empty() => Some(Self::Home),
             "reviews" => match segments.as_slice() {
                 [] => Some(Self::Reviews),
-                [id] => Some(Self::ReviewDetail { id: id.clone() }),
+                [id] if !id.contains('/') => Some(Self::ReviewDetail { id: id.clone() }),
                 _ => None,
             },
             "tutorials" => match segments.as_slice() {
                 [] => Some(Self::Tutorials),
-                [id] => Some(Self::TutorialDetail { id: id.clone() }),
+                [id] if !id.contains('/') => Some(Self::TutorialDetail { id: id.clone() }),
                 _ => None,
             },
-            "documents" => {
-                if segments.is_empty() {
-                    None
-                } else {
-                    Some(Self::Document {
-                        id: segments.join("/"),
-                    })
-                }
+            "documents" if !segments.is_empty() => {
+                let id = segments.join("/");
+                id.split('/')
+                    .all(is_valid_part)
+                    .then_some(Self::Document { id })
             }
-            "notes" => {
-                if segments.is_empty() {
-                    None
-                } else {
-                    Some(Self::Note {
-                        id: segments.join("/"),
-                    })
-                }
+            "notes" if !segments.is_empty() => {
+                let id = segments.join("/");
+                id.split('/')
+                    .all(is_valid_part)
+                    .then_some(Self::Note { id })
             }
             "projects" => match segments.as_slice() {
-                [name] => Some(Self::Project { name: name.clone() }),
+                [name] if !name.contains('/') => Some(Self::Project { name: name.clone() }),
                 _ => None,
             },
             "learnings" if segments.is_empty() => Some(Self::Learnings),
@@ -312,6 +362,81 @@ mod tests {
             DeepLinkCase {
                 name: "empty string rejected",
                 input: "",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "encoded slash in single-segment review rejected",
+                input: "krakozhia://reviews/a%2Fb",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "encoded slash in single-segment tutorial rejected",
+                input: "krakozhia://tutorials/a%2Fb",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "encoded slash in single-segment project rejected",
+                input: "krakozhia://projects/a%2Fb",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "encoded backslash rejected",
+                input: "krakozhia://documents/a%5Cb",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "whitespace-only segment rejected",
+                input: "krakozhia://documents/%20/doc",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "dot segment rejected",
+                input: "krakozhia://documents/./doc",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "dotdot segment rejected",
+                input: "krakozhia://documents/../doc",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "encoded traversal segment rejected",
+                input: "krakozhia://documents/..%2Fsecret",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "double slash segment rejected",
+                input: "krakozhia://documents/a//b",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "malformed percent escape rejected",
+                input: "krakozhia://reviews/rev%2G",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "control byte rejected",
+                input: "krakozhia://reviews/rev%00",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "unexpected port rejected",
+                input: "krakozhia://reviews:9090/rev_42",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "unexpected empty port rejected",
+                input: "krakozhia://reviews:/rev_42",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "unexpected query rejected",
+                input: "krakozhia://reviews/rev_42?tab=diff",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "unexpected fragment rejected",
+                input: "krakozhia://reviews/rev_42#L1",
                 expected: None,
             },
         ];

@@ -36,13 +36,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-,", OpenSettings, Some(SHELL_CONTEXT)),
         KeyBinding::new("cmd-q", QuitApp, Some(SHELL_CONTEXT)),
         KeyBinding::new("escape", CloseOverlay, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("escape", CloseOverlay, Some("CommandSearch && Input")),
+        KeyBinding::new("escape", CloseOverlay, Some("CommandSearch > Input")),
         KeyBinding::new("up", MoveSelectionUp, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("up", MoveSelectionUp, Some("CommandSearch && Input")),
+        KeyBinding::new("up", MoveSelectionUp, Some("CommandSearch > Input")),
         KeyBinding::new("down", MoveSelectionDown, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("down", MoveSelectionDown, Some("CommandSearch && Input")),
+        KeyBinding::new("down", MoveSelectionDown, Some("CommandSearch > Input")),
         KeyBinding::new("enter", ConfirmSelection, Some(SEARCH_CONTEXT)),
-        KeyBinding::new("enter", ConfirmSelection, Some("CommandSearch && Input")),
+        KeyBinding::new("enter", ConfirmSelection, Some("CommandSearch > Input")),
     ]);
 }
 

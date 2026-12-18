@@ -8,6 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     config.type_attribute(".", "#[allow(clippy::all)]");
     tonic_prost_build::configure()
         .build_server(true)
+        .generate_default_stubs(true)
         .compile_fds_with_config(fds, config)?;
     Ok(())
 }
