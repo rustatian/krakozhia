@@ -60,7 +60,7 @@ Explore the retrieval pipeline step by step in [docs/notebooks/krakozhia_ai_memo
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for legacy HTTP callers and automation |
-| gRPC `:9090` (`krakozhia.v1.*`) | Bearer token (`authorization` metadata) | HTTP/2 gRPC server for the CLI binary, hooks, workers, `OpsService`, `KnowledgeService`, `ReviewService`, and `TutorialService`, generated from `proto/krakozhia/v1/` and canonical Buf image `proto/krakozhia.binpb` |
+| gRPC `:9090` (`krakozhia.v1.*`) | Bearer token (`authorization` metadata) | HTTP/2 gRPC server for the macOS GPUI desktop client (`desktop/`), CLI binary, hooks, workers, `OpsService`, `KnowledgeService`, `ReviewService`, and `TutorialService`, generated from `proto/krakozhia/v1/` and canonical Buf image `proto/krakozhia.binpb` |
 | gRPC `:9090` (`grpc.health.v1.Health`) | None | Unauthenticated standard gRPC health checks |
 | `/reviews`, `/reviews/{id}`, `/reviews/{id}/htmx/*`, `/reviews/api/*`, `/tutorials`, `/tutorials/{id}`, `/tutorials/{id}/htmx/*`, `/tutorials/api/*` | Same-origin (`POST`, `DELETE`) | Go `templ` + HTMX + `@pierre/diffs` / `@pierre/trees` Web UI with HTMX mutations, lazy immutable per-file diff APIs, virtualized diff rendering, inline audit triage, fix queue, and Learn the PR tutorials |
 | `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings`, `/resources`, `/ui/htmx/*` | Same-origin (`POST`, `DELETE`) | Server-rendered Go `templ` + HTMX browser for projects (documents, notes, GitHub items, benchmarks, resources, reviews, and tutorials), global KB search, live HTMX jobs polling, editable global rules, learnings CRUD and AI merge, and curated reading resources |
@@ -131,6 +131,15 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 
 - **Claude Code ([hooks/hooks.json](hooks/hooks.json))**: Wire `SessionStart` (`krakozhia learnings hook --format claude`), `UserPromptSubmit` (`krakozhia recall`), and async `Stop` (`krakozhia sync`), along with the `krakozhia` skill under `skills/krakozhia/`.
 - **Agent skill (`skills/krakozhia/SKILL.md`)**: Symlink `skills/krakozhia` into `~/.gemini/config/skills/krakozhia` so Antigravity main sessions and subagents discover all `krakozhia` MCP tools and CLI fallback commands.
+
+### Desktop App (macOS)
+
+The native macOS GPUI shell lives in `desktop/` and connects to gRPC `:9090`. Install Xcode `MetalToolchain` before building (`xcodebuild -downloadComponent MetalToolchain`), then run or test the desktop crate with Cargo:
+
+```sh
+cargo run --manifest-path desktop/Cargo.toml
+cargo test --manifest-path desktop/Cargo.toml
+```
 
 ## CLI Reference
 
