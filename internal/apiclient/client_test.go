@@ -40,7 +40,7 @@ func newBufconnDialer(lis *bufconn.Listener) grpc.DialOption {
 	})
 }
 
-func startFakeGRPCServer(t *testing.T, register func(*grpc.Server), serverOpts ...grpc.ServerOption) (*bufconn.Listener, *grpc.Server) {
+func startFakeGRPCServer(t *testing.T, register func(*grpc.Server), serverOpts ...grpc.ServerOption) *bufconn.Listener {
 	t.Helper()
 	lis := bufconn.Listen(testBufSize)
 	srv := grpc.NewServer(serverOpts...)
@@ -52,7 +52,7 @@ func startFakeGRPCServer(t *testing.T, register func(*grpc.Server), serverOpts .
 		srv.Stop()
 		_ = lis.Close()
 	})
-	return lis, srv
+	return lis
 }
 
 type fakeKBServer struct {
@@ -239,6 +239,11 @@ func TestClientBaseURLDefaults(t *testing.T) {
 		{name: "ignores_non_http_with_base_url_grpc", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("grpc://127.0.0.1:9090")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
 		{name: "ignores_non_http_with_base_url_hostport", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("127.0.0.1:9090")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
 		{name: "with_base_url_overrides", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("https://web.example.com/")}, wantBase: "https://web.example.com", resolveIn: "/tutorials/tut_1", wantOut: "https://web.example.com/tutorials/tut_1"},
+		{name: "ignores_malformed_base_url", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("https://")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
+		{name: "ignores_userinfo_in_base_url", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("https://user:secret@kb.example")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
+		{name: "ignores_query_in_base_url", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("https://kb.example?q=1")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
+		{name: "ignores_fragment_in_base_url", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("https://kb.example#frag")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
+		{name: "ignores_invalid_port_in_base_url", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("http://127.0.0.1:99999")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
 	}
 
 	for _, tc := range cases {
@@ -256,12 +261,34 @@ func TestClientBaseURLDefaults(t *testing.T) {
 			}
 		})
 	}
+
+	validateCases := []struct {
+		raw     string
+		wantErr bool
+	}{
+		{raw: "https://kb.example.com/", wantErr: false},
+		{raw: "http://127.0.0.1:8080", wantErr: false},
+		{raw: "", wantErr: true},
+		{raw: "https://", wantErr: true},
+		{raw: "htps://kb.example", wantErr: true},
+		{raw: "https://user:secret@kb.example", wantErr: true},
+		{raw: "https://kb.example?q=1", wantErr: true},
+		{raw: "https://kb.example#frag", wantErr: true},
+		{raw: "http://127.0.0.1:99999", wantErr: true},
+		{raw: "http://127.0.0.1:0", wantErr: true},
+	}
+	for _, tc := range validateCases {
+		err := ValidateBaseURL(tc.raw)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("ValidateBaseURL(%q) = %v, wantErr %v", tc.raw, err, tc.wantErr)
+		}
+	}
 }
 
 func TestClientAuthAndErrorMapping(t *testing.T) {
 	var sawUnaryAuth, sawStreamAuth atomic.Bool
 
-	lis, _ := startFakeGRPCServer(t, func(s *grpc.Server) {
+	lis := startFakeGRPCServer(t, func(s *grpc.Server) {
 		pb.RegisterKnowledgeServiceServer(s, &fakeKBServer{
 			onGetNote: func(ctx context.Context, req *pb.GetNoteRequest) (*pb.GetNoteResponse, error) {
 				md, _ := metadata.FromIncomingContext(ctx)
@@ -349,13 +376,78 @@ func TestClientAuthAndErrorMapping(t *testing.T) {
 	}
 }
 
+type fixedDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c fixedDeadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func (c fixedDeadlineContext) Err() error {
+	return nil
+}
+
+func TestWrapGRPCErrorExpiredDeadlineRace(t *testing.T) {
+	now := time.Now()
+	cases := []struct {
+		name         string
+		deadline     time.Time
+		rpcErr       error
+		wantDeadline bool
+		wantCode     codes.Code
+	}{
+		{
+			name:         "past_deadline_returns_deadline_exceeded",
+			deadline:     now.Add(-time.Second),
+			rpcErr:       status.Error(codes.DeadlineExceeded, "stream terminated by RST_STREAM with error code: CANCEL"),
+			wantDeadline: true,
+		},
+		{
+			name:         "future_deadline_preserves_server_api_error",
+			deadline:     now.Add(time.Minute),
+			rpcErr:       status.Error(codes.DeadlineExceeded, "server timeout"),
+			wantDeadline: false,
+			wantCode:     codes.DeadlineExceeded,
+		},
+		{
+			name:         "past_deadline_canceled_without_ctx_err_preserves_api_error",
+			deadline:     now.Add(-time.Second),
+			rpcErr:       status.Error(codes.Canceled, "server canceled"),
+			wantDeadline: false,
+			wantCode:     codes.Canceled,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := fixedDeadlineContext{Context: t.Context(), deadline: tc.deadline}
+			got := wrapGRPCError(ctx, tc.rpcErr)
+			if tc.wantDeadline {
+				if !errors.Is(got, context.DeadlineExceeded) {
+					t.Fatalf("wrapGRPCError = %v, want context.DeadlineExceeded", got)
+				}
+				return
+			}
+			if errors.Is(got, context.DeadlineExceeded) {
+				t.Fatalf("wrapGRPCError unexpectedly matched context.DeadlineExceeded: %v", got)
+			}
+			apiErr, ok := errors.AsType[*APIError](got)
+			if !ok || apiErr.Code != tc.wantCode {
+				t.Fatalf("wrapGRPCError = %#v, want *APIError with code %s", got, tc.wantCode)
+			}
+		})
+	}
+}
+
 func TestClientCompressionAndLargeMessages(t *testing.T) {
 	statsH := &compressionStatsHandler{}
 
 	bigContent := strings.Repeat("compressible-review-diff-line\n", 1200)
 	hugeResponseContent := strings.Repeat("x", 9<<20)
 
-	lis, _ := startFakeGRPCServer(
+	lis := startFakeGRPCServer(
 		t,
 		func(s *grpc.Server) {
 			pb.RegisterReviewServiceServer(s, &fakeReviewServer{
@@ -458,7 +550,14 @@ func TestClientCompressionAndLargeMessages(t *testing.T) {
 		t.Fatalf("unexpected large GetReviewDetail result: files=%d", len(detail.Files))
 	}
 
-	smallClient, err := New("passthrough:///bufnet", "tok", WithMaxMsgSize(1024), WithDialOptions(newBufconnDialer(lis)))
+	smallClient, err := New(
+		"passthrough:///bufnet",
+		"tok",
+		WithDialOptions(
+			newBufconnDialer(lis),
+			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(1024), grpc.MaxCallSendMsgSize(1024)),
+		),
+	)
 	if err != nil {
 		t.Fatalf("New smallClient: %v", err)
 	}
@@ -477,7 +576,7 @@ func TestClientWatchStreams(t *testing.T) {
 		var seenReqs []*pb.WatchReviewEventsRequest
 		var mu sync.Mutex
 
-		lis, _ := startFakeGRPCServer(t, func(s *grpc.Server) {
+		lis := startFakeGRPCServer(t, func(s *grpc.Server) {
 			pb.RegisterReviewServiceServer(s, &fakeReviewServer{
 				onWatchReviewEvts: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
 					mu.Lock()
@@ -563,7 +662,7 @@ func TestClientWatchStreams(t *testing.T) {
 		var seenWatchCursors []int64
 		var seenGlobalReq *pb.WatchGlobalTutorialEventsRequest
 
-		lis, _ := startFakeGRPCServer(t, func(s *grpc.Server) {
+		lis := startFakeGRPCServer(t, func(s *grpc.Server) {
 			pb.RegisterTutorialServiceServer(s, &fakeTutorialServer{
 				onWatchEvents: func(req *pb.WatchTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchTutorialEventsResponse]) error {
 					seenWatchCursors = append(seenWatchCursors, req.GetAfterComment())
@@ -656,7 +755,7 @@ func TestClientKBFilterNormalization(t *testing.T) {
 	var lastLearningsReq *pb.ListLearningsRequest
 	var lastResourcesReq *pb.ListResourcesRequest
 
-	lis, _ := startFakeGRPCServer(t, func(s *grpc.Server) {
+	lis := startFakeGRPCServer(t, func(s *grpc.Server) {
 		pb.RegisterKnowledgeServiceServer(s, &fakeKBServer{
 			onListLearnings: func(_ context.Context, req *pb.ListLearningsRequest) (*pb.ListLearningsResponse, error) {
 				lastLearningsReq = req
@@ -688,12 +787,53 @@ func TestClientKBFilterNormalization(t *testing.T) {
 	if _, err := client.ListLearnings(t.Context(), ListLearningsOptions{
 		Category:  "engineering",
 		Status:    "active",
-		Languages: "go, all, rust",
+		Languages: "Go, rust",
 	}); err != nil {
 		t.Fatalf("ListLearnings(go,rust): %v", err)
 	}
 	if lastLearningsReq.GetAllStatuses() || lastLearningsReq.GetStatus() != pb.LearningStatus_LEARNING_STATUS_ACTIVE || strings.Join(lastLearningsReq.GetLanguages(), ",") != "go,rust" {
 		t.Fatalf("ListLearnings(go,rust) proto mismatch: %+v", lastLearningsReq)
+	}
+
+	invalidFilterCases := []struct {
+		name string
+		run  func() error
+	}{
+		{
+			name: "learnings_mixed_none",
+			run: func() error {
+				_, err := client.ListLearnings(t.Context(), ListLearningsOptions{Languages: "go,none"})
+				return err
+			},
+		},
+		{
+			name: "learnings_mixed_all",
+			run: func() error {
+				_, err := client.ListLearnings(t.Context(), ListLearningsOptions{Languages: "go, all, rust"})
+				return err
+			},
+		},
+		{
+			name: "resources_mixed_none",
+			run: func() error {
+				_, err := client.ListResources(t.Context(), &ListResourcesOptions{Languages: "go,none"})
+				return err
+			},
+		},
+		{
+			name: "resources_mixed_all_topics",
+			run: func() error {
+				_, err := client.ListResources(t.Context(), &ListResourcesOptions{Topics: "perf,all"})
+				return err
+			},
+		},
+	}
+	for _, tc := range invalidFilterCases {
+		err := tc.run()
+		apiErr, ok := errors.AsType[*APIError](err)
+		if !ok || apiErr.Code != codes.InvalidArgument {
+			t.Fatalf("%s err = %v, want InvalidArgument *APIError", tc.name, err)
+		}
 	}
 
 	if _, err := client.ListResources(t.Context(), &ListResourcesOptions{
@@ -723,11 +863,12 @@ func TestWatchBackoffWithoutLiveEvents(t *testing.T) {
 	})
 
 	cases := []struct {
-		name string
-		run  func(context.Context, *Client) error
+		name      string
+		afterLive bool
+		run       func(context.Context, *Client) error
 	}{
 		{
-			name: "WatchReview",
+			name: "WatchReview_without_live_events",
 			run: func(ctx context.Context, c *Client) error {
 				ev, err := c.WatchReview(ctx, "rev_1", 0, false)
 				if err == nil && ev.Event != "review.deleted" {
@@ -737,7 +878,29 @@ func TestWatchBackoffWithoutLiveEvents(t *testing.T) {
 			},
 		},
 		{
-			name: "WatchTutorial",
+			name:      "WatchReview_escalates_after_live_event",
+			afterLive: true,
+			run: func(ctx context.Context, c *Client) error {
+				ev, err := c.WatchReview(ctx, "rev_1", 0, false)
+				if err == nil && ev.Event != "review.deleted" {
+					return errors.New("unexpected event: " + ev.Event)
+				}
+				return err
+			},
+		},
+		{
+			name: "WatchTutorial_without_live_events",
+			run: func(ctx context.Context, c *Client) error {
+				ev, err := c.WatchTutorial(ctx, "tut_1", 0)
+				if err == nil && ev.Event != "tutorial.deleted" {
+					return errors.New("unexpected event: " + ev.Event)
+				}
+				return err
+			},
+		},
+		{
+			name:      "WatchTutorial_escalates_after_live_event",
+			afterLive: true,
 			run: func(ctx context.Context, c *Client) error {
 				ev, err := c.WatchTutorial(ctx, "tut_1", 0)
 				if err == nil && ev.Event != "tutorial.deleted" {
@@ -765,9 +928,10 @@ func TestWatchBackoffWithoutLiveEvents(t *testing.T) {
 			}
 
 			var revAttempts, tutAttempts atomic.Int32
-			lis, _ := startFakeGRPCServer(t, func(s *grpc.Server) {
+			lis := startFakeGRPCServer(t, func(s *grpc.Server) {
 				pb.RegisterReviewServiceServer(s, &fakeReviewServer{
 					onWatchReviewEvts: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+						n := revAttempts.Add(1)
 						if err := stream.Send(&pb.WatchReviewEventsResponse{
 							Payload: &pb.WatchReviewEventsResponse_InitialState{
 								InitialState: &pb.ReviewInitialState{
@@ -779,7 +943,20 @@ func TestWatchBackoffWithoutLiveEvents(t *testing.T) {
 						}); err != nil {
 							return err
 						}
-						if revAttempts.Add(1) <= int32(len(wantDelays)) {
+						if tc.afterLive && n == 1 {
+							if err := stream.Send(&pb.WatchReviewEventsResponse{
+								Payload: &pb.WatchReviewEventsResponse_Event{
+									Event: &pb.ReviewEvent{
+										Event:       "presence",
+										ReviewId:    req.GetReviewId(),
+										AgentStatus: pb.AgentPresenceStatus_AGENT_PRESENCE_STATUS_LISTENING,
+									},
+								},
+							}); err != nil {
+								return err
+							}
+						}
+						if n <= int32(len(wantDelays)) {
 							return nil
 						}
 						return stream.Send(&pb.WatchReviewEventsResponse{
@@ -794,6 +971,7 @@ func TestWatchBackoffWithoutLiveEvents(t *testing.T) {
 				})
 				pb.RegisterTutorialServiceServer(s, &fakeTutorialServer{
 					onWatchEvents: func(req *pb.WatchTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchTutorialEventsResponse]) error {
+						n := tutAttempts.Add(1)
 						if err := stream.Send(&pb.WatchTutorialEventsResponse{
 							Payload: &pb.WatchTutorialEventsResponse_InitialState{
 								InitialState: &pb.TutorialInitialState{
@@ -804,7 +982,19 @@ func TestWatchBackoffWithoutLiveEvents(t *testing.T) {
 						}); err != nil {
 							return err
 						}
-						if tutAttempts.Add(1) <= int32(len(wantDelays)) {
+						if tc.afterLive && n == 1 {
+							if err := stream.Send(&pb.WatchTutorialEventsResponse{
+								Payload: &pb.WatchTutorialEventsResponse_Event{
+									Event: &pb.TutorialEvent{
+										Event:      "tutorial.step.updated",
+										TutorialId: req.GetTutorialId(),
+									},
+								},
+							}); err != nil {
+								return err
+							}
+						}
+						if n <= int32(len(wantDelays)) {
 							return nil
 						}
 						return stream.Send(&pb.WatchTutorialEventsResponse{
@@ -907,8 +1097,8 @@ func TestNewTLSDialAndRPC(t *testing.T) {
 	defer failCancel()
 	if _, rpcErr := untrustedClient.ListNoteHashes(failCtx); rpcErr == nil {
 		t.Fatal("expected TLS verification failure for untrusted self-signed cert")
-	} else if apiErr, ok := errors.AsType[*APIError](rpcErr); !ok || apiErr.Code != codes.Unavailable {
-		t.Fatalf("expected Unavailable TLS handshake error, got %v", rpcErr)
+	} else if apiErr, ok := errors.AsType[*APIError](rpcErr); !ok || apiErr.Code != codes.Unavailable || !strings.Contains(apiErr.Error(), "certificate") {
+		t.Fatalf("expected Unavailable TLS certificate error, got %v", rpcErr)
 	}
 
 	_, port, err := net.SplitHostPort(lis.Addr().String())
@@ -920,11 +1110,9 @@ func TestNewTLSDialAndRPC(t *testing.T) {
 	trustedClient, err := New(
 		"grpcs://localhost:"+port,
 		"tls-tok",
-		WithDialOptions(grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
-			RootCAs:    pool,
-			ServerName: "localhost",
-			MinVersion: tls.VersionTLS12,
-		}))),
+		func(o *clientOptions) {
+			o.rootCAs = pool
+		},
 	)
 	if err != nil {
 		t.Fatalf("New trusted: %v", err)

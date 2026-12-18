@@ -5,6 +5,7 @@ import (
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"google.golang.org/grpc"
@@ -27,6 +28,7 @@ func hasBearerToken(ctx context.Context, wantToken string) bool {
 
 func startCLITestGRPC(t *testing.T, token string, register func(*grpc.Server), extraOpts ...grpc.ServerOption) string {
 	t.Helper()
+	t.Setenv("KRAKOZHIA_GRPC_URL", "")
 
 	var lc net.ListenConfig
 	lis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
@@ -69,6 +71,7 @@ type methodTagKey struct{}
 type gzipStatsRecorder struct {
 	mu          sync.Mutex
 	compression map[string]string
+	totalCalls  atomic.Int32
 }
 
 func newGzipStatsRecorder() *gzipStatsRecorder {
@@ -84,10 +87,15 @@ func (g *gzipStatsRecorder) HandleRPC(ctx context.Context, st stats.RPCStats) {
 	if !ok {
 		return
 	}
+	g.totalCalls.Add(1)
 	method, _ := ctx.Value(methodTagKey{}).(string)
 	g.mu.Lock()
 	g.compression[method] = hdr.Compression
 	g.mu.Unlock()
+}
+
+func (g *gzipStatsRecorder) TotalCalls() int32 {
+	return g.totalCalls.Load()
 }
 
 func (g *gzipStatsRecorder) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {

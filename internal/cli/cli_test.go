@@ -31,7 +31,7 @@ type fakeServerState struct {
 	chatHashes        map[string]string
 	ingestedChats     []api.IngestChatsRequest
 	syncedBatches     []api.SyncNotesRequest
-	searchRequests    []api.SearchRequest
+	searchCalls       int
 	searchResponse    api.SearchResponse
 	relatedResp       store.RelatedResult
 	relatedRequests   []*pb.FindRelatedRequest
@@ -66,19 +66,6 @@ func pbTimestamp(t time.Time) *timestamppb.Timestamp {
 		return nil
 	}
 	return timestamppb.New(t)
-}
-
-func searchFormFromProto(f pb.SearchForm) string {
-	switch f {
-	case pb.SearchForm_SEARCH_FORM_VECTOR:
-		return store.FormVector
-	case pb.SearchForm_SEARCH_FORM_TEXT:
-		return store.FormText
-	case pb.SearchForm_SEARCH_FORM_HYBRID, pb.SearchForm_SEARCH_FORM_UNSPECIFIED:
-		return store.FormHybrid
-	default:
-		return store.FormHybrid
-	}
 }
 
 func learningCategoryFromProto(c pb.LearningCategory) string {
@@ -217,14 +204,8 @@ func searchResponseToProto(resp api.SearchResponse) *pb.SearchResponse {
 	}
 }
 
-func (s *fakeCLIKnowledgeServer) Search(_ context.Context, req *pb.SearchRequest) (*pb.SearchResponse, error) {
-	s.st.searchRequests = append(s.st.searchRequests, api.SearchRequest{
-		Query:   req.GetQuery(),
-		Form:    searchFormFromProto(req.GetForm()),
-		Project: req.GetProject(),
-		Limit:   int(req.GetLimit()),
-		Rerank:  req.GetRerank(),
-	})
+func (s *fakeCLIKnowledgeServer) Search(_ context.Context, _ *pb.SearchRequest) (*pb.SearchResponse, error) {
+	s.st.searchCalls++
 	return searchResponseToProto(s.st.searchResponse), nil
 }
 
@@ -628,23 +609,20 @@ func setupTestEnv(t *testing.T, serverTarget, token string) (cfgPath, stateDir, 
 	if err := os.MkdirAll(projectsDir, 0o755); err != nil {
 		t.Fatalf("mkdir projects: %v", err)
 	}
-	cfgMap := map[string]any{
-		"url":            "https://kb.test",
-		"grpc_url":       serverTarget,
-		"token":          token,
-		"max_distance":   0.45,
-		"min_text_score": 0.10,
-		"max_pointers":   3,
-		"source_agent":   "claude",
-	}
-	if strings.HasPrefix(serverTarget, "http://") || strings.HasPrefix(serverTarget, "https://") {
-		cfgMap["url"] = serverTarget
-	}
-	raw, _ := json.Marshal(cfgMap)
+	raw, _ := json.Marshal(clibase.Config{
+		URL:          "https://kb.test",
+		GRPCURL:      serverTarget,
+		Token:        token,
+		MaxDistance:  0.45,
+		MinTextScore: 0.10,
+		MaxPointers:  3,
+		SourceAgent:  "claude",
+	})
 	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+	t.Setenv("KRAKOZHIA_GRPC_URL", "")
 	t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
 	t.Setenv("KRAKOZHIA_PROJECTS_DIR", projectsDir)
 	return cfgPath, stateDir, projectsDir
@@ -658,6 +636,7 @@ func TestConfigValidation(t *testing.T) {
 		envTok               string
 		envGRPCURL           string
 		wantErr              bool
+		wantErrSubstr        string
 		wantSourceAgent      string
 		wantURL              string
 		wantEmptyURL         bool
@@ -747,6 +726,49 @@ func TestConfigValidation(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:          "rejects malformed url when grpc_url is set",
+			json:          `{"url":"https://","grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config url:",
+		},
+		{
+			name:          "rejects userinfo in url when grpc_url is set",
+			json:          `{"url":"https://user:secret@kb.example","grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config url:",
+		},
+		{
+			name:          "rejects typoed scheme in url when grpc_url is set",
+			json:          `{"url":"htps://kb.example","grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config url:",
+		},
+		{
+			name:          "rejects invalid port in url when grpc_url is set",
+			json:          `{"url":"http://127.0.0.1:99999","grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config url:",
+		},
+		{
+			name:          "labels url-only validation errors under config url",
+			json:          `{"url":"bad-url","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config url:",
+		},
+		{
+			name:          "labels grpc_url validation errors under config grpc_url",
+			json:          `{"grpc_url":"bad-url","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config grpc_url:",
+		},
+		{
+			name:                 "accepts grpc url in legacy url field when grpc_url is unset",
+			json:                 `{"url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:              false,
+			wantURL:              "grpc://127.0.0.1:9090",
+			wantEffectiveGRPCURL: "grpc://127.0.0.1:9090",
+		},
+		{
 			name:                 "env KRAKOZHIA_GRPC_URL overrides file grpc_url",
 			json:                 `{"grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
 			envGRPCURL:           "grpcs://override.example.com:9443",
@@ -782,6 +804,9 @@ func TestConfigValidation(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("LoadConfig error = %v, wantErr %v", err, tc.wantErr)
 			}
+			if tc.wantErrSubstr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr)) {
+				t.Fatalf("LoadConfig error = %v, want substring %q", err, tc.wantErrSubstr)
+			}
 			if tc.wantErr {
 				return
 			}
@@ -803,10 +828,6 @@ func TestConfigValidation(t *testing.T) {
 }
 
 func TestRecallHookBehavior(t *testing.T) {
-	dPass := 0.30
-	dFail := 0.80
-	tPass := 0.25
-	tFail := 0.01
 	updated := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 
 	st := &fakeServerState{
@@ -820,8 +841,8 @@ func TestRecallHookBehavior(t *testing.T) {
 					Title:       "GPU <Alert>",
 					Description: "Check reset <script>",
 					UpdatedAt:   updated,
-					Distance:    &dPass,
-					TextScore:   &tFail,
+					Distance:    new(0.30),
+					TextScore:   new(0.01),
 					Score:       0.03,
 				},
 				{
@@ -833,8 +854,8 @@ func TestRecallHookBehavior(t *testing.T) {
 					Title:       "Krakozhia <Spec>",
 					HeadingPath: "Architecture > Storage",
 					UpdatedAt:   updated,
-					Distance:    &dFail,
-					TextScore:   &tPass,
+					Distance:    new(0.80),
+					TextScore:   new(0.25),
 					Score:       0.02,
 				},
 				{
@@ -844,8 +865,8 @@ func TestRecallHookBehavior(t *testing.T) {
 					Type:      "reference",
 					Title:     "Irrelevant",
 					UpdatedAt: updated,
-					Distance:  &dFail,
-					TextScore: &tFail,
+					Distance:  new(0.80),
+					TextScore: new(0.01),
 					Score:     0.01,
 				},
 			},
@@ -912,13 +933,13 @@ func TestRecallHookBehavior(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			before := len(st.searchRequests)
+			before := st.searchCalls
 			var out, errBuf bytes.Buffer
 			err := cli.Run([]string{"recall"}, strings.NewReader(tc.input), &out, &errBuf)
 			if err != nil {
 				t.Fatalf("recall returned err: %v (stderr=%s)", err, errBuf.String())
 			}
-			gotCalled := len(st.searchRequests) > before
+			gotCalled := st.searchCalls > before
 			if gotCalled != tc.wantCalled {
 				t.Fatalf("search called = %v, want %v", gotCalled, tc.wantCalled)
 			}
@@ -1036,6 +1057,62 @@ func TestSyncDiffingAndDeletes(t *testing.T) {
 	}
 }
 
+func TestSyncSkipsInvalidUTF8NoteAndRetainsManifest(t *testing.T) {
+	st := &fakeServerState{
+		hashes: map[string]string{
+			"-proj/bad-utf8": "prev-bad-hash",
+		},
+	}
+	target := newTestAPIServer(t, "secret-tok", st)
+	_, stateDir, projectsDir := setupTestEnv(t, target, "secret-tok")
+
+	memDir := filepath.Join(projectsDir, "-proj", "memory")
+	if err := os.MkdirAll(memDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(memDir, "bad-utf8.md"), []byte("---\nname: bad-utf8\ndescription: invalid utf8\ntype: project\n---\nSmart quote \xff end.\n"), 0o600); err != nil {
+		t.Fatalf("write bad note: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(memDir, "good.md"), []byte("---\nname: good\ndescription: valid note\ntype: project\n---\nValid body.\n"), 0o600); err != nil {
+		t.Fatalf("write good note: %v", err)
+	}
+	manifestRaw, _ := json.Marshal(map[string]map[string]string{
+		"hashes": {
+			"-proj/bad-utf8": "prev-bad-hash",
+		},
+	})
+	if err := os.WriteFile(filepath.Join(stateDir, "manifest.json"), manifestRaw, 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"sync"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("sync failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "bad-utf8") || !strings.Contains(errBuf.String(), "invalid utf-8") {
+		t.Fatalf("expected invalid utf-8 warning in stderr, got %q", errBuf.String())
+	}
+	if len(st.syncedBatches) != 1 || len(st.syncedBatches[0].Notes) != 1 || st.syncedBatches[0].Notes[0].ID != "-proj/good" {
+		t.Fatalf("unexpected synced batches: %+v", st.syncedBatches)
+	}
+	if len(st.syncedBatches[0].DeleteIDs) != 0 {
+		t.Fatalf("expected bad note retained on server, got deletions %v", st.syncedBatches[0].DeleteIDs)
+	}
+	mBytes, err := os.ReadFile(filepath.Join(stateDir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var savedManifest struct {
+		Hashes map[string]string `json:"hashes"`
+	}
+	if err := json.Unmarshal(mBytes, &savedManifest); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if savedManifest.Hashes["-proj/bad-utf8"] != "prev-bad-hash" || savedManifest.Hashes["-proj/good"] == "" {
+		t.Fatalf("unexpected saved manifest hashes: %+v", savedManifest.Hashes)
+	}
+}
+
 func TestSyncDefaultsSourceAgentToClaude(t *testing.T) {
 	st := &fakeServerState{hashes: map[string]string{}}
 	target := newTestAPIServer(t, "secret-tok", st)
@@ -1072,10 +1149,6 @@ func TestSyncDefaultsSourceAgentToClaude(t *testing.T) {
 }
 
 func TestSaveShowListBenchAndEval(t *testing.T) {
-	dHit := 0.20
-	dMiss := 0.70
-	tHit := 0.30
-	tMiss := 0.02
 	now := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
 
 	st := &fakeServerState{
@@ -1092,8 +1165,8 @@ func TestSaveShowListBenchAndEval(t *testing.T) {
 		},
 		searchResponse: api.SearchResponse{
 			Hits: []store.SearchHit{
-				{Kind: "note", ID: "-p/rel", Distance: &dHit, TextScore: &tHit, UpdatedAt: now},
-				{Kind: "note", ID: "-p/other", Distance: &dMiss, TextScore: &tMiss, UpdatedAt: now},
+				{Kind: "note", ID: "-p/rel", Distance: new(0.20), TextScore: new(0.30), UpdatedAt: now},
+				{Kind: "note", ID: "-p/other", Distance: new(0.70), TextScore: new(0.02), UpdatedAt: now},
 			},
 			EmbedMs: 10,
 			QueryMs: 5,
@@ -1941,6 +2014,7 @@ func TestRecallFailsOpenOnErrors(t *testing.T) {
 				}
 			}
 			t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+			t.Setenv("KRAKOZHIA_GRPC_URL", "")
 			t.Setenv("KRAKOZHIA_API_TOKEN", "")
 			t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
 			t.Setenv("KRAKOZHIA_PROJECTS_DIR", filepath.Join(tmp, "projects"))

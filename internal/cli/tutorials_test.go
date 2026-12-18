@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli"
@@ -47,6 +49,7 @@ func setupCLITestConfig(t *testing.T, serverTarget string) {
 	}
 	setTestHomeDir(t, home)
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+	t.Setenv("KRAKOZHIA_GRPC_URL", "")
 }
 
 type fakeCLITutorialServer struct {
@@ -75,6 +78,9 @@ func (s *fakeCLITutorialServer) CreateTutorial(_ context.Context, req *pb.Create
 }
 
 func (s *fakeCLITutorialServer) PushTutorialSteps(_ context.Context, req *pb.PushTutorialStepsRequest) (*pb.PushTutorialStepsResponse, error) {
+	if req.GetTutorialId() != "tut_111" {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
 	s.mu.Lock()
 	s.pushedSteps = req.GetSteps()
 	s.mu.Unlock()
@@ -119,7 +125,13 @@ func (s *fakeCLITutorialServer) ListTutorials(_ context.Context, _ *pb.ListTutor
 	}, nil
 }
 
-func (s *fakeCLITutorialServer) WatchTutorialEvents(_ *pb.WatchTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchTutorialEventsResponse]) error {
+func (s *fakeCLITutorialServer) WatchTutorialEvents(req *pb.WatchTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchTutorialEventsResponse]) error {
+	if req.GetTutorialId() != "tut_111" {
+		return status.Error(codes.NotFound, "not found")
+	}
+	if req.GetRole() != pb.StreamRole_STREAM_ROLE_WATCHER {
+		return status.Error(codes.InvalidArgument, "unexpected stream role")
+	}
 	if err := stream.Send(&pb.WatchTutorialEventsResponse{
 		Payload: &pb.WatchTutorialEventsResponse_Event{
 			Event: &pb.TutorialEvent{

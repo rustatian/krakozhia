@@ -376,12 +376,16 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		script := "#!/bin/sh\n" +
 			"printf '%s\\n' \"$*\" > \"" + argsLog + "\"\n" +
 			"printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"agy-new-2\"}'\n" +
-			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-new-2\",\"status\":\"SUCCESS\",\"structured_output\":{\"summary_md\":\"All clear.\",\"findings\":[]}}}'\n"
+			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-new-2\",\"status\":\"SUCCESS\",\"structured_output\":{\"summary_md\":\"Found one bug.\",\"findings\":[{\"severity\":\"high\",\"likelihood\":\"medium\",\"category\":\"bug\",\"file_path\":\"main.go\",\"side\":\"after\",\"start_line\":1,\"end_line\":2,\"title\":\"Missing check\",\"body_md\":\"Explain impact.\",\"trigger_md\":\"Call func.\",\"suggested_fix_md\":\"Add guard.\",\"references\":[{\"file_path\":\"main.go\",\"start_line\":1,\"end_line\":2,\"symbol\":\"main\",\"snippet\":\"package main\"}]}]}}}'\n"
 		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
 			t.Fatalf("write fake agy: %v", err)
 		}
 
-		var completed atomic.Bool
+		var (
+			completed   atomic.Bool
+			completeMu  sync.Mutex
+			gotComplete *pb.CompleteReviewAuditRunRequest
+		)
 		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
 			getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
 				if req.GetReviewId() != "rev_1" {
@@ -406,7 +410,10 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 					},
 				}, nil
 			},
-			completeRun: func(_ context.Context, _ *pb.CompleteReviewAuditRunRequest) (*pb.CompleteReviewAuditRunResponse, error) {
+			completeRun: func(_ context.Context, req *pb.CompleteReviewAuditRunRequest) (*pb.CompleteReviewAuditRunResponse, error) {
+				completeMu.Lock()
+				gotComplete = req
+				completeMu.Unlock()
 				completed.Store(true)
 				return &pb.CompleteReviewAuditRunResponse{}, nil
 			},
@@ -454,6 +461,25 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 		if res.SessionID != "agy-new-2" || !completed.Load() {
 			t.Fatalf("unexpected RunReviewer result=%+v completed=%v", res, completed.Load())
+		}
+		completeMu.Lock()
+		compReq := gotComplete
+		completeMu.Unlock()
+		if compReq == nil || compReq.GetReviewId() != "rev_1" || compReq.GetAuditId() != "aud_1" || compReq.GetReviewer() != store.ReviewerAgy || compReq.GetSessionId() != "agy-new-2" {
+			t.Fatalf("unexpected CompleteReviewAuditRunRequest: %+v", compReq)
+		}
+		if len(compReq.GetFindings()) != 1 {
+			t.Fatalf("expected 1 uploaded finding, got %d", len(compReq.GetFindings()))
+		}
+		f := compReq.GetFindings()[0]
+		if f.GetSeverity() != pb.FindingSeverity_FINDING_SEVERITY_HIGH ||
+			f.GetLikelihood() != pb.FindingLikelihood_FINDING_LIKELIHOOD_MEDIUM ||
+			f.GetCategory() != pb.FindingCategory_FINDING_CATEGORY_BUG ||
+			f.GetSide() != pb.CommentSide_COMMENT_SIDE_AFTER ||
+			f.GetFilePath() != "main.go" || f.GetStartLine() != 1 || f.GetEndLine() != 2 ||
+			f.GetTitle() != "Missing check" || len(f.GetReferences()) != 1 ||
+			f.GetReferences()[0].GetFilePath() != "main.go" || f.GetReferences()[0].GetSymbol() != "main" {
+			t.Fatalf("unexpected converted finding: %+v", f)
 		}
 		rawArgs, err := os.ReadFile(argsLog)
 		if err != nil {
@@ -617,7 +643,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		firstReq := gotReq
 		baseRevSeen := gotBaseRev
 		mu.Unlock()
-		if !firstReplied || firstReq.GetReplyToMessageId() != 77 || res.SessionID != "agy-f2" {
+		if !firstReplied || firstReq.GetFindingId() != 12 || firstReq.GetReplyToMessageId() != 77 || res.SessionID != "agy-f2" {
 			t.Fatalf("unexpected followup reply: replied=%v req=%+v res=%+v", firstReplied, firstReq, res)
 		}
 		if firstReq.GetUpdatedSeverity() != pb.FindingSeverity_FINDING_SEVERITY_UNSPECIFIED || firstReq.GetUpdatedLikelihood() != pb.FindingLikelihood_FINDING_LIKELIHOOD_UNSPECIFIED {
@@ -1110,7 +1136,8 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if !replyHit || gotReply.GetReplyToMessageId() != 77 || gotReply.GetReviewer() != store.ReviewerCodex ||
+	if !replyHit || gotReply.GetReviewId() != "rev_1" || gotReply.GetAuditId() != "aud_1" ||
+		gotReply.GetFindingId() != 12 || gotReply.GetReplyToMessageId() != 77 || gotReply.GetReviewer() != store.ReviewerCodex ||
 		gotReply.GetStance() != pb.FindingStance_FINDING_STANCE_FAILED || gotReply.GetBodyMd() != "Follow-up failed: codex auth expired" {
 		t.Fatalf("unexpected FailFollowup reply payload: hit=%v req=%+v", replyHit, gotReply)
 	}

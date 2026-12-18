@@ -3,18 +3,15 @@ package reviewworker
 import (
 	"context"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/rustatian/krakozhia/internal/apiclient"
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -141,61 +138,36 @@ func TestRenderReviewBundlesMD(t *testing.T) {
 	}
 }
 
-type fakeBundlesReviewServer struct {
-	pb.UnimplementedReviewServiceServer
-}
-
-func (*fakeBundlesReviewServer) GetReviewAuditContext(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
-	if req.GetReviewId() != "rev_bundles" {
-		return nil, status.Error(codes.NotFound, "not found")
-	}
-	return &pb.GetReviewAuditContextResponse{
-		ReviewDetail: &pb.ReviewAuditDetailPayload{
-			Review: &pb.Review{
-				Id:      "rev_bundles",
-				Project: "krakozhia",
-				Title:   "Add bundler",
-				Branch:  "feat/bundles",
-				BaseRef: "main",
-				Status:  pb.ReviewStatus_REVIEW_STATUS_OPEN,
-			},
-			Revision: &pb.ReviewRevision{
-				ReviewId: "rev_bundles",
-				Revision: 1,
-			},
-			Files: []*pb.ReviewFile{
-				{Path: "internal/cli/a.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, AddedLines: 10, DeletedLines: 2, AfterContent: "package cli\n"},
-				{Path: "internal/server/b.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AddedLines: 20, AfterContent: "package server\n"},
-				{Path: "go.sum", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, AddedLines: 50},
-			},
-		},
-	}, nil
-}
-
 func TestMaterializeReviewAuditWorkspaceBundles(t *testing.T) {
 	t.Parallel()
 
-	var lc net.ListenConfig
-	lis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen tcp: %v", err)
-	}
-	grpcSrv := grpc.NewServer()
-	pb.RegisterReviewServiceServer(grpcSrv, &fakeBundlesReviewServer{})
-	go func() {
-		_ = grpcSrv.Serve(lis)
-	}()
-
-	client, err := apiclient.New("grpc://"+lis.Addr().String(), "tok")
-	if err != nil {
-		grpcSrv.Stop()
-		_ = lis.Close()
-		t.Fatalf("apiclient.New: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = client.Close()
-		grpcSrv.Stop()
-		_ = lis.Close()
+	client := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+			if req.GetReviewId() != "rev_bundles" {
+				return nil, status.Error(codes.NotFound, "not found")
+			}
+			return &pb.GetReviewAuditContextResponse{
+				ReviewDetail: &pb.ReviewAuditDetailPayload{
+					Review: &pb.Review{
+						Id:      "rev_bundles",
+						Project: "krakozhia",
+						Title:   "Add bundler",
+						Branch:  "feat/bundles",
+						BaseRef: "main",
+						Status:  pb.ReviewStatus_REVIEW_STATUS_OPEN,
+					},
+					Revision: &pb.ReviewRevision{
+						ReviewId: "rev_bundles",
+						Revision: 1,
+					},
+					Files: []*pb.ReviewFile{
+						{Path: "internal/cli/a.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, AddedLines: 10, DeletedLines: 2, AfterContent: "package cli\n"},
+						{Path: "internal/server/b.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AddedLines: 20, AfterContent: "package server\n"},
+						{Path: "go.sum", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, AddedLines: 50},
+					},
+				},
+			}, nil
+		},
 	})
 
 	ws, detail, err := materializeReviewAuditWorkspace(

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -76,24 +75,6 @@ func (s *fakeLearningsHookServer) ListResources(_ context.Context, req *pb.ListR
 		})
 	}
 	return &pb.ListResourcesResponse{Resources: rows}, nil
-}
-
-func formatLearningsQueryForTest(req *pb.ListLearningsRequest) string {
-	if req == nil {
-		return ""
-	}
-	parts := []string{
-		"project=" + req.GetProject(),
-		"include_general=" + strconv.FormatBool(req.GetIncludeGeneral()),
-		"include_agnostic=" + strconv.FormatBool(req.GetIncludeAgnostic()),
-		"limit=" + strconv.Itoa(int(req.GetLimit())),
-	}
-	if req.GetLanguagesNone() {
-		parts = append(parts, "languages=none")
-	} else if len(req.GetLanguages()) > 0 {
-		parts = append(parts, "languages="+strings.Join(req.GetLanguages(), ","))
-	}
-	return strings.Join(parts, "&")
 }
 
 func TestDetectWorkspaceLanguages(t *testing.T) {
@@ -248,10 +229,10 @@ func TestLearningsHookCommand(t *testing.T) {
 		},
 	}
 
-	var lastQuery string
+	var lastReq *pb.ListLearningsRequest
 	fakeSrv := &fakeLearningsHookServer{}
 	fakeSrv.onLearnings = func(req *pb.ListLearningsRequest) {
-		lastQuery = formatLearningsQueryForTest(req)
+		lastReq = req
 	}
 	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
 		pb.RegisterKnowledgeServiceServer(srv, fakeSrv)
@@ -297,19 +278,25 @@ func TestLearningsHookCommand(t *testing.T) {
 	}
 
 	cases := []struct {
-		name                 string
-		args                 []string
-		stdin                string
-		nilStdin             bool
-		serverURL            string
-		rows                 []store.Learning
-		wantErr              bool
-		wantQueryParts       []string
-		wantQueryNotContains []string
-		wantExactOut         string
-		wantAntigravity      bool
-		wantMsgContains      []string
-		wantOutContains      []string
+		name            string
+		args            []string
+		stdin           string
+		nilStdin        bool
+		serverURL       string
+		rows            []store.Learning
+		wantErr         bool
+		checkReq        bool
+		wantProject     string
+		wantForbidProj  string
+		wantIncludeGen  bool
+		wantIncludeAgn  bool
+		wantLanguages   []string
+		wantLangsNone   bool
+		wantLimit       int32
+		wantExactOut    string
+		wantAntigravity bool
+		wantMsgContains []string
+		wantOutContains []string
 	}{
 		{
 			name:            "antigravity SessionStart injects systemMessage and passes detected languages",
@@ -317,20 +304,27 @@ func TestLearningsHookCommand(t *testing.T) {
 			stdin:           `{"hookEventName":"SessionStart","cwd":` + mustJSONQuote(t, goRepo) + `,"workspacePaths":[` + mustJSONQuote(t, goRepo) + `]}`,
 			serverURL:       target,
 			rows:            defaultLearnings,
-			wantQueryParts:  []string{"project=krakozhia", "include_general=true", "languages=go", "include_agnostic=true", "limit=500"},
+			checkReq:        true,
+			wantProject:     "krakozhia",
+			wantIncludeGen:  true,
+			wantIncludeAgn:  true,
+			wantLanguages:   []string{"go"},
+			wantLimit:       500,
 			wantAntigravity: true,
 			wantMsgContains: []string{"go-named-structs", "krakozhia-bump-image", "use-fish-shell", "krakozhia", "go"},
 		},
 		{
-			name:                 "antigravity SessionStart without cwd does not treat transcript logs folder as project",
-			args:                 []string{"learnings", "hook"},
-			stdin:                `{"hookEventName":"SessionStart","transcriptPath":"/tmp/brain/conv-1/.system_generated/logs/transcript.jsonl"}`,
-			serverURL:            target,
-			rows:                 defaultLearnings,
-			wantQueryParts:       []string{"languages=none", "limit=500"},
-			wantQueryNotContains: []string{"project=logs"},
-			wantAntigravity:      true,
-			wantMsgContains:      []string{"use-fish-shell"},
+			name:            "antigravity SessionStart without cwd does not treat transcript logs folder as project",
+			args:            []string{"learnings", "hook"},
+			stdin:           `{"hookEventName":"SessionStart","transcriptPath":"/tmp/brain/conv-1/.system_generated/logs/transcript.jsonl"}`,
+			serverURL:       target,
+			rows:            defaultLearnings,
+			checkReq:        true,
+			wantForbidProj:  "logs",
+			wantLangsNone:   true,
+			wantLimit:       500,
+			wantAntigravity: true,
+			wantMsgContains: []string{"use-fish-shell"},
 		},
 		{
 			name:            "claude SessionStart outputs plain markdown and uses languages=none when no languages detected",
@@ -338,7 +332,10 @@ func TestLearningsHookCommand(t *testing.T) {
 			stdin:           `{"session_id":"s1","cwd":` + mustJSONQuote(t, docsRepo) + `}`,
 			serverURL:       target,
 			rows:            defaultLearnings,
-			wantQueryParts:  []string{"project=notes-only", "languages=none"},
+			checkReq:        true,
+			wantProject:     "notes-only",
+			wantIncludeGen:  true,
+			wantLangsNone:   true,
 			wantOutContains: []string{"use-fish-shell", "notes-only"},
 		},
 		{
@@ -347,7 +344,11 @@ func TestLearningsHookCommand(t *testing.T) {
 			stdin:           `{"session_id":"s2","transcript_path":` + mustJSONQuote(t, transcript) + `}`,
 			serverURL:       target,
 			rows:            defaultLearnings,
-			wantQueryParts:  []string{"project=rapira", "languages=rust", "include_agnostic=true"},
+			checkReq:        true,
+			wantProject:     "rapira",
+			wantIncludeGen:  true,
+			wantIncludeAgn:  true,
+			wantLanguages:   []string{"rust"},
 			wantOutContains: []string{"rapira"},
 		},
 		{
@@ -356,7 +357,9 @@ func TestLearningsHookCommand(t *testing.T) {
 			nilStdin:        true,
 			serverURL:       target,
 			rows:            defaultLearnings,
-			wantQueryParts:  []string{"project=general", "languages=none"},
+			checkReq:        true,
+			wantProject:     "general",
+			wantLangsNone:   true,
 			wantOutContains: []string{"use-fish-shell"},
 		},
 		{
@@ -365,7 +368,11 @@ func TestLearningsHookCommand(t *testing.T) {
 			nilStdin:        true,
 			serverURL:       target,
 			rows:            defaultLearnings,
-			wantQueryParts:  []string{"project=krakozhia", "languages=go"},
+			checkReq:        true,
+			wantProject:     "krakozhia",
+			wantIncludeGen:  true,
+			wantIncludeAgn:  true,
+			wantLanguages:   []string{"go"},
 			wantOutContains: []string{"go-named-structs"},
 		},
 		{
@@ -374,7 +381,11 @@ func TestLearningsHookCommand(t *testing.T) {
 			nilStdin:       true,
 			serverURL:      target,
 			rows:           []store.Learning{},
-			wantQueryParts: []string{"project=krakozhia", "languages=go"},
+			checkReq:       true,
+			wantProject:    "krakozhia",
+			wantIncludeGen: true,
+			wantIncludeAgn: true,
+			wantLanguages:  []string{"go"},
 			wantExactOut:   "{}",
 		},
 		{
@@ -410,7 +421,7 @@ func TestLearningsHookCommand(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("KRAKOZHIA_STATE_DIR", t.TempDir())
-			lastQuery = ""
+			lastReq = nil
 			fakeSrv.mu.Lock()
 			fakeSrv.respRows = tc.rows
 			fakeSrv.mu.Unlock()
@@ -431,14 +442,27 @@ func TestLearningsHookCommand(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			for _, part := range tc.wantQueryParts {
-				if !strings.Contains(lastQuery, part) {
-					t.Fatalf("query %q missing %q", lastQuery, part)
+			if tc.checkReq {
+				if lastReq == nil {
+					t.Fatal("expected ListLearnings call, got nil")
 				}
-			}
-			for _, bad := range tc.wantQueryNotContains {
-				if strings.Contains(lastQuery, bad) {
-					t.Fatalf("query %q unexpectedly contained %q", lastQuery, bad)
+				if tc.wantProject != "" && lastReq.GetProject() != tc.wantProject {
+					t.Fatalf("Project = %q, want %q", lastReq.GetProject(), tc.wantProject)
+				}
+				if tc.wantForbidProj != "" && lastReq.GetProject() == tc.wantForbidProj {
+					t.Fatalf("Project unexpectedly = %q", lastReq.GetProject())
+				}
+				if lastReq.GetIncludeGeneral() != tc.wantIncludeGen || lastReq.GetIncludeAgnostic() != tc.wantIncludeAgn {
+					t.Fatalf("IncludeGeneral=%v IncludeAgnostic=%v, want %v/%v (req=%+v)", lastReq.GetIncludeGeneral(), lastReq.GetIncludeAgnostic(), tc.wantIncludeGen, tc.wantIncludeAgn, lastReq)
+				}
+				if lastReq.GetAllStatuses() || lastReq.GetStatus() != pb.LearningStatus_LEARNING_STATUS_ACTIVE {
+					t.Fatalf("expected active status filter, got all=%v status=%v", lastReq.GetAllStatuses(), lastReq.GetStatus())
+				}
+				if lastReq.GetLanguagesNone() != tc.wantLangsNone || !slices.Equal(lastReq.GetLanguages(), tc.wantLanguages) {
+					t.Fatalf("languages mismatch: none=%v langs=%v, want none=%v langs=%v", lastReq.GetLanguagesNone(), lastReq.GetLanguages(), tc.wantLangsNone, tc.wantLanguages)
+				}
+				if tc.wantLimit > 0 && lastReq.GetLimit() != tc.wantLimit {
+					t.Fatalf("Limit = %d, want %d", lastReq.GetLimit(), tc.wantLimit)
 				}
 			}
 			if tc.wantAntigravity {
@@ -483,7 +507,7 @@ func TestLearningsHookCommand(t *testing.T) {
 	t.Run("antigravity SessionStart with transcriptPath only does not leak process cwd", func(t *testing.T) {
 		t.Chdir(goRepo)
 		t.Setenv("KRAKOZHIA_STATE_DIR", t.TempDir())
-		lastQuery = ""
+		lastReq = nil
 		fakeSrv.mu.Lock()
 		fakeSrv.respRows = defaultLearnings
 		fakeSrv.mu.Unlock()
@@ -494,11 +518,14 @@ func TestLearningsHookCommand(t *testing.T) {
 		if err := cli.Run([]string{"learnings", "hook"}, strings.NewReader(in), &out, &errBuf); err != nil {
 			t.Fatalf("learnings hook err: %v", err)
 		}
-		if strings.Contains(lastQuery, "project=krakozhia") || strings.Contains(lastQuery, "languages=go") {
-			t.Fatalf("query %q leaked process cwd instead of using general/none", lastQuery)
+		if lastReq == nil {
+			t.Fatal("expected ListLearnings call, got nil")
 		}
-		if !strings.Contains(lastQuery, "project=general") || !strings.Contains(lastQuery, "languages=none") {
-			t.Fatalf("query %q missing project=general and languages=none", lastQuery)
+		if lastReq.GetProject() == "krakozhia" || slices.Contains(lastReq.GetLanguages(), "go") {
+			t.Fatalf("request %+v leaked process cwd instead of using general/none", lastReq)
+		}
+		if lastReq.GetProject() != "general" || !lastReq.GetLanguagesNone() || len(lastReq.GetLanguages()) != 0 {
+			t.Fatalf("request %+v missing project=general and languages_none=true", lastReq)
 		}
 	})
 }

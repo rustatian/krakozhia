@@ -10,11 +10,16 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/stats"
+
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/grpcserver"
 	"github.com/rustatian/krakozhia/internal/inference"
 	"github.com/rustatian/krakozhia/internal/server"
@@ -62,6 +67,45 @@ func (s *stubIntegrationInference) Rerank(_ context.Context, _ string, docs []st
 	}
 	return out, nil
 }
+
+type watchMethodKey struct{}
+
+type watchReadyStatsHandler struct {
+	revOnce sync.Once
+	revCh   chan struct{}
+	tutOnce sync.Once
+	tutCh   chan struct{}
+}
+
+func newWatchReadyStatsHandler() *watchReadyStatsHandler {
+	return &watchReadyStatsHandler{
+		revCh: make(chan struct{}),
+		tutCh: make(chan struct{}),
+	}
+}
+
+func (h *watchReadyStatsHandler) TagRPC(ctx context.Context, info *stats.RPCTagInfo) context.Context {
+	return context.WithValue(ctx, watchMethodKey{}, info.FullMethodName)
+}
+
+func (h *watchReadyStatsHandler) HandleRPC(ctx context.Context, st stats.RPCStats) {
+	if _, ok := st.(*stats.InPayload); !ok {
+		return
+	}
+	method, _ := ctx.Value(watchMethodKey{}).(string)
+	switch method {
+	case pb.ReviewService_WatchReviewEvents_FullMethodName:
+		h.revOnce.Do(func() { close(h.revCh) })
+	case pb.TutorialService_WatchTutorialEvents_FullMethodName:
+		h.tutOnce.Do(func() { close(h.tutCh) })
+	}
+}
+
+func (h *watchReadyStatsHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (h *watchReadyStatsHandler) HandleConn(context.Context, stats.ConnStats) {}
 
 func openIntegrationTestStore(t *testing.T) *store.Store {
 	t.Helper()
@@ -143,7 +187,8 @@ func TestAPIClientPostgresRoundTrip(t *testing.T) {
 		}
 	})
 
-	client, err := apiclient.New("grpc://"+lis.Addr().String(), token, apiclient.WithBaseURL("https://kb.test"))
+	readyH := newWatchReadyStatsHandler()
+	client, err := apiclient.New("grpc://"+lis.Addr().String(), token, apiclient.WithBaseURL("https://kb.test"), apiclient.WithDialOptions(grpc.WithStatsHandler(readyH)))
 	if err != nil {
 		t.Fatalf("apiclient.New: %v", err)
 	}
@@ -327,7 +372,11 @@ func TestAPIClientPostgresRoundTrip(t *testing.T) {
 		revWatchCh <- reviewWatchOutcome{ev: ev, err: wErr}
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-readyH.revCh:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for WatchReview initial frame: %v", ctx.Err())
+	}
 	if _, err := srv.Reviews().CreateComment(ctx, &store.AddReviewCommentInput{
 		ReviewID: createdRev.ReviewID,
 		Revision: 1,
@@ -341,7 +390,7 @@ func TestAPIClientPostgresRoundTrip(t *testing.T) {
 	if revOut.err != nil {
 		t.Fatalf("WatchReview: %v", revOut.err)
 	}
-	if revOut.ev.Event != "comment.created" || revOut.ev.Comment == nil || revOut.ev.Comment.Body != "Check error return." {
+	if revOut.ev.Event != "comment.created" || revOut.ev.Comment == nil || revOut.ev.Comment.Body != "Check error return." || revOut.ev.AfterComment <= 0 {
 		t.Fatalf("unexpected WatchReview event: %+v", revOut.ev)
 	}
 
@@ -401,7 +450,11 @@ func TestAPIClientPostgresRoundTrip(t *testing.T) {
 		tutWatchCh <- tutWatchOutcome{ev: ev, err: wErr}
 	}()
 
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-readyH.tutCh:
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for WatchTutorial initial frame: %v", ctx.Err())
+	}
 	if _, err := srv.Tutorials().CreateComment(ctx, &store.AddTutorialCommentInput{
 		TutorialID: createdTut.ID,
 		StepIndex:  0,
@@ -415,7 +468,7 @@ func TestAPIClientPostgresRoundTrip(t *testing.T) {
 	if tutOut.err != nil {
 		t.Fatalf("WatchTutorial: %v", tutOut.err)
 	}
-	if tutOut.ev.Event != "tutorial.comment.created" || tutOut.ev.Comment == nil || tutOut.ev.Comment.Body != "Why init here?" {
+	if tutOut.ev.Event != "tutorial.comment.created" || tutOut.ev.Comment == nil || tutOut.ev.Comment.Body != "Why init here?" || tutOut.ev.AfterComment <= 0 {
 		t.Fatalf("unexpected WatchTutorial event: %+v", tutOut.ev)
 	}
 }

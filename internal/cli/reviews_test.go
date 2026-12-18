@@ -122,6 +122,7 @@ func setupCLIConfig(t *testing.T, serverTarget string) {
 	}
 	setTestHomeDir(t, home)
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+	t.Setenv("KRAKOZHIA_GRPC_URL", "")
 }
 
 func TestReviewCLIPushCommittedAndContext(t *testing.T) {
@@ -250,6 +251,10 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 
 	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
 		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+			createReview: func(_ context.Context, _ *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error) {
+				serverCalls.Add(1)
+				return nil, status.Error(codes.NotFound, "not found")
+			},
 			addRevision: func(_ context.Context, req *pb.AddReviewRevisionRequest) (*pb.AddReviewRevisionResponse, error) {
 				serverCalls.Add(1)
 				if req.GetReviewId() != "rev_existing" {
@@ -327,8 +332,8 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "secret pattern detected") {
 		t.Fatalf("expected local secret scan error, got %v", err)
 	}
-	if serverCalls.Load() != 0 {
-		t.Fatalf("expected 0 server calls after secret scan rejection, got %d", serverCalls.Load())
+	if serverCalls.Load() != 0 || gzipStats.TotalCalls() != 0 {
+		t.Fatalf("expected 0 server calls after secret scan rejection, got server=%d stats=%d", serverCalls.Load(), gzipStats.TotalCalls())
 	}
 	_ = os.Remove(filepath.Join(repo, "leak.go"))
 

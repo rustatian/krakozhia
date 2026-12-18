@@ -2,7 +2,6 @@ package cli_test
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -411,19 +410,23 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 }
 
 func TestCLIHelpNeverCallsGRPC(t *testing.T) {
+	rpcStats := newGzipStatsRecorder()
 	target := startCLITestGRPC(
 		t,
 		"secret-token",
 		nil,
-		grpc.ChainUnaryInterceptor(func(_ context.Context, _ any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
-			t.Errorf("unexpected unary gRPC request during help: %s", info.FullMethod)
-			return nil, status.Error(codes.Internal, "unexpected gRPC call during help")
-		}),
-		grpc.ChainStreamInterceptor(func(_ any, _ grpc.ServerStream, info *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
-			t.Errorf("unexpected stream gRPC request during help: %s", info.FullMethod)
+		grpc.StatsHandler(rpcStats),
+		grpc.UnknownServiceHandler(func(_ any, ss grpc.ServerStream) error {
+			method, _ := grpc.MethodFromServerStream(ss)
+			t.Errorf("unexpected gRPC request during help: %s", method)
 			return status.Error(codes.Internal, "unexpected gRPC call during help")
 		}),
 	)
+	t.Cleanup(func() {
+		if calls := rpcStats.TotalCalls(); calls != 0 {
+			t.Errorf("expected 0 RPC calls during help, got %d", calls)
+		}
+	})
 	setupTestEnv(t, target, "secret-token")
 
 	cases := []struct {
