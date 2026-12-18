@@ -425,40 +425,29 @@ func reembedTargetFromProto(t pb.ReembedTarget) api.ReembedTarget {
 	}
 }
 
-func parseLanguagesFilter(raw string) ([]string, bool) {
+func parseLanguagesFilter(raw string) ([]string, bool, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.EqualFold(trimmed, "all") {
-		return nil, false
+		return nil, false, nil
 	}
 	if strings.EqualFold(trimmed, "none") {
-		return nil, true
+		return nil, true, nil
 	}
-	var out []string
-	for part := range strings.SplitSeq(trimmed, ",") {
-		tok := strings.TrimSpace(part)
-		if tok == "" || strings.EqualFold(tok, "all") {
-			continue
-		}
-		if strings.EqualFold(tok, "none") {
-			return nil, true
-		}
-		out = append(out, tok)
+	langs, err := store.ParseLearningLanguages(trimmed)
+	if err != nil {
+		return nil, false, &APIError{Code: codes.InvalidArgument, Message: err.Error()}
 	}
-	return out, false
+	return langs, false, nil
 }
 
-func parseTopicsFilter(raw string) []string {
+func parseTopicsFilter(raw string) ([]string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.EqualFold(trimmed, "all") {
-		return nil
+		return nil, nil
 	}
-	var out []string
-	for part := range strings.SplitSeq(trimmed, ",") {
-		tok := strings.TrimSpace(part)
-		if tok == "" || strings.EqualFold(tok, "all") {
-			continue
-		}
-		out = append(out, tok)
+	topics, err := store.ParseResourceTopics(trimmed)
+	if err != nil {
+		return nil, &APIError{Code: codes.InvalidArgument, Message: err.Error()}
 	}
-	return out
+	return topics, nil
 }

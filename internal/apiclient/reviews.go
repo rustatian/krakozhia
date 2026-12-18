@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"strings"
-	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/encoding/gzip"
@@ -271,14 +270,11 @@ func retryWatchLoop(ctx context.Context, runAttempt func(attemptCtx context.Cont
 		if done {
 			return err
 		}
-		var delay time.Duration
 		if progressed {
 			attempt = 0
-			delay = watchBackoffs[0]
-		} else {
-			delay = watchBackoffs[min(attempt, len(watchBackoffs)-1)]
-			attempt++
 		}
+		delay := watchBackoffs[min(attempt, len(watchBackoffs)-1)]
+		attempt++
 		if sleepErr := watchSleep(ctx, delay); sleepErr != nil {
 			return sleepErr
 		}

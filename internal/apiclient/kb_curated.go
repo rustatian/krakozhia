@@ -165,7 +165,10 @@ func (c *Client) ListLearnings(ctx context.Context, opts ListLearningsOptions) (
 			return nil, err
 		}
 	}
-	langs, langsNone := parseLanguagesFilter(opts.Languages)
+	langs, langsNone, err := parseLanguagesFilter(opts.Languages)
+	if err != nil {
+		return nil, err
+	}
 	callCtx, cancel := c.unaryCtx(ctx)
 	defer cancel()
 
@@ -289,7 +292,14 @@ func (c *Client) ListResources(ctx context.Context, opts *ListResourcesOptions) 
 	if opts != nil {
 		o = *opts
 	}
-	langs, langsNone := parseLanguagesFilter(o.Languages)
+	langs, langsNone, err := parseLanguagesFilter(o.Languages)
+	if err != nil {
+		return nil, err
+	}
+	topics, err := parseTopicsFilter(o.Topics)
+	if err != nil {
+		return nil, err
+	}
 	callCtx, cancel := c.unaryCtx(ctx)
 	defer cancel()
 
@@ -299,7 +309,7 @@ func (c *Client) ListResources(ctx context.Context, opts *ListResourcesOptions) 
 		Languages:       langs,
 		LanguagesNone:   langsNone,
 		IncludeAgnostic: o.IncludeAgnostic,
-		Topics:          parseTopicsFilter(o.Topics),
+		Topics:          topics,
 		Q:               o.Query,
 		Limit:           clampInt32(o.Limit),
 	})

@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -42,9 +43,9 @@ var watchBackoffs = []time.Duration{
 }
 
 type clientOptions struct {
-	baseURL    string
-	maxMsgSize int
-	dialOpts   []grpc.DialOption
+	baseURL  string
+	rootCAs  *x509.CertPool
+	dialOpts []grpc.DialOption
 }
 
 // Option configures an apiclient Client.
@@ -54,13 +55,6 @@ type Option func(*clientOptions)
 func WithBaseURL(raw string) Option {
 	return func(o *clientOptions) {
 		o.baseURL = raw
-	}
-}
-
-// WithMaxMsgSize sets the maximum inbound and outbound gRPC message size in bytes.
-func WithMaxMsgSize(bytes int) Option {
-	return func(o *clientOptions) {
-		o.maxMsgSize = bytes
 	}
 }
 
@@ -75,7 +69,6 @@ func WithDialOptions(opts ...grpc.DialOption) Option {
 type Client struct {
 	conn      *grpc.ClientConn
 	baseURL   string
-	token     string
 	timeoutNS atomic.Int64
 
 	kb      pb.KnowledgeServiceClient
@@ -157,27 +150,55 @@ func parseGRPCTarget(raw string) (target string, useTLS bool, serverName string,
 	return net.JoinHostPort(host, port), useTLS, host, nil
 }
 
-func normalizeBaseURL(raw string) string {
+func parseBaseURL(raw string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
-	lower := strings.ToLower(trimmed)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
-		return strings.TrimRight(trimmed, "/")
+	if trimmed == "" {
+		return "", errors.New("base url is required")
 	}
-	return ""
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid base url %q: %w", raw, err)
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("invalid base url %q: userinfo, query, and fragment are not supported", raw)
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return "", fmt.Errorf("invalid base url %q: host is required", raw)
+	}
+	if rawPort := u.Port(); rawPort != "" {
+		if _, portErr := parsePort(rawPort); portErr != nil {
+			return "", fmt.Errorf("invalid base url %q: %w", raw, portErr)
+		}
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+		return strings.TrimRight(trimmed, "/"), nil
+	default:
+		return "", fmt.Errorf("unsupported base url scheme %q", u.Scheme)
+	}
+}
+
+// ValidateBaseURL validates a non-empty HTTP or HTTPS web base URL.
+func ValidateBaseURL(raw string) error {
+	_, err := parseBaseURL(raw)
+	return err
+}
+
+func normalizeBaseURL(raw string) string {
+	normalized, err := parseBaseURL(raw)
+	if err != nil {
+		return ""
+	}
+	return normalized
 }
 
 // New constructs a lazy gRPC API client for target and bearer token.
 func New(target, token string, opts ...Option) (*Client, error) {
-	o := clientOptions{
-		maxMsgSize: defaultMaxMsgBytes,
-	}
+	var o clientOptions
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&o)
 		}
-	}
-	if o.maxMsgSize <= 0 {
-		o.maxMsgSize = defaultMaxMsgBytes
 	}
 
 	dialTarget, useTLS, serverName, err := parseGRPCTarget(target)
@@ -187,7 +208,10 @@ func New(target, token string, opts ...Option) (*Client, error) {
 
 	creds := insecure.NewCredentials()
 	if useTLS {
-		tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
+		tlsCfg := &tls.Config{
+			MinVersion: tls.VersionTLS12,
+			RootCAs:    o.rootCAs,
+		}
 		if serverName != "" && net.ParseIP(serverName) == nil {
 			tlsCfg.ServerName = serverName
 		}
@@ -205,8 +229,8 @@ func New(target, token string, opts ...Option) (*Client, error) {
 			PermitWithoutStream: true,
 		}),
 		grpc.WithDefaultCallOptions(
-			grpc.MaxCallRecvMsgSize(o.maxMsgSize),
-			grpc.MaxCallSendMsgSize(o.maxMsgSize),
+			grpc.MaxCallRecvMsgSize(defaultMaxMsgBytes),
+			grpc.MaxCallSendMsgSize(defaultMaxMsgBytes),
 		),
 		grpc.WithChainUnaryInterceptor(authUnaryInterceptor(cleanToken)),
 		grpc.WithChainStreamInterceptor(authStreamInterceptor(cleanToken)),
@@ -221,7 +245,6 @@ func New(target, token string, opts ...Option) (*Client, error) {
 	c := &Client{
 		conn:    conn,
 		baseURL: baseURL,
-		token:   cleanToken,
 		kb:      pb.NewKnowledgeServiceClient(conn),
 		reviews: pb.NewReviewServiceClient(conn),
 		tuts:    pb.NewTutorialServiceClient(conn),
@@ -326,8 +349,15 @@ func wrapGRPCError(ctx context.Context, err error) error {
 	if !ok {
 		return err
 	}
-	if ctx != nil && ctx.Err() != nil && (st.Code() == codes.Canceled || st.Code() == codes.DeadlineExceeded) {
-		return ctx.Err()
+	if ctx != nil && (st.Code() == codes.Canceled || st.Code() == codes.DeadlineExceeded) {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		if st.Code() == codes.DeadlineExceeded {
+			if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+				return context.DeadlineExceeded
+			}
+		}
 	}
 	var findings []secrets.Finding
 	for _, d := range st.Details() {

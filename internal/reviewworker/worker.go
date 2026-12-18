@@ -762,6 +762,21 @@ func wrapCLIFailureError(errText string, cause error, hints reviewerErrorHints) 
 	}
 }
 
+func classifyAPIFailureHints(err error) reviewerErrorHints {
+	apiErr, ok := errors.AsType[*apiclient.APIError](err)
+	if !ok {
+		return reviewerErrorHints{}
+	}
+	switch apiErr.Code {
+	case codes.Unauthenticated, codes.PermissionDenied:
+		return reviewerErrorHints{authExpired: true}
+	case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition, codes.Unimplemented:
+		return reviewerErrorHints{invalidInput: true}
+	default:
+		return reviewerErrorHints{}
+	}
+}
+
 func classifyAPIError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
@@ -769,14 +784,11 @@ func classifyAPIError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	apiErr, ok := errors.AsType[*apiclient.APIError](err)
-	if !ok {
-		return err
-	}
-	switch apiErr.Code {
-	case codes.Unauthenticated, codes.PermissionDenied:
+	hints := classifyAPIFailureHints(err)
+	switch {
+	case hints.authExpired:
 		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeAuthExpired, err)
-	case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition, codes.Unimplemented:
+	case hints.invalidInput:
 		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
 	default:
 		return err
@@ -808,15 +820,9 @@ func (a *reviewWorkerActivities) handleReviewerError(
 	if ctx.Err() != nil {
 		return reviewwf.ReviewerTaskResult{}, ctx.Err()
 	}
-	if apiErr, ok := errors.AsType[*apiclient.APIError](err); ok {
-		switch apiErr.Code {
-		case codes.Unauthenticated, codes.PermissionDenied:
-			hints.authExpired = true
-		case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition, codes.Unimplemented:
-			hints.invalidInput = true
-		default:
-		}
-	}
+	apiHints := classifyAPIFailureHints(err)
+	hints.authExpired = hints.authExpired || apiHints.authExpired
+	hints.invalidInput = hints.invalidInput || apiHints.invalidInput
 
 	attempt, maxAttempts := activityAttemptInfo(ctx)
 	isFinal := hints.authExpired || hints.invalidInput || (maxAttempts > 0 && attempt >= maxAttempts)

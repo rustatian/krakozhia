@@ -2,19 +2,24 @@ package apiclient
 
 import (
 	"context"
-	"errors"
 	"strings"
+
+	"google.golang.org/grpc/codes"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
+func invalidArgError(msg string) error {
+	return &APIError{Code: codes.InvalidArgument, Message: msg}
+}
+
 // GetReviewAuditContext fetches snapshots, instructions, learnings, and prior triage context for auditing.
 func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int) (api.ReviewAuditContextResponse, error) {
 	cleanID := strings.TrimSpace(reviewID)
 	if cleanID == "" {
-		return api.ReviewAuditContextResponse{}, errors.New("review id is required")
+		return api.ReviewAuditContextResponse{}, invalidArgError("review id is required")
 	}
 	callCtx, cancel := c.unaryCtx(ctx)
 	defer cancel()
@@ -49,7 +54,7 @@ func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, rev
 func (c *Client) StartReviewAudit(ctx context.Context, reviewID string, req *api.StartReviewAuditRequest) (api.ReviewAuditDetailResponse, error) {
 	cleanID := strings.TrimSpace(reviewID)
 	if cleanID == "" {
-		return api.ReviewAuditDetailResponse{}, errors.New("review id is required")
+		return api.ReviewAuditDetailResponse{}, invalidArgError("review id is required")
 	}
 	if req == nil {
 		req = &api.StartReviewAuditRequest{}
@@ -79,7 +84,7 @@ func (c *Client) GetReviewAudit(ctx context.Context, reviewID, auditID string) (
 	cleanReview := strings.TrimSpace(reviewID)
 	cleanAudit := strings.TrimSpace(auditID)
 	if cleanReview == "" || cleanAudit == "" {
-		return api.ReviewAuditDetailResponse{}, errors.New("review id and audit id are required")
+		return api.ReviewAuditDetailResponse{}, invalidArgError("review id and audit id are required")
 	}
 	callCtx, cancel := c.unaryCtx(ctx)
 	defer cancel()
@@ -100,7 +105,7 @@ func (c *Client) UpdateReviewAuditRunStatus(ctx context.Context, reviewID, audit
 	cleanAudit := strings.TrimSpace(auditID)
 	cleanReviewer := strings.TrimSpace(reviewer)
 	if cleanReview == "" || cleanAudit == "" || cleanReviewer == "" {
-		return store.ReviewAuditRun{}, errors.New("review id, audit id, and reviewer are required")
+		return store.ReviewAuditRun{}, invalidArgError("review id, audit id, and reviewer are required")
 	}
 	if req == nil {
 		req = &api.UpdateReviewAuditRunRequest{}
@@ -135,7 +140,7 @@ func (c *Client) CompleteReviewAuditRun(ctx context.Context, reviewID, auditID, 
 	cleanAudit := strings.TrimSpace(auditID)
 	cleanReviewer := strings.TrimSpace(reviewer)
 	if cleanReview == "" || cleanAudit == "" || cleanReviewer == "" {
-		return api.ReviewAuditDetailResponse{}, errors.New("review id, audit id, and reviewer are required")
+		return api.ReviewAuditDetailResponse{}, invalidArgError("review id, audit id, and reviewer are required")
 	}
 	if req == nil {
 		req = &api.CompleteReviewAuditRunRequest{}
@@ -197,7 +202,7 @@ func (c *Client) FailReviewAuditRun(ctx context.Context, reviewID, auditID, revi
 	cleanAudit := strings.TrimSpace(auditID)
 	cleanReviewer := strings.TrimSpace(reviewer)
 	if cleanReview == "" || cleanAudit == "" || cleanReviewer == "" {
-		return api.ReviewAuditDetailResponse{}, errors.New("review id, audit id, and reviewer are required")
+		return api.ReviewAuditDetailResponse{}, invalidArgError("review id, audit id, and reviewer are required")
 	}
 	if req == nil {
 		req = &api.FailReviewAuditRunRequest{}
@@ -223,7 +228,7 @@ func (c *Client) FinalizeReviewAudit(ctx context.Context, reviewID, auditID stri
 	cleanReview := strings.TrimSpace(reviewID)
 	cleanAudit := strings.TrimSpace(auditID)
 	if cleanReview == "" || cleanAudit == "" {
-		return api.ReviewAuditDetailResponse{}, errors.New("review id and audit id are required")
+		return api.ReviewAuditDetailResponse{}, invalidArgError("review id and audit id are required")
 	}
 	if req == nil {
 		req = &api.FinalizeReviewAuditRequest{}
@@ -256,7 +261,7 @@ func (c *Client) CancelReviewAudit(ctx context.Context, reviewID, auditID, reaso
 	cleanReview := strings.TrimSpace(reviewID)
 	cleanAudit := strings.TrimSpace(auditID)
 	if cleanReview == "" || cleanAudit == "" {
-		return api.ReviewAuditDetailResponse{}, errors.New("review id and audit id are required")
+		return api.ReviewAuditDetailResponse{}, invalidArgError("review id and audit id are required")
 	}
 	callCtx, cancel := c.unaryCtx(ctx)
 	defer cancel()
@@ -277,7 +282,7 @@ func (c *Client) ReplyReviewFinding(ctx context.Context, reviewID, auditID strin
 	cleanReview := strings.TrimSpace(reviewID)
 	cleanAudit := strings.TrimSpace(auditID)
 	if cleanReview == "" || cleanAudit == "" || findingID <= 0 {
-		return api.ReviewAuditDetailResponse{}, errors.New("review id, audit id, and positive finding id are required")
+		return api.ReviewAuditDetailResponse{}, invalidArgError("review id, audit id, and positive finding id are required")
 	}
 	if req == nil {
 		req = &api.ReplyReviewFindingRequest{}

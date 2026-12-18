@@ -102,11 +102,22 @@ func LoadConfig() (Config, error) {
 }
 
 func validateConfig(cfg Config) error {
-	if cfg.EffectiveGRPCURL() == "" {
-		return errors.New("config url or grpc_url is required")
-	}
-	if err := apiclient.ValidateGRPCURL(cfg.EffectiveGRPCURL()); err != nil {
-		return fmt.Errorf("config grpc_url: %w", err)
+	if cfg.GRPCURL == "" {
+		if cfg.URL == "" {
+			return errors.New("config url or grpc_url is required")
+		}
+		if err := apiclient.ValidateGRPCURL(cfg.URL); err != nil {
+			return fmt.Errorf("config url: %w", err)
+		}
+	} else {
+		if err := apiclient.ValidateGRPCURL(cfg.GRPCURL); err != nil {
+			return fmt.Errorf("config grpc_url: %w", err)
+		}
+		if cfg.URL != "" {
+			if err := apiclient.ValidateBaseURL(cfg.URL); err != nil {
+				return fmt.Errorf("config url: %w", err)
+			}
+		}
 	}
 	if cfg.Token == "" {
 		return errors.New("config token or KRAKOZHIA_API_TOKEN is required")

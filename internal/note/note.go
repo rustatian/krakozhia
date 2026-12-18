@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 // Note represents a parsed Markdown memory note on local disk.
@@ -96,7 +97,8 @@ func ScanDir(projectsDir string) ScanResult {
 
 		for _, memEntry := range memEntries {
 			name := memEntry.Name()
-			if !strings.HasSuffix(name, ".md") || name == "MEMORY.md" {
+			stem, ok := strings.CutSuffix(name, ".md")
+			if !ok || name == "MEMORY.md" {
 				continue
 			}
 			filePath := filepath.Join(memDir, name)
@@ -110,7 +112,6 @@ func ScanDir(projectsDir string) ScanResult {
 				}
 			}
 
-			stem := strings.TrimSuffix(name, ".md")
 			id := slug + "/" + stem
 			res.DiscoveredIDs[id] = true
 
@@ -118,6 +119,10 @@ func ScanDir(projectsDir string) ScanResult {
 			if err != nil {
 				res.Incomplete = true
 				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: read: %v", id, err))
+				continue
+			}
+			if !utf8.Valid(raw) {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("%s: invalid utf-8", id))
 				continue
 			}
 			info, err := os.Stat(filePath)

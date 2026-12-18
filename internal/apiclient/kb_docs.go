@@ -2,7 +2,6 @@ package apiclient
 
 import (
 	"context"
-	"maps"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
@@ -184,7 +183,7 @@ func (c *Client) ListNoteHashes(ctx context.Context) (map[string]string, error) 
 		return nil, wrapGRPCError(callCtx, err)
 	}
 	if hashes := resp.GetHashes(); hashes != nil {
-		return maps.Clone(hashes), nil
+		return hashes, nil
 	}
 	return map[string]string{}, nil
 }
@@ -222,7 +221,7 @@ func (c *Client) ListChatHashes(ctx context.Context) (map[string]string, error) 
 		return nil, wrapGRPCError(callCtx, err)
 	}
 	if hashes := resp.GetHashes(); hashes != nil {
-		return maps.Clone(hashes), nil
+		return hashes, nil
 	}
 	return map[string]string{}, nil
 }

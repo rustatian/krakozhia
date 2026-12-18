@@ -51,27 +51,11 @@ func tutorialStatusToProto(raw string) (pb.TutorialStatus, error) {
 }
 
 func tutorialStatusFilterToProto(raw string) (pb.TutorialStatus, bool, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "":
-		return pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED, false, nil
-	case "all":
+	if strings.EqualFold(strings.TrimSpace(raw), "all") {
 		return pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED, true, nil
-	case store.TutorialStatusRequested:
-		return pb.TutorialStatus_TUTORIAL_STATUS_REQUESTED, false, nil
-	case store.TutorialStatusGenerating:
-		return pb.TutorialStatus_TUTORIAL_STATUS_GENERATING, false, nil
-	case store.TutorialStatusReady:
-		return pb.TutorialStatus_TUTORIAL_STATUS_READY, false, nil
-	case store.TutorialStatusFailed:
-		return pb.TutorialStatus_TUTORIAL_STATUS_FAILED, false, nil
-	case store.TutorialStatusCancelled:
-		return pb.TutorialStatus_TUTORIAL_STATUS_CANCELLED, false, nil
-	default:
-		return pb.TutorialStatus_TUTORIAL_STATUS_UNSPECIFIED, false, &APIError{
-			Code:    codes.InvalidArgument,
-			Message: fmt.Sprintf("invalid tutorial status %q", raw),
-		}
 	}
+	st, err := tutorialStatusToProto(raw)
+	return st, false, err
 }
 
 func tutorialNoteCategoryFromProto(c pb.TutorialNoteCategory) string {

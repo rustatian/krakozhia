@@ -3,6 +3,7 @@ package apiclient
 import (
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -166,7 +167,7 @@ func commentSideFromProto(s pb.CommentSide) string {
 }
 
 func commentSideToProto(raw string) (pb.CommentSide, error) {
-	switch raw {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
 		return pb.CommentSide_COMMENT_SIDE_UNSPECIFIED, nil
 	case store.SideAfter:
@@ -203,7 +204,7 @@ func fileChangeTypeFromProto(ct pb.FileChangeType) string {
 }
 
 func fileChangeTypeToProto(raw string) (pb.FileChangeType, error) {
-	switch raw {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "":
 		return pb.FileChangeType_FILE_CHANGE_TYPE_UNSPECIFIED, nil
 	case store.FileChangeAdded:
