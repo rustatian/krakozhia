@@ -101,14 +101,39 @@ pub(super) struct ThreadComposerEntry {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct LoadTarget {
-    revision: i32,
-    compare_revision: i32,
-    reset_view_state: bool,
+pub(super) struct LoadTarget {
+    pub(super) revision: i32,
+    pub(super) compare_revision: i32,
+    pub(super) reset_view_state: bool,
 }
 
 #[derive(Debug, Clone)]
-struct PendingJump {
+pub(super) struct FailedLoadTarget {
+    pub(super) target: LoadTarget,
+    pub(super) pending_jump: Option<PendingJump>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ActiveOtherAudit {
+    pub(super) revision: i32,
+    pub(super) status: pb::AuditStatus,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveViewTarget {
+    revision: i32,
+    compare_revision: i32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct StreamSelectTarget {
+    index: usize,
+    is_omitted: bool,
+    is_errored: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct PendingJump {
     file_path: String,
     side: DiffSide,
     line: i32,
@@ -181,7 +206,7 @@ pub struct ReviewDetailView {
     pub(crate) busy: bool,
     pub(crate) error: Option<String>,
     pub(crate) load_generation: u64,
-    connected: bool,
+    pub(super) connected: bool,
     pub(crate) file_cache: ReviewFileCache,
     pub(super) file_load_tasks: HashMap<ReviewFileCacheKey, Task<()>>,
     pub(super) file_errors: HashMap<ReviewFileCacheKey, String>,
@@ -199,22 +224,27 @@ pub struct ReviewDetailView {
     pub(crate) show_full_context: bool,
     pub(crate) selected_file_path: Option<String>,
     pub(super) pending_scroll_line: Option<DiffLinePosition>,
+    pub(super) pending_scroll_file: Option<String>,
     pending_jump: Option<PendingJump>,
     pending_load_target: Option<LoadTarget>,
+    pub(super) failed_load_target: Option<FailedLoadTarget>,
     pub(crate) show_diagram_code: bool,
     pub(super) overview_branch_summary_expanded: bool,
     pub(super) overview_scroll_handle: ScrollHandle,
     pub(super) expanded_code_refs: HashSet<String>,
     pub(super) dismissed_expanded: bool,
     last_tree_paths: Vec<String>,
+    last_diff_keys: Vec<ReviewFileCacheKey>,
     last_revealed_file_path: Option<String>,
-    stream_had_initial_state: bool,
+    pub(super) stream_had_initial_state: bool,
+    pub(super) stream_interrupted: bool,
     pub(super) watch_stream_state: WatchStreamState,
     watch_subscription: Option<ReviewEventSubscription>,
     watch_pump_task: Option<Task<()>>,
     pub(super) debounced_refresh_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     pub(super) action_task: Option<Task<()>>,
+    pub(super) pending_viewed_updates: HashMap<i64, bool>,
     pub(crate) agent_status: pb::AgentPresenceStatus,
     pub(crate) watchers: i32,
     pub(crate) replying_comment_id: i64,
@@ -222,6 +252,7 @@ pub struct ReviewDetailView {
     pub(super) learn_pr_draft: String,
     last_notified_audit_state: Option<AuditNotificationKey>,
     pub(crate) general_composer: Entity<TextareaState>,
+    pub(super) general_drafts_by_revision: HashMap<i32, String>,
     pub(super) inline_composer: Option<InlineComposerState>,
     pub(super) reply_composers: HashMap<i64, ThreadComposerEntry>,
     pub(super) ask_composers: HashMap<i64, ThreadComposerEntry>,
@@ -323,22 +354,27 @@ impl ReviewDetailView {
             show_full_context: false,
             selected_file_path: None,
             pending_scroll_line: None,
+            pending_scroll_file: None,
             pending_jump: None,
             pending_load_target: None,
+            failed_load_target: None,
             show_diagram_code: false,
             overview_branch_summary_expanded: false,
             overview_scroll_handle: ScrollHandle::new(),
             expanded_code_refs: HashSet::new(),
             dismissed_expanded: false,
             last_tree_paths: Vec::new(),
+            last_diff_keys: Vec::new(),
             last_revealed_file_path: None,
             stream_had_initial_state: false,
+            stream_interrupted: false,
             watch_stream_state: WatchStreamState::Connecting,
             watch_subscription: None,
             watch_pump_task: None,
             debounced_refresh_task: None,
             load_task: None,
             action_task: None,
+            pending_viewed_updates: HashMap::new(),
             agent_status: pb::AgentPresenceStatus::Unspecified,
             watchers: 0,
             replying_comment_id: 0,
@@ -346,6 +382,7 @@ impl ReviewDetailView {
             learn_pr_draft: String::new(),
             last_notified_audit_state: None,
             general_composer,
+            general_drafts_by_revision: HashMap::new(),
             inline_composer: None,
             reply_composers: HashMap::new(),
             ask_composers: HashMap::new(),
@@ -390,13 +427,19 @@ impl ReviewDetailView {
         self.watchers = 0;
         self.replying_comment_id = 0;
         self.last_tree_paths.clear();
+        self.last_diff_keys.clear();
         self.last_revealed_file_path = None;
         self.expanded_code_refs.clear();
         self.stream_had_initial_state = false;
+        self.stream_interrupted = false;
         self.watch_stream_state = WatchStreamState::Connecting;
         self.pending_scroll_line = None;
+        self.pending_scroll_file = None;
         self.pending_jump = None;
         self.pending_load_target = None;
+        self.failed_load_target = None;
+        self.pending_viewed_updates.clear();
+        self.general_drafts_by_revision.clear();
         self.diff_state.update(cx, |state, cx| {
             state.set_files(Vec::new(), cx);
         });
@@ -446,16 +489,58 @@ impl ReviewDetailView {
             .filter(|a| a.audit.revision == detail.revision.revision)
     }
 
-    /// Returns true if any active composer currently holds unsaved non-whitespace text.
-    pub fn has_unsent_drafts(&self, cx: &App) -> bool {
-        if !self.general_composer.read(cx).value().trim().is_empty() {
-            return true;
+    /// Returns true while a revision or compare view switch is in flight.
+    pub(super) fn is_switching_view(&self) -> bool {
+        self.pending_load_target.is_some_and(|t| t.reset_view_state)
+    }
+
+    /// Returns the active audit on another revision when starting an audit here would cancel it.
+    pub(super) fn active_other_revision_audit(&self) -> Option<ActiveOtherAudit> {
+        let detail = self.detail.as_ref()?;
+        let audit = detail.latest_audit.as_ref()?;
+        if audit.audit.revision != detail.revision.revision
+            && !is_terminal_audit_status(audit.audit.status)
+        {
+            Some(ActiveOtherAudit {
+                revision: audit.audit.revision,
+                status: audit.audit.status,
+            })
+        } else {
+            None
         }
-        if self
-            .inline_composer
+    }
+
+    fn has_unsent_inline_draft(&self, cx: &App) -> bool {
+        self.inline_composer
             .as_ref()
             .is_some_and(|c| !c.input.read(cx).value().trim().is_empty())
+    }
+
+    fn is_finding_askable_in_audit(audit: &ReviewAuditDetail, finding_id: i64) -> bool {
+        !is_terminal_audit_status(audit.audit.status)
+            && audit.findings.iter().any(|f| {
+                f.id == finding_id && f.duplicate_of_id.is_none() && f.fixed_in_revision == 0
+            })
+    }
+
+    fn prune_inaccessible_ask_composers(&mut self) {
+        let latest_audit = self.detail.as_ref().and_then(|d| d.latest_audit.as_ref());
+        self.ask_composers.retain(|fid, _| {
+            latest_audit.is_some_and(|a| Self::is_finding_askable_in_audit(a, *fid))
+        });
+    }
+
+    /// Returns true if any active composer currently holds unsaved non-whitespace text.
+    pub fn has_unsent_drafts(&self, cx: &App) -> bool {
+        if !self.general_composer.read(cx).value().trim().is_empty()
+            || self
+                .general_drafts_by_revision
+                .values()
+                .any(|s| !s.trim().is_empty())
         {
+            return true;
+        }
+        if self.has_unsent_inline_draft(cx) {
             return true;
         }
         if self
@@ -465,17 +550,17 @@ impl ReviewDetailView {
         {
             return true;
         }
-        let can_ask_current_audit = !self.is_archived()
-            && self
-                .detail
-                .as_ref()
-                .and_then(|d| self.revision_audit(d))
-                .is_some_and(|a| !is_terminal_audit_status(a.audit.status));
-        can_ask_current_audit
-            && self
-                .ask_composers
-                .values()
-                .any(|entry| entry.open && !entry.input.read(cx).value().trim().is_empty())
+        if self.is_archived() {
+            return false;
+        }
+        let Some(latest_audit) = self.detail.as_ref().and_then(|d| d.latest_audit.as_ref()) else {
+            return false;
+        };
+        self.ask_composers.iter().any(|(fid, entry)| {
+            entry.open
+                && !entry.input.read(cx).value().trim().is_empty()
+                && Self::is_finding_askable_in_audit(latest_audit, *fid)
+        })
     }
 
     /// Reloads review metadata without clearing unsent draft composers.
@@ -494,6 +579,33 @@ impl ReviewDetailView {
         );
     }
 
+    /// Retries the failed revision, comparison, or metadata load.
+    pub fn retry_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(failed) = self.failed_load_target.clone() {
+            if self.detail.is_some() && failed.target.reset_view_state {
+                self.confirm_or_switch_view(
+                    failed.target.revision,
+                    failed.target.compare_revision,
+                    failed.pending_jump,
+                    window,
+                    cx,
+                );
+            } else {
+                self.failed_load_target = None;
+                self.pending_jump = failed.pending_jump;
+                self.load_review(
+                    failed.target.revision,
+                    failed.target.compare_revision,
+                    failed.target.reset_view_state,
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
+        self.reload(window, cx);
+    }
+
     fn load_review(
         &mut self,
         target_revision: i32,
@@ -503,6 +615,8 @@ impl ReviewDetailView {
         cx: &mut Context<Self>,
     ) {
         self.debounced_refresh_task = None;
+        self.failed_load_target = None;
+        self.pending_viewed_updates.clear();
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         if !self.connected {
@@ -536,6 +650,7 @@ impl ReviewDetailView {
                 this.load_task = None;
                 match outcome {
                     Ok(detail) => {
+                        this.failed_load_target = None;
                         this.apply_loaded_detail(
                             detail,
                             target_compare,
@@ -545,7 +660,16 @@ impl ReviewDetailView {
                         );
                     }
                     Err(err) => {
-                        this.pending_jump = None;
+                        let failed_jump = this.pending_jump.take();
+                        this.pending_viewed_updates.clear();
+                        this.failed_load_target = Some(FailedLoadTarget {
+                            target: LoadTarget {
+                                revision: target_revision,
+                                compare_revision: target_compare,
+                                reset_view_state,
+                            },
+                            pending_jump: failed_jump,
+                        });
                         this.error = Some(err.to_string());
                         cx.notify();
                     }
@@ -564,22 +688,54 @@ impl ReviewDetailView {
 
     fn apply_loaded_detail(
         &mut self,
-        detail: ReviewDetail,
+        mut detail: ReviewDetail,
         target_compare: i32,
         reset_view_state: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prev_revision = self
+            .detail
+            .as_ref()
+            .map_or(self.viewed_revision, |d| d.revision.revision);
+        let next_revision = detail.revision.revision;
+        if prev_revision > 0 && prev_revision != next_revision {
+            let current_draft = self.general_composer.read(cx).value().to_string();
+            if current_draft.trim().is_empty() {
+                self.general_drafts_by_revision.remove(&prev_revision);
+            } else {
+                self.general_drafts_by_revision
+                    .insert(prev_revision, current_draft);
+            }
+            let restored = self
+                .general_drafts_by_revision
+                .remove(&next_revision)
+                .unwrap_or_default();
+            self.general_composer
+                .update(cx, |input, cx| input.set_value(restored, window, cx));
+        }
+
+        for (file_id, viewed) in std::mem::take(&mut self.pending_viewed_updates) {
+            if let Some(meta) = detail.files_meta.iter_mut().find(|f| f.id == file_id) {
+                meta.viewed = viewed;
+            }
+        }
+
         let switching = reset_view_state
-            || (self.viewed_revision > 0 && self.viewed_revision != detail.revision.revision)
+            || (self.viewed_revision > 0 && self.viewed_revision != next_revision)
             || self.compare_revision != target_compare;
-        self.viewed_revision = detail.revision.revision;
+        self.viewed_revision = next_revision;
         self.compare_revision = target_compare;
         if switching {
             self.file_load_tasks.clear();
             self.file_errors.clear();
             self.pending_scroll_line = None;
+            self.pending_scroll_file = None;
             self.inline_composer = None;
+            self.last_diff_keys.clear();
+            self.diff_state.update(cx, |state, cx| {
+                state.set_files(Vec::new(), cx);
+            });
             if reset_view_state {
                 self.focused_mode_initialized = false;
             }
@@ -599,6 +755,7 @@ impl ReviewDetailView {
             self.focused_mode = should_default_focused_mode(active_files.len());
         }
         self.detail = Some(detail);
+        self.prune_inaccessible_ask_composers();
         self.error = None;
         if let Some(jump) = self.pending_jump.take() {
             if !self.apply_local_jump(&jump.file_path, jump.side, jump.line, window, cx) {
@@ -650,27 +807,71 @@ impl ReviewDetailView {
             .collect()
     }
 
-    pub(super) fn sync_tree_and_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(detail) = self.detail.clone() else {
-            return;
+    fn is_target_path_resolved(
+        &self,
+        head_revision: i32,
+        active_metas: &[ReviewFileMeta],
+        path: &str,
+    ) -> bool {
+        let Some(meta) = active_metas.iter().find(|m| m.path == path) else {
+            return true;
         };
-        let filtered = self.filtered_files(&detail, cx);
-        if let Some(selected) = &self.selected_file_path {
-            if !filtered.iter().any(|f| &f.path == selected) {
-                self.selected_file_path = filtered.first().map(|f| f.path.clone());
-            }
-        } else {
-            self.selected_file_path = filtered.first().map(|f| f.path.clone());
+        if !meta.omitted_reason.is_empty() {
+            return true;
+        }
+        let key = self.cache_key_for_parts(head_revision, meta.id, &meta.path);
+        self.file_cache.peek(&key).is_some() || self.file_errors.contains_key(&key)
+    }
+
+    pub(super) fn sync_tree_and_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        struct SyncSnapshot {
+            head_revision: i32,
+            total_active_non_omitted: usize,
+            filtered_metas: Vec<ReviewFileMeta>,
         }
 
-        let next_paths: Vec<String> = filtered.iter().map(|f| f.path.clone()).collect();
+        let SyncSnapshot {
+            head_revision,
+            total_active_non_omitted,
+            filtered_metas,
+        } = {
+            let Some(detail) = self.detail.as_ref() else {
+                return;
+            };
+            SyncSnapshot {
+                head_revision: detail.revision.revision,
+                total_active_non_omitted: self
+                    .active_files_meta(detail)
+                    .iter()
+                    .filter(|m| m.omitted_reason.is_empty())
+                    .count(),
+                filtered_metas: self
+                    .filtered_files(detail, cx)
+                    .into_iter()
+                    .cloned()
+                    .collect(),
+            }
+        };
+        if let Some(selected) = &self.selected_file_path {
+            if !filtered_metas.iter().any(|f| &f.path == selected) {
+                self.selected_file_path = filtered_metas.first().map(|f| f.path.clone());
+            }
+        } else {
+            self.selected_file_path = filtered_metas.first().map(|f| f.path.clone());
+        }
+
+        let next_paths: Vec<String> = filtered_metas.iter().map(|f| f.path.clone()).collect();
         let tree_changed = next_paths != self.last_tree_paths;
-        let tree_items = tree_changed.then(|| build_file_tree_items(&filtered));
+        let tree_items = tree_changed.then(|| {
+            let filtered_refs: Vec<&ReviewFileMeta> = filtered_metas.iter().collect();
+            build_file_tree_items(&filtered_refs)
+        });
         if tree_changed {
             self.last_tree_paths = next_paths;
         }
         let selection_changed = self.last_revealed_file_path != self.selected_file_path;
-        if tree_changed || selection_changed {
+        let should_reveal = tree_changed || selection_changed;
+        if should_reveal {
             self.last_revealed_file_path = self.selected_file_path.clone();
         }
         let selected_tree_id = self
@@ -681,12 +882,12 @@ impl ReviewDetailView {
             if let Some(items) = tree_items {
                 tree.set_items(items, cx);
             }
-            if let Some(ref id) = selected_tree_id
-                && let Some(ix) = tree.index_of(id)
-            {
-                tree.set_selected_index(Some(ix), cx);
-                if tree_changed || selection_changed {
+            if let Some(ref id) = selected_tree_id {
+                if should_reveal {
                     tree.reveal_item(id, ScrollStrategy::Center, cx);
+                }
+                if let Some(ix) = tree.index_of(id) {
+                    tree.set_selected_index(Some(ix), cx);
                 }
             }
         });
@@ -696,31 +897,40 @@ impl ReviewDetailView {
             self.stream_truncated_count = 0;
             self.selected_file_path
                 .as_deref()
-                .and_then(|sel| filtered.iter().find(|f| f.path == sel))
-                .map(|m| vec![(*m).clone()])
+                .and_then(|sel| filtered_metas.iter().find(|f| f.path == sel))
+                .cloned()
+                .map(|m| vec![m])
                 .unwrap_or_default()
         } else {
-            self.stream_truncated_count = filtered.len().saturating_sub(MAX_STREAM_MODE_FILES);
-            let metas: Vec<ReviewFileMeta> = filtered
+            self.stream_truncated_count =
+                filtered_metas.len().saturating_sub(MAX_STREAM_MODE_FILES);
+            let metas: Vec<ReviewFileMeta> = filtered_metas
                 .iter()
                 .take(MAX_STREAM_MODE_FILES)
-                .map(|m| (*m).clone())
+                .cloned()
                 .collect();
-            let non_omitted_count = metas.iter().filter(|m| m.omitted_reason.is_empty()).count();
-            self.file_cache.ensure_min_capacity(non_omitted_count);
+            self.file_cache
+                .ensure_min_capacity(total_active_non_omitted.min(MAX_STREAM_MODE_FILES));
             metas
         };
 
         let mut diff_files = Vec::new();
+        let mut next_diff_keys = Vec::with_capacity(active_metas.len());
         let mut to_fetch = Vec::new();
         for meta in &active_metas {
             if !meta.omitted_reason.is_empty() {
                 continue;
             }
-            let key = self.cache_key_for_meta(&detail, meta);
-            if let Some(entry) = self.file_cache.get(&key) {
+            let key = self.cache_key_for_parts(head_revision, meta.id, &meta.path);
+            let cached = if self.focused_mode {
+                self.file_cache.get(&key)
+            } else {
+                self.file_cache.peek(&key)
+            };
+            if let Some(entry) = cached {
                 if let Some(df) = &entry.diff {
                     diff_files.push(df.clone());
+                    next_diff_keys.push(key);
                 }
             } else if !self.file_load_tasks.contains_key(&key)
                 && !self.file_errors.contains_key(&key)
@@ -729,37 +939,121 @@ impl ReviewDetailView {
             }
         }
 
+        let priority_path: Option<String> = self
+            .pending_scroll_line
+            .as_ref()
+            .map(|p| p.path().to_string())
+            .or_else(|| self.pending_scroll_file.clone())
+            .or_else(|| self.selected_file_path.clone());
+        if let Some(target_path) = priority_path.as_deref()
+            && let Some(pos) = to_fetch.iter().position(|m| m.path == target_path)
+            && pos > 0
+        {
+            let target_meta = to_fetch.remove(pos);
+            to_fetch.insert(0, target_meta);
+        }
+
+        let files_changed = next_diff_keys != self.last_diff_keys;
+        let line_target_resolved = self.pending_scroll_line.as_ref().is_some_and(|pos| {
+            self.is_target_path_resolved(head_revision, &active_metas, pos.path().as_ref())
+        });
+        let file_target_resolved = self
+            .pending_scroll_file
+            .as_deref()
+            .is_some_and(|p| self.is_target_path_resolved(head_revision, &active_metas, p));
         let context_lines = if self.show_full_context {
             None
         } else {
             Some(3)
         };
-        let mut scrolled = false;
+        let pending_line = self.pending_scroll_line.clone();
+        let pending_file = self.pending_scroll_file.clone();
+        let mut clear_pending_line = false;
+        let mut clear_pending_file = false;
+
         self.diff_state.update(cx, |state, cx| {
-            state.set_files(diff_files, cx);
-            state.set_context_lines(context_lines, cx);
-            if let Some(pos) = self.pending_scroll_line.as_ref()
-                && state.has_line(pos)
+            let mut prev_anchor = None;
+            if files_changed {
+                let prev_selection = state.selected_lines();
+                if pending_line.is_none() && pending_file.is_none() {
+                    prev_anchor = state
+                        .top_visible_line(DiffSide::Modified)
+                        .or_else(|| state.top_visible_line(DiffSide::Original));
+                }
+                state.set_files(diff_files, cx);
+                if state.context_lines() != context_lines {
+                    state.set_context_lines(context_lines, cx);
+                }
+                if let Some(sel) = prev_selection {
+                    let start_pos =
+                        DiffLinePosition::new(sel.path().clone(), sel.side(), sel.start());
+                    let end_pos =
+                        DiffLinePosition::new(sel.path().clone(), sel.end_side(), sel.end());
+                    if state.has_line(&start_pos) && state.has_line(&end_pos) {
+                        state.set_selected_lines(Some(sel), cx);
+                    }
+                }
+            } else if state.context_lines() != context_lines {
+                state.set_context_lines(context_lines, cx);
+            }
+
+            let mut did_explicit_scroll = false;
+            if let Some(pos) = pending_line.as_ref() {
+                if state.has_line(pos) {
+                    state.scroll_to_line(pos.clone(), cx);
+                    did_explicit_scroll = true;
+                    clear_pending_line = true;
+                } else if line_target_resolved {
+                    if state.files().iter().any(|f| f.path() == pos.path()) {
+                        state.scroll_to_file(pos.path().as_ref(), cx);
+                        did_explicit_scroll = true;
+                    }
+                    clear_pending_line = true;
+                }
+            }
+            if let Some(target_path) = pending_file.as_deref() {
+                if state
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == target_path)
+                {
+                    state.scroll_to_file(target_path, cx);
+                    did_explicit_scroll = true;
+                    clear_pending_file = true;
+                } else if file_target_resolved {
+                    clear_pending_file = true;
+                }
+            }
+            if files_changed
+                && !did_explicit_scroll
+                && let Some(anchor) = prev_anchor
+                && state.has_line(&anchor)
             {
-                state.scroll_to_line(pos.clone(), cx);
-                scrolled = true;
+                state.scroll_to_line(anchor, cx);
             }
         });
-        if scrolled {
+
+        if files_changed {
+            self.last_diff_keys = next_diff_keys;
+        }
+        if clear_pending_line {
             self.pending_scroll_line = None;
+        }
+        if clear_pending_file {
+            self.pending_scroll_file = None;
         }
 
         let available_slots =
             MAX_CONCURRENT_FILE_FETCHES.saturating_sub(self.file_load_tasks.len());
         for meta in to_fetch.into_iter().take(available_slots) {
-            self.spawn_file_fetch(&detail, meta, window, cx);
+            self.spawn_file_fetch(head_revision, meta, window, cx);
         }
         cx.notify();
     }
 
     fn spawn_file_fetch(
         &mut self,
-        detail: &ReviewDetail,
+        head_revision: i32,
         meta: ReviewFileMeta,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -767,12 +1061,11 @@ impl ReviewDetailView {
         if !self.connected {
             return;
         }
-        let key = self.cache_key_for_meta(detail, &meta);
+        let key = self.cache_key_for_parts(head_revision, meta.id, &meta.path);
         if self.file_load_tasks.contains_key(&key) {
             return;
         }
         let compare_revision = self.compare_revision;
-        let head_revision = detail.revision.revision;
         let review_id = self.review_id.clone();
         let file_id = meta.id;
         let path = meta.path;
@@ -860,28 +1153,43 @@ impl ReviewDetailView {
                 .and_then(|d| self.active_files_meta(d).iter().find(|f| f.id == *file_id))
                 .map(|f| f.path.clone()),
         };
-        let targeted_pending = finished_path.as_deref().is_some_and(|p| {
+        let targeted_pending_line = finished_path.as_deref().is_some_and(|p| {
             self.pending_scroll_line
                 .as_ref()
                 .is_some_and(|pos| pos.path().as_ref() == p)
         });
+        let targeted_pending_file = finished_path
+            .as_deref()
+            .is_some_and(|p| self.pending_scroll_file.as_deref() == Some(p));
         match outcome {
+            Ok(entry) if entry.diff.is_none() && entry.omitted_reason.is_empty() => {
+                if targeted_pending_line {
+                    self.pending_scroll_line = None;
+                }
+                if targeted_pending_file {
+                    self.pending_scroll_file = None;
+                }
+                self.file_errors
+                    .insert(key, "Unable to parse diff for this file.".to_string());
+                self.sync_tree_and_diff(window, cx);
+            }
             Ok(entry) => {
                 self.file_errors.remove(&key);
                 self.file_cache.insert(key, entry);
                 self.sync_tree_and_diff(window, cx);
-                if targeted_pending
-                    && self
-                        .pending_scroll_line
-                        .as_ref()
-                        .is_some_and(|pos| Some(pos.path().as_ref()) == finished_path.as_deref())
-                {
+                if targeted_pending_line {
                     self.pending_scroll_line = None;
+                }
+                if targeted_pending_file {
+                    self.pending_scroll_file = None;
                 }
             }
             Err(err) => {
-                if targeted_pending {
+                if targeted_pending_line {
                     self.pending_scroll_line = None;
+                }
+                if targeted_pending_file {
+                    self.pending_scroll_file = None;
                 }
                 self.file_errors.insert(key, err.to_string());
                 self.sync_tree_and_diff(window, cx);
@@ -895,10 +1203,10 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(detail) = self.detail.clone() else {
+        let Some(detail) = self.detail.as_ref() else {
             return;
         };
-        let key = self.cache_key_for_meta(&detail, meta);
+        let key = self.cache_key_for_parts(detail.revision.revision, meta.id, &meta.path);
         self.file_errors.remove(&key);
         self.sync_tree_and_diff(window, cx);
     }
@@ -907,19 +1215,90 @@ impl ReviewDetailView {
         self.pending_scroll_line = None;
         self.selected_file_path = Some(path.to_string());
         if self.focused_mode {
+            self.pending_scroll_file = None;
             self.sync_tree_and_diff(window, cx);
-        } else {
-            let tree_id = SharedString::from(format!("file:{path}"));
-            self.tree_state.update(cx, |tree, cx| {
-                let ix = tree.index_of(&tree_id);
-                tree.set_selected_index(ix, cx);
-            });
-            let path_owned = path.to_string();
+            return;
+        }
+
+        let stream_target = self.detail.as_ref().and_then(|detail| {
+            let head_revision = detail.revision.revision;
+            let filtered = self.filtered_files(detail, cx);
+            filtered
+                .iter()
+                .enumerate()
+                .find(|(_, meta)| meta.path == path)
+                .map(|(idx, meta)| {
+                    let is_omitted = self.effective_omitted_reason(detail, meta).is_some();
+                    let key = self.cache_key_for_parts(head_revision, meta.id, &meta.path);
+                    let is_errored = self.file_errors.contains_key(&key);
+                    StreamSelectTarget {
+                        index: idx,
+                        is_omitted,
+                        is_errored,
+                    }
+                })
+        });
+        if stream_target
+            .as_ref()
+            .is_some_and(|t| t.index >= MAX_STREAM_MODE_FILES)
+        {
+            self.focused_mode = true;
+            self.pending_scroll_file = None;
+            self.sync_tree_and_diff(window, cx);
+            return;
+        }
+
+        self.last_revealed_file_path = Some(path.to_string());
+        let tree_id = SharedString::from(format!("file:{path}"));
+        self.tree_state.update(cx, |tree, cx| {
+            if tree.index_of(&tree_id).is_none() {
+                tree.reveal_item(&tree_id, ScrollStrategy::Center, cx);
+            }
+            if let Some(ix) = tree.index_of(&tree_id)
+                && tree.selected_index() != Some(ix)
+            {
+                tree.set_selected_index(Some(ix), cx);
+            }
+        });
+
+        let in_diff = self
+            .diff_state
+            .read(cx)
+            .files()
+            .iter()
+            .any(|f| f.path().as_ref() == path);
+        if in_diff {
+            self.pending_scroll_file = None;
             self.diff_state.update(cx, |diff, cx| {
-                diff.scroll_to_file(&path_owned, cx);
+                diff.scroll_to_file(path, cx);
             });
             cx.notify();
+        } else if stream_target
+            .as_ref()
+            .is_some_and(|t| !t.is_omitted && !t.is_errored)
+        {
+            self.pending_scroll_file = Some(path.to_string());
+            self.sync_tree_and_diff(window, cx);
+        } else {
+            self.pending_scroll_file = None;
+            cx.notify();
         }
+    }
+
+    pub fn jump_to_file_header(
+        &mut self,
+        file_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(target_omitted) = self.prepare_file_jump(file_path, window, cx) else {
+            return false;
+        };
+        self.pending_scroll_line = None;
+        self.pending_scroll_file =
+            (!self.focused_mode && !target_omitted).then(|| file_path.to_string());
+        self.sync_tree_and_diff(window, cx);
+        true
     }
 
     pub fn jump_to_file_line(
@@ -955,6 +1334,56 @@ impl ReviewDetailView {
         self.apply_local_jump(file_path, side, line, window, cx);
     }
 
+    fn prepare_file_jump(
+        &mut self,
+        file_path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<bool> {
+        struct PreparedJump {
+            omitted: bool,
+            needs_clear_filter: bool,
+            target_idx: usize,
+        }
+
+        let prep = {
+            let detail = self.detail.as_ref()?;
+            let active_metas = self.active_files_meta(detail);
+            let Some(active_idx) = active_metas.iter().position(|f| f.path == file_path) else {
+                push_toast(
+                    window,
+                    NotificationType::Info,
+                    format!("File {file_path} is not in the active diff."),
+                    cx,
+                );
+                return None;
+            };
+            let target_meta = &active_metas[active_idx];
+            let omitted = self.effective_omitted_reason(detail, target_meta).is_some();
+            let filtered = self.filtered_files(detail, cx);
+            let filtered_idx = filtered.iter().position(|f| f.path == file_path);
+            PreparedJump {
+                omitted,
+                needs_clear_filter: filtered_idx.is_none(),
+                target_idx: filtered_idx.unwrap_or(active_idx),
+            }
+        };
+
+        self.active_tab = ReviewTab::Changes;
+        if prep.needs_clear_filter {
+            self.findings_only = false;
+            self.file_filter_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+        }
+        if !self.focused_mode && (prep.target_idx >= MAX_STREAM_MODE_FILES || prep.omitted) {
+            self.focused_mode = true;
+        }
+        self.selected_file_path = Some(file_path.to_string());
+        self.last_revealed_file_path = None;
+        Some(prep.omitted)
+    }
+
     fn apply_local_jump(
         &mut self,
         file_path: &str,
@@ -963,36 +1392,10 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(detail) = &self.detail else {
+        let Some(target_omitted) = self.prepare_file_jump(file_path, window, cx) else {
             return false;
         };
-        let Some(target_meta) = self
-            .active_files_meta(detail)
-            .iter()
-            .find(|f| f.path == file_path)
-        else {
-            push_toast(
-                window,
-                NotificationType::Info,
-                format!("File {file_path} is not in the active diff."),
-                cx,
-            );
-            return false;
-        };
-        let target_omitted = self.effective_omitted_reason(detail, target_meta).is_some();
-        let needs_clear_filter = !self
-            .filtered_files(detail, cx)
-            .iter()
-            .any(|f| f.path == file_path);
-
-        self.active_tab = ReviewTab::Changes;
-        if needs_clear_filter {
-            self.findings_only = false;
-            self.file_filter_input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-            });
-        }
-        self.selected_file_path = Some(file_path.to_string());
+        self.pending_scroll_file = None;
         if target_omitted {
             self.pending_scroll_line = None;
         } else {
@@ -1087,7 +1490,40 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_unsent_drafts(cx) {
+        let active = self
+            .pending_load_target
+            .map(|t| ActiveViewTarget {
+                revision: if t.revision > 0 {
+                    t.revision
+                } else {
+                    self.viewed_revision
+                },
+                compare_revision: t.compare_revision,
+            })
+            .or_else(|| {
+                self.detail.as_ref().map(|d| ActiveViewTarget {
+                    revision: d.revision.revision,
+                    compare_revision: self.compare_revision,
+                })
+            })
+            .unwrap_or(ActiveViewTarget {
+                revision: self.viewed_revision,
+                compare_revision: self.compare_revision,
+            });
+        let resolved_target_rev = if target_revision == 0 {
+            active.revision
+        } else {
+            target_revision
+        };
+        if pending_jump.is_none()
+            && active.revision > 0
+            && resolved_target_rev == active.revision
+            && target_compare == active.compare_revision
+        {
+            return;
+        }
+
+        if !self.has_unsent_inline_draft(cx) {
             self.pending_jump = pending_jump;
             self.load_review(target_revision, target_compare, true, window, cx);
             return;
@@ -1098,11 +1534,11 @@ impl ReviewDetailView {
             let jump = pending_jump.clone();
             alert
                 .confirm()
-                .title("Discard unsent review drafts?")
+                .title("Discard unsent inline comment?")
                 .description(
-                    "Switching revisions clears any open inline comment and refreshes the view.",
+                    "Switching revisions or compare views discards your unsent inline comment draft.",
                 )
-                .ok_text("Switch view")
+                .ok_text("Discard and switch")
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text("Stay")
                 .on_ok(move |_, window, cx| {
@@ -1155,12 +1591,17 @@ impl ReviewDetailView {
         }));
     }
 
-    fn apply_audit_detail(&mut self, audit_detail: ReviewAuditDetail) {
+    pub(super) fn apply_audit_detail(&mut self, audit_detail: ReviewAuditDetail) {
         if let Some(detail) = &mut self.detail
-            && audit_detail.audit.revision == detail.revision.revision
+            && (audit_detail.audit.revision == detail.revision.revision
+                || detail
+                    .latest_audit
+                    .as_ref()
+                    .is_some_and(|cur| cur.audit.id == audit_detail.audit.id))
         {
             detail.latest_audit = Some(audit_detail);
         }
+        self.prune_inaccessible_ask_composers();
     }
 
     pub fn toggle_file_viewed(
@@ -1190,6 +1631,9 @@ impl ReviewDetailView {
     }
 
     fn apply_file_viewed(&mut self, file_id: i64, viewed: bool, cx: &mut Context<Self>) -> bool {
+        if self.loading {
+            self.pending_viewed_updates.insert(file_id, viewed);
+        }
         let mut matched = false;
         if let Some(detail) = &mut self.detail
             && let Some(meta) = detail.files_meta.iter_mut().find(|f| f.id == file_id)
@@ -1207,6 +1651,18 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_switching_view() {
+            return;
+        }
+        if range.side() != range.end_side() {
+            push_toast(
+                window,
+                NotificationType::Warning,
+                "Select lines on a single side (removed or added/context) to add an inline comment.",
+                cx,
+            );
+            return;
+        }
         let selection = InlineSelection {
             file_path: range.path().to_string(),
             diff_side: range.side(),
@@ -1311,6 +1767,9 @@ impl ReviewDetailView {
     }
 
     pub fn submit_inline_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_switching_view() {
+            return;
+        }
         let Some(composer) = self.inline_composer.as_ref() else {
             return;
         };
@@ -1356,7 +1815,7 @@ impl ReviewDetailView {
 
     pub fn submit_general_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let body = self.general_composer.read(cx).value().trim().to_string();
-        if body.is_empty() || self.busy {
+        if body.is_empty() || self.busy || self.is_switching_view() {
             return;
         }
         let submitted = body.clone();
@@ -1383,9 +1842,21 @@ impl ReviewDetailView {
             window,
             cx,
             move |this, _, window, cx| {
-                if this.general_composer.read(cx).value().trim() == submitted {
-                    this.general_composer
-                        .update(cx, |input, cx| input.set_value("", window, cx));
+                let current_rev = this
+                    .detail
+                    .as_ref()
+                    .map_or(this.viewed_revision, |d| d.revision.revision);
+                if current_rev == revision {
+                    if this.general_composer.read(cx).value().trim() == submitted {
+                        this.general_composer
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                    }
+                } else if this
+                    .general_drafts_by_revision
+                    .get(&revision)
+                    .is_some_and(|draft| draft.trim() == submitted)
+                {
+                    this.general_drafts_by_revision.remove(&revision);
                 }
                 this.reload(window, cx);
             },
@@ -1727,7 +2198,47 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy || self.is_archived() {
+        if self.busy || self.is_archived() || self.is_switching_view() {
+            return;
+        }
+        if let Some(other) = self.active_other_revision_audit() {
+            let revision = self
+                .detail
+                .as_ref()
+                .map_or(self.viewed_revision, |d| d.revision.revision);
+            let status_label = super::badges::audit_status_label(other.status);
+            let weak: WeakEntity<Self> = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+                let weak = weak.clone();
+                alert
+                    .confirm()
+                    .title("Cancel active audit and start a new one?")
+                    .description(format!(
+                        "Revision r{} has an active audit ({status_label}). Starting a new audit on r{revision} cancels that active audit and any approved fix workflow.",
+                        other.revision,
+                    ))
+                    .ok_text("Cancel active and start")
+                    .ok_variant(ButtonVariant::Danger)
+                    .cancel_text("Keep active audit")
+                    .on_ok(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.start_audit_confirmed(mode, window, cx);
+                        });
+                        true
+                    })
+            });
+            return;
+        }
+        self.start_audit_confirmed(mode, window, cx);
+    }
+
+    fn start_audit_confirmed(
+        &mut self,
+        mode: pb::AuditMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy || self.is_archived() || self.is_switching_view() {
             return;
         }
         let revision = self
@@ -1901,7 +2412,16 @@ impl ReviewDetailView {
         }));
     }
 
-    fn handle_watch_stream_event(
+    pub fn reconnect_watch_stream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected {
+            return;
+        }
+        self.stream_interrupted = true;
+        self.start_watch_events(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn handle_watch_stream_event(
         &mut self,
         stream_event: StreamEvent<ReviewStreamItem>,
         window: &mut Window,
@@ -1913,12 +2433,14 @@ impl ReviewDetailView {
                 cx.notify();
             }
             StreamEvent::Reconnecting { error, .. } => {
+                self.stream_interrupted = true;
                 self.watch_stream_state = WatchStreamState::Reconnecting(error);
                 cx.notify();
             }
             StreamEvent::Item(ReviewStreamItem::InitialState(init)) => {
-                let is_reconnect = self.stream_had_initial_state;
+                let is_reconnect = self.stream_had_initial_state || self.stream_interrupted;
                 self.stream_had_initial_state = true;
+                self.stream_interrupted = false;
                 self.watch_stream_state = WatchStreamState::Connected;
                 let was_online = self.is_agent_online();
                 if init.agent_status != pb::AgentPresenceStatus::Unspecified {
@@ -1953,6 +2475,9 @@ impl ReviewDetailView {
             }
             StreamEvent::Failed(err) => {
                 tracing::warn!("watch review events stopped: {err}");
+                self.stream_interrupted = true;
+                self.agent_status = pb::AgentPresenceStatus::Unspecified;
+                self.replying_comment_id = 0;
                 self.watchers = 0;
                 self.watch_stream_state = WatchStreamState::Failed(err.to_string());
                 cx.notify();
@@ -1996,6 +2521,7 @@ impl ReviewDetailView {
             "file.viewed" => {
                 if let Some(viewed) = ev.viewed
                     && !self.apply_file_viewed(ev.file_id, viewed, cx)
+                    && !self.loading
                 {
                     self.schedule_debounced_refresh(window, cx);
                 }
@@ -2180,7 +2706,9 @@ impl Render for ReviewDetailView {
                             .outline()
                             .small()
                             .label("Retry")
-                            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.retry_load(window, cx);
+                            })),
                     ),
                 )
                 .into_any_element()
@@ -2208,7 +2736,7 @@ impl Render for ReviewDetailView {
                                     .xsmall()
                                     .label("Retry")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.reload(window, cx);
+                                        this.retry_load(window, cx);
                                     })),
                             )
                             .child(
@@ -2218,6 +2746,7 @@ impl Render for ReviewDetailView {
                                     .label("Dismiss")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.error = None;
+                                        this.failed_load_target = None;
                                         cx.notify();
                                     })),
                             ),

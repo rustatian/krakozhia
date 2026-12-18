@@ -315,7 +315,8 @@ impl ReviewDetailView {
                                 ),
                         )
                     })
-                    .child(
+                    .child({
+                        let entity_tree = cx.entity();
                         div()
                             .flex_1()
                             .min_h_0()
@@ -328,6 +329,8 @@ impl ReviewDetailView {
                                     let item = entry.item();
                                     let id_str = item.id.as_ref();
                                     if let Some(path) = id_str.strip_prefix("file:") {
+                                        let file_path = path.to_string();
+                                        let entity_click = entity_tree.clone();
                                         let meta = file_meta_map.get(path);
                                         let ch_style = meta
                                             .map(|m| file_change_style(m.change_type, palette))
@@ -352,6 +355,13 @@ impl ReviewDetailView {
                                             .pl(px(8.0 + (entry.depth() as f32) * 12.0))
                                             .pr(px(8.))
                                             .py(px(4.))
+                                            .on_click(move |_, window, cx| {
+                                                entity_click.update(cx, |this, cx| {
+                                                    this.select_file_by_path(
+                                                        &file_path, window, cx,
+                                                    );
+                                                });
+                                            })
                                             .child(
                                                 h_flex()
                                                     .w_full()
@@ -450,8 +460,8 @@ impl ReviewDetailView {
                                             )
                                     }
                                 },
-                            )),
-                    ),
+                            ))
+                    }),
             );
 
         let main_pane = self.render_diff_main_pane(detail, &filtered, palette, cx);
@@ -979,7 +989,10 @@ impl ReviewDetailView {
                                         .child("Cmd/Ctrl+Enter to post"),
                                 ),
                         )
-                        .child(Textarea::new(&composer.input).disabled(self.busy))
+                        .child(
+                            Textarea::new(&composer.input)
+                                .disabled(self.busy || self.is_switching_view()),
+                        )
                         .child(
                             h_flex()
                                 .items_center()
@@ -999,7 +1012,7 @@ impl ReviewDetailView {
                                         .primary()
                                         .xsmall()
                                         .label("Comment")
-                                        .disabled(self.busy)
+                                        .disabled(self.busy || self.is_switching_view())
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.submit_inline_comment(window, cx);
                                         })),
@@ -1115,23 +1128,32 @@ impl ReviewDetailView {
             .map(|entry| entry.omitted_reason.as_str())
     }
 
-    pub(super) fn cache_key_for_meta(
+    pub(super) fn cache_key_for_parts(
         &self,
-        detail: &ReviewDetail,
-        meta: &ReviewFileMeta,
+        head_revision: i32,
+        file_id: i64,
+        path: &str,
     ) -> ReviewFileCacheKey {
         if self.compare_revision > 0 {
             ReviewFileCacheKey::CompareFile {
                 review_id: self.review_id.clone(),
                 base_revision: self.compare_revision,
-                head_revision: detail.revision.revision,
-                path: meta.path.clone(),
+                head_revision,
+                path: path.to_string(),
             }
         } else {
             ReviewFileCacheKey::RevisionFile {
                 review_id: self.review_id.clone(),
-                file_id: meta.id,
+                file_id,
             }
         }
+    }
+
+    pub(super) fn cache_key_for_meta(
+        &self,
+        detail: &ReviewDetail,
+        meta: &ReviewFileMeta,
+    ) -> ReviewFileCacheKey {
+        self.cache_key_for_parts(detail.revision.revision, meta.id, &meta.path)
     }
 }

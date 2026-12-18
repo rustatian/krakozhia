@@ -766,14 +766,7 @@ impl ReviewDetailView {
                             .xsmall()
                             .label(format!("{}. {}", idx + 1, path))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.jump_to_file_line(
-                                    None,
-                                    &target,
-                                    DiffSide::Modified,
-                                    1,
-                                    window,
-                                    cx,
-                                );
+                                this.jump_to_file_header(&target, window, cx);
                             })),
                     );
                 }

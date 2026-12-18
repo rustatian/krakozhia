@@ -424,18 +424,51 @@ impl ReviewDetailView {
 
         let mut left = h_flex().items_center().flex_wrap().gap(px(6.));
         left = match &self.watch_stream_state {
-            WatchStreamState::Reconnecting(_) => left.child(tone_pill(
-                "Reconnecting...",
-                palette.warn_bg,
-                palette.warn_border,
-                palette.warn,
-            )),
-            WatchStreamState::Failed(_) => left.child(tone_pill(
-                "Live updates offline",
-                palette.danger_bg,
-                palette.danger_border,
-                palette.danger,
-            )),
+            WatchStreamState::Reconnecting(err) => {
+                let err_tip = err.clone();
+                left.child(
+                    tone_pill(
+                        "Reconnecting...",
+                        palette.warn_bg,
+                        palette.warn_border,
+                        palette.warn,
+                    )
+                    .id("watch-stream-reconnecting")
+                    .when(!err_tip.trim().is_empty(), |el| {
+                        el.tooltip(move |window, cx| {
+                            Tooltip::new(err_tip.clone()).build(window, cx)
+                        })
+                    }),
+                )
+            }
+            WatchStreamState::Failed(err) => {
+                let err_tip = err.clone();
+                left.child(
+                    tone_pill(
+                        "Live updates offline",
+                        palette.danger_bg,
+                        palette.danger_border,
+                        palette.danger,
+                    )
+                    .id("watch-stream-failed")
+                    .when(!err_tip.trim().is_empty(), |el| {
+                        el.tooltip(move |window, cx| {
+                            Tooltip::new(err_tip.clone()).build(window, cx)
+                        })
+                    }),
+                )
+                .when(self.connected, |el| {
+                    el.child(
+                        Button::new("watch-stream-reconnect")
+                            .outline()
+                            .xsmall()
+                            .label("Reconnect")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reconnect_watch_stream(window, cx);
+                            })),
+                    )
+                })
+            }
             WatchStreamState::Connecting | WatchStreamState::Connected => {
                 left.child(presence_badge).when(self.watchers > 0, |el| {
                     el.child(
@@ -566,6 +599,7 @@ impl ReviewDetailView {
             }
         }
 
+        let other_active = self.active_other_revision_audit();
         if can_start_audit {
             right = right.child(
                 Button::new("audit-run-full")
@@ -575,6 +609,12 @@ impl ReviewDetailView {
                     .disabled(self.busy || is_draft || is_archived)
                     .when(is_archived, |b| {
                         b.tooltip("Reopen this archived review to start an audit.")
+                    })
+                    .when_some(other_active.filter(|_| !is_archived), |b, other| {
+                        b.tooltip(format!(
+                            "Starting this audit cancels the active r{} audit.",
+                            other.revision
+                        ))
                     })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.start_audit(pb::AuditMode::Full, window, cx);
@@ -589,6 +629,12 @@ impl ReviewDetailView {
                         .disabled(self.busy || is_draft || is_archived)
                         .when(is_archived, |b| {
                             b.tooltip("Reopen this archived review to start an audit.")
+                        })
+                        .when_some(other_active.filter(|_| !is_archived), |b, other| {
+                            b.tooltip(format!(
+                                "Starting this audit cancels the active r{} audit.",
+                                other.revision
+                            ))
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.start_audit(pb::AuditMode::Delta, window, cx);

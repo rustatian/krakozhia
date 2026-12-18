@@ -6,26 +6,32 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AppContext as _, Entity, SystemNotificationResponse, TestAppContext, VisualTestContext,
+    AppContext as _, Entity, SharedString, SystemNotificationResponse, TestAppContext,
+    VisualTestContext,
 };
 use gpui_component::Root;
 use gpui_component::WindowExt as _;
 use gpui_component::diff::{DiffLineRange, DiffMode, DiffSide};
+use gpui_component::tree::TreeItem;
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::codec::CompressionEncoding;
 use tonic::codegen::BoxStream;
 use tonic::{Request, Response, Status};
 
-use crate::api::{ConnectionConfig, ConnectionState, GrpcClient};
+use crate::api::{
+    ApiError, ConnectionConfig, ConnectionState, GrpcClient, ReviewAudit, ReviewAuditDetail,
+    StreamEvent,
+};
 use crate::pb;
 use crate::pb::ops_service_server::{OpsService, OpsServiceServer};
 use crate::pb::review_service_server::{ReviewService, ReviewServiceServer};
 use crate::pb::tutorial_service_server::{TutorialService, TutorialServiceServer};
-use crate::state::{AppRoute, DesktopSettings};
+use crate::state::{AppRoute, DesktopSettings, ReviewFileCacheKey};
 use crate::theme::{ThemePreference, apply_theme, register_bundled_fonts};
 use crate::ui::review::{
-    InboxStatusFilter, ReviewTab, header::valid_http_url, review_notification_tag,
+    InboxStatusFilter, ReviewTab, detail::WatchStreamState, header::valid_http_url,
+    review_notification_tag,
 };
 use crate::ui::{AppShell, bind_keys};
 
@@ -81,6 +87,11 @@ struct FindingDecisionCall {
     decision: i32,
 }
 
+struct HeldFileFetch {
+    file_id: i64,
+    gate: oneshot::Receiver<()>,
+}
+
 struct MockReviewState {
     reviews: Vec<pb::ReviewSummary>,
     detail_by_id: HashMap<String, pb::GetReviewResponse>,
@@ -88,6 +99,10 @@ struct MockReviewState {
     compare_files: HashMap<String, pb::CompareReviewFileResponse>,
     fail_file_ids: HashSet<i64>,
     fail_next_get_review: bool,
+    hold_get_review: Option<oneshot::Receiver<()>>,
+    in_flight_get_reviews: usize,
+    hold_file: Option<HeldFileFetch>,
+    in_flight_held_files: usize,
     hold_create_comment: Option<oneshot::Receiver<()>>,
     in_flight_create_comments: usize,
     hold_update_status: Option<oneshot::Receiver<()>>,
@@ -634,6 +649,10 @@ impl MockReviewState {
             compare_files,
             fail_file_ids: HashSet::new(),
             fail_next_get_review: false,
+            hold_get_review: None,
+            in_flight_get_reviews: 0,
+            hold_file: None,
+            in_flight_held_files: 0,
             hold_create_comment: None,
             in_flight_create_comments: 0,
             hold_update_status: None,
@@ -779,12 +798,21 @@ impl ReviewService for MockReviewSvc {
     ) -> Result<Response<pb::GetReviewResponse>, Status> {
         require_bearer(&request)?;
         let req = request.into_inner();
-        let mut guard = self.state.lock().expect("lock state");
-        guard.get_review_requests.push(req.clone());
-        if guard.fail_next_get_review {
-            guard.fail_next_get_review = false;
-            return Err(Status::unavailable("simulated reload failure"));
+        let hold = {
+            let mut guard = self.state.lock().expect("lock state");
+            guard.get_review_requests.push(req.clone());
+            if guard.fail_next_get_review {
+                guard.fail_next_get_review = false;
+                return Err(Status::unavailable("simulated reload failure"));
+            }
+            guard.in_flight_get_reviews += 1;
+            guard.hold_get_review.take()
+        };
+        if let Some(rx) = hold {
+            let _ = rx.await;
         }
+        let mut guard = self.state.lock().expect("lock state");
+        guard.in_flight_get_reviews = guard.in_flight_get_reviews.saturating_sub(1);
         let mut detail = guard
             .detail_by_id
             .get(&req.review_id)
@@ -846,11 +874,29 @@ impl ReviewService for MockReviewSvc {
     ) -> Result<Response<pb::GetReviewFileResponse>, Status> {
         require_bearer(&request)?;
         let req = request.into_inner();
-        let mut guard = self.state.lock().expect("lock state");
-        guard.get_review_file_calls.push(req.file_id);
-        if guard.fail_file_ids.contains(&req.file_id) {
-            return Err(Status::unavailable("simulated file fetch error"));
+        let hold = {
+            let mut guard = self.state.lock().expect("lock state");
+            guard.get_review_file_calls.push(req.file_id);
+            if guard.fail_file_ids.contains(&req.file_id) {
+                return Err(Status::unavailable("simulated file fetch error"));
+            }
+            if guard
+                .hold_file
+                .as_ref()
+                .is_some_and(|h| h.file_id == req.file_id)
+            {
+                guard.in_flight_held_files += 1;
+                guard.hold_file.take().map(|h| h.gate)
+            } else {
+                None
+            }
+        };
+        if let Some(rx) = hold {
+            let _ = rx.await;
+            let mut guard = self.state.lock().expect("lock state");
+            guard.in_flight_held_files = guard.in_flight_held_files.saturating_sub(1);
         }
+        let guard = self.state.lock().expect("lock state");
         let file = guard
             .files_by_id
             .get(&req.file_id)
@@ -3490,4 +3536,735 @@ fn review_workbench_inbox_custom_project_input_and_concurrent_reload_mutation(
             })
         },
     );
+}
+
+#[gpui::test]
+fn review_workbench_audit_draft_retry_and_stream_recovery_guards(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "rev_1 loaded with stream active", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell.review_detail.as_ref().is_some_and(|d| {
+                let v = d.read(cx);
+                v.detail.is_some()
+                    && v.agent_status == pb::AgentPresenceStatus::Listening
+                    && v.watchers == 1
+            })
+        })
+    });
+    draw_frames(visual_cx, 2);
+
+    let detail_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
+        .expect("detail entity");
+
+    // #502: Cross-side inline range is rejected and does not open inline_composer.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            let cross = DiffLineRange::new("src/lib.rs", DiffSide::Original, 3, 5)
+                .with_end_side(DiffSide::Modified);
+            view.open_inline_composer(&cross, window, cx);
+            assert!(view.inline_composer.is_none());
+        });
+    });
+
+    // #499: Starting an audit on older r1 while r2 has an active audit prompts confirmation first.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.select_revision(1, window, cx));
+    });
+    pump_until(visual_cx, "switched to r1", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.start_audit(pb::AuditMode::Full, window, cx)
+        });
+    });
+    visual_cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+    });
+    assert!(
+        h.server
+            .state
+            .lock()
+            .expect("lock")
+            .start_audit_requests
+            .is_empty()
+    );
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.select_revision(2, window, cx));
+    });
+    pump_until(visual_cx, "switched back to r2", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    // #504/#536: No-op switch avoids dialogs; general drafts stay isolated per revision without discard prompts.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.general_composer
+                .clone()
+                .update(cx, |ta, cx| ta.set_value("draft on r2", window, cx));
+            view.select_revision(2, window, cx);
+            assert!(!view.loading);
+        });
+    });
+    visual_cx.update(|window, cx| {
+        assert!(!window.has_active_dialog(cx));
+        detail_entity.update(cx, |view, cx| view.select_revision(1, window, cx));
+        assert!(!window.has_active_dialog(cx));
+    });
+    pump_until(visual_cx, "switched to r1 without prompt", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert_eq!(view.general_composer.read(cx).value().as_ref(), "");
+            assert_eq!(
+                view.general_drafts_by_revision.get(&2).map(String::as_str),
+                Some("draft on r2")
+            );
+            assert!(view.has_unsent_drafts(cx));
+            view.general_composer
+                .clone()
+                .update(cx, |ta, cx| ta.set_value("draft on r1", window, cx));
+            view.select_revision(2, window, cx);
+        });
+    });
+    pump_until(visual_cx, "restored r2 draft", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert_eq!(
+                view.general_composer.read(cx).value().as_ref(),
+                "draft on r2"
+            );
+            assert_eq!(
+                view.general_drafts_by_revision.get(&1).map(String::as_str),
+                Some("draft on r1")
+            );
+            assert!(!view.general_drafts_by_revision.contains_key(&2));
+            view.general_composer
+                .clone()
+                .update(cx, |ta, cx| ta.set_value("", window, cx));
+            view.general_drafts_by_revision.clear();
+        });
+    });
+
+    // #500: While switching revisions is in flight, open_inline_composer is ignored.
+    let (switch_tx, switch_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_get_review = Some(switch_rx);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.select_revision(1, window, cx));
+    });
+    pump_until(visual_cx, "revision switch in flight", || {
+        h.server.state.lock().expect("lock").in_flight_get_reviews == 1
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.is_switching_view());
+            view.open_inline_composer(
+                &DiffLineRange::new("src/lib.rs", DiffSide::Modified, 3, 3),
+                window,
+                cx,
+            );
+            assert!(view.inline_composer.is_none());
+        });
+    });
+    let _ = switch_tx.send(());
+    pump_until(visual_cx, "r1 loaded after gate", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 1 && !view.loading
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.select_revision(2, window, cx));
+    });
+    pump_until(visual_cx, "returned to r2", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.viewed_revision == 2 && !view.loading
+        })
+    });
+
+    // #505: Replacing latest_audit prunes stale ask_composers entries and updates has_unsent_drafts.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.toggle_ask_composer(901, window, cx);
+            if let Some(entry) = view.ask_composers.get(&901).map(|e| e.input.clone()) {
+                entry.update(cx, |ta, cx| ta.set_value("question on 901", window, cx));
+            }
+            assert!(view.has_unsent_drafts(cx));
+            view.apply_audit_detail(ReviewAuditDetail {
+                audit: ReviewAudit {
+                    id: "aud_2".to_string(),
+                    review_id: "rev_1".to_string(),
+                    revision: 2,
+                    status: pb::AuditStatus::Reviewing,
+                    ..Default::default()
+                },
+                runs: Vec::new(),
+                findings: Vec::new(),
+                workflow_url: String::new(),
+            });
+            assert!(!view.ask_composers.contains_key(&901));
+            assert!(!view.has_unsent_drafts(cx));
+        });
+    });
+
+    // #508: Failed switch stores failed_load_target and retry_load retries switching to r1.
+    h.server.state.lock().expect("lock").fail_next_get_review = true;
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.select_revision(1, window, cx));
+    });
+    pump_until(visual_cx, "r1 switch failed", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.error.is_some()
+        })
+    });
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(view.viewed_revision, 2);
+        assert!(
+            view.failed_load_target
+                .as_ref()
+                .is_some_and(|f| f.target.revision == 1 && f.target.reset_view_state)
+        );
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.retry_load(window, cx));
+    });
+    pump_until(visual_cx, "retry_load loaded r1", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.viewed_revision == 1 && view.error.is_none()
+        })
+    });
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert!(view.failed_load_target.is_none());
+    });
+
+    // #515: file.viewed received while GetReview is in flight survives apply_loaded_detail.
+    let (viewed_tx, viewed_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_get_review = Some(viewed_rx);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.select_revision(2, window, cx));
+    });
+    pump_until(visual_cx, "r2 get_review held in flight", || {
+        h.server.state.lock().expect("lock").in_flight_get_reviews == 1
+    });
+    h.server.emit_event(pb::ReviewEvent {
+        event: "file.viewed".to_string(),
+        review_id: "rev_1".to_string(),
+        file_id: 101,
+        viewed: Some(true),
+        ..Default::default()
+    });
+    pump_until(visual_cx, "pending_viewed_updates captured", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.pending_viewed_updates.get(&101) == Some(&true)
+        })
+    });
+    let _ = viewed_tx.send(());
+    pump_until(visual_cx, "r2 loaded with preserved viewed state", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.viewed_revision == 2
+        })
+    });
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert!(
+            view.detail
+                .as_ref()
+                .expect("detail")
+                .files_meta
+                .iter()
+                .find(|f| f.id == 101)
+                .expect("file 101")
+                .viewed
+        );
+    });
+
+    // #514 & #525: StreamEvent::Failed resets agent_status/replying_comment_id; reconnect_watch_stream recovers.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.replying_comment_id = 42;
+            view.handle_watch_stream_event(
+                StreamEvent::Failed(ApiError::Status {
+                    code: tonic::Code::PermissionDenied,
+                    message: "stream denied".to_string(),
+                }),
+                window,
+                cx,
+            );
+            assert_eq!(view.agent_status, pb::AgentPresenceStatus::Unspecified);
+            assert_eq!(view.replying_comment_id, 0);
+            assert_eq!(view.watchers, 0);
+            assert!(view.stream_interrupted);
+            assert!(matches!(
+                view.watch_stream_state,
+                WatchStreamState::Failed(_)
+            ));
+            view.stream_had_initial_state = false;
+        });
+    });
+    let prev_reqs = h
+        .server
+        .state
+        .lock()
+        .expect("lock")
+        .get_review_requests
+        .len();
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.reconnect_watch_stream(window, cx));
+    });
+    pump_until(
+        visual_cx,
+        "watch reconnect restored presence and scheduled refresh",
+        || {
+            visual_cx.read_entity(&detail_entity, |view, _| {
+                !view.stream_interrupted
+                    && view.agent_status == pb::AgentPresenceStatus::Listening
+                    && view.debounced_refresh_task.is_some()
+            })
+        },
+    );
+    visual_cx
+        .executor()
+        .advance_clock(Duration::from_millis(200));
+    pump_until(visual_cx, "watch reconnect refreshed detail", || {
+        h.server
+            .state
+            .lock()
+            .expect("lock")
+            .get_review_requests
+            .len()
+            > prev_reqs
+            && visual_cx.read_entity(&detail_entity, |view, _| !view.loading)
+    });
+}
+
+#[gpui::test]
+fn review_workbench_viewport_preservation_tree_reveal_and_stream_navigation(
+    cx: &mut TestAppContext,
+) {
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    {
+        let mut guard = h.server.state.lock().expect("lock");
+        let now_ts = prost_types::Timestamp {
+            seconds: 1_768_478_300,
+            nanos: 0,
+        };
+        let rev_info = pb::Review {
+            id: "rev_stream".to_string(),
+            project: "krakozhia".to_string(),
+            repo_full_name: "rustatian/krakozhia".to_string(),
+            title: "Stream & viewport review".to_string(),
+            branch: "feat/viewport".to_string(),
+            base_ref: "main".to_string(),
+            base_sha: "fff1111".to_string(),
+            design_doc_id: String::new(),
+            status: pb::ReviewStatus::Open as i32,
+            current_revision: 1,
+            created_at: Some(now_ts),
+            updated_at: Some(now_ts),
+        };
+        let make_meta = |id: i64, path: &str, change_type: pb::FileChangeType, omitted: &str| {
+            pb::ReviewFileMeta {
+                id,
+                review_id: "rev_stream".to_string(),
+                revision: 1,
+                path: path.to_string(),
+                old_path: String::new(),
+                change_type: change_type as i32,
+                language: "rust".to_string(),
+                added_lines: 1,
+                deleted_lines: 1,
+                before_sha: format!("b{id}"),
+                after_sha: format!("a{id}"),
+                omitted_reason: omitted.to_string(),
+                viewed: false,
+            }
+        };
+        let mut files_meta = Vec::new();
+        files_meta.push(make_meta(
+            1001,
+            "a/b/c/deep.rs",
+            pb::FileChangeType::Modified,
+            "",
+        ));
+        guard.files_by_id.insert(
+            1001,
+            pb::ReviewFile {
+                id: 1001,
+                review_id: "rev_stream".to_string(),
+                revision: 1,
+                path: "a/b/c/deep.rs".to_string(),
+                old_path: String::new(),
+                change_type: pb::FileChangeType::Modified as i32,
+                language: "rust".to_string(),
+                added_lines: 1,
+                deleted_lines: 1,
+                before_content: "l1\nl2\nold\nl4\nl5\nl6\n".to_string(),
+                after_content: "l1\nl2\nnew\nl4\nl5\nl6\n".to_string(),
+                before_sha: "b1001".to_string(),
+                after_sha: "a1001".to_string(),
+                unified_diff: String::new(),
+                omitted_reason: String::new(),
+                viewed: false,
+            },
+        );
+        files_meta.push(make_meta(1002, "bad.rs", pb::FileChangeType::Modified, ""));
+        guard.files_by_id.insert(
+            1002,
+            pb::ReviewFile {
+                id: 1002,
+                review_id: "rev_stream".to_string(),
+                revision: 1,
+                path: "bad.rs".to_string(),
+                old_path: String::new(),
+                change_type: pb::FileChangeType::Modified as i32,
+                language: "rust".to_string(),
+                added_lines: 0,
+                deleted_lines: 0,
+                before_content: String::new(),
+                after_content: String::new(),
+                before_sha: "b1002".to_string(),
+                after_sha: "a1002".to_string(),
+                unified_diff: "corrupt diff payload".to_string(),
+                omitted_reason: String::new(),
+                viewed: false,
+            },
+        );
+        files_meta.push(make_meta(
+            1003,
+            "deleted.rs",
+            pb::FileChangeType::Deleted,
+            "",
+        ));
+        guard.files_by_id.insert(
+            1003,
+            pb::ReviewFile {
+                id: 1003,
+                review_id: "rev_stream".to_string(),
+                revision: 1,
+                path: "deleted.rs".to_string(),
+                old_path: String::new(),
+                change_type: pb::FileChangeType::Deleted as i32,
+                language: "rust".to_string(),
+                added_lines: 0,
+                deleted_lines: 2,
+                before_content: "old1\nold2\n".to_string(),
+                after_content: String::new(),
+                before_sha: "b1003".to_string(),
+                after_sha: String::new(),
+                unified_diff: String::new(),
+                omitted_reason: String::new(),
+                viewed: false,
+            },
+        );
+        files_meta.push(make_meta(
+            1004,
+            "src/held.rs",
+            pb::FileChangeType::Modified,
+            "",
+        ));
+        guard.files_by_id.insert(
+            1004,
+            pb::ReviewFile {
+                id: 1004,
+                review_id: "rev_stream".to_string(),
+                revision: 1,
+                path: "src/held.rs".to_string(),
+                old_path: String::new(),
+                change_type: pb::FileChangeType::Modified as i32,
+                language: "rust".to_string(),
+                added_lines: 1,
+                deleted_lines: 1,
+                before_content: "held_before\n".to_string(),
+                after_content: "held_after\n".to_string(),
+                before_sha: "b1004".to_string(),
+                after_sha: "a1004".to_string(),
+                unified_diff: String::new(),
+                omitted_reason: String::new(),
+                viewed: false,
+            },
+        );
+        for idx in 0..255 {
+            let fid = 1100 + idx as i64;
+            let path = format!("filler/f_{idx:03}.rs");
+            files_meta.push(make_meta(
+                fid,
+                &path,
+                pb::FileChangeType::Modified,
+                "generated",
+            ));
+        }
+        files_meta.push(make_meta(
+            1400,
+            "z/tail.rs",
+            pb::FileChangeType::Modified,
+            "",
+        ));
+        guard.files_by_id.insert(
+            1400,
+            pb::ReviewFile {
+                id: 1400,
+                review_id: "rev_stream".to_string(),
+                revision: 1,
+                path: "z/tail.rs".to_string(),
+                old_path: String::new(),
+                change_type: pb::FileChangeType::Modified as i32,
+                language: "rust".to_string(),
+                added_lines: 1,
+                deleted_lines: 1,
+                before_content: "tail_before\n".to_string(),
+                after_content: "tail_after\n".to_string(),
+                before_sha: "b1400".to_string(),
+                after_sha: "a1400".to_string(),
+                unified_diff: String::new(),
+                omitted_reason: String::new(),
+                viewed: false,
+            },
+        );
+        guard.detail_by_id.insert(
+            "rev_stream".to_string(),
+            pb::GetReviewResponse {
+                url: "https://kb.example/reviews/rev_stream".to_string(),
+                audit_workflow_url: String::new(),
+                temporal_ui_url: String::new(),
+                agent_online: false,
+                review: Some(rev_info),
+                design_doc: None,
+                revisions: vec![pb::ReviewRevisionInfo {
+                    revision: 1,
+                    head_sha: "fff2222".to_string(),
+                    step_summary_md: String::new(),
+                    status: pb::RevisionStatus::Ready as i32,
+                    source_agent: "main".to_string(),
+                    created_at: Some(now_ts),
+                }],
+                revision: Some(pb::ReviewRevision {
+                    review_id: "rev_stream".to_string(),
+                    revision: 1,
+                    head_sha: "fff2222".to_string(),
+                    summary_md: String::new(),
+                    step_summary_md: String::new(),
+                    tests: Vec::new(),
+                    reading_order: Vec::new(),
+                    diagram: None,
+                    diagram_mermaid: String::new(),
+                    guidance_from_revision: 0,
+                    snapshot_origin: pb::SnapshotOrigin::Commit as i32,
+                    status: pb::RevisionStatus::Ready as i32,
+                    source_agent: "main".to_string(),
+                    created_at: Some(now_ts),
+                }),
+                files: Vec::new(),
+                files_meta,
+                compare_files_meta: Vec::new(),
+                why_notes: Vec::new(),
+                comments: Vec::new(),
+                latest_audit: None,
+            },
+        );
+    }
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_stream".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "rev_stream loaded with deep.rs", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell.review_detail.as_ref().is_some_and(|d| {
+                let v = d.read(cx);
+                v.detail.is_some() && v.focused_mode && v.diff_state.read(cx).files().len() == 1
+            })
+        })
+    });
+    let detail_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
+        .expect("rev_stream entity");
+
+    // #501: Metadata refresh with unchanged diff files preserves diff_state.selected_lines().
+    let expected_sel = DiffLineRange::new("a/b/c/deep.rs", DiffSide::Modified, 2, 4);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.diff_state.update(cx, |state, cx| {
+                state.set_selected_lines(Some(expected_sel.clone()), cx);
+            });
+            assert_eq!(
+                view.diff_state.read(cx).selected_lines(),
+                Some(expected_sel.clone())
+            );
+            view.reload(window, cx);
+        });
+    });
+    pump_until(visual_cx, "rev_stream reload complete", || {
+        visual_cx.read_entity(&detail_entity, |view, _| !view.loading)
+    });
+    visual_cx.read_entity(&detail_entity, |view, cx| {
+        assert_eq!(
+            view.diff_state.read(cx).selected_lines(),
+            Some(expected_sel)
+        );
+    });
+
+    // #534: Out-of-range line jump on an already-cached file clears pending_scroll_line.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.jump_to_file_line(None, "a/b/c/deep.rs", DiffSide::Modified, 999, window, cx);
+            assert!(view.pending_scroll_line.is_none());
+        });
+    });
+
+    // #513: jump_to_file_header opens a deleted file without arming pending_scroll_line.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(view.jump_to_file_header("deleted.rs", window, cx));
+            assert!(view.pending_scroll_line.is_none());
+        });
+    });
+    let deleted_key = ReviewFileCacheKey::RevisionFile {
+        review_id: "rev_stream".to_string(),
+        file_id: 1003,
+    };
+    pump_until(visual_cx, "deleted.rs cached", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.file_cache.peek(&deleted_key).is_some()
+        })
+    });
+
+    // #512: Collapsing parent directory and jumping to deep.rs reveals ancestors before selecting.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            let collapsed_root = TreeItem::new("dir:a", "a").expanded(false).children(vec![
+                TreeItem::new("dir:a/b", "b").expanded(false).children(vec![
+                    TreeItem::new("dir:a/b/c", "c")
+                        .expanded(false)
+                        .children(vec![TreeItem::new("file:a/b/c/deep.rs", "deep.rs")]),
+                ]),
+            ]);
+            view.tree_state.update(cx, |tree, cx| {
+                tree.set_items(
+                    vec![
+                        collapsed_root,
+                        TreeItem::new("file:bad.rs", "bad.rs"),
+                        TreeItem::new("file:deleted.rs", "deleted.rs"),
+                        TreeItem::new("dir:src", "src")
+                            .expanded(true)
+                            .children(vec![TreeItem::new("file:src/held.rs", "held.rs")]),
+                        TreeItem::new("dir:z", "z")
+                            .expanded(true)
+                            .children(vec![TreeItem::new("file:z/tail.rs", "tail.rs")]),
+                    ],
+                    cx,
+                );
+                assert!(
+                    tree.index_of(&SharedString::from("file:a/b/c/deep.rs"))
+                        .is_none()
+                );
+            });
+            view.jump_to_file_line(None, "a/b/c/deep.rs", DiffSide::Modified, 3, window, cx);
+            let tree = view.tree_state.read(cx);
+            assert!(
+                tree.index_of(&SharedString::from("file:a/b/c/deep.rs"))
+                    .is_some()
+            );
+            assert_eq!(
+                tree.selected_item().map(|item| item.id.as_ref()),
+                Some("file:a/b/c/deep.rs")
+            );
+        });
+    });
+
+    // #535: Unparseable diff with empty omitted_reason records a parse error instead of caching Ok.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_file_by_path("bad.rs", window, cx);
+        });
+    });
+    let bad_key = ReviewFileCacheKey::RevisionFile {
+        review_id: "rev_stream".to_string(),
+        file_id: 1002,
+    };
+    pump_until(visual_cx, "bad.rs recorded parse error", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.file_errors.contains_key(&bad_key)
+        })
+    });
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert!(view.file_cache.peek(&bad_key).is_none());
+    });
+
+    // #510: Selecting an unloaded file in Stream mode arms pending_scroll_file and resolves on load.
+    let (held_tx, held_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_file = Some(HeldFileFetch {
+        file_id: 1004,
+        gate: held_rx,
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.set_focused_mode(false, window, cx));
+    });
+    pump_until(visual_cx, "src/held.rs fetch in flight", || {
+        h.server.state.lock().expect("lock").in_flight_held_files == 1
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.select_file_by_path("src/held.rs", window, cx);
+            assert_eq!(view.pending_scroll_file.as_deref(), Some("src/held.rs"));
+        });
+    });
+    let _ = held_tx.send(());
+    pump_until(visual_cx, "pending_scroll_file cleared once loaded", || {
+        visual_cx.read_entity(&detail_entity, |view, cx| {
+            view.pending_scroll_file.is_none()
+                && view
+                    .diff_state
+                    .read(cx)
+                    .files()
+                    .iter()
+                    .any(|f| f.path().as_ref() == "src/held.rs")
+        })
+    });
+
+    // #511/#533: Selecting or jumping to a file at index >= MAX_STREAM_MODE_FILES switches to Focused mode.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            assert!(!view.focused_mode);
+            view.select_file_by_path("z/tail.rs", window, cx);
+            assert!(view.focused_mode);
+            assert_eq!(view.selected_file_path.as_deref(), Some("z/tail.rs"));
+
+            view.set_focused_mode(false, window, cx);
+            assert!(!view.focused_mode);
+            view.jump_to_file_line(None, "z/tail.rs", DiffSide::Modified, 1, window, cx);
+            assert!(view.focused_mode);
+            assert_eq!(view.selected_file_path.as_deref(), Some("z/tail.rs"));
+        });
+    });
 }

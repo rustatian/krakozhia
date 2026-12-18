@@ -110,65 +110,82 @@ pub fn file_change_style(change_type: pb::FileChangeType, palette: GruvboxPalett
     }
 }
 
+/// Returns a lowercase label for an `AuditStatus`.
+pub fn audit_status_label(status: pb::AuditStatus) -> &'static str {
+    match status {
+        pb::AuditStatus::Queued => "queued",
+        pb::AuditStatus::Reviewing => "reviewing",
+        pb::AuditStatus::AwaitingTriage => "awaiting_triage",
+        pb::AuditStatus::RebuttalRunning => "rebuttal_running",
+        pb::AuditStatus::AwaitingHuman => "awaiting_human",
+        pb::AuditStatus::FixesApproved => "fixes_approved",
+        pb::AuditStatus::Completed => "completed",
+        pb::AuditStatus::Failed => "failed",
+        pb::AuditStatus::Cancelled => "cancelled",
+        pb::AuditStatus::Unspecified => "unknown",
+    }
+}
+
 /// Returns badge label and Gruvbox colors for an `AuditStatus`.
 pub fn audit_status_style(status: pb::AuditStatus, palette: GruvboxPalette) -> BadgeColors {
+    let label = audit_status_label(status);
     match status {
         pb::AuditStatus::Queued => BadgeColors {
-            label: "queued",
+            label,
             bg: palette.info_bg,
             border: palette.info_border,
             fg: palette.info,
         },
         pb::AuditStatus::Reviewing => BadgeColors {
-            label: "reviewing",
+            label,
             bg: palette.ai_bg,
             border: palette.ai_border,
             fg: palette.ai,
         },
         pb::AuditStatus::AwaitingTriage => BadgeColors {
-            label: "awaiting_triage",
+            label,
             bg: palette.info_bg,
             border: palette.info_border,
             fg: palette.info,
         },
         pb::AuditStatus::RebuttalRunning => BadgeColors {
-            label: "rebuttal_running",
+            label,
             bg: palette.ai_bg,
             border: palette.ai_border,
             fg: palette.ai,
         },
         pb::AuditStatus::AwaitingHuman => BadgeColors {
-            label: "awaiting_human",
+            label,
             bg: palette.warn_bg,
             border: palette.warn_border,
             fg: palette.warn,
         },
         pb::AuditStatus::FixesApproved => BadgeColors {
-            label: "fixes_approved",
+            label,
             bg: palette.ok_bg,
             border: palette.ok_border,
             fg: palette.ok,
         },
         pb::AuditStatus::Completed => BadgeColors {
-            label: "completed",
+            label,
             bg: palette.ok_bg,
             border: palette.ok_border,
             fg: palette.ok,
         },
         pb::AuditStatus::Failed => BadgeColors {
-            label: "failed",
+            label,
             bg: palette.danger_bg,
             border: palette.danger_border,
             fg: palette.danger,
         },
         pb::AuditStatus::Cancelled => BadgeColors {
-            label: "cancelled",
+            label,
             bg: palette.surface_2,
             border: palette.border_strong,
             fg: palette.fg_muted,
         },
         pb::AuditStatus::Unspecified => BadgeColors {
-            label: "-",
+            label,
             bg: palette.surface_2,
             border: palette.border,
             fg: palette.fg_muted,
