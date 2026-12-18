@@ -402,6 +402,12 @@ func (s *Service) SetStepCompleted(ctx context.Context, tutorialID string, stepI
 
 // CreateComment persists a human learner question or reply and publishes an SSE notification.
 func (s *Service) CreateComment(ctx context.Context, in *store.AddTutorialCommentInput) (store.TutorialComment, error) {
+	if in == nil {
+		return store.TutorialComment{}, fmt.Errorf("%w: comment input is required", store.ErrInvalidInput)
+	}
+	if in.ParentID != nil && *in.ParentID <= 0 {
+		return store.TutorialComment{}, fmt.Errorf("%w: parent_id must be positive", store.ErrInvalidInput)
+	}
 	if in.ParentID != nil {
 		in.SetParentStatus = store.CommentStatusOpen
 	}

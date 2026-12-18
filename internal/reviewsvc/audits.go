@@ -321,13 +321,27 @@ func collectReviewLanguages(files []store.ReviewFile) []string {
 	return slices.Compact(langs)
 }
 
-func (s *Service) buildReviewDetailResponse(r *http.Request, reviewID string, detail store.ReviewDetail) api.ReviewDetailResponse {
+func (s *Service) loadDesignDoc(ctx context.Context, designDocID string) (*store.Document, error) {
+	if strings.TrimSpace(designDocID) == "" {
+		return nil, nil
+	}
+	doc, err := s.store.GetDocument(ctx, designDocID, 0)
+	if errors.Is(err, store.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &doc, nil
+}
+
+func (s *Service) buildReviewDetailResponse(ctx context.Context, r *http.Request, reviewID string, detail store.ReviewDetail) api.ReviewDetailResponse {
 	var auditWFURL string
 	if detail.LatestAudit != nil {
 		auditWFURL = s.auditWorkflowURL(detail.LatestAudit.Audit.WorkflowID, detail.LatestAudit.Audit.WorkflowRunID)
 	}
 	return api.ReviewDetailResponse{
-		URL:              s.reviewURL(r.Context(), r, reviewID),
+		URL:              s.reviewURL(ctx, r, reviewID),
 		AuditWorkflowURL: auditWFURL,
 		ReviewDetail:     detail,
 	}
@@ -351,13 +365,13 @@ func (s *Service) getAuditContext(ctx context.Context, r *http.Request, reviewID
 	}
 
 	resp := api.ReviewAuditContextResponse{
-		ReviewDetail: s.buildReviewDetailResponse(r, reviewID, detail),
+		ReviewDetail: s.buildReviewDetailResponse(ctx, r, detail.Review.ID, detail),
 		Learnings:    []store.Learning{},
 	}
 
 	if baseRevision > 0 && baseRevision != detail.Revision.Revision {
 		if baseDetail, baseErr := s.store.GetReview(ctx, reviewID, baseRevision); baseErr == nil {
-			baseResp := s.buildReviewDetailResponse(r, reviewID, baseDetail)
+			baseResp := s.buildReviewDetailResponse(ctx, r, baseDetail.Review.ID, baseDetail)
 			resp.BaseDetail = &baseResp
 		} else if !errors.Is(baseErr, store.ErrNotFound) {
 			return api.ReviewAuditContextResponse{}, baseErr
@@ -369,13 +383,11 @@ func (s *Service) getAuditContext(ctx context.Context, r *http.Request, reviewID
 		}
 	}
 
-	if detail.Review.DesignDocID != "" {
-		if doc, docErr := s.store.GetDocument(ctx, detail.Review.DesignDocID, 0); docErr == nil {
-			resp.DesignDoc = &doc
-		} else if !errors.Is(docErr, store.ErrNotFound) {
-			return api.ReviewAuditContextResponse{}, docErr
-		}
+	designDoc, docErr := s.loadDesignDoc(ctx, detail.Review.DesignDocID)
+	if docErr != nil {
+		return api.ReviewAuditContextResponse{}, docErr
 	}
+	resp.DesignDoc = designDoc
 
 	if gi, giErr := s.store.GetGlobalInstructions(ctx, 0); giErr == nil {
 		resp.GlobalInstructions = &gi

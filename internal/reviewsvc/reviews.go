@@ -26,6 +26,15 @@ type ReviewPagePayload struct {
 	CompareFilesMeta []store.ReviewFileMeta
 }
 
+// ReviewDetailPayload bundles full review detail with resolved design doc, compare metadata, and runtime status.
+type ReviewDetailPayload struct {
+	Detail           api.ReviewDetailResponse
+	DesignDoc        *store.Document
+	CompareFilesMeta []store.ReviewFileMeta
+	TemporalUIURL    string
+	AgentOnline      bool
+}
+
 // BuildCompareFilesMeta computes file change metadata between a base revision and a head revision.
 func BuildCompareFilesMeta(baseFiles, headFiles []store.ReviewFileMeta) []store.ReviewFileMeta {
 	baseByPath := make(map[string]store.ReviewFileMeta, len(baseFiles))
@@ -217,34 +226,86 @@ func (s *Service) handleListReviews(w http.ResponseWriter, r *http.Request) {
 	}{Reviews: out})
 }
 
-// GetDetail fetches a complete review revision payload including file contents, WHY notes, comments, and latest audit.
-func (s *Service) GetDetail(ctx context.Context, id string, revision int) (api.ReviewDetailResponse, error) {
+func (s *Service) compareFilesMeta(ctx context.Context, reviewID string, targetRev, compareRev int, headMeta []store.ReviewFileMeta) ([]store.ReviewFileMeta, error) {
+	if compareRev <= 0 {
+		return nil, nil
+	}
+	if compareRev >= targetRev {
+		return nil, fmt.Errorf("%w: compare_revision (%d) must be less than target revision (%d)", store.ErrInvalidInput, compareRev, targetRev)
+	}
+	baseFiles, err := s.store.GetReviewFilesMeta(ctx, reviewID, compareRev)
+	if err != nil {
+		return nil, err
+	}
+	return BuildCompareFilesMeta(baseFiles, headMeta), nil
+}
+
+// GetDetail fetches a complete review revision payload including file contents, design doc, compare metadata, WHY notes, comments, and latest audit.
+func (s *Service) GetDetail(ctx context.Context, id string, revision, compareRevision int) (ReviewDetailPayload, error) {
+	if revision < 0 || compareRevision < 0 {
+		return ReviewDetailPayload{}, fmt.Errorf("%w: revision and compare_revision must be non-negative", store.ErrInvalidInput)
+	}
+	if s.store == nil {
+		return ReviewDetailPayload{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
+	}
 	detail, err := s.store.GetReview(ctx, id, revision)
 	if err != nil {
-		return api.ReviewDetailResponse{}, err
+		return ReviewDetailPayload{}, err
 	}
-	return s.buildReviewDetailResponse(nil, id, detail), nil
+	designDoc, err := s.loadDesignDoc(ctx, detail.Review.DesignDocID)
+	if err != nil {
+		return ReviewDetailPayload{}, err
+	}
+	var compareMeta []store.ReviewFileMeta
+	if compareRevision > 0 {
+		headMeta := make([]store.ReviewFileMeta, 0, len(detail.Files))
+		for i := range detail.Files {
+			f := &detail.Files[i]
+			headMeta = append(headMeta, store.ReviewFileMeta{
+				ID:            f.ID,
+				ReviewID:      f.ReviewID,
+				Revision:      f.Revision,
+				Path:          f.Path,
+				OldPath:       f.OldPath,
+				ChangeType:    f.ChangeType,
+				Language:      f.Language,
+				AddedLines:    f.AddedLines,
+				DeletedLines:  f.DeletedLines,
+				BeforeSHA:     f.BeforeSHA,
+				AfterSHA:      f.AfterSHA,
+				OmittedReason: f.OmittedReason,
+				Viewed:        f.Viewed,
+			})
+		}
+		compareMeta, err = s.compareFilesMeta(ctx, detail.Review.ID, detail.Revision.Revision, compareRevision, headMeta)
+		if err != nil {
+			return ReviewDetailPayload{}, err
+		}
+	}
+	return ReviewDetailPayload{
+		Detail:           s.buildReviewDetailResponse(ctx, nil, detail.Review.ID, detail),
+		DesignDoc:        designDoc,
+		CompareFilesMeta: compareMeta,
+		TemporalUIURL:    s.TemporalUIURL(),
+		AgentOnline:      s.IsAgentOnline(detail.Review.ID),
+	}, nil
 }
 
 // GetPageData fetches lightweight review metadata without full file bodies, plus optional cross-revision compare files.
 func (s *Service) GetPageData(ctx context.Context, id string, revision, compareRevision int) (ReviewPagePayload, error) {
-	if compareRevision < 0 {
-		return ReviewPagePayload{}, fmt.Errorf("%w: compare_revision must be positive", store.ErrInvalidInput)
+	if revision < 0 || compareRevision < 0 {
+		return ReviewPagePayload{}, fmt.Errorf("%w: revision and compare_revision must be non-negative", store.ErrInvalidInput)
+	}
+	if s.store == nil {
+		return ReviewPagePayload{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
 	page, err := s.store.GetReviewPageData(ctx, id, revision)
 	if err != nil {
 		return ReviewPagePayload{}, err
 	}
-	var compareMeta []store.ReviewFileMeta
-	if compareRevision > 0 {
-		if compareRevision >= page.Revision.Revision {
-			return ReviewPagePayload{}, fmt.Errorf("%w: compare_revision (%d) must be less than target revision (%d)", store.ErrInvalidInput, compareRevision, page.Revision.Revision)
-		}
-		baseFiles, err := s.store.GetReviewFilesMeta(ctx, page.Review.ID, compareRevision)
-		if err != nil {
-			return ReviewPagePayload{}, err
-		}
-		compareMeta = BuildCompareFilesMeta(baseFiles, page.Files)
+	compareMeta, err := s.compareFilesMeta(ctx, page.Review.ID, page.Revision.Revision, compareRevision, page.Files)
+	if err != nil {
+		return ReviewPagePayload{}, err
 	}
 	var auditWFURL string
 	if page.LatestAudit != nil {
@@ -280,7 +341,7 @@ func (s *Service) handleGetReview(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, s.buildReviewDetailResponse(r, id, detail))
+	httpx.WriteJSON(w, http.StatusOK, s.buildReviewDetailResponse(r.Context(), r, detail.Review.ID, detail))
 }
 
 func (s *Service) handleGetReviewFile(w http.ResponseWriter, r *http.Request) {
@@ -465,6 +526,19 @@ func (s *Service) handleDeleteReview(w http.ResponseWriter, r *http.Request) {
 
 // CreateComment persists a human review comment or reply and publishes a live SSE notification.
 func (s *Service) CreateComment(ctx context.Context, in *store.AddReviewCommentInput) (store.ReviewComment, error) {
+	if in == nil {
+		return store.ReviewComment{}, httpx.BadRequestError{Msg: "comment input is required"}
+	}
+	if in.ParentID != nil && *in.ParentID <= 0 {
+		return store.ReviewComment{}, fmt.Errorf("%w: parent_id must be positive", store.ErrInvalidInput)
+	}
+	if strings.TrimSpace(in.Side) == "" {
+		if strings.TrimSpace(in.FilePath) == "" {
+			in.Side = store.SideGeneral
+		} else {
+			in.Side = store.SideAfter
+		}
+	}
 	if in.ParentID != nil {
 		in.SetParentStatus = store.CommentStatusOpen
 	}

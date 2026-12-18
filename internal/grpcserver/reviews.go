@@ -2,7 +2,6 @@ package grpcserver
 
 import (
 	"context"
-	"errors"
 	"strings"
 
 	"google.golang.org/grpc"
@@ -167,62 +166,24 @@ func (s *reviewServer) GetReview(ctx context.Context, req *pb.GetReviewRequest) 
 		return nil, status.Errorf(codes.InvalidArgument, "invalid files_mode %d", req.GetFilesMode())
 	}
 
-	detail, err := svc.GetDetail(ctx, req.GetReviewId(), int(req.GetRevision()))
+	payload, err := svc.GetDetail(ctx, req.GetReviewId(), int(req.GetRevision()), int(req.GetCompareRevision()))
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	var designDoc *pb.Document
-	if detail.Review.DesignDocID != "" && s.srv.Store() != nil {
-		if doc, dErr := s.srv.Store().GetDocument(ctx, detail.Review.DesignDocID, 0); dErr == nil {
-			designDoc = documentToProto(&doc)
-		} else if !errors.Is(dErr, store.ErrNotFound) {
-			return nil, toGRPCError(dErr)
-		}
-	}
-	var compareMeta []*pb.ReviewFileMeta
-	if req.GetCompareRevision() > 0 && s.srv.Store() != nil {
-		if int(req.GetCompareRevision()) >= detail.Revision.Revision {
-			return nil, status.Error(codes.InvalidArgument, "compare_revision must be less than target revision")
-		}
-		baseFiles, err := s.srv.Store().GetReviewFilesMeta(ctx, detail.Review.ID, int(req.GetCompareRevision()))
-		if err != nil {
-			return nil, toGRPCError(err)
-		}
-		headMeta := make([]store.ReviewFileMeta, 0, len(detail.Files))
-		for i := range detail.Files {
-			f := &detail.Files[i]
-			headMeta = append(headMeta, store.ReviewFileMeta{
-				ID:            f.ID,
-				ReviewID:      f.ReviewID,
-				Revision:      f.Revision,
-				Path:          f.Path,
-				OldPath:       f.OldPath,
-				ChangeType:    f.ChangeType,
-				Language:      f.Language,
-				AddedLines:    f.AddedLines,
-				DeletedLines:  f.DeletedLines,
-				BeforeSHA:     f.BeforeSHA,
-				AfterSHA:      f.AfterSHA,
-				OmittedReason: f.OmittedReason,
-				Viewed:        f.Viewed,
-			})
-		}
-		compareMeta = reviewFilesMetaToProto(reviewsvc.BuildCompareFilesMeta(baseFiles, headMeta))
-	}
 	return &pb.GetReviewResponse{
-		Url:              detail.URL,
-		AuditWorkflowUrl: detail.AuditWorkflowURL,
-		TemporalUiUrl:    svc.TemporalUIURL(),
-		AgentOnline:      svc.IsAgentOnline(detail.Review.ID),
-		Review:           reviewToProto(&detail.Review),
-		DesignDoc:        designDoc,
-		Revisions:        reviewRevisionInfosToProto(detail.Revisions),
-		Revision:         reviewRevisionToProto(&detail.Revision),
-		Files:            reviewFilesToProto(detail.Files),
-		CompareFilesMeta: compareMeta,
-		WhyNotes:         reviewWhyNotesToProto(detail.WhyNotes),
-		Comments:         reviewCommentThreadsToProto(detail.Comments),
-		LatestAudit:      reviewAuditDetailToProto(svc, detail.LatestAudit, detail.AuditWorkflowURL),
+		Url:              payload.Detail.URL,
+		AuditWorkflowUrl: payload.Detail.AuditWorkflowURL,
+		TemporalUiUrl:    payload.TemporalUIURL,
+		AgentOnline:      payload.AgentOnline,
+		Review:           reviewToProto(&payload.Detail.Review),
+		DesignDoc:        documentToProto(payload.DesignDoc),
+		Revisions:        reviewRevisionInfosToProto(payload.Detail.Revisions),
+		Revision:         reviewRevisionToProto(&payload.Detail.Revision),
+		Files:            reviewFilesToProto(payload.Detail.Files),
+		CompareFilesMeta: reviewFilesMetaToProto(payload.CompareFilesMeta),
+		WhyNotes:         reviewWhyNotesToProto(payload.Detail.WhyNotes),
+		Comments:         reviewCommentThreadsToProto(payload.Detail.Comments),
+		LatestAudit:      reviewAuditDetailToProto(svc, payload.Detail.LatestAudit, payload.Detail.AuditWorkflowURL),
 	}, nil
 }
 
