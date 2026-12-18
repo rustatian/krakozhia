@@ -221,3 +221,146 @@ pub fn import_cli_config_from_paths(
     }
     Err(SettingsError::CliConfigNotFound)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_defaults_and_roundtrip_never_write_token() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let path = dir.path().join("krakozhia").join("settings.json");
+
+        let missing = DesktopSettings::load_from(&path).expect("load missing settings");
+        assert_eq!(missing.grpc_url, DEFAULT_GRPC_URL);
+        assert_eq!(missing.theme, ThemePreference::Dark);
+        assert!(!missing.rail_collapsed);
+        assert!(missing.repo_map.is_empty());
+
+        let mut repo_map = BTreeMap::new();
+        repo_map.insert(
+            "rustatian/krakozhia".to_string(),
+            "/Users/valery/projects/krakozhia".to_string(),
+        );
+        let updated = DesktopSettings {
+            grpc_url: "grpcs://kb-grpc.lab.rustatian.me:9090".to_string(),
+            theme: ThemePreference::Light,
+            rail_collapsed: true,
+            repo_map,
+        };
+        updated.save_to(&path).expect("save settings.json");
+
+        let raw = fs::read_to_string(&path).expect("read saved settings.json");
+        assert!(
+            !raw.contains("token"),
+            "settings.json must never store secrets"
+        );
+
+        let reloaded = DesktopSettings::load_from(&path).expect("reload settings.json");
+        assert_eq!(reloaded, updated);
+    }
+
+    #[test]
+    fn cli_config_candidates_follow_override_then_macos_then_xdg() {
+        let override_path = Path::new("/tmp/custom-krakozhia.json");
+        let home = Path::new("/Users/tester");
+
+        let with_override = cli_config_candidates_with(Some(override_path.as_os_str()), Some(home));
+        assert_eq!(
+            with_override,
+            vec![
+                PathBuf::from("/tmp/custom-krakozhia.json"),
+                PathBuf::from("/Users/tester/Library/Application Support/krakozhia/config.json"),
+                PathBuf::from("/Users/tester/.config/krakozhia/config.json"),
+            ]
+        );
+
+        let without_override = cli_config_candidates_with(None, Some(home));
+        assert_eq!(
+            without_override,
+            vec![
+                PathBuf::from("/Users/tester/Library/Application Support/krakozhia/config.json"),
+                PathBuf::from("/Users/tester/.config/krakozhia/config.json"),
+            ]
+        );
+    }
+
+    #[test]
+    fn import_cli_config_precedence_and_validation_table() {
+        struct ImportCase {
+            name: &'static str,
+            first_json: Option<&'static str>,
+            second_json: Option<&'static str>,
+            expected_url: Option<&'static str>,
+        }
+
+        let cases = [
+            ImportCase {
+                name: "prefers grpc_url over url",
+                first_json: Some(
+                    r#"{"url":"https://kb.lab.rustatian.me","grpc_url":"grpcs://kb-grpc.lab.rustatian.me:9090","token":"tok-1"}"#,
+                ),
+                second_json: Some(r#"{"url":"https://fallback.example","token":"tok-2"}"#),
+                expected_url: Some("grpcs://kb-grpc.lab.rustatian.me:9090"),
+            },
+            ImportCase {
+                name: "falls back to url when grpc_url empty",
+                first_json: None,
+                second_json: Some(
+                    r#"{"url":"https://kb.lab.rustatian.me","grpc_url":"","token":"tok-2"}"#,
+                ),
+                expected_url: Some("https://kb.lab.rustatian.me"),
+            },
+            ImportCase {
+                name: "rejects missing token",
+                first_json: Some(
+                    r#"{"grpc_url":"grpcs://kb-grpc.lab.rustatian.me:9090","token":""}"#,
+                ),
+                second_json: None,
+                expected_url: None,
+            },
+            ImportCase {
+                name: "rejects missing both urls",
+                first_json: Some(r#"{"token":"tok-3"}"#),
+                second_json: None,
+                expected_url: None,
+            },
+            ImportCase {
+                name: "missing all files returns error",
+                first_json: None,
+                second_json: None,
+                expected_url: None,
+            },
+            ImportCase {
+                name: "malformed json rejected",
+                first_json: Some("{not json"),
+                second_json: None,
+                expected_url: None,
+            },
+        ];
+
+        for case in cases {
+            let dir = tempfile::tempdir().expect("create tempdir");
+            let first = dir.path().join("first.json");
+            let second = dir.path().join("second.json");
+            if let Some(body) = case.first_json {
+                fs::write(&first, body).expect("write first.json");
+            }
+            if let Some(body) = case.second_json {
+                fs::write(&second, body).expect("write second.json");
+            }
+
+            let actual = import_cli_config_from_paths(&[first, second]);
+            match case.expected_url {
+                Some(want_url) => {
+                    let imported =
+                        actual.unwrap_or_else(|err| panic!("case '{}' failed: {err}", case.name));
+                    assert_eq!(imported.grpc_url, want_url, "case '{}'", case.name);
+                }
+                None => {
+                    assert!(actual.is_err(), "case '{}' expected error", case.name);
+                }
+            }
+        }
+    }
+}

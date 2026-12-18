@@ -204,3 +204,62 @@ pub fn apply_theme(
     });
     Ok(mode)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_themes_deserialize_with_open_mono_font() {
+        let dark = dark_theme_config().expect("parse gruvbox dark config");
+        assert_eq!(dark.mode, ThemeMode::Dark);
+        assert_eq!(dark.font_size, Some(13.5));
+        assert_eq!(dark.mono_font_family.as_deref(), Some("OpenMono"));
+        assert_eq!(dark.colors.background.as_deref(), Some("#282828"));
+        assert_eq!(dark.colors.foreground.as_deref(), Some("#ebdbb2"));
+
+        let light = light_theme_config().expect("parse gruvbox light config");
+        assert_eq!(light.mode, ThemeMode::Light);
+        assert_eq!(light.font_size, Some(13.5));
+        assert_eq!(light.mono_font_family.as_deref(), Some("OpenMono"));
+        assert_eq!(light.colors.background.as_deref(), Some("#fbf1c7"));
+        assert_eq!(light.colors.foreground.as_deref(), Some("#282828"));
+    }
+
+    #[test]
+    fn theme_preference_cycle_and_resolution_table() {
+        struct PrefCase {
+            pref: ThemePreference,
+            next: ThemePreference,
+            system_dark: ThemeMode,
+            system_light: ThemeMode,
+        }
+
+        let cases = [
+            PrefCase {
+                pref: ThemePreference::Dark,
+                next: ThemePreference::Light,
+                system_dark: ThemeMode::Dark,
+                system_light: ThemeMode::Dark,
+            },
+            PrefCase {
+                pref: ThemePreference::Light,
+                next: ThemePreference::System,
+                system_dark: ThemeMode::Light,
+                system_light: ThemeMode::Light,
+            },
+            PrefCase {
+                pref: ThemePreference::System,
+                next: ThemePreference::Dark,
+                system_dark: ThemeMode::Dark,
+                system_light: ThemeMode::Light,
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(case.pref.next(), case.next);
+            assert_eq!(case.pref.resolve_mode(ThemeMode::Dark), case.system_dark);
+            assert_eq!(case.pref.resolve_mode(ThemeMode::Light), case.system_light);
+        }
+    }
+}

@@ -183,3 +183,203 @@ pub fn normalize_grpc_url(raw: &str) -> Result<NormalizedTarget, ApiError> {
         use_tls: spec.use_tls,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    enum ExpectedUrl {
+        Ok { uri: &'static str, use_tls: bool },
+        Err,
+    }
+
+    struct UrlCase {
+        name: &'static str,
+        input: &'static str,
+        expected: ExpectedUrl,
+    }
+
+    #[test]
+    fn normalize_grpc_url_table() {
+        let cases = [
+            UrlCase {
+                name: "grpcs explicit port",
+                input: "grpcs://kb-grpc.lab.rustatian.me:9090",
+                expected: ExpectedUrl::Ok {
+                    uri: "https://kb-grpc.lab.rustatian.me:9090",
+                    use_tls: true,
+                },
+            },
+            UrlCase {
+                name: "grpcs default port 443",
+                input: "grpcs://kb-grpc.lab.rustatian.me",
+                expected: ExpectedUrl::Ok {
+                    uri: "https://kb-grpc.lab.rustatian.me:443",
+                    use_tls: true,
+                },
+            },
+            UrlCase {
+                name: "grpcs trailing root slash trimmed",
+                input: "grpcs://kb-grpc.lab.rustatian.me/",
+                expected: ExpectedUrl::Ok {
+                    uri: "https://kb-grpc.lab.rustatian.me:443",
+                    use_tls: true,
+                },
+            },
+            UrlCase {
+                name: "https uppercase scheme",
+                input: "HTTPS://kb-grpc.lab.rustatian.me:8443",
+                expected: ExpectedUrl::Ok {
+                    uri: "https://kb-grpc.lab.rustatian.me:8443",
+                    use_tls: true,
+                },
+            },
+            UrlCase {
+                name: "grpc default port 9090",
+                input: "grpc://localhost",
+                expected: ExpectedUrl::Ok {
+                    uri: "http://localhost:9090",
+                    use_tls: false,
+                },
+            },
+            UrlCase {
+                name: "h2c explicit port",
+                input: "h2c://127.0.0.1:9091",
+                expected: ExpectedUrl::Ok {
+                    uri: "http://127.0.0.1:9091",
+                    use_tls: false,
+                },
+            },
+            UrlCase {
+                name: "http default port 80",
+                input: "http://127.0.0.1",
+                expected: ExpectedUrl::Ok {
+                    uri: "http://127.0.0.1:80",
+                    use_tls: false,
+                },
+            },
+            UrlCase {
+                name: "grpcs ipv6 literal",
+                input: "grpcs://[fd00:10:0:5::40]:9090",
+                expected: ExpectedUrl::Ok {
+                    uri: "https://[fd00:10:0:5::40]:9090",
+                    use_tls: true,
+                },
+            },
+            UrlCase {
+                name: "bare host port 443 enables tls",
+                input: "kb-grpc.lab.rustatian.me:443",
+                expected: ExpectedUrl::Ok {
+                    uri: "https://kb-grpc.lab.rustatian.me:443",
+                    use_tls: true,
+                },
+            },
+            UrlCase {
+                name: "bare host port 9090 plaintext",
+                input: "127.0.0.1:9090",
+                expected: ExpectedUrl::Ok {
+                    uri: "http://127.0.0.1:9090",
+                    use_tls: false,
+                },
+            },
+            UrlCase {
+                name: "bare bracketed ipv6 loopback",
+                input: "[::1]:9090",
+                expected: ExpectedUrl::Ok {
+                    uri: "http://[::1]:9090",
+                    use_tls: false,
+                },
+            },
+            UrlCase {
+                name: "empty",
+                input: "",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "whitespace only",
+                input: "   ",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "inner whitespace rejected",
+                input: "grpcs://host name:9090",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "unsupported scheme wss",
+                input: "wss://kb.example.com:443",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "userinfo rejected",
+                input: "grpcs://user:pass@host:9090",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "non-root path rejected",
+                input: "grpcs://host:9090/v1",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "query rejected",
+                input: "grpcs://host:9090?foo=bar",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "fragment rejected",
+                input: "grpcs://host:9090#frag",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "zero port rejected",
+                input: "grpcs://host:0",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "empty explicit port rejected",
+                input: "grpcs://host:/",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "bare host missing port rejected",
+                input: "bare-no-port",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "unbracketed ipv6 rejected",
+                input: "::1:9090",
+                expected: ExpectedUrl::Err,
+            },
+            UrlCase {
+                name: "overflow port rejected",
+                input: "host:99999",
+                expected: ExpectedUrl::Err,
+            },
+        ];
+
+        for case in cases {
+            let actual = normalize_grpc_url(case.input);
+            match case.expected {
+                ExpectedUrl::Ok { uri, use_tls } => {
+                    let target = actual.unwrap_or_else(|err| {
+                        panic!("case '{}' failed unexpectedly: {err}", case.name)
+                    });
+                    assert_eq!(target.uri, uri, "case '{}' uri mismatch", case.name);
+                    assert_eq!(
+                        target.use_tls, use_tls,
+                        "case '{}' use_tls mismatch",
+                        case.name
+                    );
+                }
+                ExpectedUrl::Err => {
+                    assert!(
+                        actual.is_err(),
+                        "case '{}' expected error but got {:?}",
+                        case.name,
+                        actual
+                    );
+                }
+            }
+        }
+    }
+}

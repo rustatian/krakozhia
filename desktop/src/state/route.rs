@@ -193,3 +193,156 @@ impl AppRoute {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DeepLinkCase {
+        name: &'static str,
+        input: &'static str,
+        expected: Option<AppRoute>,
+    }
+
+    #[test]
+    fn parse_deep_link_table() {
+        let cases = [
+            DeepLinkCase {
+                name: "home",
+                input: "krakozhia://home",
+                expected: Some(AppRoute::Home),
+            },
+            DeepLinkCase {
+                name: "reviews list",
+                input: "krakozhia://reviews",
+                expected: Some(AppRoute::Reviews),
+            },
+            DeepLinkCase {
+                name: "review detail",
+                input: "krakozhia://reviews/rev_42",
+                expected: Some(AppRoute::ReviewDetail {
+                    id: "rev_42".to_string(),
+                }),
+            },
+            DeepLinkCase {
+                name: "tutorials list",
+                input: "krakozhia://tutorials",
+                expected: Some(AppRoute::Tutorials),
+            },
+            DeepLinkCase {
+                name: "tutorial detail",
+                input: "krakozhia://tutorials/tut_7",
+                expected: Some(AppRoute::TutorialDetail {
+                    id: "tut_7".to_string(),
+                }),
+            },
+            DeepLinkCase {
+                name: "document slash id",
+                input: "krakozhia://documents/krakozhia/gpui-plan",
+                expected: Some(AppRoute::Document {
+                    id: "krakozhia/gpui-plan".to_string(),
+                }),
+            },
+            DeepLinkCase {
+                name: "document percent-encoded slash",
+                input: "krakozhia://documents/krakozhia%2Fgpui-plan",
+                expected: Some(AppRoute::Document {
+                    id: "krakozhia/gpui-plan".to_string(),
+                }),
+            },
+            DeepLinkCase {
+                name: "note id",
+                input: "krakozhia://notes/infra/vip-notes",
+                expected: Some(AppRoute::Note {
+                    id: "infra/vip-notes".to_string(),
+                }),
+            },
+            DeepLinkCase {
+                name: "project detail",
+                input: "krakozhia://projects/krakozhia",
+                expected: Some(AppRoute::Project {
+                    name: "krakozhia".to_string(),
+                }),
+            },
+            DeepLinkCase {
+                name: "learnings",
+                input: "krakozhia://learnings",
+                expected: Some(AppRoute::Learnings),
+            },
+            DeepLinkCase {
+                name: "resources",
+                input: "krakozhia://resources",
+                expected: Some(AppRoute::Resources),
+            },
+            DeepLinkCase {
+                name: "instructions",
+                input: "krakozhia://instructions",
+                expected: Some(AppRoute::Instructions),
+            },
+            DeepLinkCase {
+                name: "prompts",
+                input: "krakozhia://prompts",
+                expected: Some(AppRoute::Prompts),
+            },
+            DeepLinkCase {
+                name: "jobs",
+                input: "krakozhia://jobs",
+                expected: Some(AppRoute::Jobs),
+            },
+            DeepLinkCase {
+                name: "settings",
+                input: "krakozhia://settings",
+                expected: Some(AppRoute::Settings),
+            },
+            DeepLinkCase {
+                name: "triple slash rejected",
+                input: "krakozhia:///reviews/rev_42",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "trailing extra review segment rejected",
+                input: "krakozhia://reviews/a/b",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "empty documents rejected",
+                input: "krakozhia://documents/",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "empty notes rejected",
+                input: "krakozhia://notes",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "foreign https scheme rejected",
+                input: "https://kb.lab.rustatian.me/reviews/rev_42",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "userinfo rejected",
+                input: "krakozhia://user@reviews/rev_42",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "unknown host rejected",
+                input: "krakozhia://unknown",
+                expected: None,
+            },
+            DeepLinkCase {
+                name: "empty string rejected",
+                input: "",
+                expected: None,
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                AppRoute::parse_deep_link(case.input),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
+    }
+}
