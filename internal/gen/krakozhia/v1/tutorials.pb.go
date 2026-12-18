@@ -3502,6 +3502,7 @@ type TutorialEvent struct {
 	Workers           int32                  `protobuf:"varint,12,opt,name=workers,proto3" json:"workers,omitempty"`
 	ReplyingCommentId int64                  `protobuf:"varint,13,opt,name=replying_comment_id,json=replyingCommentId,proto3" json:"replying_comment_id,omitempty"`
 	NextAfterComment  int64                  `protobuf:"varint,14,opt,name=next_after_comment,json=nextAfterComment,proto3" json:"next_after_comment,omitempty"`
+	CommentStatus     CommentStatus          `protobuf:"varint,15,opt,name=comment_status,json=commentStatus,proto3,enum=krakozhia.v1.CommentStatus" json:"comment_status,omitempty"`
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -3632,6 +3633,13 @@ func (x *TutorialEvent) GetNextAfterComment() int64 {
 		return x.NextAfterComment
 	}
 	return 0
+}
+
+func (x *TutorialEvent) GetCommentStatus() CommentStatus {
+	if x != nil {
+		return x.CommentStatus
+	}
+	return CommentStatus_COMMENT_STATUS_UNSPECIFIED
 }
 
 type WatchTutorialEventsRequest struct {
@@ -4215,7 +4223,7 @@ const file_krakozhia_v1_tutorials_proto_rawDesc = "" +
 	"\x06status\x18\x02 \x01(\x0e2\x1c.krakozhia.v1.TutorialStatusR\x06status\x12G\n" +
 	"\rworker_status\x18\x03 \x01(\x0e2\".krakozhia.v1.WorkerPresenceStatusR\fworkerStatus\x12\x18\n" +
 	"\aworkers\x18\x04 \x01(\x05R\aworkers\x12.\n" +
-	"\x13replying_comment_id\x18\x05 \x01(\x03R\x11replyingCommentId\"\xf0\x04\n" +
+	"\x13replying_comment_id\x18\x05 \x01(\x03R\x11replyingCommentId\"\xb4\x05\n" +
 	"\rTutorialEvent\x12\x14\n" +
 	"\x05event\x18\x01 \x01(\tR\x05event\x12\x1f\n" +
 	"\vtutorial_id\x18\x02 \x01(\tR\n" +
@@ -4233,7 +4241,8 @@ const file_krakozhia_v1_tutorials_proto_rawDesc = "" +
 	"\rworker_status\x18\v \x01(\x0e2\".krakozhia.v1.WorkerPresenceStatusR\fworkerStatus\x12\x18\n" +
 	"\aworkers\x18\f \x01(\x05R\aworkers\x12.\n" +
 	"\x13replying_comment_id\x18\r \x01(\x03R\x11replyingCommentId\x12,\n" +
-	"\x12next_after_comment\x18\x0e \x01(\x03R\x10nextAfterCommentB\f\n" +
+	"\x12next_after_comment\x18\x0e \x01(\x03R\x10nextAfterComment\x12B\n" +
+	"\x0ecomment_status\x18\x0f \x01(\x0e2\x1b.krakozhia.v1.CommentStatusR\rcommentStatusB\f\n" +
 	"\n" +
 	"_review_idB\r\n" +
 	"\v_step_indexB\f\n" +
@@ -4420,51 +4429,52 @@ var file_krakozhia_v1_tutorials_proto_depIdxs = []int32{
 	68, // 56: krakozhia.v1.TutorialEvent.status:type_name -> krakozhia.v1.TutorialStatus
 	13, // 57: krakozhia.v1.TutorialEvent.comment:type_name -> krakozhia.v1.TutorialComment
 	70, // 58: krakozhia.v1.TutorialEvent.worker_status:type_name -> krakozhia.v1.WorkerPresenceStatus
-	71, // 59: krakozhia.v1.WatchTutorialEventsRequest.role:type_name -> krakozhia.v1.StreamRole
-	49, // 60: krakozhia.v1.WatchTutorialEventsResponse.initial_state:type_name -> krakozhia.v1.TutorialInitialState
-	50, // 61: krakozhia.v1.WatchTutorialEventsResponse.event:type_name -> krakozhia.v1.TutorialEvent
-	50, // 62: krakozhia.v1.WatchGlobalTutorialEventsResponse.event:type_name -> krakozhia.v1.TutorialEvent
-	15, // 63: krakozhia.v1.TutorialService.CreateTutorial:input_type -> krakozhia.v1.CreateTutorialRequest
-	17, // 64: krakozhia.v1.TutorialService.RequestTutorialFromReview:input_type -> krakozhia.v1.RequestTutorialFromReviewRequest
-	19, // 65: krakozhia.v1.TutorialService.ListTutorials:input_type -> krakozhia.v1.ListTutorialsRequest
-	21, // 66: krakozhia.v1.TutorialService.GetTutorial:input_type -> krakozhia.v1.GetTutorialRequest
-	23, // 67: krakozhia.v1.TutorialService.DeleteTutorial:input_type -> krakozhia.v1.DeleteTutorialRequest
-	27, // 68: krakozhia.v1.TutorialService.PushTutorialSteps:input_type -> krakozhia.v1.PushTutorialStepsRequest
-	29, // 69: krakozhia.v1.TutorialService.ClaimTutorial:input_type -> krakozhia.v1.ClaimTutorialRequest
-	31, // 70: krakozhia.v1.TutorialService.HeartbeatTutorial:input_type -> krakozhia.v1.HeartbeatTutorialRequest
-	33, // 71: krakozhia.v1.TutorialService.UpdateTutorialStatus:input_type -> krakozhia.v1.UpdateTutorialStatusRequest
-	35, // 72: krakozhia.v1.TutorialService.RetryTutorial:input_type -> krakozhia.v1.RetryTutorialRequest
-	37, // 73: krakozhia.v1.TutorialService.CancelTutorial:input_type -> krakozhia.v1.CancelTutorialRequest
-	39, // 74: krakozhia.v1.TutorialService.GetTutorialStepFiles:input_type -> krakozhia.v1.GetTutorialStepFilesRequest
-	41, // 75: krakozhia.v1.TutorialService.SetTutorialStepCompleted:input_type -> krakozhia.v1.SetTutorialStepCompletedRequest
-	43, // 76: krakozhia.v1.TutorialService.CreateTutorialComment:input_type -> krakozhia.v1.CreateTutorialCommentRequest
-	45, // 77: krakozhia.v1.TutorialService.UpdateTutorialCommentStatus:input_type -> krakozhia.v1.UpdateTutorialCommentStatusRequest
-	47, // 78: krakozhia.v1.TutorialService.DownloadTutorialArchive:input_type -> krakozhia.v1.DownloadTutorialArchiveRequest
-	51, // 79: krakozhia.v1.TutorialService.WatchTutorialEvents:input_type -> krakozhia.v1.WatchTutorialEventsRequest
-	53, // 80: krakozhia.v1.TutorialService.WatchGlobalTutorialEvents:input_type -> krakozhia.v1.WatchGlobalTutorialEventsRequest
-	16, // 81: krakozhia.v1.TutorialService.CreateTutorial:output_type -> krakozhia.v1.CreateTutorialResponse
-	18, // 82: krakozhia.v1.TutorialService.RequestTutorialFromReview:output_type -> krakozhia.v1.RequestTutorialFromReviewResponse
-	20, // 83: krakozhia.v1.TutorialService.ListTutorials:output_type -> krakozhia.v1.ListTutorialsResponse
-	22, // 84: krakozhia.v1.TutorialService.GetTutorial:output_type -> krakozhia.v1.GetTutorialResponse
-	24, // 85: krakozhia.v1.TutorialService.DeleteTutorial:output_type -> krakozhia.v1.DeleteTutorialResponse
-	28, // 86: krakozhia.v1.TutorialService.PushTutorialSteps:output_type -> krakozhia.v1.PushTutorialStepsResponse
-	30, // 87: krakozhia.v1.TutorialService.ClaimTutorial:output_type -> krakozhia.v1.ClaimTutorialResponse
-	32, // 88: krakozhia.v1.TutorialService.HeartbeatTutorial:output_type -> krakozhia.v1.HeartbeatTutorialResponse
-	34, // 89: krakozhia.v1.TutorialService.UpdateTutorialStatus:output_type -> krakozhia.v1.UpdateTutorialStatusResponse
-	36, // 90: krakozhia.v1.TutorialService.RetryTutorial:output_type -> krakozhia.v1.RetryTutorialResponse
-	38, // 91: krakozhia.v1.TutorialService.CancelTutorial:output_type -> krakozhia.v1.CancelTutorialResponse
-	40, // 92: krakozhia.v1.TutorialService.GetTutorialStepFiles:output_type -> krakozhia.v1.GetTutorialStepFilesResponse
-	42, // 93: krakozhia.v1.TutorialService.SetTutorialStepCompleted:output_type -> krakozhia.v1.SetTutorialStepCompletedResponse
-	44, // 94: krakozhia.v1.TutorialService.CreateTutorialComment:output_type -> krakozhia.v1.CreateTutorialCommentResponse
-	46, // 95: krakozhia.v1.TutorialService.UpdateTutorialCommentStatus:output_type -> krakozhia.v1.UpdateTutorialCommentStatusResponse
-	48, // 96: krakozhia.v1.TutorialService.DownloadTutorialArchive:output_type -> krakozhia.v1.DownloadTutorialArchiveResponse
-	52, // 97: krakozhia.v1.TutorialService.WatchTutorialEvents:output_type -> krakozhia.v1.WatchTutorialEventsResponse
-	54, // 98: krakozhia.v1.TutorialService.WatchGlobalTutorialEvents:output_type -> krakozhia.v1.WatchGlobalTutorialEventsResponse
-	81, // [81:99] is the sub-list for method output_type
-	63, // [63:81] is the sub-list for method input_type
-	63, // [63:63] is the sub-list for extension type_name
-	63, // [63:63] is the sub-list for extension extendee
-	0,  // [0:63] is the sub-list for field type_name
+	65, // 59: krakozhia.v1.TutorialEvent.comment_status:type_name -> krakozhia.v1.CommentStatus
+	71, // 60: krakozhia.v1.WatchTutorialEventsRequest.role:type_name -> krakozhia.v1.StreamRole
+	49, // 61: krakozhia.v1.WatchTutorialEventsResponse.initial_state:type_name -> krakozhia.v1.TutorialInitialState
+	50, // 62: krakozhia.v1.WatchTutorialEventsResponse.event:type_name -> krakozhia.v1.TutorialEvent
+	50, // 63: krakozhia.v1.WatchGlobalTutorialEventsResponse.event:type_name -> krakozhia.v1.TutorialEvent
+	15, // 64: krakozhia.v1.TutorialService.CreateTutorial:input_type -> krakozhia.v1.CreateTutorialRequest
+	17, // 65: krakozhia.v1.TutorialService.RequestTutorialFromReview:input_type -> krakozhia.v1.RequestTutorialFromReviewRequest
+	19, // 66: krakozhia.v1.TutorialService.ListTutorials:input_type -> krakozhia.v1.ListTutorialsRequest
+	21, // 67: krakozhia.v1.TutorialService.GetTutorial:input_type -> krakozhia.v1.GetTutorialRequest
+	23, // 68: krakozhia.v1.TutorialService.DeleteTutorial:input_type -> krakozhia.v1.DeleteTutorialRequest
+	27, // 69: krakozhia.v1.TutorialService.PushTutorialSteps:input_type -> krakozhia.v1.PushTutorialStepsRequest
+	29, // 70: krakozhia.v1.TutorialService.ClaimTutorial:input_type -> krakozhia.v1.ClaimTutorialRequest
+	31, // 71: krakozhia.v1.TutorialService.HeartbeatTutorial:input_type -> krakozhia.v1.HeartbeatTutorialRequest
+	33, // 72: krakozhia.v1.TutorialService.UpdateTutorialStatus:input_type -> krakozhia.v1.UpdateTutorialStatusRequest
+	35, // 73: krakozhia.v1.TutorialService.RetryTutorial:input_type -> krakozhia.v1.RetryTutorialRequest
+	37, // 74: krakozhia.v1.TutorialService.CancelTutorial:input_type -> krakozhia.v1.CancelTutorialRequest
+	39, // 75: krakozhia.v1.TutorialService.GetTutorialStepFiles:input_type -> krakozhia.v1.GetTutorialStepFilesRequest
+	41, // 76: krakozhia.v1.TutorialService.SetTutorialStepCompleted:input_type -> krakozhia.v1.SetTutorialStepCompletedRequest
+	43, // 77: krakozhia.v1.TutorialService.CreateTutorialComment:input_type -> krakozhia.v1.CreateTutorialCommentRequest
+	45, // 78: krakozhia.v1.TutorialService.UpdateTutorialCommentStatus:input_type -> krakozhia.v1.UpdateTutorialCommentStatusRequest
+	47, // 79: krakozhia.v1.TutorialService.DownloadTutorialArchive:input_type -> krakozhia.v1.DownloadTutorialArchiveRequest
+	51, // 80: krakozhia.v1.TutorialService.WatchTutorialEvents:input_type -> krakozhia.v1.WatchTutorialEventsRequest
+	53, // 81: krakozhia.v1.TutorialService.WatchGlobalTutorialEvents:input_type -> krakozhia.v1.WatchGlobalTutorialEventsRequest
+	16, // 82: krakozhia.v1.TutorialService.CreateTutorial:output_type -> krakozhia.v1.CreateTutorialResponse
+	18, // 83: krakozhia.v1.TutorialService.RequestTutorialFromReview:output_type -> krakozhia.v1.RequestTutorialFromReviewResponse
+	20, // 84: krakozhia.v1.TutorialService.ListTutorials:output_type -> krakozhia.v1.ListTutorialsResponse
+	22, // 85: krakozhia.v1.TutorialService.GetTutorial:output_type -> krakozhia.v1.GetTutorialResponse
+	24, // 86: krakozhia.v1.TutorialService.DeleteTutorial:output_type -> krakozhia.v1.DeleteTutorialResponse
+	28, // 87: krakozhia.v1.TutorialService.PushTutorialSteps:output_type -> krakozhia.v1.PushTutorialStepsResponse
+	30, // 88: krakozhia.v1.TutorialService.ClaimTutorial:output_type -> krakozhia.v1.ClaimTutorialResponse
+	32, // 89: krakozhia.v1.TutorialService.HeartbeatTutorial:output_type -> krakozhia.v1.HeartbeatTutorialResponse
+	34, // 90: krakozhia.v1.TutorialService.UpdateTutorialStatus:output_type -> krakozhia.v1.UpdateTutorialStatusResponse
+	36, // 91: krakozhia.v1.TutorialService.RetryTutorial:output_type -> krakozhia.v1.RetryTutorialResponse
+	38, // 92: krakozhia.v1.TutorialService.CancelTutorial:output_type -> krakozhia.v1.CancelTutorialResponse
+	40, // 93: krakozhia.v1.TutorialService.GetTutorialStepFiles:output_type -> krakozhia.v1.GetTutorialStepFilesResponse
+	42, // 94: krakozhia.v1.TutorialService.SetTutorialStepCompleted:output_type -> krakozhia.v1.SetTutorialStepCompletedResponse
+	44, // 95: krakozhia.v1.TutorialService.CreateTutorialComment:output_type -> krakozhia.v1.CreateTutorialCommentResponse
+	46, // 96: krakozhia.v1.TutorialService.UpdateTutorialCommentStatus:output_type -> krakozhia.v1.UpdateTutorialCommentStatusResponse
+	48, // 97: krakozhia.v1.TutorialService.DownloadTutorialArchive:output_type -> krakozhia.v1.DownloadTutorialArchiveResponse
+	52, // 98: krakozhia.v1.TutorialService.WatchTutorialEvents:output_type -> krakozhia.v1.WatchTutorialEventsResponse
+	54, // 99: krakozhia.v1.TutorialService.WatchGlobalTutorialEvents:output_type -> krakozhia.v1.WatchGlobalTutorialEventsResponse
+	82, // [82:100] is the sub-list for method output_type
+	64, // [64:82] is the sub-list for method input_type
+	64, // [64:64] is the sub-list for extension type_name
+	64, // [64:64] is the sub-list for extension extendee
+	0,  // [0:64] is the sub-list for field type_name
 }
 
 func init() { file_krakozhia_v1_tutorials_proto_init() }

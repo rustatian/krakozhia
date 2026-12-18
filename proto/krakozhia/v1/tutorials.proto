@@ -401,6 +401,7 @@ message TutorialEvent {
   int32 workers = 12;
   int64 replying_comment_id = 13;
   int64 next_after_comment = 14;
+  CommentStatus comment_status = 15;
 }
 
 message WatchTutorialEventsRequest {

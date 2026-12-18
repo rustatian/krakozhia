@@ -462,12 +462,19 @@ func tutorialEventToProto(ev *api.TutorialEvent) *pb.TutorialEvent {
 	if ev.StepIndex != nil {
 		stepIdx = new(clampInt32(*ev.StepIndex))
 	}
+	var tutStatus pb.TutorialStatus
+	var commentStatus pb.CommentStatus
+	if ev.Event == "comment.status" {
+		commentStatus = commentStatusToProto(ev.Status)
+	} else {
+		tutStatus = tutorialStatusToProto(ev.Status)
+	}
 	return &pb.TutorialEvent{
 		Event:             ev.Event,
 		TutorialId:        ev.TutorialID,
 		ReviewId:          ev.ReviewID,
 		Project:           ev.Project,
-		Status:            tutorialStatusToProto(ev.Status),
+		Status:            tutStatus,
 		StatusMessage:     ev.StatusMessage,
 		ErrorMessage:      ev.ErrorMessage,
 		StepIndex:         stepIdx,
@@ -477,5 +484,6 @@ func tutorialEventToProto(ev *api.TutorialEvent) *pb.TutorialEvent {
 		Workers:           clampInt32(ev.Workers),
 		ReplyingCommentId: ev.ReplyingCommentID,
 		NextAfterComment:  ev.AfterComment,
+		CommentStatus:     commentStatus,
 	}
 }

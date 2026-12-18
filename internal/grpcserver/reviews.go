@@ -589,6 +589,14 @@ func (s *reviewServer) ReplyReviewFinding(ctx context.Context, req *pb.ReplyRevi
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
+	updatedSeverity, err := findingSeverityFromProto(req.GetUpdatedSeverity())
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
+	updatedLikelihood, err := findingLikelihoodFromProto(req.GetUpdatedLikelihood())
+	if err != nil {
+		return nil, toGRPCError(err)
+	}
 	svc := s.srv.Reviews()
 	res, err := svc.ReplyFinding(ctx, &store.RecordReviewFindingReplyInput{
 		ReviewID:          req.GetReviewId(),
@@ -599,8 +607,8 @@ func (s *reviewServer) ReplyReviewFinding(ctx context.Context, req *pb.ReplyRevi
 		SessionID:         req.GetSessionId(),
 		Stance:            stance,
 		BodyMD:            req.GetBodyMd(),
-		UpdatedSeverity:   req.GetUpdatedSeverity(),
-		UpdatedLikelihood: req.GetUpdatedLikelihood(),
+		UpdatedSeverity:   updatedSeverity,
+		UpdatedLikelihood: updatedLikelihood,
 		References:        codeReferencesFromProto(req.GetReferences()),
 	})
 	if err != nil {
