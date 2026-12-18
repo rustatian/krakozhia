@@ -1,0 +1,24 @@
+# Expose gRPC port 9090 directly through an L4 LoadBalancer Service to avoid L7 proxy stream idle timeouts.
+# Pair this Service with native Go TLS by mounting a cert-manager TLS Secret at /etc/krakozhia/tls
+# and setting KRAKOZHIA_GRPC_TLS_CERT=/etc/krakozhia/tls/tls.crt and KRAKOZHIA_GRPC_TLS_KEY=/etc/krakozhia/tls/tls.key.
+apiVersion: v1
+kind: Service
+metadata:
+  name: krakozhia-grpc-lb
+  namespace: krakozhia
+  labels:
+    app.kubernetes.io/name: krakozhia
+    app.kubernetes.io/part-of: krakozhia
+spec:
+  type: LoadBalancer
+  ipFamilyPolicy: PreferDualStack
+  ipFamilies:
+    - IPv4
+    - IPv6
+  ports:
+    - name: grpc
+      port: 9090
+      targetPort: grpc
+      protocol: TCP
+  selector:
+    app.kubernetes.io/name: krakozhia

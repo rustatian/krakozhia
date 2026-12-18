@@ -92,7 +92,7 @@ Create `~/.config/krakozhia/config.json` with mode `0600` (or set `KRAKOZHIA_API
 ```json
 {
   "url": "https://kb.example.com",
-  "grpc_url": "grpcs://grpc.example.com:443",
+  "grpc_url": "grpcs://grpc.example.com:9090",
   "token": "<bearer-token>",
   "max_distance": 0.42,
   "min_text_score": 0.75,
@@ -166,6 +166,8 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `KRAKOZHIA_API_TOKEN` | required | Bearer token for `/mcp`, `/api/v1/*`, and `krakozhia.v1.*` gRPC services |
 | `KRAKOZHIA_LISTEN` | `:8080` | HTTP listen address |
 | `KRAKOZHIA_GRPC_LISTEN` | `:9090` | gRPC listen address |
+| `KRAKOZHIA_GRPC_TLS_CERT` | empty | Optional PEM TLS certificate file for `:9090` gRPC (hot-reloaded on renewal; requires `KRAKOZHIA_GRPC_TLS_KEY`) |
+| `KRAKOZHIA_GRPC_TLS_KEY` | empty | Optional PEM TLS private key file for `:9090` gRPC (hot-reloaded on renewal; requires `KRAKOZHIA_GRPC_TLS_CERT`) |
 | `KRAKOZHIA_PUBLIC_URL` | empty | Optional canonical external base URL (such as `https://kb.example.com`) used to build `/reviews/<id>` links returned by CLI and MCP |
 | `KRAKOZHIA_VERTEX_PROJECT` | empty | GCP project ID for Vertex AI inference and Discovery Engine reranking (omit to run without inference) |
 | `KRAKOZHIA_VERTEX_LOCATION` | `global` | Vertex AI location for Gemini 4, `gemini-embedding-2`, and Discovery Engine Ranking |

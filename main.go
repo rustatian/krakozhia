@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 
+	"google.golang.org/grpc/credentials"
+
 	"github.com/rustatian/krakozhia/internal/cli"
 	"github.com/rustatian/krakozhia/internal/enrich"
 	"github.com/rustatian/krakozhia/internal/githubsync"
@@ -60,6 +62,14 @@ func runServe() error {
 
 	listen := cmp.Or(os.Getenv("KRAKOZHIA_LISTEN"), ":8080")
 	grpcListen := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_LISTEN")), ":9090")
+	grpcTLSCreds, err := loadGRPCTLSCredentials(
+		os.Getenv("KRAKOZHIA_GRPC_TLS_CERT"),
+		os.Getenv("KRAKOZHIA_GRPC_TLS_KEY"),
+		slog.Default(),
+	)
+	if err != nil {
+		return err
+	}
 	publicURL, err := normalizePublicURL(os.Getenv("KRAKOZHIA_PUBLIC_URL"))
 	if err != nil {
 		return err
@@ -153,8 +163,9 @@ func runServe() error {
 	}
 
 	grpcSrv := grpcserver.New(grpcserver.Config{
-		Server: srv,
-		Token:  token,
+		Server:         srv,
+		Token:          token,
+		TLSCredentials: grpcTLSCreds,
 	})
 	grpcLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcListen)
 	if err != nil {
@@ -200,7 +211,11 @@ func runServe() error {
 		}
 	})
 	wg.Go(func() {
-		_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve grpc listening on %s\n", grpcListen)
+		if grpcTLSCreds != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve grpc (tls) listening on %s\n", grpcListen)
+		} else {
+			_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve grpc listening on %s\n", grpcListen)
+		}
 		if err := grpcSrv.Serve(grpcLis); err != nil {
 			errCh <- fmt.Errorf("grpc serve: %w", err)
 		}
@@ -297,6 +312,18 @@ func buildReviewAuditClient() (*reviewwf.Client, error) {
 		UIURL:             uiURL,
 		Lazy:              true,
 	})
+}
+
+func loadGRPCTLSCredentials(certFile, keyFile string, logger *slog.Logger) (credentials.TransportCredentials, error) {
+	cleanCert := strings.TrimSpace(certFile)
+	cleanKey := strings.TrimSpace(keyFile)
+	if cleanCert == "" && cleanKey == "" {
+		return nil, nil
+	}
+	if cleanCert == "" || cleanKey == "" {
+		return nil, errors.New("KRAKOZHIA_GRPC_TLS_CERT and KRAKOZHIA_GRPC_TLS_KEY must both be set")
+	}
+	return grpcserver.NewTLSCredentials(cleanCert, cleanKey, logger)
 }
 
 func normalizePublicURL(raw string) (string, error) {
