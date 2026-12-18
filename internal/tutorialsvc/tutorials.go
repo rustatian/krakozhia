@@ -498,7 +498,7 @@ func (s *Service) handleDownloadTutorialArchive(w http.ResponseWriter, r *http.R
 	}
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
 	_, _ = w.Write(archiveBytes) //nolint:gosec // binary application/gzip attachment served with nosniff.
 }
