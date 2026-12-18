@@ -144,3 +144,34 @@ func (s *Service) RegisterBrowserRoutes(handle func(pattern string, fn http.Hand
 func (s *Service) reviewURL(ctx context.Context, r *http.Request, reviewID string) string {
 	return httpx.EntityURL(ctx, r, s.publicURL, "/reviews/", reviewID)
 }
+
+// ReviewURL returns the canonical web link for reviewID using the service public URL configuration.
+func (s *Service) ReviewURL(ctx context.Context, reviewID string) string {
+	return s.reviewURL(ctx, nil, reviewID)
+}
+
+// AuditWorkflowURL returns the Temporal Web UI execution URL when configured.
+func (s *Service) AuditWorkflowURL(workflowID, runID string) string {
+	return s.auditWorkflowURL(workflowID, runID)
+}
+
+// TemporalUIURL returns the configured Temporal Web UI base URL, if available.
+func (s *Service) TemporalUIURL() string {
+	if s == nil || s.auditWF == nil {
+		return ""
+	}
+	if p, ok := s.auditWF.(interface{ UIURL() string }); ok {
+		return p.UIURL()
+	}
+	return ""
+}
+
+// HasAuditWorkflow reports whether Temporal audit workflows are configured.
+func (s *Service) HasAuditWorkflow() bool {
+	return s != nil && s.auditWF != nil
+}
+
+// HasBranchSyncer reports whether GitHub branch syncing is configured for reviews.
+func (s *Service) HasBranchSyncer() bool {
+	return s != nil && s.branchSyncer != nil
+}

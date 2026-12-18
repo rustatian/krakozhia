@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rustatian/krakozhia/internal/reviewsvc"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -32,7 +33,7 @@ func TestBuildCompareFilesMeta(t *testing.T) {
 		{Path: "head_only_add.go", AfterSHA: "hhh", ChangeType: store.FileChangeAdded, AddedLines: 12},
 	}
 
-	got := buildCompareFilesMeta(base, head)
+	got := reviewsvc.BuildCompareFilesMeta(base, head)
 	want := map[string]string{
 		"change.go":          store.FileChangeModified,
 		"deleted_in_head.go": store.FileChangeDeleted,

@@ -2,6 +2,7 @@ package reviewsvc
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"net/http"
@@ -15,6 +16,236 @@ import (
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
+
+// WatchOptions configures transport-neutral review event streaming.
+type WatchOptions struct {
+	ReviewID               string
+	IsAgent                bool
+	AfterComment           int64
+	IgnoreApproved         bool
+	IgnoreApprovedRevision int
+}
+
+// WatchInitialState describes the initial review and presence state emitted when a watch stream starts.
+type WatchInitialState struct {
+	ReviewID          string
+	ReviewStatus      string
+	CurrentRevision   int
+	AgentStatus       string
+	Watchers          int
+	ReplyingCommentID int64
+}
+
+// Watch streams review lifecycle, presence, and comment events for an agent or passive viewer.
+func (s *Service) Watch(
+	ctx context.Context,
+	opts WatchOptions,
+	emitInitial func(WatchInitialState) error,
+	emitEvent func(api.ReviewEvent) error,
+) error {
+	reviewID := strings.TrimSpace(opts.ReviewID)
+	if reviewID == "" {
+		return httpx.BadRequestError{Msg: "review_id is required"}
+	}
+	if opts.AfterComment < 0 {
+		return httpx.BadRequestError{Msg: "after_comment must be non-negative"}
+	}
+	if opts.IgnoreApprovedRevision < 0 {
+		return httpx.BadRequestError{Msg: "ignore_approved_revision must be non-negative"}
+	}
+	if s.store == nil {
+		return httpx.ServiceUnavailableError{Msg: "store unavailable"}
+	}
+	if !opts.IsAgent {
+		return s.watchViewer(ctx, reviewID, emitInitial, emitEvent)
+	}
+	return s.watchAgent(ctx, WatchOptions{
+		ReviewID:               reviewID,
+		IsAgent:                true,
+		AfterComment:           opts.AfterComment,
+		IgnoreApproved:         opts.IgnoreApproved,
+		IgnoreApprovedRevision: opts.IgnoreApprovedRevision,
+	}, emitInitial, emitEvent)
+}
+
+func (s *Service) watchAgent(
+	ctx context.Context,
+	opts WatchOptions,
+	emitInitial func(WatchInitialState) error,
+	emitEvent func(api.ReviewEvent) error,
+) error {
+	// Subscribe before reading Postgres so concurrent comments cannot slip between query and stream attach.
+	sub, initialPresence := s.hub.subscribe(opts.ReviewID, true)
+	if sub == nil {
+		return nil
+	}
+	defer s.hub.unsubscribe(sub)
+
+	watchState, err := s.store.ListHumanReviewCommentsAfter(ctx, opts.ReviewID, opts.AfterComment)
+	if err != nil {
+		return err
+	}
+	missed := watchState.Comments
+	reviewStatus := watchState.Status
+	currentRevision := watchState.CurrentRevision
+
+	ignoreApproved := opts.IgnoreApproved
+	var suppressedRev int
+	if !ignoreApproved || reviewStatus != store.ReviewStatusApproved || (opts.IgnoreApprovedRevision > 0 && currentRevision > opts.IgnoreApprovedRevision) {
+		ignoreApproved = false
+	} else {
+		suppressedRev = cmp.Or(opts.IgnoreApprovedRevision, currentRevision)
+	}
+
+	var pendingAudit *store.ReviewAuditWakeup
+	if len(missed) == 0 && reviewStatus != store.ReviewStatusArchived && (reviewStatus != store.ReviewStatusApproved || ignoreApproved) {
+		pendingAudit, err = s.store.GetPendingReviewAuditWakeup(ctx, opts.ReviewID)
+		if err != nil {
+			return err
+		}
+	}
+
+	if emitInitial != nil {
+		if err := emitInitial(WatchInitialState{
+			ReviewID:          opts.ReviewID,
+			ReviewStatus:      reviewStatus,
+			CurrentRevision:   currentRevision,
+			AgentStatus:       initialPresence.AgentStatus,
+			Watchers:          initialPresence.Watchers,
+			ReplyingCommentID: initialPresence.ReplyingCommentID,
+		}); err != nil {
+			return err
+		}
+	}
+
+	replayMaxID := opts.AfterComment
+	lastCursor := opts.AfterComment
+	if len(missed) > 0 {
+		for i := range missed {
+			c := missed[i]
+			evType := "comment.created"
+			if c.ParentID != nil {
+				evType = "comment.replied"
+			}
+			if err := emitEvent(api.ReviewEvent{
+				Event:        evType,
+				ReviewID:     opts.ReviewID,
+				Revision:     c.Revision,
+				Comment:      &c,
+				AfterComment: c.ID,
+			}); err != nil {
+				return err
+			}
+			replayMaxID = max(replayMaxID, c.ID)
+		}
+		lastCursor = replayMaxID
+	} else {
+		if reviewStatus == store.ReviewStatusArchived || (reviewStatus == store.ReviewStatusApproved && !ignoreApproved) {
+			return emitEvent(api.ReviewEvent{
+				Event:        "review.status",
+				ReviewID:     opts.ReviewID,
+				Revision:     currentRevision,
+				Status:       reviewStatus,
+				AfterComment: opts.AfterComment,
+			})
+		}
+		if pendingAudit != nil {
+			if err := emitEvent(api.ReviewEvent{
+				Event:        pendingAudit.Event,
+				ReviewID:     opts.ReviewID,
+				Revision:     pendingAudit.Revision,
+				AuditID:      pendingAudit.AuditID,
+				AuditStatus:  pendingAudit.AuditStatus,
+				AfterComment: opts.AfterComment,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-s.hub.done:
+			return nil
+		case ev := <-sub.ch:
+			if ev.Event == "revision.created" ||
+				ev.Event == "revision.ready" ||
+				(ev.Event == "review.status" && ev.Status != store.ReviewStatusApproved) ||
+				(ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved && suppressedRev > 0 && ev.Revision > suppressedRev) {
+				ignoreApproved = false
+				suppressedRev = 0
+			}
+			if ignoreApproved && ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved {
+				continue
+			}
+			if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
+				if ev.Comment.ID <= replayMaxID {
+					continue
+				}
+				lastCursor = max(lastCursor, ev.Comment.ID)
+			}
+			if ev.AfterComment == 0 && lastCursor > 0 {
+				ev.AfterComment = lastCursor
+			}
+			if err := emitEvent(ev); err != nil {
+				return err
+			}
+			if ev.Event == "review.deleted" {
+				return nil
+			}
+		}
+	}
+}
+
+func (s *Service) watchViewer(
+	ctx context.Context,
+	reviewID string,
+	emitInitial func(WatchInitialState) error,
+	emitEvent func(api.ReviewEvent) error,
+) error {
+	// Subscribe before reading Postgres so concurrent updates cannot slip between state read and stream attach.
+	sub, initialPresence := s.hub.subscribe(reviewID, false)
+	if sub == nil {
+		return nil
+	}
+	defer s.hub.unsubscribe(sub)
+
+	state, err := s.store.ListHumanReviewCommentsAfter(ctx, reviewID, 0)
+	if err != nil {
+		return err
+	}
+
+	if emitInitial != nil {
+		if err := emitInitial(WatchInitialState{
+			ReviewID:          reviewID,
+			ReviewStatus:      state.Status,
+			CurrentRevision:   state.CurrentRevision,
+			AgentStatus:       initialPresence.AgentStatus,
+			Watchers:          initialPresence.Watchers,
+			ReplyingCommentID: initialPresence.ReplyingCommentID,
+		}); err != nil {
+			return err
+		}
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-s.hub.done:
+			return nil
+		case ev := <-sub.ch:
+			if err := emitEvent(ev); err != nil {
+				return err
+			}
+			if ev.Event == "review.deleted" {
+				return nil
+			}
+		}
+	}
+}
 
 const (
 	humanCommentReplyGrace = 90 * time.Second

@@ -22,6 +22,11 @@ const (
 	maxRerankPassageRunes = 2000
 )
 
+// SearchKnowledge executes hybrid, vector, or lexical search across indexed knowledge records.
+func (s *Server) SearchKnowledge(ctx context.Context, req api.SearchRequest) (api.SearchResponse, error) {
+	return s.searchKnowledge(ctx, req)
+}
+
 func (s *Server) searchKnowledge(ctx context.Context, req api.SearchRequest) (api.SearchResponse, error) {
 	if strings.TrimSpace(req.Query) == "" {
 		return api.SearchResponse{}, httpx.BadRequestError{Msg: "query is required"}

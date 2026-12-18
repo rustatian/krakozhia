@@ -16,6 +16,11 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
+// SaveDocument validates, secret-scans, chunks, embeds, and persists a document revision.
+func (s *Server) SaveDocument(ctx context.Context, req api.SaveDocumentRequest) (store.SaveDocumentResult, error) {
+	return s.saveDocument(ctx, req)
+}
+
 func (s *Server) saveDocument(ctx context.Context, req api.SaveDocumentRequest) (store.SaveDocumentResult, error) {
 	project, err := store.ValidateProjectName(req.Project)
 	if err != nil {
@@ -72,6 +77,11 @@ func (s *Server) saveDocument(ctx context.Context, req api.SaveDocumentRequest) 
 	})
 }
 
+// GetDocument loads either a full document revision or one chunk section by ID.
+func (s *Server) GetDocument(ctx context.Context, id string, revision int) (api.GetDocumentResponse, error) {
+	return s.getDocument(ctx, id, revision)
+}
+
 func (s *Server) getDocument(ctx context.Context, id string, revision int) (api.GetDocumentResponse, error) {
 	if strings.TrimSpace(id) == "" {
 		return api.GetDocumentResponse{}, httpx.BadRequestError{Msg: "id is required"}
@@ -125,6 +135,11 @@ func (s *Server) getDocument(ctx context.Context, id string, revision int) (api.
 	return api.GetDocumentResponse{Kind: "document", Document: &doc}, nil
 }
 
+// SaveNote validates, secret-scans, embeds, and upserts one memory note.
+func (s *Server) SaveNote(ctx context.Context, req api.SaveNoteRequest) error {
+	return s.saveNote(ctx, req)
+}
+
 func (s *Server) saveNote(ctx context.Context, req api.SaveNoteRequest) error {
 	if strings.TrimSpace(req.ID) == "" || strings.TrimSpace(req.Project) == "" ||
 		strings.TrimSpace(req.NoteType) == "" || strings.TrimSpace(req.Name) == "" {
@@ -153,6 +168,11 @@ func (s *Server) saveNote(ctx context.Context, req api.SaveNoteRequest) error {
 	})
 }
 
+// SyncNotes upserts and deletes notes in a single batch and returns per-item errors.
+func (s *Server) SyncNotes(ctx context.Context, req api.SyncNotesRequest) api.SyncNotesResponse {
+	return s.syncNotes(ctx, req)
+}
+
 func (s *Server) syncNotes(ctx context.Context, req api.SyncNotesRequest) api.SyncNotesResponse {
 	var res api.SyncNotesResponse
 	for _, n := range req.Notes {
@@ -170,6 +190,11 @@ func (s *Server) syncNotes(ctx context.Context, req api.SyncNotesRequest) api.Sy
 		}
 	}
 	return res
+}
+
+// RecordBenchmark validates and persists one structured benchmark measurement.
+func (s *Server) RecordBenchmark(ctx context.Context, in store.RecordBenchmarkInput) (store.Benchmark, error) {
+	return s.recordBenchmark(ctx, in)
 }
 
 func (s *Server) recordBenchmark(ctx context.Context, in store.RecordBenchmarkInput) (store.Benchmark, error) {

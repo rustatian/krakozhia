@@ -74,6 +74,11 @@ func buildMCPScopeFilter(project string, languages []string) (parsedScopeFilter,
 	return scope, nil
 }
 
+// ListResources queries curated resources using the given filter.
+func (s *Server) ListResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error) {
+	return s.listResources(ctx, filter)
+}
+
 func (s *Server) listResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error) {
 	rows, err := s.store.ListResources(ctx, filter)
 	if err != nil {
@@ -99,6 +104,27 @@ func resourceInputFromAPI(req *api.SaveResourceRequest) store.SaveResourceInput 
 	}
 }
 
+// SaveResource validates, secret-scans, embeds, and persists a curated resource.
+// When autoSlug is true and in.ID is blank, a unique slug is generated from title and URL.
+func (s *Server) SaveResource(ctx context.Context, in *store.SaveResourceInput, autoSlug bool) (store.Resource, error) {
+	if in == nil {
+		return store.Resource{}, httpx.BadRequestError{Msg: "resource input is required"}
+	}
+	copyIn := *in
+	if autoSlug && strings.TrimSpace(copyIn.ID) == "" {
+		normURL, err := store.NormalizeResourceURL(strings.TrimSpace(copyIn.URL))
+		if err != nil {
+			return store.Resource{}, httpx.BadRequestError{Msg: err.Error()}
+		}
+		picked, err := s.pickUniqueResourceID(ctx, store.SlugifyResourceID(strings.TrimSpace(copyIn.Title), normURL), normURL)
+		if err != nil {
+			return store.Resource{}, err
+		}
+		copyIn.ID = picked
+	}
+	return s.saveResource(ctx, &copyIn)
+}
+
 func (s *Server) saveResource(ctx context.Context, in *store.SaveResourceInput) (store.Resource, error) {
 	if err := store.ValidateResourceInput(in); err != nil {
 		return store.Resource{}, httpx.BadRequestError{Msg: err.Error()}
@@ -117,12 +143,22 @@ func (s *Server) saveResource(ctx context.Context, in *store.SaveResourceInput) 
 	return s.store.SaveResource(ctx, in)
 }
 
+// GetResource fetches one curated resource by ID.
+func (s *Server) GetResource(ctx context.Context, id string) (store.Resource, error) {
+	return s.getResource(ctx, id)
+}
+
 func (s *Server) getResource(ctx context.Context, id string) (store.Resource, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return store.Resource{}, httpx.BadRequestError{Msg: "id is required"}
 	}
 	return s.store.GetResource(ctx, id)
+}
+
+// DeleteResource deletes one curated resource and its record links.
+func (s *Server) DeleteResource(ctx context.Context, id string) error {
+	return s.deleteResource(ctx, id)
 }
 
 func (s *Server) deleteResource(ctx context.Context, id string) error {

@@ -237,38 +237,60 @@ func (s *Service) handleStartReviewAudit(w http.ResponseWriter, r *http.Request)
 	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
-func (s *Service) handleListReviewAudits(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("id"))
-	audits, err := s.store.ListReviewAudits(r.Context(), reviewID)
+// ListAudits returns all audit summaries and the newest audit detail for a review.
+func (s *Service) ListAudits(ctx context.Context, reviewID string) (api.ListReviewAuditsResponse, error) {
+	audits, err := s.store.ListReviewAudits(ctx, reviewID)
 	if err != nil {
-		httpx.WriteError(w, err)
-		return
+		return api.ListReviewAuditsResponse{}, err
 	}
-	latest, err := s.store.GetLatestReviewAudit(r.Context(), reviewID, 0)
+	latest, err := s.store.GetLatestReviewAudit(ctx, reviewID, 0)
 	if err != nil {
-		httpx.WriteError(w, err)
-		return
+		return api.ListReviewAuditsResponse{}, err
 	}
 	var latestResp *api.ReviewAuditDetailResponse
 	if latest != nil {
 		resp := s.auditDetailResponse(latest)
 		latestResp = &resp
 	}
-	httpx.WriteJSON(w, http.StatusOK, api.ListReviewAuditsResponse{
+	return api.ListReviewAuditsResponse{
 		Audits:      audits,
 		LatestAudit: latestResp,
-	})
+	}, nil
+}
+
+// GetAudit loads one review audit detail including runs and findings.
+func (s *Service) GetAudit(ctx context.Context, reviewID, auditID string) (api.ReviewAuditDetailResponse, error) {
+	detail, err := s.store.GetReviewAudit(ctx, reviewID, auditID)
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, err
+	}
+	return s.auditDetailResponse(&detail), nil
+}
+
+// GetAuditPrompts returns the saved reviewer prompts and injected contexts for one audit.
+func (s *Service) GetAuditPrompts(ctx context.Context, reviewID, auditID string) ([]store.ReviewAuditRunPrompt, error) {
+	return s.store.ListReviewAuditRunPrompts(ctx, reviewID, auditID)
+}
+
+func (s *Service) handleListReviewAudits(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	resp, err := s.ListAudits(r.Context(), reviewID)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (s *Service) handleGetReviewAudit(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
-	detail, err := s.store.GetReviewAudit(r.Context(), reviewID, auditID)
+	resp, err := s.GetAudit(r.Context(), reviewID, auditID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 func collectReviewLanguages(files []store.ReviewFile) []string {
@@ -311,28 +333,21 @@ func (s *Service) buildReviewDetailResponse(r *http.Request, reviewID string, de
 	}
 }
 
-func (s *Service) handleGetReviewAuditContext(w http.ResponseWriter, r *http.Request) {
-	if s.store == nil {
-		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
-		return
-	}
-	reviewID := strings.TrimSpace(r.PathValue("id"))
-	revision, err := httpx.ParseNonNegativeIntQuery(r, "revision")
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	baseRevision, err := httpx.ParseNonNegativeIntQuery(r, "base_revision")
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
+// GetAuditContext bundles review snapshots, instructions, learnings, and prior triage for audit workers.
+func (s *Service) GetAuditContext(ctx context.Context, reviewID string, revision, baseRevision int) (api.ReviewAuditContextResponse, error) {
+	return s.getAuditContext(ctx, nil, reviewID, revision, baseRevision)
+}
 
-	ctx := r.Context()
+func (s *Service) getAuditContext(ctx context.Context, r *http.Request, reviewID string, revision, baseRevision int) (api.ReviewAuditContextResponse, error) {
+	if s.store == nil {
+		return api.ReviewAuditContextResponse{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
+	}
+	if revision < 0 || baseRevision < 0 {
+		return api.ReviewAuditContextResponse{}, httpx.BadRequestError{Msg: "revision and base_revision must be non-negative integers"}
+	}
 	detail, err := s.store.GetReview(ctx, reviewID, revision)
 	if err != nil {
-		httpx.WriteError(w, err)
-		return
+		return api.ReviewAuditContextResponse{}, err
 	}
 
 	resp := api.ReviewAuditContextResponse{
@@ -345,14 +360,12 @@ func (s *Service) handleGetReviewAuditContext(w http.ResponseWriter, r *http.Req
 			baseResp := s.buildReviewDetailResponse(r, reviewID, baseDetail)
 			resp.BaseDetail = &baseResp
 		} else if !errors.Is(baseErr, store.ErrNotFound) {
-			httpx.WriteError(w, baseErr)
-			return
+			return api.ReviewAuditContextResponse{}, baseErr
 		}
 		if priorAudit, priorErr := s.store.GetLatestReviewAudit(ctx, reviewID, baseRevision); priorErr == nil && priorAudit != nil {
 			resp.PriorAudit = priorAudit
 		} else if priorErr != nil && !errors.Is(priorErr, store.ErrNotFound) {
-			httpx.WriteError(w, priorErr)
-			return
+			return api.ReviewAuditContextResponse{}, priorErr
 		}
 	}
 
@@ -360,16 +373,14 @@ func (s *Service) handleGetReviewAuditContext(w http.ResponseWriter, r *http.Req
 		if doc, docErr := s.store.GetDocument(ctx, detail.Review.DesignDocID, 0); docErr == nil {
 			resp.DesignDoc = &doc
 		} else if !errors.Is(docErr, store.ErrNotFound) {
-			httpx.WriteError(w, docErr)
-			return
+			return api.ReviewAuditContextResponse{}, docErr
 		}
 	}
 
 	if gi, giErr := s.store.GetGlobalInstructions(ctx, 0); giErr == nil {
 		resp.GlobalInstructions = &gi
 	} else if !errors.Is(giErr, store.ErrNotFound) {
-		httpx.WriteError(w, giErr)
-		return
+		return api.ReviewAuditContextResponse{}, giErr
 	}
 
 	langs := collectReviewLanguages(detail.Files)
@@ -387,13 +398,32 @@ func (s *Service) handleGetReviewAuditContext(w http.ResponseWriter, r *http.Req
 	}
 	learnings, err := s.store.ListLearnings(ctx, filter)
 	if err != nil {
-		httpx.WriteError(w, err)
-		return
+		return api.ReviewAuditContextResponse{}, err
 	}
 	if learnings != nil {
 		resp.Learnings = learnings
 	}
 
+	return resp, nil
+}
+
+func (s *Service) handleGetReviewAuditContext(w http.ResponseWriter, r *http.Request) {
+	reviewID := strings.TrimSpace(r.PathValue("id"))
+	revision, err := httpx.ParseNonNegativeIntQuery(r, "revision")
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	baseRevision, err := httpx.ParseNonNegativeIntQuery(r, "base_revision")
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := s.getAuditContext(r.Context(), r, reviewID, revision, baseRevision)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
@@ -433,6 +463,49 @@ func (s *Service) handleCancelReviewAudit(w http.ResponseWriter, r *http.Request
 	httpx.WriteJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
+// UpdateAuditRunStatus records reviewer progress/prompts and broadcasts an audit.updated event.
+func (s *Service) UpdateAuditRunStatus(ctx context.Context, in *store.UpdateReviewAuditRunInput) (store.ReviewAuditRun, error) {
+	run, err := s.store.UpdateReviewAuditRunStatus(ctx, in)
+	if err != nil {
+		return store.ReviewAuditRun{}, err
+	}
+	s.publishAuditEvent("audit.updated", in.ReviewID, 0, in.AuditID, run.Status, 0)
+	return run, nil
+}
+
+// CompleteAuditRun stores one reviewer's finished summary and findings and broadcasts audit.updated.
+func (s *Service) CompleteAuditRun(ctx context.Context, in *store.CompleteReviewAuditRunInput) (api.ReviewAuditDetailResponse, error) {
+	detail, err := s.store.CompleteReviewAuditRun(ctx, in)
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, err
+	}
+	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	return s.auditDetailResponse(&detail), nil
+}
+
+// FailAuditRun marks a reviewer run as failed without aborting sibling reviewers.
+func (s *Service) FailAuditRun(ctx context.Context, reviewID, auditID, reviewer, sessionID, errMsg string) (api.ReviewAuditDetailResponse, error) {
+	detail, err := s.store.FailReviewAuditRun(ctx, reviewID, auditID, reviewer, sessionID, errMsg)
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, err
+	}
+	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	return s.auditDetailResponse(&detail), nil
+}
+
+// FinalizeAudit reconciles audit pass outcomes and wakes waiting main agents when ready for triage.
+func (s *Service) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAuditInput) (api.ReviewAuditDetailResponse, error) {
+	detail, err := s.store.FinalizeReviewAuditPassWithFailures(ctx, in)
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, err
+	}
+	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	if detail.Audit.Status == store.AuditStatusAwaitingTriage {
+		s.publishAuditEvent("agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	}
+	return s.auditDetailResponse(&detail), nil
+}
+
 func (s *Service) handleUpdateReviewAuditRunStatus(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
@@ -442,7 +515,7 @@ func (s *Service) handleUpdateReviewAuditRunStatus(w http.ResponseWriter, r *htt
 		httpx.WriteError(w, err)
 		return
 	}
-	run, err := s.store.UpdateReviewAuditRunStatus(r.Context(), &store.UpdateReviewAuditRunInput{
+	run, err := s.UpdateAuditRunStatus(r.Context(), &store.UpdateReviewAuditRunInput{
 		ReviewID:        reviewID,
 		AuditID:         auditID,
 		Reviewer:        reviewer,
@@ -457,7 +530,6 @@ func (s *Service) handleUpdateReviewAuditRunStatus(w http.ResponseWriter, r *htt
 		httpx.WriteError(w, err)
 		return
 	}
-	s.publishAuditEvent("audit.updated", reviewID, 0, auditID, run.Status, 0)
 	httpx.WriteJSON(w, http.StatusOK, run)
 }
 
@@ -470,7 +542,7 @@ func (s *Service) handleCompleteReviewAuditRun(w http.ResponseWriter, r *http.Re
 		httpx.WriteError(w, err)
 		return
 	}
-	detail, err := s.store.CompleteReviewAuditRun(r.Context(), &store.CompleteReviewAuditRunInput{
+	resp, err := s.CompleteAuditRun(r.Context(), &store.CompleteReviewAuditRunInput{
 		ReviewID:  reviewID,
 		AuditID:   auditID,
 		Reviewer:  reviewer,
@@ -482,8 +554,7 @@ func (s *Service) handleCompleteReviewAuditRun(w http.ResponseWriter, r *http.Re
 		httpx.WriteError(w, err)
 		return
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
-	httpx.WriteJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (s *Service) handleFailReviewAuditRun(w http.ResponseWriter, r *http.Request) {
@@ -495,13 +566,12 @@ func (s *Service) handleFailReviewAuditRun(w http.ResponseWriter, r *http.Reques
 		httpx.WriteError(w, err)
 		return
 	}
-	detail, err := s.store.FailReviewAuditRun(r.Context(), reviewID, auditID, reviewer, req.SessionID, req.ErrorMessage)
+	resp, err := s.FailAuditRun(r.Context(), reviewID, auditID, reviewer, req.SessionID, req.ErrorMessage)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
-	httpx.WriteJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 func (s *Service) handleFinalizeReviewAudit(w http.ResponseWriter, r *http.Request) {
@@ -512,7 +582,7 @@ func (s *Service) handleFinalizeReviewAudit(w http.ResponseWriter, r *http.Reque
 		httpx.WriteError(w, err)
 		return
 	}
-	detail, err := s.store.FinalizeReviewAuditPassWithFailures(r.Context(), &store.FinalizeReviewAuditInput{
+	resp, err := s.FinalizeAudit(r.Context(), &store.FinalizeReviewAuditInput{
 		ReviewID:        reviewID,
 		AuditID:         auditID,
 		FailedReviewers: req.FailedReviewers,
@@ -522,11 +592,7 @@ func (s *Service) handleFinalizeReviewAudit(w http.ResponseWriter, r *http.Reque
 		httpx.WriteError(w, err)
 		return
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
-	if detail.Audit.Status == store.AuditStatusAwaitingTriage {
-		s.publishAuditEvent("agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
-	}
-	httpx.WriteJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 // RetryAuditRun resets a failed reviewer run and requests Temporal retry execution.
@@ -617,6 +683,19 @@ func (s *Service) handleAskReviewFinding(w http.ResponseWriter, r *http.Request)
 	httpx.WriteJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
 }
 
+// ReplyFinding records a reviewer response to a main-agent rebuttal or human follow-up question.
+func (s *Service) ReplyFinding(ctx context.Context, in *store.RecordReviewFindingReplyInput) (api.ReviewAuditDetailResponse, error) {
+	detail, err := s.store.RecordReviewFindingReply(ctx, in)
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, err
+	}
+	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, in.FindingID)
+	if detail.Audit.Status == store.AuditStatusAwaitingTriage {
+		s.publishAuditEvent("agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, in.FindingID)
+	}
+	return s.auditDetailResponse(&detail), nil
+}
+
 func (s *Service) handleReplyReviewFinding(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
@@ -630,7 +709,7 @@ func (s *Service) handleReplyReviewFinding(w http.ResponseWriter, r *http.Reques
 		httpx.WriteError(w, err)
 		return
 	}
-	detail, err := s.store.RecordReviewFindingReply(r.Context(), &store.RecordReviewFindingReplyInput{
+	resp, err := s.ReplyFinding(r.Context(), &store.RecordReviewFindingReplyInput{
 		ReviewID:          reviewID,
 		AuditID:           auditID,
 		FindingID:         findingID,
@@ -647,11 +726,7 @@ func (s *Service) handleReplyReviewFinding(w http.ResponseWriter, r *http.Reques
 		httpx.WriteError(w, err)
 		return
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, findingID)
-	if detail.Audit.Status == store.AuditStatusAwaitingTriage {
-		s.publishAuditEvent("agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, findingID)
-	}
-	httpx.WriteJSON(w, http.StatusOK, s.auditDetailResponse(&detail))
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 // SetFindingDecision persists one primary finding's fix-queue decision and notifies SSE watchers.

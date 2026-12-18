@@ -76,3 +76,8 @@ func (s *Service) RegisterBrowserRoutes(handle func(pattern string, fn http.Hand
 func (s *Service) tutorialURL(ctx context.Context, r *http.Request, tutorialID string) string {
 	return httpx.EntityURL(ctx, r, s.publicURL, "/tutorials/", tutorialID)
 }
+
+// TutorialURL returns the canonical web link for tutorialID using the service public URL configuration.
+func (s *Service) TutorialURL(ctx context.Context, tutorialID string) string {
+	return s.tutorialURL(ctx, nil, tutorialID)
+}

@@ -13,6 +13,11 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
+// SaveGlobalInstructions validates and stores a new global instructions revision.
+func (s *Server) SaveGlobalInstructions(ctx context.Context, req api.SaveGlobalInstructionsRequest) (store.SaveGlobalInstructionsResult, error) {
+	return s.saveGlobalInstructions(ctx, req)
+}
+
 func (s *Server) saveGlobalInstructions(ctx context.Context, req api.SaveGlobalInstructionsRequest) (store.SaveGlobalInstructionsResult, error) {
 	in := store.SaveGlobalInstructionsInput{
 		ContentMD:   req.ContentMD,
@@ -22,6 +27,11 @@ func (s *Server) saveGlobalInstructions(ctx context.Context, req api.SaveGlobalI
 		return store.SaveGlobalInstructionsResult{}, httpx.BadRequestError{Msg: err.Error()}
 	}
 	return s.store.SaveGlobalInstructions(ctx, in)
+}
+
+// ListLearnings queries learnings applying status and scope defaults.
+func (s *Server) ListLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error) {
+	return s.listLearnings(ctx, filter)
 }
 
 func (s *Server) listLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error) {
@@ -60,6 +70,19 @@ func (s *Server) prepareLearningWrite(ctx context.Context, in *store.SaveLearnin
 		}
 	}
 	return nil
+}
+
+// SaveLearning validates, secret-scans, embeds, deduplicates, and persists a learning.
+// When autoSlug is true and in.ID is blank, a slug is derived from in.Title.
+func (s *Server) SaveLearning(ctx context.Context, in store.SaveLearningInput, autoSlug bool) (api.SaveLearningResponse, error) {
+	if autoSlug && strings.TrimSpace(in.ID) == "" {
+		slug := store.SlugifyLearningID(in.Title)
+		if slug == "" {
+			return api.SaveLearningResponse{}, httpx.BadRequestError{Msg: "title has no ASCII slug characters; provide an explicit ASCII id slug"}
+		}
+		in.ID = slug
+	}
+	return s.saveLearning(ctx, in)
 }
 
 func (s *Server) saveLearning(ctx context.Context, in store.SaveLearningInput) (api.SaveLearningResponse, error) {
@@ -155,11 +178,21 @@ func (s *Server) findSimilarLearningRefs(ctx context.Context, selfID string, vec
 	return out
 }
 
+// DeleteLearning removes a learning and its record links.
+func (s *Server) DeleteLearning(ctx context.Context, id string) error {
+	return s.deleteLearning(ctx, id)
+}
+
 func (s *Server) deleteLearning(ctx context.Context, id string) error {
 	if strings.TrimSpace(id) == "" {
 		return httpx.BadRequestError{Msg: "id is required"}
 	}
 	return s.store.DeleteLearning(ctx, id)
+}
+
+// UpdateLearningStatus validates and updates a learning's status.
+func (s *Server) UpdateLearningStatus(ctx context.Context, req api.UpdateLearningStatusRequest) (store.Learning, error) {
+	return s.updateLearningStatus(ctx, req)
 }
 
 func (s *Server) updateLearningStatus(ctx context.Context, req api.UpdateLearningStatusRequest) (store.Learning, error) {
@@ -174,6 +207,11 @@ func (s *Server) updateLearningStatus(ctx context.Context, req api.UpdateLearnin
 	return s.store.UpdateLearningStatus(ctx, id, status)
 }
 
+// UpdateLearningProject validates and updates a learning's assigned project.
+func (s *Server) UpdateLearningProject(ctx context.Context, req api.UpdateLearningProjectRequest) (store.Learning, error) {
+	return s.updateLearningProject(ctx, req)
+}
+
 func (s *Server) updateLearningProject(ctx context.Context, req api.UpdateLearningProjectRequest) (store.Learning, error) {
 	id := strings.TrimSpace(req.ID)
 	if id == "" {
@@ -184,6 +222,11 @@ func (s *Server) updateLearningProject(ctx context.Context, req api.UpdateLearni
 		return store.Learning{}, httpx.BadRequestError{Msg: err.Error()}
 	}
 	return s.store.UpdateLearningProject(ctx, id, project)
+}
+
+// UpdateLearningLanguages validates and updates a learning's language scope.
+func (s *Server) UpdateLearningLanguages(ctx context.Context, req api.UpdateLearningLanguagesRequest) (store.Learning, error) {
+	return s.updateLearningLanguages(ctx, req)
 }
 
 func (s *Server) updateLearningLanguages(ctx context.Context, req api.UpdateLearningLanguagesRequest) (store.Learning, error) {
