@@ -1,0 +1,1699 @@
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, px,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::notification::NotificationType;
+use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+
+use crate::api::{
+    ConnectionConfig, ConnectionState, GrpcClient, JobWatchSnapshot, JobWatchSubscription,
+    ServerMeta, StoreSummary, StreamEvent, normalize_grpc_url,
+};
+use crate::state::{AppRoute, DesktopSettings, read_api_token};
+use crate::theme::{
+    GruvboxPalette, ThemePreference, apply_prepared_theme, apply_theme, prepare_theme,
+};
+
+use super::actions::{
+    CycleTheme, NavigateHome, NavigateJobs, NavigateLearnings, NavigateResources, NavigateReviews,
+    NavigateTutorials, OpenCommandSearch, OpenSettings, QuitApp, SHELL_CONTEXT, ToggleRail,
+};
+use super::command_search::{CommandSearch, CommandSearchEvent};
+use super::push_toast;
+use super::rail::{NavigateHandler, ToggleHandler, render_rail};
+use super::settings_view::{SettingsEvent, SettingsView};
+use super::titlebar::{TitlebarProps, render_titlebar};
+
+const JOB_POLL_INTERVAL_SECS: i32 = 5;
+const DEFAULT_META_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+const MAX_META_RETRY_BACKOFF: Duration = Duration::from_secs(10);
+
+/// Root workspace view hosting the macOS titlebar, collapsible rail, active route, and Cmd+K search overlay.
+pub struct AppShell {
+    settings: DesktopSettings,
+    pub(crate) settings_path: PathBuf,
+    route: AppRoute,
+    connection_state: ConnectionState,
+    last_meta: Option<ServerMeta>,
+    connection_generation: u64,
+    pub(crate) meta_retry_backoff: Duration,
+    pub(crate) job_snapshot: JobWatchSnapshot,
+    job_subscription: Option<JobWatchSubscription>,
+    job_pump_task: Option<Task<()>>,
+    meta_task: Option<Task<()>>,
+    pub(crate) boot_task: Option<Task<()>>,
+    url_task: Option<Task<()>>,
+    pub(crate) settings_view: Entity<SettingsView>,
+    pub(crate) command_search: Entity<CommandSearch>,
+    search_open: bool,
+    pub(crate) focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for AppShell {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+fn stat_card(title: &str, value: String, palette: GruvboxPalette) -> AnyElement {
+    v_flex()
+        .min_w(px(140.))
+        .flex_1()
+        .p(px(14.))
+        .rounded(px(8.))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .gap(px(4.))
+        .child(
+            div()
+                .text_xs()
+                .text_color(palette.fg_muted)
+                .child(title.to_string()),
+        )
+        .child(
+            div()
+                .text_xl()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(palette.fg)
+                .child(value),
+        )
+        .into_any_element()
+}
+
+fn render_stats_grid(stats: Option<&StoreSummary>, palette: GruvboxPalette) -> AnyElement {
+    match stats {
+        Some(stats) => h_flex()
+            .gap(px(12.))
+            .flex_wrap()
+            .child(stat_card("Documents", stats.documents.to_string(), palette))
+            .child(stat_card("Notes", stats.notes.to_string(), palette))
+            .child(stat_card(
+                "Active Learnings",
+                stats.learnings.to_string(),
+                palette,
+            ))
+            .child(stat_card(
+                "Candidate Learnings",
+                stats.candidate_learnings.to_string(),
+                palette,
+            ))
+            .child(stat_card("Reviews", stats.reviews.to_string(), palette))
+            .child(stat_card("Resources", stats.resources.to_string(), palette))
+            .into_any_element(),
+        None => v_flex()
+            .p(px(14.))
+            .rounded(px(8.))
+            .bg(palette.warn_bg)
+            .border_1()
+            .border_color(palette.warn_border)
+            .gap(px(4.))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(palette.warn)
+                    .child("Store statistics unavailable"),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.fg_muted)
+                    .child("The server returned metadata without store counts."),
+            )
+            .into_any_element(),
+    }
+}
+
+fn phase_placeholder(
+    title: &str,
+    subtitle: &str,
+    detail: &str,
+    phase_note: &str,
+    palette: GruvboxPalette,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .max_w(px(820.))
+        .p(px(20.))
+        .rounded(px(10.))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .gap(px(10.))
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(palette.fg)
+                        .child(title.to_string()),
+                )
+                .child(
+                    div()
+                        .px(px(8.))
+                        .py(px(2.))
+                        .rounded(px(999.))
+                        .bg(palette.info_bg)
+                        .border_1()
+                        .border_color(palette.info_border)
+                        .text_xs()
+                        .text_color(palette.info)
+                        .child(phase_note.to_string()),
+                ),
+        )
+        .child(
+            div()
+                .text_sm()
+                .text_color(palette.fg_muted)
+                .child(subtitle.to_string()),
+        )
+        .child(
+            div()
+                .p(px(10.))
+                .rounded(px(6.))
+                .bg(palette.surface_2)
+                .border_1()
+                .border_color(palette.border)
+                .text_xs()
+                .text_color(palette.fg)
+                .child(detail.to_string()),
+        )
+        .into_any_element()
+}
+
+impl AppShell {
+    /// Initializes the shell, subscribes to child views, and starts Keychain/deep-link tasks.
+    pub fn new(
+        settings: DesktopSettings,
+        settings_path: PathBuf,
+        url_rx: Option<async_channel::Receiver<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let settings_view =
+            cx.new(|cx| SettingsView::new(&settings, &settings_path, false, window, cx));
+        let command_search = cx.new(|cx| CommandSearch::new(window, cx));
+
+        let settings_sub = cx.subscribe_in(
+            &settings_view,
+            window,
+            |this, _, event: &SettingsEvent, window, cx| match event {
+                SettingsEvent::ConnectionEdited => {
+                    this.boot_task = None;
+                }
+                SettingsEvent::CommitConnection { cfg, meta } => {
+                    this.commit_saved_connection(cfg.clone(), meta.clone(), window, cx);
+                }
+                SettingsEvent::TokenCleared => {
+                    this.handle_token_cleared(window, cx);
+                }
+                SettingsEvent::SetTheme(pref) => {
+                    this.apply_and_save_theme(*pref, window, cx);
+                }
+                SettingsEvent::AddRepoMapping { slug, path } => {
+                    let mut next = this.settings.clone();
+                    next.repo_map.insert(slug.clone(), path.clone());
+                    if this.commit_settings(next, "Failed to save repository map", window, cx) {
+                        this.settings_view
+                            .update(cx, |sv, cx| sv.clear_repo_inputs(window, cx));
+                        push_toast(
+                            window,
+                            NotificationType::Success,
+                            "Saved repository mapping",
+                            cx,
+                        );
+                    }
+                }
+                SettingsEvent::RemoveRepoMapping { slug } => {
+                    let mut next = this.settings.clone();
+                    next.repo_map.remove(slug);
+                    this.commit_settings(next, "Failed to save repository map", window, cx);
+                }
+            },
+        );
+
+        let search_sub = cx.subscribe_in(
+            &command_search,
+            window,
+            |this, _, event: &CommandSearchEvent, window, cx| match event {
+                CommandSearchEvent::Navigate(route) => {
+                    this.navigate(route.clone(), window, cx);
+                }
+                CommandSearchEvent::OpenExternalUrl(external_url) => {
+                    this.close_command_search(window, cx);
+                    cx.open_url(external_url);
+                }
+                CommandSearchEvent::Close => {
+                    this.close_command_search(window, cx);
+                }
+            },
+        );
+
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.settings.theme == ThemePreference::System {
+                if let Err(err) = apply_theme(ThemePreference::System, Some(window), cx) {
+                    tracing::error!("failed to sync system theme: {err:#}");
+                }
+                cx.notify();
+            }
+        });
+
+        let mut shell = Self {
+            settings,
+            settings_path,
+            route: AppRoute::Home,
+            connection_state: ConnectionState::Disconnected,
+            last_meta: None,
+            connection_generation: 0,
+            meta_retry_backoff: DEFAULT_META_RETRY_BACKOFF,
+            job_snapshot: JobWatchSnapshot::default(),
+            job_subscription: None,
+            job_pump_task: None,
+            meta_task: None,
+            boot_task: None,
+            url_task: None,
+            settings_view,
+            command_search,
+            search_open: false,
+            focus_handle: cx.focus_handle(),
+            _subscriptions: vec![settings_sub, search_sub, appearance_sub],
+        };
+
+        shell.focus_handle.focus(window, cx);
+        shell.spawn_deep_link_listener(url_rx, window, cx);
+        shell.spawn_keychain_boot(window, cx);
+        shell
+    }
+
+    /// Returns the active route.
+    pub fn route(&self) -> &AppRoute {
+        &self.route
+    }
+
+    /// Returns the active persisted non-secret settings.
+    pub fn settings(&self) -> &DesktopSettings {
+        &self.settings
+    }
+
+    /// Returns the current gRPC connection state.
+    pub fn connection_state(&self) -> &ConnectionState {
+        &self.connection_state
+    }
+
+    /// Returns true while the `Cmd+K` search modal is open.
+    pub fn is_search_open(&self) -> bool {
+        self.search_open
+    }
+
+    fn commit_settings(
+        &mut self,
+        next: DesktopSettings,
+        err_prefix: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Err(err) = next.save_to(&self.settings_path) {
+            push_toast(
+                window,
+                NotificationType::Error,
+                format!("{err_prefix}: {err}"),
+                cx,
+            );
+            return false;
+        }
+        self.settings = next;
+        self.settings_view
+            .update(cx, |sv, cx| sv.sync_settings(&self.settings, cx));
+        cx.notify();
+        true
+    }
+
+    fn apply_and_save_theme(
+        &mut self,
+        pref: ThemePreference,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prepared = match prepare_theme(pref, Some(&*window), cx) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                push_toast(
+                    window,
+                    NotificationType::Error,
+                    format!("Theme error: {err}"),
+                    cx,
+                );
+                return;
+            }
+        };
+        let mut next = self.settings.clone();
+        next.theme = pref;
+        if !self.commit_settings(next, "Failed to save theme", window, cx) {
+            return;
+        }
+        apply_prepared_theme(&prepared, Some(window), cx);
+        cx.notify();
+    }
+
+    fn commit_saved_connection(
+        &mut self,
+        cfg: ConnectionConfig,
+        meta: ServerMeta,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_grpc_url = self.settings.grpc_url.clone();
+        let mut next = self.settings.clone();
+        next.grpc_url = cfg.grpc_url.clone();
+        if let Err(err) = next.save_to(&self.settings_path) {
+            self.settings_view.update(cx, |sv, cx| {
+                sv.finish_save_failed(err.to_string(), &prev_grpc_url, &cfg.grpc_url, window, cx);
+            });
+            return;
+        }
+        if let Err(err) = cx.global::<GrpcClient>().configure(&cfg) {
+            let _ = self.settings.save_to(&self.settings_path);
+            self.settings_view.update(cx, |sv, cx| {
+                sv.finish_save_failed(err.to_string(), &prev_grpc_url, &cfg.grpc_url, window, cx);
+            });
+            return;
+        }
+
+        self.boot_task = None;
+        self.meta_task = None;
+        self.connection_generation = self.connection_generation.wrapping_add(1);
+        self.settings = next;
+        self.last_meta = Some(meta.clone());
+        self.job_snapshot = JobWatchSnapshot::default();
+        self.connection_state = ConnectionState::Connected(meta.clone());
+        self.command_search
+            .update(cx, |search, cx| search.clear(window, cx));
+        self.start_job_watch(cx);
+        self.settings_view.update(cx, |sv, cx| {
+            sv.finish_save_succeeded(&self.settings, &meta, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn handle_token_cleared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.boot_task = None;
+        self.meta_task = None;
+        self.connection_generation = self.connection_generation.wrapping_add(1);
+        self.stop_job_watch();
+        self.last_meta = None;
+        self.job_snapshot = JobWatchSnapshot::default();
+        self.connection_state = ConnectionState::Disconnected;
+        self.command_search
+            .update(cx, |search, cx| search.clear(window, cx));
+        cx.notify();
+    }
+
+    /// Switches the active view route, closing overlays and restoring shell keyboard focus.
+    pub fn navigate(&mut self, route: AppRoute, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_command_search(window, cx);
+        self.route = route;
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Parses and routes an incoming `krakozhia://` deep link.
+    pub fn handle_deep_link(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(route) = AppRoute::parse_deep_link(raw_url) {
+            self.navigate(route, window, cx);
+        } else {
+            push_toast(
+                window,
+                NotificationType::Warning,
+                format!("Ignored unsupported deep link: {raw_url}"),
+                cx,
+            );
+        }
+    }
+
+    /// Toggles sidebar collapsed state and persists `settings.json`.
+    pub fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut next = self.settings.clone();
+        next.rail_collapsed = !next.rail_collapsed;
+        self.commit_settings(next, "Failed to save layout", window, cx);
+    }
+
+    /// Opens the `Cmd+K` hybrid search overlay and focuses its query input.
+    pub fn open_command_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_open = true;
+        let search_entity = self.command_search.clone();
+        search_entity.update(cx, |search, cx| {
+            search.on_open(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Closes the `Cmd+K` hybrid search overlay and returns focus to the shell.
+    pub fn close_command_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.search_open {
+            return;
+        }
+        self.search_open = false;
+        self.command_search
+            .update(cx, |search, cx| search.cancel_pending(cx));
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Cycles Dark -> Light -> System theme preference and persists `settings.json`.
+    pub fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.apply_and_save_theme(self.settings.theme.next(), window, cx);
+    }
+
+    /// Configures `GrpcClient`, runs `OpsService.GetMeta`, and starts `OpsService.WatchJobs`.
+    pub fn connect_with_config(&mut self, cfg: &ConnectionConfig, cx: &mut Context<Self>) -> bool {
+        self.boot_task = None;
+        self.meta_task = None;
+        self.connection_generation = self.connection_generation.wrapping_add(1);
+        self.last_meta = None;
+        self.job_snapshot = JobWatchSnapshot::default();
+        if let Err(err) = cx.global::<GrpcClient>().configure(cfg) {
+            self.connection_state = ConnectionState::Failed(err.to_string());
+            self.stop_job_watch();
+            tracing::warn!("grpc client configuration failed: {err}");
+            cx.notify();
+            return false;
+        }
+        self.connection_state = ConnectionState::Connecting;
+        self.refresh_meta(cx);
+        self.start_job_watch(cx);
+        cx.notify();
+        true
+    }
+
+    /// Fetches fresh server metadata using the active gRPC channel with bounded retry backoff.
+    pub fn refresh_meta(&mut self, cx: &mut Context<Self>) {
+        let generation = self.connection_generation;
+        let mut backoff = self
+            .meta_retry_backoff
+            .clamp(Duration::from_millis(10), MAX_META_RETRY_BACKOFF);
+        let mut attempt: u32 = 0;
+
+        self.meta_task = Some(cx.spawn(async move |view, cx| {
+            loop {
+                let call = cx.read_global::<GrpcClient, _>(|client, _| client.get_meta());
+                let outcome = call.recv().await;
+                let mut should_retry = false;
+
+                let updated = view.update(cx, |this, cx| {
+                    if this.connection_generation != generation {
+                        return;
+                    }
+                    match outcome {
+                        Ok(meta) => {
+                            this.last_meta = Some(meta.clone());
+                            this.connection_state = ConnectionState::Connected(meta);
+                            this.meta_task = None;
+                        }
+                        Err(err) if err.is_retryable() => {
+                            attempt = attempt.saturating_add(1);
+                            this.connection_state = ConnectionState::Reconnecting {
+                                attempt,
+                                last_error: err.to_string(),
+                            };
+                            should_retry = true;
+                        }
+                        Err(err) => {
+                            this.connection_state = ConnectionState::Failed(err.to_string());
+                            this.meta_task = None;
+                            this.stop_job_watch();
+                            if err.is_unauthenticated() && matches!(this.route, AppRoute::Home) {
+                                this.route = AppRoute::Settings;
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+
+                if updated.is_err() || !should_retry {
+                    break;
+                }
+                cx.background_executor().timer(backoff).await;
+                backoff = backoff.saturating_mul(2).min(MAX_META_RETRY_BACKOFF);
+            }
+        }));
+    }
+
+    fn start_job_watch(&mut self, cx: &mut Context<Self>) {
+        self.stop_job_watch();
+        let generation = self.connection_generation;
+        let sub = cx.global::<GrpcClient>().watch_jobs(JOB_POLL_INTERVAL_SECS);
+        let rx = sub.receiver.clone();
+        self.job_subscription = Some(sub);
+        self.job_pump_task = Some(cx.spawn(async move |view, cx| {
+            while let Ok(event) = rx.recv().await {
+                let updated = view.update(cx, |this, cx| {
+                    if this.connection_generation != generation {
+                        return;
+                    }
+                    match event {
+                        StreamEvent::Connected => {
+                            if this.meta_task.is_none()
+                                && matches!(
+                                    this.connection_state,
+                                    ConnectionState::Disconnected
+                                        | ConnectionState::Reconnecting { .. }
+                                )
+                            {
+                                this.refresh_meta(cx);
+                            }
+                        }
+                        StreamEvent::Item(snapshot) => {
+                            this.job_snapshot = snapshot;
+                        }
+                        StreamEvent::Reconnecting { attempt, error } => {
+                            this.connection_state = ConnectionState::Reconnecting {
+                                attempt,
+                                last_error: error,
+                            };
+                        }
+                        StreamEvent::Failed(err) => {
+                            this.meta_task = None;
+                            this.stop_job_watch();
+                            this.connection_state = ConnectionState::Failed(err.to_string());
+                            if err.is_unauthenticated() && matches!(this.route, AppRoute::Home) {
+                                this.route = AppRoute::Settings;
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn stop_job_watch(&mut self) {
+        self.job_pump_task = None;
+        self.job_subscription = None;
+    }
+
+    fn spawn_deep_link_listener(
+        &mut self,
+        url_rx: Option<async_channel::Receiver<String>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(url_rx) = url_rx else {
+            return;
+        };
+        self.url_task = Some(cx.spawn_in(window, async move |view, cx| {
+            while let Ok(raw_url) = url_rx.recv().await {
+                let res = view.update_in(cx, |this, window, cx| {
+                    this.handle_deep_link(&raw_url, window, cx);
+                });
+                if res.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn spawn_keychain_boot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw_url = self.settings.grpc_url.clone();
+        if let Err(err) = normalize_grpc_url(&raw_url) {
+            self.connection_state = ConnectionState::Failed(err.to_string());
+            if matches!(self.route, AppRoute::Home) {
+                self.route = AppRoute::Settings;
+            }
+            cx.notify();
+            return;
+        }
+        let read_task = read_api_token(&raw_url, cx);
+        self.boot_task = Some(cx.spawn_in(window, async move |view, cx| {
+            let token_res = read_task.await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.boot_task = None;
+                if !matches!(this.connection_state, ConnectionState::Disconnected)
+                    || this.settings_view.read(cx).has_user_connection_edits()
+                {
+                    return;
+                }
+                match token_res {
+                    Ok(Some(token)) => {
+                        let sv = this.settings_view.clone();
+                        sv.update(cx, |sv, cx| {
+                            sv.set_token_from_keychain(Some(token.clone()), window, cx);
+                        });
+                        let cfg = ConnectionConfig {
+                            grpc_url: this.settings.grpc_url.clone(),
+                            token,
+                        };
+                        if this.connect_with_config(&cfg, cx) {
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!("keychain token lookup failed: {err:#}");
+                    }
+                }
+                if matches!(this.route, AppRoute::Home) {
+                    this.route = AppRoute::Settings;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn render_home(&self, palette: GruvboxPalette, cx: &mut Context<Self>) -> AnyElement {
+        match &self.connection_state {
+            ConnectionState::Connected(meta) => v_flex()
+                .w_full()
+                .max_w(px(1080.))
+                .gap(px(18.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            v_flex()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_xl()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(palette.fg)
+                                        .child("Krakozhia Knowledge Base"),
+                                )
+                                .child(div().text_sm().text_color(palette.fg_muted).child(
+                                    format!(
+                                        "Connected to {} · DB: {} · Inference: {}",
+                                        self.settings.grpc_url,
+                                        meta.database_status,
+                                        meta.inference_status
+                                    ),
+                                )),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("home-open-search")
+                                        .outline()
+                                        .small()
+                                        .label("Search (Cmd+K)")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_command_search(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("home-refresh-meta")
+                                        .primary()
+                                        .small()
+                                        .label("Refresh")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_meta(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .child(render_stats_grid(meta.stats.as_ref(), palette))
+                .child(
+                    v_flex()
+                        .p(px(16.))
+                        .rounded(px(10.))
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.fg)
+                                .child("Live Enrichment Jobs Stream"),
+                        )
+                        .child(div().text_sm().text_color(palette.fg_muted).child(format!(
+                            "Pending: {} · Running: {} · Done: {} · Failed: {}",
+                            self.job_snapshot.pending,
+                            self.job_snapshot.running,
+                            self.job_snapshot.done,
+                            self.job_snapshot.failed
+                        ))),
+                )
+                .into_any_element(),
+            ConnectionState::Connecting => phase_placeholder(
+                "Connecting to Krakozhia gRPC",
+                &format!("Dialing {}", self.settings.grpc_url),
+                "Validating Bearer token via OpsService.GetMeta...",
+                "Connecting",
+                palette,
+            ),
+            ConnectionState::Reconnecting {
+                attempt,
+                last_error,
+            } => v_flex()
+                .w_full()
+                .max_w(px(1080.))
+                .gap(px(14.))
+                .child(phase_placeholder(
+                    &format!("Reconnecting (attempt #{attempt})"),
+                    &self.settings.grpc_url,
+                    last_error,
+                    "Backoff",
+                    palette,
+                ))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("reconnect-retry-now")
+                                .primary()
+                                .small()
+                                .label("Retry Now")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.refresh_meta(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("reconnect-open-settings")
+                                .outline()
+                                .small()
+                                .label("Check Connection Settings")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.navigate(AppRoute::Settings, window, cx);
+                                })),
+                        ),
+                )
+                .when_some(self.last_meta.as_ref(), |el, meta| {
+                    el.child(
+                        v_flex()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(palette.fg_muted)
+                                    .child(format!("Last known snapshot ({})", meta.version)),
+                            )
+                            .child(render_stats_grid(meta.stats.as_ref(), palette)),
+                    )
+                })
+                .into_any_element(),
+            ConnectionState::Disconnected => v_flex()
+                .w_full()
+                .max_w(px(820.))
+                .gap(px(12.))
+                .child(phase_placeholder(
+                    "Not Connected",
+                    "Configure your gRPC endpoint and Bearer token to connect.",
+                    "Use Import from CLI config in Settings for one-click setup.",
+                    "Setup Needed",
+                    palette,
+                ))
+                .child(
+                    h_flex().gap_2().child(
+                        Button::new("disconnected-open-settings")
+                            .primary()
+                            .small()
+                            .label("Open Settings")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate(AppRoute::Settings, window, cx);
+                            })),
+                    ),
+                )
+                .into_any_element(),
+            ConnectionState::Failed(error) => v_flex()
+                .w_full()
+                .max_w(px(820.))
+                .gap(px(12.))
+                .child(phase_placeholder(
+                    "Connection Failed",
+                    &self.settings.grpc_url,
+                    error,
+                    "Error",
+                    palette,
+                ))
+                .child(
+                    h_flex().gap_2().child(
+                        Button::new("failed-open-settings")
+                            .primary()
+                            .small()
+                            .label("Open Settings")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate(AppRoute::Settings, window, cx);
+                            })),
+                    ),
+                )
+                .into_any_element(),
+        }
+    }
+
+    fn render_content(&self, palette: GruvboxPalette, cx: &mut Context<Self>) -> AnyElement {
+        match &self.route {
+            AppRoute::Home => self.render_home(palette, cx),
+            AppRoute::Settings => self.settings_view.clone().into_any_element(),
+            AppRoute::Project { name } => phase_placeholder(
+                &format!("Project: {name}"),
+                "Project dashboard, documents, notes, benchmarks, and GitHub items.",
+                &format!("Selected project slug: {name}"),
+                "Phase 6",
+                palette,
+            ),
+            AppRoute::Reviews => phase_placeholder(
+                "Code Reviews",
+                "Interactive PR reviews, multi-agent Temporal audits, and fix queues.",
+                "Select a review or open a krakozhia://reviews/<id> link.",
+                "Phase 4",
+                palette,
+            ),
+            AppRoute::ReviewDetail { id } => phase_placeholder(
+                &format!("Review {id}"),
+                "Native diff viewer, findings triage, and architecture diagram DAG.",
+                &format!("Target review ID: {id}"),
+                "Phase 4",
+                palette,
+            ),
+            AppRoute::Tutorials => phase_placeholder(
+                "Learn the PR Tutorials",
+                "Guided PR walkthroughs and interactive codebase tours.",
+                "Select a tutorial or open a krakozhia://tutorials/<id> link.",
+                "Phase 5",
+                palette,
+            ),
+            AppRoute::TutorialDetail { id } => phase_placeholder(
+                &format!("Tutorial {id}"),
+                "Step-by-step guided code excerpts and Q&A.",
+                &format!("Target tutorial ID: {id}"),
+                "Phase 5",
+                palette,
+            ),
+            AppRoute::Document { id } => phase_placeholder(
+                &format!("Document: {id}"),
+                "Revisioned Markdown viewer with Merman diagrams and linked records.",
+                &format!("Target document ID: {id}"),
+                "Phase 6",
+                palette,
+            ),
+            AppRoute::Note { id } => phase_placeholder(
+                &format!("Note: {id}"),
+                "Memory note details and graph links.",
+                &format!("Target note ID: {id}"),
+                "Phase 6",
+                palette,
+            ),
+            AppRoute::Learnings => phase_placeholder(
+                "Learnings",
+                "Candidate curation, similarity overlap review, and AI consolidation.",
+                "Use Cmd+K to jump straight to any learning.",
+                "Phase 6",
+                palette,
+            ),
+            AppRoute::Resources => phase_placeholder(
+                "Curated Resources",
+                "Saved external articles, documentation links, and topic filters.",
+                "Filter and browse curated engineering references.",
+                "Phase 6",
+                palette,
+            ),
+            AppRoute::Instructions => phase_placeholder(
+                "Global Instructions",
+                "Revisioned system guidelines rendered and edited directly over gRPC.",
+                "Supports rendered, raw, and editing modes.",
+                "Phase 6",
+                palette,
+            ),
+            AppRoute::Prompts => phase_placeholder(
+                "Prompts",
+                "Base review audit prompt templates and bundled agent skills.",
+                "Read via OpsService.GetPrompts.",
+                "Phase 6",
+                palette,
+            ),
+            AppRoute::Jobs => phase_placeholder(
+                "Enrichment Jobs",
+                "Live streaming OpsService.WatchJobs queue status.",
+                &format!(
+                    "Live counts: Pending: {}, Running: {}, Done: {}, Failed: {} ({} active)",
+                    self.job_snapshot.pending,
+                    self.job_snapshot.running,
+                    self.job_snapshot.done,
+                    self.job_snapshot.failed,
+                    self.job_snapshot.pending + self.job_snapshot.running,
+                ),
+                "Phase 6",
+                palette,
+            ),
+        }
+    }
+}
+
+impl Render for AppShell {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let shell_entity = cx.entity();
+
+        let on_navigate: NavigateHandler = {
+            let shell = shell_entity.clone();
+            Rc::new(move |route, window, cx| {
+                shell.update(cx, |this, cx| this.navigate(route, window, cx));
+            })
+        };
+        let on_toggle_collapse: ToggleHandler = {
+            let shell = shell_entity.clone();
+            Rc::new(move |window, cx| {
+                shell.update(cx, |this, cx| this.toggle_rail(window, cx));
+            })
+        };
+
+        let titlebar = render_titlebar(
+            TitlebarProps {
+                route: &self.route,
+                connection_state: &self.connection_state,
+                theme_pref: self.settings.theme,
+                palette,
+            },
+            {
+                let shell = shell_entity.clone();
+                move |window, cx| {
+                    shell.update(cx, |this, cx| this.open_command_search(window, cx));
+                }
+            },
+            {
+                let shell = shell_entity.clone();
+                move |window, cx| {
+                    shell.update(cx, |this, cx| this.cycle_theme(window, cx));
+                }
+            },
+            {
+                let shell = shell_entity;
+                move |window, cx| {
+                    shell.update(cx, |this, cx| this.navigate(AppRoute::Settings, window, cx));
+                }
+            },
+        );
+
+        let rail = render_rail(
+            self.route.nav_section(),
+            self.settings.rail_collapsed,
+            palette,
+            on_navigate,
+            on_toggle_collapse,
+        );
+
+        let content = self.render_content(palette, cx);
+
+        div()
+            .id("krakozhia-shell")
+            .key_context(SHELL_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &ToggleRail, window, cx| {
+                this.toggle_rail(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenCommandSearch, window, cx| {
+                this.open_command_search(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.navigate(AppRoute::Settings, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CycleTheme, window, cx| {
+                this.cycle_theme(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateHome, window, cx| {
+                this.navigate(AppRoute::Home, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateReviews, window, cx| {
+                this.navigate(AppRoute::Reviews, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateTutorials, window, cx| {
+                this.navigate(AppRoute::Tutorials, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateLearnings, window, cx| {
+                this.navigate(AppRoute::Learnings, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateResources, window, cx| {
+                this.navigate(AppRoute::Resources, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateJobs, window, cx| {
+                this.navigate(AppRoute::Jobs, window, cx);
+            }))
+            .on_action(|_: &QuitApp, _, cx| {
+                cx.quit();
+            })
+            .relative()
+            .size_full()
+            .bg(palette.bg)
+            .text_color(palette.fg)
+            .flex()
+            .flex_col()
+            .child(titlebar)
+            .child(
+                h_flex().flex_1().min_h_0().w_full().child(rail).child(
+                    div()
+                        .id("krakozhia-workspace-scroll")
+                        .flex_1()
+                        .h_full()
+                        .overflow_y_scroll()
+                        .p(px(24.))
+                        .child(content),
+                ),
+            )
+            .when(self.search_open, |el| {
+                el.child(
+                    div()
+                        .id("command-search-backdrop")
+                        .occlude()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::rgba(0x00000088))
+                        .flex()
+                        .items_start()
+                        .justify_center()
+                        .pt(px(88.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_command_search(window, cx);
+                        }))
+                        .child(
+                            div()
+                                .id("command-search-dialog-shell")
+                                .on_click(|_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(self.command_search.clone()),
+                        ),
+                )
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::time::{Duration, Instant};
+
+    use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
+    use gpui_component::Root;
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::api::SearchKind;
+    use crate::state::DesktopSettings;
+    use crate::test_support::{
+        MockGetMetaMode, MockGrpcServer, MockSearchMode, MockServerConfig, TEST_BEARER_TOKEN,
+    };
+    use crate::theme::{apply_theme, register_bundled_fonts};
+    use crate::ui::bind_keys;
+
+    fn draw_frames(cx: &mut VisualTestContext, count: usize) {
+        for _ in 0..count {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                _ = window.draw(cx);
+            });
+        }
+    }
+
+    fn pump_until(cx: &VisualTestContext, description: &str, mut cond: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            cx.run_until_parked();
+            if cond() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for: {description}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn open_shell(
+        cx: &mut TestAppContext,
+        settings: DesktopSettings,
+        settings_path: PathBuf,
+    ) -> (Entity<AppShell>, &mut VisualTestContext) {
+        let theme_pref = settings.theme;
+        cx.update(|cx| {
+            register_bundled_fonts(cx).expect("register OpenMono fonts");
+            gpui_component::init(cx);
+            bind_keys(cx);
+            apply_theme(theme_pref, None, cx).expect("apply Gruvbox theme");
+            cx.set_global(GrpcClient::new().expect("create GrpcClient global"));
+        });
+
+        let captured: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
+        let captured_ref = Rc::clone(&captured);
+        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
+            let shell = cx.new(|cx| AppShell::new(settings, settings_path, None, window, cx));
+            *captured_ref.borrow_mut() = Some(shell.clone());
+            Root::new(shell, window, cx)
+        });
+        let shell = captured
+            .borrow_mut()
+            .take()
+            .expect("captured AppShell handle");
+        draw_frames(visual_cx, 2);
+        (shell, visual_cx)
+    }
+
+    #[gpui::test]
+    fn shell_keybindings_focus_restore_and_backdrop_occlusion(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let (shell, visual_cx) = open_shell(cx, DesktopSettings::default(), settings_path);
+
+        // Startup without a Keychain token opens Settings with shell focus intact.
+        visual_cx.read_entity(&shell, |this, _| {
+            assert_eq!(this.route(), &AppRoute::Settings);
+            assert!(!this.settings().rail_collapsed);
+        });
+
+        // Real '[' keystroke toggles rail when an Input is NOT focused.
+        visual_cx.simulate_keystrokes("[");
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert!(this.settings().rail_collapsed);
+        });
+
+        // Focusing a Settings Input isolates '[' from ToggleRail and types into the field.
+        let sv = visual_cx.read_entity(&shell, |this, _| this.settings_view.clone());
+        visual_cx.update(|window, cx| {
+            sv.read(cx)
+                .grpc_url_input
+                .focus_handle(cx)
+                .focus(window, cx);
+        });
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_keystrokes("[");
+        draw_frames(visual_cx, 1);
+        visual_cx.read_entity(&shell, |this, cx| {
+            assert!(this.settings().rail_collapsed);
+            assert!(sv.read(cx).grpc_url_input.read(cx).value().contains('['));
+        });
+
+        // Navigating away from Settings restores Shell focus so '[' works again.
+        visual_cx.dispatch_action(NavigateHome);
+        draw_frames(visual_cx, 2);
+        visual_cx.simulate_keystrokes("[");
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert_eq!(this.route(), &AppRoute::Home);
+            assert!(!this.settings().rail_collapsed);
+        });
+
+        // Opening Cmd+K via keystrokes renders an occluding backdrop over the rail.
+        visual_cx.simulate_keystrokes("cmd-k");
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| assert!(this.is_search_open()));
+
+        let nav_reviews_bounds = visual_cx
+            .debug_bounds("nav-reviews")
+            .expect("nav-reviews debug bounds");
+        visual_cx.simulate_click(nav_reviews_bounds.center(), Modifiers::none());
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert!(!this.is_search_open());
+            assert_eq!(
+                this.route(),
+                &AppRoute::Home,
+                "backdrop click must not leak to nav-reviews behind it"
+            );
+        });
+
+        // Route shortcuts close CommandSearch cleanly.
+        visual_cx.simulate_keystrokes("cmd-k");
+        draw_frames(visual_cx, 1);
+        visual_cx.dispatch_action(OpenSettings);
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert!(!this.is_search_open());
+            assert_eq!(this.route(), &AppRoute::Settings);
+        });
+    }
+
+    #[gpui::test]
+    fn command_search_real_keystrokes_distinct_filters_single_enter_and_reopen(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let server = MockGrpcServer::start_with(MockServerConfig::default());
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (shell, visual_cx) = open_shell(
+            cx,
+            DesktopSettings::default(),
+            dir.path().join("settings.json"),
+        );
+
+        visual_cx.update_entity(&shell, |this, cx| {
+            assert!(this.connect_with_config(
+                &ConnectionConfig {
+                    grpc_url: server.grpc_url.clone(),
+                    token: TEST_BEARER_TOKEN.to_string(),
+                },
+                cx,
+            ));
+        });
+        pump_until(visual_cx, "connected", || {
+            visual_cx.read_entity(&shell, |this, _| {
+                matches!(this.connection_state(), ConnectionState::Connected(_))
+            })
+        });
+
+        // Open Cmd+K via keystrokes and type text into focused Input.
+        visual_cx.simulate_keystrokes("cmd-k");
+        draw_frames(visual_cx, 2);
+        let search = visual_cx.read_entity(&shell, |this, _| this.command_search.clone());
+        let external_url_events = Arc::new(AtomicU32::new(0));
+        let count_ref = Arc::clone(&external_url_events);
+        visual_cx.update(|_, cx| {
+            cx.subscribe(&search, move |_, event, _| {
+                if matches!(event, CommandSearchEvent::OpenExternalUrl(_)) {
+                    count_ref.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .detach();
+        });
+
+        visual_cx.simulate_input("gpui");
+        visual_cx.run_until_parked();
+        assert_eq!(server.recorded_searches().len(), 0);
+
+        visual_cx
+            .executor()
+            .advance_clock(Duration::from_millis(180));
+        pump_until(visual_cx, "initial default search hits", || {
+            visual_cx.read_entity(&search, |s, _| {
+                s.result
+                    .hits
+                    .iter()
+                    .any(|h| h.document_id == "krakozhia/gpui-grpc-rewrite-plan")
+            })
+        });
+
+        // Filter to Doc and wait specifically for the Doc-only hit ID.
+        visual_cx.update_entity(&search, |s, cx| s.set_kind(SearchKind::Doc, cx));
+        pump_until(visual_cx, "distinct doc-only filtered hits", || {
+            visual_cx.read_entity(&search, |s, _| {
+                s.result
+                    .hits
+                    .iter()
+                    .any(|h| h.document_id == "krakozhia/doc-only-2")
+            })
+        });
+
+        // Real 'down' + 'enter' inside CommandSearch > Input navigates once to hit #2.
+        visual_cx.simulate_keystrokes("down");
+        draw_frames(visual_cx, 1);
+        visual_cx.read_entity(&search, |s, _| assert_eq!(s.selected_index, 1));
+        visual_cx.simulate_keystrokes("enter");
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert!(!this.is_search_open());
+            assert_eq!(
+                this.route(),
+                &AppRoute::Document {
+                    id: "krakozhia/doc-only-2".to_string(),
+                }
+            );
+        });
+
+        // Reopen, search a GitHub hit, and assert real 'enter' triggers OpenExternalUrl once.
+        visual_cx.simulate_keystrokes("cmd-k");
+        draw_frames(visual_cx, 2);
+        visual_cx.simulate_keystrokes("cmd-a");
+        visual_cx.simulate_input("github");
+        visual_cx
+            .executor()
+            .advance_clock(Duration::from_millis(180));
+        pump_until(visual_cx, "github hit loaded", || {
+            visual_cx.read_entity(&search, |s, _| {
+                s.result.hits.iter().any(|h| h.id == "gh-115")
+            })
+        });
+        external_url_events.store(0, Ordering::SeqCst);
+        visual_cx.simulate_keystrokes("enter");
+        draw_frames(visual_cx, 2);
+        assert_eq!(
+            external_url_events.load(Ordering::SeqCst),
+            1,
+            "Enter inside CommandSearch > Input must confirm exactly once"
+        );
+
+        // Cancel a pending debounced query with Escape, then reopen to re-run it immediately.
+        visual_cx.simulate_keystrokes("cmd-k");
+        draw_frames(visual_cx, 2);
+        let searches_before = server.recorded_searches().len();
+        visual_cx.simulate_keystrokes("cmd-a");
+        visual_cx.simulate_input("reopen-pending");
+        visual_cx.run_until_parked();
+        visual_cx.simulate_keystrokes("escape");
+        draw_frames(visual_cx, 1);
+        visual_cx.read_entity(&shell, |this, cx| {
+            assert!(!this.is_search_open());
+            assert!(!search.read(cx).loading);
+        });
+        visual_cx
+            .executor()
+            .advance_clock(Duration::from_millis(180));
+        visual_cx.run_until_parked();
+        assert_eq!(server.recorded_searches().len(), searches_before);
+
+        visual_cx.simulate_keystrokes("cmd-k");
+        draw_frames(visual_cx, 1);
+        pump_until(
+            visual_cx,
+            "reopened overlay re-runs cancelled query",
+            || {
+                server
+                    .recorded_searches()
+                    .last()
+                    .is_some_and(|r| r.query == "reopen-pending")
+                    && visual_cx
+                        .read_entity(&search, |s, _| !s.loading && !s.result.hits.is_empty())
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn settings_failed_save_preserves_endpoint_clear_token_server_switch_and_stale_meta(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let srv_a = MockGrpcServer::start_with(MockServerConfig {
+            version: "srv-a-1.0".to_string(),
+            search: MockSearchMode {
+                server_tag: "srv-a/".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let srv_b = MockGrpcServer::start_with(MockServerConfig {
+            version: "srv-b-2.0".to_string(),
+            search: MockSearchMode {
+                server_tag: "srv-b/".to_string(),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let cli_a = dir.path().join("cli-a.json");
+        let cli_b = dir.path().join("cli-b.json");
+        std::fs::write(
+            &cli_a,
+            format!(
+                r#"{{"grpc_url":"{}","token":"{TEST_BEARER_TOKEN}"}}"#,
+                srv_a.grpc_url
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &cli_b,
+            format!(
+                r#"{{"grpc_url":"{}","token":"{TEST_BEARER_TOKEN}"}}"#,
+                srv_b.grpc_url
+            ),
+        )
+        .unwrap();
+
+        let (shell, visual_cx) = open_shell(cx, DesktopSettings::default(), settings_path.clone());
+        let sv = visual_cx.read_entity(&shell, |this, _| this.settings_view.clone());
+        let search = visual_cx.read_entity(&shell, |this, _| this.command_search.clone());
+
+        // Connect to Server A and populate CommandSearch cache.
+        visual_cx.update(|window, cx| {
+            sv.update(cx, |sv, cx| {
+                sv.import_from_cli_paths(&[cli_a], window, cx);
+                sv.test_and_save(window, cx);
+            });
+        });
+        pump_until(visual_cx, "connected to srv-a", || {
+            visual_cx.read_entity(&shell, |this, _| {
+                matches!(
+                    this.connection_state(),
+                    ConnectionState::Connected(meta) if meta.version == "srv-a-1.0"
+                )
+            })
+        });
+        visual_cx.simulate_keystrokes("cmd-k");
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_input("gpui");
+        visual_cx
+            .executor()
+            .advance_clock(Duration::from_millis(180));
+        pump_until(visual_cx, "srv-a cached search hits", || {
+            visual_cx.read_entity(&search, |s, _| {
+                s.result
+                    .hits
+                    .iter()
+                    .any(|h| h.document_id == "srv-a/krakozhia/gpui-grpc-rewrite-plan")
+            })
+        });
+        visual_cx.simulate_keystrokes("escape");
+        draw_frames(visual_cx, 1);
+
+        // Make settings_path unwritable (directory collision) while saving Server B.
+        visual_cx.update_entity(&shell, |this, _| {
+            this.settings_path = dir.path().to_path_buf();
+        });
+        visual_cx.update(|window, cx| {
+            sv.update(cx, |sv, cx| {
+                sv.import_from_cli_paths(std::slice::from_ref(&cli_b), window, cx);
+                sv.test_and_save(window, cx);
+            });
+        });
+        pump_until(visual_cx, "failed disk save settles", || {
+            visual_cx.read_entity(&sv, |sv, _| matches!(sv.last_status, Some(Err(_))))
+        });
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert_eq!(this.settings().grpc_url, srv_a.grpc_url);
+            assert!(matches!(
+                this.connection_state(),
+                ConnectionState::Connected(meta) if meta.version == "srv-a-1.0"
+            ));
+        });
+
+        // Restore valid settings_path and switch to Server B; cached search hits must clear.
+        visual_cx.update_entity(&shell, |this, _| {
+            this.settings_path = settings_path;
+        });
+        visual_cx.update(|window, cx| {
+            sv.update(cx, |sv, cx| sv.test_and_save(window, cx));
+        });
+        pump_until(visual_cx, "switched to srv-b", || {
+            visual_cx.read_entity(&shell, |this, _| {
+                matches!(
+                    this.connection_state(),
+                    ConnectionState::Connected(meta) if meta.version == "srv-b-2.0"
+                )
+            })
+        });
+        visual_cx.read_entity(&search, |s, cx| {
+            assert!(s.result.hits.is_empty());
+            assert!(s.query_input.read(cx).value().is_empty());
+        });
+
+        // Clear token resets connection and Keychain badge.
+        visual_cx.update(|window, cx| {
+            sv.update(cx, |sv, cx| sv.clear_token(window, cx));
+        });
+        pump_until(visual_cx, "clear_token disconnected", || {
+            visual_cx.read_entity(&shell, |this, cx| {
+                matches!(this.connection_state(), ConnectionState::Disconnected)
+                    && !sv.read(cx).has_saved_token
+            })
+        });
+
+        // In-flight GetMeta from Server C cannot overwrite a subsequent disconnect or switch.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let srv_c = MockGrpcServer::start_with(MockServerConfig {
+            version: "srv-c-stale".to_string(),
+            get_meta: MockGetMetaMode::HoldUntilNotified {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                stats: None,
+            },
+            ..Default::default()
+        });
+        let entered_flag = Arc::new(AtomicU32::new(0));
+        let entered_flag_bg = Arc::clone(&entered_flag);
+        let entered_bg = Arc::clone(&entered);
+        visual_cx.update_entity(&shell, |this, cx| {
+            assert!(this.connect_with_config(
+                &ConnectionConfig {
+                    grpc_url: srv_c.grpc_url.clone(),
+                    token: TEST_BEARER_TOKEN.to_string(),
+                },
+                cx,
+            ));
+        });
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(entered_bg.notified());
+            entered_flag_bg.store(1, Ordering::SeqCst);
+        });
+        pump_until(visual_cx, "srv-c GetMeta entered", || {
+            entered_flag.load(Ordering::SeqCst) == 1
+        });
+        visual_cx.update(|window, cx| {
+            shell.update(cx, |this, cx| {
+                assert!(this.connect_with_config(
+                    &ConnectionConfig {
+                        grpc_url: srv_b.grpc_url.clone(),
+                        token: TEST_BEARER_TOKEN.to_string(),
+                    },
+                    cx,
+                ));
+                let _ = window;
+            });
+        });
+        pump_until(visual_cx, "switched past held srv-c to srv-b", || {
+            visual_cx.read_entity(&shell, |this, _| {
+                matches!(
+                    this.connection_state(),
+                    ConnectionState::Connected(meta) if meta.version == "srv-b-2.0"
+                )
+            })
+        });
+        release.notify_waiters();
+        draw_frames(visual_cx, 4);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert!(matches!(
+                this.connection_state(),
+                ConnectionState::Connected(meta) if meta.version == "srv-b-2.0"
+            ));
+        });
+
+        // Invalid URL in connect_with_config surfaces ConnectionState::Failed rather than Disconnected.
+        visual_cx.update_entity(&shell, |this, cx| {
+            assert!(!this.connect_with_config(
+                &ConnectionConfig {
+                    grpc_url: "wss://invalid.example:443".to_string(),
+                    token: TEST_BEARER_TOKEN.to_string(),
+                },
+                cx,
+            ));
+            assert!(matches!(
+                this.connection_state(),
+                ConnectionState::Failed(_)
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn get_meta_retryable_failure_recovers_with_backoff_and_handles_absent_stats(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let server = MockGrpcServer::start_with(MockServerConfig {
+            version: "retry-ok-1.0".to_string(),
+            get_meta: MockGetMetaMode::FailFirstNThenOk {
+                remaining_failures: AtomicU32::new(1),
+                stats: None,
+            },
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (shell, visual_cx) = open_shell(
+            cx,
+            DesktopSettings::default(),
+            dir.path().join("settings.json"),
+        );
+
+        visual_cx.update_entity(&shell, |this, cx| {
+            this.meta_retry_backoff = Duration::from_millis(20);
+            assert!(this.connect_with_config(
+                &ConnectionConfig {
+                    grpc_url: server.grpc_url.clone(),
+                    token: TEST_BEARER_TOKEN.to_string(),
+                },
+                cx,
+            ));
+        });
+
+        pump_until(
+            visual_cx,
+            "GetMeta transient retry enters Reconnecting",
+            || {
+                visual_cx.read_entity(&shell, |this, _| {
+                    matches!(
+                        this.connection_state(),
+                        ConnectionState::Reconnecting { attempt: 1, .. }
+                    )
+                })
+            },
+        );
+        visual_cx
+            .executor()
+            .advance_clock(Duration::from_millis(20));
+
+        pump_until(visual_cx, "GetMeta transient retry recovers", || {
+            visual_cx.read_entity(&shell, |this, _| {
+                matches!(
+                    this.connection_state(),
+                    ConnectionState::Connected(meta) if meta.version == "retry-ok-1.0" && meta.stats.is_none()
+                )
+            })
+        });
+        draw_frames(visual_cx, 2);
+    }
+
+    #[gpui::test]
+    fn editing_connection_cancels_keychain_boot_and_ignores_late_token(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (shell, visual_cx) = open_shell(
+            cx,
+            DesktopSettings::default(),
+            dir.path().join("settings.json"),
+        );
+
+        // Simulate an in-flight Keychain lookup task still awaiting completion.
+        visual_cx.update_entity(&shell, |this, cx| {
+            this.boot_task = Some(cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+            }));
+        });
+
+        let sv = visual_cx.read_entity(&shell, |this, _| {
+            assert!(this.boot_task.is_some());
+            this.settings_view.clone()
+        });
+
+        // Typing into token_input immediately cancels boot_task and guards late Keychain lookups.
+        visual_cx.update(|window, cx| {
+            sv.read(cx).token_input.focus_handle(cx).focus(window, cx);
+        });
+        visual_cx.simulate_input("user-typed-token");
+        draw_frames(visual_cx, 1);
+
+        visual_cx.update(|window, cx| {
+            assert!(shell.read(cx).boot_task.is_none());
+            sv.update(cx, |sv, cx| {
+                assert!(sv.has_user_connection_edits());
+                sv.set_token_from_keychain(Some("stale-keychain-token".to_string()), window, cx);
+                assert_eq!(sv.token_input.read(cx).value().as_str(), "user-typed-token");
+            });
+        });
+    }
+}

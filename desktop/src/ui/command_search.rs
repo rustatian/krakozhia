@@ -1,0 +1,686 @@
+use std::time::Duration;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px,
+};
+use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+
+use crate::api::{GrpcClient, SearchKind, SearchQuery, SearchResult, SearchResultItem};
+use crate::state::AppRoute;
+use crate::theme::GruvboxPalette;
+
+use super::actions::{
+    CloseOverlay, ConfirmSelection, MoveSelectionDown, MoveSelectionUp, SEARCH_CONTEXT,
+};
+
+const DEFAULT_SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
+const DEFAULT_SEARCH_LIMIT: i32 = 25;
+
+/// Events emitted when a Command Search selection or close action fires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandSearchEvent {
+    Navigate(AppRoute),
+    OpenExternalUrl(String),
+    Close,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExecutedQuery {
+    query: String,
+    kind: SearchKind,
+}
+
+/// Modal `Cmd+K` hybrid search palette over `KnowledgeService.Search`.
+pub struct CommandSearch {
+    pub(crate) query_input: Entity<InputState>,
+    pub(crate) kind: SearchKind,
+    pub(crate) result: SearchResult,
+    pub(crate) selected_index: usize,
+    pub(crate) loading: bool,
+    pub(crate) error: Option<String>,
+    last_executed: Option<ExecutedQuery>,
+    pending_search_task: Option<Task<()>>,
+    scroll_handle: ScrollHandle,
+    focus_handle: FocusHandle,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<CommandSearchEvent> for CommandSearch {}
+
+impl Focusable for CommandSearch {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+/// Resolves the navigation target for one search hit.
+fn target_for_hit(hit: &SearchResultItem) -> Option<CommandSearchEvent> {
+    match hit.kind.as_str() {
+        "doc" => {
+            let doc_id = if !hit.document_id.trim().is_empty() {
+                hit.document_id.trim()
+            } else {
+                hit.id.trim()
+            };
+            if doc_id.is_empty() {
+                None
+            } else {
+                Some(CommandSearchEvent::Navigate(AppRoute::Document {
+                    id: doc_id.to_string(),
+                }))
+            }
+        }
+        "note" => {
+            let note_id = hit.id.trim();
+            if note_id.is_empty() {
+                None
+            } else {
+                Some(CommandSearchEvent::Navigate(AppRoute::Note {
+                    id: note_id.to_string(),
+                }))
+            }
+        }
+        "learning" => Some(CommandSearchEvent::Navigate(AppRoute::Learnings)),
+        "resource" => Some(CommandSearchEvent::Navigate(AppRoute::Resources)),
+        "github" => {
+            let trimmed_url = hit.url.trim();
+            if trimmed_url.starts_with("https://") || trimmed_url.starts_with("http://") {
+                Some(CommandSearchEvent::OpenExternalUrl(trimmed_url.to_string()))
+            } else if !hit.project.trim().is_empty() {
+                Some(CommandSearchEvent::Navigate(AppRoute::Project {
+                    name: hit.project.trim().to_string(),
+                }))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn format_timing_label(result: &SearchResult) -> String {
+    let degraded_suffix = if result.degraded { " · degraded" } else { "" };
+    format!(
+        "{} hits · {:.0} ms query / {:.0} ms rerank{}",
+        result.hits.len(),
+        result.query_ms,
+        result.rerank_ms,
+        degraded_suffix
+    )
+}
+
+impl CommandSearch {
+    /// Creates the Command Search overlay entity and wires input change subscriptions.
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let query_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                "Search docs, notes, GitHub, and resources (use Learnings tab for learnings)...",
+            )
+        });
+        let sub = cx.subscribe_in(
+            &query_input,
+            window,
+            |this, _, event: &InputEvent, _window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.schedule_search(false, cx);
+                }
+            },
+        );
+        Self {
+            query_input,
+            kind: SearchKind::Default,
+            result: SearchResult::default(),
+            selected_index: 0,
+            loading: false,
+            error: None,
+            last_executed: None,
+            pending_search_task: None,
+            scroll_handle: ScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+            _subscriptions: vec![sub],
+        }
+    }
+
+    /// Focuses the query input and executes any pending query when reopening the overlay.
+    pub(crate) fn on_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.query_input.focus_handle(cx).focus(window, cx);
+        let query = self.query_input.read(cx).value().trim().to_string();
+        if query.is_empty() || self.loading {
+            return;
+        }
+        let current = ExecutedQuery {
+            query,
+            kind: self.kind,
+        };
+        if self.error.is_some() || self.last_executed.as_ref() != Some(&current) {
+            self.schedule_search(true, cx);
+        }
+    }
+
+    /// Cancels any queued or in-flight search request when closing the overlay.
+    pub fn cancel_pending(&mut self, cx: &mut Context<Self>) {
+        self.pending_search_task = None;
+        if self.loading {
+            self.loading = false;
+            cx.notify();
+        }
+    }
+
+    /// Resets query text, cached hits, and active filters on connection changes.
+    pub(crate) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_search_task = None;
+        self.query_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.kind = SearchKind::Default;
+        self.result = SearchResult::default();
+        self.selected_index = 0;
+        self.loading = false;
+        self.error = None;
+        self.last_executed = None;
+        self.scroll_handle.set_offset(gpui::point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// Switches the active kind filter tab and re-queries immediately if query is non-empty.
+    pub fn set_kind(&mut self, kind: SearchKind, cx: &mut Context<Self>) {
+        if self.kind == kind {
+            return;
+        }
+        self.kind = kind;
+        self.selected_index = 0;
+        self.schedule_search(true, cx);
+    }
+
+    /// Moves keyboard highlight up or down across visible hits.
+    pub fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let len = self.result.hits.len();
+        if len == 0 {
+            self.selected_index = 0;
+            return;
+        }
+        let next = (self.selected_index as isize + delta).rem_euclid(len as isize) as usize;
+        self.selected_index = next;
+        self.scroll_handle.scroll_to_item(next);
+        cx.notify();
+    }
+
+    fn confirm_or_run_search(&mut self, cx: &mut Context<Self>) {
+        let current = ExecutedQuery {
+            query: self.query_input.read(cx).value().trim().to_string(),
+            kind: self.kind,
+        };
+        if current.query.is_empty() {
+            return;
+        }
+        if self.loading || self.last_executed.as_ref() != Some(&current) {
+            self.schedule_search(true, cx);
+            return;
+        }
+        self.confirm_index(self.selected_index, cx);
+    }
+
+    fn confirm_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(hit) = self.result.hits.get(idx)
+            && let Some(event) = target_for_hit(hit)
+        {
+            cx.emit(event);
+            return;
+        }
+        if self.result.hits.is_empty() && !self.query_input.read(cx).value().trim().is_empty() {
+            self.schedule_search(true, cx);
+        }
+    }
+
+    fn schedule_search(&mut self, immediate: bool, cx: &mut Context<Self>) {
+        let query_text = self.query_input.read(cx).value().trim().to_string();
+        self.pending_search_task = None;
+        self.result = SearchResult::default();
+        self.selected_index = 0;
+        self.error = None;
+        self.last_executed = None;
+        self.scroll_handle.set_offset(gpui::point(px(0.), px(0.)));
+
+        if query_text.is_empty() {
+            self.loading = false;
+            cx.notify();
+            return;
+        }
+
+        let kind = self.kind;
+        self.loading = true;
+        cx.notify();
+
+        self.pending_search_task = Some(cx.spawn(async move |view, cx| {
+            if !immediate {
+                cx.background_executor()
+                    .timer(DEFAULT_SEARCH_DEBOUNCE)
+                    .await;
+            }
+            let call = cx.read_global::<GrpcClient, _>(|client, _| {
+                client.search(SearchQuery {
+                    query: query_text.clone(),
+                    kind,
+                    limit: DEFAULT_SEARCH_LIMIT,
+                })
+            });
+            let outcome = call.recv().await;
+            let _ = view.update(cx, |this, cx| {
+                this.loading = false;
+                this.scroll_handle.set_offset(gpui::point(px(0.), px(0.)));
+                match outcome {
+                    Ok(res) => {
+                        this.last_executed = Some(ExecutedQuery {
+                            query: query_text,
+                            kind,
+                        });
+                        this.selected_index = 0;
+                        this.result = res;
+                        this.error = None;
+                    }
+                    Err(err) => {
+                        this.last_executed = None;
+                        this.result = SearchResult::default();
+                        this.selected_index = 0;
+                        this.error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+}
+
+impl Render for CommandSearch {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let query_empty = self.query_input.read(cx).value().trim().is_empty();
+
+        let tabs = SearchKind::ALL_TABS.into_iter().map(|tab| {
+            let active = tab == self.kind;
+            let btn = Button::new(("search-kind-tab", tab as usize))
+                .xsmall()
+                .label(tab.label())
+                .on_click(cx.listener(move |this, _, _, cx| this.set_kind(tab, cx)));
+            if active { btn.primary() } else { btn.ghost() }
+        });
+
+        let selected_index = self.selected_index;
+        let hit_rows = self.result.hits.iter().enumerate().map(|(idx, hit)| {
+            let is_selected = idx == selected_index;
+            let title = if hit.title.trim().is_empty() {
+                hit.id.clone()
+            } else {
+                hit.title.clone()
+            };
+            let meta_line = match (
+                hit.project.trim().is_empty(),
+                hit.heading_path.trim().is_empty(),
+            ) {
+                (false, false) => format!("{} · {}", hit.project, hit.heading_path),
+                (false, true) => hit.project.clone(),
+                (true, false) => hit.heading_path.clone(),
+                (true, true) => String::new(),
+            };
+            let snippet = if !hit.snippet.trim().is_empty() {
+                hit.snippet.clone()
+            } else {
+                hit.description.clone()
+            };
+
+            div()
+                .id(("command-search-hit", idx))
+                .w_full()
+                .p(px(10.))
+                .rounded(px(7.))
+                .border_1()
+                .cursor_pointer()
+                .when(is_selected, |el| {
+                    el.bg(palette.hover).border_color(palette.accent)
+                })
+                .when(!is_selected, |el| {
+                    el.bg(palette.surface).border_color(palette.border)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.confirm_index(idx, cx);
+                }))
+                .child(
+                    v_flex()
+                        .gap(px(4.))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(palette.surface_3)
+                                                .text_xs()
+                                                .text_color(palette.aqua)
+                                                .child(hit.kind.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.fg)
+                                                .truncate()
+                                                .child(title),
+                                        ),
+                                )
+                                .when(!meta_line.trim().is_empty(), |el| {
+                                    el.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.fg_muted)
+                                            .truncate()
+                                            .child(meta_line),
+                                    )
+                                }),
+                        )
+                        .when(!snippet.trim().is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.fg_muted)
+                                    .truncate()
+                                    .child(snippet),
+                            )
+                        }),
+                )
+        });
+
+        let timing_label = if !query_empty && !self.loading && self.error.is_none() {
+            Some(format_timing_label(&self.result))
+        } else {
+            None
+        };
+
+        let mut results_container = v_flex()
+            .id("command-search-results")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll_handle)
+            .p(px(10.))
+            .gap(px(6.));
+        results_container = if self.loading {
+            results_container.child(
+                div()
+                    .p(px(12.))
+                    .text_sm()
+                    .text_color(palette.fg_muted)
+                    .child("Searching knowledge base..."),
+            )
+        } else if let Some(err) = self.error.clone() {
+            results_container.child(
+                div()
+                    .p(px(12.))
+                    .rounded(px(7.))
+                    .bg(palette.danger_bg)
+                    .border_1()
+                    .border_color(palette.danger_border)
+                    .text_sm()
+                    .text_color(palette.danger)
+                    .child(err),
+            )
+        } else if query_empty {
+            results_container.child(
+                div()
+                    .p(px(12.))
+                    .text_sm()
+                    .text_color(palette.fg_muted)
+                    .child("Default scope searches docs, notes, GitHub items, and resources. Select Learnings to search learnings."),
+            )
+        } else if self.result.hits.is_empty() {
+            results_container.child(
+                div()
+                    .p(px(12.))
+                    .text_sm()
+                    .text_color(palette.fg_muted)
+                    .child("No matching records found."),
+            )
+        } else {
+            results_container.children(hit_rows)
+        };
+
+        div()
+            .id("command-search-overlay")
+            .key_context(SEARCH_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|_, _: &CloseOverlay, _, cx| {
+                cx.emit(CommandSearchEvent::Close);
+            }))
+            .on_action(cx.listener(|this, _: &MoveSelectionUp, _, cx| {
+                this.move_selection(-1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &MoveSelectionDown, _, cx| {
+                this.move_selection(1, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ConfirmSelection, _, cx| {
+                this.confirm_or_run_search(cx);
+            }))
+            .w(px(720.))
+            .max_h(px(560.))
+            .bg(palette.surface)
+            .border_1()
+            .border_color(palette.border_strong)
+            .rounded(px(10.))
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                h_flex()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .gap(px(8.))
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .items_center()
+                    .child(Icon::new(IconName::Search).text_color(palette.fg_muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.query_input).appearance(false)),
+                    )
+                    .child(
+                        Button::new("command-search-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(Icon::new(IconName::Close))
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(CommandSearchEvent::Close);
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface_2)
+                    .items_center()
+                    .justify_between()
+                    .child(h_flex().gap_1().children(tabs))
+                    .when_some(timing_label, |el, text| {
+                        el.child(div().text_xs().text_color(palette.fg_muted).child(text))
+                    }),
+            )
+            .child(results_container)
+            .child(
+                h_flex()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .border_t_1()
+                    .border_color(palette.border)
+                    .bg(palette.surface_2)
+                    .justify_between()
+                    .text_xs()
+                    .text_color(palette.fg_subtle)
+                    .child("Up/Down navigate · Enter open · Esc close")
+                    .child("Cmd+K"),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_hit(
+        kind: &str,
+        id: &str,
+        document_id: &str,
+        project: &str,
+        url: &str,
+    ) -> SearchResultItem {
+        SearchResultItem {
+            kind: kind.to_string(),
+            id: id.to_string(),
+            document_id: document_id.to_string(),
+            project: project.to_string(),
+            item_type: String::new(),
+            state: String::new(),
+            title: "Sample".to_string(),
+            heading_path: String::new(),
+            description: String::new(),
+            snippet: String::new(),
+            url: url.to_string(),
+            score: 1.0,
+        }
+    }
+
+    #[test]
+    fn target_for_hit_table() {
+        struct HitCase {
+            name: &'static str,
+            hit: SearchResultItem,
+            expected: Option<CommandSearchEvent>,
+        }
+
+        let cases = [
+            HitCase {
+                name: "doc prefers document_id over chunk id",
+                hit: make_hit("doc", "krakozhia/spec#0", "krakozhia/spec", "krakozhia", ""),
+                expected: Some(CommandSearchEvent::Navigate(AppRoute::Document {
+                    id: "krakozhia/spec".to_string(),
+                })),
+            },
+            HitCase {
+                name: "doc falls back to id when document_id blank",
+                hit: make_hit("doc", "krakozhia/spec", "  ", "krakozhia", ""),
+                expected: Some(CommandSearchEvent::Navigate(AppRoute::Document {
+                    id: "krakozhia/spec".to_string(),
+                })),
+            },
+            HitCase {
+                name: "doc rejects both blank",
+                hit: make_hit("doc", " ", "", "krakozhia", ""),
+                expected: None,
+            },
+            HitCase {
+                name: "note navigates by id",
+                hit: make_hit("note", "infra/vip", "", "infra", ""),
+                expected: Some(CommandSearchEvent::Navigate(AppRoute::Note {
+                    id: "infra/vip".to_string(),
+                })),
+            },
+            HitCase {
+                name: "note rejects blank id",
+                hit: make_hit("note", "", "", "infra", ""),
+                expected: None,
+            },
+            HitCase {
+                name: "learning opens learnings section",
+                hit: make_hit("learning", "l1", "", "", ""),
+                expected: Some(CommandSearchEvent::Navigate(AppRoute::Learnings)),
+            },
+            HitCase {
+                name: "resource opens resources section",
+                hit: make_hit("resource", "r1", "", "", ""),
+                expected: Some(CommandSearchEvent::Navigate(AppRoute::Resources)),
+            },
+            HitCase {
+                name: "github opens https url",
+                hit: make_hit(
+                    "github",
+                    "pr115",
+                    "",
+                    "rustatian/krakozhia",
+                    "https://github.com/rustatian/krakozhia/pull/115",
+                ),
+                expected: Some(CommandSearchEvent::OpenExternalUrl(
+                    "https://github.com/rustatian/krakozhia/pull/115".to_string(),
+                )),
+            },
+            HitCase {
+                name: "github opens http url",
+                hit: make_hit("github", "pr1", "", "p", "http://example.local/pr/1"),
+                expected: Some(CommandSearchEvent::OpenExternalUrl(
+                    "http://example.local/pr/1".to_string(),
+                )),
+            },
+            HitCase {
+                name: "github falls back to project when url scheme invalid",
+                hit: make_hit("github", "pr2", "", "krakozhia", "ftp://invalid"),
+                expected: Some(CommandSearchEvent::Navigate(AppRoute::Project {
+                    name: "krakozhia".to_string(),
+                })),
+            },
+            HitCase {
+                name: "github returns none without url or project",
+                hit: make_hit("github", "pr3", "", "  ", ""),
+                expected: None,
+            },
+            HitCase {
+                name: "unknown kind returns none",
+                hit: make_hit("review", "rev_1", "", "", ""),
+                expected: None,
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                target_for_hit(&case.hit),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn format_timing_label_uses_generic_degraded_indicator() {
+        let degraded = SearchResult {
+            hits: Vec::new(),
+            embed_ms: 0.0,
+            query_ms: 5.0,
+            rerank_ms: 0.0,
+            degraded: true,
+        };
+        let label = format_timing_label(&degraded);
+        assert!(label.contains(" · degraded"));
+        assert!(!label.contains("text fallback"));
+
+        let healthy = SearchResult {
+            degraded: false,
+            ..degraded
+        };
+        assert!(!format_timing_label(&healthy).contains("degraded"));
+    }
+}

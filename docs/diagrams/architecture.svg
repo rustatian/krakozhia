@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 580" width="1120" height="580" role="img" aria-labelledby="arch-title arch-desc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 620" width="1120" height="620" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, Temporal review and tutorial workers talking over gRPC on port 9090, and the Go templ + HTMX + Pierre Diffs Web UI talking to krakozhia serve, backed by PostgreSQL 18 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, Vertex AI inference and Discovery Engine reranking, and GitHub GraphQL.</desc>
+  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, the macOS GPUI desktop client in desktop/, CLI lifecycle hooks, Temporal review and tutorial workers talking over gRPC on port 9090, and the Go templ + HTMX + Pierre Diffs Web UI talking to krakozhia serve, backed by PostgreSQL 18 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, Vertex AI inference and Discovery Engine reranking, and GitHub GraphQL.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -32,11 +32,11 @@
   </defs>
 
   <!-- Outer Canvas -->
-  <rect x="4" y="4" width="1112" height="572" rx="14" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1.5"/>
+  <rect x="4" y="4" width="1112" height="612" rx="14" fill="#f6f7f5" stroke="#d5dcd7" stroke-width="1.5"/>
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">System Architecture</text>
-  <text x="28" y="53" class="sans subtitle">MCP clients, gRPC CLI and hooks, Temporal and tutorial workers, and HTMX + Pierre Web UI connect to krakozhia serve backed by PostgreSQL 18, Temporal, and Vertex AI.</text>
+  <text x="28" y="53" class="sans subtitle">MCP clients, macOS GPUI desktop, gRPC CLI and hooks, workers, and HTMX + Pierre Web UI connect to krakozhia serve backed by PostgreSQL 18, Temporal, and Vertex AI.</text>
   <line x1="28" y1="66" x2="1092" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column 1 Header -->
@@ -53,10 +53,10 @@
   <text x="42" y="189" class="mono code">save_document(CAS)  save_learning/resource</text>
   <text x="42" y="207" class="mono code">save_review_notes  triage_review_findings</text>
 
-  <!-- Card 1B: CLI, Hooks & Workers -->
-  <rect x="28" y="232" width="314" height="202" rx="10" fill="#ffffff" stroke="#96c7b1" stroke-width="1.5"/>
+  <!-- Card 1B: Desktop, CLI, Hooks & Workers -->
+  <rect x="28" y="232" width="314" height="242" rx="10" fill="#ffffff" stroke="#96c7b1" stroke-width="1.5"/>
   <path d="M 28 242 Q 28 232 38 232 L 332 232 Q 342 232 342 242 L 342 260 L 28 260 Z" fill="#e7f5ed"/>
-  <text x="42" y="250" class="sans card-title" fill="#1b6e42">CLI, Hooks &amp; Workers</text>
+  <text x="42" y="250" class="sans card-title" fill="#1b6e42">Desktop, CLI, Hooks &amp; Workers</text>
   <text x="328" y="250" text-anchor="end" class="mono" font-size="10" fill="#1b6e42">gRPC :9090</text>
 
   <rect x="40" y="268" width="94" height="18" rx="4" fill="#e7f5ed" stroke="#96c7b1" stroke-width="0.9"/>
@@ -79,17 +79,22 @@
   <text x="142" y="400.5" class="mono code">review &amp; tutorial worker</text>
   <text x="42" y="419" class="sans muted">Temporal agy+codex audits &amp; tutorial gen/Q&amp;A</text>
 
+  <rect x="40" y="428" width="94" height="18" rx="4" fill="#e4f1ef" stroke="#8fc4be" stroke-width="0.9"/>
+  <text x="87" y="440.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#185c56">Desktop</text>
+  <text x="142" y="440.5" class="mono code">krakozhia-desktop (macOS)</text>
+  <text x="42" y="459" class="sans muted">GPUI shell, Keychain auth, Cmd+K search, WatchJobs</text>
+
   <!-- Card 1C: HTMX + Pierre Web UI -->
-  <rect x="28" y="446" width="314" height="106" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
-  <path d="M 28 456 Q 28 446 38 446 L 332 446 Q 342 446 342 456 L 342 474 L 28 474 Z" fill="#e7f0fb"/>
-  <text x="42" y="464" class="sans card-title" fill="#1c559c">HTMX + Pierre Web UI</text>
-  <text x="328" y="464" text-anchor="end" class="mono" font-size="10" fill="#1c559c">templ + SSE</text>
-  <text x="42" y="492" class="mono code">/reviews  /tutorials  /projects/{p}</text>
-  <text x="42" y="510" class="mono code">/learnings  /resources  /instructions  /jobs</text>
-  <text x="42" y="530" class="sans muted">Virtualized diffs, inline audits, fix queue, KB CRUD</text>
+  <rect x="28" y="486" width="314" height="106" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>
+  <path d="M 28 496 Q 28 486 38 486 L 332 486 Q 342 486 342 496 L 342 514 L 28 514 Z" fill="#e7f0fb"/>
+  <text x="42" y="504" class="sans card-title" fill="#1c559c">HTMX + Pierre Web UI</text>
+  <text x="328" y="504" text-anchor="end" class="mono" font-size="10" fill="#1c559c">templ + SSE</text>
+  <text x="42" y="532" class="mono code">/reviews  /tutorials  /projects/{p}</text>
+  <text x="42" y="550" class="mono code">/learnings  /resources  /instructions  /jobs</text>
+  <text x="42" y="570" class="sans muted">Virtualized diffs, inline audits, fix queue, KB CRUD</text>
 
   <!-- Column 2 Container: krakozhia serve -->
-  <rect x="394" y="78" width="328" height="474" rx="12" fill="#edf4f2" stroke="#8fc4be" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <rect x="394" y="78" width="328" height="514" rx="12" fill="#edf4f2" stroke="#8fc4be" stroke-width="1.4" stroke-dasharray="6 4"/>
   <rect x="408" y="87" width="256" height="22" rx="11" fill="#185c56"/>
   <text x="536" y="101.5" text-anchor="middle" class="sans col-label" fill="#ffffff">KRAKOZHIA SERVE (GO 1.27)</text>
 
@@ -103,7 +108,7 @@
   <text x="422" y="210" class="mono code">krakozhia.v1.* (:9090) + grpc.health.v1.Health</text>
   <text x="422" y="227" class="mono code">/api/v1/*  /mcp  /reviews/*  /tutorials/*</text>
   <text x="422" y="246" class="sans muted">Starts Temporal audits, streams Web UI SSE and</text>
-  <text x="422" y="262" class="sans muted">CLI/worker gRPC, and saves triage and KB edits</text>
+  <text x="422" y="262" class="sans muted">CLI, worker, and desktop gRPC, plus KB edits</text>
   <text x="422" y="280" class="mono code">Buf image: proto/krakozhia.binpb</text>
 
   <!-- Card 2B: Async Enrichment Workers -->
@@ -170,8 +175,8 @@
 
   <!-- Left Gutter Arrows (Clients -> Serve) -->
   <path d="M 342 162 L 406 162" fill="none" stroke="#185c56" stroke-width="1.6" marker-end="url(#arr-teal)"/>
-  <path d="M 342 328 L 368 328 L 368 196 L 406 196" fill="none" stroke="#1b6e42" stroke-width="1.5" marker-end="url(#arr-teal)"/>
-  <path d="M 342 498 L 378 498 L 378 232 L 406 232" fill="none" stroke="#1c559c" stroke-width="1.5" marker-end="url(#arr-blue)"/>
+  <path d="M 342 350 L 368 350 L 368 196 L 406 196" fill="none" stroke="#1b6e42" stroke-width="1.5" marker-end="url(#arr-teal)"/>
+  <path d="M 342 538 L 378 538 L 378 232 L 406 232" fill="none" stroke="#1c559c" stroke-width="1.5" marker-end="url(#arr-blue)"/>
 
   <!-- Right Gutter Arrows (Serve -> Storage, Temporal & Inference) -->
   <path d="M 708 176 L 776 176" fill="none" stroke="#1c559c" stroke-width="1.6" marker-end="url(#arr-blue)"/>

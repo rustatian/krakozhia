@@ -1,0 +1,31 @@
+pub mod actions;
+pub mod command_search;
+pub mod rail;
+pub mod settings_view;
+pub mod shell;
+pub mod titlebar;
+
+pub use actions::{
+    CloseOverlay, ConfirmSelection, CycleTheme, MoveSelectionDown, MoveSelectionUp, NavigateHome,
+    NavigateJobs, NavigateLearnings, NavigateResources, NavigateReviews, NavigateTutorials,
+    OpenCommandSearch, OpenSettings, QuitApp, SEARCH_CONTEXT, SHELL_CONTEXT, ToggleRail, bind_keys,
+    install_menus,
+};
+pub use command_search::{CommandSearch, CommandSearchEvent};
+pub use settings_view::{SettingsEvent, SettingsView};
+pub use shell::AppShell;
+
+pub(crate) fn push_toast(
+    window: &mut gpui::Window,
+    kind: gpui_component::notification::NotificationType,
+    message: impl Into<String>,
+    cx: &mut gpui::App,
+) {
+    use gpui_component::WindowExt as _;
+    use gpui_component::notification::Notification;
+
+    window.push_notification(
+        Notification::new().with_type(kind).message(message.into()),
+        cx,
+    );
+}
