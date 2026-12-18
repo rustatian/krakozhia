@@ -20,5 +20,6 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/krakozhia /krakozhia
 EXPOSE 8080
+EXPOSE 9090
 ENTRYPOINT ["/krakozhia"]
 CMD ["serve"]

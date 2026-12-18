@@ -29,14 +29,16 @@ kubectl apply -k deploy/k8s/krakozhia
 kubectl -n krakozhia rollout status deploy/krakozhia --timeout=180s
 ```
 
-To expose `krakozhia` through Gateway API, copy [krakozhia/httproute.example.yaml](krakozhia/httproute.example.yaml), replace the gateway name and hostname, and apply it.
+To expose `krakozhia` through Gateway API, copy [krakozhia/httproute.example.yaml](krakozhia/httproute.example.yaml) for HTTP (`8080`) or [krakozhia/grpcroute.example.yaml](krakozhia/grpcroute.example.yaml) for gRPC (`9090`, `appProtocol: kubernetes.io/h2c`), replace the gateway name and hostname, and apply them. For Cilium Gateway API gRPC routing, enable `enableAlpn: true` and `enableAppProtocol: true` and terminate TLS on the Gateway listener.
 
 ## Verify
 
 ```sh
 kubectl -n krakozhia get pods,svc
-kubectl -n krakozhia port-forward svc/krakozhia 8080:8080 &
+kubectl -n krakozhia port-forward svc/krakozhia 8080:8080 9090:9090 &
 curl -fsS http://127.0.0.1:8080/healthz
 ```
+
+Port `9090` also exposes unauthenticated `grpc.health.v1.Health` alongside `krakozhia.v1.*` gRPC services.
 
 After changing the embedding model, run `krakozhia admin reembed` to recompute stored vectors and reset the global rule cache.

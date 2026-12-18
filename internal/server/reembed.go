@@ -21,17 +21,12 @@ var allReembedTargets = []api.ReembedTarget{
 	api.ReembedTargetResources,
 }
 
-func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
+// Reembed re-computes vector embeddings for one cursor page or across all tables.
+func (s *Server) Reembed(ctx context.Context, req api.ReembedRequest) (api.ReembedResponse, error) {
 	if s.store == nil || s.inf == nil {
-		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store and inference must be configured"})
-		return
+		return api.ReembedResponse{}, httpx.ServiceUnavailableError{Msg: "store and inference must be configured"}
 	}
 
-	var req api.ReembedRequest
-	if err := httpx.DecodeOptionalJSON(w, r, &req); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
 	batchSize := store.DefaultReembedBatchSize
 	if req.BatchSize > 0 {
 		batchSize = min(req.BatchSize, store.MaxReembedBatchSize)
@@ -40,23 +35,20 @@ func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
 	target := api.ReembedTarget(strings.ToLower(strings.TrimSpace(string(req.Target))))
 	if target != "" {
 		if !isValidReembedTarget(target) {
-			httpx.WriteError(w, httpx.BadRequestError{Msg: fmt.Sprintf("unsupported reembed target %q", target)})
-			return
+			return api.ReembedResponse{}, httpx.BadRequestError{Msg: fmt.Sprintf("unsupported reembed target %q", target)}
 		}
-		res, err := s.reembedPage(r.Context(), target, strings.TrimSpace(req.AfterID), batchSize)
+		res, err := s.reembedPage(ctx, target, strings.TrimSpace(req.AfterID), batchSize)
 		if err != nil {
-			httpx.WriteError(w, err)
-			return
+			return api.ReembedResponse{}, err
 		}
 		resetCache := res.Done
 		if resetCache {
 			s.globalRules.Reset()
 		}
-		httpx.WriteJSON(w, http.StatusOK, api.ReembedResponse{
+		return api.ReembedResponse{
 			Results:          []api.ReembedTableResult{res},
 			GlobalRulesReset: resetCache,
-		})
-		return
+		}, nil
 	}
 
 	results := make([]api.ReembedTableResult, 0, len(allReembedTargets))
@@ -64,10 +56,9 @@ func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
 		agg := api.ReembedTableResult{Target: t}
 		afterID := ""
 		for {
-			page, err := s.reembedPage(r.Context(), t, afterID, batchSize)
+			page, err := s.reembedPage(ctx, t, afterID, batchSize)
 			if err != nil {
-				httpx.WriteError(w, err)
-				return
+				return api.ReembedResponse{}, err
 			}
 			agg.Processed += page.Processed
 			agg.Updated += page.Updated
@@ -80,10 +71,24 @@ func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
 		results = append(results, agg)
 	}
 	s.globalRules.Reset()
-	httpx.WriteJSON(w, http.StatusOK, api.ReembedResponse{
+	return api.ReembedResponse{
 		Results:          results,
 		GlobalRulesReset: true,
-	})
+	}, nil
+}
+
+func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
+	var req api.ReembedRequest
+	if err := httpx.DecodeOptionalJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := s.Reembed(r.Context(), req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 func isValidReembedTarget(t api.ReembedTarget) bool {

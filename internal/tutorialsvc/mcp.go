@@ -82,7 +82,7 @@ func (s *Service) RegisterMCPTools(srv *mcp.Server) {
 		Name:        "update_tutorial_status",
 		Description: "Update a tutorial's generation stage message, status (generating, ready, failed), or conversation ID.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in api.UpdateTutorialStatusRequest) (*mcp.CallToolResult, store.Tutorial, error) {
-		updated, err := s.updateTutorialStatus(ctx, &in)
+		updated, err := s.UpdateStatus(ctx, &in)
 		return nil, updated, err
 	})
 }

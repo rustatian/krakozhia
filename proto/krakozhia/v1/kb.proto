@@ -1,0 +1,681 @@
+syntax = "proto3";
+
+package krakozhia.v1;
+
+import "google/protobuf/timestamp.proto";
+import "krakozhia/v1/common.proto";
+
+option go_package = "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1;krakozhiav1";
+
+service KnowledgeService {
+  rpc Search(SearchRequest) returns (SearchResponse);
+  rpc FindRelated(FindRelatedRequest) returns (FindRelatedResponse);
+  rpc ListLinks(ListLinksRequest) returns (ListLinksResponse);
+
+  rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
+  rpc GetProjectDetail(GetProjectDetailRequest) returns (GetProjectDetailResponse);
+
+  rpc SaveDocument(SaveDocumentRequest) returns (SaveDocumentResponse);
+  rpc ListDocuments(ListDocumentsRequest) returns (ListDocumentsResponse);
+  rpc GetDocument(GetDocumentRequest) returns (GetDocumentResponse);
+  rpc DeleteDocument(DeleteDocumentRequest) returns (DeleteDocumentResponse);
+
+  rpc ListNotes(ListNotesRequest) returns (ListNotesResponse);
+  rpc ListNoteHashes(ListNoteHashesRequest) returns (ListNoteHashesResponse);
+  rpc GetNote(GetNoteRequest) returns (GetNoteResponse);
+  rpc SaveNote(SaveNoteRequest) returns (SaveNoteResponse);
+  rpc SyncNotes(SyncNotesRequest) returns (SyncNotesResponse);
+
+  rpc ListChatHashes(ListChatHashesRequest) returns (ListChatHashesResponse);
+  rpc IngestChats(IngestChatsRequest) returns (IngestChatsResponse);
+  rpc SyncGitHub(SyncGitHubRequest) returns (SyncGitHubResponse);
+
+  rpc RecordBenchmark(RecordBenchmarkRequest) returns (RecordBenchmarkResponse);
+  rpc QueryBenchmarks(QueryBenchmarksRequest) returns (QueryBenchmarksResponse);
+  rpc CompareBenchmarks(CompareBenchmarksRequest) returns (CompareBenchmarksResponse);
+
+  rpc GetGlobalInstructions(GetGlobalInstructionsRequest) returns (GetGlobalInstructionsResponse);
+  rpc SaveGlobalInstructions(SaveGlobalInstructionsRequest) returns (SaveGlobalInstructionsResponse);
+
+  rpc ListLearnings(ListLearningsRequest) returns (ListLearningsResponse);
+  rpc SaveLearning(SaveLearningRequest) returns (SaveLearningResponse);
+  rpc UpdateLearningStatus(UpdateLearningStatusRequest) returns (UpdateLearningStatusResponse);
+  rpc UpdateLearningProject(UpdateLearningProjectRequest) returns (UpdateLearningProjectResponse);
+  rpc UpdateLearningLanguages(UpdateLearningLanguagesRequest) returns (UpdateLearningLanguagesResponse);
+  rpc UpdateLearningScope(UpdateLearningScopeRequest) returns (UpdateLearningScopeResponse);
+  rpc MergeLearnings(MergeLearningsRequest) returns (MergeLearningsResponse);
+  rpc DraftLearningMerge(DraftLearningMergeRequest) returns (DraftLearningMergeResponse);
+  rpc ApplyLearningMerge(ApplyLearningMergeRequest) returns (ApplyLearningMergeResponse);
+  rpc DeleteLearning(DeleteLearningRequest) returns (DeleteLearningResponse);
+
+  rpc ListResources(ListResourcesRequest) returns (ListResourcesResponse);
+  rpc GetResource(GetResourceRequest) returns (GetResourceResponse);
+  rpc SaveResource(SaveResourceRequest) returns (SaveResourceResponse);
+  rpc DeleteResource(DeleteResourceRequest) returns (DeleteResourceResponse);
+
+  rpc ListProjectAliases(ListProjectAliasesRequest) returns (ListProjectAliasesResponse);
+  rpc SetProjectAlias(SetProjectAliasRequest) returns (SetProjectAliasResponse);
+  rpc DeleteProjectAlias(DeleteProjectAliasRequest) returns (DeleteProjectAliasResponse);
+  rpc MergeProject(MergeProjectRequest) returns (MergeProjectResponse);
+
+  rpc Reembed(ReembedRequest) returns (ReembedResponse);
+}
+
+message SearchRequest {
+  SearchForm form = 1;
+  string query = 2;
+  RecordKind kind = 3;
+  string project = 4;
+  string exclude_note_project = 5;
+  string type = 6;
+  string tag = 7;
+  string state = 8;
+  int32 limit = 9;
+  bool dedupe_docs = 10;
+  bool rerank = 11;
+}
+
+message RelatedRef {
+  string kind = 1;
+  string id = 2;
+  string relation = 3;
+  string direction = 4;
+  string title = 5;
+  string note = 6;
+}
+
+message SearchHit {
+  string kind = 1;
+  string id = 2;
+  string document_id = 3;
+  string project = 4;
+  string type = 5;
+  string state = 6;
+  string title = 7;
+  string heading_path = 8;
+  string description = 9;
+  string snippet = 10;
+  string url = 11;
+  string superseded_by = 12;
+  repeated RelatedRef related = 13;
+  google.protobuf.Timestamp updated_at = 14;
+  optional double distance = 15;
+  optional double text_score = 16;
+  optional double rerank_score = 17;
+  double score = 18;
+}
+
+message SearchResponse {
+  repeated SearchHit hits = 1;
+  double embed_ms = 2;
+  double query_ms = 3;
+  double rerank_ms = 4;
+  bool degraded = 5;
+}
+
+message FindRelatedRequest {
+  RecordKind kind = 1;
+  string id = 2;
+  int32 depth = 3;
+  int32 limit = 4;
+}
+
+message RelatedRecord {
+  string kind = 1;
+  string id = 2;
+  string project = 3;
+  string type = 4;
+  string state = 5;
+  string title = 6;
+  string relation = 7;
+  string direction = 8;
+  int32 depth = 9;
+  string note = 10;
+  optional double distance = 11;
+  string url = 12;
+}
+
+message FindRelatedResponse {
+  string kind = 1;
+  string id = 2;
+  repeated RelatedRecord graph_links = 3;
+  repeated RelatedRecord semantic_neighbors = 4;
+}
+
+message ListLinksRequest {
+  RecordKind target_kind = 1;
+  string target_id = 2;
+}
+
+message RecordLink {
+  int64 id = 1;
+  string source_kind = 2;
+  string source_id = 3;
+  string target_kind = 4;
+  string target_id = 5;
+  string relation = 6;
+  string source = 7;
+  string note = 8;
+  google.protobuf.Timestamp created_at = 9;
+}
+
+message ListLinksResponse {
+  repeated RecordLink links = 1;
+}
+
+message ListProjectsRequest {}
+
+message ProjectSummary {
+  string project = 1;
+  int64 documents = 2;
+  int64 notes = 3;
+  int64 active_jobs = 4;
+  int64 failed_jobs = 5;
+  google.protobuf.Timestamp last_updated_at = 6;
+}
+
+message ListProjectsResponse {
+  repeated ProjectSummary projects = 1;
+  StoreStats stats = 2;
+  repeated string learning_projects = 3;
+}
+
+message GetProjectDetailRequest {
+  string project = 1;
+}
+
+message GetProjectDetailResponse {
+  string project = 1;
+  repeated Document documents = 2;
+  repeated Note notes = 3;
+  repeated Benchmark benchmarks = 4;
+  repeated GitHubRepo github_repos = 5;
+  repeated GitHubItem github_items = 6;
+  repeated ReviewSummary reviews = 7;
+  repeated TutorialSummary tutorials = 8;
+  repeated Resource resources = 9;
+  repeated EnrichmentJob jobs = 10;
+}
+
+message SaveDocumentRequest {
+  string project = 1;
+  string name = 2;
+  string doc_type = 3;
+  string title = 4;
+  string content = 5;
+  string source_agent = 6;
+  optional int32 expected_revision = 7;
+}
+
+message SaveDocumentResponse {
+  string id = 1;
+  int32 revision = 2;
+  int32 chunk_count = 3;
+  bool unchanged = 4;
+}
+
+message ListDocumentsRequest {
+  string project = 1;
+  string doc_type = 2;
+  int32 limit = 3;
+}
+
+message ListDocumentsResponse {
+  repeated Document documents = 1;
+}
+
+message GetDocumentRequest {
+  string id = 1;
+  int32 revision = 2;
+}
+
+message Chunk {
+  string id = 1;
+  string document_id = 2;
+  int32 section_index = 3;
+  string heading_path = 4;
+  string content = 5;
+  google.protobuf.Timestamp updated_at = 6;
+}
+
+message GetDocumentResponse {
+  string kind = 1;
+  Document document = 2;
+  Chunk chunk = 3;
+}
+
+message DeleteDocumentRequest {
+  string id = 1;
+}
+
+message DeleteDocumentResponse {
+  string deleted = 1;
+}
+
+message ListNotesRequest {
+  string project = 1;
+  string note_type = 2;
+  int32 limit = 3;
+}
+
+message ListNotesResponse {
+  repeated Note notes = 1;
+}
+
+message ListNoteHashesRequest {}
+
+message ListNoteHashesResponse {
+  map<string, string> hashes = 1;
+}
+
+message GetNoteRequest {
+  string id = 1;
+}
+
+message GetNoteResponse {
+  Note note = 1;
+}
+
+message SaveNoteRequest {
+  string id = 1;
+  string project = 2;
+  string note_type = 3;
+  string name = 4;
+  string description = 5;
+  string content = 6;
+  string source_agent = 7;
+  google.protobuf.Timestamp updated_at = 8;
+}
+
+message SaveNoteResponse {
+  string id = 1;
+}
+
+message SyncNotesRequest {
+  repeated SaveNoteRequest notes = 1;
+  repeated string delete_ids = 2;
+}
+
+message SyncNotesResponse {
+  int32 written = 1;
+  int32 deleted = 2;
+  repeated string errors = 3;
+}
+
+message ListChatHashesRequest {}
+
+message ListChatHashesResponse {
+  map<string, string> hashes = 1;
+}
+
+message IngestChatInput {
+  string id = 1;
+  string source_agent = 2;
+  string external_id = 3;
+  string project = 4;
+  string workspace_path = 5;
+  string repo_full_name = 6;
+  string title = 7;
+  string transcript_hash = 8;
+  string raw_excerpt = 9;
+  google.protobuf.Timestamp started_at = 10;
+  google.protobuf.Timestamp updated_at = 11;
+  bool retry_failed = 12;
+}
+
+message ProjectRepoInput {
+  string project = 1;
+  string repo_full_name = 2;
+}
+
+message IngestChatsRequest {
+  repeated IngestChatInput chats = 1;
+  repeated ProjectRepoInput project_repos = 2;
+}
+
+message IngestChatsResponse {
+  int32 queued = 1;
+  int32 unchanged = 2;
+  repeated string errors = 3;
+}
+
+message SyncGitHubRequest {}
+
+message SyncGitHubResponse {
+  int32 owners = 1;
+  int32 repos_scanned = 2;
+  int32 items_upserted = 3;
+  int32 items_changed = 4;
+  repeated string errors = 5;
+}
+
+message RecordBenchmarkRequest {
+  string project = 1;
+  string suite = 2;
+  string metric = 3;
+  double value = 4;
+  string unit = 5;
+  optional int64 baseline_id = 6;
+  optional double delta_pct = 7;
+  string git_commit = 8;
+  string branch = 9;
+  string environment = 10;
+  BenchmarkStatus status = 11;
+  string notes = 12;
+  optional string document_id = 13;
+  string source_agent = 14;
+  google.protobuf.Timestamp recorded_at = 15;
+}
+
+message RecordBenchmarkResponse {
+  Benchmark benchmark = 1;
+}
+
+message QueryBenchmarksRequest {
+  string project = 1;
+  string suite = 2;
+  string metric = 3;
+  string branch = 4;
+  string git_commit = 5;
+  BenchmarkStatus status = 6;
+  bool latest_only = 7;
+  int32 limit = 8;
+}
+
+message QueryBenchmarksResponse {
+  repeated Benchmark benchmarks = 1;
+}
+
+message CompareBenchmarksRequest {
+  string project = 1;
+  string suite = 2;
+  string metric = 3;
+  int32 limit = 4;
+}
+
+message CompareBenchmarksResponse {
+  repeated Benchmark benchmarks = 1;
+}
+
+message GetGlobalInstructionsRequest {
+  int32 revision = 1;
+}
+
+message GetGlobalInstructionsResponse {
+  GlobalInstructions instructions = 1;
+  int32 latest_revision = 2;
+}
+
+message SaveGlobalInstructionsRequest {
+  string content_md = 1;
+  string source_agent = 2;
+}
+
+message SaveGlobalInstructionsResponse {
+  int32 revision = 1;
+  string content_hash = 2;
+  bool unchanged = 3;
+}
+
+message ListLearningsRequest {
+  string project = 1;
+  bool include_general = 2;
+  repeated string languages = 3;
+  bool languages_none = 4;
+  bool include_agnostic = 5;
+  LearningCategory category = 6;
+  LearningStatus status = 7;
+  bool all_statuses = 8;
+  string q = 9;
+  int32 limit = 10;
+  bool include_overlaps = 11;
+  bool include_facets = 12;
+}
+
+message SimilarLearningList {
+  repeated SimilarLearningRef items = 1;
+}
+
+message LearningFacets {
+  repeated string projects = 1;
+  repeated string languages = 2;
+}
+
+message ListLearningsResponse {
+  repeated Learning learnings = 1;
+  map<string, SimilarLearningList> overlaps = 2;
+  LearningFacets facets = 3;
+}
+
+message SaveLearningRequest {
+  string id = 1;
+  string project = 2;
+  repeated string languages = 3;
+  LearningCategory category = 4;
+  string title = 5;
+  string content = 6;
+  string evidence = 7;
+  LearningStatus status = 8;
+  string source_agent = 9;
+  bool create_only = 10;
+}
+
+message SaveLearningResponse {
+  Learning learning = 1;
+  string warning = 2;
+  repeated SimilarLearningRef similar = 3;
+}
+
+message UpdateLearningStatusRequest {
+  string id = 1;
+  LearningStatus status = 2;
+}
+
+message UpdateLearningStatusResponse {
+  Learning learning = 1;
+}
+
+message UpdateLearningProjectRequest {
+  string id = 1;
+  string project = 2;
+}
+
+message UpdateLearningProjectResponse {
+  Learning learning = 1;
+}
+
+message UpdateLearningLanguagesRequest {
+  string id = 1;
+  repeated string languages = 2;
+}
+
+message UpdateLearningLanguagesResponse {
+  Learning learning = 1;
+}
+
+message UpdateLearningScopeRequest {
+  string id = 1;
+  string project = 2;
+  repeated string languages = 3;
+}
+
+message UpdateLearningScopeResponse {
+  Learning learning = 1;
+}
+
+message MergeLearningsRequest {
+  string source_id = 1;
+  string target_id = 2;
+}
+
+message MergeLearningsResponse {
+  Learning learning = 1;
+}
+
+message DraftLearningMergeRequest {
+  repeated string source_ids = 1;
+}
+
+message DraftLearningMergeResponse {
+  repeated string source_ids = 1;
+  string id = 2;
+  string project = 3;
+  repeated string languages = 4;
+  LearningCategory category = 5;
+  string title = 6;
+  string content = 7;
+  string evidence = 8;
+  LearningStatus status = 9;
+  repeated string warnings = 10;
+}
+
+message ApplyLearningMergeRequest {
+  repeated string source_ids = 1;
+  SaveLearningRequest target = 2;
+}
+
+message ApplyLearningMergeResponse {
+  Learning learning = 1;
+  repeated string deleted_ids = 2;
+}
+
+message DeleteLearningRequest {
+  string id = 1;
+}
+
+message DeleteLearningResponse {
+  string deleted = 1;
+}
+
+message ListResourcesRequest {
+  string project = 1;
+  bool include_general = 2;
+  repeated string languages = 3;
+  bool languages_none = 4;
+  bool include_agnostic = 5;
+  repeated string topics = 6;
+  string q = 7;
+  int32 limit = 8;
+  bool include_facets = 9;
+}
+
+message ResourceFacets {
+  repeated string projects = 1;
+  repeated string languages = 2;
+  repeated string topics = 3;
+}
+
+message ListResourcesResponse {
+  repeated Resource resources = 1;
+  ResourceFacets facets = 2;
+}
+
+message GetResourceRequest {
+  string id = 1;
+}
+
+message GetResourceResponse {
+  Resource resource = 1;
+}
+
+message SaveResourceRequest {
+  string id = 1;
+  string project = 2;
+  repeated string languages = 3;
+  repeated string topics = 4;
+  string title = 5;
+  string url = 6;
+  string when_to_read = 7;
+  string notes = 8;
+  string source_agent = 9;
+}
+
+message SaveResourceResponse {
+  Resource resource = 1;
+}
+
+message DeleteResourceRequest {
+  string id = 1;
+}
+
+message DeleteResourceResponse {
+  string deleted = 1;
+}
+
+message ListProjectAliasesRequest {}
+
+message ProjectAlias {
+  string alias = 1;
+  string canonical = 2;
+  google.protobuf.Timestamp created_at = 3;
+  google.protobuf.Timestamp updated_at = 4;
+}
+
+message ListProjectAliasesResponse {
+  repeated ProjectAlias aliases = 1;
+}
+
+message SetProjectAliasRequest {
+  string alias = 1;
+  string canonical = 2;
+}
+
+message SetProjectAliasResponse {
+  ProjectAlias alias = 1;
+}
+
+message DeleteProjectAliasRequest {
+  string alias = 1;
+}
+
+message DeleteProjectAliasResponse {
+  string deleted = 1;
+}
+
+message MergeProjectRequest {
+  string from = 1;
+  string to = 2;
+}
+
+message RenamedDocument {
+  string from_id = 1;
+  string to_id = 2;
+}
+
+message MergeProjectResponse {
+  string from = 1;
+  string to = 2;
+  int64 documents_moved = 3;
+  int64 documents_deduplicated = 4;
+  repeated RenamedDocument documents_renamed = 5;
+  int64 notes_moved = 6;
+  int64 benchmarks_moved = 7;
+  int64 chats_moved = 8;
+  int64 github_repos_moved = 9;
+  int64 project_repos_moved = 10;
+  int64 github_items_moved = 11;
+  int64 learnings_moved = 12;
+  int64 resources_moved = 13;
+  int64 reviews_moved = 14;
+  int64 tutorials_moved = 15;
+  int64 jobs_moved = 16;
+}
+
+message ReembedRequest {
+  ReembedTarget target = 1;
+  string after_id = 2;
+  int32 batch_size = 3;
+}
+
+message ReembedTableResult {
+  ReembedTarget target = 1;
+  int32 processed = 2;
+  int32 updated = 3;
+  string next_after_id = 4;
+  bool done = 5;
+}
+
+message ReembedResponse {
+  repeated ReembedTableResult results = 1;
+  bool global_rules_reset = 2;
+}

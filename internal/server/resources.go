@@ -74,7 +74,8 @@ func buildMCPScopeFilter(project string, languages []string) (parsedScopeFilter,
 	return scope, nil
 }
 
-func (s *Server) listResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error) {
+// ListResources queries curated resources using the given filter.
+func (s *Server) ListResources(ctx context.Context, filter *store.ResourceFilter) ([]store.Resource, error) {
 	rows, err := s.store.ListResources(ctx, filter)
 	if err != nil {
 		return nil, err
@@ -99,25 +100,32 @@ func resourceInputFromAPI(req *api.SaveResourceRequest) store.SaveResourceInput 
 	}
 }
 
-func (s *Server) saveResource(ctx context.Context, in *store.SaveResourceInput) (store.Resource, error) {
-	if err := store.ValidateResourceInput(in); err != nil {
+// SaveResource validates, secret-scans, embeds, and persists a curated resource.
+// When in.AutoSlug is true and in.ID is blank, a unique slug is atomically allocated from title and URL.
+func (s *Server) SaveResource(ctx context.Context, in *store.SaveResourceInput) (store.Resource, error) {
+	if in == nil {
+		return store.Resource{}, httpx.BadRequestError{Msg: "resource input is required"}
+	}
+	copyIn := *in
+	if err := store.ValidateResourceInput(&copyIn); err != nil {
 		return store.Resource{}, httpx.BadRequestError{Msg: err.Error()}
 	}
-	if err := store.CheckResourceSecrets(in); err != nil {
+	if err := store.CheckResourceSecrets(&copyIn); err != nil {
 		return store.Resource{}, err
 	}
 	if s.inf != nil {
-		langs, _ := store.NormalizeLearningLanguages(in.Languages)
-		topics, _ := store.NormalizeResourceTopics(in.Topics)
-		embedText := store.ResourceEmbedText(in.Title, langs, topics, in.WhenToRead, in.Notes)
+		langs, _ := store.NormalizeLearningLanguages(copyIn.Languages)
+		topics, _ := store.NormalizeResourceTopics(copyIn.Topics)
+		embedText := store.ResourceEmbedText(copyIn.Title, langs, topics, copyIn.WhenToRead, copyIn.Notes)
 		if vec, err := s.inf.EmbedDocument(ctx, embedText); err == nil {
-			in.Embedding = vec
+			copyIn.Embedding = vec
 		}
 	}
-	return s.store.SaveResource(ctx, in)
+	return s.store.SaveResource(ctx, &copyIn)
 }
 
-func (s *Server) getResource(ctx context.Context, id string) (store.Resource, error) {
+// GetResource fetches one curated resource by ID.
+func (s *Server) GetResource(ctx context.Context, id string) (store.Resource, error) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return store.Resource{}, httpx.BadRequestError{Msg: "id is required"}
@@ -125,7 +133,8 @@ func (s *Server) getResource(ctx context.Context, id string) (store.Resource, er
 	return s.store.GetResource(ctx, id)
 }
 
-func (s *Server) deleteResource(ctx context.Context, id string) error {
+// DeleteResource deletes one curated resource and its record links.
+func (s *Server) DeleteResource(ctx context.Context, id string) error {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return httpx.BadRequestError{Msg: "id is required"}
@@ -159,7 +168,7 @@ func (s *Server) handleListResources(w http.ResponseWriter, r *http.Request) {
 		filter.Topics = topics
 	}
 
-	rows, err := s.listResources(r.Context(), &filter)
+	rows, err := s.ListResources(r.Context(), &filter)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -170,7 +179,7 @@ func (s *Server) handleListResources(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetResource(w http.ResponseWriter, r *http.Request) {
-	res, err := s.getResource(r.Context(), r.URL.Query().Get("id"))
+	res, err := s.GetResource(r.Context(), r.URL.Query().Get("id"))
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -185,7 +194,7 @@ func (s *Server) handleSaveResource(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	in := resourceInputFromAPI(&req)
-	res, err := s.saveResource(r.Context(), &in)
+	res, err := s.SaveResource(r.Context(), &in)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -195,7 +204,7 @@ func (s *Server) handleSaveResource(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteResource(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
-	if err := s.deleteResource(r.Context(), id); err != nil {
+	if err := s.DeleteResource(r.Context(), id); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}

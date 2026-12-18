@@ -42,6 +42,7 @@ type SaveResourceInput struct {
 	Notes       string    `json:"notes,omitempty"`
 	SourceAgent string    `json:"source_agent,omitempty"`
 	Embedding   []float32 `json:"-"`
+	AutoSlug    bool      `json:"-"`
 }
 
 // ResourceFilter narrows curated resource list queries.
@@ -188,9 +189,10 @@ func ValidateResourceInput(in *SaveResourceInput) error {
 	}
 	id := strings.TrimSpace(in.ID)
 	if id == "" {
-		return fmt.Errorf("%w: id is required", ErrInvalidInput)
-	}
-	if strings.IndexFunc(id, unicode.IsSpace) >= 0 || strings.ContainsAny(id, `/\#`) {
+		if !in.AutoSlug {
+			return fmt.Errorf("%w: id is required", ErrInvalidInput)
+		}
+	} else if strings.IndexFunc(id, unicode.IsSpace) >= 0 || strings.ContainsAny(id, `/\#`) {
 		return fmt.Errorf("%w: invalid resource id %q: cannot contain whitespace, /, \\, or #", ErrInvalidInput, id)
 	}
 	if _, err := NormalizeLearningProject(in.Project); err != nil {
@@ -295,37 +297,73 @@ func (s *Store) SaveResource(ctx context.Context, in *SaveResourceInput) (Resour
 
 	languagesText := strings.Join(languages, " ")
 	topicsText := strings.Join(topics, " ")
+	optVec := optionalVector(in.Embedding)
+
+	upsertResource := func(candidate string, allowURLChange bool) (Resource, error) {
+		var r Resource
+		err := tx.QueryRow(ctx, `
+			INSERT INTO resources (id, project, languages, languages_text, topics, topics_text, title, url, when_to_read, notes, source_agent, embedding)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			ON CONFLICT (id) DO UPDATE SET
+				project = EXCLUDED.project,
+				languages = EXCLUDED.languages,
+				languages_text = EXCLUDED.languages_text,
+				topics = EXCLUDED.topics,
+				topics_text = EXCLUDED.topics_text,
+				title = EXCLUDED.title,
+				url = EXCLUDED.url,
+				when_to_read = EXCLUDED.when_to_read,
+				notes = EXCLUDED.notes,
+				source_agent = EXCLUDED.source_agent,
+				embedding = CASE
+					WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embedding
+					WHEN resources.title = EXCLUDED.title
+					 AND resources.languages_text = EXCLUDED.languages_text
+					 AND resources.topics_text = EXCLUDED.topics_text
+					 AND resources.when_to_read = EXCLUDED.when_to_read
+					 AND resources.notes = EXCLUDED.notes THEN resources.embedding
+					ELSE NULL
+				END,
+				updated_at = NOW()
+			WHERE ($13::boolean OR resources.url = EXCLUDED.url)
+			RETURNING id, project, languages, topics, title, url, when_to_read, notes, source_agent, created_at, updated_at`,
+			candidate, project, languages, languagesText, topics, topicsText, title, normURL, whenToRead, notes, agent, optVec, allowURLChange).Scan(
+			&r.ID, &r.Project, &r.Languages, &r.Topics, &r.Title, &r.URL, &r.WhenToRead, &r.Notes, &r.SourceAgent, &r.CreatedAt, &r.UpdatedAt)
+		return r, err
+	}
 
 	var r Resource
-	err = tx.QueryRow(ctx, `
-		INSERT INTO resources (id, project, languages, languages_text, topics, topics_text, title, url, when_to_read, notes, source_agent, embedding)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-		ON CONFLICT (id) DO UPDATE SET
-			project = EXCLUDED.project,
-			languages = EXCLUDED.languages,
-			languages_text = EXCLUDED.languages_text,
-			topics = EXCLUDED.topics,
-			topics_text = EXCLUDED.topics_text,
-			title = EXCLUDED.title,
-			url = EXCLUDED.url,
-			when_to_read = EXCLUDED.when_to_read,
-			notes = EXCLUDED.notes,
-			source_agent = EXCLUDED.source_agent,
-			embedding = CASE
-				WHEN EXCLUDED.embedding IS NOT NULL THEN EXCLUDED.embedding
-				WHEN resources.title = EXCLUDED.title
-				 AND resources.languages_text = EXCLUDED.languages_text
-				 AND resources.topics_text = EXCLUDED.topics_text
-				 AND resources.when_to_read = EXCLUDED.when_to_read
-				 AND resources.notes = EXCLUDED.notes THEN resources.embedding
-				ELSE NULL
-			END,
-			updated_at = NOW()
-		RETURNING id, project, languages, topics, title, url, when_to_read, notes, source_agent, created_at, updated_at`,
-		id, project, languages, languagesText, topics, topicsText, title, normURL, whenToRead, notes, agent, optionalVector(in.Embedding)).Scan(
-		&r.ID, &r.Project, &r.Languages, &r.Topics, &r.Title, &r.URL, &r.WhenToRead, &r.Notes, &r.SourceAgent, &r.CreatedAt, &r.UpdatedAt)
-	if err != nil {
-		return Resource{}, err
+	if id != "" {
+		r, err = upsertResource(id, true)
+		if err != nil {
+			return Resource{}, err
+		}
+	} else {
+		const maxAutoSlugAttempts = 100
+		const maxNanoFallbackAttempts = 5
+		base := SlugifyResourceID(title, normURL)
+		allocated := false
+		for n := 1; n <= maxAutoSlugAttempts+maxNanoFallbackAttempts; n++ {
+			candidate := base
+			switch {
+			case n > maxAutoSlugAttempts:
+				candidate = fmt.Sprintf("%s-%d", base, time.Now().UTC().UnixNano()+int64(n-maxAutoSlugAttempts))
+			case n > 1:
+				candidate = fmt.Sprintf("%s-%d", base, n)
+			}
+			r, err = upsertResource(candidate, false)
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return Resource{}, err
+			}
+			allocated = true
+			break
+		}
+		if !allocated {
+			return Resource{}, fmt.Errorf("%w: failed to allocate unique resource id for %q", ErrConflict, base)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Resource{}, err
@@ -468,6 +506,11 @@ func (s *Store) DeleteResource(ctx context.Context, id string) error {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// ListResourceProjects returns sorted distinct non-empty project slugs stored across curated resources.
+func (s *Store) ListResourceProjects(ctx context.Context) ([]string, error) {
+	return s.listDistinctArrayColumn(ctx, `SELECT DISTINCT project FROM resources WHERE project <> '' ORDER BY project ASC`)
 }
 
 // ListResourceLanguages returns sorted distinct language tags stored across curated resources.

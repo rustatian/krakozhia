@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 580" width="1120" height="580" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">Krakozhia System Architecture</title>
-  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, the Temporal review worker running unsandboxed agy and codex sessions, and the Go templ + HTMX + Pierre Diffs Web UI talking to krakozhia serve, backed by PostgreSQL 18 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, Vertex AI inference and Discovery Engine reranking, and GitHub GraphQL.</desc>
+  <desc id="arch-desc">Three-column architecture diagram showing MCP clients, CLI lifecycle hooks, the Temporal review worker running unsandboxed agy and codex sessions, gRPC clients on port 9090, and the Go templ + HTMX + Pierre Diffs Web UI talking to krakozhia serve, backed by PostgreSQL 18 with pgvector, weighted tsvector, and pg_trgm, Temporal Server, Vertex AI inference and Discovery Engine reranking, and GitHub GraphQL.</desc>
   <defs>
     <style>
       .sans { font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; }
@@ -36,7 +36,7 @@
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">System Architecture</text>
-  <text x="28" y="53" class="sans subtitle">MCP clients, lifecycle hooks, HTMX + Pierre Web UI, and Temporal review workers talk to krakozhia serve, backed by PostgreSQL 18, Temporal, and Vertex AI inference.</text>
+  <text x="28" y="53" class="sans subtitle">MCP clients, hooks, HTMX + Pierre Web UI, gRPC (:9090), and Temporal workers connect to krakozhia serve backed by PostgreSQL 18, Temporal, and Vertex AI.</text>
   <line x1="28" y1="66" x2="1092" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Column 1 Header -->
@@ -96,14 +96,15 @@
   <!-- Card 2A: API, MCP, Reviews & Retrieval -->
   <rect x="408" y="116" width="300" height="176" rx="10" fill="#ffffff" stroke="#185c56" stroke-width="1.6"/>
   <path d="M 408 126 Q 408 116 418 116 L 698 116 Q 708 116 708 126 L 708 144 L 408 144 Z" fill="#e4f1ef"/>
-  <text x="422" y="134" class="sans card-title" fill="#185c56">HTTP API, MCP, Reviews &amp; SSE</text>
-  <text x="422" y="162" class="sans body">Bearer auth, CSRF origin check, secret scan (422)</text>
-  <text x="422" y="180" class="sans body">CAS (409), fence-aware chunks, alias merge</text>
-  <text x="422" y="198" class="mono code">Parallel HNSW + cov FTS + graph boost + rerank</text>
-  <text x="422" y="216" class="mono code">/api/v1/reviews/{id}/audit-context</text>
-  <text x="422" y="234" class="mono code">/reviews/api/*  /tutorials/api/*  /ui/htmx/*</text>
-  <text x="422" y="254" class="sans muted">Starts Temporal audits, streams SSE updates,</text>
-  <text x="422" y="270" class="sans muted">persists finding decisions and KB edits</text>
+  <text x="422" y="134" class="sans card-title" fill="#185c56">HTTP API, gRPC, MCP &amp; SSE</text>
+  <text x="422" y="160" class="sans body">Bearer auth, CSRF origin check, secret scan</text>
+  <text x="422" y="176" class="sans body">CAS, fence-aware chunks, alias merge, gzip</text>
+  <text x="422" y="193" class="mono code">Parallel HNSW + cov FTS + graph boost + rerank</text>
+  <text x="422" y="210" class="mono code">krakozhia.v1.* (:9090) + grpc.health.v1.Health</text>
+  <text x="422" y="227" class="mono code">/api/v1/*  /mcp  /reviews/*  /tutorials/*</text>
+  <text x="422" y="246" class="sans muted">Starts Temporal audits, streams SSE and gRPC,</text>
+  <text x="422" y="262" class="sans muted">and persists finding decisions and KB edits</text>
+  <text x="422" y="280" class="mono code">Buf image: proto/krakozhia.binpb</text>
 
   <!-- Card 2B: Async Enrichment Workers -->
   <rect x="408" y="304" width="300" height="148" rx="10" fill="#ffffff" stroke="#ddb775" stroke-width="1.6"/>

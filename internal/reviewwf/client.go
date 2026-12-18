@@ -91,6 +91,14 @@ func (c *Client) Namespace() string {
 	return c.namespace
 }
 
+// UIURL returns the configured Temporal Web UI base URL.
+func (c *Client) UIURL() string {
+	if c == nil {
+		return ""
+	}
+	return c.uiURL
+}
+
 // WorkflowURL builds a Temporal Web UI deep link for an audit workflow execution when UIURL is configured.
 func (c *Client) WorkflowURL(workflowID, runID string) string {
 	if c == nil || c.uiURL == "" || strings.TrimSpace(workflowID) == "" {

@@ -6,11 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -26,17 +29,13 @@ func (s *Server) handleListChatHashes(w http.ResponseWriter, r *http.Request) {
 	}{Hashes: hashes})
 }
 
-func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
-	var req api.IngestChatsRequest
-	if err := httpx.DecodeJSON(w, r, &req); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
+// IngestChats submits chat transcripts and optional project-repo mappings for background learning extraction.
+func (s *Server) IngestChats(ctx context.Context, req api.IngestChatsRequest) api.IngestChatsResponse {
 	var res api.IngestChatsResponse
 	candidateRepos := make([]string, 0, len(req.Chats)+len(req.ProjectRepos))
 	for i := range req.Chats {
 		ch := &req.Chats[i]
-		queued, err := s.store.UpsertChatSession(r.Context(), *ch)
+		queued, err := s.store.UpsertChatSession(ctx, *ch)
 		if err != nil {
 			label := cmp.Or(ch.ID, ch.SourceAgent+":"+ch.ExternalID)
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", label, err))
@@ -52,13 +51,23 @@ func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	for _, mapping := range req.ProjectRepos {
-		if err := s.store.UpsertProjectRepo(r.Context(), mapping.Project, mapping.RepoFullName); err != nil {
+		if err := s.store.UpsertProjectRepo(ctx, mapping.Project, mapping.RepoFullName); err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("repo %s->%s: %v", mapping.Project, mapping.RepoFullName, err))
 			continue
 		}
 		candidateRepos = append(candidateRepos, mapping.RepoFullName)
 	}
-	s.triggerNewRepoSyncs(r.Context(), candidateRepos)
+	s.triggerNewRepoSyncs(ctx, candidateRepos)
+	return res
+}
+
+func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
+	var req api.IngestChatsRequest
+	if err := httpx.DecodeJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	res := s.IngestChats(r.Context(), req)
 	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
@@ -96,17 +105,50 @@ func (s *Server) triggerNewRepoSyncs(ctx context.Context, candidateRepos []strin
 	}
 }
 
-func (s *Server) handleSyncGitHub(w http.ResponseWriter, r *http.Request) {
+// SyncGitHub runs an immediate GitHub repository sync across configured owners and repos.
+func (s *Server) SyncGitHub(ctx context.Context) (githubsync.SyncSummary, error) {
 	if s.ghSyncer == nil {
-		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "github sync is not configured"})
-		return
+		return githubsync.SyncSummary{}, httpx.ServiceUnavailableError{Msg: "github sync is not configured"}
 	}
-	sum, err := s.ghSyncer.SyncAll(r.Context())
+	return s.ghSyncer.SyncAll(ctx)
+}
+
+func (s *Server) handleSyncGitHub(w http.ResponseWriter, r *http.Request) {
+	sum, err := s.SyncGitHub(r.Context())
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, sum)
+}
+
+// ListProjectNames returns sorted distinct non-empty project slugs across chats, learnings, and resources.
+func (s *Server) ListProjectNames(ctx context.Context) []string {
+	if s.store == nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	add := func(p string) {
+		if p != "" {
+			seen[p] = struct{}{}
+		}
+	}
+	if summaries, err := s.store.ListProjectSummaries(ctx); err == nil {
+		for i := range summaries {
+			add(summaries[i].Project)
+		}
+	}
+	if lProjects, err := s.store.ListLearningProjects(ctx); err == nil {
+		for _, p := range lProjects {
+			add(p)
+		}
+	}
+	if rProjects, err := s.store.ListResourceProjects(ctx); err == nil {
+		for _, p := range rProjects {
+			add(p)
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
 }
 
 func (s *Server) handleListProjectAliases(w http.ResponseWriter, r *http.Request) {

@@ -7,13 +7,13 @@ import (
 	"html"
 	"net/http"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/a-h/templ"
 
+	"github.com/rustatian/krakozhia/internal/reviewsvc"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -130,64 +130,6 @@ func (h *Handler) handleReviewsInboxPage(w http.ResponseWriter, r *http.Request)
 	}
 	meta := h.pageMeta("Reviews", "reviews", []Breadcrumb{{Label: "Reviews"}})
 	renderOK(w, r, ReviewsInboxPage(meta, data))
-}
-
-func buildCompareFilesMeta(baseFiles, headFiles []store.ReviewFileMeta) []store.ReviewFileMeta {
-	baseByPath := make(map[string]store.ReviewFileMeta, len(baseFiles))
-	for i := range baseFiles {
-		baseByPath[baseFiles[i].Path] = baseFiles[i]
-	}
-	headByPath := make(map[string]store.ReviewFileMeta, len(headFiles))
-	out := make([]store.ReviewFileMeta, 0, len(headFiles))
-	for i := range headFiles {
-		hf := headFiles[i]
-		headByPath[hf.Path] = hf
-		bf, existed := baseByPath[hf.Path]
-		if !existed {
-			hf.AddedLines = 0
-			hf.DeletedLines = 0
-			out = append(out, hf)
-			continue
-		}
-		// When AfterSHA is missing in both revisions, treat the file as potentially changed so compare never drops edits.
-		sameContent := bf.AfterSHA != "" && hf.AfterSHA != "" && bf.AfterSHA == hf.AfterSHA && bf.ChangeType == hf.ChangeType
-		if sameContent {
-			continue
-		}
-		switch {
-		case bf.ChangeType == store.FileChangeDeleted && hf.ChangeType != store.FileChangeDeleted:
-			hf.ChangeType = store.FileChangeAdded
-		case bf.ChangeType != store.FileChangeDeleted && hf.ChangeType == store.FileChangeDeleted:
-			hf.ChangeType = store.FileChangeDeleted
-		default:
-			hf.ChangeType = store.FileChangeModified
-		}
-		hf.AddedLines = 0
-		hf.DeletedLines = 0
-		out = append(out, hf)
-	}
-	for i := range baseFiles {
-		bf := baseFiles[i]
-		if _, exists := headByPath[bf.Path]; exists {
-			continue
-		}
-		// File was changed in baseRev and reverted to base_sha in headRev.
-		switch bf.ChangeType {
-		case store.FileChangeAdded:
-			bf.ChangeType = store.FileChangeDeleted
-		case store.FileChangeDeleted:
-			bf.ChangeType = store.FileChangeAdded
-		default:
-			bf.ChangeType = store.FileChangeModified
-		}
-		bf.AddedLines = 0
-		bf.DeletedLines = 0
-		out = append(out, bf)
-	}
-	slices.SortFunc(out, func(a, b store.ReviewFileMeta) int {
-		return strings.Compare(a.Path, b.Path)
-	})
-	return out
 }
 
 func renderComponentToString(ctx context.Context, c templ.Component) string {
@@ -319,7 +261,7 @@ func (h *Handler) handleReviewWorkbenchPage(w http.ResponseWriter, r *http.Reque
 	if compareMode {
 		baseFiles, err := h.actions.Store.GetReviewFilesMeta(ctx, reviewID, compareRev)
 		if err == nil {
-			files = buildCompareFilesMeta(baseFiles, page.Files)
+			files = reviewsvc.BuildCompareFilesMeta(baseFiles, page.Files)
 		} else {
 			compareMode = false
 			compareRev = 0

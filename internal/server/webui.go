@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/api"
@@ -27,7 +26,7 @@ func (s *Server) webuiHandler() http.Handler {
 		Store: s.store,
 
 		SearchKnowledge: func(ctx context.Context, query, kind, project string, limit int) ([]store.SearchHit, error) {
-			resp, err := s.searchKnowledge(ctx, api.SearchRequest{
+			resp, err := s.SearchKnowledge(ctx, api.SearchRequest{
 				Query:      query,
 				Kind:       kind,
 				Project:    project,
@@ -39,14 +38,14 @@ func (s *Server) webuiHandler() http.Handler {
 		},
 
 		SaveGlobalInstructions: func(ctx context.Context, contentMD string) (store.SaveGlobalInstructionsResult, error) {
-			return s.saveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{
+			return s.SaveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{
 				ContentMD:   contentMD,
 				SourceAgent: "human",
 			})
 		},
 
 		SaveLearning: func(ctx context.Context, in store.SaveLearningInput) (webui.LearningSaveOutcome, error) {
-			resp, err := s.saveLearning(ctx, in)
+			resp, err := s.SaveLearning(ctx, in, false)
 			if err != nil {
 				return webui.LearningSaveOutcome{}, err
 			}
@@ -69,26 +68,15 @@ func (s *Server) webuiHandler() http.Handler {
 		},
 
 		UpdateLearningScope: s.store.UpdateLearningScope,
-		DeleteLearning:      s.deleteLearning,
+		DeleteLearning:      s.DeleteLearning,
 		DraftLearningMerge:  s.draftLearningMergeForWebUI,
-		ApplyLearningMerge:  s.applyLearningMergeForWebUI,
+		ApplyLearningMerge:  s.ApplyLearningMerge,
 
 		SaveResource: func(ctx context.Context, in store.SaveResourceInput) (store.Resource, error) {
-			in.ID = strings.TrimSpace(in.ID)
-			if in.ID == "" {
-				normURL, err := store.NormalizeResourceURL(strings.TrimSpace(in.URL))
-				if err != nil {
-					return store.Resource{}, err
-				}
-				picked, err := s.pickUniqueResourceID(ctx, store.SlugifyResourceID(strings.TrimSpace(in.Title), normURL), normURL)
-				if err != nil {
-					return store.Resource{}, err
-				}
-				in.ID = picked
-			}
-			return s.saveResource(ctx, &in)
+			in.AutoSlug = true
+			return s.SaveResource(ctx, &in)
 		},
-		DeleteResource: s.deleteResource,
+		DeleteResource: s.DeleteResource,
 
 		StartReviewAudit: func(ctx context.Context, reviewID string, revision int, mode string, reviewers []string) (store.ReviewAuditDetail, error) {
 			resp, err := s.reviews.StartAudit(ctx, reviewID, &api.StartReviewAuditRequest{
@@ -133,22 +121,23 @@ func (s *Server) webuiHandler() http.Handler {
 	})
 }
 
-func (s *Server) draftLearningMergeForWebUI(ctx context.Context, sourceIDs []string) (webui.LearningMergeDraft, error) {
+// DraftLearningMerge generates an AI consolidation draft for 2 to 6 active or candidate learnings.
+func (s *Server) DraftLearningMerge(ctx context.Context, sourceIDs []string) (LearningMergeDraft, error) {
 	if s.inf == nil {
-		return webui.LearningMergeDraft{}, fmt.Errorf("%w: LLM inference client is not configured", webui.ErrServiceUnavailable)
+		return LearningMergeDraft{}, httpx.ServiceUnavailableError{Msg: "LLM inference client is not configured"}
 	}
 	ids, err := store.NormalizeMergeSourceIDs(sourceIDs)
 	if err != nil {
-		return webui.LearningMergeDraft{}, err
+		return LearningMergeDraft{}, err
 	}
 	sources := make([]store.Learning, 0, len(ids))
 	for _, id := range ids {
 		l, err := s.store.GetLearning(ctx, id)
 		if err != nil {
-			return webui.LearningMergeDraft{}, err
+			return LearningMergeDraft{}, err
 		}
 		if l.Status != store.LearningStatusActive && l.Status != store.LearningStatusCandidate {
-			return webui.LearningMergeDraft{}, fmt.Errorf("%w: learning %q has status %q (only active and candidate learnings can be merged)", store.ErrConflict, l.ID, l.Status)
+			return LearningMergeDraft{}, fmt.Errorf("%w: learning %q has status %q (only active and candidate learnings can be merged)", store.ErrConflict, l.ID, l.Status)
 		}
 		sources = append(sources, l)
 	}
@@ -156,11 +145,11 @@ func (s *Server) draftLearningMergeForWebUI(ctx context.Context, sourceIDs []str
 	defer cancel()
 	raw, err := s.inf.ChatJSON(chatCtx, learningMergeSystemPrompt, buildLearningMergePrompt(sources), learningMergeMaxTokens)
 	if err != nil {
-		return webui.LearningMergeDraft{}, err
+		return LearningMergeDraft{}, err
 	}
 	draft, err := parseLearningMergeDraft(raw, sources)
 	if err != nil {
-		return webui.LearningMergeDraft{}, err
+		return LearningMergeDraft{}, err
 	}
 	draft.SourceIDs = ids
 	if warn := store.LearningLengthWarning(draft.Content); warn != "" {
@@ -169,7 +158,16 @@ func (s *Server) draftLearningMergeForWebUI(ctx context.Context, sourceIDs []str
 	return draft, nil
 }
 
-func (s *Server) applyLearningMergeForWebUI(ctx context.Context, in store.ConsolidateLearningsInput) (store.ConsolidateLearningsResult, error) {
+func (s *Server) draftLearningMergeForWebUI(ctx context.Context, sourceIDs []string) (webui.LearningMergeDraft, error) {
+	draft, err := s.DraftLearningMerge(ctx, sourceIDs)
+	if err != nil {
+		return webui.LearningMergeDraft{}, wrapWebUIError(err)
+	}
+	return webui.LearningMergeDraft(draft), nil
+}
+
+// ApplyLearningMerge validates, secret-scans, embeds, and atomically consolidates learnings into one target learning.
+func (s *Server) ApplyLearningMerge(ctx context.Context, in store.ConsolidateLearningsInput) (store.ConsolidateLearningsResult, error) {
 	if err := store.ValidateLearningInput(in.Target); err != nil {
 		return store.ConsolidateLearningsResult{}, err
 	}
@@ -194,25 +192,4 @@ func validateLearningStatusTransition(current, next store.LearningStatus) error 
 		return fmt.Errorf("invalid learning status transition: %w", store.ErrConflict)
 	}
 	return nil
-}
-
-func (s *Server) pickUniqueResourceID(ctx context.Context, base, normURL string) (string, error) {
-	const maxSuffix = 100
-	for n := 1; n <= maxSuffix; n++ {
-		candidate := base
-		if n > 1 {
-			candidate = fmt.Sprintf("%s-%d", base, n)
-		}
-		existing, err := s.store.GetResource(ctx, candidate)
-		if errors.Is(err, store.ErrNotFound) {
-			return candidate, nil
-		}
-		if err != nil {
-			return "", err
-		}
-		if existing.URL == normURL {
-			return candidate, nil
-		}
-	}
-	return fmt.Sprintf("%s-%d", base, time.Now().UTC().Unix()), nil
 }

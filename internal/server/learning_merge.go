@@ -11,8 +11,21 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/enrich"
 	"github.com/rustatian/krakozhia/internal/store"
-	"github.com/rustatian/krakozhia/internal/webui"
 )
+
+// LearningMergeDraft holds an AI-generated consolidated learning draft.
+type LearningMergeDraft struct {
+	SourceIDs []string
+	ID        string
+	Project   string
+	Languages []string
+	Category  string
+	Title     string
+	Content   string
+	Evidence  string
+	Status    store.LearningStatus
+	Warnings  []string
+}
 
 const (
 	learningMergeMaxTokens = 1024
@@ -46,10 +59,10 @@ func buildLearningMergePrompt(sources []store.Learning) string {
 	return b.String()
 }
 
-func parseLearningMergeDraft(raw string, sources []store.Learning) (webui.LearningMergeDraft, error) {
+func parseLearningMergeDraft(raw string, sources []store.Learning) (LearningMergeDraft, error) {
 	cleaned := enrich.ExtractJSONObject(raw)
 	if cleaned == "" {
-		return webui.LearningMergeDraft{}, errors.New("empty merge draft response")
+		return LearningMergeDraft{}, errors.New("empty merge draft response")
 	}
 	var wire struct {
 		ID        string   `json:"id"`
@@ -60,13 +73,13 @@ func parseLearningMergeDraft(raw string, sources []store.Learning) (webui.Learni
 		Content   string   `json:"content"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &wire); err != nil {
-		return webui.LearningMergeDraft{}, fmt.Errorf("parse merge draft json: %w", err)
+		return LearningMergeDraft{}, fmt.Errorf("parse merge draft json: %w", err)
 	}
 
 	title := strings.TrimSpace(wire.Title)
 	content := strings.TrimSpace(wire.Content)
 	if title == "" || content == "" {
-		return webui.LearningMergeDraft{}, errors.New("merge draft missing title or content")
+		return LearningMergeDraft{}, errors.New("merge draft missing title or content")
 	}
 
 	primary := primaryMergeSource(sources)
@@ -94,7 +107,7 @@ func parseLearningMergeDraft(raw string, sources []store.Learning) (webui.Learni
 		evidenceParts = append(evidenceParts, l.Evidence)
 	}
 
-	return webui.LearningMergeDraft{
+	return LearningMergeDraft{
 		ID:        id,
 		Project:   project,
 		Languages: languages,

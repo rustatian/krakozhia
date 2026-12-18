@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -751,6 +752,12 @@ func ValidateBenchmarkInput(in RecordBenchmarkInput) error {
 	if strings.TrimSpace(in.Project) == "" || strings.TrimSpace(in.Suite) == "" ||
 		strings.TrimSpace(in.Metric) == "" || strings.TrimSpace(in.Unit) == "" {
 		return fmt.Errorf("%w: project, suite, metric, and unit are required", ErrInvalidInput)
+	}
+	if math.IsNaN(in.Value) || math.IsInf(in.Value, 0) {
+		return fmt.Errorf("%w: benchmark value must be finite", ErrInvalidInput)
+	}
+	if in.DeltaPct != nil && (math.IsNaN(*in.DeltaPct) || math.IsInf(*in.DeltaPct, 0)) {
+		return fmt.Errorf("%w: benchmark delta_pct must be finite", ErrInvalidInput)
 	}
 	status := cmp.Or(in.Status, "info")
 	if !slices.Contains([]string{"baseline", "kept", "reverted", "info"}, status) {

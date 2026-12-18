@@ -2,6 +2,7 @@ package reviewsvc
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"maps"
 	"net/http"
@@ -15,6 +16,269 @@ import (
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
+
+// WatchOptions configures transport-neutral review event streaming.
+type WatchOptions struct {
+	ReviewID               string
+	IsAgent                bool
+	AfterComment           int64
+	IgnoreApproved         bool
+	IgnoreApprovedRevision int
+}
+
+// WatchInitialState describes the initial review and presence state emitted when a watch stream starts.
+type WatchInitialState struct {
+	ReviewID          string
+	ReviewStatus      string
+	CurrentRevision   int
+	AgentStatus       string
+	Watchers          int
+	ReplyingCommentID int64
+}
+
+type reviewWatchHooks struct {
+	onInitial   func(WatchInitialState) error
+	onEvent     func(api.ReviewEvent) error
+	onKeepalive func() error
+}
+
+// Watch streams review lifecycle, presence, and comment events for an agent or passive viewer.
+func (s *Service) Watch(
+	ctx context.Context,
+	opts WatchOptions,
+	emitInitial func(WatchInitialState) error,
+	emitEvent func(api.ReviewEvent) error,
+) error {
+	reviewID := strings.TrimSpace(opts.ReviewID)
+	if reviewID == "" {
+		return httpx.BadRequestError{Msg: "review_id is required"}
+	}
+	if opts.AfterComment < 0 {
+		return httpx.BadRequestError{Msg: "after_comment must be non-negative"}
+	}
+	if opts.IgnoreApprovedRevision < 0 {
+		return httpx.BadRequestError{Msg: "ignore_approved_revision must be non-negative"}
+	}
+	if s.store == nil {
+		return httpx.ServiceUnavailableError{Msg: "store unavailable"}
+	}
+	hooks := reviewWatchHooks{
+		onInitial: emitInitial,
+		onEvent:   emitEvent,
+	}
+	if !opts.IsAgent {
+		return s.watchViewerStream(ctx, reviewID, hooks)
+	}
+	return s.watchAgentStream(ctx, WatchOptions{
+		ReviewID:               reviewID,
+		IsAgent:                true,
+		AfterComment:           opts.AfterComment,
+		IgnoreApproved:         opts.IgnoreApproved,
+		IgnoreApprovedRevision: opts.IgnoreApprovedRevision,
+	}, hooks)
+}
+
+func (s *Service) watchAgentStream(ctx context.Context, opts WatchOptions, hooks reviewWatchHooks) error {
+	// Subscribe before reading Postgres so concurrent comments cannot slip between query and stream attach.
+	sub, initialPresence := s.hub.subscribe(opts.ReviewID, true)
+	if sub == nil {
+		return nil
+	}
+	defer s.hub.unsubscribe(sub)
+
+	watchState, err := s.store.ListHumanReviewCommentsAfter(ctx, opts.ReviewID, opts.AfterComment)
+	if err != nil {
+		return err
+	}
+	missed := watchState.Comments
+	reviewStatus := watchState.Status
+	currentRevision := watchState.CurrentRevision
+
+	ignoreApproved := opts.IgnoreApproved
+	var suppressedRev int
+	if !ignoreApproved || reviewStatus != store.ReviewStatusApproved || (opts.IgnoreApprovedRevision > 0 && currentRevision > opts.IgnoreApprovedRevision) {
+		ignoreApproved = false
+	} else {
+		suppressedRev = cmp.Or(opts.IgnoreApprovedRevision, currentRevision)
+	}
+
+	var pendingAudit *store.ReviewAuditWakeup
+	if len(missed) == 0 && reviewStatus != store.ReviewStatusArchived && (reviewStatus != store.ReviewStatusApproved || ignoreApproved) {
+		pendingAudit, err = s.store.GetPendingReviewAuditWakeup(ctx, opts.ReviewID)
+		if err != nil {
+			return err
+		}
+	}
+
+	if hooks.onInitial != nil {
+		if err := hooks.onInitial(WatchInitialState{
+			ReviewID:          opts.ReviewID,
+			ReviewStatus:      reviewStatus,
+			CurrentRevision:   currentRevision,
+			AgentStatus:       initialPresence.AgentStatus,
+			Watchers:          initialPresence.Watchers,
+			ReplyingCommentID: initialPresence.ReplyingCommentID,
+		}); err != nil {
+			return err
+		}
+	}
+
+	replayMaxID := opts.AfterComment
+	lastCursor := opts.AfterComment
+	if len(missed) > 0 {
+		for i := range missed {
+			c := missed[i]
+			evType := "comment.created"
+			if c.ParentID != nil {
+				evType = "comment.replied"
+			}
+			if hooks.onEvent != nil {
+				if err := hooks.onEvent(api.ReviewEvent{
+					Event:        evType,
+					ReviewID:     opts.ReviewID,
+					Revision:     c.Revision,
+					Comment:      &c,
+					AfterComment: c.ID,
+				}); err != nil {
+					return err
+				}
+			}
+			replayMaxID = max(replayMaxID, c.ID)
+		}
+		lastCursor = replayMaxID
+	} else {
+		if reviewStatus == store.ReviewStatusArchived || (reviewStatus == store.ReviewStatusApproved && !ignoreApproved) {
+			if hooks.onEvent != nil {
+				return hooks.onEvent(api.ReviewEvent{
+					Event:        "review.status",
+					ReviewID:     opts.ReviewID,
+					Revision:     currentRevision,
+					Status:       reviewStatus,
+					AfterComment: opts.AfterComment,
+				})
+			}
+			return nil
+		}
+		if pendingAudit != nil && hooks.onEvent != nil {
+			if err := hooks.onEvent(api.ReviewEvent{
+				Event:        pendingAudit.Event,
+				ReviewID:     opts.ReviewID,
+				Revision:     pendingAudit.Revision,
+				AuditID:      pendingAudit.AuditID,
+				AuditStatus:  pendingAudit.AuditStatus,
+				AfterComment: opts.AfterComment,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+
+	var keepalive *time.Ticker
+	var keepaliveCh <-chan time.Time
+	if hooks.onKeepalive != nil {
+		keepalive = time.NewTicker(s.hub.keepaliveDur)
+		defer keepalive.Stop()
+		keepaliveCh = keepalive.C
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-s.hub.done:
+			return nil
+		case ev := <-sub.ch:
+			if ev.Event == "revision.created" ||
+				ev.Event == "revision.ready" ||
+				(ev.Event == "review.status" && ev.Status != store.ReviewStatusApproved) ||
+				(ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved && suppressedRev > 0 && ev.Revision > suppressedRev) {
+				ignoreApproved = false
+				suppressedRev = 0
+			}
+			if ignoreApproved && ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved {
+				continue
+			}
+			if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
+				if ev.Comment.ID <= replayMaxID {
+					continue
+				}
+				lastCursor = max(lastCursor, ev.Comment.ID)
+			}
+			if ev.AfterComment == 0 && lastCursor > 0 {
+				ev.AfterComment = lastCursor
+			}
+			if hooks.onEvent != nil {
+				if err := hooks.onEvent(ev); err != nil {
+					return err
+				}
+			}
+			if ev.Event == "review.deleted" {
+				return nil
+			}
+		case <-keepaliveCh:
+			if err := hooks.onKeepalive(); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *Service) watchViewerStream(ctx context.Context, reviewID string, hooks reviewWatchHooks) error {
+	// Subscribe before reading Postgres so concurrent updates cannot slip between state read and stream attach.
+	sub, initialPresence := s.hub.subscribe(reviewID, false)
+	if sub == nil {
+		return nil
+	}
+	defer s.hub.unsubscribe(sub)
+
+	state, err := s.store.GetReviewWatchState(ctx, reviewID)
+	if err != nil {
+		return err
+	}
+
+	if hooks.onInitial != nil {
+		if err := hooks.onInitial(WatchInitialState{
+			ReviewID:          reviewID,
+			ReviewStatus:      state.Status,
+			CurrentRevision:   state.CurrentRevision,
+			AgentStatus:       initialPresence.AgentStatus,
+			Watchers:          initialPresence.Watchers,
+			ReplyingCommentID: initialPresence.ReplyingCommentID,
+		}); err != nil {
+			return err
+		}
+	}
+
+	var keepalive *time.Ticker
+	var keepaliveCh <-chan time.Time
+	if hooks.onKeepalive != nil {
+		keepalive = time.NewTicker(s.hub.keepaliveDur)
+		defer keepalive.Stop()
+		keepaliveCh = keepalive.C
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-s.hub.done:
+			return nil
+		case ev := <-sub.ch:
+			if hooks.onEvent != nil {
+				if err := hooks.onEvent(ev); err != nil {
+					return err
+				}
+			}
+			if ev.Event == "review.deleted" {
+				return nil
+			}
+		case <-keepaliveCh:
+			if err := hooks.onKeepalive(); err != nil {
+				return err
+			}
+		}
+	}
+}
 
 const (
 	humanCommentReplyGrace = 90 * time.Second
@@ -381,8 +645,8 @@ func (s *Service) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request
 	}
 	var ignoreApproved bool
 	if raw := strings.TrimSpace(r.URL.Query().Get("ignore_approved")); raw != "" {
-		parsed, err := strconv.ParseBool(raw)
-		if err != nil {
+		parsed, parseErr := strconv.ParseBool(raw)
+		if parseErr != nil {
 			httpx.WriteError(w, httpx.BadRequestError{Msg: "ignore_approved must be a boolean"})
 			return
 		}
@@ -398,137 +662,37 @@ func (s *Service) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Subscribe before reading Postgres so concurrent browser comments cannot slip between query and stream attach.
-	sub, _ := s.hub.subscribe(reviewID, true)
-	if sub == nil {
-		return
-	}
-	defer s.hub.unsubscribe(sub)
-
-	watchState, err := s.store.ListHumanReviewCommentsAfter(r.Context(), reviewID, afterComment)
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	missed := watchState.Comments
-	reviewStatus := watchState.Status
-	currentRevision := watchState.CurrentRevision
-
-	var suppressedRev int
-	if !ignoreApproved || reviewStatus != store.ReviewStatusApproved || (ignoreApprovedRev > 0 && currentRevision > ignoreApprovedRev) {
-		ignoreApproved = false
-	} else {
-		suppressedRev = cmp.Or(ignoreApprovedRev, currentRevision)
-	}
-
-	var pendingAudit *store.ReviewAuditWakeup
-	if len(missed) == 0 && reviewStatus != store.ReviewStatusArchived && (reviewStatus != store.ReviewStatusApproved || ignoreApproved) {
-		pendingAudit, err = s.store.GetPendingReviewAuditWakeup(r.Context(), reviewID)
-		if err != nil {
-			httpx.WriteError(w, err)
-			return
-		}
-	}
-
-	w.Header().Set("X-Review-Status", reviewStatus)
-	w.Header().Set("X-Review-Revision", strconv.Itoa(currentRevision))
-	rc := httpx.BeginSSE(w)
-	if err := httpx.WriteAndFlushSSE(rc, func() error {
-		_, err := fmt.Fprint(w, ": connected\n\n")
-		return err
-	}); err != nil {
-		return
-	}
-
-	replayMaxID := afterComment
-	lastCursor := afterComment
-	if len(missed) > 0 {
-		for i := range missed {
-			c := missed[i]
-			evType := "comment.created"
-			if c.ParentID != nil {
-				evType = "comment.replied"
-			}
-			if err := httpx.WriteSSEEvent(w, rc, evType, &api.ReviewEvent{
-				Event:        evType,
-				ReviewID:     reviewID,
-				Revision:     c.Revision,
-				Comment:      &c,
-				AfterComment: c.ID,
-			}); err != nil {
-				return
-			}
-			replayMaxID = max(replayMaxID, c.ID)
-		}
-		lastCursor = replayMaxID
-	} else {
-		if reviewStatus == store.ReviewStatusArchived || (reviewStatus == store.ReviewStatusApproved && !ignoreApproved) {
-			_ = httpx.WriteSSEEvent(w, rc, "review.status", &api.ReviewEvent{
-				Event:        "review.status",
-				ReviewID:     reviewID,
-				Revision:     currentRevision,
-				Status:       reviewStatus,
-				AfterComment: afterComment,
+	started := false
+	var rc *http.ResponseController
+	err = s.watchAgentStream(r.Context(), WatchOptions{
+		ReviewID:               reviewID,
+		IsAgent:                true,
+		AfterComment:           afterComment,
+		IgnoreApproved:         ignoreApproved,
+		IgnoreApprovedRevision: ignoreApprovedRev,
+	}, reviewWatchHooks{
+		onInitial: func(init WatchInitialState) error {
+			w.Header().Set("X-Review-Status", init.ReviewStatus)
+			w.Header().Set("X-Review-Revision", strconv.Itoa(init.CurrentRevision))
+			rc = httpx.BeginSSE(w)
+			started = true
+			return httpx.WriteAndFlushSSE(rc, func() error {
+				_, err := fmt.Fprint(w, ": connected\n\n")
+				return err
 			})
-			return
-		}
-		if pendingAudit != nil {
-			if err := httpx.WriteSSEEvent(w, rc, pendingAudit.Event, &api.ReviewEvent{
-				Event:        pendingAudit.Event,
-				ReviewID:     reviewID,
-				Revision:     pendingAudit.Revision,
-				AuditID:      pendingAudit.AuditID,
-				AuditStatus:  pendingAudit.AuditStatus,
-				AfterComment: afterComment,
-			}); err != nil {
-				return
-			}
-		}
-	}
-
-	keepalive := time.NewTicker(s.hub.keepaliveDur)
-	defer keepalive.Stop()
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-s.hub.done:
-			return
-		case ev := <-sub.ch:
-			if ev.Event == "revision.created" ||
-				ev.Event == "revision.ready" ||
-				(ev.Event == "review.status" && ev.Status != store.ReviewStatusApproved) ||
-				(ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved && suppressedRev > 0 && ev.Revision > suppressedRev) {
-				ignoreApproved = false
-				suppressedRev = 0
-			}
-			if ignoreApproved && ev.Event == "review.status" && ev.Status == store.ReviewStatusApproved {
-				continue
-			}
-			if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
-				if ev.Comment.ID <= replayMaxID {
-					continue
-				}
-				lastCursor = max(lastCursor, ev.Comment.ID)
-			}
-			if ev.AfterComment == 0 && lastCursor > 0 {
-				ev.AfterComment = lastCursor
-			}
-			if err := httpx.WriteSSEEvent(w, rc, ev.Event, &ev); err != nil {
-				return
-			}
-			if ev.Event == "review.deleted" {
-				return
-			}
-		case <-keepalive.C:
-			if err := httpx.WriteAndFlushSSE(rc, func() error {
+		},
+		onEvent: func(ev api.ReviewEvent) error {
+			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
+		},
+		onKeepalive: func() error {
+			return httpx.WriteAndFlushSSE(rc, func() error {
 				_, err := fmt.Fprint(w, ": keepalive\n\n")
 				return err
-			}); err != nil {
-				return
-			}
-		}
+			})
+		},
+	})
+	if err != nil && !started {
+		httpx.WriteError(w, err)
 	}
 }
 
@@ -542,50 +706,33 @@ func (s *Service) handleBrowserReviewEvents(w http.ResponseWriter, r *http.Reque
 		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
 		return
 	}
-	exists, err := s.store.ReviewExists(r.Context(), reviewID)
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	if !exists {
-		httpx.WriteError(w, store.ErrNotFound)
-		return
-	}
 
-	sub, initialPresence := s.hub.subscribe(reviewID, false)
-	if sub == nil {
-		return
-	}
-	defer s.hub.unsubscribe(sub)
-
-	rc := httpx.BeginSSE(w)
-	if err := httpx.WriteSSEEvent(w, rc, initialPresence.Event, &initialPresence); err != nil {
-		return
-	}
-
-	keepalive := time.NewTicker(s.hub.keepaliveDur)
-	defer keepalive.Stop()
-
-	for {
-		select {
-		case <-r.Context().Done():
-			return
-		case <-s.hub.done:
-			return
-		case ev := <-sub.ch:
-			if err := httpx.WriteSSEEvent(w, rc, ev.Event, &ev); err != nil {
-				return
+	started := false
+	var rc *http.ResponseController
+	err := s.watchViewerStream(r.Context(), reviewID, reviewWatchHooks{
+		onInitial: func(init WatchInitialState) error {
+			rc = httpx.BeginSSE(w)
+			started = true
+			ev := api.ReviewEvent{
+				Event:             "presence",
+				ReviewID:          reviewID,
+				AgentStatus:       init.AgentStatus,
+				Watchers:          init.Watchers,
+				ReplyingCommentID: init.ReplyingCommentID,
 			}
-			if ev.Event == "review.deleted" {
-				return
-			}
-		case <-keepalive.C:
-			if err := httpx.WriteAndFlushSSE(rc, func() error {
+			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
+		},
+		onEvent: func(ev api.ReviewEvent) error {
+			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
+		},
+		onKeepalive: func() error {
+			return httpx.WriteAndFlushSSE(rc, func() error {
 				_, err := fmt.Fprint(w, ": keepalive\n\n")
 				return err
-			}); err != nil {
-				return
-			}
-		}
+			})
+		},
+	})
+	if err != nil && !started {
+		httpx.WriteError(w, err)
 	}
 }

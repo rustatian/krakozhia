@@ -77,14 +77,19 @@ func (s *Service) startBackground(fn func(context.Context)) {
 	})
 }
 
+// CloseStreams closes active live review streams without waiting on background workflow tasks.
+func (s *Service) CloseStreams() {
+	if s != nil && s.hub != nil {
+		s.hub.close()
+	}
+}
+
 // Close closes active SSE review streams and drains background audit workflow tasks.
 func (s *Service) Close() {
 	if s == nil {
 		return
 	}
-	if s.hub != nil {
-		s.hub.close()
-	}
+	s.CloseStreams()
 	s.bgMu.Lock()
 	if s.bgClosed {
 		s.bgMu.Unlock()
@@ -143,4 +148,35 @@ func (s *Service) RegisterBrowserRoutes(handle func(pattern string, fn http.Hand
 
 func (s *Service) reviewURL(ctx context.Context, r *http.Request, reviewID string) string {
 	return httpx.EntityURL(ctx, r, s.publicURL, "/reviews/", reviewID)
+}
+
+// ReviewURL returns the canonical web link for reviewID using the service public URL configuration.
+func (s *Service) ReviewURL(ctx context.Context, reviewID string) string {
+	return s.reviewURL(ctx, nil, reviewID)
+}
+
+// AuditWorkflowURL returns the Temporal Web UI execution URL when configured.
+func (s *Service) AuditWorkflowURL(workflowID, runID string) string {
+	return s.auditWorkflowURL(workflowID, runID)
+}
+
+// TemporalUIURL returns the configured Temporal Web UI base URL, if available.
+func (s *Service) TemporalUIURL() string {
+	if s == nil || s.auditWF == nil {
+		return ""
+	}
+	if p, ok := s.auditWF.(interface{ UIURL() string }); ok {
+		return p.UIURL()
+	}
+	return ""
+}
+
+// HasAuditWorkflow reports whether Temporal audit workflows are configured.
+func (s *Service) HasAuditWorkflow() bool {
+	return s != nil && s.auditWF != nil
+}
+
+// HasBranchSyncer reports whether GitHub branch syncing is configured for reviews.
+func (s *Service) HasBranchSyncer() bool {
+	return s != nil && s.branchSyncer != nil
 }

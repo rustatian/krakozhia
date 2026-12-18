@@ -54,6 +54,7 @@ type Server struct {
 	globalRules *store.GlobalRuleCache
 	token       string
 	version     string
+	publicURL   string
 	mcpServer   *mcp.Server
 	metrics     *metricsRegistry
 
@@ -90,6 +91,7 @@ func New(cfg Config) *Server {
 		globalRules: globalRules,
 		token:       cfg.Token,
 		version:     cmp.Or(cfg.Version, "dev"),
+		publicURL:   publicURL,
 		metrics:     newMetricsRegistry(),
 		bgCtx:       bgCtx,
 		bgCancel:    bgCancel,
@@ -110,14 +112,25 @@ func (s *Server) startBackground(fn func(context.Context)) {
 	})
 }
 
-// Close closes active long-lived SSE review and tutorial streams and drains background sync tasks on server shutdown.
-func (s *Server) Close() {
+// CloseStreams closes active long-lived review and tutorial streams without waiting on background tasks.
+func (s *Server) CloseStreams() {
 	if s == nil {
 		return
 	}
 	if s.tutorials != nil {
 		s.tutorials.Close()
 	}
+	if s.reviews != nil {
+		s.reviews.CloseStreams()
+	}
+}
+
+// Close closes active long-lived SSE review and tutorial streams and drains background sync tasks on server shutdown.
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	s.CloseStreams()
 	s.bgMu.Lock()
 	var cancel context.CancelFunc
 	if !s.bgClosed {
@@ -215,17 +228,66 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 }
 
 func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	if s.store == nil {
-		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "database": "unconfigured"})
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	if err := s.store.Ping(ctx); err != nil {
-		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "database": err.Error()})
-		return
+	dbStatus, infStatus, healthy := s.CheckHealth(ctx)
+	statusCode := http.StatusOK
+	overall := "ok"
+	if !healthy {
+		statusCode = http.StatusServiceUnavailable
+		overall = "unavailable"
 	}
-	infStatus := "unconfigured"
+	httpx.WriteJSON(w, statusCode, map[string]string{
+		"status":    overall,
+		"database":  dbStatus,
+		"inference": infStatus,
+	})
+}
+
+// Store returns the underlying Postgres store.
+func (s *Server) Store() *store.Store {
+	return s.store
+}
+
+// Reviews returns the code review and audit service.
+func (s *Server) Reviews() *reviewsvc.Service {
+	return s.reviews
+}
+
+// Tutorials returns the Learn the PR tutorial service.
+func (s *Server) Tutorials() *tutorialsvc.Service {
+	return s.tutorials
+}
+
+// Version returns the configured server version string.
+func (s *Server) Version() string {
+	return s.version
+}
+
+// PublicURL returns the normalized canonical public URL, if configured.
+func (s *Server) PublicURL() string {
+	return s.publicURL
+}
+
+// HasInference reports whether Vertex AI inference is configured.
+func (s *Server) HasInference() bool {
+	return s.inf != nil
+}
+
+// HasGitHubSync reports whether background/manual GitHub sync is configured.
+func (s *Server) HasGitHubSync() bool {
+	return s.ghSyncer != nil
+}
+
+// CheckHealth probes database connectivity and Vertex AI credential health.
+func (s *Server) CheckHealth(ctx context.Context) (dbStatus, infStatus string, healthy bool) {
+	if s.store == nil {
+		return "unconfigured", "unconfigured", false
+	}
+	if err := s.store.Ping(ctx); err != nil {
+		return err.Error(), "unconfigured", false
+	}
+	infStatus = "unconfigured"
 	if s.inf != nil {
 		if err := s.inf.Health(ctx); err != nil {
 			infStatus = "degraded"
@@ -233,7 +295,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 			infStatus = "ok"
 		}
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok", "database": "ok", "inference": infStatus})
+	return "ok", infStatus, true
 }
 
 func msSince(start time.Time) float64 {

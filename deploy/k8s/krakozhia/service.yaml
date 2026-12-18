@@ -13,5 +13,10 @@ spec:
       port: 8080
       targetPort: http
       protocol: TCP
+    - name: grpc
+      port: 9090
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: kubernetes.io/h2c
   selector:
     app.kubernetes.io/name: krakozhia

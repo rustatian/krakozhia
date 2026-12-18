@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -15,13 +16,107 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
+// ReviewPagePayload bundles lightweight workbench review metadata and optional compare file summaries.
+type ReviewPagePayload struct {
+	URL              string
+	AuditWorkflowURL string
+	TemporalUIURL    string
+	AgentOnline      bool
+	Page             store.ReviewPageData
+	CompareFilesMeta []store.ReviewFileMeta
+}
+
+// ReviewDetailPayload bundles full review detail with resolved design doc, compare metadata, and runtime status.
+type ReviewDetailPayload struct {
+	Detail           api.ReviewDetailResponse
+	DesignDoc        *store.Document
+	CompareFilesMeta []store.ReviewFileMeta
+	TemporalUIURL    string
+	AgentOnline      bool
+}
+
+// BuildCompareFilesMeta computes file change metadata between a base revision and a head revision.
+func BuildCompareFilesMeta(baseFiles, headFiles []store.ReviewFileMeta) []store.ReviewFileMeta {
+	baseByPath := make(map[string]store.ReviewFileMeta, len(baseFiles))
+	for i := range baseFiles {
+		baseByPath[baseFiles[i].Path] = baseFiles[i]
+	}
+	headByPath := make(map[string]store.ReviewFileMeta, len(headFiles))
+	out := make([]store.ReviewFileMeta, 0, len(headFiles))
+	for i := range headFiles {
+		hf := headFiles[i]
+		headByPath[hf.Path] = hf
+		bf, existed := baseByPath[hf.Path]
+		if !existed {
+			hf.AddedLines = 0
+			hf.DeletedLines = 0
+			out = append(out, hf)
+			continue
+		}
+		// When AfterSHA is missing in both revisions, treat the file as potentially changed so compare never drops edits.
+		sameContent := bf.AfterSHA != "" && hf.AfterSHA != "" && bf.AfterSHA == hf.AfterSHA && bf.ChangeType == hf.ChangeType
+		if sameContent {
+			continue
+		}
+		switch {
+		case bf.ChangeType == store.FileChangeDeleted && hf.ChangeType != store.FileChangeDeleted:
+			hf.ChangeType = store.FileChangeAdded
+		case bf.ChangeType != store.FileChangeDeleted && hf.ChangeType == store.FileChangeDeleted:
+			hf.ChangeType = store.FileChangeDeleted
+		default:
+			hf.ChangeType = store.FileChangeModified
+		}
+		hf.AddedLines = 0
+		hf.DeletedLines = 0
+		out = append(out, hf)
+	}
+	for i := range baseFiles {
+		bf := baseFiles[i]
+		if _, exists := headByPath[bf.Path]; exists {
+			continue
+		}
+		// File was changed in baseRev and reverted to base_sha in headRev.
+		switch bf.ChangeType {
+		case store.FileChangeAdded:
+			bf.ChangeType = store.FileChangeDeleted
+		case store.FileChangeDeleted:
+			bf.ChangeType = store.FileChangeAdded
+		default:
+			bf.ChangeType = store.FileChangeModified
+		}
+		bf.AddedLines = 0
+		bf.DeletedLines = 0
+		out = append(out, bf)
+	}
+	slices.SortFunc(out, func(a, b store.ReviewFileMeta) int {
+		return strings.Compare(a.Path, b.Path)
+	})
+	return out
+}
+
+// Create uploads a new pre-push review snapshot and Revision 1.
+func (s *Service) Create(ctx context.Context, in *store.CreateReviewInput) (api.CreateReviewResponse, error) {
+	res, err := s.store.CreateReview(ctx, in)
+	if err != nil {
+		return api.CreateReviewResponse{}, err
+	}
+	return api.CreateReviewResponse{
+		ReviewID: res.ID,
+		Project:  res.Project,
+		Revision: res.Revision,
+		Status:   res.Status,
+		URL:      s.ReviewURL(ctx, res.ID),
+		Files:    res.Files,
+	}, nil
+}
+
 func (s *Service) handleCreateReview(w http.ResponseWriter, r *http.Request) {
 	var req api.CreateReviewRequest
 	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	res, err := s.store.CreateReview(r.Context(), &store.CreateReviewInput{
+	resp, err := s.Create(r.Context(), &store.CreateReviewInput{
 		Project:        req.Project,
 		RepoFullName:   req.RepoFullName,
 		Title:          req.Title,
@@ -38,14 +133,31 @@ func (s *Service) handleCreateReview(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, api.CreateReviewResponse{
+	resp.URL = s.reviewURL(r.Context(), r, resp.ReviewID)
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+// AddRevision appends a new snapshot revision under an existing review and cancels superseded audits.
+func (s *Service) AddRevision(ctx context.Context, in *store.AddReviewRevisionInput) (api.CreateReviewResponse, error) {
+	res, err := s.store.AddReviewRevision(ctx, in)
+	if err != nil {
+		return api.CreateReviewResponse{}, err
+	}
+	s.cancelActiveAuditsForReview(ctx, res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
+	s.hub.publish(&api.ReviewEvent{
+		Event:    "revision.created",
+		ReviewID: res.ID,
+		Revision: res.Revision,
+		Status:   res.Status,
+	})
+	return api.CreateReviewResponse{
 		ReviewID: res.ID,
 		Project:  res.Project,
 		Revision: res.Revision,
 		Status:   res.Status,
-		URL:      s.reviewURL(r.Context(), r, res.ID),
+		URL:      s.ReviewURL(ctx, res.ID),
 		Files:    res.Files,
-	})
+	}, nil
 }
 
 func (s *Service) handleAddReviewRevision(w http.ResponseWriter, r *http.Request) {
@@ -55,7 +167,7 @@ func (s *Service) handleAddReviewRevision(w http.ResponseWriter, r *http.Request
 		httpx.WriteError(w, err)
 		return
 	}
-	res, err := s.store.AddReviewRevision(r.Context(), &store.AddReviewRevisionInput{
+	resp, err := s.AddRevision(r.Context(), &store.AddReviewRevisionInput{
 		ReviewID:       reviewID,
 		RepoFullName:   req.RepoFullName,
 		Title:          req.Title,
@@ -69,21 +181,25 @@ func (s *Service) handleAddReviewRevision(w http.ResponseWriter, r *http.Request
 		httpx.WriteError(w, err)
 		return
 	}
-	s.cancelActiveAuditsForReview(r.Context(), res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
-	s.hub.publish(&api.ReviewEvent{
-		Event:    "revision.created",
-		ReviewID: res.ID,
-		Revision: res.Revision,
-		Status:   res.Status,
-	})
-	httpx.WriteJSON(w, http.StatusOK, api.CreateReviewResponse{
-		ReviewID: res.ID,
-		Project:  res.Project,
-		Revision: res.Revision,
-		Status:   res.Status,
-		URL:      s.reviewURL(r.Context(), r, res.ID),
-		Files:    res.Files,
-	})
+	resp.URL = s.reviewURL(r.Context(), r, resp.ReviewID)
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+// List returns review summaries ordered by most recently updated first.
+func (s *Service) List(ctx context.Context, filter *store.ReviewFilter) ([]api.ReviewSummaryResponse, error) {
+	rows, err := s.store.ListReviews(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.ReviewSummaryResponse, 0, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		out = append(out, api.ReviewSummaryResponse{
+			URL:           s.ReviewURL(ctx, row.ID),
+			ReviewSummary: *row,
+		})
+	}
+	return out, nil
 }
 
 func (s *Service) handleListReviews(w http.ResponseWriter, r *http.Request) {
@@ -110,6 +226,109 @@ func (s *Service) handleListReviews(w http.ResponseWriter, r *http.Request) {
 	}{Reviews: out})
 }
 
+func (s *Service) compareFilesMeta(ctx context.Context, reviewID string, targetRev, compareRev int, headMeta []store.ReviewFileMeta) ([]store.ReviewFileMeta, error) {
+	if compareRev <= 0 {
+		return nil, nil
+	}
+	if compareRev >= targetRev {
+		return nil, fmt.Errorf("%w: compare_revision (%d) must be less than target revision (%d)", store.ErrInvalidInput, compareRev, targetRev)
+	}
+	baseFiles, err := s.store.GetReviewFilesMeta(ctx, reviewID, compareRev)
+	if err != nil {
+		return nil, err
+	}
+	return BuildCompareFilesMeta(baseFiles, headMeta), nil
+}
+
+// GetDetail fetches a complete review revision payload including file contents, design doc, compare metadata, WHY notes, comments, and latest audit.
+func (s *Service) GetDetail(ctx context.Context, id string, revision, compareRevision int) (ReviewDetailPayload, error) {
+	if revision < 0 || compareRevision < 0 {
+		return ReviewDetailPayload{}, fmt.Errorf("%w: revision and compare_revision must be non-negative", store.ErrInvalidInput)
+	}
+	if s.store == nil {
+		return ReviewDetailPayload{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
+	}
+	detail, err := s.store.GetReview(ctx, id, revision)
+	if err != nil {
+		return ReviewDetailPayload{}, err
+	}
+	designDoc, err := s.loadDesignDoc(ctx, detail.Review.DesignDocID)
+	if err != nil {
+		return ReviewDetailPayload{}, err
+	}
+	var compareMeta []store.ReviewFileMeta
+	if compareRevision > 0 {
+		headMeta := make([]store.ReviewFileMeta, 0, len(detail.Files))
+		for i := range detail.Files {
+			f := &detail.Files[i]
+			headMeta = append(headMeta, store.ReviewFileMeta{
+				ID:            f.ID,
+				ReviewID:      f.ReviewID,
+				Revision:      f.Revision,
+				Path:          f.Path,
+				OldPath:       f.OldPath,
+				ChangeType:    f.ChangeType,
+				Language:      f.Language,
+				AddedLines:    f.AddedLines,
+				DeletedLines:  f.DeletedLines,
+				BeforeSHA:     f.BeforeSHA,
+				AfterSHA:      f.AfterSHA,
+				OmittedReason: f.OmittedReason,
+				Viewed:        f.Viewed,
+			})
+		}
+		compareMeta, err = s.compareFilesMeta(ctx, detail.Review.ID, detail.Revision.Revision, compareRevision, headMeta)
+		if err != nil {
+			return ReviewDetailPayload{}, err
+		}
+	}
+	return ReviewDetailPayload{
+		Detail:           s.buildReviewDetailResponse(ctx, nil, detail.Review.ID, detail),
+		DesignDoc:        designDoc,
+		CompareFilesMeta: compareMeta,
+		TemporalUIURL:    s.TemporalUIURL(),
+		AgentOnline:      s.IsAgentOnline(detail.Review.ID),
+	}, nil
+}
+
+// GetPageData fetches lightweight review metadata without full file bodies, plus optional cross-revision compare files.
+func (s *Service) GetPageData(ctx context.Context, id string, revision, compareRevision int) (ReviewPagePayload, error) {
+	if revision < 0 || compareRevision < 0 {
+		return ReviewPagePayload{}, fmt.Errorf("%w: revision and compare_revision must be non-negative", store.ErrInvalidInput)
+	}
+	if s.store == nil {
+		return ReviewPagePayload{}, httpx.ServiceUnavailableError{Msg: "store unavailable"}
+	}
+	page, err := s.store.GetReviewPageData(ctx, id, revision)
+	if err != nil {
+		return ReviewPagePayload{}, err
+	}
+	compareMeta, err := s.compareFilesMeta(ctx, page.Review.ID, page.Revision.Revision, compareRevision, page.Files)
+	if err != nil {
+		return ReviewPagePayload{}, err
+	}
+	var auditWFURL string
+	if page.LatestAudit != nil {
+		auditWFURL = s.auditWorkflowURL(page.LatestAudit.Audit.WorkflowID, page.LatestAudit.Audit.WorkflowRunID)
+	}
+	return ReviewPagePayload{
+		URL:              s.ReviewURL(ctx, page.Review.ID),
+		AuditWorkflowURL: auditWFURL,
+		TemporalUIURL:    s.TemporalUIURL(),
+		AgentOnline:      s.IsAgentOnline(page.Review.ID),
+		Page:             page,
+		CompareFilesMeta: compareMeta,
+	}, nil
+}
+
+// GetFile loads a single review file snapshot by ID.
+func (s *Service) GetFile(ctx context.Context, reviewID string, fileID int64) (store.ReviewFile, error) {
+	if fileID <= 0 {
+		return store.ReviewFile{}, fmt.Errorf("%w: fileID must be a positive integer", store.ErrInvalidInput)
+	}
+	return s.store.GetReviewFile(ctx, reviewID, fileID)
+}
+
 func (s *Service) handleGetReview(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	revision, err := httpx.ParseNonNegativeIntQuery(r, "revision")
@@ -122,7 +341,7 @@ func (s *Service) handleGetReview(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, s.buildReviewDetailResponse(r, id, detail))
+	httpx.WriteJSON(w, http.StatusOK, s.buildReviewDetailResponse(r.Context(), r, detail.Review.ID, detail))
 }
 
 func (s *Service) handleGetReviewFile(w http.ResponseWriter, r *http.Request) {
@@ -132,7 +351,7 @@ func (s *Service) handleGetReviewFile(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.BadRequestError{Msg: "fileID must be a positive integer"})
 		return
 	}
-	file, err := s.store.GetReviewFile(r.Context(), id, fileID)
+	file, err := s.GetFile(r.Context(), id, fileID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -141,43 +360,37 @@ func (s *Service) handleGetReviewFile(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, file)
 }
 
-func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	q := r.URL.Query()
-	baseRev, err := strconv.Atoi(strings.TrimSpace(q.Get("base")))
-	if err != nil || baseRev <= 0 {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "base revision must be a positive integer"})
-		return
+// CompareFile returns before/after snapshots for one file path across two review revisions.
+func (s *Service) CompareFile(ctx context.Context, reviewID string, baseRev, headRev int, filePath string) (api.ReviewCompareFileResponse, error) {
+	id := strings.TrimSpace(reviewID)
+	if id == "" {
+		return api.ReviewCompareFileResponse{}, httpx.BadRequestError{Msg: "review_id is required"}
 	}
-	headRev, err := strconv.Atoi(strings.TrimSpace(q.Get("head")))
-	if err != nil || headRev <= baseRev {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "head revision must be greater than base revision"})
-		return
+	if baseRev <= 0 {
+		return api.ReviewCompareFileResponse{}, httpx.BadRequestError{Msg: "base revision must be a positive integer"}
 	}
-	filePath := strings.TrimSpace(q.Get("path"))
-	if filePath == "" {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "path is required"})
-		return
+	if headRev <= baseRev {
+		return api.ReviewCompareFileResponse{}, httpx.BadRequestError{Msg: "head revision must be greater than base revision"}
+	}
+	cleanPath := strings.TrimSpace(filePath)
+	if cleanPath == "" {
+		return api.ReviewCompareFileResponse{}, httpx.BadRequestError{Msg: "path is required"}
 	}
 
-	baseFile, baseErr := s.store.GetReviewFileByPath(r.Context(), id, baseRev, filePath)
+	baseFile, baseErr := s.store.GetReviewFileByPath(ctx, id, baseRev, cleanPath)
 	if baseErr != nil && !errors.Is(baseErr, store.ErrNotFound) {
-		httpx.WriteError(w, baseErr)
-		return
+		return api.ReviewCompareFileResponse{}, baseErr
 	}
-	headFile, headErr := s.store.GetReviewFileByPath(r.Context(), id, headRev, filePath)
+	headFile, headErr := s.store.GetReviewFileByPath(ctx, id, headRev, cleanPath)
 	if headErr != nil && !errors.Is(headErr, store.ErrNotFound) {
-		httpx.WriteError(w, headErr)
-		return
+		return api.ReviewCompareFileResponse{}, headErr
 	}
 	hasBase := baseErr == nil
 	hasHead := headErr == nil
 	if !hasBase && !hasHead {
-		httpx.WriteError(w, store.ErrNotFound)
-		return
+		return api.ReviewCompareFileResponse{}, store.ErrNotFound
 	}
 
-	var resp api.ReviewCompareFileResponse
 	switch {
 	case hasBase && hasHead:
 		bfDeleted := baseFile.ChangeType == store.FileChangeDeleted
@@ -190,10 +403,7 @@ func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Requ
 		if hfDeleted {
 			after = ""
 		}
-		omitted := headFile.OmittedReason
-		if omitted == "" {
-			omitted = baseFile.OmittedReason
-		}
+		omitted := cmp.Or(headFile.OmittedReason, baseFile.OmittedReason)
 		changeType := store.FileChangeModified
 		switch {
 		case bfDeleted && !hfDeleted:
@@ -210,7 +420,7 @@ func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Requ
 		case baseFile.AfterSHA != "" && headFile.AfterSHA != "":
 			unchanged = baseFile.AfterSHA == headFile.AfterSHA && bfDeleted == hfDeleted
 		}
-		resp = api.ReviewCompareFileResponse{
+		return api.ReviewCompareFileResponse{
 			Path:          headFile.Path,
 			ChangeType:    changeType,
 			Language:      headFile.Language,
@@ -218,7 +428,7 @@ func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Requ
 			AfterContent:  after,
 			OmittedReason: omitted,
 			Unchanged:     unchanged,
-		}
+		}, nil
 	case hasHead:
 		before := headFile.BeforeContent
 		if headFile.ChangeType == store.FileChangeAdded {
@@ -228,7 +438,7 @@ func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Requ
 		if headFile.ChangeType == store.FileChangeDeleted {
 			after = ""
 		}
-		resp = api.ReviewCompareFileResponse{
+		return api.ReviewCompareFileResponse{
 			Path:          headFile.Path,
 			OldPath:       headFile.OldPath,
 			ChangeType:    headFile.ChangeType,
@@ -236,7 +446,7 @@ func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Requ
 			BeforeContent: before,
 			AfterContent:  after,
 			OmittedReason: headFile.OmittedReason,
-		}
+		}, nil
 	default:
 		// File existed in base revision diff and was reverted back to base_sha in head revision.
 		before := baseFile.AfterContent
@@ -254,7 +464,7 @@ func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Requ
 		case store.FileChangeDeleted:
 			revertType = store.FileChangeAdded
 		}
-		resp = api.ReviewCompareFileResponse{
+		return api.ReviewCompareFileResponse{
 			Path:          baseFile.Path,
 			OldPath:       baseFile.OldPath,
 			ChangeType:    revertType,
@@ -262,9 +472,28 @@ func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Requ
 			BeforeContent: before,
 			AfterContent:  after,
 			OmittedReason: baseFile.OmittedReason,
-		}
+		}, nil
 	}
+}
 
+func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	q := r.URL.Query()
+	baseRev, err := strconv.Atoi(strings.TrimSpace(q.Get("base")))
+	if err != nil || baseRev <= 0 {
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "base revision must be a positive integer"})
+		return
+	}
+	headRev, err := strconv.Atoi(strings.TrimSpace(q.Get("head")))
+	if err != nil || headRev <= baseRev {
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "head revision must be greater than base revision"})
+		return
+	}
+	resp, err := s.CompareFile(r.Context(), id, baseRev, headRev, q.Get("path"))
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
 	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	httpx.WriteJSON(w, http.StatusOK, resp)
 }
@@ -297,6 +526,19 @@ func (s *Service) handleDeleteReview(w http.ResponseWriter, r *http.Request) {
 
 // CreateComment persists a human review comment or reply and publishes a live SSE notification.
 func (s *Service) CreateComment(ctx context.Context, in *store.AddReviewCommentInput) (store.ReviewComment, error) {
+	if in == nil {
+		return store.ReviewComment{}, httpx.BadRequestError{Msg: "comment input is required"}
+	}
+	if in.ParentID != nil && *in.ParentID <= 0 {
+		return store.ReviewComment{}, fmt.Errorf("%w: parent_id must be positive", store.ErrInvalidInput)
+	}
+	if strings.TrimSpace(in.Side) == "" {
+		if strings.TrimSpace(in.FilePath) == "" {
+			in.Side = store.SideGeneral
+		} else {
+			in.Side = store.SideAfter
+		}
+	}
 	if in.ParentID != nil {
 		in.SetParentStatus = store.CommentStatusOpen
 	}
@@ -339,6 +581,24 @@ func (s *Service) UpdateCommentStatus(ctx context.Context, reviewID string, comm
 	return updated, nil
 }
 
+// SetFileViewed toggles a file's viewed state and notifies live watchers.
+func (s *Service) SetFileViewed(ctx context.Context, reviewID string, fileID int64, viewed bool) (bool, error) {
+	if fileID <= 0 {
+		return false, httpx.BadRequestError{Msg: "valid file_id is required"}
+	}
+	res, err := s.store.SetReviewFileViewed(ctx, reviewID, fileID, viewed)
+	if err != nil {
+		return false, err
+	}
+	s.hub.publish(&api.ReviewEvent{
+		Event:    "file.viewed",
+		ReviewID: reviewID,
+		FileID:   fileID,
+		Viewed:   &res,
+	})
+	return res, nil
+}
+
 func (s *Service) handleBrowserSetFileViewed(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	fileID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("fileID")), 10, 64)
@@ -351,17 +611,11 @@ func (s *Service) handleBrowserSetFileViewed(w http.ResponseWriter, r *http.Requ
 		httpx.WriteError(w, err)
 		return
 	}
-	viewed, err := s.store.SetReviewFileViewed(r.Context(), reviewID, fileID, req.Viewed)
+	viewed, err := s.SetFileViewed(r.Context(), reviewID, fileID, req.Viewed)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	s.hub.publish(&api.ReviewEvent{
-		Event:    "file.viewed",
-		ReviewID: reviewID,
-		FileID:   fileID,
-		Viewed:   &viewed,
-	})
 	httpx.WriteJSON(w, http.StatusOK, struct {
 		FileID int64 `json:"file_id"`
 		Viewed bool  `json:"viewed"`

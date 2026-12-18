@@ -2529,6 +2529,23 @@ type ReviewWatchState struct {
 	CurrentRevision int
 }
 
+// GetReviewWatchState returns the status and current revision for reviewID without loading comments.
+func (s *Store) GetReviewWatchState(ctx context.Context, reviewID string) (ReviewWatchState, error) {
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" {
+		return ReviewWatchState{}, fmt.Errorf("%w: review_id is required", ErrInvalidInput)
+	}
+	var state ReviewWatchState
+	err := s.pool.QueryRow(ctx, `SELECT status, current_revision FROM reviews WHERE id = $1`, cleanID).Scan(&state.Status, &state.CurrentRevision)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewWatchState{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewWatchState{}, err
+	}
+	return state, nil
+}
+
 // ListHumanReviewCommentsAfter returns human comments with ID > afterID for reviewID along with the review status and current revision.
 func (s *Store) ListHumanReviewCommentsAfter(ctx context.Context, reviewID string, afterID int64) (ReviewWatchState, error) {
 	cleanID := strings.TrimSpace(reviewID)
@@ -2536,11 +2553,7 @@ func (s *Store) ListHumanReviewCommentsAfter(ctx context.Context, reviewID strin
 		return ReviewWatchState{}, fmt.Errorf("%w: review_id is required and after_comment must be non-negative", ErrInvalidInput)
 	}
 
-	var state ReviewWatchState
-	err := s.pool.QueryRow(ctx, `SELECT status, current_revision FROM reviews WHERE id = $1`, cleanID).Scan(&state.Status, &state.CurrentRevision)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ReviewWatchState{}, ErrNotFound
-	}
+	state, err := s.GetReviewWatchState(ctx, cleanID)
 	if err != nil {
 		return ReviewWatchState{}, err
 	}

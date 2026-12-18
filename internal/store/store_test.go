@@ -119,6 +119,68 @@ func TestValidateBenchmarkInput(t *testing.T) {
 			},
 			wantErr: true,
 		},
+		{
+			name: "NaN value",
+			in: store.RecordBenchmarkInput{
+				Project: "krakozhia",
+				Suite:   "recall",
+				Metric:  "p95_ms",
+				Value:   math.NaN(),
+				Unit:    "ms",
+				Status:  "info",
+			},
+			wantErr: true,
+		},
+		{
+			name: "positive Inf value",
+			in: store.RecordBenchmarkInput{
+				Project: "krakozhia",
+				Suite:   "recall",
+				Metric:  "p95_ms",
+				Value:   math.Inf(1),
+				Unit:    "ms",
+				Status:  "info",
+			},
+			wantErr: true,
+		},
+		{
+			name: "negative Inf value",
+			in: store.RecordBenchmarkInput{
+				Project: "krakozhia",
+				Suite:   "recall",
+				Metric:  "p95_ms",
+				Value:   math.Inf(-1),
+				Unit:    "ms",
+				Status:  "info",
+			},
+			wantErr: true,
+		},
+		{
+			name: "NaN delta_pct",
+			in: store.RecordBenchmarkInput{
+				Project:  "krakozhia",
+				Suite:    "recall",
+				Metric:   "p95_ms",
+				Value:    10,
+				Unit:     "ms",
+				DeltaPct: new(math.NaN()),
+				Status:   "info",
+			},
+			wantErr: true,
+		},
+		{
+			name: "negative Inf delta_pct",
+			in: store.RecordBenchmarkInput{
+				Project:  "krakozhia",
+				Suite:    "recall",
+				Metric:   "p95_ms",
+				Value:    10,
+				Unit:     "ms",
+				DeltaPct: new(math.Inf(-1)),
+				Status:   "info",
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range cases {

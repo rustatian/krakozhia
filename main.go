@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -20,6 +21,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/cli"
 	"github.com/rustatian/krakozhia/internal/enrich"
 	"github.com/rustatian/krakozhia/internal/githubsync"
+	"github.com/rustatian/krakozhia/internal/grpcserver"
 	"github.com/rustatian/krakozhia/internal/inference"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
@@ -57,6 +59,7 @@ func runServe() error {
 	}
 
 	listen := cmp.Or(os.Getenv("KRAKOZHIA_LISTEN"), ":8080")
+	grpcListen := cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_LISTEN")), ":9090")
 	publicURL, err := normalizePublicURL(os.Getenv("KRAKOZHIA_PUBLIC_URL"))
 	if err != nil {
 		return err
@@ -126,15 +129,14 @@ func runServe() error {
 	}
 
 	srvCfg := server.Config{
-		Store:              st,
-		GitHubSyncer:       ghSyncer,
-		ReviewBranchSyncer: ghBranchClient,
-		AuditWorkflow:      auditWF,
-		GlobalRules:        globalRules,
-		Token:              token,
-		Version:            "0.1.0",
-		PublicURL:          publicURL,
+		Store:        st,
+		GitHubSyncer: ghSyncer,
+		GlobalRules:  globalRules,
+		Token:        token,
+		Version:      "0.1.0",
+		PublicURL:    publicURL,
 	}
+	setOptionalReviewDeps(&srvCfg, ghBranchClient, auditWF)
 	if inf != nil {
 		srvCfg.Inference = inf
 	}
@@ -150,7 +152,20 @@ func runServe() error {
 		workers = n
 	}
 
+	grpcSrv := grpcserver.New(grpcserver.Config{
+		Server: srv,
+		Token:  token,
+	})
+	grpcLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcListen)
+	if err != nil {
+		return fmt.Errorf("listen grpc %s: %w", grpcListen, err)
+	}
+
 	var wg sync.WaitGroup
+	defer func() {
+		stop()
+		wg.Wait()
+	}()
 	if inf != nil {
 		for range workers {
 			w := enrich.New(enrich.Config{
@@ -175,28 +190,55 @@ func runServe() error {
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	httpSrv.RegisterOnShutdown(srv.Close)
+	httpSrv.RegisterOnShutdown(srv.CloseStreams)
 
-	errCh := make(chan error, 1)
-	go func() {
-		_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve listening on %s\n", listen)
+	errCh := make(chan error, 2)
+	wg.Go(func() {
+		_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve http listening on %s\n", listen)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
+			errCh <- fmt.Errorf("http serve: %w", err)
 		}
-		close(errCh)
-	}()
+	})
+	wg.Go(func() {
+		_, _ = fmt.Fprintf(os.Stderr, "krakozhia serve grpc listening on %s\n", grpcListen)
+		if err := grpcSrv.Serve(grpcLis); err != nil {
+			errCh <- fmt.Errorf("grpc serve: %w", err)
+		}
+	})
+
+	shutdownAll := func() error {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		srv.CloseStreams()
+		var shutWG sync.WaitGroup
+		var httpErr error
+		shutWG.Go(func() {
+			httpErr = httpSrv.Shutdown(shutCtx)
+		})
+		shutWG.Go(func() {
+			grpcSrv.Shutdown(shutCtx)
+		})
+		shutWG.Wait()
+		srv.Close()
+		wg.Wait()
+		return httpErr
+	}
 
 	select {
 	case err := <-errCh:
 		stop()
-		wg.Wait()
-		return err
+		return errors.Join(err, shutdownAll())
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		err := httpSrv.Shutdown(shutCtx)
-		wg.Wait()
-		return err
+		return shutdownAll()
+	}
+}
+
+func setOptionalReviewDeps(cfg *server.Config, branchClient *githubsync.BranchClient, auditWF *reviewwf.Client) {
+	if branchClient != nil {
+		cfg.ReviewBranchSyncer = branchClient
+	}
+	if auditWF != nil {
+		cfg.AuditWorkflow = auditWF
 	}
 }
 

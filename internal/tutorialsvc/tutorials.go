@@ -26,6 +26,29 @@ const (
 	maxClaimStaleSeconds     = 24 * 60 * 60
 )
 
+// TutorialPagePayload bundles lightweight tutorial metadata and live worker presence.
+type TutorialPagePayload struct {
+	URL          string
+	WorkerOnline bool
+	Page         store.TutorialPageData
+}
+
+// GetStepFiles returns file snapshots for one tutorial step along with current tutorial status.
+func (s *Service) GetStepFiles(ctx context.Context, tutorialID string, stepIndex int) (api.TutorialStepFilesResponse, string, error) {
+	if stepIndex < 0 {
+		return api.TutorialStepFilesResponse{}, "", httpx.BadRequestError{Msg: "stepIndex must be a non-negative integer"}
+	}
+	files, status, err := s.store.GetTutorialStepFiles(ctx, tutorialID, stepIndex)
+	if err != nil {
+		return api.TutorialStepFilesResponse{}, "", err
+	}
+	return api.TutorialStepFilesResponse{
+		TutorialID: tutorialID,
+		StepIndex:  stepIndex,
+		Files:      files,
+	}, status, nil
+}
+
 func (s *Service) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	stepIndex, err := strconv.Atoi(strings.TrimSpace(r.PathValue("stepIndex")))
@@ -33,7 +56,7 @@ func (s *Service) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Requ
 		httpx.WriteError(w, httpx.BadRequestError{Msg: "stepIndex must be a non-negative integer"})
 		return
 	}
-	files, status, err := s.store.GetTutorialStepFiles(r.Context(), id, stepIndex)
+	resp, status, err := s.GetStepFiles(r.Context(), id, stepIndex)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -43,23 +66,17 @@ func (s *Service) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Requ
 	} else {
 		w.Header().Set("Cache-Control", "no-store")
 	}
-	httpx.WriteJSON(w, http.StatusOK, api.TutorialStepFilesResponse{
-		TutorialID: id,
-		StepIndex:  stepIndex,
-		Files:      files,
-	})
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
-func (s *Service) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
-	var req store.CreateTutorialInput
-	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
-		httpx.WriteError(w, err)
-		return
+// Create creates a new tutorial request or manual upload and notifies global workers when requested.
+func (s *Service) Create(ctx context.Context, req *store.CreateTutorialInput) (api.TutorialSummaryResponse, error) {
+	if req == nil {
+		return api.TutorialSummaryResponse{}, httpx.BadRequestError{Msg: "request is required"}
 	}
-	created, err := s.store.CreateTutorial(r.Context(), &req)
+	created, err := s.store.CreateTutorial(ctx, req)
 	if err != nil {
-		httpx.WriteError(w, err)
-		return
+		return api.TutorialSummaryResponse{}, err
 	}
 	if created.Status == store.TutorialStatusRequested {
 		s.hub.publish(&api.TutorialEvent{
@@ -71,10 +88,39 @@ func (s *Service) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
 			StatusMessage: created.StatusMessage,
 		})
 	}
-	httpx.WriteJSON(w, http.StatusOK, api.TutorialSummaryResponse{
-		URL:      s.tutorialURL(r.Context(), r, created.ID),
+	return api.TutorialSummaryResponse{
+		URL:      s.TutorialURL(ctx, created.ID),
 		Tutorial: created,
-	})
+	}, nil
+}
+
+func (s *Service) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
+	var req store.CreateTutorialInput
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := s.Create(r.Context(), &req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp.URL = s.tutorialURL(r.Context(), r, resp.ID)
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+// PushSteps replaces deterministic git-commit file steps for a tutorial under its active claim lease.
+func (s *Service) PushSteps(ctx context.Context, tutorialID, claimToken string, steps []store.TutorialStepUploadInput) (api.PushTutorialStepsResponse, error) {
+	manifests, err := s.store.ReplaceTutorialSteps(ctx, tutorialID, claimToken, steps)
+	if err != nil {
+		return api.PushTutorialStepsResponse{}, err
+	}
+	s.hub.noteWorkerActivity(tutorialID)
+	return api.PushTutorialStepsResponse{
+		TutorialID: tutorialID,
+		URL:        s.TutorialURL(ctx, tutorialID),
+		Steps:      manifests,
+	}, nil
 }
 
 func (s *Service) handlePushTutorialSteps(w http.ResponseWriter, r *http.Request) {
@@ -84,35 +130,24 @@ func (s *Service) handlePushTutorialSteps(w http.ResponseWriter, r *http.Request
 		httpx.WriteError(w, err)
 		return
 	}
-	manifests, err := s.store.ReplaceTutorialSteps(r.Context(), tutorialID, req.ClaimToken, req.Steps)
+	resp, err := s.PushSteps(r.Context(), tutorialID, req.ClaimToken, req.Steps)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	s.hub.noteWorkerActivity(tutorialID)
-	httpx.WriteJSON(w, http.StatusOK, api.PushTutorialStepsResponse{
-		TutorialID: tutorialID,
-		URL:        s.tutorialURL(r.Context(), r, tutorialID),
-		Steps:      manifests,
-	})
+	resp.URL = s.tutorialURL(r.Context(), r, tutorialID)
+	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
-func (s *Service) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
-	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	var req api.ClaimTutorialRequest
-	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	staleSec := cmp.Or(req.StaleAfterSeconds, defaultClaimStaleSeconds)
+// Claim acquires or reclaims a queued or stale-generating tutorial lease for a worker.
+func (s *Service) Claim(ctx context.Context, tutorialID, workerID string, staleAfterSeconds int) (api.ClaimTutorialResponse, error) {
+	staleSec := cmp.Or(staleAfterSeconds, defaultClaimStaleSeconds)
 	if staleSec < 1 || staleSec > maxClaimStaleSeconds {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)})
-		return
+		return api.ClaimTutorialResponse{}, httpx.BadRequestError{Msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)}
 	}
-	tut, claimed, err := s.store.ClaimTutorial(r.Context(), tutorialID, req.WorkerID, time.Duration(staleSec)*time.Second)
+	tut, claimed, err := s.store.ClaimTutorial(ctx, tutorialID, workerID, time.Duration(staleSec)*time.Second)
 	if err != nil {
-		httpx.WriteError(w, err)
-		return
+		return api.ClaimTutorialResponse{}, err
 	}
 	if claimed {
 		s.hub.publish(&api.TutorialEvent{
@@ -124,10 +159,44 @@ func (s *Service) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 			StatusMessage: tut.StatusMessage,
 		})
 	}
-	httpx.WriteJSON(w, http.StatusOK, api.ClaimTutorialResponse{
+	return api.ClaimTutorialResponse{
 		Claimed:  claimed,
 		Tutorial: tut,
-	})
+	}, nil
+}
+
+func (s *Service) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
+	tutorialID := strings.TrimSpace(r.PathValue("id"))
+	var req api.ClaimTutorialRequest
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	resp, err := s.Claim(r.Context(), tutorialID, req.WorkerID, req.StaleAfterSeconds)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, resp)
+}
+
+// Heartbeat refreshes a worker lease on a generating tutorial and publishes optional stage updates.
+func (s *Service) Heartbeat(ctx context.Context, tutorialID string, req *api.HeartbeatTutorialRequest) error {
+	if req == nil {
+		return httpx.BadRequestError{Msg: "request is required"}
+	}
+	if err := s.store.HeartbeatTutorial(ctx, tutorialID, req.WorkerID, req.ClaimToken, req.StatusMessage, req.SourceConversationID); err != nil {
+		return err
+	}
+	if msg := strings.TrimSpace(req.StatusMessage); msg != "" {
+		s.hub.publish(&api.TutorialEvent{
+			Event:         "tutorial.status",
+			TutorialID:    tutorialID,
+			Status:        store.TutorialStatusGenerating,
+			StatusMessage: msg,
+		})
+	}
+	return nil
 }
 
 func (s *Service) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request) {
@@ -137,17 +206,9 @@ func (s *Service) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request
 		httpx.WriteError(w, err)
 		return
 	}
-	if err := s.store.HeartbeatTutorial(r.Context(), tutorialID, req.WorkerID, req.ClaimToken, req.StatusMessage, req.SourceConversationID); err != nil {
+	if err := s.Heartbeat(r.Context(), tutorialID, &req); err != nil {
 		httpx.WriteError(w, err)
 		return
-	}
-	if strings.TrimSpace(req.StatusMessage) != "" {
-		s.hub.publish(&api.TutorialEvent{
-			Event:         "tutorial.status",
-			TutorialID:    tutorialID,
-			Status:        store.TutorialStatusGenerating,
-			StatusMessage: strings.TrimSpace(req.StatusMessage),
-		})
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -160,12 +221,29 @@ func (s *Service) handleUpdateTutorialStatus(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	req.TutorialID = tutorialID
-	updated, err := s.updateTutorialStatus(r.Context(), &req)
+	updated, err := s.UpdateStatus(r.Context(), &req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, updated)
+}
+
+// List returns tutorial summaries filtered by project, review, and status.
+func (s *Service) List(ctx context.Context, filter *store.TutorialFilter) ([]api.TutorialSummaryResponse, error) {
+	rows, err := s.store.ListTutorials(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]api.TutorialSummaryResponse, 0, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		out = append(out, api.TutorialSummaryResponse{
+			URL:             s.TutorialURL(ctx, row.ID),
+			TutorialSummary: *row,
+		})
+	}
+	return out, nil
 }
 
 func (s *Service) handleListTutorials(w http.ResponseWriter, r *http.Request) {
@@ -193,6 +271,31 @@ func (s *Service) handleListTutorials(w http.ResponseWriter, r *http.Request) {
 	}{Tutorials: out})
 }
 
+// GetDetail loads a full tutorial including all step files.
+func (s *Service) GetDetail(ctx context.Context, id string) (api.TutorialDetailResponse, error) {
+	detail, err := s.store.GetTutorial(ctx, id)
+	if err != nil {
+		return api.TutorialDetailResponse{}, err
+	}
+	return api.TutorialDetailResponse{
+		URL:            s.TutorialURL(ctx, id),
+		TutorialDetail: detail,
+	}, nil
+}
+
+// GetPageData loads lightweight tutorial metadata without step file bodies, plus live worker presence.
+func (s *Service) GetPageData(ctx context.Context, id string) (TutorialPagePayload, error) {
+	page, err := s.store.GetTutorialPageData(ctx, id)
+	if err != nil {
+		return TutorialPagePayload{}, err
+	}
+	return TutorialPagePayload{
+		URL:          s.TutorialURL(ctx, page.Tutorial.ID),
+		WorkerOnline: s.IsWorkerOnline(page.Tutorial.ID),
+		Page:         page,
+	}, nil
+}
+
 func (s *Service) handleGetTutorial(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	detail, err := s.store.GetTutorial(r.Context(), id)
@@ -206,20 +309,28 @@ func (s *Service) handleGetTutorial(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Service) handleDeleteTutorial(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.PathValue("id"))
-	if id == "" {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial id is required"})
-		return
+// Delete removes a tutorial and notifies global workers and live subscribers.
+func (s *Service) Delete(ctx context.Context, id string) error {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return httpx.BadRequestError{Msg: "tutorial id is required"}
 	}
-	if err := s.store.DeleteTutorial(r.Context(), id); err != nil {
-		httpx.WriteError(w, err)
-		return
+	if err := s.store.DeleteTutorial(ctx, cleanID); err != nil {
+		return err
 	}
 	s.hub.publish(&api.TutorialEvent{
 		Event:      "tutorial.deleted",
-		TutorialID: id,
+		TutorialID: cleanID,
 	})
+	return nil
+}
+
+func (s *Service) handleDeleteTutorial(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := s.Delete(r.Context(), id); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
@@ -291,6 +402,12 @@ func (s *Service) SetStepCompleted(ctx context.Context, tutorialID string, stepI
 
 // CreateComment persists a human learner question or reply and publishes an SSE notification.
 func (s *Service) CreateComment(ctx context.Context, in *store.AddTutorialCommentInput) (store.TutorialComment, error) {
+	if in == nil {
+		return store.TutorialComment{}, fmt.Errorf("%w: comment input is required", store.ErrInvalidInput)
+	}
+	if in.ParentID != nil && *in.ParentID <= 0 {
+		return store.TutorialComment{}, fmt.Errorf("%w: parent_id must be positive", store.ErrInvalidInput)
+	}
 	if in.ParentID != nil {
 		in.SetParentStatus = store.CommentStatusOpen
 	}
@@ -340,36 +457,49 @@ func (s *Service) UpdateCommentStatus(ctx context.Context, tutorialID string, co
 	return updated, nil
 }
 
-func (s *Service) handleDownloadTutorialArchive(w http.ResponseWriter, r *http.Request) {
-	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	detail, err := s.store.GetTutorial(r.Context(), tutorialID)
+// BuildArchive builds a deterministic .tar.gz archive of the tutorial repository snapshot up to stepIndex (or final step when nil).
+func (s *Service) BuildArchive(ctx context.Context, tutorialID string, stepIndex *int) (string, []byte, error) {
+	detail, err := s.store.GetTutorial(ctx, strings.TrimSpace(tutorialID))
 	if err != nil {
-		httpx.WriteError(w, err)
-		return
+		return "", nil, err
 	}
 	if len(detail.Steps) == 0 {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial has no uploaded steps"})
-		return
+		return "", nil, httpx.BadRequestError{Msg: "tutorial has no uploaded steps"}
 	}
+	lastStep := detail.Steps[len(detail.Steps)-1].StepIndex
+	targetStep := lastStep
+	if stepIndex != nil {
+		if *stepIndex < 0 || *stepIndex > lastStep {
+			return "", nil, httpx.BadRequestError{Msg: "invalid step query parameter"}
+		}
+		targetStep = *stepIndex
+	}
+	archiveBytes, slug, err := buildTutorialArchiveTarGz(&detail, targetStep)
+	if err != nil {
+		return "", nil, err
+	}
+	return slug + ".tar.gz", archiveBytes, nil
+}
 
-	targetStep := detail.Steps[len(detail.Steps)-1].StepIndex
+func (s *Service) handleDownloadTutorialArchive(w http.ResponseWriter, r *http.Request) {
+	tutorialID := strings.TrimSpace(r.PathValue("id"))
+	var stepIdx *int
 	if rawStep := strings.TrimSpace(r.URL.Query().Get("step")); rawStep != "" {
 		parsed, err := strconv.Atoi(rawStep)
-		if err != nil || parsed < 0 || parsed > detail.Steps[len(detail.Steps)-1].StepIndex {
+		if err != nil || parsed < 0 {
 			httpx.WriteError(w, httpx.BadRequestError{Msg: "invalid step query parameter"})
 			return
 		}
-		targetStep = parsed
+		stepIdx = &parsed
 	}
-
-	archiveBytes, filename, err := buildTutorialArchiveTarGz(&detail, targetStep)
+	filename, archiveBytes, err := s.BuildArchive(r.Context(), tutorialID, stepIdx)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.tar.gz"`, filename))
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
 	w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
 	_, _ = w.Write(archiveBytes) //nolint:gosec // binary application/gzip attachment served with nosniff.
 }
@@ -481,7 +611,8 @@ func (s *Service) saveTutorialNotes(ctx context.Context, req *store.SaveTutorial
 	}, nil
 }
 
-func (s *Service) updateTutorialStatus(ctx context.Context, req *api.UpdateTutorialStatusRequest) (store.Tutorial, error) {
+// UpdateStatus updates a tutorial's lifecycle status and broadcasts the change.
+func (s *Service) UpdateStatus(ctx context.Context, req *api.UpdateTutorialStatusRequest) (store.Tutorial, error) {
 	if req == nil {
 		return store.Tutorial{}, httpx.BadRequestError{Msg: "request is required"}
 	}

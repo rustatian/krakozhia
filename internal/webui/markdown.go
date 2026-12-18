@@ -7,7 +7,6 @@ import (
 	"regexp"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/a-h/templ"
 	"github.com/microcosm-cc/bluemonday"
@@ -39,8 +38,6 @@ var (
 		goldmark.WithRendererOptions(html.WithHardWraps()),
 	)
 	htmlSanitizer     = newSanitizer()
-	slugStripRe       = regexp.MustCompile(`[^a-z0-9-]+`)
-	slugMultiDash     = regexp.MustCompile(`-+`)
 	mermaidCodeBlockR = regexp.MustCompile(`(?s)<pre><code class="language-mermaid">(.*?)</code></pre>`)
 	langCodeBlockR    = regexp.MustCompile(`(?s)<pre><code class="language-([a-zA-Z0-9_+-]+)">(.*?)</code></pre>`)
 )
@@ -158,22 +155,7 @@ func IsSafeHTTPURL(raw string) bool {
 // SlugifyLearningID converts a learning title into a lowercase ASCII hyphenated slug.
 // Returns an empty string when the input contains no ASCII alphanumeric characters.
 func SlugifyLearningID(title string) string {
-	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(title)) {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		case unicode.IsSpace(r), r == '-', r == '_', r == '/', r == '.':
-			b.WriteByte('-')
-		}
-	}
-	s := slugStripRe.ReplaceAllString(b.String(), "")
-	s = slugMultiDash.ReplaceAllString(s, "-")
-	s = strings.Trim(s, "-")
-	if len(s) > 72 {
-		s = strings.TrimRight(s[:72], "-")
-	}
-	return s
+	return store.SlugifyLearningID(title)
 }
 
 // CanInteractWithFixQueue reports whether human fix-queue decisions are allowed for the review state.

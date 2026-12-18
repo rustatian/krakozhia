@@ -419,6 +419,29 @@ func SanitizeLearningID(raw string) string {
 	return strings.Trim(b.String(), "-")
 }
 
+// SlugifyLearningID converts a learning title into a lowercase ASCII hyphenated slug up to 72 bytes.
+// It returns an empty string when title contains no ASCII alphanumeric characters.
+func SlugifyLearningID(title string) string {
+	var b strings.Builder
+	prevDash := true
+	for _, r := range strings.ToLower(strings.TrimSpace(title)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevDash = false
+		case unicode.IsSpace(r), r == '-', r == '_', r == '/', r == '.':
+			if !prevDash && b.Len() < 72 {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+		if b.Len() >= 72 {
+			break
+		}
+	}
+	return strings.TrimRight(b.String(), "-")
+}
+
 // ValidateLearningInput verifies required learning fields, ID format, project scope, category, and status.
 func ValidateLearningInput(in SaveLearningInput) error {
 	id := strings.TrimSpace(in.ID)
