@@ -9,6 +9,8 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use crate::pb::knowledge_service_client::KnowledgeServiceClient;
 use crate::pb::ops_service_client::OpsServiceClient;
+use crate::pb::review_service_client::ReviewServiceClient;
+use crate::pb::tutorial_service_client::TutorialServiceClient;
 use crate::pb::{
     GetMetaRequest, GetMetaResponse, JobStatus, RecordKind, SearchForm, SearchRequest,
     SearchResponse, WatchJobsRequest, WatchJobsResponse,
@@ -17,13 +19,13 @@ use crate::pb::{
 use super::error::ApiError;
 use super::url::normalize_grpc_url;
 
-const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
-const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
-const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
+pub(crate) const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+pub(crate) const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
 
 /// Active endpoint URL and Bearer token for the desktop gRPC client.
 #[derive(Clone, PartialEq, Eq)]
@@ -287,7 +289,7 @@ impl Drop for JobWatchSubscription {
 }
 
 #[derive(Clone)]
-struct BearerInterceptor {
+pub(crate) struct BearerInterceptor {
     header: MetadataValue<Ascii>,
 }
 
@@ -300,15 +302,15 @@ impl tonic::service::Interceptor for BearerInterceptor {
 }
 
 #[derive(Clone)]
-struct ActiveConnection {
-    channel: Channel,
-    auth: BearerInterceptor,
+pub(crate) struct ActiveConnection {
+    pub(crate) channel: Channel,
+    pub(crate) auth: BearerInterceptor,
 }
 
 /// Shared gRPC client global managing the background Tokio runtime and active channel.
 pub struct GrpcClient {
-    runtime: tokio::runtime::Runtime,
-    active: Arc<RwLock<Option<ActiveConnection>>>,
+    pub(crate) runtime: tokio::runtime::Runtime,
+    pub(crate) active: Arc<RwLock<Option<ActiveConnection>>>,
     connect_timeout: Duration,
 }
 
@@ -370,25 +372,25 @@ impl GrpcClient {
 
     /// Fetches live metadata from the configured server.
     pub fn get_meta(&self) -> RpcCall<ServerMeta> {
-        let (tx, receiver) = async_channel::bounded(1);
-        let conn = self.snapshot_connection();
-        let handle = self.runtime.spawn(async move {
-            let outcome = match conn {
-                Some(conn) => fetch_meta(conn).await,
-                None => Err(ApiError::NotConfigured),
-            };
-            let _ = tx.send(outcome).await;
-        });
-        RpcCall { receiver, handle }
+        self.spawn_unary(fetch_meta)
     }
 
     /// Runs hybrid vector + text search over `KnowledgeService.Search`.
     pub fn search(&self, query: SearchQuery) -> RpcCall<SearchResult> {
+        self.spawn_unary(move |conn| run_search(conn, query))
+    }
+
+    pub(crate) fn spawn_unary<F, Fut, T>(&self, f: F) -> RpcCall<T>
+    where
+        F: FnOnce(ActiveConnection) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+        T: Send + 'static,
+    {
         let (tx, receiver) = async_channel::bounded(1);
         let conn = self.snapshot_connection();
         let handle = self.runtime.spawn(async move {
             let outcome = match conn {
-                Some(conn) => run_search(conn, query).await,
+                Some(conn) => f(conn).await,
                 None => Err(ApiError::NotConfigured),
             };
             let _ = tx.send(outcome).await;
@@ -414,12 +416,41 @@ impl GrpcClient {
         JobWatchSubscription { receiver, handle }
     }
 
-    fn snapshot_connection(&self) -> Option<ActiveConnection> {
+    pub(crate) fn snapshot_connection(&self) -> Option<ActiveConnection> {
         self.active
             .read()
             .unwrap_or_else(|poison| poison.into_inner())
             .clone()
     }
+}
+
+pub(crate) fn rpc_request<R>(msg: R) -> tonic::Request<R> {
+    let mut req = tonic::Request::new(msg);
+    req.set_timeout(RPC_TIMEOUT);
+    req
+}
+
+pub(crate) fn review_client(
+    conn: &ActiveConnection,
+) -> ReviewServiceClient<tonic::service::interceptor::InterceptedService<Channel, BearerInterceptor>>
+{
+    ReviewServiceClient::with_interceptor(conn.channel.clone(), conn.auth.clone())
+        .accept_compressed(CompressionEncoding::Gzip)
+        .send_compressed(CompressionEncoding::Gzip)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+}
+
+pub(crate) fn tutorial_client(
+    conn: &ActiveConnection,
+) -> TutorialServiceClient<
+    tonic::service::interceptor::InterceptedService<Channel, BearerInterceptor>,
+> {
+    TutorialServiceClient::with_interceptor(conn.channel.clone(), conn.auth.clone())
+        .accept_compressed(CompressionEncoding::Gzip)
+        .send_compressed(CompressionEncoding::Gzip)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
 }
 
 fn build_connection(
@@ -593,8 +624,8 @@ async fn watch_jobs_loop(
     }
 }
 
-async fn emit_stream_error(
-    tx: &async_channel::Sender<StreamEvent<JobWatchSnapshot>>,
+pub(crate) async fn emit_stream_error<T>(
+    tx: &async_channel::Sender<StreamEvent<T>>,
     attempt: &mut u32,
     status: tonic::Status,
 ) -> bool {

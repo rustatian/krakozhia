@@ -1,6 +1,9 @@
 pub mod actions;
 pub mod command_search;
+pub mod diff_builder;
+pub mod mermaid;
 pub mod rail;
+pub mod review;
 pub mod settings_view;
 pub mod shell;
 pub mod titlebar;

@@ -1,0 +1,1902 @@
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use async_channel::Receiver;
+
+use crate::pb;
+use crate::pb::watch_review_events_response::Payload as WatchPayload;
+
+use super::client::{
+    ActiveConnection, DEFAULT_INITIAL_BACKOFF, GrpcClient, MAX_RECONNECT_BACKOFF, StreamEvent,
+    emit_stream_error, review_client, rpc_request, tutorial_client,
+};
+
+fn proto_enum<E: TryFrom<i32> + Default>(raw: i32) -> E {
+    E::try_from(raw).unwrap_or_default()
+}
+
+fn ts_seconds(ts: Option<prost_types::Timestamp>) -> Option<i64> {
+    ts.map(|t| t.seconds)
+}
+
+/// Optional code excerpt attached to findings, comments, why-notes, or diagram nodes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodeReference {
+    pub file_path: String,
+    pub symbol: String,
+    pub start_line: i32,
+    pub end_line: i32,
+    pub snippet: String,
+}
+
+impl From<pb::CodeReference> for CodeReference {
+    fn from(r: pb::CodeReference) -> Self {
+        Self {
+            file_path: r.file_path,
+            symbol: r.symbol,
+            start_line: r.start_line,
+            end_line: r.end_line,
+            snippet: r.snippet,
+        }
+    }
+}
+
+impl From<CodeReference> for pb::CodeReference {
+    fn from(r: CodeReference) -> Self {
+        Self {
+            file_path: r.file_path,
+            symbol: r.symbol,
+            start_line: r.start_line,
+            end_line: r.end_line,
+            snippet: r.snippet,
+        }
+    }
+}
+
+/// Visual grouping container for structured architecture diagrams.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewDiagramGroup {
+    pub id: String,
+    pub title: String,
+    pub tone: String,
+}
+
+impl From<pb::ReviewDiagramGroup> for ReviewDiagramGroup {
+    fn from(g: pb::ReviewDiagramGroup) -> Self {
+        Self {
+            id: g.id,
+            title: g.title,
+            tone: g.tone,
+        }
+    }
+}
+
+/// Clickable node rendered in the structured `ReviewDiagram` DAG.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewDiagramNode {
+    pub id: String,
+    pub group: String,
+    pub label: String,
+    pub detail: String,
+    pub role: String,
+    pub references: Vec<CodeReference>,
+}
+
+impl From<pb::ReviewDiagramNode> for ReviewDiagramNode {
+    fn from(n: pb::ReviewDiagramNode) -> Self {
+        Self {
+            id: n.id,
+            group: n.group,
+            label: n.label,
+            detail: n.detail,
+            role: n.role,
+            references: n.references.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Directed edge between two `ReviewDiagramNode` IDs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewDiagramEdge {
+    pub from: String,
+    pub to: String,
+    pub label: String,
+    pub style: String,
+}
+
+impl From<pb::ReviewDiagramEdge> for ReviewDiagramEdge {
+    fn from(e: pb::ReviewDiagramEdge) -> Self {
+        Self {
+            from: e.from,
+            to: e.to,
+            label: e.label,
+            style: e.style,
+        }
+    }
+}
+
+/// Structured architecture diagram attached to a review revision.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewDiagram {
+    pub title: String,
+    pub subtitle: String,
+    pub direction: String,
+    pub groups: Vec<ReviewDiagramGroup>,
+    pub nodes: Vec<ReviewDiagramNode>,
+    pub edges: Vec<ReviewDiagramEdge>,
+}
+
+impl From<pb::ReviewDiagram> for ReviewDiagram {
+    fn from(d: pb::ReviewDiagram) -> Self {
+        Self {
+            title: d.title,
+            subtitle: d.subtitle,
+            direction: d.direction,
+            groups: d.groups.into_iter().map(Into::into).collect(),
+            nodes: d.nodes.into_iter().map(Into::into).collect(),
+            edges: d.edges.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Compact audit progress summary displayed in the Reviews inbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewAuditSummary {
+    pub audit_id: String,
+    pub revision: i32,
+    pub status: pb::AuditStatus,
+    pub total_reviewers: i32,
+    pub done_reviewers: i32,
+    pub failed_reviewers: i32,
+    pub total_findings: i32,
+    pub confirmed_count: i32,
+    pub dismissed_count: i32,
+    pub approved_fix_count: i32,
+    pub fixed_count: i32,
+}
+
+impl From<pb::ReviewAuditSummary> for ReviewAuditSummary {
+    fn from(s: pb::ReviewAuditSummary) -> Self {
+        Self {
+            audit_id: s.audit_id,
+            revision: s.revision,
+            status: proto_enum(s.status),
+            total_reviewers: s.total_reviewers,
+            done_reviewers: s.done_reviewers,
+            failed_reviewers: s.failed_reviewers,
+            total_findings: s.total_findings,
+            confirmed_count: s.confirmed_count,
+            dismissed_count: s.dismissed_count,
+            approved_fix_count: s.approved_fix_count,
+            fixed_count: s.fixed_count,
+        }
+    }
+}
+
+/// Core code review record returned across `ReviewService`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewInfo {
+    pub id: String,
+    pub project: String,
+    pub repo_full_name: String,
+    pub title: String,
+    pub branch: String,
+    pub base_ref: String,
+    pub base_sha: String,
+    pub design_doc_id: String,
+    pub status: pb::ReviewStatus,
+    pub current_revision: i32,
+    pub created_at: Option<i64>,
+    pub updated_at: Option<i64>,
+}
+
+impl From<pb::Review> for ReviewInfo {
+    fn from(r: pb::Review) -> Self {
+        Self {
+            id: r.id,
+            project: r.project,
+            repo_full_name: r.repo_full_name,
+            title: r.title,
+            branch: r.branch,
+            base_ref: r.base_ref,
+            base_sha: r.base_sha,
+            design_doc_id: r.design_doc_id,
+            status: proto_enum(r.status),
+            current_revision: r.current_revision,
+            created_at: ts_seconds(r.created_at),
+            updated_at: ts_seconds(r.updated_at),
+        }
+    }
+}
+
+/// Row returned by `ReviewService.ListReviews`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewSummary {
+    pub url: String,
+    pub review: ReviewInfo,
+    pub file_count: i32,
+    pub added_lines: i32,
+    pub deleted_lines: i32,
+    pub open_comment_count: i32,
+    pub latest_revision_status: pb::RevisionStatus,
+    pub audit_summary: Option<ReviewAuditSummary>,
+}
+
+impl From<pb::ReviewSummary> for ReviewSummary {
+    fn from(s: pb::ReviewSummary) -> Self {
+        Self {
+            url: s.url,
+            review: s.review.map(Into::into).unwrap_or_default(),
+            file_count: s.file_count,
+            added_lines: s.added_lines,
+            deleted_lines: s.deleted_lines,
+            open_comment_count: s.open_comment_count,
+            latest_revision_status: proto_enum(s.latest_revision_status),
+            audit_summary: s.audit_summary.map(Into::into),
+        }
+    }
+}
+
+/// Compact revision descriptor for revision and compare dropdown selectors.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewRevisionInfo {
+    pub revision: i32,
+    pub head_sha: String,
+    pub step_summary_md: String,
+    pub status: pb::RevisionStatus,
+    pub source_agent: String,
+    pub created_at: Option<i64>,
+}
+
+impl From<pb::ReviewRevisionInfo> for ReviewRevisionInfo {
+    fn from(r: pb::ReviewRevisionInfo) -> Self {
+        Self {
+            revision: r.revision,
+            head_sha: r.head_sha,
+            step_summary_md: r.step_summary_md,
+            status: proto_enum(r.status),
+            source_agent: r.source_agent,
+            created_at: ts_seconds(r.created_at),
+        }
+    }
+}
+
+/// Executed check result reported in a review revision's overview notes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewTestEntry {
+    pub command: String,
+    pub scope: String,
+    pub passed: bool,
+    pub summary: String,
+}
+
+impl From<pb::ReviewTestEntry> for ReviewTestEntry {
+    fn from(t: pb::ReviewTestEntry) -> Self {
+        Self {
+            command: t.command,
+            scope: t.scope,
+            passed: t.passed,
+            summary: t.summary,
+        }
+    }
+}
+
+/// Full metadata and agent-authored notes for one review revision.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewRevision {
+    pub review_id: String,
+    pub revision: i32,
+    pub head_sha: String,
+    pub summary_md: String,
+    pub step_summary_md: String,
+    pub tests: Vec<ReviewTestEntry>,
+    pub reading_order: Vec<String>,
+    pub diagram: Option<ReviewDiagram>,
+    pub diagram_mermaid: String,
+    pub guidance_from_revision: i32,
+    pub snapshot_origin: pb::SnapshotOrigin,
+    pub status: pb::RevisionStatus,
+    pub source_agent: String,
+    pub created_at: Option<i64>,
+}
+
+impl From<pb::ReviewRevision> for ReviewRevision {
+    fn from(r: pb::ReviewRevision) -> Self {
+        Self {
+            review_id: r.review_id,
+            revision: r.revision,
+            head_sha: r.head_sha,
+            summary_md: r.summary_md,
+            step_summary_md: r.step_summary_md,
+            tests: r.tests.into_iter().map(Into::into).collect(),
+            reading_order: r.reading_order,
+            diagram: r.diagram.map(Into::into),
+            diagram_mermaid: r.diagram_mermaid,
+            guidance_from_revision: r.guidance_from_revision,
+            snapshot_origin: proto_enum(r.snapshot_origin),
+            status: proto_enum(r.status),
+            source_agent: r.source_agent,
+            created_at: ts_seconds(r.created_at),
+        }
+    }
+}
+
+/// Linked design document snapshot rendered inside the Review Overview tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewDesignDoc {
+    pub id: String,
+    pub title: String,
+    pub current_revision: i32,
+    pub revision: i32,
+    pub content_md: String,
+}
+
+impl From<pb::Document> for ReviewDesignDoc {
+    fn from(d: pb::Document) -> Self {
+        Self {
+            id: d.id,
+            title: d.title,
+            current_revision: d.current_revision,
+            revision: d.revision,
+            content_md: d.content_md,
+        }
+    }
+}
+
+/// File entry returned when requesting `FILES_MODE_METADATA`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewFileMeta {
+    pub id: i64,
+    pub review_id: String,
+    pub revision: i32,
+    pub path: String,
+    pub old_path: String,
+    pub change_type: pb::FileChangeType,
+    pub language: String,
+    pub added_lines: i32,
+    pub deleted_lines: i32,
+    pub before_sha: String,
+    pub after_sha: String,
+    pub omitted_reason: String,
+    pub viewed: bool,
+}
+
+impl From<pb::ReviewFileMeta> for ReviewFileMeta {
+    fn from(f: pb::ReviewFileMeta) -> Self {
+        Self {
+            id: f.id,
+            review_id: f.review_id,
+            revision: f.revision,
+            path: f.path,
+            old_path: f.old_path,
+            change_type: proto_enum(f.change_type),
+            language: f.language,
+            added_lines: f.added_lines,
+            deleted_lines: f.deleted_lines,
+            before_sha: f.before_sha,
+            after_sha: f.after_sha,
+            omitted_reason: f.omitted_reason,
+            viewed: f.viewed,
+        }
+    }
+}
+
+/// Lazy-loaded file contents and unified patch returned by `GetReviewFile`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewFile {
+    pub id: i64,
+    pub review_id: String,
+    pub revision: i32,
+    pub path: String,
+    pub old_path: String,
+    pub change_type: pb::FileChangeType,
+    pub language: String,
+    pub added_lines: i32,
+    pub deleted_lines: i32,
+    pub before_content: String,
+    pub after_content: String,
+    pub before_sha: String,
+    pub after_sha: String,
+    pub unified_diff: String,
+    pub omitted_reason: String,
+    pub viewed: bool,
+}
+
+impl From<pb::ReviewFile> for ReviewFile {
+    fn from(f: pb::ReviewFile) -> Self {
+        Self {
+            id: f.id,
+            review_id: f.review_id,
+            revision: f.revision,
+            path: f.path,
+            old_path: f.old_path,
+            change_type: proto_enum(f.change_type),
+            language: f.language,
+            added_lines: f.added_lines,
+            deleted_lines: f.deleted_lines,
+            before_content: f.before_content,
+            after_content: f.after_content,
+            before_sha: f.before_sha,
+            after_sha: f.after_sha,
+            unified_diff: f.unified_diff,
+            omitted_reason: f.omitted_reason,
+            viewed: f.viewed,
+        }
+    }
+}
+
+/// Inter-revision file diff contents returned by `CompareReviewFile`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompareFileResult {
+    pub path: String,
+    pub old_path: String,
+    pub change_type: pb::FileChangeType,
+    pub language: String,
+    pub before_content: String,
+    pub after_content: String,
+    pub omitted_reason: String,
+    pub unchanged: bool,
+}
+
+impl From<pb::CompareReviewFileResponse> for CompareFileResult {
+    fn from(r: pb::CompareReviewFileResponse) -> Self {
+        Self {
+            path: r.path,
+            old_path: r.old_path,
+            change_type: proto_enum(r.change_type),
+            language: r.language,
+            before_content: r.before_content,
+            after_content: r.after_content,
+            omitted_reason: r.omitted_reason,
+            unchanged: r.unchanged,
+        }
+    }
+}
+
+/// Inline comment record on a review revision or general discussion thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewComment {
+    pub id: i64,
+    pub review_id: String,
+    pub revision: i32,
+    pub parent_id: Option<i64>,
+    pub file_path: String,
+    pub side: pb::CommentSide,
+    pub start_line: i32,
+    pub end_line: i32,
+    pub code_snippet: String,
+    pub author: pb::CommentAuthor,
+    pub body: String,
+    pub status: pb::CommentStatus,
+    pub references: Vec<CodeReference>,
+    pub created_at: Option<i64>,
+    pub updated_at: Option<i64>,
+}
+
+impl From<pb::ReviewComment> for ReviewComment {
+    fn from(c: pb::ReviewComment) -> Self {
+        Self {
+            id: c.id,
+            review_id: c.review_id,
+            revision: c.revision,
+            parent_id: c.parent_id,
+            file_path: c.file_path,
+            side: proto_enum(c.side),
+            start_line: c.start_line,
+            end_line: c.end_line,
+            code_snippet: c.code_snippet,
+            author: proto_enum(c.author),
+            body: c.body,
+            status: proto_enum(c.status),
+            references: c.references.into_iter().map(Into::into).collect(),
+            created_at: ts_seconds(c.created_at),
+            updated_at: ts_seconds(c.updated_at),
+        }
+    }
+}
+
+/// Grouped root comment and its single-level replies.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewCommentThread {
+    pub root: ReviewComment,
+    pub replies: Vec<ReviewComment>,
+}
+
+impl From<pb::ReviewCommentThread> for ReviewCommentThread {
+    fn from(t: pb::ReviewCommentThread) -> Self {
+        Self {
+            root: t.root.map(Into::into).unwrap_or_default(),
+            replies: t.replies.into_iter().map(Into::into).collect(),
+        }
+    }
+}
+
+/// Top-level Temporal audit metadata for a review revision.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewAudit {
+    pub id: String,
+    pub review_id: String,
+    pub revision: i32,
+    pub mode: pb::AuditMode,
+    pub base_revision: i32,
+    pub workflow_id: String,
+    pub workflow_run_id: String,
+    pub status: pb::AuditStatus,
+    pub triage_summary_md: String,
+    pub error_message: String,
+    pub created_at: Option<i64>,
+    pub updated_at: Option<i64>,
+}
+
+impl From<pb::ReviewAudit> for ReviewAudit {
+    fn from(a: pb::ReviewAudit) -> Self {
+        Self {
+            id: a.id,
+            review_id: a.review_id,
+            revision: a.revision,
+            mode: proto_enum(a.mode),
+            base_revision: a.base_revision,
+            workflow_id: a.workflow_id,
+            workflow_run_id: a.workflow_run_id,
+            status: proto_enum(a.status),
+            triage_summary_md: a.triage_summary_md,
+            error_message: a.error_message,
+            created_at: ts_seconds(a.created_at),
+            updated_at: ts_seconds(a.updated_at),
+        }
+    }
+}
+
+/// Single reviewer (`agy` or `codex`) run status inside an audit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewAuditRun {
+    pub id: i64,
+    pub audit_id: String,
+    pub reviewer: String,
+    pub status: pb::AuditRunStatus,
+    pub stage_message: String,
+    pub session_id: String,
+    pub summary_md: String,
+    pub error_message: String,
+    pub has_prompt: bool,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+    pub updated_at: Option<i64>,
+}
+
+impl From<pb::ReviewAuditRun> for ReviewAuditRun {
+    fn from(r: pb::ReviewAuditRun) -> Self {
+        Self {
+            id: r.id,
+            audit_id: r.audit_id,
+            reviewer: r.reviewer,
+            status: proto_enum(r.status),
+            stage_message: r.stage_message,
+            session_id: r.session_id,
+            summary_md: r.summary_md,
+            error_message: r.error_message,
+            has_prompt: r.has_prompt,
+            started_at: ts_seconds(r.started_at),
+            finished_at: ts_seconds(r.finished_at),
+            updated_at: ts_seconds(r.updated_at),
+        }
+    }
+}
+
+/// Threaded Q&A or rebuttal message attached to a `ReviewFinding`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewFindingMessage {
+    pub id: i64,
+    pub finding_id: i64,
+    pub reply_to_message_id: i64,
+    pub author: pb::FindingMessageAuthor,
+    pub reviewer: String,
+    pub stance: pb::FindingStance,
+    pub body_md: String,
+    pub references: Vec<CodeReference>,
+    pub created_at: Option<i64>,
+}
+
+impl From<pb::ReviewFindingMessage> for ReviewFindingMessage {
+    fn from(m: pb::ReviewFindingMessage) -> Self {
+        Self {
+            id: m.id,
+            finding_id: m.finding_id,
+            reply_to_message_id: m.reply_to_message_id,
+            author: proto_enum(m.author),
+            reviewer: m.reviewer,
+            stance: proto_enum(m.stance),
+            body_md: m.body_md,
+            references: m.references.into_iter().map(Into::into).collect(),
+            created_at: ts_seconds(m.created_at),
+        }
+    }
+}
+
+/// AI reviewer finding with triage and human fix-queue state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewFinding {
+    pub id: i64,
+    pub audit_id: String,
+    pub review_id: String,
+    pub revision: i32,
+    pub reviewer: String,
+    pub duplicate_of_id: Option<i64>,
+    pub severity: pb::FindingSeverity,
+    pub likelihood: pb::FindingLikelihood,
+    pub category: pb::FindingCategory,
+    pub file_path: String,
+    pub side: pb::CommentSide,
+    pub start_line: i32,
+    pub end_line: i32,
+    pub code_snippet: String,
+    pub title: String,
+    pub body_md: String,
+    pub trigger_md: String,
+    pub suggested_fix_md: String,
+    pub references: Vec<CodeReference>,
+    pub triage_status: pb::FindingTriageStatus,
+    pub main_agent_note: String,
+    pub main_agent_rebuttals: i32,
+    pub human_decision: pb::FindingFixDecision,
+    pub fixed_in_revision: i32,
+    pub messages: Vec<ReviewFindingMessage>,
+    pub created_at: Option<i64>,
+    pub updated_at: Option<i64>,
+}
+
+impl From<pb::ReviewFinding> for ReviewFinding {
+    fn from(f: pb::ReviewFinding) -> Self {
+        Self {
+            id: f.id,
+            audit_id: f.audit_id,
+            review_id: f.review_id,
+            revision: f.revision,
+            reviewer: f.reviewer,
+            duplicate_of_id: f.duplicate_of_id,
+            severity: proto_enum(f.severity),
+            likelihood: proto_enum(f.likelihood),
+            category: proto_enum(f.category),
+            file_path: f.file_path,
+            side: proto_enum(f.side),
+            start_line: f.start_line,
+            end_line: f.end_line,
+            code_snippet: f.code_snippet,
+            title: f.title,
+            body_md: f.body_md,
+            trigger_md: f.trigger_md,
+            suggested_fix_md: f.suggested_fix_md,
+            references: f.references.into_iter().map(Into::into).collect(),
+            triage_status: proto_enum(f.triage_status),
+            main_agent_note: f.main_agent_note,
+            main_agent_rebuttals: f.main_agent_rebuttals,
+            human_decision: proto_enum(f.human_decision),
+            fixed_in_revision: f.fixed_in_revision,
+            messages: f.messages.into_iter().map(Into::into).collect(),
+            created_at: ts_seconds(f.created_at),
+            updated_at: ts_seconds(f.updated_at),
+        }
+    }
+}
+
+/// Complete audit detail including runs, findings, and Temporal URL.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewAuditDetail {
+    pub audit: ReviewAudit,
+    pub runs: Vec<ReviewAuditRun>,
+    pub findings: Vec<ReviewFinding>,
+    pub workflow_url: String,
+}
+
+impl From<pb::ReviewAuditDetail> for ReviewAuditDetail {
+    fn from(d: pb::ReviewAuditDetail) -> Self {
+        Self {
+            audit: d.audit.map(Into::into).unwrap_or_default(),
+            runs: d.runs.into_iter().map(Into::into).collect(),
+            findings: d.findings.into_iter().map(Into::into).collect(),
+            workflow_url: d.workflow_url,
+        }
+    }
+}
+
+/// Context item injected into a reviewer prompt for the Prompts modal.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InjectedContextItem {
+    pub name: String,
+    pub kind: String,
+    pub description: String,
+    pub content_md: String,
+}
+
+impl From<pb::InjectedContextItem> for InjectedContextItem {
+    fn from(i: pb::InjectedContextItem) -> Self {
+        Self {
+            name: i.name,
+            kind: i.kind,
+            description: i.description,
+            content_md: i.content_md,
+        }
+    }
+}
+
+/// Per-reviewer stored audit prompt and injected context list.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewAuditRunPrompt {
+    pub reviewer: String,
+    pub status: pb::AuditRunStatus,
+    pub prompt_md: String,
+    pub injected_context: Vec<InjectedContextItem>,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
+impl From<pb::ReviewAuditRunPrompt> for ReviewAuditRunPrompt {
+    fn from(p: pb::ReviewAuditRunPrompt) -> Self {
+        Self {
+            reviewer: p.reviewer,
+            status: proto_enum(p.status),
+            prompt_md: p.prompt_md,
+            injected_context: p.injected_context.into_iter().map(Into::into).collect(),
+            started_at: ts_seconds(p.started_at),
+            finished_at: ts_seconds(p.finished_at),
+        }
+    }
+}
+
+/// Full review workbench state returned by `ReviewService.GetReview`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewDetail {
+    pub url: String,
+    pub audit_workflow_url: String,
+    pub temporal_ui_url: String,
+    pub agent_online: bool,
+    pub review: ReviewInfo,
+    pub design_doc: Option<ReviewDesignDoc>,
+    pub revisions: Vec<ReviewRevisionInfo>,
+    pub revision: ReviewRevision,
+    pub files_meta: Vec<ReviewFileMeta>,
+    pub compare_files_meta: Vec<ReviewFileMeta>,
+    pub comments: Vec<ReviewCommentThread>,
+    pub latest_audit: Option<ReviewAuditDetail>,
+}
+
+impl From<pb::GetReviewResponse> for ReviewDetail {
+    fn from(r: pb::GetReviewResponse) -> Self {
+        let mut files_meta: Vec<ReviewFileMeta> =
+            r.files_meta.into_iter().map(Into::into).collect();
+        if files_meta.is_empty() && !r.files.is_empty() {
+            files_meta = r
+                .files
+                .into_iter()
+                .map(|f| ReviewFileMeta {
+                    id: f.id,
+                    review_id: f.review_id,
+                    revision: f.revision,
+                    path: f.path,
+                    old_path: f.old_path,
+                    change_type: proto_enum(f.change_type),
+                    language: f.language,
+                    added_lines: f.added_lines,
+                    deleted_lines: f.deleted_lines,
+                    before_sha: f.before_sha,
+                    after_sha: f.after_sha,
+                    omitted_reason: f.omitted_reason,
+                    viewed: f.viewed,
+                })
+                .collect();
+        }
+        Self {
+            url: r.url,
+            audit_workflow_url: r.audit_workflow_url,
+            temporal_ui_url: r.temporal_ui_url,
+            agent_online: r.agent_online,
+            review: r.review.map(Into::into).unwrap_or_default(),
+            design_doc: r.design_doc.map(Into::into),
+            revisions: r.revisions.into_iter().map(Into::into).collect(),
+            revision: r.revision.map(Into::into).unwrap_or_default(),
+            files_meta,
+            compare_files_meta: r.compare_files_meta.into_iter().map(Into::into).collect(),
+            comments: r.comments.into_iter().map(Into::into).collect(),
+            latest_audit: r.latest_audit.map(Into::into),
+        }
+    }
+}
+
+/// Initial state snapshot emitted when subscribing to `WatchReviewEvents`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewInitialState {
+    pub review_id: String,
+    pub review_status: pb::ReviewStatus,
+    pub current_revision: i32,
+    pub agent_status: pb::AgentPresenceStatus,
+    pub watchers: i32,
+    pub replying_comment_id: i64,
+}
+
+impl From<pb::ReviewInitialState> for ReviewInitialState {
+    fn from(s: pb::ReviewInitialState) -> Self {
+        Self {
+            review_id: s.review_id,
+            review_status: proto_enum(s.review_status),
+            current_revision: s.current_revision,
+            agent_status: proto_enum(s.agent_status),
+            watchers: s.watchers,
+            replying_comment_id: s.replying_comment_id,
+        }
+    }
+}
+
+/// Live review stream event emitted after initial state sync.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewStreamEvent {
+    pub event: String,
+    pub review_id: String,
+    pub revision: i32,
+    pub status: String,
+    pub audit_id: String,
+    pub audit_status: String,
+    pub finding_id: i64,
+    pub comment: Option<ReviewComment>,
+    pub file_id: i64,
+    pub viewed: Option<bool>,
+    pub agent_status: pb::AgentPresenceStatus,
+    pub watchers: i32,
+    pub replying_comment_id: i64,
+}
+
+impl From<pb::ReviewEvent> for ReviewStreamEvent {
+    fn from(e: pb::ReviewEvent) -> Self {
+        Self {
+            event: e.event,
+            review_id: e.review_id,
+            revision: e.revision,
+            status: e.status,
+            audit_id: e.audit_id,
+            audit_status: e.audit_status,
+            finding_id: e.finding_id,
+            comment: e.comment.map(Into::into),
+            file_id: e.file_id,
+            viewed: e.viewed,
+            agent_status: proto_enum(e.agent_status),
+            watchers: e.watchers,
+            replying_comment_id: e.replying_comment_id,
+        }
+    }
+}
+
+/// Typed item delivered on `ReviewEventSubscription`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewStreamItem {
+    InitialState(ReviewInitialState),
+    Event(Box<ReviewStreamEvent>),
+}
+
+/// Owns a `WatchReviewEvents` stream task and aborts it on drop.
+pub struct ReviewEventSubscription {
+    pub receiver: Receiver<StreamEvent<ReviewStreamItem>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ReviewEventSubscription {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Parameters for `ReviewService.ListReviews`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListReviewsFilter {
+    pub project: String,
+    pub status: pb::ReviewStatus,
+    pub all_statuses: bool,
+    pub limit: i32,
+}
+
+/// Parameters for `ReviewService.GetReview`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetReviewParams {
+    pub review_id: String,
+    pub revision: i32,
+    pub files_mode: pb::FilesMode,
+    pub compare_revision: i32,
+}
+
+impl GetReviewParams {
+    /// Creates metadata-mode `GetReview` parameters matching lazy diff loading.
+    pub fn metadata(review_id: impl Into<String>, revision: i32, compare_revision: i32) -> Self {
+        Self {
+            review_id: review_id.into(),
+            revision,
+            files_mode: pb::FilesMode::Metadata,
+            compare_revision,
+        }
+    }
+}
+
+/// Parameters for `ReviewService.CompareReviewFile`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompareReviewFileParams {
+    pub review_id: String,
+    pub base_revision: i32,
+    pub head_revision: i32,
+    pub path: String,
+}
+
+/// Parameters for `ReviewService.CreateReviewComment`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreateReviewCommentParams {
+    pub review_id: String,
+    pub revision: i32,
+    pub parent_id: Option<i64>,
+    pub file_path: String,
+    pub side: pb::CommentSide,
+    pub start_line: i32,
+    pub end_line: i32,
+    pub code_snippet: String,
+    pub body: String,
+    pub references: Vec<CodeReference>,
+}
+
+/// Parameters for `ReviewService.StartReviewAudit`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartReviewAuditParams {
+    pub review_id: String,
+    pub revision: i32,
+    pub mode: pb::AuditMode,
+    pub base_revision: i32,
+    pub reviewers: Vec<String>,
+}
+
+/// Parameters for `ReviewService.SubmitReviewFixPlan`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmitFixPlanParams {
+    pub review_id: String,
+    pub audit_id: String,
+    pub approved_finding_ids: Vec<i64>,
+    pub use_queued: bool,
+}
+
+/// Result returned by `ReviewService.SyncReviewBranch`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncBranchResult {
+    pub review_id: String,
+    pub revision: i32,
+    pub head_sha: String,
+    pub base_sha: String,
+    pub status: pb::ReviewStatus,
+    pub synced: bool,
+    pub up_to_date: bool,
+    pub commit_count: i32,
+    pub message: String,
+    pub url: String,
+}
+
+impl From<pb::SyncReviewBranchResponse> for SyncBranchResult {
+    fn from(r: pb::SyncReviewBranchResponse) -> Self {
+        Self {
+            review_id: r.review_id,
+            revision: r.revision,
+            head_sha: r.head_sha,
+            base_sha: r.base_sha,
+            status: proto_enum(r.status),
+            synced: r.synced,
+            up_to_date: r.up_to_date,
+            commit_count: r.commit_count,
+            message: r.message,
+            url: r.url,
+        }
+    }
+}
+
+/// Result returned by `TutorialService.RequestTutorialFromReview`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreatedTutorial {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+}
+
+/// Returns true when an audit status blocks approving the review.
+pub fn is_blocking_audit_status(status: pb::AuditStatus) -> bool {
+    matches!(
+        status,
+        pb::AuditStatus::Queued
+            | pb::AuditStatus::Reviewing
+            | pb::AuditStatus::AwaitingTriage
+            | pb::AuditStatus::RebuttalRunning
+    )
+}
+
+/// Returns true when an audit has reached a terminal state.
+pub fn is_terminal_audit_status(status: pb::AuditStatus) -> bool {
+    matches!(
+        status,
+        pb::AuditStatus::Completed | pb::AuditStatus::Failed | pb::AuditStatus::Cancelled
+    )
+}
+
+/// Returns true when the human reviewer can interact with the fix queue bar.
+pub fn can_interact_with_fix_queue(
+    review_status: pb::ReviewStatus,
+    audit_status: pb::AuditStatus,
+    eligible_count: usize,
+    agent_online: bool,
+) -> bool {
+    if eligible_count == 0
+        || matches!(
+            review_status,
+            pb::ReviewStatus::Approved | pb::ReviewStatus::Archived
+        )
+    {
+        return false;
+    }
+    audit_status == pb::AuditStatus::AwaitingHuman
+        || (audit_status == pb::AuditStatus::AwaitingTriage && !agent_online)
+}
+
+/// Returns true when a finding is eligible and active in the main Findings / Changes list.
+pub fn is_actionable_finding(finding: &ReviewFinding) -> bool {
+    finding.duplicate_of_id.is_none()
+        && finding.fixed_in_revision == 0
+        && (finding.triage_status != pb::FindingTriageStatus::Dismissed
+            || finding.human_decision == pb::FindingFixDecision::Approved)
+}
+
+struct CalendarDate {
+    year: i64,
+    month: u32,
+    day: u32,
+}
+
+// Howard Hinnant's Euclidean civil-from-days algorithm avoids external date crates.
+fn civil_from_days(z: i64) -> CalendarDate {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let mut y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    CalendarDate {
+        year: y,
+        month: m as u32,
+        day: d as u32,
+    }
+}
+
+/// Formats an optional Unix timestamp into relative age (`just now`, `Nm ago`, `Nh ago`, `Nd ago`, or `YYYY-MM-DD`).
+pub fn relative_time_label(epoch_secs: Option<i64>, now_epoch_secs: i64) -> String {
+    let Some(ts) = epoch_secs.filter(|&v| v > 0) else {
+        return "-".to_string();
+    };
+    let diff = (now_epoch_secs - ts).max(0);
+    if diff < 60 {
+        return "just now".to_string();
+    }
+    if diff < 3600 {
+        return format!("{}m ago", diff / 60);
+    }
+    if diff < 86_400 {
+        return format!("{}h ago", diff / 3600);
+    }
+    if diff < 7 * 86_400 {
+        return format!("{}d ago", diff / 86_400);
+    }
+    let date = civil_from_days(ts.div_euclid(86_400));
+    format!("{:04}-{:02}-{:02}", date.year, date.month, date.day)
+}
+
+impl GrpcClient {
+    /// Lists code reviews filtered by project and status.
+    pub fn list_reviews(
+        &self,
+        filter: ListReviewsFilter,
+    ) -> super::client::RpcCall<Vec<ReviewSummary>> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .list_reviews(rpc_request(pb::ListReviewsRequest {
+                    project: filter.project,
+                    status: filter.status as i32,
+                    all_statuses: filter.all_statuses,
+                    limit: filter.limit,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.reviews.into_iter().map(Into::into).collect())
+        })
+    }
+
+    /// Fetches a review revision in metadata or full mode with optional compare revision.
+    pub fn get_review(&self, params: GetReviewParams) -> super::client::RpcCall<ReviewDetail> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .get_review(rpc_request(pb::GetReviewRequest {
+                    review_id: params.review_id,
+                    revision: params.revision,
+                    files_mode: params.files_mode as i32,
+                    compare_revision: params.compare_revision,
+                }))
+                .await?
+                .into_inner();
+            Ok(ReviewDetail::from(resp))
+        })
+    }
+
+    /// Fetches one lazy-loaded file snapshot by `file_id`.
+    pub fn get_review_file(
+        &self,
+        review_id: String,
+        file_id: i64,
+    ) -> super::client::RpcCall<ReviewFile> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .get_review_file(rpc_request(pb::GetReviewFileRequest { review_id, file_id }))
+                .await?
+                .into_inner();
+            Ok(resp.file.map(Into::into).unwrap_or_default())
+        })
+    }
+
+    /// Fetches inter-revision diff content between `base_revision` and `head_revision`.
+    pub fn compare_review_file(
+        &self,
+        params: CompareReviewFileParams,
+    ) -> super::client::RpcCall<CompareFileResult> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .compare_review_file(rpc_request(pb::CompareReviewFileRequest {
+                    review_id: params.review_id,
+                    base_revision: params.base_revision,
+                    head_revision: params.head_revision,
+                    path: params.path,
+                }))
+                .await?
+                .into_inner();
+            Ok(CompareFileResult::from(resp))
+        })
+    }
+
+    /// Updates a file's viewed checkmark for the current revision.
+    pub fn set_review_file_viewed(
+        &self,
+        review_id: String,
+        file_id: i64,
+        viewed: bool,
+    ) -> super::client::RpcCall<bool> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .set_review_file_viewed(rpc_request(pb::SetReviewFileViewedRequest {
+                    review_id,
+                    file_id,
+                    viewed,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.viewed)
+        })
+    }
+
+    /// Updates overall review status (`Open`, `Approved`, `Archived`, etc.).
+    pub fn update_review_status(
+        &self,
+        review_id: String,
+        status: pb::ReviewStatus,
+        expected_revision: i32,
+    ) -> super::client::RpcCall<ReviewInfo> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .update_review_status(rpc_request(pb::UpdateReviewStatusRequest {
+                    review_id,
+                    status: status as i32,
+                    expected_revision,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.review.map(Into::into).unwrap_or_default())
+        })
+    }
+
+    /// Deletes a review permanently.
+    pub fn delete_review(&self, review_id: String) -> super::client::RpcCall<String> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .delete_review(rpc_request(pb::DeleteReviewRequest { review_id }))
+                .await?
+                .into_inner();
+            Ok(resp.deleted)
+        })
+    }
+
+    /// Syncs a GitHub branch review to latest upstream commits.
+    pub fn sync_review_branch(
+        &self,
+        review_id: String,
+    ) -> super::client::RpcCall<SyncBranchResult> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .sync_review_branch(rpc_request(pb::SyncReviewBranchRequest { review_id }))
+                .await?
+                .into_inner();
+            Ok(SyncBranchResult::from(resp))
+        })
+    }
+
+    /// Posts a new review comment or reply.
+    pub fn create_review_comment(
+        &self,
+        params: CreateReviewCommentParams,
+    ) -> super::client::RpcCall<ReviewComment> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .create_review_comment(rpc_request(pb::CreateReviewCommentRequest {
+                    review_id: params.review_id,
+                    revision: params.revision,
+                    parent_id: params.parent_id,
+                    file_path: params.file_path,
+                    side: params.side as i32,
+                    start_line: params.start_line,
+                    end_line: params.end_line,
+                    code_snippet: params.code_snippet,
+                    body: params.body,
+                    references: params.references.into_iter().map(Into::into).collect(),
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.comment.map(Into::into).unwrap_or_default())
+        })
+    }
+
+    /// Resolves or reopens a root review comment thread.
+    pub fn update_review_comment_status(
+        &self,
+        review_id: String,
+        comment_id: i64,
+        status: pb::CommentStatus,
+    ) -> super::client::RpcCall<ReviewComment> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .update_review_comment_status(rpc_request(pb::UpdateReviewCommentStatusRequest {
+                    review_id,
+                    comment_id,
+                    status: status as i32,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.comment.map(Into::into).unwrap_or_default())
+        })
+    }
+
+    /// Starts a new full or delta multi-agent Temporal audit.
+    pub fn start_review_audit(
+        &self,
+        params: StartReviewAuditParams,
+    ) -> super::client::RpcCall<ReviewAuditDetail> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .start_review_audit(rpc_request(pb::StartReviewAuditRequest {
+                    review_id: params.review_id,
+                    revision: params.revision,
+                    mode: params.mode as i32,
+                    base_revision: params.base_revision,
+                    reviewers: params.reviewers,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.audit.map(Into::into).unwrap_or_default())
+        })
+    }
+
+    /// Cancels an active Temporal review audit.
+    pub fn cancel_review_audit(
+        &self,
+        review_id: String,
+        audit_id: String,
+        reason: String,
+    ) -> super::client::RpcCall<ReviewAuditDetail> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .cancel_review_audit(rpc_request(pb::CancelReviewAuditRequest {
+                    review_id,
+                    audit_id,
+                    reason,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.audit.map(Into::into).unwrap_or_default())
+        })
+    }
+
+    /// Retries a single failed reviewer run (`agy` or `codex`) inside an audit.
+    pub fn retry_review_audit_run(
+        &self,
+        review_id: String,
+        audit_id: String,
+        reviewer: String,
+    ) -> super::client::RpcCall<ReviewAuditDetail> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .retry_review_audit_run(rpc_request(pb::RetryReviewAuditRunRequest {
+                    review_id,
+                    audit_id,
+                    reviewer,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.audit.map(Into::into).unwrap_or_default())
+        })
+    }
+
+    /// Loads per-reviewer prompts and injected KB context for the Prompts modal.
+    pub fn get_review_audit_prompts(
+        &self,
+        review_id: String,
+        audit_id: String,
+    ) -> super::client::RpcCall<Vec<ReviewAuditRunPrompt>> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .get_review_audit_prompts(rpc_request(pb::GetReviewAuditPromptsRequest {
+                    review_id,
+                    audit_id,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.prompts.into_iter().map(Into::into).collect())
+        })
+    }
+
+    /// Dispatches a durable follow-up question to a finding's reviewer agent.
+    pub fn ask_review_finding(
+        &self,
+        review_id: String,
+        audit_id: String,
+        finding_id: i64,
+        body_md: String,
+    ) -> super::client::RpcCall<ReviewAuditDetail> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .ask_review_finding(rpc_request(pb::AskReviewFindingRequest {
+                    review_id,
+                    audit_id,
+                    finding_id,
+                    body_md,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.audit.map(Into::into).unwrap_or_default())
+        })
+    }
+
+    /// Persists a single finding's fix-queue decision (`Approved`, `Rejected`, or `Pending`).
+    pub fn set_review_finding_decision(
+        &self,
+        review_id: String,
+        audit_id: String,
+        finding_id: i64,
+        decision: pb::FindingFixDecision,
+    ) -> super::client::RpcCall<ReviewAuditDetail> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .set_review_finding_decision(rpc_request(pb::SetReviewFindingDecisionRequest {
+                    review_id,
+                    audit_id,
+                    finding_id,
+                    decision: decision as i32,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.audit.map(Into::into).unwrap_or_default())
+        })
+    }
+
+    /// Stages all confirmed findings into `Approved` fix-queue state.
+    pub fn stage_confirmed_findings(
+        &self,
+        review_id: String,
+        audit_id: String,
+    ) -> super::client::RpcCall<ReviewAuditDetail> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .stage_confirmed_findings(rpc_request(pb::StageConfirmedFindingsRequest {
+                    review_id,
+                    audit_id,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.audit.map(Into::into).unwrap_or_default())
+        })
+    }
+
+    /// Submits the fix queue (either queued findings or no fixes needed) to the coding agent.
+    pub fn submit_review_fix_plan(
+        &self,
+        params: SubmitFixPlanParams,
+    ) -> super::client::RpcCall<ReviewAuditDetail> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = review_client(&conn);
+            let resp = client
+                .submit_review_fix_plan(rpc_request(pb::SubmitReviewFixPlanRequest {
+                    review_id: params.review_id,
+                    audit_id: params.audit_id,
+                    approved_finding_ids: params.approved_finding_ids,
+                    use_queued: params.use_queued,
+                }))
+                .await?
+                .into_inner();
+            Ok(resp.audit.map(Into::into).unwrap_or_default())
+        })
+    }
+
+    /// Requests generation of a Learn the PR tutorial from a review (`Learn PR` modal).
+    pub fn request_tutorial_from_review(
+        &self,
+        review_id: String,
+        focus_prompt: String,
+    ) -> super::client::RpcCall<CreatedTutorial> {
+        self.spawn_unary(move |conn| async move {
+            let mut client = tutorial_client(&conn);
+            let resp = client
+                .request_tutorial_from_review(rpc_request(pb::RequestTutorialFromReviewRequest {
+                    review_id,
+                    focus_prompt,
+                }))
+                .await?
+                .into_inner();
+            let tut = resp.tutorial.unwrap_or_default();
+            Ok(CreatedTutorial {
+                id: tut.id,
+                title: tut.title,
+                url: resp.url,
+            })
+        })
+    }
+
+    /// Subscribes as a viewer to `ReviewService.WatchReviewEvents` with reconnect backoff.
+    pub fn watch_review_events(&self, review_id: String) -> ReviewEventSubscription {
+        self.watch_review_events_with_backoff(review_id, DEFAULT_INITIAL_BACKOFF)
+    }
+
+    pub(crate) fn watch_review_events_with_backoff(
+        &self,
+        review_id: String,
+        initial_backoff: Duration,
+    ) -> ReviewEventSubscription {
+        let (tx, receiver) = async_channel::bounded(64);
+        let active = Arc::clone(&self.active);
+        let handle = self.runtime.spawn(async move {
+            watch_review_events_loop(active, review_id, initial_backoff, tx).await;
+        });
+        ReviewEventSubscription { receiver, handle }
+    }
+}
+
+async fn watch_review_events_loop(
+    active: Arc<RwLock<Option<ActiveConnection>>>,
+    review_id: String,
+    initial_backoff: Duration,
+    tx: async_channel::Sender<StreamEvent<ReviewStreamItem>>,
+) {
+    let initial_backoff = initial_backoff.clamp(Duration::from_millis(10), MAX_RECONNECT_BACKOFF);
+    let mut backoff = initial_backoff;
+    let mut attempt: u32 = 0;
+
+    loop {
+        if tx.is_closed() {
+            return;
+        }
+        let conn = {
+            active
+                .read()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .clone()
+        };
+        let Some(conn) = conn else {
+            return;
+        };
+
+        let mut client = review_client(&conn);
+        let req = tonic::Request::new(pb::WatchReviewEventsRequest {
+            review_id: review_id.clone(),
+            role: pb::StreamRole::Viewer as i32,
+            after_comment: 0,
+            ignore_approved: false,
+            ignore_approved_revision: 0,
+        });
+
+        match client.watch_review_events(req).await {
+            Ok(response) => {
+                let mut stream = response.into_inner();
+                let mut delivered = false;
+                let mut deleted = false;
+                loop {
+                    match stream.message().await {
+                        Ok(Some(msg)) => {
+                            let item = match msg.payload {
+                                Some(WatchPayload::InitialState(init)) => {
+                                    ReviewStreamItem::InitialState(init.into())
+                                }
+                                Some(WatchPayload::Event(ev)) => {
+                                    if ev.event == "review.deleted" {
+                                        deleted = true;
+                                    }
+                                    ReviewStreamItem::Event(Box::new(ev.into()))
+                                }
+                                None => continue,
+                            };
+                            if !delivered {
+                                delivered = true;
+                                attempt = 0;
+                                backoff = initial_backoff;
+                                if tx.send(StreamEvent::Connected).await.is_err() {
+                                    return;
+                                }
+                            }
+                            if tx.send(StreamEvent::Item(item)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => {
+                            if deleted {
+                                return;
+                            }
+                            attempt = attempt.saturating_add(1);
+                            if tx
+                                .send(StreamEvent::Reconnecting {
+                                    attempt,
+                                    error: "review event stream closed".to_string(),
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                            break;
+                        }
+                        Err(status) => {
+                            if deleted {
+                                return;
+                            }
+                            if !emit_stream_error(&tx, &mut attempt, status).await {
+                                return;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            Err(status) => {
+                if !emit_stream_error(&tx, &mut attempt, status).await {
+                    return;
+                }
+            }
+        }
+
+        tokio::time::sleep(backoff).await;
+        backoff = backoff.saturating_mul(2).min(MAX_RECONNECT_BACKOFF);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_and_fix_queue_guards_table() {
+        struct BlockingCase {
+            status: pb::AuditStatus,
+            expected: bool,
+        }
+        let blocking_cases = [
+            BlockingCase {
+                status: pb::AuditStatus::Queued,
+                expected: true,
+            },
+            BlockingCase {
+                status: pb::AuditStatus::Reviewing,
+                expected: true,
+            },
+            BlockingCase {
+                status: pb::AuditStatus::AwaitingTriage,
+                expected: true,
+            },
+            BlockingCase {
+                status: pb::AuditStatus::RebuttalRunning,
+                expected: true,
+            },
+            BlockingCase {
+                status: pb::AuditStatus::AwaitingHuman,
+                expected: false,
+            },
+            BlockingCase {
+                status: pb::AuditStatus::Completed,
+                expected: false,
+            },
+        ];
+        for case in blocking_cases {
+            assert_eq!(
+                is_blocking_audit_status(case.status),
+                case.expected,
+                "blocking {:?}",
+                case.status
+            );
+        }
+
+        struct TerminalCase {
+            status: pb::AuditStatus,
+            expected: bool,
+        }
+        let terminal_cases = [
+            TerminalCase {
+                status: pb::AuditStatus::Completed,
+                expected: true,
+            },
+            TerminalCase {
+                status: pb::AuditStatus::Failed,
+                expected: true,
+            },
+            TerminalCase {
+                status: pb::AuditStatus::Cancelled,
+                expected: true,
+            },
+            TerminalCase {
+                status: pb::AuditStatus::AwaitingHuman,
+                expected: false,
+            },
+        ];
+        for case in terminal_cases {
+            assert_eq!(
+                is_terminal_audit_status(case.status),
+                case.expected,
+                "terminal {:?}",
+                case.status
+            );
+        }
+
+        struct FixQueueCase {
+            name: &'static str,
+            review_status: pb::ReviewStatus,
+            audit_status: pb::AuditStatus,
+            eligible_count: usize,
+            agent_online: bool,
+            expected: bool,
+        }
+        let queue_cases = [
+            FixQueueCase {
+                name: "awaiting_human open review with eligible finding",
+                review_status: pb::ReviewStatus::Open,
+                audit_status: pb::AuditStatus::AwaitingHuman,
+                eligible_count: 2,
+                agent_online: true,
+                expected: true,
+            },
+            FixQueueCase {
+                name: "awaiting_triage allowed when agent offline",
+                review_status: pb::ReviewStatus::Open,
+                audit_status: pb::AuditStatus::AwaitingTriage,
+                eligible_count: 1,
+                agent_online: false,
+                expected: true,
+            },
+            FixQueueCase {
+                name: "awaiting_triage blocked when agent online",
+                review_status: pb::ReviewStatus::Open,
+                audit_status: pb::AuditStatus::AwaitingTriage,
+                eligible_count: 1,
+                agent_online: true,
+                expected: false,
+            },
+            FixQueueCase {
+                name: "approved review blocks fix queue",
+                review_status: pb::ReviewStatus::Approved,
+                audit_status: pb::AuditStatus::AwaitingHuman,
+                eligible_count: 2,
+                agent_online: false,
+                expected: false,
+            },
+            FixQueueCase {
+                name: "zero eligible findings blocks fix queue",
+                review_status: pb::ReviewStatus::Open,
+                audit_status: pb::AuditStatus::AwaitingHuman,
+                eligible_count: 0,
+                agent_online: false,
+                expected: false,
+            },
+        ];
+        for case in queue_cases {
+            assert_eq!(
+                can_interact_with_fix_queue(
+                    case.review_status,
+                    case.audit_status,
+                    case.eligible_count,
+                    case.agent_online,
+                ),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn actionable_finding_and_relative_time_table() {
+        struct ActionableCase {
+            name: &'static str,
+            finding: ReviewFinding,
+            expected: bool,
+        }
+        let base = ReviewFinding {
+            id: 1,
+            triage_status: pb::FindingTriageStatus::Confirmed,
+            ..Default::default()
+        };
+        let actionable_cases = [
+            ActionableCase {
+                name: "confirmed open finding",
+                finding: base.clone(),
+                expected: true,
+            },
+            ActionableCase {
+                name: "duplicate excluded",
+                finding: ReviewFinding {
+                    duplicate_of_id: Some(1),
+                    ..base.clone()
+                },
+                expected: false,
+            },
+            ActionableCase {
+                name: "fixed finding excluded",
+                finding: ReviewFinding {
+                    fixed_in_revision: 2,
+                    ..base.clone()
+                },
+                expected: false,
+            },
+            ActionableCase {
+                name: "dismissed pending excluded",
+                finding: ReviewFinding {
+                    triage_status: pb::FindingTriageStatus::Dismissed,
+                    human_decision: pb::FindingFixDecision::Pending,
+                    ..base
+                },
+                expected: false,
+            },
+            ActionableCase {
+                name: "dismissed but human approved stays actionable",
+                finding: ReviewFinding {
+                    id: 2,
+                    triage_status: pb::FindingTriageStatus::Dismissed,
+                    human_decision: pb::FindingFixDecision::Approved,
+                    ..Default::default()
+                },
+                expected: true,
+            },
+        ];
+        for case in actionable_cases {
+            assert_eq!(
+                is_actionable_finding(&case.finding),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
+
+        struct TimeCase {
+            name: &'static str,
+            ts: Option<i64>,
+            now: i64,
+            expected: &'static str,
+        }
+        // 2026-01-15T12:00:00Z = 1768478400
+        let now = 1_768_478_400;
+        let time_cases = [
+            TimeCase {
+                name: "missing timestamp",
+                ts: None,
+                now,
+                expected: "-",
+            },
+            TimeCase {
+                name: "zero timestamp",
+                ts: Some(0),
+                now,
+                expected: "-",
+            },
+            TimeCase {
+                name: "negative timestamp",
+                ts: Some(-5),
+                now,
+                expected: "-",
+            },
+            TimeCase {
+                name: "future timestamp",
+                ts: Some(now + 120),
+                now,
+                expected: "just now",
+            },
+            TimeCase {
+                name: "59s boundary",
+                ts: Some(now - 59),
+                now,
+                expected: "just now",
+            },
+            TimeCase {
+                name: "60s boundary",
+                ts: Some(now - 60),
+                now,
+                expected: "1m ago",
+            },
+            TimeCase {
+                name: "3600s boundary",
+                ts: Some(now - 3600),
+                now,
+                expected: "1h ago",
+            },
+            TimeCase {
+                name: "86400s boundary",
+                ts: Some(now - 86_400),
+                now,
+                expected: "1d ago",
+            },
+            TimeCase {
+                name: "7d boundary",
+                ts: Some(now - 7 * 86_400),
+                now,
+                expected: "2026-01-08",
+            },
+            TimeCase {
+                name: "leap day date",
+                ts: Some(1_709_208_000), // 2024-02-29T12:00:00Z
+                now,
+                expected: "2024-02-29",
+            },
+        ];
+        for case in time_cases {
+            assert_eq!(
+                relative_time_label(case.ts, case.now),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn review_detail_falls_back_from_full_files_to_files_meta() {
+        let proto_with_full_only = pb::GetReviewResponse {
+            files: vec![pb::ReviewFile {
+                id: 7,
+                path: "src/main.rs".to_string(),
+                change_type: pb::FileChangeType::Modified as i32,
+                added_lines: 3,
+                deleted_lines: 1,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let converted = ReviewDetail::from(proto_with_full_only);
+        assert_eq!(converted.files_meta.len(), 1);
+        assert_eq!(converted.files_meta[0].id, 7);
+        assert_eq!(converted.files_meta[0].path, "src/main.rs");
+    }
+}
