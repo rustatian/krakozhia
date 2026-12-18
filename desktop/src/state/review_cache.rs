@@ -71,6 +71,11 @@ impl<K: Eq + Hash + Clone, V> BoundedLru<K, V> {
         self.order.retain(|k| entries.contains_key(k));
     }
 
+    /// Returns the active capacity limit.
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Returns the number of cached entries.
     pub fn len(&self) -> usize {
         self.entries.len()
@@ -156,9 +161,14 @@ impl ReviewFileCache {
         self.lru.insert(key, value);
     }
 
-    /// Temporarily expands cache capacity so `min_capacity` active entries do not thrash.
+    /// Expands cache capacity monotonically so `min_capacity` active entries do not thrash.
     pub fn ensure_min_capacity(&mut self, min_capacity: usize) {
-        self.lru.set_capacity(self.base_capacity.max(min_capacity));
+        let target = self
+            .lru
+            .capacity()
+            .max(self.base_capacity)
+            .max(min_capacity);
+        self.lru.set_capacity(target);
     }
 
     /// Restores capacity to the base limit, evicting excess oldest entries.
@@ -169,6 +179,11 @@ impl ReviewFileCache {
     /// Drops all cached file entries belonging to `review_id`.
     pub fn clear_review(&mut self, review_id: &str) {
         self.lru.retain(|k| k.review_id() != review_id);
+    }
+
+    /// Returns the active capacity limit.
+    pub fn capacity(&self) -> usize {
+        self.lru.capacity()
     }
 
     /// Returns the number of cached entries.
@@ -272,8 +287,9 @@ mod tests {
         assert!(cache.get(&k2).is_none());
         assert!(cache.get(&k3).is_some());
 
-        // Temporary stream expansion retains > base_capacity items until restore_default_capacity.
+        // Temporary stream expansion grows monotonically and ignores smaller targets until restore.
         cache.ensure_min_capacity(4);
+        cache.ensure_min_capacity(3);
         cache.insert(k2.clone(), sample_entry("b.rs", "old2", "new2"));
         let k4 = ReviewFileCacheKey::RevisionFile {
             review_id: "rev_1".to_string(),
@@ -281,14 +297,23 @@ mod tests {
         };
         cache.insert(k4.clone(), sample_entry("d.rs", "old4", "new4"));
         assert_eq!(cache.len(), 4);
+        assert!(cache.peek(&k1).is_some());
+        assert!(cache.peek(&k3).is_some());
+
+        // Clear rev_2 while rev_1 and rev_2 entries are both still cached.
+        cache.clear_review("rev_2");
+        assert!(cache.peek(&k3).is_none());
+        assert_eq!(cache.len(), 3);
+        assert!(cache.peek(&k1).is_some());
+        assert!(cache.peek(&k2).is_some());
+        assert!(cache.peek(&k4).is_some());
+
         cache.restore_default_capacity();
         assert_eq!(cache.len(), 2);
         assert!(cache.peek(&k1).is_none());
         assert!(cache.peek(&k2).is_some());
         assert!(cache.peek(&k4).is_some());
 
-        cache.clear_review("rev_2");
-        assert!(cache.peek(&k3).is_none());
         cache.clear_review("rev_1");
         assert!(cache.is_empty());
     }

@@ -182,6 +182,21 @@ impl ReviewsInboxView {
         }
     }
 
+    /// Clears the project slug filter and input text before switching to another server endpoint.
+    pub(crate) fn clear_project_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_filter.clear();
+        self.project_filter_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    /// Refreshes the inbox after connection recovery when rows are empty or an error is shown.
+    pub(crate) fn reload_if_needed_on_recovery(&mut self, cx: &mut Context<Self>) {
+        self.connected = true;
+        if !self.loading && (self.error.is_some() || self.reviews.is_empty()) {
+            self.reload(cx);
+        }
+    }
+
     /// Synchronizes connection state without dropping existing rows unless newly connected.
     pub fn set_connected(&mut self, connected: bool, cx: &mut Context<Self>) {
         let was_connected = self.connected;

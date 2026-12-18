@@ -108,6 +108,19 @@ fn build_diff_file_from_parts(src: PatchSource<'_>) -> Option<DiffFile> {
         return None;
     }
 
+    if src.change_type == pb::FileChangeType::Context {
+        let content = if !src.after_content.is_empty() {
+            src.after_content
+        } else {
+            src.before_content
+        };
+        let mut file = DiffFile::unchanged(src.path.to_string(), content);
+        if !src.language.is_empty() {
+            file = file.with_language(src.language.to_string());
+        }
+        return Some(file);
+    }
+
     let equal_contents = src.before_content == src.after_content;
     if src.force_unchanged
         || (equal_contents && (!src.after_content.is_empty() || src.unified_diff.is_empty()))
@@ -347,6 +360,22 @@ mod tests {
                 expected_additions: 1,
                 expected_deletions: 1,
                 min_source_lines: 2,
+                expected_language: Some("rust"),
+            },
+            DiffCase {
+                name: "context file renders unchanged even when before_content is empty",
+                file: ReviewFile {
+                    path: "src/ctx.rs".to_string(),
+                    change_type: pb::FileChangeType::Context,
+                    language: "rust".to_string(),
+                    before_content: String::new(),
+                    after_content: "pub fn shared() {}\n".to_string(),
+                    ..Default::default()
+                },
+                expected_status: Some(DiffFileStatus::Unchanged),
+                expected_additions: 0,
+                expected_deletions: 0,
+                min_source_lines: 1,
                 expected_language: Some("rust"),
             },
             DiffCase {

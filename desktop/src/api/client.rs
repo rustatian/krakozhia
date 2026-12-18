@@ -26,7 +26,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
-pub(crate) const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
+const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
 pub(crate) const STREAM_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(5);
 
 /// Active endpoint URL and Bearer token for the desktop gRPC client.
@@ -296,7 +296,7 @@ pub type JobWatchSubscription = StreamSubscription<JobWatchSnapshot>;
 /// Per-message directive produced by stream decoders for `spawn_watch_stream`.
 pub(crate) enum StreamFrame<T> {
     Skip,
-    Item { item: T, resets_backoff: bool },
+    Item(T),
     TerminalItem(T),
 }
 
@@ -412,18 +412,23 @@ impl GrpcClient {
 
     /// Subscribes to `OpsService.WatchJobs` with exponential reconnect backoff (`500ms` to `10s`).
     pub fn watch_jobs(&self, poll_interval_seconds: i32) -> JobWatchSubscription {
-        self.watch_jobs_with_backoff(poll_interval_seconds, DEFAULT_INITIAL_BACKOFF)
+        self.watch_jobs_with_backoff(
+            poll_interval_seconds,
+            DEFAULT_INITIAL_BACKOFF,
+            STREAM_HEALTHY_RESET_AFTER,
+        )
     }
 
     fn watch_jobs_with_backoff(
         &self,
         poll_interval_seconds: i32,
         initial_backoff: Duration,
+        healthy_reset_after: Duration,
     ) -> JobWatchSubscription {
         self.spawn_watch_stream(
             32,
             initial_backoff,
-            STREAM_HEALTHY_RESET_AFTER,
+            healthy_reset_after,
             "job stream closed",
             move |conn| async move {
                 let mut client = ops_client(&conn);
@@ -435,10 +440,7 @@ impl GrpcClient {
                 });
                 Ok(client.watch_jobs(req).await?.into_inner())
             },
-            |item| StreamFrame::Item {
-                item: JobWatchSnapshot::from(item),
-                resets_backoff: false,
-            },
+            |item| StreamFrame::Item(JobWatchSnapshot::from(item)),
         )
     }
 
@@ -618,26 +620,17 @@ async fn run_watch_stream_loop<T, M, OpenFut, OpenFn, MapFn>(
             Ok(mut stream) => {
                 let mut delivered_any = false;
                 let mut connected_at: Option<tokio::time::Instant> = None;
-                let mut saw_reset_frame = false;
                 loop {
                     match stream.message().await {
                         Ok(Some(msg)) => match map_message(msg) {
                             StreamFrame::Skip => continue,
-                            StreamFrame::Item {
-                                item,
-                                resets_backoff,
-                            } => {
+                            StreamFrame::Item(item) => {
                                 if !delivered_any {
                                     delivered_any = true;
                                     connected_at = Some(tokio::time::Instant::now());
                                     if tx.send(StreamEvent::Connected).await.is_err() {
                                         return;
                                     }
-                                }
-                                if resets_backoff {
-                                    saw_reset_frame = true;
-                                    attempt = 0;
-                                    backoff = initial_backoff;
                                 }
                                 if tx.send(StreamEvent::Item(item)).await.is_err() {
                                     return;
@@ -653,12 +646,13 @@ async fn run_watch_stream_loop<T, M, OpenFut, OpenFn, MapFn>(
                             }
                         },
                         Ok(None) => {
-                            if !saw_reset_frame
-                                && connected_at.is_some_and(|t| t.elapsed() >= healthy_reset_after)
-                            {
-                                attempt = 0;
-                                backoff = initial_backoff;
-                            }
+                            reset_backoff_if_healthy(
+                                connected_at,
+                                healthy_reset_after,
+                                initial_backoff,
+                                &mut attempt,
+                                &mut backoff,
+                            );
                             attempt = attempt.saturating_add(1);
                             if tx
                                 .send(StreamEvent::Reconnecting {
@@ -673,12 +667,13 @@ async fn run_watch_stream_loop<T, M, OpenFut, OpenFn, MapFn>(
                             break;
                         }
                         Err(status) => {
-                            if !saw_reset_frame
-                                && connected_at.is_some_and(|t| t.elapsed() >= healthy_reset_after)
-                            {
-                                attempt = 0;
-                                backoff = initial_backoff;
-                            }
+                            reset_backoff_if_healthy(
+                                connected_at,
+                                healthy_reset_after,
+                                initial_backoff,
+                                &mut attempt,
+                                &mut backoff,
+                            );
                             if !emit_stream_error(&tx, &mut attempt, status).await {
                                 return;
                             }
@@ -696,6 +691,19 @@ async fn run_watch_stream_loop<T, M, OpenFut, OpenFn, MapFn>(
 
         tokio::time::sleep(backoff).await;
         backoff = backoff.saturating_mul(2).min(MAX_RECONNECT_BACKOFF);
+    }
+}
+
+fn reset_backoff_if_healthy(
+    connected_at: Option<tokio::time::Instant>,
+    healthy_reset_after: Duration,
+    initial_backoff: Duration,
+    attempt: &mut u32,
+    backoff: &mut Duration,
+) {
+    if connected_at.is_some_and(|started| started.elapsed() >= healthy_reset_after) {
+        *attempt = 0;
+        *backoff = initial_backoff;
     }
 }
 
@@ -873,7 +881,11 @@ mod tests {
             })
             .expect("configure client");
 
-        let sub = client.watch_jobs_with_backoff(1, Duration::from_millis(20));
+        let sub = client.watch_jobs_with_backoff(
+            1,
+            Duration::from_millis(20),
+            STREAM_HEALTHY_RESET_AFTER,
+        );
         let rx = sub.receiver.clone();
         let events = cx
             .spawn(async move |_| {
@@ -946,5 +958,59 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[gpui::test]
+    async fn watch_jobs_post_item_drop_increments_and_healthy_uptime_resets_backoff(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let server = MockGrpcServer::start_with(MockServerConfig {
+            watch_jobs: MockWatchJobsMode::HealthyResetSequence {
+                hold: Duration::from_millis(60),
+            },
+            ..Default::default()
+        });
+        let client = GrpcClient::new().expect("create GrpcClient");
+        client
+            .configure(&ConnectionConfig {
+                grpc_url: server.grpc_url.clone(),
+                token: TEST_BEARER_TOKEN.to_string(),
+            })
+            .expect("configure client");
+
+        let sub =
+            client.watch_jobs_with_backoff(1, Duration::from_millis(15), Duration::from_millis(30));
+        let rx = sub.receiver.clone();
+        let events = cx
+            .spawn(async move |_| {
+                let mut out = Vec::new();
+                for _ in 0..9 {
+                    out.push(rx.recv().await.expect("receive WatchJobs event"));
+                }
+                out
+            })
+            .await;
+
+        assert!(matches!(
+            events[0],
+            StreamEvent::Reconnecting { attempt: 1, .. }
+        ));
+        assert_eq!(events[1], StreamEvent::Connected);
+        assert!(matches!(events[2], StreamEvent::Item(ref s) if s.done == 1));
+        assert!(matches!(
+            events[3],
+            StreamEvent::Reconnecting { attempt: 2, .. }
+        ));
+        assert_eq!(events[4], StreamEvent::Connected);
+        assert!(matches!(events[5], StreamEvent::Item(ref s) if s.done == 2));
+        assert!(matches!(
+            events[6],
+            StreamEvent::Reconnecting { attempt: 1, .. }
+        ));
+        assert_eq!(events[7], StreamEvent::Connected);
+        assert!(matches!(events[8], StreamEvent::Item(ref s) if s.done == 3));
+
+        drop(sub);
     }
 }

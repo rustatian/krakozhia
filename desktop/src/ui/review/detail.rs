@@ -366,15 +366,10 @@ impl ReviewDetailView {
         self.sync_tree_and_diff(window, cx);
     }
 
-    /// Resets connection-bound streams and reloads when connection settings change.
-    pub fn reset_for_connection(
-        &mut self,
-        connected: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Disconnects active review streams and resets cached view state without requiring a `Window`.
+    pub(crate) fn disconnect_for_connection(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
-        self.connected = connected;
+        self.connected = false;
         self.watch_subscription = None;
         self.watch_pump_task = None;
         self.debounced_refresh_task = None;
@@ -384,6 +379,7 @@ impl ReviewDetailView {
         self.file_errors.clear();
         self.stream_truncated_count = 0;
         self.file_cache.clear_review(&self.review_id);
+        self.file_cache.restore_default_capacity();
         self.detail = None;
         self.error = None;
         self.loading = false;
@@ -407,11 +403,21 @@ impl ReviewDetailView {
         self.tree_state.update(cx, |state, cx| {
             state.set_items(Vec::new(), cx);
         });
+        cx.notify();
+    }
+
+    /// Resets connection-bound streams and reloads when connection settings change.
+    pub fn reset_for_connection(
+        &mut self,
+        connected: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.disconnect_for_connection(cx);
+        self.connected = connected;
         if connected {
             self.start_watch_events(window, cx);
             self.reload(window, cx);
-        } else {
-            cx.notify();
         }
     }
 

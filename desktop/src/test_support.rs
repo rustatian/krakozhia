@@ -42,6 +42,7 @@ pub(crate) enum MockGetMetaMode {
 pub(crate) enum MockWatchJobsMode {
     ItemThenDropThenRecover,
     ImmediateCloseTwiceThenItem,
+    HealthyResetSequence { hold: std::time::Duration },
 }
 
 #[derive(Default)]
@@ -218,6 +219,48 @@ impl OpsService for MockOpsService {
                     } else {
                         let mut counts = HashMap::new();
                         counts.insert("done".to_string(), 7);
+                        let _ = tx
+                            .send(Ok(WatchJobsResponse {
+                                jobs: Vec::new(),
+                                counts_by_status: counts,
+                                sampled_at: None,
+                            }))
+                            .await;
+                        tokio::select! {
+                            _ = tx.closed() => {}
+                            _ = shutdown.wait_for(|&stopped| stopped) => {}
+                        }
+                    }
+                }
+                MockWatchJobsMode::HealthyResetSequence { hold } => {
+                    if attempt == 0 {
+                        // Drop immediately before delivering any item -> attempt 1.
+                    } else if attempt == 1 {
+                        let mut counts = HashMap::new();
+                        counts.insert("done".to_string(), 1);
+                        let _ = tx
+                            .send(Ok(WatchJobsResponse {
+                                jobs: Vec::new(),
+                                counts_by_status: counts,
+                                sampled_at: None,
+                            }))
+                            .await;
+                        // Immediate drop after item (uptime < healthy_reset_after) -> attempt 2.
+                    } else if attempt == 2 {
+                        let mut counts = HashMap::new();
+                        counts.insert("done".to_string(), 2);
+                        let _ = tx
+                            .send(Ok(WatchJobsResponse {
+                                jobs: Vec::new(),
+                                counts_by_status: counts,
+                                sampled_at: None,
+                            }))
+                            .await;
+                        tokio::time::sleep(hold).await;
+                        // Drop after >= healthy_reset_after -> resets backoff to attempt 1.
+                    } else {
+                        let mut counts = HashMap::new();
+                        counts.insert("done".to_string(), 3);
                         let _ = tx
                             .send(Ok(WatchJobsResponse {
                                 jobs: Vec::new(),

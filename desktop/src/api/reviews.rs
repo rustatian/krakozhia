@@ -1464,18 +1464,23 @@ impl GrpcClient {
 
     /// Subscribes as a viewer to `ReviewService.WatchReviewEvents` with reconnect backoff.
     pub fn watch_review_events(&self, review_id: String) -> ReviewEventSubscription {
-        self.watch_review_events_with_backoff(review_id, DEFAULT_INITIAL_BACKOFF)
+        self.watch_review_events_with_backoff(
+            review_id,
+            DEFAULT_INITIAL_BACKOFF,
+            STREAM_HEALTHY_RESET_AFTER,
+        )
     }
 
     fn watch_review_events_with_backoff(
         &self,
         review_id: String,
         initial_backoff: Duration,
+        healthy_reset_after: Duration,
     ) -> ReviewEventSubscription {
         self.spawn_watch_stream(
             64,
             initial_backoff,
-            STREAM_HEALTHY_RESET_AFTER,
+            healthy_reset_after,
             "review event stream closed",
             move |conn| {
                 let review_id = review_id.clone();
@@ -1492,20 +1497,16 @@ impl GrpcClient {
                 }
             },
             |msg| match msg.payload {
-                Some(WatchPayload::InitialState(init)) => StreamFrame::Item {
-                    item: ReviewStreamItem::InitialState(init.into()),
-                    resets_backoff: false,
-                },
+                Some(WatchPayload::InitialState(init)) => {
+                    StreamFrame::Item(ReviewStreamItem::InitialState(init.into()))
+                }
                 Some(WatchPayload::Event(ev)) => {
                     let is_deleted = ev.event == "review.deleted";
                     let item = ReviewStreamItem::Event(Box::new(ev.into()));
                     if is_deleted {
                         StreamFrame::TerminalItem(item)
                     } else {
-                        StreamFrame::Item {
-                            item,
-                            resets_backoff: true,
-                        }
+                        StreamFrame::Item(item)
                     }
                 }
                 None => StreamFrame::Skip,
@@ -1820,16 +1821,43 @@ mod tests {
     enum ScriptedAttempt {
         OpenErr(tonic::Status),
         Frames(Vec<Result<pb::WatchReviewEventsResponse, tonic::Status>>),
+        DelayedFrames {
+            frames: Vec<Result<pb::WatchReviewEventsResponse, tonic::Status>>,
+            hold: Duration,
+        },
     }
 
     struct ScriptedReviewSvc {
         attempts: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedAttempt>>>,
         connects: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        sync_branch_timeouts: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
         shutdown: tokio::sync::watch::Receiver<bool>,
     }
 
     #[tonic::async_trait]
     impl pb::review_service_server::ReviewService for ScriptedReviewSvc {
+        async fn sync_review_branch(
+            &self,
+            request: tonic::Request<pb::SyncReviewBranchRequest>,
+        ) -> Result<tonic::Response<pb::SyncReviewBranchResponse>, tonic::Status> {
+            let header = request
+                .metadata()
+                .get("grpc-timeout")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            self.sync_branch_timeouts
+                .lock()
+                .expect("lock timeouts")
+                .push(header);
+            Ok(tonic::Response::new(pb::SyncReviewBranchResponse {
+                review_id: request.into_inner().review_id,
+                revision: 2,
+                synced: true,
+                up_to_date: true,
+                ..Default::default()
+            }))
+        }
+
         async fn watch_review_events(
             &self,
             _request: tonic::Request<pb::WatchReviewEventsRequest>,
@@ -1855,6 +1883,20 @@ mod tests {
                         tokio_stream::wrappers::ReceiverStream::new(rx),
                     )))
                 }
+                Some(ScriptedAttempt::DelayedFrames { frames, hold }) => {
+                    let (tx, rx) = tokio::sync::mpsc::channel(16);
+                    tokio::spawn(async move {
+                        for frame in frames {
+                            if tx.send(frame).await.is_err() {
+                                return;
+                            }
+                        }
+                        tokio::time::sleep(hold).await;
+                    });
+                    Ok(tonic::Response::new(Box::pin(
+                        tokio_stream::wrappers::ReceiverStream::new(rx),
+                    )))
+                }
                 None => {
                     let (tx, rx) = tokio::sync::mpsc::channel(1);
                     let mut shutdown = self.shutdown.clone();
@@ -1873,6 +1915,7 @@ mod tests {
     struct ScriptedReviewServer {
         addr: std::net::SocketAddr,
         connects: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        sync_branch_timeouts: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
         shutdown_tx: tokio::sync::watch::Sender<bool>,
         join: Option<std::thread::JoinHandle<()>>,
     }
@@ -1883,6 +1926,8 @@ mod tests {
             let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
             let connects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let connects_bg = std::sync::Arc::clone(&connects);
+            let sync_branch_timeouts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let timeouts_bg = std::sync::Arc::clone(&sync_branch_timeouts);
             let queue = std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::VecDeque::from(attempts),
             ));
@@ -1903,6 +1948,7 @@ mod tests {
                     let svc = ScriptedReviewSvc {
                         attempts: queue,
                         connects: connects_bg,
+                        sync_branch_timeouts: timeouts_bg,
                         shutdown: shutdown_rx.clone(),
                     };
                     let mut shutdown_srv = shutdown_rx;
@@ -1922,6 +1968,7 @@ mod tests {
             Self {
                 addr,
                 connects,
+                sync_branch_timeouts,
                 shutdown_tx,
                 join: Some(join),
             }
@@ -1991,8 +2038,11 @@ mod tests {
                     token: "test-token".to_string(),
                 })
                 .expect("configure client");
-            let sub = client
-                .watch_review_events_with_backoff("rev_1".to_string(), Duration::from_millis(20));
+            let sub = client.watch_review_events_with_backoff(
+                "rev_1".to_string(),
+                Duration::from_millis(20),
+                STREAM_HEALTHY_RESET_AFTER,
+            );
             let events = cx
                 .spawn(async move |_| {
                     let mut out = Vec::new();
@@ -2036,8 +2086,11 @@ mod tests {
                     token: "test-token".to_string(),
                 })
                 .expect("configure client");
-            let sub = client
-                .watch_review_events_with_backoff("rev_1".to_string(), Duration::from_millis(20));
+            let sub = client.watch_review_events_with_backoff(
+                "rev_1".to_string(),
+                Duration::from_millis(20),
+                STREAM_HEALTHY_RESET_AFTER,
+            );
             let events = cx
                 .spawn(async move |_| {
                     let mut out = Vec::new();
@@ -2059,7 +2112,7 @@ mod tests {
             ));
         }
 
-        // 3. Live event resets backoff so a subsequent drop starts back at attempt 1.
+        // 3a. Non-delete event followed by immediate drop keeps incrementing backoff (1 -> 2).
         {
             let server = ScriptedReviewServer::start(vec![
                 ScriptedAttempt::Frames(Vec::new()),
@@ -2075,8 +2128,63 @@ mod tests {
                     token: "test-token".to_string(),
                 })
                 .expect("configure client");
-            let sub = client
-                .watch_review_events_with_backoff("rev_1".to_string(), Duration::from_millis(20));
+            let sub = client.watch_review_events_with_backoff(
+                "rev_1".to_string(),
+                Duration::from_millis(20),
+                STREAM_HEALTHY_RESET_AFTER,
+            );
+            let events = cx
+                .spawn(async move |_| {
+                    let mut out = Vec::new();
+                    for _ in 0..5 {
+                        out.push(sub.receiver.recv().await.expect("recv stream event"));
+                    }
+                    out
+                })
+                .await;
+            assert!(matches!(
+                events[0],
+                StreamEvent::Reconnecting { attempt: 1, .. }
+            ));
+            assert_eq!(events[1], StreamEvent::Connected);
+            assert!(matches!(
+                events[2],
+                StreamEvent::Item(ReviewStreamItem::InitialState(_))
+            ));
+            assert!(matches!(
+                &events[3],
+                StreamEvent::Item(ReviewStreamItem::Event(ev)) if ev.event == "comment.created"
+            ));
+            assert!(matches!(
+                events[4],
+                StreamEvent::Reconnecting { attempt: 2, .. }
+            ));
+        }
+
+        // 3b. Staying connected >= healthy_reset_after resets backoff back to attempt 1.
+        {
+            let server = ScriptedReviewServer::start(vec![
+                ScriptedAttempt::Frames(Vec::new()),
+                ScriptedAttempt::DelayedFrames {
+                    frames: vec![
+                        Ok(pb_initial_state(1)),
+                        Ok(pb_review_event("comment.created")),
+                    ],
+                    hold: Duration::from_millis(60),
+                },
+            ]);
+            let client = GrpcClient::new().expect("create GrpcClient");
+            client
+                .configure(&ConnectionConfig {
+                    grpc_url: server.grpc_url(),
+                    token: "test-token".to_string(),
+                })
+                .expect("configure client");
+            let sub = client.watch_review_events_with_backoff(
+                "rev_1".to_string(),
+                Duration::from_millis(15),
+                Duration::from_millis(30),
+            );
             let events = cx
                 .spawn(async move |_| {
                     let mut out = Vec::new();
@@ -2121,8 +2229,11 @@ mod tests {
                     token: "test-token".to_string(),
                 })
                 .expect("configure client");
-            let sub = client
-                .watch_review_events_with_backoff("rev_1".to_string(), Duration::from_millis(20));
+            let sub = client.watch_review_events_with_backoff(
+                "rev_1".to_string(),
+                Duration::from_millis(20),
+                STREAM_HEALTHY_RESET_AFTER,
+            );
             let events = cx
                 .spawn(async move |_| {
                     let mut out = Vec::new();
@@ -2154,8 +2265,11 @@ mod tests {
                     token: "test-token".to_string(),
                 })
                 .expect("configure client");
-            let sub = client
-                .watch_review_events_with_backoff("rev_1".to_string(), Duration::from_millis(20));
+            let sub = client.watch_review_events_with_backoff(
+                "rev_1".to_string(),
+                Duration::from_millis(20),
+                STREAM_HEALTHY_RESET_AFTER,
+            );
             let events = cx
                 .spawn(async move |_| {
                     let mut out = Vec::new();
@@ -2169,5 +2283,56 @@ mod tests {
             assert!(matches!(&events[0], StreamEvent::Failed(err) if err.is_unauthenticated()));
             assert_eq!(server.connects.load(std::sync::atomic::Ordering::SeqCst), 1);
         }
+    }
+
+    fn parse_grpc_timeout_ms(raw: &str) -> u64 {
+        let len = raw.len();
+        assert!(len >= 2, "invalid grpc-timeout header: {raw}");
+        let unit = raw.as_bytes()[len - 1] as char;
+        let value: u64 = raw[..len - 1]
+            .parse()
+            .unwrap_or_else(|e| panic!("invalid grpc-timeout digits in {raw}: {e}"));
+        match unit {
+            'H' => value.saturating_mul(3_600_000),
+            'M' => value.saturating_mul(60_000),
+            'S' => value.saturating_mul(1_000),
+            'm' => value,
+            'u' => value / 1_000,
+            'n' => value / 1_000_000,
+            _ => panic!("unknown grpc-timeout unit in {raw}"),
+        }
+    }
+
+    #[gpui::test]
+    async fn sync_review_branch_sets_extended_grpc_timeout_header(cx: &mut gpui::TestAppContext) {
+        use crate::api::ConnectionConfig;
+
+        cx.executor().allow_parking();
+        let server = ScriptedReviewServer::start(Vec::new());
+        let client = GrpcClient::new().expect("create GrpcClient");
+        client
+            .configure(&ConnectionConfig {
+                grpc_url: server.grpc_url(),
+                token: "test-token".to_string(),
+            })
+            .expect("configure client");
+
+        let call = client.sync_review_branch("rev_1".to_string());
+        let res = cx
+            .spawn(async move |_| call.recv().await)
+            .await
+            .expect("sync_review_branch succeeds");
+        assert!(res.synced);
+
+        let recorded = server.sync_branch_timeouts.lock().expect("lock timeouts");
+        assert_eq!(recorded.len(), 1);
+        let timeout_hdr = recorded[0]
+            .as_deref()
+            .expect("sync_review_branch must send grpc-timeout metadata");
+        let ms = parse_grpc_timeout_ms(timeout_hdr);
+        assert!(
+            ms >= 599_000,
+            "expected sync_review_branch timeout near 600s, got {ms}ms ({timeout_hdr})"
+        );
     }
 }

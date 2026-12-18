@@ -61,7 +61,7 @@ pub struct AppShell {
     pub(crate) reviews_inbox: Entity<ReviewsInboxView>,
     pub(crate) review_detail: Option<Entity<ReviewDetailView>>,
     review_detail_sub: Option<Subscription>,
-    review_detail_sync_pending: bool,
+    window_handle: gpui::AnyWindowHandle,
     search_open: bool,
     pub(crate) focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -308,7 +308,7 @@ impl AppShell {
             reviews_inbox,
             review_detail: None,
             review_detail_sub: None,
-            review_detail_sync_pending: false,
+            window_handle: window.window_handle(),
             search_open: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![settings_sub, search_sub, reviews_sub, appearance_sub],
@@ -423,12 +423,16 @@ impl AppShell {
         self.connection_state = ConnectionState::Connected(meta.clone());
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
-        self.reviews_inbox
-            .update(cx, |inbox, cx| inbox.reset_for_connection(true, cx));
+        let endpoint_changed = prev_grpc_url.trim() != cfg.grpc_url.trim();
+        self.reviews_inbox.update(cx, |inbox, cx| {
+            if endpoint_changed {
+                inbox.clear_project_filter(window, cx);
+            }
+            inbox.reset_for_connection(true, cx);
+        });
         if let Some(detail) = &self.review_detail {
             detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
         }
-        self.review_detail_sync_pending = false;
         self.start_job_watch(cx);
         self.settings_view.update(cx, |sv, cx| {
             sv.finish_save_succeeded(&self.settings, &meta, window, cx);
@@ -451,7 +455,6 @@ impl AppShell {
         if let Some(detail) = &self.review_detail {
             detail.update(cx, |view, cx| view.reset_for_connection(false, window, cx));
         }
-        self.review_detail_sync_pending = false;
         cx.notify();
     }
 
@@ -528,9 +531,9 @@ impl AppShell {
                         let next_route = next_route.clone();
                         let closed = weak
                             .update(cx, |this, cx| {
-                                this.navigate_confirmed(next_route, window, cx);
+                                this.navigate_confirmed(next_route, window, cx)
                             })
-                            .is_ok();
+                            .unwrap_or(false);
                         !closed
                     })
             });
@@ -544,13 +547,14 @@ impl AppShell {
         route: AppRoute,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let leaving_detail = matches!(self.route, AppRoute::ReviewDetail { .. })
             && self.route != route
             && self.review_detail.is_some();
         self.close_command_search(window, cx);
-        if leaving_detail && window.has_active_dialog(cx) {
-            window.close_dialog(cx);
+        let closed_dialogs = leaving_detail && window.has_active_dialog(cx);
+        if closed_dialogs {
+            window.close_all_dialogs(cx);
         }
         let connected = self.has_configured_client();
         match &route {
@@ -573,6 +577,7 @@ impl AppShell {
         self.route = route;
         self.focus_active_view(window, cx);
         cx.notify();
+        closed_dialogs
     }
 
     /// Parses and routes an incoming `krakozhia://` deep link.
@@ -628,8 +633,8 @@ impl AppShell {
         self.stop_job_watch();
         self.reviews_inbox
             .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
-        if self.review_detail.is_some() {
-            self.review_detail_sync_pending = true;
+        if let Some(detail) = &self.review_detail {
+            detail.update(cx, |view, cx| view.disconnect_for_connection(cx));
         }
     }
 
@@ -650,7 +655,23 @@ impl AppShell {
         self.reviews_inbox
             .update(cx, |inbox, cx| inbox.reset_for_connection(true, cx));
         if self.review_detail.is_some() {
-            self.review_detail_sync_pending = true;
+            let window_handle = self.window_handle;
+            let shell_weak = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                let connected = shell_weak
+                    .read_with(cx, |s, _| s.has_configured_client())
+                    .unwrap_or(false);
+                if !connected {
+                    return;
+                }
+                let Ok(Some(detail)) = shell_weak.read_with(cx, |s, _| s.review_detail.clone())
+                else {
+                    return;
+                };
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
+                });
+            });
         }
         self.refresh_meta(cx);
         self.start_job_watch(cx);
@@ -681,6 +702,11 @@ impl AppShell {
                             this.last_meta = Some(meta.clone());
                             this.connection_state = ConnectionState::Connected(meta);
                             this.meta_task = None;
+                            if matches!(this.route, AppRoute::Reviews) {
+                                this.reviews_inbox.update(cx, |inbox, cx| {
+                                    inbox.reload_if_needed_on_recovery(cx);
+                                });
+                            }
                         }
                         Err(err) if err.is_retryable() => {
                             attempt = attempt.saturating_add(1);
@@ -732,6 +758,12 @@ impl AppShell {
                                 )
                             {
                                 this.refresh_meta(cx);
+                            } else if matches!(this.connection_state, ConnectionState::Connected(_))
+                                && matches!(this.route, AppRoute::Reviews)
+                            {
+                                this.reviews_inbox.update(cx, |inbox, cx| {
+                                    inbox.reload_if_needed_on_recovery(cx);
+                                });
                             }
                         }
                         StreamEvent::Item(snapshot) => {
@@ -1117,16 +1149,7 @@ impl AppShell {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.review_detail_sync_pending {
-            self.review_detail_sync_pending = false;
-            let connected = self.has_configured_client();
-            if let Some(detail) = &self.review_detail {
-                detail.update(cx, |view, cx| {
-                    view.reset_for_connection(connected, window, cx)
-                });
-            }
-        }
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = GruvboxPalette::for_mode(cx.theme().mode);
         let shell_entity = cx.entity();
 
