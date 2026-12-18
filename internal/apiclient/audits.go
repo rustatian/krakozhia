@@ -2,98 +2,316 @@ package apiclient
 
 import (
 	"context"
-	"fmt"
-	"net/http"
-	"net/url"
-	"strconv"
+	"errors"
+	"strings"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-// GetReviewAuditContext calls GET /api/v1/reviews/{id}/audit-context to load review snapshots,
-// global instructions, active learnings, and prior revision triage verdicts.
+// GetReviewAuditContext fetches snapshots, instructions, learnings, and prior triage context for auditing.
 func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int) (api.ReviewAuditContextResponse, error) {
-	var res api.ReviewAuditContextResponse
-	q := url.Values{}
-	if revision > 0 {
-		q.Set("revision", strconv.Itoa(revision))
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" {
+		return api.ReviewAuditContextResponse{}, errors.New("review id is required")
 	}
-	if baseRevision > 0 {
-		q.Set("base_revision", strconv.Itoa(baseRevision))
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.GetReviewAuditContext(callCtx, &pb.GetReviewAuditContextRequest{
+		ReviewId:     cleanID,
+		Revision:     clampInt32(revision),
+		BaseRevision: clampInt32(baseRevision),
+	})
+	if err != nil {
+		return api.ReviewAuditContextResponse{}, wrapGRPCError(callCtx, err)
 	}
-	path := "/api/v1/reviews/" + url.PathEscape(reviewID) + "/audit-context"
-	if encoded := q.Encode(); encoded != "" {
-		path += "?" + encoded
+	learnings := make([]store.Learning, 0, len(resp.GetLearnings()))
+	for _, l := range resp.GetLearnings() {
+		learnings = append(learnings, learningFromProto(l))
 	}
-	err := c.doJSON(ctx, http.MethodGet, path, nil, &res)
-	return res, err
+	var detail api.ReviewDetailResponse
+	if d := reviewAuditDetailPayloadFromProto(c.resolveURL, resp.GetReviewDetail()); d != nil {
+		detail = *d
+	}
+	return api.ReviewAuditContextResponse{
+		ReviewDetail:       detail,
+		BaseDetail:         reviewAuditDetailPayloadFromProto(c.resolveURL, resp.GetBaseDetail()),
+		DesignDoc:          documentFromProto(resp.GetDesignDoc()),
+		GlobalInstructions: globalInstructionsFromProto(resp.GetGlobalInstructions()),
+		Learnings:          learnings,
+		PriorAudit:         reviewAuditDetailFromProto(resp.GetPriorAudit()),
+	}, nil
 }
 
-// StartReviewAudit calls POST /api/v1/reviews/{id}/audits to launch a multi-agent review workflow.
+// StartReviewAudit starts a multi-agent audit workflow on a review revision.
 func (c *Client) StartReviewAudit(ctx context.Context, reviewID string, req *api.StartReviewAuditRequest) (api.ReviewAuditDetailResponse, error) {
-	var res api.ReviewAuditDetailResponse
-	path := "/api/v1/reviews/" + url.PathEscape(reviewID) + "/audits"
-	err := c.doJSON(ctx, http.MethodPost, path, req, &res)
-	return res, err
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" {
+		return api.ReviewAuditDetailResponse{}, errors.New("review id is required")
+	}
+	if req == nil {
+		req = &api.StartReviewAuditRequest{}
+	}
+	mode, err := auditModeToProto(req.Mode)
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, err
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.StartReviewAudit(callCtx, &pb.StartReviewAuditRequest{
+		ReviewId:     cleanID,
+		Revision:     clampInt32(req.Revision),
+		Mode:         mode,
+		BaseRevision: clampInt32(req.BaseRevision),
+		Reviewers:    req.Reviewers,
+	})
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, wrapGRPCError(callCtx, err)
+	}
+	return reviewAuditDetailResponseFromProto(resp.GetAudit()), nil
 }
 
-// GetReviewAudit calls GET /api/v1/reviews/{id}/audits/{auditID}.
+// GetReviewAudit fetches a review audit run and its findings by ID.
 func (c *Client) GetReviewAudit(ctx context.Context, reviewID, auditID string) (api.ReviewAuditDetailResponse, error) {
-	var res api.ReviewAuditDetailResponse
-	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s", url.PathEscape(reviewID), url.PathEscape(auditID))
-	err := c.doJSON(ctx, http.MethodGet, path, nil, &res)
-	return res, err
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	if cleanReview == "" || cleanAudit == "" {
+		return api.ReviewAuditDetailResponse{}, errors.New("review id and audit id are required")
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.GetReviewAudit(callCtx, &pb.GetReviewAuditRequest{
+		ReviewId: cleanReview,
+		AuditId:  cleanAudit,
+	})
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, wrapGRPCError(callCtx, err)
+	}
+	return reviewAuditDetailResponseFromProto(resp.GetAudit()), nil
 }
 
-// UpdateReviewAuditRunStatus calls POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/status.
+// UpdateReviewAuditRunStatus reports reviewer run progress and optional prompt metadata.
 func (c *Client) UpdateReviewAuditRunStatus(ctx context.Context, reviewID, auditID, reviewer string, req *api.UpdateReviewAuditRunRequest) (store.ReviewAuditRun, error) {
-	var res store.ReviewAuditRun
-	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/%s/status",
-		url.PathEscape(reviewID), url.PathEscape(auditID), url.PathEscape(reviewer))
-	err := c.doJSON(ctx, http.MethodPost, path, req, &res)
-	return res, err
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	cleanReviewer := strings.TrimSpace(reviewer)
+	if cleanReview == "" || cleanAudit == "" || cleanReviewer == "" {
+		return store.ReviewAuditRun{}, errors.New("review id, audit id, and reviewer are required")
+	}
+	if req == nil {
+		req = &api.UpdateReviewAuditRunRequest{}
+	}
+	st, err := auditRunStatusToProto(req.Status)
+	if err != nil {
+		return store.ReviewAuditRun{}, err
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.UpdateReviewAuditRunStatus(callCtx, &pb.UpdateReviewAuditRunStatusRequest{
+		ReviewId:        cleanReview,
+		AuditId:         cleanAudit,
+		Reviewer:        cleanReviewer,
+		Status:          st,
+		StageMessage:    req.StageMessage,
+		SessionId:       req.SessionID,
+		ErrorMessage:    req.ErrorMessage,
+		PromptMd:        req.PromptMD,
+		InjectedContext: injectedContextItemsToProto(req.InjectedContext),
+	})
+	if err != nil {
+		return store.ReviewAuditRun{}, wrapGRPCError(callCtx, err)
+	}
+	return reviewAuditRunFromProto(resp.GetRun()), nil
 }
 
-// CompleteReviewAuditRun calls POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/complete.
+// CompleteReviewAuditRun records structured findings and completes a reviewer run.
 func (c *Client) CompleteReviewAuditRun(ctx context.Context, reviewID, auditID, reviewer string, req *api.CompleteReviewAuditRunRequest) (api.ReviewAuditDetailResponse, error) {
-	var res api.ReviewAuditDetailResponse
-	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/%s/complete",
-		url.PathEscape(reviewID), url.PathEscape(auditID), url.PathEscape(reviewer))
-	err := c.doJSON(ctx, http.MethodPost, path, req, &res)
-	return res, err
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	cleanReviewer := strings.TrimSpace(reviewer)
+	if cleanReview == "" || cleanAudit == "" || cleanReviewer == "" {
+		return api.ReviewAuditDetailResponse{}, errors.New("review id, audit id, and reviewer are required")
+	}
+	if req == nil {
+		req = &api.CompleteReviewAuditRunRequest{}
+	}
+	findings := make([]*pb.ReviewFindingInput, 0, len(req.Findings))
+	for i := range req.Findings {
+		f := &req.Findings[i]
+		sev, err := findingSeverityToProto(f.Severity)
+		if err != nil {
+			return api.ReviewAuditDetailResponse{}, err
+		}
+		lik, err := findingLikelihoodToProto(f.Likelihood)
+		if err != nil {
+			return api.ReviewAuditDetailResponse{}, err
+		}
+		cat, err := findingCategoryToProto(f.Category)
+		if err != nil {
+			return api.ReviewAuditDetailResponse{}, err
+		}
+		side, err := commentSideToProto(f.Side)
+		if err != nil {
+			return api.ReviewAuditDetailResponse{}, err
+		}
+		findings = append(findings, &pb.ReviewFindingInput{
+			Severity:       sev,
+			Likelihood:     lik,
+			Category:       cat,
+			FilePath:       f.FilePath,
+			Side:           side,
+			StartLine:      clampInt32(f.StartLine),
+			EndLine:        clampInt32(f.EndLine),
+			Title:          f.Title,
+			BodyMd:         f.BodyMD,
+			TriggerMd:      f.TriggerMD,
+			SuggestedFixMd: f.SuggestedFixMD,
+			References:     codeReferencesToProto(f.References),
+		})
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.CompleteReviewAuditRun(callCtx, &pb.CompleteReviewAuditRunRequest{
+		ReviewId:  cleanReview,
+		AuditId:   cleanAudit,
+		Reviewer:  cleanReviewer,
+		SessionId: req.SessionID,
+		SummaryMd: req.SummaryMD,
+		Findings:  findings,
+	})
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, wrapGRPCError(callCtx, err)
+	}
+	return reviewAuditDetailResponseFromProto(resp.GetAudit()), nil
 }
 
-// FailReviewAuditRun calls POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/fail.
+// FailReviewAuditRun marks a reviewer run as failed with an error excerpt.
 func (c *Client) FailReviewAuditRun(ctx context.Context, reviewID, auditID, reviewer string, req *api.FailReviewAuditRunRequest) (api.ReviewAuditDetailResponse, error) {
-	var res api.ReviewAuditDetailResponse
-	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/%s/fail",
-		url.PathEscape(reviewID), url.PathEscape(auditID), url.PathEscape(reviewer))
-	err := c.doJSON(ctx, http.MethodPost, path, req, &res)
-	return res, err
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	cleanReviewer := strings.TrimSpace(reviewer)
+	if cleanReview == "" || cleanAudit == "" || cleanReviewer == "" {
+		return api.ReviewAuditDetailResponse{}, errors.New("review id, audit id, and reviewer are required")
+	}
+	if req == nil {
+		req = &api.FailReviewAuditRunRequest{}
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.FailReviewAuditRun(callCtx, &pb.FailReviewAuditRunRequest{
+		ReviewId:     cleanReview,
+		AuditId:      cleanAudit,
+		Reviewer:     cleanReviewer,
+		SessionId:    req.SessionID,
+		ErrorMessage: req.ErrorMessage,
+	})
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, wrapGRPCError(callCtx, err)
+	}
+	return reviewAuditDetailResponseFromProto(resp.GetAudit()), nil
 }
 
-// FinalizeReviewAudit calls POST /api/v1/reviews/{id}/audits/{auditID}/finalize.
+// FinalizeReviewAudit finalizes a review audit once reviewer runs complete or fail.
 func (c *Client) FinalizeReviewAudit(ctx context.Context, reviewID, auditID string, req *api.FinalizeReviewAuditRequest) (api.ReviewAuditDetailResponse, error) {
-	var res api.ReviewAuditDetailResponse
-	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", url.PathEscape(reviewID), url.PathEscape(auditID))
-	err := c.doJSON(ctx, http.MethodPost, path, req, &res)
-	return res, err
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	if cleanReview == "" || cleanAudit == "" {
+		return api.ReviewAuditDetailResponse{}, errors.New("review id and audit id are required")
+	}
+	if req == nil {
+		req = &api.FinalizeReviewAuditRequest{}
+	}
+	failed := make([]*pb.FailedReviewerRun, 0, len(req.FailedReviewers))
+	for i := range req.FailedReviewers {
+		fr := &req.FailedReviewers[i]
+		failed = append(failed, &pb.FailedReviewerRun{
+			Reviewer: fr.Reviewer,
+			Error:    fr.Error,
+		})
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.FinalizeReviewAudit(callCtx, &pb.FinalizeReviewAuditRequest{
+		ReviewId:        cleanReview,
+		AuditId:         cleanAudit,
+		FailedReviewers: failed,
+		RebuttalFailure: req.RebuttalFailure,
+	})
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, wrapGRPCError(callCtx, err)
+	}
+	return reviewAuditDetailResponseFromProto(resp.GetAudit()), nil
 }
 
-// CancelReviewAudit calls POST /api/v1/reviews/{id}/audits/{auditID}/cancel.
+// CancelReviewAudit cancels an active review audit with an optional reason.
 func (c *Client) CancelReviewAudit(ctx context.Context, reviewID, auditID, reason string) (api.ReviewAuditDetailResponse, error) {
-	var res api.ReviewAuditDetailResponse
-	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/cancel", url.PathEscape(reviewID), url.PathEscape(auditID))
-	err := c.doJSON(ctx, http.MethodPost, path, &api.CancelReviewAuditRequest{Reason: reason}, &res)
-	return res, err
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	if cleanReview == "" || cleanAudit == "" {
+		return api.ReviewAuditDetailResponse{}, errors.New("review id and audit id are required")
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.CancelReviewAudit(callCtx, &pb.CancelReviewAuditRequest{
+		ReviewId: cleanReview,
+		AuditId:  cleanAudit,
+		Reason:   strings.TrimSpace(reason),
+	})
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, wrapGRPCError(callCtx, err)
+	}
+	return reviewAuditDetailResponseFromProto(resp.GetAudit()), nil
 }
 
-// ReplyReviewFinding calls POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/reply.
+// ReplyReviewFinding posts a reviewer follow-up or rebuttal reply on a finding.
 func (c *Client) ReplyReviewFinding(ctx context.Context, reviewID, auditID string, findingID int64, req *api.ReplyReviewFindingRequest) (api.ReviewAuditDetailResponse, error) {
-	var res api.ReviewAuditDetailResponse
-	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/reply",
-		url.PathEscape(reviewID), url.PathEscape(auditID), findingID)
-	err := c.doJSON(ctx, http.MethodPost, path, req, &res)
-	return res, err
+	cleanReview := strings.TrimSpace(reviewID)
+	cleanAudit := strings.TrimSpace(auditID)
+	if cleanReview == "" || cleanAudit == "" || findingID <= 0 {
+		return api.ReviewAuditDetailResponse{}, errors.New("review id, audit id, and positive finding id are required")
+	}
+	if req == nil {
+		req = &api.ReplyReviewFindingRequest{}
+	}
+	stance, err := findingStanceToProto(req.Stance)
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, err
+	}
+	sev, err := findingSeverityToProto(req.UpdatedSeverity)
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, err
+	}
+	lik, err := findingLikelihoodToProto(req.UpdatedLikelihood)
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, err
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.reviews.ReplyReviewFinding(callCtx, &pb.ReplyReviewFindingRequest{
+		ReviewId:          cleanReview,
+		AuditId:           cleanAudit,
+		FindingId:         findingID,
+		ReplyToMessageId:  req.ReplyToMessageID,
+		Reviewer:          req.Reviewer,
+		SessionId:         req.SessionID,
+		Stance:            stance,
+		BodyMd:            req.BodyMD,
+		UpdatedSeverity:   sev,
+		UpdatedLikelihood: lik,
+		References:        codeReferencesToProto(req.References),
+	})
+	if err != nil {
+		return api.ReviewAuditDetailResponse{}, wrapGRPCError(callCtx, err)
+	}
+	return reviewAuditDetailResponseFromProto(resp.GetAudit()), nil
 }

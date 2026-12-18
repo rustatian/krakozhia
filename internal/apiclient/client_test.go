@@ -1,59 +1,707 @@
 package apiclient
 
 import (
-	json "encoding/json/v2"
-	"net/http"
-	"net/http/httptest"
-	"path/filepath"
+	"context"
+	"errors"
+	"io"
+	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/encoding/gzip"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/stats"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-func TestClientGetReviewDetailLargeAndOverflow(t *testing.T) {
-	t.Parallel()
+const testBufSize = 1 << 20
 
-	chunk := strings.Repeat("a", 200<<10)
-	files := make([]store.ReviewFile, 24)
-	for i := range files {
-		files[i] = store.ReviewFile{
-			Path:          filepath.Join("pkg", string(rune('a'+i))+".go"),
-			ChangeType:    store.FileChangeModified,
-			BeforeContent: chunk,
-			AfterContent:  chunk,
+func newBufconnDialer(lis *bufconn.Listener) grpc.DialOption {
+	return grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+		return lis.DialContext(ctx)
+	})
+}
+
+func startFakeGRPCServer(t *testing.T, register func(*grpc.Server), serverOpts ...grpc.ServerOption) (*bufconn.Listener, *grpc.Server) {
+	t.Helper()
+	lis := bufconn.Listen(testBufSize)
+	srv := grpc.NewServer(serverOpts...)
+	register(srv)
+	go func() {
+		_ = srv.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		srv.Stop()
+		_ = lis.Close()
+	})
+	return lis, srv
+}
+
+type fakeKBServer struct {
+	pb.UnimplementedKnowledgeServiceServer
+	onGetNote       func(context.Context, *pb.GetNoteRequest) (*pb.GetNoteResponse, error)
+	onListLearnings func(context.Context, *pb.ListLearningsRequest) (*pb.ListLearningsResponse, error)
+	onListResources func(context.Context, *pb.ListResourcesRequest) (*pb.ListResourcesResponse, error)
+	onNoteHashes    func(context.Context, *pb.ListNoteHashesRequest) (*pb.ListNoteHashesResponse, error)
+	onChatHashes    func(context.Context, *pb.ListChatHashesRequest) (*pb.ListChatHashesResponse, error)
+}
+
+func (f *fakeKBServer) GetNote(ctx context.Context, req *pb.GetNoteRequest) (*pb.GetNoteResponse, error) {
+	return f.onGetNote(ctx, req)
+}
+
+func (f *fakeKBServer) ListLearnings(ctx context.Context, req *pb.ListLearningsRequest) (*pb.ListLearningsResponse, error) {
+	return f.onListLearnings(ctx, req)
+}
+
+func (f *fakeKBServer) ListResources(ctx context.Context, req *pb.ListResourcesRequest) (*pb.ListResourcesResponse, error) {
+	return f.onListResources(ctx, req)
+}
+
+func (f *fakeKBServer) ListNoteHashes(ctx context.Context, req *pb.ListNoteHashesRequest) (*pb.ListNoteHashesResponse, error) {
+	if f.onNoteHashes == nil {
+		return &pb.ListNoteHashesResponse{}, nil
+	}
+	return f.onNoteHashes(ctx, req)
+}
+
+func (f *fakeKBServer) ListChatHashes(ctx context.Context, req *pb.ListChatHashesRequest) (*pb.ListChatHashesResponse, error) {
+	if f.onChatHashes == nil {
+		return &pb.ListChatHashesResponse{}, nil
+	}
+	return f.onChatHashes(ctx, req)
+}
+
+type fakeReviewServer struct {
+	pb.UnimplementedReviewServiceServer
+	onCreateReview    func(context.Context, *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error)
+	onAddRevision     func(context.Context, *pb.AddReviewRevisionRequest) (*pb.AddReviewRevisionResponse, error)
+	onGetReview       func(context.Context, *pb.GetReviewRequest) (*pb.GetReviewResponse, error)
+	onWatchReviewEvts func(*pb.WatchReviewEventsRequest, grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error
+}
+
+func (f *fakeReviewServer) CreateReview(ctx context.Context, req *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error) {
+	return f.onCreateReview(ctx, req)
+}
+
+func (f *fakeReviewServer) AddReviewRevision(ctx context.Context, req *pb.AddReviewRevisionRequest) (*pb.AddReviewRevisionResponse, error) {
+	return f.onAddRevision(ctx, req)
+}
+
+func (f *fakeReviewServer) GetReview(ctx context.Context, req *pb.GetReviewRequest) (*pb.GetReviewResponse, error) {
+	return f.onGetReview(ctx, req)
+}
+
+func (f *fakeReviewServer) WatchReviewEvents(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+	return f.onWatchReviewEvts(req, stream)
+}
+
+type fakeTutorialServer struct {
+	pb.UnimplementedTutorialServiceServer
+	onPushSteps   func(context.Context, *pb.PushTutorialStepsRequest) (*pb.PushTutorialStepsResponse, error)
+	onWatchEvents func(*pb.WatchTutorialEventsRequest, grpc.ServerStreamingServer[pb.WatchTutorialEventsResponse]) error
+	onWatchGlobal func(*pb.WatchGlobalTutorialEventsRequest, grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error
+}
+
+func (f *fakeTutorialServer) PushTutorialSteps(ctx context.Context, req *pb.PushTutorialStepsRequest) (*pb.PushTutorialStepsResponse, error) {
+	return f.onPushSteps(ctx, req)
+}
+
+func (f *fakeTutorialServer) WatchTutorialEvents(req *pb.WatchTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchTutorialEventsResponse]) error {
+	return f.onWatchEvents(req, stream)
+}
+
+func (f *fakeTutorialServer) WatchGlobalTutorialEvents(req *pb.WatchGlobalTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error {
+	return f.onWatchGlobal(req, stream)
+}
+
+type compressionStatsHandler struct {
+	mu           sync.Mutex
+	compressions []string
+	payloads     []payloadStats
+}
+
+type payloadStats struct {
+	length           int
+	compressedLength int
+}
+
+func (h *compressionStatsHandler) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Context {
+	return ctx
+}
+
+func (h *compressionStatsHandler) HandleRPC(_ context.Context, rs stats.RPCStats) {
+	switch ev := rs.(type) {
+	case *stats.InHeader:
+		h.mu.Lock()
+		h.compressions = append(h.compressions, ev.Compression)
+		h.mu.Unlock()
+	case *stats.InPayload:
+		h.mu.Lock()
+		h.payloads = append(h.payloads, payloadStats{
+			length:           ev.Length,
+			compressedLength: ev.CompressedLength,
+		})
+		h.mu.Unlock()
+	}
+}
+
+func (h *compressionStatsHandler) TagConn(ctx context.Context, _ *stats.ConnTagInfo) context.Context {
+	return ctx
+}
+
+func (h *compressionStatsHandler) HandleConn(context.Context, stats.ConnStats) {}
+
+func (h *compressionStatsHandler) snapshot() ([]string, []payloadStats) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	comps := make([]string, len(h.compressions))
+	copy(comps, h.compressions)
+	out := make([]payloadStats, len(h.payloads))
+	copy(out, h.payloads)
+	return comps, out
+}
+
+func TestParseGRPCTarget(t *testing.T) {
+	cases := []struct {
+		name       string
+		raw        string
+		wantTarget string
+		wantTLS    bool
+		wantSNI    string
+		wantErr    bool
+	}{
+		{name: "https_default_port", raw: "https://kb.example.com", wantTarget: "kb.example.com:443", wantTLS: true, wantSNI: "kb.example.com"},
+		{name: "grpcs_explicit_port", raw: "grpcs://grpc.example.com:9443/", wantTarget: "grpc.example.com:9443", wantTLS: true, wantSNI: "grpc.example.com"},
+		{name: "grpc_default_port", raw: "grpc://localhost", wantTarget: "localhost:9090", wantTLS: false, wantSNI: "localhost"},
+		{name: "h2c_explicit_port", raw: "h2c://127.0.0.1:9191", wantTarget: "127.0.0.1:9191", wantTLS: false, wantSNI: "127.0.0.1"},
+		{name: "http_default_port", raw: "http://kb.internal", wantTarget: "kb.internal:80", wantTLS: false, wantSNI: "kb.internal"},
+		{name: "bare_443_tls", raw: "kb.example.com:443", wantTarget: "kb.example.com:443", wantTLS: true, wantSNI: "kb.example.com"},
+		{name: "bare_plain_9090", raw: "127.0.0.1:9090", wantTarget: "127.0.0.1:9090", wantTLS: false, wantSNI: "127.0.0.1"},
+		{name: "passthrough", raw: "passthrough:///bufnet", wantTarget: "passthrough:///bufnet"},
+		{name: "unix_socket", raw: "unix:///tmp/krakozhia.sock", wantTarget: "unix:///tmp/krakozhia.sock"},
+		{name: "empty_invalid", raw: "   ", wantErr: true},
+		{name: "bare_host_no_port", raw: "kb.example.com", wantErr: true},
+		{name: "port_zero_invalid", raw: "grpc://localhost:0", wantErr: true},
+		{name: "port_overflow_invalid", raw: "127.0.0.1:70000", wantErr: true},
+		{name: "unsupported_scheme", raw: "ftp://example.com:9090", wantErr: true},
+		{name: "path_rejected", raw: "https://example.com/api", wantErr: true},
+		{name: "query_rejected", raw: "grpc://example.com:9090?foo=1", wantErr: true},
+		{name: "userinfo_rejected", raw: "https://user@example.com", wantErr: true},
+		{name: "empty_passthrough_rejected", raw: "passthrough:///", wantErr: true},
+		{name: "empty_unix_rejected", raw: "unix://", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			target, useTLS, sni, err := parseGRPCTarget(tc.raw)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("parseGRPCTarget(%q) err = %v, wantErr=%v", tc.raw, err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			if target != tc.wantTarget || useTLS != tc.wantTLS || sni != tc.wantSNI {
+				t.Fatalf("parseGRPCTarget(%q) = (%q, %v, %q), want (%q, %v, %q)",
+					tc.raw, target, useTLS, sni, tc.wantTarget, tc.wantTLS, tc.wantSNI)
+			}
+		})
+	}
+}
+
+func TestClientBaseURLDefaults(t *testing.T) {
+	cases := []struct {
+		name      string
+		target    string
+		opts      []Option
+		wantBase  string
+		resolveIn string
+		wantOut   string
+	}{
+		{name: "https_sets_default_base", target: "https://kb.example.com/", wantBase: "https://kb.example.com", resolveIn: "/reviews/rev_1", wantOut: "https://kb.example.com/reviews/rev_1"},
+		{name: "http_sets_default_base", target: "HTTP://127.0.0.1:8080/", wantBase: "HTTP://127.0.0.1:8080", resolveIn: "https://other/x", wantOut: "https://other/x"},
+		{name: "grpc_keeps_empty_base", target: "grpc://127.0.0.1:9090", wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
+		{name: "with_base_url_overrides", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("https://web.example.com/")}, wantBase: "https://web.example.com", resolveIn: "/tutorials/tut_1", wantOut: "https://web.example.com/tutorials/tut_1"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := New(tc.target, "tok", tc.opts...)
+			if err != nil {
+				t.Fatalf("New(%q): %v", tc.target, err)
+			}
+			defer func() { _ = c.Close() }()
+			if c.BaseURL() != tc.wantBase {
+				t.Fatalf("BaseURL() = %q, want %q", c.BaseURL(), tc.wantBase)
+			}
+			if got := c.resolveURL(tc.resolveIn); got != tc.wantOut {
+				t.Fatalf("resolveURL(%q) = %q, want %q", tc.resolveIn, got, tc.wantOut)
+			}
+		})
+	}
+}
+
+func TestClientAuthAndErrorMapping(t *testing.T) {
+	var sawUnaryAuth, sawStreamAuth atomic.Bool
+
+	lis, _ := startFakeGRPCServer(t, func(s *grpc.Server) {
+		pb.RegisterKnowledgeServiceServer(s, &fakeKBServer{
+			onGetNote: func(ctx context.Context, req *pb.GetNoteRequest) (*pb.GetNoteResponse, error) {
+				md, _ := metadata.FromIncomingContext(ctx)
+				if vals := md.Get("authorization"); len(vals) == 1 && vals[0] == "Bearer test-secret" {
+					sawUnaryAuth.Store(true)
+				}
+				switch req.GetId() {
+				case "secret-finding":
+					st := status.New(codes.InvalidArgument, "blocked by secret scanner")
+					st, err := st.WithDetails(&pb.SecretFindingsDetail{
+						Findings: []*pb.SecretFinding{{Line: 12, Rule: "aws-access-key"}},
+					})
+					if err != nil {
+						return nil, err
+					}
+					return nil, st.Err()
+				case "server-deadline":
+					return nil, status.Error(codes.DeadlineExceeded, "upstream embed timed out")
+				case "sleep":
+					<-ctx.Done()
+					return nil, status.FromContextError(ctx.Err()).Err()
+				default:
+					return &pb.GetNoteResponse{Note: &pb.Note{Id: req.GetId()}}, nil
+				}
+			},
+		})
+		pb.RegisterReviewServiceServer(s, &fakeReviewServer{
+			onWatchReviewEvts: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+				md, _ := metadata.FromIncomingContext(stream.Context())
+				if vals := md.Get("authorization"); len(vals) == 1 && vals[0] == "Bearer test-secret" {
+					sawStreamAuth.Store(true)
+				}
+				return status.Error(codes.Unauthenticated, "invalid token")
+			},
+		})
+	})
+
+	client, err := New("passthrough:///bufnet", "test-secret", WithDialOptions(newBufconnDialer(lis)))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.GetNote(t.Context(), "note-1"); err != nil {
+		t.Fatalf("GetNote(note-1): %v", err)
+	}
+	if !sawUnaryAuth.Load() {
+		t.Fatal("expected Bearer token on unary metadata")
+	}
+
+	_, err = client.GetNote(t.Context(), "secret-finding")
+	apiErr, ok := errors.AsType[*APIError](err)
+	if !ok {
+		t.Fatalf("expected *APIError for secret finding, got %T (%v)", err, err)
+	}
+	if apiErr.Code != codes.InvalidArgument || len(apiErr.Findings) != 1 || apiErr.Findings[0].Rule != "aws-access-key" || !strings.Contains(apiErr.Error(), "line 12 (aws-access-key)") {
+		t.Fatalf("unexpected secret APIError: %#v (%q)", apiErr, apiErr.Error())
+	}
+
+	_, err = client.GetNote(t.Context(), "server-deadline")
+	srvDeadline, ok := errors.AsType[*APIError](err)
+	if !ok || srvDeadline.Code != codes.DeadlineExceeded {
+		t.Fatalf("expected *APIError DeadlineExceeded for server timeout, got %v", err)
+	}
+
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := client.GetNote(cancelCtx, "sleep"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled preservation, got %v", err)
+	}
+
+	timeoutCtx, timeoutCancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer timeoutCancel()
+	if _, err := client.GetNote(timeoutCtx, "sleep"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded preservation, got %v", err)
+	}
+
+	_, watchErr := client.WatchReview(t.Context(), "rev_1", 0, false)
+	watchAPI, ok := errors.AsType[*APIError](watchErr)
+	if !ok || watchAPI.Code != codes.Unauthenticated {
+		t.Fatalf("expected Unauthenticated *APIError from WatchReview, got %v", watchErr)
+	}
+	if !sawStreamAuth.Load() {
+		t.Fatal("expected Bearer token on stream metadata")
+	}
+}
+
+func TestClientCompressionAndLargeMessages(t *testing.T) {
+	statsH := &compressionStatsHandler{}
+
+	bigContent := strings.Repeat("compressible-review-diff-line\n", 1200)
+	hugeResponseContent := strings.Repeat("x", 9<<20)
+
+	lis, _ := startFakeGRPCServer(
+		t,
+		func(s *grpc.Server) {
+			pb.RegisterReviewServiceServer(s, &fakeReviewServer{
+				onCreateReview: func(_ context.Context, req *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error) {
+					return &pb.CreateReviewResponse{
+						ReviewId: "rev_1",
+						Project:  req.GetProject(),
+						Revision: 1,
+						Status:   pb.ReviewStatus_REVIEW_STATUS_DRAFT,
+						Url:      "/reviews/rev_1",
+					}, nil
+				},
+				onAddRevision: func(_ context.Context, req *pb.AddReviewRevisionRequest) (*pb.AddReviewRevisionResponse, error) {
+					return &pb.AddReviewRevisionResponse{
+						ReviewId: req.GetReviewId(),
+						Revision: 2,
+						Status:   pb.ReviewStatus_REVIEW_STATUS_DRAFT,
+						Url:      "/reviews/rev_1",
+					}, nil
+				},
+				onGetReview: func(_ context.Context, req *pb.GetReviewRequest) (*pb.GetReviewResponse, error) {
+					if req.GetFilesMode() != pb.FilesMode_FILES_MODE_FULL {
+						return nil, status.Errorf(codes.InvalidArgument, "unexpected files_mode %v", req.GetFilesMode())
+					}
+					return &pb.GetReviewResponse{
+						Url: "/reviews/" + req.GetReviewId(),
+						Review: &pb.Review{
+							Id:      req.GetReviewId(),
+							Project: "krakozhia",
+							Status:  pb.ReviewStatus_REVIEW_STATUS_OPEN,
+						},
+						Files: []*pb.ReviewFile{{
+							Id:           1,
+							Path:         "huge.txt",
+							AfterContent: hugeResponseContent,
+						}},
+					}, nil
+				},
+			})
+			pb.RegisterTutorialServiceServer(s, &fakeTutorialServer{
+				onPushSteps: func(_ context.Context, req *pb.PushTutorialStepsRequest) (*pb.PushTutorialStepsResponse, error) {
+					return &pb.PushTutorialStepsResponse{
+						TutorialId: req.GetTutorialId(),
+						Url:        "/tutorials/" + req.GetTutorialId(),
+					}, nil
+				},
+			})
+		},
+		grpc.StatsHandler(statsH),
+		grpc.MaxRecvMsgSize(defaultMaxMsgBytes),
+		grpc.MaxSendMsgSize(defaultMaxMsgBytes),
+	)
+
+	client, err := New("passthrough:///bufnet", "tok", WithBaseURL("https://kb.example.com"), WithDialOptions(newBufconnDialer(lis)))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.CreateReview(t.Context(), &api.CreateReviewRequest{
+		Project: "krakozhia",
+		Files:   []store.ReviewFileInput{{Path: "a.go", AfterContent: bigContent}},
+	}); err != nil {
+		t.Fatalf("CreateReview: %v", err)
+	}
+	if _, err := client.AddReviewRevision(t.Context(), "rev_1", &api.AddReviewRevisionRequest{
+		Files: []store.ReviewFileInput{{Path: "a.go", AfterContent: bigContent}},
+	}); err != nil {
+		t.Fatalf("AddReviewRevision: %v", err)
+	}
+	if _, err := client.PushTutorialSteps(t.Context(), "tut_1", "claim", []store.TutorialStepUploadInput{{
+		StepIndex: 1,
+		Title:     "Step 1",
+		Files:     []store.TutorialStepFileInput{{Path: "main.go", AfterContent: bigContent}},
+	}}); err != nil {
+		t.Fatalf("PushTutorialSteps: %v", err)
+	}
+
+	compressions, payloads := statsH.snapshot()
+	if len(compressions) != 3 || len(payloads) < 3 {
+		t.Fatalf("expected >= 3 recorded stats, got compressions=%d payloads=%d", len(compressions), len(payloads))
+	}
+	for i := range 3 {
+		if compressions[i] != gzip.Name {
+			t.Fatalf("call %d header compression = %q, want %q", i, compressions[i], gzip.Name)
+		}
+		if payloads[i].compressedLength >= payloads[i].length {
+			t.Fatalf("call %d expected gzip reduction (compressed=%d, uncompressed=%d)", i, payloads[i].compressedLength, payloads[i].length)
 		}
 	}
-	payload, err := json.Marshal(api.ReviewDetailResponse{
-		URL:    "https://kb.example.com/reviews/rev_big",
-		Review: store.Review{ID: "rev_big", Project: "krakozhia", Status: store.ReviewStatusOpen, CurrentRevision: 1},
-		Files:  files,
+
+	detail, err := client.GetReviewDetail(t.Context(), "rev_1", 1)
+	if err != nil {
+		t.Fatalf("GetReviewDetail large payload: %v", err)
+	}
+	if len(detail.Files) != 1 || len(detail.Files[0].AfterContent) != len(hugeResponseContent) {
+		t.Fatalf("unexpected large GetReviewDetail result: files=%d", len(detail.Files))
+	}
+
+	smallClient, err := New("passthrough:///bufnet", "tok", WithMaxMsgSize(1024), WithDialOptions(newBufconnDialer(lis)))
+	if err != nil {
+		t.Fatalf("New smallClient: %v", err)
+	}
+	defer func() { _ = smallClient.Close() }()
+
+	_, smallErr := smallClient.GetReviewDetail(t.Context(), "rev_1", 1)
+	smallAPI, ok := errors.AsType[*APIError](smallErr)
+	if !ok || smallAPI.Code != codes.ResourceExhausted {
+		t.Fatalf("expected ResourceExhausted *APIError with small limit, got %v", smallErr)
+	}
+}
+
+func TestClientWatchStreams(t *testing.T) {
+	t.Run("WatchReview_initial_state_reconnect_and_wake", func(t *testing.T) {
+		var attempts atomic.Int32
+		var seenReqs []*pb.WatchReviewEventsRequest
+		var mu sync.Mutex
+
+		lis, _ := startFakeGRPCServer(t, func(s *grpc.Server) {
+			pb.RegisterReviewServiceServer(s, &fakeReviewServer{
+				onWatchReviewEvts: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+					mu.Lock()
+					seenReqs = append(seenReqs, &pb.WatchReviewEventsRequest{
+						ReviewId:               req.GetReviewId(),
+						Role:                   req.GetRole(),
+						AfterComment:           req.GetAfterComment(),
+						IgnoreApproved:         req.GetIgnoreApproved(),
+						IgnoreApprovedRevision: req.GetIgnoreApprovedRevision(),
+					})
+					mu.Unlock()
+
+					switch attempts.Add(1) {
+					case 1:
+						_ = stream.Send(&pb.WatchReviewEventsResponse{
+							Payload: &pb.WatchReviewEventsResponse_InitialState{
+								InitialState: &pb.ReviewInitialState{
+									ReviewId:        req.GetReviewId(),
+									ReviewStatus:    pb.ReviewStatus_REVIEW_STATUS_APPROVED,
+									CurrentRevision: 2,
+								},
+							},
+						})
+						// Suppressed because InitialState locked ignoreApproved to rev 2.
+						_ = stream.Send(&pb.WatchReviewEventsResponse{
+							Payload: &pb.WatchReviewEventsResponse_Event{
+								Event: &pb.ReviewEvent{
+									Event:    "review.status",
+									ReviewId: req.GetReviewId(),
+									Revision: 2,
+									Status:   store.ReviewStatusApproved,
+								},
+							},
+						})
+						return status.Error(codes.Unavailable, "transient drop")
+					default:
+						// New revision resets ignore_approved, then subsequent approved status wakes the watcher.
+						_ = stream.Send(&pb.WatchReviewEventsResponse{
+							Payload: &pb.WatchReviewEventsResponse_Event{
+								Event: &pb.ReviewEvent{
+									Event:    "revision.ready",
+									ReviewId: req.GetReviewId(),
+									Revision: 3,
+								},
+							},
+						})
+						return stream.Send(&pb.WatchReviewEventsResponse{
+							Payload: &pb.WatchReviewEventsResponse_Event{
+								Event: &pb.ReviewEvent{
+									Event:            "review.status",
+									ReviewId:         req.GetReviewId(),
+									Revision:         3,
+									Status:           store.ReviewStatusApproved,
+									NextAfterComment: 4, // smaller than requested 10; should clamp to 10.
+								},
+							},
+						})
+					}
+				},
+			})
+		})
+
+		client, err := New("passthrough:///bufnet", "tok", WithDialOptions(newBufconnDialer(lis)))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		ev, err := client.WatchReview(t.Context(), "rev_1", 10, true)
+		if err != nil {
+			t.Fatalf("WatchReview: %v", err)
+		}
+		if ev.Event != "review.status" || ev.Revision != 3 || ev.AfterComment != 10 {
+			t.Fatalf("unexpected WatchReview event: %+v", ev)
+		}
+		if len(seenReqs) != 2 || seenReqs[1].GetIgnoreApprovedRevision() != 2 || seenReqs[1].GetRole() != pb.StreamRole_STREAM_ROLE_AGENT {
+			t.Fatalf("unexpected WatchReview reconnect params: %+v", seenReqs)
+		}
 	})
+
+	t.Run("WatchTutorial_and_StreamTutorialEvents", func(t *testing.T) {
+		var tutAttempts atomic.Int32
+		var seenWatchCursors []int64
+		var seenGlobalReq *pb.WatchGlobalTutorialEventsRequest
+
+		lis, _ := startFakeGRPCServer(t, func(s *grpc.Server) {
+			pb.RegisterTutorialServiceServer(s, &fakeTutorialServer{
+				onWatchEvents: func(req *pb.WatchTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchTutorialEventsResponse]) error {
+					seenWatchCursors = append(seenWatchCursors, req.GetAfterComment())
+					switch tutAttempts.Add(1) {
+					case 1:
+						_ = stream.Send(&pb.WatchTutorialEventsResponse{
+							Payload: &pb.WatchTutorialEventsResponse_InitialState{
+								InitialState: &pb.TutorialInitialState{
+									TutorialId: req.GetTutorialId(),
+									Status:     pb.TutorialStatus_TUTORIAL_STATUS_READY,
+								},
+							},
+						})
+						_ = stream.Send(&pb.WatchTutorialEventsResponse{
+							Payload: &pb.WatchTutorialEventsResponse_Event{
+								Event: &pb.TutorialEvent{
+									Event:            "tutorial.step.updated",
+									TutorialId:       req.GetTutorialId(),
+									NextAfterComment: 15,
+								},
+							},
+						})
+						return io.EOF
+					default:
+						return stream.Send(&pb.WatchTutorialEventsResponse{
+							Payload: &pb.WatchTutorialEventsResponse_Event{
+								Event: &pb.TutorialEvent{
+									Event:      "tutorial.comment.created",
+									TutorialId: req.GetTutorialId(),
+									Comment: &pb.TutorialComment{
+										Id:     22,
+										Author: pb.CommentAuthor_COMMENT_AUTHOR_HUMAN,
+										Body:   "Why here?",
+									},
+									NextAfterComment: 22,
+								},
+							},
+						})
+					}
+				},
+				onWatchGlobal: func(req *pb.WatchGlobalTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error {
+					seenGlobalReq = &pb.WatchGlobalTutorialEventsRequest{
+						AfterComment:      req.GetAfterComment(),
+						StaleAfterSeconds: req.GetStaleAfterSeconds(),
+					}
+					return stream.Send(&pb.WatchGlobalTutorialEventsResponse{
+						Event: &pb.TutorialEvent{
+							Event:         "comment.status",
+							TutorialId:    "tut_1",
+							CommentStatus: pb.CommentStatus_COMMENT_STATUS_RESOLVED,
+						},
+					})
+				},
+			})
+		})
+
+		client, err := New("passthrough:///bufnet", "tok", WithDialOptions(newBufconnDialer(lis)))
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		defer func() { _ = client.Close() }()
+
+		ev, err := client.WatchTutorial(t.Context(), "tut_1", 5)
+		if err != nil {
+			t.Fatalf("WatchTutorial: %v", err)
+		}
+		if ev.Event != "tutorial.comment.created" || ev.AfterComment != 22 || len(seenWatchCursors) != 2 || seenWatchCursors[1] != 15 {
+			t.Fatalf("unexpected WatchTutorial result=%+v cursors=%v", ev, seenWatchCursors)
+		}
+
+		stopErr := errors.New("stop callback")
+		var gotGlobal api.TutorialEvent
+		err = client.StreamTutorialEvents(t.Context(), 8, 90*time.Second, func(e *api.TutorialEvent) error {
+			gotGlobal = *e
+			return stopErr
+		})
+		if !errors.Is(err, stopErr) {
+			t.Fatalf("StreamTutorialEvents err = %v, want %v", err, stopErr)
+		}
+		if seenGlobalReq.GetAfterComment() != 8 || seenGlobalReq.GetStaleAfterSeconds() != 90 {
+			t.Fatalf("unexpected WatchGlobal request: %+v", seenGlobalReq)
+		}
+		if gotGlobal.Event != "comment.status" || gotGlobal.Status != store.CommentStatusResolved {
+			t.Fatalf("unexpected global comment.status event: %+v", gotGlobal)
+		}
+	})
+}
+
+func TestClientKBFilterNormalization(t *testing.T) {
+	var lastLearningsReq *pb.ListLearningsRequest
+	var lastResourcesReq *pb.ListResourcesRequest
+
+	lis, _ := startFakeGRPCServer(t, func(s *grpc.Server) {
+		pb.RegisterKnowledgeServiceServer(s, &fakeKBServer{
+			onListLearnings: func(_ context.Context, req *pb.ListLearningsRequest) (*pb.ListLearningsResponse, error) {
+				lastLearningsReq = req
+				return &pb.ListLearningsResponse{}, nil
+			},
+			onListResources: func(_ context.Context, req *pb.ListResourcesRequest) (*pb.ListResourcesResponse, error) {
+				lastResourcesReq = req
+				return &pb.ListResourcesResponse{}, nil
+			},
+		})
+	})
+
+	client, err := New("passthrough:///bufnet", "tok", WithDialOptions(newBufconnDialer(lis)))
 	if err != nil {
-		t.Fatalf("marshal large review: %v", err)
+		t.Fatalf("New: %v", err)
 	}
-	if len(payload) <= 8<<20 {
-		t.Fatalf("expected payload > 8 MiB, got %d bytes", len(payload))
+	defer func() { _ = client.Close() }()
+
+	if _, err := client.ListLearnings(t.Context(), ListLearningsOptions{
+		Status:    "all",
+		Languages: "none",
+	}); err != nil {
+		t.Fatalf("ListLearnings(none): %v", err)
+	}
+	if !lastLearningsReq.GetAllStatuses() || !lastLearningsReq.GetLanguagesNone() || len(lastLearningsReq.GetLanguages()) != 0 {
+		t.Fatalf("ListLearnings(all/none) proto mismatch: %+v", lastLearningsReq)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(payload)
-	}))
-	t.Cleanup(srv.Close)
-
-	client := New(srv.URL, "tok")
-	detail, err := client.GetReviewDetail(t.Context(), "rev_big", 0)
-	if err != nil {
-		t.Fatalf("GetReviewDetail(>8 MiB): %v", err)
+	if _, err := client.ListLearnings(t.Context(), ListLearningsOptions{
+		Category:  "engineering",
+		Status:    "active",
+		Languages: "go, all, rust",
+	}); err != nil {
+		t.Fatalf("ListLearnings(go,rust): %v", err)
 	}
-	if len(detail.Files) != 24 {
-		t.Fatalf("len(detail.Files) = %d, want 24", len(detail.Files))
+	if lastLearningsReq.GetAllStatuses() || lastLearningsReq.GetStatus() != pb.LearningStatus_LEARNING_STATUS_ACTIVE || strings.Join(lastLearningsReq.GetLanguages(), ",") != "go,rust" {
+		t.Fatalf("ListLearnings(go,rust) proto mismatch: %+v", lastLearningsReq)
 	}
 
-	client.maxResponseBytes = 1024
-	if _, err := client.GetReviewDetail(t.Context(), "rev_big", 0); err == nil || !strings.Contains(err.Error(), "exceeds") {
-		t.Fatalf("expected explicit overflow error, got %v", err)
+	if _, err := client.ListResources(t.Context(), &ListResourcesOptions{
+		Languages: "all",
+		Topics:    "all",
+	}); err != nil {
+		t.Fatalf("ListResources(all): %v", err)
+	}
+	if lastResourcesReq.GetLanguagesNone() || len(lastResourcesReq.GetLanguages()) != 0 || len(lastResourcesReq.GetTopics()) != 0 {
+		t.Fatalf("ListResources(all) proto mismatch: %+v", lastResourcesReq)
+	}
+
+	noteHashes, err := client.ListNoteHashes(t.Context())
+	if err != nil || noteHashes == nil || len(noteHashes) != 0 {
+		t.Fatalf("ListNoteHashes empty = %v, %#v", err, noteHashes)
+	}
+	chatHashes, err := client.ListChatHashes(t.Context())
+	if err != nil || chatHashes == nil || len(chatHashes) != 0 {
+		t.Fatalf("ListChatHashes empty = %v, %#v", err, chatHashes)
 	}
 }

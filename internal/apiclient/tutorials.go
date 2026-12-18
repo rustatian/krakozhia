@@ -1,105 +1,208 @@
 package apiclient
 
 import (
-	"bufio"
 	"context"
-	json "encoding/json/v2"
 	"errors"
-	"fmt"
 	"io"
-	"net/http"
-	"net/url"
-	"strconv"
 	"strings"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/encoding/gzip"
+
 	"github.com/rustatian/krakozhia/internal/api"
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-// CreateTutorial calls POST /api/v1/tutorials.
+// CreateTutorial creates a new manual or review-linked tutorial record.
 func (c *Client) CreateTutorial(ctx context.Context, req *store.CreateTutorialInput) (api.TutorialSummaryResponse, error) {
-	var out api.TutorialSummaryResponse
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/tutorials", req, &out)
-	return out, err
+	if req == nil {
+		req = &store.CreateTutorialInput{}
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.tuts.CreateTutorial(callCtx, &pb.CreateTutorialRequest{
+		Project:     req.Project,
+		ReviewId:    req.ReviewID,
+		Title:       req.Title,
+		Subtitle:    req.Subtitle,
+		Language:    req.Language,
+		FocusPrompt: req.FocusPrompt,
+		SourceAgent: req.SourceAgent,
+		Manual:      req.Manual,
+	})
+	if err != nil {
+		return api.TutorialSummaryResponse{}, wrapGRPCError(callCtx, err)
+	}
+	return tutorialSummaryFromProto(c.resolveURL, resp.GetTutorial()), nil
 }
 
-// PushTutorialSteps calls gzip-compressed POST /api/v1/tutorials/{id}/steps.
+// PushTutorialSteps secret-scans and uploads ordered tutorial commit steps.
 func (c *Client) PushTutorialSteps(ctx context.Context, tutorialID, claimToken string, steps []store.TutorialStepUploadInput) (api.PushTutorialStepsResponse, error) {
-	var out api.PushTutorialStepsResponse
-	err := c.doGzipJSON(ctx, http.MethodPost, "/api/v1/tutorials/"+url.PathEscape(tutorialID)+"/steps", api.PushTutorialStepsRequest{
+	cleanID := strings.TrimSpace(tutorialID)
+	if cleanID == "" {
+		return api.PushTutorialStepsResponse{}, errors.New("tutorial id is required")
+	}
+	pbSteps, err := tutorialStepUploadsToProto(steps)
+	if err != nil {
+		return api.PushTutorialStepsResponse{}, err
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.tuts.PushTutorialSteps(callCtx, &pb.PushTutorialStepsRequest{
+		TutorialId: cleanID,
 		ClaimToken: strings.TrimSpace(claimToken),
-		Steps:      steps,
-	}, &out)
-	return out, err
+		Steps:      pbSteps,
+	}, grpc.UseCompressor(gzip.Name))
+	if err != nil {
+		return api.PushTutorialStepsResponse{}, wrapGRPCError(callCtx, err)
+	}
+	return api.PushTutorialStepsResponse{
+		TutorialID: resp.GetTutorialId(),
+		URL:        c.resolveURL(resp.GetUrl()),
+		Steps:      tutorialStepManifestsFromProto(resp.GetSteps()),
+	}, nil
 }
 
-// ListTutorials calls GET /api/v1/tutorials.
+// ListTutorials lists stored tutorials filtered by project and status.
 func (c *Client) ListTutorials(ctx context.Context, project, status string, limit int) ([]api.TutorialSummaryResponse, error) {
-	q := url.Values{}
-	if project != "" {
-		q.Set("project", project)
+	st, allStatuses, err := tutorialStatusFilterToProto(status)
+	if err != nil {
+		return nil, err
 	}
-	if status != "" {
-		q.Set("status", status)
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.tuts.ListTutorials(callCtx, &pb.ListTutorialsRequest{
+		Project:     project,
+		Status:      st,
+		AllStatuses: allStatuses,
+		Limit:       clampInt32(limit),
+	})
+	if err != nil {
+		return nil, wrapGRPCError(callCtx, err)
 	}
-	if limit > 0 {
-		q.Set("limit", strconv.Itoa(limit))
+	out := make([]api.TutorialSummaryResponse, 0, len(resp.GetTutorials()))
+	for _, t := range resp.GetTutorials() {
+		out = append(out, tutorialSummaryFromProto(c.resolveURL, t))
 	}
-	path := "/api/v1/tutorials"
-	if encoded := q.Encode(); encoded != "" {
-		path += "?" + encoded
-	}
-	var out struct {
-		Tutorials []api.TutorialSummaryResponse `json:"tutorials"`
-	}
-	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
-	return out.Tutorials, err
+	return out, nil
 }
 
-// GetTutorial calls GET /api/v1/tutorials/{id}.
+// GetTutorial fetches the full tutorial detail including steps, files, notes, and comment threads.
 func (c *Client) GetTutorial(ctx context.Context, tutorialID string) (api.TutorialDetailResponse, error) {
-	var out api.TutorialDetailResponse
-	err := c.doJSON(ctx, http.MethodGet, "/api/v1/tutorials/"+url.PathEscape(tutorialID), nil, &out)
-	return out, err
-}
-
-// DeleteTutorial calls DELETE /api/v1/tutorials/{id}.
-func (c *Client) DeleteTutorial(ctx context.Context, tutorialID string) error {
-	return c.doJSON(ctx, http.MethodDelete, "/api/v1/tutorials/"+url.PathEscape(tutorialID), nil, nil)
-}
-
-// ClaimTutorial calls POST /api/v1/tutorials/{id}/claim.
-func (c *Client) ClaimTutorial(ctx context.Context, tutorialID string, req *api.ClaimTutorialRequest) (api.ClaimTutorialResponse, error) {
-	var out api.ClaimTutorialResponse
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/tutorials/"+url.PathEscape(tutorialID)+"/claim", req, &out)
-	return out, err
-}
-
-// HeartbeatTutorial calls POST /api/v1/tutorials/{id}/heartbeat.
-func (c *Client) HeartbeatTutorial(ctx context.Context, tutorialID string, req *api.HeartbeatTutorialRequest) error {
-	return c.doJSON(ctx, http.MethodPost, "/api/v1/tutorials/"+url.PathEscape(tutorialID)+"/heartbeat", req, nil)
-}
-
-// UpdateTutorialStatus calls POST /api/v1/tutorials/{id}/status.
-func (c *Client) UpdateTutorialStatus(ctx context.Context, req *api.UpdateTutorialStatusRequest) (store.Tutorial, error) {
-	var out store.Tutorial
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/tutorials/"+url.PathEscape(req.TutorialID)+"/status", req, &out)
-	return out, err
-}
-
-// GetReviewDetail calls GET /api/v1/reviews/{id}.
-func (c *Client) GetReviewDetail(ctx context.Context, reviewID string, revision int) (api.ReviewDetailResponse, error) {
-	path := "/api/v1/reviews/" + url.PathEscape(reviewID)
-	if revision > 0 {
-		path += "?revision=" + strconv.Itoa(revision)
+	cleanID := strings.TrimSpace(tutorialID)
+	if cleanID == "" {
+		return api.TutorialDetailResponse{}, errors.New("tutorial id is required")
 	}
-	var out api.ReviewDetailResponse
-	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
-	return out, err
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.tuts.GetTutorial(callCtx, &pb.GetTutorialRequest{
+		TutorialId: cleanID,
+		FilesMode:  pb.FilesMode_FILES_MODE_FULL,
+	})
+	if err != nil {
+		return api.TutorialDetailResponse{}, wrapGRPCError(callCtx, err)
+	}
+	return tutorialDetailResponseFromProto(c.resolveURL, resp), nil
 }
 
-// WatchTutorial streams GET /api/v1/tutorials/{id}/events until an actionable question or cancellation event arrives.
+// DeleteTutorial permanently deletes a tutorial by ID.
+func (c *Client) DeleteTutorial(ctx context.Context, tutorialID string) error {
+	cleanID := strings.TrimSpace(tutorialID)
+	if cleanID == "" {
+		return errors.New("tutorial id is required")
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	_, err := c.tuts.DeleteTutorial(callCtx, &pb.DeleteTutorialRequest{TutorialId: cleanID})
+	return wrapGRPCError(callCtx, err)
+}
+
+// ClaimTutorial claims or reclaims a requested tutorial lease for a worker.
+func (c *Client) ClaimTutorial(ctx context.Context, tutorialID string, req *api.ClaimTutorialRequest) (api.ClaimTutorialResponse, error) {
+	cleanID := strings.TrimSpace(tutorialID)
+	if cleanID == "" {
+		return api.ClaimTutorialResponse{}, errors.New("tutorial id is required")
+	}
+	if req == nil {
+		req = &api.ClaimTutorialRequest{}
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.tuts.ClaimTutorial(callCtx, &pb.ClaimTutorialRequest{
+		TutorialId:        cleanID,
+		WorkerId:          req.WorkerID,
+		StaleAfterSeconds: clampInt32(req.StaleAfterSeconds),
+	})
+	if err != nil {
+		return api.ClaimTutorialResponse{}, wrapGRPCError(callCtx, err)
+	}
+	return api.ClaimTutorialResponse{
+		Claimed:  resp.GetClaimed(),
+		Tutorial: tutorialFromProto(resp.GetTutorial()),
+	}, nil
+}
+
+// HeartbeatTutorial renews a worker's lease on an active tutorial generation job.
+func (c *Client) HeartbeatTutorial(ctx context.Context, tutorialID string, req *api.HeartbeatTutorialRequest) error {
+	cleanID := strings.TrimSpace(tutorialID)
+	if cleanID == "" {
+		return errors.New("tutorial id is required")
+	}
+	if req == nil {
+		req = &api.HeartbeatTutorialRequest{}
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	_, err := c.tuts.HeartbeatTutorial(callCtx, &pb.HeartbeatTutorialRequest{
+		TutorialId:           cleanID,
+		WorkerId:             req.WorkerID,
+		ClaimToken:           req.ClaimToken,
+		StatusMessage:        req.StatusMessage,
+		SourceConversationId: req.SourceConversationID,
+	})
+	return wrapGRPCError(callCtx, err)
+}
+
+// UpdateTutorialStatus updates tutorial status and worker progress metadata.
+func (c *Client) UpdateTutorialStatus(ctx context.Context, req *api.UpdateTutorialStatusRequest) (store.Tutorial, error) {
+	if req == nil {
+		return store.Tutorial{}, errors.New("tutorial status request is required")
+	}
+	cleanID := strings.TrimSpace(req.TutorialID)
+	if cleanID == "" {
+		return store.Tutorial{}, errors.New("tutorial id is required")
+	}
+	st, err := tutorialStatusToProto(req.Status)
+	if err != nil {
+		return store.Tutorial{}, err
+	}
+	callCtx, cancel := c.unaryCtx(ctx)
+	defer cancel()
+
+	resp, err := c.tuts.UpdateTutorialStatus(callCtx, &pb.UpdateTutorialStatusRequest{
+		TutorialId:           cleanID,
+		Status:               st,
+		StatusMessage:        req.StatusMessage,
+		ErrorMessage:         req.ErrorMessage,
+		SourceConversationId: req.SourceConversationID,
+		ClaimToken:           req.ClaimToken,
+	})
+	if err != nil {
+		return store.Tutorial{}, wrapGRPCError(callCtx, err)
+	}
+	return tutorialFromProto(resp.GetTutorial()), nil
+}
+
+// WatchTutorial waits on the tutorial event stream until an actionable learner comment or status event arrives.
 func (c *Client) WatchTutorial(ctx context.Context, tutorialID string, afterComment int64) (api.TutorialEvent, error) {
 	cleanID := strings.TrimSpace(tutorialID)
 	if cleanID == "" {
@@ -110,255 +213,137 @@ func (c *Client) WatchTutorial(ctx context.Context, tutorialID string, afterComm
 	}
 
 	var matched api.TutorialEvent
-	var stopErr = errors.New("matched tutorial event")
-	targetURL := func(cursor int64) string {
-		target := c.baseURL + "/api/v1/tutorials/" + url.PathEscape(cleanID) + "/events"
-		if cursor > 0 {
-			target += "?after_comment=" + strconv.FormatInt(cursor, 10)
+	cursor := afterComment
+	err := retryWatchLoop(ctx, func(attemptCtx context.Context) (progressed bool, done bool, err error) {
+		stream, err := c.tuts.WatchTutorialEvents(attemptCtx, &pb.WatchTutorialEventsRequest{
+			TutorialId:   cleanID,
+			Role:         pb.StreamRole_STREAM_ROLE_WATCHER,
+			AfterComment: cursor,
+		})
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, true, ctx.Err()
+			}
+			wrapped := wrapGRPCError(attemptCtx, err)
+			if isPermanentGRPCError(wrapped) {
+				return false, true, wrapped
+			}
+			return false, false, wrapped
 		}
-		return target
-	}
 
-	err := c.streamTutorialSSE(ctx, afterComment, targetURL, func(ev *api.TutorialEvent) error {
-		if isTutorialWatchWakeupEvent(ev) {
-			matched = *ev
-			return stopErr
+		for {
+			frame, recvErr := stream.Recv()
+			if recvErr != nil {
+				if ctx.Err() != nil {
+					return progressed, true, ctx.Err()
+				}
+				if errors.Is(recvErr, io.EOF) {
+					return progressed, false, nil
+				}
+				wrapped := wrapGRPCError(attemptCtx, recvErr)
+				if isPermanentGRPCError(wrapped) {
+					return progressed, true, wrapped
+				}
+				return progressed, false, wrapped
+			}
+			switch payload := frame.GetPayload().(type) {
+			case *pb.WatchTutorialEventsResponse_InitialState:
+				progressed = true
+			case *pb.WatchTutorialEventsResponse_Event:
+				progressed = true
+				ev := tutorialEventFromProto(payload.Event)
+				cursor = advanceTutorialCursor(cursor, &ev)
+				if isTutorialWatchWakeupEvent(&ev) {
+					if ev.AfterComment < afterComment {
+						ev.AfterComment = afterComment
+					}
+					matched = ev
+					return true, true, nil
+				}
+			}
 		}
-		return nil
 	})
-	if errors.Is(err, stopErr) {
-		if matched.AfterComment < afterComment {
-			matched.AfterComment = afterComment
-		}
-		return matched, nil
+	if err != nil {
+		return api.TutorialEvent{}, err
 	}
-	return api.TutorialEvent{}, err
+	return matched, nil
 }
 
-// StreamTutorialEvents connects to GET /api/v1/tutorials/events and delivers events to onEvent across reconnects.
+// StreamTutorialEvents subscribes to the global tutorial event stream, reconnecting on transient failures.
 func (c *Client) StreamTutorialEvents(ctx context.Context, afterComment int64, staleAfter time.Duration, onEvent func(*api.TutorialEvent) error) error {
 	if afterComment < 0 {
 		return errors.New("after_comment must be non-negative")
 	}
-	staleSec := int(staleAfter.Seconds())
-	targetURL := func(cursor int64) string {
-		q := url.Values{}
-		if cursor > 0 {
-			q.Set("after_comment", strconv.FormatInt(cursor, 10))
-		}
-		if staleSec > 0 {
-			q.Set("stale_after_seconds", strconv.Itoa(staleSec))
-		}
-		target := c.baseURL + "/api/v1/tutorials/events"
-		if encoded := q.Encode(); encoded != "" {
-			target += "?" + encoded
-		}
-		return target
+	if onEvent == nil {
+		return errors.New("event handler is required")
 	}
-	return c.streamTutorialSSE(ctx, afterComment, targetURL, onEvent)
-}
-
-func (c *Client) streamTutorialSSE(
-	ctx context.Context,
-	afterComment int64,
-	targetFn func(cursor int64) string,
-	onEvent func(*api.TutorialEvent) error,
-) error {
-	sseClient, closeSSE := c.newSSEClient()
-	defer closeSSE()
-
-	backoffs := []time.Duration{time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second}
-	attempt := 0
+	staleSec := max(int32(0), clampInt32(int(staleAfter.Seconds())))
 	cursor := afterComment
 
-	for {
-		attemptCtx, attemptCancel := context.WithCancel(ctx)
-		idleTimer := time.AfterFunc(sseIdleTimeout, attemptCancel)
-
-		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, targetFn(cursor), http.NoBody)
+	return retryWatchLoop(ctx, func(attemptCtx context.Context) (progressed bool, done bool, err error) {
+		stream, err := c.tuts.WatchGlobalTutorialEvents(attemptCtx, &pb.WatchGlobalTutorialEventsRequest{
+			AfterComment:      cursor,
+			StaleAfterSeconds: staleSec,
+		})
 		if err != nil {
-			idleTimer.Stop()
-			attemptCancel()
-			return err
-		}
-		req.Header.Set("Authorization", "Bearer "+c.token)
-		req.Header.Set("Accept", "text/event-stream")
-		req.Header.Set("Cache-Control", "no-cache")
-
-		resp, err := sseClient.Do(req)
-		if err != nil {
-			idleTimer.Stop()
-			attemptCancel()
 			if ctx.Err() != nil {
-				return ctx.Err()
+				return false, true, ctx.Err()
 			}
-			if waitErr := sleepWithContext(ctx, backoffs[min(attempt, len(backoffs)-1)]); waitErr != nil {
-				return waitErr
+			wrapped := wrapGRPCError(attemptCtx, err)
+			if isPermanentGRPCError(wrapped) {
+				return false, true, wrapped
 			}
-			attempt++
-			continue
+			return false, false, wrapped
 		}
 
-		if resp.StatusCode != http.StatusOK {
-			idleTimer.Stop()
-			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-			_ = resp.Body.Close()
-			attemptCancel()
-			apiErr := formatAPIError(resp.StatusCode, raw)
-			if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
-				resp.StatusCode != http.StatusTooManyRequests &&
-				resp.StatusCode != http.StatusRequestTimeout {
-				return apiErr
+		for {
+			frame, recvErr := stream.Recv()
+			if recvErr != nil {
+				if ctx.Err() != nil {
+					return progressed, true, ctx.Err()
+				}
+				if errors.Is(recvErr, io.EOF) {
+					return progressed, false, nil
+				}
+				wrapped := wrapGRPCError(attemptCtx, recvErr)
+				if isPermanentGRPCError(wrapped) {
+					return progressed, true, wrapped
+				}
+				return progressed, false, wrapped
 			}
-			if waitErr := sleepWithContext(ctx, backoffs[min(attempt, len(backoffs)-1)]); waitErr != nil {
-				return waitErr
-			}
-			attempt++
-			continue
-		}
-
-		idleTimer.Reset(sseIdleTimeout)
-		progressed, nextCursor, readErr := readTutorialSSEStream(resp.Body, cursor, func() {
-			idleTimer.Reset(sseIdleTimeout)
-		}, onEvent)
-		cursor = nextCursor
-		idleTimer.Stop()
-		_ = resp.Body.Close()
-		attemptCancel()
-
-		if errors.Is(readErr, errMaxSSEEventSize) {
-			return readErr
-		}
-		if cbErr, ok := errors.AsType[*sseCallbackError](readErr); ok {
-			return cbErr.err
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		waitDur := backoffs[min(attempt, len(backoffs)-1)]
-		if progressed {
-			attempt = 0
-			waitDur = backoffs[0]
-		}
-		if waitErr := sleepWithContext(ctx, waitDur); waitErr != nil {
-			return waitErr
-		}
-		attempt++
-	}
-}
-
-type sseCallbackError struct {
-	err error
-}
-
-func (e *sseCallbackError) Error() string {
-	return e.err.Error()
-}
-
-func (e *sseCallbackError) Unwrap() error {
-	return e.err
-}
-
-func readTutorialSSEStream(
-	r io.Reader,
-	cursor int64,
-	onLine func(),
-	onEvent func(*api.TutorialEvent) error,
-) (bool, int64, error) {
-	reader := bufio.NewReaderSize(r, 64<<10)
-	var (
-		eventName  string
-		dataLines  []string
-		eventBytes int
-		progressed bool
-	)
-
-	dispatch := func() error {
-		if len(dataLines) == 0 {
-			eventName = ""
-			eventBytes = 0
-			return nil
-		}
-		payload := strings.Join(dataLines, "\n")
-		curName := eventName
-		eventName = ""
-		dataLines = nil
-		eventBytes = 0
-
-		var ev api.TutorialEvent
-		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			return nil //nolint:nilerr // ignore malformed SSE frame payloads to keep the stream alive.
-		}
-		progressed = true
-		if ev.Event == "" {
-			ev.Event = curName
-		}
-		if ev.AfterComment > cursor {
-			cursor = ev.AfterComment
-		}
-		if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman && ev.Comment.ID > cursor {
-			cursor = ev.Comment.ID
-		}
-		if onEvent != nil {
+			progressed = true
+			ev := tutorialEventFromProto(frame.GetEvent())
+			cursor = advanceTutorialCursor(cursor, &ev)
 			if cbErr := onEvent(&ev); cbErr != nil {
-				return &sseCallbackError{err: cbErr}
+				return true, true, cbErr
 			}
 		}
-		return nil
-	}
+	})
+}
 
-	for {
-		line, err := readSSELine(reader, maxSSEEventBytes-eventBytes)
-		if err != nil && !errors.Is(err, io.EOF) {
-			return progressed, cursor, err
-		}
-		if line != "" {
-			if onLine != nil {
-				onLine()
-			}
-			trimmed := strings.TrimRight(line, "\r\n")
-			switch {
-			case trimmed == "":
-				if cbErr := dispatch(); cbErr != nil {
-					return true, cursor, cbErr
-				}
-			case strings.HasPrefix(trimmed, ":"):
-				if trimmed == ": keepalive" {
-					progressed = true
-				}
-			default:
-				eventBytes += len(trimmed)
-				if eventBytes > maxSSEEventBytes {
-					return progressed, cursor, fmt.Errorf("%w (%d bytes)", errMaxSSEEventSize, eventBytes)
-				}
-				field, val, hasColon := strings.Cut(trimmed, ":")
-				if hasColon {
-					val = strings.TrimPrefix(val, " ")
-				}
-				switch field {
-				case "event":
-					eventName = val
-				case "data":
-					dataLines = append(dataLines, val)
-				}
-			}
-		}
-		if errors.Is(err, io.EOF) {
-			if cbErr := dispatch(); cbErr != nil {
-				return true, cursor, cbErr
-			}
-			return progressed, cursor, io.EOF
-		}
+func advanceTutorialCursor(cursor int64, ev *api.TutorialEvent) int64 {
+	if ev == nil {
+		return cursor
 	}
+	if ev.AfterComment > cursor {
+		cursor = ev.AfterComment
+	}
+	if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman && ev.Comment.ID > cursor {
+		cursor = ev.Comment.ID
+	}
+	return cursor
 }
 
 func isTutorialWatchWakeupEvent(ev *api.TutorialEvent) bool {
+	if ev == nil {
+		return false
+	}
 	switch ev.Event {
 	case "tutorial.comment.created", "comment.replied":
 		return ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman
 	case "tutorial.cancelled", "tutorial.deleted":
 		return true
+	default:
+		return false
 	}
-	return false
 }
