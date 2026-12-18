@@ -17,7 +17,7 @@ use crate::api::{
     StreamEvent,
 };
 use crate::state::{AppRoute, DesktopSettings, read_api_token};
-use crate::theme::{GruvboxPalette, apply_theme};
+use crate::theme::{GruvboxPalette, ThemePreference, apply_theme};
 
 use super::actions::{
     CycleTheme, NavigateHome, NavigateJobs, NavigateLearnings, NavigateResources, NavigateReviews,
@@ -164,12 +164,14 @@ impl AppShell {
                     cx.notify();
                 }
                 SettingsEvent::ConnectionSaved { settings, meta } => {
+                    this.boot_task = None;
                     this.settings = settings.clone();
                     this.connection_state = ConnectionState::Connected(meta.clone());
                     this.start_job_watch(cx);
                     cx.notify();
                 }
                 SettingsEvent::TokenCleared => {
+                    this.boot_task = None;
                     this.stop_job_watch();
                     this.connection_state = ConnectionState::Disconnected;
                     this.job_snapshot = JobWatchSnapshot::default();
@@ -196,6 +198,15 @@ impl AppShell {
             },
         );
 
+        let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
+            if this.settings.theme == ThemePreference::System {
+                if let Err(err) = apply_theme(ThemePreference::System, Some(window), cx) {
+                    tracing::error!("failed to sync system theme: {err:#}");
+                }
+                cx.notify();
+            }
+        });
+
         let mut shell = Self {
             settings,
             settings_path,
@@ -211,7 +222,7 @@ impl AppShell {
             command_search,
             search_open: false,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![settings_sub, search_sub],
+            _subscriptions: vec![settings_sub, search_sub, appearance_sub],
         };
 
         shell.focus_handle.focus(window, cx);
@@ -233,11 +244,6 @@ impl AppShell {
     /// Returns the current gRPC connection state.
     pub fn connection_state(&self) -> &ConnectionState {
         &self.connection_state
-    }
-
-    /// Returns the latest `WatchJobs` snapshot.
-    pub fn job_snapshot(&self) -> &JobWatchSnapshot {
-        &self.job_snapshot
     }
 
     /// Returns true while the `Cmd+K` search modal is open.
@@ -309,6 +315,8 @@ impl AppShell {
             return;
         }
         self.search_open = false;
+        self.command_search
+            .update(cx, |search, cx| search.cancel_pending(cx));
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -341,6 +349,7 @@ impl AppShell {
 
     /// Configures `GrpcClient`, runs `OpsService.GetMeta`, and starts `OpsService.WatchJobs`.
     pub fn connect_with_config(&mut self, cfg: &ConnectionConfig, cx: &mut Context<Self>) {
+        self.boot_task = None;
         if let Err(err) = cx.global::<GrpcClient>().configure(cfg) {
             self.connection_state = ConnectionState::Disconnected;
             self.stop_job_watch();
@@ -365,10 +374,15 @@ impl AppShell {
                         this.connection_state = ConnectionState::Connected(meta);
                     }
                     Ok(Err(err)) => {
-                        this.connection_state = ConnectionState::Reconnecting {
-                            attempt: 1,
-                            last_error: err.to_string(),
-                        };
+                        if err.is_retryable() {
+                            this.connection_state = ConnectionState::Reconnecting {
+                                attempt: 1,
+                                last_error: err.to_string(),
+                            };
+                        } else {
+                            this.connection_state = ConnectionState::Failed(err.to_string());
+                            this.stop_job_watch();
+                        }
                     }
                     Err(_) => {
                         this.connection_state = ConnectionState::Disconnected;
@@ -405,6 +419,9 @@ impl AppShell {
                                 attempt,
                                 last_error: error,
                             };
+                        }
+                        StreamEvent::Failed(error) => {
+                            this.connection_state = ConnectionState::Failed(error);
                         }
                     }
                     cx.notify();
@@ -447,18 +464,27 @@ impl AppShell {
         self.boot_task = Some(cx.spawn_in(window, async move |view, cx| {
             let token_res = read_task.await;
             let _ = view.update_in(cx, |this, window, cx| {
-                if let Ok(Some(token)) = token_res {
-                    let sv = this.settings_view.clone();
-                    sv.update(cx, |sv, cx| {
-                        sv.set_token_from_keychain(Some(token.clone()), window, cx);
-                    });
-                    if !this.settings.grpc_url.trim().is_empty() {
-                        let cfg = ConnectionConfig {
-                            grpc_url: this.settings.grpc_url.clone(),
-                            token,
-                        };
-                        this.connect_with_config(&cfg, cx);
-                        return;
+                if !matches!(this.connection_state, ConnectionState::Disconnected) {
+                    return;
+                }
+                match token_res {
+                    Ok(Some(token)) => {
+                        let sv = this.settings_view.clone();
+                        sv.update(cx, |sv, cx| {
+                            sv.set_token_from_keychain(Some(token.clone()), window, cx);
+                        });
+                        if !this.settings.grpc_url.trim().is_empty() {
+                            let cfg = ConnectionConfig {
+                                grpc_url: this.settings.grpc_url.clone(),
+                                token,
+                            };
+                            this.connect_with_config(&cfg, cx);
+                            return;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        tracing::warn!("keychain token lookup failed: {err:#}");
                     }
                 }
                 if matches!(this.route, AppRoute::Home) {
@@ -623,6 +649,29 @@ impl AppShell {
                 .child(
                     h_flex().gap_2().child(
                         Button::new("disconnected-open-settings")
+                            .primary()
+                            .small()
+                            .label("Open Settings")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate(AppRoute::Settings, window, cx);
+                            })),
+                    ),
+                )
+                .into_any_element(),
+            ConnectionState::Failed(error) => v_flex()
+                .w_full()
+                .max_w(px(820.))
+                .gap(px(12.))
+                .child(phase_placeholder(
+                    "Connection Failed",
+                    &self.settings.grpc_url,
+                    error,
+                    "Error",
+                    palette,
+                ))
+                .child(
+                    h_flex().gap_2().child(
+                        Button::new("failed-open-settings")
                             .primary()
                             .small()
                             .label("Open Settings")

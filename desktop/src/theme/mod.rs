@@ -192,7 +192,11 @@ pub fn apply_theme(
     window: Option<&mut Window>,
     cx: &mut App,
 ) -> anyhow::Result<ThemeMode> {
-    let system_mode = ThemeMode::from(cx.window_appearance());
+    let appearance = window
+        .as_ref()
+        .map(|w| w.appearance())
+        .unwrap_or_else(|| cx.window_appearance());
+    let system_mode = ThemeMode::from(appearance);
     let mode = pref.resolve_mode(system_mode);
     let config = match mode {
         ThemeMode::Dark => dark_theme_config()?,

@@ -7,6 +7,6 @@ pub use credentials::{
 };
 pub use route::{AppRoute, NavSection};
 pub use settings::{
-    DEFAULT_GRPC_URL, DesktopSettings, ImportedCliConfig, SettingsError, default_settings_path,
-    import_cli_config, import_cli_config_from_paths,
+    DEFAULT_GRPC_URL, DesktopSettings, ImportedCliConfig, SettingsError, cli_config_candidates,
+    default_settings_path, import_cli_config, import_cli_config_from_paths,
 };

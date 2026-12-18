@@ -26,10 +26,19 @@ const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
 
 /// Active endpoint URL and Bearer token for the desktop gRPC client.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ConnectionConfig {
     pub grpc_url: String,
     pub token: String,
+}
+
+impl std::fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionConfig")
+            .field("grpc_url", &self.grpc_url)
+            .field("token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Summary counts returned by `OpsService.GetMeta`.
@@ -97,6 +106,7 @@ pub enum ConnectionState {
         attempt: u32,
         last_error: String,
     },
+    Failed(String),
 }
 
 /// Record kind filter tabs in the Command Search palette.
@@ -274,6 +284,7 @@ pub enum StreamEvent<T> {
     Connected,
     Item(T),
     Reconnecting { attempt: u32, error: String },
+    Failed(String),
 }
 
 /// Owns a `WatchJobs` stream task and aborts it on drop.
@@ -405,7 +416,7 @@ impl GrpcClient {
         poll_interval_seconds: i32,
         initial_backoff: Duration,
     ) -> JobWatchSubscription {
-        let (tx, receiver) = async_channel::unbounded();
+        let (tx, receiver) = async_channel::bounded(32);
         let active = Arc::clone(&self.active);
         let handle = self.runtime.spawn(async move {
             watch_jobs_loop(active, poll_interval_seconds, initial_backoff, tx).await;
@@ -561,19 +572,7 @@ async fn watch_jobs_loop(
                             break;
                         }
                         Err(status) => {
-                            let err = ApiError::from(status);
-                            attempt = attempt.saturating_add(1);
-                            let retryable = err.is_retryable();
-                            let message = err.to_string();
-                            if tx
-                                .send(StreamEvent::Reconnecting {
-                                    attempt,
-                                    error: message,
-                                })
-                                .await
-                                .is_err()
-                                || !retryable
-                            {
+                            if !emit_stream_error(&tx, &mut attempt, status).await {
                                 return;
                             }
                             break;
@@ -582,19 +581,7 @@ async fn watch_jobs_loop(
                 }
             }
             Err(status) => {
-                let err = ApiError::from(status);
-                attempt = attempt.saturating_add(1);
-                let retryable = err.is_retryable();
-                let message = err.to_string();
-                if tx
-                    .send(StreamEvent::Reconnecting {
-                        attempt,
-                        error: message,
-                    })
-                    .await
-                    .is_err()
-                    || !retryable
-                {
+                if !emit_stream_error(&tx, &mut attempt, status).await {
                     return;
                 }
             }
@@ -603,4 +590,24 @@ async fn watch_jobs_loop(
         tokio::time::sleep(backoff).await;
         backoff = backoff.saturating_mul(2).min(MAX_RECONNECT_BACKOFF);
     }
+}
+
+async fn emit_stream_error(
+    tx: &async_channel::Sender<StreamEvent<JobWatchSnapshot>>,
+    attempt: &mut u32,
+    status: tonic::Status,
+) -> bool {
+    let err = ApiError::from(status);
+    let message = err.to_string();
+    if !err.is_retryable() {
+        let _ = tx.send(StreamEvent::Failed(message)).await;
+        return false;
+    }
+    *attempt = attempt.saturating_add(1);
+    tx.send(StreamEvent::Reconnecting {
+        attempt: *attempt,
+        error: message,
+    })
+    .await
+    .is_ok()
 }

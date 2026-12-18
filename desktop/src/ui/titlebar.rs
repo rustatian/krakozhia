@@ -47,6 +47,12 @@ fn status_badge_style(state: &ConnectionState, palette: GruvboxPalette) -> Statu
             bg: palette.danger_bg,
             border: palette.danger_border,
         },
+        ConnectionState::Failed(_) => StatusBadgeStyle {
+            label: "Connection Error".to_string(),
+            fg: palette.danger,
+            bg: palette.danger_bg,
+            border: palette.danger_border,
+        },
     }
 }
 

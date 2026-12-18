@@ -153,26 +153,6 @@ impl AppRoute {
         }
     }
 
-    /// Returns the short title shown in the workspace header.
-    pub fn title(&self) -> String {
-        match self {
-            Self::Home => "Overview".to_string(),
-            Self::Project { name } => format!("Project: {name}"),
-            Self::Reviews => "Code Reviews".to_string(),
-            Self::ReviewDetail { id } => format!("Review {id}"),
-            Self::Tutorials => "Learn the PR".to_string(),
-            Self::TutorialDetail { id } => format!("Tutorial {id}"),
-            Self::Document { id } => format!("Document: {id}"),
-            Self::Note { id } => format!("Note: {id}"),
-            Self::Learnings => "Learnings".to_string(),
-            Self::Resources => "Curated Resources".to_string(),
-            Self::Instructions => "Global Instructions".to_string(),
-            Self::Prompts => "Prompts".to_string(),
-            Self::Jobs => "Enrichment Jobs".to_string(),
-            Self::Settings => "Connection & Settings".to_string(),
-        }
-    }
-
     /// Returns the breadcrumb string shown in the macOS titlebar.
     pub fn breadcrumb(&self) -> String {
         match self {

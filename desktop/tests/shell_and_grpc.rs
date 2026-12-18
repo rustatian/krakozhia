@@ -660,15 +660,38 @@ async fn grpc_client_auth_rejection_and_search_success(cx: &mut TestAppContext) 
     let server = MockGrpcServer::start();
     let client = GrpcClient::new().expect("create GrpcClient");
 
-    let bad_rx = client.validate_connection(ConnectionConfig {
+    let bad_cfg = ConnectionConfig {
         grpc_url: server.grpc_url.clone(),
         token: "wrong-token".to_string(),
-    });
+    };
+    let bad_debug = format!("{bad_cfg:?}");
+    assert!(bad_debug.contains("[REDACTED]"));
+    assert!(!bad_debug.contains("wrong-token"));
+
+    let bad_rx = client.validate_connection(bad_cfg.clone());
     let bad_err = cx
         .spawn(async move |_| bad_rx.recv().await.expect("receive auth rejection"))
         .await
         .expect_err("wrong bearer token must fail");
     assert!(bad_err.is_unauthenticated());
+
+    client
+        .configure(&bad_cfg)
+        .expect("configure wrong bearer client");
+    let bad_sub = client.watch_jobs_with_backoff(1, Duration::from_millis(20));
+    let bad_watch_rx = bad_sub.receiver.clone();
+    let first_watch_event = cx
+        .spawn(async move |_| {
+            let first = bad_watch_rx
+                .recv()
+                .await
+                .expect("receive terminal auth WatchJobs failure");
+            assert!(bad_watch_rx.recv().await.is_err());
+            first
+        })
+        .await;
+    assert!(matches!(first_watch_event, StreamEvent::Failed(_)));
+    drop(bad_sub);
 
     client
         .configure(&ConnectionConfig {

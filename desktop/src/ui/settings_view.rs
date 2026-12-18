@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -13,7 +13,7 @@ use gpui_component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_f
 
 use crate::api::{ConnectionConfig, GrpcClient, ServerMeta, normalize_grpc_url};
 use crate::state::{
-    DesktopSettings, delete_api_token, import_cli_config, import_cli_config_from_paths,
+    DesktopSettings, cli_config_candidates, delete_api_token, import_cli_config_from_paths,
     write_api_token,
 };
 use crate::theme::{GruvboxPalette, ThemePreference, apply_theme};
@@ -132,27 +132,15 @@ impl SettingsView {
         self.token_input.read(cx).value().trim().len()
     }
 
-    /// Returns whether a Keychain token is recorded as present.
-    pub fn has_saved_token(&self) -> bool {
-        self.has_saved_token
-    }
-
-    /// Returns the most recent connection validation or import status banner.
-    pub fn last_status(&self) -> Option<&Result<String, String>> {
-        self.last_status.as_ref()
+    fn show_error(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.last_status = Some(Err(message.clone()));
+        push_toast(window, NotificationType::Error, &message, cx);
+        cx.notify();
     }
 
     /// Imports URL and token from standard workstation CLI config locations.
     pub fn import_from_cli(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match import_cli_config() {
-            Ok(imported) => self.apply_imported_config(imported, window, cx),
-            Err(err) => {
-                let message = err.to_string();
-                self.last_status = Some(Err(message.clone()));
-                push_toast(window, NotificationType::Error, &message, cx);
-                cx.notify();
-            }
-        }
+        self.import_from_cli_paths(&cli_config_candidates(), window, cx);
     }
 
     /// Imports URL and token from an explicit candidate path slice (used by automated tests).
@@ -164,12 +152,7 @@ impl SettingsView {
     ) {
         match import_cli_config_from_paths(paths) {
             Ok(imported) => self.apply_imported_config(imported, window, cx),
-            Err(err) => {
-                let message = err.to_string();
-                self.last_status = Some(Err(message.clone()));
-                push_toast(window, NotificationType::Error, &message, cx);
-                cx.notify();
-            }
+            Err(err) => self.show_error(err.to_string(), window, cx),
         }
     }
 
@@ -196,21 +179,18 @@ impl SettingsView {
 
     /// Validates connection settings via `OpsService.GetMeta`, then persists settings and Keychain token.
     pub fn test_and_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.testing {
+            return;
+        }
         let grpc_url = self.grpc_url_input.read(cx).value().trim().to_string();
         let token = self.token_input.read(cx).value().trim().to_string();
 
         if let Err(err) = normalize_grpc_url(&grpc_url) {
-            let message = err.to_string();
-            self.last_status = Some(Err(message.clone()));
-            push_toast(window, NotificationType::Error, &message, cx);
-            cx.notify();
+            self.show_error(err.to_string(), window, cx);
             return;
         }
         if token.is_empty() {
-            let message = "API token is required".to_string();
-            self.last_status = Some(Err(message.clone()));
-            push_toast(window, NotificationType::Error, &message, cx);
-            cx.notify();
+            self.show_error("API token is required".to_string(), window, cx);
             return;
         }
 
@@ -224,74 +204,76 @@ impl SettingsView {
 
         self.pending_task = Some(cx.spawn_in(window, async move |view, cx| {
             let validation = rx.recv().await;
+            let meta = match validation {
+                Ok(Ok(meta)) => meta,
+                Ok(Err(err)) => {
+                    let _ = view.update_in(cx, |this, window, cx| {
+                        this.testing = false;
+                        this.show_error(err.to_string(), window, cx);
+                    });
+                    return;
+                }
+                Err(_) => {
+                    let _ = view.update_in(cx, |this, window, cx| {
+                        this.testing = false;
+                        this.show_error(
+                            "Connection validation task closed unexpectedly".to_string(),
+                            window,
+                            cx,
+                        );
+                    });
+                    return;
+                }
+            };
+
+            let keychain_result = match cx.update(|_, cx| write_api_token(&cfg.token, cx)) {
+                Ok(task) => task.await,
+                Err(err) => Err(err),
+            };
+
             let _ = view.update_in(cx, |this, window, cx| {
                 this.testing = false;
-                match validation {
-                    Ok(Ok(meta)) => {
-                        let save_keychain = write_api_token(&cfg.token, cx);
-                        let next_settings = DesktopSettings {
-                            grpc_url: cfg.grpc_url.clone(),
-                            ..this.settings.clone()
-                        };
-                        if let Err(err) = next_settings.save_to(&settings_path) {
-                            let message = err.to_string();
-                            this.last_status = Some(Err(message.clone()));
-                            push_toast(window, NotificationType::Error, &message, cx);
-                            cx.notify();
-                            return;
-                        }
-                        if let Err(err) = cx.global::<GrpcClient>().configure(&cfg) {
-                            let message = err.to_string();
-                            this.last_status = Some(Err(message.clone()));
-                            push_toast(window, NotificationType::Error, &message, cx);
-                            cx.notify();
-                            return;
-                        }
-
-                        this.settings = next_settings.clone();
-                        this.has_saved_token = true;
-                        let success_msg = format!(
-                            "Connected to Krakozhia {} (DB: {}, inference: {})",
-                            meta.version, meta.database_status, meta.inference_status
-                        );
-                        this.last_status = Some(Ok(success_msg.clone()));
-                        push_toast(window, NotificationType::Success, &success_msg, cx);
-                        cx.emit(SettingsEvent::ConnectionSaved {
-                            settings: next_settings,
-                            meta,
-                        });
-                        cx.notify();
-
-                        this.pending_task = Some(cx.spawn_in(window, async move |view, cx| {
-                            if let Err(err) = save_keychain.await {
-                                let _ = view.update_in(cx, |this, window, cx| {
-                                    let msg = format!("Keychain save warning: {err}");
-                                    this.last_status = Some(Err(msg.clone()));
-                                    push_toast(window, NotificationType::Warning, &msg, cx);
-                                    cx.notify();
-                                });
-                            }
-                        }));
-                    }
-                    Ok(Err(err)) => {
-                        let message = err.to_string();
-                        this.last_status = Some(Err(message.clone()));
-                        push_toast(window, NotificationType::Error, &message, cx);
-                        cx.notify();
-                    }
-                    Err(_) => {
-                        let message = "Connection validation task closed unexpectedly".to_string();
-                        this.last_status = Some(Err(message.clone()));
-                        push_toast(window, NotificationType::Error, &message, cx);
-                        cx.notify();
-                    }
+                if let Err(err) = keychain_result {
+                    this.show_error(
+                        format!("Failed to save API token to Keychain: {err}"),
+                        window,
+                        cx,
+                    );
+                    return;
                 }
+                let next_settings = DesktopSettings {
+                    grpc_url: cfg.grpc_url.clone(),
+                    ..this.settings.clone()
+                };
+                if let Err(err) = next_settings.save_to(&settings_path) {
+                    this.show_error(err.to_string(), window, cx);
+                    return;
+                }
+                if let Err(err) = cx.global::<GrpcClient>().configure(&cfg) {
+                    this.show_error(err.to_string(), window, cx);
+                    return;
+                }
+
+                this.settings = next_settings.clone();
+                this.has_saved_token = true;
+                let success_msg = format!(
+                    "Connected to Krakozhia {} (DB: {}, inference: {})",
+                    meta.version, meta.database_status, meta.inference_status
+                );
+                this.last_status = Some(Ok(success_msg.clone()));
+                push_toast(window, NotificationType::Success, &success_msg, cx);
+                cx.emit(SettingsEvent::ConnectionSaved {
+                    settings: next_settings,
+                    meta,
+                });
+                cx.notify();
             });
         }));
     }
 
     /// Removes the saved API token from macOS Keychain and resets the active gRPC channel.
     pub fn clear_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.testing = false;
         self.token_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.has_saved_token = false;
@@ -396,11 +378,6 @@ impl SettingsView {
         }
         cx.emit(SettingsEvent::SettingsUpdated(self.settings.clone()));
         cx.notify();
-    }
-
-    /// Returns the path of the non-secret settings file backing this view.
-    pub fn settings_path(&self) -> &Path {
-        &self.settings_path
     }
 }
 

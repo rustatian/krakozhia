@@ -144,14 +144,11 @@ impl CommandSearch {
         self.schedule_search(false, cx);
     }
 
-    /// Returns the active query string.
-    pub fn query(&self, cx: &gpui::App) -> String {
-        self.query_input.read(cx).value().to_string()
-    }
-
-    /// Returns the active record kind tab filter.
-    pub fn kind(&self) -> SearchKind {
-        self.kind
+    /// Cancels any queued or in-flight search request when closing the overlay.
+    pub fn cancel_pending(&mut self, cx: &mut Context<Self>) {
+        self.pending_search_task = None;
+        self.loading = false;
+        cx.notify();
     }
 
     /// Returns the currently highlighted hit index.
@@ -293,10 +290,14 @@ impl Render for CommandSearch {
             } else {
                 hit.title.clone()
             };
-            let meta_line = if !hit.heading_path.trim().is_empty() {
-                format!("{} · {}", hit.project, hit.heading_path)
-            } else {
-                hit.project.clone()
+            let meta_line = match (
+                hit.project.trim().is_empty(),
+                hit.heading_path.trim().is_empty(),
+            ) {
+                (false, false) => format!("{} · {}", hit.project, hit.heading_path),
+                (false, true) => hit.project.clone(),
+                (true, false) => hit.heading_path.clone(),
+                (true, true) => String::new(),
             };
             let snippet = if !hit.snippet.trim().is_empty() {
                 hit.snippet.clone()

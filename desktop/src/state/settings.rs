@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -11,6 +13,8 @@ use crate::theme::ThemePreference;
 
 /// Default gRPC endpoint presented on initial launch.
 pub const DEFAULT_GRPC_URL: &str = "grpcs://kb-grpc.lab.rustatian.me:9090";
+
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Errors returned while loading, saving, or importing desktop settings.
 #[derive(Debug, Error)]
@@ -57,11 +61,6 @@ impl Default for DesktopSettings {
 }
 
 impl DesktopSettings {
-    /// Returns the standard macOS settings file path.
-    pub fn default_path() -> Result<PathBuf, SettingsError> {
-        default_settings_path()
-    }
-
     /// Loads settings from `path`, returning defaults when the file does not exist yet.
     pub fn load_from(path: &Path) -> Result<Self, SettingsError> {
         match fs::read_to_string(path) {
@@ -92,25 +91,38 @@ impl DesktopSettings {
             })?;
         encoded.push('\n');
 
+        let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let file_name = path
             .file_name()
             .and_then(OsStr::to_str)
             .unwrap_or("settings.json");
-        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
-        fs::write(&tmp_path, encoded.as_bytes()).map_err(|source| SettingsError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            SettingsError::Io {
+        let tmp_path =
+            path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|source| SettingsError::Io {
                 path: tmp_path.clone(),
                 source,
-            }
-        })?;
-        fs::rename(&tmp_path, path).map_err(|source| SettingsError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+            })?;
+        if let Err(source) = file.write_all(encoded.as_bytes()) {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SettingsError::Io {
+                path: tmp_path,
+                source,
+            });
+        }
+        drop(file);
+        if let Err(source) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SettingsError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
         Ok(())
     }
 }
@@ -126,14 +138,24 @@ pub fn default_settings_path() -> Result<PathBuf, SettingsError> {
 }
 
 /// Connection endpoint and Bearer token imported from a local CLI `config.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ImportedCliConfig {
     pub grpc_url: String,
     pub token: String,
     pub source_path: PathBuf,
 }
 
-#[derive(Debug, Deserialize)]
+impl std::fmt::Debug for ImportedCliConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImportedCliConfig")
+            .field("grpc_url", &self.grpc_url)
+            .field("token", &"[REDACTED]")
+            .field("source_path", &self.source_path)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 struct CliConfigFile {
     #[serde(default)]
     url: String,
@@ -172,12 +194,16 @@ pub fn cli_config_candidates_with(
     paths
 }
 
-/// Imports `grpc_url` (or fallback `url`) and `token` from the user's CLI configuration file.
-pub fn import_cli_config() -> Result<ImportedCliConfig, SettingsError> {
+/// Returns candidate CLI config paths from `KRAKOZHIA_CONFIG` and `HOME`.
+pub fn cli_config_candidates() -> Vec<PathBuf> {
     let env_override = std::env::var_os("KRAKOZHIA_CONFIG");
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    let candidates = cli_config_candidates_with(env_override.as_deref(), home.as_deref());
-    import_cli_config_from_paths(&candidates)
+    cli_config_candidates_with(env_override.as_deref(), home.as_deref())
+}
+
+/// Imports `grpc_url` (or fallback `url`) and `token` from the user's CLI configuration file.
+pub fn import_cli_config() -> Result<ImportedCliConfig, SettingsError> {
+    import_cli_config_from_paths(&cli_config_candidates())
 }
 
 /// Reads and validates the first existing CLI config file from `candidates`.
@@ -362,5 +388,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn imported_cli_config_debug_redacts_token() {
+        let imported = ImportedCliConfig {
+            grpc_url: "grpcs://kb-grpc.lab.rustatian.me:9090".to_string(),
+            token: "super-secret-cli-token".to_string(),
+            source_path: PathBuf::from("/tmp/config.json"),
+        };
+        let rendered = format!("{imported:?}");
+        assert!(rendered.contains("[REDACTED]"));
+        assert!(!rendered.contains("super-secret-cli-token"));
     }
 }

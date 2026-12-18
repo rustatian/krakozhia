@@ -59,13 +59,13 @@ fn parse_bare_host_port(raw: &str) -> Result<NormalizedTarget, ApiError> {
                 "invalid grpc target {raw:?}: expected host:port or url"
             ))
         })?;
-        if host.contains(':') || host.trim().is_empty() {
+        if host.contains(':') || host.is_empty() {
             return Err(ApiError::InvalidUrl(format!(
                 "invalid grpc target {raw:?}: expected host:port or url"
             )));
         }
         HostPort {
-            host: host.trim().to_string(),
+            host: host.to_string(),
             port_str: port_part,
         }
     };
@@ -119,9 +119,9 @@ pub fn normalize_grpc_url(raw: &str) -> Result<NormalizedTarget, ApiError> {
     let parsed = Url::parse(trimmed)
         .map_err(|err| ApiError::InvalidUrl(format!("invalid grpc url {raw:?}: {err}")))?;
     if !parsed.username().is_empty() || parsed.password().is_some() || trimmed.contains('@') {
-        return Err(ApiError::InvalidUrl(format!(
-            "invalid grpc url {raw:?}: userinfo is not supported"
-        )));
+        return Err(ApiError::InvalidUrl(
+            "invalid grpc url: userinfo is not supported".to_string(),
+        ));
     }
     if parsed.query().is_some()
         || parsed.fragment().is_some()
@@ -132,19 +132,9 @@ pub fn normalize_grpc_url(raw: &str) -> Result<NormalizedTarget, ApiError> {
         )));
     }
 
-    let host = parsed
-        .host_str()
-        .map(str::trim)
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| {
-            ApiError::InvalidUrl(format!("invalid grpc url {raw:?}: host is required"))
-        })?;
-
-    if parsed.port() == Some(0) {
-        return Err(ApiError::InvalidUrl(format!(
-            "invalid grpc url {raw:?}: port must be between 1 and 65535"
-        )));
-    }
+    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
+        ApiError::InvalidUrl(format!("invalid grpc url {raw:?}: host is required"))
+    })?;
 
     let scheme_lower = parsed.scheme().to_ascii_lowercase();
     let spec = match scheme_lower.as_str() {
@@ -381,5 +371,13 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn userinfo_rejection_never_echoes_credentials() {
+        let err = normalize_grpc_url("grpcs://user:secret-pass@host:9090")
+            .expect_err("userinfo url must fail")
+            .to_string();
+        assert!(!err.contains("secret-pass"));
     }
 }
