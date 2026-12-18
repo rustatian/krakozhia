@@ -1,10 +1,9 @@
 package tutorialworker
 
 import (
-	"bytes"
+	"context"
 	json "encoding/json/v2"
-	"net/http"
-	"net/http/httptest"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,10 +13,103 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/store"
 )
+
+type fakeTutorialWorkerServer struct {
+	pb.UnimplementedTutorialServiceServer
+	watchGlobalEvents    func(*pb.WatchGlobalTutorialEventsRequest, grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error
+	claimTutorial        func(context.Context, *pb.ClaimTutorialRequest) (*pb.ClaimTutorialResponse, error)
+	heartbeatTutorial    func(context.Context, *pb.HeartbeatTutorialRequest) (*pb.HeartbeatTutorialResponse, error)
+	getTutorial          func(context.Context, *pb.GetTutorialRequest) (*pb.GetTutorialResponse, error)
+	updateTutorialStatus func(context.Context, *pb.UpdateTutorialStatusRequest) (*pb.UpdateTutorialStatusResponse, error)
+}
+
+func (s *fakeTutorialWorkerServer) WatchGlobalTutorialEvents(req *pb.WatchGlobalTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error {
+	if s.watchGlobalEvents != nil {
+		return s.watchGlobalEvents(req, stream)
+	}
+	return status.Error(codes.NotFound, "not found")
+}
+
+func (s *fakeTutorialWorkerServer) ClaimTutorial(ctx context.Context, req *pb.ClaimTutorialRequest) (*pb.ClaimTutorialResponse, error) {
+	if s.claimTutorial != nil {
+		return s.claimTutorial(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func (s *fakeTutorialWorkerServer) HeartbeatTutorial(ctx context.Context, req *pb.HeartbeatTutorialRequest) (*pb.HeartbeatTutorialResponse, error) {
+	if s.heartbeatTutorial != nil {
+		return s.heartbeatTutorial(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func (s *fakeTutorialWorkerServer) GetTutorial(ctx context.Context, req *pb.GetTutorialRequest) (*pb.GetTutorialResponse, error) {
+	if s.getTutorial != nil {
+		return s.getTutorial(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func (s *fakeTutorialWorkerServer) UpdateTutorialStatus(ctx context.Context, req *pb.UpdateTutorialStatusRequest) (*pb.UpdateTutorialStatusResponse, error) {
+	if s.updateTutorialStatus != nil {
+		return s.updateTutorialStatus(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+type fakeTutorialReviewServer struct {
+	pb.UnimplementedReviewServiceServer
+	getReview func(context.Context, *pb.GetReviewRequest) (*pb.GetReviewResponse, error)
+}
+
+func (s *fakeTutorialReviewServer) GetReview(ctx context.Context, req *pb.GetReviewRequest) (*pb.GetReviewResponse, error) {
+	if s.getReview != nil {
+		return s.getReview(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func startFakeTutorialWorkerServer(t *testing.T, tutSrv pb.TutorialServiceServer, revSrv pb.ReviewServiceServer) (string, *apiclient.Client) {
+	t.Helper()
+	var lc net.ListenConfig
+	lis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	grpcSrv := grpc.NewServer()
+	if tutSrv != nil {
+		pb.RegisterTutorialServiceServer(grpcSrv, tutSrv)
+	}
+	if revSrv != nil {
+		pb.RegisterReviewServiceServer(grpcSrv, revSrv)
+	}
+	go func() {
+		_ = grpcSrv.Serve(lis)
+	}()
+	addr := "grpc://" + lis.Addr().String()
+	client, err := apiclient.New(addr, "tok")
+	if err != nil {
+		grpcSrv.Stop()
+		_ = lis.Close()
+		t.Fatalf("apiclient.New: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		grpcSrv.Stop()
+		_ = lis.Close()
+	})
+	return addr, client
+}
 
 func TestValidateWorkerConfig(t *testing.T) {
 	t.Parallel()
@@ -232,20 +324,19 @@ func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 		t.Fatalf("standalone prompt unexpected: %s", standalonePrompt)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/v1/reviews/rev_bad" {
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.MarshalWrite(w, api.ReviewDetailResponse{
-				Review: store.Review{ID: "rev_bad", Project: "mini"},
-				Files:  []store.ReviewFile{{Path: "../review.json", ChangeType: store.FileChangeAdded, AfterContent: "x"}},
-			})
-			return
-		}
-		http.NotFound(w, r)
-	}))
-	defer srv.Close()
+	_, client := startFakeTutorialWorkerServer(t, nil, &fakeTutorialReviewServer{
+		getReview: func(_ context.Context, req *pb.GetReviewRequest) (*pb.GetReviewResponse, error) {
+			if req.GetReviewId() != "rev_bad" {
+				return nil, status.Error(codes.NotFound, "not found")
+			}
+			return &pb.GetReviewResponse{
+				Review: &pb.Review{Id: "rev_bad", Project: "mini"},
+				Files:  []*pb.ReviewFile{{Path: "../review.json", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "x"}},
+			}, nil
+		},
+	})
 
-	w := newTutorialWorker(apiclient.New(srv.URL, "tok"), &Config{})
+	w := newTutorialWorker(client, &Config{})
 	if err := w.materializeReviewReference(t.Context(), t.TempDir(), "rev_bad"); err == nil {
 		t.Fatal("expected traversal path rejection, got nil")
 	}
@@ -261,83 +352,100 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 		tutID := "tut_gen_ok"
 
 		var mu sync.Mutex
-		tutStatus := store.TutorialStatusRequested
+		tutStatus := pb.TutorialStatus_TUTORIAL_STATUS_REQUESTED
 		savedConvID := ""
 		var claims atomic.Int32
 		var heartbeats atomic.Int32
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/events":
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = w.Write([]byte(": connected\n\nevent: tutorial.requested\ndata: {\"event\":\"tutorial.requested\",\"tutorial_id\":\"tut_gen_ok\",\"project\":\"krakozhia\",\"status\":\"requested\"}\n\n"))
-				if f, ok := w.(http.Flusher); ok {
-					f.Flush()
+		addr, client := startFakeTutorialWorkerServer(t, &fakeTutorialWorkerServer{
+			watchGlobalEvents: func(_ *pb.WatchGlobalTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error {
+				if err := stream.Send(&pb.WatchGlobalTutorialEventsResponse{
+					Event: &pb.TutorialEvent{
+						Event:      "tutorial.requested",
+						TutorialId: tutID,
+						Project:    "krakozhia",
+						Status:     pb.TutorialStatus_TUTORIAL_STATUS_REQUESTED,
+					},
+				}); err != nil {
+					return err
 				}
-				<-r.Context().Done()
-			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/claim":
+				<-stream.Context().Done()
+				return nil
+			},
+			claimTutorial: func(_ context.Context, req *pb.ClaimTutorialRequest) (*pb.ClaimTutorialResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
 				claims.Add(1)
 				mu.Lock()
-				tutStatus = store.TutorialStatusGenerating
+				tutStatus = pb.TutorialStatus_TUTORIAL_STATUS_GENERATING
 				mu.Unlock()
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, api.ClaimTutorialResponse{
+				return &pb.ClaimTutorialResponse{
 					Claimed:  true,
-					Tutorial: store.Tutorial{ID: tutID, Project: "krakozhia", Status: store.TutorialStatusGenerating},
-				})
-			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/heartbeat":
+					Tutorial: &pb.Tutorial{Id: tutID, Project: "krakozhia", Status: pb.TutorialStatus_TUTORIAL_STATUS_GENERATING},
+				}, nil
+			},
+			heartbeatTutorial: func(_ context.Context, req *pb.HeartbeatTutorialRequest) (*pb.HeartbeatTutorialResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
 				heartbeats.Add(1)
-				w.WriteHeader(http.StatusNoContent)
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/"+tutID:
+				return &pb.HeartbeatTutorialResponse{}, nil
+			},
+			getTutorial: func(_ context.Context, req *pb.GetTutorialRequest) (*pb.GetTutorialResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
 				mu.Lock()
 				curStatus := tutStatus
 				curConv := savedConvID
 				mu.Unlock()
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, api.TutorialDetailResponse{
-					Tutorial: store.Tutorial{
-						ID:                   tutID,
-						ReviewID:             &revID,
+				return &pb.GetTutorialResponse{
+					Tutorial: &pb.Tutorial{
+						Id:                   tutID,
+						ReviewId:             &revID,
 						Project:              "krakozhia",
 						Title:                "Mini VFS",
 						FocusPrompt:          "Focus on inode locking",
 						Status:               curStatus,
-						SourceConversationID: curConv,
+						SourceConversationId: curConv,
 					},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/"+revID:
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, api.ReviewDetailResponse{
-					Review: store.Review{ID: revID, Project: "krakozhia", Title: "Add VFS", Branch: "feat/vfs", Status: store.ReviewStatusOpen},
-					Files: []store.ReviewFile{
-						{Path: "pkg/vfs.go", ChangeType: store.FileChangeAdded, AfterContent: "package vfs\n", UnifiedDiff: "+package vfs\n"},
-					},
-				})
-			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/status":
-				var req api.UpdateTutorialStatusRequest
-				if err := json.UnmarshalRead(r.Body, &req); err != nil {
-					http.Error(w, err.Error(), http.StatusBadRequest)
-					return
+				}, nil
+			},
+			updateTutorialStatus: func(_ context.Context, req *pb.UpdateTutorialStatusRequest) (*pb.UpdateTutorialStatusResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
 				}
 				mu.Lock()
-				tutStatus = req.Status
-				if req.SourceConversationID != "" {
-					savedConvID = req.SourceConversationID
+				tutStatus = req.GetStatus()
+				if req.GetSourceConversationId() != "" {
+					savedConvID = req.GetSourceConversationId()
 				}
+				curConv := savedConvID
 				mu.Unlock()
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, store.Tutorial{ID: tutID, Status: req.Status, SourceConversationID: savedConvID})
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
+				return &pb.UpdateTutorialStatusResponse{
+					Tutorial: &pb.Tutorial{Id: tutID, Status: req.GetStatus(), SourceConversationId: curConv},
+				}, nil
+			},
+		}, &fakeTutorialReviewServer{
+			getReview: func(_ context.Context, req *pb.GetReviewRequest) (*pb.GetReviewResponse, error) {
+				if req.GetReviewId() != revID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				return &pb.GetReviewResponse{
+					Review: &pb.Review{Id: revID, Project: "krakozhia", Title: "Add VFS", Branch: "feat/vfs", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+					Files: []*pb.ReviewFile{
+						{Path: "pkg/vfs.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package vfs\n", UnifiedDiff: "+package vfs\n"},
+					},
+				}, nil
+			},
+		})
 
 		markerFile := filepath.Join(t.TempDir(), "saw-ref.txt")
 		scriptPath := writeHelperAgentScript(t, map[string]string{
 			"KRK_HELPER_MODE":   "gen_ok",
 			"KRK_HELPER_MARKER": markerFile,
-			"KRK_HELPER_URL":    srv.URL,
+			"KRK_HELPER_URL":    addr,
 			"KRK_HELPER_TUT_ID": tutID,
 		})
 
@@ -350,7 +458,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			Once:            true,
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
-		if err := Run(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
+		if err := Run(t.Context(), client, &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 		if claims.Load() != 1 {
@@ -362,8 +470,8 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if tutStatus != store.TutorialStatusReady || savedConvID != "conv-gen-42" {
-			t.Fatalf("final status=%q conv=%q", tutStatus, savedConvID)
+		if tutStatus != pb.TutorialStatus_TUTORIAL_STATUS_READY || savedConvID != "conv-gen-42" {
+			t.Fatalf("final status=%v conv=%q", tutStatus, savedConvID)
 		}
 	})
 
@@ -372,41 +480,52 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 
 		tutID := "tut_gen_fail"
 		var mu sync.Mutex
-		var gotReq api.UpdateTutorialStatusRequest
+		var gotReq *pb.UpdateTutorialStatusRequest
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/events":
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = w.Write([]byte(": connected\n\nevent: tutorial.requested\ndata: {\"event\":\"tutorial.requested\",\"tutorial_id\":\"tut_gen_fail\",\"project\":\"krakozhia\",\"status\":\"requested\"}\n\n"))
-				if f, ok := w.(http.Flusher); ok {
-					f.Flush()
+		_, client := startFakeTutorialWorkerServer(t, &fakeTutorialWorkerServer{
+			watchGlobalEvents: func(_ *pb.WatchGlobalTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error {
+				if err := stream.Send(&pb.WatchGlobalTutorialEventsResponse{
+					Event: &pb.TutorialEvent{
+						Event:      "tutorial.requested",
+						TutorialId: tutID,
+						Project:    "krakozhia",
+						Status:     pb.TutorialStatus_TUTORIAL_STATUS_REQUESTED,
+					},
+				}); err != nil {
+					return err
 				}
-				<-r.Context().Done()
-			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/claim":
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, api.ClaimTutorialResponse{
+				<-stream.Context().Done()
+				return nil
+			},
+			claimTutorial: func(_ context.Context, req *pb.ClaimTutorialRequest) (*pb.ClaimTutorialResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				return &pb.ClaimTutorialResponse{
 					Claimed:  true,
-					Tutorial: store.Tutorial{ID: tutID, Project: "krakozhia", Status: store.TutorialStatusGenerating},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/"+tutID:
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, api.TutorialDetailResponse{
-					Tutorial: store.Tutorial{ID: tutID, Project: "krakozhia", Title: "Broken", Status: store.TutorialStatusGenerating},
-				})
-			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/status":
-				var req api.UpdateTutorialStatusRequest
-				_ = json.UnmarshalRead(r.Body, &req)
+					Tutorial: &pb.Tutorial{Id: tutID, Project: "krakozhia", Status: pb.TutorialStatus_TUTORIAL_STATUS_GENERATING},
+				}, nil
+			},
+			getTutorial: func(_ context.Context, req *pb.GetTutorialRequest) (*pb.GetTutorialResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				return &pb.GetTutorialResponse{
+					Tutorial: &pb.Tutorial{Id: tutID, Project: "krakozhia", Title: "Broken", Status: pb.TutorialStatus_TUTORIAL_STATUS_GENERATING},
+				}, nil
+			},
+			updateTutorialStatus: func(_ context.Context, req *pb.UpdateTutorialStatusRequest) (*pb.UpdateTutorialStatusResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
 				mu.Lock()
 				gotReq = req
 				mu.Unlock()
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, store.Tutorial{ID: tutID, Status: req.Status})
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
+				return &pb.UpdateTutorialStatusResponse{
+					Tutorial: &pb.Tutorial{Id: tutID, Status: req.GetStatus()},
+				}, nil
+			},
+		}, nil)
 
 		scriptPath := writeHelperAgentScript(t, map[string]string{
 			"KRK_HELPER_MODE": "gen_fail",
@@ -420,16 +539,16 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			Once:            true,
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
-		if err := Run(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
+		if err := Run(t.Context(), client, &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		if gotReq.Status != store.TutorialStatusFailed {
-			t.Fatalf("status = %q, want failed", gotReq.Status)
+		if gotReq.GetStatus() != pb.TutorialStatus_TUTORIAL_STATUS_FAILED {
+			t.Fatalf("status = %v, want failed", gotReq.GetStatus())
 		}
-		if strings.Contains(gotReq.ErrorMessage, fakeTestSecret()) || !strings.Contains(gotReq.ErrorMessage, "redacted") {
-			t.Fatalf("unexpected error_message: %q", gotReq.ErrorMessage)
+		if strings.Contains(gotReq.GetErrorMessage(), fakeTestSecret()) || !strings.Contains(gotReq.GetErrorMessage(), "redacted") {
+			t.Fatalf("unexpected error_message: %q", gotReq.GetErrorMessage())
 		}
 	})
 
@@ -437,55 +556,66 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 		t.Parallel()
 
 		tutID := "tut_lease_lost"
-		var gotStaleQuery atomic.Value
+		var gotStaleSeconds atomic.Int32
 		var statusWrites atomic.Int32
 		var hbCalls atomic.Int32
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/events":
-				gotStaleQuery.Store(r.URL.Query().Get("stale_after_seconds"))
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = w.Write([]byte(": connected\n\nevent: tutorial.requested\ndata: {\"event\":\"tutorial.requested\",\"tutorial_id\":\"tut_lease_lost\",\"project\":\"krakozhia\",\"status\":\"requested\"}\n\n"))
-				if f, ok := w.(http.Flusher); ok {
-					f.Flush()
-				}
-				<-r.Context().Done()
-			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/claim":
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, api.ClaimTutorialResponse{
-					Claimed: true,
-					Tutorial: store.Tutorial{
-						ID:         tutID,
+		_, client := startFakeTutorialWorkerServer(t, &fakeTutorialWorkerServer{
+			watchGlobalEvents: func(req *pb.WatchGlobalTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error {
+				gotStaleSeconds.Store(req.GetStaleAfterSeconds())
+				if err := stream.Send(&pb.WatchGlobalTutorialEventsResponse{
+					Event: &pb.TutorialEvent{
+						Event:      "tutorial.requested",
+						TutorialId: tutID,
 						Project:    "krakozhia",
-						Status:     store.TutorialStatusGenerating,
+						Status:     pb.TutorialStatus_TUTORIAL_STATUS_REQUESTED,
+					},
+				}); err != nil {
+					return err
+				}
+				<-stream.Context().Done()
+				return nil
+			},
+			claimTutorial: func(_ context.Context, req *pb.ClaimTutorialRequest) (*pb.ClaimTutorialResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				return &pb.ClaimTutorialResponse{
+					Claimed: true,
+					Tutorial: &pb.Tutorial{
+						Id:         tutID,
+						Project:    "krakozhia",
+						Status:     pb.TutorialStatus_TUTORIAL_STATUS_GENERATING,
 						ClaimToken: "clm_old_a",
 					},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/"+tutID:
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, api.TutorialDetailResponse{
-					Tutorial: store.Tutorial{
-						ID:         tutID,
+				}, nil
+			},
+			getTutorial: func(_ context.Context, req *pb.GetTutorialRequest) (*pb.GetTutorialResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				return &pb.GetTutorialResponse{
+					Tutorial: &pb.Tutorial{
+						Id:         tutID,
 						Project:    "krakozhia",
 						Title:      "Lease Lost",
-						Status:     store.TutorialStatusGenerating,
+						Status:     pb.TutorialStatus_TUTORIAL_STATUS_GENERATING,
 						ClaimToken: "clm_old_a",
 					},
-				})
-			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/heartbeat":
+				}, nil
+			},
+			heartbeatTutorial: func(_ context.Context, req *pb.HeartbeatTutorialRequest) (*pb.HeartbeatTutorialResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
 				hbCalls.Add(1)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusConflict)
-				_, _ = w.Write([]byte(`{"error":"lease held by worker-b"}`))
-			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/status":
+				return nil, status.Error(codes.FailedPrecondition, "lease held by worker-b")
+			},
+			updateTutorialStatus: func(_ context.Context, _ *pb.UpdateTutorialStatusRequest) (*pb.UpdateTutorialStatusResponse, error) {
 				statusWrites.Add(1)
-				w.WriteHeader(http.StatusConflict)
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
+				return nil, status.Error(codes.FailedPrecondition, "lease conflict")
+			},
+		}, nil)
 
 		scriptPath := writeHelperAgentScript(t, map[string]string{
 			"KRK_HELPER_MODE": "gen_sleep",
@@ -500,14 +630,14 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
 		start := time.Now()
-		if err := Run(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
+		if err := Run(t.Context(), client, &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 		if elapsed := time.Since(start); elapsed > 3*time.Second {
 			t.Fatalf("worker did not cancel agent promptly after heartbeat conflict (%v)", elapsed)
 		}
-		if got := gotStaleQuery.Load(); got != "90" {
-			t.Fatalf("stale_after_seconds query = %v, want \"90\"", got)
+		if got := gotStaleSeconds.Load(); got != 90 {
+			t.Fatalf("stale_after_seconds = %d, want 90", got)
 		}
 		if hbCalls.Load() == 0 {
 			t.Fatalf("expected heartbeat attempt")
@@ -523,56 +653,76 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 		tutID := "tut_qa_fallback"
 		var updatedConv atomic.Value
 
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/events":
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = w.Write([]byte(": connected\n\nevent: tutorial.comment.created\ndata: {\"event\":\"tutorial.comment.created\",\"tutorial_id\":\"tut_qa_fallback\",\"step_index\":1,\"comment\":{\"id\":7,\"tutorial_id\":\"tut_qa_fallback\",\"step_index\":1,\"file_path\":\"cmd/main.go\",\"side\":\"file\",\"start_line\":1,\"end_line\":2,\"author\":\"human\",\"body\":\"Why this error?\",\"status\":\"open\",\"created_at\":\"2026-12-11T00:00:00Z\",\"updated_at\":\"2026-12-11T00:00:00Z\"},\"next_after_comment\":7}\n\n"))
-				if f, ok := w.(http.Flusher); ok {
-					f.Flush()
+		_, client := startFakeTutorialWorkerServer(t, &fakeTutorialWorkerServer{
+			watchGlobalEvents: func(_ *pb.WatchGlobalTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchGlobalTutorialEventsResponse]) error {
+				if err := stream.Send(&pb.WatchGlobalTutorialEventsResponse{
+					Event: &pb.TutorialEvent{
+						Event:      "tutorial.comment.created",
+						TutorialId: tutID,
+						StepIndex:  new(int32(1)),
+						Comment: &pb.TutorialComment{
+							Id:         7,
+							TutorialId: tutID,
+							StepIndex:  1,
+							FilePath:   "cmd/main.go",
+							Side:       pb.CommentSide_COMMENT_SIDE_FILE,
+							StartLine:  1,
+							EndLine:    2,
+							Author:     pb.CommentAuthor_COMMENT_AUTHOR_HUMAN,
+							Body:       "Why this error?",
+							Status:     pb.CommentStatus_COMMENT_STATUS_OPEN,
+						},
+						NextAfterComment: 7,
+					},
+				}); err != nil {
+					return err
 				}
-				<-r.Context().Done()
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/"+tutID:
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, api.TutorialDetailResponse{
-					Tutorial: store.Tutorial{
-						ID:                   tutID,
+				<-stream.Context().Done()
+				return nil
+			},
+			getTutorial: func(_ context.Context, req *pb.GetTutorialRequest) (*pb.GetTutorialResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				return &pb.GetTutorialResponse{
+					Tutorial: &pb.Tutorial{
+						Id:                   tutID,
 						Project:              "krakozhia",
 						Title:                "QA Tutorial",
-						Status:               store.TutorialStatusReady,
-						SourceConversationID: "expired-conv",
+						Status:               pb.TutorialStatus_TUTORIAL_STATUS_READY,
+						SourceConversationId: "expired-conv",
 					},
-					Files: []store.TutorialFile{
-						{StepIndex: 1, Path: "cmd/main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\nfunc main() {}\n"},
+					Files: []*pb.TutorialFile{
+						{StepIndex: 1, Path: "cmd/main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\nfunc main() {}\n"},
 					},
-					Comments: []store.TutorialCommentThread{
+					Comments: []*pb.TutorialCommentThread{
 						{
-							Root: store.TutorialComment{
-								ID:         7,
-								TutorialID: tutID,
+							Root: &pb.TutorialComment{
+								Id:         7,
+								TutorialId: tutID,
 								StepIndex:  1,
 								FilePath:   "cmd/main.go",
-								Side:       store.TutorialCommentSideFile,
+								Side:       pb.CommentSide_COMMENT_SIDE_FILE,
 								StartLine:  1,
 								EndLine:    2,
-								Author:     store.CommentAuthorHuman,
+								Author:     pb.CommentAuthor_COMMENT_AUTHOR_HUMAN,
 								Body:       "Why this error?",
-								Status:     store.CommentStatusOpen,
+								Status:     pb.CommentStatus_COMMENT_STATUS_OPEN,
 							},
 						},
 					},
-				})
-			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/status":
-				var req api.UpdateTutorialStatusRequest
-				_ = json.UnmarshalRead(r.Body, &req)
-				updatedConv.Store(req.SourceConversationID)
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, store.Tutorial{ID: tutID, Status: req.Status, SourceConversationID: req.SourceConversationID})
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
+				}, nil
+			},
+			updateTutorialStatus: func(_ context.Context, req *pb.UpdateTutorialStatusRequest) (*pb.UpdateTutorialStatusResponse, error) {
+				if req.GetTutorialId() != tutID {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				updatedConv.Store(req.GetSourceConversationId())
+				return &pb.UpdateTutorialStatusResponse{
+					Tutorial: &pb.Tutorial{Id: tutID, Status: req.GetStatus(), SourceConversationId: req.GetSourceConversationId()},
+				}, nil
+			},
+		}, nil)
 
 		invocationsLog := filepath.Join(t.TempDir(), "invocations.log")
 		repoSeenFile := filepath.Join(t.TempDir(), "repo-main.go")
@@ -591,7 +741,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 			Once:            true,
 			OnceQuietWindow: 150 * time.Millisecond,
 		}
-		if err := Run(t.Context(), apiclient.New(srv.URL, "tok"), &cfg); err != nil {
+		if err := Run(t.Context(), client, &cfg); err != nil {
 			t.Fatalf("runWorkerLoop: %v", err)
 		}
 
@@ -653,21 +803,18 @@ func TestWorkerHelperProcess(t *testing.T) {
 		if err := os.WriteFile(os.Getenv("KRK_HELPER_MARKER"), data, 0o600); err != nil {
 			os.Exit(4)
 		}
-		payload, _ := json.Marshal(api.UpdateTutorialStatusRequest{
-			TutorialID: os.Getenv("KRK_HELPER_TUT_ID"),
-			Status:     store.TutorialStatusReady,
-		})
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, os.Getenv("KRK_HELPER_URL")+"/api/v1/tutorials/"+os.Getenv("KRK_HELPER_TUT_ID")+"/status", bytes.NewReader(payload))
+		client, err := apiclient.New(os.Getenv("KRK_HELPER_URL"), "tok")
 		if err != nil {
 			os.Exit(5)
 		}
-		req.Header.Set("Authorization", "Bearer tok")
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
-		if err != nil || resp.StatusCode != http.StatusOK {
+		_, updateErr := client.UpdateTutorialStatus(t.Context(), &api.UpdateTutorialStatusRequest{
+			TutorialID: os.Getenv("KRK_HELPER_TUT_ID"),
+			Status:     store.TutorialStatusReady,
+		})
+		_ = client.Close()
+		if updateErr != nil {
 			os.Exit(6)
 		}
-		_ = resp.Body.Close()
 		_, _ = os.Stdout.WriteString(`{"conversation_id":"conv-gen-42"}` + "\n")
 		os.Exit(0)
 	case "gen_fail":

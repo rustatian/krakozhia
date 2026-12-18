@@ -1,18 +1,21 @@
 package reviewworker
 
 import (
-	json "encoding/json/v2"
+	"context"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/rustatian/krakozhia/internal/api"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/rustatian/krakozhia/internal/apiclient"
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -138,37 +141,66 @@ func TestRenderReviewBundlesMD(t *testing.T) {
 	}
 }
 
+type fakeBundlesReviewServer struct {
+	pb.UnimplementedReviewServiceServer
+}
+
+func (*fakeBundlesReviewServer) GetReviewAuditContext(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+	if req.GetReviewId() != "rev_bundles" {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	return &pb.GetReviewAuditContextResponse{
+		ReviewDetail: &pb.ReviewAuditDetailPayload{
+			Review: &pb.Review{
+				Id:      "rev_bundles",
+				Project: "krakozhia",
+				Title:   "Add bundler",
+				Branch:  "feat/bundles",
+				BaseRef: "main",
+				Status:  pb.ReviewStatus_REVIEW_STATUS_OPEN,
+			},
+			Revision: &pb.ReviewRevision{
+				ReviewId: "rev_bundles",
+				Revision: 1,
+			},
+			Files: []*pb.ReviewFile{
+				{Path: "internal/cli/a.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, AddedLines: 10, DeletedLines: 2, AfterContent: "package cli\n"},
+				{Path: "internal/server/b.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AddedLines: 20, AfterContent: "package server\n"},
+				{Path: "go.sum", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, AddedLines: 50},
+			},
+		},
+	}, nil
+}
+
 func TestMaterializeReviewAuditWorkspaceBundles(t *testing.T) {
 	t.Parallel()
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/reviews/rev_bundles/audit-context" {
-			http.NotFound(w, r)
-			return
-		}
-		var resp api.ReviewAuditContextResponse
-		resp.ReviewDetail.Review = store.Review{
-			ID:      "rev_bundles",
-			Project: "krakozhia",
-			Title:   "Add bundler",
-			Branch:  "feat/bundles",
-			BaseRef: "main",
-			Status:  store.ReviewStatusOpen,
-		}
-		resp.ReviewDetail.Revision = store.ReviewRevision{ReviewID: "rev_bundles", Revision: 1}
-		resp.ReviewDetail.Files = []store.ReviewFile{
-			{Path: "internal/cli/a.go", ChangeType: store.FileChangeModified, AddedLines: 10, DeletedLines: 2, AfterContent: "package cli\n"},
-			{Path: "internal/server/b.go", ChangeType: store.FileChangeAdded, AddedLines: 20, AfterContent: "package server\n"},
-			{Path: "go.sum", ChangeType: store.FileChangeModified, AddedLines: 50},
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.MarshalWrite(w, resp)
-	}))
-	t.Cleanup(ts.Close)
+	var lc net.ListenConfig
+	lis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	grpcSrv := grpc.NewServer()
+	pb.RegisterReviewServiceServer(grpcSrv, &fakeBundlesReviewServer{})
+	go func() {
+		_ = grpcSrv.Serve(lis)
+	}()
+
+	client, err := apiclient.New("grpc://"+lis.Addr().String(), "tok")
+	if err != nil {
+		grpcSrv.Stop()
+		_ = lis.Close()
+		t.Fatalf("apiclient.New: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		grpcSrv.Stop()
+		_ = lis.Close()
+	})
 
 	ws, detail, err := materializeReviewAuditWorkspace(
 		t.Context(),
-		apiclient.New(ts.URL, "tok"),
+		client,
 		t.TempDir(),
 		nil,
 		nil,

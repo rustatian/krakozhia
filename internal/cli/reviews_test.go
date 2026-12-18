@@ -2,10 +2,8 @@ package cli_test
 
 import (
 	"bytes"
-	"compress/gzip"
+	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,12 +11,61 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli"
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/store"
 )
+
+type fakeCLIReviewServer struct {
+	pb.UnimplementedReviewServiceServer
+	createReview func(context.Context, *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error)
+	addRevision  func(context.Context, *pb.AddReviewRevisionRequest) (*pb.AddReviewRevisionResponse, error)
+	listReviews  func(context.Context, *pb.ListReviewsRequest) (*pb.ListReviewsResponse, error)
+	deleteReview func(context.Context, *pb.DeleteReviewRequest) (*pb.DeleteReviewResponse, error)
+	watchEvents  func(*pb.WatchReviewEventsRequest, grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error
+}
+
+func (s *fakeCLIReviewServer) CreateReview(ctx context.Context, req *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error) {
+	if s.createReview != nil {
+		return s.createReview(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func (s *fakeCLIReviewServer) AddReviewRevision(ctx context.Context, req *pb.AddReviewRevisionRequest) (*pb.AddReviewRevisionResponse, error) {
+	if s.addRevision != nil {
+		return s.addRevision(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func (s *fakeCLIReviewServer) ListReviews(ctx context.Context, req *pb.ListReviewsRequest) (*pb.ListReviewsResponse, error) {
+	if s.listReviews != nil {
+		return s.listReviews(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func (s *fakeCLIReviewServer) DeleteReview(ctx context.Context, req *pb.DeleteReviewRequest) (*pb.DeleteReviewResponse, error) {
+	if s.deleteReview != nil {
+		return s.deleteReview(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func (s *fakeCLIReviewServer) WatchReviewEvents(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+	if s.watchEvents != nil {
+		return s.watchEvents(req, stream)
+	}
+	return status.Error(codes.NotFound, "not found")
+}
 
 func runGitTest(t *testing.T, dir string, args ...string) string {
 	t.Helper()
@@ -62,14 +109,14 @@ func setupTempGitRepo(t *testing.T) string {
 	return repo
 }
 
-func setupCLIConfig(t *testing.T, serverURL string) {
+func setupCLIConfig(t *testing.T, serverTarget string) {
 	t.Helper()
 	home := t.TempDir()
 	cfgPath := filepath.Join(home, ".config", "krakozhia", "config.json")
 	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 		t.Fatalf("mkdir config: %v", err)
 	}
-	cfgRaw := []byte(`{"url":"` + serverURL + `","token":"secret-token","source_agent":"cli-test"}`)
+	cfgRaw := []byte(`{"url":"https://kb.test","grpc_url":"` + serverTarget + `","token":"secret-token","source_agent":"cli-test"}`)
 	if err := os.WriteFile(cfgPath, cfgRaw, 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
@@ -92,35 +139,26 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 	runGitTest(t, repo, "add", ".")
 	runGitTest(t, repo, "commit", "-m", "feat: add and modify files")
 
-	var gotEncoding string
-	var gotReq api.CreateReviewRequest
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer secret-token" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/reviews" {
-			gotEncoding = r.Header.Get("Content-Encoding")
-			if !decodeGzipJSON(t, w, r, &gotReq) {
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(api.CreateReviewResponse{
-				ReviewID: "rev_11223344",
-				Project:  gotReq.Project,
-				Revision: 1,
-				Status:   store.ReviewStatusDraft,
-				URL:      "https://kb.example.com/reviews/rev_11223344",
-				Files: []store.ReviewFileManifest{
-					{Path: "app.go", ChangeType: store.FileChangeModified, AddedLines: 1, DeletedLines: 1},
-				},
-			})
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	t.Cleanup(ts.Close)
-	setupCLIConfig(t, ts.URL)
+	var gotReq *pb.CreateReviewRequest
+	gzipStats := newGzipStatsRecorder()
+	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+			createReview: func(_ context.Context, req *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error) {
+				gotReq = req
+				return &pb.CreateReviewResponse{
+					ReviewId: "rev_11223344",
+					Project:  req.GetProject(),
+					Revision: 1,
+					Status:   pb.ReviewStatus_REVIEW_STATUS_DRAFT,
+					Url:      "https://kb.example.com/reviews/rev_11223344",
+					Files: []*pb.ReviewFileManifest{
+						{Path: "app.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, AddedLines: 1, DeletedLines: 1},
+					},
+				}, nil
+			},
+		})
+	}, grpc.StatsHandler(gzipStats))
+	setupCLIConfig(t, target)
 	t.Chdir(repo)
 
 	var stdout, stderr bytes.Buffer
@@ -128,60 +166,60 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cli.Run review push: %v", err)
 	}
-	if gotEncoding != "gzip" {
-		t.Fatalf("Content-Encoding = %q, want gzip", gotEncoding)
+	if got := gzipStats.CompressionFor(pb.ReviewService_CreateReview_FullMethodName); got != "gzip" {
+		t.Fatalf("CreateReview compression = %q, want gzip", got)
 	}
-	if gotReq.Project != "sample-repo" || gotReq.Branch != "feat/review" || gotReq.BaseRef != "main" || gotReq.SnapshotOrigin != store.SnapshotOriginCommit {
-		t.Fatalf("unexpected metadata: project=%q branch=%q base=%q origin=%q", gotReq.Project, gotReq.Branch, gotReq.BaseRef, gotReq.SnapshotOrigin)
+	if gotReq.GetProject() != "sample-repo" || gotReq.GetBranch() != "feat/review" || gotReq.GetBaseRef() != "main" || gotReq.GetSnapshotOrigin() != pb.SnapshotOrigin_SNAPSHOT_ORIGIN_COMMIT {
+		t.Fatalf("unexpected metadata: project=%q branch=%q base=%q origin=%v", gotReq.GetProject(), gotReq.GetBranch(), gotReq.GetBaseRef(), gotReq.GetSnapshotOrigin())
 	}
 
-	byPath := map[string]store.ReviewFileInput{}
-	for _, f := range gotReq.Files {
-		byPath[f.Path] = f
+	byPath := map[string]*pb.ReviewFileInput{}
+	for _, f := range gotReq.GetFiles() {
+		byPath[f.GetPath()] = f
 	}
-	if byPath["app.go"].ChangeType != store.FileChangeModified || byPath["app.go"].UnifiedDiff == "" {
+	if byPath["app.go"].GetChangeType() != pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED || byPath["app.go"].GetUnifiedDiff() == "" {
 		t.Fatalf("unexpected app.go: %+v", byPath["app.go"])
 	}
 	wantAppBefore := runGitTest(t, repo, "rev-parse", "main:app.go")
 	wantAppAfter := runGitTest(t, repo, "rev-parse", "HEAD:app.go")
-	if byPath["app.go"].BeforeSHA != wantAppBefore || byPath["app.go"].AfterSHA != wantAppAfter || wantAppBefore == wantAppAfter {
-		t.Fatalf("app.go SHAs = (%q, %q), want (%q, %q)", byPath["app.go"].BeforeSHA, byPath["app.go"].AfterSHA, wantAppBefore, wantAppAfter)
+	if byPath["app.go"].GetBeforeSha() != wantAppBefore || byPath["app.go"].GetAfterSha() != wantAppAfter || wantAppBefore == wantAppAfter {
+		t.Fatalf("app.go SHAs = (%q, %q), want (%q, %q)", byPath["app.go"].GetBeforeSha(), byPath["app.go"].GetAfterSha(), wantAppBefore, wantAppAfter)
 	}
-	if byPath["added.go"].ChangeType != store.FileChangeAdded || byPath["added.go"].AfterContent == "" {
+	if byPath["added.go"].GetChangeType() != pb.FileChangeType_FILE_CHANGE_TYPE_ADDED || byPath["added.go"].GetAfterContent() == "" {
 		t.Fatalf("unexpected added.go: %+v", byPath["added.go"])
 	}
 	wantAddedAfter := runGitTest(t, repo, "rev-parse", "HEAD:added.go")
-	if byPath["added.go"].BeforeSHA != "" || byPath["added.go"].AfterSHA != wantAddedAfter {
-		t.Fatalf("added.go SHAs = (%q, %q), want (\"\", %q)", byPath["added.go"].BeforeSHA, byPath["added.go"].AfterSHA, wantAddedAfter)
+	if byPath["added.go"].GetBeforeSha() != "" || byPath["added.go"].GetAfterSha() != wantAddedAfter {
+		t.Fatalf("added.go SHAs = (%q, %q), want (\"\", %q)", byPath["added.go"].GetBeforeSha(), byPath["added.go"].GetAfterSha(), wantAddedAfter)
 	}
-	if byPath["drop.go"].ChangeType != store.FileChangeDeleted || byPath["drop.go"].BeforeContent == "" {
+	if byPath["drop.go"].GetChangeType() != pb.FileChangeType_FILE_CHANGE_TYPE_DELETED || byPath["drop.go"].GetBeforeContent() == "" {
 		t.Fatalf("unexpected drop.go: %+v", byPath["drop.go"])
 	}
 	wantDropBefore := runGitTest(t, repo, "rev-parse", "main:drop.go")
-	if byPath["drop.go"].BeforeSHA != wantDropBefore || byPath["drop.go"].AfterSHA != "" {
-		t.Fatalf("drop.go SHAs = (%q, %q), want (%q, \"\")", byPath["drop.go"].BeforeSHA, byPath["drop.go"].AfterSHA, wantDropBefore)
+	if byPath["drop.go"].GetBeforeSha() != wantDropBefore || byPath["drop.go"].GetAfterSha() != "" {
+		t.Fatalf("drop.go SHAs = (%q, %q), want (%q, \"\")", byPath["drop.go"].GetBeforeSha(), byPath["drop.go"].GetAfterSha(), wantDropBefore)
 	}
-	if byPath["moved.go"].ChangeType != store.FileChangeRenamed || byPath["moved.go"].OldPath != "move.go" {
+	if byPath["moved.go"].GetChangeType() != pb.FileChangeType_FILE_CHANGE_TYPE_RENAMED || byPath["moved.go"].GetOldPath() != "move.go" {
 		t.Fatalf("unexpected moved.go: %+v", byPath["moved.go"])
 	}
 	wantBinAfter := runGitTest(t, repo, "rev-parse", "HEAD:bin.dat")
-	if byPath["bin.dat"].OmittedReason != "binary" || byPath["bin.dat"].AfterSHA != wantBinAfter {
+	if byPath["bin.dat"].GetOmittedReason() != "binary" || byPath["bin.dat"].GetAfterSha() != wantBinAfter {
 		t.Fatalf("expected binary omission + after_sha for bin.dat, got %+v", byPath["bin.dat"])
 	}
 	wantBigAfter := runGitTest(t, repo, "rev-parse", "HEAD:big.txt")
-	if byPath["big.txt"].OmittedReason != "too_large" || byPath["big.txt"].AfterSHA != wantBigAfter {
+	if byPath["big.txt"].GetOmittedReason() != "too_large" || byPath["big.txt"].GetAfterSha() != wantBigAfter {
 		t.Fatalf("expected too_large omission + after_sha for big.txt, got %+v", byPath["big.txt"])
 	}
 	wantGoSumBefore := runGitTest(t, repo, "rev-parse", "main:go.sum")
 	wantGoSumAfter := runGitTest(t, repo, "rev-parse", "HEAD:go.sum")
-	if byPath["go.sum"].OmittedReason != "lockfile" || byPath["go.sum"].BeforeSHA != wantGoSumBefore || byPath["go.sum"].AfterSHA != wantGoSumAfter {
+	if byPath["go.sum"].GetOmittedReason() != "lockfile" || byPath["go.sum"].GetBeforeSha() != wantGoSumBefore || byPath["go.sum"].GetAfterSha() != wantGoSumAfter {
 		t.Fatalf("expected lockfile omission + SHAs for go.sum, got %+v", byPath["go.sum"])
 	}
 	wantBunLockAfter := runGitTest(t, repo, "rev-parse", "HEAD:web/bun.lock")
-	if byPath["web/bun.lock"].OmittedReason != "lockfile" || byPath["web/bun.lock"].AfterSHA != wantBunLockAfter {
+	if byPath["web/bun.lock"].GetOmittedReason() != "lockfile" || byPath["web/bun.lock"].GetAfterSha() != wantBunLockAfter {
 		t.Fatalf("expected lockfile omission + after_sha for web/bun.lock, got %+v", byPath["web/bun.lock"])
 	}
-	if byPath["ref.go"].ChangeType != store.FileChangeContext || !strings.Contains(byPath["ref.go"].AfterContent, "const Ref = 1") {
+	if byPath["ref.go"].GetChangeType() != pb.FileChangeType_FILE_CHANGE_TYPE_CONTEXT || !strings.Contains(byPath["ref.go"].GetAfterContent(), "const Ref = 1") {
 		t.Fatalf("unexpected ref.go context: %+v", byPath["ref.go"])
 	}
 	if !strings.Contains(stdout.String(), "Review URL: https://kb.example.com/reviews/rev_11223344") {
@@ -194,8 +232,8 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cli.Run review push --range: %v", err)
 	}
-	if gotReq.Title != "Custom Range Title" || gotReq.BaseRef != "main" {
-		t.Fatalf("unexpected --range request: title=%q base=%q", gotReq.Title, gotReq.BaseRef)
+	if gotReq.GetTitle() != "Custom Range Title" || gotReq.GetBaseRef() != "main" {
+		t.Fatalf("unexpected --range request: title=%q base=%q", gotReq.GetTitle(), gotReq.GetBaseRef())
 	}
 }
 
@@ -206,51 +244,59 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	writeTestRepoFile(t, repo, "app.go", []byte("package app\n\nfunc Dirty() {}\n"))
 
 	var serverCalls atomic.Int32
-	var gotRev2Req api.AddReviewRevisionRequest
+	var gotRev2Req *pb.AddReviewRevisionRequest
 	var deletedID string
+	gzipStats := newGzipStatsRecorder()
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		serverCalls.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/reviews/rev_existing/revisions":
-			if !decodeGzipJSON(t, w, r, &gotRev2Req) {
-				return
-			}
-			_ = json.NewEncoder(w).Encode(api.CreateReviewResponse{
-				ReviewID: "rev_existing",
-				Project:  "sample-repo",
-				Revision: 2,
-				Status:   store.ReviewStatusOpen,
-				URL:      "https://kb.example.com/reviews/rev_existing",
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"reviews": []api.ReviewSummaryResponse{
-					{
-						URL:              "https://kb.example.com/reviews/rev_existing",
-						ID:               "rev_existing",
-						Project:          "sample-repo",
-						Title:            "feat: wip",
-						Branch:           "main",
-						Status:           store.ReviewStatusOpen,
-						CurrentRevision:  2,
-						UpdatedAt:        time.Now().UTC(),
-						AddedLines:       5,
-						DeletedLines:     1,
-						OpenCommentCount: 1,
+	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+			addRevision: func(_ context.Context, req *pb.AddReviewRevisionRequest) (*pb.AddReviewRevisionResponse, error) {
+				serverCalls.Add(1)
+				if req.GetReviewId() != "rev_existing" {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				gotRev2Req = req
+				return &pb.AddReviewRevisionResponse{
+					ReviewId: "rev_existing",
+					Project:  "sample-repo",
+					Revision: 2,
+					Status:   pb.ReviewStatus_REVIEW_STATUS_OPEN,
+					Url:      "https://kb.example.com/reviews/rev_existing",
+				}, nil
+			},
+			listReviews: func(_ context.Context, _ *pb.ListReviewsRequest) (*pb.ListReviewsResponse, error) {
+				serverCalls.Add(1)
+				return &pb.ListReviewsResponse{
+					Reviews: []*pb.ReviewSummary{
+						{
+							Url: "https://kb.example.com/reviews/rev_existing",
+							Review: &pb.Review{
+								Id:              "rev_existing",
+								Project:         "sample-repo",
+								Title:           "feat: wip",
+								Branch:          "main",
+								Status:          pb.ReviewStatus_REVIEW_STATUS_OPEN,
+								CurrentRevision: 2,
+								UpdatedAt:       timestamppb.Now(),
+							},
+							AddedLines:       5,
+							DeletedLines:     1,
+							OpenCommentCount: 1,
+						},
 					},
-				},
-			})
-		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/reviews/rev_existing":
-			deletedID = "rev_existing"
-			_ = json.NewEncoder(w).Encode(map[string]string{"deleted": deletedID})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	t.Cleanup(ts.Close)
-	setupCLIConfig(t, ts.URL)
+				}, nil
+			},
+			deleteReview: func(_ context.Context, req *pb.DeleteReviewRequest) (*pb.DeleteReviewResponse, error) {
+				serverCalls.Add(1)
+				if req.GetReviewId() != "rev_existing" {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				deletedID = req.GetReviewId()
+				return &pb.DeleteReviewResponse{Deleted: deletedID}, nil
+			},
+		})
+	}, grpc.StatsHandler(gzipStats))
+	setupCLIConfig(t, target)
 	t.Chdir(repo)
 
 	// 1. Without --working-tree, dirty repo with zero commits ahead tells user what to do without hitting server.
@@ -292,30 +338,33 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("review push --working-tree --review: %v", err)
 	}
-	if gotRev2Req.SnapshotOrigin != store.SnapshotOriginWorkingTree {
-		t.Fatalf("working-tree SnapshotOrigin = %q, want %q", gotRev2Req.SnapshotOrigin, store.SnapshotOriginWorkingTree)
+	if got := gzipStats.CompressionFor(pb.ReviewService_AddReviewRevision_FullMethodName); got != "gzip" {
+		t.Fatalf("AddReviewRevision compression = %q, want gzip", got)
+	}
+	if gotRev2Req.GetSnapshotOrigin() != pb.SnapshotOrigin_SNAPSHOT_ORIGIN_WORKING_TREE {
+		t.Fatalf("working-tree SnapshotOrigin = %v, want %v", gotRev2Req.GetSnapshotOrigin(), pb.SnapshotOrigin_SNAPSHOT_ORIGIN_WORKING_TREE)
 	}
 	wantUntrackedSHA := runGitTest(t, repo, "hash-object", "--", "untracked.go")
 	wantCargoSHA := runGitTest(t, repo, "hash-object", "--", "Cargo.lock")
 	wantDirtyAppBefore := runGitTest(t, repo, "rev-parse", "main:app.go")
 	wantDirtyAppAfter := runGitTest(t, repo, "hash-object", "--", "app.go")
-	hasUntracked := slices.ContainsFunc(gotRev2Req.Files, func(f store.ReviewFileInput) bool {
-		return f.Path == "untracked.go" && f.ChangeType == store.FileChangeAdded && f.AfterSHA == wantUntrackedSHA && strings.Contains(f.UnifiedDiff, "+func Untracked() {}")
+	hasUntracked := slices.ContainsFunc(gotRev2Req.GetFiles(), func(f *pb.ReviewFileInput) bool {
+		return f.GetPath() == "untracked.go" && f.GetChangeType() == pb.FileChangeType_FILE_CHANGE_TYPE_ADDED && f.GetAfterSha() == wantUntrackedSHA && strings.Contains(f.GetUnifiedDiff(), "+func Untracked() {}")
 	})
 	if !hasUntracked {
-		t.Fatalf("expected untracked.go with SHA %q in working-tree upload, got %+v", wantUntrackedSHA, gotRev2Req.Files)
+		t.Fatalf("expected untracked.go with SHA %q in working-tree upload, got %+v", wantUntrackedSHA, gotRev2Req.GetFiles())
 	}
-	hasCargoLock := slices.ContainsFunc(gotRev2Req.Files, func(f store.ReviewFileInput) bool {
-		return f.Path == "Cargo.lock" && f.OmittedReason == "lockfile" && f.AfterSHA == wantCargoSHA
+	hasCargoLock := slices.ContainsFunc(gotRev2Req.GetFiles(), func(f *pb.ReviewFileInput) bool {
+		return f.GetPath() == "Cargo.lock" && f.GetOmittedReason() == "lockfile" && f.GetAfterSha() == wantCargoSHA
 	})
 	if !hasCargoLock {
-		t.Fatalf("expected omitted Cargo.lock with after_sha %q in working-tree upload, got %+v", wantCargoSHA, gotRev2Req.Files)
+		t.Fatalf("expected omitted Cargo.lock with after_sha %q in working-tree upload, got %+v", wantCargoSHA, gotRev2Req.GetFiles())
 	}
-	hasDirtyApp := slices.ContainsFunc(gotRev2Req.Files, func(f store.ReviewFileInput) bool {
-		return f.Path == "app.go" && f.BeforeSHA == wantDirtyAppBefore && f.AfterSHA == wantDirtyAppAfter
+	hasDirtyApp := slices.ContainsFunc(gotRev2Req.GetFiles(), func(f *pb.ReviewFileInput) bool {
+		return f.GetPath() == "app.go" && f.GetBeforeSha() == wantDirtyAppBefore && f.GetAfterSha() == wantDirtyAppAfter
 	})
 	if !hasDirtyApp {
-		t.Fatalf("expected dirty app.go SHAs (%q, %q) in working-tree upload, got %+v", wantDirtyAppBefore, wantDirtyAppAfter, gotRev2Req.Files)
+		t.Fatalf("expected dirty app.go SHAs (%q, %q) in working-tree upload, got %+v", wantDirtyAppBefore, wantDirtyAppAfter, gotRev2Req.GetFiles())
 	}
 
 	// 6. List and delete subcommands.
@@ -336,23 +385,6 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	}
 }
 
-func decodeGzipJSON(t *testing.T, w http.ResponseWriter, r *http.Request, dst any) bool {
-	t.Helper()
-	gz, err := gzip.NewReader(r.Body)
-	if err != nil {
-		t.Errorf("gzip reader: %v", err)
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return false
-	}
-	defer func() { _ = gz.Close() }()
-	if err := json.NewDecoder(gz).Decode(dst); err != nil {
-		t.Errorf("decode gzip JSON: %v", err)
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return false
-	}
-	return true
-}
-
 func TestReviewCLIIgnoresExternalDiffConfig(t *testing.T) {
 	repo := setupTempGitRepo(t)
 	runGitTest(t, repo, "config", "diff.external", "false")
@@ -363,35 +395,35 @@ func TestReviewCLIIgnoresExternalDiffConfig(t *testing.T) {
 	runGitTest(t, repo, "add", "app.go")
 	runGitTest(t, repo, "commit", "-m", "feat: update app")
 
-	var gotReq api.CreateReviewRequest
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !decodeGzipJSON(t, w, r, &gotReq) {
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(api.CreateReviewResponse{
-			ReviewID: "rev_ext",
-			Project:  gotReq.Project,
-			Revision: 1,
-			Status:   store.ReviewStatusDraft,
-			URL:      "https://kb.example.com/reviews/rev_ext",
+	var gotReq *pb.CreateReviewRequest
+	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+			createReview: func(_ context.Context, req *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error) {
+				gotReq = req
+				return &pb.CreateReviewResponse{
+					ReviewId: "rev_ext",
+					Project:  req.GetProject(),
+					Revision: 1,
+					Status:   pb.ReviewStatus_REVIEW_STATUS_DRAFT,
+					Url:      "https://kb.example.com/reviews/rev_ext",
+				}, nil
+			},
 		})
-	}))
-	t.Cleanup(ts.Close)
-	setupCLIConfig(t, ts.URL)
+	})
+	setupCLIConfig(t, target)
 	t.Chdir(repo)
 
 	var out, errBuf bytes.Buffer
 	if err := cli.Run([]string{"review", "push", "--json"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
 		t.Fatalf("review push with diff.external configured failed: %v", err)
 	}
-	if len(gotReq.Files) != 1 || !strings.Contains(gotReq.Files[0].UnifiedDiff, "@@ ") || !strings.Contains(gotReq.Files[0].UnifiedDiff, "--- a/app.go") {
-		t.Fatalf("expected standard unified diff hunk despite external diff config, got: %+v", gotReq.Files)
+	if len(gotReq.GetFiles()) != 1 || !strings.Contains(gotReq.GetFiles()[0].GetUnifiedDiff(), "@@ ") || !strings.Contains(gotReq.GetFiles()[0].GetUnifiedDiff(), "--- a/app.go") {
+		t.Fatalf("expected standard unified diff hunk despite external diff config, got: %+v", gotReq.GetFiles())
 	}
 }
 
 func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
-	setupCLIConfig(t, "http://127.0.0.1:1")
+	setupCLIConfig(t, "grpc://127.0.0.1:1")
 
 	var out, errBuf bytes.Buffer
 	if err := cli.Run([]string{"review", "watch"}, bytes.NewReader(nil), &out, &errBuf); err == nil || !strings.Contains(err.Error(), "usage:") {
@@ -404,37 +436,81 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 		t.Fatal("expected error for negative --timeout")
 	}
 
-	// 1. Retry on 503 and early EOF, ignore presence/keepalive/agent events, then wake on human comment.
+	// 1. Retry on Unavailable and early EOF, ignore presence/agent events, then wake on human comment.
 	var attempts atomic.Int32
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/reviews/rev_watch/events" || r.URL.Query().Get("after_comment") != "5" {
-			http.NotFound(w, r)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer secret-token" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		n := attempts.Add(1)
-		switch n {
-		case 1:
-			w.WriteHeader(http.StatusServiceUnavailable)
-		case 2:
-			w.Header().Set("Content-Type", "text/event-stream")
-			rc := http.NewResponseController(w)
-			_, _ = w.Write([]byte("event: presence\ndata: {\"event\":\"presence\",\"review_id\":\"rev_watch\",\"agent_status\":\"listening\"}\n\n"))
-			_, _ = w.Write([]byte(": keepalive\n\n"))
-			_, _ = w.Write([]byte("event: comment.replied\ndata: {\"event\":\"comment.replied\",\"review_id\":\"rev_watch\",\"comment\":{\"id\":8,\"review_id\":\"rev_watch\",\"revision\":1,\"side\":\"after\",\"start_line\":1,\"end_line\":1,\"author\":\"agent\",\"body\":\"ignored\"}}\n\n"))
-			_ = rc.Flush()
-		default:
-			w.Header().Set("Content-Type", "text/event-stream")
-			rc := http.NewResponseController(w)
-			_, _ = w.Write([]byte("event: comment.created\ndata: {\"event\":\"comment.created\",\"review_id\":\"rev_watch\",\"revision\":1,\"comment\":{\"id\":9,\"review_id\":\"rev_watch\",\"revision\":1,\"side\":\"after\",\"start_line\":2,\"end_line\":2,\"author\":\"human\",\"body\":\"Why this guard?\"},\"next_after_comment\":9}\n\n"))
-			_ = rc.Flush()
-		}
-	}))
-	t.Cleanup(ts.Close)
-	setupCLIConfig(t, ts.URL)
+	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+			watchEvents: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+				if req.GetReviewId() != "rev_watch" || req.GetAfterComment() != 5 {
+					return status.Error(codes.NotFound, "not found")
+				}
+				n := attempts.Add(1)
+				switch n {
+				case 1:
+					return status.Error(codes.Unavailable, "unavailable")
+				case 2:
+					if err := stream.Send(&pb.WatchReviewEventsResponse{
+						Payload: &pb.WatchReviewEventsResponse_Event{
+							Event: &pb.ReviewEvent{
+								Event:       "presence",
+								ReviewId:    "rev_watch",
+								AgentStatus: pb.AgentPresenceStatus_AGENT_PRESENCE_STATUS_LISTENING,
+							},
+						},
+					}); err != nil {
+						return err
+					}
+					if err := stream.Send(&pb.WatchReviewEventsResponse{
+						Payload: &pb.WatchReviewEventsResponse_Event{
+							Event: &pb.ReviewEvent{
+								Event:    "comment.replied",
+								ReviewId: "rev_watch",
+								Comment: &pb.ReviewComment{
+									Id:        8,
+									ReviewId:  "rev_watch",
+									Revision:  1,
+									Side:      pb.CommentSide_COMMENT_SIDE_AFTER,
+									StartLine: 1,
+									EndLine:   1,
+									Author:    pb.CommentAuthor_COMMENT_AUTHOR_AGENT,
+									Body:      "ignored",
+								},
+							},
+						},
+					}); err != nil {
+						return err
+					}
+					return nil
+				default:
+					if err := stream.Send(&pb.WatchReviewEventsResponse{
+						Payload: &pb.WatchReviewEventsResponse_Event{
+							Event: &pb.ReviewEvent{
+								Event:            "comment.created",
+								ReviewId:         "rev_watch",
+								Revision:         1,
+								NextAfterComment: 9,
+								Comment: &pb.ReviewComment{
+									Id:        9,
+									ReviewId:  "rev_watch",
+									Revision:  1,
+									Side:      pb.CommentSide_COMMENT_SIDE_AFTER,
+									StartLine: 2,
+									EndLine:   2,
+									Author:    pb.CommentAuthor_COMMENT_AUTHOR_HUMAN,
+									Body:      "Why this guard?",
+								},
+							},
+						},
+					}); err != nil {
+						return err
+					}
+					<-stream.Context().Done()
+					return nil
+				}
+			},
+		})
+	})
+	setupCLIConfig(t, target)
 
 	out.Reset()
 	if err := cli.Run([]string{"review", "watch", "--after-comment", "5", "--timeout", "15s", "rev_watch"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
@@ -452,14 +528,26 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 	}
 
 	// 2. Timeout emits structured timeout JSON with next_after_comment preserved.
-	hangServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = w.Write([]byte(": connected\n\n"))
-		_ = http.NewResponseController(w).Flush()
-		<-r.Context().Done()
-	}))
-	t.Cleanup(hangServer.Close)
-	setupCLIConfig(t, hangServer.URL)
+	hangTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+			watchEvents: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+				if err := stream.Send(&pb.WatchReviewEventsResponse{
+					Payload: &pb.WatchReviewEventsResponse_InitialState{
+						InitialState: &pb.ReviewInitialState{
+							ReviewId:        "rev_hang",
+							ReviewStatus:    pb.ReviewStatus_REVIEW_STATUS_OPEN,
+							CurrentRevision: 1,
+						},
+					},
+				}); err != nil {
+					return err
+				}
+				<-stream.Context().Done()
+				return nil
+			},
+		})
+	})
+	setupCLIConfig(t, hangTarget)
 
 	out.Reset()
 	if err := cli.Run([]string{"review", "watch", "--after-comment", "7", "--timeout", "80ms", "rev_hang"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
@@ -473,58 +561,73 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 		t.Fatalf("unexpected timeout event: %+v", timeoutEv)
 	}
 
-	// 3. Non-retryable 404 fails on first attempt without retrying.
+	// 3. Non-retryable NotFound fails on first attempt without retrying.
 	var notFoundCalls atomic.Int32
-	nfServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		notFoundCalls.Add(1)
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"error":"not found"}`))
-	}))
-	t.Cleanup(nfServer.Close)
-	setupCLIConfig(t, nfServer.URL)
+	nfTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+			watchEvents: func(_ *pb.WatchReviewEventsRequest, _ grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+				notFoundCalls.Add(1)
+				return status.Error(codes.NotFound, "not found")
+			},
+		})
+	})
+	setupCLIConfig(t, nfTarget)
 
 	out.Reset()
 	err := cli.Run([]string{"review", "watch", "--timeout", "2s", "rev_missing"}, bytes.NewReader(nil), &out, &errBuf)
-	if err == nil || !strings.Contains(err.Error(), "404") || notFoundCalls.Load() != 1 {
-		t.Fatalf("expected immediate 404 fail (calls=%d), got %v", notFoundCalls.Load(), err)
+	if err == nil || !strings.Contains(err.Error(), "NotFound") || notFoundCalls.Load() != 1 {
+		t.Fatalf("expected immediate NotFound fail (calls=%d), got %v", notFoundCalls.Load(), err)
 	}
 
-	// 4. Non-retryable 401 fails immediately; retryable 429 retries cleanly; >1 MiB payload and status/delete wakeups succeed.
-	t.Run("non_retryable_401", func(t *testing.T) {
+	// 4. Non-retryable Unauthenticated fails immediately; retryable ResourceExhausted retries cleanly; >1 MiB payload and status/delete wakeups succeed.
+	t.Run("non_retryable_unauthenticated", func(t *testing.T) {
 		var calls atomic.Int32
-		authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			calls.Add(1)
-			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
-		}))
-		t.Cleanup(authSrv.Close)
-		setupCLIConfig(t, authSrv.URL)
+		authTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+				watchEvents: func(_ *pb.WatchReviewEventsRequest, _ grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+					calls.Add(1)
+					return status.Error(codes.Unauthenticated, "unauthorized")
+				},
+			})
+		})
+		setupCLIConfig(t, authTarget)
 
 		var cmdOut, cmdErr bytes.Buffer
 		err := cli.Run([]string{"review", "watch", "--timeout", "2s", "rev_auth"}, bytes.NewReader(nil), &cmdOut, &cmdErr)
-		if err == nil || !strings.Contains(err.Error(), "401") || calls.Load() != 1 {
-			t.Fatalf("expected immediate 401 fail (calls=%d), got %v", calls.Load(), err)
+		if err == nil || !strings.Contains(err.Error(), "Unauthenticated") || calls.Load() != 1 {
+			t.Fatalf("expected immediate Unauthenticated fail (calls=%d), got %v", calls.Load(), err)
 		}
 	})
 
-	t.Run("retryable_429_and_status_preserves_after_comment", func(t *testing.T) {
+	t.Run("retryable_resource_exhausted_and_status_preserves_after_comment", func(t *testing.T) {
 		var calls atomic.Int32
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			if calls.Add(1) == 1 {
-				w.WriteHeader(http.StatusTooManyRequests)
-				_, _ = w.Write([]byte(`{"error":"rate limited"}`))
-				return
-			}
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte("event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_429\",\"status\":\"changes_requested\"}\n\n"))
-			_ = http.NewResponseController(w).Flush()
-		}))
-		t.Cleanup(srv.Close)
-		setupCLIConfig(t, srv.URL)
+		rlTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+				watchEvents: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+					if calls.Add(1) == 1 {
+						return status.Error(codes.ResourceExhausted, "rate limited")
+					}
+					if err := stream.Send(&pb.WatchReviewEventsResponse{
+						Payload: &pb.WatchReviewEventsResponse_Event{
+							Event: &pb.ReviewEvent{
+								Event:    "review.status",
+								ReviewId: "rev_429",
+								Status:   store.ReviewStatusChangesRequested,
+							},
+						},
+					}); err != nil {
+						return err
+					}
+					<-stream.Context().Done()
+					return nil
+				},
+			})
+		})
+		setupCLIConfig(t, rlTarget)
 
 		var cmdOut, cmdErr bytes.Buffer
 		if err := cli.Run([]string{"review", "watch", "--after-comment", "12", "--timeout", "5s", "rev_429"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
-			t.Fatalf("watch 429 retry failed: %v", err)
+			t.Fatalf("watch ResourceExhausted retry failed: %v", err)
 		}
 		var ev api.ReviewEvent
 		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
@@ -537,28 +640,34 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 
 	t.Run("large_payload_over_1mib_and_deleted", func(t *testing.T) {
 		bigBody := strings.Repeat("a", 1200<<10)
-		bigPayload, _ := json.Marshal(api.ReviewEvent{
-			Event:    "comment.created",
-			ReviewID: "rev_big",
-			Revision: 1,
-			Comment: &store.ReviewComment{
-				ID:       42,
-				ReviewID: "rev_big",
-				Revision: 1,
-				Author:   store.CommentAuthorHuman,
-				Body:     bigBody,
-			},
-			AfterComment: 42,
+		bigTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+				watchEvents: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+					if err := stream.Send(&pb.WatchReviewEventsResponse{
+						Payload: &pb.WatchReviewEventsResponse_Event{
+							Event: &pb.ReviewEvent{
+								Event:            "comment.created",
+								ReviewId:         "rev_big",
+								Revision:         1,
+								NextAfterComment: 42,
+								Comment: &pb.ReviewComment{
+									Id:       42,
+									ReviewId: "rev_big",
+									Revision: 1,
+									Author:   pb.CommentAuthor_COMMENT_AUTHOR_HUMAN,
+									Body:     bigBody,
+								},
+							},
+						},
+					}); err != nil {
+						return err
+					}
+					<-stream.Context().Done()
+					return nil
+				},
+			})
 		})
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte("event: comment.created\ndata: "))
-			_, _ = w.Write(bigPayload)
-			_, _ = w.Write([]byte("\n\n"))
-			_ = http.NewResponseController(w).Flush()
-		}))
-		t.Cleanup(srv.Close)
-		setupCLIConfig(t, srv.URL)
+		setupCLIConfig(t, bigTarget)
 
 		var cmdOut, cmdErr bytes.Buffer
 		if err := cli.Run([]string{"review", "watch", "--timeout", "5s", "rev_big"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
@@ -572,13 +681,25 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 			t.Fatalf("unexpected large comment body len=%v", ev.Comment)
 		}
 
-		delSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte("event: review.deleted\ndata: {\"event\":\"review.deleted\",\"review_id\":\"rev_del\"}\n\n"))
-			_ = http.NewResponseController(w).Flush()
-		}))
-		t.Cleanup(delSrv.Close)
-		setupCLIConfig(t, delSrv.URL)
+		delTarget := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+				watchEvents: func(_ *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+					if err := stream.Send(&pb.WatchReviewEventsResponse{
+						Payload: &pb.WatchReviewEventsResponse_Event{
+							Event: &pb.ReviewEvent{
+								Event:    "review.deleted",
+								ReviewId: "rev_del",
+							},
+						},
+					}); err != nil {
+						return err
+					}
+					<-stream.Context().Done()
+					return nil
+				},
+			})
+		})
+		setupCLIConfig(t, delTarget)
 
 		cmdOut.Reset()
 		if err := cli.Run([]string{"review", "watch", "--after-comment", "9", "--timeout", "5s", "rev_del"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
@@ -596,10 +717,10 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 	tests := []struct {
 		name               string
 		args               []string
-		respStatusHeader   string
-		wantIgnoreApproved string
-		wantAfterComment   string
-		ssePayload         string
+		initStatus         pb.ReviewStatus
+		wantIgnoreApproved bool
+		wantAfterComment   int64
+		events             []*pb.ReviewEvent
 		wantEvent          string
 		wantStatus         string
 		wantCommentBody    string
@@ -608,10 +729,12 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		{
 			name:               "ignore_approved_skips_approved_and_wakes_on_comment",
 			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "0", "--ignore-approved", "rev_app"},
-			wantIgnoreApproved: "1",
-			wantAfterComment:   "12",
-			ssePayload: "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_app\",\"status\":\"approved\",\"next_after_comment\":12}\n\n" +
-				"event: comment.created\ndata: {\"event\":\"comment.created\",\"review_id\":\"rev_app\",\"revision\":1,\"comment\":{\"id\":15,\"review_id\":\"rev_app\",\"revision\":1,\"author\":\"human\",\"body\":\"after approve\"},\"next_after_comment\":15}\n\n",
+			wantIgnoreApproved: true,
+			wantAfterComment:   12,
+			events: []*pb.ReviewEvent{
+				{Event: "review.status", ReviewId: "rev_app", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+				{Event: "comment.created", ReviewId: "rev_app", Revision: 1, NextAfterComment: 15, Comment: &pb.ReviewComment{Id: 15, ReviewId: "rev_app", Revision: 1, Author: pb.CommentAuthor_COMMENT_AUTHOR_HUMAN, Body: "after approve"}},
+			},
 			wantEvent:       "comment.created",
 			wantCommentBody: "after approve",
 			wantOutAfter:    15,
@@ -619,40 +742,48 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		{
 			name:               "ignore_approved_still_wakes_on_archived",
 			args:               []string{"review", "watch", "--after-comment", "15", "--timeout", "0", "--ignore-approved", "rev_arch"},
-			wantIgnoreApproved: "1",
-			wantAfterComment:   "15",
-			ssePayload:         "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_arch\",\"status\":\"archived\",\"next_after_comment\":15}\n\n",
-			wantEvent:          "review.status",
-			wantStatus:         store.ReviewStatusArchived,
-			wantOutAfter:       15,
+			wantIgnoreApproved: true,
+			wantAfterComment:   15,
+			events: []*pb.ReviewEvent{
+				{Event: "review.status", ReviewId: "rev_arch", Status: store.ReviewStatusArchived, NextAfterComment: 15},
+			},
+			wantEvent:    "review.status",
+			wantStatus:   store.ReviewStatusArchived,
+			wantOutAfter: 15,
 		},
 		{
 			name:               "ignore_approved_still_wakes_on_deleted",
 			args:               []string{"review", "watch", "--after-comment", "15", "--timeout", "0", "--ignore-approved", "rev_del"},
-			wantIgnoreApproved: "1",
-			wantAfterComment:   "15",
-			ssePayload:         "event: review.deleted\ndata: {\"event\":\"review.deleted\",\"review_id\":\"rev_del\",\"next_after_comment\":15}\n\n",
-			wantEvent:          "review.deleted",
-			wantOutAfter:       15,
+			wantIgnoreApproved: true,
+			wantAfterComment:   15,
+			events: []*pb.ReviewEvent{
+				{Event: "review.deleted", ReviewId: "rev_del", NextAfterComment: 15},
+			},
+			wantEvent:    "review.deleted",
+			wantOutAfter: 15,
 		},
 		{
 			name:               "default_watch_with_zero_timeout_wakes_on_approved",
 			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "0", "rev_open"},
-			wantIgnoreApproved: "",
-			wantAfterComment:   "12",
-			ssePayload:         "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_open\",\"status\":\"approved\",\"next_after_comment\":12}\n\n",
-			wantEvent:          "review.status",
-			wantStatus:         store.ReviewStatusApproved,
-			wantOutAfter:       12,
+			wantIgnoreApproved: false,
+			wantAfterComment:   12,
+			events: []*pb.ReviewEvent{
+				{Event: "review.status", ReviewId: "rev_open", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+			},
+			wantEvent:    "review.status",
+			wantStatus:   store.ReviewStatusApproved,
+			wantOutAfter: 12,
 		},
 		{
 			name:               "ignore_approved_resets_after_revision_created_and_wakes_on_new_approve",
 			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_rev2"},
-			wantIgnoreApproved: "1",
-			wantAfterComment:   "12",
-			ssePayload: "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_rev2\",\"status\":\"approved\",\"next_after_comment\":12}\n\n" +
-				"event: revision.created\ndata: {\"event\":\"revision.created\",\"review_id\":\"rev_rev2\",\"revision\":2,\"status\":\"open\"}\n\n" +
-				"event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_rev2\",\"status\":\"approved\",\"next_after_comment\":12}\n\n",
+			wantIgnoreApproved: true,
+			wantAfterComment:   12,
+			events: []*pb.ReviewEvent{
+				{Event: "review.status", ReviewId: "rev_rev2", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+				{Event: "revision.created", ReviewId: "rev_rev2", Revision: 2, Status: store.ReviewStatusOpen},
+				{Event: "review.status", ReviewId: "rev_rev2", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+			},
 			wantEvent:    "review.status",
 			wantStatus:   store.ReviewStatusApproved,
 			wantOutAfter: 12,
@@ -660,11 +791,13 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		{
 			name:               "ignore_approved_resets_after_revision_ready_and_wakes_on_new_approve",
 			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_sync"},
-			wantIgnoreApproved: "1",
-			wantAfterComment:   "12",
-			ssePayload: "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_sync\",\"revision\":1,\"status\":\"approved\",\"next_after_comment\":12}\n\n" +
-				"event: revision.ready\ndata: {\"event\":\"revision.ready\",\"review_id\":\"rev_sync\",\"revision\":2,\"status\":\"open\"}\n\n" +
-				"event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_sync\",\"revision\":2,\"status\":\"approved\",\"next_after_comment\":12}\n\n",
+			wantIgnoreApproved: true,
+			wantAfterComment:   12,
+			events: []*pb.ReviewEvent{
+				{Event: "review.status", ReviewId: "rev_sync", Revision: 1, Status: store.ReviewStatusApproved, NextAfterComment: 12},
+				{Event: "revision.ready", ReviewId: "rev_sync", Revision: 2, Status: store.ReviewStatusOpen},
+				{Event: "review.status", ReviewId: "rev_sync", Revision: 2, Status: store.ReviewStatusApproved, NextAfterComment: 12},
+			},
 			wantEvent:    "review.status",
 			wantStatus:   store.ReviewStatusApproved,
 			wantOutAfter: 12,
@@ -672,53 +805,77 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		{
 			name:               "ignore_approved_resets_after_status_open_and_wakes_on_new_approve",
 			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_reopen"},
-			wantIgnoreApproved: "1",
-			wantAfterComment:   "12",
-			ssePayload: "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_reopen\",\"status\":\"approved\",\"next_after_comment\":12}\n\n" +
-				"event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_reopen\",\"status\":\"open\",\"next_after_comment\":12}\n\n" +
-				"event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_reopen\",\"status\":\"approved\",\"next_after_comment\":12}\n\n",
+			wantIgnoreApproved: true,
+			wantAfterComment:   12,
+			events: []*pb.ReviewEvent{
+				{Event: "review.status", ReviewId: "rev_reopen", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+				{Event: "review.status", ReviewId: "rev_reopen", Status: store.ReviewStatusOpen, NextAfterComment: 12},
+				{Event: "review.status", ReviewId: "rev_reopen", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+			},
 			wantEvent:    "review.status",
 			wantStatus:   store.ReviewStatusApproved,
 			wantOutAfter: 12,
 		},
 		{
-			name:               "ignore_approved_cleared_by_non_approved_status_header",
+			name:               "ignore_approved_cleared_by_non_approved_initial_state",
 			args:               []string{"review", "watch", "--after-comment", "12", "--timeout", "2s", "--ignore-approved", "rev_hdr"},
-			respStatusHeader:   store.ReviewStatusOpen,
-			wantIgnoreApproved: "1",
-			wantAfterComment:   "12",
-			ssePayload:         "event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_hdr\",\"status\":\"approved\",\"next_after_comment\":12}\n\n",
-			wantEvent:          "review.status",
-			wantStatus:         store.ReviewStatusApproved,
-			wantOutAfter:       12,
+			initStatus:         pb.ReviewStatus_REVIEW_STATUS_OPEN,
+			wantIgnoreApproved: true,
+			wantAfterComment:   12,
+			events: []*pb.ReviewEvent{
+				{Event: "review.status", ReviewId: "rev_hdr", Status: store.ReviewStatusApproved, NextAfterComment: 12},
+			},
+			wantEvent:    "review.status",
+			wantStatus:   store.ReviewStatusApproved,
+			wantOutAfter: 12,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			var gotIgnoreApproved, gotAfterComment atomic.Value
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotIgnoreApproved.Store(r.URL.Query().Get("ignore_approved"))
-				gotAfterComment.Store(r.URL.Query().Get("after_comment"))
-				if tc.respStatusHeader != "" {
-					w.Header().Set("X-Review-Status", tc.respStatusHeader)
-				}
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = w.Write([]byte(tc.ssePayload))
-				_ = http.NewResponseController(w).Flush()
-			}))
-			t.Cleanup(srv.Close)
-			setupCLIConfig(t, srv.URL)
+			var gotIgnoreApproved atomic.Bool
+			var gotAfterComment atomic.Int64
+			target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+				pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+					watchEvents: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+						gotIgnoreApproved.Store(req.GetIgnoreApproved())
+						gotAfterComment.Store(req.GetAfterComment())
+						if tc.initStatus != pb.ReviewStatus_REVIEW_STATUS_UNSPECIFIED {
+							if err := stream.Send(&pb.WatchReviewEventsResponse{
+								Payload: &pb.WatchReviewEventsResponse_InitialState{
+									InitialState: &pb.ReviewInitialState{
+										ReviewId:        req.GetReviewId(),
+										ReviewStatus:    tc.initStatus,
+										CurrentRevision: 1,
+									},
+								},
+							}); err != nil {
+								return err
+							}
+						}
+						for _, ev := range tc.events {
+							if err := stream.Send(&pb.WatchReviewEventsResponse{
+								Payload: &pb.WatchReviewEventsResponse_Event{Event: ev},
+							}); err != nil {
+								return err
+							}
+						}
+						<-stream.Context().Done()
+						return nil
+					},
+				})
+			})
+			setupCLIConfig(t, target)
 
 			var cmdOut, cmdErr bytes.Buffer
 			if err := cli.Run(tc.args, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
 				t.Fatalf("watch failed: %v (stderr=%s)", err, cmdErr.String())
 			}
 			if got := gotIgnoreApproved.Load(); got != tc.wantIgnoreApproved {
-				t.Fatalf("ignore_approved query = %v, want %q", got, tc.wantIgnoreApproved)
+				t.Fatalf("ignore_approved = %v, want %v", got, tc.wantIgnoreApproved)
 			}
 			if got := gotAfterComment.Load(); got != tc.wantAfterComment {
-				t.Fatalf("after_comment query = %v, want %q", got, tc.wantAfterComment)
+				t.Fatalf("after_comment = %d, want %d", got, tc.wantAfterComment)
 			}
 			var ev api.ReviewEvent
 			if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
@@ -735,33 +892,56 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 
 	t.Run("ignore_approved_reconnect_drops_flag_after_revision_created", func(t *testing.T) {
 		var calls atomic.Int32
-		var firstIgnore, secondIgnore atomic.Value
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			n := calls.Add(1)
-			if n == 1 {
-				firstIgnore.Store(r.URL.Query().Get("ignore_approved"))
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = w.Write([]byte("event: revision.created\ndata: {\"event\":\"revision.created\",\"review_id\":\"rev_reconn\",\"revision\":2,\"status\":\"open\"}\n\n"))
-				_ = http.NewResponseController(w).Flush()
-				return
-			}
-			secondIgnore.Store(r.URL.Query().Get("ignore_approved"))
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte("event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_reconn\",\"status\":\"approved\",\"next_after_comment\":12}\n\n"))
-			_ = http.NewResponseController(w).Flush()
-		}))
-		t.Cleanup(srv.Close)
-		setupCLIConfig(t, srv.URL)
+		var firstIgnore, secondIgnore atomic.Bool
+		target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+				watchEvents: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+					n := calls.Add(1)
+					if n == 1 {
+						firstIgnore.Store(req.GetIgnoreApproved())
+						if err := stream.Send(&pb.WatchReviewEventsResponse{
+							Payload: &pb.WatchReviewEventsResponse_Event{
+								Event: &pb.ReviewEvent{
+									Event:    "revision.created",
+									ReviewId: "rev_reconn",
+									Revision: 2,
+									Status:   store.ReviewStatusOpen,
+								},
+							},
+						}); err != nil {
+							return err
+						}
+						return nil
+					}
+					secondIgnore.Store(req.GetIgnoreApproved())
+					if err := stream.Send(&pb.WatchReviewEventsResponse{
+						Payload: &pb.WatchReviewEventsResponse_Event{
+							Event: &pb.ReviewEvent{
+								Event:            "review.status",
+								ReviewId:         "rev_reconn",
+								Status:           store.ReviewStatusApproved,
+								NextAfterComment: 12,
+							},
+						},
+					}); err != nil {
+						return err
+					}
+					<-stream.Context().Done()
+					return nil
+				},
+			})
+		})
+		setupCLIConfig(t, target)
 
 		var cmdOut, cmdErr bytes.Buffer
 		if err := cli.Run([]string{"review", "watch", "--after-comment", "12", "--timeout", "3s", "--ignore-approved", "rev_reconn"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
 			t.Fatalf("watch reconnect failed: %v (stderr=%s)", err, cmdErr.String())
 		}
-		if got := firstIgnore.Load(); got != "1" {
-			t.Fatalf("first ignore_approved = %v, want \"1\"", got)
+		if !firstIgnore.Load() {
+			t.Fatal("first ignore_approved = false, want true")
 		}
-		if got := secondIgnore.Load(); got != "" {
-			t.Fatalf("second ignore_approved after revision.created = %v, want empty", got)
+		if secondIgnore.Load() {
+			t.Fatal("second ignore_approved after revision.created = true, want false")
 		}
 		var ev api.ReviewEvent
 		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
@@ -774,33 +954,63 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 
 	t.Run("ignore_approved_reconnect_scopes_to_original_revision", func(t *testing.T) {
 		var calls atomic.Int32
-		var secondIgnoreRev atomic.Value
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			n := calls.Add(1)
-			if n == 1 {
-				w.Header().Set("X-Review-Status", store.ReviewStatusApproved)
-				w.Header().Set("X-Review-Revision", "1")
-				w.Header().Set("Content-Type", "text/event-stream")
-				_, _ = w.Write([]byte(": connected\n\n"))
-				_ = http.NewResponseController(w).Flush()
-				return
-			}
-			secondIgnoreRev.Store(r.URL.Query().Get("ignore_approved_revision"))
-			w.Header().Set("X-Review-Status", store.ReviewStatusApproved)
-			w.Header().Set("X-Review-Revision", "2")
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = w.Write([]byte("event: review.status\ndata: {\"event\":\"review.status\",\"review_id\":\"rev_scope\",\"revision\":2,\"status\":\"approved\",\"next_after_comment\":12}\n\n"))
-			_ = http.NewResponseController(w).Flush()
-		}))
-		t.Cleanup(srv.Close)
-		setupCLIConfig(t, srv.URL)
+		var secondIgnoreRev atomic.Int32
+		target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+			pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+				watchEvents: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+					n := calls.Add(1)
+					if n == 1 {
+						if err := stream.Send(&pb.WatchReviewEventsResponse{
+							Payload: &pb.WatchReviewEventsResponse_InitialState{
+								InitialState: &pb.ReviewInitialState{
+									ReviewId:        "rev_scope",
+									ReviewStatus:    pb.ReviewStatus_REVIEW_STATUS_APPROVED,
+									CurrentRevision: 1,
+								},
+							},
+						}); err != nil {
+							return err
+						}
+						return nil
+					}
+					secondIgnoreRev.Store(req.GetIgnoreApprovedRevision())
+					if err := stream.Send(&pb.WatchReviewEventsResponse{
+						Payload: &pb.WatchReviewEventsResponse_InitialState{
+							InitialState: &pb.ReviewInitialState{
+								ReviewId:        "rev_scope",
+								ReviewStatus:    pb.ReviewStatus_REVIEW_STATUS_APPROVED,
+								CurrentRevision: 2,
+							},
+						},
+					}); err != nil {
+						return err
+					}
+					if err := stream.Send(&pb.WatchReviewEventsResponse{
+						Payload: &pb.WatchReviewEventsResponse_Event{
+							Event: &pb.ReviewEvent{
+								Event:            "review.status",
+								ReviewId:         "rev_scope",
+								Revision:         2,
+								Status:           store.ReviewStatusApproved,
+								NextAfterComment: 12,
+							},
+						},
+					}); err != nil {
+						return err
+					}
+					<-stream.Context().Done()
+					return nil
+				},
+			})
+		})
+		setupCLIConfig(t, target)
 
 		var cmdOut, cmdErr bytes.Buffer
 		if err := cli.Run([]string{"review", "watch", "--after-comment", "12", "--timeout", "3s", "--ignore-approved", "rev_scope"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
 			t.Fatalf("watch scoped reconnect failed: %v (stderr=%s)", err, cmdErr.String())
 		}
-		if got := secondIgnoreRev.Load(); got != "1" {
-			t.Fatalf("second ignore_approved_revision = %v, want \"1\"", got)
+		if got := secondIgnoreRev.Load(); got != 1 {
+			t.Fatalf("second ignore_approved_revision = %d, want 1", got)
 		}
 		var ev api.ReviewEvent
 		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
@@ -819,26 +1029,25 @@ func TestReviewPushWorkingTreeVsCleanCheckoutOrigin(t *testing.T) {
 	runGitTest(t, repo, "add", "app.go")
 	runGitTest(t, repo, "commit", "-m", "feat: published")
 
-	var lastReq api.CreateReviewRequest
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		lastReq = api.CreateReviewRequest{}
-		if !decodeGzipJSON(t, w, r, &lastReq) {
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(api.CreateReviewResponse{
-			ReviewID: "rev_origin",
-			Project:  lastReq.Project,
-			Revision: 1,
-			Status:   store.ReviewStatusDraft,
-			URL:      "https://kb.example.com/reviews/rev_origin",
+	var lastReq *pb.CreateReviewRequest
+	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterReviewServiceServer(srv, &fakeCLIReviewServer{
+			createReview: func(_ context.Context, req *pb.CreateReviewRequest) (*pb.CreateReviewResponse, error) {
+				lastReq = req
+				return &pb.CreateReviewResponse{
+					ReviewId: "rev_origin",
+					Project:  req.GetProject(),
+					Revision: 1,
+					Status:   pb.ReviewStatus_REVIEW_STATUS_DRAFT,
+					Url:      "https://kb.example.com/reviews/rev_origin",
+				}, nil
+			},
 		})
-	}))
-	t.Cleanup(ts.Close)
-	setupCLIConfig(t, ts.URL)
+	})
+	setupCLIConfig(t, target)
 	t.Chdir(repo)
 
-	push := func(args ...string) api.CreateReviewRequest {
+	push := func(args ...string) *pb.CreateReviewRequest {
 		t.Helper()
 		var out, errBuf bytes.Buffer
 		if err := cli.Run(append([]string{"review", "push", "--json"}, args...), bytes.NewReader(nil), &out, &errBuf); err != nil {
@@ -849,25 +1058,25 @@ func TestReviewPushWorkingTreeVsCleanCheckoutOrigin(t *testing.T) {
 
 	// 1. Clean checkout without --working-tree records snapshot_origin="commit".
 	cleanReq := push()
-	if cleanReq.SnapshotOrigin != store.SnapshotOriginCommit {
-		t.Fatalf("clean checkout SnapshotOrigin = %q, want %q", cleanReq.SnapshotOrigin, store.SnapshotOriginCommit)
+	if cleanReq.GetSnapshotOrigin() != pb.SnapshotOrigin_SNAPSHOT_ORIGIN_COMMIT {
+		t.Fatalf("clean checkout SnapshotOrigin = %v, want %v", cleanReq.GetSnapshotOrigin(), pb.SnapshotOrigin_SNAPSHOT_ORIGIN_COMMIT)
 	}
 
 	// 2. Tracked edit with --working-tree records snapshot_origin="working_tree" with the same HEAD SHA.
 	writeTestRepoFile(t, repo, "app.go", []byte("package app\n\nfunc Dirty() {}\n"))
 	dirtyReq := push("--working-tree")
-	if dirtyReq.SnapshotOrigin != store.SnapshotOriginWorkingTree {
-		t.Fatalf("tracked edit SnapshotOrigin = %q, want %q", dirtyReq.SnapshotOrigin, store.SnapshotOriginWorkingTree)
+	if dirtyReq.GetSnapshotOrigin() != pb.SnapshotOrigin_SNAPSHOT_ORIGIN_WORKING_TREE {
+		t.Fatalf("tracked edit SnapshotOrigin = %v, want %v", dirtyReq.GetSnapshotOrigin(), pb.SnapshotOrigin_SNAPSHOT_ORIGIN_WORKING_TREE)
 	}
-	if dirtyReq.HeadSHA != cleanReq.HeadSHA {
-		t.Fatalf("expected same HeadSHA %q, got %q", cleanReq.HeadSHA, dirtyReq.HeadSHA)
+	if dirtyReq.GetHeadSha() != cleanReq.GetHeadSha() {
+		t.Fatalf("expected same HeadSHA %q, got %q", cleanReq.GetHeadSha(), dirtyReq.GetHeadSha())
 	}
 
 	// 3. Untracked file on top of clean tracked files with --working-tree also records snapshot_origin="working_tree".
 	runGitTest(t, repo, "checkout", "--", "app.go")
 	writeTestRepoFile(t, repo, "untracked.go", []byte("package app\n\nfunc Untracked() {}\n"))
 	untrackedReq := push("--working-tree")
-	if untrackedReq.SnapshotOrigin != store.SnapshotOriginWorkingTree {
-		t.Fatalf("untracked file SnapshotOrigin = %q, want %q", untrackedReq.SnapshotOrigin, store.SnapshotOriginWorkingTree)
+	if untrackedReq.GetSnapshotOrigin() != pb.SnapshotOrigin_SNAPSHOT_ORIGIN_WORKING_TREE {
+		t.Fatalf("untracked file SnapshotOrigin = %v, want %v", untrackedReq.GetSnapshotOrigin(), pb.SnapshotOrigin_SNAPSHOT_ORIGIN_WORKING_TREE)
 	}
 }

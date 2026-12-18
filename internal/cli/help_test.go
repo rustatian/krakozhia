@@ -2,13 +2,16 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/rustatian/krakozhia/internal/cli"
 )
@@ -407,13 +410,21 @@ func TestCLIHelpWithoutConfig(t *testing.T) {
 	}
 }
 
-func TestCLIHelpNeverCallsHTTP(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Errorf("unexpected HTTP request during help: %s %s", r.Method, r.URL.Path)
-		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer srv.Close()
-	setupTestEnv(t, srv.URL, "secret-token")
+func TestCLIHelpNeverCallsGRPC(t *testing.T) {
+	target := startCLITestGRPC(
+		t,
+		"secret-token",
+		nil,
+		grpc.ChainUnaryInterceptor(func(_ context.Context, _ any, info *grpc.UnaryServerInfo, _ grpc.UnaryHandler) (any, error) {
+			t.Errorf("unexpected unary gRPC request during help: %s", info.FullMethod)
+			return nil, status.Error(codes.Internal, "unexpected gRPC call during help")
+		}),
+		grpc.ChainStreamInterceptor(func(_ any, _ grpc.ServerStream, info *grpc.StreamServerInfo, _ grpc.StreamHandler) error {
+			t.Errorf("unexpected stream gRPC request during help: %s", info.FullMethod)
+			return status.Error(codes.Internal, "unexpected gRPC call during help")
+		}),
+	)
+	setupTestEnv(t, target, "secret-token")
 
 	cases := []struct {
 		name string
