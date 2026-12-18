@@ -120,13 +120,11 @@ func readJSONBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	return raw, nil
 }
 
-// DecodeJSON decodes a single JSON value from r.Body up to MaxJSONBodyBytes and rejects trailing data.
-func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	raw, err := readJSONBody(w, r)
-	if err != nil {
-		return err
-	}
+func decodeJSONBytes(raw []byte, dst any, allowEmpty bool) error {
 	if len(bytes.TrimSpace(raw)) == 0 {
+		if allowEmpty {
+			return nil
+		}
 		return BadRequestError{Msg: "invalid json: empty body"}
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
@@ -135,23 +133,29 @@ func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	return nil
 }
 
+// DecodeJSON decodes a single JSON value from r.Body up to MaxJSONBodyBytes and rejects trailing data.
+func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	raw, err := readJSONBody(w, r)
+	if err != nil {
+		return err
+	}
+	return decodeJSONBytes(raw, dst, false)
+}
+
 // DecodeOptionalJSON decodes an optional JSON body up to MaxJSONBodyBytes; empty bodies are ignored.
 func DecodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	raw, err := readJSONBody(w, r)
 	if err != nil {
 		return err
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return nil
-	}
-	if err := json.Unmarshal(raw, dst); err != nil {
-		return BadRequestError{Msg: fmt.Sprintf("invalid json: %v", err)}
-	}
-	return nil
+	return decodeJSONBytes(raw, dst, true)
 }
 
 // DecodeGzipJSON decodes a plain or gzip-compressed JSON request body with bounded wire and decompressed sizes.
 func DecodeGzipJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return BadRequestError{Msg: "invalid json: empty body"}
+	}
 	limited := http.MaxBytesReader(w, r.Body, MaxGzipWireBytes)
 	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
 
@@ -185,14 +189,7 @@ func DecodeGzipJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	if len(raw) > MaxGzipUncompressedBytes {
 		return PayloadTooLargeError{Msg: "decompressed request body too large"}
 	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return BadRequestError{Msg: "invalid json: empty body"}
-	}
-
-	if err := json.Unmarshal(raw, dst); err != nil {
-		return BadRequestError{Msg: fmt.Sprintf("invalid json: %v", err)}
-	}
-	return nil
+	return decodeJSONBytes(raw, dst, false)
 }
 
 // ParseIntQuery parses an integer query parameter, returning def when empty or invalid.
@@ -207,15 +204,15 @@ func ParseIntQuery(raw string, def int) int {
 	return v
 }
 
-// ParseNonNegativeIntQuery parses an optional non-negative integer query parameter.
-func ParseNonNegativeIntQuery(raw string) (int, error) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+// ParseNonNegativeIntQuery parses an optional non-negative int query parameter from r.
+func ParseNonNegativeIntQuery(r *http.Request, key string) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(key))
+	if raw == "" {
 		return 0, nil
 	}
-	v, err := strconv.Atoi(trimmed)
+	v, err := strconv.Atoi(raw)
 	if err != nil || v < 0 {
-		return 0, BadRequestError{Msg: "query parameter must be a non-negative integer"}
+		return 0, BadRequestError{Msg: key + " must be a non-negative integer"}
 	}
 	return v, nil
 }

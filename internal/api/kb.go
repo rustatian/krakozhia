@@ -162,3 +162,8 @@ type MergeProjectRequest struct {
 	From string `json:"from"`
 	To   string `json:"to"`
 }
+
+// BenchmarksResponse wraps benchmark query and comparison results.
+type BenchmarksResponse struct {
+	Benchmarks []store.Benchmark `json:"benchmarks"`
+}

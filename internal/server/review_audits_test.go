@@ -1,11 +1,13 @@
 package server_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -38,6 +40,7 @@ type fakeAuditWorkflowClient struct {
 	followupErr  error
 	retryErr     error
 	startNotify  chan startedAuditCall
+	startBlock   <-chan struct{}
 	cancelNotify chan string
 	uiURL        string
 }
@@ -59,6 +62,9 @@ func (f *fakeAuditWorkflowClient) StartAudit(_ context.Context, workflowID strin
 	select {
 	case f.startNotify <- call:
 	default:
+	}
+	if f.startBlock != nil {
+		<-f.startBlock
 	}
 	return workflowID, runID, nil
 }
@@ -111,6 +117,7 @@ func (f *fakeAuditWorkflowClient) WorkflowURL(workflowID, runID string) string {
 type auditTestHarness struct {
 	t       *testing.T
 	store   *store.Store
+	srv     *server.Server
 	wf      *fakeAuditWorkflowClient
 	ts      *httptest.Server
 	session *mcp.ClientSession
@@ -146,7 +153,7 @@ func newAuditTestHarness(t *testing.T) *auditTestHarness {
 	}
 	t.Cleanup(func() { _ = session.Close() })
 
-	return &auditTestHarness{t: t, store: s, wf: fakeWF, ts: ts, session: session}
+	return &auditTestHarness{t: t, store: s, srv: srv, wf: fakeWF, ts: ts, session: session}
 }
 
 func (h *auditTestHarness) doJSON(method, path, token string, payload, dst any) int {
@@ -948,5 +955,83 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	}
 	if status := h.doJSON(http.MethodDelete, "/api/v1/reviews/"+created.ReviewID, "secret-token-123", nil, nil); status != http.StatusOK {
 		t.Fatalf("DELETE /api/v1/reviews/%s status = %d, want 200", created.ReviewID, status)
+	}
+}
+
+func TestServerCloseClosesTutorialStreamsBeforeWaitingReviewTasks(t *testing.T) {
+	h := newAuditTestHarness(t)
+	releaseAudit := make(chan struct{})
+	h.wf.startBlock = releaseAudit
+	t.Cleanup(func() {
+		select {
+		case <-releaseAudit:
+		default:
+			close(releaseAudit)
+		}
+	})
+
+	ctx := t.Context()
+	// Open a live global tutorial SSE stream and confirm it is connected.
+	sseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, h.ts.URL+"/api/v1/tutorials/events", http.NoBody)
+	if err != nil {
+		t.Fatalf("new SSE request: %v", err)
+	}
+	sseReq.Header.Set("Authorization", "Bearer secret-token-123")
+	sseResp, err := http.DefaultClient.Do(sseReq)
+	if err != nil {
+		t.Fatalf("connect tutorial SSE: %v", err)
+	}
+	defer func() { _ = sseResp.Body.Close() }()
+	reader := bufio.NewReader(sseResp.Body)
+	if _, err := reader.ReadString('\n'); err != nil {
+		t.Fatalf("read initial SSE handshake: %v", err)
+	}
+
+	sseClosed := make(chan error, 1)
+	go func() {
+		_, copyErr := io.Copy(io.Discard, reader)
+		sseClosed <- copyErr
+	}()
+
+	// Create and promote Rev 1 via MCP so triggerRev1AutoAudit blocks inside wf.StartAudit.
+	created := h.createSampleReview()
+	notesRes := h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
+		ReviewID:     created.ReviewID,
+		Revision:     1,
+		SummaryMD:    "Promote rev 1",
+		ReadingOrder: []string{"worker.go"},
+	})
+	if notesRes.IsError {
+		t.Fatalf("save_review_notes failed: %+v", notesRes)
+	}
+
+	select {
+	case <-h.wf.startNotify:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for rev 1 auto-audit task to start")
+	}
+
+	// Start srv.Close while the review background task is still blocked.
+	closeDone := make(chan struct{})
+	go func() {
+		h.srv.Close()
+		close(closeDone)
+	}()
+
+	// Tutorial SSE stream must close immediately without waiting for releaseAudit.
+	select {
+	case err := <-sseClosed:
+		if err != nil {
+			t.Fatalf("tutorial SSE closed with error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("tutorial SSE stream remained open while review background task blocked Close")
+	}
+
+	close(releaseAudit)
+	select {
+	case <-closeDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Server.Close to finish after releasing review task")
 	}
 }

@@ -115,23 +115,21 @@ func (s *Server) Close() {
 	if s == nil {
 		return
 	}
-	if s.reviews != nil {
-		s.reviews.Close()
-	}
 	if s.tutorials != nil {
 		s.tutorials.Close()
 	}
 	s.bgMu.Lock()
-	if s.bgClosed {
-		s.bgMu.Unlock()
-		s.bgWG.Wait()
-		return
+	var cancel context.CancelFunc
+	if !s.bgClosed {
+		s.bgClosed = true
+		cancel = s.bgCancel
 	}
-	s.bgClosed = true
-	cancel := s.bgCancel
 	s.bgMu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if s.reviews != nil {
+		s.reviews.Close()
 	}
 	s.bgWG.Wait()
 }

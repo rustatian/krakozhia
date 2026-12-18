@@ -60,7 +60,7 @@ Explore the retrieval pipeline step by step in [docs/notebooks/krakozhia_ai_memo
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
-| `/reviews`, `/reviews/{id}`, `/reviews/api/*`, `/tutorials`, `/tutorials/{id}`, `/tutorials/api/*` | Same-origin (`POST`, `DELETE`) | Go `templ` + HTMX + `@pierre/diffs` / `@pierre/trees` Web UI with lazy immutable per-file diff APIs, virtualized diff rendering, inline audit triage, fix queue, and Learn the PR tutorials |
+| `/reviews`, `/reviews/{id}`, `/reviews/{id}/htmx/*`, `/reviews/api/*`, `/tutorials`, `/tutorials/{id}`, `/tutorials/{id}/htmx/*`, `/tutorials/api/*` | Same-origin (`POST`, `DELETE`) | Go `templ` + HTMX + `@pierre/diffs` / `@pierre/trees` Web UI with HTMX mutations, lazy immutable per-file diff APIs, virtualized diff rendering, inline audit triage, fix queue, and Learn the PR tutorials |
 | `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings`, `/resources`, `/ui/htmx/*` | Same-origin (`POST`, `DELETE`) | Server-rendered Go `templ` + HTMX browser for projects (documents, notes, GitHub items, benchmarks, resources, reviews, and tutorials), global KB search, live HTMX jobs polling, editable global rules, learnings CRUD and AI merge, and curated reading resources |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
 

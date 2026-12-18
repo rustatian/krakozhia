@@ -58,6 +58,14 @@ func (s *Service) StartAudit(
 	ctx context.Context,
 	reviewID string,
 	req *api.StartReviewAuditRequest,
+) (api.ReviewAuditDetailResponse, error) {
+	return s.startAudit(ctx, reviewID, req, false)
+}
+
+func (s *Service) startAudit(
+	ctx context.Context,
+	reviewID string,
+	req *api.StartReviewAuditRequest,
 	onlyIfFirst bool,
 ) (api.ReviewAuditDetailResponse, error) {
 	if s.store == nil {
@@ -138,7 +146,7 @@ func (s *Service) triggerRev1AutoAudit(reviewID string) {
 	s.startBackground(func(bgCtx context.Context) {
 		runCtx, cancel := context.WithTimeout(bgCtx, 15*time.Second)
 		defer cancel()
-		_, err := s.StartAudit(runCtx, reviewID, &api.StartReviewAuditRequest{
+		_, err := s.startAudit(runCtx, reviewID, &api.StartReviewAuditRequest{
 			Revision: 1,
 			Mode:     store.AuditModeFull,
 		}, true)
@@ -221,7 +229,7 @@ func (s *Service) handleStartReviewAudit(w http.ResponseWriter, r *http.Request)
 		httpx.WriteError(w, err)
 		return
 	}
-	res, err := s.StartAudit(r.Context(), reviewID, &req, false)
+	res, err := s.StartAudit(r.Context(), reviewID, &req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -309,13 +317,12 @@ func (s *Service) handleGetReviewAuditContext(w http.ResponseWriter, r *http.Req
 		return
 	}
 	reviewID := strings.TrimSpace(r.PathValue("id"))
-	q := r.URL.Query()
-	revision, err := httpx.ParseNonNegativeIntQuery(q.Get("revision"))
+	revision, err := httpx.ParseNonNegativeIntQuery(r, "revision")
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	baseRevision, err := httpx.ParseNonNegativeIntQuery(q.Get("base_revision"))
+	baseRevision, err := httpx.ParseNonNegativeIntQuery(r, "base_revision")
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

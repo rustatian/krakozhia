@@ -112,15 +112,10 @@ func (s *Service) handleListReviews(w http.ResponseWriter, r *http.Request) {
 
 func (s *Service) handleGetReview(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
-	rawRev := strings.TrimSpace(r.URL.Query().Get("revision"))
-	revision := 0
-	if rawRev != "" {
-		parsed, err := strconv.Atoi(rawRev)
-		if err != nil || parsed < 0 {
-			httpx.WriteError(w, httpx.BadRequestError{Msg: "revision must be a non-negative integer"})
-			return
-		}
-		revision = parsed
+	revision, err := httpx.ParseNonNegativeIntQuery(r, "revision")
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
 	}
 	detail, err := s.store.GetReview(r.Context(), id, revision)
 	if err != nil {
@@ -394,21 +389,28 @@ func (s *Service) UpdateStatus(ctx context.Context, reviewID, status string, exp
 	return updated, nil
 }
 
+// SyncBranchResult reports the outcome of syncing a review with its remote GitHub branch.
+type SyncBranchResult struct {
+	store.SyncReviewRevisionResult
+	CommitCount int
+	Message     string
+}
+
 // SyncBranch fetches the latest branch snapshot from GitHub, creates a synced revision if changed, and broadcasts SSE updates.
-func (s *Service) SyncBranch(ctx context.Context, reviewID string) (store.SyncReviewRevisionResult, int, string, error) {
+func (s *Service) SyncBranch(ctx context.Context, reviewID string) (SyncBranchResult, error) {
 	if s.store == nil || s.branchSyncer == nil {
-		return store.SyncReviewRevisionResult{}, 0, "", httpx.ServiceUnavailableError{Msg: "branch sync is not configured"}
+		return SyncBranchResult{}, httpx.ServiceUnavailableError{Msg: "branch sync is not configured"}
 	}
 	state, err := s.store.GetReviewSyncState(ctx, reviewID)
 	if err != nil {
-		return store.SyncReviewRevisionResult{}, 0, "", err
+		return SyncBranchResult{}, err
 	}
 	if state.Review.Status == store.ReviewStatusArchived {
-		return store.SyncReviewRevisionResult{}, 0, "", fmt.Errorf("%w: review is archived, reopen it before syncing", store.ErrConflict)
+		return SyncBranchResult{}, fmt.Errorf("%w: review is archived, reopen it before syncing", store.ErrConflict)
 	}
 	repoFullName, err := s.store.ResolveReviewRepo(ctx, state.Review.Project, state.Review.RepoFullName)
 	if err != nil {
-		return store.SyncReviewRevisionResult{}, 0, "", err
+		return SyncBranchResult{}, err
 	}
 	snap, err := s.branchSyncer.FetchBranchSnapshot(ctx, &githubsync.BranchSnapshotRequest{
 		RepoFullName:       repoFullName,
@@ -420,17 +422,18 @@ func (s *Service) SyncBranch(ctx context.Context, reviewID string) (store.SyncRe
 		PrevFiles:          state.Files,
 	})
 	if err != nil {
-		return store.SyncReviewRevisionResult{}, 0, "", err
+		return SyncBranchResult{}, err
 	}
 	if snap.UpToDate {
-		return store.SyncReviewRevisionResult{
+		return SyncBranchResult{
 			ID:       reviewID,
 			Revision: state.Review.CurrentRevision,
 			HeadSHA:  snap.HeadSHA,
 			BaseSHA:  snap.BaseSHA,
 			Status:   state.Review.Status,
 			UpToDate: true,
-		}, 0, fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(snap.HeadSHA)), nil
+			Message:  fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(snap.HeadSHA)),
+		}, nil
 	}
 	res, err := s.store.SyncReviewRevision(ctx, &store.SyncReviewRevisionInput{
 		ReviewID:      reviewID,
@@ -442,7 +445,7 @@ func (s *Service) SyncBranch(ctx context.Context, reviewID string) (store.SyncRe
 		Files:         snap.Files,
 	})
 	if err != nil {
-		return store.SyncReviewRevisionResult{}, 0, "", err
+		return SyncBranchResult{}, err
 	}
 	if res.Synced {
 		s.cancelActiveAuditsForReview(ctx, res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
@@ -452,9 +455,16 @@ func (s *Service) SyncBranch(ctx context.Context, reviewID string) (store.SyncRe
 			Revision: res.Revision,
 			Status:   res.Status,
 		})
-		return res, snap.CommitCount, fmt.Sprintf("Synced Rev %d from branch %s (%s).", res.Revision, state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)), nil
+		return SyncBranchResult{
+			SyncReviewRevisionResult: res,
+			CommitCount:              snap.CommitCount,
+			Message:                  fmt.Sprintf("Synced Rev %d from branch %s (%s).", res.Revision, state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)),
+		}, nil
 	}
-	return res, 0, fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)), nil
+	return SyncBranchResult{
+		SyncReviewRevisionResult: res,
+		Message:                  fmt.Sprintf("Branch %s is already up to date (%s).", state.Review.Branch, githubsync.ShortSHA(res.HeadSHA)),
+	}, nil
 }
 
 func (s *Service) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) {
@@ -463,7 +473,7 @@ func (s *Service) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request)
 		httpx.WriteError(w, httpx.BadRequestError{Msg: "review id is required"})
 		return
 	}
-	res, commitCount, msg, err := s.SyncBranch(r.Context(), reviewID)
+	res, err := s.SyncBranch(r.Context(), reviewID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -476,8 +486,8 @@ func (s *Service) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request)
 		Status:      res.Status,
 		Synced:      res.Synced,
 		UpToDate:    !res.Synced,
-		CommitCount: commitCount,
-		Message:     msg,
+		CommitCount: res.CommitCount,
+		Message:     res.Message,
 		URL:         s.reviewURL(r.Context(), r, reviewID),
 	})
 }

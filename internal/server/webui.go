@@ -95,7 +95,7 @@ func (s *Server) webuiHandler() http.Handler {
 				Revision:  revision,
 				Mode:      mode,
 				Reviewers: reviewers,
-			}, false)
+			})
 			return resp.ReviewAuditDetail, wrapWebUIError(err)
 		},
 		CancelReviewAudit: func(ctx context.Context, reviewID, auditID, reason string) (store.ReviewAuditDetail, error) {
@@ -118,7 +118,7 @@ func (s *Server) webuiHandler() http.Handler {
 		CreateReviewComment:       s.reviews.CreateComment,
 		UpdateReviewCommentStatus: s.reviews.UpdateCommentStatus,
 		SyncReviewBranch: func(ctx context.Context, reviewID string) (int, error) {
-			res, _, _, err := s.reviews.SyncBranch(ctx, reviewID)
+			res, err := s.reviews.SyncBranch(ctx, reviewID)
 			return res.Revision, wrapWebUIError(err)
 		},
 		ReviewPresence: s.reviews.IsAgentOnline,

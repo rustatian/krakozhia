@@ -296,9 +296,7 @@ func (c *Client) QueryBenchmarks(ctx context.Context, f store.BenchmarkFilter) (
 	if f.Limit > 0 {
 		q.Set("limit", strconv.Itoa(f.Limit))
 	}
-	var out struct {
-		Benchmarks []store.Benchmark `json:"benchmarks"`
-	}
+	var out api.BenchmarksResponse
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/benchmarks?"+q.Encode(), nil, &out)
 	return out.Benchmarks, err
 }
@@ -312,9 +310,7 @@ func (c *Client) CompareBenchmarks(ctx context.Context, project, suite, metric s
 	if limit > 0 {
 		q.Set("limit", strconv.Itoa(limit))
 	}
-	var out struct {
-		Benchmarks []store.Benchmark `json:"benchmarks"`
-	}
+	var out api.BenchmarksResponse
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/benchmarks/compare?"+q.Encode(), nil, &out)
 	return out.Benchmarks, err
 }

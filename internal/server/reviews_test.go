@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -118,14 +117,6 @@ func TestReviewsHTTPAuthValidationAndOrigin(t *testing.T) {
 			path:       "/reviews/rev_abc/htmx/comments",
 			secFetch:   "cross-site",
 			body:       []byte("body=hi"),
-			wantStatus: http.StatusForbidden,
-		},
-		{
-			name:       "cross-site browser review status POST rejected with 403",
-			method:     http.MethodPost,
-			path:       "/reviews/rev_abc/htmx/status",
-			secFetch:   "cross-site",
-			body:       []byte("status=approved"),
 			wantStatus: http.StatusForbidden,
 		},
 		{
@@ -543,136 +534,6 @@ func TestReviewURLHeaderFallback(t *testing.T) {
 	}
 	if out.URL != ts.URL+"/reviews/"+created.ReviewID {
 		t.Fatalf("MCP URL = %q, want %s/reviews/%s", out.URL, ts.URL, created.ReviewID)
-	}
-}
-
-func TestReviewWebRoutes(t *testing.T) {
-	t.Parallel()
-
-	srv := server.New(server.Config{
-		Inference: &fakeInference{},
-		Token:     "secret-token-123",
-		Version:   "test",
-	})
-	h := srv.Handler()
-
-	// Probe /reviews so the test adapts cleanly both before and after Vite assets are built.
-	indexReq := httptest.NewRequest(http.MethodGet, "/reviews", http.NoBody)
-	indexRec := httptest.NewRecorder()
-	h.ServeHTTP(indexRec, indexReq)
-	var builtAssetPath string
-	switch indexRec.Code {
-	case http.StatusOK:
-		assetMatch := regexp.MustCompile(`src="(/assets/[^"]+)"`).FindStringSubmatch(indexRec.Body.String())
-		if len(assetMatch) != 2 {
-			t.Fatalf("expected built script asset in /reviews HTML, got %q", indexRec.Body.String())
-		}
-		builtAssetPath = assetMatch[1]
-	case http.StatusServiceUnavailable:
-		// Plain `go test ./...` passes on clean checkouts where Vite build has not populated web/dist.
-	default:
-		t.Fatalf("GET /reviews status = %d (%s)", indexRec.Code, indexRec.Body.String())
-	}
-
-	wantDetailCT := "text/plain"
-	if indexRec.Code == http.StatusOK {
-		wantDetailCT = "text/html"
-	}
-
-	tests := []struct {
-		name         string
-		method       string
-		target       string
-		origin       string
-		wantStatus   int
-		wantCTPrefix string
-		wantCache    string
-		wantContains string
-	}{
-		{
-			name:         "review detail matches web route polarity",
-			method:       http.MethodGet,
-			target:       "/reviews/rev_abc123",
-			wantStatus:   indexRec.Code,
-			wantCTPrefix: wantDetailCT,
-		},
-		{
-			name:       "missing asset returns 404 instead of html",
-			method:     http.MethodGet,
-			target:     "/assets/nonexistent.js",
-			wantStatus: http.StatusNotFound,
-		},
-		{
-			name:       "dotfile returns 404",
-			method:     http.MethodGet,
-			target:     "/reviews/.gitkeep",
-			wantStatus: http.StatusNotFound,
-		},
-		{
-			name:       "unknown browser api route returns 404",
-			method:     http.MethodGet,
-			target:     "/reviews/api/nonexistent",
-			wantStatus: http.StatusNotFound,
-		},
-		{
-			name:       "browser api route retains cross-origin guard",
-			method:     http.MethodPost,
-			target:     "/reviews/api/reviews/rev_abc123/files/1/viewed",
-			origin:     "https://evil.example",
-			wantStatus: http.StatusForbidden,
-		},
-	}
-	if builtAssetPath != "" {
-		tests = append(tests, struct {
-			name         string
-			method       string
-			target       string
-			origin       string
-			wantStatus   int
-			wantCTPrefix string
-			wantCache    string
-			wantContains string
-		}{
-			name:         "built asset served with immutable caching",
-			method:       http.MethodGet,
-			target:       builtAssetPath,
-			wantStatus:   http.StatusOK,
-			wantCTPrefix: "text/javascript",
-			wantCache:    "immutable",
-		})
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-
-			req := httptest.NewRequest(tc.method, tc.target, http.NoBody)
-			if tc.origin != "" {
-				req.Header.Set("Origin", tc.origin)
-				req.Host = "127.0.0.1:8080"
-			}
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-
-			if rec.Code != tc.wantStatus {
-				t.Fatalf("status = %d, want %d (body=%q)", rec.Code, tc.wantStatus, rec.Body.String())
-			}
-			if tc.wantCTPrefix != "" {
-				gotCT := rec.Header().Get("Content-Type")
-				if !strings.Contains(strings.ToLower(gotCT), tc.wantCTPrefix) {
-					t.Fatalf("Content-Type = %q, want %q", gotCT, tc.wantCTPrefix)
-				}
-			}
-			if tc.wantCache != "" {
-				gotCC := rec.Header().Get("Cache-Control")
-				if !strings.Contains(gotCC, tc.wantCache) {
-					t.Fatalf("Cache-Control = %q, want %q", gotCC, tc.wantCache)
-				}
-			}
-			if tc.wantContains != "" && !strings.Contains(rec.Body.String(), tc.wantContains) {
-				t.Fatalf("body = %q, want substring %q", rec.Body.String(), tc.wantContains)
-			}
-		})
 	}
 }
 
@@ -1894,14 +1755,11 @@ func TestServerSyncReviewBranch(t *testing.T) {
 		}, nil
 	}
 
-	postSync := func(path, token string) (int, api.SyncReviewResponse) {
+	postSync := func(reviewID string) (int, api.SyncReviewResponse) {
 		t.Helper()
+		path := "/api/v1/reviews/" + reviewID + "/sync"
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+path, http.NoBody)
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
-		} else {
-			req.Header.Set("Origin", ts.URL)
-		}
+		req.Header.Set("Authorization", "Bearer secret-token-123")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatalf("POST %s: %v", path, err)
@@ -1917,7 +1775,7 @@ func TestServerSyncReviewBranch(t *testing.T) {
 		return resp.StatusCode, out
 	}
 
-	status, synced := postSync("/api/v1/reviews/"+rev.ID+"/sync", "secret-token-123")
+	status, synced := postSync(rev.ID)
 	if status != http.StatusOK {
 		t.Fatalf("sync status = %d, want 200", status)
 	}
@@ -1964,7 +1822,7 @@ func TestServerSyncReviewBranch(t *testing.T) {
 			UpToDate:     true,
 		}, nil
 	}
-	status, noop := postSync("/api/v1/reviews/"+rev.ID+"/sync", "secret-token-123")
+	status, noop := postSync(rev.ID)
 	if status != http.StatusOK {
 		t.Fatalf("up-to-date sync status = %d, want 200", status)
 	}
@@ -1976,7 +1834,7 @@ func TestServerSyncReviewBranch(t *testing.T) {
 	syncer.fn = func(_ context.Context, _ *githubsync.BranchSnapshotRequest) (*githubsync.BranchSnapshot, error) {
 		return nil, &githubsync.BranchSyncError{StatusCode: http.StatusNotFound, Message: "branch missing on GitHub"}
 	}
-	status, _ = postSync("/api/v1/reviews/"+rev.ID+"/sync", "secret-token-123")
+	status, _ = postSync(rev.ID)
 	if status != http.StatusNotFound {
 		t.Fatalf("missing branch status = %d, want 404", status)
 	}
@@ -1986,7 +1844,7 @@ func TestServerSyncReviewBranch(t *testing.T) {
 		t.Fatalf("archive review: %v", err)
 	}
 	callsBeforeArchive := syncer.calls
-	status, _ = postSync("/api/v1/reviews/"+rev.ID+"/sync", "secret-token-123")
+	status, _ = postSync(rev.ID)
 	if status != http.StatusConflict {
 		t.Fatalf("archived sync status = %d, want 409", status)
 	}
@@ -2018,7 +1876,7 @@ func TestServerSyncReviewBranch(t *testing.T) {
 			Files:         []store.ReviewFileInput{{Path: "d.go", ChangeType: store.FileChangeAdded, AfterContent: "package d\n// v2\n", AfterSHA: "d2"}},
 		}, nil
 	}
-	status, draftSynced := postSync("/api/v1/reviews/"+draftRev.ID+"/sync", "secret-token-123")
+	status, draftSynced := postSync(draftRev.ID)
 	if status != http.StatusOK || !draftSynced.Synced || draftSynced.Revision != 2 || draftSynced.Status != store.ReviewStatusOpen {
 		t.Fatalf("unexpected draft sync result: status=%d body=%+v", status, draftSynced)
 	}

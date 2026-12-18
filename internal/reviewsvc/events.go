@@ -388,14 +388,10 @@ func (s *Service) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request
 		}
 		ignoreApproved = parsed
 	}
-	var ignoreApprovedRev int
-	if raw := strings.TrimSpace(r.URL.Query().Get("ignore_approved_revision")); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed < 0 {
-			httpx.WriteError(w, httpx.BadRequestError{Msg: "ignore_approved_revision must be a non-negative integer"})
-			return
-		}
-		ignoreApprovedRev = parsed
+	ignoreApprovedRev, err := httpx.ParseNonNegativeIntQuery(r, "ignore_approved_revision")
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
 	}
 	if s.store == nil {
 		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})

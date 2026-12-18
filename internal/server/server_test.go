@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -33,6 +34,7 @@ import (
 type fakeInference struct {
 	healthErr      error
 	embedErr       error
+	embedCalls     atomic.Int64
 	embedFn        func(text string) []float32
 	chatJSONErr    error
 	chatJSONFn     func(systemPrompt, userPrompt string, maxTokens int) (string, error)
@@ -52,6 +54,7 @@ func (f *fakeInference) EmbedQuery(_ context.Context, text string) ([]float32, e
 }
 
 func (f *fakeInference) EmbedDocument(_ context.Context, text string) ([]float32, error) {
+	f.embedCalls.Add(1)
 	if f.embedErr != nil {
 		return nil, f.embedErr
 	}

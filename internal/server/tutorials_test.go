@@ -310,7 +310,16 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 	if err != nil || stepFilesResp.StatusCode != http.StatusOK {
 		t.Fatalf("step files fetch failed: err=%v resp=%+v", err, stepFilesResp)
 	}
+	var stepFiles api.TutorialStepFilesResponse
+	err = json.UnmarshalRead(stepFilesResp.Body, &stepFiles)
 	_ = stepFilesResp.Body.Close()
+	if err != nil {
+		t.Fatalf("decode step files response: %v", err)
+	}
+	wantContent := "fn main() {\n    println!(\"ok\");\n}\n"
+	if stepFiles.TutorialID != tutID || stepFiles.StepIndex != 0 || len(stepFiles.Files) != 1 || stepFiles.Files[0].Path != "main.rs" || stepFiles.Files[0].AfterContent != wantContent {
+		t.Fatalf("unexpected step files response: %+v", stepFiles)
+	}
 
 	// Download archive.tar.gz.
 	dlReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/tutorials/api/tutorials/"+tutID+"/archive.tar.gz", http.NoBody)

@@ -310,12 +310,7 @@ func (s *Server) handleQueryBenchmarks(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	if rows == nil {
-		rows = []store.Benchmark{}
-	}
-	httpx.WriteJSON(w, http.StatusOK, struct {
-		Benchmarks []store.Benchmark `json:"benchmarks"`
-	}{Benchmarks: rows})
+	httpx.WriteJSON(w, http.StatusOK, api.BenchmarksResponse{Benchmarks: rows})
 }
 
 func (s *Server) handleCompareBenchmarks(w http.ResponseWriter, r *http.Request) {
@@ -332,10 +327,5 @@ func (s *Server) handleCompareBenchmarks(w http.ResponseWriter, r *http.Request)
 		httpx.WriteError(w, err)
 		return
 	}
-	if rows == nil {
-		rows = []store.Benchmark{}
-	}
-	httpx.WriteJSON(w, http.StatusOK, struct {
-		Benchmarks []store.Benchmark `json:"benchmarks"`
-	}{Benchmarks: rows})
+	httpx.WriteJSON(w, http.StatusOK, api.BenchmarksResponse{Benchmarks: rows})
 }
