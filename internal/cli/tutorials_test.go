@@ -16,9 +16,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli"
 	"github.com/rustatian/krakozhia/internal/secrets"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -110,7 +110,7 @@ func TestTutorialCLIPushListWatchDelete(t *testing.T) {
 				rd = gz
 			}
 			raw, _ := io.ReadAll(rd)
-			var req server.PushTutorialStepsRequest
+			var req api.PushTutorialStepsRequest
 			_ = json.Unmarshal(raw, &req)
 			mu.Lock()
 			pushedSteps = req.Steps
@@ -151,7 +151,7 @@ func TestTutorialCLIPushListWatchDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tutorial push failed: %v", err)
 	}
-	var pushResp server.PushTutorialStepsResponse
+	var pushResp api.PushTutorialStepsResponse
 	if err := json.Unmarshal(out.Bytes(), &pushResp); err != nil {
 		t.Fatalf("unmarshal push JSON: %v\nout=%s", err, out.String())
 	}
@@ -180,7 +180,7 @@ func TestTutorialCLIPushListWatchDelete(t *testing.T) {
 	if err := cli.Run([]string{"tutorial", "watch", "--timeout", "5s", "tut_111"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("tutorial watch failed: %v", err)
 	}
-	var ev server.TutorialEvent
+	var ev api.TutorialEvent
 	if err := json.Unmarshal(out.Bytes(), &ev); err != nil {
 		t.Fatalf("unmarshal watch event: %v\nout=%s", err, out.String())
 	}

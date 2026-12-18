@@ -20,11 +20,11 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/secrets"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -238,7 +238,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	hb.Update(ctx, resumeSession, "Running "+reviewer)
 	{
 		snapCtx, snapCancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
-		_, _ = a.client.UpdateReviewAuditRunStatus(snapCtx, in.ReviewID, in.AuditID, reviewer, &server.UpdateReviewAuditRunRequest{
+		_, _ = a.client.UpdateReviewAuditRunStatus(snapCtx, in.ReviewID, in.AuditID, reviewer, &api.UpdateReviewAuditRunRequest{
 			Status:          store.AuditRunStatusRunning,
 			StageMessage:    "Running " + reviewer,
 			SessionID:       resumeSession,
@@ -308,7 +308,7 @@ func (a *reviewWorkerActivities) RunReviewer(ctx context.Context, in reviewwf.Re
 	}
 
 	hb.Update(ctx, sessionID, "Uploading findings")
-	if _, err := a.client.CompleteReviewAuditRun(ctx, in.ReviewID, in.AuditID, reviewer, &server.CompleteReviewAuditRunRequest{
+	if _, err := a.client.CompleteReviewAuditRun(ctx, in.ReviewID, in.AuditID, reviewer, &api.CompleteReviewAuditRunRequest{
 		SessionID: sessionID,
 		SummaryMD: cmp.Or(strings.TrimSpace(payload.SummaryMD), "Review completed."),
 		Findings:  payload.Findings,
@@ -466,7 +466,7 @@ func (a *reviewWorkerActivities) RunReviewerFollowup(ctx context.Context, in rev
 		return reviewwf.FollowupTaskResult{}, redactedOutputErr(errors.New("reviewer returned empty follow-up body_md"))
 	}
 	hb.Update(ctx, sessionID, "Uploading follow-up reply")
-	if _, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &server.ReplyReviewFindingRequest{
+	if _, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &api.ReplyReviewFindingRequest{
 		ReplyToMessageID:  in.MessageID,
 		Reviewer:          reviewer,
 		SessionID:         sessionID,
@@ -501,7 +501,7 @@ func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.
 			Error:    fr.Error,
 		})
 	}
-	res, err := a.client.FinalizeReviewAudit(ctx, in.ReviewID, in.AuditID, &server.FinalizeReviewAuditRequest{
+	res, err := a.client.FinalizeReviewAudit(ctx, in.ReviewID, in.AuditID, &api.FinalizeReviewAuditRequest{
 		FailedReviewers: failed,
 		RebuttalFailure: in.RebuttalFailure,
 	})
@@ -526,7 +526,7 @@ func (a *reviewWorkerActivities) FinalizeAudit(ctx context.Context, in reviewwf.
 
 func (a *reviewWorkerActivities) FailFollowup(ctx context.Context, in reviewwf.FailFollowupInput) error {
 	errText := cmp.Or(strings.TrimSpace(in.Error), "reviewer follow-up activity failed")
-	_, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &server.ReplyReviewFindingRequest{
+	_, err := a.client.ReplyReviewFinding(ctx, in.ReviewID, in.AuditID, in.FindingID, &api.ReplyReviewFindingRequest{
 		ReplyToMessageID: in.MessageID,
 		Reviewer:         string(in.Reviewer),
 		Stance:           store.FindingStanceFailed,
@@ -647,7 +647,7 @@ func (hb *activityHeartbeater) PushStatus(ctx context.Context, sessionID, stage 
 func (hb *activityHeartbeater) pushStatusBounded(ctx context.Context, snap reviewwf.ReviewerHeartbeat) {
 	statusCtx, cancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
 	defer cancel()
-	_, _ = hb.client.UpdateReviewAuditRunStatus(statusCtx, hb.reviewID, hb.auditID, hb.reviewer, &server.UpdateReviewAuditRunRequest{
+	_, _ = hb.client.UpdateReviewAuditRunStatus(statusCtx, hb.reviewID, hb.auditID, hb.reviewer, &api.UpdateReviewAuditRunRequest{
 		Status:       store.AuditRunStatusRunning,
 		StageMessage: snap.Stage,
 		SessionID:    snap.SessionID,
@@ -821,14 +821,14 @@ func (a *reviewWorkerActivities) handleReviewerError(
 	isFinal := hints.authExpired || hints.invalidInput || (maxAttempts > 0 && attempt >= maxAttempts)
 	if isFinal {
 		failCtx, cancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
-		_, _ = a.client.FailReviewAuditRun(failCtx, reviewID, auditID, reviewer, &server.FailReviewAuditRunRequest{
+		_, _ = a.client.FailReviewAuditRun(failCtx, reviewID, auditID, reviewer, &api.FailReviewAuditRunRequest{
 			SessionID:    sessionID,
 			ErrorMessage: err.Error(),
 		})
 		cancel()
 	} else {
 		statusCtx, cancel := context.WithTimeout(ctx, reviewStatusPushTimeout)
-		_, _ = a.client.UpdateReviewAuditRunStatus(statusCtx, reviewID, auditID, reviewer, &server.UpdateReviewAuditRunRequest{
+		_, _ = a.client.UpdateReviewAuditRunStatus(statusCtx, reviewID, auditID, reviewer, &api.UpdateReviewAuditRunRequest{
 			Status:       store.AuditRunStatusRunning,
 			StageMessage: fmt.Sprintf("Attempt %d failed; retrying", attempt),
 			SessionID:    sessionID,
@@ -875,14 +875,14 @@ func materializeReviewAuditWorkspace(
 	revision int,
 	mode string,
 	baseRevision int,
-) (*auditWorkspace, server.ReviewDetailResponse, error) {
+) (*auditWorkspace, api.ReviewDetailResponse, error) {
 	reqBaseRev := 0
 	if mode == store.AuditModeDelta && baseRevision > 0 {
 		reqBaseRev = baseRevision
 	}
 	bundle, err := client.GetReviewAuditContext(ctx, reviewID, revision, reqBaseRev)
 	if err != nil {
-		return nil, server.ReviewDetailResponse{}, err
+		return nil, api.ReviewDetailResponse{}, err
 	}
 	detail := bundle.ReviewDetail
 
@@ -890,12 +890,12 @@ func materializeReviewAuditWorkspace(
 	baseRoot := cmp.Or(strings.TrimSpace(workRoot), filepath.Join(os.TempDir(), "krakozhia-review-work"))
 	stableReviewDir := filepath.Join(baseRoot, sanitizePathToken(reviewID))
 	if err := os.MkdirAll(stableReviewDir, 0o700); err != nil {
-		return nil, server.ReviewDetailResponse{}, err
+		return nil, api.ReviewDetailResponse{}, err
 	}
 
 	jobDir, err := os.MkdirTemp(stableReviewDir, "job-*")
 	if err != nil {
-		return nil, server.ReviewDetailResponse{}, err
+		return nil, api.ReviewDetailResponse{}, err
 	}
 
 	repoMapDir := ""
@@ -1014,7 +1014,7 @@ func materializeReviewAuditWorkspace(
 	reviewWorkspaceMu.Unlock()
 	if writeErr != nil {
 		_ = ws.Close()
-		return nil, server.ReviewDetailResponse{}, writeErr
+		return nil, api.ReviewDetailResponse{}, writeErr
 	}
 
 	return ws, detail, nil

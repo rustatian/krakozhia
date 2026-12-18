@@ -7,51 +7,17 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/chunk"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-// ReembedTarget identifies a vector table eligible for embedding backfill.
-type ReembedTarget string
-
-const (
-	ReembedTargetChunks    ReembedTarget = "chunks"
-	ReembedTargetNotes     ReembedTarget = "notes"
-	ReembedTargetGitHub    ReembedTarget = "github"
-	ReembedTargetLearnings ReembedTarget = "learnings"
-	ReembedTargetResources ReembedTarget = "resources"
-)
-
-var allReembedTargets = []ReembedTarget{
-	ReembedTargetChunks,
-	ReembedTargetNotes,
-	ReembedTargetGitHub,
-	ReembedTargetLearnings,
-	ReembedTargetResources,
-}
-
-// ReembedRequest configures POST /api/v1/admin/reembed.
-// When Target is empty, all five vector tables are re-embedded to completion in one call.
-// When Target is set, one cursor page of up to BatchSize rows is processed starting after AfterID.
-type ReembedRequest struct {
-	Target    ReembedTarget `json:"target,omitempty"`
-	AfterID   string        `json:"after_id,omitempty"`
-	BatchSize int           `json:"batch_size,omitzero"`
-}
-
-// ReembedTableResult reports backfill counts for one table or page.
-type ReembedTableResult struct {
-	Target      ReembedTarget `json:"target"`
-	Processed   int           `json:"processed"`
-	Updated     int           `json:"updated"`
-	NextAfterID string        `json:"next_after_id,omitempty"`
-	Done        bool          `json:"done"`
-}
-
-// ReembedResponse reports the outcome of POST /api/v1/admin/reembed.
-type ReembedResponse struct {
-	Results          []ReembedTableResult `json:"results"`
-	GlobalRulesReset bool                 `json:"global_rules_reset"`
+var allReembedTargets = []api.ReembedTarget{
+	api.ReembedTargetChunks,
+	api.ReembedTargetNotes,
+	api.ReembedTargetGitHub,
+	api.ReembedTargetLearnings,
+	api.ReembedTargetResources,
 }
 
 func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
@@ -60,7 +26,7 @@ func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var req ReembedRequest
+	var req api.ReembedRequest
 	if err := decodeOptionalJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -70,7 +36,7 @@ func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
 		batchSize = min(req.BatchSize, store.MaxReembedBatchSize)
 	}
 
-	target := ReembedTarget(strings.ToLower(strings.TrimSpace(string(req.Target))))
+	target := api.ReembedTarget(strings.ToLower(strings.TrimSpace(string(req.Target))))
 	if target != "" {
 		if !isValidReembedTarget(target) {
 			writeError(w, badRequestError{msg: fmt.Sprintf("unsupported reembed target %q", target)})
@@ -85,16 +51,16 @@ func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
 		if resetCache {
 			s.globalRules.Reset()
 		}
-		writeJSON(w, http.StatusOK, ReembedResponse{
-			Results:          []ReembedTableResult{res},
+		writeJSON(w, http.StatusOK, api.ReembedResponse{
+			Results:          []api.ReembedTableResult{res},
 			GlobalRulesReset: resetCache,
 		})
 		return
 	}
 
-	results := make([]ReembedTableResult, 0, len(allReembedTargets))
+	results := make([]api.ReembedTableResult, 0, len(allReembedTargets))
 	for _, t := range allReembedTargets {
-		agg := ReembedTableResult{Target: t}
+		agg := api.ReembedTableResult{Target: t}
 		afterID := ""
 		for {
 			page, err := s.reembedPage(r.Context(), t, afterID, batchSize)
@@ -113,24 +79,24 @@ func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
 		results = append(results, agg)
 	}
 	s.globalRules.Reset()
-	writeJSON(w, http.StatusOK, ReembedResponse{
+	writeJSON(w, http.StatusOK, api.ReembedResponse{
 		Results:          results,
 		GlobalRulesReset: true,
 	})
 }
 
-func isValidReembedTarget(t ReembedTarget) bool {
+func isValidReembedTarget(t api.ReembedTarget) bool {
 	switch t {
-	case ReembedTargetChunks, ReembedTargetNotes, ReembedTargetGitHub, ReembedTargetLearnings, ReembedTargetResources:
+	case api.ReembedTargetChunks, api.ReembedTargetNotes, api.ReembedTargetGitHub, api.ReembedTargetLearnings, api.ReembedTargetResources:
 		return true
 	default:
 		return false
 	}
 }
 
-func (s *Server) reembedPage(ctx context.Context, target ReembedTarget, afterID string, batchSize int) (ReembedTableResult, error) {
+func (s *Server) reembedPage(ctx context.Context, target api.ReembedTarget, afterID string, batchSize int) (api.ReembedTableResult, error) {
 	switch target {
-	case ReembedTargetChunks:
+	case api.ReembedTargetChunks:
 		return reembedItemsPage(ctx, s, target, afterID, batchSize,
 			s.store.ListChunksForReembed,
 			func(it *store.ReembedChunk) string { return it.ID },
@@ -141,7 +107,7 @@ func (s *Server) reembedPage(ctx context.Context, target ReembedTarget, afterID 
 				return s.store.UpdateChunkEmbedding(ctx, it.ID, it.Revision, vec)
 			},
 		)
-	case ReembedTargetNotes:
+	case api.ReembedTargetNotes:
 		return reembedItemsPage(ctx, s, target, afterID, batchSize,
 			s.store.ListNotesForReembed,
 			func(it *store.ReembedNote) string { return it.ID },
@@ -152,7 +118,7 @@ func (s *Server) reembedPage(ctx context.Context, target ReembedTarget, afterID 
 				return s.store.UpdateNoteEmbedding(ctx, it.ID, it.ContentHash, vec)
 			},
 		)
-	case ReembedTargetGitHub:
+	case api.ReembedTargetGitHub:
 		return reembedItemsPage(ctx, s, target, afterID, batchSize,
 			s.store.ListGitHubItemsForReembed,
 			func(it *store.GitHubItem) string { return it.ID },
@@ -161,7 +127,7 @@ func (s *Server) reembedPage(ctx context.Context, target ReembedTarget, afterID 
 				return s.store.UpdateGitHubItemEmbedding(ctx, it.ID, it.ContentHash, vec)
 			},
 		)
-	case ReembedTargetLearnings:
+	case api.ReembedTargetLearnings:
 		return reembedItemsPage(ctx, s, target, afterID, batchSize,
 			s.store.ListLearningsForReembed,
 			func(it *store.Learning) string { return it.ID },
@@ -170,7 +136,7 @@ func (s *Server) reembedPage(ctx context.Context, target ReembedTarget, afterID 
 				return true, s.store.UpdateLearningEmbedding(ctx, it.ID, vec)
 			},
 		)
-	case ReembedTargetResources:
+	case api.ReembedTargetResources:
 		return reembedItemsPage(ctx, s, target, afterID, batchSize,
 			s.store.ListResourcesForReembed,
 			func(it *store.Resource) string { return it.ID },
@@ -182,27 +148,27 @@ func (s *Server) reembedPage(ctx context.Context, target ReembedTarget, afterID 
 			},
 		)
 	default:
-		return ReembedTableResult{}, badRequestError{msg: fmt.Sprintf("unsupported reembed target %q", target)}
+		return api.ReembedTableResult{}, badRequestError{msg: fmt.Sprintf("unsupported reembed target %q", target)}
 	}
 }
 
 func reembedItemsPage[T any](
 	ctx context.Context,
 	s *Server,
-	target ReembedTarget,
+	target api.ReembedTarget,
 	afterID string,
 	batchSize int,
 	listFn func(context.Context, string, int) ([]T, error),
 	idFn func(*T) string,
 	textFn func(*T) string,
 	updateFn func(context.Context, *T, []float32) (bool, error),
-) (ReembedTableResult, error) {
+) (api.ReembedTableResult, error) {
 	items, err := listFn(ctx, afterID, batchSize)
 	if err != nil {
-		return ReembedTableResult{}, err
+		return api.ReembedTableResult{}, err
 	}
 	if len(items) == 0 {
-		return ReembedTableResult{Target: target, Done: true}, nil
+		return api.ReembedTableResult{Target: target, Done: true}, nil
 	}
 	texts := make([]string, len(items))
 	for i := range items {
@@ -210,22 +176,22 @@ func reembedItemsPage[T any](
 	}
 	vecs, err := s.inf.EmbedDocuments(ctx, texts)
 	if err != nil {
-		return ReembedTableResult{}, err
+		return api.ReembedTableResult{}, err
 	}
 	if len(vecs) != len(texts) {
-		return ReembedTableResult{}, errors.New("inference returned mismatched embedding batch length")
+		return api.ReembedTableResult{}, errors.New("inference returned mismatched embedding batch length")
 	}
 	updated := 0
 	for i := range items {
 		ok, err := updateFn(ctx, &items[i], vecs[i])
 		if err != nil {
-			return ReembedTableResult{}, err
+			return api.ReembedTableResult{}, err
 		}
 		if ok {
 			updated++
 		}
 	}
-	return ReembedTableResult{
+	return api.ReembedTableResult{
 		Target:      target,
 		Processed:   len(items),
 		Updated:     updated,

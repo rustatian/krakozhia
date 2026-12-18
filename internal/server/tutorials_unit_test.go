@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -103,7 +104,7 @@ func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 	t.Cleanup(hub.close)
 
 	browserSub, initial := hub.subscribeTutorial("tut_1", false)
-	if browserSub == nil || initial.WorkerStatus != WorkerStatusOffline || initial.Workers != 0 {
+	if browserSub == nil || initial.WorkerStatus != api.WorkerStatusOffline || initial.Workers != 0 {
 		t.Fatalf("unexpected initial presence: %+v", initial)
 	}
 
@@ -114,7 +115,7 @@ func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 	}
 	select {
 	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.WorkerStatus != WorkerStatusOnline || ev.Workers != 1 {
+		if ev.Event != "presence" || ev.WorkerStatus != api.WorkerStatusOnline || ev.Workers != 1 {
 			t.Fatalf("unexpected presence after worker join: %+v", ev)
 		}
 	case <-time.After(time.Second):
@@ -129,7 +130,7 @@ func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 		Author:     store.CommentAuthorHuman,
 		Body:       "Why?",
 	}
-	hub.publish(&TutorialEvent{
+	hub.publish(&api.TutorialEvent{
 		Event:      "tutorial.comment.created",
 		TutorialID: "tut_1",
 		StepIndex:  new(1),
@@ -153,7 +154,7 @@ func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 			if ev.Event == "tutorial.comment.created" {
 				gotComment = true
 			}
-			if ev.Event == "presence" && ev.WorkerStatus == WorkerStatusReplying && ev.ReplyingCommentID == 42 {
+			if ev.Event == "presence" && ev.WorkerStatus == api.WorkerStatusReplying && ev.ReplyingCommentID == 42 {
 				gotReplying = true
 			}
 		case <-time.After(time.Second):
@@ -172,7 +173,7 @@ func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 		Author:     store.CommentAuthorAgent,
 		Body:       "Because.",
 	}
-	hub.publish(&TutorialEvent{
+	hub.publish(&api.TutorialEvent{
 		Event:      "comment.replied",
 		TutorialID: "tut_1",
 		StepIndex:  new(1),
@@ -185,7 +186,7 @@ func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 			if ev.Event == "comment.replied" {
 				gotReply = true
 			}
-			if ev.Event == "presence" && ev.WorkerStatus == WorkerStatusOnline && ev.ReplyingCommentID == 0 {
+			if ev.Event == "presence" && ev.WorkerStatus == api.WorkerStatusOnline && ev.ReplyingCommentID == 0 {
 				gotOnline = true
 			}
 		case <-time.After(time.Second):
@@ -209,7 +210,7 @@ func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 		Author:     store.CommentAuthorHuman,
 		Body:       "Thanks, what about locks?",
 	}
-	hub.publish(&TutorialEvent{
+	hub.publish(&api.TutorialEvent{
 		Event:      "comment.replied",
 		TutorialID: "tut_1",
 		StepIndex:  new(1),
@@ -231,7 +232,7 @@ func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 			if ev.Event == "comment.replied" && ev.Comment != nil && ev.Comment.ID == 44 {
 				gotFollowUp = true
 			}
-			if ev.Event == "presence" && ev.WorkerStatus == WorkerStatusReplying && ev.ReplyingCommentID == 42 {
+			if ev.Event == "presence" && ev.WorkerStatus == api.WorkerStatusReplying && ev.ReplyingCommentID == 42 {
 				gotFollowUpPresence = true
 			}
 		case <-time.After(time.Second):
@@ -246,7 +247,7 @@ func TestTutorialEventHubPresenceAndLifecycle(t *testing.T) {
 	hub.unsubscribeGlobalWorker(workerSub)
 	select {
 	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.WorkerStatus != WorkerStatusOffline {
+		if ev.Event != "presence" || ev.WorkerStatus != api.WorkerStatusOffline {
 			t.Fatalf("unexpected presence after worker disconnect: %+v", ev)
 		}
 	case <-time.After(time.Second):

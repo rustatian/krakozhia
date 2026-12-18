@@ -13,6 +13,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -184,7 +185,7 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 	ctx := t.Context()
 
 	// Create and ready a review first.
-	revReqBody, _ := json.Marshal(server.CreateReviewRequest{
+	revReqBody, _ := json.Marshal(api.CreateReviewRequest{
 		Project: "rapira",
 		Title:   "Add VFS",
 		Branch:  "feat/vfs",
@@ -200,7 +201,7 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create review: %v", err)
 	}
-	var revOut server.CreateReviewResponse
+	var revOut api.CreateReviewResponse
 	_ = json.UnmarshalRead(revResp.Body, &revOut)
 	_ = revResp.Body.Close()
 
@@ -218,7 +219,7 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 
 	if _, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "save_review_notes",
-		Arguments: server.SaveReviewNotesRequest{
+		Arguments: api.SaveReviewNotesRequest{
 			ReviewID:     revOut.ReviewID,
 			SummaryMD:    "VFS",
 			ReadingOrder: []string{"src/vfs.rs"},
@@ -236,7 +237,7 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("request tutorial: %v", err)
 	}
-	var created server.TutorialSummaryResponse
+	var created api.TutorialSummaryResponse
 	err = json.UnmarshalRead(trigResp.Body, &created)
 	_ = trigResp.Body.Close()
 	if err != nil || trigResp.StatusCode != http.StatusOK || created.URL != "https://kb.example.com/tutorials/"+created.ID {
@@ -244,21 +245,21 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 	}
 
 	// Worker claims and uploads gzip steps.
-	claimBody, _ := json.Marshal(server.ClaimTutorialRequest{WorkerID: "w1", StaleAfterSeconds: 60})
+	claimBody, _ := json.Marshal(api.ClaimTutorialRequest{WorkerID: "w1", StaleAfterSeconds: 60})
 	claimReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/tutorials/"+created.ID+"/claim", bytes.NewReader(claimBody))
 	claimReq.Header.Set("Authorization", "Bearer secret-token-123")
 	claimResp, err := http.DefaultClient.Do(claimReq)
 	if err != nil || claimResp.StatusCode != http.StatusOK {
 		t.Fatalf("claim failed: status=%v err=%v", claimResp, err)
 	}
-	var claimed server.ClaimTutorialResponse
+	var claimed api.ClaimTutorialResponse
 	err = json.UnmarshalRead(claimResp.Body, &claimed)
 	_ = claimResp.Body.Close()
 	if err != nil || !claimed.Claimed || claimed.Tutorial.ClaimToken == "" {
 		t.Fatalf("unexpected claim response: err=%v out=%+v", err, claimed)
 	}
 
-	stepsPayload, _ := json.Marshal(server.PushTutorialStepsRequest{
+	stepsPayload, _ := json.Marshal(api.PushTutorialStepsRequest{
 		ClaimToken: claimed.Tutorial.ClaimToken,
 		Steps: []store.TutorialStepUploadInput{
 			{

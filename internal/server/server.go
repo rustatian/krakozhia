@@ -21,6 +21,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/chunk"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/inference"
@@ -332,39 +333,15 @@ const (
 	maxRerankPassageRunes = 2000
 )
 
-// SearchRequest configures a hybrid search over documents, notes, GitHub items, and learnings.
-type SearchRequest struct {
-	Form               string `json:"form,omitempty"`
-	Query              string `json:"query"`
-	Kind               string `json:"kind,omitempty"`
-	Project            string `json:"project,omitempty"`
-	ExcludeNoteProject string `json:"exclude_note_project,omitempty"`
-	Type               string `json:"type,omitempty"`
-	Tag                string `json:"tag,omitempty"`
-	State              string `json:"state,omitempty"`
-	Limit              int    `json:"limit,omitzero"`
-	DedupeDocs         bool   `json:"dedupe_docs,omitzero"`
-	Rerank             bool   `json:"rerank,omitzero"`
-}
-
-// SearchResponse returns ranked hits and step latencies.
-type SearchResponse struct {
-	Hits     []store.SearchHit `json:"hits"`
-	EmbedMs  float64           `json:"embed_ms"`
-	QueryMs  float64           `json:"query_ms"`
-	RerankMs float64           `json:"rerank_ms"`
-	Degraded bool              `json:"degraded"`
-}
-
-func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (SearchResponse, error) {
+func (s *Server) searchKnowledge(ctx context.Context, req api.SearchRequest) (api.SearchResponse, error) {
 	if strings.TrimSpace(req.Query) == "" {
-		return SearchResponse{}, badRequestError{msg: "query is required"}
+		return api.SearchResponse{}, badRequestError{msg: "query is required"}
 	}
 	requestedForm := cmp.Or(strings.ToLower(strings.TrimSpace(req.Form)), store.FormHybrid)
 	switch requestedForm {
 	case store.FormHybrid, store.FormVector, store.FormText:
 	default:
-		return SearchResponse{}, badRequestError{msg: fmt.Sprintf("invalid search form %q", req.Form)}
+		return api.SearchResponse{}, badRequestError{msg: fmt.Sprintf("invalid search form %q", req.Form)}
 	}
 	limit := req.Limit
 	if limit <= 0 {
@@ -373,7 +350,7 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 
 	emb, err := s.embedSearchQuery(ctx, requestedForm, req.Query)
 	if err != nil {
-		return SearchResponse{}, err
+		return api.SearchResponse{}, err
 	}
 	form := emb.form
 	degraded := emb.degraded
@@ -400,7 +377,7 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	})
 	queryMs := msSince(start)
 	if err != nil {
-		return SearchResponse{}, err
+		return api.SearchResponse{}, err
 	}
 
 	var rerankMs float64
@@ -430,7 +407,7 @@ func (s *Server) searchKnowledge(ctx context.Context, req SearchRequest) (Search
 	if s.metrics != nil {
 		s.metrics.incSearch(requestedForm, degraded)
 	}
-	return SearchResponse{
+	return api.SearchResponse{
 		Hits:     hits,
 		EmbedMs:  emb.embedMs,
 		QueryMs:  queryMs,
@@ -545,18 +522,7 @@ func sigmoid(x float64) float64 {
 	return e / (1.0 + e)
 }
 
-// SaveDocumentRequest specifies a document save payload.
-type SaveDocumentRequest struct {
-	Project          string `json:"project"`
-	Name             string `json:"name"`
-	DocType          string `json:"doc_type"`
-	Title            string `json:"title,omitempty"`
-	Content          string `json:"content"`
-	SourceAgent      string `json:"source_agent,omitempty"`
-	ExpectedRevision *int   `json:"expected_revision,omitempty" jsonschema:"Optional optimistic concurrency check: 0 requires a new document, N requires current_revision == N"`
-}
-
-func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (store.SaveDocumentResult, error) {
+func (s *Server) saveDocument(ctx context.Context, req api.SaveDocumentRequest) (store.SaveDocumentResult, error) {
 	project, err := store.ValidateProjectName(req.Project)
 	if err != nil {
 		return store.SaveDocumentResult{}, badRequestError{msg: err.Error()}
@@ -612,48 +578,41 @@ func (s *Server) saveDocument(ctx context.Context, req SaveDocumentRequest) (sto
 	})
 }
 
-// GetDocumentResponse wraps either a full document or a single section chunk.
-type GetDocumentResponse struct {
-	Kind     string          `json:"kind"`
-	Document *store.Document `json:"document,omitempty"`
-	Chunk    *store.Chunk    `json:"chunk,omitempty"`
-}
-
-func (s *Server) getDocument(ctx context.Context, id string, revision int) (GetDocumentResponse, error) {
+func (s *Server) getDocument(ctx context.Context, id string, revision int) (api.GetDocumentResponse, error) {
 	if strings.TrimSpace(id) == "" {
-		return GetDocumentResponse{}, badRequestError{msg: "id is required"}
+		return api.GetDocumentResponse{}, badRequestError{msg: "id is required"}
 	}
 	if docID, rawIdx, hasSection := strings.Cut(id, "#"); hasSection {
 		if revision <= 0 {
 			ch, err := s.store.GetChunk(ctx, id)
 			if err != nil {
-				return GetDocumentResponse{}, err
+				return api.GetDocumentResponse{}, err
 			}
-			return GetDocumentResponse{Kind: "chunk", Chunk: &ch}, nil
+			return api.GetDocumentResponse{Kind: "chunk", Chunk: &ch}, nil
 		}
 		secIdx, err := strconv.Atoi(strings.TrimSpace(rawIdx))
 		if err != nil || secIdx < 0 {
-			return GetDocumentResponse{}, store.ErrNotFound
+			return api.GetDocumentResponse{}, store.ErrNotFound
 		}
 		doc, err := s.store.GetDocument(ctx, docID, revision)
 		if err != nil {
-			return GetDocumentResponse{}, err
+			return api.GetDocumentResponse{}, err
 		}
 		if doc.Revision == doc.CurrentRevision {
 			ch, err := s.store.GetChunkForRevision(ctx, fmt.Sprintf("%s#%d", doc.ID, secIdx), doc.Revision)
 			if err == nil {
-				return GetDocumentResponse{Kind: "chunk", Chunk: &ch}, nil
+				return api.GetDocumentResponse{Kind: "chunk", Chunk: &ch}, nil
 			}
 			if !errors.Is(err, store.ErrNotFound) {
-				return GetDocumentResponse{}, err
+				return api.GetDocumentResponse{}, err
 			}
 		}
 		sections := chunk.Split(doc.ContentMD, doc.Title)
 		if secIdx >= len(sections) {
-			return GetDocumentResponse{}, store.ErrNotFound
+			return api.GetDocumentResponse{}, store.ErrNotFound
 		}
 		sec := sections[secIdx]
-		return GetDocumentResponse{
+		return api.GetDocumentResponse{
 			Kind: "chunk",
 			Chunk: &store.Chunk{
 				ID:           fmt.Sprintf("%s#%d", doc.ID, sec.Index),
@@ -667,24 +626,12 @@ func (s *Server) getDocument(ctx context.Context, id string, revision int) (GetD
 	}
 	doc, err := s.store.GetDocument(ctx, id, revision)
 	if err != nil {
-		return GetDocumentResponse{}, err
+		return api.GetDocumentResponse{}, err
 	}
-	return GetDocumentResponse{Kind: "document", Document: &doc}, nil
+	return api.GetDocumentResponse{Kind: "document", Document: &doc}, nil
 }
 
-// SaveNoteRequest specifies one memory note upsert payload.
-type SaveNoteRequest struct {
-	ID          string     `json:"id"`
-	Project     string     `json:"project"`
-	NoteType    string     `json:"note_type"`
-	Name        string     `json:"name"`
-	Description string     `json:"description"`
-	Content     string     `json:"content"`
-	SourceAgent string     `json:"source_agent,omitempty"`
-	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
-}
-
-func (s *Server) saveNote(ctx context.Context, req SaveNoteRequest) error {
+func (s *Server) saveNote(ctx context.Context, req api.SaveNoteRequest) error {
 	if strings.TrimSpace(req.ID) == "" || strings.TrimSpace(req.Project) == "" ||
 		strings.TrimSpace(req.NoteType) == "" || strings.TrimSpace(req.Name) == "" {
 		return badRequestError{msg: "id, project, note_type, and name are required"}
@@ -712,21 +659,8 @@ func (s *Server) saveNote(ctx context.Context, req SaveNoteRequest) error {
 	})
 }
 
-// SyncNotesRequest batches note upserts and deletions.
-type SyncNotesRequest struct {
-	Notes     []SaveNoteRequest `json:"notes"`
-	DeleteIDs []string          `json:"delete_ids"`
-}
-
-// SyncNotesResponse reports batch upsert and delete counts.
-type SyncNotesResponse struct {
-	Written int      `json:"written"`
-	Deleted int      `json:"deleted"`
-	Errors  []string `json:"errors,omitempty"`
-}
-
-func (s *Server) syncNotes(ctx context.Context, req SyncNotesRequest) SyncNotesResponse {
-	var res SyncNotesResponse
+func (s *Server) syncNotes(ctx context.Context, req api.SyncNotesRequest) api.SyncNotesResponse {
+	var res api.SyncNotesResponse
 	for _, n := range req.Notes {
 		if err := s.saveNote(ctx, n); err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", n.ID, err))
@@ -751,17 +685,11 @@ func (s *Server) recordBenchmark(ctx context.Context, in store.RecordBenchmarkIn
 	return s.store.RecordBenchmark(ctx, in)
 }
 
-// SaveGlobalInstructionsRequest specifies a global instructions upload payload.
-type SaveGlobalInstructionsRequest struct {
-	ContentMD   string `json:"content_md"`
-	SourceAgent string `json:"source_agent,omitempty"`
-}
-
 func (s *Server) getGlobalInstructions(ctx context.Context, revision int) (store.GlobalInstructions, error) {
 	return s.store.GetGlobalInstructions(ctx, revision)
 }
 
-func (s *Server) saveGlobalInstructions(ctx context.Context, req SaveGlobalInstructionsRequest) (store.SaveGlobalInstructionsResult, error) {
+func (s *Server) saveGlobalInstructions(ctx context.Context, req api.SaveGlobalInstructionsRequest) (store.SaveGlobalInstructionsResult, error) {
 	in := store.SaveGlobalInstructionsInput{
 		ContentMD:   req.ContentMD,
 		SourceAgent: req.SourceAgent,
@@ -770,51 +698,6 @@ func (s *Server) saveGlobalInstructions(ctx context.Context, req SaveGlobalInstr
 		return store.SaveGlobalInstructionsResult{}, badRequestError{msg: err.Error()}
 	}
 	return s.store.SaveGlobalInstructions(ctx, in)
-}
-
-// SaveLearningRequest specifies a learning upsert payload.
-type SaveLearningRequest struct {
-	ID          string               `json:"id"`
-	Project     string               `json:"project,omitempty"`
-	Languages   []string             `json:"languages,omitempty"`
-	Category    string               `json:"category"`
-	Title       string               `json:"title"`
-	Content     string               `json:"content"`
-	Evidence    string               `json:"evidence,omitempty"`
-	Status      store.LearningStatus `json:"status,omitempty"`
-	SourceAgent string               `json:"source_agent,omitempty"`
-	CreateOnly  bool                 `json:"create_only,omitzero"`
-}
-
-// SaveLearningResponse wraps a persisted learning with an optional length or overlap warning.
-type SaveLearningResponse struct {
-	store.Learning
-	Warning string                     `json:"warning,omitempty"`
-	Similar []store.SimilarLearningRef `json:"similar,omitempty"`
-}
-
-// UpdateLearningStatusRequest specifies a learning status transition payload.
-type UpdateLearningStatusRequest struct {
-	ID     string               `json:"id"`
-	Status store.LearningStatus `json:"status"`
-}
-
-// UpdateLearningProjectRequest specifies a learning project reassignment payload.
-type UpdateLearningProjectRequest struct {
-	ID      string `json:"id"`
-	Project string `json:"project"`
-}
-
-// UpdateLearningLanguagesRequest specifies a learning languages reassignment payload.
-type UpdateLearningLanguagesRequest struct {
-	ID        string   `json:"id"`
-	Languages []string `json:"languages"`
-}
-
-// MergeLearningsRequest specifies a candidate-to-candidate learning merge payload.
-type MergeLearningsRequest struct {
-	SourceID string `json:"source_id"`
-	TargetID string `json:"target_id"`
 }
 
 func (s *Server) listLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error) {
@@ -855,7 +738,7 @@ func (s *Server) prepareLearningWrite(ctx context.Context, in *store.SaveLearnin
 	return nil
 }
 
-func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (SaveLearningResponse, error) {
+func (s *Server) saveLearning(ctx context.Context, req api.SaveLearningRequest) (api.SaveLearningResponse, error) {
 	in := store.SaveLearningInput{
 		ID:          req.ID,
 		Project:     req.Project,
@@ -870,16 +753,16 @@ func (s *Server) saveLearning(ctx context.Context, req SaveLearningRequest) (Sav
 		CreateOnly:  req.CreateOnly,
 	}
 	if err := s.prepareLearningWrite(ctx, &in); err != nil {
-		return SaveLearningResponse{}, err
+		return api.SaveLearningResponse{}, err
 	}
 	out, err := s.store.SaveLearning(ctx, in)
 	if err != nil {
-		return SaveLearningResponse{}, err
+		return api.SaveLearningResponse{}, err
 	}
 	return s.buildSaveLearningResponse(ctx, &out, in.Embedding), nil
 }
 
-func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput) (SaveLearningResponse, error) {
+func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput) (api.SaveLearningResponse, error) {
 	in := store.SaveLearningInput{
 		ID:          req.ID,
 		Project:     req.Project,
@@ -892,25 +775,25 @@ func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput)
 		SourceAgent: req.SourceAgent,
 	}
 	if err := s.prepareLearningWrite(ctx, &in); err != nil {
-		return SaveLearningResponse{}, err
+		return api.SaveLearningResponse{}, err
 	}
 	if s.inf != nil && len(in.Embedding) > 0 {
 		if matches, err := s.globalRules.Match(ctx, s.store, s.inf.EmbedDocuments, in.Embedding, store.LearningDedupMaxDistance, 1); err == nil && len(matches) > 0 {
 			rule := matches[0]
 			section := cmp.Or(rule.Section, "Global")
-			return SaveLearningResponse{}, fmt.Errorf("%w: learning is already covered by global instructions (%s in %s, cosine_distance=%.3f): %s",
+			return api.SaveLearningResponse{}, fmt.Errorf("%w: learning is already covered by global instructions (%s in %s, cosine_distance=%.3f): %s",
 				store.ErrConflict, rule.ID, section, rule.Distance, rule.Text)
 		}
 	}
 	out, err := s.store.ProposeLearning(ctx, &in)
 	if err != nil {
-		return SaveLearningResponse{}, err
+		return api.SaveLearningResponse{}, err
 	}
 	return s.buildSaveLearningResponse(ctx, &out, in.Embedding), nil
 }
 
-func (s *Server) buildSaveLearningResponse(ctx context.Context, out *store.Learning, vec []float32) SaveLearningResponse {
-	resp := SaveLearningResponse{
+func (s *Server) buildSaveLearningResponse(ctx context.Context, out *store.Learning, vec []float32) api.SaveLearningResponse {
+	resp := api.SaveLearningResponse{
 		Learning: *out,
 		Warning:  store.LearningLengthWarning(out.Content),
 	}
@@ -967,7 +850,7 @@ func (s *Server) deleteLearning(ctx context.Context, id string) error {
 	return s.store.DeleteLearning(ctx, id)
 }
 
-func (s *Server) updateLearningStatus(ctx context.Context, req UpdateLearningStatusRequest) (store.Learning, error) {
+func (s *Server) updateLearningStatus(ctx context.Context, req api.UpdateLearningStatusRequest) (store.Learning, error) {
 	id := strings.TrimSpace(req.ID)
 	status := req.Status.TrimSpace()
 	if id == "" || status == "" {
@@ -979,7 +862,7 @@ func (s *Server) updateLearningStatus(ctx context.Context, req UpdateLearningSta
 	return s.store.UpdateLearningStatus(ctx, id, status)
 }
 
-func (s *Server) updateLearningProject(ctx context.Context, req UpdateLearningProjectRequest) (store.Learning, error) {
+func (s *Server) updateLearningProject(ctx context.Context, req api.UpdateLearningProjectRequest) (store.Learning, error) {
 	id := strings.TrimSpace(req.ID)
 	if id == "" {
 		return store.Learning{}, badRequestError{msg: "id is required"}
@@ -991,7 +874,7 @@ func (s *Server) updateLearningProject(ctx context.Context, req UpdateLearningPr
 	return s.store.UpdateLearningProject(ctx, id, project)
 }
 
-func (s *Server) updateLearningLanguages(ctx context.Context, req UpdateLearningLanguagesRequest) (store.Learning, error) {
+func (s *Server) updateLearningLanguages(ctx context.Context, req api.UpdateLearningLanguagesRequest) (store.Learning, error) {
 	id := strings.TrimSpace(req.ID)
 	if id == "" {
 		return store.Learning{}, badRequestError{msg: "id is required"}
@@ -1004,7 +887,7 @@ func (s *Server) updateLearningLanguages(ctx context.Context, req UpdateLearning
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
-	var req SearchRequest
+	var req api.SearchRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1032,7 +915,7 @@ func (s *Server) handleFindRelated(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSaveDocument(w http.ResponseWriter, r *http.Request) {
-	var req SaveDocumentRequest
+	var req api.SaveDocumentRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1093,7 +976,7 @@ func (s *Server) handleListNoteHashes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSaveNote(w http.ResponseWriter, r *http.Request) {
-	var req SaveNoteRequest
+	var req api.SaveNoteRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1106,7 +989,7 @@ func (s *Server) handleSaveNote(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSyncNotes(w http.ResponseWriter, r *http.Request) {
-	var req SyncNotesRequest
+	var req api.SyncNotesRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1128,19 +1011,6 @@ func (s *Server) handleGetNote(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, n)
 }
 
-// IngestChatsRequest submits a batch of redacted chat excerpts for async learning extraction.
-type IngestChatsRequest struct {
-	Chats        []store.IngestChatInput  `json:"chats"`
-	ProjectRepos []store.ProjectRepoInput `json:"project_repos,omitempty"`
-}
-
-// IngestChatsResponse reports batch chat ingestion counts.
-type IngestChatsResponse struct {
-	Queued    int      `json:"queued"`
-	Unchanged int      `json:"unchanged"`
-	Errors    []string `json:"errors,omitempty"`
-}
-
 func (s *Server) handleListChatHashes(w http.ResponseWriter, r *http.Request) {
 	hashes, err := s.store.ListChatHashes(r.Context())
 	if err != nil {
@@ -1151,12 +1021,12 @@ func (s *Server) handleListChatHashes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
-	var req IngestChatsRequest
+	var req api.IngestChatsRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
-	var res IngestChatsResponse
+	var res api.IngestChatsResponse
 	candidateRepos := make([]string, 0, len(req.Chats)+len(req.ProjectRepos))
 	for i := range req.Chats {
 		ch := &req.Chats[i]
@@ -1300,7 +1170,7 @@ func (s *Server) handleGetGlobalInstructions(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleSaveGlobalInstructions(w http.ResponseWriter, r *http.Request) {
-	var req SaveGlobalInstructionsRequest
+	var req api.SaveGlobalInstructionsRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1342,7 +1212,7 @@ func (s *Server) handleListLearnings(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSaveLearning(w http.ResponseWriter, r *http.Request) {
-	var req SaveLearningRequest
+	var req api.SaveLearningRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1356,7 +1226,7 @@ func (s *Server) handleSaveLearning(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateLearningStatus(w http.ResponseWriter, r *http.Request) {
-	var req UpdateLearningStatusRequest
+	var req api.UpdateLearningStatusRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1370,7 +1240,7 @@ func (s *Server) handleUpdateLearningStatus(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleUpdateLearningProject(w http.ResponseWriter, r *http.Request) {
-	var req UpdateLearningProjectRequest
+	var req api.UpdateLearningProjectRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1384,7 +1254,7 @@ func (s *Server) handleUpdateLearningProject(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleUpdateLearningLanguages(w http.ResponseWriter, r *http.Request) {
-	var req UpdateLearningLanguagesRequest
+	var req api.UpdateLearningLanguagesRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1398,7 +1268,7 @@ func (s *Server) handleUpdateLearningLanguages(w http.ResponseWriter, r *http.Re
 }
 
 func (s *Server) handleMergeLearnings(w http.ResponseWriter, r *http.Request) {
-	var req MergeLearningsRequest
+	var req api.MergeLearningsRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1421,7 +1291,7 @@ func (s *Server) handleDeleteLearning(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBrowserSaveLearning(w http.ResponseWriter, r *http.Request) {
-	var req SaveLearningRequest
+	var req api.SaveLearningRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1444,18 +1314,6 @@ func (s *Server) handleBrowserDeleteLearning(w http.ResponseWriter, r *http.Requ
 	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
-// SetProjectAliasRequest binds an alias project name to a canonical project name.
-type SetProjectAliasRequest struct {
-	Alias     string `json:"alias"`
-	Canonical string `json:"canonical"`
-}
-
-// MergeProjectRequest merges all records from From into canonical project To.
-type MergeProjectRequest struct {
-	From string `json:"from"`
-	To   string `json:"to"`
-}
-
 func (s *Server) handleListProjectAliases(w http.ResponseWriter, r *http.Request) {
 	aliases, err := s.store.ListProjectAliases(r.Context())
 	if err != nil {
@@ -1466,7 +1324,7 @@ func (s *Server) handleListProjectAliases(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleSetProjectAlias(w http.ResponseWriter, r *http.Request) {
-	var req SetProjectAliasRequest
+	var req api.SetProjectAliasRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -1493,7 +1351,7 @@ func (s *Server) handleDeleteProjectAlias(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleMergeProject(w http.ResponseWriter, r *http.Request) {
-	var req MergeProjectRequest
+	var req api.MergeProjectRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return

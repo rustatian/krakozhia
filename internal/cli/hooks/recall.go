@@ -15,10 +15,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -150,7 +150,7 @@ func runRecall(stdin io.Reader, stdout io.Writer) error {
 	defer cancel()
 
 	client := apiclient.New(cfg.URL, cfg.Token)
-	resp, err := client.Search(ctx, server.SearchRequest{
+	resp, err := client.Search(ctx, api.SearchRequest{
 		Form:               store.FormHybrid,
 		Query:              query,
 		ExcludeNoteProject: currentProject,

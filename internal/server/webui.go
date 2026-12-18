@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/webui"
@@ -25,7 +26,7 @@ func (s *Server) webuiHandler() http.Handler {
 		Store: s.store,
 
 		SearchKnowledge: func(ctx context.Context, query, kind, project string, limit int) ([]store.SearchHit, error) {
-			resp, err := s.searchKnowledge(ctx, SearchRequest{
+			resp, err := s.searchKnowledge(ctx, api.SearchRequest{
 				Query:      query,
 				Kind:       kind,
 				Project:    project,
@@ -37,14 +38,14 @@ func (s *Server) webuiHandler() http.Handler {
 		},
 
 		SaveGlobalInstructions: func(ctx context.Context, contentMD string) (store.SaveGlobalInstructionsResult, error) {
-			return s.saveGlobalInstructions(ctx, SaveGlobalInstructionsRequest{
+			return s.saveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{
 				ContentMD:   contentMD,
 				SourceAgent: "human",
 			})
 		},
 
 		SaveLearning: func(ctx context.Context, in store.SaveLearningInput) (webui.LearningSaveOutcome, error) {
-			resp, err := s.saveLearning(ctx, SaveLearningRequest{
+			resp, err := s.saveLearning(ctx, api.SaveLearningRequest{
 				ID:          in.ID,
 				Project:     in.Project,
 				Languages:   in.Languages,
@@ -95,7 +96,7 @@ func (s *Server) webuiHandler() http.Handler {
 				}
 				id = picked
 			}
-			return s.saveResource(ctx, &SaveResourceRequest{
+			return s.saveResource(ctx, &api.SaveResourceRequest{
 				ID:          id,
 				Project:     in.Project,
 				Languages:   in.Languages,
@@ -110,7 +111,7 @@ func (s *Server) webuiHandler() http.Handler {
 		DeleteResource: s.deleteResource,
 
 		StartReviewAudit: func(ctx context.Context, reviewID string, revision int, mode string, reviewers []string) (store.ReviewAuditDetail, error) {
-			resp, err := s.startReviewAudit(ctx, reviewID, &StartReviewAuditRequest{
+			resp, err := s.startReviewAudit(ctx, reviewID, &api.StartReviewAuditRequest{
 				Revision:  revision,
 				Mode:      mode,
 				Reviewers: reviewers,

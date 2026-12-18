@@ -15,9 +15,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -211,7 +211,7 @@ func evalForm(ctx context.Context, client *apiclient.Client, prompts []evalPromp
 	for _, p := range prompts {
 		reqCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		start := time.Now()
-		resp, err := client.Search(reqCtx, server.SearchRequest{
+		resp, err := client.Search(reqCtx, api.SearchRequest{
 			Form:               apiForm,
 			Query:              clibase.TruncateRunes(strings.TrimSpace(p.Prompt), clibase.MaxQueryRunes),
 			Kind:               cmp.Or(strings.TrimSpace(p.Kind), opts.kind),

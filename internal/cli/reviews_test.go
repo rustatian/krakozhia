@@ -15,8 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -93,7 +93,7 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 	runGitTest(t, repo, "commit", "-m", "feat: add and modify files")
 
 	var gotEncoding string
-	var gotReq server.CreateReviewRequest
+	var gotReq api.CreateReviewRequest
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer secret-token" {
 			w.WriteHeader(http.StatusUnauthorized)
@@ -105,7 +105,7 @@ func TestReviewCLIPushCommittedAndContext(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(server.CreateReviewResponse{
+			_ = json.NewEncoder(w).Encode(api.CreateReviewResponse{
 				ReviewID: "rev_11223344",
 				Project:  gotReq.Project,
 				Revision: 1,
@@ -206,7 +206,7 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 	writeTestRepoFile(t, repo, "app.go", []byte("package app\n\nfunc Dirty() {}\n"))
 
 	var serverCalls atomic.Int32
-	var gotRev2Req server.AddReviewRevisionRequest
+	var gotRev2Req api.AddReviewRevisionRequest
 	var deletedID string
 
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -217,7 +217,7 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 			if !decodeGzipJSON(t, w, r, &gotRev2Req) {
 				return
 			}
-			_ = json.NewEncoder(w).Encode(server.CreateReviewResponse{
+			_ = json.NewEncoder(w).Encode(api.CreateReviewResponse{
 				ReviewID: "rev_existing",
 				Project:  "sample-repo",
 				Revision: 2,
@@ -226,7 +226,7 @@ func TestReviewCLIPushModesErrorsAndManagement(t *testing.T) {
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews":
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"reviews": []server.ReviewSummaryResponse{
+				"reviews": []api.ReviewSummaryResponse{
 					{
 						URL:              "https://kb.example.com/reviews/rev_existing",
 						ID:               "rev_existing",
@@ -363,13 +363,13 @@ func TestReviewCLIIgnoresExternalDiffConfig(t *testing.T) {
 	runGitTest(t, repo, "add", "app.go")
 	runGitTest(t, repo, "commit", "-m", "feat: update app")
 
-	var gotReq server.CreateReviewRequest
+	var gotReq api.CreateReviewRequest
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !decodeGzipJSON(t, w, r, &gotReq) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(server.CreateReviewResponse{
+		_ = json.NewEncoder(w).Encode(api.CreateReviewResponse{
 			ReviewID: "rev_ext",
 			Project:  gotReq.Project,
 			Revision: 1,
@@ -440,7 +440,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 	if err := cli.Run([]string{"review", "watch", "--after-comment", "5", "--timeout", "15s", "rev_watch"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
 		t.Fatalf("review watch failed: %v", err)
 	}
-	var gotEv server.ReviewEvent
+	var gotEv api.ReviewEvent
 	if err := json.Unmarshal(out.Bytes(), &gotEv); err != nil {
 		t.Fatalf("unmarshal watch output (%s): %v", out.String(), err)
 	}
@@ -465,7 +465,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 	if err := cli.Run([]string{"review", "watch", "--after-comment", "7", "--timeout", "80ms", "rev_hang"}, bytes.NewReader(nil), &out, &errBuf); err != nil {
 		t.Fatalf("review watch timeout returned error: %v", err)
 	}
-	var timeoutEv server.ReviewEvent
+	var timeoutEv api.ReviewEvent
 	if err := json.Unmarshal(out.Bytes(), &timeoutEv); err != nil {
 		t.Fatalf("unmarshal timeout output (%s): %v", out.String(), err)
 	}
@@ -526,7 +526,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 		if err := cli.Run([]string{"review", "watch", "--after-comment", "12", "--timeout", "5s", "rev_429"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
 			t.Fatalf("watch 429 retry failed: %v", err)
 		}
-		var ev server.ReviewEvent
+		var ev api.ReviewEvent
 		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
 			t.Fatalf("unmarshal status output: %v", err)
 		}
@@ -537,7 +537,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 
 	t.Run("large_payload_over_1mib_and_deleted", func(t *testing.T) {
 		bigBody := strings.Repeat("a", 1200<<10)
-		bigPayload, _ := json.Marshal(server.ReviewEvent{
+		bigPayload, _ := json.Marshal(api.ReviewEvent{
 			Event:    "comment.created",
 			ReviewID: "rev_big",
 			Revision: 1,
@@ -564,7 +564,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 		if err := cli.Run([]string{"review", "watch", "--timeout", "5s", "rev_big"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
 			t.Fatalf("watch >1 MiB payload failed: %v", err)
 		}
-		var ev server.ReviewEvent
+		var ev api.ReviewEvent
 		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
 			t.Fatalf("unmarshal large event: %v", err)
 		}
@@ -584,7 +584,7 @@ func TestReviewCLIWatchEventReconnectAndTimeout(t *testing.T) {
 		if err := cli.Run([]string{"review", "watch", "--after-comment", "9", "--timeout", "5s", "rev_del"}, bytes.NewReader(nil), &cmdOut, &cmdErr); err != nil {
 			t.Fatalf("watch review.deleted failed: %v", err)
 		}
-		var delEv server.ReviewEvent
+		var delEv api.ReviewEvent
 		_ = json.Unmarshal(cmdOut.Bytes(), &delEv)
 		if delEv.Event != "review.deleted" || delEv.AfterComment != 9 {
 			t.Fatalf("unexpected review.deleted event: %+v", delEv)
@@ -720,7 +720,7 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 			if got := gotAfterComment.Load(); got != tc.wantAfterComment {
 				t.Fatalf("after_comment query = %v, want %q", got, tc.wantAfterComment)
 			}
-			var ev server.ReviewEvent
+			var ev api.ReviewEvent
 			if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
 				t.Fatalf("unmarshal output: %v", err)
 			}
@@ -763,7 +763,7 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		if got := secondIgnore.Load(); got != "" {
 			t.Fatalf("second ignore_approved after revision.created = %v, want empty", got)
 		}
-		var ev server.ReviewEvent
+		var ev api.ReviewEvent
 		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
 			t.Fatalf("unmarshal output: %v", err)
 		}
@@ -802,7 +802,7 @@ func TestReviewCLIWatchIgnoreApprovedAndZeroTimeout(t *testing.T) {
 		if got := secondIgnoreRev.Load(); got != "1" {
 			t.Fatalf("second ignore_approved_revision = %v, want \"1\"", got)
 		}
-		var ev server.ReviewEvent
+		var ev api.ReviewEvent
 		if err := json.Unmarshal(cmdOut.Bytes(), &ev); err != nil {
 			t.Fatalf("unmarshal output: %v", err)
 		}
@@ -819,14 +819,14 @@ func TestReviewPushWorkingTreeVsCleanCheckoutOrigin(t *testing.T) {
 	runGitTest(t, repo, "add", "app.go")
 	runGitTest(t, repo, "commit", "-m", "feat: published")
 
-	var lastReq server.CreateReviewRequest
+	var lastReq api.CreateReviewRequest
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		lastReq = server.CreateReviewRequest{}
+		lastReq = api.CreateReviewRequest{}
 		if !decodeGzipJSON(t, w, r, &lastReq) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(server.CreateReviewResponse{
+		_ = json.NewEncoder(w).Encode(api.CreateReviewResponse{
 			ReviewID: "rev_origin",
 			Project:  lastReq.Project,
 			Revision: 1,
@@ -838,7 +838,7 @@ func TestReviewPushWorkingTreeVsCleanCheckoutOrigin(t *testing.T) {
 	setupCLIConfig(t, ts.URL)
 	t.Chdir(repo)
 
-	push := func(args ...string) server.CreateReviewRequest {
+	push := func(args ...string) api.CreateReviewRequest {
 		t.Helper()
 		var out, errBuf bytes.Buffer
 		if err := cli.Run(append([]string{"review", "push", "--json"}, args...), bytes.NewReader(nil), &out, &errBuf); err != nil {

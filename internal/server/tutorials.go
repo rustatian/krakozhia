@@ -18,29 +18,11 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
 const defaultClaimStaleSeconds = 300
-
-// TutorialSummaryResponse extends store.TutorialSummary with its clickable browser URL.
-type TutorialSummaryResponse struct {
-	URL string `json:"url"`
-	store.TutorialSummary
-}
-
-// TutorialDetailResponse returns a complete tutorial along with its clickable URL.
-type TutorialDetailResponse struct {
-	URL string `json:"url"`
-	store.TutorialDetail
-}
-
-// TutorialStepFilesResponse returns the file snapshots for a single tutorial step.
-type TutorialStepFilesResponse struct {
-	TutorialID string               `json:"tutorial_id"`
-	StepIndex  int                  `json:"step_index"`
-	Files      []store.TutorialFile `json:"files"`
-}
 
 func (s *Server) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -59,64 +41,11 @@ func (s *Server) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Reque
 	} else {
 		w.Header().Set("Cache-Control", "no-store")
 	}
-	writeJSON(w, http.StatusOK, TutorialStepFilesResponse{
+	writeJSON(w, http.StatusOK, api.TutorialStepFilesResponse{
 		TutorialID: id,
 		StepIndex:  stepIndex,
 		Files:      files,
 	})
-}
-
-// PushTutorialStepsRequest uploads deterministic git-commit steps for a tutorial.
-type PushTutorialStepsRequest struct {
-	ClaimToken string                          `json:"claim_token,omitempty"`
-	Steps      []store.TutorialStepUploadInput `json:"steps"`
-}
-
-// PushTutorialStepsResponse returns the uploaded step manifests and tutorial URL.
-type PushTutorialStepsResponse struct {
-	TutorialID string                       `json:"tutorial_id"`
-	URL        string                       `json:"url"`
-	Steps      []store.TutorialStepManifest `json:"steps"`
-}
-
-// ClaimTutorialRequest claims a queued or stale-generating tutorial for a worker.
-type ClaimTutorialRequest struct {
-	WorkerID          string `json:"worker_id"`
-	StaleAfterSeconds int    `json:"stale_after_seconds,omitzero"`
-}
-
-// ClaimTutorialResponse reports whether the caller acquired the tutorial lease.
-type ClaimTutorialResponse struct {
-	Claimed  bool           `json:"claimed"`
-	Tutorial store.Tutorial `json:"tutorial"`
-}
-
-// HeartbeatTutorialRequest refreshes a worker's active lease on a tutorial.
-type HeartbeatTutorialRequest struct {
-	WorkerID             string `json:"worker_id"`
-	ClaimToken           string `json:"claim_token,omitempty"`
-	StatusMessage        string `json:"status_message,omitempty"`
-	SourceConversationID string `json:"source_conversation_id,omitempty"`
-}
-
-// UpdateTutorialStatusRequest updates a tutorial's generation stage, error, or conversation ID.
-type UpdateTutorialStatusRequest struct {
-	TutorialID           string `json:"tutorial_id"`
-	Status               string `json:"status"`
-	StatusMessage        string `json:"status_message,omitempty"`
-	ErrorMessage         string `json:"error_message,omitempty"`
-	SourceConversationID string `json:"source_conversation_id,omitempty"`
-	ClaimToken           string `json:"claim_token,omitempty"`
-}
-
-// SaveTutorialNotesResponse returns the promoted tutorial URL and counts.
-type SaveTutorialNotesResponse struct {
-	TutorialID   string `json:"tutorial_id"`
-	Status       string `json:"status"`
-	URL          string `json:"url"`
-	StepCount    int    `json:"step_count"`
-	SectionCount int    `json:"section_count"`
-	NoteCount    int    `json:"note_count"`
 }
 
 // RequestTutorialFromReviewRequest triggers Learn this PR for an existing ready review.
@@ -238,7 +167,7 @@ func (s *Server) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if created.Status == store.TutorialStatusRequested {
-		s.tutorialHub.publish(&TutorialEvent{
+		s.tutorialHub.publish(&api.TutorialEvent{
 			Event:         "tutorial.requested",
 			TutorialID:    created.ID,
 			ReviewID:      created.ReviewID,
@@ -247,7 +176,7 @@ func (s *Server) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
 			StatusMessage: created.StatusMessage,
 		})
 	}
-	writeJSON(w, http.StatusOK, TutorialSummaryResponse{
+	writeJSON(w, http.StatusOK, api.TutorialSummaryResponse{
 		URL:      s.tutorialURL(r.Context(), r, created.ID),
 		Tutorial: created,
 	})
@@ -255,7 +184,7 @@ func (s *Server) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePushTutorialSteps(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	var req PushTutorialStepsRequest
+	var req api.PushTutorialStepsRequest
 	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
 		writeError(w, err)
 		return
@@ -266,7 +195,7 @@ func (s *Server) handlePushTutorialSteps(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.tutorialHub.noteWorkerActivity(tutorialID)
-	writeJSON(w, http.StatusOK, PushTutorialStepsResponse{
+	writeJSON(w, http.StatusOK, api.PushTutorialStepsResponse{
 		TutorialID: tutorialID,
 		URL:        s.tutorialURL(r.Context(), r, tutorialID),
 		Steps:      manifests,
@@ -277,7 +206,7 @@ const maxClaimStaleSeconds = 24 * 60 * 60
 
 func (s *Server) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	var req ClaimTutorialRequest
+	var req api.ClaimTutorialRequest
 	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
 		writeError(w, err)
 		return
@@ -293,7 +222,7 @@ func (s *Server) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if claimed {
-		s.tutorialHub.publish(&TutorialEvent{
+		s.tutorialHub.publish(&api.TutorialEvent{
 			Event:         "tutorial.status",
 			TutorialID:    tut.ID,
 			ReviewID:      tut.ReviewID,
@@ -302,7 +231,7 @@ func (s *Server) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 			StatusMessage: tut.StatusMessage,
 		})
 	}
-	writeJSON(w, http.StatusOK, ClaimTutorialResponse{
+	writeJSON(w, http.StatusOK, api.ClaimTutorialResponse{
 		Claimed:  claimed,
 		Tutorial: tut,
 	})
@@ -310,7 +239,7 @@ func (s *Server) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	var req HeartbeatTutorialRequest
+	var req api.HeartbeatTutorialRequest
 	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
 		writeError(w, err)
 		return
@@ -320,7 +249,7 @@ func (s *Server) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if strings.TrimSpace(req.StatusMessage) != "" {
-		s.tutorialHub.publish(&TutorialEvent{
+		s.tutorialHub.publish(&api.TutorialEvent{
 			Event:         "tutorial.status",
 			TutorialID:    tutorialID,
 			Status:        store.TutorialStatusGenerating,
@@ -332,7 +261,7 @@ func (s *Server) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleUpdateTutorialStatus(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	var req UpdateTutorialStatusRequest
+	var req api.UpdateTutorialStatusRequest
 	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
 		writeError(w, err)
 		return
@@ -358,10 +287,10 @@ func (s *Server) handleListTutorials(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	out := make([]TutorialSummaryResponse, 0, len(rows))
+	out := make([]api.TutorialSummaryResponse, 0, len(rows))
 	for i := range rows {
 		row := &rows[i]
-		out = append(out, TutorialSummaryResponse{
+		out = append(out, api.TutorialSummaryResponse{
 			URL:             s.tutorialURL(r.Context(), r, row.ID),
 			TutorialSummary: *row,
 		})
@@ -376,7 +305,7 @@ func (s *Server) handleGetTutorial(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, TutorialDetailResponse{
+	writeJSON(w, http.StatusOK, api.TutorialDetailResponse{
 		URL:            s.tutorialURL(r.Context(), r, id),
 		TutorialDetail: detail,
 	})
@@ -392,7 +321,7 @@ func (s *Server) handleDeleteTutorial(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	s.tutorialHub.publish(&TutorialEvent{
+	s.tutorialHub.publish(&api.TutorialEvent{
 		Event:      "tutorial.deleted",
 		TutorialID: id,
 	})
@@ -404,7 +333,7 @@ func (s *Server) requestTutorialFromReview(ctx context.Context, reviewID, focusP
 	if err != nil {
 		return store.Tutorial{}, err
 	}
-	s.tutorialHub.publish(&TutorialEvent{
+	s.tutorialHub.publish(&api.TutorialEvent{
 		Event:         "tutorial.requested",
 		TutorialID:    created.ID,
 		ReviewID:      created.ReviewID,
@@ -427,7 +356,7 @@ func (s *Server) handleBrowserRequestTutorialFromReview(w http.ResponseWriter, r
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, TutorialSummaryResponse{
+	writeJSON(w, http.StatusOK, api.TutorialSummaryResponse{
 		URL:      s.tutorialURL(r.Context(), r, created.ID),
 		Tutorial: created,
 	})
@@ -438,7 +367,7 @@ func (s *Server) retryTutorial(ctx context.Context, tutorialID string) (store.Tu
 	if err != nil {
 		return store.Tutorial{}, err
 	}
-	s.tutorialHub.publish(&TutorialEvent{
+	s.tutorialHub.publish(&api.TutorialEvent{
 		Event:         "tutorial.requested",
 		TutorialID:    updated.ID,
 		ReviewID:      updated.ReviewID,
@@ -463,7 +392,7 @@ func (s *Server) cancelTutorial(ctx context.Context, tutorialID string) (store.T
 	if err != nil {
 		return store.Tutorial{}, err
 	}
-	s.tutorialHub.publish(&TutorialEvent{
+	s.tutorialHub.publish(&api.TutorialEvent{
 		Event:         "tutorial.cancelled",
 		TutorialID:    updated.ID,
 		ReviewID:      updated.ReviewID,
@@ -488,7 +417,7 @@ func (s *Server) setTutorialStepCompleted(ctx context.Context, tutorialID string
 	if err != nil {
 		return store.TutorialStep{}, err
 	}
-	s.tutorialHub.publish(&TutorialEvent{
+	s.tutorialHub.publish(&api.TutorialEvent{
 		Event:      "step.completed",
 		TutorialID: tutorialID,
 		StepIndex:  new(step.StepIndex),
@@ -537,7 +466,7 @@ func (s *Server) createTutorialComment(ctx context.Context, in *store.AddTutoria
 	if in.ParentID != nil {
 		evType = "comment.replied"
 	}
-	s.tutorialHub.publish(&TutorialEvent{
+	s.tutorialHub.publish(&api.TutorialEvent{
 		Event:        evType,
 		TutorialID:   created.TutorialID,
 		StepIndex:    new(created.StepIndex),
@@ -580,7 +509,7 @@ func (s *Server) updateTutorialCommentStatus(ctx context.Context, tutorialID str
 	if err != nil {
 		return store.TutorialComment{}, err
 	}
-	s.tutorialHub.publish(&TutorialEvent{
+	s.tutorialHub.publish(&api.TutorialEvent{
 		Event:      "comment.status",
 		TutorialID: tutorialID,
 		StepIndex:  new(updated.StepIndex),
@@ -726,22 +655,22 @@ func sanitizeArchiveSlug(title, fallback string) string {
 	return slug
 }
 
-func (s *Server) saveTutorialNotes(ctx context.Context, req *store.SaveTutorialNotesInput) (SaveTutorialNotesResponse, error) {
+func (s *Server) saveTutorialNotes(ctx context.Context, req *store.SaveTutorialNotesInput) (api.SaveTutorialNotesResponse, error) {
 	if req == nil {
-		return SaveTutorialNotesResponse{}, badRequestError{msg: "request is required"}
+		return api.SaveTutorialNotesResponse{}, badRequestError{msg: "request is required"}
 	}
 	res, err := s.store.SaveTutorialNotes(ctx, req)
 	if err != nil {
-		return SaveTutorialNotesResponse{}, err
+		return api.SaveTutorialNotesResponse{}, err
 	}
 	s.tutorialHub.noteWorkerActivity(res.ID)
-	s.tutorialHub.publish(&TutorialEvent{
+	s.tutorialHub.publish(&api.TutorialEvent{
 		Event:         "tutorial.status",
 		TutorialID:    res.ID,
 		Status:        res.Status,
 		StatusMessage: "ready",
 	})
-	return SaveTutorialNotesResponse{
+	return api.SaveTutorialNotesResponse{
 		TutorialID:   res.ID,
 		Status:       res.Status,
 		URL:          s.tutorialURL(ctx, nil, res.ID),
@@ -751,7 +680,7 @@ func (s *Server) saveTutorialNotes(ctx context.Context, req *store.SaveTutorialN
 	}, nil
 }
 
-func (s *Server) updateTutorialStatus(ctx context.Context, req *UpdateTutorialStatusRequest) (store.Tutorial, error) {
+func (s *Server) updateTutorialStatus(ctx context.Context, req *api.UpdateTutorialStatusRequest) (store.Tutorial, error) {
 	if req == nil {
 		return store.Tutorial{}, badRequestError{msg: "request is required"}
 	}
@@ -769,7 +698,7 @@ func (s *Server) updateTutorialStatus(ctx context.Context, req *UpdateTutorialSt
 	if updated.Status != store.TutorialStatusGenerating {
 		s.tutorialHub.clearReplying(updated.ID)
 	}
-	s.tutorialHub.publish(&TutorialEvent{
+	s.tutorialHub.publish(&api.TutorialEvent{
 		Event:         "tutorial.status",
 		TutorialID:    updated.ID,
 		ReviewID:      updated.ReviewID,
@@ -802,7 +731,7 @@ func (s *Server) replyTutorialComment(ctx context.Context, in *mcpReplyTutorialC
 		return store.TutorialComment{}, err
 	}
 	s.tutorialHub.noteWorkerActivity(cleanID)
-	s.tutorialHub.publish(&TutorialEvent{
+	s.tutorialHub.publish(&api.TutorialEvent{
 		Event:      "comment.replied",
 		TutorialID: cleanID,
 		StepIndex:  new(reply.StepIndex),

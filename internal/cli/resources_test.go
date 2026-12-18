@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -27,7 +27,7 @@ func TestResourcesCLICommandsAndSearchFormatting(t *testing.T) {
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 
 	var (
-		savedReq      server.SaveResourceRequest
+		savedReq      api.SaveResourceRequest
 		lastListQuery string
 		deletedID     string
 	)
@@ -69,7 +69,7 @@ func TestResourcesCLICommandsAndSearchFormatting(t *testing.T) {
 			out, _ := json.Marshal(map[string]string{"deleted": deletedID})
 			_, _ = w.Write(out)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/search":
-			out, _ := json.Marshal(server.SearchResponse{
+			out, _ := json.Marshal(api.SearchResponse{
 				Hits: []store.SearchHit{
 					{
 						Kind:        "resource",

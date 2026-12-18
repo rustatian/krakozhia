@@ -7,6 +7,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -175,12 +176,12 @@ func (s *Server) newMCPServer() *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "search_knowledge",
 		Description: "Hybrid vector and full-text search across project documents, memory notes, synced GitHub items, and curated reading resources by default. Pass kind=\"learning\" (or call get_learnings) to search active learnings.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSearchInput) (*mcp.CallToolResult, SearchResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSearchInput) (*mcp.CallToolResult, api.SearchResponse, error) {
 		rerank := true
 		if in.Rerank != nil {
 			rerank = *in.Rerank
 		}
-		res, err := s.searchKnowledge(ctx, SearchRequest{
+		res, err := s.searchKnowledge(ctx, api.SearchRequest{
 			Form:       store.FormHybrid,
 			Query:      in.Query,
 			Kind:       in.Kind,
@@ -207,7 +208,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_document",
 		Description: "Fetch a full document revision or a single section chunk by ID.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetDocInput) (*mcp.CallToolResult, GetDocumentResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetDocInput) (*mcp.CallToolResult, api.GetDocumentResponse, error) {
 		res, err := s.getDocument(ctx, in.ID, in.Revision)
 		return nil, res, err
 	})
@@ -226,7 +227,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_document",
 		Description: "Save a Markdown design spec, plan, or report with revision tracking and secret scanning.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveDocumentRequest) (*mcp.CallToolResult, store.SaveDocumentResult, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in api.SaveDocumentRequest) (*mcp.CallToolResult, store.SaveDocumentResult, error) {
 		res, err := s.saveDocument(ctx, in)
 		return nil, res, err
 	})
@@ -234,7 +235,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_note",
 		Description: "Create or update a searchable project or reference memory note.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveNoteRequest) (*mcp.CallToolResult, mcpSaveNoteOutput, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in api.SaveNoteRequest) (*mcp.CallToolResult, mcpSaveNoteOutput, error) {
 		if err := s.saveNote(ctx, in); err != nil {
 			return nil, mcpSaveNoteOutput{}, err
 		}
@@ -347,7 +348,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_learning",
 		Description: "Propose a concise, long-lived coding style, engineering, review, workflow, or collaboration learning as a candidate for human approval (keep under 600 chars; store long procedures as guide documents via save_document). Only save durable rules that stay valid across future tasks and releases (for example, preferring private named structs over multi-field tuples in Rust). Never save tasks, follow-up PRs, ticket or milestone triage, release holds, feature design choices, error-recovery notes, or anything that expires after a task, PR, or release; use save_document (decision, plan, spec, report) or save_note instead. Never duplicate one learning across multiple projects.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSaveLearningInput) (*mcp.CallToolResult, SaveLearningResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpSaveLearningInput) (*mcp.CallToolResult, api.SaveLearningResponse, error) {
 		l, err := s.proposeLearning(ctx, &in)
 		return nil, l, err
 	})
@@ -386,7 +387,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_resource",
 		Description: "Create or update a curated reading resource (authoritative URL, languages, topics, and when_to_read trigger) for agents to read when working on a topic.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveResourceRequest) (*mcp.CallToolResult, store.Resource, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in api.SaveResourceRequest) (*mcp.CallToolResult, store.Resource, error) {
 		res, err := s.saveResource(ctx, &in)
 		return nil, res, err
 	})
@@ -412,7 +413,7 @@ func (s *Server) registerReviewMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_review_notes",
 		Description: "Publish a design-doc style review overview (link an existing krakozhia spec via design_doc_id, or author structured Markdown in summary_md with headings, tables, code snippets, and fenced mermaid flowchart/sequence diagrams), optional step summary, reading order, and optional structured diagram to mark a review revision ready. Promoting Revision 1 automatically starts the multi-agent review audit when Temporal is configured. Set step_summary_md on revision 2+ to explain Rev N-1 -> Rev N.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in SaveReviewNotesRequest) (*mcp.CallToolResult, SaveReviewNotesResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in api.SaveReviewNotesRequest) (*mcp.CallToolResult, api.SaveReviewNotesResponse, error) {
 		res, err := s.saveReviewNotes(ctx, &in)
 		return nil, res, err
 	})
@@ -420,10 +421,10 @@ func (s *Server) registerReviewMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_review",
 		Description: "Fetch a code review's metadata, revision summary, file stats and hunks, comment threads, optional legacy WHY notes, and clickable URL.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewInput) (*mcp.CallToolResult, MCPGetReviewResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewInput) (*mcp.CallToolResult, api.MCPGetReviewResponse, error) {
 		detail, err := s.store.GetReview(ctx, in.ReviewID, in.Revision)
 		if err != nil {
-			return nil, MCPGetReviewResponse{}, err
+			return nil, api.MCPGetReviewResponse{}, err
 		}
 		return nil, toMCPGetReviewResponse(s.reviewURL(ctx, nil, detail.Review.ID), &detail), nil
 	})
@@ -455,7 +456,7 @@ func (s *Server) registerReviewMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "get_review_findings",
 		Description: "Fetch the latest or specified multi-agent code review audit, per-reviewer run states, findings, rebuttal threads, and human fix selections.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewFindingsInput) (*mcp.CallToolResult, ReviewAuditDetailResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetReviewFindingsInput) (*mcp.CallToolResult, api.ReviewAuditDetailResponse, error) {
 		res, err := s.getReviewFindingsMCP(ctx, &in)
 		return nil, res, err
 	})
@@ -471,7 +472,7 @@ func (s *Server) registerReviewMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "triage_review_findings",
 		Description: "Submit the main implementing agent's triage summary and per-finding verdicts (confirmed or dismissed, optional likelihood override, optional duplicate_of_id, and main_agent_note) to present a deduplicated fix checklist to the human reviewer.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpTriageReviewFindingsInput) (*mcp.CallToolResult, ReviewAuditDetailResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpTriageReviewFindingsInput) (*mcp.CallToolResult, api.ReviewAuditDetailResponse, error) {
 		res, err := s.triageReviewFindingsMCP(ctx, &in)
 		return nil, res, err
 	})
@@ -479,7 +480,7 @@ func (s *Server) registerReviewMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "mark_findings_fixed",
 		Description: "Record which human-approved findings were fixed in a pushed review revision and close the audit once all approved findings are fixed.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpMarkFindingsFixedInput) (*mcp.CallToolResult, ReviewAuditDetailResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpMarkFindingsFixedInput) (*mcp.CallToolResult, api.ReviewAuditDetailResponse, error) {
 		res, err := s.markFindingsFixedMCP(ctx, &in)
 		return nil, res, err
 	})
@@ -489,7 +490,7 @@ func (s *Server) registerTutorialMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "save_tutorial_notes",
 		Description: "Attach overview, 20-30% scope budget, primary-source links, step summaries, declarative visuals, line-anchored sub-steps, verification checks, and inline notes to a tutorial and mark it ready.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in store.SaveTutorialNotesInput) (*mcp.CallToolResult, SaveTutorialNotesResponse, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in store.SaveTutorialNotesInput) (*mcp.CallToolResult, api.SaveTutorialNotesResponse, error) {
 		res, err := s.saveTutorialNotes(ctx, &in)
 		return nil, res, err
 	})
@@ -532,7 +533,7 @@ func (s *Server) registerTutorialMCPTools(srv *mcp.Server) {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name:        "update_tutorial_status",
 		Description: "Update a tutorial's generation stage message, status (generating, ready, failed), or conversation ID.",
-	}, func(ctx context.Context, _ *mcp.CallToolRequest, in UpdateTutorialStatusRequest) (*mcp.CallToolResult, store.Tutorial, error) {
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in api.UpdateTutorialStatusRequest) (*mcp.CallToolResult, store.Tutorial, error) {
 		updated, err := s.updateTutorialStatus(ctx, &in)
 		return nil, updated, err
 	})

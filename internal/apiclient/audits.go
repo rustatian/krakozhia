@@ -7,14 +7,14 @@ import (
 	"net/url"
 	"strconv"
 
-	"github.com/rustatian/krakozhia/internal/server"
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
 // GetReviewAuditContext calls GET /api/v1/reviews/{id}/audit-context to load review snapshots,
 // global instructions, active learnings, and prior revision triage verdicts.
-func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int) (server.ReviewAuditContextResponse, error) {
-	var res server.ReviewAuditContextResponse
+func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, revision, baseRevision int) (api.ReviewAuditContextResponse, error) {
+	var res api.ReviewAuditContextResponse
 	q := url.Values{}
 	if revision > 0 {
 		q.Set("revision", strconv.Itoa(revision))
@@ -31,23 +31,23 @@ func (c *Client) GetReviewAuditContext(ctx context.Context, reviewID string, rev
 }
 
 // StartReviewAudit calls POST /api/v1/reviews/{id}/audits to launch a multi-agent review workflow.
-func (c *Client) StartReviewAudit(ctx context.Context, reviewID string, req *server.StartReviewAuditRequest) (server.ReviewAuditDetailResponse, error) {
-	var res server.ReviewAuditDetailResponse
+func (c *Client) StartReviewAudit(ctx context.Context, reviewID string, req *api.StartReviewAuditRequest) (api.ReviewAuditDetailResponse, error) {
+	var res api.ReviewAuditDetailResponse
 	path := "/api/v1/reviews/" + url.PathEscape(reviewID) + "/audits"
 	err := c.doJSON(ctx, http.MethodPost, path, req, &res)
 	return res, err
 }
 
 // GetReviewAudit calls GET /api/v1/reviews/{id}/audits/{auditID}.
-func (c *Client) GetReviewAudit(ctx context.Context, reviewID, auditID string) (server.ReviewAuditDetailResponse, error) {
-	var res server.ReviewAuditDetailResponse
+func (c *Client) GetReviewAudit(ctx context.Context, reviewID, auditID string) (api.ReviewAuditDetailResponse, error) {
+	var res api.ReviewAuditDetailResponse
 	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s", url.PathEscape(reviewID), url.PathEscape(auditID))
 	err := c.doJSON(ctx, http.MethodGet, path, nil, &res)
 	return res, err
 }
 
 // UpdateReviewAuditRunStatus calls POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/status.
-func (c *Client) UpdateReviewAuditRunStatus(ctx context.Context, reviewID, auditID, reviewer string, req *server.UpdateReviewAuditRunRequest) (store.ReviewAuditRun, error) {
+func (c *Client) UpdateReviewAuditRunStatus(ctx context.Context, reviewID, auditID, reviewer string, req *api.UpdateReviewAuditRunRequest) (store.ReviewAuditRun, error) {
 	var res store.ReviewAuditRun
 	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/%s/status",
 		url.PathEscape(reviewID), url.PathEscape(auditID), url.PathEscape(reviewer))
@@ -56,8 +56,8 @@ func (c *Client) UpdateReviewAuditRunStatus(ctx context.Context, reviewID, audit
 }
 
 // CompleteReviewAuditRun calls POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/complete.
-func (c *Client) CompleteReviewAuditRun(ctx context.Context, reviewID, auditID, reviewer string, req *server.CompleteReviewAuditRunRequest) (server.ReviewAuditDetailResponse, error) {
-	var res server.ReviewAuditDetailResponse
+func (c *Client) CompleteReviewAuditRun(ctx context.Context, reviewID, auditID, reviewer string, req *api.CompleteReviewAuditRunRequest) (api.ReviewAuditDetailResponse, error) {
+	var res api.ReviewAuditDetailResponse
 	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/%s/complete",
 		url.PathEscape(reviewID), url.PathEscape(auditID), url.PathEscape(reviewer))
 	err := c.doJSON(ctx, http.MethodPost, path, req, &res)
@@ -65,8 +65,8 @@ func (c *Client) CompleteReviewAuditRun(ctx context.Context, reviewID, auditID, 
 }
 
 // FailReviewAuditRun calls POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/fail.
-func (c *Client) FailReviewAuditRun(ctx context.Context, reviewID, auditID, reviewer string, req *server.FailReviewAuditRunRequest) (server.ReviewAuditDetailResponse, error) {
-	var res server.ReviewAuditDetailResponse
+func (c *Client) FailReviewAuditRun(ctx context.Context, reviewID, auditID, reviewer string, req *api.FailReviewAuditRunRequest) (api.ReviewAuditDetailResponse, error) {
+	var res api.ReviewAuditDetailResponse
 	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/%s/fail",
 		url.PathEscape(reviewID), url.PathEscape(auditID), url.PathEscape(reviewer))
 	err := c.doJSON(ctx, http.MethodPost, path, req, &res)
@@ -74,24 +74,24 @@ func (c *Client) FailReviewAuditRun(ctx context.Context, reviewID, auditID, revi
 }
 
 // FinalizeReviewAudit calls POST /api/v1/reviews/{id}/audits/{auditID}/finalize.
-func (c *Client) FinalizeReviewAudit(ctx context.Context, reviewID, auditID string, req *server.FinalizeReviewAuditRequest) (server.ReviewAuditDetailResponse, error) {
-	var res server.ReviewAuditDetailResponse
+func (c *Client) FinalizeReviewAudit(ctx context.Context, reviewID, auditID string, req *api.FinalizeReviewAuditRequest) (api.ReviewAuditDetailResponse, error) {
+	var res api.ReviewAuditDetailResponse
 	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", url.PathEscape(reviewID), url.PathEscape(auditID))
 	err := c.doJSON(ctx, http.MethodPost, path, req, &res)
 	return res, err
 }
 
 // CancelReviewAudit calls POST /api/v1/reviews/{id}/audits/{auditID}/cancel.
-func (c *Client) CancelReviewAudit(ctx context.Context, reviewID, auditID, reason string) (server.ReviewAuditDetailResponse, error) {
-	var res server.ReviewAuditDetailResponse
+func (c *Client) CancelReviewAudit(ctx context.Context, reviewID, auditID, reason string) (api.ReviewAuditDetailResponse, error) {
+	var res api.ReviewAuditDetailResponse
 	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/cancel", url.PathEscape(reviewID), url.PathEscape(auditID))
-	err := c.doJSON(ctx, http.MethodPost, path, &server.CancelReviewAuditRequest{Reason: reason}, &res)
+	err := c.doJSON(ctx, http.MethodPost, path, &api.CancelReviewAuditRequest{Reason: reason}, &res)
 	return res, err
 }
 
 // ReplyReviewFinding calls POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/reply.
-func (c *Client) ReplyReviewFinding(ctx context.Context, reviewID, auditID string, findingID int64, req *server.ReplyReviewFindingRequest) (server.ReviewAuditDetailResponse, error) {
-	var res server.ReviewAuditDetailResponse
+func (c *Client) ReplyReviewFinding(ctx context.Context, reviewID, auditID string, findingID int64, req *api.ReplyReviewFindingRequest) (api.ReviewAuditDetailResponse, error) {
+	var res api.ReviewAuditDetailResponse
 	path := fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/reply",
 		url.PathEscape(reviewID), url.PathEscape(auditID), findingID)
 	err := c.doJSON(ctx, http.MethodPost, path, req, &res)

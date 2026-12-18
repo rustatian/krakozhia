@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -24,119 +25,6 @@ const (
 )
 
 type requestBaseURLKey struct{}
-
-// CreateReviewRequest uploads a new pre-push review snapshot and Revision 1.
-type CreateReviewRequest struct {
-	Project        string                  `json:"project"`
-	RepoFullName   string                  `json:"repo_full_name,omitempty"`
-	Title          string                  `json:"title"`
-	Branch         string                  `json:"branch,omitempty"`
-	BaseRef        string                  `json:"base_ref,omitempty"`
-	BaseSHA        string                  `json:"base_sha,omitempty"`
-	HeadSHA        string                  `json:"head_sha,omitempty"`
-	DesignDocID    string                  `json:"design_doc_id,omitempty"`
-	SnapshotOrigin string                  `json:"snapshot_origin,omitempty"`
-	SourceAgent    string                  `json:"source_agent,omitempty"`
-	Files          []store.ReviewFileInput `json:"files"`
-}
-
-// AddReviewRevisionRequest uploads a new revision snapshot under an existing review.
-type AddReviewRevisionRequest struct {
-	RepoFullName   string                  `json:"repo_full_name,omitempty"`
-	Title          string                  `json:"title,omitempty"`
-	HeadSHA        string                  `json:"head_sha,omitempty"`
-	DesignDocID    string                  `json:"design_doc_id,omitempty"`
-	SnapshotOrigin string                  `json:"snapshot_origin,omitempty"`
-	SourceAgent    string                  `json:"source_agent,omitempty"`
-	Files          []store.ReviewFileInput `json:"files"`
-}
-
-// SyncReviewResponse reports the outcome of syncing a review with its remote GitHub branch.
-type SyncReviewResponse struct {
-	ReviewID    string `json:"review_id"`
-	Revision    int    `json:"revision"`
-	HeadSHA     string `json:"head_sha"`
-	BaseSHA     string `json:"base_sha"`
-	Status      string `json:"status"`
-	Synced      bool   `json:"synced"`
-	UpToDate    bool   `json:"up_to_date"`
-	CommitCount int    `json:"commit_count"`
-	Message     string `json:"message"`
-	URL         string `json:"url"`
-}
-
-// CreateReviewResponse returns the stored review metadata, clickable URL, and hunk manifest.
-type CreateReviewResponse struct {
-	ReviewID string                     `json:"review_id"`
-	Project  string                     `json:"project"`
-	Revision int                        `json:"revision"`
-	Status   string                     `json:"status"`
-	URL      string                     `json:"url"`
-	Files    []store.ReviewFileManifest `json:"files"`
-}
-
-// ReviewSummaryResponse extends store.ReviewSummary with the review's clickable URL.
-type ReviewSummaryResponse struct {
-	URL string `json:"url"`
-	store.ReviewSummary
-}
-
-// SaveReviewNotesRequest attaches agent summary, step summary, verified tests, reading order, and WHY notes.
-type SaveReviewNotesRequest struct {
-	ReviewID       string                     `json:"review_id"`
-	Revision       int                        `json:"revision,omitzero"`
-	Title          string                     `json:"title,omitempty"`
-	DesignDocID    string                     `json:"design_doc_id,omitempty" jsonschema:"Optional krakozhia document ID (for example rapira/issue-365-kv-plugin-design) to render directly in the Overview tab across all revisions without duplicating Markdown. Omit to preserve an already linked design document."`
-	SummaryMD      string                     `json:"summary_md" jsonschema:"Structured technical design overview of the full branch diff (Base -> HEAD) with headings, tables, code snippets, and fenced mermaid flowchart/sequence diagrams. When design_doc_id is linked, summary_md serves as a concise implementation summary alongside the rendered design document."`
-	StepSummaryMD  string                     `json:"step_summary_md,omitempty" jsonschema:"Concise Markdown explanation of changes in this step (Rev N-1 -> Rev N) and their reason. Required for revision 2 and later. Revision compare views display it."`
-	Tests          []store.ReviewTestEntry    `json:"tests,omitempty"`
-	ReadingOrder   []string                   `json:"reading_order"`
-	Diagram        *store.ReviewDiagram       `json:"diagram,omitempty"`
-	DiagramMermaid string                     `json:"diagram_mermaid,omitempty"`
-	SourceAgent    string                     `json:"source_agent,omitempty"`
-	WhyNotes       []store.ReviewWhyNoteInput `json:"why_notes,omitempty"`
-}
-
-// SaveReviewNotesResponse returns the promoted review URL and hunk coverage report.
-type SaveReviewNotesResponse struct {
-	ReviewID string               `json:"review_id"`
-	Revision int                  `json:"revision"`
-	Status   string               `json:"status"`
-	URL      string               `json:"url"`
-	Coverage store.ReviewCoverage `json:"coverage"`
-}
-
-// ReviewDetailResponse returns a complete review revision payload along with its clickable URL.
-type ReviewDetailResponse struct {
-	URL              string `json:"url"`
-	AuditWorkflowURL string `json:"audit_workflow_url,omitempty"`
-	store.ReviewDetail
-}
-
-// MCPReviewFileStats summarizes one file in a compact get_review MCP response without raw file contents.
-type MCPReviewFileStats struct {
-	ID            int64            `json:"id"`
-	Path          string           `json:"path"`
-	OldPath       string           `json:"old_path,omitempty"`
-	ChangeType    string           `json:"change_type"`
-	Language      string           `json:"language,omitempty"`
-	AddedLines    int              `json:"added_lines"`
-	DeletedLines  int              `json:"deleted_lines"`
-	OmittedReason string           `json:"omitted_reason,omitempty"`
-	Viewed        bool             `json:"viewed"`
-	Hunks         []store.DiffHunk `json:"hunks"`
-}
-
-// MCPGetReviewResponse returns review metadata, summary, file stats, WHY notes, and comments for MCP callers.
-type MCPGetReviewResponse struct {
-	URL       string                      `json:"url"`
-	Review    store.Review                `json:"review"`
-	Revisions []store.ReviewRevisionInfo  `json:"revisions"`
-	Revision  store.ReviewRevision        `json:"revision"`
-	Files     []MCPReviewFileStats        `json:"files"`
-	WhyNotes  []store.ReviewWhyNote       `json:"why_notes"`
-	Comments  []store.ReviewCommentThread `json:"comments"`
-}
 
 // BrowserCreateCommentRequest creates a human comment thread or reply from the Web UI.
 type BrowserCreateCommentRequest struct {
@@ -152,11 +40,6 @@ type BrowserCreateCommentRequest struct {
 // BrowserCommentStatusRequest toggles a human comment thread between resolved and open.
 type BrowserCommentStatusRequest struct {
 	Status string `json:"status"`
-}
-
-// BrowserFileViewedRequest updates a review file's viewed flag.
-type BrowserFileViewedRequest struct {
-	Viewed bool `json:"viewed"`
 }
 
 // BrowserReviewStatusRequest updates the overall review decision status.
@@ -260,7 +143,7 @@ func decodeReviewJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 }
 
 func (s *Server) handleCreateReview(w http.ResponseWriter, r *http.Request) {
-	var req CreateReviewRequest
+	var req api.CreateReviewRequest
 	if err := decodeReviewJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -282,7 +165,7 @@ func (s *Server) handleCreateReview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, CreateReviewResponse{
+	writeJSON(w, http.StatusOK, api.CreateReviewResponse{
 		ReviewID: res.ID,
 		Project:  res.Project,
 		Revision: res.Revision,
@@ -294,7 +177,7 @@ func (s *Server) handleCreateReview(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
-	var req AddReviewRevisionRequest
+	var req api.AddReviewRevisionRequest
 	if err := decodeReviewJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -314,13 +197,13 @@ func (s *Server) handleAddReviewRevision(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.cancelActiveAuditsForReview(r.Context(), res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
-	s.reviewHub.publish(&ReviewEvent{
+	s.reviewHub.publish(&api.ReviewEvent{
 		Event:    "revision.created",
 		ReviewID: res.ID,
 		Revision: res.Revision,
 		Status:   res.Status,
 	})
-	writeJSON(w, http.StatusOK, CreateReviewResponse{
+	writeJSON(w, http.StatusOK, api.CreateReviewResponse{
 		ReviewID: res.ID,
 		Project:  res.Project,
 		Revision: res.Revision,
@@ -345,10 +228,10 @@ func (s *Server) handleListReviews(w http.ResponseWriter, r *http.Request) {
 		writeError(w, err)
 		return
 	}
-	out := make([]ReviewSummaryResponse, 0, len(rows))
+	out := make([]api.ReviewSummaryResponse, 0, len(rows))
 	for i := range rows {
 		row := &rows[i]
-		out = append(out, ReviewSummaryResponse{
+		out = append(out, api.ReviewSummaryResponse{
 			URL:           s.reviewURL(r.Context(), r, row.ID),
 			ReviewSummary: *row,
 		})
@@ -377,7 +260,7 @@ func (s *Server) handleGetReview(w http.ResponseWriter, r *http.Request) {
 	if detail.LatestAudit != nil {
 		auditWFURL = s.auditWorkflowURL(detail.LatestAudit.Audit.WorkflowID, detail.LatestAudit.Audit.WorkflowRunID)
 	}
-	writeJSON(w, http.StatusOK, ReviewDetailResponse{
+	writeJSON(w, http.StatusOK, api.ReviewDetailResponse{
 		URL:              s.reviewURL(r.Context(), r, id),
 		AuditWorkflowURL: auditWFURL,
 		ReviewDetail:     detail,
@@ -545,7 +428,7 @@ func (s *Server) deleteReview(ctx context.Context, id string) error {
 	if err := s.store.DeleteReview(ctx, id); err != nil {
 		return err
 	}
-	s.reviewHub.publish(&ReviewEvent{
+	s.reviewHub.publish(&api.ReviewEvent{
 		Event:    "review.deleted",
 		ReviewID: id,
 	})
@@ -578,7 +461,7 @@ func (s *Server) createReviewComment(ctx context.Context, in *store.AddReviewCom
 	if in.ParentID != nil {
 		evType = "comment.replied"
 	}
-	s.reviewHub.publish(&ReviewEvent{
+	s.reviewHub.publish(&api.ReviewEvent{
 		Event:        evType,
 		ReviewID:     created.ReviewID,
 		Revision:     created.Revision,
@@ -621,7 +504,7 @@ func (s *Server) updateReviewCommentStatus(ctx context.Context, reviewID string,
 	if err != nil {
 		return store.ReviewComment{}, err
 	}
-	s.reviewHub.publish(&ReviewEvent{
+	s.reviewHub.publish(&api.ReviewEvent{
 		Event:    "comment.status",
 		ReviewID: reviewID,
 		Revision: updated.Revision,
@@ -658,7 +541,7 @@ func (s *Server) handleBrowserSetFileViewed(w http.ResponseWriter, r *http.Reque
 		writeError(w, badRequestError{msg: "valid file_id is required"})
 		return
 	}
-	var req BrowserFileViewedRequest
+	var req api.BrowserFileViewedRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -668,7 +551,7 @@ func (s *Server) handleBrowserSetFileViewed(w http.ResponseWriter, r *http.Reque
 		writeError(w, err)
 		return
 	}
-	s.reviewHub.publish(&ReviewEvent{
+	s.reviewHub.publish(&api.ReviewEvent{
 		Event:    "file.viewed",
 		ReviewID: reviewID,
 		FileID:   fileID,
@@ -688,7 +571,7 @@ func (s *Server) updateReviewStatus(ctx context.Context, reviewID, status string
 	case store.ReviewStatusArchived:
 		s.cancelActiveAuditsForReview(ctx, reviewID, 0, "review archived")
 	}
-	s.reviewHub.publish(&ReviewEvent{
+	s.reviewHub.publish(&api.ReviewEvent{
 		Event:    "review.status",
 		ReviewID: reviewID,
 		Revision: updated.CurrentRevision,
@@ -763,7 +646,7 @@ func (s *Server) syncReviewBranch(ctx context.Context, reviewID string) (store.S
 	}
 	if res.Synced {
 		s.cancelActiveAuditsForReview(ctx, res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
-		s.reviewHub.publish(&ReviewEvent{
+		s.reviewHub.publish(&api.ReviewEvent{
 			Event:    "revision.ready",
 			ReviewID: res.ID,
 			Revision: res.Revision,
@@ -785,7 +668,7 @@ func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) 
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, SyncReviewResponse{
+	writeJSON(w, http.StatusOK, api.SyncReviewResponse{
 		ReviewID:    res.ID,
 		Revision:    res.Revision,
 		HeadSHA:     res.HeadSHA,
@@ -799,9 +682,9 @@ func (s *Server) handleSyncReviewBranch(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
-func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesRequest) (SaveReviewNotesResponse, error) {
+func (s *Server) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesRequest) (api.SaveReviewNotesResponse, error) {
 	if req == nil {
-		return SaveReviewNotesResponse{}, badRequestError{msg: "request is required"}
+		return api.SaveReviewNotesResponse{}, badRequestError{msg: "request is required"}
 	}
 	res, err := s.store.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
 		ReviewID:       req.ReviewID,
@@ -818,10 +701,10 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesReques
 		WhyNotes:       req.WhyNotes,
 	})
 	if err != nil {
-		return SaveReviewNotesResponse{}, err
+		return api.SaveReviewNotesResponse{}, err
 	}
 	s.reviewHub.noteAgentActivity(res.ID)
-	s.reviewHub.publish(&ReviewEvent{
+	s.reviewHub.publish(&api.ReviewEvent{
 		Event:    "revision.ready",
 		ReviewID: res.ID,
 		Revision: res.Revision,
@@ -830,7 +713,7 @@ func (s *Server) saveReviewNotes(ctx context.Context, req *SaveReviewNotesReques
 	if res.Revision == 1 {
 		s.triggerRev1AutoAudit(res.ID) //nolint:contextcheck // background audit intentionally detaches from request context and uses server lifecycle context.
 	}
-	return SaveReviewNotesResponse{
+	return api.SaveReviewNotesResponse{
 		ReviewID: res.ID,
 		Revision: res.Revision,
 		Status:   res.Status,
@@ -860,7 +743,7 @@ func (s *Server) replyReviewComment(ctx context.Context, in *mcpReplyReviewComme
 		return store.ReviewComment{}, err
 	}
 	s.reviewHub.noteAgentActivity(cleanID)
-	s.reviewHub.publish(&ReviewEvent{
+	s.reviewHub.publish(&api.ReviewEvent{
 		Event:    "comment.replied",
 		ReviewID: cleanID,
 		Revision: reply.Revision,
@@ -869,15 +752,15 @@ func (s *Server) replyReviewComment(ctx context.Context, in *mcpReplyReviewComme
 	return reply, nil
 }
 
-func toMCPGetReviewResponse(reviewURL string, detail *store.ReviewDetail) MCPGetReviewResponse {
-	files := make([]MCPReviewFileStats, 0, len(detail.Files))
+func toMCPGetReviewResponse(reviewURL string, detail *store.ReviewDetail) api.MCPGetReviewResponse {
+	files := make([]api.MCPReviewFileStats, 0, len(detail.Files))
 	for i := range detail.Files {
 		f := &detail.Files[i]
 		hunks := []store.DiffHunk{}
 		if f.ChangeType != store.FileChangeContext && f.OmittedReason == "" {
 			hunks = store.ParseUnifiedDiffHunks(f.Path, f.UnifiedDiff)
 		}
-		files = append(files, MCPReviewFileStats{
+		files = append(files, api.MCPReviewFileStats{
 			ID:            f.ID,
 			Path:          f.Path,
 			OldPath:       f.OldPath,
@@ -890,7 +773,7 @@ func toMCPGetReviewResponse(reviewURL string, detail *store.ReviewDetail) MCPGet
 			Hunks:         hunks,
 		})
 	}
-	return MCPGetReviewResponse{
+	return api.MCPGetReviewResponse{
 		URL:       reviewURL,
 		Review:    detail.Review,
 		Revisions: detail.Revisions,

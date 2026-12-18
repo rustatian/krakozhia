@@ -9,9 +9,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/safefs"
-	"github.com/rustatian/krakozhia/internal/server"
 )
 
 // NewInstructionsCmd builds the "instructions" CLI command group.
@@ -64,7 +64,7 @@ Specify either --file or positional FILE, not both.`,
 			if !c.Flags().Changed("agent") {
 				sourceAgent = cfg.SourceAgent
 			}
-			res, err := client.SaveGlobalInstructions(context.Background(), server.SaveGlobalInstructionsRequest{
+			res, err := client.SaveGlobalInstructions(context.Background(), api.SaveGlobalInstructionsRequest{
 				ContentMD:   string(raw),
 				SourceAgent: sourceAgent,
 			})

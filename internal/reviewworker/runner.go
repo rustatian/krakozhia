@@ -20,8 +20,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -635,7 +635,7 @@ func isAuthExpiredOutput(err error, stderr, output string) bool {
 }
 
 func buildReviewerAuditPrompt(
-	detail *server.ReviewDetailResponse,
+	detail *api.ReviewDetailResponse,
 	mode string,
 	baseRevision int,
 	ws *auditWorkspace,
@@ -746,7 +746,7 @@ func isDeterministicCLIError(err error, stderr, output string) bool {
 }
 
 func buildReviewerFollowupPrompt(
-	detail *server.ReviewDetailResponse,
+	detail *api.ReviewDetailResponse,
 	finding *store.ReviewFinding,
 	author string,
 	messageID int64,

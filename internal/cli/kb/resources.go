@@ -12,9 +12,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -206,7 +206,7 @@ Optional notes can be provided inline with --notes or loaded from a file with --
 			if err := store.ValidateResourceInput(&in); err != nil {
 				return err
 			}
-			saved, err := client.SaveResource(context.Background(), &server.SaveResourceRequest{
+			saved, err := client.SaveResource(context.Background(), &api.SaveResourceRequest{
 				ID:          in.ID,
 				Project:     in.Project,
 				Languages:   in.Languages,

@@ -6,21 +6,9 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/store"
 )
-
-// SaveResourceRequest specifies a curated reading resource upsert payload.
-type SaveResourceRequest struct {
-	ID          string   `json:"id" jsonschema:"Unique resource slug without whitespace or slashes (for example rust-perf-book-benchmarking)"`
-	Project     string   `json:"project,omitempty" jsonschema:"Optional project name for repo-specific resources; omit or pass general for resources active across all projects"`
-	Languages   []string `json:"languages,omitempty" jsonschema:"Optional programming languages this resource applies to (for example [\"rust\"] or [\"go\"]); omit for language-agnostic references"`
-	Topics      []string `json:"topics,omitempty" jsonschema:"Optional topic slugs (for example [\"benchmarking\", \"performance\"])"`
-	Title       string   `json:"title" jsonschema:"Short human-readable title of the resource"`
-	URL         string   `json:"url" jsonschema:"Authoritative http or https URL to read"`
-	WhenToRead  string   `json:"when_to_read" jsonschema:"Concise trigger describing when an agent should open and read this resource"`
-	Notes       string   `json:"notes,omitempty" jsonschema:"Optional short takeaways, caveats, or section anchors"`
-	SourceAgent string   `json:"source_agent,omitempty" jsonschema:"Agent name writing the resource"`
-}
 
 type parsedScopeFilter struct {
 	project                 string
@@ -96,7 +84,7 @@ func (s *Server) listResources(ctx context.Context, filter *store.ResourceFilter
 	return rows, nil
 }
 
-func (s *Server) saveResource(ctx context.Context, req *SaveResourceRequest) (store.Resource, error) {
+func (s *Server) saveResource(ctx context.Context, req *api.SaveResourceRequest) (store.Resource, error) {
 	if req == nil {
 		return store.Resource{}, badRequestError{msg: "resource request is required"}
 	}
@@ -188,7 +176,7 @@ func (s *Server) handleGetResource(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSaveResource(w http.ResponseWriter, r *http.Request) {
-	var req SaveResourceRequest
+	var req api.SaveResourceRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return

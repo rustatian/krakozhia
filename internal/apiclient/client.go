@@ -16,8 +16,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/githubsync"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -142,8 +142,8 @@ func formatAPIError(statusCode int, raw []byte) error {
 }
 
 // Search queries /api/v1/search.
-func (c *Client) Search(ctx context.Context, req server.SearchRequest) (server.SearchResponse, error) {
-	var res server.SearchResponse
+func (c *Client) Search(ctx context.Context, req api.SearchRequest) (api.SearchResponse, error) {
+	var res api.SearchResponse
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/search", req, &res)
 	return res, err
 }
@@ -167,7 +167,7 @@ func (c *Client) FindRelated(ctx context.Context, kind, id string, depth, limit 
 }
 
 // SaveDocument calls POST /api/v1/documents.
-func (c *Client) SaveDocument(ctx context.Context, req server.SaveDocumentRequest) (store.SaveDocumentResult, error) {
+func (c *Client) SaveDocument(ctx context.Context, req api.SaveDocumentRequest) (store.SaveDocumentResult, error) {
 	var res store.SaveDocumentResult
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/documents", req, &res)
 	return res, err
@@ -193,13 +193,13 @@ func (c *Client) ListDocuments(ctx context.Context, project, docType string, lim
 }
 
 // GetDocument calls GET /api/v1/documents/get.
-func (c *Client) GetDocument(ctx context.Context, id string, revision int) (server.GetDocumentResponse, error) {
+func (c *Client) GetDocument(ctx context.Context, id string, revision int) (api.GetDocumentResponse, error) {
 	q := url.Values{}
 	q.Set("id", id)
 	if revision > 0 {
 		q.Set("revision", strconv.Itoa(revision))
 	}
-	var out server.GetDocumentResponse
+	var out api.GetDocumentResponse
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/documents/get?"+q.Encode(), nil, &out)
 	return out, err
 }
@@ -230,8 +230,8 @@ func (c *Client) ListNoteHashes(ctx context.Context) (map[string]string, error) 
 }
 
 // SyncNotes calls POST /api/v1/notes/sync.
-func (c *Client) SyncNotes(ctx context.Context, req server.SyncNotesRequest) (server.SyncNotesResponse, error) {
-	var out server.SyncNotesResponse
+func (c *Client) SyncNotes(ctx context.Context, req api.SyncNotesRequest) (api.SyncNotesResponse, error) {
+	var out api.SyncNotesResponse
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/notes/sync", req, &out)
 	return out, err
 }
@@ -242,8 +242,8 @@ func (c *Client) ListChatHashes(ctx context.Context) (map[string]string, error) 
 }
 
 // IngestChats calls POST /api/v1/chats/ingest.
-func (c *Client) IngestChats(ctx context.Context, req server.IngestChatsRequest) (server.IngestChatsResponse, error) {
-	var out server.IngestChatsResponse
+func (c *Client) IngestChats(ctx context.Context, req api.IngestChatsRequest) (api.IngestChatsResponse, error) {
+	var out api.IngestChatsResponse
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/chats/ingest", req, &out)
 	return out, err
 }
@@ -256,8 +256,8 @@ func (c *Client) SyncGitHub(ctx context.Context) (githubsync.SyncSummary, error)
 }
 
 // Reembed calls POST /api/v1/admin/reembed to backfill vector embeddings.
-func (c *Client) Reembed(ctx context.Context, req server.ReembedRequest) (server.ReembedResponse, error) {
-	var resp server.ReembedResponse
+func (c *Client) Reembed(ctx context.Context, req api.ReembedRequest) (api.ReembedResponse, error) {
+	var resp api.ReembedResponse
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/admin/reembed", req, &resp)
 	return resp, err
 }
@@ -333,7 +333,7 @@ func (c *Client) GetGlobalInstructions(ctx context.Context, revision int) (store
 }
 
 // SaveGlobalInstructions calls POST /api/v1/instructions.
-func (c *Client) SaveGlobalInstructions(ctx context.Context, req server.SaveGlobalInstructionsRequest) (store.SaveGlobalInstructionsResult, error) {
+func (c *Client) SaveGlobalInstructions(ctx context.Context, req api.SaveGlobalInstructionsRequest) (store.SaveGlobalInstructionsResult, error) {
 	var out store.SaveGlobalInstructionsResult
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/instructions", req, &out)
 	return out, err
@@ -386,8 +386,8 @@ func (c *Client) ListLearnings(ctx context.Context, opts ListLearningsOptions) (
 }
 
 // SaveLearning calls POST /api/v1/learnings.
-func (c *Client) SaveLearning(ctx context.Context, req server.SaveLearningRequest) (server.SaveLearningResponse, error) {
-	var out server.SaveLearningResponse
+func (c *Client) SaveLearning(ctx context.Context, req api.SaveLearningRequest) (api.SaveLearningResponse, error) {
+	var out api.SaveLearningResponse
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings", req, &out)
 	return out, err
 }
@@ -395,7 +395,7 @@ func (c *Client) SaveLearning(ctx context.Context, req server.SaveLearningReques
 // UpdateLearningStatus calls POST /api/v1/learnings/status.
 func (c *Client) UpdateLearningStatus(ctx context.Context, id string, status store.LearningStatus) (store.Learning, error) {
 	var out store.Learning
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/status", server.UpdateLearningStatusRequest{
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/status", api.UpdateLearningStatusRequest{
 		ID:     id,
 		Status: status,
 	}, &out)
@@ -405,7 +405,7 @@ func (c *Client) UpdateLearningStatus(ctx context.Context, id string, status sto
 // UpdateLearningProject calls POST /api/v1/learnings/project.
 func (c *Client) UpdateLearningProject(ctx context.Context, id, project string) (store.Learning, error) {
 	var out store.Learning
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/project", server.UpdateLearningProjectRequest{
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/project", api.UpdateLearningProjectRequest{
 		ID:      id,
 		Project: project,
 	}, &out)
@@ -415,7 +415,7 @@ func (c *Client) UpdateLearningProject(ctx context.Context, id, project string) 
 // UpdateLearningLanguages calls POST /api/v1/learnings/languages.
 func (c *Client) UpdateLearningLanguages(ctx context.Context, id string, languages []string) (store.Learning, error) {
 	var out store.Learning
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/languages", server.UpdateLearningLanguagesRequest{
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/learnings/languages", api.UpdateLearningLanguagesRequest{
 		ID:        id,
 		Languages: languages,
 	}, &out)
@@ -488,7 +488,7 @@ func (c *Client) GetResource(ctx context.Context, id string) (store.Resource, er
 }
 
 // SaveResource calls POST /api/v1/resources.
-func (c *Client) SaveResource(ctx context.Context, req *server.SaveResourceRequest) (store.Resource, error) {
+func (c *Client) SaveResource(ctx context.Context, req *api.SaveResourceRequest) (store.Resource, error) {
 	var out store.Resource
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/resources", req, &out)
 	return out, err
@@ -513,7 +513,7 @@ func (c *Client) ListProjectAliases(ctx context.Context) ([]store.ProjectAlias, 
 // SetProjectAlias calls POST /api/v1/projects/aliases.
 func (c *Client) SetProjectAlias(ctx context.Context, alias, canonical string) (store.ProjectAlias, error) {
 	var out store.ProjectAlias
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/projects/aliases", server.SetProjectAliasRequest{
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/projects/aliases", api.SetProjectAliasRequest{
 		Alias:     alias,
 		Canonical: canonical,
 	}, &out)
@@ -530,7 +530,7 @@ func (c *Client) DeleteProjectAlias(ctx context.Context, alias string) error {
 // MergeProject calls POST /api/v1/projects/merge.
 func (c *Client) MergeProject(ctx context.Context, from, to string) (store.MergeProjectResult, error) {
 	var out store.MergeProjectResult
-	err := c.doJSON(ctx, http.MethodPost, "/api/v1/projects/merge", server.MergeProjectRequest{
+	err := c.doJSON(ctx, http.MethodPost, "/api/v1/projects/merge", api.MergeProjectRequest{
 		From: from,
 		To:   to,
 	}, &out)
@@ -538,21 +538,21 @@ func (c *Client) MergeProject(ctx context.Context, from, to string) (store.Merge
 }
 
 // CreateReview uploads a gzipped review snapshot to POST /api/v1/reviews.
-func (c *Client) CreateReview(ctx context.Context, req *server.CreateReviewRequest) (server.CreateReviewResponse, error) {
-	var out server.CreateReviewResponse
+func (c *Client) CreateReview(ctx context.Context, req *api.CreateReviewRequest) (api.CreateReviewResponse, error) {
+	var out api.CreateReviewResponse
 	err := c.doGzipJSON(ctx, http.MethodPost, "/api/v1/reviews", req, &out)
 	return out, err
 }
 
 // AddReviewRevision uploads a gzipped revision snapshot to POST /api/v1/reviews/{id}/revisions.
-func (c *Client) AddReviewRevision(ctx context.Context, reviewID string, req *server.AddReviewRevisionRequest) (server.CreateReviewResponse, error) {
-	var out server.CreateReviewResponse
+func (c *Client) AddReviewRevision(ctx context.Context, reviewID string, req *api.AddReviewRevisionRequest) (api.CreateReviewResponse, error) {
+	var out api.CreateReviewResponse
 	err := c.doGzipJSON(ctx, http.MethodPost, "/api/v1/reviews/"+url.PathEscape(reviewID)+"/revisions", req, &out)
 	return out, err
 }
 
 // ListReviews calls GET /api/v1/reviews.
-func (c *Client) ListReviews(ctx context.Context, project, status string, limit int) ([]server.ReviewSummaryResponse, error) {
+func (c *Client) ListReviews(ctx context.Context, project, status string, limit int) ([]api.ReviewSummaryResponse, error) {
 	q := url.Values{}
 	if project != "" {
 		q.Set("project", project)
@@ -568,7 +568,7 @@ func (c *Client) ListReviews(ctx context.Context, project, status string, limit 
 		path += "?" + encoded
 	}
 	var out struct {
-		Reviews []server.ReviewSummaryResponse `json:"reviews"`
+		Reviews []api.ReviewSummaryResponse `json:"reviews"`
 	}
 	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out.Reviews, err
@@ -617,13 +617,13 @@ func (c *Client) newSSEClient() (*http.Client, func()) {
 }
 
 // WatchReview streams GET /api/v1/reviews/{id}/events until an actionable review event or ctx cancellation.
-func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment int64, ignoreApproved bool) (server.ReviewEvent, error) {
+func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment int64, ignoreApproved bool) (api.ReviewEvent, error) {
 	cleanID := strings.TrimSpace(reviewID)
 	if cleanID == "" {
-		return server.ReviewEvent{}, errors.New("review id is required")
+		return api.ReviewEvent{}, errors.New("review id is required")
 	}
 	if afterComment < 0 {
-		return server.ReviewEvent{}, errors.New("after_comment must be non-negative")
+		return api.ReviewEvent{}, errors.New("after_comment must be non-negative")
 	}
 
 	sseClient, closeSSE := c.newSSEClient()
@@ -658,7 +658,7 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 		if err != nil {
 			idleTimer.Stop()
 			attemptCancel()
-			return server.ReviewEvent{}, err
+			return api.ReviewEvent{}, err
 		}
 		req.Header.Set("Authorization", "Bearer "+c.token)
 		req.Header.Set("Accept", "text/event-stream")
@@ -669,10 +669,10 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 			idleTimer.Stop()
 			attemptCancel()
 			if ctx.Err() != nil {
-				return server.ReviewEvent{}, ctx.Err()
+				return api.ReviewEvent{}, ctx.Err()
 			}
 			if waitErr := sleepWithContext(ctx, backoffs[min(attempt, len(backoffs)-1)]); waitErr != nil {
-				return server.ReviewEvent{}, waitErr
+				return api.ReviewEvent{}, waitErr
 			}
 			attempt++
 			continue
@@ -687,10 +687,10 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 			if resp.StatusCode >= 400 && resp.StatusCode < 500 &&
 				resp.StatusCode != http.StatusTooManyRequests &&
 				resp.StatusCode != http.StatusRequestTimeout {
-				return server.ReviewEvent{}, apiErr
+				return api.ReviewEvent{}, apiErr
 			}
 			if waitErr := sleepWithContext(ctx, backoffs[min(attempt, len(backoffs)-1)]); waitErr != nil {
-				return server.ReviewEvent{}, waitErr
+				return api.ReviewEvent{}, waitErr
 			}
 			attempt++
 			continue
@@ -724,10 +724,10 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 			return res.event, nil
 		}
 		if errors.Is(readErr, errMaxSSEEventSize) {
-			return server.ReviewEvent{}, readErr
+			return api.ReviewEvent{}, readErr
 		}
 		if ctx.Err() != nil {
-			return server.ReviewEvent{}, ctx.Err()
+			return api.ReviewEvent{}, ctx.Err()
 		}
 		waitDur := backoffs[min(attempt, len(backoffs)-1)]
 		if res.progressed {
@@ -735,7 +735,7 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 			waitDur = backoffs[0]
 		}
 		if waitErr := sleepWithContext(ctx, waitDur); waitErr != nil {
-			return server.ReviewEvent{}, waitErr
+			return api.ReviewEvent{}, waitErr
 		}
 		attempt++
 	}
@@ -765,7 +765,7 @@ func readSSELine(reader *bufio.Reader, maxBytes int) (string, error) {
 }
 
 type watchStreamResult struct {
-	event          server.ReviewEvent
+	event          api.ReviewEvent
 	progressed     bool
 	ignoreApproved bool
 }
@@ -781,11 +781,11 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, ignoreApprovedRe
 		suppressApproved = ignoreApproved
 	)
 
-	dispatch := func() (server.ReviewEvent, bool) {
+	dispatch := func() (api.ReviewEvent, bool) {
 		if len(dataLines) == 0 {
 			eventName = ""
 			eventBytes = 0
-			return server.ReviewEvent{}, false
+			return api.ReviewEvent{}, false
 		}
 		payload := strings.Join(dataLines, "\n")
 		curName := eventName
@@ -793,9 +793,9 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, ignoreApprovedRe
 		dataLines = nil
 		eventBytes = 0
 
-		var ev server.ReviewEvent
+		var ev api.ReviewEvent
 		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
-			return server.ReviewEvent{}, false
+			return api.ReviewEvent{}, false
 		}
 		progressed = true
 		if ev.Event == "" {
@@ -810,7 +810,7 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, ignoreApprovedRe
 		if isAgentWakeupEvent(&ev, suppressApproved) {
 			return ev, true
 		}
-		return server.ReviewEvent{}, false
+		return api.ReviewEvent{}, false
 	}
 
 	for {
@@ -858,7 +858,7 @@ func readActionableWatchEvent(r io.Reader, ignoreApproved bool, ignoreApprovedRe
 	}
 }
 
-func isAgentWakeupEvent(ev *server.ReviewEvent, ignoreApproved bool) bool {
+func isAgentWakeupEvent(ev *api.ReviewEvent, ignoreApproved bool) bool {
 	switch ev.Event {
 	case "comment.created", "comment.replied":
 		return ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman

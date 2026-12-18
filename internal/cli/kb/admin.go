@@ -9,16 +9,16 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
-	"github.com/rustatian/krakozhia/internal/server"
 )
 
-var defaultReembedTargets = []server.ReembedTarget{
-	server.ReembedTargetChunks,
-	server.ReembedTargetNotes,
-	server.ReembedTargetGitHub,
-	server.ReembedTargetLearnings,
-	server.ReembedTargetResources,
+var defaultReembedTargets = []api.ReembedTarget{
+	api.ReembedTargetChunks,
+	api.ReembedTargetNotes,
+	api.ReembedTargetGitHub,
+	api.ReembedTargetLearnings,
+	api.ReembedTargetResources,
 }
 
 // NewAdminCmd builds the "admin" CLI command group.
@@ -66,7 +66,7 @@ By default all five tables are processed in cursor-paginated batches.`,
 				cursor := strings.TrimSpace(afterID)
 				var processed, updated int
 				for {
-					resp, err := client.Reembed(ctx, server.ReembedRequest{
+					resp, err := client.Reembed(ctx, api.ReembedRequest{
 						Target:    t,
 						AfterID:   cursor,
 						BatchSize: batchSize,
@@ -96,7 +96,7 @@ By default all five tables are processed in cursor-paginated batches.`,
 	return cmd
 }
 
-func resolveReembedTargets(rawTarget, rawAfter string) ([]server.ReembedTarget, error) {
+func resolveReembedTargets(rawTarget, rawAfter string) ([]api.ReembedTarget, error) {
 	trimmed := strings.ToLower(strings.TrimSpace(rawTarget))
 	if trimmed == "" {
 		if strings.TrimSpace(rawAfter) != "" {
@@ -104,10 +104,10 @@ func resolveReembedTargets(rawTarget, rawAfter string) ([]server.ReembedTarget, 
 		}
 		return defaultReembedTargets, nil
 	}
-	t := server.ReembedTarget(trimmed)
+	t := api.ReembedTarget(trimmed)
 	switch t {
-	case server.ReembedTargetChunks, server.ReembedTargetNotes, server.ReembedTargetGitHub, server.ReembedTargetLearnings, server.ReembedTargetResources:
-		return []server.ReembedTarget{t}, nil
+	case api.ReembedTargetChunks, api.ReembedTargetNotes, api.ReembedTargetGitHub, api.ReembedTargetLearnings, api.ReembedTargetResources:
+		return []api.ReembedTarget{t}, nil
 	default:
 		return nil, fmt.Errorf("unsupported --target %q (valid: chunks, notes, github, learnings, resources)", rawTarget)
 	}

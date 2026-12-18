@@ -11,8 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -146,7 +146,7 @@ func TestMaterializeReviewAuditWorkspaceBundles(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
-		var resp server.ReviewAuditContextResponse
+		var resp api.ReviewAuditContextResponse
 		resp.ReviewDetail.Review = store.Review{
 			ID:      "rev_bundles",
 			Project: "krakozhia",

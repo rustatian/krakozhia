@@ -11,39 +11,15 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/store"
 )
-
-// Live tutorial worker presence states exposed over SSE.
-const (
-	WorkerStatusOnline   = "online"
-	WorkerStatusReplying = "replying"
-	WorkerStatusOffline  = "offline"
-)
-
-// TutorialEvent represents one tutorial lifecycle, progress, step completion, or Q&A event over SSE.
-type TutorialEvent struct {
-	Event             string                 `json:"event"`
-	TutorialID        string                 `json:"tutorial_id"`
-	ReviewID          *string                `json:"review_id,omitzero"`
-	Project           string                 `json:"project,omitempty"`
-	Status            string                 `json:"status,omitempty"`
-	StatusMessage     string                 `json:"status_message,omitempty"`
-	ErrorMessage      string                 `json:"error_message,omitempty"`
-	StepIndex         *int                   `json:"step_index,omitzero"`
-	Completed         *bool                  `json:"completed,omitzero"`
-	Comment           *store.TutorialComment `json:"comment,omitzero"`
-	WorkerStatus      string                 `json:"worker_status,omitempty"`
-	Workers           int                    `json:"workers,omitzero"`
-	ReplyingCommentID int64                  `json:"replying_comment_id,omitzero"`
-	AfterComment      int64                  `json:"next_after_comment,omitzero"`
-}
 
 type tutorialSubscriber struct {
 	tutorialID string
 	isGlobal   bool
 	isWatcher  bool
-	ch         chan TutorialEvent
+	ch         chan api.TutorialEvent
 }
 
 type tutorialRoom struct {
@@ -57,12 +33,12 @@ type tutorialRoom struct {
 
 func (r *tutorialRoom) presenceStatus(globalWorkers int, now time.Time) string {
 	if globalWorkers == 0 && r.watchers == 0 {
-		return WorkerStatusOffline
+		return api.WorkerStatusOffline
 	}
 	if !r.replyingUntil.IsZero() && now.Before(r.replyingUntil) {
-		return WorkerStatusReplying
+		return api.WorkerStatusReplying
 	}
-	return WorkerStatusOnline
+	return api.WorkerStatusOnline
 }
 
 func (r *tutorialRoom) activeReplyingCommentID(now time.Time) int64 {
@@ -144,17 +120,17 @@ func (h *tutorialEventHub) isWorkerOnline(tutorialID string) bool {
 	if room == nil {
 		return false
 	}
-	return room.presenceStatus(0, time.Now()) != WorkerStatusOffline
+	return room.presenceStatus(0, time.Now()) != api.WorkerStatusOffline
 }
 
-func (h *tutorialEventHub) buildPresenceLocked(tutorialID string, room *tutorialRoom, now time.Time) TutorialEvent {
+func (h *tutorialEventHub) buildPresenceLocked(tutorialID string, room *tutorialRoom, now time.Time) api.TutorialEvent {
 	workers := len(h.globalWorkers) + room.watchers
 	status := room.presenceStatus(len(h.globalWorkers), now)
 	var replyingID int64
-	if status == WorkerStatusReplying {
+	if status == api.WorkerStatusReplying {
 		replyingID = room.activeReplyingCommentID(now)
 	}
-	return TutorialEvent{
+	return api.TutorialEvent{
 		Event:             "presence",
 		TutorialID:        tutorialID,
 		WorkerStatus:      status,
@@ -209,7 +185,7 @@ func (h *tutorialEventHub) onGraceExpired(tutorialID string, gen uint64) {
 	fanOutTutorialEvent(subs, &presence)
 }
 
-func fanOutTutorialEvent(subs []*tutorialSubscriber, ev *TutorialEvent) {
+func fanOutTutorialEvent(subs []*tutorialSubscriber, ev *api.TutorialEvent) {
 	for _, sub := range subs {
 		select {
 		case sub.ch <- *ev:
@@ -226,13 +202,13 @@ func (h *tutorialEventHub) subscribeGlobalWorker() *tutorialSubscriber {
 	}
 	sub := &tutorialSubscriber{
 		isGlobal: true,
-		ch:       make(chan TutorialEvent, 64),
+		ch:       make(chan api.TutorialEvent, 64),
 	}
 	prevCount := len(h.globalWorkers)
 	h.globalWorkers[sub] = struct{}{}
 	var notifications []struct {
 		subs []*tutorialSubscriber
-		ev   TutorialEvent
+		ev   api.TutorialEvent
 	}
 	if prevCount == 0 {
 		now := time.Now()
@@ -242,7 +218,7 @@ func (h *tutorialEventHub) subscribeGlobalWorker() *tutorialSubscriber {
 			}
 			notifications = append(notifications, struct {
 				subs []*tutorialSubscriber
-				ev   TutorialEvent
+				ev   api.TutorialEvent
 			}{
 				subs: slices.Collect(maps.Keys(room.subs)),
 				ev:   h.buildPresenceLocked(tutID, room, now),
@@ -269,7 +245,7 @@ func (h *tutorialEventHub) unsubscribeGlobalWorker(sub *tutorialSubscriber) {
 	delete(h.globalWorkers, sub)
 	var notifications []struct {
 		subs []*tutorialSubscriber
-		ev   TutorialEvent
+		ev   api.TutorialEvent
 	}
 	if len(h.globalWorkers) == 0 {
 		now := time.Now()
@@ -279,7 +255,7 @@ func (h *tutorialEventHub) unsubscribeGlobalWorker(sub *tutorialSubscriber) {
 			}
 			notifications = append(notifications, struct {
 				subs []*tutorialSubscriber
-				ev   TutorialEvent
+				ev   api.TutorialEvent
 			}{
 				subs: slices.Collect(maps.Keys(room.subs)),
 				ev:   h.buildPresenceLocked(tutID, room, now),
@@ -293,11 +269,11 @@ func (h *tutorialEventHub) unsubscribeGlobalWorker(sub *tutorialSubscriber) {
 	}
 }
 
-func (h *tutorialEventHub) subscribeTutorial(tutorialID string, isWatcher bool) (*tutorialSubscriber, TutorialEvent) {
+func (h *tutorialEventHub) subscribeTutorial(tutorialID string, isWatcher bool) (*tutorialSubscriber, api.TutorialEvent) {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		return nil, TutorialEvent{Event: "presence", TutorialID: tutorialID, WorkerStatus: WorkerStatusOffline}
+		return nil, api.TutorialEvent{Event: "presence", TutorialID: tutorialID, WorkerStatus: api.WorkerStatusOffline}
 	}
 	now := time.Now()
 	room := h.getOrCreateRoomLocked(tutorialID)
@@ -306,7 +282,7 @@ func (h *tutorialEventHub) subscribeTutorial(tutorialID string, isWatcher bool) 
 	sub := &tutorialSubscriber{
 		tutorialID: tutorialID,
 		isWatcher:  isWatcher,
-		ch:         make(chan TutorialEvent, 32),
+		ch:         make(chan api.TutorialEvent, 32),
 	}
 	existing := slices.Collect(maps.Keys(room.subs))
 	if isWatcher {
@@ -344,7 +320,7 @@ func (h *tutorialEventHub) unsubscribeTutorial(sub *tutorialSubscriber) {
 	}
 
 	var subs []*tutorialSubscriber
-	var presence TutorialEvent
+	var presence api.TutorialEvent
 	if len(room.subs) == 0 && room.watchers == 0 && (room.replyingUntil.IsZero() || !now.Before(room.replyingUntil)) {
 		if room.timer != nil {
 			room.timer.Stop()
@@ -388,7 +364,7 @@ func (h *tutorialEventHub) clearReplying(tutorialID string) {
 	room.replyingCommentID = 0
 
 	var subs []*tutorialSubscriber
-	var presence TutorialEvent
+	var presence api.TutorialEvent
 	if len(room.subs) > 0 {
 		presence = h.buildPresenceLocked(tutorialID, room, now)
 		if presence.WorkerStatus != prevStatus {
@@ -440,7 +416,7 @@ func (h *tutorialEventHub) noteWorkerActivity(tutorialID string) {
 	}
 }
 
-func (h *tutorialEventHub) publish(ev *TutorialEvent) {
+func (h *tutorialEventHub) publish(ev *api.TutorialEvent) {
 	if h == nil || ev == nil {
 		return
 	}
@@ -461,7 +437,7 @@ func (h *tutorialEventHub) publish(ev *TutorialEvent) {
 	}
 
 	room := h.rooms[ev.TutorialID]
-	var extraPresence *TutorialEvent
+	var extraPresence *api.TutorialEvent
 	var roomSubs []*tutorialSubscriber
 	if room != nil {
 		prevStatus := room.presenceStatus(len(h.globalWorkers), now)
@@ -576,7 +552,7 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 		if c.ParentID != nil {
 			evType = "comment.replied"
 		}
-		if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
+		if err := writeTutorialSSEEvent(w, rc, &api.TutorialEvent{
 			Event:        evType,
 			TutorialID:   c.TutorialID,
 			StepIndex:    new(c.StepIndex),
@@ -637,7 +613,7 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 func writePendingTutorialsSSE(w http.ResponseWriter, rc *http.ResponseController, pending []store.Tutorial) error {
 	for i := range pending {
 		t := &pending[i]
-		if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
+		if err := writeTutorialSSEEvent(w, rc, &api.TutorialEvent{
 			Event:         "tutorial.requested",
 			TutorialID:    t.ID,
 			ReviewID:      t.ReviewID,
@@ -701,7 +677,7 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 		if c.ParentID != nil {
 			evType = "comment.replied"
 		}
-		if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
+		if err := writeTutorialSSEEvent(w, rc, &api.TutorialEvent{
 			Event:        evType,
 			TutorialID:   tutorialID,
 			StepIndex:    new(c.StepIndex),
@@ -825,7 +801,7 @@ func parseNonNegativeInt64Query(w http.ResponseWriter, r *http.Request, key stri
 	return parsed, true
 }
 
-func writeTutorialSSEEvent(w http.ResponseWriter, rc *http.ResponseController, ev *TutorialEvent) error {
+func writeTutorialSSEEvent(w http.ResponseWriter, rc *http.ResponseController, ev *api.TutorialEvent) error {
 	payload, err := json.Marshal(ev)
 	if err != nil {
 		return err
