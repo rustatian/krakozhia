@@ -1,0 +1,586 @@
+syntax = "proto3";
+
+package krakozhia.v1;
+
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1;krakozhiav1";
+
+enum ReviewStatus {
+  REVIEW_STATUS_UNSPECIFIED = 0;
+  REVIEW_STATUS_DRAFT = 1;
+  REVIEW_STATUS_OPEN = 2;
+  REVIEW_STATUS_CHANGES_REQUESTED = 3;
+  REVIEW_STATUS_APPROVED = 4;
+  REVIEW_STATUS_ARCHIVED = 5;
+}
+
+enum RevisionStatus {
+  REVISION_STATUS_UNSPECIFIED = 0;
+  REVISION_STATUS_DRAFT = 1;
+  REVISION_STATUS_READY = 2;
+}
+
+enum SnapshotOrigin {
+  SNAPSHOT_ORIGIN_UNSPECIFIED = 0;
+  SNAPSHOT_ORIGIN_COMMIT = 1;
+  SNAPSHOT_ORIGIN_WORKING_TREE = 2;
+}
+
+enum FileChangeType {
+  FILE_CHANGE_TYPE_UNSPECIFIED = 0;
+  FILE_CHANGE_TYPE_ADDED = 1;
+  FILE_CHANGE_TYPE_MODIFIED = 2;
+  FILE_CHANGE_TYPE_DELETED = 3;
+  FILE_CHANGE_TYPE_RENAMED = 4;
+  FILE_CHANGE_TYPE_CONTEXT = 5;
+}
+
+enum CommentAuthor {
+  COMMENT_AUTHOR_UNSPECIFIED = 0;
+  COMMENT_AUTHOR_HUMAN = 1;
+  COMMENT_AUTHOR_AGENT = 2;
+}
+
+enum CommentStatus {
+  COMMENT_STATUS_UNSPECIFIED = 0;
+  COMMENT_STATUS_OPEN = 1;
+  COMMENT_STATUS_ADDRESSED = 2;
+  COMMENT_STATUS_RESOLVED = 3;
+}
+
+enum CommentSide {
+  COMMENT_SIDE_UNSPECIFIED = 0;
+  COMMENT_SIDE_AFTER = 1;
+  COMMENT_SIDE_BEFORE = 2;
+  COMMENT_SIDE_GENERAL = 3;
+  COMMENT_SIDE_FILE = 4;
+}
+
+enum AuditMode {
+  AUDIT_MODE_UNSPECIFIED = 0;
+  AUDIT_MODE_FULL = 1;
+  AUDIT_MODE_DELTA = 2;
+}
+
+enum AuditStatus {
+  AUDIT_STATUS_UNSPECIFIED = 0;
+  AUDIT_STATUS_QUEUED = 1;
+  AUDIT_STATUS_REVIEWING = 2;
+  AUDIT_STATUS_AWAITING_TRIAGE = 3;
+  AUDIT_STATUS_REBUTTAL_RUNNING = 4;
+  AUDIT_STATUS_AWAITING_HUMAN = 5;
+  AUDIT_STATUS_FIXES_APPROVED = 6;
+  AUDIT_STATUS_COMPLETED = 7;
+  AUDIT_STATUS_FAILED = 8;
+  AUDIT_STATUS_CANCELLED = 9;
+}
+
+enum AuditRunStatus {
+  AUDIT_RUN_STATUS_UNSPECIFIED = 0;
+  AUDIT_RUN_STATUS_QUEUED = 1;
+  AUDIT_RUN_STATUS_RUNNING = 2;
+  AUDIT_RUN_STATUS_COMPLETED = 3;
+  AUDIT_RUN_STATUS_FAILED = 4;
+  AUDIT_RUN_STATUS_CANCELLED = 5;
+}
+
+enum FindingSeverity {
+  FINDING_SEVERITY_UNSPECIFIED = 0;
+  FINDING_SEVERITY_CRITICAL = 1;
+  FINDING_SEVERITY_HIGH = 2;
+  FINDING_SEVERITY_MEDIUM = 3;
+  FINDING_SEVERITY_LOW = 4;
+}
+
+enum FindingLikelihood {
+  FINDING_LIKELIHOOD_UNSPECIFIED = 0;
+  FINDING_LIKELIHOOD_HIGH = 1;
+  FINDING_LIKELIHOOD_MEDIUM = 2;
+  FINDING_LIKELIHOOD_LOW = 3;
+}
+
+enum FindingCategory {
+  FINDING_CATEGORY_UNSPECIFIED = 0;
+  FINDING_CATEGORY_BUG = 1;
+  FINDING_CATEGORY_SECURITY = 2;
+  FINDING_CATEGORY_CONCURRENCY = 3;
+  FINDING_CATEGORY_DATA_LOSS = 4;
+  FINDING_CATEGORY_STANDARDS = 5;
+  FINDING_CATEGORY_SPEC = 6;
+  FINDING_CATEGORY_TEST = 7;
+  FINDING_CATEGORY_PERFORMANCE = 8;
+  FINDING_CATEGORY_SIMPLIFICATION = 9;
+  FINDING_CATEGORY_DEAD_TEST = 10;
+  FINDING_CATEGORY_OTHER = 11;
+}
+
+enum FindingTriageStatus {
+  FINDING_TRIAGE_STATUS_UNSPECIFIED = 0;
+  FINDING_TRIAGE_STATUS_PENDING = 1;
+  FINDING_TRIAGE_STATUS_CONFIRMED = 2;
+  FINDING_TRIAGE_STATUS_DISPUTED = 3;
+  FINDING_TRIAGE_STATUS_DISMISSED = 4;
+}
+
+enum FindingFixDecision {
+  FINDING_FIX_DECISION_UNSPECIFIED = 0;
+  FINDING_FIX_DECISION_PENDING = 1;
+  FINDING_FIX_DECISION_APPROVED = 2;
+  FINDING_FIX_DECISION_REJECTED = 3;
+}
+
+enum FindingMessageAuthor {
+  FINDING_MESSAGE_AUTHOR_UNSPECIFIED = 0;
+  FINDING_MESSAGE_AUTHOR_MAIN_AGENT = 1;
+  FINDING_MESSAGE_AUTHOR_HUMAN = 2;
+  FINDING_MESSAGE_AUTHOR_REVIEWER = 3;
+}
+
+enum FindingStance {
+  FINDING_STANCE_UNSPECIFIED = 0;
+  FINDING_STANCE_CHALLENGE = 1;
+  FINDING_STANCE_QUESTION = 2;
+  FINDING_STANCE_MAINTAINED = 3;
+  FINDING_STANCE_REVISED = 4;
+  FINDING_STANCE_WITHDRAWN = 5;
+  FINDING_STANCE_FAILED = 6;
+}
+
+enum AgentPresenceStatus {
+  AGENT_PRESENCE_STATUS_UNSPECIFIED = 0;
+  AGENT_PRESENCE_STATUS_LISTENING = 1;
+  AGENT_PRESENCE_STATUS_REPLYING = 2;
+  AGENT_PRESENCE_STATUS_OFFLINE = 3;
+}
+
+enum TutorialStatus {
+  TUTORIAL_STATUS_UNSPECIFIED = 0;
+  TUTORIAL_STATUS_REQUESTED = 1;
+  TUTORIAL_STATUS_GENERATING = 2;
+  TUTORIAL_STATUS_READY = 3;
+  TUTORIAL_STATUS_FAILED = 4;
+  TUTORIAL_STATUS_CANCELLED = 5;
+}
+
+enum TutorialNoteCategory {
+  TUTORIAL_NOTE_CATEGORY_UNSPECIFIED = 0;
+  TUTORIAL_NOTE_CATEGORY_WHY = 1;
+  TUTORIAL_NOTE_CATEGORY_INVARIANT = 2;
+  TUTORIAL_NOTE_CATEGORY_GOTCHA = 3;
+  TUTORIAL_NOTE_CATEGORY_SKIP_RISK = 4;
+}
+
+enum TutorialVisualKind {
+  TUTORIAL_VISUAL_KIND_UNSPECIFIED = 0;
+  TUTORIAL_VISUAL_KIND_DIAGRAM = 1;
+  TUTORIAL_VISUAL_KIND_COMPARISON = 2;
+  TUTORIAL_VISUAL_KIND_EXPLORER = 3;
+}
+
+enum TutorialExplorerMode {
+  TUTORIAL_EXPLORER_MODE_UNSPECIFIED = 0;
+  TUTORIAL_EXPLORER_MODE_LAYOUT = 1;
+  TUTORIAL_EXPLORER_MODE_MATRIX = 2;
+  TUTORIAL_EXPLORER_MODE_PRESETS = 3;
+}
+
+enum TutorialCalloutKind {
+  TUTORIAL_CALLOUT_KIND_UNSPECIFIED = 0;
+  TUTORIAL_CALLOUT_KIND_BREAKS_IF_SKIPPED = 1;
+  TUTORIAL_CALLOUT_KIND_INVARIANT = 2;
+  TUTORIAL_CALLOUT_KIND_GOTCHA = 3;
+  TUTORIAL_CALLOUT_KIND_TIP = 4;
+}
+
+enum WorkerPresenceStatus {
+  WORKER_PRESENCE_STATUS_UNSPECIFIED = 0;
+  WORKER_PRESENCE_STATUS_ONLINE = 1;
+  WORKER_PRESENCE_STATUS_REPLYING = 2;
+  WORKER_PRESENCE_STATUS_OFFLINE = 3;
+}
+
+enum LearningStatus {
+  LEARNING_STATUS_UNSPECIFIED = 0;
+  LEARNING_STATUS_ACTIVE = 1;
+  LEARNING_STATUS_CANDIDATE = 2;
+  LEARNING_STATUS_PROMOTED = 3;
+  LEARNING_STATUS_ARCHIVED = 4;
+  LEARNING_STATUS_REJECTED = 5;
+}
+
+enum LearningCategory {
+  LEARNING_CATEGORY_UNSPECIFIED = 0;
+  LEARNING_CATEGORY_STYLE = 1;
+  LEARNING_CATEGORY_DISCUSSION = 2;
+  LEARNING_CATEGORY_WORKFLOW = 3;
+  LEARNING_CATEGORY_ENGINEERING = 4;
+  LEARNING_CATEGORY_COMMUNICATION = 5;
+}
+
+enum JobStatus {
+  JOB_STATUS_UNSPECIFIED = 0;
+  JOB_STATUS_PENDING = 1;
+  JOB_STATUS_RUNNING = 2;
+  JOB_STATUS_DONE = 3;
+  JOB_STATUS_FAILED = 4;
+}
+
+enum StreamRole {
+  STREAM_ROLE_UNSPECIFIED = 0;
+  STREAM_ROLE_AGENT = 1;
+  STREAM_ROLE_VIEWER = 2;
+  STREAM_ROLE_WATCHER = 3;
+}
+
+enum FilesMode {
+  FILES_MODE_UNSPECIFIED = 0;
+  FILES_MODE_METADATA = 1;
+  FILES_MODE_FULL = 2;
+}
+
+enum BenchmarkStatus {
+  BENCHMARK_STATUS_UNSPECIFIED = 0;
+  BENCHMARK_STATUS_BASELINE = 1;
+  BENCHMARK_STATUS_KEPT = 2;
+  BENCHMARK_STATUS_REVERTED = 3;
+  BENCHMARK_STATUS_INFO = 4;
+}
+
+enum ReembedTarget {
+  REEMBED_TARGET_UNSPECIFIED = 0;
+  REEMBED_TARGET_ALL = 1;
+  REEMBED_TARGET_CHUNKS = 2;
+  REEMBED_TARGET_NOTES = 3;
+  REEMBED_TARGET_GITHUB = 4;
+  REEMBED_TARGET_LEARNINGS = 5;
+  REEMBED_TARGET_RESOURCES = 6;
+}
+
+enum SearchForm {
+  SEARCH_FORM_UNSPECIFIED = 0;
+  SEARCH_FORM_HYBRID = 1;
+  SEARCH_FORM_VECTOR = 2;
+  SEARCH_FORM_TEXT = 3;
+}
+
+enum RecordKind {
+  RECORD_KIND_UNSPECIFIED = 0;
+  RECORD_KIND_DOC = 1;
+  RECORD_KIND_NOTE = 2;
+  RECORD_KIND_GITHUB = 3;
+  RECORD_KIND_LEARNING = 4;
+  RECORD_KIND_RESOURCE = 5;
+}
+
+message CodeReference {
+  string file_path = 1;
+  string symbol = 2;
+  int32 start_line = 3;
+  int32 end_line = 4;
+  string snippet = 5;
+}
+
+message ReviewDiagramGroup {
+  string id = 1;
+  string title = 2;
+  string tone = 3;
+}
+
+message ReviewDiagramNode {
+  string id = 1;
+  string group = 2;
+  string label = 3;
+  string detail = 4;
+  string role = 5;
+  repeated CodeReference references = 6;
+}
+
+message ReviewDiagramEdge {
+  string from = 1;
+  string to = 2;
+  string label = 3;
+  string style = 4;
+}
+
+message ReviewDiagram {
+  string title = 1;
+  string subtitle = 2;
+  string direction = 3;
+  repeated ReviewDiagramGroup groups = 4;
+  repeated ReviewDiagramNode nodes = 5;
+  repeated ReviewDiagramEdge edges = 6;
+}
+
+message SecretFinding {
+  int32 line = 1;
+  string rule = 2;
+}
+
+message SecretFindingsDetail {
+  repeated SecretFinding findings = 1;
+}
+
+message EnrichmentJob {
+  int64 id = 1;
+  string job_type = 2;
+  string target_kind = 3;
+  string target_id = 4;
+  string project = 5;
+  JobStatus status = 6;
+  int32 attempts = 7;
+  string last_error = 8;
+  string lease_owner = 9;
+  google.protobuf.Timestamp lease_expires_at = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp run_after = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+message StoreStats {
+  int64 documents = 1;
+  int64 chunks = 2;
+  int64 notes = 3;
+  int64 benchmarks = 4;
+  int64 github_repos = 5;
+  int64 github_items = 6;
+  int64 learnings = 7;
+  int64 candidate_learnings = 8;
+  int64 resources = 9;
+  int64 reviews = 10;
+  map<string, int64> jobs_by_status = 11;
+}
+
+message Document {
+  string id = 1;
+  string project = 2;
+  string name = 3;
+  string doc_type = 4;
+  string title = 5;
+  string summary = 6;
+  repeated string tags = 7;
+  int32 current_revision = 8;
+  int32 revision = 9;
+  string content_md = 10;
+  string source_agent = 11;
+  google.protobuf.Timestamp created_at = 12;
+  google.protobuf.Timestamp updated_at = 13;
+}
+
+message Note {
+  string id = 1;
+  string project = 2;
+  string note_type = 3;
+  string name = 4;
+  string description = 5;
+  string summary = 6;
+  repeated string tags = 7;
+  string content = 8;
+  string content_hash = 9;
+  string source_agent = 10;
+  google.protobuf.Timestamp updated_at = 11;
+}
+
+message Benchmark {
+  int64 id = 1;
+  string project = 2;
+  string suite = 3;
+  string metric = 4;
+  double value = 5;
+  string unit = 6;
+  optional int64 baseline_id = 7;
+  optional double delta_pct = 8;
+  string git_commit = 9;
+  string branch = 10;
+  string environment = 11;
+  BenchmarkStatus status = 12;
+  string notes = 13;
+  optional string document_id = 14;
+  string source_agent = 15;
+  google.protobuf.Timestamp recorded_at = 16;
+}
+
+message GlobalInstructions {
+  int32 revision = 1;
+  string content_md = 2;
+  string content_hash = 3;
+  string source_agent = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message Learning {
+  string id = 1;
+  string project = 2;
+  repeated string languages = 3;
+  LearningCategory category = 4;
+  string title = 5;
+  string content = 6;
+  string evidence = 7;
+  LearningStatus status = 8;
+  string source_agent = 9;
+  google.protobuf.Timestamp created_at = 10;
+  google.protobuf.Timestamp updated_at = 11;
+}
+
+message SimilarLearningRef {
+  string id = 1;
+  string project = 2;
+  LearningStatus status = 3;
+  string title = 4;
+  double distance = 5;
+}
+
+message Resource {
+  string id = 1;
+  string project = 2;
+  repeated string languages = 3;
+  repeated string topics = 4;
+  string title = 5;
+  string url = 6;
+  string when_to_read = 7;
+  string notes = 8;
+  string source_agent = 9;
+  google.protobuf.Timestamp created_at = 10;
+  google.protobuf.Timestamp updated_at = 11;
+}
+
+message GitHubRepo {
+  string full_name = 1;
+  string owner = 2;
+  string name = 3;
+  string project = 4;
+  string description = 5;
+  bool is_private = 6;
+  bool is_archived = 7;
+  bool has_discussions = 8;
+  google.protobuf.Timestamp pushed_at = 9;
+  google.protobuf.Timestamp last_synced_at = 10;
+  string sync_hash = 11;
+  google.protobuf.Timestamp updated_at = 12;
+}
+
+message GitHubItem {
+  string id = 1;
+  string repo_full_name = 2;
+  string owner = 3;
+  string project = 4;
+  string kind = 5;
+  int32 number = 6;
+  string state = 7;
+  string issue_type = 8;
+  string title = 9;
+  string body = 10;
+  repeated string labels = 11;
+  string milestone_title = 12;
+  optional int32 parent_number = 13;
+  int32 sub_issues_total = 14;
+  int32 sub_issues_completed = 15;
+  string url = 16;
+  string content_hash = 17;
+  google.protobuf.Timestamp github_created_at = 18;
+  google.protobuf.Timestamp github_updated_at = 19;
+  google.protobuf.Timestamp synced_at = 20;
+}
+
+message ReviewAuditSummary {
+  string audit_id = 1;
+  int32 revision = 2;
+  AuditStatus status = 3;
+  int32 total_reviewers = 4;
+  int32 done_reviewers = 5;
+  int32 failed_reviewers = 6;
+  int32 total_findings = 7;
+  int32 confirmed_count = 8;
+  int32 dismissed_count = 9;
+  int32 approved_fix_count = 10;
+  int32 fixed_count = 11;
+}
+
+message Review {
+  string id = 1;
+  string project = 2;
+  string repo_full_name = 3;
+  string title = 4;
+  string branch = 5;
+  string base_ref = 6;
+  string base_sha = 7;
+  string design_doc_id = 8;
+  ReviewStatus status = 9;
+  int32 current_revision = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
+}
+
+message ReviewSummary {
+  string url = 1;
+  Review review = 2;
+  int32 file_count = 3;
+  int32 added_lines = 4;
+  int32 deleted_lines = 5;
+  int32 open_comment_count = 6;
+  RevisionStatus latest_revision_status = 7;
+  ReviewAuditSummary audit_summary = 8;
+}
+
+message TutorialScopeItem {
+  string title = 1;
+  string summary = 2;
+  repeated string files = 3;
+}
+
+message TutorialOmittedItem {
+  string title = 1;
+  string reason = 2;
+  string review_file_path = 3;
+  int32 review_start_line = 4;
+  int32 review_end_line = 5;
+  string snippet = 6;
+}
+
+message TutorialScope {
+  repeated TutorialScopeItem included = 1;
+  repeated TutorialOmittedItem omitted = 2;
+}
+
+message TutorialSourceLink {
+  string title = 1;
+  string url = 2;
+  string note = 3;
+}
+
+message TutorialSourceGroup {
+  string group = 1;
+  repeated TutorialSourceLink links = 2;
+}
+
+message Tutorial {
+  string id = 1;
+  optional string review_id = 2;
+  string project = 3;
+  string title = 4;
+  string subtitle = 5;
+  string language = 6;
+  string focus_prompt = 7;
+  TutorialStatus status = 8;
+  string status_message = 9;
+  string error_message = 10;
+  string overview_md = 11;
+  TutorialScope scope = 12;
+  ReviewDiagram diagram = 13;
+  repeated TutorialSourceGroup sources = 14;
+  string source_agent = 15;
+  string source_conversation_id = 16;
+  string worker_id = 17;
+  string claim_token = 18;
+  google.protobuf.Timestamp heartbeat_at = 19;
+  google.protobuf.Timestamp created_at = 20;
+  google.protobuf.Timestamp updated_at = 21;
+}
+
+message TutorialSummary {
+  string url = 1;
+  Tutorial tutorial = 2;
+  int32 step_count = 3;
+  int32 completed_step_count = 4;
+  int32 open_comment_count = 5;
+}
