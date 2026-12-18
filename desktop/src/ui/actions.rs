@@ -19,6 +19,7 @@ actions!(
         MoveSelectionUp,
         MoveSelectionDown,
         ConfirmSelection,
+        FocusFileFilter,
     ]
 );
 
@@ -26,12 +27,15 @@ actions!(
 pub const SHELL_CONTEXT: &str = "Shell";
 /// Modal overlay key context attached to the Command Search palette.
 pub const SEARCH_CONTEXT: &str = "CommandSearch";
+/// Key context attached to the Review Detail workbench container.
+pub const REVIEW_DETAIL_CONTEXT: &str = "ReviewDetail";
 
-/// Registers desktop keyboard shortcuts, isolating `[` from text inputs.
+/// Registers desktop keyboard shortcuts, isolating `[` and `/` from text inputs.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-b", ToggleRail, Some(SHELL_CONTEXT)),
         KeyBinding::new("[", ToggleRail, Some("Shell && !Input")),
+        KeyBinding::new("/", FocusFileFilter, Some("ReviewDetail && !Input")),
         KeyBinding::new("cmd-k", OpenCommandSearch, Some(SHELL_CONTEXT)),
         KeyBinding::new("cmd-,", OpenSettings, Some(SHELL_CONTEXT)),
         KeyBinding::new("cmd-q", QuitApp, Some(SHELL_CONTEXT)),

@@ -28,6 +28,10 @@ use super::actions::{
 use super::command_search::{CommandSearch, CommandSearchEvent};
 use super::push_toast;
 use super::rail::{NavigateHandler, ToggleHandler, render_rail};
+use super::review::{
+    ReviewDetailEvent, ReviewDetailView, ReviewsInboxEvent, ReviewsInboxView,
+    parse_review_notification_tag,
+};
 use super::settings_view::{SettingsEvent, SettingsView};
 use super::titlebar::{TitlebarProps, render_titlebar};
 
@@ -52,6 +56,10 @@ pub struct AppShell {
     url_task: Option<Task<()>>,
     pub(crate) settings_view: Entity<SettingsView>,
     pub(crate) command_search: Entity<CommandSearch>,
+    pub(crate) reviews_inbox: Entity<ReviewsInboxView>,
+    pub(crate) review_detail: Option<Entity<ReviewDetailView>>,
+    review_detail_sub: Option<Subscription>,
+    review_detail_sync_pending: bool,
     search_open: bool,
     pub(crate) focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -205,6 +213,7 @@ impl AppShell {
         let settings_view =
             cx.new(|cx| SettingsView::new(&settings, &settings_path, false, window, cx));
         let command_search = cx.new(|cx| CommandSearch::new(window, cx));
+        let reviews_inbox = cx.new(|cx| ReviewsInboxView::new(false, cx));
 
         let settings_sub = cx.subscribe_in(
             &settings_view,
@@ -228,6 +237,10 @@ impl AppShell {
                     if this.commit_settings(next, "Failed to save repository map", window, cx) {
                         this.settings_view
                             .update(cx, |sv, cx| sv.clear_repo_inputs(window, cx));
+                        if let Some(detail) = &this.review_detail {
+                            let repo_map = this.settings.repo_map.clone();
+                            detail.update(cx, |view, cx| view.set_repo_map(repo_map, cx));
+                        }
                         push_toast(
                             window,
                             NotificationType::Success,
@@ -239,7 +252,12 @@ impl AppShell {
                 SettingsEvent::RemoveRepoMapping { slug } => {
                     let mut next = this.settings.clone();
                     next.repo_map.remove(slug);
-                    this.commit_settings(next, "Failed to save repository map", window, cx);
+                    if this.commit_settings(next, "Failed to save repository map", window, cx)
+                        && let Some(detail) = &this.review_detail
+                    {
+                        let repo_map = this.settings.repo_map.clone();
+                        detail.update(cx, |view, cx| view.set_repo_map(repo_map, cx));
+                    }
                 }
             },
         );
@@ -261,12 +279,39 @@ impl AppShell {
             },
         );
 
+        let reviews_sub = cx.subscribe_in(
+            &reviews_inbox,
+            window,
+            |this, _, event: &ReviewsInboxEvent, window, cx| match event {
+                ReviewsInboxEvent::OpenReview { id } => {
+                    this.navigate(AppRoute::ReviewDetail { id: id.clone() }, window, cx);
+                }
+            },
+        );
+
         let appearance_sub = cx.observe_window_appearance(window, |this, window, cx| {
             if this.settings.theme == ThemePreference::System {
                 if let Err(err) = apply_theme(ThemePreference::System, Some(window), cx) {
                     tracing::error!("failed to sync system theme: {err:#}");
                 }
                 cx.notify();
+            }
+        });
+
+        let notif_shell = cx.entity().downgrade();
+        let notif_window = window.window_handle();
+        cx.on_system_notification_response(move |resp, cx| {
+            if let Some(review_id) = parse_review_notification_tag(resp.tag.as_ref()) {
+                let route = AppRoute::ReviewDetail {
+                    id: review_id.to_string(),
+                };
+                let _ = notif_window.update(cx, |_, window, cx| {
+                    cx.activate(true);
+                    window.activate_window();
+                    let _ = notif_shell.update(cx, |this, cx| {
+                        this.navigate(route.clone(), window, cx);
+                    });
+                });
             }
         });
 
@@ -286,9 +331,13 @@ impl AppShell {
             url_task: None,
             settings_view,
             command_search,
+            reviews_inbox,
+            review_detail: None,
+            review_detail_sub: None,
+            review_detail_sync_pending: false,
             search_open: false,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![settings_sub, search_sub, appearance_sub],
+            _subscriptions: vec![settings_sub, search_sub, reviews_sub, appearance_sub],
         };
 
         shell.focus_handle.focus(window, cx);
@@ -315,6 +364,16 @@ impl AppShell {
     /// Returns true while the `Cmd+K` search modal is open.
     pub fn is_search_open(&self) -> bool {
         self.search_open
+    }
+
+    /// Returns the active Reviews inbox entity.
+    pub fn reviews_inbox(&self) -> &Entity<ReviewsInboxView> {
+        &self.reviews_inbox
+    }
+
+    /// Returns the active Review Detail workbench entity when viewing a review.
+    pub fn review_detail(&self) -> Option<&Entity<ReviewDetailView>> {
+        self.review_detail.as_ref()
     }
 
     fn commit_settings(
@@ -400,6 +459,12 @@ impl AppShell {
         self.connection_state = ConnectionState::Connected(meta.clone());
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
+        self.reviews_inbox
+            .update(cx, |inbox, cx| inbox.reset_for_connection(true, cx));
+        if let Some(detail) = &self.review_detail {
+            detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
+        }
+        self.review_detail_sync_pending = false;
         self.start_job_watch(cx);
         self.settings_view.update(cx, |sv, cx| {
             sv.finish_save_succeeded(&self.settings, &meta, window, cx);
@@ -417,12 +482,77 @@ impl AppShell {
         self.connection_state = ConnectionState::Disconnected;
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
+        self.reviews_inbox
+            .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
+        if let Some(detail) = &self.review_detail {
+            detail.update(cx, |view, cx| view.reset_for_connection(false, window, cx));
+        }
+        self.review_detail_sync_pending = false;
         cx.notify();
+    }
+
+    fn has_configured_client(&self) -> bool {
+        !matches!(
+            self.connection_state,
+            ConnectionState::Disconnected | ConnectionState::Failed(_)
+        )
+    }
+
+    fn ensure_review_detail(
+        &mut self,
+        review_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_review = self
+            .review_detail
+            .as_ref()
+            .is_some_and(|d| d.read(cx).review_id == review_id);
+        if same_review {
+            return;
+        }
+        let connected = self.has_configured_client();
+        let repo_map = self.settings.repo_map.clone();
+        let id = review_id.to_string();
+        let detail = cx.new(|cx| ReviewDetailView::new(id, repo_map, connected, window, cx));
+        let sub = cx.subscribe_in(
+            &detail,
+            window,
+            |this, _, event: &ReviewDetailEvent, window, cx| match event {
+                ReviewDetailEvent::Navigate(next) => {
+                    this.navigate(next.clone(), window, cx);
+                }
+                ReviewDetailEvent::ReviewDeleted { .. } => {
+                    push_toast(window, NotificationType::Success, "Review deleted", cx);
+                    this.navigate(AppRoute::Reviews, window, cx);
+                }
+            },
+        );
+        self.review_detail = Some(detail);
+        self.review_detail_sub = Some(sub);
     }
 
     /// Switches the active view route, closing overlays and restoring shell keyboard focus.
     pub fn navigate(&mut self, route: AppRoute, window: &mut Window, cx: &mut Context<Self>) {
         self.close_command_search(window, cx);
+        let connected = self.has_configured_client();
+        match &route {
+            AppRoute::ReviewDetail { id } => {
+                self.ensure_review_detail(id, window, cx);
+            }
+            AppRoute::Reviews => {
+                self.review_detail_sub = None;
+                self.review_detail = None;
+                self.reviews_inbox.update(cx, |inbox, cx| {
+                    inbox.set_connected(connected, cx);
+                    inbox.reload(cx);
+                });
+            }
+            _ => {
+                self.review_detail_sub = None;
+                self.review_detail = None;
+            }
+        }
         self.route = route;
         self.focus_handle.focus(window, cx);
         cx.notify();
@@ -491,6 +621,11 @@ impl AppShell {
             return false;
         }
         self.connection_state = ConnectionState::Connecting;
+        self.reviews_inbox
+            .update(cx, |inbox, cx| inbox.reset_for_connection(true, cx));
+        if self.review_detail.is_some() {
+            self.review_detail_sync_pending = true;
+        }
         self.refresh_meta(cx);
         self.start_job_watch(cx);
         cx.notify();
@@ -869,20 +1004,20 @@ impl AppShell {
                 "Phase 6",
                 palette,
             ),
-            AppRoute::Reviews => phase_placeholder(
-                "Code Reviews",
-                "Interactive PR reviews, multi-agent Temporal audits, and fix queues.",
-                "Select a review or open a krakozhia://reviews/<id> link.",
-                "Phase 4",
-                palette,
-            ),
-            AppRoute::ReviewDetail { id } => phase_placeholder(
-                &format!("Review {id}"),
-                "Native diff viewer, findings triage, and architecture diagram DAG.",
-                &format!("Target review ID: {id}"),
-                "Phase 4",
-                palette,
-            ),
+            AppRoute::Reviews => self.reviews_inbox.clone().into_any_element(),
+            AppRoute::ReviewDetail { id } => {
+                if let Some(detail) = &self.review_detail {
+                    detail.clone().into_any_element()
+                } else {
+                    phase_placeholder(
+                        &format!("Review {id}"),
+                        "Loading review workbench...",
+                        &format!("Target review ID: {id}"),
+                        "Phase 4",
+                        palette,
+                    )
+                }
+            }
             AppRoute::Tutorials => phase_placeholder(
                 "Learn the PR Tutorials",
                 "Guided PR walkthroughs and interactive codebase tours.",
@@ -958,7 +1093,16 @@ impl AppShell {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.review_detail_sync_pending {
+            self.review_detail_sync_pending = false;
+            let connected = self.has_configured_client();
+            if let Some(detail) = &self.review_detail {
+                detail.update(cx, |view, cx| {
+                    view.reset_for_connection(connected, window, cx)
+                });
+            }
+        }
         let palette = GruvboxPalette::for_mode(cx.theme().mode);
         let shell_entity = cx.entity();
 
@@ -1011,6 +1155,24 @@ impl Render for AppShell {
         );
 
         let content = self.render_content(palette, cx);
+        let workspace_body = match &self.route {
+            AppRoute::Reviews | AppRoute::ReviewDetail { .. } => div()
+                .id("krakozhia-workspace-fixed")
+                .flex_1()
+                .h_full()
+                .min_h_0()
+                .overflow_hidden()
+                .child(content)
+                .into_any_element(),
+            _ => div()
+                .id("krakozhia-workspace-scroll")
+                .flex_1()
+                .h_full()
+                .overflow_y_scroll()
+                .p(px(24.))
+                .child(content)
+                .into_any_element(),
+        };
 
         div()
             .id("krakozhia-shell")
@@ -1057,15 +1219,12 @@ impl Render for AppShell {
             .flex_col()
             .child(titlebar)
             .child(
-                h_flex().flex_1().min_h_0().w_full().child(rail).child(
-                    div()
-                        .id("krakozhia-workspace-scroll")
-                        .flex_1()
-                        .h_full()
-                        .overflow_y_scroll()
-                        .p(px(24.))
-                        .child(content),
-                ),
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(rail)
+                    .child(workspace_body),
             )
             .when(self.search_open, |el| {
                 el.child(
