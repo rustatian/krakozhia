@@ -78,7 +78,6 @@ type Client struct {
 	token     string
 	timeoutNS atomic.Int64
 
-	ops     pb.OpsServiceClient
 	kb      pb.KnowledgeServiceClient
 	reviews pb.ReviewServiceClient
 	tuts    pb.TutorialServiceClient
@@ -223,7 +222,6 @@ func New(target, token string, opts ...Option) (*Client, error) {
 		conn:    conn,
 		baseURL: baseURL,
 		token:   cleanToken,
-		ops:     pb.NewOpsServiceClient(conn),
 		kb:      pb.NewKnowledgeServiceClient(conn),
 		reviews: pb.NewReviewServiceClient(conn),
 		tuts:    pb.NewTutorialServiceClient(conn),

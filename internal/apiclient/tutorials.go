@@ -235,9 +235,7 @@ func (c *Client) WatchTutorial(ctx context.Context, tutorialID string, afterComm
 				ev := tutorialEventFromProto(payload.Event)
 				cursor = advanceTutorialCursor(cursor, &ev)
 				if isTutorialWatchWakeupEvent(&ev) {
-					if ev.AfterComment < afterComment {
-						ev.AfterComment = afterComment
-					}
+					ev.AfterComment = max(ev.AfterComment, afterComment)
 					matched = ev
 					return true, true, nil
 				}
@@ -289,11 +287,9 @@ func advanceTutorialCursor(cursor int64, ev *api.TutorialEvent) int64 {
 	if ev == nil {
 		return cursor
 	}
-	if ev.AfterComment > cursor {
-		cursor = ev.AfterComment
-	}
-	if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman && ev.Comment.ID > cursor {
-		cursor = ev.Comment.ID
+	cursor = max(cursor, ev.AfterComment)
+	if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
+		cursor = max(cursor, ev.Comment.ID)
 	}
 	return cursor
 }

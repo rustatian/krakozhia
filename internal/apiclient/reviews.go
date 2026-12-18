@@ -212,9 +212,7 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 					}
 				}
 				if isAgentWakeupEvent(&ev, ignoreApproved) {
-					if ev.AfterComment < afterComment {
-						ev.AfterComment = afterComment
-					}
+					ev.AfterComment = max(ev.AfterComment, afterComment)
 					matched = ev
 					return true, true, nil
 				}

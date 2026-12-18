@@ -93,14 +93,8 @@ func LoadConfig() (Config, error) {
 		return Config{}, fmt.Errorf("decode config %s: trailing data", path)
 	}
 	cfg.URL = strings.TrimSpace(cfg.URL)
-	cfg.GRPCURL = strings.TrimSpace(cfg.GRPCURL)
-	if envGRPC := strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_URL")); envGRPC != "" {
-		cfg.GRPCURL = envGRPC
-	}
-	cfg.Token = strings.TrimSpace(cfg.Token)
-	if cfg.Token == "" {
-		cfg.Token = strings.TrimSpace(os.Getenv("KRAKOZHIA_API_TOKEN"))
-	}
+	cfg.GRPCURL = cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_URL")), strings.TrimSpace(cfg.GRPCURL))
+	cfg.Token = cmp.Or(strings.TrimSpace(cfg.Token), strings.TrimSpace(os.Getenv("KRAKOZHIA_API_TOKEN")))
 	if err := validateConfig(cfg); err != nil {
 		return Config{}, err
 	}

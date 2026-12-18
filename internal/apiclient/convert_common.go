@@ -13,13 +13,7 @@ import (
 )
 
 func clampInt32(v int) int32 {
-	if v > math.MaxInt32 {
-		return math.MaxInt32
-	}
-	if v < math.MinInt32 {
-		return math.MinInt32
-	}
-	return int32(v)
+	return int32(min(max(v, math.MinInt32), math.MaxInt32))
 }
 
 func toTimestampPtr(t *time.Time) *timestamppb.Timestamp {
