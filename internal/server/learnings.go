@@ -15,10 +15,6 @@ import (
 
 // SaveGlobalInstructions validates and stores a new global instructions revision.
 func (s *Server) SaveGlobalInstructions(ctx context.Context, req api.SaveGlobalInstructionsRequest) (store.SaveGlobalInstructionsResult, error) {
-	return s.saveGlobalInstructions(ctx, req)
-}
-
-func (s *Server) saveGlobalInstructions(ctx context.Context, req api.SaveGlobalInstructionsRequest) (store.SaveGlobalInstructionsResult, error) {
 	in := store.SaveGlobalInstructionsInput{
 		ContentMD:   req.ContentMD,
 		SourceAgent: req.SourceAgent,
@@ -31,10 +27,6 @@ func (s *Server) saveGlobalInstructions(ctx context.Context, req api.SaveGlobalI
 
 // ListLearnings queries learnings applying status and scope defaults.
 func (s *Server) ListLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error) {
-	return s.listLearnings(ctx, filter)
-}
-
-func (s *Server) listLearnings(ctx context.Context, filter store.LearningFilter) ([]store.Learning, error) {
 	status := filter.Status.TrimSpace()
 	switch status {
 	case "":
@@ -73,7 +65,7 @@ func (s *Server) prepareLearningWrite(ctx context.Context, in *store.SaveLearnin
 }
 
 // SaveLearning validates, secret-scans, embeds, deduplicates, and persists a learning.
-// When autoSlug is true and in.ID is blank, a slug is derived from in.Title.
+// When autoSlug is true and in.ID is blank, a create-only slug is derived from in.Title.
 func (s *Server) SaveLearning(ctx context.Context, in store.SaveLearningInput, autoSlug bool) (api.SaveLearningResponse, error) {
 	if autoSlug && strings.TrimSpace(in.ID) == "" {
 		slug := store.SlugifyLearningID(in.Title)
@@ -81,6 +73,7 @@ func (s *Server) SaveLearning(ctx context.Context, in store.SaveLearningInput, a
 			return api.SaveLearningResponse{}, httpx.BadRequestError{Msg: "title has no ASCII slug characters; provide an explicit ASCII id slug"}
 		}
 		in.ID = slug
+		in.CreateOnly = true
 	}
 	return s.saveLearning(ctx, in)
 }
@@ -180,10 +173,6 @@ func (s *Server) findSimilarLearningRefs(ctx context.Context, selfID string, vec
 
 // DeleteLearning removes a learning and its record links.
 func (s *Server) DeleteLearning(ctx context.Context, id string) error {
-	return s.deleteLearning(ctx, id)
-}
-
-func (s *Server) deleteLearning(ctx context.Context, id string) error {
 	if strings.TrimSpace(id) == "" {
 		return httpx.BadRequestError{Msg: "id is required"}
 	}
@@ -192,10 +181,6 @@ func (s *Server) deleteLearning(ctx context.Context, id string) error {
 
 // UpdateLearningStatus validates and updates a learning's status.
 func (s *Server) UpdateLearningStatus(ctx context.Context, req api.UpdateLearningStatusRequest) (store.Learning, error) {
-	return s.updateLearningStatus(ctx, req)
-}
-
-func (s *Server) updateLearningStatus(ctx context.Context, req api.UpdateLearningStatusRequest) (store.Learning, error) {
 	id := strings.TrimSpace(req.ID)
 	status := req.Status.TrimSpace()
 	if id == "" || status == "" {
@@ -209,10 +194,6 @@ func (s *Server) updateLearningStatus(ctx context.Context, req api.UpdateLearnin
 
 // UpdateLearningProject validates and updates a learning's assigned project.
 func (s *Server) UpdateLearningProject(ctx context.Context, req api.UpdateLearningProjectRequest) (store.Learning, error) {
-	return s.updateLearningProject(ctx, req)
-}
-
-func (s *Server) updateLearningProject(ctx context.Context, req api.UpdateLearningProjectRequest) (store.Learning, error) {
 	id := strings.TrimSpace(req.ID)
 	if id == "" {
 		return store.Learning{}, httpx.BadRequestError{Msg: "id is required"}
@@ -226,10 +207,6 @@ func (s *Server) updateLearningProject(ctx context.Context, req api.UpdateLearni
 
 // UpdateLearningLanguages validates and updates a learning's language scope.
 func (s *Server) UpdateLearningLanguages(ctx context.Context, req api.UpdateLearningLanguagesRequest) (store.Learning, error) {
-	return s.updateLearningLanguages(ctx, req)
-}
-
-func (s *Server) updateLearningLanguages(ctx context.Context, req api.UpdateLearningLanguagesRequest) (store.Learning, error) {
 	id := strings.TrimSpace(req.ID)
 	if id == "" {
 		return store.Learning{}, httpx.BadRequestError{Msg: "id is required"}
@@ -257,7 +234,7 @@ func (s *Server) handleSaveGlobalInstructions(w http.ResponseWriter, r *http.Req
 		httpx.WriteError(w, err)
 		return
 	}
-	res, err := s.saveGlobalInstructions(r.Context(), req)
+	res, err := s.SaveGlobalInstructions(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -283,7 +260,7 @@ func (s *Server) handleListLearnings(w http.ResponseWriter, r *http.Request) {
 		IncludeLanguageAgnostic: scope.includeLanguageAgnostic,
 		Limit:                   httpx.ParseIntQuery(q.Get("limit"), 100),
 	}
-	rows, err := s.listLearnings(r.Context(), filter)
+	rows, err := s.ListLearnings(r.Context(), filter)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -324,7 +301,7 @@ func (s *Server) handleUpdateLearningStatus(w http.ResponseWriter, r *http.Reque
 		httpx.WriteError(w, err)
 		return
 	}
-	l, err := s.updateLearningStatus(r.Context(), req)
+	l, err := s.UpdateLearningStatus(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -338,7 +315,7 @@ func (s *Server) handleUpdateLearningProject(w http.ResponseWriter, r *http.Requ
 		httpx.WriteError(w, err)
 		return
 	}
-	l, err := s.updateLearningProject(r.Context(), req)
+	l, err := s.UpdateLearningProject(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -352,7 +329,7 @@ func (s *Server) handleUpdateLearningLanguages(w http.ResponseWriter, r *http.Re
 		httpx.WriteError(w, err)
 		return
 	}
-	l, err := s.updateLearningLanguages(r.Context(), req)
+	l, err := s.UpdateLearningLanguages(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -376,7 +353,7 @@ func (s *Server) handleMergeLearnings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteLearning(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
-	if err := s.deleteLearning(r.Context(), id); err != nil {
+	if err := s.DeleteLearning(r.Context(), id); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}

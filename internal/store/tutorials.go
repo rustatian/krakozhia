@@ -1594,6 +1594,23 @@ func (s *Store) TutorialExists(ctx context.Context, tutorialID string) (bool, er
 	return exists, nil
 }
 
+// GetTutorialStatus returns the lifecycle status for tutorialID without loading steps or files.
+func (s *Store) GetTutorialStatus(ctx context.Context, tutorialID string) (string, error) {
+	id := strings.TrimSpace(tutorialID)
+	if id == "" {
+		return "", fmt.Errorf("%w: tutorial_id is required", ErrInvalidInput)
+	}
+	var status string
+	err := s.pool.QueryRow(ctx, `SELECT status FROM tutorials WHERE id = $1`, id).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	return status, nil
+}
+
 // DeleteTutorial deletes a tutorial and all cascading child records.
 func (s *Store) DeleteTutorial(ctx context.Context, tutorialID string) error {
 	id := strings.TrimSpace(tutorialID)

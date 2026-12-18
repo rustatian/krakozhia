@@ -26,7 +26,7 @@ func (s *Server) webuiHandler() http.Handler {
 		Store: s.store,
 
 		SearchKnowledge: func(ctx context.Context, query, kind, project string, limit int) ([]store.SearchHit, error) {
-			resp, err := s.searchKnowledge(ctx, api.SearchRequest{
+			resp, err := s.SearchKnowledge(ctx, api.SearchRequest{
 				Query:      query,
 				Kind:       kind,
 				Project:    project,
@@ -38,7 +38,7 @@ func (s *Server) webuiHandler() http.Handler {
 		},
 
 		SaveGlobalInstructions: func(ctx context.Context, contentMD string) (store.SaveGlobalInstructionsResult, error) {
-			return s.saveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{
+			return s.SaveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{
 				ContentMD:   contentMD,
 				SourceAgent: "human",
 			})
@@ -73,7 +73,8 @@ func (s *Server) webuiHandler() http.Handler {
 		ApplyLearningMerge:  s.ApplyLearningMerge,
 
 		SaveResource: func(ctx context.Context, in store.SaveResourceInput) (store.Resource, error) {
-			return s.SaveResource(ctx, &in, true)
+			in.AutoSlug = true
+			return s.SaveResource(ctx, &in)
 		},
 		DeleteResource: s.DeleteResource,
 
@@ -191,25 +192,4 @@ func validateLearningStatusTransition(current, next store.LearningStatus) error 
 		return fmt.Errorf("invalid learning status transition: %w", store.ErrConflict)
 	}
 	return nil
-}
-
-func (s *Server) pickUniqueResourceID(ctx context.Context, base, normURL string) (string, error) {
-	const maxSuffix = 100
-	for n := 1; n <= maxSuffix; n++ {
-		candidate := base
-		if n > 1 {
-			candidate = fmt.Sprintf("%s-%d", base, n)
-		}
-		existing, err := s.store.GetResource(ctx, candidate)
-		if errors.Is(err, store.ErrNotFound) {
-			return candidate, nil
-		}
-		if err != nil {
-			return "", err
-		}
-		if existing.URL == normURL {
-			return candidate, nil
-		}
-	}
-	return fmt.Sprintf("%s-%d", base, time.Now().UTC().Unix()), nil
 }

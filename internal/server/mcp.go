@@ -159,7 +159,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		if in.Rerank != nil {
 			rerank = *in.Rerank
 		}
-		res, err := s.searchKnowledge(ctx, api.SearchRequest{
+		res, err := s.SearchKnowledge(ctx, api.SearchRequest{
 			Form:       store.FormHybrid,
 			Query:      in.Query,
 			Kind:       in.Kind,
@@ -187,7 +187,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Name:        "get_document",
 		Description: "Fetch a full document revision or a single section chunk by ID.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetDocInput) (*mcp.CallToolResult, api.GetDocumentResponse, error) {
-		res, err := s.getDocument(ctx, in.ID, in.Revision)
+		res, err := s.GetDocument(ctx, in.ID, in.Revision)
 		return nil, res, err
 	})
 
@@ -206,7 +206,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Name:        "save_document",
 		Description: "Save a Markdown design spec, plan, or report with revision tracking and secret scanning.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in api.SaveDocumentRequest) (*mcp.CallToolResult, store.SaveDocumentResult, error) {
-		res, err := s.saveDocument(ctx, in)
+		res, err := s.SaveDocument(ctx, in)
 		return nil, res, err
 	})
 
@@ -214,7 +214,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Name:        "save_note",
 		Description: "Create or update a searchable project or reference memory note.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in api.SaveNoteRequest) (*mcp.CallToolResult, mcpSaveNoteOutput, error) {
-		if err := s.saveNote(ctx, in); err != nil {
+		if err := s.SaveNote(ctx, in); err != nil {
 			return nil, mcpSaveNoteOutput{}, err
 		}
 		return nil, mcpSaveNoteOutput{ID: in.ID}, nil
@@ -232,7 +232,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Name:        "record_benchmark",
 		Description: "Record a structured numeric benchmark or improvement measurement.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpRecordBenchmarkInput) (*mcp.CallToolResult, store.Benchmark, error) {
-		b, err := s.recordBenchmark(ctx, store.RecordBenchmarkInput{
+		b, err := s.RecordBenchmark(ctx, store.RecordBenchmarkInput{
 			Project:     in.Project,
 			Suite:       in.Suite,
 			Metric:      in.Metric,
@@ -311,7 +311,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 			IncludeLanguageAgnostic: scope.includeLanguageAgnostic,
 			Limit:                   in.Limit,
 		}
-		rows, err := s.listLearnings(ctx, filter)
+		rows, err := s.ListLearnings(ctx, filter)
 		if err != nil {
 			return nil, mcpLearningsOutput{}, err
 		}
@@ -355,7 +355,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 			}
 			filter.Topics = topics
 		}
-		rows, err := s.listResources(ctx, &filter)
+		rows, err := s.ListResources(ctx, &filter)
 		if err != nil {
 			return nil, mcpResourcesOutput{}, err
 		}
@@ -367,7 +367,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Description: "Create or update a curated reading resource (authoritative URL, languages, topics, and when_to_read trigger) for agents to read when working on a topic.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in api.SaveResourceRequest) (*mcp.CallToolResult, store.Resource, error) {
 		storeIn := resourceInputFromAPI(&in)
-		res, err := s.saveResource(ctx, &storeIn)
+		res, err := s.SaveResource(ctx, &storeIn)
 		return nil, res, err
 	})
 
@@ -376,7 +376,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Description: "Delete a curated reading resource by ID.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpDeleteResourceInput) (*mcp.CallToolResult, mcpDeleteResourceOutput, error) {
 		id := strings.TrimSpace(in.ID)
-		if err := s.deleteResource(ctx, id); err != nil {
+		if err := s.DeleteResource(ctx, id); err != nil {
 			return nil, mcpDeleteResourceOutput{}, err
 		}
 		return nil, mcpDeleteResourceOutput{Deleted: id}, nil

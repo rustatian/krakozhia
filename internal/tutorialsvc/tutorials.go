@@ -213,11 +213,6 @@ func (s *Service) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
-// UpdateStatus updates a tutorial's lifecycle status and broadcasts the change.
-func (s *Service) UpdateStatus(ctx context.Context, req *api.UpdateTutorialStatusRequest) (store.Tutorial, error) {
-	return s.updateTutorialStatus(ctx, req)
-}
-
 func (s *Service) handleUpdateTutorialStatus(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	var req api.UpdateTutorialStatusRequest
@@ -226,7 +221,7 @@ func (s *Service) handleUpdateTutorialStatus(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	req.TutorialID = tutorialID
-	updated, err := s.updateTutorialStatus(r.Context(), &req)
+	updated, err := s.UpdateStatus(r.Context(), &req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -610,7 +605,8 @@ func (s *Service) saveTutorialNotes(ctx context.Context, req *store.SaveTutorial
 	}, nil
 }
 
-func (s *Service) updateTutorialStatus(ctx context.Context, req *api.UpdateTutorialStatusRequest) (store.Tutorial, error) {
+// UpdateStatus updates a tutorial's lifecycle status and broadcasts the change.
+func (s *Service) UpdateStatus(ctx context.Context, req *api.UpdateTutorialStatusRequest) (store.Tutorial, error) {
 	if req == nil {
 		return store.Tutorial{}, httpx.BadRequestError{Msg: "request is required"}
 	}

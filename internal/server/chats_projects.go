@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -121,17 +122,15 @@ func (s *Server) handleSyncGitHub(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, sum)
 }
 
-// ListProjectNames returns sorted distinct non-empty project slugs across chats and learnings.
+// ListProjectNames returns sorted distinct non-empty project slugs across chats, learnings, and resources.
 func (s *Server) ListProjectNames(ctx context.Context) []string {
+	if s.store == nil {
+		return nil
+	}
 	seen := make(map[string]struct{})
-	var out []string
 	add := func(p string) {
-		if p == "" {
-			return
-		}
-		if _, ok := seen[p]; !ok {
+		if p != "" {
 			seen[p] = struct{}{}
-			out = append(out, p)
 		}
 	}
 	if summaries, err := s.store.ListProjectSummaries(ctx); err == nil {
@@ -144,8 +143,12 @@ func (s *Server) ListProjectNames(ctx context.Context) []string {
 			add(p)
 		}
 	}
-	slices.Sort(out)
-	return out
+	if rProjects, err := s.store.ListResourceProjects(ctx); err == nil {
+		for _, p := range rProjects {
+			add(p)
+		}
+	}
+	return slices.Sorted(maps.Keys(seen))
 }
 
 func (s *Server) handleListProjectAliases(w http.ResponseWriter, r *http.Request) {

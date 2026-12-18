@@ -18,10 +18,6 @@ import (
 
 // SaveDocument validates, secret-scans, chunks, embeds, and persists a document revision.
 func (s *Server) SaveDocument(ctx context.Context, req api.SaveDocumentRequest) (store.SaveDocumentResult, error) {
-	return s.saveDocument(ctx, req)
-}
-
-func (s *Server) saveDocument(ctx context.Context, req api.SaveDocumentRequest) (store.SaveDocumentResult, error) {
 	project, err := store.ValidateProjectName(req.Project)
 	if err != nil {
 		return store.SaveDocumentResult{}, httpx.BadRequestError{Msg: err.Error()}
@@ -79,10 +75,6 @@ func (s *Server) saveDocument(ctx context.Context, req api.SaveDocumentRequest) 
 
 // GetDocument loads either a full document revision or one chunk section by ID.
 func (s *Server) GetDocument(ctx context.Context, id string, revision int) (api.GetDocumentResponse, error) {
-	return s.getDocument(ctx, id, revision)
-}
-
-func (s *Server) getDocument(ctx context.Context, id string, revision int) (api.GetDocumentResponse, error) {
 	if strings.TrimSpace(id) == "" {
 		return api.GetDocumentResponse{}, httpx.BadRequestError{Msg: "id is required"}
 	}
@@ -137,10 +129,6 @@ func (s *Server) getDocument(ctx context.Context, id string, revision int) (api.
 
 // SaveNote validates, secret-scans, embeds, and upserts one memory note.
 func (s *Server) SaveNote(ctx context.Context, req api.SaveNoteRequest) error {
-	return s.saveNote(ctx, req)
-}
-
-func (s *Server) saveNote(ctx context.Context, req api.SaveNoteRequest) error {
 	if strings.TrimSpace(req.ID) == "" || strings.TrimSpace(req.Project) == "" ||
 		strings.TrimSpace(req.NoteType) == "" || strings.TrimSpace(req.Name) == "" {
 		return httpx.BadRequestError{Msg: "id, project, note_type, and name are required"}
@@ -170,13 +158,9 @@ func (s *Server) saveNote(ctx context.Context, req api.SaveNoteRequest) error {
 
 // SyncNotes upserts and deletes notes in a single batch and returns per-item errors.
 func (s *Server) SyncNotes(ctx context.Context, req api.SyncNotesRequest) api.SyncNotesResponse {
-	return s.syncNotes(ctx, req)
-}
-
-func (s *Server) syncNotes(ctx context.Context, req api.SyncNotesRequest) api.SyncNotesResponse {
 	var res api.SyncNotesResponse
 	for _, n := range req.Notes {
-		if err := s.saveNote(ctx, n); err != nil {
+		if err := s.SaveNote(ctx, n); err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", n.ID, err))
 			continue
 		}
@@ -194,10 +178,6 @@ func (s *Server) syncNotes(ctx context.Context, req api.SyncNotesRequest) api.Sy
 
 // RecordBenchmark validates and persists one structured benchmark measurement.
 func (s *Server) RecordBenchmark(ctx context.Context, in store.RecordBenchmarkInput) (store.Benchmark, error) {
-	return s.recordBenchmark(ctx, in)
-}
-
-func (s *Server) recordBenchmark(ctx context.Context, in store.RecordBenchmarkInput) (store.Benchmark, error) {
 	if err := store.ValidateBenchmarkInput(in); err != nil {
 		return store.Benchmark{}, httpx.BadRequestError{Msg: err.Error()}
 	}
@@ -210,7 +190,7 @@ func (s *Server) handleSaveDocument(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	res, err := s.saveDocument(r.Context(), req)
+	res, err := s.SaveDocument(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -237,7 +217,7 @@ func (s *Server) handleListDocuments(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleGetDocument(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	rev := httpx.ParseIntQuery(q.Get("revision"), 0)
-	res, err := s.getDocument(r.Context(), q.Get("id"), rev)
+	res, err := s.GetDocument(r.Context(), q.Get("id"), rev)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -275,7 +255,7 @@ func (s *Server) handleSaveNote(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	if err := s.saveNote(r.Context(), req); err != nil {
+	if err := s.SaveNote(r.Context(), req); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
@@ -288,7 +268,7 @@ func (s *Server) handleSyncNotes(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, s.syncNotes(r.Context(), req))
+	httpx.WriteJSON(w, http.StatusOK, s.SyncNotes(r.Context(), req))
 }
 
 func (s *Server) handleGetNote(w http.ResponseWriter, r *http.Request) {
@@ -311,7 +291,7 @@ func (s *Server) handleRecordBenchmark(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	b, err := s.recordBenchmark(r.Context(), in)
+	b, err := s.RecordBenchmark(r.Context(), in)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

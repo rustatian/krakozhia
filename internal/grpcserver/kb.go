@@ -688,7 +688,7 @@ func (s *kbServer) SaveLearning(ctx context.Context, req *pb.SaveLearningRequest
 		return nil, toGRPCError(err)
 	}
 	conflictCode := codes.FailedPrecondition
-	if in.CreateOnly {
+	if in.CreateOnly || strings.TrimSpace(in.ID) == "" {
 		conflictCode = codes.AlreadyExists
 	}
 	res, err := s.srv.SaveLearning(ctx, in, true)
@@ -887,7 +887,8 @@ func (s *kbServer) SaveResource(ctx context.Context, req *pb.SaveResourceRequest
 		WhenToRead:  req.GetWhenToRead(),
 		Notes:       req.GetNotes(),
 		SourceAgent: req.GetSourceAgent(),
-	}, true)
+		AutoSlug:    true,
+	})
 	if err != nil {
 		return nil, toGRPCError(err)
 	}

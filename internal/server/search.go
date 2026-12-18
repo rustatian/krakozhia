@@ -24,10 +24,6 @@ const (
 
 // SearchKnowledge executes hybrid, vector, or lexical search across indexed knowledge records.
 func (s *Server) SearchKnowledge(ctx context.Context, req api.SearchRequest) (api.SearchResponse, error) {
-	return s.searchKnowledge(ctx, req)
-}
-
-func (s *Server) searchKnowledge(ctx context.Context, req api.SearchRequest) (api.SearchResponse, error) {
 	if strings.TrimSpace(req.Query) == "" {
 		return api.SearchResponse{}, httpx.BadRequestError{Msg: "query is required"}
 	}
@@ -226,7 +222,7 @@ func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	res, err := s.searchKnowledge(r.Context(), req)
+	res, err := s.SearchKnowledge(r.Context(), req)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
