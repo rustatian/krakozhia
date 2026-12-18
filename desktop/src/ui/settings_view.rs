@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gpui::prelude::FluentBuilder as _;
@@ -9,9 +8,7 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::notification::NotificationType;
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
-};
+use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 
 use crate::api::{ConnectionConfig, GrpcClient, ServerMeta, normalize_grpc_url};
 use crate::state::{
@@ -28,17 +25,10 @@ pub enum SettingsEvent {
     ConnectionEdited,
     CommitConnection {
         cfg: ConnectionConfig,
-        meta: ServerMeta,
+        meta: Box<ServerMeta>,
     },
     TokenCleared,
     SetTheme(ThemePreference),
-    AddRepoMapping {
-        slug: String,
-        path: String,
-    },
-    RemoveRepoMapping {
-        slug: String,
-    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,11 +38,10 @@ enum ConnectionOp {
     ClearingToken,
 }
 
-/// Interactive Connection, Theme, and Repository Mapping settings view.
+/// Interactive Connection and Theme settings view.
 pub struct SettingsView {
     pub(crate) saved_grpc_url: String,
     active_theme: ThemePreference,
-    repo_map: BTreeMap<String, String>,
     settings_path_display: String,
     pub(crate) has_saved_token: bool,
     op: ConnectionOp,
@@ -60,8 +49,6 @@ pub struct SettingsView {
     pub(crate) last_status: Option<Result<String, String>>,
     pub(crate) grpc_url_input: Entity<InputState>,
     pub(crate) token_input: Entity<InputState>,
-    pub(crate) repo_key_input: Entity<InputState>,
-    pub(crate) repo_path_input: Entity<InputState>,
     pending_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -88,12 +75,6 @@ impl SettingsView {
                 .placeholder("Bearer API token (stored in macOS Keychain)")
                 .masked(true)
         });
-        let repo_key_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Repo slug (e.g. rustatian/krakozhia)")
-        });
-        let repo_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Local path (e.g. /Users/valery/projects/...)")
-        });
 
         let url_sub = cx.subscribe_in(
             &grpc_url_input,
@@ -117,7 +98,6 @@ impl SettingsView {
         Self {
             saved_grpc_url: settings.grpc_url.clone(),
             active_theme: settings.theme,
-            repo_map: settings.repo_map.clone(),
             settings_path_display: settings_path.display().to_string(),
             has_saved_token,
             op: ConnectionOp::Idle,
@@ -125,8 +105,6 @@ impl SettingsView {
             last_status: None,
             grpc_url_input,
             token_input,
-            repo_key_input,
-            repo_path_input,
             pending_task: None,
             _subscriptions: vec![url_sub, token_sub],
         }
@@ -168,16 +146,6 @@ impl SettingsView {
     pub(crate) fn sync_settings(&mut self, settings: &DesktopSettings, cx: &mut Context<Self>) {
         self.saved_grpc_url = settings.grpc_url.clone();
         self.active_theme = settings.theme;
-        self.repo_map = settings.repo_map.clone();
-        cx.notify();
-    }
-
-    /// Clears repository mapping draft inputs after `AppShell` persists the new map.
-    pub(crate) fn clear_repo_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.repo_key_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.repo_path_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
 
@@ -193,7 +161,6 @@ impl SettingsView {
         self.has_saved_token = true;
         self.saved_grpc_url = settings.grpc_url.clone();
         self.active_theme = settings.theme;
-        self.repo_map = settings.repo_map.clone();
         let success_msg = format!(
             "Connected to Krakozhia {} (DB: {}, inference: {})",
             meta.version, meta.database_status, meta.inference_status
@@ -341,7 +308,10 @@ impl SettingsView {
                     );
                     return;
                 }
-                cx.emit(SettingsEvent::CommitConnection { cfg, meta });
+                cx.emit(SettingsEvent::CommitConnection {
+                    cfg,
+                    meta: Box::new(meta),
+                });
             });
         }));
     }
@@ -392,27 +362,6 @@ impl SettingsView {
 
     fn request_theme(&mut self, pref: ThemePreference, cx: &mut Context<Self>) {
         cx.emit(SettingsEvent::SetTheme(pref));
-    }
-
-    fn add_repo_mapping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let slug = self.repo_key_input.read(cx).value().trim().to_string();
-        let path = self.repo_path_input.read(cx).value().trim().to_string();
-        if slug.is_empty() || path.is_empty() {
-            push_toast(
-                window,
-                NotificationType::Warning,
-                "Repository slug and local path are both required",
-                cx,
-            );
-            return;
-        }
-        cx.emit(SettingsEvent::AddRepoMapping { slug, path });
-    }
-
-    fn remove_repo_mapping(&mut self, slug: &str, cx: &mut Context<Self>) {
-        cx.emit(SettingsEvent::RemoveRepoMapping {
-            slug: slug.to_string(),
-        });
     }
 }
 
@@ -477,50 +426,6 @@ impl Render for SettingsView {
             } else {
                 button.outline()
             }
-        });
-
-        let repo_rows = self.repo_map.iter().map(|(slug, local_path)| {
-            let slug_owned = slug.clone();
-            let path_owned = local_path.clone();
-            let row_id = format!("remove-repo-{slug}");
-            h_flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .p(px(8.))
-                .rounded(px(6.))
-                .bg(palette.surface_2)
-                .border_1()
-                .border_color(palette.border)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_3()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.fg)
-                                .child(slug_owned.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.fg_muted)
-                                .truncate()
-                                .child(path_owned),
-                        ),
-                )
-                .child(
-                    Button::new(gpui::SharedString::from(row_id))
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::new(IconName::Close))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.remove_repo_mapping(&slug_owned, cx);
-                        })),
-                )
         });
 
         v_flex()
@@ -687,50 +592,6 @@ impl Render for SettingsView {
                             .text_color(palette.fg_subtle)
                             .child(format!("Settings file: {settings_path_display}")),
                     ),
-            )
-            .child(
-                v_flex()
-                    .p(px(18.))
-                    .rounded(px(10.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .gap(px(12.))
-                    .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .text_base()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child("Local Repository Paths"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.fg_muted)
-                                    .child("Map GitHub owner/repo slugs to local checkouts for Open in Zed links."),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().flex_1().child(Input::new(&self.repo_key_input)))
-                            .child(div().flex_1().child(Input::new(&self.repo_path_input)))
-                            .child(
-                                Button::new("settings-add-repo")
-                                    .outline()
-                                    .small()
-                                    .icon(Icon::new(IconName::Plus))
-                                    .label("Add")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_repo_mapping(window, cx);
-                                    })),
-                            ),
-                    )
-                    .children(repo_rows),
             )
     }
 }

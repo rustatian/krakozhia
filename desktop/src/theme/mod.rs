@@ -55,6 +55,14 @@ impl ThemePreference {
     }
 }
 
+/// Foreground, background, and border color trio for diagram nodes and status pills.
+#[derive(Debug, Clone, Copy)]
+pub struct ToneStyle {
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub fg: Hsla,
+}
+
 /// Extended Gruvbox semantic palette matching the web CSS design tokens.
 #[derive(Debug, Clone, Copy)]
 pub struct GruvboxPalette {
@@ -87,6 +95,13 @@ pub struct GruvboxPalette {
     pub ai_border: Hsla,
     pub orange: Hsla,
     pub aqua: Hsla,
+    pub diagram_cream: ToneStyle,
+    pub diagram_yellow: ToneStyle,
+    pub diagram_green: ToneStyle,
+    pub diagram_aqua: ToneStyle,
+    pub diagram_orange: ToneStyle,
+    pub diagram_purple: ToneStyle,
+    pub diagram_neutral: ToneStyle,
 }
 
 impl GruvboxPalette {
@@ -123,6 +138,41 @@ impl GruvboxPalette {
                 ai_border: rgba(0xd3869b57).into(),
                 orange: rgb(0xfe8019).into(),
                 aqua: rgb(0x8ec07c).into(),
+                diagram_cream: ToneStyle {
+                    bg: rgba(0xd799211a).into(),
+                    border: rgba(0xebdbb266).into(),
+                    fg: rgb(0xebdbb2).into(),
+                },
+                diagram_yellow: ToneStyle {
+                    bg: rgba(0xd7992124).into(),
+                    border: rgba(0xd7992166).into(),
+                    fg: rgb(0xebdbb2).into(),
+                },
+                diagram_green: ToneStyle {
+                    bg: rgba(0x98971a24).into(),
+                    border: rgba(0xb8bb265c).into(),
+                    fg: rgb(0xebdbb2).into(),
+                },
+                diagram_aqua: ToneStyle {
+                    bg: rgba(0x689d6a24).into(),
+                    border: rgba(0x8ec07c5c).into(),
+                    fg: rgb(0xebdbb2).into(),
+                },
+                diagram_orange: ToneStyle {
+                    bg: rgba(0xfe801924).into(),
+                    border: rgba(0xfe801966).into(),
+                    fg: rgb(0xebdbb2).into(),
+                },
+                diagram_purple: ToneStyle {
+                    bg: rgba(0xb1628629).into(),
+                    border: rgba(0xd3869b5c).into(),
+                    fg: rgb(0xebdbb2).into(),
+                },
+                diagram_neutral: ToneStyle {
+                    bg: rgb(0x2c2a29).into(),
+                    border: rgb(0x504945).into(),
+                    fg: rgb(0xebdbb2).into(),
+                },
             },
             ThemeMode::Light => Self {
                 bg: rgb(0xfbf1c7).into(),
@@ -154,6 +204,41 @@ impl GruvboxPalette {
                 ai_border: rgba(0x8f3f715c).into(),
                 orange: rgb(0xaf3a03).into(),
                 aqua: rgb(0x427b58).into(),
+                diagram_cream: ToneStyle {
+                    bg: rgb(0xf2e5bc).into(),
+                    border: rgb(0xbdae93).into(),
+                    fg: rgb(0x282828).into(),
+                },
+                diagram_yellow: ToneStyle {
+                    bg: rgba(0xb5761424).into(),
+                    border: rgba(0xb5761466).into(),
+                    fg: rgb(0x282828).into(),
+                },
+                diagram_green: ToneStyle {
+                    bg: rgba(0x79740e1f).into(),
+                    border: rgba(0x79740e61).into(),
+                    fg: rgb(0x282828).into(),
+                },
+                diagram_aqua: ToneStyle {
+                    bg: rgba(0x427b581f).into(),
+                    border: rgba(0x427b5861).into(),
+                    fg: rgb(0x282828).into(),
+                },
+                diagram_orange: ToneStyle {
+                    bg: rgba(0xaf3a031c).into(),
+                    border: rgba(0xaf3a035c).into(),
+                    fg: rgb(0x282828).into(),
+                },
+                diagram_purple: ToneStyle {
+                    bg: rgba(0x8f3f711f).into(),
+                    border: rgba(0x8f3f715c).into(),
+                    fg: rgb(0x282828).into(),
+                },
+                diagram_neutral: ToneStyle {
+                    bg: rgb(0xebdbb2).into(),
+                    border: rgb(0xbdae93).into(),
+                    fg: rgb(0x282828).into(),
+                },
             },
         }
     }
@@ -242,6 +327,9 @@ mod tests {
         assert_eq!(dark.mono_font_family.as_deref(), Some("OpenMono"));
         assert_eq!(dark.colors.background.as_deref(), Some("#282828"));
         assert_eq!(dark.colors.foreground.as_deref(), Some("#ebdbb2"));
+        let dark_hl = dark.highlight.as_ref().expect("dark highlight config");
+        assert!(dark_hl.syntax.keyword.is_some());
+        assert!(dark_hl.syntax.comment_doc.is_some());
 
         let light = light_theme_config().expect("parse gruvbox light config");
         assert_eq!(light.mode, ThemeMode::Light);
@@ -249,6 +337,9 @@ mod tests {
         assert_eq!(light.mono_font_family.as_deref(), Some("OpenMono"));
         assert_eq!(light.colors.background.as_deref(), Some("#fbf1c7"));
         assert_eq!(light.colors.foreground.as_deref(), Some("#282828"));
+        let light_hl = light.highlight.as_ref().expect("light highlight config");
+        assert!(light_hl.syntax.keyword.is_some());
+        assert!(light_hl.syntax.comment_doc.is_some());
     }
 
     #[test]

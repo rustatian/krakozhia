@@ -9,6 +9,8 @@ use tonic::transport::{Channel, ClientTlsConfig, Endpoint};
 
 use crate::pb::knowledge_service_client::KnowledgeServiceClient;
 use crate::pb::ops_service_client::OpsServiceClient;
+use crate::pb::review_service_client::ReviewServiceClient;
+use crate::pb::tutorial_service_client::TutorialServiceClient;
 use crate::pb::{
     GetMetaRequest, GetMetaResponse, JobStatus, RecordKind, SearchForm, SearchRequest,
     SearchResponse, WatchJobsRequest, WatchJobsResponse,
@@ -19,11 +21,13 @@ use super::url::normalize_grpc_url;
 
 const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const SYNC_BRANCH_RPC_TIMEOUT: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
-const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
+pub(crate) const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_RECONNECT_BACKOFF: Duration = Duration::from_secs(10);
+pub(crate) const STREAM_HEALTHY_RESET_AFTER: Duration = Duration::from_secs(5);
 
 /// Active endpoint URL and Bearer token for the desktop gRPC client.
 #[derive(Clone, PartialEq, Eq)]
@@ -274,20 +278,30 @@ impl<T> Drop for RpcCall<T> {
     }
 }
 
-/// Owns a `WatchJobs` stream task and aborts it on drop.
-pub struct JobWatchSubscription {
-    pub receiver: Receiver<StreamEvent<JobWatchSnapshot>>,
+/// Owns a streaming RPC task on the Tokio runtime and aborts it on drop.
+pub struct StreamSubscription<T> {
+    pub receiver: Receiver<StreamEvent<T>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
-impl Drop for JobWatchSubscription {
+impl<T> Drop for StreamSubscription<T> {
     fn drop(&mut self) {
         self.handle.abort();
     }
 }
 
+/// Owns a `WatchJobs` stream task and aborts it on drop.
+pub type JobWatchSubscription = StreamSubscription<JobWatchSnapshot>;
+
+/// Per-message directive produced by stream decoders for `spawn_watch_stream`.
+pub(crate) enum StreamFrame<T> {
+    Skip,
+    Item(T),
+    TerminalItem(T),
+}
+
 #[derive(Clone)]
-struct BearerInterceptor {
+pub(crate) struct BearerInterceptor {
     header: MetadataValue<Ascii>,
 }
 
@@ -300,7 +314,7 @@ impl tonic::service::Interceptor for BearerInterceptor {
 }
 
 #[derive(Clone)]
-struct ActiveConnection {
+pub(crate) struct ActiveConnection {
     channel: Channel,
     auth: BearerInterceptor,
 }
@@ -320,7 +334,7 @@ impl GrpcClient {
         Self::with_connect_timeout(CONNECT_TIMEOUT)
     }
 
-    pub(crate) fn with_connect_timeout(connect_timeout: Duration) -> anyhow::Result<Self> {
+    fn with_connect_timeout(connect_timeout: Duration) -> anyhow::Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("krakozhia-grpc")
@@ -370,25 +384,25 @@ impl GrpcClient {
 
     /// Fetches live metadata from the configured server.
     pub fn get_meta(&self) -> RpcCall<ServerMeta> {
-        let (tx, receiver) = async_channel::bounded(1);
-        let conn = self.snapshot_connection();
-        let handle = self.runtime.spawn(async move {
-            let outcome = match conn {
-                Some(conn) => fetch_meta(conn).await,
-                None => Err(ApiError::NotConfigured),
-            };
-            let _ = tx.send(outcome).await;
-        });
-        RpcCall { receiver, handle }
+        self.spawn_unary(fetch_meta)
     }
 
     /// Runs hybrid vector + text search over `KnowledgeService.Search`.
     pub fn search(&self, query: SearchQuery) -> RpcCall<SearchResult> {
+        self.spawn_unary(move |conn| run_search(conn, query))
+    }
+
+    pub(crate) fn spawn_unary<F, Fut, T>(&self, f: F) -> RpcCall<T>
+    where
+        F: FnOnce(ActiveConnection) -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, ApiError>> + Send + 'static,
+        T: Send + 'static,
+    {
         let (tx, receiver) = async_channel::bounded(1);
         let conn = self.snapshot_connection();
         let handle = self.runtime.spawn(async move {
             let outcome = match conn {
-                Some(conn) => run_search(conn, query).await,
+                Some(conn) => f(conn).await,
                 None => Err(ApiError::NotConfigured),
             };
             let _ = tx.send(outcome).await;
@@ -398,20 +412,71 @@ impl GrpcClient {
 
     /// Subscribes to `OpsService.WatchJobs` with exponential reconnect backoff (`500ms` to `10s`).
     pub fn watch_jobs(&self, poll_interval_seconds: i32) -> JobWatchSubscription {
-        self.watch_jobs_with_backoff(poll_interval_seconds, DEFAULT_INITIAL_BACKOFF)
+        self.watch_jobs_with_backoff(
+            poll_interval_seconds,
+            DEFAULT_INITIAL_BACKOFF,
+            STREAM_HEALTHY_RESET_AFTER,
+        )
     }
 
-    pub(crate) fn watch_jobs_with_backoff(
+    fn watch_jobs_with_backoff(
         &self,
         poll_interval_seconds: i32,
         initial_backoff: Duration,
+        healthy_reset_after: Duration,
     ) -> JobWatchSubscription {
-        let (tx, receiver) = async_channel::bounded(32);
+        self.spawn_watch_stream(
+            32,
+            initial_backoff,
+            healthy_reset_after,
+            "job stream closed",
+            move |conn| async move {
+                let mut client = ops_client(&conn);
+                let req = tonic::Request::new(WatchJobsRequest {
+                    project: String::new(),
+                    status: JobStatus::Unspecified as i32,
+                    limit: 1,
+                    poll_interval_seconds: poll_interval_seconds.max(1),
+                });
+                Ok(client.watch_jobs(req).await?.into_inner())
+            },
+            |item| StreamFrame::Item(JobWatchSnapshot::from(item)),
+        )
+    }
+
+    pub(crate) fn spawn_watch_stream<T, M, OpenFut, OpenFn, MapFn>(
+        &self,
+        channel_capacity: usize,
+        initial_backoff: Duration,
+        healthy_reset_after: Duration,
+        closed_error: &'static str,
+        open_stream: OpenFn,
+        map_message: MapFn,
+    ) -> StreamSubscription<T>
+    where
+        T: Send + 'static,
+        M: Send + 'static,
+        OpenFut: std::future::Future<Output = Result<tonic::Streaming<M>, tonic::Status>>
+            + Send
+            + 'static,
+        OpenFn: Fn(ActiveConnection) -> OpenFut + Send + Sync + 'static,
+        MapFn: Fn(M) -> StreamFrame<T> + Send + 'static,
+    {
+        let (tx, receiver) = async_channel::bounded(channel_capacity.max(1));
         let active = Arc::clone(&self.active);
         let handle = self.runtime.spawn(async move {
-            watch_jobs_loop(active, poll_interval_seconds, initial_backoff, tx).await;
+            run_watch_stream_loop(
+                active,
+                initial_backoff,
+                healthy_reset_after,
+                closed_error,
+                open_stream,
+                map_message,
+                tx,
+            )
+            .await;
         });
-        JobWatchSubscription { receiver, handle }
+        StreamSubscription { receiver, handle }
     }
 
     fn snapshot_connection(&self) -> Option<ActiveConnection> {
@@ -421,6 +486,37 @@ impl GrpcClient {
             .clone()
     }
 }
+
+pub(crate) fn rpc_request_with_timeout<R>(msg: R, timeout: Duration) -> tonic::Request<R> {
+    let mut req = tonic::Request::new(msg);
+    req.set_timeout(timeout);
+    req
+}
+
+pub(crate) fn rpc_request<R>(msg: R) -> tonic::Request<R> {
+    rpc_request_with_timeout(msg, RPC_TIMEOUT)
+}
+
+macro_rules! configure_grpc_client {
+    ($vis:vis fn $fn_name:ident -> $client_ty:ident) => {
+        $vis fn $fn_name(
+            conn: &ActiveConnection,
+        ) -> $client_ty<
+            tonic::service::interceptor::InterceptedService<Channel, BearerInterceptor>,
+        > {
+            $client_ty::with_interceptor(conn.channel.clone(), conn.auth.clone())
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip)
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        }
+    };
+}
+
+configure_grpc_client!(pub(crate) fn review_client -> ReviewServiceClient);
+configure_grpc_client!(pub(crate) fn tutorial_client -> TutorialServiceClient);
+configure_grpc_client!(fn ops_client -> OpsServiceClient);
+configure_grpc_client!(fn knowledge_client -> KnowledgeServiceClient);
 
 fn build_connection(
     cfg: &ConnectionConfig,
@@ -456,62 +552,52 @@ fn build_connection(
     Ok(ActiveConnection { channel, auth })
 }
 
-fn ops_client(
-    conn: &ActiveConnection,
-) -> OpsServiceClient<tonic::service::interceptor::InterceptedService<Channel, BearerInterceptor>> {
-    OpsServiceClient::with_interceptor(conn.channel.clone(), conn.auth.clone())
-        .accept_compressed(CompressionEncoding::Gzip)
-        .send_compressed(CompressionEncoding::Gzip)
-        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-}
-
-fn knowledge_client(
-    conn: &ActiveConnection,
-) -> KnowledgeServiceClient<
-    tonic::service::interceptor::InterceptedService<Channel, BearerInterceptor>,
-> {
-    KnowledgeServiceClient::with_interceptor(conn.channel.clone(), conn.auth.clone())
-        .accept_compressed(CompressionEncoding::Gzip)
-        .send_compressed(CompressionEncoding::Gzip)
-        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
-}
-
 async fn fetch_meta(conn: ActiveConnection) -> Result<ServerMeta, ApiError> {
     let mut client = ops_client(&conn);
-    let mut req = tonic::Request::new(GetMetaRequest {});
-    req.set_timeout(RPC_TIMEOUT);
-    let resp = client.get_meta(req).await?.into_inner();
+    let resp = client
+        .get_meta(rpc_request(GetMetaRequest {}))
+        .await?
+        .into_inner();
     Ok(ServerMeta::from(resp))
 }
 
 async fn run_search(conn: ActiveConnection, query: SearchQuery) -> Result<SearchResult, ApiError> {
     let mut client = knowledge_client(&conn);
-    let mut req = tonic::Request::new(SearchRequest {
-        form: SearchForm::Hybrid as i32,
-        query: query.query,
-        kind: query.kind.to_proto() as i32,
-        project: String::new(),
-        exclude_note_project: String::new(),
-        r#type: String::new(),
-        tag: String::new(),
-        state: String::new(),
-        limit: query.limit.max(1),
-        dedupe_docs: false,
-        rerank: true,
-    });
-    req.set_timeout(RPC_TIMEOUT);
-    let resp = client.search(req).await?.into_inner();
+    let resp = client
+        .search(rpc_request(SearchRequest {
+            form: SearchForm::Hybrid as i32,
+            query: query.query,
+            kind: query.kind.to_proto() as i32,
+            project: String::new(),
+            exclude_note_project: String::new(),
+            r#type: String::new(),
+            tag: String::new(),
+            state: String::new(),
+            limit: query.limit.max(1),
+            dedupe_docs: false,
+            rerank: true,
+        }))
+        .await?
+        .into_inner();
     Ok(SearchResult::from(resp))
 }
 
-async fn watch_jobs_loop(
+async fn run_watch_stream_loop<T, M, OpenFut, OpenFn, MapFn>(
     active: Arc<RwLock<Option<ActiveConnection>>>,
-    poll_interval_seconds: i32,
     initial_backoff: Duration,
-    tx: async_channel::Sender<StreamEvent<JobWatchSnapshot>>,
-) {
+    healthy_reset_after: Duration,
+    closed_error: &'static str,
+    open_stream: OpenFn,
+    map_message: MapFn,
+    tx: async_channel::Sender<StreamEvent<T>>,
+) where
+    T: Send + 'static,
+    M: Send + 'static,
+    OpenFut:
+        std::future::Future<Output = Result<tonic::Streaming<M>, tonic::Status>> + Send + 'static,
+    OpenFn: Fn(ActiveConnection) -> OpenFut + Send + Sync + 'static,
+    MapFn: Fn(M) -> StreamFrame<T> + Send + 'static,
+{
     let initial_backoff = initial_backoff.clamp(Duration::from_millis(10), MAX_RECONNECT_BACKOFF);
     let mut backoff = initial_backoff;
     let mut attempt: u32 = 0;
@@ -530,40 +616,48 @@ async fn watch_jobs_loop(
             return;
         };
 
-        let mut client = ops_client(&conn);
-        let req = tonic::Request::new(WatchJobsRequest {
-            project: String::new(),
-            status: JobStatus::Unspecified as i32,
-            limit: 1,
-            poll_interval_seconds: poll_interval_seconds.max(1),
-        });
-
-        match client.watch_jobs(req).await {
-            Ok(response) => {
-                let mut stream = response.into_inner();
-                let mut delivered_item = false;
+        match open_stream(conn).await {
+            Ok(mut stream) => {
+                let mut delivered_any = false;
+                let mut connected_at: Option<tokio::time::Instant> = None;
                 loop {
                     match stream.message().await {
-                        Ok(Some(item)) => {
-                            if !delivered_item {
-                                delivered_item = true;
-                                attempt = 0;
-                                backoff = initial_backoff;
-                                if tx.send(StreamEvent::Connected).await.is_err() {
+                        Ok(Some(msg)) => match map_message(msg) {
+                            StreamFrame::Skip => continue,
+                            StreamFrame::Item(item) => {
+                                if !delivered_any {
+                                    delivered_any = true;
+                                    connected_at = Some(tokio::time::Instant::now());
+                                    if tx.send(StreamEvent::Connected).await.is_err() {
+                                        return;
+                                    }
+                                }
+                                if tx.send(StreamEvent::Item(item)).await.is_err() {
                                     return;
                                 }
                             }
-                            let snapshot = JobWatchSnapshot::from(item);
-                            if tx.send(StreamEvent::Item(snapshot)).await.is_err() {
+                            StreamFrame::TerminalItem(item) => {
+                                if !delivered_any && tx.send(StreamEvent::Connected).await.is_err()
+                                {
+                                    return;
+                                }
+                                let _ = tx.send(StreamEvent::Item(item)).await;
                                 return;
                             }
-                        }
+                        },
                         Ok(None) => {
+                            reset_backoff_if_healthy(
+                                connected_at,
+                                healthy_reset_after,
+                                initial_backoff,
+                                &mut attempt,
+                                &mut backoff,
+                            );
                             attempt = attempt.saturating_add(1);
                             if tx
                                 .send(StreamEvent::Reconnecting {
                                     attempt,
-                                    error: "job stream closed".to_string(),
+                                    error: closed_error.to_string(),
                                 })
                                 .await
                                 .is_err()
@@ -573,6 +667,13 @@ async fn watch_jobs_loop(
                             break;
                         }
                         Err(status) => {
+                            reset_backoff_if_healthy(
+                                connected_at,
+                                healthy_reset_after,
+                                initial_backoff,
+                                &mut attempt,
+                                &mut backoff,
+                            );
                             if !emit_stream_error(&tx, &mut attempt, status).await {
                                 return;
                             }
@@ -593,8 +694,21 @@ async fn watch_jobs_loop(
     }
 }
 
-async fn emit_stream_error(
-    tx: &async_channel::Sender<StreamEvent<JobWatchSnapshot>>,
+fn reset_backoff_if_healthy(
+    connected_at: Option<tokio::time::Instant>,
+    healthy_reset_after: Duration,
+    initial_backoff: Duration,
+    attempt: &mut u32,
+    backoff: &mut Duration,
+) {
+    if connected_at.is_some_and(|started| started.elapsed() >= healthy_reset_after) {
+        *attempt = 0;
+        *backoff = initial_backoff;
+    }
+}
+
+async fn emit_stream_error<T>(
+    tx: &async_channel::Sender<StreamEvent<T>>,
     attempt: &mut u32,
     status: tonic::Status,
 ) -> bool {
@@ -767,7 +881,11 @@ mod tests {
             })
             .expect("configure client");
 
-        let sub = client.watch_jobs_with_backoff(1, Duration::from_millis(20));
+        let sub = client.watch_jobs_with_backoff(
+            1,
+            Duration::from_millis(20),
+            STREAM_HEALTHY_RESET_AFTER,
+        );
         let rx = sub.receiver.clone();
         let events = cx
             .spawn(async move |_| {
@@ -840,5 +958,59 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[gpui::test]
+    async fn watch_jobs_post_item_drop_increments_and_healthy_uptime_resets_backoff(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let server = MockGrpcServer::start_with(MockServerConfig {
+            watch_jobs: MockWatchJobsMode::HealthyResetSequence {
+                hold: Duration::from_millis(60),
+            },
+            ..Default::default()
+        });
+        let client = GrpcClient::new().expect("create GrpcClient");
+        client
+            .configure(&ConnectionConfig {
+                grpc_url: server.grpc_url.clone(),
+                token: TEST_BEARER_TOKEN.to_string(),
+            })
+            .expect("configure client");
+
+        let sub =
+            client.watch_jobs_with_backoff(1, Duration::from_millis(15), Duration::from_millis(30));
+        let rx = sub.receiver.clone();
+        let events = cx
+            .spawn(async move |_| {
+                let mut out = Vec::new();
+                for _ in 0..9 {
+                    out.push(rx.recv().await.expect("receive WatchJobs event"));
+                }
+                out
+            })
+            .await;
+
+        assert!(matches!(
+            events[0],
+            StreamEvent::Reconnecting { attempt: 1, .. }
+        ));
+        assert_eq!(events[1], StreamEvent::Connected);
+        assert!(matches!(events[2], StreamEvent::Item(ref s) if s.done == 1));
+        assert!(matches!(
+            events[3],
+            StreamEvent::Reconnecting { attempt: 2, .. }
+        ));
+        assert_eq!(events[4], StreamEvent::Connected);
+        assert!(matches!(events[5], StreamEvent::Item(ref s) if s.done == 2));
+        assert!(matches!(
+            events[6],
+            StreamEvent::Reconnecting { attempt: 1, .. }
+        ));
+        assert_eq!(events[7], StreamEvent::Connected);
+        assert!(matches!(events[8], StreamEvent::Item(ref s) if s.done == 3));
+
+        drop(sub);
     }
 }

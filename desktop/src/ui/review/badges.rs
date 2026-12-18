@@ -1,0 +1,680 @@
+use gpui::{Hsla, ParentElement as _, Styled as _, px};
+use gpui_component::h_flex;
+
+use crate::api::{ReviewCommentThread, ReviewDetail, ReviewSummary, is_blocking_audit_status};
+use crate::pb;
+use crate::theme::GruvboxPalette;
+
+const FOCUSED_MODE_FILE_THRESHOLD: usize = 12;
+
+/// Styled pill label and Gruvbox color trio for review badges.
+#[derive(Debug, Clone, Copy)]
+pub struct BadgeColors {
+    pub label: &'static str,
+    pub bg: Hsla,
+    pub border: Hsla,
+    pub fg: Hsla,
+}
+
+/// Renders a compact bordered status pill from explicit Gruvbox colors.
+pub fn tone_pill(label: impl Into<String>, bg: Hsla, border: Hsla, fg: Hsla) -> gpui::Div {
+    h_flex()
+        .items_center()
+        .gap_1()
+        .px(px(7.))
+        .py(px(1.))
+        .rounded(px(999.))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_xs()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(fg)
+        .child(label.into())
+}
+
+/// Renders a compact bordered status pill from a `BadgeColors` triple.
+pub fn status_pill(label: impl Into<String>, colors: BadgeColors) -> gpui::Div {
+    tone_pill(label, colors.bg, colors.border, colors.fg)
+}
+
+/// Returns badge label and Gruvbox colors for a `ReviewStatus`.
+pub fn review_status_style(status: pb::ReviewStatus, palette: GruvboxPalette) -> BadgeColors {
+    match status {
+        pb::ReviewStatus::Approved => BadgeColors {
+            label: "approved",
+            bg: palette.ok_bg,
+            border: palette.ok_border,
+            fg: palette.ok,
+        },
+        pb::ReviewStatus::ChangesRequested => BadgeColors {
+            label: "changes_requested",
+            bg: palette.warn_bg,
+            border: palette.warn_border,
+            fg: palette.warn,
+        },
+        pb::ReviewStatus::Archived => BadgeColors {
+            label: "archived",
+            bg: palette.surface_2,
+            border: palette.border_strong,
+            fg: palette.fg_muted,
+        },
+        pb::ReviewStatus::Draft => BadgeColors {
+            label: "draft",
+            bg: palette.info_bg,
+            border: palette.info_border,
+            fg: palette.info,
+        },
+        pb::ReviewStatus::Open | pb::ReviewStatus::Unspecified => BadgeColors {
+            label: "open",
+            bg: palette.info_bg,
+            border: palette.info_border,
+            fg: palette.info,
+        },
+    }
+}
+
+/// Returns compact badge label and colors for a `FileChangeType`.
+pub fn file_change_style(change_type: pb::FileChangeType, palette: GruvboxPalette) -> BadgeColors {
+    match change_type {
+        pb::FileChangeType::Added => BadgeColors {
+            label: "A",
+            bg: palette.ok_bg,
+            border: palette.ok_border,
+            fg: palette.ok,
+        },
+        pb::FileChangeType::Deleted => BadgeColors {
+            label: "D",
+            bg: palette.danger_bg,
+            border: palette.danger_border,
+            fg: palette.danger,
+        },
+        pb::FileChangeType::Renamed => BadgeColors {
+            label: "R",
+            bg: palette.ai_bg,
+            border: palette.ai_border,
+            fg: palette.ai,
+        },
+        pb::FileChangeType::Context => BadgeColors {
+            label: "C",
+            bg: palette.surface_2,
+            border: palette.border,
+            fg: palette.fg_muted,
+        },
+        pb::FileChangeType::Modified | pb::FileChangeType::Unspecified => BadgeColors {
+            label: "M",
+            bg: palette.warn_bg,
+            border: palette.warn_border,
+            fg: palette.warn,
+        },
+    }
+}
+
+/// Returns a lowercase label for an `AuditStatus`.
+pub fn audit_status_label(status: pb::AuditStatus) -> &'static str {
+    match status {
+        pb::AuditStatus::Queued => "queued",
+        pb::AuditStatus::Reviewing => "reviewing",
+        pb::AuditStatus::AwaitingTriage => "awaiting_triage",
+        pb::AuditStatus::RebuttalRunning => "rebuttal_running",
+        pb::AuditStatus::AwaitingHuman => "awaiting_human",
+        pb::AuditStatus::FixesApproved => "fixes_approved",
+        pb::AuditStatus::Completed => "completed",
+        pb::AuditStatus::Failed => "failed",
+        pb::AuditStatus::Cancelled => "cancelled",
+        pb::AuditStatus::Unspecified => "unknown",
+    }
+}
+
+/// Returns badge label and Gruvbox colors for an `AuditStatus`.
+pub fn audit_status_style(status: pb::AuditStatus, palette: GruvboxPalette) -> BadgeColors {
+    let label = audit_status_label(status);
+    match status {
+        pb::AuditStatus::Queued => BadgeColors {
+            label,
+            bg: palette.info_bg,
+            border: palette.info_border,
+            fg: palette.info,
+        },
+        pb::AuditStatus::Reviewing => BadgeColors {
+            label,
+            bg: palette.ai_bg,
+            border: palette.ai_border,
+            fg: palette.ai,
+        },
+        pb::AuditStatus::AwaitingTriage => BadgeColors {
+            label,
+            bg: palette.info_bg,
+            border: palette.info_border,
+            fg: palette.info,
+        },
+        pb::AuditStatus::RebuttalRunning => BadgeColors {
+            label,
+            bg: palette.ai_bg,
+            border: palette.ai_border,
+            fg: palette.ai,
+        },
+        pb::AuditStatus::AwaitingHuman => BadgeColors {
+            label,
+            bg: palette.warn_bg,
+            border: palette.warn_border,
+            fg: palette.warn,
+        },
+        pb::AuditStatus::FixesApproved => BadgeColors {
+            label,
+            bg: palette.ok_bg,
+            border: palette.ok_border,
+            fg: palette.ok,
+        },
+        pb::AuditStatus::Completed => BadgeColors {
+            label,
+            bg: palette.ok_bg,
+            border: palette.ok_border,
+            fg: palette.ok,
+        },
+        pb::AuditStatus::Failed => BadgeColors {
+            label,
+            bg: palette.danger_bg,
+            border: palette.danger_border,
+            fg: palette.danger,
+        },
+        pb::AuditStatus::Cancelled => BadgeColors {
+            label,
+            bg: palette.surface_2,
+            border: palette.border_strong,
+            fg: palette.fg_muted,
+        },
+        pb::AuditStatus::Unspecified => BadgeColors {
+            label,
+            bg: palette.surface_2,
+            border: palette.border,
+            fg: palette.fg_muted,
+        },
+    }
+}
+
+/// Returns badge label and Gruvbox colors for an `AuditRunStatus`.
+pub fn audit_run_status_style(status: pb::AuditRunStatus, palette: GruvboxPalette) -> BadgeColors {
+    match status {
+        pb::AuditRunStatus::Queued => BadgeColors {
+            label: "queued",
+            bg: palette.info_bg,
+            border: palette.info_border,
+            fg: palette.info,
+        },
+        pb::AuditRunStatus::Running => BadgeColors {
+            label: "running",
+            bg: palette.ai_bg,
+            border: palette.ai_border,
+            fg: palette.ai,
+        },
+        pb::AuditRunStatus::Completed => BadgeColors {
+            label: "completed",
+            bg: palette.ok_bg,
+            border: palette.ok_border,
+            fg: palette.ok,
+        },
+        pb::AuditRunStatus::Failed => BadgeColors {
+            label: "failed",
+            bg: palette.danger_bg,
+            border: palette.danger_border,
+            fg: palette.danger,
+        },
+        pb::AuditRunStatus::Cancelled | pb::AuditRunStatus::Unspecified => BadgeColors {
+            label: "cancelled",
+            bg: palette.surface_2,
+            border: palette.border_strong,
+            fg: palette.fg_muted,
+        },
+    }
+}
+
+/// Returns badge label and Gruvbox colors for a `FindingSeverity`.
+pub fn finding_severity_style(
+    severity: pb::FindingSeverity,
+    palette: GruvboxPalette,
+) -> BadgeColors {
+    match severity {
+        pb::FindingSeverity::Critical => BadgeColors {
+            label: "critical",
+            bg: palette.danger_bg,
+            border: palette.danger_border,
+            fg: palette.danger,
+        },
+        pb::FindingSeverity::High => BadgeColors {
+            label: "high",
+            bg: palette.warn_bg,
+            border: palette.warn_border,
+            fg: palette.orange,
+        },
+        pb::FindingSeverity::Medium => BadgeColors {
+            label: "medium",
+            bg: palette.warn_bg,
+            border: palette.warn_border,
+            fg: palette.warn,
+        },
+        pb::FindingSeverity::Low | pb::FindingSeverity::Unspecified => BadgeColors {
+            label: "low",
+            bg: palette.info_bg,
+            border: palette.info_border,
+            fg: palette.info,
+        },
+    }
+}
+
+/// Returns a readable lowercase category label for a `FindingCategory`.
+pub fn finding_category_label(category: pb::FindingCategory) -> &'static str {
+    match category {
+        pb::FindingCategory::Bug => "bug",
+        pb::FindingCategory::Security => "security",
+        pb::FindingCategory::Concurrency => "concurrency",
+        pb::FindingCategory::DataLoss => "data_loss",
+        pb::FindingCategory::Standards => "standards",
+        pb::FindingCategory::Spec => "spec",
+        pb::FindingCategory::Test => "test",
+        pb::FindingCategory::Performance => "performance",
+        pb::FindingCategory::Simplification => "simplification",
+        pb::FindingCategory::DeadTest => "dead_test",
+        pb::FindingCategory::Other | pb::FindingCategory::Unspecified => "other",
+    }
+}
+
+/// Returns badge label and Gruvbox colors for a `FindingTriageStatus`.
+pub fn finding_triage_style(
+    status: pb::FindingTriageStatus,
+    palette: GruvboxPalette,
+) -> BadgeColors {
+    match status {
+        pb::FindingTriageStatus::Confirmed => BadgeColors {
+            label: "confirmed",
+            bg: palette.warn_bg,
+            border: palette.warn_border,
+            fg: palette.warn,
+        },
+        pb::FindingTriageStatus::Disputed => BadgeColors {
+            label: "disputed",
+            bg: palette.ai_bg,
+            border: palette.ai_border,
+            fg: palette.ai,
+        },
+        pb::FindingTriageStatus::Dismissed => BadgeColors {
+            label: "dismissed",
+            bg: palette.surface_2,
+            border: palette.border_strong,
+            fg: palette.fg_muted,
+        },
+        pb::FindingTriageStatus::Pending | pb::FindingTriageStatus::Unspecified => BadgeColors {
+            label: "pending",
+            bg: palette.info_bg,
+            border: palette.info_border,
+            fg: palette.info,
+        },
+    }
+}
+
+/// Returns badge label and Gruvbox colors for a `FindingStance`.
+pub fn finding_stance_style(stance: pb::FindingStance, palette: GruvboxPalette) -> BadgeColors {
+    match stance {
+        pb::FindingStance::Challenge => BadgeColors {
+            label: "challenge",
+            bg: palette.warn_bg,
+            border: palette.warn_border,
+            fg: palette.warn,
+        },
+        pb::FindingStance::Question => BadgeColors {
+            label: "question",
+            bg: palette.info_bg,
+            border: palette.info_border,
+            fg: palette.info,
+        },
+        pb::FindingStance::Maintained => BadgeColors {
+            label: "maintained",
+            bg: palette.danger_bg,
+            border: palette.danger_border,
+            fg: palette.danger,
+        },
+        pb::FindingStance::Revised => BadgeColors {
+            label: "revised",
+            bg: palette.ok_bg,
+            border: palette.ok_border,
+            fg: palette.ok,
+        },
+        pb::FindingStance::Withdrawn => BadgeColors {
+            label: "withdrawn",
+            bg: palette.surface_2,
+            border: palette.border_strong,
+            fg: palette.fg_muted,
+        },
+        pb::FindingStance::Failed => BadgeColors {
+            label: "failed",
+            bg: palette.danger_bg,
+            border: palette.danger_border,
+            fg: palette.danger,
+        },
+        pb::FindingStance::Unspecified => BadgeColors {
+            label: "note",
+            bg: palette.surface_2,
+            border: palette.border,
+            fg: palette.fg_muted,
+        },
+    }
+}
+
+/// Returns badge label and Gruvbox colors for a `CommentStatus`.
+pub fn comment_status_style(status: pb::CommentStatus, palette: GruvboxPalette) -> BadgeColors {
+    match status {
+        pb::CommentStatus::Resolved => BadgeColors {
+            label: "resolved",
+            bg: palette.ok_bg,
+            border: palette.ok_border,
+            fg: palette.ok,
+        },
+        pb::CommentStatus::Addressed => BadgeColors {
+            label: "addressed",
+            bg: palette.info_bg,
+            border: palette.info_border,
+            fg: palette.info,
+        },
+        pb::CommentStatus::Open | pb::CommentStatus::Unspecified => BadgeColors {
+            label: "open",
+            bg: palette.warn_bg,
+            border: palette.warn_border,
+            fg: palette.warn,
+        },
+    }
+}
+
+/// Counts open root comment threads on a review detail payload.
+pub fn open_comment_count(threads: &[ReviewCommentThread]) -> usize {
+    threads
+        .iter()
+        .filter(|thread| thread.root.status == pb::CommentStatus::Open)
+        .count()
+}
+
+/// Returns the blocking reason when the review Approve button must stay disabled.
+pub fn approve_disabled_reason(detail: &ReviewDetail) -> Option<&'static str> {
+    let max_revision = detail
+        .revisions
+        .iter()
+        .map(|rev| rev.revision)
+        .max()
+        .unwrap_or(detail.review.current_revision);
+    if detail.revision.revision > 0 && max_revision > detail.revision.revision {
+        return Some("Switch to the latest revision before approving.");
+    }
+    if detail.revision.status == pb::RevisionStatus::Draft {
+        return Some("Cannot approve a draft revision before it is ready.");
+    }
+    if detail.review.status == pb::ReviewStatus::Archived {
+        return Some("Reopen this archived review before approving.");
+    }
+    if open_comment_count(&detail.comments) > 0 {
+        return Some("Resolve all open comments before approving.");
+    }
+    if detail
+        .latest_audit
+        .as_ref()
+        .is_some_and(|audit| is_blocking_audit_status(audit.audit.status))
+    {
+        return Some("Wait for or cancel the running audit before approving.");
+    }
+    None
+}
+
+/// Returns true when the inline Approve action can appear on an inbox row.
+pub fn can_approve_summary(summary: &ReviewSummary) -> bool {
+    !matches!(
+        summary.review.status,
+        pb::ReviewStatus::Approved | pb::ReviewStatus::Archived
+    ) && summary.open_comment_count == 0
+        && summary.latest_revision_status != pb::RevisionStatus::Draft
+        && !summary
+            .audit_summary
+            .as_ref()
+            .is_some_and(|audit| is_blocking_audit_status(audit.status))
+}
+
+/// Returns true when the Changes tab should auto-default to single-file Focused mode.
+pub fn should_default_focused_mode(file_count: usize) -> bool {
+    file_count > FOCUSED_MODE_FILE_THRESHOLD
+}
+
+/// Returns the current UNIX epoch timestamp in whole seconds.
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Builds a deterministic macOS notification tag encoding the target review ID.
+pub fn review_notification_tag(review_id: &str, event_kind: &str) -> String {
+    format!("review:{review_id}:{event_kind}")
+}
+
+/// Extracts the review ID from a notification tag built by `review_notification_tag`.
+pub fn parse_review_notification_tag(tag: &str) -> Option<&str> {
+    let rest = tag.strip_prefix("review:")?;
+    let (review_id, event_kind) = rest.rsplit_once(':')?;
+    if review_id.is_empty() || event_kind.is_empty() {
+        return None;
+    }
+    Some(review_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{
+        ReviewAudit, ReviewAuditDetail, ReviewAuditSummary, ReviewComment, ReviewInfo,
+        ReviewRevision, ReviewRevisionInfo,
+    };
+
+    #[test]
+    fn can_approve_summary_and_focused_threshold_table() {
+        struct InboxCase {
+            name: &'static str,
+            status: pb::ReviewStatus,
+            open_comments: i32,
+            rev_status: pb::RevisionStatus,
+            audit_status: Option<pb::AuditStatus>,
+            expected: bool,
+        }
+
+        let cases = [
+            InboxCase {
+                name: "open ready review with no blockers can approve",
+                status: pb::ReviewStatus::Open,
+                open_comments: 0,
+                rev_status: pb::RevisionStatus::Ready,
+                audit_status: Some(pb::AuditStatus::Completed),
+                expected: true,
+            },
+            InboxCase {
+                name: "already approved hides approve button",
+                status: pb::ReviewStatus::Approved,
+                open_comments: 0,
+                rev_status: pb::RevisionStatus::Ready,
+                audit_status: None,
+                expected: false,
+            },
+            InboxCase {
+                name: "open comments block approve",
+                status: pb::ReviewStatus::Open,
+                open_comments: 2,
+                rev_status: pb::RevisionStatus::Ready,
+                audit_status: None,
+                expected: false,
+            },
+            InboxCase {
+                name: "draft latest revision blocks approve",
+                status: pb::ReviewStatus::Open,
+                open_comments: 0,
+                rev_status: pb::RevisionStatus::Draft,
+                audit_status: None,
+                expected: false,
+            },
+            InboxCase {
+                name: "blocking audit blocks approve",
+                status: pb::ReviewStatus::ChangesRequested,
+                open_comments: 0,
+                rev_status: pb::RevisionStatus::Ready,
+                audit_status: Some(pb::AuditStatus::Reviewing),
+                expected: false,
+            },
+        ];
+
+        for case in cases {
+            let summary = ReviewSummary {
+                review: ReviewInfo {
+                    status: case.status,
+                    ..Default::default()
+                },
+                open_comment_count: case.open_comments,
+                latest_revision_status: case.rev_status,
+                audit_summary: case.audit_status.map(|status| ReviewAuditSummary {
+                    status,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                can_approve_summary(&summary),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
+
+        assert!(!should_default_focused_mode(12));
+        assert!(should_default_focused_mode(13));
+    }
+
+    #[test]
+    fn approve_disabled_reason_precedence_and_notification_tag_table() {
+        struct ApproveCase {
+            name: &'static str,
+            review_status: pb::ReviewStatus,
+            rev_num: i32,
+            rev_status: pb::RevisionStatus,
+            open_comment: bool,
+            audit_status: Option<pb::AuditStatus>,
+            expected: Option<&'static str>,
+        }
+
+        let cases = [
+            ApproveCase {
+                name: "latest ready review with no blockers enables approve",
+                review_status: pb::ReviewStatus::Open,
+                rev_num: 2,
+                rev_status: pb::RevisionStatus::Ready,
+                open_comment: false,
+                audit_status: Some(pb::AuditStatus::Completed),
+                expected: None,
+            },
+            ApproveCase {
+                name: "older revision blocks approve ahead of open comments",
+                review_status: pb::ReviewStatus::Open,
+                rev_num: 1,
+                rev_status: pb::RevisionStatus::Ready,
+                open_comment: true,
+                audit_status: None,
+                expected: Some("Switch to the latest revision before approving."),
+            },
+            ApproveCase {
+                name: "draft revision blocks approve",
+                review_status: pb::ReviewStatus::Open,
+                rev_num: 2,
+                rev_status: pb::RevisionStatus::Draft,
+                open_comment: false,
+                audit_status: None,
+                expected: Some("Cannot approve a draft revision before it is ready."),
+            },
+            ApproveCase {
+                name: "archived review requires reopen",
+                review_status: pb::ReviewStatus::Archived,
+                rev_num: 2,
+                rev_status: pb::RevisionStatus::Ready,
+                open_comment: false,
+                audit_status: None,
+                expected: Some("Reopen this archived review before approving."),
+            },
+            ApproveCase {
+                name: "open comment blocks approve",
+                review_status: pb::ReviewStatus::Open,
+                rev_num: 2,
+                rev_status: pb::RevisionStatus::Ready,
+                open_comment: true,
+                audit_status: None,
+                expected: Some("Resolve all open comments before approving."),
+            },
+            ApproveCase {
+                name: "blocking audit blocks approve",
+                review_status: pb::ReviewStatus::Open,
+                rev_num: 2,
+                rev_status: pb::RevisionStatus::Ready,
+                open_comment: false,
+                audit_status: Some(pb::AuditStatus::AwaitingTriage),
+                expected: Some("Wait for or cancel the running audit before approving."),
+            },
+        ];
+
+        for case in cases {
+            let detail = ReviewDetail {
+                review: ReviewInfo {
+                    status: case.review_status,
+                    current_revision: 2,
+                    ..Default::default()
+                },
+                revisions: vec![
+                    ReviewRevisionInfo {
+                        revision: 1,
+                        status: pb::RevisionStatus::Ready,
+                        ..Default::default()
+                    },
+                    ReviewRevisionInfo {
+                        revision: 2,
+                        status: pb::RevisionStatus::Ready,
+                        ..Default::default()
+                    },
+                ],
+                revision: ReviewRevision {
+                    revision: case.rev_num,
+                    status: case.rev_status,
+                    ..Default::default()
+                },
+                comments: if case.open_comment {
+                    vec![ReviewCommentThread {
+                        root: ReviewComment {
+                            status: pb::CommentStatus::Open,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }]
+                } else {
+                    Vec::new()
+                },
+                latest_audit: case.audit_status.map(|status| ReviewAuditDetail {
+                    audit: ReviewAudit {
+                        status,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(
+                approve_disabled_reason(&detail),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
+
+        let tag = review_notification_tag("rev-123", "audit");
+        assert_eq!(parse_review_notification_tag(&tag), Some("rev-123"));
+        assert_eq!(parse_review_notification_tag("other:rev-123:audit"), None);
+        assert_eq!(parse_review_notification_tag("review::audit"), None);
+        assert_eq!(parse_review_notification_tag("review:rev-123:"), None);
+    }
+}

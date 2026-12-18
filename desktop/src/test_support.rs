@@ -40,8 +40,9 @@ pub(crate) enum MockGetMetaMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MockWatchJobsMode {
-    ItemThenDropThenRecover,
+    Steady,
     ImmediateCloseTwiceThenItem,
+    HealthyResetSequence { hold: std::time::Duration },
 }
 
 #[derive(Default)]
@@ -63,7 +64,7 @@ impl Default for MockServerConfig {
         Self {
             version: "0.9.0-test".to_string(),
             get_meta: MockGetMetaMode::Normal(Some(default_store_stats())),
-            watch_jobs: MockWatchJobsMode::ItemThenDropThenRecover,
+            watch_jobs: MockWatchJobsMode::Steady,
             search: MockSearchMode::default(),
         }
     }
@@ -177,24 +178,31 @@ impl OpsService for MockOpsService {
 
         tokio::spawn(async move {
             match mode {
-                MockWatchJobsMode::ItemThenDropThenRecover => {
+                MockWatchJobsMode::Steady => {
+                    let mut counts = HashMap::new();
+                    counts.insert("done".to_string(), 3);
+                    let _ = tx
+                        .send(Ok(WatchJobsResponse {
+                            jobs: Vec::new(),
+                            counts_by_status: counts,
+                            sampled_at: None,
+                        }))
+                        .await;
+                    tokio::select! {
+                        _ = tx.closed() => {}
+                        _ = shutdown.wait_for(|&stopped| stopped) => {}
+                    }
+                }
+                MockWatchJobsMode::ImmediateCloseTwiceThenItem => {
                     if attempt == 0 {
-                        let mut counts = HashMap::new();
-                        counts.insert("pending".to_string(), 2);
-                        counts.insert("running".to_string(), 1);
+                        // Drop sender right away (EOF without delivering any frame).
+                    } else if attempt == 1 {
                         let _ = tx
-                            .send(Ok(WatchJobsResponse {
-                                jobs: Vec::new(),
-                                counts_by_status: counts,
-                                sampled_at: None,
-                            }))
-                            .await;
-                        let _ = tx
-                            .send(Err(Status::unavailable("simulated stream drop")))
+                            .send(Err(Status::unavailable("early error without frame")))
                             .await;
                     } else {
                         let mut counts = HashMap::new();
-                        counts.insert("done".to_string(), 3);
+                        counts.insert("done".to_string(), 7);
                         let _ = tx
                             .send(Ok(WatchJobsResponse {
                                 jobs: Vec::new(),
@@ -208,16 +216,35 @@ impl OpsService for MockOpsService {
                         }
                     }
                 }
-                MockWatchJobsMode::ImmediateCloseTwiceThenItem => {
+                MockWatchJobsMode::HealthyResetSequence { hold } => {
                     if attempt == 0 {
-                        // Drop sender right away (EOF without delivering any frame).
+                        // Drop immediately before delivering any item -> attempt 1.
                     } else if attempt == 1 {
+                        let mut counts = HashMap::new();
+                        counts.insert("done".to_string(), 1);
                         let _ = tx
-                            .send(Err(Status::unavailable("early error without frame")))
+                            .send(Ok(WatchJobsResponse {
+                                jobs: Vec::new(),
+                                counts_by_status: counts,
+                                sampled_at: None,
+                            }))
                             .await;
+                        // Immediate drop after item (uptime < healthy_reset_after) -> attempt 2.
+                    } else if attempt == 2 {
+                        let mut counts = HashMap::new();
+                        counts.insert("done".to_string(), 2);
+                        let _ = tx
+                            .send(Ok(WatchJobsResponse {
+                                jobs: Vec::new(),
+                                counts_by_status: counts,
+                                sampled_at: None,
+                            }))
+                            .await;
+                        tokio::time::sleep(hold).await;
+                        // Drop after >= healthy_reset_after -> resets backoff to attempt 1.
                     } else {
                         let mut counts = HashMap::new();
-                        counts.insert("done".to_string(), 7);
+                        counts.insert("done".to_string(), 3);
                         let _ = tx
                             .send(Ok(WatchJobsResponse {
                                 jobs: Vec::new(),
@@ -448,5 +475,33 @@ impl Drop for MockGrpcServer {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+pub(crate) fn draw_frames(cx: &mut gpui::VisualTestContext, count: usize) {
+    for _ in 0..count {
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            _ = window.draw(cx);
+        });
+    }
+}
+
+pub(crate) fn pump_until(
+    cx: &gpui::VisualTestContext,
+    description: &str,
+    mut cond: impl FnMut() -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+    loop {
+        cx.run_until_parked();
+        if cond() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for: {description}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
