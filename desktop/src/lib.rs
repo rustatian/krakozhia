@@ -1,0 +1,5 @@
+pub mod pb {
+    tonic::include_proto!("krakozhia.v1");
+}
+
+pub mod theme;
