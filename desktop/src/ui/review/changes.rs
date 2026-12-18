@@ -602,7 +602,7 @@ impl ReviewDetailView {
         if let Some(active_idx) = active_idx {
             let meta = filtered[active_idx];
             let key = self.cache_key_for_meta(detail, meta);
-            if !meta.omitted_reason.is_empty() {
+            if let Some(reason) = self.effective_omitted_reason(detail, meta) {
                 return v_flex()
                     .flex_1()
                     .min_h_0()
@@ -613,7 +613,7 @@ impl ReviewDetailView {
                             .p(px(20.))
                             .text_sm()
                             .text_color(palette.fg_muted)
-                            .child(format!("Diff omitted: {}", meta.omitted_reason)),
+                            .child(format!("Diff omitted: {reason}")),
                     )
                     .into_any_element();
             }
@@ -664,7 +664,11 @@ impl ReviewDetailView {
         let visible_files: Vec<&ReviewFileMeta> = if let Some(active_idx) = active_idx {
             vec![filtered[active_idx]]
         } else {
-            filtered.to_vec()
+            filtered
+                .iter()
+                .take(super::detail::MAX_STREAM_MODE_FILES)
+                .copied()
+                .collect()
         };
 
         let pending_count = visible_files
@@ -676,7 +680,7 @@ impl ReviewDetailView {
             .count();
         let omitted_count = visible_files
             .iter()
-            .filter(|m| !m.omitted_reason.is_empty())
+            .filter(|m| self.effective_omitted_reason(detail, m).is_some())
             .count();
         let failed_count = visible_files
             .iter()
@@ -686,54 +690,65 @@ impl ReviewDetailView {
             })
             .count();
 
-        let status_strip =
-            if !self.focused_mode && (pending_count > 0 || omitted_count > 0 || failed_count > 0) {
-                Some(
-                    h_flex()
-                        .px(px(14.))
-                        .py(px(6.))
-                        .gap(px(10.))
-                        .bg(palette.surface_2)
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .when(pending_count > 0, |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.info)
-                                    .child(format!("Loading {pending_count} file(s)...")),
-                            )
-                        })
-                        .when(omitted_count > 0, |el| {
-                            el.child(div().text_xs().text_color(palette.fg_muted).child(format!(
-                                "{omitted_count} omitted/binary file(s) excluded from stream"
-                            )))
-                        })
-                        .when(failed_count > 0, |el| {
-                            el.child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div().text_xs().text_color(palette.danger).child(format!(
-                                            "{failed_count} file(s) failed to load"
-                                        )),
-                                    )
-                                    .child(
-                                        Button::new("stream-retry-failed")
-                                            .outline()
-                                            .xsmall()
-                                            .label("Retry failed")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.retry_failed_files(window, cx);
-                                            })),
-                                    ),
-                            )
-                        }),
-                )
-            } else {
-                None
-            };
+        let status_strip = if !self.focused_mode
+            && (pending_count > 0
+                || omitted_count > 0
+                || failed_count > 0
+                || self.stream_truncated_count > 0)
+        {
+            Some(
+                h_flex()
+                    .px(px(14.))
+                    .py(px(6.))
+                    .gap(px(10.))
+                    .bg(palette.surface_2)
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .when(pending_count > 0, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.info)
+                                .child(format!("Loading {pending_count} file(s)...")),
+                        )
+                    })
+                    .when(omitted_count > 0, |el| {
+                        el.child(div().text_xs().text_color(palette.fg_muted).child(format!(
+                            "{omitted_count} omitted/binary file(s) excluded from stream"
+                        )))
+                    })
+                    .when(self.stream_truncated_count > 0, |el| {
+                        el.child(div().text_xs().text_color(palette.fg_muted).child(format!(
+                            "Showing first {} files; filter or switch to Focused mode for remaining {} file(s)",
+                            super::detail::MAX_STREAM_MODE_FILES,
+                            self.stream_truncated_count
+                        )))
+                    })
+                    .when(failed_count > 0, |el| {
+                        el.child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div().text_xs().text_color(palette.danger).child(format!(
+                                        "{failed_count} file(s) failed to load"
+                                    )),
+                                )
+                                .child(
+                                    Button::new("stream-retry-failed")
+                                        .outline()
+                                        .xsmall()
+                                        .label("Retry failed")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.retry_failed_files(window, cx);
+                                        })),
+                                ),
+                        )
+                    }),
+            )
+        } else {
+            None
+        };
 
         let annotations = if compare_mode {
             Vec::new()
@@ -1053,6 +1068,21 @@ impl ReviewDetailView {
                 )
             })
             .into_any_element()
+    }
+
+    pub(super) fn effective_omitted_reason<'a>(
+        &'a self,
+        detail: &ReviewDetail,
+        meta: &'a ReviewFileMeta,
+    ) -> Option<&'a str> {
+        if !meta.omitted_reason.is_empty() {
+            return Some(meta.omitted_reason.as_str());
+        }
+        let key = self.cache_key_for_meta(detail, meta);
+        self.file_cache
+            .peek(&key)
+            .filter(|entry| !entry.omitted_reason.is_empty())
+            .map(|entry| entry.omitted_reason.as_str())
     }
 
     pub(super) fn cache_key_for_meta(

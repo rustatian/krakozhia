@@ -1,14 +1,12 @@
-use std::sync::{Arc, RwLock};
 use std::time::Duration;
-
-use async_channel::Receiver;
 
 use crate::pb;
 use crate::pb::watch_review_events_response::Payload as WatchPayload;
 
 use super::client::{
-    ActiveConnection, DEFAULT_INITIAL_BACKOFF, GrpcClient, MAX_RECONNECT_BACKOFF, StreamEvent,
-    emit_stream_error, review_client, rpc_request, tutorial_client,
+    DEFAULT_INITIAL_BACKOFF, GrpcClient, STREAM_HEALTHY_RESET_AFTER, SYNC_BRANCH_RPC_TIMEOUT,
+    StreamFrame, StreamSubscription, review_client, rpc_request, rpc_request_with_timeout,
+    tutorial_client,
 };
 
 fn proto_enum<E: TryFrom<i32> + Default>(raw: i32) -> E {
@@ -872,16 +870,7 @@ pub enum ReviewStreamItem {
 }
 
 /// Owns a `WatchReviewEvents` stream task and aborts it on drop.
-pub struct ReviewEventSubscription {
-    pub receiver: Receiver<StreamEvent<ReviewStreamItem>>,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for ReviewEventSubscription {
-    fn drop(&mut self) {
-        self.handle.abort();
-    }
-}
+pub type ReviewEventSubscription = StreamSubscription<ReviewStreamItem>;
 
 /// Parameters for `ReviewService.ListReviews`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1227,7 +1216,10 @@ impl GrpcClient {
         self.spawn_unary(move |conn| async move {
             let mut client = review_client(&conn);
             let resp = client
-                .sync_review_branch(rpc_request(pb::SyncReviewBranchRequest { review_id }))
+                .sync_review_branch(rpc_request_with_timeout(
+                    pb::SyncReviewBranchRequest { review_id },
+                    SYNC_BRANCH_RPC_TIMEOUT,
+                ))
                 .await?
                 .into_inner();
             Ok(SyncBranchResult::from(resp))
@@ -1477,123 +1469,50 @@ impl GrpcClient {
         self.watch_review_events_with_backoff(review_id, DEFAULT_INITIAL_BACKOFF)
     }
 
-    pub(crate) fn watch_review_events_with_backoff(
+    fn watch_review_events_with_backoff(
         &self,
         review_id: String,
         initial_backoff: Duration,
     ) -> ReviewEventSubscription {
-        let (tx, receiver) = async_channel::bounded(64);
-        let active = Arc::clone(&self.active);
-        let handle = self.runtime.spawn(async move {
-            watch_review_events_loop(active, review_id, initial_backoff, tx).await;
-        });
-        ReviewEventSubscription { receiver, handle }
-    }
-}
-
-async fn watch_review_events_loop(
-    active: Arc<RwLock<Option<ActiveConnection>>>,
-    review_id: String,
-    initial_backoff: Duration,
-    tx: async_channel::Sender<StreamEvent<ReviewStreamItem>>,
-) {
-    let initial_backoff = initial_backoff.clamp(Duration::from_millis(10), MAX_RECONNECT_BACKOFF);
-    let mut backoff = initial_backoff;
-    let mut attempt: u32 = 0;
-
-    loop {
-        if tx.is_closed() {
-            return;
-        }
-        let conn = {
-            active
-                .read()
-                .unwrap_or_else(|poison| poison.into_inner())
-                .clone()
-        };
-        let Some(conn) = conn else {
-            return;
-        };
-
-        let mut client = review_client(&conn);
-        let req = tonic::Request::new(pb::WatchReviewEventsRequest {
-            review_id: review_id.clone(),
-            role: pb::StreamRole::Viewer as i32,
-            after_comment: 0,
-            ignore_approved: false,
-            ignore_approved_revision: 0,
-        });
-
-        match client.watch_review_events(req).await {
-            Ok(response) => {
-                let mut stream = response.into_inner();
-                let mut delivered = false;
-                let mut deleted = false;
-                loop {
-                    match stream.message().await {
-                        Ok(Some(msg)) => {
-                            let item = match msg.payload {
-                                Some(WatchPayload::InitialState(init)) => {
-                                    ReviewStreamItem::InitialState(init.into())
-                                }
-                                Some(WatchPayload::Event(ev)) => {
-                                    if ev.event == "review.deleted" {
-                                        deleted = true;
-                                    }
-                                    ReviewStreamItem::Event(Box::new(ev.into()))
-                                }
-                                None => continue,
-                            };
-                            if !delivered {
-                                delivered = true;
-                                attempt = 0;
-                                backoff = initial_backoff;
-                                if tx.send(StreamEvent::Connected).await.is_err() {
-                                    return;
-                                }
-                            }
-                            if tx.send(StreamEvent::Item(item)).await.is_err() {
-                                return;
-                            }
-                        }
-                        Ok(None) => {
-                            if deleted {
-                                return;
-                            }
-                            attempt = attempt.saturating_add(1);
-                            if tx
-                                .send(StreamEvent::Reconnecting {
-                                    attempt,
-                                    error: "review event stream closed".to_string(),
-                                })
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                            break;
-                        }
-                        Err(status) => {
-                            if deleted {
-                                return;
-                            }
-                            if !emit_stream_error(&tx, &mut attempt, status).await {
-                                return;
-                            }
-                            break;
+        self.spawn_watch_stream(
+            64,
+            initial_backoff,
+            STREAM_HEALTHY_RESET_AFTER,
+            "review event stream closed",
+            move |conn| {
+                let review_id = review_id.clone();
+                async move {
+                    let mut client = review_client(&conn);
+                    let req = tonic::Request::new(pb::WatchReviewEventsRequest {
+                        review_id,
+                        role: pb::StreamRole::Viewer as i32,
+                        after_comment: 0,
+                        ignore_approved: false,
+                        ignore_approved_revision: 0,
+                    });
+                    Ok(client.watch_review_events(req).await?.into_inner())
+                }
+            },
+            |msg| match msg.payload {
+                Some(WatchPayload::InitialState(init)) => StreamFrame::Item {
+                    item: ReviewStreamItem::InitialState(init.into()),
+                    resets_backoff: false,
+                },
+                Some(WatchPayload::Event(ev)) => {
+                    let is_deleted = ev.event == "review.deleted";
+                    let item = ReviewStreamItem::Event(Box::new(ev.into()));
+                    if is_deleted {
+                        StreamFrame::TerminalItem(item)
+                    } else {
+                        StreamFrame::Item {
+                            item,
+                            resets_backoff: true,
                         }
                     }
                 }
-            }
-            Err(status) => {
-                if !emit_stream_error(&tx, &mut attempt, status).await {
-                    return;
-                }
-            }
-        }
-
-        tokio::time::sleep(backoff).await;
-        backoff = backoff.saturating_mul(2).min(MAX_RECONNECT_BACKOFF);
+                None => StreamFrame::Skip,
+            },
+        )
     }
 }
 
@@ -1898,5 +1817,359 @@ mod tests {
         assert_eq!(converted.files_meta.len(), 1);
         assert_eq!(converted.files_meta[0].id, 7);
         assert_eq!(converted.files_meta[0].path, "src/main.rs");
+    }
+
+    enum ScriptedAttempt {
+        OpenErr(tonic::Status),
+        Frames(Vec<Result<pb::WatchReviewEventsResponse, tonic::Status>>),
+    }
+
+    struct ScriptedReviewSvc {
+        attempts: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<ScriptedAttempt>>>,
+        connects: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    }
+
+    #[tonic::async_trait]
+    impl pb::review_service_server::ReviewService for ScriptedReviewSvc {
+        async fn watch_review_events(
+            &self,
+            _request: tonic::Request<pb::WatchReviewEventsRequest>,
+        ) -> Result<
+            tonic::Response<tonic::codegen::BoxStream<pb::WatchReviewEventsResponse>>,
+            tonic::Status,
+        > {
+            self.connects
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let next = self.attempts.lock().expect("lock attempts").pop_front();
+            match next {
+                Some(ScriptedAttempt::OpenErr(status)) => Err(status),
+                Some(ScriptedAttempt::Frames(frames)) => {
+                    let (tx, rx) = tokio::sync::mpsc::channel(16);
+                    tokio::spawn(async move {
+                        for frame in frames {
+                            if tx.send(frame).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    Ok(tonic::Response::new(Box::pin(
+                        tokio_stream::wrappers::ReceiverStream::new(rx),
+                    )))
+                }
+                None => {
+                    let (tx, rx) = tokio::sync::mpsc::channel(1);
+                    let mut shutdown = self.shutdown.clone();
+                    tokio::spawn(async move {
+                        let _keep_tx = tx;
+                        let _ = shutdown.wait_for(|&stopped| stopped).await;
+                    });
+                    Ok(tonic::Response::new(Box::pin(
+                        tokio_stream::wrappers::ReceiverStream::new(rx),
+                    )))
+                }
+            }
+        }
+    }
+
+    struct ScriptedReviewServer {
+        addr: std::net::SocketAddr,
+        connects: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        shutdown_tx: tokio::sync::watch::Sender<bool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl ScriptedReviewServer {
+        fn start(attempts: Vec<ScriptedAttempt>) -> Self {
+            let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let connects = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let connects_bg = std::sync::Arc::clone(&connects);
+            let queue = std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::from(attempts),
+            ));
+
+            let join = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("build review stream test runtime");
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                        .await
+                        .expect("bind review stream test listener");
+                    addr_tx
+                        .send(listener.local_addr().expect("listener addr"))
+                        .expect("send listener addr");
+                    let incoming = tokio_stream::wrappers::TcpListenerStream::new(listener);
+                    let svc = ScriptedReviewSvc {
+                        attempts: queue,
+                        connects: connects_bg,
+                        shutdown: shutdown_rx.clone(),
+                    };
+                    let mut shutdown_srv = shutdown_rx;
+                    let server = pb::review_service_server::ReviewServiceServer::new(svc)
+                        .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                        .send_compressed(tonic::codec::CompressionEncoding::Gzip);
+                    let _ = tonic::transport::Server::builder()
+                        .add_service(server)
+                        .serve_with_incoming_shutdown(incoming, async move {
+                            let _ = shutdown_srv.wait_for(|&stopped| stopped).await;
+                        })
+                        .await;
+                });
+            });
+
+            let addr = addr_rx.recv().expect("receive review stream test addr");
+            Self {
+                addr,
+                connects,
+                shutdown_tx,
+                join: Some(join),
+            }
+        }
+
+        fn grpc_url(&self) -> String {
+            format!("grpc://127.0.0.1:{}", self.addr.port())
+        }
+    }
+
+    impl Drop for ScriptedReviewServer {
+        fn drop(&mut self) {
+            let _ = self.shutdown_tx.send(true);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    fn pb_initial_state(rev: i32) -> pb::WatchReviewEventsResponse {
+        pb::WatchReviewEventsResponse {
+            payload: Some(pb::watch_review_events_response::Payload::InitialState(
+                pb::ReviewInitialState {
+                    review_id: "rev_1".to_string(),
+                    review_status: pb::ReviewStatus::Open as i32,
+                    current_revision: rev,
+                    agent_status: pb::AgentPresenceStatus::Listening as i32,
+                    watchers: 1,
+                    replying_comment_id: 0,
+                },
+            )),
+        }
+    }
+
+    fn pb_review_event(event: &str) -> pb::WatchReviewEventsResponse {
+        pb::WatchReviewEventsResponse {
+            payload: Some(pb::watch_review_events_response::Payload::Event(
+                pb::ReviewEvent {
+                    event: event.to_string(),
+                    review_id: "rev_1".to_string(),
+                    revision: 1,
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    #[gpui::test]
+    async fn watch_review_events_backoff_skip_terminal_and_auth_failures(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::api::{ConnectionConfig, StreamEvent};
+
+        cx.executor().allow_parking();
+
+        // 1. Immediate EOF twice then InitialState + immediate drop keeps incrementing attempt 1->2->3.
+        {
+            let server = ScriptedReviewServer::start(vec![
+                ScriptedAttempt::Frames(Vec::new()),
+                ScriptedAttempt::Frames(Vec::new()),
+                ScriptedAttempt::Frames(vec![Ok(pb_initial_state(1))]),
+            ]);
+            let client = GrpcClient::new().expect("create GrpcClient");
+            client
+                .configure(&ConnectionConfig {
+                    grpc_url: server.grpc_url(),
+                    token: "test-token".to_string(),
+                })
+                .expect("configure client");
+            let sub = client
+                .watch_review_events_with_backoff("rev_1".to_string(), Duration::from_millis(20));
+            let events = cx
+                .spawn(async move |_| {
+                    let mut out = Vec::new();
+                    for _ in 0..5 {
+                        out.push(sub.receiver.recv().await.expect("recv stream event"));
+                    }
+                    out
+                })
+                .await;
+            assert!(matches!(
+                events[0],
+                StreamEvent::Reconnecting { attempt: 1, .. }
+            ));
+            assert!(matches!(
+                events[1],
+                StreamEvent::Reconnecting { attempt: 2, .. }
+            ));
+            assert_eq!(events[2], StreamEvent::Connected);
+            assert!(matches!(
+                events[3],
+                StreamEvent::Item(ReviewStreamItem::InitialState(_))
+            ));
+            assert!(matches!(
+                events[4],
+                StreamEvent::Reconnecting { attempt: 3, .. }
+            ));
+        }
+
+        // 2. Empty payload frames are skipped cleanly.
+        {
+            let server = ScriptedReviewServer::start(vec![ScriptedAttempt::Frames(vec![
+                Ok(pb::WatchReviewEventsResponse { payload: None }),
+                Ok(pb_initial_state(2)),
+                Ok(pb::WatchReviewEventsResponse { payload: None }),
+                Ok(pb_review_event("review.deleted")),
+            ])]);
+            let client = GrpcClient::new().expect("create GrpcClient");
+            client
+                .configure(&ConnectionConfig {
+                    grpc_url: server.grpc_url(),
+                    token: "test-token".to_string(),
+                })
+                .expect("configure client");
+            let sub = client
+                .watch_review_events_with_backoff("rev_1".to_string(), Duration::from_millis(20));
+            let events = cx
+                .spawn(async move |_| {
+                    let mut out = Vec::new();
+                    while let Ok(ev) = sub.receiver.recv().await {
+                        out.push(ev);
+                    }
+                    out
+                })
+                .await;
+            assert_eq!(events.len(), 3);
+            assert_eq!(events[0], StreamEvent::Connected);
+            assert!(matches!(
+                events[1],
+                StreamEvent::Item(ReviewStreamItem::InitialState(_))
+            ));
+            assert!(matches!(
+                &events[2],
+                StreamEvent::Item(ReviewStreamItem::Event(ev)) if ev.event == "review.deleted"
+            ));
+        }
+
+        // 3. Live event resets backoff so a subsequent drop starts back at attempt 1.
+        {
+            let server = ScriptedReviewServer::start(vec![
+                ScriptedAttempt::Frames(Vec::new()),
+                ScriptedAttempt::Frames(vec![
+                    Ok(pb_initial_state(1)),
+                    Ok(pb_review_event("comment.created")),
+                ]),
+            ]);
+            let client = GrpcClient::new().expect("create GrpcClient");
+            client
+                .configure(&ConnectionConfig {
+                    grpc_url: server.grpc_url(),
+                    token: "test-token".to_string(),
+                })
+                .expect("configure client");
+            let sub = client
+                .watch_review_events_with_backoff("rev_1".to_string(), Duration::from_millis(20));
+            let events = cx
+                .spawn(async move |_| {
+                    let mut out = Vec::new();
+                    for _ in 0..5 {
+                        out.push(sub.receiver.recv().await.expect("recv stream event"));
+                    }
+                    out
+                })
+                .await;
+            assert!(matches!(
+                events[0],
+                StreamEvent::Reconnecting { attempt: 1, .. }
+            ));
+            assert_eq!(events[1], StreamEvent::Connected);
+            assert!(matches!(
+                events[2],
+                StreamEvent::Item(ReviewStreamItem::InitialState(_))
+            ));
+            assert!(matches!(
+                &events[3],
+                StreamEvent::Item(ReviewStreamItem::Event(ev)) if ev.event == "comment.created"
+            ));
+            assert!(matches!(
+                events[4],
+                StreamEvent::Reconnecting { attempt: 1, .. }
+            ));
+        }
+
+        // 4. review.deleted as first frame emits Connected + Item and stops without Reconnecting.
+        {
+            let server = ScriptedReviewServer::start(vec![
+                ScriptedAttempt::Frames(vec![
+                    Ok(pb_review_event("review.deleted")),
+                    Ok(pb_review_event("comment.created")),
+                ]),
+                ScriptedAttempt::Frames(Vec::new()),
+            ]);
+            let client = GrpcClient::new().expect("create GrpcClient");
+            client
+                .configure(&ConnectionConfig {
+                    grpc_url: server.grpc_url(),
+                    token: "test-token".to_string(),
+                })
+                .expect("configure client");
+            let sub = client
+                .watch_review_events_with_backoff("rev_1".to_string(), Duration::from_millis(20));
+            let events = cx
+                .spawn(async move |_| {
+                    let mut out = Vec::new();
+                    while let Ok(ev) = sub.receiver.recv().await {
+                        out.push(ev);
+                    }
+                    out
+                })
+                .await;
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0], StreamEvent::Connected);
+            assert!(matches!(
+                &events[1],
+                StreamEvent::Item(ReviewStreamItem::Event(ev)) if ev.event == "review.deleted"
+            ));
+            assert_eq!(server.connects.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
+
+        // 5. Non-retryable Unauthenticated emits StreamEvent::Failed and stops.
+        {
+            let server = ScriptedReviewServer::start(vec![
+                ScriptedAttempt::OpenErr(tonic::Status::unauthenticated("expired token")),
+                ScriptedAttempt::Frames(Vec::new()),
+            ]);
+            let client = GrpcClient::new().expect("create GrpcClient");
+            client
+                .configure(&ConnectionConfig {
+                    grpc_url: server.grpc_url(),
+                    token: "test-token".to_string(),
+                })
+                .expect("configure client");
+            let sub = client
+                .watch_review_events_with_backoff("rev_1".to_string(), Duration::from_millis(20));
+            let events = cx
+                .spawn(async move |_| {
+                    let mut out = Vec::new();
+                    while let Ok(ev) = sub.receiver.recv().await {
+                        out.push(ev);
+                    }
+                    out
+                })
+                .await;
+            assert_eq!(events.len(), 1);
+            assert!(matches!(&events[0], StreamEvent::Failed(err) if err.is_unauthenticated()));
+            assert_eq!(server.connects.load(std::sync::atomic::Ordering::SeqCst), 1);
+        }
     }
 }

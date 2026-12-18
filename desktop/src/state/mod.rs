@@ -5,7 +5,7 @@ pub mod settings;
 
 pub(crate) use credentials::keychain_service_url;
 pub use credentials::{delete_api_token, read_api_token, write_api_token};
-pub use review_cache::{CachedFileContent, ReviewFileCache, ReviewFileCacheKey};
+pub use review_cache::{BoundedLru, CachedFileEntry, ReviewFileCache, ReviewFileCacheKey};
 pub use route::{AppRoute, NavSection};
 pub(crate) use settings::import_cli_config_from_paths;
 pub use settings::{

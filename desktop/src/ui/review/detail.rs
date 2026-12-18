@@ -20,7 +20,7 @@ use crate::api::{
     is_actionable_finding,
 };
 use crate::pb;
-use crate::state::{AppRoute, CachedFileContent, ReviewFileCache, ReviewFileCacheKey};
+use crate::state::{AppRoute, CachedFileEntry, ReviewFileCache, ReviewFileCacheKey};
 use crate::theme::GruvboxPalette;
 use crate::ui::actions::{FocusFileFilter, REVIEW_DETAIL_CONTEXT};
 use crate::ui::diff_builder::{build_diff_file_from_compare, build_diff_file_from_review};
@@ -31,6 +31,8 @@ use super::badges::{review_notification_tag, should_default_focused_mode};
 use super::changes::build_file_tree_items;
 
 const WATCH_REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
+const MAX_CONCURRENT_FILE_FETCHES: usize = 8;
+pub(super) const MAX_STREAM_MODE_FILES: usize = 256;
 
 /// Tabs available inside `ReviewDetailView`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -142,6 +144,7 @@ pub struct ReviewDetailView {
     pub(crate) file_cache: ReviewFileCache,
     pub(super) file_load_tasks: HashMap<ReviewFileCacheKey, Task<()>>,
     pub(super) file_errors: HashMap<ReviewFileCacheKey, String>,
+    pub(super) stream_truncated_count: usize,
     pub(super) mermaid_plugin: MermaidMarkdownPlugin,
     pub(crate) diff_state: Entity<DiffState>,
     pub(crate) tree_state: Entity<TreeState>,
@@ -262,6 +265,7 @@ impl ReviewDetailView {
             file_cache: ReviewFileCache::default(),
             file_load_tasks: HashMap::new(),
             file_errors: HashMap::new(),
+            stream_truncated_count: 0,
             mermaid_plugin: MermaidMarkdownPlugin::new(),
             diff_state,
             tree_state,
@@ -436,6 +440,7 @@ impl ReviewDetailView {
         self.action_task = None;
         self.file_load_tasks.clear();
         self.file_errors.clear();
+        self.stream_truncated_count = 0;
         self.file_cache.clear_review(&self.review_id);
         self.detail = None;
         self.error = None;
@@ -676,13 +681,23 @@ impl ReviewDetailView {
         });
 
         let active_metas: Vec<ReviewFileMeta> = if self.focused_mode {
+            self.file_cache.restore_default_capacity();
+            self.stream_truncated_count = 0;
             self.selected_file_path
                 .as_deref()
                 .and_then(|sel| filtered.iter().find(|f| f.path == sel))
                 .map(|m| vec![(*m).clone()])
                 .unwrap_or_default()
         } else {
-            filtered.iter().map(|m| (*m).clone()).collect()
+            self.stream_truncated_count = filtered.len().saturating_sub(MAX_STREAM_MODE_FILES);
+            let metas: Vec<ReviewFileMeta> = filtered
+                .iter()
+                .take(MAX_STREAM_MODE_FILES)
+                .map(|m| (*m).clone())
+                .collect();
+            let non_omitted_count = metas.iter().filter(|m| m.omitted_reason.is_empty()).count();
+            self.file_cache.ensure_min_capacity(non_omitted_count);
+            metas
         };
 
         let mut diff_files = Vec::new();
@@ -692,13 +707,9 @@ impl ReviewDetailView {
                 continue;
             }
             let key = self.cache_key_for_meta(&detail, meta);
-            if let Some(cached) = self.file_cache.get(&key) {
-                let built = match cached {
-                    CachedFileContent::Revision(file) => build_diff_file_from_review(file),
-                    CachedFileContent::Compare(cmp) => build_diff_file_from_compare(cmp),
-                };
-                if let Some(df) = built {
-                    diff_files.push(df);
+            if let Some(entry) = self.file_cache.get(&key) {
+                if let Some(df) = &entry.diff {
+                    diff_files.push(df.clone());
                 }
             } else if !self.file_load_tasks.contains_key(&key)
                 && !self.file_errors.contains_key(&key)
@@ -727,7 +738,9 @@ impl ReviewDetailView {
             self.pending_scroll_line = None;
         }
 
-        for meta in to_fetch {
+        let available_slots =
+            MAX_CONCURRENT_FILE_FETCHES.saturating_sub(self.file_load_tasks.len());
+        for meta in to_fetch.into_iter().take(available_slots) {
             self.spawn_file_fetch(&detail, meta, window, cx);
         }
         cx.notify();
@@ -753,7 +766,7 @@ impl ReviewDetailView {
         let file_id = meta.id;
         let path = meta.path;
 
-        let call_task = if compare_revision > 0 {
+        if compare_revision > 0 {
             let call = cx
                 .global::<GrpcClient>()
                 .compare_review_file(CompareReviewFileParams {
@@ -762,33 +775,66 @@ impl ReviewDetailView {
                     head_revision,
                     path,
                 });
-            let key_done = key.clone();
-            cx.spawn_in(window, async move |view, cx| {
-                let outcome = call.recv().await.map(CachedFileContent::Compare);
-                let _ = view.update_in(cx, |this, window, cx| {
-                    this.finish_file_fetch(key_done, outcome, window, cx);
-                });
-            })
+            self.spawn_entry_fetch(
+                key,
+                call,
+                |cmp| CachedFileEntry {
+                    diff: build_diff_file_from_compare(&cmp),
+                    omitted_reason: cmp.omitted_reason,
+                    before_content: cmp.before_content,
+                    after_content: cmp.after_content,
+                },
+                window,
+                cx,
+            );
         } else {
             let call = cx
                 .global::<GrpcClient>()
                 .get_review_file(review_id, file_id);
-            let key_done = key.clone();
-            cx.spawn_in(window, async move |view, cx| {
-                let outcome = call.recv().await.map(CachedFileContent::Revision);
-                let _ = view.update_in(cx, |this, window, cx| {
-                    this.finish_file_fetch(key_done, outcome, window, cx);
-                });
-            })
-        };
+            self.spawn_entry_fetch(
+                key,
+                call,
+                |file| CachedFileEntry {
+                    diff: build_diff_file_from_review(&file),
+                    omitted_reason: file.omitted_reason,
+                    before_content: file.before_content,
+                    after_content: file.after_content,
+                },
+                window,
+                cx,
+            );
+        }
+    }
 
+    fn spawn_entry_fetch<T: Send + 'static>(
+        &mut self,
+        key: ReviewFileCacheKey,
+        call: RpcCall<T>,
+        build_entry: fn(T) -> CachedFileEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key_done = key.clone();
+        let executor = cx.background_executor().clone();
+        let call_task = cx.spawn_in(window, async move |view, cx| {
+            let outcome = match call.recv().await {
+                Ok(payload) => {
+                    let entry = executor.spawn(async move { build_entry(payload) }).await;
+                    Ok(entry)
+                }
+                Err(err) => Err(err),
+            };
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.finish_file_fetch(key_done, outcome, window, cx);
+            });
+        });
         self.file_load_tasks.insert(key, call_task);
     }
 
     fn finish_file_fetch(
         &mut self,
         key: ReviewFileCacheKey,
-        outcome: Result<CachedFileContent, crate::api::ApiError>,
+        outcome: Result<CachedFileEntry, crate::api::ApiError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -796,14 +842,14 @@ impl ReviewDetailView {
             return;
         }
         match outcome {
-            Ok(content) => {
+            Ok(entry) => {
                 self.file_errors.remove(&key);
-                self.file_cache.insert(key, content);
+                self.file_cache.insert(key, entry);
                 self.sync_tree_and_diff(window, cx);
             }
             Err(err) => {
                 self.file_errors.insert(key, err.to_string());
-                cx.notify();
+                self.sync_tree_and_diff(window, cx);
             }
         }
     }
@@ -1045,16 +1091,14 @@ impl ReviewDetailView {
         });
         let code_snippet = cache_key
             .as_ref()
-            .and_then(|key| match self.file_cache.get(key) {
-                Some(CachedFileContent::Revision(f)) => {
-                    let text = if diff_side == DiffSide::Original {
-                        &f.before_content
-                    } else {
-                        &f.after_content
-                    };
-                    Some(extract_code_snippet(text, start_line, end_line))
-                }
-                _ => None,
+            .and_then(|key| self.file_cache.peek(key))
+            .map(|entry| {
+                let text = if diff_side == DiffSide::Original {
+                    &entry.before_content
+                } else {
+                    &entry.after_content
+                };
+                extract_code_snippet(text, start_line, end_line)
             })
             .unwrap_or_default();
 

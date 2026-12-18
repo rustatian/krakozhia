@@ -6,6 +6,7 @@ pub mod url;
 pub use client::{
     ConnectionConfig, ConnectionState, GrpcClient, JobWatchSnapshot, JobWatchSubscription, RpcCall,
     SearchKind, SearchQuery, SearchResult, SearchResultItem, ServerMeta, StoreSummary, StreamEvent,
+    StreamSubscription,
 };
 pub use error::ApiError;
 pub use reviews::{
