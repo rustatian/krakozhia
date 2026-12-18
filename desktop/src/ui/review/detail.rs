@@ -602,14 +602,6 @@ impl ReviewDetailView {
             self.focused_mode_initialized = true;
             self.focused_mode = should_default_focused_mode(active_files.len());
         }
-        if let Some(selected) = &self.selected_file_path
-            && !active_files.iter().any(|f| &f.path == selected)
-        {
-            self.selected_file_path = None;
-        }
-        if self.selected_file_path.is_none() {
-            self.selected_file_path = active_files.first().map(|f| f.path.clone());
-        }
         self.detail = Some(detail);
         self.error = None;
         self.sync_tree_and_diff(window, cx);
@@ -731,19 +723,18 @@ impl ReviewDetailView {
         } else {
             Some(3)
         };
-        let pending_pos = self.pending_scroll_line.clone();
+        let mut scrolled = false;
         self.diff_state.update(cx, |state, cx| {
             state.set_files(diff_files, cx);
             state.set_context_lines(context_lines, cx);
-            if let Some(pos) = pending_pos.as_ref()
+            if let Some(pos) = self.pending_scroll_line.as_ref()
                 && state.has_line(pos)
             {
                 state.scroll_to_line(pos.clone(), cx);
+                scrolled = true;
             }
         });
-        if let Some(pos) = &self.pending_scroll_line
-            && self.diff_state.read(cx).has_line(pos)
-        {
+        if scrolled {
             self.pending_scroll_line = None;
         }
 
@@ -1684,8 +1675,6 @@ impl ReviewDetailView {
                     {
                         needs_refresh = true;
                     }
-                } else if next_online != was_online {
-                    needs_refresh = true;
                 }
                 if needs_refresh {
                     self.schedule_debounced_refresh(window, cx);
