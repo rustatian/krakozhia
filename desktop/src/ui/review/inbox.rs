@@ -110,13 +110,13 @@ impl InboxStatusFilter {
 
 /// Interactive code reviews inbox view backed by `ReviewService.ListReviews`.
 pub struct ReviewsInboxView {
-    pub(crate) project_filter: String,
-    pub(crate) project_filter_input: Entity<InputState>,
-    pub(crate) status_filter: InboxStatusFilter,
-    pub(crate) reviews: Vec<ReviewSummary>,
+    pub(super) project_filter: String,
+    pub(super) project_filter_input: Entity<InputState>,
+    status_filter: InboxStatusFilter,
+    pub(super) reviews: Vec<ReviewSummary>,
     known_projects: BTreeSet<String>,
-    pub(crate) loading: bool,
-    pub(crate) error: Option<String>,
+    pub(super) loading: bool,
+    error: Option<String>,
     pub(super) busy: bool,
     connected: bool,
     load_task: Option<Task<()>>,

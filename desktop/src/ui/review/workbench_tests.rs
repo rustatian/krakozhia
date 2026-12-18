@@ -3,12 +3,9 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use gpui::{
-    AppContext as _, Entity, SharedString, SystemNotificationResponse, TestAppContext,
-    VisualTestContext,
-};
+use gpui::{AppContext as _, Entity, SharedString, SystemNotificationResponse, TestAppContext};
 use gpui_component::Root;
 use gpui_component::WindowExt as _;
 use gpui_component::diff::{DiffLineRange, DiffMode, DiffSide};
@@ -21,13 +18,14 @@ use tonic::{Request, Response, Status};
 
 use crate::api::{
     ApiError, ConnectionConfig, ConnectionState, GrpcClient, ReviewAudit, ReviewAuditDetail,
-    StreamEvent,
+    ReviewRevision, StreamEvent,
 };
 use crate::pb;
 use crate::pb::ops_service_server::{OpsService, OpsServiceServer};
 use crate::pb::review_service_server::{ReviewService, ReviewServiceServer};
 use crate::pb::tutorial_service_server::{TutorialService, TutorialServiceServer};
 use crate::state::{AppRoute, DesktopSettings, ReviewFileCacheKey};
+use crate::test_support::{draw_frames, pump_until};
 use crate::theme::{ThemePreference, apply_theme, register_bundled_fonts};
 use crate::ui::review::{
     InboxStatusFilter, ReviewTab, detail::WatchStreamState, header::valid_http_url,
@@ -1491,37 +1489,15 @@ impl Drop for MockReviewServer {
     }
 }
 
-fn draw_frames(cx: &mut VisualTestContext, count: usize) {
-    for _ in 0..count {
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            _ = window.draw(cx);
-        });
-    }
-}
-
-fn pump_until(cx: &VisualTestContext, description: &str, mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(4);
-    loop {
-        cx.run_until_parked();
-        if cond() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for: {description}"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
 struct WorkbenchHarness {
     server: MockReviewServer,
     shell: Entity<AppShell>,
     _dir: tempfile::TempDir,
 }
 
-fn open_connected_shell(cx: &mut TestAppContext) -> (WorkbenchHarness, &mut VisualTestContext) {
+fn open_connected_shell(
+    cx: &mut TestAppContext,
+) -> (WorkbenchHarness, &mut gpui::VisualTestContext) {
     cx.executor().allow_parking();
     let server = MockReviewServer::start();
     let dir = tempfile::tempdir().expect("create tempdir");
@@ -1812,6 +1788,10 @@ fn review_workbench_diff_cache_modes_compare_and_stream_retry(cx: &mut TestAppCo
         detail_entity.update(cx, |view, cx| {
             view.set_diff_mode(DiffMode::Split, cx);
             view.toggle_full_context(cx);
+            assert_eq!(view.diff_mode, DiffMode::Split);
+            assert_eq!(view.diff_state.read(cx).mode(), DiffMode::Split);
+            assert!(view.show_full_context);
+            assert_eq!(view.diff_state.read(cx).context_lines(), None);
             view.toggle_file_viewed(101, true, window, cx);
         });
     });
@@ -2345,7 +2325,14 @@ fn review_workbench_audit_findings_fix_queue_prompts_and_jumps(cx: &mut TestAppC
     });
     draw_frames(visual_cx, 2);
     visual_cx.update(|_, cx| {
-        detail_entity.update(cx, |view, cx| view.toggle_diagram_code(true, cx));
+        detail_entity.update(cx, |view, cx| {
+            view.toggle_diagram_code(true, cx);
+            assert!(view.show_diagram_code);
+            view.toggle_diagram_code(false, cx);
+            assert!(!view.show_diagram_code);
+            view.toggle_diagram_code(true, cx);
+            assert!(view.show_diagram_code);
+        });
     });
     draw_frames(visual_cx, 1);
 
@@ -3194,7 +3181,7 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
                 main_agent_note: String::new(),
                 main_agent_rebuttals: 0,
                 human_decision: pb::FindingFixDecision::Approved as i32,
-                fixed_in_revision: 1,
+                fixed_in_revision: 0,
                 messages: Vec::new(),
                 created_at: Some(now_ts),
                 updated_at: Some(now_ts),
@@ -3268,17 +3255,70 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
         .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
         .expect("rev_1 detail");
 
-    // #448 & #489: Temporal UI workflow URL validation and inherited guidance revision.
+    // #507, #509/#528, #529/#506, #537, #544: Workflow URL scoping, inherited guidance, URL validation, and code-ref jump checks.
     visual_cx.read_entity(&detail_entity, |view, _| {
         let d = view.detail.as_ref().expect("detail");
-        assert_eq!(d.audit_workflow_url, "https://temporal.example/wf-1");
+        assert!(view.revision_audit(d).is_some());
         assert_eq!(
-            valid_http_url(&d.audit_workflow_url).as_deref(),
+            super::header::revision_workflow_url(d, view.revision_audit(d)).as_deref(),
             Some("https://temporal.example/wf-1")
         );
-        assert_eq!(valid_http_url("javascript:alert(1)"), None);
-        assert_eq!(d.revision.guidance_from_revision, 1);
-        assert!(view.revision_audit(d).is_some());
+        assert_eq!(
+            super::overview::inherited_guidance_revision(&d.revision),
+            Some(1)
+        );
+        assert_eq!(
+            super::overview::inherited_guidance_revision(&ReviewRevision {
+                revision: 2,
+                guidance_from_revision: 2,
+                ..Default::default()
+            }),
+            None
+        );
+
+        struct UrlCase {
+            raw: &'static str,
+            expected: Option<&'static str>,
+        }
+        let url_cases = [
+            UrlCase {
+                raw: "HTTPS://TEMPORAL.EXAMPLE/wf-1",
+                expected: Some("https://temporal.example/wf-1"),
+            },
+            UrlCase {
+                raw: "https://temporal.example/wf\t-1\n",
+                expected: Some("https://temporal.example/wf-1"),
+            },
+            UrlCase {
+                raw: "http://",
+                expected: None,
+            },
+            UrlCase {
+                raw: "javascript:alert(1)",
+                expected: None,
+            },
+        ];
+        for case in url_cases {
+            assert_eq!(valid_http_url(case.raw).as_deref(), case.expected);
+        }
+
+        let mut cmp_detail = d.clone();
+        cmp_detail.compare_files_meta.clear();
+        assert!(super::findings::code_ref_can_jump(
+            &cmp_detail,
+            Some(2),
+            "src/api.rs"
+        ));
+        assert!(super::findings::code_ref_can_jump(
+            &cmp_detail,
+            Some(1),
+            "src/old_r1_only.rs"
+        ));
+        assert!(!super::findings::code_ref_can_jump(
+            &cmp_detail,
+            Some(2),
+            "src/missing.rs"
+        ));
     });
 
     // #453/#476: Jumping to a missing file keeps filters intact and does not arm pending_scroll_line.
@@ -3318,6 +3358,10 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
     visual_cx.read_entity(&detail_entity, |view, _| {
         let d = view.detail.as_ref().expect("detail");
         assert!(view.revision_audit(d).is_none());
+        assert_eq!(
+            super::header::revision_workflow_url(d, view.revision_audit(d)),
+            None
+        );
     });
 
     // #454: Post-load reload failure keeps existing detail visible and populates view.error.
@@ -3364,11 +3408,16 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
         rev2_entity.update(cx, |view, cx| {
             assert!(view.is_archived());
             view.sync_branch(window, cx);
+            assert!(!view.busy && view.action_task.is_none());
             view.start_audit(pb::AuditMode::Full, window, cx);
+            assert!(!view.busy && view.action_task.is_none());
             view.cancel_audit("aud_x".to_string(), window, cx);
+            assert!(!view.busy && view.action_task.is_none());
             view.retry_audit_run("aud_x".to_string(), "agy".to_string(), window, cx);
+            assert!(!view.busy && view.action_task.is_none());
         });
     });
+    visual_cx.run_until_parked();
     draw_frames(visual_cx, 1);
     {
         let guard = h.server.state.lock().expect("lock");
@@ -3378,7 +3427,7 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
         assert!(guard.retry_run_calls.is_empty());
     }
 
-    // #455: Terminal audit rejects submit_ask_finding without issuing AskReviewFinding RPC.
+    // #455, #522, #532: Terminal audit rejects submit_ask_finding without issuing AskReviewFinding RPC.
     visual_cx.update(|window, cx| {
         h.shell.update(cx, |shell, cx| {
             shell.navigate(
@@ -3404,12 +3453,18 @@ fn review_workbench_older_revision_audit_and_missing_jump_and_archived_guards(
     visual_cx.update(|window, cx| {
         term_entity.update(cx, |view, cx| {
             view.toggle_ask_composer(950, window, cx);
-            if let Some(ask) = view.ask_composers.get(&950).map(|e| e.input.clone()) {
-                ask.update(cx, |ta, cx| ta.set_value("follow up?", window, cx));
-            }
+            let ask = view
+                .ask_composers
+                .get(&950)
+                .expect("ask composer opened")
+                .input
+                .clone();
+            ask.update(cx, |ta, cx| ta.set_value("follow up?", window, cx));
             view.submit_ask_finding("aud_term".to_string(), 950, window, cx);
+            assert!(!view.busy && view.action_task.is_none());
         });
     });
+    visual_cx.run_until_parked();
     draw_frames(visual_cx, 1);
     assert!(
         h.server
@@ -4266,5 +4321,252 @@ fn review_workbench_viewport_preservation_tree_reveal_and_stream_navigation(
             assert!(view.focused_mode);
             assert_eq!(view.selected_file_path.as_deref(), Some("z/tail.rs"));
         });
+    });
+}
+
+#[gpui::test]
+fn review_workbench_revision3_edge_regressions(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    // Load inbox rows first so mark_connection_failed clearing can be observed later.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx)
+        });
+    });
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.reviews_inbox.clone());
+    pump_until(visual_cx, "inbox populated", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            !inbox.loading && !inbox.reviews.is_empty()
+        })
+    });
+
+    // Navigate to rev_1 (r2).
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+    pump_until(visual_cx, "rev_1 detail loaded", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell
+                .review_detail
+                .as_ref()
+                .is_some_and(|d| d.read(cx).detail.is_some())
+        })
+    });
+    let detail_entity = visual_cx
+        .read_entity(&h.shell, |shell, _| shell.review_detail.clone())
+        .expect("detail entity");
+
+    // #541 (pending_load_target): reload() while select_revision(1) is in flight keeps target r1.
+    let (gate_tx, gate_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_get_review = Some(gate_rx);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.select_revision(1, window, cx));
+    });
+    pump_until(visual_cx, "select_revision(1) in flight", || {
+        h.server.state.lock().expect("lock").in_flight_get_reviews == 1
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.reload(window, cx));
+    });
+    let _ = gate_tx.send(());
+    pump_until(visual_cx, "reload preserved r1 target", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.viewed_revision == 1
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.select_revision(2, window, cx));
+    });
+    pump_until(visual_cx, "returned to r2", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.viewed_revision == 2
+        })
+    });
+
+    // #541 (revision.ready): same rev refreshes without notice; higher notice is not overwritten by older rev.
+    h.server.emit_event(pb::ReviewEvent {
+        event: "revision.ready".to_string(),
+        review_id: "rev_1".to_string(),
+        revision: 2,
+        ..Default::default()
+    });
+    pump_until(
+        visual_cx,
+        "same-rev revision.ready scheduled refresh",
+        || {
+            visual_cx.read_entity(&detail_entity, |view, _| {
+                view.debounced_refresh_task.is_some() && view.pending_revision_notice.is_none()
+            })
+        },
+    );
+    visual_cx
+        .executor()
+        .advance_clock(Duration::from_millis(200));
+    pump_until(visual_cx, "same-rev refresh finished", || {
+        visual_cx.read_entity(&detail_entity, |view, _| !view.loading)
+    });
+
+    h.server.emit_event(pb::ReviewEvent {
+        event: "revision.ready".to_string(),
+        review_id: "rev_1".to_string(),
+        revision: 4,
+        ..Default::default()
+    });
+    pump_until(visual_cx, "r4 notice set", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.pending_revision_notice
+                .as_ref()
+                .is_some_and(|n| n.revision == 4)
+        })
+    });
+    h.server.emit_event(pb::ReviewEvent {
+        event: "revision.ready".to_string(),
+        review_id: "rev_1".to_string(),
+        revision: 3,
+        ..Default::default()
+    });
+    visual_cx
+        .executor()
+        .advance_clock(Duration::from_millis(200));
+    pump_until(visual_cx, "older r3 notice did not overwrite r4", || {
+        visual_cx.read_entity(&detail_entity, |view, _| !view.loading)
+    });
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert_eq!(
+            view.pending_revision_notice.as_ref().map(|n| n.revision),
+            Some(4)
+        );
+    });
+
+    // #541: Cross-revision jump switches revision and clears pending_scroll_line; failed file also clears it.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.jump_to_file_line(Some(1), "src/lib.rs", DiffSide::Modified, 3, window, cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "cross-revision jump loaded r1 src/lib.rs",
+        || {
+            visual_cx.read_entity(&detail_entity, |view, cx| {
+                !view.loading
+                    && view.viewed_revision == 1
+                    && view.selected_file_path.as_deref() == Some("src/lib.rs")
+                    && !view.diff_state.read(cx).files().is_empty()
+            })
+        },
+    );
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert!(view.pending_scroll_line.is_none());
+    });
+
+    h.server
+        .state
+        .lock()
+        .expect("lock")
+        .fail_file_ids
+        .insert(102);
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.jump_to_file_line(None, "src/api.rs", DiffSide::Modified, 2, window, cx);
+        });
+    });
+    let err_key = ReviewFileCacheKey::RevisionFile {
+        review_id: "rev_1".to_string(),
+        file_id: 102,
+    };
+    pump_until(visual_cx, "failed file jump recorded error", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            view.file_errors.contains_key(&err_key)
+        })
+    });
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert!(view.pending_scroll_line.is_none());
+    });
+
+    // #541: Active -> terminal audit transition while Ask composer is open prunes ask_composers.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| view.select_revision(2, window, cx));
+    });
+    pump_until(visual_cx, "back on r2", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.loading && view.viewed_revision == 2
+        })
+    });
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.toggle_ask_composer(901, window, cx);
+            let input = view
+                .ask_composers
+                .get(&901)
+                .expect("ask open")
+                .input
+                .clone();
+            input.update(cx, |ta, cx| ta.set_value("question in flight", window, cx));
+            assert!(view.has_unsent_drafts(cx));
+            view.cancel_audit("aud_1".to_string(), window, cx);
+        });
+    });
+    pump_until(visual_cx, "cancelled audit pruned ask composer", || {
+        visual_cx.read_entity(&detail_entity, |view, _| {
+            !view.busy
+                && !view.loading
+                && view
+                    .detail
+                    .as_ref()
+                    .and_then(|d| d.latest_audit.as_ref())
+                    .is_some_and(|a| a.audit.status == pb::AuditStatus::Cancelled)
+        })
+    });
+    visual_cx.read_entity(&detail_entity, |view, cx| {
+        assert!(view.ask_composers.is_empty());
+        assert!(!view.has_unsent_drafts(cx));
+    });
+
+    // #541: close_command_search restores focus to ReviewDetailView.
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.open_command_search(window, cx);
+            assert!(shell.is_search_open());
+            shell.close_command_search(window, cx);
+            assert!(!shell.is_search_open());
+        });
+    });
+    draw_frames(visual_cx, 1);
+    visual_cx.update(|window, cx| {
+        assert!(detail_entity.read(cx).focus_handle.is_focused(window));
+    });
+
+    // #541: Connection failure clears reviews_inbox and disconnects open review_detail.
+    visual_cx.update(|_, cx| {
+        h.shell.update(cx, |shell, cx| {
+            assert!(!shell.connect_with_config(
+                &ConnectionConfig {
+                    grpc_url: "http://[invalid".to_string(),
+                    token: VALID_TOKEN.to_string(),
+                },
+                cx,
+            ));
+            assert!(matches!(
+                shell.connection_state(),
+                ConnectionState::Failed(_)
+            ));
+        });
+    });
+    visual_cx.read_entity(&inbox_entity, |inbox, _| {
+        assert!(inbox.reviews.is_empty());
+    });
+    visual_cx.read_entity(&detail_entity, |view, _| {
+        assert!(!view.connected);
+        assert!(view.detail.is_none());
     });
 }

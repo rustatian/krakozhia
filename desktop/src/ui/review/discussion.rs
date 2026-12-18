@@ -24,6 +24,15 @@ fn comment_author_label(author: pb::CommentAuthor) -> &'static str {
     }
 }
 
+fn render_comment_author_pill(author: pb::CommentAuthor, palette: GruvboxPalette) -> gpui::Div {
+    let (bg, border, fg) = if author == pb::CommentAuthor::Agent {
+        (palette.ai_bg, palette.ai_border, palette.ai)
+    } else {
+        (palette.info_bg, palette.info_border, palette.info)
+    };
+    tone_pill(comment_author_label(author), bg, border, fg)
+}
+
 impl ReviewDetailView {
     pub(super) fn render_discussion_tab(
         &self,
@@ -143,24 +152,7 @@ impl ReviewDetailView {
                                 .items_center()
                                 .flex_wrap()
                                 .gap(px(6.))
-                                .child(tone_pill(
-                                    comment_author_label(root.author),
-                                    if root.author == pb::CommentAuthor::Agent {
-                                        palette.ai_bg
-                                    } else {
-                                        palette.info_bg
-                                    },
-                                    if root.author == pb::CommentAuthor::Agent {
-                                        palette.ai_border
-                                    } else {
-                                        palette.info_border
-                                    },
-                                    if root.author == pb::CommentAuthor::Agent {
-                                        palette.ai
-                                    } else {
-                                        palette.info
-                                    },
-                                ))
+                                .child(render_comment_author_pill(root.author, palette))
                                 .child(status_pill(status_style.label, status_style))
                                 .when(root.revision > 0, |el| {
                                     el.child(tone_pill(
@@ -291,24 +283,7 @@ impl ReviewDetailView {
                             h_flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(tone_pill(
-                                    comment_author_label(reply.author),
-                                    if reply.author == pb::CommentAuthor::Agent {
-                                        palette.ai_bg
-                                    } else {
-                                        palette.info_bg
-                                    },
-                                    if reply.author == pb::CommentAuthor::Agent {
-                                        palette.ai_border
-                                    } else {
-                                        palette.info_border
-                                    },
-                                    if reply.author == pb::CommentAuthor::Agent {
-                                        palette.ai
-                                    } else {
-                                        palette.info
-                                    },
-                                ))
+                                .child(render_comment_author_pill(reply.author, palette))
                                 .child(
                                     div()
                                         .text_xs()

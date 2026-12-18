@@ -57,7 +57,7 @@ fn cached_mermaid_renderer(mode: ThemeMode) -> Result<&'static Renderer, String>
 }
 
 /// Renders Mermaid source to a resvg-safe Gruvbox-themed SVG string using `merman`.
-pub fn render_mermaid_svg(source: &str, mode: ThemeMode) -> Result<String, String> {
+fn render_mermaid_svg(source: &str, mode: ThemeMode) -> Result<String, String> {
     let renderer = cached_mermaid_renderer(mode)?;
     let output = renderer
         .render_svg(source)
@@ -86,12 +86,7 @@ impl MermaidMarkdownPlugin {
     }
 
     /// Renders raw Mermaid source into a cached polychrome image or error diagnostic element.
-    pub fn render_block(
-        &self,
-        source: &str,
-        _window: &mut Window,
-        cx: &mut App,
-    ) -> gpui::AnyElement {
+    fn render_block(&self, source: &str, _window: &mut Window, cx: &mut App) -> gpui::AnyElement {
         let mode = cx.theme().mode;
         let palette = GruvboxPalette::for_mode(mode);
         let key = MermaidCacheKey {
@@ -208,15 +203,19 @@ mod tests {
 
     #[test]
     fn render_mermaid_svg_table() {
-        let svg_dark = render_mermaid_svg("flowchart LR\n  A[Start] --> B[End]", ThemeMode::Dark)
-            .expect("render dark mermaid svg");
+        let flowchart = "flowchart LR\n  A[Start] --> B[End]";
+        let svg_dark =
+            render_mermaid_svg(flowchart, ThemeMode::Dark).expect("render dark mermaid svg");
         assert!(svg_dark.contains("<svg"));
         assert!(svg_dark.contains("Start"));
         assert!(svg_dark.contains("End"));
 
-        let svg_light = render_mermaid_svg("flowchart TD\n  A --> B", ThemeMode::Light)
-            .expect("render light mermaid svg");
+        let svg_light =
+            render_mermaid_svg(flowchart, ThemeMode::Light).expect("render light mermaid svg");
         assert!(svg_light.contains("<svg"));
+        assert!(svg_light.contains("Start"));
+        assert!(svg_light.contains("End"));
+        assert_ne!(svg_dark, svg_light);
 
         let invalid = render_mermaid_svg("", ThemeMode::Dark);
         assert!(invalid.is_err());
@@ -284,59 +283,51 @@ mod tests {
         }
     }
 
-    #[test]
-    fn bounded_lru_separates_themes_evicts_oldest_and_stores_errors() {
-        let mut lru: BoundedLru<MermaidCacheKey, CachedMermaidBlock> =
-            BoundedLru::new(MERMAID_CACHE_CAPACITY);
-        let dark_key = MermaidCacheKey {
-            dark: true,
-            source_hash: 1,
-        };
-        let light_key = MermaidCacheKey {
-            dark: false,
-            source_hash: 1,
-        };
-        lru.insert(dark_key, CachedMermaidBlock::Failed("dark err".to_string()));
-        lru.insert(
-            light_key,
-            CachedMermaidBlock::Failed("light err".to_string()),
-        );
-        assert!(matches!(
-            lru.get(&dark_key),
-            Some(CachedMermaidBlock::Failed(msg)) if msg == "dark err"
-        ));
-        assert!(matches!(
-            lru.get(&light_key),
-            Some(CachedMermaidBlock::Failed(msg)) if msg == "light err"
-        ));
-
-        for idx in 1..MERMAID_CACHE_CAPACITY {
-            let key = MermaidCacheKey {
-                dark: true,
-                source_hash: (idx as u64) + 100,
-            };
-            lru.insert(key, CachedMermaidBlock::Failed("filler".to_string()));
-        }
-        assert!(lru.get(&dark_key).is_none());
-        assert!(matches!(
-            lru.get(&light_key),
-            Some(CachedMermaidBlock::Failed(msg)) if msg == "light err"
-        ));
-    }
-
     #[gpui::test]
-    async fn render_block_caches_mermaid_errors_without_rerendering(cx: &mut gpui::TestAppContext) {
+    async fn render_block_caches_by_theme_errors_and_bounds_capacity(
+        cx: &mut gpui::TestAppContext,
+    ) {
         cx.update(|cx| {
             gpui_component::init(cx);
         });
         let plugin = MermaidMarkdownPlugin::new();
+        let valid_src = "flowchart LR\n  A[One] --> B[Two]";
+        let light_valid_key = MermaidCacheKey {
+            dark: false,
+            source_hash: hash_source(valid_src),
+        };
+        let dark_valid_key = MermaidCacheKey {
+            dark: true,
+            source_hash: hash_source(valid_src),
+        };
         let invalid_src = "";
-        let key = MermaidCacheKey {
+        let invalid_key = MermaidCacheKey {
             dark: false,
             source_hash: hash_source(invalid_src),
         };
         let visual_cx = cx.add_empty_window();
         visual_cx.update(|window, cx| {
+            // 1. Dark and Light renders for identical source are cached under distinct theme keys.
+            gpui_component::Theme::change(ThemeMode::Light, Some(window), cx);
+            let _ = plugin.render_block(valid_src, window, cx);
+            gpui_component::Theme::change(ThemeMode::Dark, Some(window), cx);
+            let _ = plugin.render_block(valid_src, window, cx);
+            {
+                let guard = plugin
+                    .cache
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                assert!(matches!(
+                    guard.peek(&light_valid_key),
+                    Some(CachedMermaidBlock::Rendered(_))
+                ));
+                assert!(matches!(
+                    guard.peek(&dark_valid_key),
+                    Some(CachedMermaidBlock::Rendered(_))
+                ));
+            }
+
+            // 2. Render errors are cached so subsequent calls avoid re-invoking merman.
             gpui_component::Theme::change(ThemeMode::Light, Some(window), cx);
             let _ = plugin.render_block(invalid_src, window, cx);
             let cached = {
@@ -344,12 +335,11 @@ mod tests {
                     .cache
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
-                guard.peek(&key).cloned()
+                guard.peek(&invalid_key).cloned()
             };
             assert!(matches!(cached, Some(CachedMermaidBlock::Failed(_))));
-            // Second render reads from cache instead of re-invoking merman.
             plugin.cache.lock().unwrap().insert(
-                key,
+                invalid_key,
                 CachedMermaidBlock::Failed("sentinel cached error".to_string()),
             );
             let _ = plugin.render_block(invalid_src, window, cx);
@@ -359,11 +349,24 @@ mod tests {
                     .lock()
                     .unwrap_or_else(|poison| poison.into_inner());
                 matches!(
-                    guard.peek(&key),
+                    guard.peek(&invalid_key),
                     Some(CachedMermaidBlock::Failed(msg)) if msg == "sentinel cached error"
                 )
             };
             assert!(still_sentinel);
+
+            // 3. Rendering past MERMAID_CACHE_CAPACITY evicts the oldest entry and bounds size.
+            gpui_component::Theme::change(ThemeMode::Dark, Some(window), cx);
+            for idx in 0..MERMAID_CACHE_CAPACITY {
+                let invalid_filler = format!("invalid diagram block {idx}");
+                let _ = plugin.render_block(&invalid_filler, window, cx);
+            }
+            let guard = plugin
+                .cache
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            assert_eq!(guard.len(), MERMAID_CACHE_CAPACITY);
+            assert!(guard.peek(&light_valid_key).is_none());
         });
     }
 }

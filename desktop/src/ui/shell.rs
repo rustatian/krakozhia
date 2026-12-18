@@ -1307,7 +1307,7 @@ mod tests {
     use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext};
     use gpui_component::Root;
@@ -1318,33 +1318,10 @@ mod tests {
     use crate::state::DesktopSettings;
     use crate::test_support::{
         MockGetMetaMode, MockGrpcServer, MockSearchMode, MockServerConfig, TEST_BEARER_TOKEN,
+        draw_frames, pump_until,
     };
     use crate::theme::{apply_theme, register_bundled_fonts};
     use crate::ui::bind_keys;
-
-    fn draw_frames(cx: &mut VisualTestContext, count: usize) {
-        for _ in 0..count {
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                _ = window.draw(cx);
-            });
-        }
-    }
-
-    fn pump_until(cx: &VisualTestContext, description: &str, mut cond: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            cx.run_until_parked();
-            if cond() {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for: {description}"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
 
     fn open_shell(
         cx: &mut TestAppContext,

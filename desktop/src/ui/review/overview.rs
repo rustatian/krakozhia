@@ -39,6 +39,19 @@ struct OverviewTocEntry {
     item_index: usize,
 }
 
+struct InheritedHeader {
+    title: &'static str,
+    from_revision: i32,
+}
+
+struct MarkdownSectionsOpts<'a> {
+    markdown: &'a str,
+    id_prefix: &'a str,
+    fallback_toc_title: &'static str,
+    first_card_header: Option<InheritedHeader>,
+    palette: GruvboxPalette,
+}
+
 #[derive(Clone, Copy)]
 struct FenceMarker {
     ch: char,
@@ -153,6 +166,71 @@ pub(super) fn inherited_guidance_revision(rev: &ReviewRevision) -> Option<i32> {
 }
 
 impl ReviewDetailView {
+    fn append_markdown_sections(
+        &self,
+        opts: MarkdownSectionsOpts<'_>,
+        sections: &mut Vec<AnyElement>,
+        toc_entries: &mut Vec<OverviewTocEntry>,
+    ) {
+        let parsed = extract_markdown_sections(opts.markdown);
+        let has_headings = parsed.iter().any(|s| s.heading.is_some());
+        let mut first_header = opts.first_card_header;
+        for (sec_idx, sec) in parsed.into_iter().enumerate() {
+            let item_index = sections.len();
+            if let Some(heading) = sec.heading {
+                toc_entries.push(OverviewTocEntry {
+                    title: heading.title,
+                    level: heading.level,
+                    item_index,
+                });
+            } else if !has_headings && sec_idx == 0 {
+                toc_entries.push(OverviewTocEntry {
+                    title: opts.fallback_toc_title.to_string(),
+                    level: 1,
+                    item_index,
+                });
+            }
+            let mut card = v_flex()
+                .p(px(14.))
+                .rounded(px(8.))
+                .bg(opts.palette.surface)
+                .border_1()
+                .border_color(opts.palette.border)
+                .gap(px(8.));
+            if sec_idx == 0
+                && let Some(header) = first_header.take()
+            {
+                card = card.child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(opts.palette.fg)
+                                .child(header.title),
+                        )
+                        .child(tone_pill(
+                            format!("Inherited from r{}", header.from_revision),
+                            opts.palette.info_bg,
+                            opts.palette.info_border,
+                            opts.palette.info,
+                        )),
+                );
+            }
+            card = card.child(
+                TextView::markdown(
+                    SharedString::from(format!("{}-{sec_idx}", opts.id_prefix)),
+                    sec.markdown,
+                )
+                .plugin(self.mermaid_plugin.clone())
+                .selectable(true),
+            );
+            sections.push(card.into_any_element());
+        }
+    }
+
     fn open_design_doc_modal(
         &mut self,
         doc: ReviewDesignDoc,
@@ -394,102 +472,35 @@ impl ReviewDetailView {
                 });
             }
             if let Some(doc) = &detail.design_doc {
-                let doc_sections = extract_markdown_sections(&doc.content_md);
-                let has_headings = doc_sections.iter().any(|s| s.heading.is_some());
-                for (sec_idx, sec) in doc_sections.into_iter().enumerate() {
-                    let item_index = sections.len();
-                    if let Some(heading) = sec.heading {
-                        toc_entries.push(OverviewTocEntry {
-                            title: heading.title,
-                            level: heading.level,
-                            item_index,
-                        });
-                    } else if !has_headings && sec_idx == 0 {
-                        toc_entries.push(OverviewTocEntry {
-                            title: "Design document".to_string(),
-                            level: 1,
-                            item_index,
-                        });
-                    }
-                    sections.push(
-                        v_flex()
-                            .p(px(14.))
-                            .rounded(px(8.))
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.border)
-                            .child(
-                                TextView::markdown(
-                                    SharedString::from(format!(
-                                        "overview-doc-{}-{sec_idx}",
-                                        doc.id
-                                    )),
-                                    sec.markdown,
-                                )
-                                .plugin(self.mermaid_plugin.clone())
-                                .selectable(true),
-                            )
-                            .into_any_element(),
-                    );
-                }
+                let doc_id_prefix = format!("overview-doc-{}", doc.id);
+                self.append_markdown_sections(
+                    MarkdownSectionsOpts {
+                        markdown: &doc.content_md,
+                        id_prefix: &doc_id_prefix,
+                        fallback_toc_title: "Design document",
+                        first_card_header: None,
+                        palette,
+                    },
+                    &mut sections,
+                    &mut toc_entries,
+                );
             }
         } else if !rev.summary_md.trim().is_empty() {
-            let summary_sections = extract_markdown_sections(&rev.summary_md);
-            let has_headings = summary_sections.iter().any(|s| s.heading.is_some());
-            for (sec_idx, sec) in summary_sections.into_iter().enumerate() {
-                let item_index = sections.len();
-                if let Some(heading) = sec.heading {
-                    toc_entries.push(OverviewTocEntry {
-                        title: heading.title,
-                        level: heading.level,
-                        item_index,
-                    });
-                } else if !has_headings && sec_idx == 0 {
-                    toc_entries.push(OverviewTocEntry {
-                        title: "Branch summary".to_string(),
-                        level: 1,
-                        item_index,
-                    });
-                }
-                let mut card = v_flex()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .gap(px(8.));
-                if sec_idx == 0
-                    && let Some(from_rev) = inherited_rev
-                {
-                    card = card.child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child("Branch summary"),
-                            )
-                            .child(tone_pill(
-                                format!("Inherited from r{from_rev}"),
-                                palette.info_bg,
-                                palette.info_border,
-                                palette.info,
-                            )),
-                    );
-                }
-                card = card.child(
-                    TextView::markdown(
-                        SharedString::from(format!("overview-summary-r{}-{sec_idx}", rev.revision)),
-                        sec.markdown,
-                    )
-                    .plugin(self.mermaid_plugin.clone())
-                    .selectable(true),
-                );
-                sections.push(card.into_any_element());
-            }
+            let summary_id_prefix = format!("overview-summary-r{}", rev.revision);
+            self.append_markdown_sections(
+                MarkdownSectionsOpts {
+                    markdown: &rev.summary_md,
+                    id_prefix: &summary_id_prefix,
+                    fallback_toc_title: "Branch summary",
+                    first_card_header: inherited_rev.map(|from_revision| InheritedHeader {
+                        title: "Branch summary",
+                        from_revision,
+                    }),
+                    palette,
+                },
+                &mut sections,
+                &mut toc_entries,
+            );
         }
 
         if !rev.tests.is_empty() {
@@ -902,12 +913,22 @@ mod tests {
 
     #[test]
     fn extract_markdown_sections_handles_headings_fences_and_preamble() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        struct ExpectedSection {
+            heading: Option<OverviewHeading>,
+            markdown: String,
+        }
+
         struct Case {
             name: &'static str,
             input: &'static str,
-            expected_headings: Vec<Option<OverviewHeading>>,
+            expected: Vec<ExpectedSection>,
         }
 
+        let sec = |heading: Option<OverviewHeading>, markdown: &str| ExpectedSection {
+            heading,
+            markdown: markdown.to_string(),
+        };
         let heading = |level: u8, title: &str| {
             Some(OverviewHeading {
                 level,
@@ -919,40 +940,50 @@ mod tests {
             Case {
                 name: "empty_string",
                 input: "   \n  ",
-                expected_headings: vec![],
+                expected: vec![],
             },
             Case {
                 name: "plain_text_without_headings",
                 input: "Line one\nLine two",
-                expected_headings: vec![None],
+                expected: vec![sec(None, "Line one\nLine two")],
             },
             Case {
                 name: "preamble_plus_h1_h2_h3_and_trailing_hashes",
                 input: "Preamble line\n\n# Top Title ###\nBody 1\n## Sub Section\n### Detail\nTail",
-                expected_headings: vec![
-                    None,
-                    heading(1, "Top Title"),
-                    heading(2, "Sub Section"),
-                    heading(3, "Detail"),
+                expected: vec![
+                    sec(None, "Preamble line"),
+                    sec(heading(1, "Top Title"), "# Top Title ###\nBody 1"),
+                    sec(heading(2, "Sub Section"), "## Sub Section"),
+                    sec(heading(3, "Detail"), "### Detail\nTail"),
                 ],
             },
             Case {
                 name: "ignores_hash_comments_inside_fenced_blocks",
                 input: "# Real Heading\n```bash\n# shell comment\n## not a heading\n```\n~~~sh\n# another comment\n~~~\n## Next Heading",
-                expected_headings: vec![heading(1, "Real Heading"), heading(2, "Next Heading")],
+                expected: vec![
+                    sec(
+                        heading(1, "Real Heading"),
+                        "# Real Heading\n```bash\n# shell comment\n## not a heading\n```\n~~~sh\n# another comment\n~~~",
+                    ),
+                    sec(heading(2, "Next Heading"), "## Next Heading"),
+                ],
             },
             Case {
                 name: "preserves_trailing_hash_when_not_closing_marker",
                 input: "## Support C#\nDetails here",
-                expected_headings: vec![heading(2, "Support C#")],
+                expected: vec![sec(heading(2, "Support C#"), "## Support C#\nDetails here")],
             },
         ];
 
         for case in cases {
-            let sections = extract_markdown_sections(case.input);
-            let actual: Vec<Option<OverviewHeading>> =
-                sections.into_iter().map(|s| s.heading).collect();
-            assert_eq!(actual, case.expected_headings, "case {}", case.name);
+            let actual: Vec<ExpectedSection> = extract_markdown_sections(case.input)
+                .into_iter()
+                .map(|s| ExpectedSection {
+                    heading: s.heading,
+                    markdown: s.markdown,
+                })
+                .collect();
+            assert_eq!(actual, case.expected, "case {}", case.name);
         }
     }
 }
