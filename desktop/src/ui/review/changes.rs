@@ -512,7 +512,6 @@ impl ReviewDetailView {
             let current_path = current_meta.path.clone();
             let file_id = current_meta.id;
             let current_viewed = current_meta.viewed;
-            let zed_url = self.zed_url_for_file(detail, &current_path, None);
 
             Some(
                 h_flex()
@@ -547,18 +546,6 @@ impl ReviewDetailView {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .when_some(zed_url, |el, url| {
-                                el.child(
-                                    Button::new("focused-open-zed")
-                                        .outline()
-                                        .xsmall()
-                                        .icon(IconName::ExternalLink)
-                                        .label("Open in Zed")
-                                        .on_click(move |_, _, cx| {
-                                            cx.open_url(&url);
-                                        }),
-                                )
-                            })
                             .when(!compare_mode, |el| {
                                 el.child(
                                     Button::new("focused-toggle-viewed")
@@ -777,7 +764,6 @@ impl ReviewDetailView {
                     .active_files_meta(detail)
                     .iter()
                     .find(|f| f.path == path);
-                let zed_url = view.zed_url_for_file(detail, &path, None);
                 let file_id = meta.map_or(0, |m| m.id);
                 let viewed = meta.is_some_and(|m| m.viewed);
                 let busy = view.busy;
@@ -786,17 +772,6 @@ impl ReviewDetailView {
                 h_flex()
                     .items_center()
                     .gap(px(6.))
-                    .when_some(zed_url, |el, url| {
-                        el.child(
-                            Button::new(SharedString::from(format!("hdr-zed-{path}")))
-                                .outline()
-                                .xsmall()
-                                .label("Open in Zed")
-                                .on_click(move |_, _, cx| {
-                                    cx.open_url(&url);
-                                }),
-                        )
-                    })
                     .when(!compare_mode && file_id > 0, |el| {
                         el.child(
                             Button::new(SharedString::from(format!("hdr-viewed-{file_id}")))

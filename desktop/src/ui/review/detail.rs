@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::{
@@ -20,9 +20,7 @@ use crate::api::{
     is_actionable_finding,
 };
 use crate::pb;
-use crate::state::{
-    AppRoute, CachedFileContent, ReviewFileCache, ReviewFileCacheKey, zed_file_url,
-};
+use crate::state::{AppRoute, CachedFileContent, ReviewFileCache, ReviewFileCacheKey};
 use crate::theme::GruvboxPalette;
 use crate::ui::actions::{FocusFileFilter, REVIEW_DETAIL_CONTEXT};
 use crate::ui::diff_builder::{build_diff_file_from_compare, build_diff_file_from_review};
@@ -140,7 +138,6 @@ pub struct ReviewDetailView {
     pub(crate) busy: bool,
     pub(crate) error: Option<String>,
     pub(crate) load_generation: u64,
-    repo_map: BTreeMap<String, String>,
     connected: bool,
     pub(crate) file_cache: ReviewFileCache,
     pub(super) file_load_tasks: HashMap<ReviewFileCacheKey, Task<()>>,
@@ -197,7 +194,6 @@ impl ReviewDetailView {
     /// Initializes the workbench for `review_id`, subscribing to live `WatchReviewEvents`.
     pub fn new(
         review_id: String,
-        repo_map: BTreeMap<String, String>,
         connected: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -262,7 +258,6 @@ impl ReviewDetailView {
             busy: false,
             error: None,
             load_generation: 0,
-            repo_map,
             connected,
             file_cache: ReviewFileCache::default(),
             file_load_tasks: HashMap::new(),
@@ -423,12 +418,6 @@ impl ReviewDetailView {
     /// Returns the active inline diff comment textarea entity, if open.
     pub fn inline_composer_input(&self) -> Option<&Entity<TextareaState>> {
         self.inline_composer.as_ref().map(|c| &c.input)
-    }
-
-    /// Updates local repository checkout mappings used by Open in Zed buttons.
-    pub fn set_repo_map(&mut self, repo_map: BTreeMap<String, String>, cx: &mut Context<Self>) {
-        self.repo_map = repo_map;
-        cx.notify();
     }
 
     /// Resets connection-bound streams and reloads when connection settings change.
@@ -879,21 +868,6 @@ impl ReviewDetailView {
         );
         self.pending_scroll_line = Some(pos);
         self.sync_tree_and_diff(window, cx);
-    }
-
-    pub fn zed_url_for_file(
-        &self,
-        detail: &ReviewDetail,
-        file_path: &str,
-        line: Option<i32>,
-    ) -> Option<String> {
-        zed_file_url(
-            &self.repo_map,
-            &detail.review.repo_full_name,
-            &detail.review.project,
-            file_path,
-            line,
-        )
     }
 
     pub fn set_tab(&mut self, tab: ReviewTab, _window: &mut Window, cx: &mut Context<Self>) {

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
@@ -46,7 +45,6 @@ pub struct DesktopSettings {
     pub grpc_url: String,
     pub theme: ThemePreference,
     pub rail_collapsed: bool,
-    pub repo_map: BTreeMap<String, String>,
 }
 
 impl Default for DesktopSettings {
@@ -55,7 +53,6 @@ impl Default for DesktopSettings {
             grpc_url: DEFAULT_GRPC_URL.to_string(),
             theme: ThemePreference::Dark,
             rail_collapsed: false,
-            repo_map: BTreeMap::new(),
         }
     }
 }
@@ -261,18 +258,11 @@ mod tests {
         assert_eq!(missing.grpc_url, DEFAULT_GRPC_URL);
         assert_eq!(missing.theme, ThemePreference::Dark);
         assert!(!missing.rail_collapsed);
-        assert!(missing.repo_map.is_empty());
 
-        let mut repo_map = BTreeMap::new();
-        repo_map.insert(
-            "rustatian/krakozhia".to_string(),
-            "/Users/valery/projects/krakozhia".to_string(),
-        );
         let updated = DesktopSettings {
             grpc_url: "grpcs://kb-grpc.lab.rustatian.me:9090".to_string(),
             theme: ThemePreference::Light,
             rail_collapsed: true,
-            repo_map,
         };
         updated.save_to(&path).expect("save settings.json");
 

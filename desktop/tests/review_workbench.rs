@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -1399,10 +1399,7 @@ struct WorkbenchHarness {
     _dir: tempfile::TempDir,
 }
 
-fn open_connected_shell(
-    cx: &mut TestAppContext,
-    repo_map: BTreeMap<String, String>,
-) -> (WorkbenchHarness, &mut VisualTestContext) {
+fn open_connected_shell(cx: &mut TestAppContext) -> (WorkbenchHarness, &mut VisualTestContext) {
     cx.executor().allow_parking();
     let server = MockReviewServer::start();
     let dir = tempfile::tempdir().expect("create tempdir");
@@ -1420,7 +1417,6 @@ fn open_connected_shell(
 
     let settings = DesktopSettings {
         grpc_url: server.grpc_url.clone(),
-        repo_map,
         ..Default::default()
     };
     let captured: Rc<RefCell<Option<Entity<AppShell>>>> = Rc::new(RefCell::new(None));
@@ -1461,7 +1457,7 @@ fn open_connected_shell(
 
 #[gpui::test]
 fn review_workbench_inbox_filters_status_mutations_and_navigation(cx: &mut TestAppContext) {
-    let (h, visual_cx) = open_connected_shell(cx, BTreeMap::new());
+    let (h, visual_cx) = open_connected_shell(cx);
 
     visual_cx.update(|window, cx| {
         h.shell.update(cx, |shell, cx| {
@@ -1587,13 +1583,8 @@ fn review_workbench_inbox_filters_status_mutations_and_navigation(cx: &mut TestA
 }
 
 #[gpui::test]
-fn review_workbench_diff_cache_modes_compare_and_zed_url(cx: &mut TestAppContext) {
-    let mut repo_map = BTreeMap::new();
-    repo_map.insert(
-        "rustatian/krakozhia".to_string(),
-        "/Users/dev/krakozhia".to_string(),
-    );
-    let (h, visual_cx) = open_connected_shell(cx, repo_map);
+fn review_workbench_diff_cache_modes_compare_and_stream_retry(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
 
     visual_cx.update(|window, cx| {
         h.shell.update(cx, |shell, cx| {
@@ -1626,12 +1617,6 @@ fn review_workbench_diff_cache_modes_compare_and_zed_url(cx: &mut TestAppContext
         assert!(view.focused_mode());
         assert_eq!(view.selected_file_path(), Some("src/lib.rs"));
         assert_eq!(view.diff_state().read(cx).files().len(), 1);
-        let detail = view.detail().expect("detail loaded");
-        assert_eq!(
-            view.zed_url_for_file(detail, "src/lib.rs", Some(9)),
-            Some("zed://file/Users/dev/krakozhia/src/lib.rs:9".to_string())
-        );
-        assert_eq!(view.zed_url_for_file(detail, "../secret.rs", Some(1)), None);
     });
     assert_eq!(
         h.server.state.lock().expect("lock").get_review_file_calls,
@@ -1800,7 +1785,7 @@ fn review_workbench_diff_cache_modes_compare_and_zed_url(cx: &mut TestAppContext
 
 #[gpui::test]
 fn review_workbench_comments_inline_composer_reply_and_resolve(cx: &mut TestAppContext) {
-    let (h, visual_cx) = open_connected_shell(cx, BTreeMap::new());
+    let (h, visual_cx) = open_connected_shell(cx);
     visual_cx.update(|window, cx| {
         h.shell.update(cx, |shell, cx| {
             shell.navigate(
@@ -1929,7 +1914,7 @@ fn review_workbench_comments_inline_composer_reply_and_resolve(cx: &mut TestAppC
 
 #[gpui::test]
 fn review_workbench_audit_findings_fix_queue_prompts_and_jumps(cx: &mut TestAppContext) {
-    let (h, visual_cx) = open_connected_shell(cx, BTreeMap::new());
+    let (h, visual_cx) = open_connected_shell(cx);
     visual_cx.update(|window, cx| {
         h.shell.update(cx, |shell, cx| {
             shell.navigate(
@@ -2150,7 +2135,7 @@ fn review_workbench_audit_findings_fix_queue_prompts_and_jumps(cx: &mut TestAppC
 
 #[gpui::test]
 fn review_workbench_live_stream_drafts_notifications_and_header_mutations(cx: &mut TestAppContext) {
-    let (h, visual_cx) = open_connected_shell(cx, BTreeMap::new());
+    let (h, visual_cx) = open_connected_shell(cx);
     visual_cx.update(|window, cx| {
         h.shell.update(cx, |shell, cx| {
             shell.navigate(

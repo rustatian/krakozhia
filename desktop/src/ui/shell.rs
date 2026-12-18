@@ -223,41 +223,13 @@ impl AppShell {
                     this.boot_task = None;
                 }
                 SettingsEvent::CommitConnection { cfg, meta } => {
-                    this.commit_saved_connection(cfg.clone(), meta.clone(), window, cx);
+                    this.commit_saved_connection(cfg.clone(), meta.as_ref().clone(), window, cx);
                 }
                 SettingsEvent::TokenCleared => {
                     this.handle_token_cleared(window, cx);
                 }
                 SettingsEvent::SetTheme(pref) => {
                     this.apply_and_save_theme(*pref, window, cx);
-                }
-                SettingsEvent::AddRepoMapping { slug, path } => {
-                    let mut next = this.settings.clone();
-                    next.repo_map.insert(slug.clone(), path.clone());
-                    if this.commit_settings(next, "Failed to save repository map", window, cx) {
-                        this.settings_view
-                            .update(cx, |sv, cx| sv.clear_repo_inputs(window, cx));
-                        if let Some(detail) = &this.review_detail {
-                            let repo_map = this.settings.repo_map.clone();
-                            detail.update(cx, |view, cx| view.set_repo_map(repo_map, cx));
-                        }
-                        push_toast(
-                            window,
-                            NotificationType::Success,
-                            "Saved repository mapping",
-                            cx,
-                        );
-                    }
-                }
-                SettingsEvent::RemoveRepoMapping { slug } => {
-                    let mut next = this.settings.clone();
-                    next.repo_map.remove(slug);
-                    if this.commit_settings(next, "Failed to save repository map", window, cx)
-                        && let Some(detail) = &this.review_detail
-                    {
-                        let repo_map = this.settings.repo_map.clone();
-                        detail.update(cx, |view, cx| view.set_repo_map(repo_map, cx));
-                    }
                 }
             },
         );
@@ -512,9 +484,8 @@ impl AppShell {
             return;
         }
         let connected = self.has_configured_client();
-        let repo_map = self.settings.repo_map.clone();
         let id = review_id.to_string();
-        let detail = cx.new(|cx| ReviewDetailView::new(id, repo_map, connected, window, cx));
+        let detail = cx.new(|cx| ReviewDetailView::new(id, connected, window, cx));
         let sub = cx.subscribe_in(
             &detail,
             window,
