@@ -350,11 +350,10 @@ func (s *kbServer) DeleteDocument(ctx context.Context, req *pb.DeleteDocumentReq
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
-	st, err := s.store()
-	if err != nil {
+	if _, err := s.store(); err != nil {
 		return nil, err
 	}
-	if err := st.DeleteDocument(ctx, id); err != nil {
+	if err := s.srv.DeleteDocument(ctx, id); err != nil {
 		return nil, toGRPCError(err)
 	}
 	return &pb.DeleteDocumentResponse{Deleted: id}, nil
@@ -745,11 +744,10 @@ func (s *kbServer) UpdateLearningLanguages(ctx context.Context, req *pb.UpdateLe
 }
 
 func (s *kbServer) UpdateLearningScope(ctx context.Context, req *pb.UpdateLearningScopeRequest) (*pb.UpdateLearningScopeResponse, error) {
-	st, err := s.store()
-	if err != nil {
+	if _, err := s.store(); err != nil {
 		return nil, err
 	}
-	l, err := st.UpdateLearningScope(ctx, req.GetId(), req.GetProject(), req.GetLanguages())
+	l, err := s.srv.UpdateLearningScope(ctx, req.GetId(), req.GetProject(), req.GetLanguages())
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -757,11 +755,10 @@ func (s *kbServer) UpdateLearningScope(ctx context.Context, req *pb.UpdateLearni
 }
 
 func (s *kbServer) MergeLearnings(ctx context.Context, req *pb.MergeLearningsRequest) (*pb.MergeLearningsResponse, error) {
-	st, err := s.store()
-	if err != nil {
+	if _, err := s.store(); err != nil {
 		return nil, err
 	}
-	l, err := st.MergeAndDeleteCandidateLearning(ctx, req.GetSourceId(), req.GetTargetId())
+	l, err := s.srv.MergeAndDeleteCandidateLearning(ctx, req.GetSourceId(), req.GetTargetId())
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -931,11 +928,10 @@ func (s *kbServer) ListProjectAliases(ctx context.Context, _ *pb.ListProjectAlia
 }
 
 func (s *kbServer) SetProjectAlias(ctx context.Context, req *pb.SetProjectAliasRequest) (*pb.SetProjectAliasResponse, error) {
-	st, err := s.store()
-	if err != nil {
+	if _, err := s.store(); err != nil {
 		return nil, err
 	}
-	pa, err := st.SetProjectAlias(ctx, req.GetAlias(), req.GetCanonical())
+	pa, err := s.srv.SetProjectAlias(ctx, req.GetAlias(), req.GetCanonical())
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
@@ -954,22 +950,20 @@ func (s *kbServer) DeleteProjectAlias(ctx context.Context, req *pb.DeleteProject
 	if alias == "" {
 		return nil, status.Error(codes.InvalidArgument, "alias is required")
 	}
-	st, err := s.store()
-	if err != nil {
+	if _, err := s.store(); err != nil {
 		return nil, err
 	}
-	if err := st.DeleteProjectAlias(ctx, alias); err != nil {
+	if err := s.srv.DeleteProjectAlias(ctx, alias); err != nil {
 		return nil, toGRPCError(err)
 	}
 	return &pb.DeleteProjectAliasResponse{Deleted: alias}, nil
 }
 
 func (s *kbServer) MergeProject(ctx context.Context, req *pb.MergeProjectRequest) (*pb.MergeProjectResponse, error) {
-	st, err := s.store()
-	if err != nil {
+	if _, err := s.store(); err != nil {
 		return nil, err
 	}
-	res, err := st.MergeProject(ctx, req.GetFrom(), req.GetTo())
+	res, err := s.srv.MergeProject(ctx, req.GetFrom(), req.GetTo())
 	if err != nil {
 		return nil, toGRPCError(err)
 	}

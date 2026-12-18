@@ -37,12 +37,13 @@ import (
 const testGRPCToken = "test-grpc-token"
 
 type grpcTestEnv struct {
-	grpcSrv *Server
-	ops     pb.OpsServiceClient
-	kb      pb.KnowledgeServiceClient
-	reviews pb.ReviewServiceClient
-	tuts    pb.TutorialServiceClient
-	health  healthpb.HealthClient
+	grpcSrv   *Server
+	ops       pb.OpsServiceClient
+	workspace pb.WorkspaceServiceClient
+	kb        pb.KnowledgeServiceClient
+	reviews   pb.ReviewServiceClient
+	tuts      pb.TutorialServiceClient
+	health    healthpb.HealthClient
 }
 
 type stubInference struct {
@@ -147,12 +148,13 @@ func newGRPCTestEnv(t *testing.T, cfg server.Config, token string) *grpcTestEnv 
 	})
 
 	return &grpcTestEnv{
-		grpcSrv: grpcSrv,
-		ops:     pb.NewOpsServiceClient(conn),
-		kb:      pb.NewKnowledgeServiceClient(conn),
-		reviews: pb.NewReviewServiceClient(conn),
-		tuts:    pb.NewTutorialServiceClient(conn),
-		health:  healthpb.NewHealthClient(conn),
+		grpcSrv:   grpcSrv,
+		ops:       pb.NewOpsServiceClient(conn),
+		workspace: pb.NewWorkspaceServiceClient(conn),
+		kb:        pb.NewKnowledgeServiceClient(conn),
+		reviews:   pb.NewReviewServiceClient(conn),
+		tuts:      pb.NewTutorialServiceClient(conn),
+		health:    healthpb.NewHealthClient(conn),
 	}
 }
 

@@ -34,6 +34,7 @@ const (
 var trackedHealthServices = []string{
 	"",
 	pb.OpsService_ServiceDesc.ServiceName,
+	pb.WorkspaceService_ServiceDesc.ServiceName,
 	pb.KnowledgeService_ServiceDesc.ServiceName,
 	pb.ReviewService_ServiceDesc.ServiceName,
 	pb.TutorialService_ServiceDesc.ServiceName,
@@ -89,6 +90,7 @@ func New(cfg Config) *Server {
 
 	if cfg.Server != nil {
 		pb.RegisterOpsServiceServer(s.grpc, &opsServer{srv: cfg.Server, done: s.done})
+		pb.RegisterWorkspaceServiceServer(s.grpc, &workspaceServer{srv: cfg.Server, done: s.done})
 		pb.RegisterKnowledgeServiceServer(s.grpc, &kbServer{srv: cfg.Server})
 		pb.RegisterReviewServiceServer(s.grpc, &reviewServer{srv: cfg.Server})
 		pb.RegisterTutorialServiceServer(s.grpc, &tutorialServer{srv: cfg.Server})

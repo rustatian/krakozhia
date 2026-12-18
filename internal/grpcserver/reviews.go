@@ -660,7 +660,7 @@ func (s *reviewServer) WatchReviewEvents(req *pb.WatchReviewEventsRequest, strea
 		func(ev api.ReviewEvent) error {
 			return stream.Send(&pb.WatchReviewEventsResponse{
 				Payload: &pb.WatchReviewEventsResponse_Event{
-					Event: reviewEventToProto(&ev),
+					Event: reviewEventToProto(stream.Context(), s.srv.Reviews(), &ev),
 				},
 			})
 		},

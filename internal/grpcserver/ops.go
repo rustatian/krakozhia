@@ -2,15 +2,14 @@ package grpcserver
 
 import (
 	"context"
-	"maps"
 	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
@@ -18,9 +17,9 @@ import (
 )
 
 const (
-	defaultJobsPollInterval = 3 * time.Second
-	minJobsPollSeconds      = 1
-	maxJobsPollSeconds      = 60
+	defaultJobsSafetyInterval = 30 * time.Second
+	minJobsPollSeconds        = 1
+	maxJobsPollSeconds        = 60
 )
 
 type opsServer struct {
@@ -29,41 +28,45 @@ type opsServer struct {
 	done <-chan struct{}
 }
 
-func (s *opsServer) GetMeta(ctx context.Context, _ *pb.GetMetaRequest) (*pb.GetMetaResponse, error) {
+func probeServerMeta(ctx context.Context, srv *server.Server) *pb.GetMetaResponse {
 	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	dbStatus, infStatus, _ := s.srv.CheckHealth(probeCtx)
-
-	var protoStats *pb.StoreStats
-	if st := s.srv.Store(); st != nil {
-		if stats, err := st.Stats(probeCtx); err == nil {
-			protoStats = storeStatsToProto(&stats)
-		}
-	}
+	dbStatus, infStatus, _ := srv.CheckHealth(probeCtx)
 
 	var (
 		temporalUIURL   string
 		temporalEnabled bool
 		branchEnabled   bool
 	)
-	if rev := s.srv.Reviews(); rev != nil {
+	if rev := srv.Reviews(); rev != nil {
 		temporalUIURL = rev.TemporalUIURL()
 		temporalEnabled = rev.HasAuditWorkflow()
 		branchEnabled = rev.HasBranchSyncer()
 	}
 
 	return &pb.GetMetaResponse{
-		Version:           s.srv.Version(),
-		PublicUrl:         s.srv.PublicURL(),
+		Version:           srv.Version(),
+		PublicUrl:         srv.PublicURL(),
 		TemporalUiUrl:     temporalUIURL,
-		InferenceEnabled:  s.srv.HasInference(),
-		GithubSyncEnabled: s.srv.HasGitHubSync(),
+		InferenceEnabled:  srv.HasInference(),
+		GithubSyncEnabled: srv.HasGitHubSync(),
 		TemporalEnabled:   temporalEnabled,
 		BranchSyncEnabled: branchEnabled,
 		DatabaseStatus:    dbStatus,
 		InferenceStatus:   infStatus,
-		Stats:             protoStats,
-	}, nil
+	}
+}
+
+func (s *opsServer) GetMeta(ctx context.Context, _ *pb.GetMetaRequest) (*pb.GetMetaResponse, error) {
+	meta := probeServerMeta(ctx, s.srv)
+	if st := s.srv.Store(); st != nil {
+		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if stats, err := st.Stats(probeCtx); err == nil {
+			meta.Stats = storeStatsToProto(&stats)
+		}
+	}
+	return meta, nil
 }
 
 func (s *opsServer) GetPrompts(_ context.Context, _ *pb.GetPromptsRequest) (*pb.GetPromptsResponse, error) {
@@ -113,6 +116,13 @@ func (s *opsServer) ListJobs(ctx context.Context, req *pb.ListJobsRequest) (*pb.
 	}, nil
 }
 
+func isRelevantJobEvent(ev *eventbus.Event, filterProject string) bool {
+	if ev == nil || (!ev.AffectsJobs && ev.Topic != eventbus.TopicJob) {
+		return false
+	}
+	return filterProject == "" || ev.Project == "" || ev.Topic == eventbus.TopicProject || ev.Project == filterProject
+}
+
 func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStreamingServer[pb.WatchJobsResponse]) error {
 	cleanStatus, err := jobStatusFromProto(req.GetStatus())
 	if err != nil {
@@ -125,14 +135,20 @@ func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStream
 	if st == nil {
 		return status.Error(codes.Unavailable, "store is not configured")
 	}
-	interval := defaultJobsPollInterval
+	safetyInterval := defaultJobsSafetyInterval
 	if secs := int(req.GetPollIntervalSeconds()); secs > 0 {
 		secs = min(max(secs, minJobsPollSeconds), maxJobsPollSeconds)
-		interval = time.Duration(secs) * time.Second
+		safetyInterval = time.Duration(secs) * time.Second
 	}
 
+	project := req.GetProject()
+	limit := int(req.GetLimit())
+
+	sub := s.srv.EventBus().Subscribe()
+	defer sub.Close()
+
 	ctx := stream.Context()
-	prev, err := buildJobsWatchEvent(ctx, st, req.GetProject(), cleanStatus, int(req.GetLimit()))
+	prev, err := buildJobsWatchEvent(ctx, st, project, cleanStatus, limit)
 	if err != nil {
 		return toGRPCError(err)
 	}
@@ -140,8 +156,23 @@ func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStream
 		return err
 	}
 
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(safetyInterval)
 	defer ticker.Stop()
+
+	sendIfChanged := func() error {
+		next, err := buildJobsWatchEvent(ctx, st, project, cleanStatus, limit)
+		if err != nil {
+			return toGRPCError(err)
+		}
+		if jobsWatchEqual(prev, next) {
+			return nil
+		}
+		if err := stream.Send(next); err != nil {
+			return err
+		}
+		prev = next
+		return nil
+	}
 
 	for {
 		select {
@@ -150,17 +181,42 @@ func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStream
 		case <-s.done:
 			return nil
 		case <-ticker.C:
-			next, err := buildJobsWatchEvent(ctx, st, req.GetProject(), cleanStatus, int(req.GetLimit()))
-			if err != nil {
-				return toGRPCError(err)
-			}
-			if jobsWatchEqual(prev, next) {
-				continue
-			}
-			if err := stream.Send(next); err != nil {
+			if err := sendIfChanged(); err != nil {
 				return err
 			}
-			prev = next
+		case ev, ok := <-sub.Events():
+			if !ok {
+				return nil
+			}
+			relevant := sub.TakeOverflow() || isRelevantJobEvent(&ev, project)
+			closed := false
+		drainLoop:
+			for {
+				select {
+				case nextEv, ok := <-sub.Events():
+					if !ok {
+						closed = true
+						break drainLoop
+					}
+					if isRelevantJobEvent(&nextEv, project) {
+						relevant = true
+					}
+				default:
+					break drainLoop
+				}
+			}
+			if sub.TakeOverflow() {
+				relevant = true
+			}
+			if closed {
+				return nil
+			}
+			if !relevant {
+				continue
+			}
+			if err := sendIfChanged(); err != nil {
+				return err
+			}
 		}
 	}
 }
@@ -207,17 +263,5 @@ func jobsWatchEqual(a, b *pb.WatchJobsResponse) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	if !maps.Equal(a.GetCountsByStatus(), b.GetCountsByStatus()) {
-		return false
-	}
-	aj, bj := a.GetJobs(), b.GetJobs()
-	if len(aj) != len(bj) {
-		return false
-	}
-	for i := range aj {
-		if !proto.Equal(aj[i], bj[i]) {
-			return false
-		}
-	}
-	return true
+	return jobSlicesEqual(a.GetJobs(), b.GetJobs(), a.GetCountsByStatus(), b.GetCountsByStatus())
 }

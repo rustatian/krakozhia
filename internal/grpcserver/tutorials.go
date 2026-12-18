@@ -330,7 +330,7 @@ func (s *tutorialServer) WatchTutorialEvents(req *pb.WatchTutorialEventsRequest,
 		func(ev api.TutorialEvent) error {
 			return stream.Send(&pb.WatchTutorialEventsResponse{
 				Payload: &pb.WatchTutorialEventsResponse_Event{
-					Event: tutorialEventToProto(&ev),
+					Event: tutorialEventToProto(stream.Context(), s.srv.Tutorials(), &ev),
 				},
 			})
 		},
@@ -347,7 +347,7 @@ func (s *tutorialServer) WatchGlobalTutorialEvents(req *pb.WatchGlobalTutorialEv
 		},
 		func(ev api.TutorialEvent) error {
 			return stream.Send(&pb.WatchGlobalTutorialEventsResponse{
-				Event: tutorialEventToProto(&ev),
+				Event: tutorialEventToProto(stream.Context(), s.srv.Tutorials(), &ev),
 			})
 		},
 	)
