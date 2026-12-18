@@ -1,4 +1,4 @@
-// Package tutorialworker implements the local SSE tutorial generation and learner Q&A worker.
+// Package tutorialworker implements the local gRPC tutorial generation and learner Q&A worker.
 package tutorialworker
 
 import (
@@ -146,7 +146,7 @@ func newTutorialWorker(client *apiclient.Client, cfg *Config) *tutorialWorker {
 	}
 }
 
-// Run streams tutorial events over SSE and processes generation and learner Q&A jobs until ctx is canceled.
+// Run streams tutorial events over gRPC and processes generation and learner Q&A jobs until ctx is canceled.
 func Run(ctx context.Context, client *apiclient.Client, cfg *Config) error {
 	if err := validateConfig(cfg); err != nil {
 		return err

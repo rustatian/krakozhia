@@ -343,6 +343,7 @@ func TestClassifyCLIAndAPIErrors(t *testing.T) {
 		{name: "not_found_invalid_input", code: codes.NotFound, wantNonRetryable: true, wantType: reviewwf.ErrTypeInvalidInput},
 		{name: "already_exists_invalid_input", code: codes.AlreadyExists, wantNonRetryable: true, wantType: reviewwf.ErrTypeInvalidInput},
 		{name: "failed_precondition_invalid_input", code: codes.FailedPrecondition, wantNonRetryable: true, wantType: reviewwf.ErrTypeInvalidInput},
+		{name: "unimplemented_invalid_input", code: codes.Unimplemented, wantNonRetryable: true, wantType: reviewwf.ErrTypeInvalidInput},
 		{name: "unavailable_retryable", code: codes.Unavailable, wantNonRetryable: false},
 	}
 	for _, tc := range apiCases {

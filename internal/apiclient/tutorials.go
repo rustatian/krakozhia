@@ -3,7 +3,6 @@ package apiclient
 import (
 	"context"
 	"errors"
-	"io"
 	"strings"
 	"time"
 
@@ -221,34 +220,16 @@ func (c *Client) WatchTutorial(ctx context.Context, tutorialID string, afterComm
 			AfterComment: cursor,
 		})
 		if err != nil {
-			if ctx.Err() != nil {
-				return false, true, ctx.Err()
-			}
-			wrapped := wrapGRPCError(attemptCtx, err)
-			if isPermanentGRPCError(wrapped) {
-				return false, true, wrapped
-			}
-			return false, false, wrapped
+			return classifyWatchErr(ctx, attemptCtx, err, false)
 		}
 
 		for {
 			frame, recvErr := stream.Recv()
 			if recvErr != nil {
-				if ctx.Err() != nil {
-					return progressed, true, ctx.Err()
-				}
-				if errors.Is(recvErr, io.EOF) {
-					return progressed, false, nil
-				}
-				wrapped := wrapGRPCError(attemptCtx, recvErr)
-				if isPermanentGRPCError(wrapped) {
-					return progressed, true, wrapped
-				}
-				return progressed, false, wrapped
+				return classifyWatchErr(ctx, attemptCtx, recvErr, progressed)
 			}
 			switch payload := frame.GetPayload().(type) {
 			case *pb.WatchTutorialEventsResponse_InitialState:
-				progressed = true
 			case *pb.WatchTutorialEventsResponse_Event:
 				progressed = true
 				ev := tutorialEventFromProto(payload.Event)
@@ -286,30 +267,13 @@ func (c *Client) StreamTutorialEvents(ctx context.Context, afterComment int64, s
 			StaleAfterSeconds: staleSec,
 		})
 		if err != nil {
-			if ctx.Err() != nil {
-				return false, true, ctx.Err()
-			}
-			wrapped := wrapGRPCError(attemptCtx, err)
-			if isPermanentGRPCError(wrapped) {
-				return false, true, wrapped
-			}
-			return false, false, wrapped
+			return classifyWatchErr(ctx, attemptCtx, err, false)
 		}
 
 		for {
 			frame, recvErr := stream.Recv()
 			if recvErr != nil {
-				if ctx.Err() != nil {
-					return progressed, true, ctx.Err()
-				}
-				if errors.Is(recvErr, io.EOF) {
-					return progressed, false, nil
-				}
-				wrapped := wrapGRPCError(attemptCtx, recvErr)
-				if isPermanentGRPCError(wrapped) {
-					return progressed, true, wrapped
-				}
-				return progressed, false, wrapped
+				return classifyWatchErr(ctx, attemptCtx, recvErr, progressed)
 			}
 			progressed = true
 			ev := tutorialEventFromProto(frame.GetEvent())

@@ -59,6 +59,10 @@ func (c *Client) CreateReview(ctx context.Context, req *api.CreateReviewRequest)
 
 // AddReviewRevision appends revision N+1 to an existing review.
 func (c *Client) AddReviewRevision(ctx context.Context, reviewID string, req *api.AddReviewRevisionRequest) (api.CreateReviewResponse, error) {
+	cleanID := strings.TrimSpace(reviewID)
+	if cleanID == "" {
+		return api.CreateReviewResponse{}, errors.New("review id is required")
+	}
 	if req == nil {
 		req = &api.AddReviewRevisionRequest{}
 	}
@@ -74,7 +78,7 @@ func (c *Client) AddReviewRevision(ctx context.Context, reviewID string, req *ap
 	defer cancel()
 
 	resp, err := c.reviews.AddReviewRevision(callCtx, &pb.AddReviewRevisionRequest{
-		ReviewId:       reviewID,
+		ReviewId:       cleanID,
 		RepoFullName:   req.RepoFullName,
 		Title:          req.Title,
 		HeadSha:        req.HeadSHA,
@@ -175,34 +179,16 @@ func (c *Client) WatchReview(ctx context.Context, reviewID string, afterComment 
 			IgnoreApprovedRevision: clampInt32(ignoreApprovedRev),
 		})
 		if err != nil {
-			if ctx.Err() != nil {
-				return false, true, ctx.Err()
-			}
-			wrapped := wrapGRPCError(attemptCtx, err)
-			if isPermanentGRPCError(wrapped) {
-				return false, true, wrapped
-			}
-			return false, false, wrapped
+			return classifyWatchErr(ctx, attemptCtx, err, false)
 		}
 
 		for {
 			frame, recvErr := stream.Recv()
 			if recvErr != nil {
-				if ctx.Err() != nil {
-					return progressed, true, ctx.Err()
-				}
-				if errors.Is(recvErr, io.EOF) {
-					return progressed, false, nil
-				}
-				wrapped := wrapGRPCError(attemptCtx, recvErr)
-				if isPermanentGRPCError(wrapped) {
-					return progressed, true, wrapped
-				}
-				return progressed, false, wrapped
+				return classifyWatchErr(ctx, attemptCtx, recvErr, progressed)
 			}
 			switch payload := frame.GetPayload().(type) {
 			case *pb.WatchReviewEventsResponse_InitialState:
-				progressed = true
 				if init := payload.InitialState; init != nil {
 					st := reviewStatusFromProto(init.GetReviewStatus())
 					if st != "" && st != store.ReviewStatusApproved {
@@ -261,6 +247,20 @@ func isAgentWakeupEvent(ev *api.ReviewEvent, ignoreApproved bool) bool {
 	return false
 }
 
+func classifyWatchErr(ctx, attemptCtx context.Context, err error, progressed bool) (bool, bool, error) {
+	if ctx.Err() != nil {
+		return progressed, true, ctx.Err()
+	}
+	if errors.Is(err, io.EOF) {
+		return progressed, false, nil
+	}
+	wrapped := wrapGRPCError(attemptCtx, err)
+	if isPermanentGRPCError(wrapped) {
+		return progressed, true, wrapped
+	}
+	return progressed, false, wrapped
+}
+
 func retryWatchLoop(ctx context.Context, runAttempt func(attemptCtx context.Context) (progressed bool, done bool, err error)) error {
 	attempt := 0
 	for {
@@ -281,7 +281,7 @@ func retryWatchLoop(ctx context.Context, runAttempt func(attemptCtx context.Cont
 			delay = watchBackoffs[min(attempt, len(watchBackoffs)-1)]
 			attempt++
 		}
-		if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
+		if sleepErr := watchSleep(ctx, delay); sleepErr != nil {
 			return sleepErr
 		}
 	}

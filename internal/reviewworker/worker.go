@@ -776,7 +776,7 @@ func classifyAPIError(ctx context.Context, err error) error {
 	switch apiErr.Code {
 	case codes.Unauthenticated, codes.PermissionDenied:
 		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeAuthExpired, err)
-	case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition:
+	case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition, codes.Unimplemented:
 		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
 	default:
 		return err
@@ -812,7 +812,7 @@ func (a *reviewWorkerActivities) handleReviewerError(
 		switch apiErr.Code {
 		case codes.Unauthenticated, codes.PermissionDenied:
 			hints.authExpired = true
-		case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition:
+		case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition, codes.Unimplemented:
 			hints.invalidInput = true
 		default:
 		}

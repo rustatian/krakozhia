@@ -2,9 +2,16 @@ package apiclient
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
+	"math/big"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,6 +20,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/encoding/gzip"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/stats"
@@ -165,11 +173,7 @@ func (h *compressionStatsHandler) HandleConn(context.Context, stats.ConnStats) {
 func (h *compressionStatsHandler) snapshot() ([]string, []payloadStats) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	comps := make([]string, len(h.compressions))
-	copy(comps, h.compressions)
-	out := make([]payloadStats, len(h.payloads))
-	copy(out, h.payloads)
-	return comps, out
+	return slices.Clone(h.compressions), slices.Clone(h.payloads)
 }
 
 func TestParseGRPCTarget(t *testing.T) {
@@ -231,6 +235,9 @@ func TestClientBaseURLDefaults(t *testing.T) {
 		{name: "https_sets_default_base", target: "https://kb.example.com/", wantBase: "https://kb.example.com", resolveIn: "/reviews/rev_1", wantOut: "https://kb.example.com/reviews/rev_1"},
 		{name: "http_sets_default_base", target: "HTTP://127.0.0.1:8080/", wantBase: "HTTP://127.0.0.1:8080", resolveIn: "https://other/x", wantOut: "https://other/x"},
 		{name: "grpc_keeps_empty_base", target: "grpc://127.0.0.1:9090", wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
+		{name: "host_port_keeps_empty_base", target: "127.0.0.1:9090", wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
+		{name: "ignores_non_http_with_base_url_grpc", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("grpc://127.0.0.1:9090")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
+		{name: "ignores_non_http_with_base_url_hostport", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("127.0.0.1:9090")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
 		{name: "with_base_url_overrides", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("https://web.example.com/")}, wantBase: "https://web.example.com", resolveIn: "/tutorials/tut_1", wantOut: "https://web.example.com/tutorials/tut_1"},
 	}
 
@@ -418,6 +425,9 @@ func TestClientCompressionAndLargeMessages(t *testing.T) {
 		Files: []store.ReviewFileInput{{Path: "a.go", AfterContent: bigContent}},
 	}); err != nil {
 		t.Fatalf("AddReviewRevision: %v", err)
+	}
+	if _, err := client.AddReviewRevision(t.Context(), "   ", nil); err == nil || !strings.Contains(err.Error(), "review id is required") {
+		t.Fatalf("AddReviewRevision blank id err = %v, want review id is required", err)
 	}
 	if _, err := client.PushTutorialSteps(t.Context(), "tut_1", "claim", []store.TutorialStepUploadInput{{
 		StepIndex: 1,
@@ -703,5 +713,229 @@ func TestClientKBFilterNormalization(t *testing.T) {
 	chatHashes, err := client.ListChatHashes(t.Context())
 	if err != nil || chatHashes == nil || len(chatHashes) != 0 {
 		t.Fatalf("ListChatHashes empty = %v, %#v", err, chatHashes)
+	}
+}
+
+func TestWatchBackoffWithoutLiveEvents(t *testing.T) {
+	prevSleep := watchSleep
+	t.Cleanup(func() {
+		watchSleep = prevSleep
+	})
+
+	cases := []struct {
+		name string
+		run  func(context.Context, *Client) error
+	}{
+		{
+			name: "WatchReview",
+			run: func(ctx context.Context, c *Client) error {
+				ev, err := c.WatchReview(ctx, "rev_1", 0, false)
+				if err == nil && ev.Event != "review.deleted" {
+					return errors.New("unexpected event: " + ev.Event)
+				}
+				return err
+			},
+		},
+		{
+			name: "WatchTutorial",
+			run: func(ctx context.Context, c *Client) error {
+				ev, err := c.WatchTutorial(ctx, "tut_1", 0)
+				if err == nil && ev.Event != "tutorial.deleted" {
+					return errors.New("unexpected event: " + ev.Event)
+				}
+				return err
+			},
+		},
+	}
+
+	wantDelays := []time.Duration{
+		time.Second,
+		2 * time.Second,
+		5 * time.Second,
+		10 * time.Second,
+		10 * time.Second,
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var delays []time.Duration
+			watchSleep = func(_ context.Context, d time.Duration) error {
+				delays = append(delays, d)
+				return nil
+			}
+
+			var revAttempts, tutAttempts atomic.Int32
+			lis, _ := startFakeGRPCServer(t, func(s *grpc.Server) {
+				pb.RegisterReviewServiceServer(s, &fakeReviewServer{
+					onWatchReviewEvts: func(req *pb.WatchReviewEventsRequest, stream grpc.ServerStreamingServer[pb.WatchReviewEventsResponse]) error {
+						if err := stream.Send(&pb.WatchReviewEventsResponse{
+							Payload: &pb.WatchReviewEventsResponse_InitialState{
+								InitialState: &pb.ReviewInitialState{
+									ReviewId:        req.GetReviewId(),
+									ReviewStatus:    pb.ReviewStatus_REVIEW_STATUS_OPEN,
+									CurrentRevision: 1,
+								},
+							},
+						}); err != nil {
+							return err
+						}
+						if revAttempts.Add(1) <= int32(len(wantDelays)) {
+							return nil
+						}
+						return stream.Send(&pb.WatchReviewEventsResponse{
+							Payload: &pb.WatchReviewEventsResponse_Event{
+								Event: &pb.ReviewEvent{
+									Event:    "review.deleted",
+									ReviewId: req.GetReviewId(),
+								},
+							},
+						})
+					},
+				})
+				pb.RegisterTutorialServiceServer(s, &fakeTutorialServer{
+					onWatchEvents: func(req *pb.WatchTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchTutorialEventsResponse]) error {
+						if err := stream.Send(&pb.WatchTutorialEventsResponse{
+							Payload: &pb.WatchTutorialEventsResponse_InitialState{
+								InitialState: &pb.TutorialInitialState{
+									TutorialId: req.GetTutorialId(),
+									Status:     pb.TutorialStatus_TUTORIAL_STATUS_READY,
+								},
+							},
+						}); err != nil {
+							return err
+						}
+						if tutAttempts.Add(1) <= int32(len(wantDelays)) {
+							return nil
+						}
+						return stream.Send(&pb.WatchTutorialEventsResponse{
+							Payload: &pb.WatchTutorialEventsResponse_Event{
+								Event: &pb.TutorialEvent{
+									Event:      "tutorial.deleted",
+									TutorialId: req.GetTutorialId(),
+								},
+							},
+						})
+					},
+				})
+			})
+
+			client, err := New("passthrough:///bufnet", "tok", WithDialOptions(newBufconnDialer(lis)))
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			defer func() { _ = client.Close() }()
+
+			if err := tc.run(t.Context(), client); err != nil {
+				t.Fatalf("%s error = %v", tc.name, err)
+			}
+			if !slices.Equal(delays, wantDelays) {
+				t.Fatalf("backoff delays = %v, want %v", delays, wantDelays)
+			}
+		})
+	}
+}
+
+func TestNewTLSDialAndRPC(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		t.Fatalf("rand.Int: %v", err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber: serial,
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+	}
+	derBytes, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	cert, err := x509.ParseCertificate(derBytes)
+	if err != nil {
+		t.Fatalf("ParseCertificate: %v", err)
+	}
+	srvCert := tls.Certificate{
+		Certificate: [][]byte{derBytes},
+		PrivateKey:  key,
+	}
+
+	var lc net.ListenConfig
+	lis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	var sawAuth atomic.Bool
+	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{
+		Certificates: []tls.Certificate{srvCert},
+		MinVersion:   tls.VersionTLS12,
+	})))
+	pb.RegisterKnowledgeServiceServer(srv, &fakeKBServer{
+		onNoteHashes: func(ctx context.Context, _ *pb.ListNoteHashesRequest) (*pb.ListNoteHashesResponse, error) {
+			md, _ := metadata.FromIncomingContext(ctx)
+			if vals := md.Get("authorization"); len(vals) == 1 && vals[0] == "Bearer tls-tok" {
+				sawAuth.Store(true)
+			}
+			return &pb.ListNoteHashesResponse{Hashes: map[string]string{"n1": "h1"}}, nil
+		},
+	})
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- srv.Serve(lis)
+	}()
+	t.Cleanup(func() {
+		srv.Stop()
+		_ = lis.Close()
+		if serveErr := <-serveDone; serveErr != nil && !errors.Is(serveErr, grpc.ErrServerStopped) && !errors.Is(serveErr, net.ErrClosed) {
+			t.Errorf("tls Serve error: %v", serveErr)
+		}
+	})
+
+	untrustedClient, err := New("grpcs://"+lis.Addr().String(), "tls-tok")
+	if err != nil {
+		t.Fatalf("New untrusted: %v", err)
+	}
+	defer func() { _ = untrustedClient.Close() }()
+
+	failCtx, failCancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer failCancel()
+	if _, rpcErr := untrustedClient.ListNoteHashes(failCtx); rpcErr == nil {
+		t.Fatal("expected TLS verification failure for untrusted self-signed cert")
+	} else if apiErr, ok := errors.AsType[*APIError](rpcErr); !ok || apiErr.Code != codes.Unavailable {
+		t.Fatalf("expected Unavailable TLS handshake error, got %v", rpcErr)
+	}
+
+	_, port, err := net.SplitHostPort(lis.Addr().String())
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	trustedClient, err := New(
+		"grpcs://localhost:"+port,
+		"tls-tok",
+		WithDialOptions(grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{
+			RootCAs:    pool,
+			ServerName: "localhost",
+			MinVersion: tls.VersionTLS12,
+		}))),
+	)
+	if err != nil {
+		t.Fatalf("New trusted: %v", err)
+	}
+	defer func() { _ = trustedClient.Close() }()
+
+	hashes, err := trustedClient.ListNoteHashes(t.Context())
+	if err != nil {
+		t.Fatalf("trusted ListNoteHashes: %v", err)
+	}
+	if !sawAuth.Load() || hashes["n1"] != "h1" {
+		t.Fatalf("unexpected TLS RPC result: sawAuth=%v hashes=%v", sawAuth.Load(), hashes)
 	}
 }

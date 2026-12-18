@@ -660,6 +660,7 @@ func TestConfigValidation(t *testing.T) {
 		wantErr              bool
 		wantSourceAgent      string
 		wantURL              string
+		wantEmptyURL         bool
 		wantGRPCURL          string
 		wantEffectiveGRPCURL string
 	}{
@@ -733,6 +734,19 @@ func TestConfigValidation(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:                 "allows empty url when grpc_url is set",
+			json:                 `{"url":"","grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:              false,
+			wantEmptyURL:         true,
+			wantGRPCURL:          "grpc://127.0.0.1:9090",
+			wantEffectiveGRPCURL: "grpc://127.0.0.1:9090",
+		},
+		{
+			name:    "rejects empty url when grpc_url is unset",
+			json:    `{"url":"","token":"tok-123"}`,
+			wantErr: true,
+		},
+		{
 			name:                 "env KRAKOZHIA_GRPC_URL overrides file grpc_url",
 			json:                 `{"grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
 			envGRPCURL:           "grpcs://override.example.com:9443",
@@ -772,7 +786,7 @@ func TestConfigValidation(t *testing.T) {
 				return
 			}
 			wantURL := tc.wantURL
-			if wantURL == "" {
+			if !tc.wantEmptyURL && wantURL == "" {
 				wantURL = clibase.DefaultURL
 			}
 			wantEffective := tc.wantEffectiveGRPCURL

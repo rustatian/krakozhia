@@ -360,7 +360,7 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 		rows, err = client.ListLearnings(ctx, opts)
 	})
 	wg.Go(func() {
-		// Curated resource injection is best-effort so older servers without /api/v1/resources still serve learnings.
+		// Curated resource injection is best-effort so older servers without ListResources still serve learnings.
 		if resRows, resErr := client.ListResources(ctx, &resOpts); resErr == nil {
 			resources = resRows
 		}

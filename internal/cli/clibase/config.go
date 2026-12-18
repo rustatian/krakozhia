@@ -108,8 +108,8 @@ func LoadConfig() (Config, error) {
 }
 
 func validateConfig(cfg Config) error {
-	if cfg.URL == "" {
-		return errors.New("config url is required")
+	if cfg.EffectiveGRPCURL() == "" {
+		return errors.New("config url or grpc_url is required")
 	}
 	if err := apiclient.ValidateGRPCURL(cfg.EffectiveGRPCURL()); err != nil {
 		return fmt.Errorf("config grpc_url: %w", err)

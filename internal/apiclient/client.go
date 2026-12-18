@@ -18,7 +18,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
-	_ "google.golang.org/grpc/encoding/gzip" // Register gzip compressor for large unary uploads.
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -45,8 +44,6 @@ var watchBackoffs = []time.Duration{
 type clientOptions struct {
 	baseURL    string
 	maxMsgSize int
-	timeout    time.Duration
-	keepalive  keepalive.ClientParameters
 	dialOpts   []grpc.DialOption
 }
 
@@ -56,7 +53,7 @@ type Option func(*clientOptions)
 // WithBaseURL sets the web base URL used to expand relative review and tutorial links.
 func WithBaseURL(raw string) Option {
 	return func(o *clientOptions) {
-		o.baseURL = strings.TrimRight(strings.TrimSpace(raw), "/")
+		o.baseURL = raw
 	}
 }
 
@@ -64,20 +61,6 @@ func WithBaseURL(raw string) Option {
 func WithMaxMsgSize(bytes int) Option {
 	return func(o *clientOptions) {
 		o.maxMsgSize = bytes
-	}
-}
-
-// WithTimeout sets the default deadline applied to unary RPC calls.
-func WithTimeout(d time.Duration) Option {
-	return func(o *clientOptions) {
-		o.timeout = d
-	}
-}
-
-// WithKeepaliveParams overrides HTTP/2 client keepalive parameters.
-func WithKeepaliveParams(p keepalive.ClientParameters) Option {
-	return func(o *clientOptions) {
-		o.keepalive = p
 	}
 }
 
@@ -175,16 +158,19 @@ func parseGRPCTarget(raw string) (target string, useTLS bool, serverName string,
 	return net.JoinHostPort(host, port), useTLS, host, nil
 }
 
+func normalizeBaseURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return strings.TrimRight(trimmed, "/")
+	}
+	return ""
+}
+
 // New constructs a lazy gRPC API client for target and bearer token.
 func New(target, token string, opts ...Option) (*Client, error) {
 	o := clientOptions{
 		maxMsgSize: defaultMaxMsgBytes,
-		timeout:    defaultUnaryTimeout,
-		keepalive: keepalive.ClientParameters{
-			Time:                defaultKeepaliveTime,
-			Timeout:             defaultKeepaliveWait,
-			PermitWithoutStream: true,
-		},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -210,18 +196,15 @@ func New(target, token string, opts ...Option) (*Client, error) {
 	}
 
 	cleanToken := strings.TrimSpace(token)
-	baseURL := o.baseURL
-	if baseURL == "" {
-		trimmedTarget := strings.TrimSpace(target)
-		lowerTarget := strings.ToLower(trimmedTarget)
-		if strings.HasPrefix(lowerTarget, "http://") || strings.HasPrefix(lowerTarget, "https://") {
-			baseURL = strings.TrimRight(trimmedTarget, "/")
-		}
-	}
+	baseURL := cmp.Or(normalizeBaseURL(o.baseURL), normalizeBaseURL(target))
 	dialOpts := make([]grpc.DialOption, 0, 5+len(o.dialOpts))
 	dialOpts = append(dialOpts,
 		grpc.WithTransportCredentials(creds),
-		grpc.WithKeepaliveParams(o.keepalive),
+		grpc.WithKeepaliveParams(keepalive.ClientParameters{
+			Time:                defaultKeepaliveTime,
+			Timeout:             defaultKeepaliveWait,
+			PermitWithoutStream: true,
+		}),
 		grpc.WithDefaultCallOptions(
 			grpc.MaxCallRecvMsgSize(o.maxMsgSize),
 			grpc.MaxCallSendMsgSize(o.maxMsgSize),
@@ -245,7 +228,7 @@ func New(target, token string, opts ...Option) (*Client, error) {
 		reviews: pb.NewReviewServiceClient(conn),
 		tuts:    pb.NewTutorialServiceClient(conn),
 	}
-	c.timeoutNS.Store(int64(o.timeout))
+	c.timeoutNS.Store(int64(defaultUnaryTimeout))
 	return c, nil
 }
 
@@ -391,6 +374,8 @@ func isPermanentGRPCError(err error) bool {
 		return false
 	}
 }
+
+var watchSleep = sleepWithContext
 
 func sleepWithContext(ctx context.Context, d time.Duration) error {
 	t := time.NewTimer(d)
