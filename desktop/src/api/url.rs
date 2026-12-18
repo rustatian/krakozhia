@@ -26,19 +26,33 @@ fn parse_port(raw: &str) -> Result<u16, ApiError> {
     Ok(port)
 }
 
+struct HostPort<'a> {
+    host: String,
+    port_str: &'a str,
+}
+
+struct SchemeSpec {
+    use_tls: bool,
+    default_port: u16,
+    normalized_scheme: &'static str,
+}
+
 fn parse_bare_host_port(raw: &str) -> Result<NormalizedTarget, ApiError> {
     if raw.contains('/') || raw.contains('?') || raw.contains('#') || raw.contains('@') {
         return Err(ApiError::InvalidUrl(format!(
             "invalid grpc target {raw:?}: expected host:port or url"
         )));
     }
-    let (host, port_str) = if let Some(rest) = raw.strip_prefix('[') {
+    let split = if let Some(rest) = raw.strip_prefix('[') {
         let (addr, port_part) = rest.split_once("]:").ok_or_else(|| {
             ApiError::InvalidUrl(format!("invalid grpc target {raw:?}: expected [ipv6]:port"))
         })?;
         addr.parse::<Ipv6Addr>()
             .map_err(|_| ApiError::InvalidUrl(format!("invalid ipv6 host {addr:?} in {raw:?}")))?;
-        (format!("[{addr}]"), port_part)
+        HostPort {
+            host: format!("[{addr}]"),
+            port_str: port_part,
+        }
     } else {
         let (host, port_part) = raw.rsplit_once(':').ok_or_else(|| {
             ApiError::InvalidUrl(format!(
@@ -50,13 +64,16 @@ fn parse_bare_host_port(raw: &str) -> Result<NormalizedTarget, ApiError> {
                 "invalid grpc target {raw:?}: expected host:port or url"
             )));
         }
-        (host.trim().to_string(), port_part)
+        HostPort {
+            host: host.trim().to_string(),
+            port_str: port_part,
+        }
     };
-    let port = parse_port(port_str)?;
+    let port = parse_port(split.port_str)?;
     let use_tls = port == 443;
     let scheme = if use_tls { "https" } else { "http" };
     Ok(NormalizedTarget {
-        uri: format!("{scheme}://{host}:{port}"),
+        uri: format!("{scheme}://{}:{port}", split.host),
         use_tls,
     })
 }
@@ -130,10 +147,22 @@ pub fn normalize_grpc_url(raw: &str) -> Result<NormalizedTarget, ApiError> {
     }
 
     let scheme_lower = parsed.scheme().to_ascii_lowercase();
-    let (use_tls, default_port, normalized_scheme) = match scheme_lower.as_str() {
-        "grpcs" | "https" => (true, 443_u16, "https"),
-        "grpc" | "h2c" => (false, 9090_u16, "http"),
-        "http" => (false, 80_u16, "http"),
+    let spec = match scheme_lower.as_str() {
+        "grpcs" | "https" => SchemeSpec {
+            use_tls: true,
+            default_port: 443,
+            normalized_scheme: "https",
+        },
+        "grpc" | "h2c" => SchemeSpec {
+            use_tls: false,
+            default_port: 9090,
+            normalized_scheme: "http",
+        },
+        "http" => SchemeSpec {
+            use_tls: false,
+            default_port: 80,
+            normalized_scheme: "http",
+        },
         _ => {
             return Err(ApiError::InvalidUrl(format!(
                 "unsupported grpc url scheme {:?}",
@@ -142,7 +171,7 @@ pub fn normalize_grpc_url(raw: &str) -> Result<NormalizedTarget, ApiError> {
         }
     };
 
-    let port = parsed.port().unwrap_or(default_port);
+    let port = parsed.port().unwrap_or(spec.default_port);
     if port == 0 {
         return Err(ApiError::InvalidUrl(format!(
             "invalid grpc url {raw:?}: port must be between 1 and 65535"
@@ -150,7 +179,7 @@ pub fn normalize_grpc_url(raw: &str) -> Result<NormalizedTarget, ApiError> {
     }
 
     Ok(NormalizedTarget {
-        uri: format!("{normalized_scheme}://{host}:{port}"),
-        use_tls,
+        uri: format!("{}://{host}:{port}", spec.normalized_scheme),
+        use_tls: spec.use_tls,
     })
 }
