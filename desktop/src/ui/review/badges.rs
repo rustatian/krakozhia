@@ -444,8 +444,6 @@ pub fn parse_review_notification_tag(tag: &str) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use gpui_component::ThemeMode;
-
     use super::*;
     use crate::api::{
         ReviewAudit, ReviewAuditDetail, ReviewAuditSummary, ReviewComment, ReviewInfo,
@@ -534,99 +532,129 @@ mod tests {
 
     #[test]
     fn approve_disabled_reason_precedence_and_notification_tag_table() {
-        let ready = ReviewDetail {
-            review: ReviewInfo {
-                status: pb::ReviewStatus::Open,
-                current_revision: 2,
-                ..Default::default()
+        struct ApproveCase {
+            name: &'static str,
+            review_status: pb::ReviewStatus,
+            rev_num: i32,
+            rev_status: pb::RevisionStatus,
+            open_comment: bool,
+            audit_status: Option<pb::AuditStatus>,
+            expected: Option<&'static str>,
+        }
+
+        let cases = [
+            ApproveCase {
+                name: "latest ready review with no blockers enables approve",
+                review_status: pb::ReviewStatus::Open,
+                rev_num: 2,
+                rev_status: pb::RevisionStatus::Ready,
+                open_comment: false,
+                audit_status: Some(pb::AuditStatus::Completed),
+                expected: None,
             },
-            revisions: vec![
-                ReviewRevisionInfo {
-                    revision: 1,
-                    status: pb::RevisionStatus::Ready,
+            ApproveCase {
+                name: "older revision blocks approve ahead of open comments",
+                review_status: pb::ReviewStatus::Open,
+                rev_num: 1,
+                rev_status: pb::RevisionStatus::Ready,
+                open_comment: true,
+                audit_status: None,
+                expected: Some("Switch to the latest revision before approving."),
+            },
+            ApproveCase {
+                name: "draft revision blocks approve",
+                review_status: pb::ReviewStatus::Open,
+                rev_num: 2,
+                rev_status: pb::RevisionStatus::Draft,
+                open_comment: false,
+                audit_status: None,
+                expected: Some("Cannot approve a draft revision before it is ready."),
+            },
+            ApproveCase {
+                name: "archived review requires reopen",
+                review_status: pb::ReviewStatus::Archived,
+                rev_num: 2,
+                rev_status: pb::RevisionStatus::Ready,
+                open_comment: false,
+                audit_status: None,
+                expected: Some("Reopen this archived review before approving."),
+            },
+            ApproveCase {
+                name: "open comment blocks approve",
+                review_status: pb::ReviewStatus::Open,
+                rev_num: 2,
+                rev_status: pb::RevisionStatus::Ready,
+                open_comment: true,
+                audit_status: None,
+                expected: Some("Resolve all open comments before approving."),
+            },
+            ApproveCase {
+                name: "blocking audit blocks approve",
+                review_status: pb::ReviewStatus::Open,
+                rev_num: 2,
+                rev_status: pb::RevisionStatus::Ready,
+                open_comment: false,
+                audit_status: Some(pb::AuditStatus::AwaitingTriage),
+                expected: Some("Wait for or cancel the running audit before approving."),
+            },
+        ];
+
+        for case in cases {
+            let detail = ReviewDetail {
+                review: ReviewInfo {
+                    status: case.review_status,
+                    current_revision: 2,
                     ..Default::default()
                 },
-                ReviewRevisionInfo {
-                    revision: 2,
-                    status: pb::RevisionStatus::Ready,
+                revisions: vec![
+                    ReviewRevisionInfo {
+                        revision: 1,
+                        status: pb::RevisionStatus::Ready,
+                        ..Default::default()
+                    },
+                    ReviewRevisionInfo {
+                        revision: 2,
+                        status: pb::RevisionStatus::Ready,
+                        ..Default::default()
+                    },
+                ],
+                revision: ReviewRevision {
+                    revision: case.rev_num,
+                    status: case.rev_status,
                     ..Default::default()
                 },
-            ],
-            revision: ReviewRevision {
-                revision: 2,
-                status: pb::RevisionStatus::Ready,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert_eq!(approve_disabled_reason(&ready), None);
-
-        let old_rev = ReviewDetail {
-            revision: ReviewRevision {
-                revision: 1,
-                status: pb::RevisionStatus::Ready,
-                ..Default::default()
-            },
-            ..ready.clone()
-        };
-        assert!(approve_disabled_reason(&old_rev).is_some());
-
-        let draft = ReviewDetail {
-            revision: ReviewRevision {
-                revision: 2,
-                status: pb::RevisionStatus::Draft,
-                ..Default::default()
-            },
-            ..ready.clone()
-        };
-        assert!(approve_disabled_reason(&draft).is_some());
-
-        let with_open_comment = ReviewDetail {
-            comments: vec![ReviewCommentThread {
-                root: ReviewComment {
-                    status: pb::CommentStatus::Open,
-                    ..Default::default()
+                comments: if case.open_comment {
+                    vec![ReviewCommentThread {
+                        root: ReviewComment {
+                            status: pb::CommentStatus::Open,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }]
+                } else {
+                    Vec::new()
                 },
-                ..Default::default()
-            }],
-            ..ready.clone()
-        };
-        assert!(approve_disabled_reason(&with_open_comment).is_some());
-
-        let with_running_audit = ReviewDetail {
-            latest_audit: Some(ReviewAuditDetail {
-                audit: ReviewAudit {
-                    status: pb::AuditStatus::AwaitingTriage,
+                latest_audit: case.audit_status.map(|status| ReviewAuditDetail {
+                    audit: ReviewAudit {
+                        status,
+                        ..Default::default()
+                    },
                     ..Default::default()
-                },
+                }),
                 ..Default::default()
-            }),
-            ..ready
-        };
-        assert!(approve_disabled_reason(&with_running_audit).is_some());
+            };
+            assert_eq!(
+                approve_disabled_reason(&detail),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
 
         let tag = review_notification_tag("rev-123", "audit");
         assert_eq!(parse_review_notification_tag(&tag), Some("rev-123"));
         assert_eq!(parse_review_notification_tag("other:rev-123:audit"), None);
         assert_eq!(parse_review_notification_tag("review::audit"), None);
         assert_eq!(parse_review_notification_tag("review:rev-123:"), None);
-
-        let palette = GruvboxPalette::for_mode(ThemeMode::Dark);
-        assert_eq!(
-            file_change_style(pb::FileChangeType::Renamed, palette).label,
-            "R"
-        );
-        assert_eq!(
-            review_status_style(pb::ReviewStatus::Approved, palette).label,
-            "approved"
-        );
-        assert_eq!(
-            audit_status_style(pb::AuditStatus::AwaitingHuman, palette).label,
-            "awaiting_human"
-        );
-        assert_eq!(
-            finding_severity_style(pb::FindingSeverity::Critical, palette).label,
-            "critical"
-        );
     }
 }

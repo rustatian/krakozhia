@@ -295,7 +295,8 @@ fn assign_layers(diagram: &ReviewDiagram, node_index: &HashMap<&str, usize>) -> 
 fn measure_node_box(node: &ReviewDiagramNode, group_tone: Option<&str>) -> DiagramNodeBox {
     let title_rows = wrap_diagram_text(&node.label, 25, 2);
     let mut sub_text = node.detail.trim().to_string();
-    let (mut ref_path, mut ref_line) = (String::new(), 0);
+    let mut ref_path = String::new();
+    let mut ref_line = 0;
     if let Some(first_ref) = node.references.first() {
         ref_path = first_ref.file_path.clone();
         ref_line = first_ref.start_line;
@@ -645,14 +646,16 @@ fn paint_diagram_edges(
         }
 
         // Orient arrowhead along terminal curve tangent (falling back to chord vector).
-        let (mut tx, mut ty) = (edge.x2 - edge.c2x, edge.y2 - edge.c2y);
+        let mut tx = edge.x2 - edge.c2x;
+        let mut ty = edge.y2 - edge.c2y;
         if (tx * tx + ty * ty) < 1e-3 {
             tx = edge.x2 - edge.x1;
             ty = edge.y2 - edge.y1;
         }
         let mag = (tx * tx + ty * ty).sqrt();
         if mag > 1e-3 {
-            let (ux, uy) = (tx / mag, ty / mag);
+            let ux = tx / mag;
+            let uy = ty / mag;
             let bx = edge.x2 - ux * 8.0;
             let by = edge.y2 - uy * 8.0;
             let px_v = -uy * 3.5;

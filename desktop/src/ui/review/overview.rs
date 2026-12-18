@@ -6,6 +6,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::diff::DiffSide;
 use gpui_component::text::TextView;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 
@@ -315,7 +316,7 @@ impl ReviewDetailView {
             };
             let on_jump: DiagramJumpHandler = Rc::new(move |file_path, line, window, cx| {
                 entity.update(cx, |this, cx| {
-                    this.jump_to_file_line(&file_path, line, window, cx);
+                    this.jump_to_file_line(&file_path, DiffSide::Modified, line, window, cx);
                 });
             });
             left_col = left_col.child(render_review_diagram(
@@ -367,7 +368,7 @@ impl ReviewDetailView {
                         .xsmall()
                         .label(format!("{}. {}", idx + 1, path))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.jump_to_file_line(&target, 1, window, cx);
+                            this.jump_to_file_line(&target, DiffSide::Modified, 1, window, cx);
                         })),
                 );
             }

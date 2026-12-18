@@ -616,6 +616,11 @@ impl AppShell {
         if let Err(err) = cx.global::<GrpcClient>().configure(cfg) {
             self.connection_state = ConnectionState::Failed(err.to_string());
             self.stop_job_watch();
+            self.reviews_inbox
+                .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
+            if self.review_detail.is_some() {
+                self.review_detail_sync_pending = true;
+            }
             tracing::warn!("grpc client configuration failed: {err}");
             cx.notify();
             return false;

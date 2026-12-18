@@ -111,9 +111,10 @@ pub struct ReviewsInboxView {
     pub(crate) project_filter: String,
     pub(crate) status_filter: InboxStatusFilter,
     pub(crate) reviews: Vec<ReviewSummary>,
+    known_projects: BTreeSet<String>,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
-    busy_review_id: Option<String>,
+    busy: bool,
     connected: bool,
     load_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
@@ -129,9 +130,10 @@ impl ReviewsInboxView {
             project_filter: String::new(),
             status_filter: InboxStatusFilter::Active,
             reviews: Vec::new(),
+            known_projects: BTreeSet::new(),
             loading: false,
             error: None,
-            busy_review_id: None,
+            busy: false,
             connected,
             load_task: None,
             action_task: None,
@@ -148,9 +150,10 @@ impl ReviewsInboxView {
         self.request_generation = self.request_generation.wrapping_add(1);
         self.load_task = None;
         self.action_task = None;
-        self.busy_review_id = None;
+        self.busy = false;
         self.connected = connected;
         self.reviews.clear();
+        self.known_projects.clear();
         self.error = None;
         self.loading = false;
         if connected {
@@ -170,7 +173,7 @@ impl ReviewsInboxView {
             self.request_generation = self.request_generation.wrapping_add(1);
             self.load_task = None;
             self.action_task = None;
-            self.busy_review_id = None;
+            self.busy = false;
             self.loading = false;
             cx.notify();
         }
@@ -252,6 +255,12 @@ impl ReviewsInboxView {
                 this.load_task = None;
                 match outcome {
                     Ok(rows) => {
+                        for row in &rows {
+                            let proj = row.review.project.trim();
+                            if !proj.is_empty() {
+                                this.known_projects.insert(proj.to_string());
+                            }
+                        }
                         this.reviews = rows;
                         this.error = None;
                     }
@@ -273,22 +282,20 @@ impl ReviewsInboxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy_review_id.is_some() {
+        if self.busy {
             return;
         }
         let generation = self.request_generation;
-        let call = cx.global::<GrpcClient>().update_review_status(
-            review_id.clone(),
-            status,
-            expected_revision,
-        );
-        self.busy_review_id = Some(review_id);
+        let call =
+            cx.global::<GrpcClient>()
+                .update_review_status(review_id, status, expected_revision);
+        self.busy = true;
         cx.notify();
 
         self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
             let outcome = call.recv().await;
             let _ = view.update_in(cx, |this, window, cx| {
-                this.busy_review_id = None;
+                this.busy = false;
                 this.action_task = None;
                 if this.request_generation != generation {
                     return;
@@ -312,12 +319,7 @@ impl ReviewsInboxView {
     }
 
     fn project_options(&self) -> Vec<String> {
-        let mut projects: BTreeSet<String> = self
-            .reviews
-            .iter()
-            .map(|r| r.review.project.trim().to_string())
-            .filter(|p| !p.is_empty())
-            .collect();
+        let mut projects = self.known_projects.clone();
         if !self.project_filter.trim().is_empty() {
             projects.insert(self.project_filter.trim().to_string());
         }
@@ -516,7 +518,7 @@ impl Render for ReviewsInboxView {
             for summary in &self.reviews {
                 let review_id = summary.review.id.clone();
                 let current_rev = summary.review.current_revision;
-                let busy = self.busy_review_id.as_deref() == Some(review_id.as_str());
+                let busy = self.busy;
                 let show_approve = can_approve_summary(summary);
                 let is_archived = summary.review.status == pb::ReviewStatus::Archived;
                 let rev_style = review_status_style(summary.review.status, palette);

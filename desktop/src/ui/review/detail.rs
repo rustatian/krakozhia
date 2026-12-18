@@ -14,9 +14,10 @@ use gpui_component::tree::TreeState;
 use gpui_component::{ActiveTheme as _, Sizable as _, v_flex};
 
 use crate::api::{
-    CompareReviewFileParams, CreateReviewCommentParams, GetReviewParams, GrpcClient, ReviewDetail,
-    ReviewEventSubscription, ReviewFileMeta, ReviewStreamEvent, ReviewStreamItem,
-    StartReviewAuditParams, StreamEvent, SubmitFixPlanParams, is_actionable_finding,
+    CompareReviewFileParams, CreateReviewCommentParams, GetReviewParams, GrpcClient,
+    ReviewAuditDetail, ReviewDetail, ReviewEventSubscription, ReviewFileMeta, ReviewStreamEvent,
+    ReviewStreamItem, RpcCall, StartReviewAuditParams, StreamEvent, SubmitFixPlanParams,
+    is_actionable_finding,
 };
 use crate::pb;
 use crate::state::{
@@ -160,6 +161,8 @@ pub struct ReviewDetailView {
     pub(crate) show_diagram_code: bool,
     pub(super) overview_branch_summary_expanded: bool,
     pub(super) dismissed_expanded: bool,
+    last_tree_paths: Vec<String>,
+    stream_had_initial_state: bool,
     watch_subscription: Option<ReviewEventSubscription>,
     watch_pump_task: Option<Task<()>>,
     debounced_refresh_task: Option<Task<()>>,
@@ -280,6 +283,8 @@ impl ReviewDetailView {
             show_diagram_code: false,
             overview_branch_summary_expanded: false,
             dismissed_expanded: false,
+            last_tree_paths: Vec::new(),
+            stream_had_initial_state: false,
             watch_subscription: None,
             watch_pump_task: None,
             debounced_refresh_task: None,
@@ -374,13 +379,6 @@ impl ReviewDetailView {
         self.pending_revision_notice.as_ref().map(|n| n.revision)
     }
 
-    /// Returns the message text in the non-destructive revision banner.
-    pub fn pending_revision_notice_message(&self) -> Option<&str> {
-        self.pending_revision_notice
-            .as_ref()
-            .map(|n| n.message.as_str())
-    }
-
     /// Returns the live agent presence status.
     pub fn agent_status(&self) -> pb::AgentPresenceStatus {
         self.agent_status
@@ -391,24 +389,20 @@ impl ReviewDetailView {
         self.watchers
     }
 
-    /// Returns the comment ID currently being replied to by the agent, if any.
-    pub fn replying_comment_id(&self) -> i64 {
-        self.replying_comment_id
+    /// Returns the number of per-file diff loads currently in an error state.
+    pub fn file_error_count(&self) -> usize {
+        self.file_errors.len()
+    }
+
+    /// Clears failed per-file diff errors and retries loading visible files.
+    pub fn retry_failed_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_errors.clear();
+        self.sync_tree_and_diff(window, cx);
     }
 
     /// Returns the diff state entity.
     pub fn diff_state(&self) -> &Entity<DiffState> {
         &self.diff_state
-    }
-
-    /// Returns the changed-file tree state entity.
-    pub fn tree_state(&self) -> &Entity<TreeState> {
-        &self.tree_state
-    }
-
-    /// Returns the changed-file filter input entity.
-    pub fn file_filter_input(&self) -> &Entity<InputState> {
-        &self.file_filter_input
     }
 
     /// Returns the Discussion tab general comment textarea entity.
@@ -460,6 +454,11 @@ impl ReviewDetailView {
         self.busy = false;
         self.focused_mode_initialized = false;
         self.pending_revision_notice = None;
+        self.agent_status = pb::AgentPresenceStatus::Unspecified;
+        self.watchers = 0;
+        self.replying_comment_id = 0;
+        self.last_tree_paths.clear();
+        self.stream_had_initial_state = false;
         self.diff_state.update(cx, |state, cx| {
             state.set_files(Vec::new(), cx);
         });
@@ -470,21 +469,6 @@ impl ReviewDetailView {
             self.start_watch_events(window, cx);
             self.reload(window, cx);
         } else {
-            cx.notify();
-        }
-    }
-
-    /// Updates connection availability without wiping already loaded data when already connected.
-    pub fn set_connected(&mut self, connected: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let was_connected = self.connected;
-        self.connected = connected;
-        if connected && !was_connected {
-            self.start_watch_events(window, cx);
-            self.reload(window, cx);
-        } else if !connected && was_connected {
-            self.watch_subscription = None;
-            self.watch_pump_task = None;
-            self.debounced_refresh_task = None;
             cx.notify();
         }
     }
@@ -517,6 +501,23 @@ impl ReviewDetailView {
 
     /// Reloads review metadata without clearing unsent draft composers.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_review(
+            self.viewed_revision,
+            self.compare_revision,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    fn load_review(
+        &mut self,
+        target_revision: i32,
+        target_compare: i32,
+        reset_view_state: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         if !self.connected {
@@ -525,11 +526,8 @@ impl ReviewDetailView {
             cx.notify();
             return;
         }
-        let params = GetReviewParams::metadata(
-            self.review_id.clone(),
-            self.viewed_revision,
-            self.compare_revision,
-        );
+        let params =
+            GetReviewParams::metadata(self.review_id.clone(), target_revision, target_compare);
         let call = cx.global::<GrpcClient>().get_review(params);
         self.loading = true;
         self.error = None;
@@ -545,7 +543,13 @@ impl ReviewDetailView {
                 this.load_task = None;
                 match outcome {
                     Ok(detail) => {
-                        this.apply_loaded_detail(detail, window, cx);
+                        this.apply_loaded_detail(
+                            detail,
+                            target_compare,
+                            reset_view_state,
+                            window,
+                            cx,
+                        );
                     }
                     Err(err) => {
                         this.error = Some(err.to_string());
@@ -556,24 +560,55 @@ impl ReviewDetailView {
         }));
     }
 
+    pub(super) fn active_files_meta<'a>(&self, detail: &'a ReviewDetail) -> &'a [ReviewFileMeta] {
+        if self.compare_revision > 0 {
+            &detail.compare_files_meta
+        } else {
+            &detail.files_meta
+        }
+    }
+
     fn apply_loaded_detail(
         &mut self,
         detail: ReviewDetail,
+        target_compare: i32,
+        reset_view_state: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let switching = reset_view_state
+            || (self.viewed_revision > 0 && self.viewed_revision != detail.revision.revision)
+            || self.compare_revision != target_compare;
         self.viewed_revision = detail.revision.revision;
+        self.compare_revision = target_compare;
+        if switching {
+            self.file_load_tasks.clear();
+            self.file_errors.clear();
+            self.pending_scroll_line = None;
+            self.inline_composer = None;
+            if reset_view_state {
+                self.focused_mode_initialized = false;
+            }
+        }
+        if self
+            .pending_revision_notice
+            .as_ref()
+            .is_some_and(|n| detail.revision.revision >= n.revision)
+        {
+            self.pending_revision_notice = None;
+        }
+        let active_files = self.active_files_meta(&detail);
         if !self.focused_mode_initialized {
             self.focused_mode_initialized = true;
-            self.focused_mode = should_default_focused_mode(detail.files_meta.len());
+            self.focused_mode = should_default_focused_mode(active_files.len());
         }
         if let Some(selected) = &self.selected_file_path
-            && !detail.files_meta.iter().any(|f| &f.path == selected)
+            && !active_files.iter().any(|f| &f.path == selected)
         {
             self.selected_file_path = None;
         }
         if self.selected_file_path.is_none() {
-            self.selected_file_path = detail.files_meta.first().map(|f| f.path.clone());
+            self.selected_file_path = active_files.first().map(|f| f.path.clone());
         }
         self.detail = Some(detail);
         self.error = None;
@@ -610,8 +645,7 @@ impl ReviewDetailView {
             HashSet::new()
         };
 
-        detail
-            .files_meta
+        self.active_files_meta(detail)
             .iter()
             .filter(|f| {
                 if !compare_mode && self.findings_only && !finding_paths.contains(f.path.as_str()) {
@@ -638,19 +672,25 @@ impl ReviewDetailView {
             self.selected_file_path = filtered.first().map(|f| f.path.clone());
         }
 
-        let tree_items = build_file_tree_items(&filtered);
+        let next_paths: Vec<String> = filtered.iter().map(|f| f.path.clone()).collect();
+        let tree_changed = next_paths != self.last_tree_paths;
+        let tree_items = tree_changed.then(|| build_file_tree_items(&filtered));
+        if tree_changed {
+            self.last_tree_paths = next_paths;
+        }
         let selected_tree_id = self
             .selected_file_path
             .as_ref()
             .map(|p| SharedString::from(format!("file:{p}")));
         self.tree_state.update(cx, |tree, cx| {
-            tree.set_items(tree_items, cx);
-            if let Some(ref id) = selected_tree_id {
-                let ix = tree.index_of(id);
-                tree.set_selected_index(ix, cx);
-                if ix.is_some() {
-                    tree.reveal_item(id, ScrollStrategy::Center, cx);
-                }
+            if let Some(items) = tree_items {
+                tree.set_items(items, cx);
+            }
+            if let Some(ref id) = selected_tree_id
+                && let Some(ix) = tree.index_of(id)
+            {
+                tree.set_selected_index(Some(ix), cx);
+                tree.reveal_item(id, ScrollStrategy::Center, cx);
             }
         });
 
@@ -772,7 +812,9 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.file_load_tasks.remove(&key);
+        if self.file_load_tasks.remove(&key).is_none() {
+            return;
+        }
         match outcome {
             Ok(content) => {
                 self.file_errors.remove(&key);
@@ -821,6 +863,7 @@ impl ReviewDetailView {
     pub fn jump_to_file_line(
         &mut self,
         file_path: &str,
+        side: DiffSide,
         line: i32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -840,7 +883,7 @@ impl ReviewDetailView {
         self.selected_file_path = Some(file_path.to_string());
         let pos = DiffLinePosition::new(
             SharedString::from(file_path.to_string()),
-            DiffSide::Modified,
+            side,
             line.max(1) as usize,
         );
         self.pending_scroll_line = Some(pos);
@@ -911,10 +954,7 @@ impl ReviewDetailView {
     }
 
     pub fn select_revision(&mut self, revision: i32, window: &mut Window, cx: &mut Context<Self>) {
-        self.viewed_revision = revision;
-        self.compare_revision = 0;
-        self.focused_mode_initialized = false;
-        self.reload(window, cx);
+        self.load_review(revision, 0, true, window, cx);
     }
 
     pub fn select_compare_revision(
@@ -923,8 +963,18 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.compare_revision = compare_revision;
-        self.reload(window, cx);
+        self.load_review(self.viewed_revision, compare_revision, true, window, cx);
+    }
+
+    /// Switches directly to comparing `head_revision` against `base_revision`.
+    pub fn compare_revisions(
+        &mut self,
+        head_revision: i32,
+        base_revision: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load_review(head_revision, base_revision, true, window, cx);
     }
 
     pub fn toggle_diagram_code(&mut self, show_code: bool, cx: &mut Context<Self>) {
@@ -935,18 +985,14 @@ impl ReviewDetailView {
         cx.notify();
     }
 
-    pub fn toggle_file_viewed(
+    pub(super) fn run_action<T: Send + 'static>(
         &mut self,
-        file_id: i64,
-        viewed: bool,
+        call: RpcCall<T>,
+        error_prefix: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
+        on_ok: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let call = cx.global::<GrpcClient>().set_review_file_viewed(
-            self.review_id.clone(),
-            file_id,
-            viewed,
-        );
         self.busy = true;
         cx.notify();
         self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
@@ -955,14 +1001,12 @@ impl ReviewDetailView {
                 this.busy = false;
                 this.action_task = None;
                 match outcome {
-                    Ok(val) => {
-                        this.apply_file_viewed(file_id, val, cx);
-                    }
+                    Ok(value) => on_ok(this, value, window, cx),
                     Err(err) => {
                         push_toast(
                             window,
                             NotificationType::Error,
-                            format!("Failed to update viewed state: {err}"),
+                            format!("{error_prefix}: {err}"),
                             cx,
                         );
                         cx.notify();
@@ -970,6 +1014,40 @@ impl ReviewDetailView {
                 }
             });
         }));
+    }
+
+    fn apply_audit_detail(&mut self, audit_detail: ReviewAuditDetail) {
+        if let Some(detail) = &mut self.detail
+            && audit_detail.audit.revision == detail.revision.revision
+        {
+            detail.latest_audit = Some(audit_detail);
+        }
+    }
+
+    pub fn toggle_file_viewed(
+        &mut self,
+        file_id: i64,
+        viewed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            return;
+        }
+        let call = cx.global::<GrpcClient>().set_review_file_viewed(
+            self.review_id.clone(),
+            file_id,
+            viewed,
+        );
+        self.run_action(
+            call,
+            "Failed to update viewed state",
+            window,
+            cx,
+            move |this, val, _, cx| {
+                this.apply_file_viewed(file_id, val, cx);
+            },
+        );
     }
 
     fn apply_file_viewed(&mut self, file_id: i64, viewed: bool, cx: &mut Context<Self>) {
@@ -1074,30 +1152,10 @@ impl ReviewDetailView {
             references: Vec::new(),
         };
         let call = cx.global::<GrpcClient>().create_review_comment(params);
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(_) => {
-                        this.inline_composer = None;
-                        this.reload(window, cx);
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Comment failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(call, "Comment failed", window, cx, |this, _, window, cx| {
+            this.inline_composer = None;
+            this.reload(window, cx);
+        });
     }
 
     pub fn submit_general_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1122,31 +1180,11 @@ impl ReviewDetailView {
             references: Vec::new(),
         };
         let call = cx.global::<GrpcClient>().create_review_comment(params);
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(_) => {
-                        this.general_composer
-                            .update(cx, |input, cx| input.set_value("", window, cx));
-                        this.reload(window, cx);
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Comment failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(call, "Comment failed", window, cx, |this, _, window, cx| {
+            this.general_composer
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            this.reload(window, cx);
+        });
     }
 
     pub fn toggle_reply_composer(
@@ -1223,33 +1261,19 @@ impl ReviewDetailView {
             references: Vec::new(),
         };
         let call = cx.global::<GrpcClient>().create_review_comment(params);
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(_) => {
-                        this.open_reply_ids.remove(&root_id);
-                        if let Some(input) = this.reply_composers.get(&root_id) {
-                            input.update(cx, |s, cx| s.set_value("", window, cx));
-                        }
-                        this.reload(window, cx);
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Reply failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
+        self.run_action(
+            call,
+            "Reply failed",
+            window,
+            cx,
+            move |this, _, window, cx| {
+                this.open_reply_ids.remove(&root_id);
+                if let Some(input) = this.reply_composers.get(&root_id) {
+                    input.update(cx, |s, cx| s.set_value("", window, cx));
                 }
-            });
-        }));
+                this.reload(window, cx);
+            },
+        );
     }
 
     pub fn toggle_comment_status(
@@ -1267,29 +1291,15 @@ impl ReviewDetailView {
             comment_id,
             next_status,
         );
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(_) => {
-                        this.reload(window, cx);
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Comment status update failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(
+            call,
+            "Comment status update failed",
+            window,
+            cx,
+            |this, _, window, cx| {
+                this.reload(window, cx);
+            },
+        );
     }
 
     pub fn toggle_ask_composer(
@@ -1365,36 +1375,20 @@ impl ReviewDetailView {
             finding_id,
             body,
         );
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(audit_detail) => {
-                        this.open_ask_ids.remove(&finding_id);
-                        if let Some(input) = this.ask_composers.get(&finding_id) {
-                            input.update(cx, |s, cx| s.set_value("", window, cx));
-                        }
-                        if let Some(detail) = &mut this.detail {
-                            detail.latest_audit = Some(audit_detail);
-                        }
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Question failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
+        self.run_action(
+            call,
+            "Question failed",
+            window,
+            cx,
+            move |this, audit_detail, window, cx| {
+                this.open_ask_ids.remove(&finding_id);
+                if let Some(input) = this.ask_composers.get(&finding_id) {
+                    input.update(cx, |s, cx| s.set_value("", window, cx));
                 }
-            });
-        }));
+                this.apply_audit_detail(audit_detail);
+                cx.notify();
+            },
+        );
     }
 
     pub fn set_finding_decision(
@@ -1414,32 +1408,16 @@ impl ReviewDetailView {
             finding_id,
             decision,
         );
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(audit_detail) => {
-                        if let Some(detail) = &mut this.detail {
-                            detail.latest_audit = Some(audit_detail);
-                        }
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Fix decision failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(
+            call,
+            "Fix decision failed",
+            window,
+            cx,
+            |this, audit_detail, _, cx| {
+                this.apply_audit_detail(audit_detail);
+                cx.notify();
+            },
+        );
     }
 
     pub fn stage_confirmed(
@@ -1454,32 +1432,16 @@ impl ReviewDetailView {
         let call = cx
             .global::<GrpcClient>()
             .stage_confirmed_findings(self.review_id.clone(), audit_id);
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(audit_detail) => {
-                        if let Some(detail) = &mut this.detail {
-                            detail.latest_audit = Some(audit_detail);
-                        }
-                        cx.notify();
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Stage confirmed findings failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(
+            call,
+            "Stage confirmed findings failed",
+            window,
+            cx,
+            |this, audit_detail, _, cx| {
+                this.apply_audit_detail(audit_detail);
+                cx.notify();
+            },
+        );
     }
 
     pub fn submit_fix_plan(
@@ -1500,32 +1462,16 @@ impl ReviewDetailView {
                 approved_finding_ids: Vec::new(),
                 use_queued,
             });
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(audit_detail) => {
-                        if let Some(detail) = &mut this.detail {
-                            detail.latest_audit = Some(audit_detail);
-                        }
-                        this.reload(window, cx);
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Fix plan submission failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(
+            call,
+            "Fix plan submission failed",
+            window,
+            cx,
+            |this, audit_detail, window, cx| {
+                this.apply_audit_detail(audit_detail);
+                this.reload(window, cx);
+            },
+        );
     }
 
     pub fn start_audit(
@@ -1555,32 +1501,16 @@ impl ReviewDetailView {
                 base_revision,
                 reviewers: Vec::new(),
             });
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(audit_detail) => {
-                        if let Some(detail) = &mut this.detail {
-                            detail.latest_audit = Some(audit_detail);
-                        }
-                        this.reload(window, cx);
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Failed to start audit: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(
+            call,
+            "Failed to start audit",
+            window,
+            cx,
+            |this, audit_detail, window, cx| {
+                this.apply_audit_detail(audit_detail);
+                this.reload(window, cx);
+            },
+        );
     }
 
     pub fn cancel_audit(&mut self, audit_id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -1592,32 +1522,16 @@ impl ReviewDetailView {
             audit_id,
             "Cancelled from desktop client".to_string(),
         );
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(audit_detail) => {
-                        if let Some(detail) = &mut this.detail {
-                            detail.latest_audit = Some(audit_detail);
-                        }
-                        this.reload(window, cx);
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Failed to cancel audit: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(
+            call,
+            "Failed to cancel audit",
+            window,
+            cx,
+            |this, audit_detail, window, cx| {
+                this.apply_audit_detail(audit_detail);
+                this.reload(window, cx);
+            },
+        );
     }
 
     pub fn retry_audit_run(
@@ -1635,32 +1549,16 @@ impl ReviewDetailView {
             audit_id,
             reviewer,
         );
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(audit_detail) => {
-                        if let Some(detail) = &mut this.detail {
-                            detail.latest_audit = Some(audit_detail);
-                        }
-                        this.reload(window, cx);
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Retry failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(
+            call,
+            "Retry failed",
+            window,
+            cx,
+            |this, audit_detail, window, cx| {
+                this.apply_audit_detail(audit_detail);
+                this.reload(window, cx);
+            },
+        );
     }
 
     pub fn update_status(
@@ -1681,29 +1579,15 @@ impl ReviewDetailView {
             status,
             expected_rev,
         );
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(_) => {
-                        this.reload(window, cx);
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Failed to update review status: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(
+            call,
+            "Failed to update review status",
+            window,
+            cx,
+            |this, _, window, cx| {
+                this.reload(window, cx);
+            },
+        );
     }
 
     pub fn sync_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1713,37 +1597,23 @@ impl ReviewDetailView {
         let call = cx
             .global::<GrpcClient>()
             .sync_review_branch(self.review_id.clone());
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(res) => {
-                        let msg = if !res.message.trim().is_empty() {
-                            res.message
-                        } else if res.up_to_date {
-                            "Branch already up to date.".to_string()
-                        } else {
-                            format!("Synced revision r{}.", res.revision)
-                        };
-                        push_toast(window, NotificationType::Success, msg, cx);
-                        this.reload(window, cx);
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Branch sync failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(
+            call,
+            "Branch sync failed",
+            window,
+            cx,
+            |this, res, window, cx| {
+                let msg = if !res.message.trim().is_empty() {
+                    res.message
+                } else if res.up_to_date {
+                    "Branch already up to date.".to_string()
+                } else {
+                    format!("Synced revision r{}.", res.revision)
+                };
+                push_toast(window, NotificationType::Success, msg, cx);
+                this.reload(window, cx);
+            },
+        );
     }
 
     pub fn delete_review_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1752,36 +1622,17 @@ impl ReviewDetailView {
         }
         let review_id = self.review_id.clone();
         let call = cx.global::<GrpcClient>().delete_review(review_id.clone());
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(_) => {
-                        this.watch_subscription = None;
-                        this.watch_pump_task = None;
-                        cx.emit(ReviewDetailEvent::ReviewDeleted { id: review_id });
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            NotificationType::Error,
-                            format!("Delete failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(call, "Delete failed", window, cx, move |this, _, _, cx| {
+            this.watch_subscription = None;
+            this.watch_pump_task = None;
+            cx.emit(ReviewDetailEvent::ReviewDeleted { id: review_id });
+        });
     }
 
     fn start_watch_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.watch_pump_task = None;
         self.watch_subscription = None;
+        self.stream_had_initial_state = false;
         if !self.connected {
             return;
         }
@@ -1811,11 +1662,32 @@ impl ReviewDetailView {
         match stream_event {
             StreamEvent::Connected | StreamEvent::Reconnecting { .. } => {}
             StreamEvent::Item(ReviewStreamItem::InitialState(init)) => {
+                let is_reconnect = self.stream_had_initial_state;
+                self.stream_had_initial_state = true;
                 let was_online = self.is_agent_online();
-                self.agent_status = init.agent_status;
+                if init.agent_status != pb::AgentPresenceStatus::Unspecified {
+                    self.agent_status = init.agent_status;
+                }
                 self.watchers = init.watchers;
                 self.replying_comment_id = init.replying_comment_id;
-                if self.is_agent_online() != was_online {
+                let next_online = self.is_agent_online();
+                let mut needs_refresh = is_reconnect;
+                if let Some(detail) = &mut self.detail {
+                    if init.agent_status != pb::AgentPresenceStatus::Unspecified {
+                        detail.agent_online = next_online;
+                    }
+                    if next_online != was_online
+                        || (init.review_status != pb::ReviewStatus::Unspecified
+                            && detail.review.status != init.review_status)
+                        || (init.current_revision > 0
+                            && detail.review.current_revision != init.current_revision)
+                    {
+                        needs_refresh = true;
+                    }
+                } else if next_online != was_online {
+                    needs_refresh = true;
+                }
+                if needs_refresh {
                     self.schedule_debounced_refresh(window, cx);
                 } else {
                     cx.notify();
@@ -1830,12 +1702,15 @@ impl ReviewDetailView {
         }
     }
 
-    fn is_agent_online(&self) -> bool {
-        self.detail.as_ref().is_some_and(|d| d.agent_online)
-            || matches!(
+    pub(super) fn is_agent_online(&self) -> bool {
+        if self.agent_status != pb::AgentPresenceStatus::Unspecified {
+            matches!(
                 self.agent_status,
                 pb::AgentPresenceStatus::Listening | pb::AgentPresenceStatus::Replying
             )
+        } else {
+            self.detail.as_ref().is_some_and(|d| d.agent_online)
+        }
     }
 
     fn handle_review_stream_event(
@@ -1850,10 +1725,7 @@ impl ReviewDetailView {
                 self.agent_status = ev.agent_status;
                 self.watchers = ev.watchers;
                 self.replying_comment_id = ev.replying_comment_id;
-                let next_online = matches!(
-                    ev.agent_status,
-                    pb::AgentPresenceStatus::Listening | pb::AgentPresenceStatus::Replying
-                );
+                let next_online = self.is_agent_online();
                 if let Some(detail) = &mut self.detail {
                     detail.agent_online = next_online;
                 }
@@ -1889,7 +1761,7 @@ impl ReviewDetailView {
                 self.schedule_debounced_refresh(window, cx);
             }
             "audit.updated" | "findings.fix_approved" | "agent_review.ready_for_triage" => {
-                if ev.event == "audit.updated" {
+                if ev.event == "audit.updated" && ev.revision > 0 {
                     let parsed = parse_audit_status_name(&ev.audit_status);
                     if matches!(
                         parsed,

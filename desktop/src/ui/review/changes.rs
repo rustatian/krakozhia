@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -26,6 +26,7 @@ use super::badges::{
 };
 use super::detail::ReviewDetailView;
 
+#[derive(Default)]
 struct TreeCounts {
     finding_counts: HashMap<String, usize>,
     open_comment_counts: HashMap<String, usize>,
@@ -107,7 +108,7 @@ pub(super) fn build_file_tree_items(files: &[&ReviewFileMeta]) -> Vec<TreeItem> 
     root.into_tree_items()
 }
 
-fn comment_side_to_diff(side: pb::CommentSide) -> DiffSide {
+pub(super) fn comment_side_to_diff(side: pb::CommentSide) -> DiffSide {
     match side {
         pb::CommentSide::Before => DiffSide::Original,
         _ => DiffSide::Modified,
@@ -123,8 +124,9 @@ impl ReviewDetailView {
     ) -> AnyElement {
         let filtered = self.filtered_files(detail, cx);
         let compare_mode = self.compare_revision > 0;
-        let viewed_count = detail.files_meta.iter().filter(|f| f.viewed).count();
-        let total_files = detail.files_meta.len();
+        let active_files = self.active_files_meta(detail);
+        let viewed_count = active_files.iter().filter(|f| f.viewed).count();
+        let total_files = active_files.len();
 
         let toolbar = h_flex()
             .items_center()
@@ -231,8 +233,7 @@ impl ReviewDetailView {
             );
 
         let counts = self.compute_tree_counts(detail);
-        let file_meta_map: HashMap<String, ReviewFileMeta> = detail
-            .files_meta
+        let file_meta_map: HashMap<String, ReviewFileMeta> = active_files
             .iter()
             .cloned()
             .map(|f| (f.path.clone(), f))
@@ -447,6 +448,9 @@ impl ReviewDetailView {
     }
 
     fn compute_tree_counts(&self, detail: &ReviewDetail) -> TreeCounts {
+        if self.compare_revision > 0 {
+            return TreeCounts::default();
+        }
         let mut finding_counts: HashMap<String, usize> = HashMap::new();
         let viewed_rev = detail.revision.revision;
         if let Some(audit_detail) = &detail.latest_audit
@@ -494,13 +498,14 @@ impl ReviewDetailView {
 
         let compare_mode = self.compare_revision > 0;
         let entity = cx.entity();
-
-        let focused_header = if self.focused_mode {
-            let active_idx = self
-                .selected_file_path
+        let active_idx = self.focused_mode.then(|| {
+            self.selected_file_path
                 .as_deref()
                 .and_then(|sel| filtered.iter().position(|f| f.path == sel))
-                .unwrap_or(0);
+                .unwrap_or(0)
+        });
+
+        let focused_header = if let Some(active_idx) = active_idx {
             let current_meta = filtered[active_idx];
             let prev_path = active_idx.checked_sub(1).map(|i| filtered[i].path.clone());
             let next_path = filtered.get(active_idx + 1).map(|f| f.path.clone());
@@ -607,12 +612,7 @@ impl ReviewDetailView {
         };
 
         // In Focused mode, surface loading / omitted / error card explicitly for the single active file.
-        if self.focused_mode {
-            let active_idx = self
-                .selected_file_path
-                .as_deref()
-                .and_then(|sel| filtered.iter().position(|f| f.path == sel))
-                .unwrap_or(0);
+        if let Some(active_idx) = active_idx {
             let meta = filtered[active_idx];
             let key = self.cache_key_for_meta(detail, meta);
             if !meta.omitted_reason.is_empty() {
@@ -674,12 +674,7 @@ impl ReviewDetailView {
             }
         }
 
-        let visible_files: Vec<&ReviewFileMeta> = if self.focused_mode {
-            let active_idx = self
-                .selected_file_path
-                .as_deref()
-                .and_then(|sel| filtered.iter().position(|f| f.path == sel))
-                .unwrap_or(0);
+        let visible_files: Vec<&ReviewFileMeta> = if let Some(active_idx) = active_idx {
             vec![filtered[active_idx]]
         } else {
             filtered.to_vec()
@@ -696,33 +691,62 @@ impl ReviewDetailView {
             .iter()
             .filter(|m| !m.omitted_reason.is_empty())
             .count();
+        let failed_count = visible_files
+            .iter()
+            .filter(|m| {
+                self.file_errors
+                    .contains_key(&self.cache_key_for_meta(detail, m))
+            })
+            .count();
 
-        let status_strip = if !self.focused_mode && (pending_count > 0 || omitted_count > 0) {
-            Some(
-                h_flex()
-                    .px(px(14.))
-                    .py(px(6.))
-                    .gap(px(10.))
-                    .bg(palette.surface_2)
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .when(pending_count > 0, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(palette.info)
-                                .child(format!("Loading {pending_count} file(s)...")),
-                        )
-                    })
-                    .when(omitted_count > 0, |el| {
-                        el.child(div().text_xs().text_color(palette.fg_muted).child(format!(
-                            "{omitted_count} omitted/binary file(s) excluded from stream"
-                        )))
-                    }),
-            )
-        } else {
-            None
-        };
+        let status_strip =
+            if !self.focused_mode && (pending_count > 0 || omitted_count > 0 || failed_count > 0) {
+                Some(
+                    h_flex()
+                        .px(px(14.))
+                        .py(px(6.))
+                        .gap(px(10.))
+                        .bg(palette.surface_2)
+                        .border_b_1()
+                        .border_color(palette.border)
+                        .when(pending_count > 0, |el| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.info)
+                                    .child(format!("Loading {pending_count} file(s)...")),
+                            )
+                        })
+                        .when(omitted_count > 0, |el| {
+                            el.child(div().text_xs().text_color(palette.fg_muted).child(format!(
+                                "{omitted_count} omitted/binary file(s) excluded from stream"
+                            )))
+                        })
+                        .when(failed_count > 0, |el| {
+                            el.child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div().text_xs().text_color(palette.danger).child(format!(
+                                            "{failed_count} file(s) failed to load"
+                                        )),
+                                    )
+                                    .child(
+                                        Button::new("stream-retry-failed")
+                                            .outline()
+                                            .xsmall()
+                                            .label("Retry failed")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.retry_failed_files(window, cx);
+                                            })),
+                                    ),
+                            )
+                        }),
+                )
+            } else {
+                None
+            };
 
         let annotations = if compare_mode {
             Vec::new()
@@ -749,7 +773,10 @@ impl ReviewDetailView {
                     return h_flex().into_any_element();
                 };
                 let compare_mode = view.compare_revision > 0;
-                let meta = detail.files_meta.iter().find(|f| f.path == path);
+                let meta = view
+                    .active_files_meta(detail)
+                    .iter()
+                    .find(|f| f.path == path);
                 let zed_url = view.zed_url_for_file(detail, &path, None);
                 let file_id = meta.map_or(0, |m| m.id);
                 let viewed = meta.is_some_and(|m| m.viewed);
@@ -826,10 +853,7 @@ impl ReviewDetailView {
         detail: &ReviewDetail,
         visible_files: &[&ReviewFileMeta],
     ) -> Vec<DiffAnnotation> {
-        let mut visible_paths: HashMap<&str, ()> = HashMap::new();
-        for f in visible_files {
-            visible_paths.insert(f.path.as_str(), ());
-        }
+        let visible_paths: HashSet<&str> = visible_files.iter().map(|f| f.path.as_str()).collect();
         let viewed_rev = detail.revision.revision;
         let mut out = Vec::new();
 
@@ -839,7 +863,7 @@ impl ReviewDetailView {
             for finding in &audit_detail.findings {
                 if !is_actionable_finding(finding)
                     || finding.file_path.is_empty()
-                    || !visible_paths.contains_key(finding.file_path.as_str())
+                    || !visible_paths.contains(finding.file_path.as_str())
                 {
                     continue;
                 }
@@ -861,7 +885,7 @@ impl ReviewDetailView {
             if root.revision != viewed_rev
                 || root.file_path.is_empty()
                 || root.side == pb::CommentSide::General
-                || !visible_paths.contains_key(root.file_path.as_str())
+                || !visible_paths.contains(root.file_path.as_str())
             {
                 continue;
             }
@@ -875,7 +899,7 @@ impl ReviewDetailView {
         }
 
         if let Some(composer) = &self.inline_composer
-            && visible_paths.contains_key(composer.file_path.as_str())
+            && visible_paths.contains(composer.file_path.as_str())
         {
             let line = composer.end_line.max(composer.start_line).max(1) as usize;
             let pos = DiffLinePosition::new(
@@ -984,7 +1008,7 @@ impl ReviewDetailView {
                     && let Some(audit) = &detail.latest_audit
                     && let Some(finding) = audit.findings.iter().find(|f| f.id == fid)
                 {
-                    return self.render_inline_finding_badge(finding, &audit.audit.id, palette, cx);
+                    return self.render_inline_finding_badge(finding, palette, cx);
                 }
             }
             _ => {}
@@ -995,7 +1019,6 @@ impl ReviewDetailView {
     fn render_inline_finding_badge(
         &self,
         finding: &ReviewFinding,
-        _audit_id: &str,
         palette: GruvboxPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {

@@ -4,6 +4,7 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::diff::DiffSide;
 use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
 use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -19,7 +20,17 @@ use super::badges::{
     finding_category_label, finding_severity_style, finding_stance_style, finding_triage_style,
     now_unix_secs, status_pill, tone_pill,
 };
+use super::changes::comment_side_to_diff;
 use super::detail::ReviewDetailView;
+
+#[derive(Clone, Copy)]
+struct FindingCardContext<'a> {
+    audit_id: &'a str,
+    audit_status: pb::AuditStatus,
+    fix_queue_active: bool,
+    now: i64,
+    palette: GruvboxPalette,
+}
 
 fn finding_author_label(author: pb::FindingMessageAuthor, reviewer: &str) -> String {
     match author {
@@ -106,8 +117,15 @@ impl ReviewDetailView {
             detail.review.status,
             audit.status,
             eligible_count,
-            detail.agent_online,
+            self.is_agent_online(),
         );
+        let card_ctx = FindingCardContext {
+            audit_id: &audit_id,
+            audit_status: audit.status,
+            fix_queue_active,
+            now,
+            palette,
+        };
 
         let mut list = v_flex().gap(px(12.));
         if !audit.triage_summary_md.trim().is_empty() {
@@ -151,15 +169,7 @@ impl ReviewDetailView {
             );
         } else {
             for finding in &active {
-                list = list.child(self.render_finding_card(
-                    finding,
-                    &audit_id,
-                    audit.status,
-                    fix_queue_active,
-                    now,
-                    palette,
-                    cx,
-                ));
+                list = list.child(self.render_finding_card(finding, card_ctx, cx));
             }
         }
 
@@ -183,15 +193,8 @@ impl ReviewDetailView {
             );
             if expanded {
                 for finding in &hidden {
-                    hidden_section = hidden_section.child(self.render_finding_card(
-                        finding,
-                        &audit_id,
-                        audit.status,
-                        fix_queue_active,
-                        now,
-                        palette,
-                        cx,
-                    ));
+                    hidden_section =
+                        hidden_section.child(self.render_finding_card(finding, card_ctx, cx));
                 }
             }
             list = list.child(hidden_section);
@@ -312,17 +315,19 @@ impl ReviewDetailView {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_finding_card(
         &self,
         finding: &ReviewFinding,
-        audit_id: &str,
-        audit_status: pb::AuditStatus,
-        fix_queue_active: bool,
-        now: i64,
-        palette: GruvboxPalette,
+        ctx: FindingCardContext<'_>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let FindingCardContext {
+            audit_id,
+            audit_status,
+            fix_queue_active,
+            now,
+            palette,
+        } = ctx;
         let fid = finding.id;
         let sev = finding_severity_style(finding.severity, palette);
         let triage = finding_triage_style(finding.triage_status, palette);
@@ -407,6 +412,7 @@ impl ReviewDetailView {
                     )
                     .when(!finding.file_path.is_empty(), |el| {
                         let jump_path = finding.file_path.clone();
+                        let jump_side = comment_side_to_diff(finding.side);
                         let jump_line = finding.start_line.max(1);
                         let loc_label = if finding.start_line > 0 {
                             format!("{}:{}", finding.file_path, finding.start_line)
@@ -419,7 +425,9 @@ impl ReviewDetailView {
                                 .xsmall()
                                 .label(loc_label)
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.jump_to_file_line(&jump_path, jump_line, window, cx);
+                                    this.jump_to_file_line(
+                                        &jump_path, jump_side, jump_line, window, cx,
+                                    );
                                 })),
                         )
                     }),
@@ -734,7 +742,13 @@ impl ReviewDetailView {
                     .label(label)
                     .bg(palette.surface_2)
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.jump_to_file_line(&jump_path, jump_line, window, cx);
+                        this.jump_to_file_line(
+                            &jump_path,
+                            DiffSide::Modified,
+                            jump_line,
+                            window,
+                            cx,
+                        );
                     })),
             );
         }

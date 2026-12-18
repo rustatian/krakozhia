@@ -13,6 +13,7 @@ use crate::pb;
 use crate::theme::GruvboxPalette;
 
 use super::badges::{comment_status_style, now_unix_secs, status_pill, tone_pill};
+use super::changes::comment_side_to_diff;
 use super::detail::ReviewDetailView;
 
 fn comment_author_label(author: pb::CommentAuthor) -> &'static str {
@@ -123,116 +124,118 @@ impl ReviewDetailView {
         let reply_open = self.open_reply_ids.contains(&root_id);
         let id_scope = if compact_inline { "inline" } else { "disc" };
 
-        let mut card = v_flex()
-            .p(px(if compact_inline { 10. } else { 14. }))
-            .rounded(px(8.))
-            .bg(palette.surface)
-            .border_1()
-            .border_color(palette.border)
-            .gap(px(8.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .child(tone_pill(
-                                comment_author_label(root.author),
-                                if root.author == pb::CommentAuthor::Agent {
-                                    palette.ai_bg
-                                } else {
-                                    palette.info_bg
-                                },
-                                if root.author == pb::CommentAuthor::Agent {
-                                    palette.ai_border
-                                } else {
-                                    palette.info_border
-                                },
-                                if root.author == pb::CommentAuthor::Agent {
-                                    palette.ai
-                                } else {
-                                    palette.info
-                                },
-                            ))
-                            .child(status_pill(status_style.label, status_style))
-                            .when(root.revision > 0, |el| {
-                                el.child(tone_pill(
-                                    format!("r{}", root.revision),
-                                    palette.surface_2,
-                                    palette.border,
-                                    palette.fg_muted,
+        let mut card =
+            v_flex()
+                .p(px(if compact_inline { 10. } else { 14. }))
+                .rounded(px(8.))
+                .bg(palette.surface)
+                .border_1()
+                .border_color(palette.border)
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(tone_pill(
+                                    comment_author_label(root.author),
+                                    if root.author == pb::CommentAuthor::Agent {
+                                        palette.ai_bg
+                                    } else {
+                                        palette.info_bg
+                                    },
+                                    if root.author == pb::CommentAuthor::Agent {
+                                        palette.ai_border
+                                    } else {
+                                        palette.info_border
+                                    },
+                                    if root.author == pb::CommentAuthor::Agent {
+                                        palette.ai
+                                    } else {
+                                        palette.info
+                                    },
                                 ))
-                            })
-                            .when(!compact_inline && !root.file_path.is_empty(), |el| {
-                                let jump_path = root.file_path.clone();
-                                let jump_line = root.start_line.max(1);
-                                let loc = if root.start_line > 0 {
-                                    format!("{}:{}", root.file_path, root.start_line)
-                                } else {
-                                    root.file_path.clone()
-                                };
-                                el.child(
+                                .child(status_pill(status_style.label, status_style))
+                                .when(root.revision > 0, |el| {
+                                    el.child(tone_pill(
+                                        format!("r{}", root.revision),
+                                        palette.surface_2,
+                                        palette.border,
+                                        palette.fg_muted,
+                                    ))
+                                })
+                                .when(!compact_inline && !root.file_path.is_empty(), |el| {
+                                    let jump_path = root.file_path.clone();
+                                    let jump_side = comment_side_to_diff(root.side);
+                                    let jump_line = root.start_line.max(1);
+                                    let loc = if root.start_line > 0 {
+                                        format!("{}:{}", root.file_path, root.start_line)
+                                    } else {
+                                        root.file_path.clone()
+                                    };
+                                    el.child(
+                                        Button::new(SharedString::from(format!(
+                                            "{id_scope}-comment-jump-{root_id}"
+                                        )))
+                                        .link()
+                                        .xsmall()
+                                        .label(loc)
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.jump_to_file_line(
+                                                    &jump_path, jump_side, jump_line, window, cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.fg_subtle)
+                                        .child(relative_time_label(root.created_at, now)),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
                                     Button::new(SharedString::from(format!(
-                                        "{id_scope}-comment-jump-{root_id}"
+                                        "{id_scope}-comment-resolve-{root_id}"
                                     )))
-                                    .link()
+                                    .outline()
                                     .xsmall()
-                                    .label(loc)
+                                    .label(resolve_label)
+                                    .disabled(self.busy)
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.jump_to_file_line(&jump_path, jump_line, window, cx);
-                                    })),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.fg_subtle)
-                                    .child(relative_time_label(root.created_at, now)),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "{id_scope}-comment-resolve-{root_id}"
-                                )))
-                                .outline()
-                                .xsmall()
-                                .label(resolve_label)
-                                .disabled(self.busy)
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
                                         this.toggle_comment_status(
                                             root_id,
                                             next_status,
                                             window,
                                             cx,
                                         );
-                                    },
-                                )),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "{id_scope}-comment-reply-toggle-{root_id}"
-                                )))
-                                .ghost()
-                                .xsmall()
-                                .label(if reply_open { "Cancel reply" } else { "Reply" })
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
+                                    })),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "{id_scope}-comment-reply-toggle-{root_id}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label(if reply_open { "Cancel reply" } else { "Reply" })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.toggle_reply_composer(root_id, window, cx);
-                                    },
-                                )),
-                            ),
-                    ),
-            );
+                                    })),
+                                ),
+                        ),
+                );
 
         if !compact_inline && !root.code_snippet.trim().is_empty() {
             card = card.child(

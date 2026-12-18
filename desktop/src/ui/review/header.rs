@@ -30,6 +30,14 @@ use super::badges::{
 };
 use super::detail::{ReviewDetailEvent, ReviewDetailView, ReviewTab};
 
+fn displayed_revision(detail: &ReviewDetail) -> i32 {
+    if detail.revision.revision > 0 {
+        detail.revision.revision
+    } else {
+        detail.review.current_revision
+    }
+}
+
 impl ReviewDetailView {
     pub(super) fn render_header_area(
         &self,
@@ -45,7 +53,7 @@ impl ReviewDetailView {
             pb::ReviewStatus::Approved | pb::ReviewStatus::Archived
         );
         let is_archived = detail.review.status == pb::ReviewStatus::Archived;
-        let current_rev = detail.revision.revision.max(detail.review.current_revision);
+        let current_rev = displayed_revision(detail);
         let entity = cx.entity();
 
         let revision_picker = (detail.revisions.len() > 1).then(|| {
@@ -278,7 +286,10 @@ impl ReviewDetailView {
         let tab_bar = TabBar::new("review-detail-tabs")
             .segmented()
             .selected_index(self.active_tab.index())
-            .child(Tab::new().label(format!("Changes ({})", detail.files_meta.len())))
+            .child(Tab::new().label(format!(
+                "Changes ({})",
+                self.active_files_meta(detail).len()
+            )))
             .child(Tab::new().label(format!("Findings ({actionable_count})")))
             .child(Tab::new().label("Overview"))
             .child(Tab::new().label(format!("Discussion ({})", detail.comments.len())))
@@ -325,10 +336,9 @@ impl ReviewDetailView {
                                             .xsmall()
                                             .label(format!("Compare r{from_rev} -> r{target_rev}"))
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.pending_revision_notice = None;
-                                                this.viewed_revision = target_rev;
-                                                this.compare_revision = from_rev;
-                                                this.reload(window, cx);
+                                                this.compare_revisions(
+                                                    target_rev, from_rev, window, cx,
+                                                );
                                             })),
                                     )
                                 })
@@ -338,7 +348,6 @@ impl ReviewDetailView {
                                         .xsmall()
                                         .label(format!("Open r{target_rev}"))
                                         .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.pending_revision_notice = None;
                                             this.select_revision(target_rev, window, cx);
                                         })),
                                 )
@@ -367,11 +376,7 @@ impl ReviewDetailView {
         palette: GruvboxPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let agent_online = detail.agent_online
-            || matches!(
-                self.agent_status,
-                pb::AgentPresenceStatus::Listening | pb::AgentPresenceStatus::Replying
-            );
+        let agent_online = self.is_agent_online();
         let agent_replying =
             self.agent_status == pb::AgentPresenceStatus::Replying || self.replying_comment_id > 0;
 
@@ -394,7 +399,7 @@ impl ReviewDetailView {
         };
 
         let is_draft = detail.revision.status == pb::RevisionStatus::Draft;
-        let current_rev = detail.revision.revision.max(detail.review.current_revision);
+        let current_rev = displayed_revision(detail);
         let can_start_audit = detail.latest_audit.as_ref().is_none_or(|a| {
             is_terminal_audit_status(a.audit.status)
                 || a.audit.status == pb::AuditStatus::AwaitingHuman
@@ -632,41 +637,30 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let review_id = self.review_id.clone();
         let call = cx
             .global::<GrpcClient>()
             .request_tutorial_from_review(review_id, focus_prompt);
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(created) => {
-                        push_toast(
-                            window,
-                            gpui_component::notification::NotificationType::Success,
-                            format!("Created tutorial {}", created.title),
-                            cx,
-                        );
-                        cx.emit(ReviewDetailEvent::Navigate(AppRoute::TutorialDetail {
-                            id: created.id,
-                        }));
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            gpui_component::notification::NotificationType::Error,
-                            format!("Learn PR failed: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(
+            call,
+            "Learn PR failed",
+            window,
+            cx,
+            |_, created, window, cx| {
+                push_toast(
+                    window,
+                    gpui_component::notification::NotificationType::Success,
+                    format!("Created tutorial {}", created.title),
+                    cx,
+                );
+                cx.emit(ReviewDetailEvent::Navigate(AppRoute::TutorialDetail {
+                    id: created.id,
+                }));
+            },
+        );
     }
 
     pub fn open_prompts_modal(
@@ -675,32 +669,21 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let call = cx
             .global::<GrpcClient>()
             .get_review_audit_prompts(self.review_id.clone(), audit_id);
-        self.busy = true;
-        cx.notify();
-        self.action_task = Some(cx.spawn_in(window, async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                this.action_task = None;
-                match outcome {
-                    Ok(prompts) => {
-                        this.show_prompts_dialog(prompts, window, cx);
-                    }
-                    Err(err) => {
-                        push_toast(
-                            window,
-                            gpui_component::notification::NotificationType::Error,
-                            format!("Failed to load audit prompts: {err}"),
-                            cx,
-                        );
-                        cx.notify();
-                    }
-                }
-            });
-        }));
+        self.run_action(
+            call,
+            "Failed to load audit prompts",
+            window,
+            cx,
+            |this, prompts, window, cx| {
+                this.show_prompts_dialog(prompts, window, cx);
+            },
+        );
     }
 
     fn show_prompts_dialog(

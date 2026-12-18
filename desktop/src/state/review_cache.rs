@@ -83,13 +83,6 @@ impl ReviewFileCache {
         self.entries.insert(key, value);
     }
 
-    /// Removes one cached entry by key.
-    pub fn remove(&mut self, key: &ReviewFileCacheKey) {
-        if self.entries.remove(key).is_some() {
-            self.order.retain(|item| item != key);
-        }
-    }
-
     /// Drops all cached file entries belonging to `review_id`.
     pub fn clear_review(&mut self, review_id: &str) {
         self.entries.retain(|k, _| k.review_id() != review_id);
@@ -177,11 +170,12 @@ mod tests {
         assert!(cache.get(&k2).is_none());
         assert!(cache.get(&k3).is_some());
 
-        cache.remove(&k1);
-        assert!(cache.get(&k1).is_none());
-        assert_eq!(cache.len(), 1);
-
         cache.clear_review("rev_2");
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get(&k3).is_none());
+        assert!(cache.get(&k1).is_some());
+
+        cache.clear_review("rev_1");
         assert!(cache.is_empty());
 
         let mut zero_cap = ReviewFileCache::new(0);
