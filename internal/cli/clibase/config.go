@@ -3,6 +3,7 @@ package clibase
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/rustatian/krakozhia/internal/apiclient"
 )
 
 // Default configuration values for krakozhia CLI clients.
@@ -22,15 +25,21 @@ const (
 	defaultSourceAgent    = ""
 )
 
-// Config configures the krakozhia CLI HTTP client and recall gate.
+// Config configures the krakozhia CLI gRPC client and recall gate.
 type Config struct {
 	URL            string  `json:"url"`
+	GRPCURL        string  `json:"grpc_url"`
 	Token          string  `json:"token"`
 	MaxDistance    float64 `json:"max_distance"`
 	MinTextScore   float64 `json:"min_text_score"`
 	MinRerankScore float64 `json:"min_rerank_score"`
 	MaxPointers    int     `json:"max_pointers"`
 	SourceAgent    string  `json:"source_agent"`
+}
+
+// EffectiveGRPCURL returns the configured gRPC target URL, falling back to URL.
+func (c Config) EffectiveGRPCURL() string {
+	return cmp.Or(strings.TrimSpace(c.GRPCURL), strings.TrimSpace(c.URL))
 }
 
 func defaultConfig() Config {
@@ -67,6 +76,7 @@ func LoadConfig() (Config, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && strings.TrimSpace(os.Getenv("KRAKOZHIA_API_TOKEN")) != "" {
 			cfg.URL = strings.TrimSpace(cfg.URL)
+			cfg.GRPCURL = strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_URL"))
 			cfg.Token = strings.TrimSpace(os.Getenv("KRAKOZHIA_API_TOKEN"))
 			return cfg, validateConfig(cfg)
 		}
@@ -83,10 +93,8 @@ func LoadConfig() (Config, error) {
 		return Config{}, fmt.Errorf("decode config %s: trailing data", path)
 	}
 	cfg.URL = strings.TrimSpace(cfg.URL)
-	cfg.Token = strings.TrimSpace(cfg.Token)
-	if cfg.Token == "" {
-		cfg.Token = strings.TrimSpace(os.Getenv("KRAKOZHIA_API_TOKEN"))
-	}
+	cfg.GRPCURL = cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_GRPC_URL")), strings.TrimSpace(cfg.GRPCURL))
+	cfg.Token = cmp.Or(strings.TrimSpace(cfg.Token), strings.TrimSpace(os.Getenv("KRAKOZHIA_API_TOKEN")))
 	if err := validateConfig(cfg); err != nil {
 		return Config{}, err
 	}
@@ -94,8 +102,22 @@ func LoadConfig() (Config, error) {
 }
 
 func validateConfig(cfg Config) error {
-	if cfg.URL == "" {
-		return errors.New("config url is required")
+	if cfg.GRPCURL == "" {
+		if cfg.URL == "" {
+			return errors.New("config url or grpc_url is required")
+		}
+		if err := apiclient.ValidateGRPCURL(cfg.URL); err != nil {
+			return fmt.Errorf("config url: %w", err)
+		}
+	} else {
+		if err := apiclient.ValidateGRPCURL(cfg.GRPCURL); err != nil {
+			return fmt.Errorf("config grpc_url: %w", err)
+		}
+		if cfg.URL != "" {
+			if err := apiclient.ValidateBaseURL(cfg.URL); err != nil {
+				return fmt.Errorf("config url: %w", err)
+			}
+		}
 	}
 	if cfg.Token == "" {
 		return errors.New("config token or KRAKOZHIA_API_TOKEN is required")

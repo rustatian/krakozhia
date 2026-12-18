@@ -1,9 +1,19 @@
 package main
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
+	"math/big"
+	"net"
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
@@ -75,5 +85,78 @@ func TestBuildReviewAuditClientDisabled(t *testing.T) {
 	defer enabledSrv.Close()
 	if !enabledSrv.Reviews().HasAuditWorkflow() {
 		t.Fatal("expected HasAuditWorkflow to be true when concrete AuditWorkflow is non-nil")
+	}
+}
+
+func writeMainTestCertPair(t *testing.T, dir string) (certPath, keyPath string) {
+	t.Helper()
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	now := time.Now().Add(-time.Hour)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "localhost"},
+		NotBefore:             now,
+		NotAfter:              now.Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("marshal key: %v", err)
+	}
+	certPath = filepath.Join(dir, "tls.crt")
+	keyPath = filepath.Join(dir, "tls.key")
+	if err := os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write cert: %v", err)
+	}
+	if err := os.WriteFile(keyPath, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}), 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	return certPath, keyPath
+}
+
+func TestLoadGRPCTLSCredentials(t *testing.T) {
+	dir := t.TempDir()
+	certPath, keyPath := writeMainTestCertPair(t, dir)
+
+	cases := []struct {
+		name     string
+		certFile string
+		keyFile  string
+		wantNil  bool
+		wantErr  bool
+	}{
+		{name: "both_empty_returns_nil", certFile: "", keyFile: "", wantNil: true, wantErr: false},
+		{name: "whitespace_both_returns_nil", certFile: "  ", keyFile: "\t", wantNil: true, wantErr: false},
+		{name: "cert_only_returns_error", certFile: certPath, keyFile: "", wantErr: true},
+		{name: "key_only_returns_error", certFile: "", keyFile: keyPath, wantErr: true},
+		{name: "missing_file_returns_error", certFile: filepath.Join(dir, "missing.crt"), keyFile: keyPath, wantErr: true},
+		{name: "valid_pair_returns_credentials", certFile: certPath, keyFile: keyPath, wantNil: false, wantErr: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			creds, err := loadGRPCTLSCredentials(tc.certFile, tc.keyFile, nil)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("loadGRPCTLSCredentials(%q, %q) err = %v, wantErr %v", tc.certFile, tc.keyFile, err, tc.wantErr)
+			}
+			if tc.wantErr {
+				return
+			}
+			if (creds == nil) != tc.wantNil {
+				t.Fatalf("creds == nil is %v, want %v", creds == nil, tc.wantNil)
+			}
+		})
 	}
 }

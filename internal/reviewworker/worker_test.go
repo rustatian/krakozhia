@@ -1,10 +1,10 @@
 package reviewworker
 
 import (
+	"context"
 	json "encoding/json/v2"
 	"errors"
-	"net/http"
-	"net/http/httptest"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,13 +22,119 @@ import (
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/skills"
 )
+
+type fakeReviewWorkerServer struct {
+	pb.UnimplementedReviewServiceServer
+	getAuditContext  func(context.Context, *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error)
+	getAudit         func(context.Context, *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error)
+	updateRunStatus  func(context.Context, *pb.UpdateReviewAuditRunStatusRequest) (*pb.UpdateReviewAuditRunStatusResponse, error)
+	completeRun      func(context.Context, *pb.CompleteReviewAuditRunRequest) (*pb.CompleteReviewAuditRunResponse, error)
+	failRun          func(context.Context, *pb.FailReviewAuditRunRequest) (*pb.FailReviewAuditRunResponse, error)
+	finalizeAudit    func(context.Context, *pb.FinalizeReviewAuditRequest) (*pb.FinalizeReviewAuditResponse, error)
+	replyFinding     func(context.Context, *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error)
+	strictUnexpected bool
+}
+
+func (s *fakeReviewWorkerServer) GetReviewAuditContext(ctx context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+	if s.getAuditContext != nil {
+		return s.getAuditContext(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func (s *fakeReviewWorkerServer) GetReviewAudit(ctx context.Context, req *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error) {
+	if s.getAudit != nil {
+		return s.getAudit(ctx, req)
+	}
+	return nil, status.Error(codes.NotFound, "not found")
+}
+
+func (s *fakeReviewWorkerServer) UpdateReviewAuditRunStatus(ctx context.Context, req *pb.UpdateReviewAuditRunStatusRequest) (*pb.UpdateReviewAuditRunStatusResponse, error) {
+	if s.updateRunStatus != nil {
+		return s.updateRunStatus(ctx, req)
+	}
+	if s.strictUnexpected {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	return &pb.UpdateReviewAuditRunStatusResponse{}, nil
+}
+
+func (s *fakeReviewWorkerServer) CompleteReviewAuditRun(ctx context.Context, req *pb.CompleteReviewAuditRunRequest) (*pb.CompleteReviewAuditRunResponse, error) {
+	if s.completeRun != nil {
+		return s.completeRun(ctx, req)
+	}
+	if s.strictUnexpected {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	return &pb.CompleteReviewAuditRunResponse{}, nil
+}
+
+func (s *fakeReviewWorkerServer) FailReviewAuditRun(ctx context.Context, req *pb.FailReviewAuditRunRequest) (*pb.FailReviewAuditRunResponse, error) {
+	if s.failRun != nil {
+		return s.failRun(ctx, req)
+	}
+	if s.strictUnexpected {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	return &pb.FailReviewAuditRunResponse{}, nil
+}
+
+func (s *fakeReviewWorkerServer) FinalizeReviewAudit(ctx context.Context, req *pb.FinalizeReviewAuditRequest) (*pb.FinalizeReviewAuditResponse, error) {
+	if s.finalizeAudit != nil {
+		return s.finalizeAudit(ctx, req)
+	}
+	if s.strictUnexpected {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	return &pb.FinalizeReviewAuditResponse{}, nil
+}
+
+func (s *fakeReviewWorkerServer) ReplyReviewFinding(ctx context.Context, req *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error) {
+	if s.replyFinding != nil {
+		return s.replyFinding(ctx, req)
+	}
+	if s.strictUnexpected {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	return &pb.ReplyReviewFindingResponse{}, nil
+}
+
+func startFakeReviewWorkerClient(t *testing.T, srv *fakeReviewWorkerServer) *apiclient.Client {
+	t.Helper()
+	var lc net.ListenConfig
+	lis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen tcp: %v", err)
+	}
+	grpcSrv := grpc.NewServer()
+	pb.RegisterReviewServiceServer(grpcSrv, srv)
+	go func() {
+		_ = grpcSrv.Serve(lis)
+	}()
+	client, err := apiclient.New("grpc://"+lis.Addr().String(), "tok")
+	if err != nil {
+		grpcSrv.Stop()
+		_ = lis.Close()
+		t.Fatalf("apiclient.New: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = client.Close()
+		grpcSrv.Stop()
+		_ = lis.Close()
+	})
+	return client
+}
 
 func TestBuildReviewerCommandArgs(t *testing.T) {
 	t.Parallel()
@@ -227,27 +333,30 @@ func TestClassifyCLIAndAPIErrors(t *testing.T) {
 
 	apiCases := []struct {
 		name             string
-		status           int
+		code             codes.Code
 		wantNonRetryable bool
 		wantType         string
 	}{
-		{name: "401_auth_expired", status: http.StatusUnauthorized, wantNonRetryable: true, wantType: reviewwf.ErrTypeAuthExpired},
-		{name: "403_auth_expired", status: http.StatusForbidden, wantNonRetryable: true, wantType: reviewwf.ErrTypeAuthExpired},
-		{name: "404_invalid_input", status: http.StatusNotFound, wantNonRetryable: true, wantType: reviewwf.ErrTypeInvalidInput},
-		{name: "409_invalid_input", status: http.StatusConflict, wantNonRetryable: true, wantType: reviewwf.ErrTypeInvalidInput},
-		{name: "503_retryable", status: http.StatusServiceUnavailable, wantNonRetryable: false},
+		{name: "unauthenticated_auth_expired", code: codes.Unauthenticated, wantNonRetryable: true, wantType: reviewwf.ErrTypeAuthExpired},
+		{name: "permission_denied_auth_expired", code: codes.PermissionDenied, wantNonRetryable: true, wantType: reviewwf.ErrTypeAuthExpired},
+		{name: "invalid_argument_invalid_input", code: codes.InvalidArgument, wantNonRetryable: true, wantType: reviewwf.ErrTypeInvalidInput},
+		{name: "not_found_invalid_input", code: codes.NotFound, wantNonRetryable: true, wantType: reviewwf.ErrTypeInvalidInput},
+		{name: "already_exists_invalid_input", code: codes.AlreadyExists, wantNonRetryable: true, wantType: reviewwf.ErrTypeInvalidInput},
+		{name: "failed_precondition_invalid_input", code: codes.FailedPrecondition, wantNonRetryable: true, wantType: reviewwf.ErrTypeInvalidInput},
+		{name: "unimplemented_invalid_input", code: codes.Unimplemented, wantNonRetryable: true, wantType: reviewwf.ErrTypeInvalidInput},
+		{name: "unavailable_retryable", code: codes.Unavailable, wantNonRetryable: false},
 	}
 	for _, tc := range apiCases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := classifyAPIError(t.Context(), &apiclient.HTTPError{StatusCode: tc.status, Message: "err"})
+			got := classifyAPIError(t.Context(), &apiclient.APIError{Code: tc.code, Message: "err"})
 			appErr, isApp := errors.AsType[*temporal.ApplicationError](got)
 			if tc.wantNonRetryable {
 				if !isApp || !appErr.NonRetryable() || appErr.Type() != tc.wantType {
-					t.Fatalf("status %d -> %#v, want non-retryable %s", tc.status, got, tc.wantType)
+					t.Fatalf("code %v -> %#v, want non-retryable %s", tc.code, got, tc.wantType)
 				}
 			} else if isApp && appErr.NonRetryable() {
-				t.Fatalf("status %d should stay retryable, got %#v", tc.status, got)
+				t.Fatalf("code %v should stay retryable, got %#v", tc.code, got)
 			}
 		})
 	}
@@ -267,44 +376,48 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		script := "#!/bin/sh\n" +
 			"printf '%s\\n' \"$*\" > \"" + argsLog + "\"\n" +
 			"printf '%s\\n' '{\"event\":\"init\",\"conversation_id\":\"agy-new-2\"}'\n" +
-			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-new-2\",\"status\":\"SUCCESS\",\"structured_output\":{\"summary_md\":\"All clear.\",\"findings\":[]}}}'\n"
+			"printf '%s\\n' '{\"event\":\"result\",\"result\":{\"conversation_id\":\"agy-new-2\",\"status\":\"SUCCESS\",\"structured_output\":{\"summary_md\":\"Found one bug.\",\"findings\":[{\"severity\":\"high\",\"likelihood\":\"medium\",\"category\":\"bug\",\"file_path\":\"main.go\",\"side\":\"after\",\"start_line\":1,\"end_line\":2,\"title\":\"Missing check\",\"body_md\":\"Explain impact.\",\"trigger_md\":\"Call func.\",\"suggested_fix_md\":\"Add guard.\",\"references\":[{\"file_path\":\"main.go\",\"start_line\":1,\"end_line\":2,\"symbol\":\"main\",\"snippet\":\"package main\"}]}]}}}'\n"
 		if err := os.WriteFile(fakeAgy, []byte(script), 0o700); err != nil {
 			t.Fatalf("write fake agy: %v", err)
 		}
 
-		var completed atomic.Bool
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
-				var revDetail api.ReviewDetailResponse
-				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
-				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 2}
-				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, Language: "go", AfterContent: "package main\n"}}
-				_ = json.MarshalWrite(w, api.ReviewAuditContextResponse{
-					ReviewDetail:       revDetail,
-					DesignDoc:          &store.Document{ID: "krakozhia/kv-design", Revision: 2, ContentMD: "# KV Plugin Design\n\nLinked design contract."},
-					GlobalInstructions: &store.GlobalInstructions{Revision: 3, ContentMD: "## Core rules\nUse STE English."},
-					Learnings: []store.Learning{
-						{ID: "code-review-principles", Category: "workflow", Title: "Simplification", Content: "Remove dead code.", Status: store.LearningStatusActive},
+		var (
+			completed   atomic.Bool
+			completeMu  sync.Mutex
+			gotComplete *pb.CompleteReviewAuditRunRequest
+		)
+		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+			getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+				if req.GetReviewId() != "rev_1" {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				return &pb.GetReviewAuditContextResponse{
+					ReviewDetail: &pb.ReviewAuditDetailPayload{
+						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+						Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 2},
+						Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, Language: "go", AfterContent: "package main\n"}},
 					},
-					PriorAudit: &store.ReviewAuditDetail{
-						Audit: store.ReviewAudit{ID: "aud_0", ReviewID: "rev_1", Revision: 1, Status: store.AuditStatusCompleted, TriageSummaryMD: "Dismissed policy noise."},
-						Findings: []store.ReviewFinding{
-							{ID: 1, Reviewer: store.ReviewerCodex, Severity: store.FindingSeverityMedium, Likelihood: store.FindingLikelihoodLow, Category: store.FindingCategoryBug, Title: "Old versioning finding", TriageStatus: store.FindingTriageDismissed, MainAgentNote: "No workflow versioning needed."},
+					DesignDoc:          &pb.Document{Id: "krakozhia/kv-design", Revision: 2, ContentMd: "# KV Plugin Design\n\nLinked design contract."},
+					GlobalInstructions: &pb.GlobalInstructions{Revision: 3, ContentMd: "## Core rules\nUse STE English."},
+					Learnings: []*pb.Learning{
+						{Id: "code-review-principles", Category: pb.LearningCategory_LEARNING_CATEGORY_WORKFLOW, Title: "Simplification", Content: "Remove dead code.", Status: pb.LearningStatus_LEARNING_STATUS_ACTIVE},
+					},
+					PriorAudit: &pb.ReviewAuditDetail{
+						Audit: &pb.ReviewAudit{Id: "aud_0", ReviewId: "rev_1", Revision: 1, Status: pb.AuditStatus_AUDIT_STATUS_COMPLETED, TriageSummaryMd: "Dismissed policy noise."},
+						Findings: []*pb.ReviewFinding{
+							{Id: 1, Reviewer: store.ReviewerCodex, Severity: pb.FindingSeverity_FINDING_SEVERITY_MEDIUM, Likelihood: pb.FindingLikelihood_FINDING_LIKELIHOOD_LOW, Category: pb.FindingCategory_FINDING_CATEGORY_BUG, Title: "Old versioning finding", TriageStatus: pb.FindingTriageStatus_FINDING_TRIAGE_STATUS_DISMISSED, MainAgentNote: "No workflow versioning needed."},
 						},
 					},
-				})
-			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/complete"):
+				}, nil
+			},
+			completeRun: func(_ context.Context, req *pb.CompleteReviewAuditRunRequest) (*pb.CompleteReviewAuditRunResponse, error) {
+				completeMu.Lock()
+				gotComplete = req
+				completeMu.Unlock()
 				completed.Store(true)
-				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
-			default:
-				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
-			}
-		}))
-		t.Cleanup(ts.Close)
-
-		apiClient := apiclient.New(ts.URL, "tok")
+				return &pb.CompleteReviewAuditRunResponse{}, nil
+			},
+		})
 		acts := &reviewWorkerActivities{
 			client: apiClient,
 			cfg: &Config{
@@ -348,6 +461,25 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 		if res.SessionID != "agy-new-2" || !completed.Load() {
 			t.Fatalf("unexpected RunReviewer result=%+v completed=%v", res, completed.Load())
+		}
+		completeMu.Lock()
+		compReq := gotComplete
+		completeMu.Unlock()
+		if compReq == nil || compReq.GetReviewId() != "rev_1" || compReq.GetAuditId() != "aud_1" || compReq.GetReviewer() != store.ReviewerAgy || compReq.GetSessionId() != "agy-new-2" {
+			t.Fatalf("unexpected CompleteReviewAuditRunRequest: %+v", compReq)
+		}
+		if len(compReq.GetFindings()) != 1 {
+			t.Fatalf("expected 1 uploaded finding, got %d", len(compReq.GetFindings()))
+		}
+		f := compReq.GetFindings()[0]
+		if f.GetSeverity() != pb.FindingSeverity_FINDING_SEVERITY_HIGH ||
+			f.GetLikelihood() != pb.FindingLikelihood_FINDING_LIKELIHOOD_MEDIUM ||
+			f.GetCategory() != pb.FindingCategory_FINDING_CATEGORY_BUG ||
+			f.GetSide() != pb.CommentSide_COMMENT_SIDE_AFTER ||
+			f.GetFilePath() != "main.go" || f.GetStartLine() != 1 || f.GetEndLine() != 2 ||
+			f.GetTitle() != "Missing check" || len(f.GetReferences()) != 1 ||
+			f.GetReferences()[0].GetFilePath() != "main.go" || f.GetReferences()[0].GetSymbol() != "main" {
+			t.Fatalf("unexpected converted finding: %+v", f)
 		}
 		rawArgs, err := os.ReadFile(argsLog)
 		if err != nil {
@@ -404,66 +536,79 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		var (
 			mu         sync.Mutex
 			replied    bool
-			gotReq     api.ReplyReviewFindingRequest
-			gotBaseRev string
-			auditMsgs  = []store.ReviewFindingMessage{
-				{ID: 77, FindingID: 12, Author: store.FindingMessageAuthorMainAgent, Stance: store.FindingStanceChallenge, BodyMD: "Check caller guard at line 5."},
+			gotReq     *pb.ReplyReviewFindingRequest
+			gotBaseRev int32
+			auditMsgs  = []*pb.ReviewFindingMessage{
+				{Id: 77, FindingId: 12, Author: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT, Stance: pb.FindingStance_FINDING_STANCE_CHALLENGE, BodyMd: "Check caller guard at line 5."},
 			}
 		)
 
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/audits/aud_f"):
+		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+			getAudit: func(_ context.Context, req *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error) {
+				if req.GetAuditId() != "aud_f" {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
 				mu.Lock()
 				msgs := slices.Clone(auditMsgs)
 				mu.Unlock()
-				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{
-					Audit: store.ReviewAudit{ID: "aud_f", ReviewID: "rev_1", Revision: 2, Mode: store.AuditModeDelta, BaseRevision: 1},
-					Findings: []store.ReviewFinding{
-						{ID: 12, AuditID: "aud_f", ReviewID: "rev_1", Reviewer: store.ReviewerAgy, Title: "Overflow", Severity: "high", Likelihood: "high", BodyMD: "Wraps.", Messages: msgs},
+				return &pb.GetReviewAuditResponse{
+					Audit: &pb.ReviewAuditDetail{
+						Audit: &pb.ReviewAudit{Id: "aud_f", ReviewId: "rev_1", Revision: 2, Mode: pb.AuditMode_AUDIT_MODE_DELTA, BaseRevision: 1},
+						Findings: []*pb.ReviewFinding{
+							{
+								Id:         12,
+								AuditId:    "aud_f",
+								ReviewId:   "rev_1",
+								Reviewer:   store.ReviewerAgy,
+								Title:      "Overflow",
+								Severity:   pb.FindingSeverity_FINDING_SEVERITY_HIGH,
+								Likelihood: pb.FindingLikelihood_FINDING_LIKELIHOOD_HIGH,
+								BodyMd:     "Wraps.",
+								Messages:   msgs,
+							},
+						},
 					},
-				})
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
+				}, nil
+			},
+			getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+				if req.GetReviewId() != "rev_1" {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
 				mu.Lock()
-				gotBaseRev = r.URL.Query().Get("base_revision")
+				gotBaseRev = req.GetBaseRevision()
 				mu.Unlock()
-				var revDetail api.ReviewDetailResponse
-				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
-				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 2}
-				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
-				bundle := api.ReviewAuditContextResponse{ReviewDetail: revDetail}
-				if r.URL.Query().Get("base_revision") == "1" {
-					bundle.PriorAudit = &store.ReviewAuditDetail{
-						Audit: store.ReviewAudit{ID: "aud_0", ReviewID: "rev_1", Revision: 1, Status: store.AuditStatusCompleted, TriageSummaryMD: "Prior delta summary."},
+				resp := &pb.GetReviewAuditContextResponse{
+					ReviewDetail: &pb.ReviewAuditDetailPayload{
+						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+						Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 2},
+						Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
+					},
+				}
+				if req.GetBaseRevision() == 1 {
+					resp.PriorAudit = &pb.ReviewAuditDetail{
+						Audit: &pb.ReviewAudit{Id: "aud_0", ReviewId: "rev_1", Revision: 1, Status: pb.AuditStatus_AUDIT_STATUS_COMPLETED, TriageSummaryMd: "Prior delta summary."},
 					}
 				}
-				_ = json.MarshalWrite(w, bundle)
-			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reply"):
-				var req api.ReplyReviewFindingRequest
-				_ = json.UnmarshalRead(r.Body, &req)
+				return resp, nil
+			},
+			replyFinding: func(_ context.Context, req *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error) {
 				mu.Lock()
 				replied = true
 				gotReq = req
-				auditMsgs = append(auditMsgs, store.ReviewFindingMessage{
-					ID:               78,
-					FindingID:        12,
-					ReplyToMessageID: req.ReplyToMessageID,
-					Author:           store.FindingMessageAuthorReviewer,
-					Reviewer:         req.Reviewer,
-					Stance:           req.Stance,
-					BodyMD:           req.BodyMD,
+				auditMsgs = append(auditMsgs, &pb.ReviewFindingMessage{
+					Id:               78,
+					FindingId:        12,
+					ReplyToMessageId: req.GetReplyToMessageId(),
+					Author:           pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_REVIEWER,
+					Reviewer:         req.GetReviewer(),
+					Stance:           req.GetStance(),
+					BodyMd:           req.GetBodyMd(),
 				})
 				mu.Unlock()
 				cliRuns.Add(1)
-				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
-			default:
-				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
-			}
-		}))
-		t.Cleanup(ts.Close)
-
-		apiClient := apiclient.New(ts.URL, "tok")
+				return &pb.ReplyReviewFindingResponse{}, nil
+			},
+		})
 		acts := &reviewWorkerActivities{
 			client:       apiClient,
 			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
@@ -498,14 +643,14 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		firstReq := gotReq
 		baseRevSeen := gotBaseRev
 		mu.Unlock()
-		if !firstReplied || firstReq.ReplyToMessageID != 77 || res.SessionID != "agy-f2" {
+		if !firstReplied || firstReq.GetFindingId() != 12 || firstReq.GetReplyToMessageId() != 77 || res.SessionID != "agy-f2" {
 			t.Fatalf("unexpected followup reply: replied=%v req=%+v res=%+v", firstReplied, firstReq, res)
 		}
-		if firstReq.UpdatedSeverity != "" || firstReq.UpdatedLikelihood != "" {
-			t.Fatalf("expected unchanged overrides normalized to empty, got severity=%q likelihood=%q", firstReq.UpdatedSeverity, firstReq.UpdatedLikelihood)
+		if firstReq.GetUpdatedSeverity() != pb.FindingSeverity_FINDING_SEVERITY_UNSPECIFIED || firstReq.GetUpdatedLikelihood() != pb.FindingLikelihood_FINDING_LIKELIHOOD_UNSPECIFIED {
+			t.Fatalf("expected unchanged overrides normalized to empty, got severity=%v likelihood=%v", firstReq.GetUpdatedSeverity(), firstReq.GetUpdatedLikelihood())
 		}
-		if baseRevSeen != "1" {
-			t.Fatalf("expected delta follow-up to request base_revision=1, got %q", baseRevSeen)
+		if baseRevSeen != 1 {
+			t.Fatalf("expected delta follow-up to request base_revision=1, got %d", baseRevSeen)
 		}
 		priorRaw, err := os.ReadFile(filepath.Join(tmpDir, "work", "rev_1", "rev-2", "review", "PRIOR_TRIAGE.md"))
 		if err != nil || !strings.Contains(string(priorRaw), "Prior delta summary.") {
@@ -540,26 +685,27 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 
 		var completeCalls atomic.Int32
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
-				var revDetail api.ReviewDetailResponse
-				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
-				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
-				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
-				_ = json.MarshalWrite(w, api.ReviewAuditContextResponse{ReviewDetail: revDetail})
-			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/complete"):
+		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+			getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+				if req.GetReviewId() != "rev_1" {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				return &pb.GetReviewAuditContextResponse{
+					ReviewDetail: &pb.ReviewAuditDetailPayload{
+						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+						Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 1},
+						Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
+					},
+				}, nil
+			},
+			completeRun: func(_ context.Context, _ *pb.CompleteReviewAuditRunRequest) (*pb.CompleteReviewAuditRunResponse, error) {
 				completeCalls.Add(1)
-				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
-			default:
-				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
-			}
-		}))
-		t.Cleanup(ts.Close)
+				return &pb.CompleteReviewAuditRunResponse{}, nil
+			},
+		})
 
 		acts := &reviewWorkerActivities{
-			client:       apiclient.New(ts.URL, "tok"),
+			client:       apiClient,
 			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
 			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 		}
@@ -667,39 +813,52 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 				}
 
 				var replyCalls atomic.Int32
-				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					w.Header().Set("Content-Type", "application/json")
-					switch {
-					case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/audits/aud_err"):
-						_ = json.MarshalWrite(w, store.ReviewAuditDetail{
-							Audit: store.ReviewAudit{ID: "aud_err", ReviewID: "rev_1", Revision: 1},
-							Findings: []store.ReviewFinding{
-								{
-									ID: 12, AuditID: "aud_err", ReviewID: "rev_1", Reviewer: store.ReviewerAgy,
-									Title: "Overflow", Severity: "high", Likelihood: "high", BodyMD: "Wraps.",
-									Messages: []store.ReviewFindingMessage{
-										{ID: 88, FindingID: 12, Author: store.FindingMessageAuthorMainAgent, Stance: store.FindingStanceChallenge, BodyMD: "Check guard."},
+				apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+					getAudit: func(_ context.Context, req *pb.GetReviewAuditRequest) (*pb.GetReviewAuditResponse, error) {
+						if req.GetAuditId() != "aud_err" {
+							return nil, status.Error(codes.NotFound, "not found")
+						}
+						return &pb.GetReviewAuditResponse{
+							Audit: &pb.ReviewAuditDetail{
+								Audit: &pb.ReviewAudit{Id: "aud_err", ReviewId: "rev_1", Revision: 1},
+								Findings: []*pb.ReviewFinding{
+									{
+										Id:         12,
+										AuditId:    "aud_err",
+										ReviewId:   "rev_1",
+										Reviewer:   store.ReviewerAgy,
+										Title:      "Overflow",
+										Severity:   pb.FindingSeverity_FINDING_SEVERITY_HIGH,
+										Likelihood: pb.FindingLikelihood_FINDING_LIKELIHOOD_HIGH,
+										BodyMd:     "Wraps.",
+										Messages: []*pb.ReviewFindingMessage{
+											{Id: 88, FindingId: 12, Author: pb.FindingMessageAuthor_FINDING_MESSAGE_AUTHOR_MAIN_AGENT, Stance: pb.FindingStance_FINDING_STANCE_CHALLENGE, BodyMd: "Check guard."},
+										},
 									},
 								},
 							},
-						})
-					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
-						var revDetail api.ReviewDetailResponse
-						revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
-						revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
-						revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
-						_ = json.MarshalWrite(w, api.ReviewAuditContextResponse{ReviewDetail: revDetail})
-					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reply"):
+						}, nil
+					},
+					getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+						if req.GetReviewId() != "rev_1" {
+							return nil, status.Error(codes.NotFound, "not found")
+						}
+						return &pb.GetReviewAuditContextResponse{
+							ReviewDetail: &pb.ReviewAuditDetailPayload{
+								Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+								Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 1},
+								Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
+							},
+						}, nil
+					},
+					replyFinding: func(_ context.Context, _ *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error) {
 						replyCalls.Add(1)
-						http.Error(w, "invalid input: reply body_md is required", http.StatusBadRequest)
-					default:
-						_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
-					}
-				}))
-				t.Cleanup(ts.Close)
+						return nil, status.Error(codes.InvalidArgument, "invalid input: reply body_md is required")
+					},
+				})
 
 				acts := &reviewWorkerActivities{
-					client:       apiclient.New(ts.URL, "tok"),
+					client:       apiClient,
 					cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
 					resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 				}
@@ -755,26 +914,27 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		}
 
 		var failCalls atomic.Int32
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
-				var revDetail api.ReviewDetailResponse
-				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
-				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
-				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
-				_ = json.MarshalWrite(w, api.ReviewAuditContextResponse{ReviewDetail: revDetail})
-			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/fail"):
+		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+			getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+				if req.GetReviewId() != "rev_1" {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				return &pb.GetReviewAuditContextResponse{
+					ReviewDetail: &pb.ReviewAuditDetailPayload{
+						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+						Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 1},
+						Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
+					},
+				}, nil
+			},
+			failRun: func(_ context.Context, _ *pb.FailReviewAuditRunRequest) (*pb.FailReviewAuditRunResponse, error) {
 				failCalls.Add(1)
-				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
-			default:
-				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
-			}
-		}))
-		t.Cleanup(ts.Close)
+				return &pb.FailReviewAuditRunResponse{}, nil
+			},
+		})
 
 		acts := &reviewWorkerActivities{
-			client:       apiclient.New(ts.URL, "tok"),
+			client:       apiClient,
 			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
 			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 		}
@@ -821,31 +981,33 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 			hbSessionsMu   sync.Mutex
 			heartbeatSids  []string
 		)
-		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Content-Type", "application/json")
-			switch {
-			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
-				var revDetail api.ReviewDetailResponse
-				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
-				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
-				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
-				_ = json.MarshalWrite(w, api.ReviewAuditContextResponse{ReviewDetail: revDetail})
-			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/runs/agy/status"):
-				var req api.UpdateReviewAuditRunRequest
-				if err := json.UnmarshalRead(r.Body, &req); err == nil && req.SessionID != "" {
+		apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+			getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+				if req.GetReviewId() != "rev_1" {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				return &pb.GetReviewAuditContextResponse{
+					ReviewDetail: &pb.ReviewAuditDetailPayload{
+						Review:   &pb.Review{Id: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: pb.ReviewStatus_REVIEW_STATUS_OPEN},
+						Revision: &pb.ReviewRevision{ReviewId: "rev_1", Revision: 1},
+						Files:    []*pb.ReviewFile{{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AfterContent: "package main\n"}},
+					},
+				}, nil
+			},
+			updateRunStatus: func(_ context.Context, req *pb.UpdateReviewAuditRunStatusRequest) (*pb.UpdateReviewAuditRunStatusResponse, error) {
+				if req.GetReviewer() == store.ReviewerAgy && req.GetSessionId() != "" {
 					statusMu.Lock()
-					statusSessions = append(statusSessions, req.SessionID)
+					statusSessions = append(statusSessions, req.GetSessionId())
 					statusMu.Unlock()
 				}
-				_ = json.MarshalWrite(w, store.ReviewAuditRun{Reviewer: store.ReviewerAgy, Status: store.AuditRunStatusRunning, SessionID: req.SessionID})
-			default:
-				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
-			}
-		}))
-		t.Cleanup(ts.Close)
+				return &pb.UpdateReviewAuditRunStatusResponse{
+					Run: &pb.ReviewAuditRun{Reviewer: store.ReviewerAgy, Status: pb.AuditRunStatus_AUDIT_RUN_STATUS_RUNNING, SessionId: req.GetSessionId()},
+				}, nil
+			},
+		})
 
 		acts := &reviewWorkerActivities{
-			client:       apiclient.New(ts.URL, "tok"),
+			client:       apiClient,
 			cfg:          &Config{AgyMode: DefaultAgyMode, WorkRoot: filepath.Join(tmpDir, "work")},
 			resolvedBins: map[string]string{store.ReviewerAgy: fakeAgy},
 		}
@@ -908,35 +1070,32 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 
 	var (
 		mu       sync.Mutex
-		gotReply api.ReplyReviewFindingRequest
+		gotReply *pb.ReplyReviewFindingRequest
 		replyHit bool
 	)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/finalize"):
-			_ = json.MarshalWrite(w, store.ReviewAuditDetail{
-				Runs: []store.ReviewAuditRun{
-					{Reviewer: store.ReviewerAgy, Status: store.AuditRunStatusCompleted, SessionID: " agy-s1 "},
-					{Reviewer: store.ReviewerCodex, Status: store.AuditRunStatusFailed, SessionID: "codex-stale"},
-					{Reviewer: "claude", Status: store.AuditRunStatusCompleted, SessionID: ""},
+	apiClient := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		strictUnexpected: true,
+		finalizeAudit: func(_ context.Context, _ *pb.FinalizeReviewAuditRequest) (*pb.FinalizeReviewAuditResponse, error) {
+			return &pb.FinalizeReviewAuditResponse{
+				Audit: &pb.ReviewAuditDetail{
+					Runs: []*pb.ReviewAuditRun{
+						{Reviewer: store.ReviewerAgy, Status: pb.AuditRunStatus_AUDIT_RUN_STATUS_COMPLETED, SessionId: " agy-s1 "},
+						{Reviewer: store.ReviewerCodex, Status: pb.AuditRunStatus_AUDIT_RUN_STATUS_FAILED, SessionId: "codex-stale"},
+						{Reviewer: "claude", Status: pb.AuditRunStatus_AUDIT_RUN_STATUS_COMPLETED, SessionId: ""},
+					},
 				},
-			})
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/findings/12/reply"):
-			var req api.ReplyReviewFindingRequest
-			_ = json.UnmarshalRead(r.Body, &req)
+			}, nil
+		},
+		replyFinding: func(_ context.Context, req *pb.ReplyReviewFindingRequest) (*pb.ReplyReviewFindingResponse, error) {
 			mu.Lock()
 			gotReply = req
 			replyHit = true
 			mu.Unlock()
-			_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(ts.Close)
+			return &pb.ReplyReviewFindingResponse{}, nil
+		},
+	})
 
-	acts := &reviewWorkerActivities{client: apiclient.New(ts.URL, "tok")}
+	acts := &reviewWorkerActivities{client: apiClient}
 
 	var suite testsuite.WorkflowTestSuite
 	env := suite.NewTestActivityEnvironment()
@@ -977,8 +1136,9 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 
 	mu.Lock()
 	defer mu.Unlock()
-	if !replyHit || gotReply.ReplyToMessageID != 77 || gotReply.Reviewer != store.ReviewerCodex ||
-		gotReply.Stance != store.FindingStanceFailed || gotReply.BodyMD != "Follow-up failed: codex auth expired" {
+	if !replyHit || gotReply.GetReviewId() != "rev_1" || gotReply.GetAuditId() != "aud_1" ||
+		gotReply.GetFindingId() != 12 || gotReply.GetReplyToMessageId() != 77 || gotReply.GetReviewer() != store.ReviewerCodex ||
+		gotReply.GetStance() != pb.FindingStance_FINDING_STANCE_FAILED || gotReply.GetBodyMd() != "Follow-up failed: codex auth expired" {
 		t.Fatalf("unexpected FailFollowup reply payload: hit=%v req=%+v", replyHit, gotReply)
 	}
 }

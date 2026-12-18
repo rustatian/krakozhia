@@ -346,7 +346,11 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 		Limit:           sessionHookResourcesLimit,
 	}
 
-	client := apiclient.New(cfg.URL, cfg.Token)
+	client, err := clibase.NewClient(cfg)
+	if err != nil {
+		return writeHookEmptyOrError(stdout, format, err)
+	}
+	defer func() { _ = client.Close() }()
 	var (
 		rows      []store.Learning
 		resources []store.Resource
@@ -356,7 +360,7 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 		rows, err = client.ListLearnings(ctx, opts)
 	})
 	wg.Go(func() {
-		// Curated resource injection is best-effort so older servers without /api/v1/resources still serve learnings.
+		// Curated resource injection is best-effort so older servers without ListResources still serve learnings.
 		if resRows, resErr := client.ListResources(ctx, &resOpts); resErr == nil {
 			resources = resRows
 		}

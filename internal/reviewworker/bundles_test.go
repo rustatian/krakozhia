@@ -1,18 +1,18 @@
 package reviewworker
 
 import (
-	json "encoding/json/v2"
+	"context"
 	"fmt"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
-	"github.com/rustatian/krakozhia/internal/api"
-	"github.com/rustatian/krakozhia/internal/apiclient"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -141,34 +141,38 @@ func TestRenderReviewBundlesMD(t *testing.T) {
 func TestMaterializeReviewAuditWorkspaceBundles(t *testing.T) {
 	t.Parallel()
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/reviews/rev_bundles/audit-context" {
-			http.NotFound(w, r)
-			return
-		}
-		var resp api.ReviewAuditContextResponse
-		resp.ReviewDetail.Review = store.Review{
-			ID:      "rev_bundles",
-			Project: "krakozhia",
-			Title:   "Add bundler",
-			Branch:  "feat/bundles",
-			BaseRef: "main",
-			Status:  store.ReviewStatusOpen,
-		}
-		resp.ReviewDetail.Revision = store.ReviewRevision{ReviewID: "rev_bundles", Revision: 1}
-		resp.ReviewDetail.Files = []store.ReviewFile{
-			{Path: "internal/cli/a.go", ChangeType: store.FileChangeModified, AddedLines: 10, DeletedLines: 2, AfterContent: "package cli\n"},
-			{Path: "internal/server/b.go", ChangeType: store.FileChangeAdded, AddedLines: 20, AfterContent: "package server\n"},
-			{Path: "go.sum", ChangeType: store.FileChangeModified, AddedLines: 50},
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.MarshalWrite(w, resp)
-	}))
-	t.Cleanup(ts.Close)
+	client := startFakeReviewWorkerClient(t, &fakeReviewWorkerServer{
+		getAuditContext: func(_ context.Context, req *pb.GetReviewAuditContextRequest) (*pb.GetReviewAuditContextResponse, error) {
+			if req.GetReviewId() != "rev_bundles" {
+				return nil, status.Error(codes.NotFound, "not found")
+			}
+			return &pb.GetReviewAuditContextResponse{
+				ReviewDetail: &pb.ReviewAuditDetailPayload{
+					Review: &pb.Review{
+						Id:      "rev_bundles",
+						Project: "krakozhia",
+						Title:   "Add bundler",
+						Branch:  "feat/bundles",
+						BaseRef: "main",
+						Status:  pb.ReviewStatus_REVIEW_STATUS_OPEN,
+					},
+					Revision: &pb.ReviewRevision{
+						ReviewId: "rev_bundles",
+						Revision: 1,
+					},
+					Files: []*pb.ReviewFile{
+						{Path: "internal/cli/a.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, AddedLines: 10, DeletedLines: 2, AfterContent: "package cli\n"},
+						{Path: "internal/server/b.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, AddedLines: 20, AfterContent: "package server\n"},
+						{Path: "go.sum", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_MODIFIED, AddedLines: 50},
+					},
+				},
+			}, nil
+		},
+	})
 
 	ws, detail, err := materializeReviewAuditWorkspace(
 		t.Context(),
-		apiclient.New(ts.URL, "tok"),
+		client,
 		t.TempDir(),
 		nil,
 		nil,

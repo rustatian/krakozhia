@@ -16,7 +16,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/rustatian/krakozhia/internal/api"
-	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -158,7 +157,11 @@ func runSyncChats(sinceRaw string, all bool, agent string, limit int, dryRun, re
 		return err
 	}
 	ctx := context.Background()
-	client := apiclient.New(cfg.URL, cfg.Token)
+	client, err := clibase.NewClient(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = client.Close() }()
 	serverHashes, err := client.ListChatHashes(ctx)
 	if err != nil {
 		return err

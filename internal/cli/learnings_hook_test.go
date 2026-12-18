@@ -2,22 +2,80 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	json "encoding/json/v2"
 	"fmt"
 	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+
+	"google.golang.org/grpc"
 
 	"github.com/rustatian/krakozhia/internal/cli"
 	"github.com/rustatian/krakozhia/internal/cli/hooks"
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/store"
 )
+
+type fakeLearningsHookServer struct {
+	pb.UnimplementedKnowledgeServiceServer
+	mu            sync.Mutex
+	respRows      []store.Learning
+	respResources []store.Resource
+	onLearnings   func(*pb.ListLearningsRequest)
+	onResources   func(*pb.ListResourcesRequest)
+}
+
+func (s *fakeLearningsHookServer) ListLearnings(_ context.Context, req *pb.ListLearningsRequest) (*pb.ListLearningsResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.onLearnings != nil {
+		s.onLearnings(req)
+	}
+	rows := make([]*pb.Learning, 0, len(s.respRows))
+	for _, l := range s.respRows {
+		rows = append(rows, &pb.Learning{
+			Id:          l.ID,
+			Project:     l.Project,
+			Languages:   slices.Clone(l.Languages),
+			Category:    learningCategoryToProto(l.Category),
+			Title:       l.Title,
+			Content:     l.Content,
+			Evidence:    l.Evidence,
+			Status:      learningStatusToProto(l.Status),
+			SourceAgent: l.SourceAgent,
+		})
+	}
+	return &pb.ListLearningsResponse{Learnings: rows}, nil
+}
+
+func (s *fakeLearningsHookServer) ListResources(_ context.Context, req *pb.ListResourcesRequest) (*pb.ListResourcesResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.onResources != nil {
+		s.onResources(req)
+	}
+	rows := make([]*pb.Resource, 0, len(s.respResources))
+	for _, r := range s.respResources {
+		rows = append(rows, &pb.Resource{
+			Id:          r.ID,
+			Project:     r.Project,
+			Languages:   slices.Clone(r.Languages),
+			Topics:      slices.Clone(r.Topics),
+			Title:       r.Title,
+			Url:         r.URL,
+			WhenToRead:  r.WhenToRead,
+			Notes:       r.Notes,
+			SourceAgent: r.SourceAgent,
+		})
+	}
+	return &pb.ListResourcesResponse{Resources: rows}, nil
+}
 
 func TestDetectWorkspaceLanguages(t *testing.T) {
 	t.Parallel()
@@ -171,28 +229,21 @@ func TestLearningsHookCommand(t *testing.T) {
 		},
 	}
 
-	var (
-		lastQuery string
-		respRows  []store.Learning
-	)
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/learnings" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		lastQuery = r.URL.RawQuery
-		w.Header().Set("Content-Type", "application/json")
-		raw, _ := json.Marshal(map[string]any{"learnings": respRows})
-		_, _ = w.Write(raw)
-	}))
-	defer ts.Close()
+	var lastReq *pb.ListLearningsRequest
+	fakeSrv := &fakeLearningsHookServer{}
+	fakeSrv.onLearnings = func(req *pb.ListLearningsRequest) {
+		lastReq = req
+	}
+	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterKnowledgeServiceServer(srv, fakeSrv)
+	})
 
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatalf("mkdir config: %v", err)
 	}
-	writeConfig := func(t *testing.T, baseURL string) {
+	writeConfig := func(t *testing.T, grpcTarget string) {
 		t.Helper()
-		if err := os.WriteFile(cfgPath, []byte(`{"url":"`+baseURL+`","token":"secret-token"}`), 0o600); err != nil {
+		if err := os.WriteFile(cfgPath, []byte(`{"url":"https://kb.test","grpc_url":"`+grpcTarget+`","token":"secret-token"}`), 0o600); err != nil {
 			t.Fatalf("write config: %v", err)
 		}
 	}
@@ -227,112 +278,142 @@ func TestLearningsHookCommand(t *testing.T) {
 	}
 
 	cases := []struct {
-		name                 string
-		args                 []string
-		stdin                string
-		nilStdin             bool
-		serverURL            string
-		rows                 []store.Learning
-		wantErr              bool
-		wantQueryParts       []string
-		wantQueryNotContains []string
-		wantExactOut         string
-		wantAntigravity      bool
-		wantMsgContains      []string
-		wantOutContains      []string
+		name            string
+		args            []string
+		stdin           string
+		nilStdin        bool
+		serverURL       string
+		rows            []store.Learning
+		wantErr         bool
+		checkReq        bool
+		wantProject     string
+		wantForbidProj  string
+		wantIncludeGen  bool
+		wantIncludeAgn  bool
+		wantLanguages   []string
+		wantLangsNone   bool
+		wantLimit       int32
+		wantExactOut    string
+		wantAntigravity bool
+		wantMsgContains []string
+		wantOutContains []string
 	}{
 		{
 			name:            "antigravity SessionStart injects systemMessage and passes detected languages",
 			args:            []string{"learnings", "hook"},
 			stdin:           `{"hookEventName":"SessionStart","cwd":` + mustJSONQuote(t, goRepo) + `,"workspacePaths":[` + mustJSONQuote(t, goRepo) + `]}`,
-			serverURL:       ts.URL,
+			serverURL:       target,
 			rows:            defaultLearnings,
-			wantQueryParts:  []string{"project=krakozhia", "include_general=true", "languages=go", "include_agnostic=true", "limit=500"},
+			checkReq:        true,
+			wantProject:     "krakozhia",
+			wantIncludeGen:  true,
+			wantIncludeAgn:  true,
+			wantLanguages:   []string{"go"},
+			wantLimit:       500,
 			wantAntigravity: true,
 			wantMsgContains: []string{"go-named-structs", "krakozhia-bump-image", "use-fish-shell", "krakozhia", "go"},
 		},
 		{
-			name:                 "antigravity SessionStart without cwd does not treat transcript logs folder as project",
-			args:                 []string{"learnings", "hook"},
-			stdin:                `{"hookEventName":"SessionStart","transcriptPath":"/tmp/brain/conv-1/.system_generated/logs/transcript.jsonl"}`,
-			serverURL:            ts.URL,
-			rows:                 defaultLearnings,
-			wantQueryParts:       []string{"languages=none", "limit=500"},
-			wantQueryNotContains: []string{"project=logs"},
-			wantAntigravity:      true,
-			wantMsgContains:      []string{"use-fish-shell"},
+			name:            "antigravity SessionStart without cwd does not treat transcript logs folder as project",
+			args:            []string{"learnings", "hook"},
+			stdin:           `{"hookEventName":"SessionStart","transcriptPath":"/tmp/brain/conv-1/.system_generated/logs/transcript.jsonl"}`,
+			serverURL:       target,
+			rows:            defaultLearnings,
+			checkReq:        true,
+			wantForbidProj:  "logs",
+			wantLangsNone:   true,
+			wantLimit:       500,
+			wantAntigravity: true,
+			wantMsgContains: []string{"use-fish-shell"},
 		},
 		{
 			name:            "claude SessionStart outputs plain markdown and uses languages=none when no languages detected",
 			args:            []string{"learnings", "hook"},
 			stdin:           `{"session_id":"s1","cwd":` + mustJSONQuote(t, docsRepo) + `}`,
-			serverURL:       ts.URL,
+			serverURL:       target,
 			rows:            defaultLearnings,
-			wantQueryParts:  []string{"project=notes-only", "languages=none"},
+			checkReq:        true,
+			wantProject:     "notes-only",
+			wantIncludeGen:  true,
+			wantLangsNone:   true,
 			wantOutContains: []string{"use-fish-shell", "notes-only"},
 		},
 		{
 			name:            "claude SessionStart resolves cwd from transcript_path when cwd is omitted",
 			args:            []string{"learnings", "hook"},
 			stdin:           `{"session_id":"s2","transcript_path":` + mustJSONQuote(t, transcript) + `}`,
-			serverURL:       ts.URL,
+			serverURL:       target,
 			rows:            defaultLearnings,
-			wantQueryParts:  []string{"project=rapira", "languages=rust", "include_agnostic=true"},
+			checkReq:        true,
+			wantProject:     "rapira",
+			wantIncludeGen:  true,
+			wantIncludeAgn:  true,
+			wantLanguages:   []string{"rust"},
 			wantOutContains: []string{"rapira"},
 		},
 		{
 			name:            "home directory maps to project=general and languages=none",
 			args:            []string{"learnings", "hook", "--format", "claude", "--dir", home},
 			nilStdin:        true,
-			serverURL:       ts.URL,
+			serverURL:       target,
 			rows:            defaultLearnings,
-			wantQueryParts:  []string{"project=general", "languages=none"},
+			checkReq:        true,
+			wantProject:     "general",
+			wantLangsNone:   true,
 			wantOutContains: []string{"use-fish-shell"},
 		},
 		{
 			name:            "dir override with explicit format works without reading stdin",
 			args:            []string{"learnings", "hook", "--format", "text", "--dir", goRepo},
 			nilStdin:        true,
-			serverURL:       ts.URL,
+			serverURL:       target,
 			rows:            defaultLearnings,
-			wantQueryParts:  []string{"project=krakozhia", "languages=go"},
+			checkReq:        true,
+			wantProject:     "krakozhia",
+			wantIncludeGen:  true,
+			wantIncludeAgn:  true,
+			wantLanguages:   []string{"go"},
 			wantOutContains: []string{"go-named-structs"},
 		},
 		{
 			name:           "antigravity hook returns empty json object when server returns no learnings",
 			args:           []string{"learnings", "hook", "--format", "antigravity", "--dir", goRepo},
 			nilStdin:       true,
-			serverURL:      ts.URL,
+			serverURL:      target,
 			rows:           []store.Learning{},
-			wantQueryParts: []string{"project=krakozhia", "languages=go"},
+			checkReq:       true,
+			wantProject:    "krakozhia",
+			wantIncludeGen: true,
+			wantIncludeAgn: true,
+			wantLanguages:  []string{"go"},
 			wantExactOut:   "{}",
 		},
 		{
 			name:         "antigravity hook fails open with empty json object when server is unreachable",
 			args:         []string{"learnings", "hook", "--format", "antigravity"},
 			stdin:        `{"hookEventName":"SessionStart","cwd":` + mustJSONQuote(t, goRepo) + `}`,
-			serverURL:    "http://127.0.0.1:1",
+			serverURL:    "grpc://127.0.0.1:1",
 			wantExactOut: "{}",
 		},
 		{
 			name:         "claude hook fails open with empty stdout when server is unreachable",
 			args:         []string{"learnings", "hook", "--format", "claude"},
 			stdin:        `{"session_id":"s3","cwd":` + mustJSONQuote(t, goRepo) + `}`,
-			serverURL:    "http://127.0.0.1:1",
+			serverURL:    "grpc://127.0.0.1:1",
 			wantExactOut: "",
 		},
 		{
 			name:      "text format returns error when server is unreachable",
 			args:      []string{"learnings", "hook", "--format", "text", "--dir", goRepo},
 			nilStdin:  true,
-			serverURL: "http://127.0.0.1:1",
+			serverURL: "grpc://127.0.0.1:1",
 			wantErr:   true,
 		},
 		{
 			name:      "invalid format flag returns error",
 			args:      []string{"learnings", "hook", "--format", "unknown"},
 			stdin:     `{}`,
-			serverURL: ts.URL,
+			serverURL: target,
 			wantErr:   true,
 		},
 	}
@@ -340,8 +421,10 @@ func TestLearningsHookCommand(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("KRAKOZHIA_STATE_DIR", t.TempDir())
-			lastQuery = ""
-			respRows = tc.rows
+			lastReq = nil
+			fakeSrv.mu.Lock()
+			fakeSrv.respRows = tc.rows
+			fakeSrv.mu.Unlock()
 			writeConfig(t, tc.serverURL)
 
 			var stdin io.Reader
@@ -359,14 +442,27 @@ func TestLearningsHookCommand(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
-			for _, part := range tc.wantQueryParts {
-				if !strings.Contains(lastQuery, part) {
-					t.Fatalf("query %q missing %q", lastQuery, part)
+			if tc.checkReq {
+				if lastReq == nil {
+					t.Fatal("expected ListLearnings call, got nil")
 				}
-			}
-			for _, bad := range tc.wantQueryNotContains {
-				if strings.Contains(lastQuery, bad) {
-					t.Fatalf("query %q unexpectedly contained %q", lastQuery, bad)
+				if tc.wantProject != "" && lastReq.GetProject() != tc.wantProject {
+					t.Fatalf("Project = %q, want %q", lastReq.GetProject(), tc.wantProject)
+				}
+				if tc.wantForbidProj != "" && lastReq.GetProject() == tc.wantForbidProj {
+					t.Fatalf("Project unexpectedly = %q", lastReq.GetProject())
+				}
+				if lastReq.GetIncludeGeneral() != tc.wantIncludeGen || lastReq.GetIncludeAgnostic() != tc.wantIncludeAgn {
+					t.Fatalf("IncludeGeneral=%v IncludeAgnostic=%v, want %v/%v (req=%+v)", lastReq.GetIncludeGeneral(), lastReq.GetIncludeAgnostic(), tc.wantIncludeGen, tc.wantIncludeAgn, lastReq)
+				}
+				if lastReq.GetAllStatuses() || lastReq.GetStatus() != pb.LearningStatus_LEARNING_STATUS_ACTIVE {
+					t.Fatalf("expected active status filter, got all=%v status=%v", lastReq.GetAllStatuses(), lastReq.GetStatus())
+				}
+				if lastReq.GetLanguagesNone() != tc.wantLangsNone || !slices.Equal(lastReq.GetLanguages(), tc.wantLanguages) {
+					t.Fatalf("languages mismatch: none=%v langs=%v, want none=%v langs=%v", lastReq.GetLanguagesNone(), lastReq.GetLanguages(), tc.wantLangsNone, tc.wantLanguages)
+				}
+				if tc.wantLimit > 0 && lastReq.GetLimit() != tc.wantLimit {
+					t.Fatalf("Limit = %d, want %d", lastReq.GetLimit(), tc.wantLimit)
 				}
 			}
 			if tc.wantAntigravity {
@@ -411,20 +507,25 @@ func TestLearningsHookCommand(t *testing.T) {
 	t.Run("antigravity SessionStart with transcriptPath only does not leak process cwd", func(t *testing.T) {
 		t.Chdir(goRepo)
 		t.Setenv("KRAKOZHIA_STATE_DIR", t.TempDir())
-		lastQuery = ""
-		respRows = defaultLearnings
-		writeConfig(t, ts.URL)
+		lastReq = nil
+		fakeSrv.mu.Lock()
+		fakeSrv.respRows = defaultLearnings
+		fakeSrv.mu.Unlock()
+		writeConfig(t, target)
 
 		in := `{"hookEventName":"SessionStart","transcriptPath":"/tmp/brain/conv-2/.system_generated/logs/transcript.jsonl"}`
 		var out, errBuf bytes.Buffer
 		if err := cli.Run([]string{"learnings", "hook"}, strings.NewReader(in), &out, &errBuf); err != nil {
 			t.Fatalf("learnings hook err: %v", err)
 		}
-		if strings.Contains(lastQuery, "project=krakozhia") || strings.Contains(lastQuery, "languages=go") {
-			t.Fatalf("query %q leaked process cwd instead of using general/none", lastQuery)
+		if lastReq == nil {
+			t.Fatal("expected ListLearnings call, got nil")
 		}
-		if !strings.Contains(lastQuery, "project=general") || !strings.Contains(lastQuery, "languages=none") {
-			t.Fatalf("query %q missing project=general and languages=none", lastQuery)
+		if lastReq.GetProject() == "krakozhia" || slices.Contains(lastReq.GetLanguages(), "go") {
+			t.Fatalf("request %+v leaked process cwd instead of using general/none", lastReq)
+		}
+		if lastReq.GetProject() != "general" || !lastReq.GetLanguagesNone() || len(lastReq.GetLanguages()) != 0 {
+			t.Fatalf("request %+v missing project=general and languages_none=true", lastReq)
 		}
 	})
 }
@@ -441,17 +542,10 @@ func TestLearningsHookFallbackCache(t *testing.T) {
 		},
 	}
 
-	var respRows []store.Learning
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/learnings" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		raw, _ := json.Marshal(map[string]any{"learnings": respRows})
-		_, _ = w.Write(raw)
-	}))
-	defer ts.Close()
+	fakeSrv := &fakeLearningsHookServer{}
+	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterKnowledgeServiceServer(srv, fakeSrv)
+	})
 
 	cases := []struct {
 		name            string
@@ -513,22 +607,26 @@ func TestLearningsHookFallbackCache(t *testing.T) {
 				t.Fatalf("write go.mod: %v", err)
 			}
 
-			writeCfg := func(baseURL string) {
+			writeCfg := func(grpcTarget string) {
 				t.Helper()
-				if err := os.WriteFile(cfgPath, []byte(`{"url":"`+baseURL+`","token":"secret-token"}`), 0o600); err != nil {
+				if err := os.WriteFile(cfgPath, []byte(`{"url":"https://kb.test","grpc_url":"`+grpcTarget+`","token":"secret-token"}`), 0o600); err != nil {
 					t.Fatalf("write config: %v", err)
 				}
 			}
 
 			// Warm cache against live server.
-			writeCfg(ts.URL)
-			respRows = tc.seedRows
+			writeCfg(target)
+			fakeSrv.mu.Lock()
+			fakeSrv.respRows = tc.seedRows
+			fakeSrv.mu.Unlock()
 			var seedOut, seedErr bytes.Buffer
 			if err := cli.Run([]string{"learnings", "hook", "--format", tc.format, "--dir", goRepo}, nil, &seedOut, &seedErr); err != nil {
 				t.Fatalf("seed hook: %v", err)
 			}
 			if tc.runSecondSeed {
-				respRows = tc.secondSeedRows
+				fakeSrv.mu.Lock()
+				fakeSrv.respRows = tc.secondSeedRows
+				fakeSrv.mu.Unlock()
 				seedOut.Reset()
 				if err := cli.Run([]string{"learnings", "hook", "--format", tc.format, "--dir", goRepo}, nil, &seedOut, &seedErr); err != nil {
 					t.Fatalf("second seed hook: %v", err)
@@ -536,7 +634,7 @@ func TestLearningsHookFallbackCache(t *testing.T) {
 			}
 
 			// Simulate unreachable server.
-			writeCfg("http://127.0.0.1:1")
+			writeCfg("grpc://127.0.0.1:1")
 			var out, errBuf bytes.Buffer
 			err := cli.Run([]string{"learnings", "hook", "--format", tc.format, "--dir", goRepo}, nil, &out, &errBuf)
 			if tc.wantErr {
@@ -597,17 +695,15 @@ func TestLearningsHookPreInvocationCompaction(t *testing.T) {
 	}
 
 	var requests int
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/learnings" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		requests++
-		w.Header().Set("Content-Type", "application/json")
-		raw, _ := json.Marshal(map[string]any{"learnings": learnings})
-		_, _ = w.Write(raw)
-	}))
-	defer ts.Close()
+	fakeSrv := &fakeLearningsHookServer{
+		respRows: learnings,
+		onLearnings: func(_ *pb.ListLearningsRequest) {
+			requests++
+		},
+	}
+	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterKnowledgeServiceServer(srv, fakeSrv)
+	})
 
 	largePadding := strings.Repeat("x", 96*1024)
 	largeUserLine := `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"` + largePadding + `"}` + "\n"
@@ -731,13 +827,13 @@ func TestLearningsHookPreInvocationCompaction(t *testing.T) {
 				t.Fatalf("write go.mod: %v", err)
 			}
 
-			writeCfg := func(baseURL string) {
+			writeCfg := func(grpcTarget string) {
 				t.Helper()
-				if err := os.WriteFile(cfgPath, []byte(`{"url":"`+baseURL+`","token":"secret-token"}`), 0o600); err != nil {
+				if err := os.WriteFile(cfgPath, []byte(`{"url":"https://kb.test","grpc_url":"`+grpcTarget+`","token":"secret-token"}`), 0o600); err != nil {
 					t.Fatalf("write config: %v", err)
 				}
 			}
-			writeCfg(ts.URL)
+			writeCfg(target)
 
 			transcriptPath := filepath.Join(t.TempDir(), "transcript.jsonl")
 			if err := os.WriteFile(transcriptPath, []byte(tc.initialContent), 0o600); err != nil {
@@ -803,14 +899,14 @@ func TestLearningsHookPreInvocationCompaction(t *testing.T) {
 					appendTranscript(tc.appendAfter1)
 				}
 				if tc.offlineOnCall2 || tc.coldOfflineOnCall2 {
-					writeCfg("http://127.0.0.1:1")
+					writeCfg("grpc://127.0.0.1:1")
 				}
 				runPre(2, tc.wantInject2)
 			}
 			if tc.appendAfter2 != "" {
 				appendTranscript(tc.appendAfter2)
 				if tc.coldOfflineOnCall2 {
-					writeCfg(ts.URL)
+					writeCfg(target)
 				}
 				runPre(3, tc.wantInject3)
 			}
@@ -839,39 +935,28 @@ func TestLearningsHookDeterministicIDOrder(t *testing.T) {
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 	t.Chdir(t.TempDir())
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api/v1/learnings":
-			raw, _ := json.Marshal(map[string]any{
-				"learnings": []store.Learning{
-					{ID: "z-go-rule", Languages: []string{"go"}, Category: "engineering", Title: "Z Go", Content: "Z go rule.", Status: "active"},
-					{ID: "a-go-rule", Languages: []string{"go"}, Category: "engineering", Title: "A Go", Content: "A go rule.", Status: "active"},
-					{ID: "z-proj-rule", Project: "krakozhia", Category: "workflow", Title: "Z Proj", Content: "Z proj rule.", Status: "active"},
-					{ID: "a-proj-rule", Project: "krakozhia", Category: "workflow", Title: "A Proj", Content: "A proj rule.", Status: "active"},
-					{ID: "z-gen-rule", Category: "style", Title: "Z Gen", Content: "Z gen rule.", Status: "active"},
-					{ID: "a-gen-rule", Category: "style", Title: "A Gen", Content: "A gen rule.", Status: "active"},
-				},
-			})
-			_, _ = w.Write(raw)
-		case "/api/v1/resources":
-			raw, _ := json.Marshal(map[string]any{
-				"resources": []store.Resource{
-					{ID: "z-res", Title: "Z Res", URL: "https://example.com/z", WhenToRead: "When Z"},
-					{ID: "a-res", Title: "A Res", URL: "https://example.com/a", WhenToRead: "When A"},
-				},
-			})
-			_, _ = w.Write(raw)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer ts.Close()
+	fakeSrv := &fakeLearningsHookServer{
+		respRows: []store.Learning{
+			{ID: "z-go-rule", Languages: []string{"go"}, Category: "engineering", Title: "Z Go", Content: "Z go rule.", Status: "active"},
+			{ID: "a-go-rule", Languages: []string{"go"}, Category: "engineering", Title: "A Go", Content: "A go rule.", Status: "active"},
+			{ID: "z-proj-rule", Project: "krakozhia", Category: "workflow", Title: "Z Proj", Content: "Z proj rule.", Status: "active"},
+			{ID: "a-proj-rule", Project: "krakozhia", Category: "workflow", Title: "A Proj", Content: "A proj rule.", Status: "active"},
+			{ID: "z-gen-rule", Category: "style", Title: "Z Gen", Content: "Z gen rule.", Status: "active"},
+			{ID: "a-gen-rule", Category: "style", Title: "A Gen", Content: "A gen rule.", Status: "active"},
+		},
+		respResources: []store.Resource{
+			{ID: "z-res", Title: "Z Res", URL: "https://example.com/z", WhenToRead: "When Z"},
+			{ID: "a-res", Title: "A Res", URL: "https://example.com/a", WhenToRead: "When A"},
+		},
+	}
+	target := startCLITestGRPC(t, "tok", func(srv *grpc.Server) {
+		pb.RegisterKnowledgeServiceServer(srv, fakeSrv)
+	})
 
 	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
 		t.Fatalf("mkdir config: %v", err)
 	}
-	if err := os.WriteFile(cfgPath, []byte(`{"url":"`+ts.URL+`","token":"tok"}`), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(`{"url":"https://kb.test","grpc_url":"`+target+`","token":"tok"}`), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	repo := filepath.Join(home, "projects", "krakozhia")
@@ -902,18 +987,9 @@ func TestLearningsHookDeterministicIDOrder(t *testing.T) {
 }
 
 func TestLearningsHookTracksChatID(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api/v1/learnings":
-			_, _ = w.Write([]byte(`{"learnings":[]}`))
-		case "/api/v1/resources":
-			_, _ = w.Write([]byte(`{"resources":[]}`))
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer ts.Close()
+	target := startCLITestGRPC(t, "secret-token", func(srv *grpc.Server) {
+		pb.RegisterKnowledgeServiceServer(srv, &fakeLearningsHookServer{})
+	})
 
 	cases := []struct {
 		name        string
@@ -962,7 +1038,7 @@ func TestLearningsHookTracksChatID(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
 				t.Fatalf("mkdir config: %v", err)
 			}
-			if err := os.WriteFile(cfgPath, []byte(`{"url":"`+ts.URL+`","token":"secret-token"}`), 0o600); err != nil {
+			if err := os.WriteFile(cfgPath, []byte(`{"url":"https://kb.test","grpc_url":"`+target+`","token":"secret-token"}`), 0o600); err != nil {
 				t.Fatalf("write config: %v", err)
 			}
 			setTestHomeDir(t, home)

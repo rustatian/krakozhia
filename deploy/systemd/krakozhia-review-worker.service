@@ -12,7 +12,7 @@ Wants=network-online.target
 Type=simple
 Environment=PATH=%h/.local/bin:%h/go/bin:/usr/local/bin:/usr/bin:/bin
 # Configure KRAKOZHIA_TEMPORAL_ADDRESS (for example 10.5.0.30:7233), KRAKOZHIA_CONFIG,
-# KRAKOZHIA_API_TOKEN, or KRAKOZHIA_REVIEW_WORKER_ARGS (such as --repo-map project=/path --skills-dir /path/to/skills)
+# KRAKOZHIA_GRPC_URL, KRAKOZHIA_API_TOKEN, or KRAKOZHIA_REVIEW_WORKER_ARGS (such as --repo-map project=/path --skills-dir /path/to/skills)
 # in ~/.config/krakozhia/review-worker.env.
 EnvironmentFile=-%h/.config/krakozhia/review-worker.env
 ExecStart=%h/.local/bin/krakozhia review worker $KRAKOZHIA_REVIEW_WORKER_ARGS

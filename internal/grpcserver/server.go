@@ -11,6 +11,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	_ "google.golang.org/grpc/encoding/gzip" // Register gRPC gzip compressor for incoming and outgoing RPCs.
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -40,8 +41,9 @@ var trackedHealthServices = []string{
 
 // Config configures a Krakozhia gRPC Server.
 type Config struct {
-	Server *server.Server
-	Token  string
+	Server         *server.Server
+	Token          string
+	TLSCredentials credentials.TransportCredentials
 }
 
 // Server serves krakozhia.v1 gRPC services alongside grpc.health.v1 health checks.
@@ -61,7 +63,7 @@ func New(cfg Config) *Server {
 		done:   make(chan struct{}),
 	}
 
-	s.grpc = grpc.NewServer(
+	opts := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(maxMessageBytes),
 		grpc.MaxSendMsgSize(maxMessageBytes),
 		grpc.KeepaliveParams(keepalive.ServerParameters{
@@ -74,7 +76,11 @@ func New(cfg Config) *Server {
 		}),
 		grpc.ChainUnaryInterceptor(s.unaryAuthInterceptor),
 		grpc.ChainStreamInterceptor(s.streamAuthInterceptor),
-	)
+	}
+	if cfg.TLSCredentials != nil {
+		opts = append(opts, grpc.Creds(cfg.TLSCredentials))
+	}
+	s.grpc = grpc.NewServer(opts...)
 
 	for _, name := range trackedHealthServices {
 		s.health.SetServingStatus(name, healthpb.HealthCheckResponse_SERVING)

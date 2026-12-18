@@ -63,6 +63,7 @@ func newResourcesListCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			rows, err := client.ListResources(context.Background(), &apiclient.ListResourcesOptions{
 				Project:         project,
 				IncludeGeneral:  includeGeneral,
@@ -109,6 +110,7 @@ func newResourcesGetCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			r, err := client.GetResource(context.Background(), args[0])
 			if err != nil {
 				return err
@@ -188,6 +190,7 @@ Optional notes can be provided inline with --notes or loaded from a file with --
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			sourceAgent := agent
 			if !c.Flags().Changed("agent") {
 				sourceAgent = cfg.SourceAgent
@@ -250,6 +253,7 @@ func newResourcesDeleteCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			if err := client.DeleteResource(context.Background(), args[0]); err != nil {
 				return err
 			}

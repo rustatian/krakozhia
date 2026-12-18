@@ -11,7 +11,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment=PATH=%h/.local/bin:%h/go/bin:/usr/local/bin:/usr/bin:/bin
-# Optionally set KRAKOZHIA_CONFIG, KRAKOZHIA_API_TOKEN, or KRAKOZHIA_WORKER_ARGS (for example --repo-map project=/path) in worker.env.
+# Optionally set KRAKOZHIA_CONFIG, KRAKOZHIA_GRPC_URL, KRAKOZHIA_API_TOKEN, or KRAKOZHIA_WORKER_ARGS (for example --repo-map project=/path) in worker.env.
 EnvironmentFile=-%h/.config/krakozhia/worker.env
 ExecStart=%h/.local/bin/krakozhia tutorial worker $KRAKOZHIA_WORKER_ARGS
 Restart=on-failure

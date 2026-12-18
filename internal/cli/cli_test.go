@@ -2,10 +2,9 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"maps"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,9 +13,15 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -26,10 +31,10 @@ type fakeServerState struct {
 	chatHashes        map[string]string
 	ingestedChats     []api.IngestChatsRequest
 	syncedBatches     []api.SyncNotesRequest
-	searchRequests    []api.SearchRequest
+	searchCalls       int
 	searchResponse    api.SearchResponse
 	relatedResp       store.RelatedResult
-	lastRelatedQuery  string
+	relatedRequests   []*pb.FindRelatedRequest
 	savedDocs         []api.SaveDocumentRequest
 	recordedBench     []store.RecordBenchmarkInput
 	docResp           api.GetDocumentResponse
@@ -48,208 +53,542 @@ type fakeServerState struct {
 	languageUpdates   []api.UpdateLearningLanguagesRequest
 	deletedLearnings  []string
 	syncNotesErrs     []string
-	lastLearningQuery string
+	learningRequests  []*pb.ListLearningsRequest
 }
 
-func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest.Server {
+type fakeCLIKnowledgeServer struct {
+	pb.UnimplementedKnowledgeServiceServer
+	st *fakeServerState
+}
+
+func pbTimestamp(t time.Time) *timestamppb.Timestamp {
+	if t.IsZero() {
+		return nil
+	}
+	return timestamppb.New(t)
+}
+
+func learningCategoryFromProto(c pb.LearningCategory) string {
+	switch c {
+	case pb.LearningCategory_LEARNING_CATEGORY_STYLE:
+		return "style"
+	case pb.LearningCategory_LEARNING_CATEGORY_DISCUSSION:
+		return "discussion"
+	case pb.LearningCategory_LEARNING_CATEGORY_WORKFLOW:
+		return "workflow"
+	case pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING:
+		return "engineering"
+	case pb.LearningCategory_LEARNING_CATEGORY_COMMUNICATION:
+		return "communication"
+	case pb.LearningCategory_LEARNING_CATEGORY_UNSPECIFIED:
+		return ""
+	default:
+		return ""
+	}
+}
+
+func learningCategoryToProto(c string) pb.LearningCategory {
+	switch strings.ToLower(strings.TrimSpace(c)) {
+	case "style":
+		return pb.LearningCategory_LEARNING_CATEGORY_STYLE
+	case "discussion":
+		return pb.LearningCategory_LEARNING_CATEGORY_DISCUSSION
+	case "workflow":
+		return pb.LearningCategory_LEARNING_CATEGORY_WORKFLOW
+	case "engineering":
+		return pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING
+	case "communication":
+		return pb.LearningCategory_LEARNING_CATEGORY_COMMUNICATION
+	default:
+		return pb.LearningCategory_LEARNING_CATEGORY_UNSPECIFIED
+	}
+}
+
+func learningStatusFromProto(s pb.LearningStatus) store.LearningStatus {
+	switch s {
+	case pb.LearningStatus_LEARNING_STATUS_ACTIVE:
+		return store.LearningStatusActive
+	case pb.LearningStatus_LEARNING_STATUS_CANDIDATE:
+		return store.LearningStatusCandidate
+	case pb.LearningStatus_LEARNING_STATUS_PROMOTED:
+		return store.LearningStatusPromoted
+	case pb.LearningStatus_LEARNING_STATUS_ARCHIVED:
+		return store.LearningStatusArchived
+	case pb.LearningStatus_LEARNING_STATUS_REJECTED:
+		return store.LearningStatusRejected
+	case pb.LearningStatus_LEARNING_STATUS_UNSPECIFIED:
+		return ""
+	default:
+		return ""
+	}
+}
+
+func learningStatusToProto(s store.LearningStatus) pb.LearningStatus {
+	switch store.LearningStatus(strings.ToLower(strings.TrimSpace(string(s)))) {
+	case store.LearningStatusActive:
+		return pb.LearningStatus_LEARNING_STATUS_ACTIVE
+	case store.LearningStatusCandidate:
+		return pb.LearningStatus_LEARNING_STATUS_CANDIDATE
+	case store.LearningStatusPromoted:
+		return pb.LearningStatus_LEARNING_STATUS_PROMOTED
+	case store.LearningStatusArchived:
+		return pb.LearningStatus_LEARNING_STATUS_ARCHIVED
+	case store.LearningStatusRejected:
+		return pb.LearningStatus_LEARNING_STATUS_REJECTED
+	default:
+		return pb.LearningStatus_LEARNING_STATUS_UNSPECIFIED
+	}
+}
+
+func benchmarkStatusFromProto(s pb.BenchmarkStatus) string {
+	switch s {
+	case pb.BenchmarkStatus_BENCHMARK_STATUS_BASELINE:
+		return "baseline"
+	case pb.BenchmarkStatus_BENCHMARK_STATUS_KEPT:
+		return "kept"
+	case pb.BenchmarkStatus_BENCHMARK_STATUS_REVERTED:
+		return "reverted"
+	case pb.BenchmarkStatus_BENCHMARK_STATUS_INFO:
+		return "info"
+	case pb.BenchmarkStatus_BENCHMARK_STATUS_UNSPECIFIED:
+		return ""
+	default:
+		return ""
+	}
+}
+
+func benchmarkStatusToProto(s string) pb.BenchmarkStatus {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "baseline":
+		return pb.BenchmarkStatus_BENCHMARK_STATUS_BASELINE
+	case "kept":
+		return pb.BenchmarkStatus_BENCHMARK_STATUS_KEPT
+	case "reverted":
+		return pb.BenchmarkStatus_BENCHMARK_STATUS_REVERTED
+	case "info":
+		return pb.BenchmarkStatus_BENCHMARK_STATUS_INFO
+	default:
+		return pb.BenchmarkStatus_BENCHMARK_STATUS_UNSPECIFIED
+	}
+}
+
+func searchResponseToProto(resp api.SearchResponse) *pb.SearchResponse {
+	hits := make([]*pb.SearchHit, 0, len(resp.Hits))
+	for _, h := range resp.Hits {
+		hits = append(hits, &pb.SearchHit{
+			Kind:         h.Kind,
+			Id:           h.ID,
+			DocumentId:   h.DocumentID,
+			Project:      h.Project,
+			Type:         h.Type,
+			State:        h.State,
+			Title:        h.Title,
+			HeadingPath:  h.HeadingPath,
+			Description:  h.Description,
+			Snippet:      h.Snippet,
+			Url:          h.URL,
+			SupersededBy: h.SupersededBy,
+			UpdatedAt:    pbTimestamp(h.UpdatedAt),
+			Distance:     h.Distance,
+			TextScore:    h.TextScore,
+			RerankScore:  h.RerankScore,
+			Score:        h.Score,
+		})
+	}
+	return &pb.SearchResponse{
+		Hits:     hits,
+		EmbedMs:  resp.EmbedMs,
+		QueryMs:  resp.QueryMs,
+		RerankMs: resp.RerankMs,
+		Degraded: resp.Degraded,
+	}
+}
+
+func (s *fakeCLIKnowledgeServer) Search(_ context.Context, _ *pb.SearchRequest) (*pb.SearchResponse, error) {
+	s.st.searchCalls++
+	return searchResponseToProto(s.st.searchResponse), nil
+}
+
+func (s *fakeCLIKnowledgeServer) FindRelated(_ context.Context, req *pb.FindRelatedRequest) (*pb.FindRelatedResponse, error) {
+	s.st.relatedRequests = append(s.st.relatedRequests, req)
+	toProto := func(rows []store.RelatedRecord) []*pb.RelatedRecord {
+		out := make([]*pb.RelatedRecord, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, &pb.RelatedRecord{
+				Kind:      r.Kind,
+				Id:        r.ID,
+				Project:   r.Project,
+				Type:      r.Type,
+				State:     r.State,
+				Title:     r.Title,
+				Relation:  r.Relation,
+				Direction: r.Direction,
+				Depth:     int32(r.Depth),
+				Note:      r.Note,
+				Distance:  r.Distance,
+				Url:       r.URL,
+			})
+		}
+		return out
+	}
+	return &pb.FindRelatedResponse{
+		Kind:              s.st.relatedResp.Kind,
+		Id:                s.st.relatedResp.ID,
+		GraphLinks:        toProto(s.st.relatedResp.GraphLinks),
+		SemanticNeighbors: toProto(s.st.relatedResp.SemanticNeighbors),
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) ListNoteHashes(_ context.Context, _ *pb.ListNoteHashesRequest) (*pb.ListNoteHashesResponse, error) {
+	return &pb.ListNoteHashesResponse{Hashes: maps.Clone(s.st.hashes)}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) SyncNotes(_ context.Context, req *pb.SyncNotesRequest) (*pb.SyncNotesResponse, error) {
+	notes := make([]api.SaveNoteRequest, 0, len(req.GetNotes()))
+	for _, n := range req.GetNotes() {
+		item := api.SaveNoteRequest{
+			ID:          n.GetId(),
+			Project:     n.GetProject(),
+			NoteType:    n.GetNoteType(),
+			Name:        n.GetName(),
+			Description: n.GetDescription(),
+			Content:     n.GetContent(),
+			SourceAgent: n.GetSourceAgent(),
+		}
+		if ts := n.GetUpdatedAt(); ts != nil {
+			item.UpdatedAt = new(ts.AsTime())
+		}
+		notes = append(notes, item)
+	}
+	s.st.syncedBatches = append(s.st.syncedBatches, api.SyncNotesRequest{
+		Notes:     notes,
+		DeleteIDs: slices.Clone(req.GetDeleteIds()),
+	})
+	deleted := len(req.GetDeleteIds())
+	if len(s.st.syncNotesErrs) > 0 {
+		deleted = 0
+	}
+	return &pb.SyncNotesResponse{
+		Written: int32(len(notes)),
+		Deleted: int32(deleted),
+		Errors:  slices.Clone(s.st.syncNotesErrs),
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) ListChatHashes(_ context.Context, _ *pb.ListChatHashesRequest) (*pb.ListChatHashesResponse, error) {
+	return &pb.ListChatHashesResponse{Hashes: maps.Clone(s.st.chatHashes)}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) IngestChats(_ context.Context, req *pb.IngestChatsRequest) (*pb.IngestChatsResponse, error) {
+	chats := make([]store.IngestChatInput, 0, len(req.GetChats()))
+	for _, ch := range req.GetChats() {
+		chats = append(chats, store.IngestChatInput{
+			ID:             ch.GetId(),
+			SourceAgent:    ch.GetSourceAgent(),
+			ExternalID:     ch.GetExternalId(),
+			Project:        ch.GetProject(),
+			WorkspacePath:  ch.GetWorkspacePath(),
+			RepoFullName:   ch.GetRepoFullName(),
+			Title:          ch.GetTitle(),
+			TranscriptHash: ch.GetTranscriptHash(),
+			RawExcerpt:     ch.GetRawExcerpt(),
+			RetryFailed:    ch.GetRetryFailed(),
+		})
+	}
+	s.st.ingestedChats = append(s.st.ingestedChats, api.IngestChatsRequest{Chats: chats})
+	return &pb.IngestChatsResponse{Queued: int32(len(chats))}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) SyncGitHub(_ context.Context, _ *pb.SyncGitHubRequest) (*pb.SyncGitHubResponse, error) {
+	s.st.ghSyncCalls++
+	return &pb.SyncGitHubResponse{
+		Owners:        int32(s.st.ghSyncResp.Owners),
+		ReposScanned:  int32(s.st.ghSyncResp.ReposScanned),
+		ItemsUpserted: int32(s.st.ghSyncResp.ItemsUpserted),
+		ItemsChanged:  int32(s.st.ghSyncResp.ItemsChanged),
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) SaveDocument(_ context.Context, req *pb.SaveDocumentRequest) (*pb.SaveDocumentResponse, error) {
+	var expectedRev *int
+	if req.ExpectedRevision != nil {
+		expectedRev = new(int(req.GetExpectedRevision()))
+	}
+	s.st.savedDocs = append(s.st.savedDocs, api.SaveDocumentRequest{
+		Project:          req.GetProject(),
+		Name:             req.GetName(),
+		DocType:          req.GetDocType(),
+		Title:            req.GetTitle(),
+		Content:          req.GetContent(),
+		SourceAgent:      req.GetSourceAgent(),
+		ExpectedRevision: expectedRev,
+	})
+	return &pb.SaveDocumentResponse{
+		Id:         req.GetProject() + "/" + req.GetName(),
+		Revision:   2,
+		ChunkCount: 3,
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) ListDocuments(_ context.Context, _ *pb.ListDocumentsRequest) (*pb.ListDocumentsResponse, error) {
+	docs := make([]*pb.Document, 0, len(s.st.listDocs))
+	for _, d := range s.st.listDocs {
+		docs = append(docs, &pb.Document{
+			Id:              d.ID,
+			Project:         d.Project,
+			Name:            d.Name,
+			DocType:         d.DocType,
+			Title:           d.Title,
+			Summary:         d.Summary,
+			Tags:            slices.Clone(d.Tags),
+			CurrentRevision: int32(d.CurrentRevision),
+			Revision:        int32(d.Revision),
+			ContentMd:       d.ContentMD,
+			SourceAgent:     d.SourceAgent,
+			UpdatedAt:       pbTimestamp(d.UpdatedAt),
+		})
+	}
+	return &pb.ListDocumentsResponse{Documents: docs}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) GetDocument(_ context.Context, _ *pb.GetDocumentRequest) (*pb.GetDocumentResponse, error) {
+	resp := &pb.GetDocumentResponse{Kind: s.st.docResp.Kind}
+	if d := s.st.docResp.Document; d != nil {
+		resp.Document = &pb.Document{
+			Id:              d.ID,
+			Project:         d.Project,
+			Name:            d.Name,
+			DocType:         d.DocType,
+			Title:           d.Title,
+			CurrentRevision: int32(d.CurrentRevision),
+			Revision:        int32(d.Revision),
+			ContentMd:       d.ContentMD,
+			UpdatedAt:       pbTimestamp(d.UpdatedAt),
+		}
+	}
+	return resp, nil
+}
+
+func (s *fakeCLIKnowledgeServer) GetNote(_ context.Context, _ *pb.GetNoteRequest) (*pb.GetNoteResponse, error) {
+	n := s.st.noteResp
+	return &pb.GetNoteResponse{
+		Note: &pb.Note{
+			Id:          n.ID,
+			Project:     n.Project,
+			NoteType:    n.NoteType,
+			Name:        n.Name,
+			Description: n.Description,
+			Content:     n.Content,
+			ContentHash: n.ContentHash,
+			UpdatedAt:   pbTimestamp(n.UpdatedAt),
+		},
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) RecordBenchmark(_ context.Context, req *pb.RecordBenchmarkRequest) (*pb.RecordBenchmarkResponse, error) {
+	stStr := benchmarkStatusFromProto(req.GetStatus())
+	s.st.recordedBench = append(s.st.recordedBench, store.RecordBenchmarkInput{
+		Project: req.GetProject(),
+		Suite:   req.GetSuite(),
+		Metric:  req.GetMetric(),
+		Value:   req.GetValue(),
+		Unit:    req.GetUnit(),
+		Status:  stStr,
+	})
+	return &pb.RecordBenchmarkResponse{
+		Benchmark: &pb.Benchmark{
+			Id:         11,
+			Project:    req.GetProject(),
+			Suite:      req.GetSuite(),
+			Metric:     req.GetMetric(),
+			Value:      req.GetValue(),
+			Unit:       req.GetUnit(),
+			Status:     req.GetStatus(),
+			RecordedAt: timestamppb.New(time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)),
+		},
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) benchmarksToProto() []*pb.Benchmark {
+	out := make([]*pb.Benchmark, 0, len(s.st.benchRows))
+	for _, b := range s.st.benchRows {
+		out = append(out, &pb.Benchmark{
+			Id:         b.ID,
+			Project:    b.Project,
+			Suite:      b.Suite,
+			Metric:     b.Metric,
+			Value:      b.Value,
+			Unit:       b.Unit,
+			Status:     benchmarkStatusToProto(b.Status),
+			RecordedAt: pbTimestamp(b.RecordedAt),
+		})
+	}
+	return out
+}
+
+func (s *fakeCLIKnowledgeServer) QueryBenchmarks(_ context.Context, _ *pb.QueryBenchmarksRequest) (*pb.QueryBenchmarksResponse, error) {
+	return &pb.QueryBenchmarksResponse{Benchmarks: s.benchmarksToProto()}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) CompareBenchmarks(_ context.Context, _ *pb.CompareBenchmarksRequest) (*pb.CompareBenchmarksResponse, error) {
+	return &pb.CompareBenchmarksResponse{Benchmarks: s.benchmarksToProto()}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) GetGlobalInstructions(_ context.Context, _ *pb.GetGlobalInstructionsRequest) (*pb.GetGlobalInstructionsResponse, error) {
+	gi := s.st.instructions
+	return &pb.GetGlobalInstructionsResponse{
+		Instructions: &pb.GlobalInstructions{
+			Revision:    int32(gi.Revision),
+			ContentMd:   gi.ContentMD,
+			ContentHash: gi.ContentHash,
+			SourceAgent: gi.SourceAgent,
+			CreatedAt:   pbTimestamp(gi.CreatedAt),
+		},
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) SaveGlobalInstructions(_ context.Context, req *pb.SaveGlobalInstructionsRequest) (*pb.SaveGlobalInstructionsResponse, error) {
+	s.st.savedInstructions = append(s.st.savedInstructions, api.SaveGlobalInstructionsRequest{
+		ContentMD:   req.GetContentMd(),
+		SourceAgent: req.GetSourceAgent(),
+	})
+	rev := s.st.instructions.Revision
+	if !s.st.instructionsUnch {
+		rev++
+	}
+	return &pb.SaveGlobalInstructionsResponse{
+		Revision:    int32(rev),
+		ContentHash: "abc123",
+		Unchanged:   s.st.instructionsUnch,
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) ListLearnings(_ context.Context, req *pb.ListLearningsRequest) (*pb.ListLearningsResponse, error) {
+	s.st.learningRequests = append(s.st.learningRequests, req)
+	rows := make([]*pb.Learning, 0, len(s.st.learnings))
+	for _, l := range s.st.learnings {
+		rows = append(rows, &pb.Learning{
+			Id:          l.ID,
+			Project:     l.Project,
+			Languages:   slices.Clone(l.Languages),
+			Category:    learningCategoryToProto(l.Category),
+			Title:       l.Title,
+			Content:     l.Content,
+			Evidence:    l.Evidence,
+			Status:      learningStatusToProto(l.Status),
+			SourceAgent: l.SourceAgent,
+			UpdatedAt:   pbTimestamp(l.UpdatedAt),
+		})
+	}
+	return &pb.ListLearningsResponse{Learnings: rows}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) SaveLearning(_ context.Context, req *pb.SaveLearningRequest) (*pb.SaveLearningResponse, error) {
+	cat := learningCategoryFromProto(req.GetCategory())
+	st := learningStatusFromProto(req.GetStatus())
+	if st == "" {
+		st = store.LearningStatusActive
+	}
+	s.st.savedLearnings = append(s.st.savedLearnings, api.SaveLearningRequest{
+		ID:          req.GetId(),
+		Project:     req.GetProject(),
+		Languages:   slices.Clone(req.GetLanguages()),
+		Category:    cat,
+		Title:       req.GetTitle(),
+		Content:     req.GetContent(),
+		Evidence:    req.GetEvidence(),
+		Status:      st,
+		SourceAgent: req.GetSourceAgent(),
+	})
+	return &pb.SaveLearningResponse{
+		Learning: &pb.Learning{
+			Id:          req.GetId(),
+			Project:     req.GetProject(),
+			Languages:   slices.Clone(req.GetLanguages()),
+			Category:    req.GetCategory(),
+			Title:       req.GetTitle(),
+			Content:     req.GetContent(),
+			Evidence:    req.GetEvidence(),
+			Status:      learningStatusToProto(st),
+			SourceAgent: req.GetSourceAgent(),
+			UpdatedAt:   timestamppb.New(time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)),
+		},
+		Warning: store.LearningLengthWarning(req.GetContent()),
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) UpdateLearningStatus(_ context.Context, req *pb.UpdateLearningStatusRequest) (*pb.UpdateLearningStatusResponse, error) {
+	st := learningStatusFromProto(req.GetStatus())
+	s.st.statusUpdates = append(s.st.statusUpdates, api.UpdateLearningStatusRequest{
+		ID:     req.GetId(),
+		Status: st,
+	})
+	return &pb.UpdateLearningStatusResponse{
+		Learning: &pb.Learning{
+			Id:        req.GetId(),
+			Category:  pb.LearningCategory_LEARNING_CATEGORY_WORKFLOW,
+			Title:     "Updated learning",
+			Content:   "Content",
+			Status:    req.GetStatus(),
+			UpdatedAt: timestamppb.New(time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)),
+		},
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) UpdateLearningProject(_ context.Context, req *pb.UpdateLearningProjectRequest) (*pb.UpdateLearningProjectResponse, error) {
+	s.st.projectUpdates = append(s.st.projectUpdates, api.UpdateLearningProjectRequest{
+		ID:      req.GetId(),
+		Project: req.GetProject(),
+	})
+	proj := req.GetProject()
+	if strings.EqualFold(proj, "general") {
+		proj = ""
+	}
+	return &pb.UpdateLearningProjectResponse{
+		Learning: &pb.Learning{
+			Id:        req.GetId(),
+			Project:   proj,
+			Category:  pb.LearningCategory_LEARNING_CATEGORY_WORKFLOW,
+			Title:     "Updated learning",
+			Content:   "Content",
+			Status:    pb.LearningStatus_LEARNING_STATUS_ACTIVE,
+			UpdatedAt: timestamppb.New(time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)),
+		},
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) UpdateLearningLanguages(_ context.Context, req *pb.UpdateLearningLanguagesRequest) (*pb.UpdateLearningLanguagesResponse, error) {
+	langs, err := store.NormalizeLearningLanguages(req.GetLanguages())
+	if err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+	s.st.languageUpdates = append(s.st.languageUpdates, api.UpdateLearningLanguagesRequest{
+		ID:        req.GetId(),
+		Languages: slices.Clone(req.GetLanguages()),
+	})
+	return &pb.UpdateLearningLanguagesResponse{
+		Learning: &pb.Learning{
+			Id:        req.GetId(),
+			Languages: langs,
+			Category:  pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING,
+			Title:     "Updated learning",
+			Content:   "Content",
+			Status:    pb.LearningStatus_LEARNING_STATUS_ACTIVE,
+			UpdatedAt: timestamppb.New(time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC)),
+		},
+	}, nil
+}
+
+func (s *fakeCLIKnowledgeServer) DeleteLearning(_ context.Context, req *pb.DeleteLearningRequest) (*pb.DeleteLearningResponse, error) {
+	s.st.deletedLearnings = append(s.st.deletedLearnings, req.GetId())
+	return &pb.DeleteLearningResponse{Deleted: req.GetId()}, nil
+}
+
+func newTestAPIServer(t *testing.T, token string, st *fakeServerState) string {
 	t.Helper()
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+token {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/search":
-			var req api.SearchRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			st.searchRequests = append(st.searchRequests, req)
-			_ = json.NewEncoder(w).Encode(st.searchResponse)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/related":
-			st.lastRelatedQuery = r.URL.RawQuery
-			_ = json.NewEncoder(w).Encode(st.relatedResp)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/notes/hashes":
-			_ = json.NewEncoder(w).Encode(map[string]any{"hashes": st.hashes})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/notes/sync":
-			var req api.SyncNotesRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			st.syncedBatches = append(st.syncedBatches, req)
-			deleted := len(req.DeleteIDs)
-			if len(st.syncNotesErrs) > 0 {
-				deleted = 0
-			}
-			_ = json.NewEncoder(w).Encode(api.SyncNotesResponse{
-				Written: len(req.Notes),
-				Deleted: deleted,
-				Errors:  st.syncNotesErrs,
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/chats/hashes":
-			_ = json.NewEncoder(w).Encode(map[string]any{"hashes": st.chatHashes})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/chats/ingest":
-			var req api.IngestChatsRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			st.ingestedChats = append(st.ingestedChats, req)
-			_ = json.NewEncoder(w).Encode(api.IngestChatsResponse{
-				Queued: len(req.Chats),
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/github/sync":
-			st.ghSyncCalls++
-			_ = json.NewEncoder(w).Encode(st.ghSyncResp)
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/documents":
-			var req api.SaveDocumentRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			st.savedDocs = append(st.savedDocs, req)
-			_ = json.NewEncoder(w).Encode(store.SaveDocumentResult{
-				ID:         req.Project + "/" + req.Name,
-				Revision:   2,
-				ChunkCount: 3,
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/documents":
-			_ = json.NewEncoder(w).Encode(map[string]any{"documents": st.listDocs})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/documents/get":
-			_ = json.NewEncoder(w).Encode(st.docResp)
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/notes/get":
-			_ = json.NewEncoder(w).Encode(st.noteResp)
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/benchmarks":
-			var in store.RecordBenchmarkInput
-			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			st.recordedBench = append(st.recordedBench, in)
-			_ = json.NewEncoder(w).Encode(store.Benchmark{
-				ID:         11,
-				Project:    in.Project,
-				Suite:      in.Suite,
-				Metric:     in.Metric,
-				Value:      in.Value,
-				Unit:       in.Unit,
-				Status:     in.Status,
-				RecordedAt: time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
-			})
-		case r.Method == http.MethodGet && (r.URL.Path == "/api/v1/benchmarks" || r.URL.Path == "/api/v1/benchmarks/compare"):
-			_ = json.NewEncoder(w).Encode(map[string]any{"benchmarks": st.benchRows})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/instructions":
-			_ = json.NewEncoder(w).Encode(st.instructions)
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/instructions":
-			var req api.SaveGlobalInstructionsRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			st.savedInstructions = append(st.savedInstructions, req)
-			rev := st.instructions.Revision
-			if !st.instructionsUnch {
-				rev++
-			}
-			_ = json.NewEncoder(w).Encode(store.SaveGlobalInstructionsResult{
-				Revision:    rev,
-				ContentHash: "abc123",
-				Unchanged:   st.instructionsUnch,
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/learnings":
-			st.lastLearningQuery = r.URL.RawQuery
-			_ = json.NewEncoder(w).Encode(map[string]any{"learnings": st.learnings})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings":
-			var req api.SaveLearningRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			st.savedLearnings = append(st.savedLearnings, req)
-			status := req.Status
-			if status == "" {
-				status = "active"
-			}
-			_ = json.NewEncoder(w).Encode(api.SaveLearningResponse{
-				ID:          req.ID,
-				Project:     req.Project,
-				Languages:   req.Languages,
-				Category:    strings.ToLower(req.Category),
-				Title:       req.Title,
-				Content:     req.Content,
-				Evidence:    req.Evidence,
-				Status:      status,
-				SourceAgent: req.SourceAgent,
-				UpdatedAt:   time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
-				Warning:     store.LearningLengthWarning(req.Content),
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings/status":
-			var req api.UpdateLearningStatusRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			st.statusUpdates = append(st.statusUpdates, req)
-			_ = json.NewEncoder(w).Encode(store.Learning{
-				ID:        req.ID,
-				Category:  "workflow",
-				Title:     "Updated learning",
-				Content:   "Content",
-				Status:    req.Status,
-				UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings/project":
-			var req api.UpdateLearningProjectRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			st.projectUpdates = append(st.projectUpdates, req)
-			proj := req.Project
-			if strings.EqualFold(proj, "general") {
-				proj = ""
-			}
-			_ = json.NewEncoder(w).Encode(store.Learning{
-				ID:        req.ID,
-				Project:   proj,
-				Category:  "workflow",
-				Title:     "Updated learning",
-				Content:   "Content",
-				Status:    "active",
-				UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings/languages":
-			var req api.UpdateLearningLanguagesRequest
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			langs, err := store.NormalizeLearningLanguages(req.Languages)
-			if err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			st.languageUpdates = append(st.languageUpdates, req)
-			_ = json.NewEncoder(w).Encode(store.Learning{
-				ID:        req.ID,
-				Languages: langs,
-				Category:  "engineering",
-				Title:     "Updated learning",
-				Content:   "Content",
-				Status:    "active",
-				UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
-			})
-		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/learnings":
-			id := r.URL.Query().Get("id")
-			st.deletedLearnings = append(st.deletedLearnings, id)
-			_ = json.NewEncoder(w).Encode(map[string]string{"deleted": id})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
+	return startCLITestGRPC(t, token, func(srv *grpc.Server) {
+		pb.RegisterKnowledgeServiceServer(srv, &fakeCLIKnowledgeServer{st: st})
+	})
 }
 
 func setTestHomeDir(t *testing.T, dir string) {
@@ -258,7 +597,7 @@ func setTestHomeDir(t *testing.T, dir string) {
 	t.Setenv("USERPROFILE", dir)
 }
 
-func setupTestEnv(t *testing.T, baseURL, token string) (cfgPath, stateDir, projectsDir string) {
+func setupTestEnv(t *testing.T, serverTarget, token string) (cfgPath, stateDir, projectsDir string) {
 	t.Helper()
 	tmp := t.TempDir()
 	cfgPath = filepath.Join(tmp, "config.json")
@@ -270,18 +609,20 @@ func setupTestEnv(t *testing.T, baseURL, token string) (cfgPath, stateDir, proje
 	if err := os.MkdirAll(projectsDir, 0o755); err != nil {
 		t.Fatalf("mkdir projects: %v", err)
 	}
-	raw, _ := json.Marshal(map[string]any{
-		"url":            baseURL,
-		"token":          token,
-		"max_distance":   0.45,
-		"min_text_score": 0.10,
-		"max_pointers":   3,
-		"source_agent":   "claude",
+	raw, _ := json.Marshal(clibase.Config{
+		URL:          "https://kb.test",
+		GRPCURL:      serverTarget,
+		Token:        token,
+		MaxDistance:  0.45,
+		MinTextScore: 0.10,
+		MaxPointers:  3,
+		SourceAgent:  "claude",
 	})
 	if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+	t.Setenv("KRAKOZHIA_GRPC_URL", "")
 	t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
 	t.Setenv("KRAKOZHIA_PROJECTS_DIR", projectsDir)
 	return cfgPath, stateDir, projectsDir
@@ -289,11 +630,18 @@ func setupTestEnv(t *testing.T, baseURL, token string) (cfgPath, stateDir, proje
 
 func TestConfigValidation(t *testing.T) {
 	cases := []struct {
-		name            string
-		json            string
-		envTok          string
-		wantErr         bool
-		wantSourceAgent string
+		name                 string
+		json                 string
+		missingFile          bool
+		envTok               string
+		envGRPCURL           string
+		wantErr              bool
+		wantErrSubstr        string
+		wantSourceAgent      string
+		wantURL              string
+		wantEmptyURL         bool
+		wantGRPCURL          string
+		wantEffectiveGRPCURL string
 	}{
 		{
 			name:            "valid config applies defaults without assuming claude source agent",
@@ -328,34 +676,158 @@ func TestConfigValidation(t *testing.T) {
 			json:    `{"url":"  https://kb.lab.rustatian.me  ","token":"  tok-123  "}`,
 			wantErr: false,
 		},
+		{
+			name:                 "trims whitespace around grpc_url with grpc scheme",
+			json:                 `{"grpc_url":"  grpc://127.0.0.1:9090  ","token":"tok-123"}`,
+			wantErr:              false,
+			wantGRPCURL:          "grpc://127.0.0.1:9090",
+			wantEffectiveGRPCURL: "grpc://127.0.0.1:9090",
+		},
+		{
+			name:                 "accepts grpcs url",
+			json:                 `{"grpc_url":"grpcs://kb.lab.rustatian.me","token":"tok-123"}`,
+			wantErr:              false,
+			wantGRPCURL:          "grpcs://kb.lab.rustatian.me",
+			wantEffectiveGRPCURL: "grpcs://kb.lab.rustatian.me",
+		},
+		{
+			name:                 "accepts host port grpc target",
+			json:                 `{"grpc_url":"127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:              false,
+			wantGRPCURL:          "127.0.0.1:9090",
+			wantEffectiveGRPCURL: "127.0.0.1:9090",
+		},
+		{
+			name:    "rejects unsupported grpc_url scheme",
+			json:    `{"grpc_url":"ftp://kb.lab.rustatian.me","token":"tok-123"}`,
+			wantErr: true,
+		},
+		{
+			name:    "rejects grpc_url with path",
+			json:    `{"grpc_url":"grpc://kb.lab.rustatian.me/api","token":"tok-123"}`,
+			wantErr: true,
+		},
+		{
+			name:    "rejects grpc_url without port",
+			json:    `{"grpc_url":"localhost","token":"tok-123"}`,
+			wantErr: true,
+		},
+		{
+			name:                 "allows empty url when grpc_url is set",
+			json:                 `{"url":"","grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:              false,
+			wantEmptyURL:         true,
+			wantGRPCURL:          "grpc://127.0.0.1:9090",
+			wantEffectiveGRPCURL: "grpc://127.0.0.1:9090",
+		},
+		{
+			name:    "rejects empty url when grpc_url is unset",
+			json:    `{"url":"","token":"tok-123"}`,
+			wantErr: true,
+		},
+		{
+			name:          "rejects malformed url when grpc_url is set",
+			json:          `{"url":"https://","grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config url:",
+		},
+		{
+			name:          "rejects userinfo in url when grpc_url is set",
+			json:          `{"url":"https://user:secret@kb.example","grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config url:",
+		},
+		{
+			name:          "rejects typoed scheme in url when grpc_url is set",
+			json:          `{"url":"htps://kb.example","grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config url:",
+		},
+		{
+			name:          "rejects invalid port in url when grpc_url is set",
+			json:          `{"url":"http://127.0.0.1:99999","grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config url:",
+		},
+		{
+			name:          "labels url-only validation errors under config url",
+			json:          `{"url":"bad-url","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config url:",
+		},
+		{
+			name:          "labels grpc_url validation errors under config grpc_url",
+			json:          `{"grpc_url":"bad-url","token":"tok-123"}`,
+			wantErr:       true,
+			wantErrSubstr: "config grpc_url:",
+		},
+		{
+			name:                 "accepts grpc url in legacy url field when grpc_url is unset",
+			json:                 `{"url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			wantErr:              false,
+			wantURL:              "grpc://127.0.0.1:9090",
+			wantEffectiveGRPCURL: "grpc://127.0.0.1:9090",
+		},
+		{
+			name:                 "env KRAKOZHIA_GRPC_URL overrides file grpc_url",
+			json:                 `{"grpc_url":"grpc://127.0.0.1:9090","token":"tok-123"}`,
+			envGRPCURL:           "grpcs://override.example.com:9443",
+			wantErr:              false,
+			wantGRPCURL:          "grpcs://override.example.com:9443",
+			wantEffectiveGRPCURL: "grpcs://override.example.com:9443",
+		},
+		{
+			name:                 "env token and KRAKOZHIA_GRPC_URL work without config file",
+			missingFile:          true,
+			envTok:               "env-tok",
+			envGRPCURL:           "grpc://127.0.0.1:9090",
+			wantErr:              false,
+			wantGRPCURL:          "grpc://127.0.0.1:9090",
+			wantEffectiveGRPCURL: "grpc://127.0.0.1:9090",
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			tmp := t.TempDir()
 			cfgPath := filepath.Join(tmp, "config.json")
-			if err := os.WriteFile(cfgPath, []byte(tc.json), 0o600); err != nil {
-				t.Fatalf("write config: %v", err)
+			if !tc.missingFile {
+				if err := os.WriteFile(cfgPath, []byte(tc.json), 0o600); err != nil {
+					t.Fatalf("write config: %v", err)
+				}
 			}
 			t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
 			t.Setenv("KRAKOZHIA_API_TOKEN", tc.envTok)
+			t.Setenv("KRAKOZHIA_GRPC_URL", tc.envGRPCURL)
 
 			cfg, err := clibase.LoadConfig()
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("LoadConfig error = %v, wantErr %v", err, tc.wantErr)
 			}
-			if !tc.wantErr && (cfg.URL != clibase.DefaultURL || cfg.MaxDistance != clibase.DefaultMaxDistance || cfg.MinTextScore != clibase.DefaultMinTextScore || cfg.SourceAgent != tc.wantSourceAgent || strings.TrimSpace(cfg.Token) != cfg.Token) {
-				t.Fatalf("defaults or trimming mismatch: %+v (want source_agent=%q)", cfg, tc.wantSourceAgent)
+			if tc.wantErrSubstr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErrSubstr)) {
+				t.Fatalf("LoadConfig error = %v, want substring %q", err, tc.wantErrSubstr)
+			}
+			if tc.wantErr {
+				return
+			}
+			wantURL := tc.wantURL
+			if !tc.wantEmptyURL && wantURL == "" {
+				wantURL = clibase.DefaultURL
+			}
+			wantEffective := tc.wantEffectiveGRPCURL
+			if wantEffective == "" {
+				wantEffective = wantURL
+			}
+			if cfg.URL != wantURL || cfg.GRPCURL != tc.wantGRPCURL || cfg.EffectiveGRPCURL() != wantEffective ||
+				cfg.MaxDistance != clibase.DefaultMaxDistance || cfg.MinTextScore != clibase.DefaultMinTextScore ||
+				cfg.SourceAgent != tc.wantSourceAgent || strings.TrimSpace(cfg.Token) != cfg.Token {
+				t.Fatalf("defaults or trimming mismatch: %+v (want source_agent=%q url=%q grpc_url=%q effective=%q)", cfg, tc.wantSourceAgent, wantURL, tc.wantGRPCURL, wantEffective)
 			}
 		})
 	}
 }
 
 func TestRecallHookBehavior(t *testing.T) {
-	dPass := 0.30
-	dFail := 0.80
-	tPass := 0.25
-	tFail := 0.01
 	updated := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 
 	st := &fakeServerState{
@@ -369,8 +841,8 @@ func TestRecallHookBehavior(t *testing.T) {
 					Title:       "GPU <Alert>",
 					Description: "Check reset <script>",
 					UpdatedAt:   updated,
-					Distance:    &dPass,
-					TextScore:   &tFail,
+					Distance:    new(0.30),
+					TextScore:   new(0.01),
 					Score:       0.03,
 				},
 				{
@@ -382,8 +854,8 @@ func TestRecallHookBehavior(t *testing.T) {
 					Title:       "Krakozhia <Spec>",
 					HeadingPath: "Architecture > Storage",
 					UpdatedAt:   updated,
-					Distance:    &dFail,
-					TextScore:   &tPass,
+					Distance:    new(0.80),
+					TextScore:   new(0.25),
 					Score:       0.02,
 				},
 				{
@@ -393,8 +865,8 @@ func TestRecallHookBehavior(t *testing.T) {
 					Type:      "reference",
 					Title:     "Irrelevant",
 					UpdatedAt: updated,
-					Distance:  &dFail,
-					TextScore: &tFail,
+					Distance:  new(0.80),
+					TextScore: new(0.01),
 					Score:     0.01,
 				},
 			},
@@ -402,10 +874,9 @@ func TestRecallHookBehavior(t *testing.T) {
 			QueryMs: 5,
 		},
 	}
-	srv := newTestAPIServer(t, "secret-tok", st)
-	defer srv.Close()
+	target := newTestAPIServer(t, "secret-tok", st)
 
-	_, stateDir, projectsDir := setupTestEnv(t, srv.URL, "secret-tok")
+	_, stateDir, projectsDir := setupTestEnv(t, target, "secret-tok")
 	noteFile := filepath.Join(projectsDir, "-other", "memory", "gpu.md")
 	if err := os.MkdirAll(filepath.Dir(noteFile), 0o755); err != nil {
 		t.Fatalf("mkdir: %v", err)
@@ -462,13 +933,13 @@ func TestRecallHookBehavior(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			before := len(st.searchRequests)
+			before := st.searchCalls
 			var out, errBuf bytes.Buffer
 			err := cli.Run([]string{"recall"}, strings.NewReader(tc.input), &out, &errBuf)
 			if err != nil {
 				t.Fatalf("recall returned err: %v (stderr=%s)", err, errBuf.String())
 			}
-			gotCalled := len(st.searchRequests) > before
+			gotCalled := st.searchCalls > before
 			if gotCalled != tc.wantCalled {
 				t.Fatalf("search called = %v, want %v", gotCalled, tc.wantCalled)
 			}
@@ -503,9 +974,8 @@ func TestSyncDiffingAndDeletes(t *testing.T) {
 			"-proj/mcp-only":  "remote-hash",
 		},
 	}
-	srv := newTestAPIServer(t, "secret-tok", st)
-	defer srv.Close()
-	_, stateDir, projectsDir := setupTestEnv(t, srv.URL, "secret-tok")
+	target := newTestAPIServer(t, "secret-tok", st)
+	_, stateDir, projectsDir := setupTestEnv(t, target, "secret-tok")
 
 	unchangedBody := "---\nname: unchanged\ndescription: stays same\nmetadata:\n  type: project\n---\nbody\n"
 	changedBody := "---\nname: changed\ndescription: needs upload\nmetadata:\n  type: reference\n---\nnew body\n"
@@ -587,16 +1057,71 @@ func TestSyncDiffingAndDeletes(t *testing.T) {
 	}
 }
 
+func TestSyncSkipsInvalidUTF8NoteAndRetainsManifest(t *testing.T) {
+	st := &fakeServerState{
+		hashes: map[string]string{
+			"-proj/bad-utf8": "prev-bad-hash",
+		},
+	}
+	target := newTestAPIServer(t, "secret-tok", st)
+	_, stateDir, projectsDir := setupTestEnv(t, target, "secret-tok")
+
+	memDir := filepath.Join(projectsDir, "-proj", "memory")
+	if err := os.MkdirAll(memDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(memDir, "bad-utf8.md"), []byte("---\nname: bad-utf8\ndescription: invalid utf8\ntype: project\n---\nSmart quote \xff end.\n"), 0o600); err != nil {
+		t.Fatalf("write bad note: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(memDir, "good.md"), []byte("---\nname: good\ndescription: valid note\ntype: project\n---\nValid body.\n"), 0o600); err != nil {
+		t.Fatalf("write good note: %v", err)
+	}
+	manifestRaw, _ := json.Marshal(map[string]map[string]string{
+		"hashes": {
+			"-proj/bad-utf8": "prev-bad-hash",
+		},
+	})
+	if err := os.WriteFile(filepath.Join(stateDir, "manifest.json"), manifestRaw, 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"sync"}, nil, &out, &errBuf); err != nil {
+		t.Fatalf("sync failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "bad-utf8") || !strings.Contains(errBuf.String(), "invalid utf-8") {
+		t.Fatalf("expected invalid utf-8 warning in stderr, got %q", errBuf.String())
+	}
+	if len(st.syncedBatches) != 1 || len(st.syncedBatches[0].Notes) != 1 || st.syncedBatches[0].Notes[0].ID != "-proj/good" {
+		t.Fatalf("unexpected synced batches: %+v", st.syncedBatches)
+	}
+	if len(st.syncedBatches[0].DeleteIDs) != 0 {
+		t.Fatalf("expected bad note retained on server, got deletions %v", st.syncedBatches[0].DeleteIDs)
+	}
+	mBytes, err := os.ReadFile(filepath.Join(stateDir, "manifest.json"))
+	if err != nil {
+		t.Fatalf("read manifest: %v", err)
+	}
+	var savedManifest struct {
+		Hashes map[string]string `json:"hashes"`
+	}
+	if err := json.Unmarshal(mBytes, &savedManifest); err != nil {
+		t.Fatalf("unmarshal manifest: %v", err)
+	}
+	if savedManifest.Hashes["-proj/bad-utf8"] != "prev-bad-hash" || savedManifest.Hashes["-proj/good"] == "" {
+		t.Fatalf("unexpected saved manifest hashes: %+v", savedManifest.Hashes)
+	}
+}
+
 func TestSyncDefaultsSourceAgentToClaude(t *testing.T) {
 	st := &fakeServerState{hashes: map[string]string{}}
-	srv := newTestAPIServer(t, "secret-tok", st)
-	defer srv.Close()
+	target := newTestAPIServer(t, "secret-tok", st)
 
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "config.json")
 	stateDir := filepath.Join(tmp, "state")
 	projectsDir := filepath.Join(tmp, "projects")
-	if err := os.WriteFile(cfgPath, []byte(`{"url":`+mustJSONQuote(t, srv.URL)+`,"token":"secret-tok"}`), 0o600); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(`{"url":"https://kb.test","grpc_url":`+mustJSONQuote(t, target)+`,"token":"secret-tok"}`), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
 	memDir := filepath.Join(projectsDir, "-proj", "memory")
@@ -624,10 +1149,6 @@ func TestSyncDefaultsSourceAgentToClaude(t *testing.T) {
 }
 
 func TestSaveShowListBenchAndEval(t *testing.T) {
-	dHit := 0.20
-	dMiss := 0.70
-	tHit := 0.30
-	tMiss := 0.02
 	now := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
 
 	st := &fakeServerState{
@@ -644,16 +1165,15 @@ func TestSaveShowListBenchAndEval(t *testing.T) {
 		},
 		searchResponse: api.SearchResponse{
 			Hits: []store.SearchHit{
-				{Kind: "note", ID: "-p/rel", Distance: &dHit, TextScore: &tHit, UpdatedAt: now},
-				{Kind: "note", ID: "-p/other", Distance: &dMiss, TextScore: &tMiss, UpdatedAt: now},
+				{Kind: "note", ID: "-p/rel", Distance: new(0.20), TextScore: new(0.30), UpdatedAt: now},
+				{Kind: "note", ID: "-p/other", Distance: new(0.70), TextScore: new(0.02), UpdatedAt: now},
 			},
 			EmbedMs: 10,
 			QueryMs: 5,
 		},
 	}
-	srv := newTestAPIServer(t, "secret-tok", st)
-	defer srv.Close()
-	_, _, _ = setupTestEnv(t, srv.URL, "secret-tok")
+	target := newTestAPIServer(t, "secret-tok", st)
+	_, _, _ = setupTestEnv(t, target, "secret-tok")
 
 	docFile := filepath.Join(t.TempDir(), "doc.md")
 	if err := os.WriteFile(docFile, []byte("# Design\n\nHello.\n"), 0o600); err != nil {
@@ -749,8 +1269,9 @@ func TestSaveShowListBenchAndEval(t *testing.T) {
 	if !strings.Contains(out.String(), "Spec V2") || !strings.Contains(out.String(), "dist=0.180") {
 		t.Fatalf("related output = %q", out.String())
 	}
-	if !strings.Contains(st.lastRelatedQuery, "id=proj%2Fspec") || !strings.Contains(st.lastRelatedQuery, "depth=2") {
-		t.Fatalf("related query = %q", st.lastRelatedQuery)
+	if len(st.relatedRequests) != 1 || st.relatedRequests[0].GetKind() != pb.RecordKind_RECORD_KIND_DOC ||
+		st.relatedRequests[0].GetId() != "proj/spec" || st.relatedRequests[0].GetDepth() != 2 || st.relatedRequests[0].GetLimit() != 3 {
+		t.Fatalf("related requests = %+v", st.relatedRequests)
 	}
 }
 
@@ -758,10 +1279,9 @@ func TestSyncChatsCommand(t *testing.T) {
 	st := &fakeServerState{
 		chatHashes: map[string]string{},
 	}
-	srv := newTestAPIServer(t, "secret-tok", st)
-	defer srv.Close()
+	target := newTestAPIServer(t, "secret-tok", st)
 
-	_, _, projectsDir := setupTestEnv(t, srv.URL, "secret-tok")
+	_, _, projectsDir := setupTestEnv(t, target, "secret-tok")
 	fakeHome := t.TempDir()
 	setTestHomeDir(t, fakeHome)
 	t.Setenv("KRAKOZHIA_PROJECTS_DIR", projectsDir)
@@ -814,10 +1334,9 @@ func TestSyncChatsByID(t *testing.T) {
 			st := &fakeServerState{
 				chatHashes: map[string]string{},
 			}
-			srv := newTestAPIServer(t, "secret-tok", st)
-			defer srv.Close()
+			target := newTestAPIServer(t, "secret-tok", st)
 
-			_, _, projectsDir := setupTestEnv(t, srv.URL, "secret-tok")
+			_, _, projectsDir := setupTestEnv(t, target, "secret-tok")
 			fakeHome := t.TempDir()
 			setTestHomeDir(t, fakeHome)
 			t.Setenv("KRAKOZHIA_PROJECTS_DIR", projectsDir)
@@ -895,10 +1414,9 @@ func TestSyncChatsRetryFailed(t *testing.T) {
 			st := &fakeServerState{
 				chatHashes: map[string]string{},
 			}
-			srv := newTestAPIServer(t, "secret-tok", st)
-			defer srv.Close()
+			target := newTestAPIServer(t, "secret-tok", st)
 
-			_, _, projectsDir := setupTestEnv(t, srv.URL, "secret-tok")
+			_, _, projectsDir := setupTestEnv(t, target, "secret-tok")
 			fakeHome := t.TempDir()
 			setTestHomeDir(t, fakeHome)
 			t.Setenv("KRAKOZHIA_PROJECTS_DIR", projectsDir)
@@ -953,9 +1471,8 @@ func TestSyncGitHubCommand(t *testing.T) {
 			ItemsChanged:  18,
 		},
 	}
-	srv := newTestAPIServer(t, "secret-tok", st)
-	defer srv.Close()
-	_, _, _ = setupTestEnv(t, srv.URL, "secret-tok")
+	target := newTestAPIServer(t, "secret-tok", st)
+	_, _, _ = setupTestEnv(t, target, "secret-tok")
 
 	var out, errBuf bytes.Buffer
 	if err := cli.Run([]string{"sync-github"}, nil, &out, &errBuf); err != nil {
@@ -996,9 +1513,8 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 			},
 		},
 	}
-	srv := newTestAPIServer(t, "secret-tok", st)
-	defer srv.Close()
-	_, _, _ = setupTestEnv(t, srv.URL, "secret-tok")
+	target := newTestAPIServer(t, "secret-tok", st)
+	_, _, _ = setupTestEnv(t, target, "secret-tok")
 
 	fakeHome := t.TempDir()
 	setTestHomeDir(t, fakeHome)
@@ -1101,10 +1617,14 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 		t.Fatalf("learnings list: %v", err)
 	}
 	if !strings.Contains(out.String(), "[general/discussion] prefer-proven-answers") || !strings.Contains(out.String(), "[general/engineering langs=go] go-named-structs") || !strings.Contains(out.String(), "Verify claims before answering.") ||
-		!strings.Contains(st.lastLearningQuery, "status=all") || !strings.Contains(st.lastLearningQuery, "category=discussion") ||
-		!strings.Contains(st.lastLearningQuery, "project=krakozhia") || !strings.Contains(st.lastLearningQuery, "include_general=true") ||
-		!strings.Contains(st.lastLearningQuery, "languages=go%2Crust") || !strings.Contains(st.lastLearningQuery, "include_agnostic=true") {
-		t.Fatalf("learnings list out=%q query=%q", out.String(), st.lastLearningQuery)
+		len(st.learningRequests) != 1 ||
+		!st.learningRequests[0].GetAllStatuses() ||
+		st.learningRequests[0].GetCategory() != pb.LearningCategory_LEARNING_CATEGORY_DISCUSSION ||
+		st.learningRequests[0].GetProject() != "krakozhia" ||
+		!st.learningRequests[0].GetIncludeGeneral() ||
+		!slices.Equal(st.learningRequests[0].GetLanguages(), []string{"go", "rust"}) ||
+		!st.learningRequests[0].GetIncludeAgnostic() {
+		t.Fatalf("learnings list out=%q reqs=%+v", out.String(), st.learningRequests)
 	}
 	if err := cli.Run([]string{
 		"learnings", "save",
@@ -1244,85 +1764,78 @@ func TestInstructionsAndLearningsCommands(t *testing.T) {
 	}
 }
 
+type fakeCLIProjectKnowledgeServer struct {
+	pb.UnimplementedKnowledgeServiceServer
+	gotMerges  *[]*pb.MergeProjectRequest
+	gotAliases *[]*pb.SetProjectAliasRequest
+	gotDeleted *[]string
+}
+
+func (s *fakeCLIProjectKnowledgeServer) MergeProject(_ context.Context, req *pb.MergeProjectRequest) (*pb.MergeProjectResponse, error) {
+	*s.gotMerges = append(*s.gotMerges, req)
+	return &pb.MergeProjectResponse{
+		From:                  req.GetFrom(),
+		To:                    req.GetTo(),
+		DocumentsMoved:        2,
+		DocumentsDeduplicated: 1,
+		DocumentsRenamed: []*pb.RenamedDocument{
+			{FromId: req.GetFrom() + "/design", ToId: req.GetTo() + "/design-" + req.GetFrom()},
+		},
+		NotesMoved:        3,
+		BenchmarksMoved:   1,
+		ChatsMoved:        4,
+		GithubReposMoved:  1,
+		ProjectReposMoved: 1,
+		GithubItemsMoved:  5,
+		JobsMoved:         6,
+	}, nil
+}
+
+func (s *fakeCLIProjectKnowledgeServer) ListProjectAliases(_ context.Context, _ *pb.ListProjectAliasesRequest) (*pb.ListProjectAliasesResponse, error) {
+	return &pb.ListProjectAliasesResponse{
+		Aliases: []*pb.ProjectAlias{
+			{Alias: "core", Canonical: "rapira"},
+			{Alias: "rapira-core", Canonical: "rapira"},
+		},
+	}, nil
+}
+
+func (s *fakeCLIProjectKnowledgeServer) SetProjectAlias(_ context.Context, req *pb.SetProjectAliasRequest) (*pb.SetProjectAliasResponse, error) {
+	*s.gotAliases = append(*s.gotAliases, req)
+	return &pb.SetProjectAliasResponse{
+		Alias: &pb.ProjectAlias{
+			Alias:     req.GetAlias(),
+			Canonical: req.GetCanonical(),
+		},
+	}, nil
+}
+
+func (s *fakeCLIProjectKnowledgeServer) DeleteProjectAlias(_ context.Context, req *pb.DeleteProjectAliasRequest) (*pb.DeleteProjectAliasResponse, error) {
+	*s.gotDeleted = append(*s.gotDeleted, req.GetAlias())
+	return &pb.DeleteProjectAliasResponse{Deleted: req.GetAlias()}, nil
+}
+
 func TestCLIProjectCommands(t *testing.T) {
-	type aliasReq struct {
-		Alias     string `json:"alias"`
-		Canonical string `json:"canonical"`
-	}
-	type mergeReq struct {
-		From string `json:"from"`
-		To   string `json:"to"`
-	}
 	var (
-		gotMerges  []mergeReq
-		gotAliases []aliasReq
+		gotMerges  []*pb.MergeProjectRequest
+		gotAliases []*pb.SetProjectAliasRequest
 		gotDeleted []string
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer test-token" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/merge":
-			var req mergeReq
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			gotMerges = append(gotMerges, req)
-			_ = json.NewEncoder(w).Encode(store.MergeProjectResult{
-				From:                  req.From,
-				To:                    req.To,
-				DocumentsMoved:        2,
-				DocumentsDeduplicated: 1,
-				DocumentsRenamed: []store.RenamedDocument{
-					{FromID: req.From + "/design", ToID: req.To + "/design-" + req.From},
-				},
-				NotesMoved:        3,
-				BenchmarksMoved:   1,
-				ChatsMoved:        4,
-				GitHubReposMoved:  1,
-				ProjectReposMoved: 1,
-				GitHubItemsMoved:  5,
-				JobsMoved:         6,
-			})
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/projects/aliases":
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"aliases": []store.ProjectAlias{
-					{Alias: "core", Canonical: "rapira"},
-					{Alias: "rapira-core", Canonical: "rapira"},
-				},
-			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/projects/aliases":
-			var req aliasReq
-			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			gotAliases = append(gotAliases, req)
-			_ = json.NewEncoder(w).Encode(store.ProjectAlias{
-				Alias:     req.Alias,
-				Canonical: req.Canonical,
-			})
-		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/projects/aliases":
-			alias := r.URL.Query().Get("alias")
-			gotDeleted = append(gotDeleted, alias)
-			_ = json.NewEncoder(w).Encode(map[string]string{"deleted": alias})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
+	target := startCLITestGRPC(t, "test-token", func(srv *grpc.Server) {
+		pb.RegisterKnowledgeServiceServer(srv, &fakeCLIProjectKnowledgeServer{
+			gotMerges:  &gotMerges,
+			gotAliases: &gotAliases,
+			gotDeleted: &gotDeleted,
+		})
+	})
 
-	setupTestEnv(t, srv.URL, "test-token")
+	setupTestEnv(t, target, "test-token")
 
 	var out, errBuf bytes.Buffer
 	if err := cli.Run([]string{"project", "merge", "core", "rapira"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("project merge: %v", err)
 	}
-	if len(gotMerges) != 1 || gotMerges[0].From != "core" || gotMerges[0].To != "rapira" {
+	if len(gotMerges) != 1 || gotMerges[0].GetFrom() != "core" || gotMerges[0].GetTo() != "rapira" {
 		t.Fatalf("gotMerges = %+v", gotMerges)
 	}
 	if !strings.Contains(out.String(), "merged core -> rapira") ||
@@ -1335,7 +1848,7 @@ func TestCLIProjectCommands(t *testing.T) {
 	if err := cli.Run([]string{"project", "merge", "-home-valery-projects-rapira-core", "rapira"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("project merge leading dash: %v", err)
 	}
-	if len(gotMerges) != 2 || gotMerges[1].From != "-home-valery-projects-rapira-core" {
+	if len(gotMerges) != 2 || gotMerges[1].GetFrom() != "-home-valery-projects-rapira-core" {
 		t.Fatalf("gotMerges leading dash = %+v", gotMerges)
 	}
 
@@ -1351,7 +1864,7 @@ func TestCLIProjectCommands(t *testing.T) {
 	if err := cli.Run([]string{"project", "alias", "rapira-core", "rapira"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("project alias: %v", err)
 	}
-	if len(gotAliases) != 1 || gotAliases[0].Alias != "rapira-core" || gotAliases[0].Canonical != "rapira" ||
+	if len(gotAliases) != 1 || gotAliases[0].GetAlias() != "rapira-core" || gotAliases[0].GetCanonical() != "rapira" ||
 		!strings.Contains(out.String(), "aliased rapira-core -> rapira") {
 		t.Fatalf("project alias out=%q got=%+v", out.String(), gotAliases)
 	}
@@ -1402,9 +1915,8 @@ func TestCLIReviewRegressions(t *testing.T) {
 			},
 		},
 	}
-	srv := newTestAPIServer(t, "secret-tok", st)
-	defer srv.Close()
-	_, stateDir, _ := setupTestEnv(t, srv.URL, "secret-tok")
+	target := newTestAPIServer(t, "secret-tok", st)
+	_, stateDir, _ := setupTestEnv(t, target, "secret-tok")
 
 	// 1. Failed delete in sync retains deleted ID in manifest.json and counts in skipped.
 	manifestPath := filepath.Join(stateDir, "manifest.json")
@@ -1479,13 +1991,13 @@ func TestRecallFailsOpenOnErrors(t *testing.T) {
 		},
 		{
 			name:         "unreachable server fails open and logs error",
-			configJSON:   `{"url":"http://127.0.0.1:1","token":"secret-tok"}`,
+			configJSON:   `{"url":"https://kb.test","grpc_url":"grpc://127.0.0.1:1","token":"secret-tok"}`,
 			stdin:        validPayload,
 			wantErrInLog: true,
 		},
 		{
 			name:         "malformed hook stdin fails open and logs error",
-			configJSON:   `{"url":"http://127.0.0.1:1","token":"secret-tok"}`,
+			configJSON:   `{"url":"https://kb.test","grpc_url":"grpc://127.0.0.1:1","token":"secret-tok"}`,
 			stdin:        `{not-json`,
 			wantErrInLog: true,
 		},
@@ -1502,6 +2014,7 @@ func TestRecallFailsOpenOnErrors(t *testing.T) {
 				}
 			}
 			t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+			t.Setenv("KRAKOZHIA_GRPC_URL", "")
 			t.Setenv("KRAKOZHIA_API_TOKEN", "")
 			t.Setenv("KRAKOZHIA_STATE_DIR", stateDir)
 			t.Setenv("KRAKOZHIA_PROJECTS_DIR", filepath.Join(tmp, "projects"))
@@ -1532,9 +2045,8 @@ func TestRecallFailsOpenOnErrors(t *testing.T) {
 
 func TestSyncIncompleteScanPreservesServerNotes(t *testing.T) {
 	st := &fakeServerState{hashes: map[string]string{}}
-	srv := newTestAPIServer(t, "secret-tok", st)
-	defer srv.Close()
-	_, stateDir, projectsDir := setupTestEnv(t, srv.URL, "secret-tok")
+	target := newTestAPIServer(t, "secret-tok", st)
+	_, stateDir, projectsDir := setupTestEnv(t, target, "secret-tok")
 
 	memDir := filepath.Join(projectsDir, "-proj", "memory")
 	if err := os.MkdirAll(memDir, 0o755); err != nil {
@@ -1706,60 +2218,58 @@ func TestRecallGate(t *testing.T) {
 	}
 }
 
+type fakeCLIEvalKnowledgeServer struct {
+	pb.UnimplementedKnowledgeServiceServer
+	now time.Time
+}
+
+func (s *fakeCLIEvalKnowledgeServer) Search(_ context.Context, req *pb.SearchRequest) (*pb.SearchResponse, error) {
+	var resp api.SearchResponse
+	switch req.GetQuery() {
+	case "clean positive":
+		if req.GetRerank() {
+			resp = api.SearchResponse{
+				Hits: []store.SearchHit{
+					{Kind: "note", ID: "-p/rel", Distance: new(0.30), TextScore: new(0.80), RerankScore: new(3.5), UpdatedAt: s.now},
+				},
+			}
+		} else {
+			resp = api.SearchResponse{
+				Hits: []store.SearchHit{
+					{Kind: "note", ID: "-p/noise", Distance: new(0.25), TextScore: new(0.85), UpdatedAt: s.now},
+					{Kind: "note", ID: "-p/rel", Distance: new(0.30), TextScore: new(0.80), UpdatedAt: s.now},
+				},
+			}
+		}
+	case "clean negative":
+		if req.GetRerank() {
+			resp = api.SearchResponse{
+				Hits: []store.SearchHit{
+					{Kind: "note", ID: "-p/fp", Distance: new(0.30), TextScore: new(0.85), RerankScore: new(-3.0), UpdatedAt: s.now},
+				},
+			}
+		} else {
+			resp = api.SearchResponse{
+				Hits: []store.SearchHit{
+					{Kind: "note", ID: "-p/fp", Distance: new(0.30), TextScore: new(0.85), UpdatedAt: s.now},
+				},
+			}
+		}
+	case "degraded positive":
+		resp = api.SearchResponse{
+			Degraded: req.GetForm() != pb.SearchForm_SEARCH_FORM_TEXT,
+			Hits:     []store.SearchHit{},
+		}
+	}
+	return searchResponseToProto(resp), nil
+}
+
 func TestEvalNDCGDegradedAndRerankGate(t *testing.T) {
 	now := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/search" {
-			w.WriteHeader(http.StatusNotFound)
-			return
-		}
-		var req api.SearchRequest
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
-			return
-		}
-		var resp api.SearchResponse
-		switch req.Query {
-		case "clean positive":
-			if req.Rerank {
-				resp = api.SearchResponse{
-					Hits: []store.SearchHit{
-						{Kind: "note", ID: "-p/rel", Distance: new(0.30), TextScore: new(0.80), RerankScore: new(3.5), UpdatedAt: now},
-					},
-				}
-			} else {
-				resp = api.SearchResponse{
-					Hits: []store.SearchHit{
-						{Kind: "note", ID: "-p/noise", Distance: new(0.25), TextScore: new(0.85), UpdatedAt: now},
-						{Kind: "note", ID: "-p/rel", Distance: new(0.30), TextScore: new(0.80), UpdatedAt: now},
-					},
-				}
-			}
-		case "clean negative":
-			if req.Rerank {
-				resp = api.SearchResponse{
-					Hits: []store.SearchHit{
-						{Kind: "note", ID: "-p/fp", Distance: new(0.30), TextScore: new(0.85), RerankScore: new(-3.0), UpdatedAt: now},
-					},
-				}
-			} else {
-				resp = api.SearchResponse{
-					Hits: []store.SearchHit{
-						{Kind: "note", ID: "-p/fp", Distance: new(0.30), TextScore: new(0.85), UpdatedAt: now},
-					},
-				}
-			}
-		case "degraded positive":
-			resp = api.SearchResponse{
-				Degraded: req.Form != store.FormText,
-				Hits:     []store.SearchHit{},
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(resp)
-	}))
-	defer srv.Close()
-	setupTestEnv(t, srv.URL, "tok")
+	target := startCLITestGRPC(t, "tok", func(srv *grpc.Server) {
+		pb.RegisterKnowledgeServiceServer(srv, &fakeCLIEvalKnowledgeServer{now: now})
+	})
+	setupTestEnv(t, target, "tok")
 
 	testset := filepath.Join(t.TempDir(), "eval.jsonl")
 	lines := strings.Join([]string{

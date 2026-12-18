@@ -91,6 +91,18 @@ Details.
 			},
 			wantWarnings: 2,
 		},
+		{
+			name: "skips invalid utf-8 note while keeping discovered id and valid notes",
+			files: map[string]string{
+				"-proj/memory/bad-utf8.md": "---\nname: bad-utf8\ndescription: invalid utf8\ntype: project\n---\nSmart quote \xff end.\n",
+				"-proj/memory/good.md":     "---\nname: good\ndescription: valid note\ntype: project\n---\nValid content.\n",
+			},
+			wantIDs: []string{"-proj/good"},
+			wantTypes: map[string]string{
+				"-proj/good": "project",
+			},
+			wantWarnings: 1,
+		},
 	}
 
 	for _, tc := range cases {

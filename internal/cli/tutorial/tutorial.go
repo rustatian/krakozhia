@@ -35,7 +35,7 @@ func NewCmd(env *clibase.Env) *cobra.Command {
 Tutorial Workflow:
 1. Build a standalone git repository where each commit is one compiling, tested tutorial step (at most 50 commits).
 2. Run "krakozhia tutorial push" to secret-scan and upload commit steps, then annotate and publish with MCP "save_tutorial_notes".
-3. Run "krakozhia tutorial worker" on a workstation to claim requested tutorials over SSE, materialize read-only PR context, generate steps, and answer learner Q&A threads.`,
+3. Run "krakozhia tutorial worker" on a workstation to claim requested tutorials over the gRPC event stream, materialize read-only PR context, generate steps, and answer learner Q&A threads.`,
 		Example: `  krakozhia tutorial push --repo ./mini-tutorial --project krakozhia --title "Build a Watcher"
   krakozhia tutorial list --project krakozhia
   krakozhia tutorial watch --timeout 0 tut_123
@@ -78,6 +78,7 @@ When --tutorial is omitted, creates a new manual tutorial first; when --tutorial
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			sourceAgent := agent
 			if !c.Flags().Changed("agent") {
 				sourceAgent = cfg.SourceAgent
@@ -171,6 +172,7 @@ func newTutorialListCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			rows, err := client.ListTutorials(context.Background(), project, status, limit)
 			if err != nil {
 				return err
@@ -208,7 +210,7 @@ func newTutorialWatchCmd(env *clibase.Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "watch <id>",
 		Short: "Wait for the next learner comment or status event on a tutorial",
-		Long: `Connect to the tutorial SSE stream, wait for the next learner comment or status update, print one JSON event, and exit 0.
+		Long: `Connect to the tutorial gRPC event stream, wait for the next learner comment or status update, print one JSON event, and exit 0.
 Pass --timeout 0 to wait indefinitely.`,
 		Example: `  krakozhia tutorial watch --timeout 0 tut_123
   krakozhia tutorial watch --after-comment 15 --timeout 10m tut_123`,
@@ -224,6 +226,7 @@ Pass --timeout 0 to wait indefinitely.`,
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			tutorialID := strings.TrimSpace(args[0])
 
 			sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -267,6 +270,7 @@ func newTutorialDeleteCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			id := strings.TrimSpace(args[0])
 			if err := client.DeleteTutorial(context.Background(), id); err != nil {
 				return err
@@ -292,7 +296,7 @@ func newTutorialWorkerCmd(env *clibase.Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "worker",
 		Short: "Run the local tutorial generation and learner Q&A worker",
-		Long: `Connect to Krakozhia over SSE, claim requested tutorials, materialize read-only PR context in a temporary workspace, run the local coding agent to generate commit steps and notes, and answer learner Q&A comment threads.
+		Long: `Connect to Krakozhia over the gRPC event stream, claim requested tutorials, materialize read-only PR context in a temporary workspace, run the local coding agent to generate commit steps and notes, and answer learner Q&A comment threads.
 Pass --repo-map repeatedly to map project slugs to read-only local checkouts for extra source context.
 Pass --once to drain pending tutorials and open learner comments and exit.`,
 		Example: `  krakozhia tutorial worker --agent-cmd agy --repo-map krakozhia=/abs/path/to/krakozhia
@@ -303,6 +307,7 @@ Pass --once to drain pending tutorials and open learner comments and exit.`,
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			resolvedWorkerID := workerID
 			if !c.Flags().Changed("worker-id") {
 				resolvedWorkerID = tutorialworker.DefaultWorkerID()

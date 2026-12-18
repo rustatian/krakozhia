@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +18,7 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
+	"google.golang.org/grpc/codes"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
@@ -762,6 +762,21 @@ func wrapCLIFailureError(errText string, cause error, hints reviewerErrorHints) 
 	}
 }
 
+func classifyAPIFailureHints(err error) reviewerErrorHints {
+	apiErr, ok := errors.AsType[*apiclient.APIError](err)
+	if !ok {
+		return reviewerErrorHints{}
+	}
+	switch apiErr.Code {
+	case codes.Unauthenticated, codes.PermissionDenied:
+		return reviewerErrorHints{authExpired: true}
+	case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition, codes.Unimplemented:
+		return reviewerErrorHints{invalidInput: true}
+	default:
+		return reviewerErrorHints{}
+	}
+}
+
 func classifyAPIError(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
@@ -769,14 +784,11 @@ func classifyAPIError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	httpErr, ok := errors.AsType[*apiclient.HTTPError](err)
-	if !ok {
-		return err
-	}
-	switch httpErr.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden:
+	hints := classifyAPIFailureHints(err)
+	switch {
+	case hints.authExpired:
 		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeAuthExpired, err)
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusUnprocessableEntity:
+	case hints.invalidInput:
 		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
 	default:
 		return err
@@ -808,14 +820,9 @@ func (a *reviewWorkerActivities) handleReviewerError(
 	if ctx.Err() != nil {
 		return reviewwf.ReviewerTaskResult{}, ctx.Err()
 	}
-	if httpErr, ok := errors.AsType[*apiclient.HTTPError](err); ok {
-		switch httpErr.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			hints.authExpired = true
-		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusUnprocessableEntity:
-			hints.invalidInput = true
-		}
-	}
+	apiHints := classifyAPIFailureHints(err)
+	hints.authExpired = hints.authExpired || apiHints.authExpired
+	hints.invalidInput = hints.invalidInput || apiHints.invalidInput
 
 	attempt, maxAttempts := activityAttemptInfo(ctx)
 	isFinal := hints.authExpired || hints.invalidInput || (maxAttempts > 0 && attempt >= maxAttempts)

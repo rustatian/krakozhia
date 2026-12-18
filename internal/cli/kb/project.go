@@ -45,6 +45,7 @@ func newProjectMergeCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			res, err := client.MergeProject(context.Background(), args[0], args[1])
 			if err != nil {
 				return err
@@ -78,6 +79,7 @@ func newProjectAliasesCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			aliases, err := client.ListProjectAliases(context.Background())
 			if err != nil {
 				return err
@@ -104,6 +106,7 @@ func newProjectAliasCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			pa, err := client.SetProjectAlias(context.Background(), args[0], args[1])
 			if err != nil {
 				return err
@@ -126,6 +129,7 @@ func newProjectUnaliasCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			if err := client.DeleteProjectAlias(context.Background(), args[0]); err != nil {
 				return err
 			}

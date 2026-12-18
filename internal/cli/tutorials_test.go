@@ -2,13 +2,9 @@ package cli_test
 
 import (
 	"bytes"
-	"compress/gzip"
+	"context"
 	json "encoding/json/v2"
 	"errors"
-	"fmt"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,10 +12,14 @@ import (
 	"sync"
 	"testing"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli"
+	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/secrets"
-	"github.com/rustatian/krakozhia/internal/store"
 )
 
 func runGitTestCmd(t *testing.T, dir string, args ...string) {
@@ -31,7 +31,7 @@ func runGitTestCmd(t *testing.T, dir string, args ...string) {
 	}
 }
 
-func setupCLITestConfig(t *testing.T, serverURL string) {
+func setupCLITestConfig(t *testing.T, serverTarget string) {
 	t.Helper()
 	home := t.TempDir()
 	cfgPath := filepath.Join(home, ".config", "krakozhia", "config.json")
@@ -39,7 +39,8 @@ func setupCLITestConfig(t *testing.T, serverURL string) {
 		t.Fatalf("mkdir config: %v", err)
 	}
 	cfgBody, _ := json.Marshal(map[string]any{
-		"url":          serverURL,
+		"url":          "https://kb.test",
+		"grpc_url":     serverTarget,
 		"token":        "test-token",
 		"source_agent": "antigravity",
 	})
@@ -48,6 +49,118 @@ func setupCLITestConfig(t *testing.T, serverURL string) {
 	}
 	setTestHomeDir(t, home)
 	t.Setenv("KRAKOZHIA_CONFIG", cfgPath)
+	t.Setenv("KRAKOZHIA_GRPC_URL", "")
+}
+
+type fakeCLITutorialServer struct {
+	pb.UnimplementedTutorialServiceServer
+	mu          sync.Mutex
+	createdReq  *pb.CreateTutorialRequest
+	pushedSteps []*pb.TutorialStepUploadInput
+	deletedID   string
+}
+
+func (s *fakeCLITutorialServer) CreateTutorial(_ context.Context, req *pb.CreateTutorialRequest) (*pb.CreateTutorialResponse, error) {
+	s.mu.Lock()
+	s.createdReq = req
+	s.mu.Unlock()
+	return &pb.CreateTutorialResponse{
+		Tutorial: &pb.TutorialSummary{
+			Url: "https://kb.test/tutorials/tut_111",
+			Tutorial: &pb.Tutorial{
+				Id:      "tut_111",
+				Project: "mini",
+				Title:   "Mini Tutorial",
+				Status:  pb.TutorialStatus_TUTORIAL_STATUS_GENERATING,
+			},
+		},
+	}, nil
+}
+
+func (s *fakeCLITutorialServer) PushTutorialSteps(_ context.Context, req *pb.PushTutorialStepsRequest) (*pb.PushTutorialStepsResponse, error) {
+	if req.GetTutorialId() != "tut_111" {
+		return nil, status.Error(codes.NotFound, "not found")
+	}
+	s.mu.Lock()
+	s.pushedSteps = req.GetSteps()
+	s.mu.Unlock()
+	return &pb.PushTutorialStepsResponse{
+		TutorialId: "tut_111",
+		Url:        "https://kb.test/tutorials/tut_111",
+		Steps: []*pb.TutorialStepManifest{
+			{
+				StepIndex: 0,
+				Title:     "Step 0: Initialize module",
+				Files: []*pb.TutorialFileManifest{
+					{Path: "go.mod", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, LineCount: 3, AddedLines: 3},
+				},
+			},
+			{
+				StepIndex: 1,
+				Title:     "Step 1: Add entrypoint",
+				Files: []*pb.TutorialFileManifest{
+					{Path: "main.go", ChangeType: pb.FileChangeType_FILE_CHANGE_TYPE_ADDED, LineCount: 5, AddedLines: 5},
+				},
+			},
+		},
+	}, nil
+}
+
+func (s *fakeCLITutorialServer) ListTutorials(_ context.Context, _ *pb.ListTutorialsRequest) (*pb.ListTutorialsResponse, error) {
+	return &pb.ListTutorialsResponse{
+		Tutorials: []*pb.TutorialSummary{
+			{
+				Url: "https://kb.test/tutorials/tut_111",
+				Tutorial: &pb.Tutorial{
+					Id:      "tut_111",
+					Project: "mini",
+					Title:   "Mini Tutorial",
+					Status:  pb.TutorialStatus_TUTORIAL_STATUS_READY,
+				},
+				StepCount:          2,
+				CompletedStepCount: 1,
+				OpenCommentCount:   0,
+			},
+		},
+	}, nil
+}
+
+func (s *fakeCLITutorialServer) WatchTutorialEvents(req *pb.WatchTutorialEventsRequest, stream grpc.ServerStreamingServer[pb.WatchTutorialEventsResponse]) error {
+	if req.GetTutorialId() != "tut_111" {
+		return status.Error(codes.NotFound, "not found")
+	}
+	if req.GetRole() != pb.StreamRole_STREAM_ROLE_WATCHER {
+		return status.Error(codes.InvalidArgument, "unexpected stream role")
+	}
+	if err := stream.Send(&pb.WatchTutorialEventsResponse{
+		Payload: &pb.WatchTutorialEventsResponse_Event{
+			Event: &pb.TutorialEvent{
+				Event:      "tutorial.comment.created",
+				TutorialId: "tut_111",
+				StepIndex:  new(int32(1)),
+				Comment: &pb.TutorialComment{
+					Id:         7,
+					TutorialId: "tut_111",
+					StepIndex:  1,
+					Author:     pb.CommentAuthor_COMMENT_AUTHOR_HUMAN,
+					Body:       "Why println?",
+					Status:     pb.CommentStatus_COMMENT_STATUS_OPEN,
+				},
+				NextAfterComment: 7,
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	<-stream.Context().Done()
+	return nil
+}
+
+func (s *fakeCLITutorialServer) DeleteTutorial(_ context.Context, req *pb.DeleteTutorialRequest) (*pb.DeleteTutorialResponse, error) {
+	s.mu.Lock()
+	s.deletedID = req.GetTutorialId()
+	s.mu.Unlock()
+	return &pb.DeleteTutorialResponse{Deleted: "tut_111"}, nil
 }
 
 func initTempTutorialGitRepo(t *testing.T, withSecret bool) string {
@@ -82,59 +195,12 @@ func initTempTutorialGitRepo(t *testing.T, withSecret bool) string {
 }
 
 func TestTutorialCLIPushListWatchDelete(t *testing.T) {
-	var (
-		mu          sync.Mutex
-		pushedSteps []store.TutorialStepUploadInput
-		createdReq  store.CreateTutorialInput
-		deletedID   string
-	)
-
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials":
-			raw, _ := io.ReadAll(r.Body)
-			mu.Lock()
-			_ = json.Unmarshal(raw, &createdReq)
-			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"url":"https://kb.test/tutorials/tut_111","id":"tut_111","project":"mini","title":"Mini Tutorial","status":"generating"}`))
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/tut_111/steps":
-			var rd io.Reader = r.Body
-			if r.Header.Get("Content-Encoding") == "gzip" {
-				gz, err := gzip.NewReader(r.Body)
-				if err != nil {
-					http.Error(w, err.Error(), http.StatusBadRequest)
-					return
-				}
-				defer func() { _ = gz.Close() }()
-				rd = gz
-			}
-			raw, _ := io.ReadAll(rd)
-			var req api.PushTutorialStepsRequest
-			_ = json.Unmarshal(raw, &req)
-			mu.Lock()
-			pushedSteps = req.Steps
-			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"tutorial_id":"tut_111","url":"https://kb.test/tutorials/tut_111","steps":[{"step_index":0,"title":"Step 0: Initialize module","files":[{"path":"go.mod","change_type":"added","line_count":3,"added_lines":3}]},{"step_index":1,"title":"Step 1: Add entrypoint","files":[{"path":"main.go","change_type":"added","line_count":5,"added_lines":5}]}]}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials":
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"tutorials":[{"url":"https://kb.test/tutorials/tut_111","id":"tut_111","project":"mini","title":"Mini Tutorial","status":"ready","step_count":2,"completed_step_count":1,"open_comment_count":0}]}`))
-		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/tut_111/events":
-			w.Header().Set("Content-Type", "text/event-stream")
-			_, _ = fmt.Fprint(w, ": connected\n\n")
-			_, _ = fmt.Fprint(w, "event: tutorial.comment.created\ndata: {\"event\":\"tutorial.comment.created\",\"tutorial_id\":\"tut_111\",\"step_index\":1,\"comment\":{\"id\":7,\"tutorial_id\":\"tut_111\",\"step_index\":1,\"author\":\"human\",\"body\":\"Why println?\",\"status\":\"open\"},\"next_after_comment\":7}\n\n")
-		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/tutorials/tut_111":
-			mu.Lock()
-			deletedID = "tut_111"
-			mu.Unlock()
-			_, _ = w.Write([]byte(`{"deleted":"tut_111"}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(ts.Close)
-	setupCLITestConfig(t, ts.URL)
+	fakeSrv := &fakeCLITutorialServer{}
+	gzipStats := newGzipStatsRecorder()
+	target := startCLITestGRPC(t, "test-token", func(srv *grpc.Server) {
+		pb.RegisterTutorialServiceServer(srv, fakeSrv)
+	}, grpc.StatsHandler(gzipStats))
+	setupCLITestConfig(t, target)
 
 	// 1. Secret scan must reject before hitting the server.
 	secretRepo := initTempTutorialGitRepo(t, true)
@@ -159,12 +225,15 @@ func TestTutorialCLIPushListWatchDelete(t *testing.T) {
 		t.Fatalf("unexpected pushResp: %+v", pushResp)
 	}
 
-	mu.Lock()
-	if !createdReq.Manual || len(pushedSteps) != 2 || len(pushedSteps[0].Files) != 1 || pushedSteps[0].Files[0].Path != "go.mod" {
-		mu.Unlock()
-		t.Fatalf("unexpected server payload: created=%+v steps=%+v", createdReq, pushedSteps)
+	if got := gzipStats.CompressionFor(pb.TutorialService_PushTutorialSteps_FullMethodName); got != "gzip" {
+		t.Fatalf("PushTutorialSteps compression = %q, want gzip", got)
 	}
-	mu.Unlock()
+	fakeSrv.mu.Lock()
+	if !fakeSrv.createdReq.GetManual() || len(fakeSrv.pushedSteps) != 2 || len(fakeSrv.pushedSteps[0].GetFiles()) != 1 || fakeSrv.pushedSteps[0].GetFiles()[0].GetPath() != "go.mod" {
+		fakeSrv.mu.Unlock()
+		t.Fatalf("unexpected server payload: created=%+v steps=%+v", fakeSrv.createdReq, fakeSrv.pushedSteps)
+	}
+	fakeSrv.mu.Unlock()
 
 	// 3. List tutorials.
 	out.Reset()
@@ -193,9 +262,9 @@ func TestTutorialCLIPushListWatchDelete(t *testing.T) {
 	if err := cli.Run([]string{"tutorial", "delete", "tut_111"}, nil, &out, &errBuf); err != nil {
 		t.Fatalf("tutorial delete failed: %v", err)
 	}
-	mu.Lock()
-	gotDeleted := deletedID
-	mu.Unlock()
+	fakeSrv.mu.Lock()
+	gotDeleted := fakeSrv.deletedID
+	fakeSrv.mu.Unlock()
 	if gotDeleted != "tut_111" {
 		t.Fatalf("deletedID = %q, want tut_111", gotDeleted)
 	}

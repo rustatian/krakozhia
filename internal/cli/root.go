@@ -52,14 +52,15 @@ Agent Quick Start:
 - Run "krakozhia help --all" to print the full command, argument, flag, and environment variable reference in one output.
 - Run "krakozhia help <command> [subcommand]" or "krakozhia <command> --help" for targeted details.
 - Use the short repository name as the project identifier across all commands (for example krakozhia, infrastructure, rapira, or general).
-- Prefer the krakozhia MCP tools when connected; use this CLI when MCP tools are unavailable or when pushing git snapshots and watching live SSE streams.
+- Prefer the krakozhia MCP tools when connected; use this CLI when MCP tools are unavailable or when pushing git snapshots and watching live gRPC event streams.
 - All CLI errors return exit code 1 (never exit code 2), so Claude Code and Antigravity hooks stay non-blocking.
 
 Client Configuration:
 - Config file: ~/.config/krakozhia/config.json (override with KRAKOZHIA_CONFIG).
-  JSON keys: url (default https://kb.lab.rustatian.me), token, max_distance (0.42), min_text_score (0.75), min_rerank_score (0.0), max_pointers (3), source_agent.
+  JSON keys: url (default https://kb.lab.rustatian.me), grpc_url (optional, defaults to url), token, max_distance (0.42), min_text_score (0.75), min_rerank_score (0.0), max_pointers (3), source_agent.
 - Environment variables:
   KRAKOZHIA_CONFIG             Path to client config JSON file
+  KRAKOZHIA_GRPC_URL           Optional gRPC target URL override (defaults to grpc_url or url; supports https://, grpcs://, grpc://, h2c://, http://, host:port)
   KRAKOZHIA_API_TOKEN          Bearer token fallback when token is omitted or config file does not exist
   KRAKOZHIA_STATE_DIR          Local state and cache directory (default $XDG_STATE_HOME/krakozhia or ~/.local/state/krakozhia)
   KRAKOZHIA_PROJECTS_DIR       Claude Code projects root for sync and search formatting (default ~/.claude/projects)
@@ -205,16 +206,17 @@ func newServeCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "serve",
 		GroupID: clibase.GroupOps,
-		Short:   "Start the krakozhia HTTP API, web UI, and MCP server",
-		Long: `Start the krakozhia HTTP API, web UI, MCP server (/mcp), background enrichment workers, and optional GitHub syncer.
+		Short:   "Start the krakozhia HTTP API, gRPC server, web UI, and MCP server",
+		Long: `Start the krakozhia HTTP API, gRPC server (:9090), web UI, MCP server (/mcp), background enrichment workers, and optional GitHub syncer.
 Configure the server with environment variables:
 
 Required environment variables:
   KRAKOZHIA_DB_DSN                      PostgreSQL connection string
-  KRAKOZHIA_API_TOKEN                   Bearer token for /mcp and /api/v1/* endpoints
+  KRAKOZHIA_API_TOKEN                   Bearer token for /mcp, /api/v1/*, and krakozhia.v1.* gRPC services
 
 Optional server and Vertex AI inference environment variables:
   KRAKOZHIA_LISTEN                      HTTP listen address (default ":8080")
+  KRAKOZHIA_GRPC_LISTEN                 gRPC listen address (default ":9090")
   KRAKOZHIA_PUBLIC_URL                  Canonical external http or https base URL for review and tutorial links
   KRAKOZHIA_VERTEX_PROJECT              GCP project ID for Vertex AI inference and Discovery Engine reranking (omit to run without inference)
   KRAKOZHIA_VERTEX_LOCATION             Vertex AI location (default "global")

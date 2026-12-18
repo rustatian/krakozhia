@@ -60,6 +60,7 @@ By default all five tables are processed in cursor-paginated batches.`,
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			ctx := cmp.Or(cmd.Context(), context.Background())
 
 			for _, t := range targets {
