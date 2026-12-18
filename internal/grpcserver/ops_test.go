@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/server"
@@ -40,6 +42,9 @@ func TestGetMetaAndPrompts(t *testing.T) {
 		if !resp.GetInferenceEnabled() {
 			t.Fatal("expected inference_enabled true")
 		}
+		if resp.GetTemporalEnabled() {
+			t.Fatal("expected temporal_enabled false when AuditWorkflow is unset")
+		}
 		if resp.GetDatabaseStatus() != "unconfigured" {
 			t.Fatalf("database_status = %q, want unconfigured", resp.GetDatabaseStatus())
 		}
@@ -59,13 +64,9 @@ func TestGetMetaAndPrompts(t *testing.T) {
 		if len(resp.GetTemplates()) == 0 {
 			t.Fatal("expected non-empty prompt templates")
 		}
-		foundKrakozhia := false
-		for _, sk := range resp.GetSkills() {
-			if sk.GetName() == "krakozhia" && strings.TrimSpace(sk.GetContentMd()) != "" {
-				foundKrakozhia = true
-				break
-			}
-		}
+		foundKrakozhia := slices.ContainsFunc(resp.GetSkills(), func(sk *pb.BuiltinInjectedSkill) bool {
+			return sk.GetName() == "krakozhia" && strings.TrimSpace(sk.GetContentMd()) != ""
+		})
 		if !foundKrakozhia {
 			t.Fatalf("expected builtin krakozhia skill in %+v", resp.GetSkills())
 		}
@@ -233,5 +234,108 @@ func TestOpsJobsIntegration(t *testing.T) {
 	}
 	if !errors.Is(err, io.EOF) && status.Code(err) != codes.Canceled && status.Code(err) != codes.Unavailable {
 		t.Fatalf("unexpected error after Shutdown: %v", err)
+	}
+}
+
+func TestJobsWatchEqual(t *testing.T) {
+	t.Parallel()
+
+	ts1 := timestamppb.New(time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC))
+	ts2 := timestamppb.New(ts1.AsTime().Add(3 * time.Second))
+	baseJob := &pb.EnrichmentJob{
+		Id:        1,
+		Project:   "alpha",
+		TargetId:  "alpha/doc-1",
+		Status:    pb.JobStatus_JOB_STATUS_PENDING,
+		Attempts:  1,
+		UpdatedAt: ts1,
+	}
+
+	cases := []struct {
+		name string
+		a    *pb.WatchJobsResponse
+		b    *pb.WatchJobsResponse
+		want bool
+	}{
+		{
+			name: "identical jobs ignore SampledAt",
+			a: &pb.WatchJobsResponse{
+				Jobs:           []*pb.EnrichmentJob{baseJob},
+				CountsByStatus: map[string]int64{"pending": 1},
+				SampledAt:      ts1,
+			},
+			b: &pb.WatchJobsResponse{
+				Jobs: []*pb.EnrichmentJob{{
+					Id:        1,
+					Project:   "alpha",
+					TargetId:  "alpha/doc-1",
+					Status:    pb.JobStatus_JOB_STATUS_PENDING,
+					Attempts:  1,
+					UpdatedAt: ts1,
+				}},
+				CountsByStatus: map[string]int64{"pending": 1},
+				SampledAt:      ts2,
+			},
+			want: true,
+		},
+		{
+			name: "Project change with identical UpdatedAt returns false",
+			a: &pb.WatchJobsResponse{
+				Jobs:           []*pb.EnrichmentJob{baseJob},
+				CountsByStatus: map[string]int64{"pending": 1},
+			},
+			b: &pb.WatchJobsResponse{
+				Jobs: []*pb.EnrichmentJob{{
+					Id:        1,
+					Project:   "beta",
+					TargetId:  "alpha/doc-1",
+					Status:    pb.JobStatus_JOB_STATUS_PENDING,
+					Attempts:  1,
+					UpdatedAt: ts1,
+				}},
+				CountsByStatus: map[string]int64{"pending": 1},
+			},
+			want: false,
+		},
+		{
+			name: "TargetId change with identical UpdatedAt returns false",
+			a: &pb.WatchJobsResponse{
+				Jobs:           []*pb.EnrichmentJob{baseJob},
+				CountsByStatus: map[string]int64{"pending": 1},
+			},
+			b: &pb.WatchJobsResponse{
+				Jobs: []*pb.EnrichmentJob{{
+					Id:        1,
+					Project:   "alpha",
+					TargetId:  "beta/doc-1",
+					Status:    pb.JobStatus_JOB_STATUS_PENDING,
+					Attempts:  1,
+					UpdatedAt: ts1,
+				}},
+				CountsByStatus: map[string]int64{"pending": 1},
+			},
+			want: false,
+		},
+		{
+			name: "CountsByStatus change returns false",
+			a: &pb.WatchJobsResponse{
+				Jobs:           []*pb.EnrichmentJob{baseJob},
+				CountsByStatus: map[string]int64{"pending": 1},
+			},
+			b: &pb.WatchJobsResponse{
+				Jobs:           []*pb.EnrichmentJob{baseJob},
+				CountsByStatus: map[string]int64{"running": 1},
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := jobsWatchEqual(tc.a, tc.b); got != tc.want {
+				t.Fatalf("jobsWatchEqual() = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }

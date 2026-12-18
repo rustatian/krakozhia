@@ -2,7 +2,12 @@ package grpcserver
 
 import (
 	"context"
+	"crypto/sha256"
+	"math"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -10,6 +15,7 @@ import (
 
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/server"
+	"github.com/rustatian/krakozhia/internal/store"
 )
 
 func TestKnowledgeServiceValidation(t *testing.T) {
@@ -167,6 +173,87 @@ func TestKnowledgeServiceValidation(t *testing.T) {
 			wantCode: codes.InvalidArgument,
 		},
 		{
+			name: "RecordBenchmark NaN value returns InvalidArgument",
+			call: func(ctx context.Context, cli pb.KnowledgeServiceClient) error {
+				_, err := cli.RecordBenchmark(ctx, &pb.RecordBenchmarkRequest{
+					Project: "krakozhia",
+					Suite:   "grpc",
+					Metric:  "latency_us",
+					Value:   math.NaN(),
+				})
+				return err
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name: "RecordBenchmark +Inf value returns InvalidArgument",
+			call: func(ctx context.Context, cli pb.KnowledgeServiceClient) error {
+				_, err := cli.RecordBenchmark(ctx, &pb.RecordBenchmarkRequest{
+					Project: "krakozhia",
+					Suite:   "grpc",
+					Metric:  "latency_us",
+					Value:   math.Inf(1),
+				})
+				return err
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name: "RecordBenchmark -Inf value returns InvalidArgument",
+			call: func(ctx context.Context, cli pb.KnowledgeServiceClient) error {
+				_, err := cli.RecordBenchmark(ctx, &pb.RecordBenchmarkRequest{
+					Project: "krakozhia",
+					Suite:   "grpc",
+					Metric:  "latency_us",
+					Value:   math.Inf(-1),
+				})
+				return err
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name: "RecordBenchmark NaN delta_pct returns InvalidArgument",
+			call: func(ctx context.Context, cli pb.KnowledgeServiceClient) error {
+				_, err := cli.RecordBenchmark(ctx, &pb.RecordBenchmarkRequest{
+					Project:  "krakozhia",
+					Suite:    "grpc",
+					Metric:   "latency_us",
+					Value:    1.0,
+					DeltaPct: new(math.NaN()),
+				})
+				return err
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name: "RecordBenchmark +Inf delta_pct returns InvalidArgument",
+			call: func(ctx context.Context, cli pb.KnowledgeServiceClient) error {
+				_, err := cli.RecordBenchmark(ctx, &pb.RecordBenchmarkRequest{
+					Project:  "krakozhia",
+					Suite:    "grpc",
+					Metric:   "latency_us",
+					Value:    1.0,
+					DeltaPct: new(math.Inf(1)),
+				})
+				return err
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name: "RecordBenchmark -Inf delta_pct returns InvalidArgument",
+			call: func(ctx context.Context, cli pb.KnowledgeServiceClient) error {
+				_, err := cli.RecordBenchmark(ctx, &pb.RecordBenchmarkRequest{
+					Project:  "krakozhia",
+					Suite:    "grpc",
+					Metric:   "latency_us",
+					Value:    1.0,
+					DeltaPct: new(math.Inf(-1)),
+				})
+				return err
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		{
 			name: "GetGlobalInstructions negative revision returns InvalidArgument",
 			call: func(ctx context.Context, cli pb.KnowledgeServiceClient) error {
 				_, err := cli.GetGlobalInstructions(ctx, &pb.GetGlobalInstructionsRequest{Revision: -1})
@@ -260,8 +347,29 @@ func TestKnowledgeServiceValidation(t *testing.T) {
 func TestKnowledgeServiceIntegration(t *testing.T) {
 	st := openGRPCTestStore(t)
 	env := newGRPCTestEnv(t, server.Config{
-		Store:     st,
-		Inference: &stubInference{},
+		Store: st,
+		Inference: &stubInference{
+			chatJSONResp: `{"id":"merged-rule","category":"engineering","project":"krakozhia","languages":["go"],"title":"Merged Rule","content":"Unified Go rule for tests."}`,
+			embedFn: func(text string) []float32 {
+				vec := make([]float32, 1024)
+				if strings.Contains(strings.ToLower(text), "grpc") {
+					vec[0] = 1
+					return vec
+				}
+				sum := sha256.Sum256([]byte(text))
+				var sq float64
+				for i, b := range sum {
+					v := float64(int(b)-128) + 0.5
+					vec[i+1] = float32(v)
+					sq += v * v
+				}
+				norm := float32(math.Sqrt(sq))
+				for i := 1; i <= len(sum); i++ {
+					vec[i] /= norm
+				}
+				return vec
+			},
+		},
 	}, testGRPCToken)
 	ctx := authedCtx(t.Context(), testGRPCToken)
 
@@ -318,6 +426,17 @@ func TestKnowledgeServiceIntegration(t *testing.T) {
 	if listed, err := env.kb.ListDocuments(ctx, &pb.ListDocumentsRequest{Project: "krakozhia"}); err != nil || len(listed.GetDocuments()) != 1 {
 		t.Fatalf("ListDocuments = (%+v, %v)", listed, err)
 	}
+	searchResp, err := env.kb.Search(ctx, &pb.SearchRequest{
+		Query:   "grpc",
+		Project: "krakozhia",
+		Rerank:  true,
+		Limit:   5,
+	})
+	if err != nil || !slices.ContainsFunc(searchResp.GetHits(), func(h *pb.SearchHit) bool {
+		return h.GetDocumentId() == "krakozhia/grpc-spec"
+	}) {
+		t.Fatalf("Search = (%+v, %v)", searchResp, err)
+	}
 
 	// Notes CRUD and sync.
 	if _, err := env.kb.SaveNote(ctx, &pb.SaveNoteRequest{
@@ -351,6 +470,15 @@ func TestKnowledgeServiceIntegration(t *testing.T) {
 	if err != nil || bench.GetBenchmark().GetStatus() != pb.BenchmarkStatus_BENCHMARK_STATUS_BASELINE {
 		t.Fatalf("RecordBenchmark = (%+v, %v)", bench, err)
 	}
+	if _, err := env.kb.RecordBenchmark(ctx, &pb.RecordBenchmarkRequest{
+		Project: "krakozhia",
+		Suite:   "grpc",
+		Metric:  "latency_us",
+		Value:   math.NaN(),
+		Unit:    "us",
+	}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("RecordBenchmark NaN code = %s (%v), want InvalidArgument", status.Code(err), err)
+	}
 	if qBench, err := env.kb.QueryBenchmarks(ctx, &pb.QueryBenchmarksRequest{Project: "krakozhia", LatestOnly: true}); err != nil || len(qBench.GetBenchmarks()) != 1 {
 		t.Fatalf("QueryBenchmarks = (%+v, %v)", qBench, err)
 	}
@@ -358,7 +486,17 @@ func TestKnowledgeServiceIntegration(t *testing.T) {
 		t.Fatalf("CompareBenchmarks = (%+v, %v)", cmpBench, err)
 	}
 
-	// FindRelated + ListLinks include benchmark->doc link.
+	// FindRelated + ListLinks verify seeded manual link and derived benchmark->doc link.
+	if err := st.AddRecordLink(ctx, store.RecordLink{
+		SourceKind: "note",
+		SourceID:   "note-1",
+		TargetKind: "doc",
+		TargetID:   "krakozhia/grpc-spec",
+		Relation:   "related_to",
+		Source:     "manual",
+	}); err != nil {
+		t.Fatalf("AddRecordLink: %v", err)
+	}
 	linksResp, err := env.kb.ListLinks(ctx, &pb.ListLinksRequest{
 		TargetKind: pb.RecordKind_RECORD_KIND_DOC,
 		TargetId:   "krakozhia/grpc-spec",
@@ -366,13 +504,51 @@ func TestKnowledgeServiceIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListLinks: %v", err)
 	}
-	if relResp, err := env.kb.FindRelated(ctx, &pb.FindRelatedRequest{
+	if !slices.ContainsFunc(linksResp.GetLinks(), func(l *pb.RecordLink) bool {
+		return l.GetSourceKind() == "note" && l.GetSourceId() == "note-1" &&
+			l.GetTargetKind() == "doc" && l.GetTargetId() == "krakozhia/grpc-spec" &&
+			l.GetRelation() == "related_to"
+	}) {
+		t.Fatalf("ListLinks missing seeded note->doc link: %+v", linksResp.GetLinks())
+	}
+	relResp, err := env.kb.FindRelated(ctx, &pb.FindRelatedRequest{
 		Kind:  pb.RecordKind_RECORD_KIND_DOC,
 		Id:    "krakozhia/grpc-spec",
 		Depth: 2,
 		Limit: 5,
-	}); err != nil || relResp.GetId() != "krakozhia/grpc-spec" {
-		t.Fatalf("FindRelated = (%+v, %v), links=%+v", relResp, err, linksResp)
+	})
+	if err != nil || relResp.GetId() != "krakozhia/grpc-spec" {
+		t.Fatalf("FindRelated = (%+v, %v)", relResp, err)
+	}
+	wantBenchID := strconv.FormatInt(bench.GetBenchmark().GetId(), 10)
+	hasManualRef := slices.ContainsFunc(relResp.GetGraphLinks(), func(g *pb.RelatedRecord) bool {
+		return g.GetKind() == "note" && g.GetId() == "note-1" && g.GetRelation() == "related_to"
+	})
+	hasBenchEvidencedBy := slices.ContainsFunc(relResp.GetGraphLinks(), func(g *pb.RelatedRecord) bool {
+		return g.GetKind() == "benchmark" && g.GetId() == wantBenchID &&
+			g.GetRelation() == "evidenced_by" && g.GetDirection() == "incoming"
+	})
+	if !hasManualRef || !hasBenchEvidencedBy {
+		t.Fatalf("FindRelated GraphLinks missing manual=%v benchmark=%v: %+v", hasManualRef, hasBenchEvidencedBy, relResp.GetGraphLinks())
+	}
+
+	syncResp, err := env.kb.SyncNotes(ctx, &pb.SyncNotesRequest{
+		Notes: []*pb.SaveNoteRequest{
+			{
+				Id:       "note-2",
+				Project:  "krakozhia",
+				NoteType: "project",
+				Name:     "port-layout-v2",
+				Content:  "gRPC listens on :9090.\n",
+			},
+		},
+		DeleteIds: []string{"note-1"},
+	})
+	if err != nil || syncResp.GetWritten() != 1 || syncResp.GetDeleted() != 1 || len(syncResp.GetErrors()) != 0 {
+		t.Fatalf("SyncNotes = (%+v, %v)", syncResp, err)
+	}
+	if _, err := env.kb.GetNote(ctx, &pb.GetNoteRequest{Id: "note-1"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetNote deleted code = %s (%v), want NotFound", status.Code(err), err)
 	}
 
 	// Global instructions report latest_revision even when fetching rev 1.
@@ -432,7 +608,118 @@ func TestKnowledgeServiceIntegration(t *testing.T) {
 		t.Fatalf("DeleteLearning: %v", err)
 	}
 
-	// Resources: auto-slug, facets, get, delete.
+	// Blank-ID SaveLearning slug collision returns AlreadyExists and preserves the existing learning.
+	slugFirst, err := env.kb.SaveLearning(ctx, &pb.SaveLearningRequest{
+		Project:   "krakozhia",
+		Languages: []string{"cpp"},
+		Category:  pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING,
+		Title:     "C++ build flags",
+		Content:   "Keep warning flags enabled.",
+		Status:    pb.LearningStatus_LEARNING_STATUS_ACTIVE,
+	})
+	if err != nil || slugFirst.GetLearning().GetId() != "c-build-flags" {
+		t.Fatalf("SaveLearning auto-slug first = (%+v, %v)", slugFirst, err)
+	}
+	if _, err := env.kb.SaveLearning(ctx, &pb.SaveLearningRequest{
+		Project:   "krakozhia",
+		Languages: []string{"csharp"},
+		Category:  pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING,
+		Title:     "C# build flags",
+		Content:   "Should not overwrite existing slug.",
+		Status:    pb.LearningStatus_LEARNING_STATUS_ACTIVE,
+	}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("SaveLearning auto-slug collision code = %s (%v), want AlreadyExists", status.Code(err), err)
+	}
+	listSlug, err := env.kb.ListLearnings(ctx, &pb.ListLearningsRequest{Project: "krakozhia"})
+	if err != nil {
+		t.Fatalf("ListLearnings after collision: %v", err)
+	}
+	if !slices.ContainsFunc(listSlug.GetLearnings(), func(l *pb.Learning) bool {
+		return l.GetId() == "c-build-flags" && l.GetTitle() == "C++ build flags" && l.GetContent() == "Keep warning flags enabled."
+	}) {
+		t.Fatalf("expected original c-build-flags learning preserved, got %+v", listSlug.GetLearnings())
+	}
+
+	// DraftLearningMerge and ApplyLearningMerge (collision -> AlreadyExists, merge into source -> DeletedIds).
+	for _, seed := range []*pb.SaveLearningRequest{
+		{
+			Id:        "merge-src-1",
+			Project:   "krakozhia",
+			Languages: []string{"go"},
+			Category:  pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING,
+			Title:     "Go rule one",
+			Content:   "First Go testing rule.",
+			Status:    pb.LearningStatus_LEARNING_STATUS_ACTIVE,
+		},
+		{
+			Id:        "merge-src-2",
+			Project:   "krakozhia",
+			Languages: []string{"go"},
+			Category:  pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING,
+			Title:     "Go rule two",
+			Content:   "Second Go testing rule.",
+			Status:    pb.LearningStatus_LEARNING_STATUS_ACTIVE,
+		},
+		{
+			Id:        "merge-existing",
+			Project:   "krakozhia",
+			Languages: []string{"go"},
+			Category:  pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING,
+			Title:     "Existing non-source rule",
+			Content:   "Unrelated active learning.",
+			Status:    pb.LearningStatus_LEARNING_STATUS_ACTIVE,
+		},
+	} {
+		if _, err := env.kb.SaveLearning(ctx, seed); err != nil {
+			t.Fatalf("SaveLearning(%s): %v", seed.GetId(), err)
+		}
+	}
+	draft, err := env.kb.DraftLearningMerge(ctx, &pb.DraftLearningMergeRequest{
+		SourceIds: []string{"merge-src-1", "merge-src-2"},
+	})
+	if err != nil || draft.GetTitle() != "Merged Rule" || draft.GetContent() != "Unified Go rule for tests." || len(draft.GetSourceIds()) != 2 {
+		t.Fatalf("DraftLearningMerge = (%+v, %v)", draft, err)
+	}
+	if _, err := env.kb.ApplyLearningMerge(ctx, &pb.ApplyLearningMergeRequest{
+		SourceIds: []string{"merge-src-1", "merge-src-2"},
+		Target: &pb.SaveLearningRequest{
+			Id:        "merge-existing",
+			Project:   "krakozhia",
+			Languages: []string{"go"},
+			Category:  pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING,
+			Title:     "Merged Rule",
+			Content:   "Unified Go rule for tests.",
+			Status:    pb.LearningStatus_LEARNING_STATUS_ACTIVE,
+		},
+	}); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("ApplyLearningMerge existing target code = %s (%v), want AlreadyExists", status.Code(err), err)
+	}
+	merged, err := env.kb.ApplyLearningMerge(ctx, &pb.ApplyLearningMergeRequest{
+		SourceIds: []string{"merge-src-1", "merge-src-2"},
+		Target: &pb.SaveLearningRequest{
+			Id:        "merge-src-1",
+			Project:   "krakozhia",
+			Languages: []string{"go"},
+			Category:  pb.LearningCategory_LEARNING_CATEGORY_ENGINEERING,
+			Title:     "Merged Rule",
+			Content:   "Unified Go rule for tests.",
+			Status:    pb.LearningStatus_LEARNING_STATUS_ACTIVE,
+		},
+	})
+	if err != nil || merged.GetLearning().GetId() != "merge-src-1" || !slices.Equal(merged.GetDeletedIds(), []string{"merge-src-2"}) {
+		t.Fatalf("ApplyLearningMerge = (%+v, %v)", merged, err)
+	}
+	afterMerge, err := env.kb.ListLearnings(ctx, &pb.ListLearningsRequest{Project: "krakozhia"})
+	if err != nil {
+		t.Fatalf("ListLearnings after merge: %v", err)
+	}
+	if slices.ContainsFunc(afterMerge.GetLearnings(), func(l *pb.Learning) bool {
+		return l.GetId() == "merge-src-2"
+	}) {
+		t.Fatalf("expected merge-src-2 deleted, got %+v", afterMerge.GetLearnings())
+	}
+
+	// Resources: auto-slug, facets, get, delete, concurrent slug allocation, resource-only project facets.
 	savedR, err := env.kb.SaveResource(ctx, &pb.SaveResourceRequest{
 		Project:    "krakozhia",
 		Languages:  []string{"go"},
@@ -448,14 +735,115 @@ func TestKnowledgeServiceIntegration(t *testing.T) {
 	if err != nil || len(listedR.GetResources()) != 1 || listedR.GetFacets() == nil {
 		t.Fatalf("ListResources = (%+v, %v)", listedR, err)
 	}
-	if _, err := env.kb.GetResource(ctx, &pb.GetResourceRequest{Id: savedR.GetResource().GetId()}); err != nil {
-		t.Fatalf("GetResource: %v", err)
+	gotR, err := env.kb.GetResource(ctx, &pb.GetResourceRequest{Id: savedR.GetResource().GetId()})
+	if err != nil || gotR.GetResource().GetId() != savedR.GetResource().GetId() ||
+		gotR.GetResource().GetProject() != "krakozhia" ||
+		gotR.GetResource().GetTitle() != "gRPC Go Guide" ||
+		gotR.GetResource().GetUrl() != "https://grpc.io/docs/languages/go/basics/" ||
+		gotR.GetResource().GetWhenToRead() != "When modifying grpcserver handlers." ||
+		!slices.Equal(gotR.GetResource().GetLanguages(), []string{"go"}) ||
+		!slices.Equal(gotR.GetResource().GetTopics(), []string{"grpc"}) {
+		t.Fatalf("GetResource = (%+v, %v)", gotR, err)
 	}
 	if _, err := env.kb.DeleteResource(ctx, &pb.DeleteResourceRequest{Id: savedR.GetResource().GetId()}); err != nil {
 		t.Fatalf("DeleteResource: %v", err)
 	}
 
-	// Projects + Aliases + MergeProject.
+	urls := []string{"https://example.com/ref-a", "https://example.com/ref-b"}
+	ready := make(chan struct{})
+	concRes := make([]*pb.Resource, len(urls))
+	concErrs := make([]error, len(urls))
+	var concWG sync.WaitGroup
+	for i, u := range urls {
+		concWG.Go(func() {
+			<-ready
+			out, saveErr := env.kb.SaveResource(ctx, &pb.SaveResourceRequest{
+				Project:    "krakozhia",
+				Title:      "API reference",
+				Url:        u,
+				WhenToRead: "During gRPC API work.",
+			})
+			concErrs[i] = saveErr
+			if out != nil {
+				concRes[i] = out.GetResource()
+			}
+		})
+	}
+	close(ready)
+	concWG.Wait()
+	for i, saveErr := range concErrs {
+		if saveErr != nil || concRes[i] == nil || concRes[i].GetId() == "" {
+			t.Fatalf("concurrent SaveResource[%d] = (%+v, %v)", i, concRes[i], saveErr)
+		}
+	}
+	if concRes[0].GetId() == concRes[1].GetId() {
+		t.Fatalf("expected distinct generated resource IDs, got %q twice", concRes[0].GetId())
+	}
+	for i, wantURL := range urls {
+		checkR, err := env.kb.GetResource(ctx, &pb.GetResourceRequest{Id: concRes[i].GetId()})
+		if err != nil || checkR.GetResource().GetUrl() != wantURL {
+			t.Fatalf("GetResource(concurrent %s) = (%+v, %v), want URL %q", concRes[i].GetId(), checkR, err, wantURL)
+		}
+	}
+
+	resOnly, err := env.kb.SaveResource(ctx, &pb.SaveResourceRequest{
+		Project:    "resources-only-proj",
+		Languages:  []string{"go"},
+		Topics:     []string{"ops"},
+		Title:      "Standalone Ref",
+		Url:        "https://example.com/standalone",
+		WhenToRead: "When debugging deployment.",
+	})
+	if err != nil || resOnly.GetResource().GetId() == "" {
+		t.Fatalf("SaveResource(resources-only-proj) = (%+v, %v)", resOnly, err)
+	}
+	resFacets, err := env.kb.ListResources(ctx, &pb.ListResourcesRequest{IncludeFacets: true})
+	if err != nil || !slices.Contains(resFacets.GetFacets().GetProjects(), "resources-only-proj") {
+		t.Fatalf("ListResources facets = (%+v, %v)", resFacets.GetFacets(), err)
+	}
+	learnFacets, err := env.kb.ListLearnings(ctx, &pb.ListLearningsRequest{IncludeFacets: true})
+	if err != nil || !slices.Contains(learnFacets.GetFacets().GetProjects(), "resources-only-proj") {
+		t.Fatalf("ListLearnings facets = (%+v, %v)", learnFacets.GetFacets(), err)
+	}
+	gotResOnly, err := env.kb.GetResource(ctx, &pb.GetResourceRequest{Id: resOnly.GetResource().GetId()})
+	if err != nil || gotResOnly.GetResource().GetId() != resOnly.GetResource().GetId() ||
+		gotResOnly.GetResource().GetProject() != "resources-only-proj" ||
+		gotResOnly.GetResource().GetTitle() != "Standalone Ref" ||
+		gotResOnly.GetResource().GetUrl() != "https://example.com/standalone" ||
+		gotResOnly.GetResource().GetWhenToRead() != "When debugging deployment." ||
+		!slices.Equal(gotResOnly.GetResource().GetLanguages(), []string{"go"}) ||
+		!slices.Equal(gotResOnly.GetResource().GetTopics(), []string{"ops"}) {
+		t.Fatalf("GetResource(resources-only-proj) = (%+v, %v)", gotResOnly, err)
+	}
+
+	ingestResp, err := env.kb.IngestChats(ctx, &pb.IngestChatsRequest{
+		Chats: []*pb.IngestChatInput{
+			{
+				Id:          "chat-1",
+				SourceAgent: "codex",
+				ExternalId:  "ext-1",
+				Project:     "krakozhia",
+				Title:       "gRPC design chat",
+				RawExcerpt:  "User: design gRPC server.\nAssistant: use protobuf and buf.",
+			},
+		},
+	})
+	if err != nil || ingestResp.GetQueued() != 1 || len(ingestResp.GetErrors()) != 0 {
+		t.Fatalf("IngestChats = (%+v, %v)", ingestResp, err)
+	}
+
+	projectsResp, err := env.kb.ListProjects(ctx, &pb.ListProjectsRequest{})
+	if err != nil || len(projectsResp.GetProjects()) == 0 ||
+		projectsResp.GetStats().GetDocuments() < 1 ||
+		projectsResp.GetStats().GetResources() < 3 ||
+		!slices.ContainsFunc(projectsResp.GetProjects(), func(p *pb.ProjectSummary) bool {
+			return p.GetProject() == "krakozhia" && p.GetDocuments() >= 1 && p.GetNotes() >= 1
+		}) ||
+		!slices.Contains(projectsResp.GetLearningProjects(), "krakozhia") {
+		t.Fatalf("ListProjects = (%+v, %v)", projectsResp, err)
+	}
+
+	// Projects + Aliases + MergeProject + Reembed.
 	if _, err := env.kb.GetProjectDetail(ctx, &pb.GetProjectDetailRequest{Project: "missing-project"}); status.Code(err) != codes.NotFound {
 		t.Fatalf("GetProjectDetail empty code = %s (%v), want NotFound", status.Code(err), err)
 	}
@@ -469,6 +857,48 @@ func TestKnowledgeServiceIntegration(t *testing.T) {
 	if _, err := env.kb.DeleteProjectAlias(ctx, &pb.DeleteProjectAliasRequest{Alias: "krak"}); err != nil {
 		t.Fatalf("DeleteProjectAlias: %v", err)
 	}
+
+	if _, err := env.kb.SaveDocument(ctx, &pb.SaveDocumentRequest{
+		Project: "old-proj",
+		Name:    "legacy-spec",
+		DocType: "spec",
+		Title:   "Legacy Spec",
+		Content: "# Legacy\n",
+	}); err != nil {
+		t.Fatalf("SaveDocument(old-proj): %v", err)
+	}
+	mergedProj, err := env.kb.MergeProject(ctx, &pb.MergeProjectRequest{From: "old-proj", To: "krakozhia"})
+	if err != nil || mergedProj.GetFrom() != "old-proj" || mergedProj.GetTo() != "krakozhia" || mergedProj.GetDocumentsMoved() < 1 {
+		t.Fatalf("MergeProject = (%+v, %v)", mergedProj, err)
+	}
+	aliasedDoc, err := env.kb.GetDocument(ctx, &pb.GetDocumentRequest{Id: "old-proj/legacy-spec"})
+	if err != nil || aliasedDoc.GetDocument().GetId() != "krakozhia/legacy-spec" || aliasedDoc.GetDocument().GetProject() != "krakozhia" {
+		t.Fatalf("GetDocument(old-proj/legacy-spec) = (%+v, %v)", aliasedDoc, err)
+	}
+	aliasedDetail, err := env.kb.GetProjectDetail(ctx, &pb.GetProjectDetailRequest{Project: "old-proj"})
+	if err != nil || aliasedDetail.GetProject() != "krakozhia" {
+		t.Fatalf("GetProjectDetail(old-proj) = (%+v, %v)", aliasedDetail, err)
+	}
+	if _, err := env.kb.DeleteProjectAlias(ctx, &pb.DeleteProjectAliasRequest{Alias: "old-proj"}); err != nil {
+		t.Fatalf("DeleteProjectAlias(old-proj): %v", err)
+	}
+	if _, err := env.kb.GetProjectDetail(ctx, &pb.GetProjectDetailRequest{Project: "old-proj"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetProjectDetail(old-proj) after DeleteProjectAlias code = %s (%v), want NotFound", status.Code(err), err)
+	}
+
+	reembedResp, err := env.kb.Reembed(ctx, &pb.ReembedRequest{
+		Target:    pb.ReembedTarget_REEMBED_TARGET_ALL,
+		BatchSize: 50,
+	})
+	if err != nil || len(reembedResp.GetResults()) == 0 {
+		t.Fatalf("Reembed = (%+v, %v)", reembedResp, err)
+	}
+	for _, r := range reembedResp.GetResults() {
+		if !r.GetDone() {
+			t.Fatalf("expected Reembed result Done=true, got %+v", r)
+		}
+	}
+
 	if _, err := env.kb.DeleteDocument(ctx, &pb.DeleteDocumentRequest{Id: "krakozhia/grpc-spec"}); err != nil {
 		t.Fatalf("DeleteDocument: %v", err)
 	}

@@ -5,8 +5,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"io"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -44,6 +49,32 @@ func TestTutorialServiceValidation(t *testing.T) {
 					TutorialId: "tut_1",
 					StepIndex:  -1,
 					Body:       "Question?",
+				})
+				return err
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name: "CreateTutorialComment zero parent_id returns InvalidArgument",
+			call: func(ctx context.Context, cli pb.TutorialServiceClient) error {
+				_, err := cli.CreateTutorialComment(ctx, &pb.CreateTutorialCommentRequest{
+					TutorialId: "tut_1",
+					StepIndex:  0,
+					ParentId:   new(int64(0)),
+					Body:       "Reply?",
+				})
+				return err
+			},
+			wantCode: codes.InvalidArgument,
+		},
+		{
+			name: "CreateTutorialComment negative parent_id returns InvalidArgument",
+			call: func(ctx context.Context, cli pb.TutorialServiceClient) error {
+				_, err := cli.CreateTutorialComment(ctx, &pb.CreateTutorialCommentRequest{
+					TutorialId: "tut_1",
+					StepIndex:  0,
+					ParentId:   new(int64(-1)),
+					Body:       "Reply?",
 				})
 				return err
 			},
@@ -205,8 +236,13 @@ func TestTutorialServiceIntegration(t *testing.T) {
 		}
 	}
 	cancelGlobal()
+	for {
+		if _, recvErr := globalStream.Recv(); recvErr != nil {
+			break
+		}
+	}
 
-	// Claim, heartbeat, push steps, conflict check on UpdateTutorialStatus, publish notes.
+	// Claim, heartbeat, push steps (including >100 KiB incompressible UTF-8 file for multi-chunk archive), publish notes.
 	claimed, err := env.tuts.ClaimTutorial(ctx, &pb.ClaimTutorialRequest{
 		TutorialId: tutID,
 		WorkerId:   "worker-1",
@@ -232,6 +268,15 @@ func TestTutorialServiceIntegration(t *testing.T) {
 		t.Fatalf("UpdateTutorialStatus wrong claim_token code = %s (%v), want FailedPrecondition", status.Code(err), err)
 	}
 
+	var blob strings.Builder
+	for i := range 3500 {
+		var raw [8]byte
+		binary.BigEndian.PutUint64(raw[:], uint64(i))
+		sum := sha256.Sum256(raw[:])
+		blob.WriteString(base64.StdEncoding.EncodeToString(sum[:]))
+		blob.WriteByte('\n')
+	}
+
 	pushed, err := env.tuts.PushTutorialSteps(ctx, &pb.PushTutorialStepsRequest{
 		TutorialId: tutID,
 		ClaimToken: claimToken,
@@ -250,9 +295,23 @@ func TestTutorialServiceIntegration(t *testing.T) {
 					},
 				},
 			},
+			{
+				StepIndex: 1,
+				Title:     "Step 1",
+				CommitSha: "222bbb",
+				Files: []*pb.TutorialStepFileInput{
+					{
+						Path:         "blob.txt",
+						ChangeType:   pb.FileChangeType_FILE_CHANGE_TYPE_ADDED,
+						Language:     "text",
+						AddedLines:   3500,
+						AfterContent: blob.String(),
+					},
+				},
+			},
 		},
 	})
-	if err != nil || len(pushed.GetSteps()) != 1 {
+	if err != nil || len(pushed.GetSteps()) != 2 {
 		t.Fatalf("PushTutorialSteps = (%+v, %v)", pushed, err)
 	}
 
@@ -263,17 +322,25 @@ func TestTutorialServiceIntegration(t *testing.T) {
 		OverviewMD: "Walkthrough.",
 		Steps: []store.SaveTutorialNotesStepInput{
 			{StepIndex: 0, Title: "Step 0", SummaryMD: "Init."},
+			{StepIndex: 1, Title: "Step 1", SummaryMD: "Add data blob."},
 		},
 	}); err != nil {
 		t.Fatalf("SaveTutorialNotes: %v", err)
 	}
 
+	listedTuts, err := env.tuts.ListTutorials(ctx, &pb.ListTutorialsRequest{Project: "krakozhia", AllStatuses: true})
+	if err != nil || !slices.ContainsFunc(listedTuts.GetTutorials(), func(s *pb.TutorialSummary) bool {
+		return s.GetTutorial().GetId() == tutID
+	}) {
+		t.Fatalf("ListTutorials = (%+v, %v)", listedTuts, err)
+	}
+
 	metaTut, err := env.tuts.GetTutorial(ctx, &pb.GetTutorialRequest{TutorialId: tutID, FilesMode: pb.FilesMode_FILES_MODE_METADATA})
-	if err != nil || len(metaTut.GetFilesMeta()) != 1 || len(metaTut.GetFiles()) != 0 {
+	if err != nil || len(metaTut.GetFilesMeta()) != 2 || len(metaTut.GetFiles()) != 0 {
 		t.Fatalf("GetTutorial METADATA = (%+v, %v)", metaTut, err)
 	}
 	fullTut, err := env.tuts.GetTutorial(ctx, &pb.GetTutorialRequest{TutorialId: tutID, FilesMode: pb.FilesMode_FILES_MODE_FULL})
-	if err != nil || len(fullTut.GetFiles()) != 1 {
+	if err != nil || len(fullTut.GetFiles()) != 2 {
 		t.Fatalf("GetTutorial FULL = (%+v, %v)", fullTut, err)
 	}
 	if stepFiles, err := env.tuts.GetTutorialStepFiles(ctx, &pb.GetTutorialStepFilesRequest{TutorialId: tutID, StepIndex: 0}); err != nil || len(stepFiles.GetFiles()) != 1 {
@@ -283,7 +350,7 @@ func TestTutorialServiceIntegration(t *testing.T) {
 		t.Fatalf("SetTutorialStepCompleted = (%+v, %v)", stepDone, err)
 	}
 
-	// Archive streaming: verify filename, total_bytes, and extracted tar content.
+	// Archive streaming: verify multi-chunk transfer, step_index slicing, and out-of-range error.
 	dlStream, err := env.tuts.DownloadTutorialArchive(ctx, &pb.DownloadTutorialArchiveRequest{TutorialId: tutID})
 	if err != nil {
 		t.Fatalf("DownloadTutorialArchive: %v", err)
@@ -291,6 +358,7 @@ func TestTutorialServiceIntegration(t *testing.T) {
 	var archiveBuf bytes.Buffer
 	var filename string
 	var totalBytes int64
+	chunkCount := 0
 	for {
 		chunk, err := dlStream.Recv()
 		if errors.Is(err, io.EOF) {
@@ -299,14 +367,15 @@ func TestTutorialServiceIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatalf("DownloadTutorialArchive Recv: %v", err)
 		}
+		chunkCount++
 		if filename == "" {
 			filename = chunk.GetFilename()
 			totalBytes = chunk.GetTotalBytes()
 		}
 		archiveBuf.Write(chunk.GetData())
 	}
-	if filename != "grpc-streaming-tour.tar.gz" || totalBytes != int64(archiveBuf.Len()) {
-		t.Fatalf("archive header = (%q, %d), bufLen=%d", filename, totalBytes, archiveBuf.Len())
+	if chunkCount < 2 || filename != "grpc-streaming-tour.tar.gz" || totalBytes != int64(archiveBuf.Len()) {
+		t.Fatalf("archive header = (%q, %d), chunks=%d, bufLen=%d", filename, totalBytes, chunkCount, archiveBuf.Len())
 	}
 	gz, err := gzip.NewReader(bytes.NewReader(archiveBuf.Bytes()))
 	if err != nil {
@@ -314,13 +383,73 @@ func TestTutorialServiceIntegration(t *testing.T) {
 	}
 	defer func() { _ = gz.Close() }()
 	tr := tar.NewReader(gz)
-	hdr, err := tr.Next()
-	if err != nil || hdr.Name != "grpc-streaming-tour/main.go" {
-		t.Fatalf("tar Next = (%+v, %v)", hdr, err)
+	var tarNames []string
+	for {
+		hdr, tarErr := tr.Next()
+		if errors.Is(tarErr, io.EOF) {
+			break
+		}
+		if tarErr != nil {
+			t.Fatalf("tar Next: %v", tarErr)
+		}
+		tarNames = append(tarNames, hdr.Name)
+	}
+	if !slices.Equal(tarNames, []string{"grpc-streaming-tour/blob.txt", "grpc-streaming-tour/main.go"}) {
+		t.Fatalf("tar entries = %v, want blob.txt and main.go", tarNames)
 	}
 
-	// Single-tutorial watch: viewer + watcher InitialState, presence transition, comment event, DeleteTutorial EOF.
-	watchCtx, cancelWatch := context.WithTimeout(ctx, 10*time.Second)
+	step0Stream, err := env.tuts.DownloadTutorialArchive(ctx, &pb.DownloadTutorialArchiveRequest{
+		TutorialId: tutID,
+		StepIndex:  new(int32(0)),
+	})
+	if err != nil {
+		t.Fatalf("DownloadTutorialArchive(step=0): %v", err)
+	}
+	var step0Buf bytes.Buffer
+	for {
+		chunk, recvErr := step0Stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			break
+		}
+		if recvErr != nil {
+			t.Fatalf("DownloadTutorialArchive(step=0) Recv: %v", recvErr)
+		}
+		step0Buf.Write(chunk.GetData())
+	}
+	gz0, err := gzip.NewReader(bytes.NewReader(step0Buf.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader(step=0): %v", err)
+	}
+	defer func() { _ = gz0.Close() }()
+	tr0 := tar.NewReader(gz0)
+	var step0Names []string
+	for {
+		hdr, tarErr := tr0.Next()
+		if errors.Is(tarErr, io.EOF) {
+			break
+		}
+		if tarErr != nil {
+			t.Fatalf("tar(step=0) Next: %v", tarErr)
+		}
+		step0Names = append(step0Names, hdr.Name)
+	}
+	if !slices.Equal(step0Names, []string{"grpc-streaming-tour/main.go"}) {
+		t.Fatalf("step 0 tar entries = %v, want only main.go", step0Names)
+	}
+
+	badStepStream, err := env.tuts.DownloadTutorialArchive(ctx, &pb.DownloadTutorialArchiveRequest{
+		TutorialId: tutID,
+		StepIndex:  new(int32(99)),
+	})
+	if err == nil {
+		_, err = badStepStream.Recv()
+	}
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("DownloadTutorialArchive(step=99) code = %s (%v), want InvalidArgument", status.Code(err), err)
+	}
+
+	// Single-tutorial watch: viewer + watcher InitialState, presence transitions, comments, comment_status, replay, DeleteTutorial EOF.
+	watchCtx, cancelWatch := context.WithTimeout(ctx, 15*time.Second)
 	defer cancelWatch()
 	viewerStream, err := env.tuts.WatchTutorialEvents(watchCtx, &pb.WatchTutorialEventsRequest{
 		TutorialId: tutID,
@@ -329,7 +458,9 @@ func TestTutorialServiceIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("WatchTutorialEvents viewer: %v", err)
 	}
-	if initMsg, err := viewerStream.Recv(); err != nil || initMsg.GetInitialState().GetTutorialId() != tutID {
+	if initMsg, err := viewerStream.Recv(); err != nil ||
+		initMsg.GetInitialState().GetTutorialId() != tutID ||
+		initMsg.GetInitialState().GetWorkerStatus() != pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_OFFLINE {
 		t.Fatalf("viewer InitialState = (%+v, %v)", initMsg, err)
 	}
 
@@ -342,6 +473,11 @@ func TestTutorialServiceIntegration(t *testing.T) {
 	}
 	if wInit, err := watcherStream.Recv(); err != nil || wInit.GetInitialState().GetWorkerStatus() != pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_ONLINE {
 		t.Fatalf("watcher InitialState = (%+v, %v)", wInit, err)
+	}
+	if vPres, err := viewerStream.Recv(); err != nil ||
+		vPres.GetEvent().GetEvent() != "presence" ||
+		vPres.GetEvent().GetWorkerStatus() != pb.WorkerPresenceStatus_WORKER_PRESENCE_STATUS_ONLINE {
+		t.Fatalf("viewer online presence = (%+v, %v)", vPres, err)
 	}
 
 	commentResp, err := env.tuts.CreateTutorialComment(ctx, &pb.CreateTutorialCommentRequest{
@@ -356,32 +492,110 @@ func TestTutorialServiceIntegration(t *testing.T) {
 	if err != nil || commentResp.GetComment().GetId() <= 0 {
 		t.Fatalf("CreateTutorialComment = (%+v, %v)", commentResp, err)
 	}
-	if wEv, err := watcherStream.Recv(); err != nil || wEv.GetEvent().GetComment().GetId() != commentResp.GetComment().GetId() {
-		t.Fatalf("watcher comment event = (%+v, %v)", wEv, err)
+	firstCommentID := commentResp.GetComment().GetId()
+
+	recvNonPresence := func(stream interface {
+		Recv() (*pb.WatchTutorialEventsResponse, error)
+	}) *pb.TutorialEvent {
+		t.Helper()
+		for {
+			msg, recvErr := stream.Recv()
+			if recvErr != nil {
+				t.Fatalf("tutorial stream Recv: %v", recvErr)
+			}
+			ev := msg.GetEvent()
+			if ev == nil || ev.GetEvent() == "presence" {
+				continue
+			}
+			return ev
+		}
 	}
+
+	if wEv := recvNonPresence(watcherStream); wEv.GetEvent() != "tutorial.comment.created" || wEv.GetComment().GetId() != firstCommentID {
+		t.Fatalf("watcher comment event = %+v", wEv)
+	}
+	if vEv := recvNonPresence(viewerStream); vEv.GetEvent() != "tutorial.comment.created" || vEv.GetComment().GetId() != firstCommentID {
+		t.Fatalf("viewer comment event = %+v", vEv)
+	}
+
 	if _, err := env.tuts.UpdateTutorialCommentStatus(ctx, &pb.UpdateTutorialCommentStatusRequest{
 		TutorialId: tutID,
-		CommentId:  commentResp.GetComment().GetId(),
+		CommentId:  firstCommentID,
 		Status:     pb.CommentStatus_COMMENT_STATUS_RESOLVED,
 	}); err != nil {
 		t.Fatalf("UpdateTutorialCommentStatus: %v", err)
 	}
+	if wSt := recvNonPresence(watcherStream); wSt.GetEvent() != "comment.status" || wSt.GetCommentStatus() != pb.CommentStatus_COMMENT_STATUS_RESOLVED {
+		t.Fatalf("watcher comment.status event = %+v", wSt)
+	}
+	if vSt := recvNonPresence(viewerStream); vSt.GetEvent() != "comment.status" || vSt.GetCommentStatus() != pb.CommentStatus_COMMENT_STATUS_RESOLVED {
+		t.Fatalf("viewer comment.status event = %+v", vSt)
+	}
+
+	secondComment, err := env.tuts.CreateTutorialComment(ctx, &pb.CreateTutorialCommentRequest{
+		TutorialId: tutID,
+		StepIndex:  1,
+		FilePath:   "blob.txt",
+		Side:       pb.CommentSide_COMMENT_SIDE_FILE,
+		StartLine:  1,
+		EndLine:    1,
+		Body:       "Second comment for replay cursor.",
+	})
+	if err != nil || secondComment.GetComment().GetId() <= firstCommentID {
+		t.Fatalf("CreateTutorialComment second = (%+v, %v)", secondComment, err)
+	}
+	secondCommentID := secondComment.GetComment().GetId()
+
+	replayCtx, cancelReplay := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelReplay()
+	replayStream, err := env.tuts.WatchTutorialEvents(replayCtx, &pb.WatchTutorialEventsRequest{
+		TutorialId:   tutID,
+		Role:         pb.StreamRole_STREAM_ROLE_WATCHER,
+		AfterComment: firstCommentID,
+	})
+	if err != nil {
+		t.Fatalf("WatchTutorialEvents replay: %v", err)
+	}
+	if _, err := replayStream.Recv(); err != nil {
+		t.Fatalf("replay InitialState: %v", err)
+	}
+	replayed := recvNonPresence(replayStream)
+	if replayed.GetComment().GetId() != secondCommentID || replayed.GetNextAfterComment() != secondCommentID {
+		t.Fatalf("unexpected replayed tutorial comment = %+v, want ID %d", replayed, secondCommentID)
+	}
+	cancelReplay()
 
 	if _, err := env.tuts.DeleteTutorial(ctx, &pb.DeleteTutorialRequest{TutorialId: tutID}); err != nil {
 		t.Fatalf("DeleteTutorial: %v", err)
 	}
 	for {
 		msg, err := watcherStream.Recv()
-		if errors.Is(err, io.EOF) {
-			break
-		}
 		if err != nil {
-			t.Fatalf("watcher stream after DeleteTutorial: %v", err)
+			t.Fatalf("watcher stream before tutorial.deleted: %v", err)
 		}
 		if ev := msg.GetEvent(); ev != nil && ev.GetEvent() == "tutorial.deleted" {
+			if ev.GetTutorialId() != tutID {
+				t.Fatalf("watcher tutorial.deleted id = %q, want %q", ev.GetTutorialId(), tutID)
+			}
 			_, eofErr := watcherStream.Recv()
 			if !errors.Is(eofErr, io.EOF) {
-				t.Fatalf("expected EOF after tutorial.deleted, got %v", eofErr)
+				t.Fatalf("expected EOF after watcher tutorial.deleted, got %v", eofErr)
+			}
+			break
+		}
+	}
+	for {
+		msg, err := viewerStream.Recv()
+		if err != nil {
+			t.Fatalf("viewer stream before tutorial.deleted: %v", err)
+		}
+		if ev := msg.GetEvent(); ev != nil && ev.GetEvent() == "tutorial.deleted" {
+			if ev.GetTutorialId() != tutID {
+				t.Fatalf("viewer tutorial.deleted id = %q, want %q", ev.GetTutorialId(), tutID)
+			}
+			_, eofErr := viewerStream.Recv()
+			if !errors.Is(eofErr, io.EOF) {
+				t.Fatalf("expected EOF after viewer tutorial.deleted, got %v", eofErr)
 			}
 			break
 		}
