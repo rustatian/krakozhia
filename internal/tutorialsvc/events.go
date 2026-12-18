@@ -1,4 +1,4 @@
-package server
+package tutorialsvc
 
 import (
 	"fmt"
@@ -500,7 +500,7 @@ func (h *tutorialEventHub) publish(ev *api.TutorialEvent) {
 	}
 }
 
-func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.Request) {
 	afterComment, err := httpx.ParseNonNegativeInt64Query(r, "after_comment")
 	if err != nil {
 		httpx.WriteError(w, err)
@@ -521,11 +521,11 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 		return
 	}
 
-	sub := s.tutorialHub.subscribeGlobalWorker()
+	sub := s.hub.subscribeGlobalWorker()
 	if sub == nil {
 		return
 	}
-	defer s.tutorialHub.unsubscribeGlobalWorker(sub)
+	defer s.hub.unsubscribeGlobalWorker(sub)
 
 	pending, err := s.store.ListPendingTutorials(r.Context(), staleAfter)
 	if err != nil {
@@ -573,14 +573,14 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 		lastCursor = replayMaxID
 	}
 
-	keepalive := time.NewTicker(s.tutorialHub.keepaliveDur)
+	keepalive := time.NewTicker(s.hub.keepaliveDur)
 	defer keepalive.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.tutorialHub.done:
+		case <-s.hub.done:
 			return
 		case ev := <-sub.ch:
 			if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
@@ -633,7 +633,7 @@ func writePendingTutorialsSSE(w http.ResponseWriter, rc *http.ResponseController
 	return nil
 }
 
-func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	if tutorialID == "" {
 		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial_id is required"})
@@ -650,11 +650,11 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 	}
 
 	// Subscribe before reading Postgres so concurrent browser comments cannot slip between query and stream attach.
-	sub, _ := s.tutorialHub.subscribeTutorial(tutorialID, true)
+	sub, _ := s.hub.subscribeTutorial(tutorialID, true)
 	if sub == nil {
 		return
 	}
-	defer s.tutorialHub.unsubscribeTutorial(sub)
+	defer s.hub.unsubscribeTutorial(sub)
 
 	detail, err := s.store.GetTutorial(r.Context(), tutorialID)
 	if err != nil {
@@ -699,14 +699,14 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 		lastCursor = replayMaxID
 	}
 
-	keepalive := time.NewTicker(s.tutorialHub.keepaliveDur)
+	keepalive := time.NewTicker(s.hub.keepaliveDur)
 	defer keepalive.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.tutorialHub.done:
+		case <-s.hub.done:
 			return
 		case ev := <-sub.ch:
 			if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
@@ -737,7 +737,7 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 	}
 }
 
-func (s *Server) handleBrowserTutorialEvents(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleBrowserTutorialEvents(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	if tutorialID == "" {
 		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial_id is required"})
@@ -757,25 +757,25 @@ func (s *Server) handleBrowserTutorialEvents(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	sub, initialPresence := s.tutorialHub.subscribeTutorial(tutorialID, false)
+	sub, initialPresence := s.hub.subscribeTutorial(tutorialID, false)
 	if sub == nil {
 		return
 	}
-	defer s.tutorialHub.unsubscribeTutorial(sub)
+	defer s.hub.unsubscribeTutorial(sub)
 
 	rc := httpx.BeginSSE(w)
 	if err := httpx.WriteSSEEvent(w, rc, initialPresence.Event, &initialPresence); err != nil {
 		return
 	}
 
-	keepalive := time.NewTicker(s.tutorialHub.keepaliveDur)
+	keepalive := time.NewTicker(s.hub.keepaliveDur)
 	defer keepalive.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.tutorialHub.done:
+		case <-s.hub.done:
 			return
 		case ev := <-sub.ch:
 			if err := httpx.WriteSSEEvent(w, rc, ev.Event, &ev); err != nil {

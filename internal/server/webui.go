@@ -144,13 +144,13 @@ func (s *Server) webuiHandler() http.Handler {
 		},
 		ReviewPresence: s.reviews.IsAgentOnline,
 
-		RequestTutorial:             s.requestTutorialFromReview,
-		RetryTutorial:               s.retryTutorial,
-		CancelTutorial:              s.cancelTutorial,
-		SetTutorialStepCompleted:    s.setTutorialStepCompleted,
-		CreateTutorialComment:       s.createTutorialComment,
-		UpdateTutorialCommentStatus: s.updateTutorialCommentStatus,
-		TutorialPresence:            s.tutorialHub.isWorkerOnline,
+		RequestTutorial:             s.tutorials.RequestFromReview,
+		RetryTutorial:               s.tutorials.Retry,
+		CancelTutorial:              s.tutorials.Cancel,
+		SetTutorialStepCompleted:    s.tutorials.SetStepCompleted,
+		CreateTutorialComment:       s.tutorials.CreateComment,
+		UpdateTutorialCommentStatus: s.tutorials.UpdateCommentStatus,
+		TutorialPresence:            s.tutorials.IsWorkerOnline,
 	})
 }
 

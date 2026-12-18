@@ -98,3 +98,24 @@ type SaveTutorialNotesResponse struct {
 	SectionCount int    `json:"section_count"`
 	NoteCount    int    `json:"note_count"`
 }
+
+// MCPTutorialStepStats summarizes one step in a compact get_tutorial response without raw file contents.
+type MCPTutorialStepStats struct {
+	StepIndex int                          `json:"step_index"`
+	Title     string                       `json:"title"`
+	SummaryMD string                       `json:"summary_md,omitempty"`
+	CommitSHA string                       `json:"commit_sha,omitempty"`
+	Completed bool                         `json:"completed"`
+	Sections  []store.TutorialSection      `json:"sections,omitempty"`
+	Checks    []store.TutorialCheck        `json:"checks,omitempty"`
+	Files     []store.TutorialFileManifest `json:"files,omitempty"`
+}
+
+// MCPGetTutorialResponse returns tutorial metadata, overview, scope, step stats, notes, and comments.
+type MCPGetTutorialResponse struct {
+	URL      string                        `json:"url"`
+	Tutorial store.Tutorial                `json:"tutorial"`
+	Steps    []MCPTutorialStepStats        `json:"steps"`
+	Notes    []store.TutorialNote          `json:"notes"`
+	Comments []store.TutorialCommentThread `json:"comments"`
+}

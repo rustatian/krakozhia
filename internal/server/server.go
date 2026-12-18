@@ -27,6 +27,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/reviewsvc"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/tutorialsvc"
 )
 
 // InferenceClient abstracts embedding, chat, reranking, and health checks.
@@ -59,13 +60,12 @@ type Server struct {
 	inf         InferenceClient
 	ghSyncer    *githubsync.Syncer
 	reviews     *reviewsvc.Service
+	tutorials   *tutorialsvc.Service
 	globalRules *store.GlobalRuleCache
 	token       string
 	version     string
-	publicURL   string
 	mcpServer   *mcp.Server
 	metrics     *metricsRegistry
-	tutorialHub *tutorialEventHub
 
 	bgMu     sync.Mutex
 	bgClosed bool
@@ -92,12 +92,15 @@ func New(cfg Config) *Server {
 			AuditWF:      cfg.AuditWorkflow,
 			PublicURL:    publicURL,
 		}),
+		tutorials: tutorialsvc.New(tutorialsvc.Config{
+			Store:     cfg.Store,
+			PublicURL: publicURL,
+			Keepalive: cfg.TutorialKeepalive,
+		}),
 		globalRules: globalRules,
 		token:       cfg.Token,
 		version:     cmp.Or(cfg.Version, "dev"),
-		publicURL:   publicURL,
 		metrics:     newMetricsRegistry(),
-		tutorialHub: newTutorialEventHub(cfg.TutorialKeepalive),
 		bgCtx:       bgCtx,
 		bgCancel:    bgCancel,
 	}
@@ -125,8 +128,8 @@ func (s *Server) Close() {
 	if s.reviews != nil {
 		s.reviews.Close()
 	}
-	if s.tutorialHub != nil {
-		s.tutorialHub.close()
+	if s.tutorials != nil {
+		s.tutorials.Close()
 	}
 	s.bgMu.Lock()
 	if s.bgClosed {
@@ -190,28 +193,18 @@ func (s *Server) Handler() http.Handler {
 	s.handleAuthed(mux, "DELETE /api/v1/projects/aliases", s.handleDeleteProjectAlias)
 	s.handleAuthed(mux, "POST /api/v1/projects/merge", s.handleMergeProject)
 	s.handleAuthed(mux, "POST /api/v1/admin/reembed", s.handleAdminReembed)
-	s.reviews.RegisterAPIRoutes(func(pattern string, fn http.HandlerFunc) {
+	handleAuthed := func(pattern string, fn http.HandlerFunc) {
 		s.handleAuthed(mux, pattern, fn)
-	})
-	s.handleAuthed(mux, "POST /api/v1/tutorials", s.handleCreateTutorial)
-	s.handleAuthed(mux, "GET /api/v1/tutorials", s.handleListTutorials)
-	s.handleAuthed(mux, "GET /api/v1/tutorials/events", s.handleWatchGlobalTutorialEvents)
-	s.handleAuthed(mux, "GET /api/v1/tutorials/{id}", s.handleGetTutorial)
-	s.handleAuthed(mux, "DELETE /api/v1/tutorials/{id}", s.handleDeleteTutorial)
-	s.handleAuthed(mux, "POST /api/v1/tutorials/{id}/steps", s.handlePushTutorialSteps)
-	s.handleAuthed(mux, "POST /api/v1/tutorials/{id}/claim", s.handleClaimTutorial)
-	s.handleAuthed(mux, "POST /api/v1/tutorials/{id}/heartbeat", s.handleHeartbeatTutorial)
-	s.handleAuthed(mux, "POST /api/v1/tutorials/{id}/status", s.handleUpdateTutorialStatus)
-	s.handleAuthed(mux, "GET /api/v1/tutorials/{id}/events", s.handleWatchSingleTutorialEvents)
+	}
+	s.reviews.RegisterAPIRoutes(handleAuthed)
+	s.tutorials.RegisterAPIRoutes(handleAuthed)
 
 	crossOrigin := http.NewCrossOriginProtection()
 	handleBrowser := func(pattern string, fn http.HandlerFunc) {
 		mux.Handle(pattern, s.wrapRoute(pattern, crossOrigin.Handler(fn)))
 	}
 	s.reviews.RegisterBrowserRoutes(handleBrowser)
-	handleBrowser("GET /tutorials/api/tutorials/{id}/steps/{stepIndex}/files", s.handleGetTutorialStepFiles)
-	handleBrowser("GET /tutorials/api/tutorials/{id}/events", s.handleBrowserTutorialEvents)
-	handleBrowser("GET /tutorials/api/tutorials/{id}/archive.tar.gz", s.handleDownloadTutorialArchive)
+	s.tutorials.RegisterBrowserRoutes(handleBrowser)
 
 	mux.Handle("/", s.wrapRoute("UI", s.webuiHandler()))
 	return gzipMiddleware(mux)
