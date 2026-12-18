@@ -39,7 +39,7 @@ fn displayed_revision(detail: &ReviewDetail) -> i32 {
     }
 }
 
-fn valid_http_url(raw: &str) -> Option<String> {
+pub(super) fn valid_http_url(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
         return None;

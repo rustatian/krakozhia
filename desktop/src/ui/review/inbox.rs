@@ -117,7 +117,7 @@ pub struct ReviewsInboxView {
     known_projects: BTreeSet<String>,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
-    busy: bool,
+    pub(super) busy: bool,
     connected: bool,
     load_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
@@ -221,7 +221,7 @@ impl ReviewsInboxView {
         self.set_project_filter(next, cx);
     }
 
-    fn apply_project_input(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn apply_project_input(&mut self, cx: &mut Context<Self>) {
         let next = self
             .project_filter_input
             .read(cx)
@@ -238,31 +238,6 @@ impl ReviewsInboxView {
         }
         self.status_filter = status;
         self.reload(cx);
-    }
-
-    /// Returns the loaded review rows.
-    pub fn reviews(&self) -> &[ReviewSummary] {
-        &self.reviews
-    }
-
-    /// Returns true while a list request is in flight.
-    pub fn loading(&self) -> bool {
-        self.loading
-    }
-
-    /// Returns the most recent list error, if any.
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-
-    /// Returns the active project slug filter.
-    pub fn project_filter(&self) -> &str {
-        &self.project_filter
-    }
-
-    /// Returns the active review status filter.
-    pub fn status_filter(&self) -> InboxStatusFilter {
-        self.status_filter
     }
 
     /// Reloads reviews from `ReviewService.ListReviews` using active filters.

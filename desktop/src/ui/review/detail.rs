@@ -198,7 +198,7 @@ pub struct ReviewDetailView {
     pub(crate) diff_mode: DiffMode,
     pub(crate) show_full_context: bool,
     pub(crate) selected_file_path: Option<String>,
-    pending_scroll_line: Option<DiffLinePosition>,
+    pub(super) pending_scroll_line: Option<DiffLinePosition>,
     pending_jump: Option<PendingJump>,
     pending_load_target: Option<LoadTarget>,
     pub(crate) show_diagram_code: bool,
@@ -212,7 +212,7 @@ pub struct ReviewDetailView {
     pub(super) watch_stream_state: WatchStreamState,
     watch_subscription: Option<ReviewEventSubscription>,
     watch_pump_task: Option<Task<()>>,
-    debounced_refresh_task: Option<Task<()>>,
+    pub(super) debounced_refresh_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     pub(super) action_task: Option<Task<()>>,
     pub(crate) agent_status: pb::AgentPresenceStatus,
@@ -360,115 +360,10 @@ impl ReviewDetailView {
         view
     }
 
-    /// Returns the loaded review detail snapshot, if any.
-    pub fn detail(&self) -> Option<&ReviewDetail> {
-        self.detail.as_ref()
-    }
-
-    /// Returns true while a metadata reload is in flight.
-    pub fn loading(&self) -> bool {
-        self.loading
-    }
-
-    /// Returns true while a mutation RPC is in flight.
-    pub fn busy(&self) -> bool {
-        self.busy
-    }
-
-    /// Returns the most recent load error message, if any.
-    pub fn error(&self) -> Option<&str> {
-        self.error.as_deref()
-    }
-
-    /// Returns the active workbench tab.
-    pub fn active_tab(&self) -> ReviewTab {
-        self.active_tab
-    }
-
-    /// Returns true when single-file Focused mode is active.
-    pub fn focused_mode(&self) -> bool {
-        self.focused_mode
-    }
-
-    /// Returns the active diff layout mode.
-    pub fn diff_mode(&self) -> DiffMode {
-        self.diff_mode
-    }
-
-    /// Returns true when full file context lines are visible.
-    pub fn show_full_context(&self) -> bool {
-        self.show_full_context
-    }
-
-    /// Returns true when the tree filters to files with actionable findings.
-    pub fn findings_only(&self) -> bool {
-        self.findings_only
-    }
-
-    /// Returns the base revision number in compare mode, or `0` in base-diff mode.
-    pub fn compare_revision(&self) -> i32 {
-        self.compare_revision
-    }
-
-    /// Returns the currently viewed revision number.
-    pub fn viewed_revision(&self) -> i32 {
-        self.viewed_revision
-    }
-
-    /// Returns the currently selected file path in the tree.
-    pub fn selected_file_path(&self) -> Option<&str> {
-        self.selected_file_path.as_deref()
-    }
-
-    /// Returns the revision number advertised in the non-destructive revision banner.
-    pub fn pending_revision_notice_revision(&self) -> Option<i32> {
-        self.pending_revision_notice.as_ref().map(|n| n.revision)
-    }
-
-    /// Returns the live agent presence status.
-    pub fn agent_status(&self) -> pb::AgentPresenceStatus {
-        self.agent_status
-    }
-
-    /// Returns the live watcher count.
-    pub fn watchers(&self) -> i32 {
-        self.watchers
-    }
-
-    /// Returns the number of per-file diff loads currently in an error state.
-    pub fn file_error_count(&self) -> usize {
-        self.file_errors.len()
-    }
-
     /// Clears failed per-file diff errors and retries loading visible files.
     pub fn retry_failed_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_errors.clear();
         self.sync_tree_and_diff(window, cx);
-    }
-
-    /// Returns the diff state entity.
-    pub fn diff_state(&self) -> &Entity<DiffState> {
-        &self.diff_state
-    }
-
-    /// Returns the Discussion tab general comment textarea entity.
-    pub fn general_composer(&self) -> &Entity<TextareaState> {
-        &self.general_composer
-    }
-
-    /// Returns the reply textarea entity for root comment `root_id`, if created.
-    pub fn reply_composer(&self, root_id: i64) -> Option<&Entity<TextareaState>> {
-        self.reply_composers.get(&root_id).map(|e| &e.input)
-    }
-
-    /// Returns the reviewer-question textarea entity for `finding_id`, if created.
-    pub fn ask_composer(&self, finding_id: i64) -> Option<&Entity<TextareaState>> {
-        self.ask_composers.get(&finding_id).map(|e| &e.input)
-    }
-
-    /// Returns the active inline diff comment textarea entity, if open.
-    pub fn inline_composer_input(&self) -> Option<&Entity<TextareaState>> {
-        self.inline_composer.as_ref().map(|c| &c.input)
     }
 
     /// Resets connection-bound streams and reloads when connection settings change.

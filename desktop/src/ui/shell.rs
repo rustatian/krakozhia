@@ -340,16 +340,6 @@ impl AppShell {
         self.search_open
     }
 
-    /// Returns the active Reviews inbox entity.
-    pub fn reviews_inbox(&self) -> &Entity<ReviewsInboxView> {
-        &self.reviews_inbox
-    }
-
-    /// Returns the active Review Detail workbench entity when viewing a review.
-    pub fn review_detail(&self) -> Option<&Entity<ReviewDetailView>> {
-        self.review_detail.as_ref()
-    }
-
     fn commit_settings(
         &mut self,
         next: DesktopSettings,
