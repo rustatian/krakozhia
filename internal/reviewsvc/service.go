@@ -77,14 +77,19 @@ func (s *Service) startBackground(fn func(context.Context)) {
 	})
 }
 
+// CloseStreams closes active live review streams without waiting on background workflow tasks.
+func (s *Service) CloseStreams() {
+	if s != nil && s.hub != nil {
+		s.hub.close()
+	}
+}
+
 // Close closes active SSE review streams and drains background audit workflow tasks.
 func (s *Service) Close() {
 	if s == nil {
 		return
 	}
-	if s.hub != nil {
-		s.hub.close()
-	}
+	s.CloseStreams()
 	s.bgMu.Lock()
 	if s.bgClosed {
 		s.bgMu.Unlock()

@@ -232,6 +232,9 @@ func (s *tutorialServer) CreateTutorialComment(ctx context.Context, req *pb.Crea
 	if req.GetStepIndex() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "step_index must be non-negative")
 	}
+	if req.ParentId != nil && req.GetParentId() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "parent_id must be positive")
+	}
 	side, err := commentSideFromProto(req.GetSide())
 	if err != nil {
 		return nil, toGRPCError(err)
@@ -279,12 +282,6 @@ func (s *tutorialServer) DownloadTutorialArchive(req *pb.DownloadTutorialArchive
 		return toGRPCError(err)
 	}
 	total := int64(len(data))
-	if total == 0 {
-		return stream.Send(&pb.DownloadTutorialArchiveResponse{
-			Filename:   filename,
-			TotalBytes: 0,
-		})
-	}
 	for off := 0; off < len(data); off += archiveChunkBytes {
 		end := min(off+archiveChunkBytes, len(data))
 		chunk := &pb.DownloadTutorialArchiveResponse{Data: data[off:end]}

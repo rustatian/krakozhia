@@ -129,14 +129,18 @@ func runServe() error {
 	}
 
 	srvCfg := server.Config{
-		Store:              st,
-		GitHubSyncer:       ghSyncer,
-		ReviewBranchSyncer: ghBranchClient,
-		AuditWorkflow:      auditWF,
-		GlobalRules:        globalRules,
-		Token:              token,
-		Version:            "0.1.0",
-		PublicURL:          publicURL,
+		Store:        st,
+		GitHubSyncer: ghSyncer,
+		GlobalRules:  globalRules,
+		Token:        token,
+		Version:      "0.1.0",
+		PublicURL:    publicURL,
+	}
+	if ghBranchClient != nil {
+		srvCfg.ReviewBranchSyncer = ghBranchClient
+	}
+	if auditWF != nil {
+		srvCfg.AuditWorkflow = auditWF
 	}
 	if inf != nil {
 		srvCfg.Inference = inf
@@ -153,7 +157,20 @@ func runServe() error {
 		workers = n
 	}
 
+	grpcSrv := grpcserver.New(grpcserver.Config{
+		Server: srv,
+		Token:  token,
+	})
+	grpcLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcListen)
+	if err != nil {
+		return fmt.Errorf("listen grpc %s: %w", grpcListen, err)
+	}
+
 	var wg sync.WaitGroup
+	defer func() {
+		stop()
+		wg.Wait()
+	}()
 	if inf != nil {
 		for range workers {
 			w := enrich.New(enrich.Config{
@@ -173,21 +190,12 @@ func runServe() error {
 		})
 	}
 
-	grpcSrv := grpcserver.New(grpcserver.Config{
-		Server: srv,
-		Token:  token,
-	})
-	grpcLis, err := (&net.ListenConfig{}).Listen(ctx, "tcp", grpcListen)
-	if err != nil {
-		return fmt.Errorf("listen grpc %s: %w", grpcListen, err)
-	}
-
 	httpSrv := &http.Server{
 		Addr:              listen,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
-	httpSrv.RegisterOnShutdown(srv.Close)
+	httpSrv.RegisterOnShutdown(srv.CloseStreams)
 
 	errCh := make(chan error, 2)
 	wg.Go(func() {
@@ -206,9 +214,17 @@ func runServe() error {
 	shutdownAll := func() error {
 		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
+		srv.CloseStreams()
+		var shutWG sync.WaitGroup
+		var httpErr error
+		shutWG.Go(func() {
+			httpErr = httpSrv.Shutdown(shutCtx)
+		})
+		shutWG.Go(func() {
+			grpcSrv.Shutdown(shutCtx)
+		})
+		shutWG.Wait()
 		srv.Close()
-		httpErr := httpSrv.Shutdown(shutCtx)
-		grpcSrv.Shutdown(shutCtx)
 		wg.Wait()
 		return httpErr
 	}

@@ -1,7 +1,6 @@
 package grpcserver
 
 import (
-	"cmp"
 	"context"
 	"maps"
 	"time"
@@ -9,6 +8,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
@@ -215,14 +215,7 @@ func jobsWatchEqual(a, b *pb.WatchJobsResponse) bool {
 		return false
 	}
 	for i := range aj {
-		if cmp.Or(
-			cmp.Compare(aj[i].GetId(), bj[i].GetId()),
-			cmp.Compare(aj[i].GetStatus(), bj[i].GetStatus()),
-			cmp.Compare(aj[i].GetAttempts(), bj[i].GetAttempts()),
-		) != 0 ||
-			aj[i].GetLastError() != bj[i].GetLastError() ||
-			aj[i].GetLeaseOwner() != bj[i].GetLeaseOwner() ||
-			!aj[i].GetUpdatedAt().AsTime().Equal(bj[i].GetUpdatedAt().AsTime()) {
+		if !proto.Equal(aj[i], bj[i]) {
 			return false
 		}
 	}

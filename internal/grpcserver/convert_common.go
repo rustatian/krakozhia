@@ -39,8 +39,7 @@ func fromTimestampPtr(ts *timestamppb.Timestamp) *time.Time {
 	if ts == nil {
 		return nil
 	}
-	t := ts.AsTime()
-	return &t
+	return new(ts.AsTime())
 }
 
 func jobStatusToProto(raw string) pb.JobStatus {

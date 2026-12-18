@@ -91,14 +91,6 @@ func New(cfg Config) *Server {
 	return s
 }
 
-// GRPCServer returns the underlying grpc.Server for registration or inspection in tests.
-func (s *Server) GRPCServer() *grpc.Server {
-	if s == nil {
-		return nil
-	}
-	return s.grpc
-}
-
 // Serve accepts incoming connections on lis and blocks until the server stops.
 func (s *Server) Serve(lis net.Listener) error {
 	return s.grpc.Serve(lis)

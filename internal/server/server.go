@@ -112,14 +112,25 @@ func (s *Server) startBackground(fn func(context.Context)) {
 	})
 }
 
-// Close closes active long-lived SSE review and tutorial streams and drains background sync tasks on server shutdown.
-func (s *Server) Close() {
+// CloseStreams closes active long-lived review and tutorial streams without waiting on background tasks.
+func (s *Server) CloseStreams() {
 	if s == nil {
 		return
 	}
 	if s.tutorials != nil {
 		s.tutorials.Close()
 	}
+	if s.reviews != nil {
+		s.reviews.CloseStreams()
+	}
+}
+
+// Close closes active long-lived SSE review and tutorial streams and drains background sync tasks on server shutdown.
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	s.CloseStreams()
 	s.bgMu.Lock()
 	var cancel context.CancelFunc
 	if !s.bgClosed {

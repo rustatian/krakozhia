@@ -1,6 +1,7 @@
 package grpcserver
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"strings"
@@ -17,6 +18,14 @@ import (
 type kbServer struct {
 	pb.UnimplementedKnowledgeServiceServer
 	srv *server.Server
+}
+
+func (s *kbServer) store() (*store.Store, error) {
+	st := s.srv.Store()
+	if st == nil {
+		return nil, status.Error(codes.Unavailable, "store is not configured")
+	}
+	return st, nil
 }
 
 func (s *kbServer) Search(ctx context.Context, req *pb.SearchRequest) (*pb.SearchResponse, error) {
@@ -62,16 +71,14 @@ func (s *kbServer) FindRelated(ctx context.Context, req *pb.FindRelatedRequest) 
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	if kind == "" {
-		kind = "doc"
-	}
+	kind = cmp.Or(kind, "doc")
 	id := strings.TrimSpace(req.GetId())
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	res, err := st.FindRelated(ctx, kind, id, int(req.GetDepth()), int(req.GetLimit()))
 	if err != nil {
@@ -98,16 +105,14 @@ func (s *kbServer) ListLinks(ctx context.Context, req *pb.ListLinksRequest) (*pb
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	if kind == "" {
-		kind = "doc"
-	}
+	kind = cmp.Or(kind, "doc")
 	targetID := strings.TrimSpace(req.GetTargetId())
 	if targetID == "" {
 		return nil, status.Error(codes.InvalidArgument, "target_id is required")
 	}
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	rows, err := st.ListRecordLinks(ctx, kind, targetID)
 	if err != nil {
@@ -132,9 +137,9 @@ func (s *kbServer) ListLinks(ctx context.Context, req *pb.ListLinksRequest) (*pb
 }
 
 func (s *kbServer) ListProjects(ctx context.Context, _ *pb.ListProjectsRequest) (*pb.ListProjectsResponse, error) {
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	summaries, err := st.ListProjectSummaries(ctx)
 	if err != nil {
@@ -172,9 +177,9 @@ func (s *kbServer) GetProjectDetail(ctx context.Context, req *pb.GetProjectDetai
 	if rawProject == "" {
 		return nil, status.Error(codes.InvalidArgument, "project is required")
 	}
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	project, err := st.ResolveProjectAlias(ctx, rawProject)
 	if err != nil {
@@ -310,9 +315,9 @@ func (s *kbServer) SaveDocument(ctx context.Context, req *pb.SaveDocumentRequest
 }
 
 func (s *kbServer) ListDocuments(ctx context.Context, req *pb.ListDocumentsRequest) (*pb.ListDocumentsResponse, error) {
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	docs, err := st.ListDocuments(ctx, req.GetProject(), req.GetDocType(), int(req.GetLimit()))
 	if err != nil {
@@ -345,9 +350,9 @@ func (s *kbServer) DeleteDocument(ctx context.Context, req *pb.DeleteDocumentReq
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	if err := st.DeleteDocument(ctx, id); err != nil {
 		return nil, toGRPCError(err)
@@ -356,9 +361,9 @@ func (s *kbServer) DeleteDocument(ctx context.Context, req *pb.DeleteDocumentReq
 }
 
 func (s *kbServer) ListNotes(ctx context.Context, req *pb.ListNotesRequest) (*pb.ListNotesResponse, error) {
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	rows, err := st.ListNotes(ctx, req.GetProject(), req.GetNoteType(), int(req.GetLimit()))
 	if err != nil {
@@ -372,9 +377,9 @@ func (s *kbServer) ListNotes(ctx context.Context, req *pb.ListNotesRequest) (*pb
 }
 
 func (s *kbServer) ListNoteHashes(ctx context.Context, _ *pb.ListNoteHashesRequest) (*pb.ListNoteHashesResponse, error) {
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	hashes, err := st.ListNoteHashes(ctx)
 	if err != nil {
@@ -388,9 +393,9 @@ func (s *kbServer) GetNote(ctx context.Context, req *pb.GetNoteRequest) (*pb.Get
 	if id == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
 	}
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	note, err := st.GetNote(ctx, id)
 	if err != nil {
@@ -427,9 +432,9 @@ func (s *kbServer) SyncNotes(ctx context.Context, req *pb.SyncNotesRequest) (*pb
 }
 
 func (s *kbServer) ListChatHashes(ctx context.Context, _ *pb.ListChatHashesRequest) (*pb.ListChatHashesResponse, error) {
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	hashes, err := st.ListChatHashes(ctx)
 	if err != nil {
@@ -527,9 +532,9 @@ func (s *kbServer) QueryBenchmarks(ctx context.Context, req *pb.QueryBenchmarksR
 	if err != nil {
 		return nil, toGRPCError(err)
 	}
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	rows, err := st.QueryBenchmarks(ctx, store.BenchmarkFilter{
 		Project:    req.GetProject(),
@@ -558,9 +563,9 @@ func (s *kbServer) CompareBenchmarks(ctx context.Context, req *pb.CompareBenchma
 	if project == "" || suite == "" || metric == "" {
 		return nil, status.Error(codes.InvalidArgument, "project, suite, and metric are required")
 	}
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	rows, err := st.CompareBenchmarks(ctx, project, suite, metric, int(req.GetLimit()))
 	if err != nil {
@@ -577,9 +582,9 @@ func (s *kbServer) GetGlobalInstructions(ctx context.Context, req *pb.GetGlobalI
 	if req.GetRevision() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "revision must be non-negative")
 	}
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	gi, err := st.GetGlobalInstructions(ctx, int(req.GetRevision()))
 	if err != nil {
@@ -628,9 +633,9 @@ func (s *kbServer) ListLearnings(ctx context.Context, req *pb.ListLearningsReque
 			return nil, toGRPCError(err)
 		}
 	}
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	scope := parseScopeFilter(req.GetProject(), req.GetIncludeGeneral(), req.GetLanguages(), req.GetLanguagesNone(), req.GetIncludeAgnostic())
 	filter := store.LearningFilter{
@@ -740,9 +745,9 @@ func (s *kbServer) UpdateLearningLanguages(ctx context.Context, req *pb.UpdateLe
 }
 
 func (s *kbServer) UpdateLearningScope(ctx context.Context, req *pb.UpdateLearningScopeRequest) (*pb.UpdateLearningScopeResponse, error) {
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	l, err := st.UpdateLearningScope(ctx, req.GetId(), req.GetProject(), req.GetLanguages())
 	if err != nil {
@@ -752,9 +757,9 @@ func (s *kbServer) UpdateLearningScope(ctx context.Context, req *pb.UpdateLearni
 }
 
 func (s *kbServer) MergeLearnings(ctx context.Context, req *pb.MergeLearningsRequest) (*pb.MergeLearningsResponse, error) {
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	l, err := st.MergeAndDeleteCandidateLearning(ctx, req.GetSourceId(), req.GetTargetId())
 	if err != nil {
@@ -824,9 +829,9 @@ func (s *kbServer) ListResources(ctx context.Context, req *pb.ListResourcesReque
 			return nil, toGRPCError(err)
 		}
 	}
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	scope := parseScopeFilter(req.GetProject(), req.GetIncludeGeneral(), req.GetLanguages(), req.GetLanguagesNone(), req.GetIncludeAgnostic())
 	filter := store.ResourceFilter{
@@ -904,9 +909,9 @@ func (s *kbServer) DeleteResource(ctx context.Context, req *pb.DeleteResourceReq
 }
 
 func (s *kbServer) ListProjectAliases(ctx context.Context, _ *pb.ListProjectAliasesRequest) (*pb.ListProjectAliasesResponse, error) {
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	aliases, err := st.ListProjectAliases(ctx)
 	if err != nil {
@@ -926,9 +931,9 @@ func (s *kbServer) ListProjectAliases(ctx context.Context, _ *pb.ListProjectAlia
 }
 
 func (s *kbServer) SetProjectAlias(ctx context.Context, req *pb.SetProjectAliasRequest) (*pb.SetProjectAliasResponse, error) {
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	pa, err := st.SetProjectAlias(ctx, req.GetAlias(), req.GetCanonical())
 	if err != nil {
@@ -949,9 +954,9 @@ func (s *kbServer) DeleteProjectAlias(ctx context.Context, req *pb.DeleteProject
 	if alias == "" {
 		return nil, status.Error(codes.InvalidArgument, "alias is required")
 	}
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	if err := st.DeleteProjectAlias(ctx, alias); err != nil {
 		return nil, toGRPCError(err)
@@ -960,9 +965,9 @@ func (s *kbServer) DeleteProjectAlias(ctx context.Context, req *pb.DeleteProject
 }
 
 func (s *kbServer) MergeProject(ctx context.Context, req *pb.MergeProjectRequest) (*pb.MergeProjectResponse, error) {
-	st := s.srv.Store()
-	if st == nil {
-		return nil, status.Error(codes.Unavailable, "store is not configured")
+	st, err := s.store()
+	if err != nil {
+		return nil, err
 	}
 	res, err := st.MergeProject(ctx, req.GetFrom(), req.GetTo())
 	if err != nil {

@@ -259,6 +259,9 @@ func (s *reviewServer) CreateReviewComment(ctx context.Context, req *pb.CreateRe
 	if req.GetRevision() < 0 {
 		return nil, status.Error(codes.InvalidArgument, "revision must be non-negative")
 	}
+	if req.ParentId != nil && req.GetParentId() <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "parent_id must be positive")
+	}
 	side, err := commentSideFromProto(req.GetSide())
 	if err != nil {
 		return nil, toGRPCError(err)
