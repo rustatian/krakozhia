@@ -95,11 +95,16 @@ message WorkspaceProjectsUpdated {
   repeated WorkspaceProjectSummary projects = 1;
 }
 
+// WorkspaceDelta carries one incremental update from a coalesced event batch.
+// Multiple deltas from the same batch share the batch's monotonic seq, while
+// WorkspaceActivityItem.seq holds the original activity event sequence for deduplication.
 message WorkspaceDelta {
   uint64 seq = 1;
   oneof change {
+    // Carries updated review metadata and status so clients can evict archived reviews.
     ReviewSummary review_upserted = 2;
     string review_removed_id = 3;
+    // Carries updated learning metadata and status so clients can filter non-candidate items.
     Learning learning_upserted = 4;
     string learning_removed_id = 5;
     TutorialSummary tutorial_upserted = 6;

@@ -1,7 +1,6 @@
 package grpcserver
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -113,6 +112,9 @@ func (b *workspaceBatch) apply(ev *eventbus.Event) {
 		b.jobsDirty = true
 	case eventbus.TopicProject:
 		b.projectsDirty = true
+		if ev.Action == "merged" {
+			b.overflow = true
+		}
 	case eventbus.TopicHealth:
 		b.healthDirty = true
 	case eventbus.TopicDocument, eventbus.TopicNote, eventbus.TopicResource, eventbus.TopicBenchmark:
@@ -141,9 +143,8 @@ func markEntityMutation(id string, deleted bool, upserts, removals map[string]st
 		delete(upserts, id)
 		return
 	}
-	if _, removed := removals[id]; !removed {
-		upserts[id] = struct{}{}
-	}
+	delete(removals, id)
+	upserts[id] = struct{}{}
 }
 
 func drainWorkspaceBatch(sub *eventbus.Subscription, first *eventbus.Event) workspaceBatch {
@@ -224,10 +225,10 @@ func (w *workspaceStreamState) sendFullSnapshot(ctx context.Context) error {
 	if err != nil {
 		return toGRPCError(err)
 	}
-	reviewURL := ""
 	revSvc := w.srv.Reviews()
 	pbReviews := make([]*pb.ReviewSummary, 0, len(reviews))
 	for i := range reviews {
+		var reviewURL string
 		if revSvc != nil {
 			reviewURL = revSvc.ReviewURL(ctx, reviews[i].ID)
 		}
@@ -270,10 +271,7 @@ func (w *workspaceStreamState) sendFullSnapshot(ctx context.Context) error {
 	}
 
 	recent := w.bus.RecentActivity(w.limits.activity)
-	pbActivity := make([]*pb.WorkspaceActivityItem, 0, len(recent))
-	for i := range recent {
-		pbActivity = append(pbActivity, workspaceActivityToProto(&recent[i]))
-	}
+	pbActivity := recentActivityToProto(recent, seq)
 
 	if err := w.stream.Send(&pb.WatchWorkspaceResponse{
 		Payload: &pb.WatchWorkspaceResponse_Snapshot{
@@ -297,6 +295,18 @@ func (w *workspaceStreamState) sendFullSnapshot(ctx context.Context) error {
 	return nil
 }
 
+func recentActivityToProto(recent []eventbus.Activity, maxSeq uint64) []*pb.WorkspaceActivityItem {
+	pbActivity := make([]*pb.WorkspaceActivityItem, 0, len(recent))
+	for i := range recent {
+		// Keep startup-seeded items (Seq == 0) and items <= snapshot seq; newer items arrive via deltas.
+		if recent[i].Seq > maxSeq {
+			continue
+		}
+		pbActivity = append(pbActivity, workspaceActivityToProto(&recent[i]))
+	}
+	return pbActivity
+}
+
 func (w *workspaceStreamState) sendDelta(delta *pb.WorkspaceDelta) error {
 	return w.stream.Send(&pb.WatchWorkspaceResponse{
 		Payload: &pb.WatchWorkspaceResponse_Delta{
@@ -307,6 +317,11 @@ func (w *workspaceStreamState) sendDelta(delta *pb.WorkspaceDelta) error {
 
 func (w *workspaceStreamState) sendHealthDeltaIfChanged(ctx context.Context, seq uint64) error {
 	nextHealth := w.buildHealth(ctx)
+	select {
+	case <-ctx.Done():
+		return nil
+	default:
+	}
 	if workspaceHealthEqual(w.lastHealth, nextHealth) {
 		return nil
 	}
@@ -330,9 +345,6 @@ func flushEntityDeltas(
 		}
 	}
 	for _, id := range slices.Sorted(maps.Keys(upserts)) {
-		if _, removed := removals[id]; removed {
-			continue
-		}
 		if err := onUpsert(id); err != nil {
 			return err
 		}
@@ -480,7 +492,7 @@ func (w *workspaceStreamState) flushBatch(ctx context.Context, batch *workspaceB
 	for i := range batch.activities {
 		act := &batch.activities[i]
 		if err := w.sendDelta(&pb.WorkspaceDelta{
-			Seq: cmp.Or(act.Seq, batch.seq),
+			Seq: batch.seq,
 			Change: &pb.WorkspaceDelta_ActivityAppended{
 				ActivityAppended: workspaceActivityToProto(act),
 			},

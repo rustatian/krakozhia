@@ -179,10 +179,11 @@ func (w *Worker) ProcessOnce(ctx context.Context) (bool, error) {
 		defer cancel()
 		if fErr := w.store.FailJob(finCtx, job.ID, job.LeaseOwner, job.Attempts, runErr.Error(), Backoff(job.Attempts)); fErr != nil {
 			w.log.Error("failed to record job error", "job_id", job.ID, "err", fErr)
+			return true, runErr
 		}
 		var act *eventbus.Activity
-		const maxJobAttempts = 5
-		if job.Attempts >= maxJobAttempts {
+		terminalFailure := job.Attempts >= store.MaxJobAttempts
+		if terminalFailure {
 			act = &eventbus.Activity{
 				Topic:  eventbus.TopicJob,
 				Action: "failed",
@@ -196,7 +197,7 @@ func (w *Worker) ProcessOnce(ctx context.Context) (bool, error) {
 			Project:         job.Project,
 			TargetID:        strconv.FormatInt(job.ID, 10),
 			AffectsJobs:     true,
-			AffectsProjects: job.Attempts >= maxJobAttempts,
+			AffectsProjects: terminalFailure,
 			Activity:        act,
 		})
 		return true, runErr

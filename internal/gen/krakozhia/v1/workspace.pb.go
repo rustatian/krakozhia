@@ -739,6 +739,9 @@ func (x *WorkspaceProjectsUpdated) GetProjects() []*WorkspaceProjectSummary {
 	return nil
 }
 
+// WorkspaceDelta carries one incremental update from a coalesced event batch.
+// Multiple deltas from the same batch share the batch's monotonic seq, while
+// WorkspaceActivityItem.seq holds the original activity event sequence for deduplication.
 type WorkspaceDelta struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Seq   uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
@@ -908,6 +911,7 @@ type isWorkspaceDelta_Change interface {
 }
 
 type WorkspaceDelta_ReviewUpserted struct {
+	// Carries updated review metadata and status so clients can evict archived reviews.
 	ReviewUpserted *ReviewSummary `protobuf:"bytes,2,opt,name=review_upserted,json=reviewUpserted,proto3,oneof"`
 }
 
@@ -916,6 +920,7 @@ type WorkspaceDelta_ReviewRemovedId struct {
 }
 
 type WorkspaceDelta_LearningUpserted struct {
+	// Carries updated learning metadata and status so clients can filter non-candidate items.
 	LearningUpserted *Learning `protobuf:"bytes,4,opt,name=learning_upserted,json=learningUpserted,proto3,oneof"`
 }
 

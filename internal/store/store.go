@@ -191,6 +191,9 @@ type RecordLink struct {
 // DefaultJobLease is the lease duration granted on each enrichment job claim.
 const DefaultJobLease = 2 * time.Minute
 
+// MaxJobAttempts is the retry limit before a failing enrichment job becomes failed.
+const MaxJobAttempts = 5
+
 // EnrichmentJob represents one queued background enrichment task.
 type EnrichmentJob struct {
 	ID             int64      `json:"id"`
@@ -1034,7 +1037,6 @@ func (s *Store) CompleteJob(ctx context.Context, id int64, owner string, attempt
 
 // FailJob schedules a retry or marks a job failed only if the caller still holds the active claim.
 func (s *Store) FailJob(ctx context.Context, id int64, owner string, attempts int, errMsg string, retryDelay time.Duration) error {
-	const maxAttempts = 5
 	_, err := s.pool.Exec(ctx, `
 		UPDATE enrichment_jobs e
 		SET status = CASE
@@ -1055,7 +1057,7 @@ func (s *Store) FailJob(ctx context.Context, id int64, owner string, attempts in
 		    run_after = NOW() + ($3 * INTERVAL '1 millisecond'),
 		    updated_at = NOW()
 		WHERE e.id = $1 AND e.status = 'running' AND e.lease_owner = $5 AND e.attempts = $6`,
-		id, errMsg, retryDelay.Milliseconds(), maxAttempts, owner, attempts)
+		id, errMsg, retryDelay.Milliseconds(), MaxJobAttempts, owner, attempts)
 	return err
 }
 

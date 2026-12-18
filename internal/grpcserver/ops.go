@@ -2,6 +2,7 @@ package grpcserver
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"google.golang.org/grpc"
@@ -18,7 +19,6 @@ import (
 
 const (
 	defaultJobsSafetyInterval = 30 * time.Second
-	minJobsPollSeconds        = 1
 	maxJobsPollSeconds        = 60
 )
 
@@ -137,17 +137,24 @@ func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStream
 	}
 	safetyInterval := defaultJobsSafetyInterval
 	if secs := int(req.GetPollIntervalSeconds()); secs > 0 {
-		secs = min(max(secs, minJobsPollSeconds), maxJobsPollSeconds)
+		secs = min(secs, maxJobsPollSeconds)
 		safetyInterval = time.Duration(secs) * time.Second
 	}
 
-	project := req.GetProject()
+	ctx := stream.Context()
+	project := strings.TrimSpace(req.GetProject())
+	if project != "" {
+		resolved, err := st.ResolveProjectAlias(ctx, project)
+		if err != nil {
+			return toGRPCError(err)
+		}
+		project = resolved
+	}
 	limit := int(req.GetLimit())
 
 	sub := s.srv.EventBus().Subscribe()
 	defer sub.Close()
 
-	ctx := stream.Context()
 	prev, err := buildJobsWatchEvent(ctx, st, project, cleanStatus, limit)
 	if err != nil {
 		return toGRPCError(err)

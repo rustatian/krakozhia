@@ -76,10 +76,11 @@ func (s *Server) SaveDocument(ctx context.Context, req api.SaveDocumentRequest) 
 		return store.SaveDocumentResult{}, err
 	}
 	if !res.Unchanged {
+		publishedProject, _, _ := strings.Cut(res.ID, "/")
 		s.publishBusEvent(eventbus.Event{
 			Topic:           eventbus.TopicDocument,
 			Action:          "saved",
-			Project:         project,
+			Project:         cmp.Or(publishedProject, project),
 			TargetID:        res.ID,
 			AffectsJobs:     true,
 			WakeJobs:        true,

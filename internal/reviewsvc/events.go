@@ -411,7 +411,7 @@ func (h *reviewEventHub) onGraceExpired(reviewID string, gen uint64) {
 		return
 	}
 	now := time.Now()
-	wasOnline := room.presenceStatus(now) != api.AgentStatusOffline
+	wasOnline := room.agentWatchers > 0 || !room.replyingUntil.IsZero()
 	room.replyingUntil = time.Time{}
 	room.replyingCommentID = 0
 	room.timer = nil
@@ -542,13 +542,14 @@ func (h *reviewEventHub) unsubscribe(sub *reviewSubscriber) {
 	var subs []*reviewSubscriber
 	var presence api.ReviewEvent
 	if len(room.subs) == 0 && room.agentWatchers == 0 && (room.replyingUntil.IsZero() || !now.Before(room.replyingUntil)) {
+		wasOnline := prevStatus != api.AgentStatusOffline || !room.replyingUntil.IsZero()
 		if room.timer != nil {
 			room.timer.Stop()
 			room.timer = nil
 		}
 		delete(h.rooms, sub.reviewID)
 		h.mu.Unlock()
-		h.publishPresenceHealthIfChanged(prevStatus != api.AgentStatusOffline, false, sub.reviewID)
+		h.publishPresenceHealthIfChanged(wasOnline, false, sub.reviewID)
 		return
 	}
 	if nextStatus != prevStatus {
