@@ -11,6 +11,7 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/chunk"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -61,7 +62,7 @@ func (s *Server) SaveDocument(ctx context.Context, req api.SaveDocumentRequest) 
 			}
 		}
 	}
-	return s.store.SaveDocument(ctx, store.SaveDocumentInput{
+	res, err := s.store.SaveDocument(ctx, store.SaveDocumentInput{
 		Project:          project,
 		Name:             name,
 		DocType:          docType,
@@ -71,6 +72,51 @@ func (s *Server) SaveDocument(ctx context.Context, req api.SaveDocumentRequest) 
 		ExpectedRevision: req.ExpectedRevision,
 		Chunks:           chunkInputs,
 	})
+	if err != nil {
+		return store.SaveDocumentResult{}, err
+	}
+	if !res.Unchanged {
+		s.publishBusEvent(eventbus.Event{
+			Topic:           eventbus.TopicDocument,
+			Action:          "saved",
+			Project:         project,
+			TargetID:        res.ID,
+			AffectsJobs:     true,
+			WakeJobs:        true,
+			AffectsStats:    true,
+			AffectsProjects: true,
+			Activity: &eventbus.Activity{
+				Topic:  eventbus.TopicDocument,
+				Action: docType,
+				Title:  title,
+				Detail: fmt.Sprintf("rev %d · %s", res.Revision, docType),
+			},
+		})
+	}
+	return res, nil
+}
+
+// DeleteDocument removes a document, its revisions/chunks, record_links, and pending jobs, then notifies watchers.
+func (s *Server) DeleteDocument(ctx context.Context, id string) error {
+	trimmed := strings.TrimSpace(id)
+	if trimmed == "" {
+		return httpx.BadRequestError{Msg: "id is required"}
+	}
+	if err := s.store.DeleteDocument(ctx, trimmed); err != nil {
+		return err
+	}
+	project, _, _ := strings.Cut(trimmed, "/")
+	s.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicDocument,
+		Action:          "deleted",
+		Project:         project,
+		TargetID:        trimmed,
+		Deleted:         true,
+		AffectsJobs:     true,
+		AffectsStats:    true,
+		AffectsProjects: true,
+	})
+	return nil
 }
 
 // GetDocument loads either a full document revision or one chunk section by ID.
@@ -143,7 +189,7 @@ func (s *Server) SaveNote(ctx context.Context, req api.SaveNoteRequest) error {
 			vec = emb
 		}
 	}
-	return s.store.UpsertNote(ctx, store.UpsertNoteInput{
+	if err := s.store.UpsertNote(ctx, store.UpsertNoteInput{
 		ID:          req.ID,
 		Project:     req.Project,
 		NoteType:    req.NoteType,
@@ -153,7 +199,20 @@ func (s *Server) SaveNote(ctx context.Context, req api.SaveNoteRequest) error {
 		SourceAgent: req.SourceAgent,
 		UpdatedAt:   req.UpdatedAt,
 		Embedding:   vec,
+	}); err != nil {
+		return err
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicNote,
+		Action:          "saved",
+		Project:         req.Project,
+		TargetID:        req.ID,
+		AffectsJobs:     true,
+		WakeJobs:        true,
+		AffectsStats:    true,
+		AffectsProjects: true,
 	})
+	return nil
 }
 
 // SyncNotes upserts and deletes notes in a single batch and returns per-item errors.
@@ -171,6 +230,14 @@ func (s *Server) SyncNotes(ctx context.Context, req api.SyncNotesRequest) api.Sy
 			res.Errors = append(res.Errors, fmt.Sprintf("delete: %v", err))
 		} else {
 			res.Deleted = len(req.DeleteIDs)
+			s.publishBusEvent(eventbus.Event{
+				Topic:           eventbus.TopicNote,
+				Action:          "deleted",
+				Deleted:         true,
+				AffectsJobs:     true,
+				AffectsStats:    true,
+				AffectsProjects: true,
+			})
 		}
 	}
 	return res
@@ -181,7 +248,25 @@ func (s *Server) RecordBenchmark(ctx context.Context, in store.RecordBenchmarkIn
 	if err := store.ValidateBenchmarkInput(in); err != nil {
 		return store.Benchmark{}, httpx.BadRequestError{Msg: err.Error()}
 	}
-	return s.store.RecordBenchmark(ctx, in)
+	out, err := s.store.RecordBenchmark(ctx, in)
+	if err != nil {
+		return store.Benchmark{}, err
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicBenchmark,
+		Action:          out.Status,
+		Project:         out.Project,
+		TargetID:        strconv.FormatInt(out.ID, 10),
+		AffectsStats:    true,
+		AffectsProjects: true,
+		Activity: &eventbus.Activity{
+			Topic:  eventbus.TopicBenchmark,
+			Action: cmp.Or(out.Status, "recorded"),
+			Title:  fmt.Sprintf("%s / %s", out.Suite, out.Metric),
+			Detail: fmt.Sprintf("%g %s", out.Value, out.Unit),
+		},
+	})
+	return out, nil
 }
 
 func (s *Server) handleSaveDocument(w http.ResponseWriter, r *http.Request) {
@@ -231,7 +316,7 @@ func (s *Server) handleDeleteDocument(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, httpx.BadRequestError{Msg: "id is required"})
 		return
 	}
-	if err := s.store.DeleteDocument(r.Context(), id); err != nil {
+	if err := s.DeleteDocument(r.Context(), id); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}

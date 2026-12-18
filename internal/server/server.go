@@ -12,6 +12,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/inference"
@@ -42,6 +43,7 @@ type Config struct {
 	Version            string
 	PublicURL          string
 	TutorialKeepalive  time.Duration
+	EventBus           *eventbus.Bus
 }
 
 // Server serves REST, MCP, and unified Web UI endpoints.
@@ -51,6 +53,7 @@ type Server struct {
 	ghSyncer    *githubsync.Syncer
 	reviews     *reviewsvc.Service
 	tutorials   *tutorialsvc.Service
+	bus         *eventbus.Bus
 	globalRules *store.GlobalRuleCache
 	token       string
 	version     string
@@ -73,6 +76,7 @@ func New(cfg Config) *Server {
 		globalRules = store.NewGlobalRuleCache()
 	}
 	publicURL := strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
+	bus := cmp.Or(cfg.EventBus, eventbus.New())
 	s := &Server{
 		store:    cfg.Store,
 		inf:      cfg.Inference,
@@ -82,12 +86,15 @@ func New(cfg Config) *Server {
 			BranchSyncer: cfg.ReviewBranchSyncer,
 			AuditWF:      cfg.AuditWorkflow,
 			PublicURL:    publicURL,
+			EventBus:     bus,
 		}),
 		tutorials: tutorialsvc.New(tutorialsvc.Config{
 			Store:     cfg.Store,
 			PublicURL: publicURL,
 			Keepalive: cfg.TutorialKeepalive,
+			EventBus:  bus,
 		}),
+		bus:         bus,
 		globalRules: globalRules,
 		token:       cfg.Token,
 		version:     cmp.Or(cfg.Version, "dev"),
@@ -122,6 +129,23 @@ func (s *Server) CloseStreams() {
 	}
 	if s.reviews != nil {
 		s.reviews.CloseStreams()
+	}
+	if s.bus != nil {
+		s.bus.Close()
+	}
+}
+
+// EventBus returns the workspace event bus used for live stream notifications.
+func (s *Server) EventBus() *eventbus.Bus {
+	if s == nil {
+		return nil
+	}
+	return s.bus
+}
+
+func (s *Server) publishBusEvent(ev eventbus.Event) {
+	if s != nil && s.bus != nil {
+		s.bus.Publish(ev)
 	}
 }
 

@@ -19,6 +19,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -57,6 +58,7 @@ type Config struct {
 	HTTPClient     *http.Client
 	Now            func() time.Time
 	Logger         *slog.Logger
+	EventBus       *eventbus.Bus
 }
 
 // SyncSummary reports totals from one SyncAll pass.
@@ -81,6 +83,7 @@ type Syncer struct {
 	httpClient     *http.Client
 	now            func() time.Time
 	log            *slog.Logger
+	bus            *eventbus.Bus
 	mu             sync.Mutex
 }
 
@@ -128,6 +131,7 @@ func New(cfg Config) *Syncer {
 		httpClient:     httpClient,
 		now:            nowFn,
 		log:            logger,
+		bus:            cfg.EventBus,
 	}
 }
 
@@ -592,6 +596,17 @@ func (s *Syncer) syncRepoNode(
 	}
 	if err := s.store.UpsertGitHubRepo(ctx, repoRecord); err != nil {
 		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: save sync hash: %v", r.NameWithOwner, err))
+	}
+	if s.bus != nil && (sum.ItemsUpserted > 0 || sum.ItemsChanged > 0) {
+		s.bus.Publish(eventbus.Event{
+			Topic:           eventbus.TopicJob,
+			Action:          "github.synced",
+			TargetID:        r.NameWithOwner,
+			AffectsJobs:     true,
+			WakeJobs:        true,
+			AffectsStats:    true,
+			AffectsProjects: true,
+		})
 	}
 	return sum
 }

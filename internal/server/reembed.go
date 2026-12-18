@@ -9,6 +9,7 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/chunk"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -45,6 +46,13 @@ func (s *Server) Reembed(ctx context.Context, req api.ReembedRequest) (api.Reemb
 		if resetCache {
 			s.globalRules.Reset()
 		}
+		if res.Updated > 0 {
+			s.publishBusEvent(eventbus.Event{
+				Topic:        eventbus.TopicDocument,
+				Action:       "reembed",
+				AffectsStats: true,
+			})
+		}
 		return api.ReembedResponse{
 			Results:          []api.ReembedTableResult{res},
 			GlobalRulesReset: resetCache,
@@ -71,6 +79,11 @@ func (s *Server) Reembed(ctx context.Context, req api.ReembedRequest) (api.Reemb
 		results = append(results, agg)
 	}
 	s.globalRules.Reset()
+	s.publishBusEvent(eventbus.Event{
+		Topic:        eventbus.TopicDocument,
+		Action:       "reembed",
+		AffectsStats: true,
+	})
 	return api.ReembedResponse{
 		Results:          results,
 		GlobalRulesReset: true,

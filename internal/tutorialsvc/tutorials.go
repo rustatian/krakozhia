@@ -17,6 +17,7 @@ import (
 	"unicode"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -69,6 +70,53 @@ func (s *Service) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Requ
 	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
+type tutorialBusOpts struct {
+	skipHub         bool
+	affectsProjects bool
+	activityAction  string
+	activityTitle   string
+	activityDetail  string
+}
+
+func (s *Service) publishTutorialLifecycleEvent(ctx context.Context, ev *api.TutorialEvent, opts tutorialBusOpts) {
+	if ev != nil && ev.Event != "tutorial.deleted" {
+		summary := s.bestEffortTutorialSummary(ctx, ev.TutorialID)
+		ev.TutorialSummary = summary
+		if summary != nil {
+			if ev.Project == "" {
+				ev.Project = summary.Project
+			}
+			if opts.activityTitle == "" {
+				opts.activityTitle = summary.Title
+			}
+		}
+	}
+	if ev != nil && !opts.skipHub {
+		s.hub.publish(ev)
+	}
+	if s.bus == nil || ev == nil {
+		return
+	}
+	var act *eventbus.Activity
+	if opts.activityAction != "" {
+		act = &eventbus.Activity{
+			Topic:  eventbus.TopicTutorial,
+			Action: opts.activityAction,
+			Title:  opts.activityTitle,
+			Detail: opts.activityDetail,
+		}
+	}
+	s.bus.Publish(eventbus.Event{
+		Topic:           eventbus.TopicTutorial,
+		Action:          ev.Event,
+		Project:         ev.Project,
+		TargetID:        ev.TutorialID,
+		Deleted:         ev.Event == "tutorial.deleted",
+		AffectsProjects: opts.affectsProjects,
+		Activity:        act,
+	})
+}
+
 // Create creates a new tutorial request or manual upload and notifies global workers when requested.
 func (s *Service) Create(ctx context.Context, req *store.CreateTutorialInput) (api.TutorialSummaryResponse, error) {
 	if req == nil {
@@ -78,16 +126,24 @@ func (s *Service) Create(ctx context.Context, req *store.CreateTutorialInput) (a
 	if err != nil {
 		return api.TutorialSummaryResponse{}, err
 	}
+	eventName := "tutorial.created"
 	if created.Status == store.TutorialStatusRequested {
-		s.hub.publish(&api.TutorialEvent{
-			Event:         "tutorial.requested",
-			TutorialID:    created.ID,
-			ReviewID:      created.ReviewID,
-			Project:       created.Project,
-			Status:        created.Status,
-			StatusMessage: created.StatusMessage,
-		})
+		eventName = "tutorial.requested"
 	}
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
+		Event:         eventName,
+		TutorialID:    created.ID,
+		ReviewID:      created.ReviewID,
+		Project:       created.Project,
+		Status:        created.Status,
+		StatusMessage: created.StatusMessage,
+	}, tutorialBusOpts{
+		skipHub:         created.Status != store.TutorialStatusRequested,
+		affectsProjects: true,
+		activityAction:  created.Status,
+		activityTitle:   created.Title,
+		activityDetail:  created.Status,
+	})
 	return api.TutorialSummaryResponse{
 		URL:      s.TutorialURL(ctx, created.ID),
 		Tutorial: created,
@@ -116,6 +172,12 @@ func (s *Service) PushSteps(ctx context.Context, tutorialID, claimToken string, 
 		return api.PushTutorialStepsResponse{}, err
 	}
 	s.hub.noteWorkerActivity(tutorialID)
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
+		Event:      "tutorial.steps",
+		TutorialID: tutorialID,
+	}, tutorialBusOpts{
+		skipHub: true,
+	})
 	return api.PushTutorialStepsResponse{
 		TutorialID: tutorialID,
 		URL:        s.TutorialURL(ctx, tutorialID),
@@ -150,13 +212,18 @@ func (s *Service) Claim(ctx context.Context, tutorialID, workerID string, staleA
 		return api.ClaimTutorialResponse{}, err
 	}
 	if claimed {
-		s.hub.publish(&api.TutorialEvent{
+		s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 			Event:         "tutorial.status",
 			TutorialID:    tut.ID,
 			ReviewID:      tut.ReviewID,
 			Project:       tut.Project,
 			Status:        tut.Status,
 			StatusMessage: tut.StatusMessage,
+		}, tutorialBusOpts{
+			affectsProjects: true,
+			activityAction:  tut.Status,
+			activityTitle:   tut.Title,
+			activityDetail:  tut.Status,
 		})
 	}
 	return api.ClaimTutorialResponse{
@@ -189,12 +256,12 @@ func (s *Service) Heartbeat(ctx context.Context, tutorialID string, req *api.Hea
 		return err
 	}
 	if msg := strings.TrimSpace(req.StatusMessage); msg != "" {
-		s.hub.publish(&api.TutorialEvent{
+		s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 			Event:         "tutorial.status",
 			TutorialID:    tutorialID,
 			Status:        store.TutorialStatusGenerating,
 			StatusMessage: msg,
-		})
+		}, tutorialBusOpts{})
 	}
 	return nil
 }
@@ -315,12 +382,24 @@ func (s *Service) Delete(ctx context.Context, id string) error {
 	if cleanID == "" {
 		return httpx.BadRequestError{Msg: "tutorial id is required"}
 	}
+	prev := s.bestEffortTutorialSummary(ctx, cleanID)
 	if err := s.store.DeleteTutorial(ctx, cleanID); err != nil {
 		return err
 	}
-	s.hub.publish(&api.TutorialEvent{
+	var project, title string
+	if prev != nil {
+		project = prev.Project
+		title = prev.Title
+	}
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 		Event:      "tutorial.deleted",
 		TutorialID: cleanID,
+		Project:    project,
+	}, tutorialBusOpts{
+		affectsProjects: true,
+		activityAction:  "deleted",
+		activityTitle:   cmp.Or(title, cleanID),
+		activityDetail:  "deleted",
 	})
 	return nil
 }
@@ -340,13 +419,18 @@ func (s *Service) RequestFromReview(ctx context.Context, reviewID, focusPrompt s
 	if err != nil {
 		return store.Tutorial{}, err
 	}
-	s.hub.publish(&api.TutorialEvent{
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 		Event:         "tutorial.requested",
 		TutorialID:    created.ID,
 		ReviewID:      created.ReviewID,
 		Project:       created.Project,
 		Status:        created.Status,
 		StatusMessage: created.StatusMessage,
+	}, tutorialBusOpts{
+		affectsProjects: true,
+		activityAction:  created.Status,
+		activityTitle:   created.Title,
+		activityDetail:  created.Status,
 	})
 	return created, nil
 }
@@ -357,13 +441,18 @@ func (s *Service) Retry(ctx context.Context, tutorialID string) (store.Tutorial,
 	if err != nil {
 		return store.Tutorial{}, err
 	}
-	s.hub.publish(&api.TutorialEvent{
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 		Event:         "tutorial.requested",
 		TutorialID:    updated.ID,
 		ReviewID:      updated.ReviewID,
 		Project:       updated.Project,
 		Status:        updated.Status,
 		StatusMessage: updated.StatusMessage,
+	}, tutorialBusOpts{
+		affectsProjects: true,
+		activityAction:  "retried",
+		activityTitle:   updated.Title,
+		activityDetail:  updated.Status,
 	})
 	return updated, nil
 }
@@ -374,13 +463,18 @@ func (s *Service) Cancel(ctx context.Context, tutorialID string) (store.Tutorial
 	if err != nil {
 		return store.Tutorial{}, err
 	}
-	s.hub.publish(&api.TutorialEvent{
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 		Event:         "tutorial.cancelled",
 		TutorialID:    updated.ID,
 		ReviewID:      updated.ReviewID,
 		Project:       updated.Project,
 		Status:        updated.Status,
 		StatusMessage: updated.StatusMessage,
+	}, tutorialBusOpts{
+		affectsProjects: true,
+		activityAction:  updated.Status,
+		activityTitle:   updated.Title,
+		activityDetail:  updated.Status,
 	})
 	return updated, nil
 }
@@ -391,12 +485,12 @@ func (s *Service) SetStepCompleted(ctx context.Context, tutorialID string, stepI
 	if err != nil {
 		return store.TutorialStep{}, err
 	}
-	s.hub.publish(&api.TutorialEvent{
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 		Event:      "step.completed",
 		TutorialID: tutorialID,
 		StepIndex:  new(step.StepIndex),
 		Completed:  new(step.Completed),
-	})
+	}, tutorialBusOpts{})
 	return step, nil
 }
 
@@ -427,13 +521,13 @@ func (s *Service) CreateComment(ctx context.Context, in *store.AddTutorialCommen
 	if in.ParentID != nil {
 		evType = "comment.replied"
 	}
-	s.hub.publish(&api.TutorialEvent{
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 		Event:        evType,
 		TutorialID:   created.TutorialID,
 		StepIndex:    new(created.StepIndex),
 		Comment:      &created,
 		AfterComment: created.ID,
-	})
+	}, tutorialBusOpts{})
 	return created, nil
 }
 
@@ -447,13 +541,13 @@ func (s *Service) UpdateCommentStatus(ctx context.Context, tutorialID string, co
 	if err != nil {
 		return store.TutorialComment{}, err
 	}
-	s.hub.publish(&api.TutorialEvent{
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 		Event:      "comment.status",
 		TutorialID: tutorialID,
 		StepIndex:  new(updated.StepIndex),
 		Status:     updated.Status,
 		Comment:    &updated,
-	})
+	}, tutorialBusOpts{})
 	return updated, nil
 }
 
@@ -595,11 +689,15 @@ func (s *Service) saveTutorialNotes(ctx context.Context, req *store.SaveTutorial
 		return api.SaveTutorialNotesResponse{}, err
 	}
 	s.hub.noteWorkerActivity(res.ID)
-	s.hub.publish(&api.TutorialEvent{
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 		Event:         "tutorial.status",
 		TutorialID:    res.ID,
 		Status:        res.Status,
 		StatusMessage: "ready",
+	}, tutorialBusOpts{
+		affectsProjects: true,
+		activityAction:  res.Status,
+		activityDetail:  fmt.Sprintf("%d steps · %s", res.StepCount, res.Status),
 	})
 	return api.SaveTutorialNotesResponse{
 		TutorialID:   res.ID,
@@ -630,7 +728,7 @@ func (s *Service) UpdateStatus(ctx context.Context, req *api.UpdateTutorialStatu
 	if updated.Status != store.TutorialStatusGenerating {
 		s.hub.clearReplying(updated.ID)
 	}
-	s.hub.publish(&api.TutorialEvent{
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 		Event:         "tutorial.status",
 		TutorialID:    updated.ID,
 		ReviewID:      updated.ReviewID,
@@ -638,6 +736,11 @@ func (s *Service) UpdateStatus(ctx context.Context, req *api.UpdateTutorialStatu
 		Status:        updated.Status,
 		StatusMessage: updated.StatusMessage,
 		ErrorMessage:  updated.ErrorMessage,
+	}, tutorialBusOpts{
+		affectsProjects: true,
+		activityAction:  updated.Status,
+		activityTitle:   updated.Title,
+		activityDetail:  cmp.Or(updated.ErrorMessage, updated.StatusMessage, updated.Status),
 	})
 	return updated, nil
 }
@@ -663,12 +766,12 @@ func (s *Service) replyTutorialComment(ctx context.Context, in *mcpReplyTutorial
 		return store.TutorialComment{}, err
 	}
 	s.hub.noteWorkerActivity(cleanID)
-	s.hub.publish(&api.TutorialEvent{
+	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
 		Event:      "comment.replied",
 		TutorialID: cleanID,
 		StepIndex:  new(reply.StepIndex),
 		Comment:    &reply,
-	})
+	}, tutorialBusOpts{})
 	return reply, nil
 }
 

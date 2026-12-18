@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -16,6 +17,7 @@ type Config struct {
 	Store     *store.Store
 	PublicURL string
 	Keepalive time.Duration
+	EventBus  *eventbus.Bus
 }
 
 // Service manages tutorials, worker claims and heartbeats, MCP tutorial tools, and live tutorial SSE streams.
@@ -23,14 +25,18 @@ type Service struct {
 	store     *store.Store
 	publicURL string
 	hub       *tutorialEventHub
+	bus       *eventbus.Bus
 }
 
 // New constructs a tutorial Service with its SSE event hub.
 func New(cfg Config) *Service {
+	hub := newTutorialEventHub(cfg.Keepalive)
+	hub.bus = cfg.EventBus
 	return &Service{
 		store:     cfg.Store,
 		publicURL: strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		hub:       newTutorialEventHub(cfg.Keepalive),
+		hub:       hub,
+		bus:       cfg.EventBus,
 	}
 }
 
@@ -50,6 +56,25 @@ func (s *Service) IsWorkerOnline(tutorialID string) bool {
 		return false
 	}
 	return s.hub.isWorkerOnline(tutorialID)
+}
+
+// OnlineWorkerCount returns the count of connected global tutorial workers.
+func (s *Service) OnlineWorkerCount() int {
+	if s == nil {
+		return 0
+	}
+	return s.hub.onlineWorkerCount()
+}
+
+func (s *Service) bestEffortTutorialSummary(ctx context.Context, tutorialID string) *store.TutorialSummary {
+	if s == nil || s.store == nil || strings.TrimSpace(tutorialID) == "" || ctx == nil {
+		return nil
+	}
+	ts, err := s.store.GetTutorialSummary(ctx, tutorialID)
+	if err != nil {
+		return nil
+	}
+	return &ts
 }
 
 // RegisterAPIRoutes registers all Bearer-authenticated /api/v1/tutorials/* endpoints using the caller's route wrapper.

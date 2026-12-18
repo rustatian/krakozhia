@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -58,6 +59,15 @@ func (s *Server) IngestChats(ctx context.Context, req api.IngestChatsRequest) ap
 		candidateRepos = append(candidateRepos, mapping.RepoFullName)
 	}
 	s.triggerNewRepoSyncs(ctx, candidateRepos)
+	if res.Queued > 0 {
+		s.publishBusEvent(eventbus.Event{
+			Topic:           eventbus.TopicJob,
+			Action:          "enqueued",
+			AffectsJobs:     true,
+			WakeJobs:        true,
+			AffectsProjects: true,
+		})
+	}
 	return res
 }
 
@@ -162,13 +172,72 @@ func (s *Server) handleListProjectAliases(w http.ResponseWriter, r *http.Request
 	}{Aliases: aliases})
 }
 
+// SetProjectAlias binds an alias slug to a canonical project and notifies watchers.
+func (s *Server) SetProjectAlias(ctx context.Context, alias, canonical string) (store.ProjectAlias, error) {
+	pa, err := s.store.SetProjectAlias(ctx, alias, canonical)
+	if err != nil {
+		return store.ProjectAlias{}, err
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicProject,
+		Action:          "alias.set",
+		Project:         pa.Canonical,
+		TargetID:        pa.Alias,
+		AffectsProjects: true,
+	})
+	return pa, nil
+}
+
+// DeleteProjectAlias deletes a project alias mapping and notifies watchers.
+func (s *Server) DeleteProjectAlias(ctx context.Context, alias string) error {
+	clean := strings.TrimSpace(alias)
+	if clean == "" {
+		return httpx.BadRequestError{Msg: "alias is required"}
+	}
+	if err := s.store.DeleteProjectAlias(ctx, clean); err != nil {
+		return err
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicProject,
+		Action:          "alias.deleted",
+		TargetID:        clean,
+		Deleted:         true,
+		AffectsProjects: true,
+	})
+	return nil
+}
+
+// MergeProject moves records from one project slug to another and notifies watchers.
+func (s *Server) MergeProject(ctx context.Context, from, to string) (store.MergeProjectResult, error) {
+	res, err := s.store.MergeProject(ctx, from, to)
+	if err != nil {
+		return store.MergeProjectResult{}, err
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicProject,
+		Action:          "merged",
+		Project:         res.To,
+		TargetID:        res.From,
+		AffectsJobs:     true,
+		AffectsStats:    true,
+		AffectsProjects: true,
+		Activity: &eventbus.Activity{
+			Topic:  eventbus.TopicProject,
+			Action: "merged",
+			Title:  fmt.Sprintf("%s -> %s", res.From, res.To),
+			Detail: "project merged",
+		},
+	})
+	return res, nil
+}
+
 func (s *Server) handleSetProjectAlias(w http.ResponseWriter, r *http.Request) {
 	var req api.SetProjectAliasRequest
 	if err := httpx.DecodeJSON(w, r, &req); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
-	pa, err := s.store.SetProjectAlias(r.Context(), req.Alias, req.Canonical)
+	pa, err := s.SetProjectAlias(r.Context(), req.Alias, req.Canonical)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -182,7 +251,7 @@ func (s *Server) handleDeleteProjectAlias(w http.ResponseWriter, r *http.Request
 		httpx.WriteError(w, httpx.BadRequestError{Msg: "alias query parameter is required"})
 		return
 	}
-	if err := s.store.DeleteProjectAlias(r.Context(), alias); err != nil {
+	if err := s.DeleteProjectAlias(r.Context(), alias); err != nil {
 		httpx.WriteError(w, err)
 		return
 	}
@@ -195,7 +264,7 @@ func (s *Server) handleMergeProject(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	res, err := s.store.MergeProject(r.Context(), req.From, req.To)
+	res, err := s.MergeProject(r.Context(), req.From, req.To)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

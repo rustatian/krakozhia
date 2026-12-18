@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
@@ -34,6 +35,7 @@ type Config struct {
 	BranchSyncer BranchFetcher
 	AuditWF      AuditWorkflowClient
 	PublicURL    string
+	EventBus     *eventbus.Bus
 }
 
 // Service manages code reviews, Temporal review audits, MCP review tools, and live review SSE streams.
@@ -43,6 +45,7 @@ type Service struct {
 	auditWF      AuditWorkflowClient
 	publicURL    string
 	hub          *reviewEventHub
+	bus          *eventbus.Bus
 
 	bgMu     sync.Mutex
 	bgClosed bool
@@ -54,12 +57,15 @@ type Service struct {
 // New constructs a review Service with its SSE event hub and background task lifecycle.
 func New(cfg Config) *Service {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
+	hub := newReviewEventHub()
+	hub.bus = cfg.EventBus
 	return &Service{
 		store:        cfg.Store,
 		branchSyncer: cfg.BranchSyncer,
 		auditWF:      cfg.AuditWF,
 		publicURL:    strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/"),
-		hub:          newReviewEventHub(),
+		hub:          hub,
+		bus:          cfg.EventBus,
 		bgCtx:        bgCtx,
 		bgCancel:     bgCancel,
 	}
@@ -111,6 +117,31 @@ func (s *Service) IsAgentOnline(reviewID string) bool {
 		return false
 	}
 	return s.hub.isAgentOnline(reviewID)
+}
+
+// ActiveAgentCount returns the number of reviews with an online or actively replying review agent.
+func (s *Service) ActiveAgentCount() int {
+	if s == nil {
+		return 0
+	}
+	return s.hub.activeAgentCount()
+}
+
+func (s *Service) publishBusEvent(ev eventbus.Event) {
+	if s != nil && s.bus != nil {
+		s.bus.Publish(ev)
+	}
+}
+
+func (s *Service) bestEffortReviewSummary(ctx context.Context, reviewID string) *store.ReviewSummary {
+	if s == nil || s.store == nil || strings.TrimSpace(reviewID) == "" {
+		return nil
+	}
+	rs, err := s.store.GetReviewSummary(ctx, reviewID)
+	if err != nil {
+		return nil
+	}
+	return &rs
 }
 
 // RegisterAPIRoutes registers all Bearer-authenticated /api/v1/reviews/* endpoints using the caller's route wrapper.

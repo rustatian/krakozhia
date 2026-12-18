@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -22,7 +23,23 @@ func (s *Server) SaveGlobalInstructions(ctx context.Context, req api.SaveGlobalI
 	if err := store.ValidateGlobalInstructionsInput(in); err != nil {
 		return store.SaveGlobalInstructionsResult{}, httpx.BadRequestError{Msg: err.Error()}
 	}
-	return s.store.SaveGlobalInstructions(ctx, in)
+	res, err := s.store.SaveGlobalInstructions(ctx, in)
+	if err != nil {
+		return store.SaveGlobalInstructionsResult{}, err
+	}
+	if !res.Unchanged {
+		s.publishBusEvent(eventbus.Event{
+			Topic:  eventbus.TopicDocument,
+			Action: "instructions.saved",
+			Activity: &eventbus.Activity{
+				Topic:  eventbus.TopicDocument,
+				Action: "updated",
+				Title:  "Global Instructions",
+				Detail: fmt.Sprintf("rev %d", res.Revision),
+			},
+		})
+	}
+	return res, nil
 }
 
 // ListLearnings queries learnings applying status and scope defaults.
@@ -87,6 +104,7 @@ func (s *Server) saveLearning(ctx context.Context, in store.SaveLearningInput) (
 	if err != nil {
 		return api.SaveLearningResponse{}, err
 	}
+	s.publishLearningEvent("saved", &out)
 	return s.buildSaveLearningResponse(ctx, &out, in.Embedding), nil
 }
 
@@ -117,7 +135,28 @@ func (s *Server) proposeLearning(ctx context.Context, req *mcpSaveLearningInput)
 	if err != nil {
 		return api.SaveLearningResponse{}, err
 	}
+	s.publishLearningEvent("proposed", &out)
 	return s.buildSaveLearningResponse(ctx, &out, in.Embedding), nil
+}
+
+func (s *Server) publishLearningEvent(action string, l *store.Learning) {
+	if l == nil {
+		return
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicLearning,
+		Action:          action,
+		Project:         l.Project,
+		TargetID:        l.ID,
+		AffectsStats:    true,
+		AffectsProjects: true,
+		Activity: &eventbus.Activity{
+			Topic:  eventbus.TopicLearning,
+			Action: string(l.Status),
+			Title:  l.Title,
+			Detail: fmt.Sprintf("%s · %s", l.Category, l.Status),
+		},
+	})
 }
 
 func (s *Server) buildSaveLearningResponse(ctx context.Context, out *store.Learning, vec []float32) api.SaveLearningResponse {
@@ -173,10 +212,22 @@ func (s *Server) findSimilarLearningRefs(ctx context.Context, selfID string, vec
 
 // DeleteLearning removes a learning and its record links.
 func (s *Server) DeleteLearning(ctx context.Context, id string) error {
-	if strings.TrimSpace(id) == "" {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
 		return httpx.BadRequestError{Msg: "id is required"}
 	}
-	return s.store.DeleteLearning(ctx, id)
+	if err := s.store.DeleteLearning(ctx, cleanID); err != nil {
+		return err
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicLearning,
+		Action:          "deleted",
+		TargetID:        cleanID,
+		Deleted:         true,
+		AffectsStats:    true,
+		AffectsProjects: true,
+	})
+	return nil
 }
 
 // UpdateLearningStatus validates and updates a learning's status.
@@ -189,7 +240,12 @@ func (s *Server) UpdateLearningStatus(ctx context.Context, req api.UpdateLearnin
 	if err := store.ValidateLearningStatus(status); err != nil {
 		return store.Learning{}, httpx.BadRequestError{Msg: err.Error()}
 	}
-	return s.store.UpdateLearningStatus(ctx, id, status)
+	out, err := s.store.UpdateLearningStatus(ctx, id, status)
+	if err != nil {
+		return store.Learning{}, err
+	}
+	s.publishLearningEvent(string(status), &out)
+	return out, nil
 }
 
 // UpdateLearningProject validates and updates a learning's assigned project.
@@ -202,7 +258,12 @@ func (s *Server) UpdateLearningProject(ctx context.Context, req api.UpdateLearni
 	if err != nil {
 		return store.Learning{}, httpx.BadRequestError{Msg: err.Error()}
 	}
-	return s.store.UpdateLearningProject(ctx, id, project)
+	out, err := s.store.UpdateLearningProject(ctx, id, project)
+	if err != nil {
+		return store.Learning{}, err
+	}
+	s.publishLearningEvent("project.updated", &out)
+	return out, nil
 }
 
 // UpdateLearningLanguages validates and updates a learning's language scope.
@@ -215,7 +276,38 @@ func (s *Server) UpdateLearningLanguages(ctx context.Context, req api.UpdateLear
 	if err != nil {
 		return store.Learning{}, httpx.BadRequestError{Msg: err.Error()}
 	}
-	return s.store.UpdateLearningLanguages(ctx, id, langs)
+	out, err := s.store.UpdateLearningLanguages(ctx, id, langs)
+	if err != nil {
+		return store.Learning{}, err
+	}
+	s.publishLearningEvent("languages.updated", &out)
+	return out, nil
+}
+
+// UpdateLearningScope atomically updates a learning's project and language scope and notifies watchers.
+func (s *Server) UpdateLearningScope(ctx context.Context, id, project string, languages []string) (store.Learning, error) {
+	out, err := s.store.UpdateLearningScope(ctx, id, project, languages)
+	if err != nil {
+		return store.Learning{}, err
+	}
+	s.publishLearningEvent("scope.updated", &out)
+	return out, nil
+}
+
+// MergeAndDeleteCandidateLearning merges a candidate learning into target and notifies watchers.
+func (s *Server) MergeAndDeleteCandidateLearning(ctx context.Context, sourceID, targetID string) (store.Learning, error) {
+	out, err := s.store.MergeAndDeleteCandidateLearning(ctx, sourceID, targetID)
+	if err != nil {
+		return store.Learning{}, err
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:    eventbus.TopicLearning,
+		Action:   "deleted",
+		TargetID: strings.TrimSpace(sourceID),
+		Deleted:  true,
+	})
+	s.publishLearningEvent("merged", &out)
+	return out, nil
 }
 
 func (s *Server) handleGetGlobalInstructions(w http.ResponseWriter, r *http.Request) {
@@ -343,7 +435,7 @@ func (s *Server) handleMergeLearnings(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	l, err := s.store.MergeAndDeleteCandidateLearning(r.Context(), req.SourceID, req.TargetID)
+	l, err := s.MergeAndDeleteCandidateLearning(r.Context(), req.SourceID, req.TargetID)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

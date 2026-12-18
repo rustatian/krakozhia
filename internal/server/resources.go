@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -121,7 +122,25 @@ func (s *Server) SaveResource(ctx context.Context, in *store.SaveResourceInput) 
 			copyIn.Embedding = vec
 		}
 	}
-	return s.store.SaveResource(ctx, &copyIn)
+	res, err := s.store.SaveResource(ctx, &copyIn)
+	if err != nil {
+		return store.Resource{}, err
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicResource,
+		Action:          "saved",
+		Project:         res.Project,
+		TargetID:        res.ID,
+		AffectsStats:    true,
+		AffectsProjects: true,
+		Activity: &eventbus.Activity{
+			Topic:  eventbus.TopicResource,
+			Action: "saved",
+			Title:  res.Title,
+			Detail: res.URL,
+		},
+	})
+	return res, nil
 }
 
 // GetResource fetches one curated resource by ID.
@@ -139,7 +158,18 @@ func (s *Server) DeleteResource(ctx context.Context, id string) error {
 	if id == "" {
 		return httpx.BadRequestError{Msg: "id is required"}
 	}
-	return s.store.DeleteResource(ctx, id)
+	if err := s.store.DeleteResource(ctx, id); err != nil {
+		return err
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicResource,
+		Action:          "deleted",
+		TargetID:        id,
+		Deleted:         true,
+		AffectsStats:    true,
+		AffectsProjects: true,
+	})
+	return nil
 }
 
 func (s *Server) handleListResources(w http.ResponseWriter, r *http.Request) {
