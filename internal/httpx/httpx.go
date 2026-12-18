@@ -5,8 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
-	jsonv2 "encoding/json/v2"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -107,37 +106,45 @@ func EntityURL(ctx context.Context, r *http.Request, publicURL, prefix, id strin
 	return rel
 }
 
+func readJSONBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	if r.Body == nil {
+		return nil, nil
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxJSONBodyBytes))
+	if err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			return nil, PayloadTooLargeError{Msg: "request body too large"}
+		}
+		return nil, BadRequestError{Msg: fmt.Sprintf("read request body: %v", err)}
+	}
+	return raw, nil
+}
+
 // DecodeJSON decodes a single JSON value from r.Body up to MaxJSONBodyBytes and rejects trailing data.
 func DecodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, MaxJSONBodyBytes))
-	if err := dec.Decode(dst); err != nil {
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			return PayloadTooLargeError{Msg: "request body too large"}
-		}
-		return BadRequestError{Msg: fmt.Sprintf("invalid json: %v", err)}
+	raw, err := readJSONBody(w, r)
+	if err != nil {
+		return err
 	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return BadRequestError{Msg: "invalid json: unexpected trailing data"}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return BadRequestError{Msg: "invalid json: empty body"}
+	}
+	if err := json.Unmarshal(raw, dst); err != nil {
+		return BadRequestError{Msg: fmt.Sprintf("invalid json: %v", err)}
 	}
 	return nil
 }
 
 // DecodeOptionalJSON decodes an optional JSON body up to MaxJSONBodyBytes; empty bodies are ignored.
 func DecodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	if r.Body == nil {
-		return nil
-	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, MaxJSONBodyBytes))
+	raw, err := readJSONBody(w, r)
 	if err != nil {
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			return PayloadTooLargeError{Msg: "request body too large"}
-		}
-		return BadRequestError{Msg: fmt.Sprintf("read request body: %v", err)}
+		return err
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil
 	}
-	if err := jsonv2.Unmarshal(raw, dst); err != nil {
+	if err := json.Unmarshal(raw, dst); err != nil {
 		return BadRequestError{Msg: fmt.Sprintf("invalid json: %v", err)}
 	}
 	return nil
@@ -182,12 +189,8 @@ func DecodeGzipJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 		return BadRequestError{Msg: "invalid json: empty body"}
 	}
 
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	if err := dec.Decode(dst); err != nil {
+	if err := json.Unmarshal(raw, dst); err != nil {
 		return BadRequestError{Msg: fmt.Sprintf("invalid json: %v", err)}
-	}
-	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		return BadRequestError{Msg: "invalid json: unexpected trailing data"}
 	}
 	return nil
 }
@@ -230,28 +233,37 @@ func ParseNonNegativeInt64Query(r *http.Request, key string) (int64, error) {
 	return parsed, nil
 }
 
+type errorResponse struct {
+	Error string `json:"error"`
+}
+
+type secretErrorResponse struct {
+	Error    string            `json:"error"`
+	Findings []secrets.Finding `json:"findings"`
+}
+
 // WriteError writes a structured JSON error response mapped from domain and store error types.
 func WriteError(w http.ResponseWriter, err error) {
 	if secErr, ok := errors.AsType[*secrets.FindingsError](err); ok {
-		WriteJSON(w, http.StatusUnprocessableEntity, map[string]any{
-			"error":    secErr.Error(),
-			"findings": secErr.Findings,
+		WriteJSON(w, http.StatusUnprocessableEntity, secretErrorResponse{
+			Error:    secErr.Error(),
+			Findings: secErr.Findings,
 		})
 		return
 	}
 	if statusErr, ok := errors.AsType[StatusError](err); ok {
-		WriteJSON(w, statusErr.HTTPStatus(), map[string]string{"error": statusErr.Error()})
+		WriteJSON(w, statusErr.HTTPStatus(), errorResponse{Error: statusErr.Error()})
 		return
 	}
 	switch {
 	case errors.Is(err, store.ErrInvalidInput):
-		WriteJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		WriteJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
 	case errors.Is(err, store.ErrConflict):
-		WriteJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		WriteJSON(w, http.StatusConflict, errorResponse{Error: err.Error()})
 	case errors.Is(err, store.ErrNotFound):
-		WriteJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		WriteJSON(w, http.StatusNotFound, errorResponse{Error: err.Error()})
 	default:
-		WriteJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		WriteJSON(w, http.StatusInternalServerError, errorResponse{Error: err.Error()})
 	}
 }
 
@@ -259,7 +271,7 @@ func WriteError(w http.ResponseWriter, err error) {
 func WriteJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(payload); err != nil {
+	if err := json.MarshalWrite(w, payload); err != nil {
 		slog.Warn("write json response failed", "status", status, "err", err)
 	}
 }

@@ -85,11 +85,8 @@ func (s *Server) listResources(ctx context.Context, filter *store.ResourceFilter
 	return rows, nil
 }
 
-func (s *Server) saveResource(ctx context.Context, req *api.SaveResourceRequest) (store.Resource, error) {
-	if req == nil {
-		return store.Resource{}, httpx.BadRequestError{Msg: "resource request is required"}
-	}
-	in := store.SaveResourceInput{
+func resourceInputFromAPI(req *api.SaveResourceRequest) store.SaveResourceInput {
+	return store.SaveResourceInput{
 		ID:          req.ID,
 		Project:     req.Project,
 		Languages:   req.Languages,
@@ -100,10 +97,13 @@ func (s *Server) saveResource(ctx context.Context, req *api.SaveResourceRequest)
 		Notes:       req.Notes,
 		SourceAgent: req.SourceAgent,
 	}
-	if err := store.ValidateResourceInput(&in); err != nil {
+}
+
+func (s *Server) saveResource(ctx context.Context, in *store.SaveResourceInput) (store.Resource, error) {
+	if err := store.ValidateResourceInput(in); err != nil {
 		return store.Resource{}, httpx.BadRequestError{Msg: err.Error()}
 	}
-	if err := store.CheckResourceSecrets(&in); err != nil {
+	if err := store.CheckResourceSecrets(in); err != nil {
 		return store.Resource{}, err
 	}
 	if s.inf != nil {
@@ -114,7 +114,7 @@ func (s *Server) saveResource(ctx context.Context, req *api.SaveResourceRequest)
 			in.Embedding = vec
 		}
 	}
-	return s.store.SaveResource(ctx, &in)
+	return s.store.SaveResource(ctx, in)
 }
 
 func (s *Server) getResource(ctx context.Context, id string) (store.Resource, error) {
@@ -164,7 +164,9 @@ func (s *Server) handleListResources(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"resources": rows})
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Resources []store.Resource `json:"resources"`
+	}{Resources: rows})
 }
 
 func (s *Server) handleGetResource(w http.ResponseWriter, r *http.Request) {
@@ -182,7 +184,8 @@ func (s *Server) handleSaveResource(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	res, err := s.saveResource(r.Context(), &req)
+	in := resourceInputFromAPI(&req)
+	res, err := s.saveResource(r.Context(), &in)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

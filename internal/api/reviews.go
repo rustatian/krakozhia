@@ -18,9 +18,9 @@ type ReviewEvent struct {
 	AuditID           string               `json:"audit_id,omitempty"`
 	AuditStatus       string               `json:"audit_status,omitempty"`
 	FindingID         int64                `json:"finding_id,omitzero"`
-	Comment           *store.ReviewComment `json:"comment,omitempty"`
+	Comment           *store.ReviewComment `json:"comment,omitzero"`
 	FileID            int64                `json:"file_id,omitzero"`
-	Viewed            *bool                `json:"viewed,omitempty"`
+	Viewed            *bool                `json:"viewed,omitzero"`
 	AgentStatus       string               `json:"agent_status,omitempty"`
 	Watchers          int                  `json:"watchers,omitzero"`
 	ReplyingCommentID int64                `json:"replying_comment_id,omitzero"`
@@ -93,7 +93,7 @@ type SaveReviewNotesRequest struct {
 	StepSummaryMD  string                     `json:"step_summary_md,omitempty" jsonschema:"Concise Markdown explanation of changes in this step (Rev N-1 -> Rev N) and their reason. Required for revision 2 and later. Revision compare views display it."`
 	Tests          []store.ReviewTestEntry    `json:"tests,omitempty"`
 	ReadingOrder   []string                   `json:"reading_order"`
-	Diagram        *store.ReviewDiagram       `json:"diagram,omitempty"`
+	Diagram        *store.ReviewDiagram       `json:"diagram,omitzero"`
 	DiagramMermaid string                     `json:"diagram_mermaid,omitempty"`
 	SourceAgent    string                     `json:"source_agent,omitempty"`
 	WhyNotes       []store.ReviewWhyNoteInput `json:"why_notes,omitempty"`

@@ -289,7 +289,7 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Name:        "get_global_instructions",
 		Description: "Fetch the global user instructions in Markdown. Call this at session start if your system prompt does not include global rules.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in mcpGetGlobalInstructionsInput) (*mcp.CallToolResult, store.GlobalInstructions, error) {
-		gi, err := s.getGlobalInstructions(ctx, in.Revision)
+		gi, err := s.store.GetGlobalInstructions(ctx, in.Revision)
 		return nil, gi, err
 	})
 
@@ -366,7 +366,8 @@ func (s *Server) newMCPServer() *mcp.Server {
 		Name:        "save_resource",
 		Description: "Create or update a curated reading resource (authoritative URL, languages, topics, and when_to_read trigger) for agents to read when working on a topic.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in api.SaveResourceRequest) (*mcp.CallToolResult, store.Resource, error) {
-		res, err := s.saveResource(ctx, &in)
+		storeIn := resourceInputFromAPI(&in)
+		res, err := s.saveResource(ctx, &storeIn)
 		return nil, res, err
 	})
 

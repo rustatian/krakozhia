@@ -204,7 +204,9 @@ func (s *Server) handleListDocuments(w http.ResponseWriter, r *http.Request) {
 	if docs == nil {
 		docs = []store.Document{}
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"documents": docs})
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Documents []store.Document `json:"documents"`
+	}{Documents: docs})
 }
 
 func (s *Server) handleGetDocument(w http.ResponseWriter, r *http.Request) {
@@ -237,7 +239,9 @@ func (s *Server) handleListNoteHashes(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"hashes": hashes})
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Hashes map[string]string `json:"hashes"`
+	}{Hashes: hashes})
 }
 
 func (s *Server) handleSaveNote(w http.ResponseWriter, r *http.Request) {
@@ -309,7 +313,9 @@ func (s *Server) handleQueryBenchmarks(w http.ResponseWriter, r *http.Request) {
 	if rows == nil {
 		rows = []store.Benchmark{}
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"benchmarks": rows})
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Benchmarks []store.Benchmark `json:"benchmarks"`
+	}{Benchmarks: rows})
 }
 
 func (s *Server) handleCompareBenchmarks(w http.ResponseWriter, r *http.Request) {
@@ -329,5 +335,7 @@ func (s *Server) handleCompareBenchmarks(w http.ResponseWriter, r *http.Request)
 	if rows == nil {
 		rows = []store.Benchmark{}
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"benchmarks": rows})
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Benchmarks []store.Benchmark `json:"benchmarks"`
+	}{Benchmarks: rows})
 }

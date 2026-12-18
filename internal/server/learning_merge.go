@@ -11,6 +11,7 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/enrich"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/webui"
 )
 
 const (
@@ -29,17 +30,6 @@ Rules:
 - "title": short human-readable title (at most 10 words).`
 )
 
-type learningMergeDraft struct {
-	ID        string               `json:"id"`
-	Project   string               `json:"project"`
-	Languages []string             `json:"languages"`
-	Category  string               `json:"category"`
-	Title     string               `json:"title"`
-	Content   string               `json:"content"`
-	Evidence  string               `json:"evidence"`
-	Status    store.LearningStatus `json:"status"`
-}
-
 func buildLearningMergePrompt(sources []store.Learning) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "## Source Learnings (%d)\n", len(sources))
@@ -56,10 +46,10 @@ func buildLearningMergePrompt(sources []store.Learning) string {
 	return b.String()
 }
 
-func parseLearningMergeDraft(raw string, sources []store.Learning) (learningMergeDraft, error) {
+func parseLearningMergeDraft(raw string, sources []store.Learning) (webui.LearningMergeDraft, error) {
 	cleaned := enrich.ExtractJSONObject(raw)
 	if cleaned == "" {
-		return learningMergeDraft{}, errors.New("empty merge draft response")
+		return webui.LearningMergeDraft{}, errors.New("empty merge draft response")
 	}
 	var wire struct {
 		ID        string   `json:"id"`
@@ -70,13 +60,13 @@ func parseLearningMergeDraft(raw string, sources []store.Learning) (learningMerg
 		Content   string   `json:"content"`
 	}
 	if err := json.Unmarshal([]byte(cleaned), &wire); err != nil {
-		return learningMergeDraft{}, fmt.Errorf("parse merge draft json: %w", err)
+		return webui.LearningMergeDraft{}, fmt.Errorf("parse merge draft json: %w", err)
 	}
 
 	title := strings.TrimSpace(wire.Title)
 	content := strings.TrimSpace(wire.Content)
 	if title == "" || content == "" {
-		return learningMergeDraft{}, errors.New("merge draft missing title or content")
+		return webui.LearningMergeDraft{}, errors.New("merge draft missing title or content")
 	}
 
 	primary := primaryMergeSource(sources)
@@ -104,7 +94,7 @@ func parseLearningMergeDraft(raw string, sources []store.Learning) (learningMerg
 		evidenceParts = append(evidenceParts, l.Evidence)
 	}
 
-	return learningMergeDraft{
+	return webui.LearningMergeDraft{
 		ID:        id,
 		Project:   project,
 		Languages: languages,

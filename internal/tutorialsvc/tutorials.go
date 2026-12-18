@@ -188,7 +188,9 @@ func (s *Service) handleListTutorials(w http.ResponseWriter, r *http.Request) {
 			TutorialSummary: *row,
 		})
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"tutorials": out})
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Tutorials []api.TutorialSummaryResponse `json:"tutorials"`
+	}{Tutorials: out})
 }
 
 func (s *Service) handleGetTutorial(w http.ResponseWriter, r *http.Request) {

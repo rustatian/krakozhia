@@ -24,7 +24,7 @@
 
   <!-- Header -->
   <text x="28" y="34" class="sans title">Hybrid Ranking Weights: Newer vs Older and Superseded Decisions</text>
-  <text x="28" y="53" class="sans subtitle">Exact scoring in internal/store/search.go and server.go: parallel HNSW + coverage FTS RRF multiplied by recency, penalties, graph boost, and log-odds rerank.</text>
+  <text x="28" y="53" class="sans subtitle">Exact scoring in internal/store/search.go and internal/server/search.go: parallel HNSW + coverage FTS RRF multiplied by recency, penalties, graph boost, and log-odds rerank.</text>
   <line x1="28" y1="66" x2="1052" y2="66" stroke="#d5dcd7" stroke-width="1"/>
 
   <!-- Top Formula Row (y=78..166) -->

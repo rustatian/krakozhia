@@ -46,18 +46,7 @@ func (s *Server) webuiHandler() http.Handler {
 		},
 
 		SaveLearning: func(ctx context.Context, in store.SaveLearningInput) (webui.LearningSaveOutcome, error) {
-			resp, err := s.saveLearning(ctx, api.SaveLearningRequest{
-				ID:          in.ID,
-				Project:     in.Project,
-				Languages:   in.Languages,
-				Category:    in.Category,
-				Title:       in.Title,
-				Content:     in.Content,
-				Evidence:    in.Evidence,
-				Status:      in.Status,
-				SourceAgent: in.SourceAgent,
-				CreateOnly:  in.CreateOnly,
-			})
+			resp, err := s.saveLearning(ctx, in)
 			if err != nil {
 				return webui.LearningSaveOutcome{}, err
 			}
@@ -85,29 +74,19 @@ func (s *Server) webuiHandler() http.Handler {
 		ApplyLearningMerge:  s.applyLearningMergeForWebUI,
 
 		SaveResource: func(ctx context.Context, in store.SaveResourceInput) (store.Resource, error) {
-			id := strings.TrimSpace(in.ID)
-			if id == "" {
+			in.ID = strings.TrimSpace(in.ID)
+			if in.ID == "" {
 				normURL, err := store.NormalizeResourceURL(strings.TrimSpace(in.URL))
 				if err != nil {
 					return store.Resource{}, err
 				}
-				picked, err := pickUniqueResourceID(ctx, s.store, store.SlugifyResourceID(strings.TrimSpace(in.Title), normURL), normURL)
+				picked, err := s.pickUniqueResourceID(ctx, store.SlugifyResourceID(strings.TrimSpace(in.Title), normURL), normURL)
 				if err != nil {
 					return store.Resource{}, err
 				}
-				id = picked
+				in.ID = picked
 			}
-			return s.saveResource(ctx, &api.SaveResourceRequest{
-				ID:          id,
-				Project:     in.Project,
-				Languages:   in.Languages,
-				Topics:      in.Topics,
-				Title:       in.Title,
-				URL:         in.URL,
-				WhenToRead:  in.WhenToRead,
-				Notes:       in.Notes,
-				SourceAgent: in.SourceAgent,
-			})
+			return s.saveResource(ctx, &in)
 		},
 		DeleteResource: s.deleteResource,
 
@@ -183,22 +162,11 @@ func (s *Server) draftLearningMergeForWebUI(ctx context.Context, sourceIDs []str
 	if err != nil {
 		return webui.LearningMergeDraft{}, err
 	}
-	var warnings []string
+	draft.SourceIDs = ids
 	if warn := store.LearningLengthWarning(draft.Content); warn != "" {
-		warnings = append(warnings, warn)
+		draft.Warnings = []string{warn}
 	}
-	return webui.LearningMergeDraft{
-		SourceIDs: ids,
-		ID:        draft.ID,
-		Project:   draft.Project,
-		Languages: draft.Languages,
-		Category:  draft.Category,
-		Title:     draft.Title,
-		Content:   draft.Content,
-		Evidence:  draft.Evidence,
-		Status:    draft.Status,
-		Warnings:  warnings,
-	}, nil
+	return draft, nil
 }
 
 func (s *Server) applyLearningMergeForWebUI(ctx context.Context, in store.ConsolidateLearningsInput) (store.ConsolidateLearningsResult, error) {
@@ -228,16 +196,14 @@ func validateLearningStatusTransition(current, next store.LearningStatus) error 
 	return nil
 }
 
-func pickUniqueResourceID(ctx context.Context, st interface {
-	GetResource(ctx context.Context, id string) (store.Resource, error)
-}, base, normURL string) (string, error) {
+func (s *Server) pickUniqueResourceID(ctx context.Context, base, normURL string) (string, error) {
 	const maxSuffix = 100
 	for n := 1; n <= maxSuffix; n++ {
 		candidate := base
 		if n > 1 {
 			candidate = fmt.Sprintf("%s-%d", base, n)
 		}
-		existing, err := st.GetResource(ctx, candidate)
+		existing, err := s.store.GetResource(ctx, candidate)
 		if errors.Is(err, store.ErrNotFound) {
 			return candidate, nil
 		}

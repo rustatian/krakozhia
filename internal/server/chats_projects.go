@@ -21,7 +21,9 @@ func (s *Server) handleListChatHashes(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"hashes": hashes})
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Hashes map[string]string `json:"hashes"`
+	}{Hashes: hashes})
 }
 
 func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
@@ -96,7 +98,7 @@ func (s *Server) triggerNewRepoSyncs(ctx context.Context, candidateRepos []strin
 
 func (s *Server) handleSyncGitHub(w http.ResponseWriter, r *http.Request) {
 	if s.ghSyncer == nil {
-		httpx.WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "github sync is not configured"})
+		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "github sync is not configured"})
 		return
 	}
 	sum, err := s.ghSyncer.SyncAll(r.Context())
@@ -113,7 +115,9 @@ func (s *Server) handleListProjectAliases(w http.ResponseWriter, r *http.Request
 		httpx.WriteError(w, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"aliases": aliases})
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Aliases []store.ProjectAlias `json:"aliases"`
+	}{Aliases: aliases})
 }
 
 func (s *Server) handleSetProjectAlias(w http.ResponseWriter, r *http.Request) {

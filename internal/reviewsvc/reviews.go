@@ -105,7 +105,9 @@ func (s *Service) handleListReviews(w http.ResponseWriter, r *http.Request) {
 			ReviewSummary: *row,
 		})
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"reviews": out})
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Reviews []api.ReviewSummaryResponse `json:"reviews"`
+	}{Reviews: out})
 }
 
 func (s *Service) handleGetReview(w http.ResponseWriter, r *http.Request) {
@@ -365,7 +367,10 @@ func (s *Service) handleBrowserSetFileViewed(w http.ResponseWriter, r *http.Requ
 		FileID:   fileID,
 		Viewed:   &viewed,
 	})
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"file_id": fileID, "viewed": viewed})
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		FileID int64 `json:"file_id"`
+		Viewed bool  `json:"viewed"`
+	}{FileID: fileID, Viewed: viewed})
 }
 
 // UpdateStatus updates the overall review status, reconciles active audits, and publishes an SSE event.

@@ -60,11 +60,11 @@ type ReplyReviewFindingRequest struct {
 // active learnings, and prior revision triage verdicts in one call for review workers.
 type ReviewAuditContextResponse struct {
 	ReviewDetail       ReviewDetailResponse      `json:"review_detail"`
-	BaseDetail         *ReviewDetailResponse     `json:"base_detail,omitempty"`
-	DesignDoc          *store.Document           `json:"design_doc,omitempty"`
-	GlobalInstructions *store.GlobalInstructions `json:"global_instructions,omitempty"`
+	BaseDetail         *ReviewDetailResponse     `json:"base_detail,omitzero"`
+	DesignDoc          *store.Document           `json:"design_doc,omitzero"`
+	GlobalInstructions *store.GlobalInstructions `json:"global_instructions,omitzero"`
 	Learnings          []store.Learning          `json:"learnings"`
-	PriorAudit         *store.ReviewAuditDetail  `json:"prior_audit,omitempty"`
+	PriorAudit         *store.ReviewAuditDetail  `json:"prior_audit,omitzero"`
 }
 
 // ReviewAuditDetailResponse wraps a stored audit detail with an optional Temporal Web UI link.
@@ -76,7 +76,7 @@ type ReviewAuditDetailResponse struct {
 // ListReviewAuditsResponse returns audit history and the newest audit detail for a review.
 type ListReviewAuditsResponse struct {
 	Audits      []store.ReviewAudit        `json:"audits"`
-	LatestAudit *ReviewAuditDetailResponse `json:"latest_audit,omitempty"`
+	LatestAudit *ReviewAuditDetailResponse `json:"latest_audit,omitzero"`
 }
 
 // AskReviewFindingRequest posts a human follow-up question on a finding.

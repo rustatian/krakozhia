@@ -102,7 +102,7 @@ func TestReviewsHTTPAuthValidationAndOrigin(t *testing.T) {
 			authHeader:  "Bearer secret-token-123",
 			body:        []byte(`{}{}`),
 			wantStatus:  http.StatusBadRequest,
-			wantContain: "trailing data",
+			wantContain: "after top-level value",
 		},
 		{
 			name:       "cross-site browser viewed POST rejected with 403",
@@ -546,7 +546,7 @@ func TestReviewURLHeaderFallback(t *testing.T) {
 	}
 }
 
-func TestReviewSPARoutes(t *testing.T) {
+func TestReviewWebRoutes(t *testing.T) {
 	t.Parallel()
 
 	srv := server.New(server.Config{
@@ -590,7 +590,7 @@ func TestReviewSPARoutes(t *testing.T) {
 		wantContains string
 	}{
 		{
-			name:         "review detail matches spa route polarity",
+			name:         "review detail matches web route polarity",
 			method:       http.MethodGet,
 			target:       "/reviews/rev_abc123",
 			wantStatus:   indexRec.Code,

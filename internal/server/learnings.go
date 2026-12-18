@@ -13,10 +13,6 @@ import (
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-func (s *Server) getGlobalInstructions(ctx context.Context, revision int) (store.GlobalInstructions, error) {
-	return s.store.GetGlobalInstructions(ctx, revision)
-}
-
 func (s *Server) saveGlobalInstructions(ctx context.Context, req api.SaveGlobalInstructionsRequest) (store.SaveGlobalInstructionsResult, error) {
 	in := store.SaveGlobalInstructionsInput{
 		ContentMD:   req.ContentMD,
@@ -66,20 +62,8 @@ func (s *Server) prepareLearningWrite(ctx context.Context, in *store.SaveLearnin
 	return nil
 }
 
-func (s *Server) saveLearning(ctx context.Context, req api.SaveLearningRequest) (api.SaveLearningResponse, error) {
-	in := store.SaveLearningInput{
-		ID:          req.ID,
-		Project:     req.Project,
-		Languages:   req.Languages,
-		Category:    req.Category,
-		Title:       req.Title,
-		Content:     req.Content,
-		Evidence:    req.Evidence,
-		Status:      req.Status,
-		SourceAgent: req.SourceAgent,
-		Deduplicate: true,
-		CreateOnly:  req.CreateOnly,
-	}
+func (s *Server) saveLearning(ctx context.Context, in store.SaveLearningInput) (api.SaveLearningResponse, error) {
+	in.Deduplicate = true
 	if err := s.prepareLearningWrite(ctx, &in); err != nil {
 		return api.SaveLearningResponse{}, err
 	}
@@ -216,7 +200,7 @@ func (s *Server) updateLearningLanguages(ctx context.Context, req api.UpdateLear
 
 func (s *Server) handleGetGlobalInstructions(w http.ResponseWriter, r *http.Request) {
 	rev := httpx.ParseIntQuery(r.URL.Query().Get("revision"), 0)
-	gi, err := s.getGlobalInstructions(r.Context(), rev)
+	gi, err := s.store.GetGlobalInstructions(r.Context(), rev)
 	if err != nil {
 		httpx.WriteError(w, err)
 		return
@@ -272,7 +256,18 @@ func (s *Server) handleSaveLearning(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, err)
 		return
 	}
-	l, err := s.saveLearning(r.Context(), req)
+	l, err := s.saveLearning(r.Context(), store.SaveLearningInput{
+		ID:          req.ID,
+		Project:     req.Project,
+		Languages:   req.Languages,
+		Category:    req.Category,
+		Title:       req.Title,
+		Content:     req.Content,
+		Evidence:    req.Evidence,
+		Status:      req.Status,
+		SourceAgent: req.SourceAgent,
+		CreateOnly:  req.CreateOnly,
+	})
 	if err != nil {
 		httpx.WriteError(w, err)
 		return

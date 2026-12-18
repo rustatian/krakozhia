@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/httpx"
@@ -144,10 +143,14 @@ func buildRerankPassage(h *store.SearchHit) string {
 		parts = append(parts, snippet)
 	}
 	joined := strings.Join(parts, "\n")
-	if utf8.RuneCountInString(joined) <= maxRerankPassageRunes {
-		return joined
+	runes := 0
+	for i := range joined {
+		if runes == maxRerankPassageRunes {
+			return joined[:i]
+		}
+		runes++
 	}
-	return string([]rune(joined)[:maxRerankPassageRunes])
+	return joined
 }
 
 func applyRerankScores(hits []store.SearchHit, ranked []inference.RerankResult, applyClosedPenalty bool, now time.Time) []store.SearchHit {

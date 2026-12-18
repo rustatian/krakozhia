@@ -125,6 +125,7 @@ func TestDecodeGzipJSON(t *testing.T) {
 		{name: "bad gzip", encoding: "gzip", body: []byte("not-gzip"), wantErrType: "bad_request"},
 		{name: "empty body", body: []byte("   "), wantErrType: "bad_request"},
 		{name: "trailing tokens", body: []byte(`{"name":"a"}{}`), wantErrType: "bad_request"},
+		{name: "duplicate object keys rejected by json/v2", body: []byte(`{"name":"a","name":"b"}`), wantErrType: "bad_request"},
 	}
 
 	for _, tc := range cases {

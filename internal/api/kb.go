@@ -39,14 +39,14 @@ type SaveDocumentRequest struct {
 	Title            string `json:"title,omitempty"`
 	Content          string `json:"content"`
 	SourceAgent      string `json:"source_agent,omitempty"`
-	ExpectedRevision *int   `json:"expected_revision,omitempty" jsonschema:"Optional optimistic concurrency check: 0 requires a new document, N requires current_revision == N"`
+	ExpectedRevision *int   `json:"expected_revision,omitzero" jsonschema:"Optional optimistic concurrency check: 0 requires a new document, N requires current_revision == N"`
 }
 
 // GetDocumentResponse wraps either a full document or a single section chunk.
 type GetDocumentResponse struct {
 	Kind     string          `json:"kind"`
-	Document *store.Document `json:"document,omitempty"`
-	Chunk    *store.Chunk    `json:"chunk,omitempty"`
+	Document *store.Document `json:"document,omitzero"`
+	Chunk    *store.Chunk    `json:"chunk,omitzero"`
 }
 
 // SaveNoteRequest specifies one memory note upsert payload.
@@ -58,7 +58,7 @@ type SaveNoteRequest struct {
 	Description string     `json:"description"`
 	Content     string     `json:"content"`
 	SourceAgent string     `json:"source_agent,omitempty"`
-	UpdatedAt   *time.Time `json:"updated_at,omitempty"`
+	UpdatedAt   *time.Time `json:"updated_at,omitzero"`
 }
 
 // SyncNotesRequest batches note upserts and deletions.
