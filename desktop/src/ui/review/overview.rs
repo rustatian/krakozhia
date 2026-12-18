@@ -3,22 +3,212 @@ use std::rc::Rc;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
+use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::dialog::{DialogClose, DialogFooter};
 use gpui_component::diff::DiffSide;
 use gpui_component::text::TextView;
-use gpui_component::{Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 
-use crate::api::ReviewDetail;
-use crate::state::AppRoute;
+use crate::api::{ReviewDesignDoc, ReviewDetail};
 use crate::theme::GruvboxPalette;
 
 use super::badges::tone_pill;
-use super::detail::{ReviewDetailEvent, ReviewDetailView};
-use super::diagram::{DiagramJumpHandler, DiagramToggleCodeHandler, render_review_diagram};
+use super::detail::ReviewDetailView;
+use super::diagram::{
+    DiagramJumpHandler, DiagramToggleCodeHandler, ReviewDiagramProps, render_review_diagram,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OverviewHeading {
+    level: u8,
+    title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MarkdownSection {
+    heading: Option<OverviewHeading>,
+    markdown: String,
+}
+
+struct OverviewTocEntry {
+    title: String,
+    level: u8,
+    item_index: usize,
+}
+
+#[derive(Clone, Copy)]
+struct FenceMarker {
+    ch: char,
+    len: usize,
+}
+
+fn parse_fence_marker(trimmed: &str) -> Option<FenceMarker> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|c| *c == first).count();
+    (count >= 3).then_some(FenceMarker {
+        ch: first,
+        len: count,
+    })
+}
+
+fn parse_atx_heading(line: &str) -> Option<OverviewHeading> {
+    let leading_spaces = line.bytes().take_while(|b| *b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let trimmed = line[leading_spaces..].trim_end();
+    let (level, rest) = if let Some(r) = trimmed.strip_prefix("### ") {
+        (3u8, r)
+    } else if let Some(r) = trimmed.strip_prefix("## ") {
+        (2u8, r)
+    } else {
+        (1u8, trimmed.strip_prefix("# ")?)
+    };
+    let trimmed_hashes = rest.trim_end_matches('#');
+    let title = if trimmed_hashes.len() < rest.len()
+        && (trimmed_hashes.is_empty() || trimmed_hashes.ends_with(char::is_whitespace))
+    {
+        trimmed_hashes.trim()
+    } else {
+        rest.trim()
+    };
+    if title.is_empty() {
+        return None;
+    }
+    Some(OverviewHeading {
+        level,
+        title: title.to_string(),
+    })
+}
+
+fn extract_markdown_sections(md: &str) -> Vec<MarkdownSection> {
+    if md.trim().is_empty() {
+        return Vec::new();
+    }
+
+    let mut sections: Vec<MarkdownSection> = Vec::new();
+    let mut current_heading: Option<OverviewHeading> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+    let mut active_fence: Option<FenceMarker> = None;
+
+    for line in md.lines() {
+        let trimmed = line.trim();
+        if let Some(fence) = active_fence {
+            if let Some(marker) = parse_fence_marker(trimmed)
+                && marker.ch == fence.ch
+                && marker.len >= fence.len
+                && trimmed.chars().skip(marker.len).all(char::is_whitespace)
+            {
+                active_fence = None;
+            }
+            current_lines.push(line);
+            continue;
+        }
+
+        if let Some(marker) = parse_fence_marker(trimmed) {
+            // Backtick info strings cannot contain other backticks per CommonMark.
+            if marker.ch != '`' || !trimmed.chars().skip(marker.len).any(|c| c == '`') {
+                active_fence = Some(marker);
+                current_lines.push(line);
+                continue;
+            }
+        }
+
+        if let Some(heading) = parse_atx_heading(line) {
+            let body = current_lines.join("\n").trim().to_string();
+            if !body.is_empty() || current_heading.is_some() {
+                sections.push(MarkdownSection {
+                    heading: current_heading.take(),
+                    markdown: body,
+                });
+            }
+            current_lines.clear();
+            current_heading = Some(heading);
+            current_lines.push(line);
+        } else {
+            current_lines.push(line);
+        }
+    }
+
+    let tail = current_lines.join("\n").trim().to_string();
+    if !tail.is_empty() || current_heading.is_some() {
+        sections.push(MarkdownSection {
+            heading: current_heading,
+            markdown: tail,
+        });
+    }
+
+    sections
+}
 
 impl ReviewDetailView {
+    fn open_design_doc_modal(
+        &mut self,
+        doc: ReviewDesignDoc,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mermaid_plugin = self.mermaid_plugin.clone();
+        let title = if doc.title.trim().is_empty() {
+            doc.id.clone()
+        } else {
+            doc.title.clone()
+        };
+        let subtitle = if doc.revision > 0 && doc.revision != doc.current_revision {
+            format!("r{} (latest r{})", doc.revision, doc.current_revision)
+        } else if doc.revision > 0 {
+            format!("r{}", doc.revision)
+        } else {
+            String::new()
+        };
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let palette = GruvboxPalette::for_mode(cx.theme().mode);
+            let mut body = v_flex().gap(px(10.));
+            if !subtitle.is_empty() {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.fg_muted)
+                        .child(format!("{} · {subtitle}", doc.id)),
+                );
+            }
+            if doc.content_md.trim().is_empty() {
+                body = body.child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.fg_muted)
+                        .child("No design document content recorded for this revision."),
+                );
+            } else {
+                body = body.child(
+                    TextView::markdown(
+                        SharedString::from(format!("design-doc-modal-{}", doc.id)),
+                        doc.content_md.clone(),
+                    )
+                    .plugin(mermaid_plugin.clone())
+                    .selectable(true),
+                );
+            }
+            dialog
+                .title(title.clone())
+                .width(px(760.))
+                .child(
+                    div()
+                        .id("overview-design-doc-modal-scroll")
+                        .max_h(px(620.))
+                        .overflow_y_scroll()
+                        .child(body),
+                )
+                .footer(DialogFooter::new().child(DialogClose::new().trigger(|b| b.label("Close"))))
+        });
+    }
+
     pub(super) fn render_overview_tab(
         &self,
         detail: &ReviewDetail,
@@ -31,10 +221,15 @@ impl ReviewDetailView {
 
         let rev = &detail.revision;
         let short_sha: String = rev.head_sha.chars().take(12).collect();
-        let mut left_col = v_flex().flex_1().min_w_0().gap(px(14.));
+        let inherited_rev = (rev.guidance_from_revision > 0
+            && rev.guidance_from_revision != rev.revision)
+            .then_some(rev.guidance_from_revision);
+        let mut sections: Vec<AnyElement> = Vec::new();
+        let mut toc_entries: Vec<OverviewTocEntry> = Vec::new();
 
         if let Some(doc) = &detail.design_doc {
-            let doc_id = doc.id.clone();
+            let doc_owned = doc.clone();
+            let doc_empty = doc.content_md.trim().is_empty();
             let doc_meta = if doc.revision > 0 && doc.revision != doc.current_revision {
                 format!(
                     "{} · r{} (latest r{})",
@@ -43,7 +238,7 @@ impl ReviewDetailView {
             } else {
                 doc.title.clone()
             };
-            left_col = left_col.child(
+            sections.push(
                 h_flex()
                     .items_center()
                     .justify_between()
@@ -70,12 +265,15 @@ impl ReviewDetailView {
                             .outline()
                             .xsmall()
                             .label("Open document")
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(ReviewDetailEvent::Navigate(AppRoute::Document {
-                                    id: doc_id.clone(),
-                                }));
+                            .disabled(doc_empty)
+                            .when(doc_empty, |b| {
+                                b.tooltip("No design document content recorded for this revision.")
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_design_doc_modal(doc_owned.clone(), window, cx);
                             })),
-                    ),
+                    )
+                    .into_any_element(),
             );
         }
 
@@ -85,7 +283,8 @@ impl ReviewDetailView {
             } else {
                 format!("What changed in revision r{} ({})", rev.revision, short_sha)
             };
-            left_col = left_col.child(
+            let item_index = sections.len();
+            sections.push(
                 v_flex()
                     .p(px(14.))
                     .rounded(px(8.))
@@ -107,8 +306,14 @@ impl ReviewDetailView {
                         )
                         .plugin(self.mermaid_plugin.clone())
                         .selectable(true),
-                    ),
+                    )
+                    .into_any_element(),
             );
+            toc_entries.push(OverviewTocEntry {
+                title: format!("Step summary (r{})", rev.revision),
+                level: 1,
+                item_index,
+            });
         }
 
         let has_design_content = detail
@@ -119,7 +324,8 @@ impl ReviewDetailView {
         if has_design_content {
             if !rev.summary_md.trim().is_empty() {
                 let expanded = self.overview_branch_summary_expanded;
-                left_col = left_col.child(
+                let item_index = sections.len();
+                sections.push(
                     v_flex()
                         .p(px(14.))
                         .rounded(px(8.))
@@ -132,11 +338,24 @@ impl ReviewDetailView {
                                 .items_center()
                                 .justify_between()
                                 .child(
-                                    div()
-                                        .text_sm()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(palette.fg)
-                                        .child("Branch implementation summary"),
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(palette.fg)
+                                                .child("Branch implementation summary"),
+                                        )
+                                        .when_some(inherited_rev, |el, from_rev| {
+                                            el.child(tone_pill(
+                                                format!("Inherited from r{from_rev}"),
+                                                palette.info_bg,
+                                                palette.info_border,
+                                                palette.info,
+                                            ))
+                                        }),
                                 )
                                 .child(
                                     Button::new("overview-toggle-branch-summary")
@@ -162,56 +381,112 @@ impl ReviewDetailView {
                                 .plugin(self.mermaid_plugin.clone())
                                 .selectable(true),
                             )
-                        }),
+                        })
+                        .into_any_element(),
                 );
+                toc_entries.push(OverviewTocEntry {
+                    title: "Branch summary".to_string(),
+                    level: 1,
+                    item_index,
+                });
             }
             if let Some(doc) = &detail.design_doc {
-                left_col = left_col.child(
-                    v_flex()
-                        .p(px(14.))
-                        .rounded(px(8.))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("overview-doc-{}", doc.id)),
-                                doc.content_md.clone(),
+                let doc_sections = extract_markdown_sections(&doc.content_md);
+                let has_headings = doc_sections.iter().any(|s| s.heading.is_some());
+                for (sec_idx, sec) in doc_sections.into_iter().enumerate() {
+                    let item_index = sections.len();
+                    if let Some(heading) = sec.heading {
+                        toc_entries.push(OverviewTocEntry {
+                            title: heading.title,
+                            level: heading.level,
+                            item_index,
+                        });
+                    } else if !has_headings && sec_idx == 0 {
+                        toc_entries.push(OverviewTocEntry {
+                            title: "Design document".to_string(),
+                            level: 1,
+                            item_index,
+                        });
+                    }
+                    sections.push(
+                        v_flex()
+                            .p(px(14.))
+                            .rounded(px(8.))
+                            .bg(palette.surface)
+                            .border_1()
+                            .border_color(palette.border)
+                            .child(
+                                TextView::markdown(
+                                    SharedString::from(format!(
+                                        "overview-doc-{}-{sec_idx}",
+                                        doc.id
+                                    )),
+                                    sec.markdown,
+                                )
+                                .plugin(self.mermaid_plugin.clone())
+                                .selectable(true),
                             )
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true),
-                        ),
-                );
+                            .into_any_element(),
+                    );
+                }
             }
         } else if !rev.summary_md.trim().is_empty() {
-            left_col = left_col.child(
-                v_flex()
+            let summary_sections = extract_markdown_sections(&rev.summary_md);
+            let has_headings = summary_sections.iter().any(|s| s.heading.is_some());
+            for (sec_idx, sec) in summary_sections.into_iter().enumerate() {
+                let item_index = sections.len();
+                if let Some(heading) = sec.heading {
+                    toc_entries.push(OverviewTocEntry {
+                        title: heading.title,
+                        level: heading.level,
+                        item_index,
+                    });
+                } else if !has_headings && sec_idx == 0 {
+                    toc_entries.push(OverviewTocEntry {
+                        title: "Branch summary".to_string(),
+                        level: 1,
+                        item_index,
+                    });
+                }
+                let mut card = v_flex()
                     .p(px(14.))
                     .rounded(px(8.))
                     .bg(palette.surface)
                     .border_1()
                     .border_color(palette.border)
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("overview-summary-r{}", rev.revision)),
-                            rev.summary_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    ),
-            );
-        } else {
-            left_col = left_col.child(
-                div()
-                    .p(px(16.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .text_sm()
-                    .text_color(palette.fg_muted)
-                    .child("No overview notes for this revision."),
-            );
+                    .gap(px(8.));
+                if sec_idx == 0
+                    && let Some(from_rev) = inherited_rev
+                {
+                    card = card.child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.fg)
+                                    .child("Branch summary"),
+                            )
+                            .child(tone_pill(
+                                format!("Inherited from r{from_rev}"),
+                                palette.info_bg,
+                                palette.info_border,
+                                palette.info,
+                            )),
+                    );
+                }
+                card = card.child(
+                    TextView::markdown(
+                        SharedString::from(format!("overview-summary-r{}-{sec_idx}", rev.revision)),
+                        sec.markdown,
+                    )
+                    .plugin(self.mermaid_plugin.clone())
+                    .selectable(true),
+                );
+                sections.push(card.into_any_element());
+            }
         }
 
         if !rev.tests.is_empty() {
@@ -303,7 +578,13 @@ impl ReviewDetailView {
                         }),
                 );
             }
-            left_col = left_col.child(tests_card);
+            let item_index = sections.len();
+            sections.push(tests_card.into_any_element());
+            toc_entries.push(OverviewTocEntry {
+                title: "Reported tests".to_string(),
+                level: 1,
+                item_index,
+            });
         }
 
         if let Some(diag) = &rev.diagram {
@@ -319,18 +600,26 @@ impl ReviewDetailView {
                     this.jump_to_file_line(None, &file_path, DiffSide::Modified, line, window, cx);
                 });
             });
-            left_col = left_col.child(render_review_diagram(
-                "review-overview-diagram",
-                diag,
-                &rev.diagram_mermaid,
-                self.show_diagram_code,
+            let item_index = sections.len();
+            sections.push(render_review_diagram(ReviewDiagramProps {
+                id_prefix: "review-overview-diagram",
+                diagram: diag,
+                fallback_mermaid: &rev.diagram_mermaid,
+                show_code: self.show_diagram_code,
+                inherited_from_revision: inherited_rev,
                 palette,
                 on_toggle_code,
                 on_jump,
-            ));
+            }));
+            toc_entries.push(OverviewTocEntry {
+                title: "Architecture diagram".to_string(),
+                level: 1,
+                item_index,
+            });
         } else if !rev.diagram_mermaid.trim().is_empty() {
             let fenced = format!("```mermaid\n{}\n```", rev.diagram_mermaid.trim());
-            left_col = left_col.child(
+            let item_index = sections.len();
+            sections.push(
                 v_flex()
                     .p(px(14.))
                     .rounded(px(8.))
@@ -339,11 +628,24 @@ impl ReviewDetailView {
                     .border_color(palette.border)
                     .gap(px(8.))
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.fg)
-                            .child("Architecture Diagram"),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.fg)
+                                    .child("Architecture Diagram"),
+                            )
+                            .when_some(inherited_rev, |el, from_rev| {
+                                el.child(tone_pill(
+                                    format!("Inherited from r{from_rev}"),
+                                    palette.info_bg,
+                                    palette.info_border,
+                                    palette.info,
+                                ))
+                            }),
                     )
                     .child(
                         TextView::markdown(
@@ -352,66 +654,152 @@ impl ReviewDetailView {
                         )
                         .plugin(self.mermaid_plugin.clone())
                         .selectable(true),
-                    ),
+                    )
+                    .into_any_element(),
+            );
+            toc_entries.push(OverviewTocEntry {
+                title: "Architecture diagram".to_string(),
+                level: 1,
+                item_index,
+            });
+        }
+
+        if !has_design_content
+            && rev.summary_md.trim().is_empty()
+            && rev.step_summary_md.trim().is_empty()
+            && rev.tests.is_empty()
+            && rev.diagram.is_none()
+            && rev.diagram_mermaid.trim().is_empty()
+        {
+            sections.push(
+                div()
+                    .p(px(16.))
+                    .rounded(px(8.))
+                    .bg(palette.surface)
+                    .border_1()
+                    .border_color(palette.border)
+                    .text_sm()
+                    .text_color(palette.fg_muted)
+                    .child("No overview notes for this revision.")
+                    .into_any_element(),
             );
         }
 
-        let content_row = if rev.reading_order.is_empty() {
-            h_flex().w_full().child(left_col)
-        } else {
-            let mut order_list = v_flex().gap(px(4.));
-            for (idx, path) in rev.reading_order.iter().enumerate() {
-                let target = path.clone();
-                order_list = order_list.child(
-                    Button::new(SharedString::from(format!("reading-order-{idx}")))
-                        .ghost()
-                        .xsmall()
-                        .label(format!("{}. {}", idx + 1, path))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.jump_to_file_line(
-                                None,
-                                &target,
-                                DiffSide::Modified,
-                                1,
-                                window,
-                                cx,
-                            );
-                        })),
-                );
-            }
-            let rail_card = v_flex()
-                .w(px(260.))
-                .flex_shrink_0()
-                .p(px(12.))
-                .rounded(px(8.))
-                .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border)
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.fg_muted)
-                        .child("Recommended reading order"),
-                )
-                .child(order_list);
-            h_flex()
-                .w_full()
-                .items_start()
-                .gap(px(16.))
-                .child(left_col)
-                .child(rail_card)
-        };
-
-        div()
+        let scroll_pane = div()
             .id("review-overview-scroll")
+            .track_scroll(&self.overview_scroll_handle)
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .overflow_y_scroll()
+            .pr(px(4.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .children(sections);
+
+        let mut outer = h_flex()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .size_full()
+            .items_start()
+            .gap(px(16.))
             .p(px(20.))
-            .child(content_row)
-            .into_any_element()
+            .child(scroll_pane);
+
+        if !toc_entries.is_empty() || !rev.reading_order.is_empty() {
+            let mut rail = div()
+                .id("review-overview-rail")
+                .w(px(260.))
+                .flex_shrink_0()
+                .max_h_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(12.));
+
+            if !toc_entries.is_empty() {
+                let mut toc_list = v_flex().gap(px(2.));
+                for (idx, entry) in toc_entries.into_iter().enumerate() {
+                    let item_ix = entry.item_index;
+                    let indent = px(10. * f32::from(entry.level.saturating_sub(1)));
+                    toc_list = toc_list.child(
+                        div().pl(indent).child(
+                            Button::new(SharedString::from(format!("overview-toc-{idx}")))
+                                .ghost()
+                                .xsmall()
+                                .label(entry.title)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.overview_scroll_handle.scroll_to_top_of_item(item_ix);
+                                    cx.notify();
+                                })),
+                        ),
+                    );
+                }
+                rail = rail.child(
+                    v_flex()
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.fg_muted)
+                                .child("On this page"),
+                        )
+                        .child(toc_list),
+                );
+            }
+
+            if !rev.reading_order.is_empty() {
+                let mut order_list = v_flex().gap(px(4.));
+                for (idx, path) in rev.reading_order.iter().enumerate() {
+                    let target = path.clone();
+                    order_list = order_list.child(
+                        Button::new(SharedString::from(format!("reading-order-{idx}")))
+                            .ghost()
+                            .xsmall()
+                            .label(format!("{}. {}", idx + 1, path))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.jump_to_file_line(
+                                    None,
+                                    &target,
+                                    DiffSide::Modified,
+                                    1,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
+                rail = rail.child(
+                    v_flex()
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(palette.surface)
+                        .border_1()
+                        .border_color(palette.border)
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.fg_muted)
+                                .child("Recommended reading order"),
+                        )
+                        .child(order_list),
+                );
+            }
+
+            outer = outer.child(rail);
+        }
+
+        outer.into_any_element()
     }
 
     fn render_compare_overview(
@@ -501,5 +889,66 @@ impl ReviewDetailView {
             .p(px(20.))
             .child(container)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_markdown_sections_handles_headings_fences_and_preamble() {
+        struct Case {
+            name: &'static str,
+            input: &'static str,
+            expected_headings: Vec<Option<OverviewHeading>>,
+        }
+
+        let heading = |level: u8, title: &str| {
+            Some(OverviewHeading {
+                level,
+                title: title.to_string(),
+            })
+        };
+
+        let cases = [
+            Case {
+                name: "empty_string",
+                input: "   \n  ",
+                expected_headings: vec![],
+            },
+            Case {
+                name: "plain_text_without_headings",
+                input: "Line one\nLine two",
+                expected_headings: vec![None],
+            },
+            Case {
+                name: "preamble_plus_h1_h2_h3_and_trailing_hashes",
+                input: "Preamble line\n\n# Top Title ###\nBody 1\n## Sub Section\n### Detail\nTail",
+                expected_headings: vec![
+                    None,
+                    heading(1, "Top Title"),
+                    heading(2, "Sub Section"),
+                    heading(3, "Detail"),
+                ],
+            },
+            Case {
+                name: "ignores_hash_comments_inside_fenced_blocks",
+                input: "# Real Heading\n```bash\n# shell comment\n## not a heading\n```\n~~~sh\n# another comment\n~~~\n## Next Heading",
+                expected_headings: vec![heading(1, "Real Heading"), heading(2, "Next Heading")],
+            },
+            Case {
+                name: "preserves_trailing_hash_when_not_closing_marker",
+                input: "## Support C#\nDetails here",
+                expected_headings: vec![heading(2, "Support C#")],
+            },
+        ];
+
+        for case in cases {
+            let sections = extract_markdown_sections(case.input);
+            let actual: Vec<Option<OverviewHeading>> =
+                sections.into_iter().map(|s| s.heading).collect();
+            assert_eq!(actual, case.expected_headings, "case {}", case.name);
+        }
     }
 }

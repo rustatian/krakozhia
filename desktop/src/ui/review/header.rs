@@ -14,6 +14,7 @@ use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::tab::{Tab, TabBar};
 use gpui_component::text::TextView;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 
 use crate::api::{
@@ -36,6 +37,14 @@ fn displayed_revision(detail: &ReviewDetail) -> i32 {
     } else {
         detail.review.current_revision
     }
+}
+
+fn valid_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return None;
+    }
+    url::Url::parse(trimmed).ok().map(|_| trimmed.to_string())
 }
 
 impl ReviewDetailView {
@@ -209,7 +218,10 @@ impl ReviewDetailView {
                             .xsmall()
                             .icon(IconName::RefreshCw)
                             .label("Sync branch")
-                            .disabled(self.busy)
+                            .disabled(self.busy || is_archived)
+                            .when(is_archived, |b| {
+                                b.tooltip("Reopen this archived review to sync the branch.")
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.sync_branch(window, cx);
                             })),
@@ -399,8 +411,12 @@ impl ReviewDetailView {
         };
 
         let is_draft = detail.revision.status == pb::RevisionStatus::Draft;
+        let is_archived = detail.review.status == pb::ReviewStatus::Archived;
         let current_rev = displayed_revision(detail);
         let revision_audit = self.revision_audit(detail);
+        let workflow_url = revision_audit
+            .and_then(|a| valid_http_url(&a.workflow_url))
+            .or_else(|| valid_http_url(&detail.audit_workflow_url));
         let can_start_audit = revision_audit.is_none_or(|a| {
             is_terminal_audit_status(a.audit.status)
                 || a.audit.status == pb::AuditStatus::AwaitingHuman
@@ -449,7 +465,10 @@ impl ReviewDetailView {
 
             for run in &audit_detail.runs {
                 let run_st = audit_run_status_style(run.status, palette);
-                let mut pill = status_pill(format!("{}: {}", run.reviewer, run_st.label), run_st);
+                let mut pill =
+                    status_pill(format!("{}: {}", run.reviewer, run_st.label), run_st).id(
+                        SharedString::from(format!("audit-run-pill-{}", run.reviewer)),
+                    );
                 let tip = if !run.error_message.trim().is_empty() {
                     Some(run.error_message.clone())
                 } else if !run.stage_message.trim().is_empty() {
@@ -458,14 +477,19 @@ impl ReviewDetailView {
                     None
                 };
                 if let Some(tip) = tip {
-                    pill = pill.child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.fg_subtle)
-                            .truncate()
-                            .max_w(px(180.))
-                            .child(format!("· {tip}")),
-                    );
+                    let tip_for_tooltip = tip.clone();
+                    pill = pill
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.fg_subtle)
+                                .truncate()
+                                .max_w(px(180.))
+                                .child(format!("· {tip}")),
+                        )
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(tip_for_tooltip.clone()).build(window, cx)
+                        });
                 }
                 left = left.child(pill);
 
@@ -477,7 +501,7 @@ impl ReviewDetailView {
                             .outline()
                             .xsmall()
                             .label(format!("Retry {}", run.reviewer))
-                            .disabled(self.busy)
+                            .disabled(self.busy || is_archived)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.retry_audit_run(aid.clone(), reviewer.clone(), window, cx);
                             })),
@@ -503,6 +527,18 @@ impl ReviewDetailView {
         }
 
         let mut right = h_flex().items_center().flex_wrap().gap(px(6.));
+        if let Some(url) = workflow_url {
+            right = right.child(
+                Button::new("audit-temporal-ui")
+                    .outline()
+                    .xsmall()
+                    .icon(IconName::ExternalLink)
+                    .label("Temporal UI")
+                    .on_click(move |_, _, cx| {
+                        cx.open_url(&url);
+                    }),
+            );
+        }
         if let Some(audit_detail) = revision_audit {
             let aid = audit_detail.audit.id.clone();
             right = right.child(
@@ -522,7 +558,7 @@ impl ReviewDetailView {
                         .danger()
                         .xsmall()
                         .label("Cancel audit")
-                        .disabled(self.busy)
+                        .disabled(self.busy || is_archived)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.cancel_audit(aid.clone(), window, cx);
                         })),
@@ -536,7 +572,10 @@ impl ReviewDetailView {
                     .outline()
                     .xsmall()
                     .label("Run full audit")
-                    .disabled(self.busy || is_draft)
+                    .disabled(self.busy || is_draft || is_archived)
+                    .when(is_archived, |b| {
+                        b.tooltip("Reopen this archived review to start an audit.")
+                    })
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.start_audit(pb::AuditMode::Full, window, cx);
                     })),
@@ -547,7 +586,10 @@ impl ReviewDetailView {
                         .outline()
                         .xsmall()
                         .label("Re-check delta")
-                        .disabled(self.busy || is_draft)
+                        .disabled(self.busy || is_draft || is_archived)
+                        .when(is_archived, |b| {
+                            b.tooltip("Reopen this archived review to start an audit.")
+                        })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.start_audit(pb::AuditMode::Delta, window, cx);
                         })),

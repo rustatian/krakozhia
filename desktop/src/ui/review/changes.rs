@@ -232,11 +232,24 @@ impl ReviewDetailView {
                     }),
             );
 
+        #[derive(Clone, Copy)]
+        struct TreeFileMeta {
+            change_type: pb::FileChangeType,
+            viewed: bool,
+        }
+
         let counts = self.compute_tree_counts(detail);
-        let file_meta_map: HashMap<String, ReviewFileMeta> = active_files
+        let file_meta_map: HashMap<String, TreeFileMeta> = active_files
             .iter()
-            .cloned()
-            .map(|f| (f.path.clone(), f))
+            .map(|f| {
+                (
+                    f.path.clone(),
+                    TreeFileMeta {
+                        change_type: f.change_type,
+                        viewed: f.viewed,
+                    },
+                )
+            })
             .collect();
 
         let sidebar_panel = resizable_panel()
@@ -302,123 +315,143 @@ impl ReviewDetailView {
                                 ),
                         )
                     })
-                    .child(div().flex_1().min_h_0().overflow_hidden().child(tree(
-                        &self.tree_state,
-                        move |ix, entry: &TreeEntry, selected, _, cx| {
-                            let palette = GruvboxPalette::for_mode(cx.theme().mode);
-                            let item = entry.item();
-                            let id_str = item.id.as_ref();
-                            if let Some(path) = id_str.strip_prefix("file:") {
-                                let meta = file_meta_map.get(path);
-                                let ch_style = meta
-                                    .map(|m| file_change_style(m.change_type, palette))
-                                    .unwrap_or_else(|| {
-                                        file_change_style(pb::FileChangeType::Modified, palette)
-                                    });
-                                let findings_n =
-                                    counts.finding_counts.get(path).copied().unwrap_or(0);
-                                let comments_n =
-                                    counts.open_comment_counts.get(path).copied().unwrap_or(0);
-                                let is_viewed = meta.is_some_and(|m| m.viewed) && !compare_mode;
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(tree(
+                                &self.tree_state,
+                                move |ix, entry: &TreeEntry, selected, _, cx| {
+                                    let palette = GruvboxPalette::for_mode(cx.theme().mode);
+                                    let item = entry.item();
+                                    let id_str = item.id.as_ref();
+                                    if let Some(path) = id_str.strip_prefix("file:") {
+                                        let meta = file_meta_map.get(path);
+                                        let ch_style = meta
+                                            .map(|m| file_change_style(m.change_type, palette))
+                                            .unwrap_or_else(|| {
+                                                file_change_style(
+                                                    pb::FileChangeType::Modified,
+                                                    palette,
+                                                )
+                                            });
+                                        let findings_n =
+                                            counts.finding_counts.get(path).copied().unwrap_or(0);
+                                        let comments_n = counts
+                                            .open_comment_counts
+                                            .get(path)
+                                            .copied()
+                                            .unwrap_or(0);
+                                        let is_viewed =
+                                            meta.is_some_and(|m| m.viewed) && !compare_mode;
 
-                                ListItem::new(SharedString::from(format!("tree-row-{ix}")))
-                                    .selected(selected)
-                                    .pl(px(8.0 + (entry.depth() as f32) * 12.0))
-                                    .pr(px(8.))
-                                    .py(px(4.))
-                                    .child(
-                                        h_flex()
-                                            .w_full()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(4.))
+                                        ListItem::new(SharedString::from(format!("tree-row-{ix}")))
+                                            .selected(selected)
+                                            .pl(px(8.0 + (entry.depth() as f32) * 12.0))
+                                            .pr(px(8.))
+                                            .py(px(4.))
                                             .child(
                                                 h_flex()
-                                                    .flex_1()
-                                                    .min_w_0()
+                                                    .w_full()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_family("OpenMono")
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(ch_style.fg)
+                                                                    .child(ch_style.label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .text_xs()
+                                                                    .truncate()
+                                                                    .text_color(if selected {
+                                                                        palette.fg
+                                                                    } else {
+                                                                        palette.fg_muted
+                                                                    })
+                                                                    .child(item.label.clone()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .when(findings_n > 0, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(palette.danger)
+                                                                        .child(format!(
+                                                                            "!{findings_n}"
+                                                                        )),
+                                                                )
+                                                            })
+                                                            .when(comments_n > 0, |row| {
+                                                                row.child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .text_color(palette.warn)
+                                                                        .child(format!(
+                                                                            "#{comments_n}"
+                                                                        )),
+                                                                )
+                                                            })
+                                                            .when(is_viewed, |row| {
+                                                                row.child(
+                                                                    Icon::new(IconName::Check)
+                                                                        .size(px(12.))
+                                                                        .text_color(palette.ok),
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                    } else {
+                                        ListItem::new(SharedString::from(format!("tree-dir-{ix}")))
+                                            .selected(selected)
+                                            .pl(px(8.0 + (entry.depth() as f32) * 12.0))
+                                            .pr(px(8.))
+                                            .py(px(4.))
+                                            .child(
+                                                h_flex()
                                                     .items_center()
                                                     .gap(px(6.))
                                                     .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_family("OpenMono")
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .text_color(ch_style.fg)
-                                                            .child(ch_style.label),
+                                                        Icon::new(if entry.is_expanded() {
+                                                            IconName::FolderOpen
+                                                        } else {
+                                                            IconName::Folder
+                                                        })
+                                                        .size(px(13.))
+                                                        .text_color(palette.fg_muted),
                                                     )
                                                     .child(
                                                         div()
-                                                            .flex_1()
-                                                            .min_w_0()
                                                             .text_xs()
+                                                            .text_color(palette.fg_muted)
                                                             .truncate()
-                                                            .text_color(if selected {
-                                                                palette.fg
-                                                            } else {
-                                                                palette.fg_muted
-                                                            })
                                                             .child(item.label.clone()),
                                                     ),
                                             )
-                                            .child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap(px(4.))
-                                                    .when(findings_n > 0, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(palette.danger)
-                                                                .child(format!("!{findings_n}")),
-                                                        )
-                                                    })
-                                                    .when(comments_n > 0, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(palette.warn)
-                                                                .child(format!("#{comments_n}")),
-                                                        )
-                                                    })
-                                                    .when(is_viewed, |row| {
-                                                        row.child(
-                                                            Icon::new(IconName::Check)
-                                                                .size(px(12.))
-                                                                .text_color(palette.ok),
-                                                        )
-                                                    }),
-                                            ),
-                                    )
-                            } else {
-                                ListItem::new(SharedString::from(format!("tree-dir-{ix}")))
-                                    .selected(selected)
-                                    .pl(px(8.0 + (entry.depth() as f32) * 12.0))
-                                    .pr(px(8.))
-                                    .py(px(4.))
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(
-                                                Icon::new(if entry.is_expanded() {
-                                                    IconName::FolderOpen
-                                                } else {
-                                                    IconName::Folder
-                                                })
-                                                .size(px(13.))
-                                                .text_color(palette.fg_muted),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(palette.fg_muted)
-                                                    .truncate()
-                                                    .child(item.label.clone()),
-                                            ),
-                                    )
-                            }
-                        },
-                    ))),
+                                    }
+                                },
+                            )),
+                    ),
             );
 
         let main_pane = self.render_diff_main_pane(detail, &filtered, palette, cx);
@@ -544,7 +577,7 @@ impl ReviewDetailView {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .when(!compare_mode, |el| {
+                            .when(!compare_mode && file_id > 0, |el| {
                                 el.child(
                                     Button::new("focused-toggle-viewed")
                                         .xsmall()
@@ -773,6 +806,7 @@ impl ReviewDetailView {
                     return h_flex().into_any_element();
                 };
                 let compare_mode = view.compare_revision > 0;
+                let focused_mode = view.focused_mode;
                 let meta = view
                     .active_files_meta(detail)
                     .iter()
@@ -785,7 +819,7 @@ impl ReviewDetailView {
                 h_flex()
                     .items_center()
                     .gap(px(6.))
-                    .when(!compare_mode && file_id > 0, |el| {
+                    .when(!compare_mode && !focused_mode && file_id > 0, |el| {
                         el.child(
                             Button::new(SharedString::from(format!("hdr-viewed-{file_id}")))
                                 .xsmall()
@@ -903,7 +937,7 @@ impl ReviewDetailView {
     }
 
     pub(super) fn render_diff_annotation(
-        &mut self,
+        &self,
         ann: &DiffAnnotation,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -976,7 +1010,7 @@ impl ReviewDetailView {
             }
             ElementId::NamedInteger(name, raw_id) if name == "ann-comment" => {
                 let cid = *raw_id as i64;
-                if let Some(detail) = self.detail.clone()
+                if let Some(detail) = self.detail.as_ref()
                     && let Some(thread) = detail.comments.iter().find(|t| t.root.id == cid)
                 {
                     return self.render_comment_thread_card(
@@ -990,8 +1024,8 @@ impl ReviewDetailView {
             }
             ElementId::NamedInteger(name, raw_id) if name == "ann-finding" => {
                 let fid = *raw_id as i64;
-                if let Some(detail) = self.detail.clone()
-                    && let Some(audit) = self.revision_audit(&detail)
+                if let Some(detail) = self.detail.as_ref()
+                    && let Some(audit) = self.revision_audit(detail)
                     && let Some(finding) = audit.findings.iter().find(|f| f.id == fid)
                 {
                     return self.render_inline_finding_badge(finding, palette, cx);

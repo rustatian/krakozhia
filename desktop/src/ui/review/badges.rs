@@ -1,4 +1,5 @@
-use gpui::{Hsla, ParentElement as _, Styled as _, div, px};
+use gpui::{Hsla, ParentElement as _, Styled as _, px};
+use gpui_component::h_flex;
 
 use crate::api::{ReviewCommentThread, ReviewDetail, ReviewSummary, is_blocking_audit_status};
 use crate::pb;
@@ -17,7 +18,9 @@ pub struct BadgeColors {
 
 /// Renders a compact bordered status pill from explicit Gruvbox colors.
 pub fn tone_pill(label: impl Into<String>, bg: Hsla, border: Hsla, fg: Hsla) -> gpui::Div {
-    div()
+    h_flex()
+        .items_center()
+        .gap_1()
         .px(px(7.))
         .py(px(1.))
         .rounded(px(999.))

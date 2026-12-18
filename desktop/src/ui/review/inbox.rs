@@ -2,10 +2,12 @@ use std::collections::BTreeSet;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Context, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, Window, div, px,
+    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
 use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
@@ -109,6 +111,7 @@ impl InboxStatusFilter {
 /// Interactive code reviews inbox view backed by `ReviewService.ListReviews`.
 pub struct ReviewsInboxView {
     pub(crate) project_filter: String,
+    pub(crate) project_filter_input: Entity<InputState>,
     pub(crate) status_filter: InboxStatusFilter,
     pub(crate) reviews: Vec<ReviewSummary>,
     known_projects: BTreeSet<String>,
@@ -120,15 +123,27 @@ pub struct ReviewsInboxView {
     action_task: Option<Task<()>>,
     load_generation: u64,
     connection_generation: u64,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<ReviewsInboxEvent> for ReviewsInboxView {}
 
 impl ReviewsInboxView {
     /// Initializes the reviews inbox view and fetches reviews when connected.
-    pub fn new(connected: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(connected: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let project_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Project slug...")
+                .clean_on_escape()
+        });
+        let filter_sub = cx.subscribe(&project_filter_input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.apply_project_input(cx);
+            }
+        });
         let mut view = Self {
             project_filter: String::new(),
+            project_filter_input,
             status_filter: InboxStatusFilter::Active,
             reviews: Vec::new(),
             known_projects: BTreeSet::new(),
@@ -140,6 +155,7 @@ impl ReviewsInboxView {
             action_task: None,
             load_generation: 0,
             connection_generation: 0,
+            _subscriptions: vec![filter_sub],
         };
         if connected {
             view.reload(cx);
@@ -185,11 +201,34 @@ impl ReviewsInboxView {
 
     /// Updates the project slug filter and refreshes the review list.
     pub fn set_project_filter(&mut self, project: String, cx: &mut Context<Self>) {
-        if self.project_filter == project {
+        let next = project.trim().to_string();
+        if self.project_filter == next {
             return;
         }
-        self.project_filter = project;
+        self.project_filter = next;
         self.reload(cx);
+    }
+
+    fn set_project_filter_with_input(
+        &mut self,
+        project: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = project.trim().to_string();
+        self.project_filter_input
+            .update(cx, |input, cx| input.set_value(next.clone(), window, cx));
+        self.set_project_filter(next, cx);
+    }
+
+    fn apply_project_input(&mut self, cx: &mut Context<Self>) {
+        let next = self
+            .project_filter_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.set_project_filter(next, cx);
     }
 
     /// Updates the review status filter and refreshes the review list.
@@ -339,6 +378,7 @@ impl Render for ReviewsInboxView {
         let inbox_entity = cx.entity();
         let project_options = self.project_options();
         let active_project = self.project_filter.clone();
+        let menu_project = active_project.clone();
         let active_status = self.status_filter;
         let project_label = if active_project.is_empty() {
             "All projects".to_string()
@@ -380,13 +420,17 @@ impl Render for ReviewsInboxView {
                             .label(project_label)
                             .dropdown_menu(move |mut menu, _, _| {
                                 let entity = inbox_entity.clone();
-                                let current_proj = active_project.clone();
+                                let current_proj = menu_project.clone();
                                 menu = menu.item(
                                     PopupMenuItem::new("All projects")
                                         .checked(current_proj.is_empty())
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(move |_, window, cx| {
                                             entity.update(cx, |this, cx| {
-                                                this.set_project_filter(String::new(), cx);
+                                                this.set_project_filter_with_input(
+                                                    String::new(),
+                                                    window,
+                                                    cx,
+                                                );
                                             });
                                         }),
                                 );
@@ -397,9 +441,13 @@ impl Render for ReviewsInboxView {
                                     menu = menu.item(
                                         PopupMenuItem::new(proj.clone())
                                             .checked(is_selected)
-                                            .on_click(move |_, _, cx| {
+                                            .on_click(move |_, window, cx| {
                                                 entity.update(cx, |this, cx| {
-                                                    this.set_project_filter(proj_val.clone(), cx);
+                                                    this.set_project_filter_with_input(
+                                                        proj_val.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
                                                 });
                                             }),
                                     );
@@ -407,6 +455,31 @@ impl Render for ReviewsInboxView {
                                 menu
                             }),
                     )
+                    .child(
+                        div()
+                            .w(px(170.))
+                            .child(Input::new(&self.project_filter_input).small()),
+                    )
+                    .child(
+                        Button::new("reviews-project-apply")
+                            .outline()
+                            .small()
+                            .label("Apply")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.apply_project_input(cx);
+                            })),
+                    )
+                    .when(!active_project.is_empty(), |el| {
+                        el.child(
+                            Button::new("reviews-project-clear")
+                                .ghost()
+                                .small()
+                                .label("Clear")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.set_project_filter_with_input(String::new(), window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("reviews-status-filter")
                             .outline()

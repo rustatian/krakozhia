@@ -215,7 +215,7 @@ impl AppShell {
         let settings_view =
             cx.new(|cx| SettingsView::new(&settings, &settings_path, false, window, cx));
         let command_search = cx.new(|cx| CommandSearch::new(window, cx));
-        let reviews_inbox = cx.new(|cx| ReviewsInboxView::new(false, cx));
+        let reviews_inbox = cx.new(|cx| ReviewsInboxView::new(false, window, cx));
 
         let settings_sub = cx.subscribe_in(
             &settings_view,

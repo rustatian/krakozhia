@@ -746,7 +746,6 @@ impl From<pb::ReviewAuditRunPrompt> for ReviewAuditRunPrompt {
 pub struct ReviewDetail {
     pub url: String,
     pub audit_workflow_url: String,
-    pub temporal_ui_url: String,
     pub agent_online: bool,
     pub review: ReviewInfo,
     pub design_doc: Option<ReviewDesignDoc>,
@@ -786,7 +785,6 @@ impl From<pb::GetReviewResponse> for ReviewDetail {
         Self {
             url: r.url,
             audit_workflow_url: r.audit_workflow_url,
-            temporal_ui_url: r.temporal_ui_url,
             agent_online: r.agent_online,
             review: r.review.map(Into::into).unwrap_or_default(),
             design_doc: r.design_doc.map(Into::into),

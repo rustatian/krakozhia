@@ -4,8 +4,9 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy,
-    SharedString, Styled as _, Subscription, SystemNotification, Task, WeakEntity, Window, div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
+    ScrollStrategy, SharedString, Styled as _, Subscription, SystemNotification, Task, WeakEntity,
+    Window, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
@@ -202,8 +203,11 @@ pub struct ReviewDetailView {
     pending_load_target: Option<LoadTarget>,
     pub(crate) show_diagram_code: bool,
     pub(super) overview_branch_summary_expanded: bool,
+    pub(super) overview_scroll_handle: ScrollHandle,
+    pub(super) expanded_code_refs: HashSet<String>,
     pub(super) dismissed_expanded: bool,
     last_tree_paths: Vec<String>,
+    last_revealed_file_path: Option<String>,
     stream_had_initial_state: bool,
     pub(super) watch_stream_state: WatchStreamState,
     watch_subscription: Option<ReviewEventSubscription>,
@@ -323,8 +327,11 @@ impl ReviewDetailView {
             pending_load_target: None,
             show_diagram_code: false,
             overview_branch_summary_expanded: false,
+            overview_scroll_handle: ScrollHandle::new(),
+            expanded_code_refs: HashSet::new(),
             dismissed_expanded: false,
             last_tree_paths: Vec::new(),
+            last_revealed_file_path: None,
             stream_had_initial_state: false,
             watch_stream_state: WatchStreamState::Connecting,
             watch_subscription: None,
@@ -492,6 +499,8 @@ impl ReviewDetailView {
         self.watchers = 0;
         self.replying_comment_id = 0;
         self.last_tree_paths.clear();
+        self.last_revealed_file_path = None;
+        self.expanded_code_refs.clear();
         self.stream_had_initial_state = false;
         self.watch_stream_state = WatchStreamState::Connecting;
         self.pending_scroll_line = None;
@@ -509,6 +518,20 @@ impl ReviewDetailView {
         } else {
             cx.notify();
         }
+    }
+
+    /// Returns true if the loaded review is currently archived.
+    pub(super) fn is_archived(&self) -> bool {
+        self.detail
+            .as_ref()
+            .is_some_and(|d| d.review.status == pb::ReviewStatus::Archived)
+    }
+
+    pub(super) fn toggle_code_ref(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.expanded_code_refs.remove(&key) {
+            self.expanded_code_refs.insert(key);
+        }
+        cx.notify();
     }
 
     /// Returns the loaded audit matching the currently viewed revision, if any.
@@ -541,11 +564,12 @@ impl ReviewDetailView {
         {
             return true;
         }
-        let can_ask_current_audit = self
-            .detail
-            .as_ref()
-            .and_then(|d| self.revision_audit(d))
-            .is_some_and(|a| !is_terminal_audit_status(a.audit.status));
+        let can_ask_current_audit = !self.is_archived()
+            && self
+                .detail
+                .as_ref()
+                .and_then(|d| self.revision_audit(d))
+                .is_some_and(|a| !is_terminal_audit_status(a.audit.status));
         can_ask_current_audit
             && self
                 .ask_composers
@@ -658,6 +682,8 @@ impl ReviewDetailView {
             if reset_view_state {
                 self.focused_mode_initialized = false;
             }
+            self.last_revealed_file_path = None;
+            self.expanded_code_refs.clear();
         }
         if self
             .pending_revision_notice
@@ -742,6 +768,10 @@ impl ReviewDetailView {
         if tree_changed {
             self.last_tree_paths = next_paths;
         }
+        let selection_changed = self.last_revealed_file_path != self.selected_file_path;
+        if tree_changed || selection_changed {
+            self.last_revealed_file_path = self.selected_file_path.clone();
+        }
         let selected_tree_id = self
             .selected_file_path
             .as_ref()
@@ -754,7 +784,9 @@ impl ReviewDetailView {
                 && let Some(ix) = tree.index_of(id)
             {
                 tree.set_selected_index(Some(ix), cx);
-                tree.reveal_item(id, ScrollStrategy::Center, cx);
+                if tree_changed || selection_changed {
+                    tree.reveal_item(id, ScrollStrategy::Center, cx);
+                }
             }
         });
 
@@ -1663,19 +1695,20 @@ impl ReviewDetailView {
         if body.is_empty() || self.busy {
             return;
         }
-        let can_ask = self
-            .detail
-            .as_ref()
-            .and_then(|d| self.revision_audit(d))
-            .is_some_and(|a| {
-                a.audit.id == audit_id
-                    && !is_terminal_audit_status(a.audit.status)
-                    && a.findings.iter().any(|f| {
-                        f.id == finding_id
-                            && f.duplicate_of_id.is_none()
-                            && f.fixed_in_revision == 0
-                    })
-            });
+        let can_ask = !self.is_archived()
+            && self
+                .detail
+                .as_ref()
+                .and_then(|d| self.revision_audit(d))
+                .is_some_and(|a| {
+                    a.audit.id == audit_id
+                        && !is_terminal_audit_status(a.audit.status)
+                        && a.findings.iter().any(|f| {
+                            f.id == finding_id
+                                && f.duplicate_of_id.is_none()
+                                && f.fixed_in_revision == 0
+                        })
+                });
         if !can_ask {
             return;
         }
@@ -1793,7 +1826,7 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy {
+        if self.busy || self.is_archived() {
             return;
         }
         let revision = self
@@ -1827,7 +1860,7 @@ impl ReviewDetailView {
     }
 
     pub fn cancel_audit(&mut self, audit_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.is_archived() {
             return;
         }
         let call = cx.global::<GrpcClient>().cancel_review_audit(
@@ -1854,7 +1887,7 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.busy {
+        if self.busy || self.is_archived() {
             return;
         }
         let call = cx.global::<GrpcClient>().retry_review_audit_run(
@@ -1904,7 +1937,7 @@ impl ReviewDetailView {
     }
 
     pub fn sync_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.is_archived() {
             return;
         }
         let call = cx

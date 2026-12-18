@@ -27,6 +27,7 @@ use super::detail::ReviewDetailView;
 struct FindingCardContext<'a> {
     audit_id: &'a str,
     audit_status: pb::AuditStatus,
+    review_archived: bool,
     fix_queue_active: bool,
     now: i64,
     palette: GruvboxPalette,
@@ -122,6 +123,7 @@ impl ReviewDetailView {
         let card_ctx = FindingCardContext {
             audit_id: &audit_id,
             audit_status: audit.status,
+            review_archived: detail.review.status == pb::ReviewStatus::Archived,
             fix_queue_active,
             now,
             palette,
@@ -324,6 +326,7 @@ impl ReviewDetailView {
         let FindingCardContext {
             audit_id,
             audit_status,
+            review_archived,
             fix_queue_active,
             now,
             palette,
@@ -332,7 +335,8 @@ impl ReviewDetailView {
         let sev = finding_severity_style(finding.severity, palette);
         let triage = finding_triage_style(finding.triage_status, palette);
         let category = finding_category_label(finding.category);
-        let can_mutate = finding.duplicate_of_id.is_none()
+        let can_mutate = !review_archived
+            && finding.duplicate_of_id.is_none()
             && finding.fixed_in_revision == 0
             && !is_terminal_audit_status(audit_status);
         let ask_open = self.ask_composers.get(&fid).is_some_and(|e| e.open);
@@ -751,39 +755,130 @@ impl ReviewDetailView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut row = h_flex().flex_wrap().gap(px(6.));
+        let mut expanded_blocks = v_flex().gap(px(6.));
+        let mut has_expanded = false;
+
         for (idx, r) in refs.iter().enumerate() {
             if r.file_path.is_empty() {
                 continue;
             }
-            let jump_path = r.file_path.clone();
-            let jump_line = r.start_line.max(1);
-            let label = if r.symbol.is_empty() && r.start_line > 0 {
-                format!("{}:{}", r.file_path, r.start_line)
+            let in_diff = self.detail.as_ref().is_some_and(|d| {
+                self.active_files_meta(d)
+                    .iter()
+                    .any(|f| f.path == r.file_path)
+            });
+            let line_suffix = if r.start_line > 0 && r.end_line > r.start_line {
+                format!("{}:{}-{}", r.file_path, r.start_line, r.end_line)
             } else if r.start_line > 0 {
-                format!("{} ({}:{})", r.symbol, r.file_path, r.start_line)
-            } else if r.symbol.is_empty() {
-                r.file_path.clone()
+                format!("{}:{}", r.file_path, r.start_line)
             } else {
-                format!("{} ({})", r.symbol, r.file_path)
+                r.file_path.clone()
             };
-            row = row.child(
-                Button::new(SharedString::from(format!("{id_prefix}-ref-{idx}")))
-                    .outline()
-                    .xsmall()
-                    .label(label)
-                    .bg(palette.surface_2)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.jump_to_file_line(
-                            None,
-                            &jump_path,
-                            DiffSide::Modified,
-                            jump_line,
-                            window,
-                            cx,
-                        );
-                    })),
-            );
+            let label = if r.symbol.is_empty() {
+                line_suffix.clone()
+            } else {
+                format!("{} ({})", r.symbol, line_suffix)
+            };
+            let has_snippet = !r.snippet.trim().is_empty();
+            let ref_key = format!("{id_prefix}-ref-{idx}");
+            let is_expanded = self.expanded_code_refs.contains(&ref_key);
+
+            if in_diff {
+                let jump_path = r.file_path.clone();
+                let jump_line = r.start_line.max(1);
+                row = row.child(
+                    Button::new(SharedString::from(ref_key.clone()))
+                        .outline()
+                        .xsmall()
+                        .label(label)
+                        .bg(palette.surface_2)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.jump_to_file_line(
+                                None,
+                                &jump_path,
+                                DiffSide::Modified,
+                                jump_line,
+                                window,
+                                cx,
+                            );
+                        })),
+                );
+                if has_snippet {
+                    let toggle_key = ref_key.clone();
+                    row = row.child(
+                        Button::new(SharedString::from(format!("{ref_key}-snippet-toggle")))
+                            .ghost()
+                            .xsmall()
+                            .label(if is_expanded {
+                                "Hide snippet"
+                            } else {
+                                "Snippet"
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_code_ref(toggle_key.clone(), cx);
+                            })),
+                    );
+                }
+            } else if has_snippet {
+                let toggle_key = ref_key.clone();
+                row = row.child(
+                    Button::new(SharedString::from(ref_key))
+                        .outline()
+                        .xsmall()
+                        .label(if is_expanded {
+                            format!("{label} (hide snippet)")
+                        } else {
+                            format!("{label} (snippet)")
+                        })
+                        .bg(palette.surface_2)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_code_ref(toggle_key.clone(), cx);
+                        })),
+                );
+            } else {
+                row = row.child(
+                    Button::new(SharedString::from(ref_key))
+                        .outline()
+                        .xsmall()
+                        .label(label)
+                        .bg(palette.surface_2)
+                        .disabled(true)
+                        .tooltip("File is outside the active diff"),
+                );
+            }
+
+            if has_snippet && is_expanded {
+                has_expanded = true;
+                expanded_blocks = expanded_blocks.child(
+                    v_flex()
+                        .p(px(8.))
+                        .rounded(px(6.))
+                        .bg(palette.surface_2)
+                        .border_1()
+                        .border_color(palette.border)
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("OpenMono")
+                                .text_color(palette.fg_subtle)
+                                .child(line_suffix),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("OpenMono")
+                                .text_color(palette.fg_muted)
+                                .child(r.snippet.clone()),
+                        ),
+                );
+            }
         }
-        row.into_any_element()
+
+        v_flex()
+            .gap(px(6.))
+            .child(row)
+            .when(has_expanded, |el| el.child(expanded_blocks))
+            .into_any_element()
     }
 }

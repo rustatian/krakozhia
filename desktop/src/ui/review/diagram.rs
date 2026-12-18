@@ -12,10 +12,12 @@ use gpui_component::{Sizable as _, h_flex, v_flex};
 use crate::api::{ReviewDiagram, ReviewDiagramEdge, ReviewDiagramNode};
 use crate::theme::{GruvboxPalette, ToneStyle};
 
+use super::badges::tone_pill;
+
 const PAD_X: f32 = 28.0;
 const PAD_Y: f32 = 24.0;
 const BOX_W: f32 = 232.0;
-const COL_GAP_LR: f32 = 86.0;
+const COL_GAP_LR: f32 = 120.0;
 const ROW_GAP_LR: f32 = 24.0;
 const COL_GAP_TB: f32 = 32.0;
 const ROW_GAP_TB: f32 = 64.0;
@@ -89,6 +91,7 @@ pub struct DiagramEdgeRoute {
 pub struct DiagramLayout {
     pub width: f32,
     pub height: f32,
+    pub top_to_bottom: bool,
     pub nodes: Vec<DiagramNodeBox>,
     pub edges: Vec<DiagramEdgeRoute>,
 }
@@ -123,9 +126,9 @@ pub fn wrap_diagram_text(raw: &str, max_chars: usize, max_lines: usize) -> Vec<S
     if words.is_empty() || max_chars == 0 || max_lines == 0 {
         return Vec::new();
     }
-    let normalized = words.join(" ");
     let mut lines: Vec<String> = Vec::new();
     let mut current = String::new();
+    let mut truncated = false;
 
     for word in words {
         let word_len = word.chars().count();
@@ -133,6 +136,7 @@ pub fn wrap_diagram_text(raw: &str, max_chars: usize, max_lines: usize) -> Vec<S
             if !current.is_empty() {
                 lines.push(std::mem::take(&mut current));
                 if lines.len() >= max_lines {
+                    truncated = true;
                     break;
                 }
             }
@@ -149,6 +153,9 @@ pub fn wrap_diagram_text(raw: &str, max_chars: usize, max_lines: usize) -> Vec<S
             }
             if lines.len() < max_lines && !rem.is_empty() {
                 current = rem.into_iter().collect();
+            } else if !rem.is_empty() {
+                truncated = true;
+                break;
             }
             continue;
         }
@@ -161,6 +168,7 @@ pub fn wrap_diagram_text(raw: &str, max_chars: usize, max_lines: usize) -> Vec<S
         } else {
             lines.push(std::mem::take(&mut current));
             if lines.len() >= max_lines {
+                truncated = true;
                 break;
             }
             current.push_str(word);
@@ -171,8 +179,7 @@ pub fn wrap_diagram_text(raw: &str, max_chars: usize, max_lines: usize) -> Vec<S
         lines.push(current);
     }
 
-    let joined_len: usize = lines.join(" ").chars().count();
-    if lines.len() == max_lines && joined_len < normalized.chars().count() {
+    if truncated && lines.len() == max_lines {
         let last = lines.last_mut().expect("max_lines > 0");
         let keep = max_chars.saturating_sub(3);
         let mut trimmed: String = last.chars().take(keep).collect();
@@ -339,7 +346,6 @@ fn route_edge(
     dst: &DiagramNodeBox,
     edge: &ReviewDiagramEdge,
     is_tb: bool,
-    total_w: &mut f32,
     total_h: &mut f32,
 ) -> DiagramEdgeRoute {
     let dashed = edge.style.eq_ignore_ascii_case("dashed");
@@ -385,7 +391,7 @@ fn route_edge(
         };
     }
 
-    // LR layout routing: return edges arc below both boxes; same-column arcs right; forward arcs center.
+    // LR layout routing: return edges arc below both boxes; forward edges connect horizontally between columns.
     if dst.x < src.x {
         let x1 = src.x + src.w / 2.0;
         let y1 = src.y + src.h;
@@ -407,31 +413,6 @@ fn route_edge(
             label_rows,
             label_x: (x1 + x2) / 2.0,
             label_y: cy - 4.0,
-            dashed,
-        };
-    }
-
-    if (dst.x - src.x).abs() < f32::EPSILON {
-        let x1 = src.x + src.w;
-        let y1 = src.y + src.h / 2.0;
-        let x2 = dst.x + dst.w;
-        let y2 = dst.y + dst.h / 2.0;
-        let max_x = x1.max(x2) + 116.0;
-        if max_x + PAD_X > *total_w {
-            *total_w = max_x + PAD_X;
-        }
-        return DiagramEdgeRoute {
-            x1,
-            y1,
-            c1x: x1 + 48.0,
-            c1y: y1,
-            c2x: x2 + 48.0,
-            c2y: y2,
-            x2,
-            y2,
-            label_rows,
-            label_x: x1 + 44.0,
-            label_y: (y1 + y2) / 2.0,
             dashed,
         };
     }
@@ -487,7 +468,7 @@ pub fn build_diagram_layout(diagram: &ReviewDiagram) -> DiagramLayout {
         .collect();
 
     let is_tb = diagram.direction.trim().eq_ignore_ascii_case("tb");
-    let mut total_w;
+    let total_w;
     let mut total_h;
 
     if is_tb {
@@ -569,19 +550,13 @@ pub fn build_diagram_layout(diagram: &ReviewDiagram) -> DiagramLayout {
         if fi == ti {
             continue;
         }
-        edges.push(route_edge(
-            &boxes[fi],
-            &boxes[ti],
-            e,
-            is_tb,
-            &mut total_w,
-            &mut total_h,
-        ));
+        edges.push(route_edge(&boxes[fi], &boxes[ti], e, is_tb, &mut total_h));
     }
 
     DiagramLayout {
         width: total_w,
         height: total_h,
+        top_to_bottom: is_tb,
         nodes: boxes,
         edges,
     }
@@ -672,16 +647,46 @@ fn paint_diagram_edges(
     }
 }
 
+struct EdgeLabelRect {
+    left: f32,
+    width: f32,
+}
+
+fn compute_edge_label_rect(layout: &DiagramLayout, edge: &DiagramEdgeRoute) -> EdgeLabelRect {
+    let width = if layout.top_to_bottom {
+        136.0
+    } else {
+        COL_GAP_LR - 8.0
+    };
+    let max_left = (layout.width - width - 4.0).max(4.0);
+    let left = (edge.label_x - width / 2.0).clamp(4.0, max_left);
+    EdgeLabelRect { left, width }
+}
+
+/// Rendering options for an interactive structured `ReviewDiagram` card.
+pub struct ReviewDiagramProps<'a> {
+    pub id_prefix: &'a str,
+    pub diagram: &'a ReviewDiagram,
+    pub fallback_mermaid: &'a str,
+    pub show_code: bool,
+    pub inherited_from_revision: Option<i32>,
+    pub palette: GruvboxPalette,
+    pub on_toggle_code: DiagramToggleCodeHandler,
+    pub on_jump: DiagramJumpHandler,
+}
+
 /// Renders an interactive structured `ReviewDiagram` card with `Preview | Code` mode toggle.
-pub fn render_review_diagram(
-    id_prefix: &str,
-    diagram: &ReviewDiagram,
-    fallback_mermaid: &str,
-    show_code: bool,
-    palette: GruvboxPalette,
-    on_toggle_code: DiagramToggleCodeHandler,
-    on_jump: DiagramJumpHandler,
-) -> AnyElement {
+pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
+    let ReviewDiagramProps {
+        id_prefix,
+        diagram,
+        fallback_mermaid,
+        show_code,
+        inherited_from_revision,
+        palette,
+        on_toggle_code,
+        on_jump,
+    } = props;
     let layout = build_diagram_layout(diagram);
     let code_source = if !fallback_mermaid.trim().is_empty() {
         fallback_mermaid.trim().to_string()
@@ -734,11 +739,24 @@ pub fn render_review_diagram(
                     v_flex()
                         .gap(px(2.))
                         .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.fg)
-                                .child(title),
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(palette.fg)
+                                        .child(title),
+                                )
+                                .when_some(inherited_from_revision, |el, from_rev| {
+                                    el.child(tone_pill(
+                                        format!("Inherited from r{from_rev}"),
+                                        palette.info_bg,
+                                        palette.info_border,
+                                        palette.info,
+                                    ))
+                                }),
                         )
                         .when(!diagram.subtitle.trim().is_empty(), |el| {
                             el.child(
@@ -828,17 +846,17 @@ pub fn render_review_diagram(
     });
 
     let edge_label_prefix: SharedString = format!("{id_prefix}-edge-label").into();
-    let max_label_left = (layout.width - 140.0).max(4.0);
     let max_label_top = (layout.height - 24.0).max(2.0);
     let edge_label_elements = layout.edges.iter().enumerate().filter_map(|(idx, edge)| {
         let text = edge.label_rows.first()?.clone();
+        let rect = compute_edge_label_rect(&layout, edge);
         Some(
             div()
                 .id((edge_label_prefix.clone(), idx))
                 .absolute()
-                .left(px((edge.label_x - 68.0).clamp(4.0, max_label_left)))
+                .left(px(rect.left))
                 .top(px((edge.label_y - 10.0).clamp(2.0, max_label_top)))
-                .w(px(136.))
+                .w(px(rect.width))
                 .flex()
                 .justify_center()
                 .child(
@@ -1085,26 +1103,7 @@ mod tests {
         };
         let lr_with_self = build_diagram_layout(&same_col);
         assert_eq!(lr_with_self.edges.len(), 1);
-
-        // Same-column LR route_edge expands canvas width past the right arc and label.
-        let mut box_top = measure_node_box(&same_col.nodes[0], None);
-        box_top.x = PAD_X;
-        box_top.y = PAD_Y;
-        let mut box_bot = measure_node_box(&same_col.nodes[1], None);
-        box_bot.x = PAD_X;
-        box_bot.y = PAD_Y + box_top.h + ROW_GAP_LR;
-        let mut total_w = PAD_X * 2.0 + BOX_W;
-        let mut total_h = 200.0;
-        let same_col_route = route_edge(
-            &box_top,
-            &box_bot,
-            &same_col.edges[1],
-            false,
-            &mut total_w,
-            &mut total_h,
-        );
-        assert!(same_col_route.c1x > box_top.x + box_top.w);
-        assert!(total_w >= box_top.x + box_top.w + 116.0 + PAD_X);
+        assert!(!lr_with_self.top_to_bottom);
 
         // Zero-edge group-order layering keeps lower group index on the left in LR mode.
         let zero_edges = ReviewDiagram {
@@ -1161,5 +1160,139 @@ mod tests {
         let up_edge = &tb_layout.edges[2];
         assert!(up_edge.y2 < up_edge.y1);
         assert!(up_edge.c1y < up_edge.y1);
+        assert!(tb_layout.top_to_bottom);
+    }
+
+    #[test]
+    fn wrap_diagram_text_marks_long_hyphenated_overflow_with_ellipsis() {
+        struct Case<'a> {
+            name: &'static str,
+            raw: &'a str,
+            max_chars: usize,
+            max_lines: usize,
+            expect_ellipsis: bool,
+            expect_lines: usize,
+        }
+
+        let token_49 = "a".repeat(49);
+        let token_50 = "a".repeat(50);
+        let token_51 = "a".repeat(51);
+        let token_57 = "p".repeat(57);
+        let token_58 = "p".repeat(58);
+        let token_59 = "p".repeat(59);
+
+        let cases = [
+            Case {
+                name: "49_chars_at_25x2_exact_fit",
+                raw: &token_49,
+                max_chars: 25,
+                max_lines: 2,
+                expect_ellipsis: false,
+                expect_lines: 2,
+            },
+            Case {
+                name: "50_chars_at_25x2_overflows",
+                raw: &token_50,
+                max_chars: 25,
+                max_lines: 2,
+                expect_ellipsis: true,
+                expect_lines: 2,
+            },
+            Case {
+                name: "51_chars_at_25x2_overflows",
+                raw: &token_51,
+                max_chars: 25,
+                max_lines: 2,
+                expect_ellipsis: true,
+                expect_lines: 2,
+            },
+            Case {
+                name: "57_chars_at_29x2_exact_fit",
+                raw: &token_57,
+                max_chars: 29,
+                max_lines: 2,
+                expect_ellipsis: false,
+                expect_lines: 2,
+            },
+            Case {
+                name: "58_chars_at_29x2_overflows",
+                raw: &token_58,
+                max_chars: 29,
+                max_lines: 2,
+                expect_ellipsis: true,
+                expect_lines: 2,
+            },
+            Case {
+                name: "59_chars_at_29x2_overflows",
+                raw: &token_59,
+                max_chars: 29,
+                max_lines: 2,
+                expect_ellipsis: true,
+                expect_lines: 2,
+            },
+        ];
+
+        for case in cases {
+            let lines = wrap_diagram_text(case.raw, case.max_chars, case.max_lines);
+            assert_eq!(lines.len(), case.expect_lines, "case {}", case.name);
+            for line in &lines {
+                assert!(
+                    line.chars().count() <= case.max_chars,
+                    "line exceeds max_chars in {}",
+                    case.name
+                );
+            }
+            let last = lines.last().expect("non-empty wrapped output");
+            assert_eq!(
+                last.ends_with("..."),
+                case.expect_ellipsis,
+                "ellipsis mismatch in {}: {lines:?}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn lr_forward_edge_label_stays_within_column_gap() {
+        let diag = ReviewDiagram {
+            direction: "lr".to_string(),
+            nodes: vec![
+                ReviewDiagramNode {
+                    id: "src".to_string(),
+                    label: "Source".to_string(),
+                    ..Default::default()
+                },
+                ReviewDiagramNode {
+                    id: "dst".to_string(),
+                    label: "Target".to_string(),
+                    ..Default::default()
+                },
+            ],
+            edges: vec![ReviewDiagramEdge {
+                from: "src".to_string(),
+                to: "dst".to_string(),
+                label: "streams events".to_string(),
+                style: String::new(),
+            }],
+            ..Default::default()
+        };
+        let layout = build_diagram_layout(&diag);
+        assert!(!layout.top_to_bottom);
+        let src = &layout.nodes[0];
+        let dst = &layout.nodes[1];
+        let edge = &layout.edges[0];
+        let rect = compute_edge_label_rect(&layout, edge);
+        assert!(
+            rect.left >= src.x + src.w + 4.0,
+            "left {} overlaps src right {}",
+            rect.left,
+            src.x + src.w
+        );
+        assert!(
+            rect.left + rect.width <= dst.x - 4.0,
+            "right {} overlaps dst left {}",
+            rect.left + rect.width,
+            dst.x
+        );
     }
 }
