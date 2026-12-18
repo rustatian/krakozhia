@@ -134,7 +134,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 
 ### Desktop App (macOS)
 
-The native macOS GPUI shell lives in `desktop/` and connects to gRPC `:9090`. Install Xcode `MetalToolchain` before building (`xcodebuild -downloadComponent MetalToolchain`), then run or test the desktop crate with Cargo:
+The native macOS GPUI shell is in `desktop/` and connects to gRPC `:9090`. Install Xcode `MetalToolchain` before you build (`xcodebuild -downloadComponent MetalToolchain`). Run or test the desktop crate with Cargo:
 
 ```sh
 cargo run --manifest-path desktop/Cargo.toml
