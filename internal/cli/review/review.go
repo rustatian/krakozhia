@@ -17,11 +17,11 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/reviewworker"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -113,10 +113,10 @@ Pushing a new revision to an existing review resets any prior approved status to
 				return err
 			}
 
-			var res server.CreateReviewResponse
+			var res api.CreateReviewResponse
 			existingID := strings.TrimSpace(reviewID)
 			if existingID != "" {
-				res, err = client.AddReviewRevision(ctx, existingID, &server.AddReviewRevisionRequest{
+				res, err = client.AddReviewRevision(ctx, existingID, &api.AddReviewRevisionRequest{
 					RepoFullName:   snap.RepoFullName,
 					Title:          strings.TrimSpace(title),
 					HeadSHA:        snap.HeadSHA,
@@ -126,7 +126,7 @@ Pushing a new revision to an existing review resets any prior approved status to
 					Files:          snap.Files,
 				})
 			} else {
-				res, err = client.CreateReview(ctx, &server.CreateReviewRequest{
+				res, err = client.CreateReview(ctx, &api.CreateReviewRequest{
 					Project:        snap.Project,
 					RepoFullName:   snap.RepoFullName,
 					Title:          snap.Title,
@@ -165,7 +165,7 @@ Pushing a new revision to an existing review resets any prior approved status to
 	return cmd
 }
 
-func printReviewPushSummary(stdout io.Writer, res *server.CreateReviewResponse) error {
+func printReviewPushSummary(stdout io.Writer, res *api.CreateReviewResponse) error {
 	if _, err := fmt.Fprintf(stdout, "Review URL: %s\nReview ID: %s\nProject: %s\nRevision: %d\nStatus: %s\nFiles (%d):\n",
 		res.URL, res.ReviewID, res.Project, res.Revision, res.Status, len(res.Files)); err != nil {
 		return err
@@ -277,7 +277,7 @@ Omit --ignore-approved after pushing a new revision; use --ignore-approved only 
 				if !errors.Is(err, context.DeadlineExceeded) || sigCtx.Err() != nil {
 					return err
 				}
-				ev = server.ReviewEvent{
+				ev = api.ReviewEvent{
 					Event:        "timeout",
 					ReviewID:     reviewID,
 					AfterComment: afterComment,
@@ -433,7 +433,7 @@ Use --mode delta on Revision 2+ to resume prior reviewer sessions and verify onl
 					reviewers = append(reviewers, trimmed)
 				}
 			}
-			res, err := client.StartReviewAudit(context.Background(), strings.TrimSpace(args[0]), &server.StartReviewAuditRequest{
+			res, err := client.StartReviewAudit(context.Background(), strings.TrimSpace(args[0]), &api.StartReviewAuditRequest{
 				Revision:     revision,
 				Mode:         strings.TrimSpace(mode),
 				BaseRevision: baseRevision,

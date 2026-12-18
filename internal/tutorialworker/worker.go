@@ -21,11 +21,11 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
 	"github.com/rustatian/krakozhia/internal/safefs"
 	"github.com/rustatian/krakozhia/internal/secrets"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -204,7 +204,7 @@ func (w *tutorialWorker) closeQueue() {
 	}
 }
 
-func (w *tutorialWorker) handleEvent(ev *server.TutorialEvent) error {
+func (w *tutorialWorker) handleEvent(ev *api.TutorialEvent) error {
 	if ev == nil {
 		return nil
 	}
@@ -342,7 +342,7 @@ func (w *tutorialWorker) logf(format string, args ...any) {
 }
 
 func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID string) {
-	claimResp, err := w.client.ClaimTutorial(ctx, tutorialID, &server.ClaimTutorialRequest{
+	claimResp, err := w.client.ClaimTutorial(ctx, tutorialID, &api.ClaimTutorialRequest{
 		WorkerID:          w.cfg.WorkerID,
 		StaleAfterSeconds: int(w.cfg.StaleAfter.Seconds()),
 	})
@@ -389,7 +389,7 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 			case <-hbCtx.Done():
 				return
 			case <-ticker.C:
-				if hbErr := w.client.HeartbeatTutorial(hbCtx, tutorialID, &server.HeartbeatTutorialRequest{
+				if hbErr := w.client.HeartbeatTutorial(hbCtx, tutorialID, &api.HeartbeatTutorialRequest{
 					WorkerID:   w.cfg.WorkerID,
 					ClaimToken: claimToken,
 				}); hbErr != nil {
@@ -441,7 +441,7 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 		return
 	}
 	if result.conversationID != "" && after.Tutorial.SourceConversationID != result.conversationID {
-		_, err := w.client.UpdateTutorialStatus(ctx, &server.UpdateTutorialStatusRequest{
+		_, err := w.client.UpdateTutorialStatus(ctx, &api.UpdateTutorialStatusRequest{
 			TutorialID:           tutorialID,
 			Status:               store.TutorialStatusReady,
 			SourceConversationID: result.conversationID,
@@ -505,7 +505,7 @@ afterQA:
 	if result.conversationID != "" &&
 		detail.Tutorial.Status == store.TutorialStatusReady &&
 		detail.Tutorial.SourceConversationID != result.conversationID {
-		_, _ = w.client.UpdateTutorialStatus(ctx, &server.UpdateTutorialStatusRequest{
+		_, _ = w.client.UpdateTutorialStatus(ctx, &api.UpdateTutorialStatusRequest{
 			TutorialID:           tutorialID,
 			Status:               store.TutorialStatusReady,
 			SourceConversationID: result.conversationID,
@@ -518,7 +518,7 @@ func (w *tutorialWorker) reportFailure(ctx context.Context, tutorialID, claimTok
 	if ctx.Err() != nil {
 		return
 	}
-	_, err := w.client.UpdateTutorialStatus(ctx, &server.UpdateTutorialStatusRequest{
+	_, err := w.client.UpdateTutorialStatus(ctx, &api.UpdateTutorialStatusRequest{
 		TutorialID:           tutorialID,
 		Status:               store.TutorialStatusFailed,
 		StatusMessage:        "Tutorial generation failed",

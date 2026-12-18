@@ -10,8 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -51,7 +51,7 @@ Use "krakozhia show <id>" (or "krakozhia show --note <id>" for notes) to read a 
 			if err != nil {
 				return err
 			}
-			resp, err := client.Search(context.Background(), server.SearchRequest{
+			resp, err := client.Search(context.Background(), api.SearchRequest{
 				Form:       store.FormHybrid,
 				Query:      clibase.TruncateRunes(query, clibase.MaxQueryRunes),
 				Kind:       kind,

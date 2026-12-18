@@ -17,9 +17,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/tutorialworker"
 )
@@ -133,7 +133,7 @@ When --tutorial is omitted, creates a new manual tutorial first; when --tutorial
 	return cmd
 }
 
-func printTutorialPushSummary(stdout io.Writer, res *server.PushTutorialStepsResponse) error {
+func printTutorialPushSummary(stdout io.Writer, res *api.PushTutorialStepsResponse) error {
 	if _, err := fmt.Fprintf(stdout, "Tutorial URL: %s\nTutorial ID: %s\nSteps (%d):\n",
 		res.URL, res.TutorialID, len(res.Steps)); err != nil {
 		return err
@@ -241,7 +241,7 @@ Pass --timeout 0 to wait indefinitely.`,
 				if !errors.Is(err, context.DeadlineExceeded) || sigCtx.Err() != nil {
 					return err
 				}
-				ev = server.TutorialEvent{
+				ev = api.TutorialEvent{
 					Event:        "timeout",
 					TutorialID:   tutorialID,
 					AfterComment: afterComment,

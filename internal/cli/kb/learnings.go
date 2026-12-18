@@ -11,9 +11,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -172,7 +172,7 @@ Agents should pass --status candidate unless the user explicitly asks to save an
 			if !c.Flags().Changed("agent") {
 				sourceAgent = cfg.SourceAgent
 			}
-			l, err := client.SaveLearning(context.Background(), server.SaveLearningRequest{
+			l, err := client.SaveLearning(context.Background(), api.SaveLearningRequest{
 				ID:          id,
 				Project:     project,
 				Languages:   langs,

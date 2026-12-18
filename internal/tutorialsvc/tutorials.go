@@ -1,0 +1,582 @@
+package tutorialsvc
+
+import (
+	"archive/tar"
+	"bytes"
+	"cmp"
+	"compress/gzip"
+	"context"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/httpx"
+	"github.com/rustatian/krakozhia/internal/store"
+)
+
+const (
+	defaultClaimStaleSeconds = 300
+	maxClaimStaleSeconds     = 24 * 60 * 60
+)
+
+func (s *Service) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	stepIndex, err := strconv.Atoi(strings.TrimSpace(r.PathValue("stepIndex")))
+	if err != nil || stepIndex < 0 {
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "stepIndex must be a non-negative integer"})
+		return
+	}
+	files, status, err := s.store.GetTutorialStepFiles(r.Context(), id, stepIndex)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	if status == store.TutorialStatusReady {
+		w.Header().Set("Cache-Control", "private, max-age=300")
+	} else {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	httpx.WriteJSON(w, http.StatusOK, api.TutorialStepFilesResponse{
+		TutorialID: id,
+		StepIndex:  stepIndex,
+		Files:      files,
+	})
+}
+
+func (s *Service) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
+	var req store.CreateTutorialInput
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	created, err := s.store.CreateTutorial(r.Context(), &req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	if created.Status == store.TutorialStatusRequested {
+		s.hub.publish(&api.TutorialEvent{
+			Event:         "tutorial.requested",
+			TutorialID:    created.ID,
+			ReviewID:      created.ReviewID,
+			Project:       created.Project,
+			Status:        created.Status,
+			StatusMessage: created.StatusMessage,
+		})
+	}
+	httpx.WriteJSON(w, http.StatusOK, api.TutorialSummaryResponse{
+		URL:      s.tutorialURL(r.Context(), r, created.ID),
+		Tutorial: created,
+	})
+}
+
+func (s *Service) handlePushTutorialSteps(w http.ResponseWriter, r *http.Request) {
+	tutorialID := strings.TrimSpace(r.PathValue("id"))
+	var req api.PushTutorialStepsRequest
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	manifests, err := s.store.ReplaceTutorialSteps(r.Context(), tutorialID, req.ClaimToken, req.Steps)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	s.hub.noteWorkerActivity(tutorialID)
+	httpx.WriteJSON(w, http.StatusOK, api.PushTutorialStepsResponse{
+		TutorialID: tutorialID,
+		URL:        s.tutorialURL(r.Context(), r, tutorialID),
+		Steps:      manifests,
+	})
+}
+
+func (s *Service) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
+	tutorialID := strings.TrimSpace(r.PathValue("id"))
+	var req api.ClaimTutorialRequest
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	staleSec := cmp.Or(req.StaleAfterSeconds, defaultClaimStaleSeconds)
+	if staleSec < 1 || staleSec > maxClaimStaleSeconds {
+		httpx.WriteError(w, httpx.BadRequestError{Msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)})
+		return
+	}
+	tut, claimed, err := s.store.ClaimTutorial(r.Context(), tutorialID, req.WorkerID, time.Duration(staleSec)*time.Second)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	if claimed {
+		s.hub.publish(&api.TutorialEvent{
+			Event:         "tutorial.status",
+			TutorialID:    tut.ID,
+			ReviewID:      tut.ReviewID,
+			Project:       tut.Project,
+			Status:        tut.Status,
+			StatusMessage: tut.StatusMessage,
+		})
+	}
+	httpx.WriteJSON(w, http.StatusOK, api.ClaimTutorialResponse{
+		Claimed:  claimed,
+		Tutorial: tut,
+	})
+}
+
+func (s *Service) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request) {
+	tutorialID := strings.TrimSpace(r.PathValue("id"))
+	var req api.HeartbeatTutorialRequest
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	if err := s.store.HeartbeatTutorial(r.Context(), tutorialID, req.WorkerID, req.ClaimToken, req.StatusMessage, req.SourceConversationID); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	if strings.TrimSpace(req.StatusMessage) != "" {
+		s.hub.publish(&api.TutorialEvent{
+			Event:         "tutorial.status",
+			TutorialID:    tutorialID,
+			Status:        store.TutorialStatusGenerating,
+			StatusMessage: strings.TrimSpace(req.StatusMessage),
+		})
+	}
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Service) handleUpdateTutorialStatus(w http.ResponseWriter, r *http.Request) {
+	tutorialID := strings.TrimSpace(r.PathValue("id"))
+	var req api.UpdateTutorialStatusRequest
+	if err := httpx.DecodeGzipJSON(w, r, &req); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	req.TutorialID = tutorialID
+	updated, err := s.updateTutorialStatus(r.Context(), &req)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, updated)
+}
+
+func (s *Service) handleListTutorials(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	rows, err := s.store.ListTutorials(r.Context(), &store.TutorialFilter{
+		Project:  strings.TrimSpace(q.Get("project")),
+		ReviewID: strings.TrimSpace(q.Get("review_id")),
+		Status:   strings.TrimSpace(q.Get("status")),
+		Limit:    httpx.ParseIntQuery(q.Get("limit"), 50),
+	})
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	out := make([]api.TutorialSummaryResponse, 0, len(rows))
+	for i := range rows {
+		row := &rows[i]
+		out = append(out, api.TutorialSummaryResponse{
+			URL:             s.tutorialURL(r.Context(), r, row.ID),
+			TutorialSummary: *row,
+		})
+	}
+	httpx.WriteJSON(w, http.StatusOK, struct {
+		Tutorials []api.TutorialSummaryResponse `json:"tutorials"`
+	}{Tutorials: out})
+}
+
+func (s *Service) handleGetTutorial(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	detail, err := s.store.GetTutorial(r.Context(), id)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	httpx.WriteJSON(w, http.StatusOK, api.TutorialDetailResponse{
+		URL:            s.tutorialURL(r.Context(), r, id),
+		TutorialDetail: detail,
+	})
+}
+
+func (s *Service) handleDeleteTutorial(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial id is required"})
+		return
+	}
+	if err := s.store.DeleteTutorial(r.Context(), id); err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	s.hub.publish(&api.TutorialEvent{
+		Event:      "tutorial.deleted",
+		TutorialID: id,
+	})
+	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
+}
+
+// RequestFromReview creates a Learn the PR tutorial request from an existing review and broadcasts a worker event.
+func (s *Service) RequestFromReview(ctx context.Context, reviewID, focusPrompt string) (store.Tutorial, error) {
+	created, err := s.store.RequestTutorialFromReview(ctx, reviewID, focusPrompt)
+	if err != nil {
+		return store.Tutorial{}, err
+	}
+	s.hub.publish(&api.TutorialEvent{
+		Event:         "tutorial.requested",
+		TutorialID:    created.ID,
+		ReviewID:      created.ReviewID,
+		Project:       created.Project,
+		Status:        created.Status,
+		StatusMessage: created.StatusMessage,
+	})
+	return created, nil
+}
+
+// Retry requeues a failed or cancelled tutorial and notifies connected workers.
+func (s *Service) Retry(ctx context.Context, tutorialID string) (store.Tutorial, error) {
+	updated, err := s.store.RetryTutorial(ctx, tutorialID)
+	if err != nil {
+		return store.Tutorial{}, err
+	}
+	s.hub.publish(&api.TutorialEvent{
+		Event:         "tutorial.requested",
+		TutorialID:    updated.ID,
+		ReviewID:      updated.ReviewID,
+		Project:       updated.Project,
+		Status:        updated.Status,
+		StatusMessage: updated.StatusMessage,
+	})
+	return updated, nil
+}
+
+// Cancel cancels an in-progress or queued tutorial and notifies connected workers and browsers.
+func (s *Service) Cancel(ctx context.Context, tutorialID string) (store.Tutorial, error) {
+	updated, err := s.store.CancelTutorial(ctx, tutorialID)
+	if err != nil {
+		return store.Tutorial{}, err
+	}
+	s.hub.publish(&api.TutorialEvent{
+		Event:         "tutorial.cancelled",
+		TutorialID:    updated.ID,
+		ReviewID:      updated.ReviewID,
+		Project:       updated.Project,
+		Status:        updated.Status,
+		StatusMessage: updated.StatusMessage,
+	})
+	return updated, nil
+}
+
+// SetStepCompleted toggles persistent step completion state and publishes an SSE update.
+func (s *Service) SetStepCompleted(ctx context.Context, tutorialID string, stepIndex int, completed bool) (store.TutorialStep, error) {
+	step, err := s.store.SetTutorialStepCompleted(ctx, tutorialID, stepIndex, completed)
+	if err != nil {
+		return store.TutorialStep{}, err
+	}
+	s.hub.publish(&api.TutorialEvent{
+		Event:      "step.completed",
+		TutorialID: tutorialID,
+		StepIndex:  new(step.StepIndex),
+		Completed:  new(step.Completed),
+	})
+	return step, nil
+}
+
+// CreateComment persists a human learner question or reply and publishes an SSE notification.
+func (s *Service) CreateComment(ctx context.Context, in *store.AddTutorialCommentInput) (store.TutorialComment, error) {
+	if in.ParentID != nil {
+		in.SetParentStatus = store.CommentStatusOpen
+	}
+	if strings.TrimSpace(in.Side) == "" {
+		if strings.TrimSpace(in.FilePath) == "" {
+			in.Side = store.TutorialCommentSideGeneral
+		} else {
+			in.Side = store.TutorialCommentSideFile
+		}
+	}
+	in.Author = store.CommentAuthorHuman
+	created, err := s.store.AddTutorialComment(ctx, in)
+	if err != nil {
+		return store.TutorialComment{}, err
+	}
+	evType := "tutorial.comment.created"
+	if in.ParentID != nil {
+		evType = "comment.replied"
+	}
+	s.hub.publish(&api.TutorialEvent{
+		Event:        evType,
+		TutorialID:   created.TutorialID,
+		StepIndex:    new(created.StepIndex),
+		Comment:      &created,
+		AfterComment: created.ID,
+	})
+	return created, nil
+}
+
+// UpdateCommentStatus updates a tutorial Q&A comment thread status and notifies SSE watchers.
+func (s *Service) UpdateCommentStatus(ctx context.Context, tutorialID string, commentID int64, status string) (store.TutorialComment, error) {
+	cleanStatus := strings.TrimSpace(status)
+	if cleanStatus != store.CommentStatusResolved && cleanStatus != store.CommentStatusOpen {
+		return store.TutorialComment{}, fmt.Errorf("%w: status must be resolved or open", store.ErrInvalidInput)
+	}
+	updated, err := s.store.UpdateTutorialCommentStatus(ctx, tutorialID, commentID, cleanStatus)
+	if err != nil {
+		return store.TutorialComment{}, err
+	}
+	s.hub.publish(&api.TutorialEvent{
+		Event:      "comment.status",
+		TutorialID: tutorialID,
+		StepIndex:  new(updated.StepIndex),
+		Status:     updated.Status,
+		Comment:    &updated,
+	})
+	return updated, nil
+}
+
+func (s *Service) handleDownloadTutorialArchive(w http.ResponseWriter, r *http.Request) {
+	tutorialID := strings.TrimSpace(r.PathValue("id"))
+	detail, err := s.store.GetTutorial(r.Context(), tutorialID)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	if len(detail.Steps) == 0 {
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial has no uploaded steps"})
+		return
+	}
+
+	targetStep := detail.Steps[len(detail.Steps)-1].StepIndex
+	if rawStep := strings.TrimSpace(r.URL.Query().Get("step")); rawStep != "" {
+		parsed, err := strconv.Atoi(rawStep)
+		if err != nil || parsed < 0 || parsed > detail.Steps[len(detail.Steps)-1].StepIndex {
+			httpx.WriteError(w, httpx.BadRequestError{Msg: "invalid step query parameter"})
+			return
+		}
+		targetStep = parsed
+	}
+
+	archiveBytes, filename, err := buildTutorialArchiveTarGz(&detail, targetStep)
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s.tar.gz"`, filename))
+	w.Header().Set("Content-Length", strconv.Itoa(len(archiveBytes)))
+	_, _ = w.Write(archiveBytes) //nolint:gosec // binary application/gzip attachment served with nosniff.
+}
+
+func buildTutorialArchiveTarGz(detail *store.TutorialDetail, targetStep int) ([]byte, string, error) {
+	tree := make(map[string]string)
+	for i := range detail.Files {
+		f := &detail.Files[i]
+		if f.StepIndex > targetStep {
+			continue
+		}
+		cleanPath, err := store.ValidateRelativePath(f.Path)
+		if err != nil {
+			return nil, "", err
+		}
+		if f.ChangeType == store.FileChangeDeleted {
+			delete(tree, cleanPath)
+			continue
+		}
+		tree[cleanPath] = f.AfterContent
+	}
+
+	slug := sanitizeArchiveSlug(detail.Tutorial.Title, detail.Tutorial.ID)
+	modTime := detail.Tutorial.UpdatedAt.UTC()
+	if modTime.IsZero() {
+		modTime = time.Unix(0, 0).UTC()
+	}
+
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+
+	for _, relPath := range slices.Sorted(maps.Keys(tree)) {
+		content := tree[relPath]
+		mode := int64(0o644)
+		if strings.HasSuffix(relPath, ".sh") {
+			mode = 0o755
+		}
+		hdr := &tar.Header{
+			Name:     slug + "/" + relPath,
+			Mode:     mode,
+			Size:     int64(len(content)),
+			ModTime:  modTime,
+			Typeflag: tar.TypeReg,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return nil, "", err
+		}
+		if _, err := io.WriteString(tw, content); err != nil {
+			return nil, "", err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, "", err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, "", err
+	}
+	return buf.Bytes(), slug, nil
+}
+
+func sanitizeArchiveSlug(title, fallback string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(title)) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			lastDash = false
+		case r == '-' || r == '_' || unicode.IsSpace(r):
+			if b.Len() > 0 && !lastDash {
+				b.WriteByte('-')
+				lastDash = true
+			}
+		}
+		if b.Len() >= 48 {
+			break
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		return fallback
+	}
+	return slug
+}
+
+func (s *Service) saveTutorialNotes(ctx context.Context, req *store.SaveTutorialNotesInput) (api.SaveTutorialNotesResponse, error) {
+	if req == nil {
+		return api.SaveTutorialNotesResponse{}, httpx.BadRequestError{Msg: "request is required"}
+	}
+	res, err := s.store.SaveTutorialNotes(ctx, req)
+	if err != nil {
+		return api.SaveTutorialNotesResponse{}, err
+	}
+	s.hub.noteWorkerActivity(res.ID)
+	s.hub.publish(&api.TutorialEvent{
+		Event:         "tutorial.status",
+		TutorialID:    res.ID,
+		Status:        res.Status,
+		StatusMessage: "ready",
+	})
+	return api.SaveTutorialNotesResponse{
+		TutorialID:   res.ID,
+		Status:       res.Status,
+		URL:          s.tutorialURL(ctx, nil, res.ID),
+		StepCount:    res.StepCount,
+		SectionCount: res.SectionCount,
+		NoteCount:    res.NoteCount,
+	}, nil
+}
+
+func (s *Service) updateTutorialStatus(ctx context.Context, req *api.UpdateTutorialStatusRequest) (store.Tutorial, error) {
+	if req == nil {
+		return store.Tutorial{}, httpx.BadRequestError{Msg: "request is required"}
+	}
+	updated, err := s.store.UpdateTutorialStatus(ctx, &store.UpdateTutorialStatusInput{
+		TutorialID:           req.TutorialID,
+		Status:               req.Status,
+		StatusMessage:        req.StatusMessage,
+		ErrorMessage:         req.ErrorMessage,
+		SourceConversationID: req.SourceConversationID,
+		ClaimToken:           req.ClaimToken,
+	})
+	if err != nil {
+		return store.Tutorial{}, err
+	}
+	if updated.Status != store.TutorialStatusGenerating {
+		s.hub.clearReplying(updated.ID)
+	}
+	s.hub.publish(&api.TutorialEvent{
+		Event:         "tutorial.status",
+		TutorialID:    updated.ID,
+		ReviewID:      updated.ReviewID,
+		Project:       updated.Project,
+		Status:        updated.Status,
+		StatusMessage: updated.StatusMessage,
+		ErrorMessage:  updated.ErrorMessage,
+	})
+	return updated, nil
+}
+
+func (s *Service) replyTutorialComment(ctx context.Context, in *mcpReplyTutorialCommentInput) (store.TutorialComment, error) {
+	if in == nil {
+		return store.TutorialComment{}, httpx.BadRequestError{Msg: "reply input is required"}
+	}
+	if in.CommentID <= 0 {
+		return store.TutorialComment{}, httpx.BadRequestError{Msg: "positive comment_id is required"}
+	}
+	cleanID := strings.TrimSpace(in.TutorialID)
+	cleanStatus := cmp.Or(strings.TrimSpace(in.Status), store.CommentStatusAddressed)
+	reply, err := s.store.AddTutorialComment(ctx, &store.AddTutorialCommentInput{
+		TutorialID:      cleanID,
+		ParentID:        new(in.CommentID),
+		Author:          store.CommentAuthorAgent,
+		Body:            in.Body,
+		References:      in.References,
+		SetParentStatus: cleanStatus,
+	})
+	if err != nil {
+		return store.TutorialComment{}, err
+	}
+	s.hub.noteWorkerActivity(cleanID)
+	s.hub.publish(&api.TutorialEvent{
+		Event:      "comment.replied",
+		TutorialID: cleanID,
+		StepIndex:  new(reply.StepIndex),
+		Comment:    &reply,
+	})
+	return reply, nil
+}
+
+func toMCPGetTutorialResponse(tutorialURL string, detail *store.TutorialDetail) api.MCPGetTutorialResponse {
+	filesByStep := make(map[int][]store.TutorialFileManifest)
+	for i := range detail.Files {
+		f := &detail.Files[i]
+		lineCount := store.CountLines(f.AfterContent)
+		if f.ChangeType == store.FileChangeDeleted {
+			lineCount = store.CountLines(f.BeforeContent)
+		}
+		filesByStep[f.StepIndex] = append(filesByStep[f.StepIndex], store.TutorialFileManifest{
+			Path:         f.Path,
+			ChangeType:   f.ChangeType,
+			Language:     f.Language,
+			LineCount:    lineCount,
+			AddedLines:   f.AddedLines,
+			DeletedLines: f.DeletedLines,
+		})
+	}
+	steps := make([]api.MCPTutorialStepStats, 0, len(detail.Steps))
+	for i := range detail.Steps {
+		st := &detail.Steps[i]
+		steps = append(steps, api.MCPTutorialStepStats{
+			StepIndex: st.StepIndex,
+			Title:     st.Title,
+			SummaryMD: st.SummaryMD,
+			CommitSHA: st.CommitSHA,
+			Completed: st.Completed,
+			Sections:  st.Sections,
+			Checks:    st.Checks,
+			Files:     filesByStep[st.StepIndex],
+		})
+	}
+	return api.MCPGetTutorialResponse{
+		URL:      tutorialURL,
+		Tutorial: detail.Tutorial,
+		Steps:    steps,
+		Notes:    detail.Notes,
+		Comments: detail.Comments,
+	}
+}

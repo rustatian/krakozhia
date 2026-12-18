@@ -14,38 +14,38 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/githubsync"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
 type fakeServerState struct {
 	hashes            map[string]string
 	chatHashes        map[string]string
-	ingestedChats     []server.IngestChatsRequest
-	syncedBatches     []server.SyncNotesRequest
-	searchRequests    []server.SearchRequest
-	searchResponse    server.SearchResponse
+	ingestedChats     []api.IngestChatsRequest
+	syncedBatches     []api.SyncNotesRequest
+	searchRequests    []api.SearchRequest
+	searchResponse    api.SearchResponse
 	relatedResp       store.RelatedResult
 	lastRelatedQuery  string
-	savedDocs         []server.SaveDocumentRequest
+	savedDocs         []api.SaveDocumentRequest
 	recordedBench     []store.RecordBenchmarkInput
-	docResp           server.GetDocumentResponse
+	docResp           api.GetDocumentResponse
 	noteResp          store.Note
 	listDocs          []store.Document
 	benchRows         []store.Benchmark
 	ghSyncResp        githubsync.SyncSummary
 	ghSyncCalls       int
 	instructions      store.GlobalInstructions
-	savedInstructions []server.SaveGlobalInstructionsRequest
+	savedInstructions []api.SaveGlobalInstructionsRequest
 	instructionsUnch  bool
 	learnings         []store.Learning
-	savedLearnings    []server.SaveLearningRequest
-	statusUpdates     []server.UpdateLearningStatusRequest
-	projectUpdates    []server.UpdateLearningProjectRequest
-	languageUpdates   []server.UpdateLearningLanguagesRequest
+	savedLearnings    []api.SaveLearningRequest
+	statusUpdates     []api.UpdateLearningStatusRequest
+	projectUpdates    []api.UpdateLearningProjectRequest
+	languageUpdates   []api.UpdateLearningLanguagesRequest
 	deletedLearnings  []string
 	syncNotesErrs     []string
 	lastLearningQuery string
@@ -61,7 +61,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/search":
-			var req server.SearchRequest
+			var req api.SearchRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -74,7 +74,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/notes/hashes":
 			_ = json.NewEncoder(w).Encode(map[string]any{"hashes": st.hashes})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/notes/sync":
-			var req server.SyncNotesRequest
+			var req api.SyncNotesRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -84,7 +84,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 			if len(st.syncNotesErrs) > 0 {
 				deleted = 0
 			}
-			_ = json.NewEncoder(w).Encode(server.SyncNotesResponse{
+			_ = json.NewEncoder(w).Encode(api.SyncNotesResponse{
 				Written: len(req.Notes),
 				Deleted: deleted,
 				Errors:  st.syncNotesErrs,
@@ -92,20 +92,20 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/chats/hashes":
 			_ = json.NewEncoder(w).Encode(map[string]any{"hashes": st.chatHashes})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/chats/ingest":
-			var req server.IngestChatsRequest
+			var req api.IngestChatsRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
 			st.ingestedChats = append(st.ingestedChats, req)
-			_ = json.NewEncoder(w).Encode(server.IngestChatsResponse{
+			_ = json.NewEncoder(w).Encode(api.IngestChatsResponse{
 				Queued: len(req.Chats),
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/github/sync":
 			st.ghSyncCalls++
 			_ = json.NewEncoder(w).Encode(st.ghSyncResp)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/documents":
-			var req server.SaveDocumentRequest
+			var req api.SaveDocumentRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -144,7 +144,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/instructions":
 			_ = json.NewEncoder(w).Encode(st.instructions)
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/instructions":
-			var req server.SaveGlobalInstructionsRequest
+			var req api.SaveGlobalInstructionsRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -163,7 +163,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 			st.lastLearningQuery = r.URL.RawQuery
 			_ = json.NewEncoder(w).Encode(map[string]any{"learnings": st.learnings})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings":
-			var req server.SaveLearningRequest
+			var req api.SaveLearningRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -173,7 +173,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 			if status == "" {
 				status = "active"
 			}
-			_ = json.NewEncoder(w).Encode(server.SaveLearningResponse{
+			_ = json.NewEncoder(w).Encode(api.SaveLearningResponse{
 				ID:          req.ID,
 				Project:     req.Project,
 				Languages:   req.Languages,
@@ -187,7 +187,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 				Warning:     store.LearningLengthWarning(req.Content),
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings/status":
-			var req server.UpdateLearningStatusRequest
+			var req api.UpdateLearningStatusRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -202,7 +202,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 				UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings/project":
-			var req server.UpdateLearningProjectRequest
+			var req api.UpdateLearningProjectRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -222,7 +222,7 @@ func newTestAPIServer(t *testing.T, token string, st *fakeServerState) *httptest
 				UpdatedAt: time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/learnings/languages":
-			var req server.UpdateLearningLanguagesRequest
+			var req api.UpdateLearningLanguagesRequest
 			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -359,7 +359,7 @@ func TestRecallHookBehavior(t *testing.T) {
 	updated := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC)
 
 	st := &fakeServerState{
-		searchResponse: server.SearchResponse{
+		searchResponse: api.SearchResponse{
 			Hits: []store.SearchHit{
 				{
 					Kind:        "note",
@@ -631,7 +631,7 @@ func TestSaveShowListBenchAndEval(t *testing.T) {
 	now := time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC)
 
 	st := &fakeServerState{
-		docResp: server.GetDocumentResponse{
+		docResp: api.GetDocumentResponse{
 			Kind:     "document",
 			Document: &store.Document{ID: "proj/spec", ContentMD: "# Spec\n\nBody.\n"},
 		},
@@ -642,7 +642,7 @@ func TestSaveShowListBenchAndEval(t *testing.T) {
 		benchRows: []store.Benchmark{
 			{ID: 1, Project: "proj", Suite: "eval", Metric: "recall", Value: 0.9, Unit: "ratio", Status: "baseline", RecordedAt: now},
 		},
-		searchResponse: server.SearchResponse{
+		searchResponse: api.SearchResponse{
 			Hits: []store.SearchHit{
 				{Kind: "note", ID: "-p/rel", Distance: &dHit, TextScore: &tHit, UpdatedAt: now},
 				{Kind: "note", ID: "-p/other", Distance: &dMiss, TextScore: &tMiss, UpdatedAt: now},
@@ -1258,7 +1258,7 @@ func TestCLIProjectCommands(t *testing.T) {
 		gotAliases []aliasReq
 		gotDeleted []string
 	)
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer test-token" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -1314,9 +1314,9 @@ func TestCLIProjectCommands(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	defer api.Close()
+	defer srv.Close()
 
-	setupTestEnv(t, api.URL, "test-token")
+	setupTestEnv(t, srv.URL, "test-token")
 
 	var out, errBuf bytes.Buffer
 	if err := cli.Run([]string{"project", "merge", "core", "rapira"}, nil, &out, &errBuf); err != nil {
@@ -1388,7 +1388,7 @@ func TestCLIReviewRegressions(t *testing.T) {
 	st := &fakeServerState{
 		hashes:        map[string]string{"-proj/gone": "old-hash"},
 		syncNotesErrs: []string{"delete: db unavailable"},
-		searchResponse: server.SearchResponse{
+		searchResponse: api.SearchResponse{
 			Hits: []store.SearchHit{
 				{
 					Kind:      "note",
@@ -1713,22 +1713,22 @@ func TestEvalNDCGDegradedAndRerankGate(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		var req server.SearchRequest
+		var req api.SearchRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		var resp server.SearchResponse
+		var resp api.SearchResponse
 		switch req.Query {
 		case "clean positive":
 			if req.Rerank {
-				resp = server.SearchResponse{
+				resp = api.SearchResponse{
 					Hits: []store.SearchHit{
 						{Kind: "note", ID: "-p/rel", Distance: new(0.30), TextScore: new(0.80), RerankScore: new(3.5), UpdatedAt: now},
 					},
 				}
 			} else {
-				resp = server.SearchResponse{
+				resp = api.SearchResponse{
 					Hits: []store.SearchHit{
 						{Kind: "note", ID: "-p/noise", Distance: new(0.25), TextScore: new(0.85), UpdatedAt: now},
 						{Kind: "note", ID: "-p/rel", Distance: new(0.30), TextScore: new(0.80), UpdatedAt: now},
@@ -1737,20 +1737,20 @@ func TestEvalNDCGDegradedAndRerankGate(t *testing.T) {
 			}
 		case "clean negative":
 			if req.Rerank {
-				resp = server.SearchResponse{
+				resp = api.SearchResponse{
 					Hits: []store.SearchHit{
 						{Kind: "note", ID: "-p/fp", Distance: new(0.30), TextScore: new(0.85), RerankScore: new(-3.0), UpdatedAt: now},
 					},
 				}
 			} else {
-				resp = server.SearchResponse{
+				resp = api.SearchResponse{
 					Hits: []store.SearchHit{
 						{Kind: "note", ID: "-p/fp", Distance: new(0.30), TextScore: new(0.85), UpdatedAt: now},
 					},
 				}
 			}
 		case "degraded positive":
-			resp = server.SearchResponse{
+			resp = api.SearchResponse{
 				Degraded: req.Form != store.FormText,
 				Hits:     []store.SearchHit{},
 			}

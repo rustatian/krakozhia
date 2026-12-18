@@ -1,9 +1,7 @@
-package server
+package reviewsvc
 
 import (
 	"cmp"
-	json "encoding/json/v2"
-	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -13,43 +11,20 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-// Live agent presence states exposed over SSE.
 const (
-	AgentStatusListening = "listening"
-	AgentStatusReplying  = "replying"
-	AgentStatusOffline   = "offline"
-
 	humanCommentReplyGrace = 90 * time.Second
 	agentActivityGrace     = 15 * time.Second
-	sseKeepaliveInterval   = 25 * time.Second
-	sseWriteTimeout        = 15 * time.Second
 )
-
-// ReviewEvent represents one live review lifecycle or comment event streamed over SSE.
-type ReviewEvent struct {
-	Event             string               `json:"event"`
-	ReviewID          string               `json:"review_id"`
-	Revision          int                  `json:"revision,omitzero"`
-	Status            string               `json:"status,omitempty"`
-	AuditID           string               `json:"audit_id,omitempty"`
-	AuditStatus       string               `json:"audit_status,omitempty"`
-	FindingID         int64                `json:"finding_id,omitzero"`
-	Comment           *store.ReviewComment `json:"comment,omitempty"`
-	FileID            int64                `json:"file_id,omitzero"`
-	Viewed            *bool                `json:"viewed,omitempty"`
-	AgentStatus       string               `json:"agent_status,omitempty"`
-	Watchers          int                  `json:"watchers,omitzero"`
-	ReplyingCommentID int64                `json:"replying_comment_id,omitzero"`
-	AfterComment      int64                `json:"next_after_comment,omitzero"`
-}
 
 type reviewSubscriber struct {
 	reviewID string
 	isAgent  bool
-	ch       chan ReviewEvent
+	ch       chan api.ReviewEvent
 }
 
 type reviewRoom struct {
@@ -63,16 +38,16 @@ type reviewRoom struct {
 
 func (r *reviewRoom) presenceStatus(now time.Time) string {
 	if r.agentWatchers > 0 {
-		return AgentStatusListening
+		return api.AgentStatusListening
 	}
 	if !r.replyingUntil.IsZero() && now.Before(r.replyingUntil) {
-		return AgentStatusReplying
+		return api.AgentStatusReplying
 	}
-	return AgentStatusOffline
+	return api.AgentStatusOffline
 }
 
 func (r *reviewRoom) activeReplyingCommentID(now time.Time) int64 {
-	if r.presenceStatus(now) != AgentStatusReplying {
+	if r.presenceStatus(now) != api.AgentStatusReplying {
 		return 0
 	}
 	return r.replyingCommentID
@@ -95,7 +70,7 @@ func newReviewEventHub() *reviewEventHub {
 		rooms:        map[string]*reviewRoom{},
 		humanGrace:   humanCommentReplyGrace,
 		activityTTL:  agentActivityGrace,
-		keepaliveDur: sseKeepaliveInterval,
+		keepaliveDur: httpx.SSEKeepaliveInterval,
 		done:         make(chan struct{}),
 	}
 }
@@ -168,7 +143,7 @@ func (h *reviewEventHub) onGraceExpired(reviewID string, gen uint64) {
 		h.mu.Unlock()
 		return
 	}
-	presence := ReviewEvent{
+	presence := api.ReviewEvent{
 		Event:             "presence",
 		ReviewID:          reviewID,
 		AgentStatus:       room.presenceStatus(now),
@@ -180,7 +155,7 @@ func (h *reviewEventHub) onGraceExpired(reviewID string, gen uint64) {
 	fanOutReviewEvent(subs, &presence)
 }
 
-func fanOutReviewEvent(subs []*reviewSubscriber, ev *ReviewEvent) {
+func fanOutReviewEvent(subs []*reviewSubscriber, ev *api.ReviewEvent) {
 	for _, sub := range subs {
 		select {
 		case sub.ch <- *ev:
@@ -203,14 +178,14 @@ func (h *reviewEventHub) isAgentOnline(reviewID string) bool {
 		return false
 	}
 	st := room.presenceStatus(time.Now())
-	return st == AgentStatusListening || st == AgentStatusReplying
+	return st == api.AgentStatusListening || st == api.AgentStatusReplying
 }
 
-func (h *reviewEventHub) subscribe(reviewID string, isAgent bool) (*reviewSubscriber, ReviewEvent) {
+func (h *reviewEventHub) subscribe(reviewID string, isAgent bool) (*reviewSubscriber, api.ReviewEvent) {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		return nil, ReviewEvent{Event: "presence", ReviewID: reviewID, AgentStatus: AgentStatusOffline}
+		return nil, api.ReviewEvent{Event: "presence", ReviewID: reviewID, AgentStatus: api.AgentStatusOffline}
 	}
 	now := time.Now()
 	room := h.getOrCreateRoomLocked(reviewID)
@@ -219,7 +194,7 @@ func (h *reviewEventHub) subscribe(reviewID string, isAgent bool) (*reviewSubscr
 	sub := &reviewSubscriber{
 		reviewID: reviewID,
 		isAgent:  isAgent,
-		ch:       make(chan ReviewEvent, 32),
+		ch:       make(chan api.ReviewEvent, 32),
 	}
 	existing := slices.Collect(maps.Keys(room.subs))
 	if isAgent {
@@ -227,7 +202,7 @@ func (h *reviewEventHub) subscribe(reviewID string, isAgent bool) (*reviewSubscr
 	}
 	room.subs[sub] = struct{}{}
 
-	presence := ReviewEvent{
+	presence := api.ReviewEvent{
 		Event:             "presence",
 		ReviewID:          reviewID,
 		AgentStatus:       room.presenceStatus(now),
@@ -265,7 +240,7 @@ func (h *reviewEventHub) unsubscribe(sub *reviewSubscriber) {
 
 	nextStatus := room.presenceStatus(now)
 	var subs []*reviewSubscriber
-	var presence ReviewEvent
+	var presence api.ReviewEvent
 	if len(room.subs) == 0 && room.agentWatchers == 0 && (room.replyingUntil.IsZero() || !now.Before(room.replyingUntil)) {
 		if room.timer != nil {
 			room.timer.Stop()
@@ -277,7 +252,7 @@ func (h *reviewEventHub) unsubscribe(sub *reviewSubscriber) {
 	}
 	if nextStatus != prevStatus {
 		subs = slices.Collect(maps.Keys(room.subs))
-		presence = ReviewEvent{
+		presence = api.ReviewEvent{
 			Event:             "presence",
 			ReviewID:          sub.reviewID,
 			AgentStatus:       nextStatus,
@@ -313,10 +288,10 @@ func (h *reviewEventHub) noteAgentActivity(reviewID string) {
 	}
 	nextStatus := room.presenceStatus(now)
 	var subs []*reviewSubscriber
-	var presence ReviewEvent
+	var presence api.ReviewEvent
 	if nextStatus != prevStatus {
 		subs = slices.Collect(maps.Keys(room.subs))
-		presence = ReviewEvent{
+		presence = api.ReviewEvent{
 			Event:             "presence",
 			ReviewID:          reviewID,
 			AgentStatus:       nextStatus,
@@ -331,7 +306,7 @@ func (h *reviewEventHub) noteAgentActivity(reviewID string) {
 	}
 }
 
-func (h *reviewEventHub) publish(ev *ReviewEvent) {
+func (h *reviewEventHub) publish(ev *api.ReviewEvent) {
 	if h == nil || ev == nil || ev.ReviewID == "" {
 		return
 	}
@@ -354,7 +329,7 @@ func (h *reviewEventHub) publish(ev *ReviewEvent) {
 			if ev.Comment.ParentID != nil {
 				rootID = *ev.Comment.ParentID
 			}
-			if room.agentWatchers > 0 || room.presenceStatus(now) == AgentStatusReplying {
+			if room.agentWatchers > 0 || room.presenceStatus(now) == api.AgentStatusReplying {
 				h.setGraceLocked(ev.ReviewID, room, now, h.humanGrace)
 				room.replyingCommentID = rootID
 			}
@@ -364,13 +339,13 @@ func (h *reviewEventHub) publish(ev *ReviewEvent) {
 			}
 		}
 	}
-	var extraPresence *ReviewEvent
+	var extraPresence *api.ReviewEvent
 	nextReplying := room.activeReplyingCommentID(now)
-	if room.presenceStatus(now) == AgentStatusReplying && nextReplying != prevReplying {
-		extraPresence = &ReviewEvent{
+	if room.presenceStatus(now) == api.AgentStatusReplying && nextReplying != prevReplying {
+		extraPresence = &api.ReviewEvent{
 			Event:             "presence",
 			ReviewID:          ev.ReviewID,
-			AgentStatus:       AgentStatusReplying,
+			AgentStatus:       api.AgentStatusReplying,
 			Watchers:          room.agentWatchers,
 			ReplyingCommentID: nextReplying,
 		}
@@ -393,54 +368,46 @@ func (h *reviewEventHub) publish(ev *ReviewEvent) {
 	}
 }
 
-func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	if reviewID == "" {
-		writeError(w, badRequestError{msg: "review_id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "review_id is required"})
 		return
 	}
-	var afterComment int64
-	if raw := strings.TrimSpace(r.URL.Query().Get("after_comment")); raw != "" {
-		parsed, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || parsed < 0 {
-			writeError(w, badRequestError{msg: "after_comment must be a non-negative integer"})
-			return
-		}
-		afterComment = parsed
+	afterComment, err := httpx.ParseNonNegativeInt64Query(r, "after_comment")
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
 	}
 	var ignoreApproved bool
 	if raw := strings.TrimSpace(r.URL.Query().Get("ignore_approved")); raw != "" {
 		parsed, err := strconv.ParseBool(raw)
 		if err != nil {
-			writeError(w, badRequestError{msg: "ignore_approved must be a boolean"})
+			httpx.WriteError(w, httpx.BadRequestError{Msg: "ignore_approved must be a boolean"})
 			return
 		}
 		ignoreApproved = parsed
 	}
-	var ignoreApprovedRev int
-	if raw := strings.TrimSpace(r.URL.Query().Get("ignore_approved_revision")); raw != "" {
-		parsed, err := strconv.Atoi(raw)
-		if err != nil || parsed < 0 {
-			writeError(w, badRequestError{msg: "ignore_approved_revision must be a non-negative integer"})
-			return
-		}
-		ignoreApprovedRev = parsed
+	ignoreApprovedRev, err := httpx.ParseNonNegativeIntQuery(r, "ignore_approved_revision")
+	if err != nil {
+		httpx.WriteError(w, err)
+		return
 	}
 	if s.store == nil {
-		writeError(w, serviceUnavailableError{msg: "store unavailable"})
+		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
 		return
 	}
 
 	// Subscribe before reading Postgres so concurrent browser comments cannot slip between query and stream attach.
-	sub, _ := s.reviewHub.subscribe(reviewID, true)
+	sub, _ := s.hub.subscribe(reviewID, true)
 	if sub == nil {
 		return
 	}
-	defer s.reviewHub.unsubscribe(sub)
+	defer s.hub.unsubscribe(sub)
 
 	watchState, err := s.store.ListHumanReviewCommentsAfter(r.Context(), reviewID, afterComment)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	missed := watchState.Comments
@@ -458,15 +425,15 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 	if len(missed) == 0 && reviewStatus != store.ReviewStatusArchived && (reviewStatus != store.ReviewStatusApproved || ignoreApproved) {
 		pendingAudit, err = s.store.GetPendingReviewAuditWakeup(r.Context(), reviewID)
 		if err != nil {
-			writeError(w, err)
+			httpx.WriteError(w, err)
 			return
 		}
 	}
 
 	w.Header().Set("X-Review-Status", reviewStatus)
 	w.Header().Set("X-Review-Revision", strconv.Itoa(currentRevision))
-	rc := beginReviewSSE(w)
-	if err := writeAndFlushSSE(rc, func() error {
+	rc := httpx.BeginSSE(w)
+	if err := httpx.WriteAndFlushSSE(rc, func() error {
 		_, err := fmt.Fprint(w, ": connected\n\n")
 		return err
 	}); err != nil {
@@ -482,7 +449,7 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 			if c.ParentID != nil {
 				evType = "comment.replied"
 			}
-			if err := writeReviewSSEEvent(w, rc, &ReviewEvent{
+			if err := httpx.WriteSSEEvent(w, rc, evType, &api.ReviewEvent{
 				Event:        evType,
 				ReviewID:     reviewID,
 				Revision:     c.Revision,
@@ -496,7 +463,7 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 		lastCursor = replayMaxID
 	} else {
 		if reviewStatus == store.ReviewStatusArchived || (reviewStatus == store.ReviewStatusApproved && !ignoreApproved) {
-			_ = writeReviewSSEEvent(w, rc, &ReviewEvent{
+			_ = httpx.WriteSSEEvent(w, rc, "review.status", &api.ReviewEvent{
 				Event:        "review.status",
 				ReviewID:     reviewID,
 				Revision:     currentRevision,
@@ -506,7 +473,7 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		if pendingAudit != nil {
-			if err := writeReviewSSEEvent(w, rc, &ReviewEvent{
+			if err := httpx.WriteSSEEvent(w, rc, pendingAudit.Event, &api.ReviewEvent{
 				Event:        pendingAudit.Event,
 				ReviewID:     reviewID,
 				Revision:     pendingAudit.Revision,
@@ -519,14 +486,14 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 		}
 	}
 
-	keepalive := time.NewTicker(s.reviewHub.keepaliveDur)
+	keepalive := time.NewTicker(s.hub.keepaliveDur)
 	defer keepalive.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.reviewHub.done:
+		case <-s.hub.done:
 			return
 		case ev := <-sub.ch:
 			if ev.Event == "revision.created" ||
@@ -548,14 +515,14 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 			if ev.AfterComment == 0 && lastCursor > 0 {
 				ev.AfterComment = lastCursor
 			}
-			if err := writeReviewSSEEvent(w, rc, &ev); err != nil {
+			if err := httpx.WriteSSEEvent(w, rc, ev.Event, &ev); err != nil {
 				return
 			}
 			if ev.Event == "review.deleted" {
 				return
 			}
 		case <-keepalive.C:
-			if err := writeAndFlushSSE(rc, func() error {
+			if err := httpx.WriteAndFlushSSE(rc, func() error {
 				_, err := fmt.Fprint(w, ": keepalive\n\n")
 				return err
 			}); err != nil {
@@ -565,55 +532,55 @@ func (s *Server) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request)
 	}
 }
 
-func (s *Server) handleBrowserReviewEvents(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleBrowserReviewEvents(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	if reviewID == "" {
-		writeError(w, badRequestError{msg: "review_id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "review_id is required"})
 		return
 	}
 	if s.store == nil {
-		writeError(w, serviceUnavailableError{msg: "store unavailable"})
+		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
 		return
 	}
 	exists, err := s.store.ReviewExists(r.Context(), reviewID)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	if !exists {
-		writeError(w, store.ErrNotFound)
+		httpx.WriteError(w, store.ErrNotFound)
 		return
 	}
 
-	sub, initialPresence := s.reviewHub.subscribe(reviewID, false)
+	sub, initialPresence := s.hub.subscribe(reviewID, false)
 	if sub == nil {
 		return
 	}
-	defer s.reviewHub.unsubscribe(sub)
+	defer s.hub.unsubscribe(sub)
 
-	rc := beginReviewSSE(w)
-	if err := writeReviewSSEEvent(w, rc, &initialPresence); err != nil {
+	rc := httpx.BeginSSE(w)
+	if err := httpx.WriteSSEEvent(w, rc, initialPresence.Event, &initialPresence); err != nil {
 		return
 	}
 
-	keepalive := time.NewTicker(s.reviewHub.keepaliveDur)
+	keepalive := time.NewTicker(s.hub.keepaliveDur)
 	defer keepalive.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.reviewHub.done:
+		case <-s.hub.done:
 			return
 		case ev := <-sub.ch:
-			if err := writeReviewSSEEvent(w, rc, &ev); err != nil {
+			if err := httpx.WriteSSEEvent(w, rc, ev.Event, &ev); err != nil {
 				return
 			}
 			if ev.Event == "review.deleted" {
 				return
 			}
 		case <-keepalive.C:
-			if err := writeAndFlushSSE(rc, func() error {
+			if err := httpx.WriteAndFlushSSE(rc, func() error {
 				_, err := fmt.Fprint(w, ": keepalive\n\n")
 				return err
 			}); err != nil {
@@ -621,37 +588,4 @@ func (s *Server) handleBrowserReviewEvents(w http.ResponseWriter, r *http.Reques
 			}
 		}
 	}
-}
-
-func beginReviewSSE(w http.ResponseWriter) *http.ResponseController {
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	return http.NewResponseController(w)
-}
-
-func writeAndFlushSSE(rc *http.ResponseController, writeFn func() error) error {
-	_ = rc.SetWriteDeadline(time.Now().Add(sseWriteTimeout))
-	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
-
-	if err := writeFn(); err != nil {
-		return err
-	}
-	if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		return err
-	}
-	return nil
-}
-
-func writeReviewSSEEvent(w http.ResponseWriter, rc *http.ResponseController, ev *ReviewEvent) error {
-	payload, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	return writeAndFlushSSE(rc, func() error {
-		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, payload) //nolint:gosec // JSON-marshaled SSE payload served as text/event-stream with nosniff.
-		return err
-	})
 }

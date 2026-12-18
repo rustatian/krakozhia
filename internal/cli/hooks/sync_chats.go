@@ -15,10 +15,10 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -204,7 +204,7 @@ func runSyncChats(sinceRaw string, all bool, agent string, limit int, dryRun, re
 
 	if len(pending) == 0 {
 		if len(projectRepos) > 0 {
-			res, err := client.IngestChats(ctx, server.IngestChatsRequest{ProjectRepos: projectRepos})
+			res, err := client.IngestChats(ctx, api.IngestChatsRequest{ProjectRepos: projectRepos})
 			if err != nil {
 				return err
 			}
@@ -221,7 +221,7 @@ func runSyncChats(sinceRaw string, all bool, agent string, limit int, dryRun, re
 	totalErrors := 0
 	for i := 0; i < len(pending); i += chatIngestBatchSize {
 		end := min(i+chatIngestBatchSize, len(pending))
-		req := server.IngestChatsRequest{
+		req := api.IngestChatsRequest{
 			Chats: pending[i:end],
 		}
 		if i == 0 && len(projectRepos) > 0 {

@@ -13,21 +13,21 @@ import (
 	"strings"
 	"time"
 
-	"github.com/rustatian/krakozhia/internal/server"
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
 // CreateTutorial calls POST /api/v1/tutorials.
-func (c *Client) CreateTutorial(ctx context.Context, req *store.CreateTutorialInput) (server.TutorialSummaryResponse, error) {
-	var out server.TutorialSummaryResponse
+func (c *Client) CreateTutorial(ctx context.Context, req *store.CreateTutorialInput) (api.TutorialSummaryResponse, error) {
+	var out api.TutorialSummaryResponse
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/tutorials", req, &out)
 	return out, err
 }
 
 // PushTutorialSteps calls gzip-compressed POST /api/v1/tutorials/{id}/steps.
-func (c *Client) PushTutorialSteps(ctx context.Context, tutorialID, claimToken string, steps []store.TutorialStepUploadInput) (server.PushTutorialStepsResponse, error) {
-	var out server.PushTutorialStepsResponse
-	err := c.doGzipJSON(ctx, http.MethodPost, "/api/v1/tutorials/"+url.PathEscape(tutorialID)+"/steps", server.PushTutorialStepsRequest{
+func (c *Client) PushTutorialSteps(ctx context.Context, tutorialID, claimToken string, steps []store.TutorialStepUploadInput) (api.PushTutorialStepsResponse, error) {
+	var out api.PushTutorialStepsResponse
+	err := c.doGzipJSON(ctx, http.MethodPost, "/api/v1/tutorials/"+url.PathEscape(tutorialID)+"/steps", api.PushTutorialStepsRequest{
 		ClaimToken: strings.TrimSpace(claimToken),
 		Steps:      steps,
 	}, &out)
@@ -35,7 +35,7 @@ func (c *Client) PushTutorialSteps(ctx context.Context, tutorialID, claimToken s
 }
 
 // ListTutorials calls GET /api/v1/tutorials.
-func (c *Client) ListTutorials(ctx context.Context, project, status string, limit int) ([]server.TutorialSummaryResponse, error) {
+func (c *Client) ListTutorials(ctx context.Context, project, status string, limit int) ([]api.TutorialSummaryResponse, error) {
 	q := url.Values{}
 	if project != "" {
 		q.Set("project", project)
@@ -51,15 +51,15 @@ func (c *Client) ListTutorials(ctx context.Context, project, status string, limi
 		path += "?" + encoded
 	}
 	var out struct {
-		Tutorials []server.TutorialSummaryResponse `json:"tutorials"`
+		Tutorials []api.TutorialSummaryResponse `json:"tutorials"`
 	}
 	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out.Tutorials, err
 }
 
 // GetTutorial calls GET /api/v1/tutorials/{id}.
-func (c *Client) GetTutorial(ctx context.Context, tutorialID string) (server.TutorialDetailResponse, error) {
-	var out server.TutorialDetailResponse
+func (c *Client) GetTutorial(ctx context.Context, tutorialID string) (api.TutorialDetailResponse, error) {
+	var out api.TutorialDetailResponse
 	err := c.doJSON(ctx, http.MethodGet, "/api/v1/tutorials/"+url.PathEscape(tutorialID), nil, &out)
 	return out, err
 }
@@ -70,46 +70,46 @@ func (c *Client) DeleteTutorial(ctx context.Context, tutorialID string) error {
 }
 
 // ClaimTutorial calls POST /api/v1/tutorials/{id}/claim.
-func (c *Client) ClaimTutorial(ctx context.Context, tutorialID string, req *server.ClaimTutorialRequest) (server.ClaimTutorialResponse, error) {
-	var out server.ClaimTutorialResponse
+func (c *Client) ClaimTutorial(ctx context.Context, tutorialID string, req *api.ClaimTutorialRequest) (api.ClaimTutorialResponse, error) {
+	var out api.ClaimTutorialResponse
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/tutorials/"+url.PathEscape(tutorialID)+"/claim", req, &out)
 	return out, err
 }
 
 // HeartbeatTutorial calls POST /api/v1/tutorials/{id}/heartbeat.
-func (c *Client) HeartbeatTutorial(ctx context.Context, tutorialID string, req *server.HeartbeatTutorialRequest) error {
+func (c *Client) HeartbeatTutorial(ctx context.Context, tutorialID string, req *api.HeartbeatTutorialRequest) error {
 	return c.doJSON(ctx, http.MethodPost, "/api/v1/tutorials/"+url.PathEscape(tutorialID)+"/heartbeat", req, nil)
 }
 
 // UpdateTutorialStatus calls POST /api/v1/tutorials/{id}/status.
-func (c *Client) UpdateTutorialStatus(ctx context.Context, req *server.UpdateTutorialStatusRequest) (store.Tutorial, error) {
+func (c *Client) UpdateTutorialStatus(ctx context.Context, req *api.UpdateTutorialStatusRequest) (store.Tutorial, error) {
 	var out store.Tutorial
 	err := c.doJSON(ctx, http.MethodPost, "/api/v1/tutorials/"+url.PathEscape(req.TutorialID)+"/status", req, &out)
 	return out, err
 }
 
 // GetReviewDetail calls GET /api/v1/reviews/{id}.
-func (c *Client) GetReviewDetail(ctx context.Context, reviewID string, revision int) (server.ReviewDetailResponse, error) {
+func (c *Client) GetReviewDetail(ctx context.Context, reviewID string, revision int) (api.ReviewDetailResponse, error) {
 	path := "/api/v1/reviews/" + url.PathEscape(reviewID)
 	if revision > 0 {
 		path += "?revision=" + strconv.Itoa(revision)
 	}
-	var out server.ReviewDetailResponse
+	var out api.ReviewDetailResponse
 	err := c.doJSON(ctx, http.MethodGet, path, nil, &out)
 	return out, err
 }
 
 // WatchTutorial streams GET /api/v1/tutorials/{id}/events until an actionable question or cancellation event arrives.
-func (c *Client) WatchTutorial(ctx context.Context, tutorialID string, afterComment int64) (server.TutorialEvent, error) {
+func (c *Client) WatchTutorial(ctx context.Context, tutorialID string, afterComment int64) (api.TutorialEvent, error) {
 	cleanID := strings.TrimSpace(tutorialID)
 	if cleanID == "" {
-		return server.TutorialEvent{}, errors.New("tutorial id is required")
+		return api.TutorialEvent{}, errors.New("tutorial id is required")
 	}
 	if afterComment < 0 {
-		return server.TutorialEvent{}, errors.New("after_comment must be non-negative")
+		return api.TutorialEvent{}, errors.New("after_comment must be non-negative")
 	}
 
-	var matched server.TutorialEvent
+	var matched api.TutorialEvent
 	var stopErr = errors.New("matched tutorial event")
 	targetURL := func(cursor int64) string {
 		target := c.baseURL + "/api/v1/tutorials/" + url.PathEscape(cleanID) + "/events"
@@ -119,7 +119,7 @@ func (c *Client) WatchTutorial(ctx context.Context, tutorialID string, afterComm
 		return target
 	}
 
-	err := c.streamTutorialSSE(ctx, afterComment, targetURL, func(ev *server.TutorialEvent) error {
+	err := c.streamTutorialSSE(ctx, afterComment, targetURL, func(ev *api.TutorialEvent) error {
 		if isTutorialWatchWakeupEvent(ev) {
 			matched = *ev
 			return stopErr
@@ -132,11 +132,11 @@ func (c *Client) WatchTutorial(ctx context.Context, tutorialID string, afterComm
 		}
 		return matched, nil
 	}
-	return server.TutorialEvent{}, err
+	return api.TutorialEvent{}, err
 }
 
 // StreamTutorialEvents connects to GET /api/v1/tutorials/events and delivers events to onEvent across reconnects.
-func (c *Client) StreamTutorialEvents(ctx context.Context, afterComment int64, staleAfter time.Duration, onEvent func(*server.TutorialEvent) error) error {
+func (c *Client) StreamTutorialEvents(ctx context.Context, afterComment int64, staleAfter time.Duration, onEvent func(*api.TutorialEvent) error) error {
 	if afterComment < 0 {
 		return errors.New("after_comment must be non-negative")
 	}
@@ -162,7 +162,7 @@ func (c *Client) streamTutorialSSE(
 	ctx context.Context,
 	afterComment int64,
 	targetFn func(cursor int64) string,
-	onEvent func(*server.TutorialEvent) error,
+	onEvent func(*api.TutorialEvent) error,
 ) error {
 	sseClient, closeSSE := c.newSSEClient()
 	defer closeSSE()
@@ -264,7 +264,7 @@ func readTutorialSSEStream(
 	r io.Reader,
 	cursor int64,
 	onLine func(),
-	onEvent func(*server.TutorialEvent) error,
+	onEvent func(*api.TutorialEvent) error,
 ) (bool, int64, error) {
 	reader := bufio.NewReaderSize(r, 64<<10)
 	var (
@@ -286,7 +286,7 @@ func readTutorialSSEStream(
 		dataLines = nil
 		eventBytes = 0
 
-		var ev server.TutorialEvent
+		var ev api.TutorialEvent
 		if err := json.Unmarshal([]byte(payload), &ev); err != nil {
 			return nil //nolint:nilerr // ignore malformed SSE frame payloads to keep the stream alive.
 		}
@@ -353,7 +353,7 @@ func readTutorialSSEStream(
 	}
 }
 
-func isTutorialWatchWakeupEvent(ev *server.TutorialEvent) bool {
+func isTutorialWatchWakeupEvent(ev *api.TutorialEvent) bool {
 	switch ev.Event {
 	case "tutorial.comment.created", "comment.replied":
 		return ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman

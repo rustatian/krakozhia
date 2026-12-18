@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/rustatian/krakozhia/internal/server"
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -25,7 +25,7 @@ func TestClientGetReviewDetailLargeAndOverflow(t *testing.T) {
 			AfterContent:  chunk,
 		}
 	}
-	payload, err := json.Marshal(server.ReviewDetailResponse{
+	payload, err := json.Marshal(api.ReviewDetailResponse{
 		URL:    "https://kb.example.com/reviews/rev_big",
 		Review: store.Review{ID: "rev_big", Project: "krakozhia", Status: store.ReviewStatusOpen, CurrentRevision: 1},
 		Files:  files,

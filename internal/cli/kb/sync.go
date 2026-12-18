@@ -13,12 +13,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/note"
 	"github.com/rustatian/krakozhia/internal/safefs"
-	"github.com/rustatian/krakozhia/internal/server"
 )
 
 const syncBatchSize = 25
@@ -86,14 +86,14 @@ func runSync(stdout, stderr io.Writer) error {
 	prevManifest := loadManifest(manifestPath)
 
 	localByID := make(map[string]note.Note, len(notes))
-	var toUpsert []server.SaveNoteRequest
+	var toUpsert []api.SaveNoteRequest
 	for i := range notes {
 		n := &notes[i]
 		localByID[n.ID] = *n
 		if serverHashes[n.ID] == n.ContentHash {
 			continue
 		}
-		toUpsert = append(toUpsert, server.SaveNoteRequest{
+		toUpsert = append(toUpsert, api.SaveNoteRequest{
 			ID:          n.ID,
 			Project:     n.Project,
 			NoteType:    n.NoteType,
@@ -156,7 +156,7 @@ func runSync(stdout, stderr io.Writer) error {
 	}
 	for i := 0; i < len(toUpsert); i += syncBatchSize {
 		end := min(i+syncBatchSize, len(toUpsert))
-		req := server.SyncNotesRequest{Notes: toUpsert[i:end]}
+		req := api.SyncNotesRequest{Notes: toUpsert[i:end]}
 		var sentDeletes []string
 		if end == len(toUpsert) && len(toDelete) > 0 {
 			req.DeleteIDs = toDelete
@@ -172,7 +172,7 @@ func runSync(stdout, stderr io.Writer) error {
 		recordSyncErrors(res.Errors, sentDeletes)
 	}
 	if len(toDelete) > 0 {
-		res, err := client.SyncNotes(ctx, server.SyncNotesRequest{DeleteIDs: toDelete})
+		res, err := client.SyncNotes(ctx, api.SyncNotesRequest{DeleteIDs: toDelete})
 		if err != nil {
 			return err
 		}

@@ -64,6 +64,9 @@ type BranchSyncError struct {
 
 func (e *BranchSyncError) Error() string { return e.Message }
 
+// HTTPStatus returns the HTTP response status code for this branch sync error.
+func (e *BranchSyncError) HTTPStatus() int { return e.StatusCode }
+
 // BranchClient fetches branch diffs and file blobs from the GitHub REST API.
 type BranchClient struct {
 	defaultToken string

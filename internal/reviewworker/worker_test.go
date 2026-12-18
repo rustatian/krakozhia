@@ -23,9 +23,9 @@ import (
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/skills"
 )
@@ -277,11 +277,11 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
-				var revDetail server.ReviewDetailResponse
+				var revDetail api.ReviewDetailResponse
 				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
 				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 2}
 				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, Language: "go", AfterContent: "package main\n"}}
-				_ = json.MarshalWrite(w, server.ReviewAuditContextResponse{
+				_ = json.MarshalWrite(w, api.ReviewAuditContextResponse{
 					ReviewDetail:       revDetail,
 					DesignDoc:          &store.Document{ID: "krakozhia/kv-design", Revision: 2, ContentMD: "# KV Plugin Design\n\nLinked design contract."},
 					GlobalInstructions: &store.GlobalInstructions{Revision: 3, ContentMD: "## Core rules\nUse STE English."},
@@ -297,9 +297,9 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 				})
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/complete"):
 				completed.Store(true)
-				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
 			default:
-				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
 			}
 		}))
 		t.Cleanup(ts.Close)
@@ -404,7 +404,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 		var (
 			mu         sync.Mutex
 			replied    bool
-			gotReq     server.ReplyReviewFindingRequest
+			gotReq     api.ReplyReviewFindingRequest
 			gotBaseRev string
 			auditMsgs  = []store.ReviewFindingMessage{
 				{ID: 77, FindingID: 12, Author: store.FindingMessageAuthorMainAgent, Stance: store.FindingStanceChallenge, BodyMD: "Check caller guard at line 5."},
@@ -418,7 +418,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 				mu.Lock()
 				msgs := slices.Clone(auditMsgs)
 				mu.Unlock()
-				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{
+				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{
 					Audit: store.ReviewAudit{ID: "aud_f", ReviewID: "rev_1", Revision: 2, Mode: store.AuditModeDelta, BaseRevision: 1},
 					Findings: []store.ReviewFinding{
 						{ID: 12, AuditID: "aud_f", ReviewID: "rev_1", Reviewer: store.ReviewerAgy, Title: "Overflow", Severity: "high", Likelihood: "high", BodyMD: "Wraps.", Messages: msgs},
@@ -428,11 +428,11 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 				mu.Lock()
 				gotBaseRev = r.URL.Query().Get("base_revision")
 				mu.Unlock()
-				var revDetail server.ReviewDetailResponse
+				var revDetail api.ReviewDetailResponse
 				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
 				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 2}
 				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
-				bundle := server.ReviewAuditContextResponse{ReviewDetail: revDetail}
+				bundle := api.ReviewAuditContextResponse{ReviewDetail: revDetail}
 				if r.URL.Query().Get("base_revision") == "1" {
 					bundle.PriorAudit = &store.ReviewAuditDetail{
 						Audit: store.ReviewAudit{ID: "aud_0", ReviewID: "rev_1", Revision: 1, Status: store.AuditStatusCompleted, TriageSummaryMD: "Prior delta summary."},
@@ -440,7 +440,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 				}
 				_ = json.MarshalWrite(w, bundle)
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reply"):
-				var req server.ReplyReviewFindingRequest
+				var req api.ReplyReviewFindingRequest
 				_ = json.UnmarshalRead(r.Body, &req)
 				mu.Lock()
 				replied = true
@@ -456,9 +456,9 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 				})
 				mu.Unlock()
 				cliRuns.Add(1)
-				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
 			default:
-				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
 			}
 		}))
 		t.Cleanup(ts.Close)
@@ -544,16 +544,16 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
-				var revDetail server.ReviewDetailResponse
+				var revDetail api.ReviewDetailResponse
 				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
 				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
 				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
-				_ = json.MarshalWrite(w, server.ReviewAuditContextResponse{ReviewDetail: revDetail})
+				_ = json.MarshalWrite(w, api.ReviewAuditContextResponse{ReviewDetail: revDetail})
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/complete"):
 				completeCalls.Add(1)
-				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
 			default:
-				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
 			}
 		}))
 		t.Cleanup(ts.Close)
@@ -684,16 +684,16 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 							},
 						})
 					case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
-						var revDetail server.ReviewDetailResponse
+						var revDetail api.ReviewDetailResponse
 						revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
 						revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
 						revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
-						_ = json.MarshalWrite(w, server.ReviewAuditContextResponse{ReviewDetail: revDetail})
+						_ = json.MarshalWrite(w, api.ReviewAuditContextResponse{ReviewDetail: revDetail})
 					case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reply"):
 						replyCalls.Add(1)
 						http.Error(w, "invalid input: reply body_md is required", http.StatusBadRequest)
 					default:
-						_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+						_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
 					}
 				}))
 				t.Cleanup(ts.Close)
@@ -759,16 +759,16 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
-				var revDetail server.ReviewDetailResponse
+				var revDetail api.ReviewDetailResponse
 				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
 				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
 				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
-				_ = json.MarshalWrite(w, server.ReviewAuditContextResponse{ReviewDetail: revDetail})
+				_ = json.MarshalWrite(w, api.ReviewAuditContextResponse{ReviewDetail: revDetail})
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/fail"):
 				failCalls.Add(1)
-				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
 			default:
-				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
 			}
 		}))
 		t.Cleanup(ts.Close)
@@ -825,13 +825,13 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			switch {
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/rev_1/audit-context":
-				var revDetail server.ReviewDetailResponse
+				var revDetail api.ReviewDetailResponse
 				revDetail.Review = store.Review{ID: "rev_1", Project: "krakozhia", Title: "Test", Branch: "feat", BaseRef: "main", Status: store.ReviewStatusOpen}
 				revDetail.Revision = store.ReviewRevision{ReviewID: "rev_1", Revision: 1}
 				revDetail.Files = []store.ReviewFile{{Path: "main.go", ChangeType: store.FileChangeAdded, AfterContent: "package main\n"}}
-				_ = json.MarshalWrite(w, server.ReviewAuditContextResponse{ReviewDetail: revDetail})
+				_ = json.MarshalWrite(w, api.ReviewAuditContextResponse{ReviewDetail: revDetail})
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/runs/agy/status"):
-				var req server.UpdateReviewAuditRunRequest
+				var req api.UpdateReviewAuditRunRequest
 				if err := json.UnmarshalRead(r.Body, &req); err == nil && req.SessionID != "" {
 					statusMu.Lock()
 					statusSessions = append(statusSessions, req.SessionID)
@@ -839,7 +839,7 @@ func TestReviewWorkerActivitiesWithTestActivityEnvironment(t *testing.T) {
 				}
 				_ = json.MarshalWrite(w, store.ReviewAuditRun{Reviewer: store.ReviewerAgy, Status: store.AuditRunStatusRunning, SessionID: req.SessionID})
 			default:
-				_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+				_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
 			}
 		}))
 		t.Cleanup(ts.Close)
@@ -908,7 +908,7 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 
 	var (
 		mu       sync.Mutex
-		gotReply server.ReplyReviewFindingRequest
+		gotReply api.ReplyReviewFindingRequest
 		replyHit bool
 	)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -923,13 +923,13 @@ func TestReviewWorkerFinalizeAndFailFollowupActivities(t *testing.T) {
 				},
 			})
 		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/findings/12/reply"):
-			var req server.ReplyReviewFindingRequest
+			var req api.ReplyReviewFindingRequest
 			_ = json.UnmarshalRead(r.Body, &req)
 			mu.Lock()
 			gotReply = req
 			replyHit = true
 			mu.Unlock()
-			_ = json.MarshalWrite(w, server.ReviewAuditDetailResponse{})
+			_ = json.MarshalWrite(w, api.ReviewAuditDetailResponse{})
 		default:
 			http.NotFound(w, r)
 		}
@@ -1071,7 +1071,7 @@ func TestDiscoverHostSkillsAndMaterializeWorkspace(t *testing.T) {
 		}
 	}
 
-	prompt := buildReviewerAuditPrompt(&server.ReviewDetailResponse{
+	prompt := buildReviewerAuditPrompt(&api.ReviewDetailResponse{
 		Review:   store.Review{ID: "rev_demo", Project: "krakozhia", Title: "Demo", Branch: "feat", BaseRef: "main"},
 		Revision: store.ReviewRevision{Revision: 1},
 	}, store.AuditModeFull, 0, &auditWorkspace{

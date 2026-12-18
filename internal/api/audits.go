@@ -1,4 +1,4 @@
-package server
+package api
 
 import "github.com/rustatian/krakozhia/internal/store"
 
@@ -44,11 +44,6 @@ type FinalizeReviewAuditRequest struct {
 	RebuttalFailure string                    `json:"rebuttal_failure,omitempty"`
 }
 
-// AskReviewFindingRequest posts a human follow-up question on a finding from the browser UI.
-type AskReviewFindingRequest struct {
-	BodyMD string `json:"body_md"`
-}
-
 // ReplyReviewFindingRequest persists one reviewer's response to a main-agent rebuttal or human question.
 type ReplyReviewFindingRequest struct {
 	ReplyToMessageID  int64                       `json:"reply_to_message_id,omitzero"`
@@ -61,25 +56,15 @@ type ReplyReviewFindingRequest struct {
 	References        []store.ReviewCodeReference `json:"references,omitempty"`
 }
 
-// SubmitReviewFixPlanRequest records the human's approved fix choices for an audit.
-type SubmitReviewFixPlanRequest struct {
-	ApprovedFindingIDs []int64 `json:"approved_finding_ids"`
-}
-
-// SetReviewFindingDecisionRequest persists one primary finding's fix-queue decision.
-type SetReviewFindingDecisionRequest struct {
-	Decision string `json:"decision"`
-}
-
 // ReviewAuditContextResponse bundles review snapshots, global instructions,
 // active learnings, and prior revision triage verdicts in one call for review workers.
 type ReviewAuditContextResponse struct {
 	ReviewDetail       ReviewDetailResponse      `json:"review_detail"`
-	BaseDetail         *ReviewDetailResponse     `json:"base_detail,omitempty"`
-	DesignDoc          *store.Document           `json:"design_doc,omitempty"`
-	GlobalInstructions *store.GlobalInstructions `json:"global_instructions,omitempty"`
+	BaseDetail         *ReviewDetailResponse     `json:"base_detail,omitzero"`
+	DesignDoc          *store.Document           `json:"design_doc,omitzero"`
+	GlobalInstructions *store.GlobalInstructions `json:"global_instructions,omitzero"`
 	Learnings          []store.Learning          `json:"learnings"`
-	PriorAudit         *store.ReviewAuditDetail  `json:"prior_audit,omitempty"`
+	PriorAudit         *store.ReviewAuditDetail  `json:"prior_audit,omitzero"`
 }
 
 // ReviewAuditDetailResponse wraps a stored audit detail with an optional Temporal Web UI link.
@@ -91,5 +76,20 @@ type ReviewAuditDetailResponse struct {
 // ListReviewAuditsResponse returns audit history and the newest audit detail for a review.
 type ListReviewAuditsResponse struct {
 	Audits      []store.ReviewAudit        `json:"audits"`
-	LatestAudit *ReviewAuditDetailResponse `json:"latest_audit,omitempty"`
+	LatestAudit *ReviewAuditDetailResponse `json:"latest_audit,omitzero"`
+}
+
+// AskReviewFindingRequest posts a human follow-up question on a finding.
+type AskReviewFindingRequest struct {
+	BodyMD string `json:"body_md"`
+}
+
+// SubmitReviewFixPlanRequest records the human's approved fix choices for an audit.
+type SubmitReviewFixPlanRequest struct {
+	ApprovedFindingIDs []int64 `json:"approved_finding_ids"`
+}
+
+// SetReviewFindingDecisionRequest persists one primary finding's fix-queue decision.
+type SetReviewFindingDecisionRequest struct {
+	Decision string `json:"decision"`
 }

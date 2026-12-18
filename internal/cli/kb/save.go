@@ -9,9 +9,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
-	"github.com/rustatian/krakozhia/internal/server"
 )
 
 // NewSaveCmd builds the "save" CLI command.
@@ -61,7 +61,7 @@ Pass --expected-revision for optimistic concurrency control (0 requires creating
 				return err
 			}
 
-			req := server.SaveDocumentRequest{
+			req := api.SaveDocumentRequest{
 				Project:     proj,
 				Name:        name,
 				DocType:     docType,

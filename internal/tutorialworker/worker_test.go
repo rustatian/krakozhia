@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
-	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -235,7 +235,7 @@ func TestBuildPromptsAndMaterializeSecurity(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/v1/reviews/rev_bad" {
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.MarshalWrite(w, server.ReviewDetailResponse{
+			_ = json.MarshalWrite(w, api.ReviewDetailResponse{
 				Review: store.Review{ID: "rev_bad", Project: "mini"},
 				Files:  []store.ReviewFile{{Path: "../review.json", ChangeType: store.FileChangeAdded, AfterContent: "x"}},
 			})
@@ -281,7 +281,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 				tutStatus = store.TutorialStatusGenerating
 				mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, server.ClaimTutorialResponse{
+				_ = json.MarshalWrite(w, api.ClaimTutorialResponse{
 					Claimed:  true,
 					Tutorial: store.Tutorial{ID: tutID, Project: "krakozhia", Status: store.TutorialStatusGenerating},
 				})
@@ -294,7 +294,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 				curConv := savedConvID
 				mu.Unlock()
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, server.TutorialDetailResponse{
+				_ = json.MarshalWrite(w, api.TutorialDetailResponse{
 					Tutorial: store.Tutorial{
 						ID:                   tutID,
 						ReviewID:             &revID,
@@ -307,14 +307,14 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 				})
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/reviews/"+revID:
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, server.ReviewDetailResponse{
+				_ = json.MarshalWrite(w, api.ReviewDetailResponse{
 					Review: store.Review{ID: revID, Project: "krakozhia", Title: "Add VFS", Branch: "feat/vfs", Status: store.ReviewStatusOpen},
 					Files: []store.ReviewFile{
 						{Path: "pkg/vfs.go", ChangeType: store.FileChangeAdded, AfterContent: "package vfs\n", UnifiedDiff: "+package vfs\n"},
 					},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/status":
-				var req server.UpdateTutorialStatusRequest
+				var req api.UpdateTutorialStatusRequest
 				if err := json.UnmarshalRead(r.Body, &req); err != nil {
 					http.Error(w, err.Error(), http.StatusBadRequest)
 					return
@@ -372,7 +372,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 
 		tutID := "tut_gen_fail"
 		var mu sync.Mutex
-		var gotReq server.UpdateTutorialStatusRequest
+		var gotReq api.UpdateTutorialStatusRequest
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
@@ -385,17 +385,17 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 				<-r.Context().Done()
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/claim":
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, server.ClaimTutorialResponse{
+				_ = json.MarshalWrite(w, api.ClaimTutorialResponse{
 					Claimed:  true,
 					Tutorial: store.Tutorial{ID: tutID, Project: "krakozhia", Status: store.TutorialStatusGenerating},
 				})
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/"+tutID:
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, server.TutorialDetailResponse{
+				_ = json.MarshalWrite(w, api.TutorialDetailResponse{
 					Tutorial: store.Tutorial{ID: tutID, Project: "krakozhia", Title: "Broken", Status: store.TutorialStatusGenerating},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/status":
-				var req server.UpdateTutorialStatusRequest
+				var req api.UpdateTutorialStatusRequest
 				_ = json.UnmarshalRead(r.Body, &req)
 				mu.Lock()
 				gotReq = req
@@ -453,7 +453,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 				<-r.Context().Done()
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/claim":
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, server.ClaimTutorialResponse{
+				_ = json.MarshalWrite(w, api.ClaimTutorialResponse{
 					Claimed: true,
 					Tutorial: store.Tutorial{
 						ID:         tutID,
@@ -464,7 +464,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 				})
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/"+tutID:
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, server.TutorialDetailResponse{
+				_ = json.MarshalWrite(w, api.TutorialDetailResponse{
 					Tutorial: store.Tutorial{
 						ID:         tutID,
 						Project:    "krakozhia",
@@ -534,7 +534,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 				<-r.Context().Done()
 			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/tutorials/"+tutID:
 				w.Header().Set("Content-Type", "application/json")
-				_ = json.MarshalWrite(w, server.TutorialDetailResponse{
+				_ = json.MarshalWrite(w, api.TutorialDetailResponse{
 					Tutorial: store.Tutorial{
 						ID:                   tutID,
 						Project:              "krakozhia",
@@ -563,7 +563,7 @@ func TestRunWorkerLoopLifecycles(t *testing.T) {
 					},
 				})
 			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/tutorials/"+tutID+"/status":
-				var req server.UpdateTutorialStatusRequest
+				var req api.UpdateTutorialStatusRequest
 				_ = json.UnmarshalRead(r.Body, &req)
 				updatedConv.Store(req.SourceConversationID)
 				w.Header().Set("Content-Type", "application/json")
@@ -653,7 +653,7 @@ func TestWorkerHelperProcess(t *testing.T) {
 		if err := os.WriteFile(os.Getenv("KRK_HELPER_MARKER"), data, 0o600); err != nil {
 			os.Exit(4)
 		}
-		payload, _ := json.Marshal(server.UpdateTutorialStatusRequest{
+		payload, _ := json.Marshal(api.UpdateTutorialStatusRequest{
 			TutorialID: os.Getenv("KRK_HELPER_TUT_ID"),
 			Status:     store.TutorialStatusReady,
 		})

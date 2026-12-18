@@ -17,11 +17,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/chunk"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/inference"
@@ -32,6 +34,7 @@ import (
 type fakeInference struct {
 	healthErr      error
 	embedErr       error
+	embedCalls     atomic.Int64
 	embedFn        func(text string) []float32
 	chatJSONErr    error
 	chatJSONFn     func(systemPrompt, userPrompt string, maxTokens int) (string, error)
@@ -51,6 +54,7 @@ func (f *fakeInference) EmbedQuery(_ context.Context, text string) ([]float32, e
 }
 
 func (f *fakeInference) EmbedDocument(_ context.Context, text string) ([]float32, error) {
+	f.embedCalls.Add(1)
 	if f.embedErr != nil {
 		return nil, f.embedErr
 	}
@@ -1434,7 +1438,7 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("rerank search = %d (%s)", code, body)
 	}
-	var res server.SearchResponse
+	var res api.SearchResponse
 	if err := json.Unmarshal(body, &res); err != nil {
 		t.Fatalf("decode search: %v", err)
 	}
@@ -1766,7 +1770,7 @@ func TestSearchRerankLogOddsGraphBoostAndPostDedupe(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("post-dedupe rerank = %d (%s)", code, body)
 	}
-	var res server.SearchResponse
+	var res api.SearchResponse
 	if err := json.Unmarshal(body, &res); err != nil {
 		t.Fatalf("decode post-dedupe: %v", err)
 	}

@@ -8,13 +8,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/webui"
 )
 
 func wrapWebUIError(err error) error {
-	if _, ok := errors.AsType[serviceUnavailableError](err); ok {
+	if _, ok := errors.AsType[httpx.ServiceUnavailableError](err); ok {
 		return fmt.Errorf("%w: %s", webui.ErrServiceUnavailable, err.Error())
 	}
 	return err
@@ -25,7 +27,7 @@ func (s *Server) webuiHandler() http.Handler {
 		Store: s.store,
 
 		SearchKnowledge: func(ctx context.Context, query, kind, project string, limit int) ([]store.SearchHit, error) {
-			resp, err := s.searchKnowledge(ctx, SearchRequest{
+			resp, err := s.searchKnowledge(ctx, api.SearchRequest{
 				Query:      query,
 				Kind:       kind,
 				Project:    project,
@@ -37,25 +39,14 @@ func (s *Server) webuiHandler() http.Handler {
 		},
 
 		SaveGlobalInstructions: func(ctx context.Context, contentMD string) (store.SaveGlobalInstructionsResult, error) {
-			return s.saveGlobalInstructions(ctx, SaveGlobalInstructionsRequest{
+			return s.saveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{
 				ContentMD:   contentMD,
 				SourceAgent: "human",
 			})
 		},
 
 		SaveLearning: func(ctx context.Context, in store.SaveLearningInput) (webui.LearningSaveOutcome, error) {
-			resp, err := s.saveLearning(ctx, SaveLearningRequest{
-				ID:          in.ID,
-				Project:     in.Project,
-				Languages:   in.Languages,
-				Category:    in.Category,
-				Title:       in.Title,
-				Content:     in.Content,
-				Evidence:    in.Evidence,
-				Status:      in.Status,
-				SourceAgent: in.SourceAgent,
-				CreateOnly:  in.CreateOnly,
-			})
+			resp, err := s.saveLearning(ctx, in)
 			if err != nil {
 				return webui.LearningSaveOutcome{}, err
 			}
@@ -83,72 +74,62 @@ func (s *Server) webuiHandler() http.Handler {
 		ApplyLearningMerge:  s.applyLearningMergeForWebUI,
 
 		SaveResource: func(ctx context.Context, in store.SaveResourceInput) (store.Resource, error) {
-			id := strings.TrimSpace(in.ID)
-			if id == "" {
+			in.ID = strings.TrimSpace(in.ID)
+			if in.ID == "" {
 				normURL, err := store.NormalizeResourceURL(strings.TrimSpace(in.URL))
 				if err != nil {
 					return store.Resource{}, err
 				}
-				picked, err := pickUniqueResourceID(ctx, s.store, store.SlugifyResourceID(strings.TrimSpace(in.Title), normURL), normURL)
+				picked, err := s.pickUniqueResourceID(ctx, store.SlugifyResourceID(strings.TrimSpace(in.Title), normURL), normURL)
 				if err != nil {
 					return store.Resource{}, err
 				}
-				id = picked
+				in.ID = picked
 			}
-			return s.saveResource(ctx, &SaveResourceRequest{
-				ID:          id,
-				Project:     in.Project,
-				Languages:   in.Languages,
-				Topics:      in.Topics,
-				Title:       in.Title,
-				URL:         in.URL,
-				WhenToRead:  in.WhenToRead,
-				Notes:       in.Notes,
-				SourceAgent: in.SourceAgent,
-			})
+			return s.saveResource(ctx, &in)
 		},
 		DeleteResource: s.deleteResource,
 
 		StartReviewAudit: func(ctx context.Context, reviewID string, revision int, mode string, reviewers []string) (store.ReviewAuditDetail, error) {
-			resp, err := s.startReviewAudit(ctx, reviewID, &StartReviewAuditRequest{
+			resp, err := s.reviews.StartAudit(ctx, reviewID, &api.StartReviewAuditRequest{
 				Revision:  revision,
 				Mode:      mode,
 				Reviewers: reviewers,
-			}, false)
+			})
 			return resp.ReviewAuditDetail, wrapWebUIError(err)
 		},
 		CancelReviewAudit: func(ctx context.Context, reviewID, auditID, reason string) (store.ReviewAuditDetail, error) {
-			d, err := s.cancelReviewAudit(ctx, reviewID, auditID, reason)
+			d, err := s.reviews.CancelAudit(ctx, reviewID, auditID, reason)
 			return d, wrapWebUIError(err)
 		},
 		RetryReviewAuditRun: func(ctx context.Context, reviewID, auditID, reviewer string) (store.ReviewAuditDetail, error) {
-			d, err := s.retryReviewAuditRun(ctx, reviewID, auditID, reviewer)
+			d, err := s.reviews.RetryAuditRun(ctx, reviewID, auditID, reviewer)
 			return d, wrapWebUIError(err)
 		},
 		AskReviewFinding: func(ctx context.Context, reviewID, auditID string, findingID int64, bodyMD string) (store.ReviewAuditDetail, error) {
-			d, err := s.askReviewFinding(ctx, reviewID, auditID, findingID, bodyMD)
+			d, err := s.reviews.AskFinding(ctx, reviewID, auditID, findingID, bodyMD)
 			return d, wrapWebUIError(err)
 		},
-		SetReviewFindingDecision:  s.setReviewFindingDecision,
-		StageConfirmedFindings:    s.stageConfirmedReviewFindings,
-		SubmitReviewFixPlan:       s.submitReviewFixPlan,
-		UpdateReviewStatus:        s.updateReviewStatus,
-		DeleteReview:              s.deleteReview,
-		CreateReviewComment:       s.createReviewComment,
-		UpdateReviewCommentStatus: s.updateReviewCommentStatus,
+		SetReviewFindingDecision:  s.reviews.SetFindingDecision,
+		StageConfirmedFindings:    s.reviews.StageConfirmedFindings,
+		SubmitReviewFixPlan:       s.reviews.SubmitFixPlan,
+		UpdateReviewStatus:        s.reviews.UpdateStatus,
+		DeleteReview:              s.reviews.Delete,
+		CreateReviewComment:       s.reviews.CreateComment,
+		UpdateReviewCommentStatus: s.reviews.UpdateCommentStatus,
 		SyncReviewBranch: func(ctx context.Context, reviewID string) (int, error) {
-			res, _, _, err := s.syncReviewBranch(ctx, reviewID)
+			res, err := s.reviews.SyncBranch(ctx, reviewID)
 			return res.Revision, wrapWebUIError(err)
 		},
-		ReviewPresence: s.reviewHub.isAgentOnline,
+		ReviewPresence: s.reviews.IsAgentOnline,
 
-		RequestTutorial:             s.requestTutorialFromReview,
-		RetryTutorial:               s.retryTutorial,
-		CancelTutorial:              s.cancelTutorial,
-		SetTutorialStepCompleted:    s.setTutorialStepCompleted,
-		CreateTutorialComment:       s.createTutorialComment,
-		UpdateTutorialCommentStatus: s.updateTutorialCommentStatus,
-		TutorialPresence:            s.tutorialHub.isWorkerOnline,
+		RequestTutorial:             s.tutorials.RequestFromReview,
+		RetryTutorial:               s.tutorials.Retry,
+		CancelTutorial:              s.tutorials.Cancel,
+		SetTutorialStepCompleted:    s.tutorials.SetStepCompleted,
+		CreateTutorialComment:       s.tutorials.CreateComment,
+		UpdateTutorialCommentStatus: s.tutorials.UpdateCommentStatus,
+		TutorialPresence:            s.tutorials.IsWorkerOnline,
 	})
 }
 
@@ -173,7 +154,7 @@ func (s *Server) draftLearningMergeForWebUI(ctx context.Context, sourceIDs []str
 	}
 	chatCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	raw, err := s.inf.ChatJSON(chatCtx, learningMergeSystemPrompt, buildLearningMergePrompt(sources, ""), learningMergeMaxTokens)
+	raw, err := s.inf.ChatJSON(chatCtx, learningMergeSystemPrompt, buildLearningMergePrompt(sources), learningMergeMaxTokens)
 	if err != nil {
 		return webui.LearningMergeDraft{}, err
 	}
@@ -181,22 +162,11 @@ func (s *Server) draftLearningMergeForWebUI(ctx context.Context, sourceIDs []str
 	if err != nil {
 		return webui.LearningMergeDraft{}, err
 	}
-	var warnings []string
+	draft.SourceIDs = ids
 	if warn := store.LearningLengthWarning(draft.Content); warn != "" {
-		warnings = append(warnings, warn)
+		draft.Warnings = []string{warn}
 	}
-	return webui.LearningMergeDraft{
-		SourceIDs: ids,
-		ID:        draft.ID,
-		Project:   draft.Project,
-		Languages: draft.Languages,
-		Category:  draft.Category,
-		Title:     draft.Title,
-		Content:   draft.Content,
-		Evidence:  draft.Evidence,
-		Status:    draft.Status,
-		Warnings:  warnings,
-	}, nil
+	return draft, nil
 }
 
 func (s *Server) applyLearningMergeForWebUI(ctx context.Context, in store.ConsolidateLearningsInput) (store.ConsolidateLearningsResult, error) {
@@ -215,4 +185,34 @@ func (s *Server) applyLearningMergeForWebUI(ctx context.Context, in store.Consol
 		}
 	}
 	return s.store.ConsolidateLearnings(ctx, &in)
+}
+
+func validateLearningStatusTransition(current, next store.LearningStatus) error {
+	allowed := (current == store.LearningStatusCandidate && (next == store.LearningStatusActive || next == store.LearningStatusRejected)) ||
+		(current == store.LearningStatusActive && (next == store.LearningStatusArchived || next == store.LearningStatusRejected))
+	if !allowed {
+		return fmt.Errorf("invalid learning status transition: %w", store.ErrConflict)
+	}
+	return nil
+}
+
+func (s *Server) pickUniqueResourceID(ctx context.Context, base, normURL string) (string, error) {
+	const maxSuffix = 100
+	for n := 1; n <= maxSuffix; n++ {
+		candidate := base
+		if n > 1 {
+			candidate = fmt.Sprintf("%s-%d", base, n)
+		}
+		existing, err := s.store.GetResource(ctx, candidate)
+		if errors.Is(err, store.ErrNotFound) {
+			return candidate, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if existing.URL == normURL {
+			return candidate, nil
+		}
+	}
+	return fmt.Sprintf("%s-%d", base, time.Now().UTC().Unix()), nil
 }

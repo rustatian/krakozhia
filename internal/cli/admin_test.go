@@ -8,19 +8,19 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli"
-	"github.com/rustatian/krakozhia/internal/server"
 )
 
 func TestAdminReembedCLI(t *testing.T) {
-	var seen []server.ReembedRequest
+	var seen []api.ReembedRequest
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/admin/reembed" {
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		var req server.ReembedRequest
+		var req api.ReembedRequest
 		if err := json.UnmarshalRead(r.Body, &req); err != nil {
 			t.Errorf("decode request: %v", err)
 			w.WriteHeader(http.StatusBadRequest)
@@ -28,10 +28,10 @@ func TestAdminReembedCLI(t *testing.T) {
 		}
 		seen = append(seen, req)
 		w.Header().Set("Content-Type", "application/json")
-		if req.Target == server.ReembedTargetChunks && req.AfterID == "" {
-			_ = json.MarshalWrite(w, server.ReembedResponse{
-				Results: []server.ReembedTableResult{{
-					Target:      server.ReembedTargetChunks,
+		if req.Target == api.ReembedTargetChunks && req.AfterID == "" {
+			_ = json.MarshalWrite(w, api.ReembedResponse{
+				Results: []api.ReembedTableResult{{
+					Target:      api.ReembedTargetChunks,
 					Processed:   1,
 					Updated:     1,
 					NextAfterID: "doc/a#0",
@@ -40,8 +40,8 @@ func TestAdminReembedCLI(t *testing.T) {
 			})
 			return
 		}
-		_ = json.MarshalWrite(w, server.ReembedResponse{
-			Results: []server.ReembedTableResult{{
+		_ = json.MarshalWrite(w, api.ReembedResponse{
+			Results: []api.ReembedTableResult{{
 				Target:    req.Target,
 				Processed: 1,
 				Updated:   1,
@@ -60,7 +60,7 @@ func TestAdminReembedCLI(t *testing.T) {
 	if len(seen) != 6 {
 		t.Fatalf("expected 6 paginated requests (2 for chunks + 1 each for 4 tables), got %d: %+v", len(seen), seen)
 	}
-	if seen[0].Target != server.ReembedTargetChunks || seen[1].AfterID != "doc/a#0" {
+	if seen[0].Target != api.ReembedTargetChunks || seen[1].AfterID != "doc/a#0" {
 		t.Fatalf("chunks pagination = %+v", seen[:2])
 	}
 	if !strings.Contains(stdout.String(), "chunks: processed=2 updated=2") ||

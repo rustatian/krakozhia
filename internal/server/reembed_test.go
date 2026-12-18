@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/chunk"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -146,7 +147,7 @@ func TestAdminReembedBackfillAndPagination(t *testing.T) {
 	}
 
 	// Paginated chunks backfill (batch_size=1) steps cleanly across both chunks.
-	var chunkPages []server.ReembedTableResult
+	var chunkPages []api.ReembedTableResult
 	after := ""
 	for range 5 {
 		code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/admin/reembed", map[string]any{
@@ -157,7 +158,7 @@ func TestAdminReembedBackfillAndPagination(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("paginated chunks status = %d (%s)", code, body)
 		}
-		var resp server.ReembedResponse
+		var resp api.ReembedResponse
 		if err := json.Unmarshal(body, &resp); err != nil {
 			t.Fatalf("decode chunks response: %v", err)
 		}
@@ -183,25 +184,25 @@ func TestAdminReembedBackfillAndPagination(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("full reembed status = %d (%s)", code, body)
 	}
-	var fullResp server.ReembedResponse
+	var fullResp api.ReembedResponse
 	if err := json.Unmarshal(body, &fullResp); err != nil {
 		t.Fatalf("decode full response: %v", err)
 	}
 	if !fullResp.GlobalRulesReset || len(fullResp.Results) != 5 {
 		t.Fatalf("unexpected full response: %+v", fullResp)
 	}
-	gotUpdated := map[server.ReembedTarget]int{}
+	gotUpdated := map[api.ReembedTarget]int{}
 	for _, r := range fullResp.Results {
 		if !r.Done {
 			t.Fatalf("expected Done=true for %+v", r)
 		}
 		gotUpdated[r.Target] = r.Updated
 	}
-	if gotUpdated[server.ReembedTargetChunks] != 2 ||
-		gotUpdated[server.ReembedTargetNotes] != 1 ||
-		gotUpdated[server.ReembedTargetGitHub] != 1 ||
-		gotUpdated[server.ReembedTargetLearnings] != 1 ||
-		gotUpdated[server.ReembedTargetResources] != 1 {
+	if gotUpdated[api.ReembedTargetChunks] != 2 ||
+		gotUpdated[api.ReembedTargetNotes] != 1 ||
+		gotUpdated[api.ReembedTargetGitHub] != 1 ||
+		gotUpdated[api.ReembedTargetLearnings] != 1 ||
+		gotUpdated[api.ReembedTargetResources] != 1 {
 		t.Fatalf("reembed counts = %+v, want chunks=2 notes=1 github=1 learnings=1 resources=1", gotUpdated)
 	}
 

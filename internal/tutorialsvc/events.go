@@ -1,7 +1,6 @@
-package server
+package tutorialsvc
 
 import (
-	json "encoding/json/v2"
 	"fmt"
 	"maps"
 	"net/http"
@@ -11,39 +10,21 @@ import (
 	"sync"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-// Live tutorial worker presence states exposed over SSE.
 const (
-	WorkerStatusOnline   = "online"
-	WorkerStatusReplying = "replying"
-	WorkerStatusOffline  = "offline"
+	tutorialHumanReplyGrace = 90 * time.Second
+	tutorialActivityGrace   = 15 * time.Second
 )
-
-// TutorialEvent represents one tutorial lifecycle, progress, step completion, or Q&A event over SSE.
-type TutorialEvent struct {
-	Event             string                 `json:"event"`
-	TutorialID        string                 `json:"tutorial_id"`
-	ReviewID          *string                `json:"review_id,omitzero"`
-	Project           string                 `json:"project,omitempty"`
-	Status            string                 `json:"status,omitempty"`
-	StatusMessage     string                 `json:"status_message,omitempty"`
-	ErrorMessage      string                 `json:"error_message,omitempty"`
-	StepIndex         *int                   `json:"step_index,omitzero"`
-	Completed         *bool                  `json:"completed,omitzero"`
-	Comment           *store.TutorialComment `json:"comment,omitzero"`
-	WorkerStatus      string                 `json:"worker_status,omitempty"`
-	Workers           int                    `json:"workers,omitzero"`
-	ReplyingCommentID int64                  `json:"replying_comment_id,omitzero"`
-	AfterComment      int64                  `json:"next_after_comment,omitzero"`
-}
 
 type tutorialSubscriber struct {
 	tutorialID string
 	isGlobal   bool
 	isWatcher  bool
-	ch         chan TutorialEvent
+	ch         chan api.TutorialEvent
 }
 
 type tutorialRoom struct {
@@ -57,12 +38,12 @@ type tutorialRoom struct {
 
 func (r *tutorialRoom) presenceStatus(globalWorkers int, now time.Time) string {
 	if globalWorkers == 0 && r.watchers == 0 {
-		return WorkerStatusOffline
+		return api.WorkerStatusOffline
 	}
 	if !r.replyingUntil.IsZero() && now.Before(r.replyingUntil) {
-		return WorkerStatusReplying
+		return api.WorkerStatusReplying
 	}
-	return WorkerStatusOnline
+	return api.WorkerStatusOnline
 }
 
 func (r *tutorialRoom) activeReplyingCommentID(now time.Time) int64 {
@@ -87,13 +68,13 @@ type tutorialEventHub struct {
 
 func newTutorialEventHub(keepalive time.Duration) *tutorialEventHub {
 	if keepalive <= 0 {
-		keepalive = sseKeepaliveInterval
+		keepalive = httpx.SSEKeepaliveInterval
 	}
 	return &tutorialEventHub{
 		globalWorkers: map[*tutorialSubscriber]struct{}{},
 		rooms:         map[string]*tutorialRoom{},
-		humanGrace:    humanCommentReplyGrace,
-		activityTTL:   agentActivityGrace,
+		humanGrace:    tutorialHumanReplyGrace,
+		activityTTL:   tutorialActivityGrace,
 		keepaliveDur:  keepalive,
 		done:          make(chan struct{}),
 	}
@@ -144,17 +125,17 @@ func (h *tutorialEventHub) isWorkerOnline(tutorialID string) bool {
 	if room == nil {
 		return false
 	}
-	return room.presenceStatus(0, time.Now()) != WorkerStatusOffline
+	return room.presenceStatus(0, time.Now()) != api.WorkerStatusOffline
 }
 
-func (h *tutorialEventHub) buildPresenceLocked(tutorialID string, room *tutorialRoom, now time.Time) TutorialEvent {
+func (h *tutorialEventHub) buildPresenceLocked(tutorialID string, room *tutorialRoom, now time.Time) api.TutorialEvent {
 	workers := len(h.globalWorkers) + room.watchers
 	status := room.presenceStatus(len(h.globalWorkers), now)
 	var replyingID int64
-	if status == WorkerStatusReplying {
+	if status == api.WorkerStatusReplying {
 		replyingID = room.activeReplyingCommentID(now)
 	}
-	return TutorialEvent{
+	return api.TutorialEvent{
 		Event:             "presence",
 		TutorialID:        tutorialID,
 		WorkerStatus:      status,
@@ -209,7 +190,7 @@ func (h *tutorialEventHub) onGraceExpired(tutorialID string, gen uint64) {
 	fanOutTutorialEvent(subs, &presence)
 }
 
-func fanOutTutorialEvent(subs []*tutorialSubscriber, ev *TutorialEvent) {
+func fanOutTutorialEvent(subs []*tutorialSubscriber, ev *api.TutorialEvent) {
 	for _, sub := range subs {
 		select {
 		case sub.ch <- *ev:
@@ -226,13 +207,13 @@ func (h *tutorialEventHub) subscribeGlobalWorker() *tutorialSubscriber {
 	}
 	sub := &tutorialSubscriber{
 		isGlobal: true,
-		ch:       make(chan TutorialEvent, 64),
+		ch:       make(chan api.TutorialEvent, 64),
 	}
 	prevCount := len(h.globalWorkers)
 	h.globalWorkers[sub] = struct{}{}
 	var notifications []struct {
 		subs []*tutorialSubscriber
-		ev   TutorialEvent
+		ev   api.TutorialEvent
 	}
 	if prevCount == 0 {
 		now := time.Now()
@@ -242,7 +223,7 @@ func (h *tutorialEventHub) subscribeGlobalWorker() *tutorialSubscriber {
 			}
 			notifications = append(notifications, struct {
 				subs []*tutorialSubscriber
-				ev   TutorialEvent
+				ev   api.TutorialEvent
 			}{
 				subs: slices.Collect(maps.Keys(room.subs)),
 				ev:   h.buildPresenceLocked(tutID, room, now),
@@ -269,7 +250,7 @@ func (h *tutorialEventHub) unsubscribeGlobalWorker(sub *tutorialSubscriber) {
 	delete(h.globalWorkers, sub)
 	var notifications []struct {
 		subs []*tutorialSubscriber
-		ev   TutorialEvent
+		ev   api.TutorialEvent
 	}
 	if len(h.globalWorkers) == 0 {
 		now := time.Now()
@@ -279,7 +260,7 @@ func (h *tutorialEventHub) unsubscribeGlobalWorker(sub *tutorialSubscriber) {
 			}
 			notifications = append(notifications, struct {
 				subs []*tutorialSubscriber
-				ev   TutorialEvent
+				ev   api.TutorialEvent
 			}{
 				subs: slices.Collect(maps.Keys(room.subs)),
 				ev:   h.buildPresenceLocked(tutID, room, now),
@@ -293,11 +274,11 @@ func (h *tutorialEventHub) unsubscribeGlobalWorker(sub *tutorialSubscriber) {
 	}
 }
 
-func (h *tutorialEventHub) subscribeTutorial(tutorialID string, isWatcher bool) (*tutorialSubscriber, TutorialEvent) {
+func (h *tutorialEventHub) subscribeTutorial(tutorialID string, isWatcher bool) (*tutorialSubscriber, api.TutorialEvent) {
 	h.mu.Lock()
 	if h.closed {
 		h.mu.Unlock()
-		return nil, TutorialEvent{Event: "presence", TutorialID: tutorialID, WorkerStatus: WorkerStatusOffline}
+		return nil, api.TutorialEvent{Event: "presence", TutorialID: tutorialID, WorkerStatus: api.WorkerStatusOffline}
 	}
 	now := time.Now()
 	room := h.getOrCreateRoomLocked(tutorialID)
@@ -306,7 +287,7 @@ func (h *tutorialEventHub) subscribeTutorial(tutorialID string, isWatcher bool) 
 	sub := &tutorialSubscriber{
 		tutorialID: tutorialID,
 		isWatcher:  isWatcher,
-		ch:         make(chan TutorialEvent, 32),
+		ch:         make(chan api.TutorialEvent, 32),
 	}
 	existing := slices.Collect(maps.Keys(room.subs))
 	if isWatcher {
@@ -344,7 +325,7 @@ func (h *tutorialEventHub) unsubscribeTutorial(sub *tutorialSubscriber) {
 	}
 
 	var subs []*tutorialSubscriber
-	var presence TutorialEvent
+	var presence api.TutorialEvent
 	if len(room.subs) == 0 && room.watchers == 0 && (room.replyingUntil.IsZero() || !now.Before(room.replyingUntil)) {
 		if room.timer != nil {
 			room.timer.Stop()
@@ -388,7 +369,7 @@ func (h *tutorialEventHub) clearReplying(tutorialID string) {
 	room.replyingCommentID = 0
 
 	var subs []*tutorialSubscriber
-	var presence TutorialEvent
+	var presence api.TutorialEvent
 	if len(room.subs) > 0 {
 		presence = h.buildPresenceLocked(tutorialID, room, now)
 		if presence.WorkerStatus != prevStatus {
@@ -440,7 +421,7 @@ func (h *tutorialEventHub) noteWorkerActivity(tutorialID string) {
 	}
 }
 
-func (h *tutorialEventHub) publish(ev *TutorialEvent) {
+func (h *tutorialEventHub) publish(ev *api.TutorialEvent) {
 	if h == nil || ev == nil {
 		return
 	}
@@ -461,7 +442,7 @@ func (h *tutorialEventHub) publish(ev *TutorialEvent) {
 	}
 
 	room := h.rooms[ev.TutorialID]
-	var extraPresence *TutorialEvent
+	var extraPresence *api.TutorialEvent
 	var roomSubs []*tutorialSubscriber
 	if room != nil {
 		prevStatus := room.presenceStatus(len(h.globalWorkers), now)
@@ -519,45 +500,46 @@ func (h *tutorialEventHub) publish(ev *TutorialEvent) {
 	}
 }
 
-func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.Request) {
-	afterComment, ok := parseNonNegativeInt64Query(w, r, "after_comment")
-	if !ok {
+func (s *Service) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.Request) {
+	afterComment, err := httpx.ParseNonNegativeInt64Query(r, "after_comment")
+	if err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	staleSec := defaultClaimStaleSeconds
 	if raw := strings.TrimSpace(r.URL.Query().Get("stale_after_seconds")); raw != "" {
 		parsed, err := strconv.Atoi(raw)
 		if err != nil || parsed < 1 || parsed > maxClaimStaleSeconds {
-			writeError(w, badRequestError{msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)})
+			httpx.WriteError(w, httpx.BadRequestError{Msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)})
 			return
 		}
 		staleSec = parsed
 	}
 	staleAfter := time.Duration(staleSec) * time.Second
 	if s.store == nil {
-		writeError(w, serviceUnavailableError{msg: "store unavailable"})
+		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
 		return
 	}
 
-	sub := s.tutorialHub.subscribeGlobalWorker()
+	sub := s.hub.subscribeGlobalWorker()
 	if sub == nil {
 		return
 	}
-	defer s.tutorialHub.unsubscribeGlobalWorker(sub)
+	defer s.hub.unsubscribeGlobalWorker(sub)
 
 	pending, err := s.store.ListPendingTutorials(r.Context(), staleAfter)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	missedComments, err := s.store.ListOpenHumanTutorialCommentsAfter(r.Context(), afterComment)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 
-	rc := beginReviewSSE(w)
-	if err := writeAndFlushSSE(rc, func() error {
+	rc := httpx.BeginSSE(w)
+	if err := httpx.WriteAndFlushSSE(rc, func() error {
 		_, err := fmt.Fprint(w, ": connected\n\n")
 		return err
 	}); err != nil {
@@ -576,7 +558,7 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 		if c.ParentID != nil {
 			evType = "comment.replied"
 		}
-		if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
+		if err := httpx.WriteSSEEvent(w, rc, evType, &api.TutorialEvent{
 			Event:        evType,
 			TutorialID:   c.TutorialID,
 			StepIndex:    new(c.StepIndex),
@@ -591,14 +573,14 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 		lastCursor = replayMaxID
 	}
 
-	keepalive := time.NewTicker(s.tutorialHub.keepaliveDur)
+	keepalive := time.NewTicker(s.hub.keepaliveDur)
 	defer keepalive.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.tutorialHub.done:
+		case <-s.hub.done:
 			return
 		case ev := <-sub.ch:
 			if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
@@ -612,11 +594,11 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 			if ev.AfterComment == 0 && lastCursor > 0 {
 				ev.AfterComment = lastCursor
 			}
-			if err := writeTutorialSSEEvent(w, rc, &ev); err != nil {
+			if err := httpx.WriteSSEEvent(w, rc, ev.Event, &ev); err != nil {
 				return
 			}
 		case <-keepalive.C:
-			if err := writeAndFlushSSE(rc, func() error {
+			if err := httpx.WriteAndFlushSSE(rc, func() error {
 				_, err := fmt.Fprint(w, ": keepalive\n\n")
 				return err
 			}); err != nil {
@@ -637,7 +619,7 @@ func (s *Server) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.
 func writePendingTutorialsSSE(w http.ResponseWriter, rc *http.ResponseController, pending []store.Tutorial) error {
 	for i := range pending {
 		t := &pending[i]
-		if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
+		if err := httpx.WriteSSEEvent(w, rc, "tutorial.requested", &api.TutorialEvent{
 			Event:         "tutorial.requested",
 			TutorialID:    t.ID,
 			ReviewID:      t.ReviewID,
@@ -651,42 +633,43 @@ func writePendingTutorialsSSE(w http.ResponseWriter, rc *http.ResponseController
 	return nil
 }
 
-func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	if tutorialID == "" {
-		writeError(w, badRequestError{msg: "tutorial_id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial_id is required"})
 		return
 	}
-	afterComment, ok := parseNonNegativeInt64Query(w, r, "after_comment")
-	if !ok {
+	afterComment, err := httpx.ParseNonNegativeInt64Query(r, "after_comment")
+	if err != nil {
+		httpx.WriteError(w, err)
 		return
 	}
 	if s.store == nil {
-		writeError(w, serviceUnavailableError{msg: "store unavailable"})
+		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
 		return
 	}
 
 	// Subscribe before reading Postgres so concurrent browser comments cannot slip between query and stream attach.
-	sub, _ := s.tutorialHub.subscribeTutorial(tutorialID, true)
+	sub, _ := s.hub.subscribeTutorial(tutorialID, true)
 	if sub == nil {
 		return
 	}
-	defer s.tutorialHub.unsubscribeTutorial(sub)
+	defer s.hub.unsubscribeTutorial(sub)
 
 	detail, err := s.store.GetTutorial(r.Context(), tutorialID)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	missed, err := s.store.ListHumanTutorialCommentsAfter(r.Context(), tutorialID, afterComment)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 
 	w.Header().Set("X-Tutorial-Status", detail.Tutorial.Status)
-	rc := beginReviewSSE(w)
-	if err := writeAndFlushSSE(rc, func() error {
+	rc := httpx.BeginSSE(w)
+	if err := httpx.WriteAndFlushSSE(rc, func() error {
 		_, err := fmt.Fprint(w, ": connected\n\n")
 		return err
 	}); err != nil {
@@ -701,7 +684,7 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 		if c.ParentID != nil {
 			evType = "comment.replied"
 		}
-		if err := writeTutorialSSEEvent(w, rc, &TutorialEvent{
+		if err := httpx.WriteSSEEvent(w, rc, evType, &api.TutorialEvent{
 			Event:        evType,
 			TutorialID:   tutorialID,
 			StepIndex:    new(c.StepIndex),
@@ -716,14 +699,14 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 		lastCursor = replayMaxID
 	}
 
-	keepalive := time.NewTicker(s.tutorialHub.keepaliveDur)
+	keepalive := time.NewTicker(s.hub.keepaliveDur)
 	defer keepalive.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.tutorialHub.done:
+		case <-s.hub.done:
 			return
 		case ev := <-sub.ch:
 			if ev.Comment != nil && ev.Comment.Author == store.CommentAuthorHuman {
@@ -737,14 +720,14 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 			if ev.AfterComment == 0 && lastCursor > 0 {
 				ev.AfterComment = lastCursor
 			}
-			if err := writeTutorialSSEEvent(w, rc, &ev); err != nil {
+			if err := httpx.WriteSSEEvent(w, rc, ev.Event, &ev); err != nil {
 				return
 			}
 			if ev.Event == "tutorial.deleted" {
 				return
 			}
 		case <-keepalive.C:
-			if err := writeAndFlushSSE(rc, func() error {
+			if err := httpx.WriteAndFlushSSE(rc, func() error {
 				_, err := fmt.Fprint(w, ": keepalive\n\n")
 				return err
 			}); err != nil {
@@ -754,55 +737,55 @@ func (s *Server) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.
 	}
 }
 
-func (s *Server) handleBrowserTutorialEvents(w http.ResponseWriter, r *http.Request) {
+func (s *Service) handleBrowserTutorialEvents(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	if tutorialID == "" {
-		writeError(w, badRequestError{msg: "tutorial_id is required"})
+		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial_id is required"})
 		return
 	}
 	if s.store == nil {
-		writeError(w, serviceUnavailableError{msg: "store unavailable"})
+		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
 		return
 	}
 	exists, err := s.store.TutorialExists(r.Context(), tutorialID)
 	if err != nil {
-		writeError(w, err)
+		httpx.WriteError(w, err)
 		return
 	}
 	if !exists {
-		writeError(w, store.ErrNotFound)
+		httpx.WriteError(w, store.ErrNotFound)
 		return
 	}
 
-	sub, initialPresence := s.tutorialHub.subscribeTutorial(tutorialID, false)
+	sub, initialPresence := s.hub.subscribeTutorial(tutorialID, false)
 	if sub == nil {
 		return
 	}
-	defer s.tutorialHub.unsubscribeTutorial(sub)
+	defer s.hub.unsubscribeTutorial(sub)
 
-	rc := beginReviewSSE(w)
-	if err := writeTutorialSSEEvent(w, rc, &initialPresence); err != nil {
+	rc := httpx.BeginSSE(w)
+	if err := httpx.WriteSSEEvent(w, rc, initialPresence.Event, &initialPresence); err != nil {
 		return
 	}
 
-	keepalive := time.NewTicker(s.tutorialHub.keepaliveDur)
+	keepalive := time.NewTicker(s.hub.keepaliveDur)
 	defer keepalive.Stop()
 
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-s.tutorialHub.done:
+		case <-s.hub.done:
 			return
 		case ev := <-sub.ch:
-			if err := writeTutorialSSEEvent(w, rc, &ev); err != nil {
+			if err := httpx.WriteSSEEvent(w, rc, ev.Event, &ev); err != nil {
 				return
 			}
 			if ev.Event == "tutorial.deleted" {
 				return
 			}
 		case <-keepalive.C:
-			if err := writeAndFlushSSE(rc, func() error {
+			if err := httpx.WriteAndFlushSSE(rc, func() error {
 				_, err := fmt.Fprint(w, ": keepalive\n\n")
 				return err
 			}); err != nil {
@@ -810,28 +793,4 @@ func (s *Server) handleBrowserTutorialEvents(w http.ResponseWriter, r *http.Requ
 			}
 		}
 	}
-}
-
-func parseNonNegativeInt64Query(w http.ResponseWriter, r *http.Request, key string) (int64, bool) {
-	raw := strings.TrimSpace(r.URL.Query().Get(key))
-	if raw == "" {
-		return 0, true
-	}
-	parsed, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || parsed < 0 {
-		writeError(w, badRequestError{msg: key + " must be a non-negative integer"})
-		return 0, false
-	}
-	return parsed, true
-}
-
-func writeTutorialSSEEvent(w http.ResponseWriter, rc *http.ResponseController, ev *TutorialEvent) error {
-	payload, err := json.Marshal(ev)
-	if err != nil {
-		return err
-	}
-	return writeAndFlushSSE(rc, func() error {
-		_, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Event, payload) //nolint:gosec // JSON-marshaled SSE payload served as text/event-stream with nosniff.
-		return err
-	})
 }

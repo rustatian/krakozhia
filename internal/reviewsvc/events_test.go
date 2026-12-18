@@ -1,9 +1,10 @@
-package server
+package reviewsvc
 
 import (
 	"testing"
 	"time"
 
+	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -18,18 +19,18 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 
 	// 1. Browser subscribes with no agent connected.
 	browserSub, initEv := hub.subscribe(revID, false)
-	if initEv.Event != "presence" || initEv.AgentStatus != AgentStatusOffline || initEv.Watchers != 0 {
+	if initEv.Event != "presence" || initEv.AgentStatus != api.AgentStatusOffline || initEv.Watchers != 0 {
 		t.Fatalf("initial browser presence = %+v", initEv)
 	}
 
 	// 2. Agent subscribes -> browser immediately notified of listening state.
 	agentSub, agentInit := hub.subscribe(revID, true)
-	if agentInit.AgentStatus != AgentStatusListening || agentInit.Watchers != 1 {
+	if agentInit.AgentStatus != api.AgentStatusListening || agentInit.Watchers != 1 {
 		t.Fatalf("agent initial presence = %+v", agentInit)
 	}
 	select {
 	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != AgentStatusListening {
+		if ev.Event != "presence" || ev.AgentStatus != api.AgentStatusListening {
 			t.Fatalf("browser event = %+v, want listening", ev)
 		}
 	case <-time.After(time.Second):
@@ -52,7 +53,7 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 		Author:   store.CommentAuthorHuman,
 		Body:     "Why this mutex?",
 	}
-	hub.publish(&ReviewEvent{
+	hub.publish(&api.ReviewEvent{
 		Event:        "comment.created",
 		ReviewID:     revID,
 		Revision:     1,
@@ -69,7 +70,7 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	hub.unsubscribe(agentSub)
 	select {
 	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != AgentStatusReplying || ev.ReplyingCommentID != 10 {
+		if ev.Event != "presence" || ev.AgentStatus != api.AgentStatusReplying || ev.ReplyingCommentID != 10 {
 			t.Fatalf("expected AgentStatusReplying with ReplyingCommentID=10 after human comment wakeup, got %+v", ev)
 		}
 	case <-time.After(time.Second):
@@ -84,7 +85,7 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 		Author:   store.CommentAuthorHuman,
 		Body:     "And why this constant?",
 	}
-	hub.publish(&ReviewEvent{
+	hub.publish(&api.ReviewEvent{
 		Event:        "comment.created",
 		ReviewID:     revID,
 		Revision:     1,
@@ -96,7 +97,7 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	}
 	select {
 	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != AgentStatusReplying || ev.ReplyingCommentID != 12 {
+		if ev.Event != "presence" || ev.AgentStatus != api.AgentStatusReplying || ev.ReplyingCommentID != 12 {
 			t.Fatalf("expected ReplyingCommentID=12 presence update, got %+v", ev)
 		}
 	case <-time.After(time.Second):
@@ -113,7 +114,7 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 		Body:     "Matches CLI default.",
 	}
 	hub.noteAgentActivity(revID)
-	hub.publish(&ReviewEvent{
+	hub.publish(&api.ReviewEvent{
 		Event:    "comment.replied",
 		ReviewID: revID,
 		Revision: 1,
@@ -124,7 +125,7 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	}
 	select {
 	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != AgentStatusReplying || ev.ReplyingCommentID != 0 {
+		if ev.Event != "presence" || ev.AgentStatus != api.AgentStatusReplying || ev.ReplyingCommentID != 0 {
 			t.Fatalf("expected ReplyingCommentID=0 after agent reply, got %+v", ev)
 		}
 	case <-time.After(time.Second):
@@ -134,7 +135,7 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	// 4. Grace expiry transitions browser back to offline cleanly.
 	select {
 	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != AgentStatusOffline || ev.ReplyingCommentID != 0 {
+		if ev.Event != "presence" || ev.AgentStatus != api.AgentStatusOffline || ev.ReplyingCommentID != 0 {
 			t.Fatalf("expected AgentStatusOffline with cleared ReplyingCommentID after grace expiry, got %+v", ev)
 		}
 	case <-time.After(time.Second):
@@ -145,7 +146,7 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	hub.noteAgentActivity(revID)
 	select {
 	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != AgentStatusReplying {
+		if ev.Event != "presence" || ev.AgentStatus != api.AgentStatusReplying {
 			t.Fatalf("expected AgentStatusReplying after agent activity, got %+v", ev)
 		}
 	case <-time.After(time.Second):
@@ -153,7 +154,7 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	}
 	select {
 	case ev := <-browserSub.ch:
-		if ev.Event != "presence" || ev.AgentStatus != AgentStatusOffline {
+		if ev.Event != "presence" || ev.AgentStatus != api.AgentStatusOffline {
 			t.Fatalf("expected AgentStatusOffline after activity expiry, got %+v", ev)
 		}
 	case <-time.After(time.Second):
@@ -164,16 +165,16 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	agentSub2, _ := hub.subscribe(revID, true)
 	<-browserSub.ch
 	hub.unsubscribe(agentSub2)
-	if ev := <-browserSub.ch; ev.AgentStatus != AgentStatusOffline {
+	if ev := <-browserSub.ch; ev.AgentStatus != api.AgentStatusOffline {
 		t.Fatalf("expected immediate offline transition, got %+v", ev)
 	}
 
 	// 7. Full subscriber channel does not block publish, and unsubscribing removes empty room.
 	slowSub, _ := hub.subscribe(revID, false)
 	for range cap(slowSub.ch) {
-		slowSub.ch <- ReviewEvent{Event: "filler", ReviewID: revID}
+		slowSub.ch <- api.ReviewEvent{Event: "filler", ReviewID: revID}
 	}
-	hub.publish(&ReviewEvent{Event: "file.viewed", ReviewID: revID, FileID: 99})
+	hub.publish(&api.ReviewEvent{Event: "file.viewed", ReviewID: revID, FileID: 99})
 	if ev := <-browserSub.ch; ev.Event != "file.viewed" {
 		t.Fatalf("expected file.viewed on healthy subscriber, got %+v", ev)
 	}
@@ -191,10 +192,10 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	b2, _ := hub.subscribe(revID, false)
 	a2, _ := hub.subscribe(revID, true)
 	<-b2.ch
-	hub.publish(&ReviewEvent{Event: "comment.created", ReviewID: revID, Comment: &humanComment})
+	hub.publish(&api.ReviewEvent{Event: "comment.created", ReviewID: revID, Comment: &humanComment})
 	<-a2.ch
 	<-b2.ch
-	hub.publish(&ReviewEvent{Event: "review.deleted", ReviewID: revID})
+	hub.publish(&api.ReviewEvent{Event: "review.deleted", ReviewID: revID})
 	if ev := <-b2.ch; ev.Event != "review.deleted" {
 		t.Fatalf("expected review.deleted, got %+v", ev)
 	}
