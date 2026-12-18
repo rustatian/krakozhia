@@ -346,7 +346,11 @@ func runLearningsHook(formatFlag, dirFlag string, stdin io.Reader, stdout io.Wri
 		Limit:           sessionHookResourcesLimit,
 	}
 
-	client := apiclient.New(cfg.URL, cfg.Token)
+	client, err := clibase.NewClient(cfg)
+	if err != nil {
+		return writeHookEmptyOrError(stdout, format, err)
+	}
+	defer func() { _ = client.Close() }()
 	var (
 		rows      []store.Learning
 		resources []store.Resource

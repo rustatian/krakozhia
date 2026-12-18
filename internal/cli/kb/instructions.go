@@ -60,6 +60,7 @@ Specify either --file or positional FILE, not both.`,
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			sourceAgent := agent
 			if !c.Flags().Changed("agent") {
 				sourceAgent = cfg.SourceAgent
@@ -105,6 +106,7 @@ Specify either --file or positional FILE, not both.`,
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			gi, err := client.GetGlobalInstructions(context.Background(), rev)
 			if err != nil {
 				return err
@@ -156,6 +158,7 @@ func newInstructionsGetCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			gi, err := client.GetGlobalInstructions(context.Background(), rev)
 			if err != nil {
 				return err

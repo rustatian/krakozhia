@@ -77,6 +77,7 @@ Pass --doc to link the measurement to a report document stored via "krakozhia sa
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			sourceAgent := agent
 			if !c.Flags().Changed("agent") {
 				sourceAgent = cfg.SourceAgent
@@ -153,6 +154,7 @@ func newBenchQueryCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			rows, err := client.QueryBenchmarks(context.Background(), store.BenchmarkFilter{
 				Project:    project,
 				Suite:      suite,
@@ -201,6 +203,7 @@ func newBenchCompareCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			rows, err := client.CompareBenchmarks(context.Background(), project, suite, metric, limit)
 			if err != nil {
 				return err

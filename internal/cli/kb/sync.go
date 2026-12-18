@@ -14,7 +14,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/rustatian/krakozhia/internal/api"
-	"github.com/rustatian/krakozhia/internal/apiclient"
 	"github.com/rustatian/krakozhia/internal/chats"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/note"
@@ -77,7 +76,11 @@ func runSync(stdout, stderr io.Writer) error {
 	}
 
 	ctx := context.Background()
-	client := apiclient.New(cfg.URL, cfg.Token)
+	client, err := clibase.NewClient(cfg)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = client.Close() }()
 	serverHashes, err := client.ListNoteHashes(ctx)
 	if err != nil {
 		return err
@@ -202,6 +205,7 @@ func NewSyncGitHubCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			client.SetTimeout(10 * time.Minute)
 			sum, err := client.SyncGitHub(context.Background())
 			if err != nil {

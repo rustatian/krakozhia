@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path"
@@ -20,6 +19,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"google.golang.org/grpc/codes"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
@@ -393,7 +394,7 @@ func (w *tutorialWorker) processGenerateJob(ctx context.Context, tutorialID stri
 					WorkerID:   w.cfg.WorkerID,
 					ClaimToken: claimToken,
 				}); hbErr != nil {
-					if apiErr, ok := errors.AsType[*apiclient.HTTPError](hbErr); ok && (apiErr.StatusCode == http.StatusConflict || apiErr.StatusCode == http.StatusNotFound) {
+					if apiErr, ok := errors.AsType[*apiclient.APIError](hbErr); ok && (apiErr.Code == codes.FailedPrecondition || apiErr.Code == codes.AlreadyExists || apiErr.Code == codes.NotFound) {
 						leaseLost.Store(true)
 						w.logf("worker: lost lease for tutorial %s (%v); cancelling run", tutorialID, hbErr)
 						jobCancel()

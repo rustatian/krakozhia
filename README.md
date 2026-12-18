@@ -52,15 +52,15 @@ Explore the retrieval pipeline step by step in [docs/notebooks/krakozhia_ai_memo
 
 ## Interactive Code Reviews
 
-`krakozhia` hosts interactive GitHub-style pre-push code reviews with durable multi-agent audits orchestrated on Temporal. In Step 1, `krakozhia review push` uploads the Git diff and full before/after file snapshots from the workspace as a draft revision (with optional `--design-doc <doc_id>` to link a stored design document). In Step 2, the coding agent calls MCP `save_review_notes` to attach `design_doc_id` (rendered directly in the Overview tab across all revisions without duplicating Markdown), `summary_md` for the full `Base -> HEAD` diff, `step_summary_md` for `Rev N -> Rev N+1` changes on revision 2 and later, test results, file reading order, and an optional structured `diagram`. Promoting Revision 1 marks the revision ready, returns its `/reviews/<id>` URL, and automatically starts a durable Temporal `ReviewAuditWorkflow` when `KRAKOZHIA_TEMPORAL_ADDRESS` is configured. A local workstation worker (`krakozhia review worker`) fetches a unified audit context bundle (`GET /api/v1/reviews/{id}/audit-context` with snapshots, deterministic file bundles in `BUNDLES.md`, linked design document, global instructions, active learnings, and prior revision triage verdicts) and executes independent `agy` and `codex` reviewer sessions in parallel with full read-only `krakozhia` KB access, mandatory self-reflection and line-anchor verification, streaming progress heartbeats, and structured findings (including dedicated `simplification` and `dead_test` categories). The main implementing agent wakes over Server-Sent Events (`krakozhia review watch <id>`), reads findings with `get_review_findings`, challenges weak findings with up to 1 rebuttal round via `challenge_review_finding`, and submits a deduplicated triage shortlist via `triage_review_findings`. In the Web UI, reviewers inspect full-width unified or split diffs, post inline questions on any line range, ask `agy` or `codex` follow-up questions, persist per-finding fix-queue decisions, inspect dismissed findings, and submit an approved fix list that wakes the main implementing agent to apply those fixes and record `mark_findings_fixed`.
+`krakozhia` hosts interactive GitHub-style pre-push code reviews with durable multi-agent audits orchestrated on Temporal. In Step 1, `krakozhia review push` uploads the Git diff and full before/after file snapshots from the workspace as a draft revision over gRPC with gzip compression (with optional `--design-doc <doc_id>` to link a stored design document). In Step 2, the coding agent calls MCP `save_review_notes` to attach `design_doc_id` (rendered directly in the Overview tab across all revisions without duplicating Markdown), `summary_md` for the full `Base -> HEAD` diff, `step_summary_md` for `Rev N -> Rev N+1` changes on revision 2 and later, test results, file reading order, and an optional structured `diagram`. Promoting Revision 1 marks the revision ready, returns its `/reviews/<id>` URL, and automatically starts a durable Temporal `ReviewAuditWorkflow` when `KRAKOZHIA_TEMPORAL_ADDRESS` is configured. A local workstation worker (`krakozhia review worker`) fetches a unified audit context bundle (`ReviewService.GetReviewAuditContext` with snapshots, deterministic file bundles in `BUNDLES.md`, linked design document, global instructions, active learnings, and prior revision triage verdicts) and executes independent `agy` and `codex` reviewer sessions in parallel with full read-only `krakozhia` KB access, mandatory self-reflection and line-anchor verification, streaming progress heartbeats, and structured findings (including dedicated `simplification` and `dead_test` categories). The main implementing agent wakes over the gRPC event stream (`krakozhia review watch <id>`), reads findings with `get_review_findings`, challenges weak findings with up to 1 rebuttal round via `challenge_review_finding`, and submits a deduplicated triage shortlist via `triage_review_findings`. In the Web UI, reviewers inspect full-width unified or split diffs, post inline questions on any line range, ask `agy` or `codex` follow-up questions, persist per-finding fix-queue decisions, inspect dismissed findings, and submit an approved fix list that wakes the main implementing agent to apply those fixes and record `mark_findings_fixed`.
 
 ## Interfaces
 
 | Endpoint | Auth | Purpose |
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
-| `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
-| gRPC `:9090` (`krakozhia.v1.*`) | Bearer token (`authorization` metadata) | HTTP/2 gRPC server for `OpsService`, `KnowledgeService`, `ReviewService`, and `TutorialService`, generated from `proto/krakozhia/v1/` and canonical Buf image `proto/krakozhia.binpb` |
+| `/api/v1/*` | Bearer token | JSON REST API for legacy HTTP callers and automation |
+| gRPC `:9090` (`krakozhia.v1.*`) | Bearer token (`authorization` metadata) | HTTP/2 gRPC server for the CLI binary, hooks, workers, `OpsService`, `KnowledgeService`, `ReviewService`, and `TutorialService`, generated from `proto/krakozhia/v1/` and canonical Buf image `proto/krakozhia.binpb` |
 | gRPC `:9090` (`grpc.health.v1.Health`) | None | Unauthenticated standard gRPC health checks |
 | `/reviews`, `/reviews/{id}`, `/reviews/{id}/htmx/*`, `/reviews/api/*`, `/tutorials`, `/tutorials/{id}`, `/tutorials/{id}/htmx/*`, `/tutorials/api/*` | Same-origin (`POST`, `DELETE`) | Go `templ` + HTMX + `@pierre/diffs` / `@pierre/trees` Web UI with HTMX mutations, lazy immutable per-file diff APIs, virtualized diff rendering, inline audit triage, fix queue, and Learn the PR tutorials |
 | `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings`, `/resources`, `/ui/htmx/*` | Same-origin (`POST`, `DELETE`) | Server-rendered Go `templ` + HTMX browser for projects (documents, notes, GitHub items, benchmarks, resources, reviews, and tutorials), global KB search, live HTMX jobs polling, editable global rules, learnings CRUD and AI merge, and curated reading resources |
@@ -92,6 +92,7 @@ Create `~/.config/krakozhia/config.json` with mode `0600` (or set `KRAKOZHIA_API
 ```json
 {
   "url": "https://kb.example.com",
+  "grpc_url": "grpcs://grpc.example.com:443",
   "token": "<bearer-token>",
   "max_distance": 0.42,
   "min_text_score": 0.75,
@@ -100,6 +101,8 @@ Create `~/.config/krakozhia/config.json` with mode `0600` (or set `KRAKOZHIA_API
   "source_agent": "antigravity"
 }
 ```
+
+`grpc_url` (or `KRAKOZHIA_GRPC_URL`) is optional and defaults to `url` when omitted. Set it when the CLI and workers dial the `:9090` gRPC endpoint separately from the browser `url` (`https://`, `grpcs://`, `grpc://`, `h2c://`, `http://`, or `host:port`).
 
 Configure hooks to inject active learnings and cross-project memory automatically:
 
@@ -145,8 +148,8 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | `krakozhia learnings <list\|save\|approve\|reject\|project\|languages\|hook\|delete> [options]` | List, save, approve, reject, assign project or languages, inject SessionStart/PreInvocation learnings and curated reading resources, or delete collaboration learnings |
 | `krakozhia resources <list\|get\|save\|delete> [options]` | List, show, save, or delete curated reading resources scoped by project, languages, and topics |
 | `krakozhia bench <record\|query\|compare> ...` | Record, filter, or compare structured numeric benchmarks |
-| `krakozhia review <push\|list\|watch\|audit\|worker\|delete> [options]` | Push pre-push code snapshots, list reviews, wait for live SSE events, trigger AI audits, run the local Temporal reviewer worker, or delete a review |
-| `krakozhia tutorial <push\|list\|watch\|delete\|worker> [options]` | Push commit tutorials, list or delete tutorials, wait for live tutorial comment events, or run the local tutorial worker |
+| `krakozhia review <push\|list\|watch\|audit\|worker\|delete> [options]` | Push pre-push code snapshots, list reviews, wait for live gRPC events, trigger AI audits, run the local Temporal reviewer worker, or delete a review |
+| `krakozhia tutorial <push\|list\|watch\|delete\|worker> [options]` | Push commit tutorials, list or delete tutorials, wait for live tutorial gRPC events, or run the local tutorial worker |
 | `krakozhia project <merge\|aliases\|alias\|unalias> [args]` | Merge duplicate projects and manage canonical project aliases |
 | `krakozhia sync` | Sync `~/.claude/projects/*/memory/*.md` notes to the server |
 | `krakozhia sync-chats [--since 30d] [--all] [--agent claude\|antigravity\|codex\|opencode] [--id ID] [--limit N] [--retry-failed] [--dry-run]` | Redact and ingest finished (or `--id` targeted) chat transcripts for async learning extraction |

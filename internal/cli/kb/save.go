@@ -43,6 +43,7 @@ Pass --expected-revision for optimistic concurrency control (0 requires creating
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			sourceAgent := agent
 			if !c.Flags().Changed("agent") {
 				sourceAgent = cfg.SourceAgent

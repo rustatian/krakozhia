@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +18,7 @@ import (
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
+	"google.golang.org/grpc/codes"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/apiclient"
@@ -769,14 +769,14 @@ func classifyAPIError(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	httpErr, ok := errors.AsType[*apiclient.HTTPError](err)
+	apiErr, ok := errors.AsType[*apiclient.APIError](err)
 	if !ok {
 		return err
 	}
-	switch httpErr.StatusCode {
-	case http.StatusUnauthorized, http.StatusForbidden:
+	switch apiErr.Code {
+	case codes.Unauthenticated, codes.PermissionDenied:
 		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeAuthExpired, err)
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusUnprocessableEntity:
+	case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition:
 		return temporal.NewNonRetryableApplicationError(err.Error(), reviewwf.ErrTypeInvalidInput, err)
 	default:
 		return err
@@ -808,12 +808,13 @@ func (a *reviewWorkerActivities) handleReviewerError(
 	if ctx.Err() != nil {
 		return reviewwf.ReviewerTaskResult{}, ctx.Err()
 	}
-	if httpErr, ok := errors.AsType[*apiclient.HTTPError](err); ok {
-		switch httpErr.StatusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
+	if apiErr, ok := errors.AsType[*apiclient.APIError](err); ok {
+		switch apiErr.Code {
+		case codes.Unauthenticated, codes.PermissionDenied:
 			hints.authExpired = true
-		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusUnprocessableEntity:
+		case codes.InvalidArgument, codes.NotFound, codes.AlreadyExists, codes.FailedPrecondition:
 			hints.invalidInput = true
+		default:
 		}
 	}
 

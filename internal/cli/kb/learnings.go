@@ -75,6 +75,7 @@ Combine --project with --include-general and --languages with --include-agnostic
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			rows, err := client.ListLearnings(context.Background(), apiclient.ListLearningsOptions{
 				Category:        category,
 				Status:          status,
@@ -168,6 +169,7 @@ Agents should pass --status candidate unless the user explicitly asks to save an
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			sourceAgent := agent
 			if !c.Flags().Changed("agent") {
 				sourceAgent = cfg.SourceAgent
@@ -223,6 +225,7 @@ func newLearningsApproveCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			l, err := client.UpdateLearningStatus(context.Background(), args[0], store.LearningStatusActive)
 			if err != nil {
 				return err
@@ -245,6 +248,7 @@ func newLearningsRejectCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			l, err := client.UpdateLearningStatus(context.Background(), args[0], store.LearningStatusRejected)
 			if err != nil {
 				return err
@@ -267,6 +271,7 @@ func newLearningsProjectCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			l, err := client.UpdateLearningProject(context.Background(), args[0], args[1])
 			if err != nil {
 				return err
@@ -298,6 +303,7 @@ func newLearningsLanguagesCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			l, err := client.UpdateLearningLanguages(context.Background(), args[0], langs)
 			if err != nil {
 				return err
@@ -324,6 +330,7 @@ func newLearningsDeleteCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			if err := client.DeleteLearning(context.Background(), args[0]); err != nil {
 				return err
 			}

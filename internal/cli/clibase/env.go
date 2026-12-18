@@ -32,13 +32,22 @@ type Env struct {
 	ServeFn func() error
 }
 
-// LoadClient loads CLI config and constructs an authenticated REST API client.
+// NewClient constructs an authenticated gRPC API client from cfg.
+func NewClient(cfg Config) (*apiclient.Client, error) {
+	return apiclient.New(cfg.EffectiveGRPCURL(), cfg.Token, apiclient.WithBaseURL(cfg.URL))
+}
+
+// LoadClient loads CLI config and constructs an authenticated gRPC API client.
 func (e *Env) LoadClient() (*apiclient.Client, Config, error) {
 	cfg, err := LoadConfig()
 	if err != nil {
 		return nil, Config{}, err
 	}
-	return apiclient.New(cfg.URL, cfg.Token), cfg, nil
+	client, err := NewClient(cfg)
+	if err != nil {
+		return nil, Config{}, err
+	}
+	return client, cfg, nil
 }
 
 // RunCommandGroup rejects unexpected subcommand tokens or prints command help when called bare.

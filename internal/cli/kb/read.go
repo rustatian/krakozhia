@@ -47,6 +47,7 @@ Use "krakozhia show <id>" (or "krakozhia show --note <id>" for notes) to read a 
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			projectsDir, err := clibase.ProjectsDir()
 			if err != nil {
 				return err
@@ -116,6 +117,7 @@ Leading-dash Claude memory note IDs (such as -home-user-repo/memory-note) are ac
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			if isNote {
 				n, err := client.GetNote(context.Background(), args[0])
 				if err != nil {
@@ -180,6 +182,7 @@ func NewListCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			docs, err := client.ListDocuments(context.Background(), project, docType, limit)
 			if err != nil {
 				return err
@@ -221,6 +224,7 @@ Leading-dash memory note IDs (such as -home-user-repo/memory-note) are accepted 
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			res, err := client.FindRelated(context.Background(), kind, args[0], depth, limit)
 			if err != nil {
 				return err

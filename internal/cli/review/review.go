@@ -36,7 +36,7 @@ func NewCmd(env *clibase.Env) *cobra.Command {
 Standard Pre-Push Review Workflow:
 1. Run "krakozhia review push" on your feature branch to upload diffs and full-file snapshots as a draft revision.
 2. Call MCP "save_review_notes" to attach summary_md, tests, reading_order, and optional architecture diagram. Promoting Revision 1 starts the multi-agent Temporal audit when configured.
-3. Start "krakozhia review watch --timeout 0 <id>" in the background to receive live human questions, AI triage wakeups (agent_review.ready_for_triage), approved fix lists (findings.fix_approved), and status changes over SSE.
+3. Start "krakozhia review watch --timeout 0 <id>" in the background to receive live human questions, AI triage wakeups (agent_review.ready_for_triage), approved fix lists (findings.fix_approved), and status changes over the gRPC stream.
 4. Triage AI findings with MCP "get_review_findings", "challenge_review_finding", and "triage_review_findings". When fixes are approved or code changes are needed, push revision N+1 with "krakozhia review push --review <id>", update review notes with step_summary_md, call "mark_findings_fixed", and reply via MCP "reply_review_comment".`,
 		Example: `  krakozhia review push
   krakozhia review push --review rev_123
@@ -86,6 +86,7 @@ Pushing a new revision to an existing review resets any prior approved status to
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			sourceAgent := agent
 			if !c.Flags().Changed("agent") {
 				sourceAgent = cfg.SourceAgent
@@ -207,6 +208,7 @@ func newReviewListCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			rows, err := client.ListReviews(context.Background(), project, status, limit)
 			if err != nil {
 				return err
@@ -241,7 +243,7 @@ func newReviewWatchCmd(env *clibase.Env) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "watch <id>",
 		Short: "Wait for the next human comment, AI audit milestone, or status event on a review",
-		Long: `Connect to the review SSE stream, reconnect automatically on transient failures, print one JSON event when a human comments, an AI audit finishes Pass 1 (agent_review.ready_for_triage), a human approves fixes (findings.fix_approved), or the review status changes, and exit 0.
+		Long: `Connect to the review gRPC event stream, reconnect automatically on transient failures, print one JSON event when a human comments, an AI audit finishes Pass 1 (agent_review.ready_for_triage), a human approves fixes (findings.fix_approved), or the review status changes, and exit 0.
 Pass --timeout 0 to wait indefinitely (recommended for background agent watchers).
 After handling an event, restart watch with --after-comment <next_after_comment>.
 Omit --ignore-approved after pushing a new revision; use --ignore-approved only when watching an already-approved revision for late comments.`,
@@ -260,6 +262,7 @@ Omit --ignore-approved after pushing a new revision; use --ignore-approved only 
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			reviewID := strings.TrimSpace(args[0])
 
 			sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -307,6 +310,7 @@ func newReviewDeleteCmd(env *clibase.Env) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			id := strings.TrimSpace(args[0])
 			if err := client.DeleteReview(context.Background(), id); err != nil {
 				return err
@@ -348,6 +352,7 @@ Codex activities default to concurrency 1 to protect ~/.codex/auth.json refresh-
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			addr := strings.TrimSpace(temporalAddr)
 			if !c.Flags().Changed("temporal-address") {
 				addr = cmp.Or(strings.TrimSpace(os.Getenv("KRAKOZHIA_TEMPORAL_ADDRESS")), reviewworker.DefaultTemporalAddr)
@@ -427,6 +432,7 @@ Use --mode delta on Revision 2+ to resume prior reviewer sessions and verify onl
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			var reviewers []string
 			for item := range strings.SplitSeq(reviewersRaw, ",") {
 				if trimmed := strings.TrimSpace(item); trimmed != "" {

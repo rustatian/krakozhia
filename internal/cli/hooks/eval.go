@@ -83,6 +83,7 @@ When threshold or limit flags are omitted, values from client config (max_distan
 			if err != nil {
 				return err
 			}
+			defer func() { _ = client.Close() }()
 			opts := evalOptions{
 				kind:      kind,
 				maxDist:   maxDist,
