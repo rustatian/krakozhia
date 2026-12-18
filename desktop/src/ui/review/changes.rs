@@ -453,9 +453,7 @@ impl ReviewDetailView {
         }
         let mut finding_counts: HashMap<String, usize> = HashMap::new();
         let viewed_rev = detail.revision.revision;
-        if let Some(audit_detail) = &detail.latest_audit
-            && audit_detail.audit.revision == viewed_rev
-        {
+        if let Some(audit_detail) = self.revision_audit(detail) {
             for finding in &audit_detail.findings {
                 if is_actionable_finding(finding) && !finding.file_path.is_empty() {
                     *finding_counts.entry(finding.file_path.clone()).or_insert(0) += 1;
@@ -847,9 +845,7 @@ impl ReviewDetailView {
         let viewed_rev = detail.revision.revision;
         let mut out = Vec::new();
 
-        if let Some(audit_detail) = &detail.latest_audit
-            && audit_detail.audit.revision == viewed_rev
-        {
+        if let Some(audit_detail) = self.revision_audit(detail) {
             for finding in &audit_detail.findings {
                 if !is_actionable_finding(finding)
                     || finding.file_path.is_empty()
@@ -949,7 +945,7 @@ impl ReviewDetailView {
                                         .child("Cmd/Ctrl+Enter to post"),
                                 ),
                         )
-                        .child(Textarea::new(&composer.input))
+                        .child(Textarea::new(&composer.input).disabled(self.busy))
                         .child(
                             h_flex()
                                 .items_center()
@@ -995,7 +991,7 @@ impl ReviewDetailView {
             ElementId::NamedInteger(name, raw_id) if name == "ann-finding" => {
                 let fid = *raw_id as i64;
                 if let Some(detail) = self.detail.clone()
-                    && let Some(audit) = &detail.latest_audit
+                    && let Some(audit) = self.revision_audit(&detail)
                     && let Some(finding) = audit.findings.iter().find(|f| f.id == fid)
                 {
                     return self.render_inline_finding_badge(finding, palette, cx);

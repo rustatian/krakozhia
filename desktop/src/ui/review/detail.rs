@@ -1,23 +1,27 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollStrategy,
-    SharedString, Styled as _, Subscription, SystemNotification, Task, Window, div, px,
+    SharedString, Styled as _, Subscription, SystemNotification, Task, WeakEntity, Window, div, px,
 };
+use gpui_component::WindowExt as _;
+use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::dialog::AlertDialog;
 use gpui_component::diff::{DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::notification::NotificationType;
 use gpui_component::resizable::ResizableState;
 use gpui_component::tree::TreeState;
-use gpui_component::{ActiveTheme as _, Sizable as _, v_flex};
+use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 
 use crate::api::{
     CompareReviewFileParams, CreateReviewCommentParams, GetReviewParams, GrpcClient,
     ReviewAuditDetail, ReviewDetail, ReviewEventSubscription, ReviewFileMeta, ReviewStreamEvent,
     ReviewStreamItem, RpcCall, StartReviewAuditParams, StreamEvent, SubmitFixPlanParams,
-    is_actionable_finding,
+    is_actionable_finding, is_terminal_audit_status,
 };
 use crate::pb;
 use crate::state::{AppRoute, CachedFileEntry, ReviewFileCache, ReviewFileCacheKey};
@@ -79,6 +83,42 @@ pub(super) struct InlineComposerState {
     pub(super) code_snippet: String,
     pub(super) input: Entity<TextareaState>,
     _sub: Subscription,
+}
+
+#[derive(Clone)]
+struct InlineSelection {
+    file_path: String,
+    diff_side: DiffSide,
+    start_line: i32,
+    end_line: i32,
+}
+
+pub(super) struct ThreadComposerEntry {
+    pub(super) input: Entity<TextareaState>,
+    pub(super) open: bool,
+    _sub: Subscription,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoadTarget {
+    revision: i32,
+    compare_revision: i32,
+    reset_view_state: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingJump {
+    file_path: String,
+    side: DiffSide,
+    line: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum WatchStreamState {
+    Connecting,
+    Connected,
+    Reconnecting(String),
+    Failed(String),
 }
 
 pub(super) struct RevisionNotice {
@@ -158,11 +198,14 @@ pub struct ReviewDetailView {
     pub(crate) show_full_context: bool,
     pub(crate) selected_file_path: Option<String>,
     pending_scroll_line: Option<DiffLinePosition>,
+    pending_jump: Option<PendingJump>,
+    pending_load_target: Option<LoadTarget>,
     pub(crate) show_diagram_code: bool,
     pub(super) overview_branch_summary_expanded: bool,
     pub(super) dismissed_expanded: bool,
     last_tree_paths: Vec<String>,
     stream_had_initial_state: bool,
+    pub(super) watch_stream_state: WatchStreamState,
     watch_subscription: Option<ReviewEventSubscription>,
     watch_pump_task: Option<Task<()>>,
     debounced_refresh_task: Option<Task<()>>,
@@ -172,15 +215,12 @@ pub struct ReviewDetailView {
     pub(crate) watchers: i32,
     pub(crate) replying_comment_id: i64,
     pub(super) pending_revision_notice: Option<RevisionNotice>,
+    pub(super) learn_pr_draft: String,
     last_notified_audit_state: Option<AuditNotificationKey>,
     pub(crate) general_composer: Entity<TextareaState>,
     pub(super) inline_composer: Option<InlineComposerState>,
-    pub(crate) reply_composers: HashMap<i64, Entity<TextareaState>>,
-    reply_subscriptions: HashMap<i64, Subscription>,
-    pub(super) open_reply_ids: HashSet<i64>,
-    pub(crate) ask_composers: HashMap<i64, Entity<TextareaState>>,
-    ask_subscriptions: HashMap<i64, Subscription>,
-    pub(super) open_ask_ids: HashSet<i64>,
+    pub(super) reply_composers: HashMap<i64, ThreadComposerEntry>,
+    pub(super) ask_composers: HashMap<i64, ThreadComposerEntry>,
     pub(crate) focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -279,11 +319,14 @@ impl ReviewDetailView {
             show_full_context: false,
             selected_file_path: None,
             pending_scroll_line: None,
+            pending_jump: None,
+            pending_load_target: None,
             show_diagram_code: false,
             overview_branch_summary_expanded: false,
             dismissed_expanded: false,
             last_tree_paths: Vec::new(),
             stream_had_initial_state: false,
+            watch_stream_state: WatchStreamState::Connecting,
             watch_subscription: None,
             watch_pump_task: None,
             debounced_refresh_task: None,
@@ -293,15 +336,12 @@ impl ReviewDetailView {
             watchers: 0,
             replying_comment_id: 0,
             pending_revision_notice: None,
+            learn_pr_draft: String::new(),
             last_notified_audit_state: None,
             general_composer,
             inline_composer: None,
             reply_composers: HashMap::new(),
-            reply_subscriptions: HashMap::new(),
-            open_reply_ids: HashSet::new(),
             ask_composers: HashMap::new(),
-            ask_subscriptions: HashMap::new(),
-            open_ask_ids: HashSet::new(),
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![filter_sub, general_sub, tree_obs],
         };
@@ -411,12 +451,12 @@ impl ReviewDetailView {
 
     /// Returns the reply textarea entity for root comment `root_id`, if created.
     pub fn reply_composer(&self, root_id: i64) -> Option<&Entity<TextareaState>> {
-        self.reply_composers.get(&root_id)
+        self.reply_composers.get(&root_id).map(|e| &e.input)
     }
 
     /// Returns the reviewer-question textarea entity for `finding_id`, if created.
     pub fn ask_composer(&self, finding_id: i64) -> Option<&Entity<TextareaState>> {
-        self.ask_composers.get(&finding_id)
+        self.ask_composers.get(&finding_id).map(|e| &e.input)
     }
 
     /// Returns the active inline diff comment textarea entity, if open.
@@ -453,6 +493,10 @@ impl ReviewDetailView {
         self.replying_comment_id = 0;
         self.last_tree_paths.clear();
         self.stream_had_initial_state = false;
+        self.watch_stream_state = WatchStreamState::Connecting;
+        self.pending_scroll_line = None;
+        self.pending_jump = None;
+        self.pending_load_target = None;
         self.diff_state.update(cx, |state, cx| {
             state.set_files(Vec::new(), cx);
         });
@@ -467,6 +511,17 @@ impl ReviewDetailView {
         }
     }
 
+    /// Returns the loaded audit matching the currently viewed revision, if any.
+    pub(super) fn revision_audit<'a>(
+        &self,
+        detail: &'a ReviewDetail,
+    ) -> Option<&'a ReviewAuditDetail> {
+        detail
+            .latest_audit
+            .as_ref()
+            .filter(|a| a.audit.revision == detail.revision.revision)
+    }
+
     /// Returns true if any active composer currently holds unsaved non-whitespace text.
     pub fn has_unsent_drafts(&self, cx: &App) -> bool {
         if !self.general_composer.read(cx).value().trim().is_empty() {
@@ -479,26 +534,36 @@ impl ReviewDetailView {
         {
             return true;
         }
-        if self.open_reply_ids.iter().any(|id| {
-            self.reply_composers
-                .get(id)
-                .is_some_and(|e| !e.read(cx).value().trim().is_empty())
-        }) {
+        if self
+            .reply_composers
+            .values()
+            .any(|entry| entry.open && !entry.input.read(cx).value().trim().is_empty())
+        {
             return true;
         }
-        self.open_ask_ids.iter().any(|id| {
-            self.ask_composers
-                .get(id)
-                .is_some_and(|e| !e.read(cx).value().trim().is_empty())
-        })
+        let can_ask_current_audit = self
+            .detail
+            .as_ref()
+            .and_then(|d| self.revision_audit(d))
+            .is_some_and(|a| !is_terminal_audit_status(a.audit.status));
+        can_ask_current_audit
+            && self
+                .ask_composers
+                .values()
+                .any(|entry| entry.open && !entry.input.read(cx).value().trim().is_empty())
     }
 
     /// Reloads review metadata without clearing unsent draft composers.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.pending_load_target.unwrap_or(LoadTarget {
+            revision: self.viewed_revision,
+            compare_revision: self.compare_revision,
+            reset_view_state: false,
+        });
         self.load_review(
-            self.viewed_revision,
-            self.compare_revision,
-            false,
+            target.revision,
+            target.compare_revision,
+            target.reset_view_state,
             window,
             cx,
         );
@@ -512,14 +577,22 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.debounced_refresh_task = None;
         self.load_generation = self.load_generation.wrapping_add(1);
         let generation = self.load_generation;
         if !self.connected {
+            self.pending_load_target = None;
+            self.pending_jump = None;
             self.loading = false;
             self.load_task = None;
             cx.notify();
             return;
         }
+        self.pending_load_target = Some(LoadTarget {
+            revision: target_revision,
+            compare_revision: target_compare,
+            reset_view_state,
+        });
         let params =
             GetReviewParams::metadata(self.review_id.clone(), target_revision, target_compare);
         let call = cx.global::<GrpcClient>().get_review(params);
@@ -533,6 +606,7 @@ impl ReviewDetailView {
                 if this.load_generation != generation {
                     return;
                 }
+                this.pending_load_target = None;
                 this.loading = false;
                 this.load_task = None;
                 match outcome {
@@ -546,6 +620,7 @@ impl ReviewDetailView {
                         );
                     }
                     Err(err) => {
+                        this.pending_jump = None;
                         this.error = Some(err.to_string());
                         cx.notify();
                     }
@@ -598,7 +673,13 @@ impl ReviewDetailView {
         }
         self.detail = Some(detail);
         self.error = None;
-        self.sync_tree_and_diff(window, cx);
+        if let Some(jump) = self.pending_jump.take() {
+            if !self.apply_local_jump(&jump.file_path, jump.side, jump.line, window, cx) {
+                self.sync_tree_and_diff(window, cx);
+            }
+        } else {
+            self.sync_tree_and_diff(window, cx);
+        }
         cx.notify();
     }
 
@@ -615,10 +696,7 @@ impl ReviewDetailView {
             .to_ascii_lowercase();
         let compare_mode = self.compare_revision > 0;
         let finding_paths: HashSet<&str> = if !compare_mode && self.findings_only {
-            detail
-                .latest_audit
-                .as_ref()
-                .filter(|a| a.audit.revision == detail.revision.revision)
+            self.revision_audit(detail)
                 .map(|a| {
                     a.findings
                         .iter()
@@ -841,13 +919,37 @@ impl ReviewDetailView {
         if self.file_load_tasks.remove(&key).is_none() {
             return;
         }
+        let finished_path: Option<String> = match &key {
+            ReviewFileCacheKey::CompareFile { path, .. } => Some(path.clone()),
+            ReviewFileCacheKey::RevisionFile { file_id, .. } => self
+                .detail
+                .as_ref()
+                .and_then(|d| self.active_files_meta(d).iter().find(|f| f.id == *file_id))
+                .map(|f| f.path.clone()),
+        };
+        let targeted_pending = finished_path.as_deref().is_some_and(|p| {
+            self.pending_scroll_line
+                .as_ref()
+                .is_some_and(|pos| pos.path().as_ref() == p)
+        });
         match outcome {
             Ok(entry) => {
                 self.file_errors.remove(&key);
                 self.file_cache.insert(key, entry);
                 self.sync_tree_and_diff(window, cx);
+                if targeted_pending
+                    && self
+                        .pending_scroll_line
+                        .as_ref()
+                        .is_some_and(|pos| Some(pos.path().as_ref()) == finished_path.as_deref())
+                {
+                    self.pending_scroll_line = None;
+                }
             }
             Err(err) => {
+                if targeted_pending {
+                    self.pending_scroll_line = None;
+                }
                 self.file_errors.insert(key, err.to_string());
                 self.sync_tree_and_diff(window, cx);
             }
@@ -869,6 +971,7 @@ impl ReviewDetailView {
     }
 
     pub fn select_file_by_path(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_scroll_line = None;
         self.selected_file_path = Some(path.to_string());
         if self.focused_mode {
             self.sync_tree_and_diff(window, cx);
@@ -888,32 +991,87 @@ impl ReviewDetailView {
 
     pub fn jump_to_file_line(
         &mut self,
+        target_revision: Option<i32>,
         file_path: &str,
         side: DiffSide,
         line: i32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_tab = ReviewTab::Changes;
-        if let Some(detail) = &self.detail
-            && !self
-                .filtered_files(detail, cx)
-                .iter()
-                .any(|f| f.path == file_path)
+        if let Some(rev) = target_revision
+            && rev > 0
+            && (self.compare_revision > 0
+                || self
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.revision.revision != rev))
         {
+            self.confirm_or_switch_view(
+                rev,
+                0,
+                Some(PendingJump {
+                    file_path: file_path.to_string(),
+                    side,
+                    line,
+                }),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.apply_local_jump(file_path, side, line, window, cx);
+    }
+
+    fn apply_local_jump(
+        &mut self,
+        file_path: &str,
+        side: DiffSide,
+        line: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(detail) = &self.detail else {
+            return false;
+        };
+        let Some(target_meta) = self
+            .active_files_meta(detail)
+            .iter()
+            .find(|f| f.path == file_path)
+        else {
+            push_toast(
+                window,
+                NotificationType::Info,
+                format!("File {file_path} is not in the active diff."),
+                cx,
+            );
+            return false;
+        };
+        let target_omitted = self.effective_omitted_reason(detail, target_meta).is_some();
+        let needs_clear_filter = !self
+            .filtered_files(detail, cx)
+            .iter()
+            .any(|f| f.path == file_path);
+
+        self.active_tab = ReviewTab::Changes;
+        if needs_clear_filter {
             self.findings_only = false;
             self.file_filter_input.update(cx, |input, cx| {
                 input.set_value("", window, cx);
             });
         }
         self.selected_file_path = Some(file_path.to_string());
-        let pos = DiffLinePosition::new(
-            SharedString::from(file_path.to_string()),
-            side,
-            line.max(1) as usize,
-        );
-        self.pending_scroll_line = Some(pos);
+        if target_omitted {
+            self.pending_scroll_line = None;
+        } else {
+            let pos = DiffLinePosition::new(
+                SharedString::from(file_path.to_string()),
+                side,
+                line.max(1) as usize,
+            );
+            self.pending_scroll_line = Some(pos);
+        }
         self.sync_tree_and_diff(window, cx);
+        true
     }
 
     pub fn set_tab(&mut self, tab: ReviewTab, _window: &mut Window, cx: &mut Context<Self>) {
@@ -965,7 +1123,7 @@ impl ReviewDetailView {
     }
 
     pub fn select_revision(&mut self, revision: i32, window: &mut Window, cx: &mut Context<Self>) {
-        self.load_review(revision, 0, true, window, cx);
+        self.confirm_or_switch_view(revision, 0, None, window, cx);
     }
 
     pub fn select_compare_revision(
@@ -974,7 +1132,7 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.load_review(self.viewed_revision, compare_revision, true, window, cx);
+        self.confirm_or_switch_view(self.viewed_revision, compare_revision, None, window, cx);
     }
 
     /// Switches directly to comparing `head_revision` against `base_revision`.
@@ -985,7 +1143,44 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.load_review(head_revision, base_revision, true, window, cx);
+        self.confirm_or_switch_view(head_revision, base_revision, None, window, cx);
+    }
+
+    fn confirm_or_switch_view(
+        &mut self,
+        target_revision: i32,
+        target_compare: i32,
+        pending_jump: Option<PendingJump>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_unsent_drafts(cx) {
+            self.pending_jump = pending_jump;
+            self.load_review(target_revision, target_compare, true, window, cx);
+            return;
+        }
+        let weak: WeakEntity<Self> = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+            let weak = weak.clone();
+            let jump = pending_jump.clone();
+            alert
+                .confirm()
+                .title("Discard unsent review drafts?")
+                .description(
+                    "Switching revisions clears any open inline comment and refreshes the view.",
+                )
+                .ok_text("Switch view")
+                .ok_variant(ButtonVariant::Danger)
+                .cancel_text("Stay")
+                .on_ok(move |_, window, cx| {
+                    let jump = jump.clone();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.pending_jump = jump;
+                        this.load_review(target_revision, target_compare, true, window, cx);
+                    });
+                    true
+                })
+        });
     }
 
     pub fn toggle_diagram_code(&mut self, show_code: bool, cx: &mut Context<Self>) {
@@ -1061,13 +1256,16 @@ impl ReviewDetailView {
         );
     }
 
-    fn apply_file_viewed(&mut self, file_id: i64, viewed: bool, cx: &mut Context<Self>) {
+    fn apply_file_viewed(&mut self, file_id: i64, viewed: bool, cx: &mut Context<Self>) -> bool {
+        let mut matched = false;
         if let Some(detail) = &mut self.detail
             && let Some(meta) = detail.files_meta.iter_mut().find(|f| f.id == file_id)
         {
             meta.viewed = viewed;
+            matched = true;
         }
         cx.notify();
+        matched
     }
 
     pub fn open_inline_composer(
@@ -1076,11 +1274,54 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let file_path = range.path().to_string();
-        let diff_side = range.side();
+        let selection = InlineSelection {
+            file_path: range.path().to_string(),
+            diff_side: range.side(),
+            start_line: range.start().min(range.end()).max(1) as i32,
+            end_line: range.start().max(range.end()).max(1) as i32,
+        };
+        if self
+            .inline_composer
+            .as_ref()
+            .is_some_and(|c| !c.input.read(cx).value().trim().is_empty())
+        {
+            let weak: WeakEntity<Self> = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+                let weak = weak.clone();
+                let selection = selection.clone();
+                alert
+                    .confirm()
+                    .title("Discard unsent inline comment?")
+                    .description(
+                        "Opening a new inline composer will replace your unsent inline draft.",
+                    )
+                    .ok_text("Discard draft")
+                    .ok_variant(ButtonVariant::Danger)
+                    .cancel_text("Keep editing")
+                    .on_ok(move |_, window, cx| {
+                        let selection = selection.clone();
+                        let _ = weak.update(cx, |this, cx| {
+                            this.open_inline_composer_confirmed(&selection, window, cx);
+                        });
+                        true
+                    })
+            });
+            return;
+        }
+        self.open_inline_composer_confirmed(&selection, window, cx);
+    }
+
+    fn open_inline_composer_confirmed(
+        &mut self,
+        selection: &InlineSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let file_path = selection.file_path.clone();
+        let diff_side = selection.diff_side;
         let side = diff_side_to_comment(diff_side);
-        let start_line = range.start().min(range.end()).max(1) as i32;
-        let end_line = range.start().max(range.end()).max(1) as i32;
+        let start_line = selection.start_line;
+        let end_line = selection.end_line;
 
         let cache_key = self.detail.as_ref().and_then(|detail| {
             detail
@@ -1144,6 +1385,7 @@ impl ReviewDetailView {
         if body.is_empty() || self.busy {
             return;
         }
+        let submitted = body.clone();
         let revision = self
             .detail
             .as_ref()
@@ -1161,10 +1403,22 @@ impl ReviewDetailView {
             references: Vec::new(),
         };
         let call = cx.global::<GrpcClient>().create_review_comment(params);
-        self.run_action(call, "Comment failed", window, cx, |this, _, window, cx| {
-            this.inline_composer = None;
-            this.reload(window, cx);
-        });
+        self.run_action(
+            call,
+            "Comment failed",
+            window,
+            cx,
+            move |this, _, window, cx| {
+                if this
+                    .inline_composer
+                    .as_ref()
+                    .is_some_and(|c| c.input.read(cx).value().trim() == submitted)
+                {
+                    this.inline_composer = None;
+                }
+                this.reload(window, cx);
+            },
+        );
     }
 
     pub fn submit_general_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1172,6 +1426,7 @@ impl ReviewDetailView {
         if body.is_empty() || self.busy {
             return;
         }
+        let submitted = body.clone();
         let revision = self
             .detail
             .as_ref()
@@ -1189,11 +1444,19 @@ impl ReviewDetailView {
             references: Vec::new(),
         };
         let call = cx.global::<GrpcClient>().create_review_comment(params);
-        self.run_action(call, "Comment failed", window, cx, |this, _, window, cx| {
-            this.general_composer
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            this.reload(window, cx);
-        });
+        self.run_action(
+            call,
+            "Comment failed",
+            window,
+            cx,
+            move |this, _, window, cx| {
+                if this.general_composer.read(cx).value().trim() == submitted {
+                    this.general_composer
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
+                this.reload(window, cx);
+            },
+        );
     }
 
     pub fn toggle_reply_composer(
@@ -1202,41 +1465,43 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.open_reply_ids.contains(&root_id) {
-            self.open_reply_ids.remove(&root_id);
+        if let Some(entry) = self.reply_composers.get_mut(&root_id) {
+            entry.open = !entry.open;
+            if entry.open {
+                entry.input.update(cx, |s, cx| s.focus(window, cx));
+            }
             cx.notify();
             return;
         }
-        if let std::collections::hash_map::Entry::Vacant(entry) =
-            self.reply_composers.entry(root_id)
-        {
-            let input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Write a reply... (Cmd/Ctrl+Enter to submit)")
-                    .auto_grow(2, 6)
-            });
-            let sub = cx.subscribe_in(
-                &input,
-                window,
-                move |this, _, event: &InputEvent, window, cx| {
-                    if matches!(
-                        event,
-                        InputEvent::PressEnter {
-                            secondary: true,
-                            ..
-                        }
-                    ) {
-                        this.submit_reply_comment(root_id, window, cx);
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Write a reply... (Cmd/Ctrl+Enter to submit)")
+                .auto_grow(2, 6)
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, _, event: &InputEvent, window, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: true,
+                        ..
                     }
-                },
-            );
-            entry.insert(input);
-            self.reply_subscriptions.insert(root_id, sub);
-        }
-        self.open_reply_ids.insert(root_id);
-        if let Some(input) = self.reply_composers.get(&root_id) {
-            input.update(cx, |s, cx| s.focus(window, cx));
-        }
+                ) {
+                    this.submit_reply_comment(root_id, window, cx);
+                }
+            },
+        );
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.reply_composers.insert(
+            root_id,
+            ThreadComposerEntry {
+                input,
+                open: true,
+                _sub: sub,
+            },
+        );
         cx.notify();
     }
 
@@ -1246,13 +1511,14 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(input) = self.reply_composers.get(&root_id) else {
+        let Some(entry) = self.reply_composers.get(&root_id) else {
             return;
         };
-        let body = input.read(cx).value().trim().to_string();
+        let body = entry.input.read(cx).value().trim().to_string();
         if body.is_empty() || self.busy {
             return;
         }
+        let submitted = body.clone();
         let revision = self
             .detail
             .as_ref()
@@ -1276,9 +1542,11 @@ impl ReviewDetailView {
             window,
             cx,
             move |this, _, window, cx| {
-                this.open_reply_ids.remove(&root_id);
-                if let Some(input) = this.reply_composers.get(&root_id) {
-                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                if let Some(entry) = this.reply_composers.get_mut(&root_id)
+                    && entry.input.read(cx).value().trim() == submitted
+                {
+                    entry.open = false;
+                    entry.input.update(cx, |s, cx| s.set_value("", window, cx));
                 }
                 this.reload(window, cx);
             },
@@ -1317,51 +1585,68 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.open_ask_ids.contains(&finding_id) {
-            self.open_ask_ids.remove(&finding_id);
+        if let Some(entry) = self.ask_composers.get_mut(&finding_id) {
+            entry.open = !entry.open;
+            if entry.open {
+                entry.input.update(cx, |s, cx| s.focus(window, cx));
+            }
             cx.notify();
             return;
         }
-        if !self.ask_composers.contains_key(&finding_id) {
-            let audit_id = self
-                .detail
-                .as_ref()
-                .and_then(|d| d.latest_audit.as_ref())
-                .map(|a| a.audit.id.clone())
-                .unwrap_or_default();
-            let input = cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .placeholder("Ask the reviewer a follow-up question... (Cmd/Ctrl+Enter)")
-                    .auto_grow(2, 6)
-            });
-            let sub = cx.subscribe_in(
-                &input,
-                window,
-                move |this, _, event: &InputEvent, window, cx| {
-                    if matches!(
-                        event,
-                        InputEvent::PressEnter {
-                            secondary: true,
-                            ..
-                        }
-                    ) {
-                        let current_audit_id = this
-                            .detail
-                            .as_ref()
-                            .and_then(|d| d.latest_audit.as_ref())
-                            .map_or_else(|| audit_id.clone(), |a| a.audit.id.clone());
-                        this.submit_ask_finding(current_audit_id, finding_id, window, cx);
+        let audit_id = self
+            .detail
+            .as_ref()
+            .and_then(|d| self.revision_audit(d))
+            .map(|a| a.audit.id.clone())
+            .unwrap_or_default();
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Ask the reviewer a follow-up question... (Cmd/Ctrl+Enter)")
+                .auto_grow(2, 6)
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            move |this, _, event: &InputEvent, window, cx| {
+                if matches!(
+                    event,
+                    InputEvent::PressEnter {
+                        secondary: true,
+                        ..
                     }
-                },
-            );
-            self.ask_composers.insert(finding_id, input);
-            self.ask_subscriptions.insert(finding_id, sub);
-        }
-        self.open_ask_ids.insert(finding_id);
-        if let Some(input) = self.ask_composers.get(&finding_id) {
-            input.update(cx, |s, cx| s.focus(window, cx));
-        }
+                ) {
+                    let current_audit_id = this
+                        .detail
+                        .as_ref()
+                        .and_then(|d| this.revision_audit(d))
+                        .map_or_else(|| audit_id.clone(), |a| a.audit.id.clone());
+                    this.submit_ask_finding(current_audit_id, finding_id, window, cx);
+                }
+            },
+        );
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.ask_composers.insert(
+            finding_id,
+            ThreadComposerEntry {
+                input,
+                open: true,
+                _sub: sub,
+            },
+        );
         cx.notify();
+    }
+
+    pub(super) fn close_ask_composer(
+        &mut self,
+        finding_id: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(entry) = self.ask_composers.get_mut(&finding_id) {
+            entry.open = false;
+            entry.input.update(cx, |s, cx| s.set_value("", window, cx));
+            cx.notify();
+        }
     }
 
     pub fn submit_ask_finding(
@@ -1371,13 +1656,30 @@ impl ReviewDetailView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(input) = self.ask_composers.get(&finding_id) else {
+        let Some(entry) = self.ask_composers.get(&finding_id) else {
             return;
         };
-        let body = input.read(cx).value().trim().to_string();
+        let body = entry.input.read(cx).value().trim().to_string();
         if body.is_empty() || self.busy {
             return;
         }
+        let can_ask = self
+            .detail
+            .as_ref()
+            .and_then(|d| self.revision_audit(d))
+            .is_some_and(|a| {
+                a.audit.id == audit_id
+                    && !is_terminal_audit_status(a.audit.status)
+                    && a.findings.iter().any(|f| {
+                        f.id == finding_id
+                            && f.duplicate_of_id.is_none()
+                            && f.fixed_in_revision == 0
+                    })
+            });
+        if !can_ask {
+            return;
+        }
+        let submitted = body.clone();
         let call = cx.global::<GrpcClient>().ask_review_finding(
             self.review_id.clone(),
             audit_id,
@@ -1390,9 +1692,11 @@ impl ReviewDetailView {
             window,
             cx,
             move |this, audit_detail, window, cx| {
-                this.open_ask_ids.remove(&finding_id);
-                if let Some(input) = this.ask_composers.get(&finding_id) {
-                    input.update(cx, |s, cx| s.set_value("", window, cx));
+                if let Some(entry) = this.ask_composers.get_mut(&finding_id)
+                    && entry.input.read(cx).value().trim() == submitted
+                {
+                    entry.open = false;
+                    entry.input.update(cx, |s, cx| s.set_value("", window, cx));
                 }
                 this.apply_audit_detail(audit_detail);
                 cx.notify();
@@ -1642,6 +1946,7 @@ impl ReviewDetailView {
         self.watch_pump_task = None;
         self.watch_subscription = None;
         self.stream_had_initial_state = false;
+        self.watch_stream_state = WatchStreamState::Connecting;
         if !self.connected {
             return;
         }
@@ -1669,10 +1974,18 @@ impl ReviewDetailView {
         cx: &mut Context<Self>,
     ) {
         match stream_event {
-            StreamEvent::Connected | StreamEvent::Reconnecting { .. } => {}
+            StreamEvent::Connected => {
+                self.watch_stream_state = WatchStreamState::Connected;
+                cx.notify();
+            }
+            StreamEvent::Reconnecting { error, .. } => {
+                self.watch_stream_state = WatchStreamState::Reconnecting(error);
+                cx.notify();
+            }
             StreamEvent::Item(ReviewStreamItem::InitialState(init)) => {
                 let is_reconnect = self.stream_had_initial_state;
                 self.stream_had_initial_state = true;
+                self.watch_stream_state = WatchStreamState::Connected;
                 let was_online = self.is_agent_online();
                 if init.agent_status != pb::AgentPresenceStatus::Unspecified {
                     self.agent_status = init.agent_status;
@@ -1680,7 +1993,8 @@ impl ReviewDetailView {
                 self.watchers = init.watchers;
                 self.replying_comment_id = init.replying_comment_id;
                 let next_online = self.is_agent_online();
-                let mut needs_refresh = is_reconnect;
+                let mut needs_refresh = is_reconnect
+                    || (self.detail.is_none() && self.error.is_some() && !self.loading);
                 if let Some(detail) = &mut self.detail {
                     if init.agent_status != pb::AgentPresenceStatus::Unspecified {
                         detail.agent_online = next_online;
@@ -1705,6 +2019,9 @@ impl ReviewDetailView {
             }
             StreamEvent::Failed(err) => {
                 tracing::warn!("watch review events stopped: {err}");
+                self.watchers = 0;
+                self.watch_stream_state = WatchStreamState::Failed(err.to_string());
+                cx.notify();
             }
         }
     }
@@ -1743,8 +2060,10 @@ impl ReviewDetailView {
                 }
             }
             "file.viewed" => {
-                if let Some(viewed) = ev.viewed {
-                    self.apply_file_viewed(ev.file_id, viewed, cx);
+                if let Some(viewed) = ev.viewed
+                    && !self.apply_file_viewed(ev.file_id, viewed, cx)
+                {
+                    self.schedule_debounced_refresh(window, cx);
                 }
             }
             "comment.created" | "comment.replied" | "comment.status" => {
@@ -1818,21 +2137,30 @@ impl ReviewDetailView {
                     body: SharedString::from(format!("{title} pushed r{}.", ev.revision)),
                     actions: Vec::new(),
                 });
-                if ev.revision >= current_rev && self.has_unsent_drafts(cx) {
-                    self.pending_revision_notice = Some(RevisionNotice {
-                        revision: ev.revision,
-                        message: format!(
-                            "Revision r{} is ready. Open or compare when finished drafting.",
-                            ev.revision
-                        ),
-                    });
-                    cx.notify();
-                } else if ev.revision > current_rev {
-                    self.pending_revision_notice = Some(RevisionNotice {
-                        revision: ev.revision,
-                        message: format!("New revision r{} is ready.", ev.revision),
-                    });
-                    self.schedule_debounced_refresh(window, cx);
+                if ev.revision > current_rev {
+                    if self
+                        .pending_revision_notice
+                        .as_ref()
+                        .is_none_or(|n| ev.revision > n.revision)
+                    {
+                        let message = if self.has_unsent_drafts(cx) {
+                            format!(
+                                "Revision r{} is ready. Open or compare when finished drafting.",
+                                ev.revision
+                            )
+                        } else {
+                            format!("New revision r{} is ready.", ev.revision)
+                        };
+                        self.pending_revision_notice = Some(RevisionNotice {
+                            revision: ev.revision,
+                            message,
+                        });
+                    }
+                    if !self.has_unsent_drafts(cx) {
+                        self.schedule_debounced_refresh(window, cx);
+                    } else {
+                        cx.notify();
+                    }
                 } else {
                     self.schedule_debounced_refresh(window, cx);
                 }
@@ -1924,6 +2252,43 @@ impl Render for ReviewDetailView {
                 .into_any_element()
         } else if let Some(detail) = &self.detail {
             let header = self.render_header_area(detail, palette, cx);
+            let err_banner = self.error.clone().map(|err| {
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px(px(16.))
+                    .py(px(8.))
+                    .bg(palette.danger_bg)
+                    .border_b_1()
+                    .border_color(palette.danger_border)
+                    .child(div().text_xs().text_color(palette.danger).child(err))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new("detail-postload-retry")
+                                    .outline()
+                                    .xsmall()
+                                    .label("Retry")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reload(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("detail-postload-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Dismiss")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.error = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+            });
             let tab_body = match self.active_tab {
                 ReviewTab::Changes => self.render_changes_tab(detail, palette, cx),
                 ReviewTab::Findings => self.render_findings_tab(detail, palette, cx),
@@ -1935,6 +2300,7 @@ impl Render for ReviewDetailView {
                 .min_h_0()
                 .size_full()
                 .child(header)
+                .when_some(err_banner, |el, banner| el.child(banner))
                 .child(tab_body)
                 .into_any_element()
         } else {

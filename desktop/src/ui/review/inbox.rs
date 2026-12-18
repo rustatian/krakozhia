@@ -118,7 +118,8 @@ pub struct ReviewsInboxView {
     connected: bool,
     load_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
-    request_generation: u64,
+    load_generation: u64,
+    connection_generation: u64,
 }
 
 impl EventEmitter<ReviewsInboxEvent> for ReviewsInboxView {}
@@ -137,7 +138,8 @@ impl ReviewsInboxView {
             connected,
             load_task: None,
             action_task: None,
-            request_generation: 0,
+            load_generation: 0,
+            connection_generation: 0,
         };
         if connected {
             view.reload(cx);
@@ -147,7 +149,8 @@ impl ReviewsInboxView {
 
     /// Updates connection availability and resets cached review rows when switching endpoints.
     pub fn reset_for_connection(&mut self, connected: bool, cx: &mut Context<Self>) {
-        self.request_generation = self.request_generation.wrapping_add(1);
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.connection_generation = self.connection_generation.wrapping_add(1);
         self.load_task = None;
         self.action_task = None;
         self.busy = false;
@@ -170,7 +173,8 @@ impl ReviewsInboxView {
         if connected && !was_connected && self.reviews.is_empty() && !self.loading {
             self.reload(cx);
         } else if !connected && was_connected {
-            self.request_generation = self.request_generation.wrapping_add(1);
+            self.load_generation = self.load_generation.wrapping_add(1);
+            self.connection_generation = self.connection_generation.wrapping_add(1);
             self.load_task = None;
             self.action_task = None;
             self.busy = false;
@@ -224,8 +228,8 @@ impl ReviewsInboxView {
 
     /// Reloads reviews from `ReviewService.ListReviews` using active filters.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        self.request_generation = self.request_generation.wrapping_add(1);
-        let generation = self.request_generation;
+        self.load_generation = self.load_generation.wrapping_add(1);
+        let generation = self.load_generation;
         if !self.connected {
             self.loading = false;
             self.load_task = None;
@@ -248,7 +252,7 @@ impl ReviewsInboxView {
         self.load_task = Some(cx.spawn(async move |view, cx| {
             let outcome = call.recv().await;
             let _ = view.update(cx, |this, cx| {
-                if this.request_generation != generation {
+                if this.load_generation != generation {
                     return;
                 }
                 this.loading = false;
@@ -285,7 +289,7 @@ impl ReviewsInboxView {
         if self.busy {
             return;
         }
-        let generation = self.request_generation;
+        let generation = self.connection_generation;
         let call =
             cx.global::<GrpcClient>()
                 .update_review_status(review_id, status, expected_revision);
@@ -297,7 +301,8 @@ impl ReviewsInboxView {
             let _ = view.update_in(cx, |this, window, cx| {
                 this.busy = false;
                 this.action_task = None;
-                if this.request_generation != generation {
+                if this.connection_generation != generation {
+                    cx.notify();
                     return;
                 }
                 match outcome {

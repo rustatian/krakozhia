@@ -54,7 +54,7 @@ impl ReviewDetailView {
         palette: GruvboxPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(audit_detail) = &detail.latest_audit else {
+        let Some(audit_detail) = self.revision_audit(detail) else {
             return div()
                 .id("review-findings-empty-scroll")
                 .flex_1()
@@ -335,7 +335,7 @@ impl ReviewDetailView {
         let can_mutate = finding.duplicate_of_id.is_none()
             && finding.fixed_in_revision == 0
             && !is_terminal_audit_status(audit_status);
-        let ask_open = self.open_ask_ids.contains(&fid);
+        let ask_open = self.ask_composers.get(&fid).is_some_and(|e| e.open);
 
         let mut card = v_flex()
             .p(px(14.))
@@ -412,6 +412,7 @@ impl ReviewDetailView {
                     )
                     .when(!finding.file_path.is_empty(), |el| {
                         let jump_path = finding.file_path.clone();
+                        let jump_rev = finding.revision;
                         let jump_side = comment_side_to_diff(finding.side);
                         let jump_line = finding.start_line.max(1);
                         let loc_label = if finding.start_line > 0 {
@@ -426,7 +427,12 @@ impl ReviewDetailView {
                                 .label(loc_label)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.jump_to_file_line(
-                                        &jump_path, jump_side, jump_line, window, cx,
+                                        Some(jump_rev),
+                                        &jump_path,
+                                        jump_side,
+                                        jump_line,
+                                        window,
+                                        cx,
                                     );
                                 })),
                         )
@@ -683,7 +689,7 @@ impl ReviewDetailView {
             card = card.child(actions_row);
         }
 
-        if ask_open && let Some(input) = self.ask_composers.get(&fid) {
+        if ask_open && let Some(entry) = self.ask_composers.get(&fid) {
             let aid_send = audit_id.to_string();
             card = card.child(
                 v_flex()
@@ -693,18 +699,43 @@ impl ReviewDetailView {
                     .border_1()
                     .border_color(palette.border_strong)
                     .gap(px(8.))
-                    .child(Textarea::new(input))
+                    .when(!can_mutate, |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.fg_muted)
+                                .child("Audit is no longer active."),
+                        )
+                    })
+                    .child(Textarea::new(&entry.input).disabled(self.busy || !can_mutate))
                     .child(
-                        h_flex().items_center().justify_end().gap_2().child(
-                            Button::new(SharedString::from(format!("finding-ask-send-{fid}")))
-                                .primary()
-                                .xsmall()
-                                .label("Send question")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.submit_ask_finding(aid_send.clone(), fid, window, cx);
-                                })),
-                        ),
+                        h_flex()
+                            .items_center()
+                            .justify_end()
+                            .gap_2()
+                            .when(!can_mutate, |el| {
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "finding-ask-close-{fid}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Close")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.close_ask_composer(fid, window, cx);
+                                    })),
+                                )
+                            })
+                            .child(
+                                Button::new(SharedString::from(format!("finding-ask-send-{fid}")))
+                                    .primary()
+                                    .xsmall()
+                                    .label("Send question")
+                                    .disabled(self.busy || !can_mutate)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.submit_ask_finding(aid_send.clone(), fid, window, cx);
+                                    })),
+                            ),
                     ),
             );
         }
@@ -743,6 +774,7 @@ impl ReviewDetailView {
                     .bg(palette.surface_2)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.jump_to_file_line(
+                            None,
                             &jump_path,
                             DiffSide::Modified,
                             jump_line,

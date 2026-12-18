@@ -2101,7 +2101,7 @@ fn review_workbench_audit_findings_fix_queue_prompts_and_jumps(cx: &mut TestAppC
     visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
             view.set_findings_only(true, window, cx);
-            view.jump_to_file_line("src/api.rs", DiffSide::Modified, 2, window, cx);
+            view.jump_to_file_line(None, "src/api.rs", DiffSide::Modified, 2, window, cx);
         });
     });
     draw_frames(visual_cx, 2);
@@ -2112,7 +2112,7 @@ fn review_workbench_audit_findings_fix_queue_prompts_and_jumps(cx: &mut TestAppC
 
     visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
-            view.jump_to_file_line("src/lib.rs", DiffSide::Original, 3, window, cx);
+            view.jump_to_file_line(None, "src/lib.rs", DiffSide::Original, 3, window, cx);
         });
     });
     draw_frames(visual_cx, 2);
@@ -2317,8 +2317,38 @@ fn review_workbench_live_stream_drafts_notifications_and_header_mutations(cx: &m
     assert!(tags.contains(&review_notification_tag("rev_1", "comment")));
     assert!(tags.contains(&review_notification_tag("rev_1", "revision")));
 
-    // Navigate away to Home, then click the macOS notification -> returns to rev_1.
+    // Navigating away while unsent drafts exist opens confirmation and keeps rev_1 open.
     visual_cx.update(|window, cx| {
+        h.shell
+            .update(cx, |shell, cx| shell.navigate(AppRoute::Home, window, cx));
+    });
+    visual_cx.update(|window, cx| {
+        assert!(window.has_active_dialog(cx));
+        window.close_dialog(cx);
+    });
+    visual_cx.read_entity(&h.shell, |shell, _| {
+        assert_eq!(
+            shell.route(),
+            &AppRoute::ReviewDetail {
+                id: "rev_1".to_string(),
+            }
+        );
+    });
+
+    // Clear unsent drafts, then navigate away to Home, and click macOS notification -> rev_1.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.general_composer()
+                .clone()
+                .update(cx, |ta, cx| ta.set_value("", window, cx));
+            view.cancel_inline_composer(cx);
+            if let Some(reply) = view.reply_composer(500).cloned() {
+                reply.update(cx, |ta, cx| ta.set_value("", window, cx));
+            }
+            if let Some(ask) = view.ask_composer(901).cloned() {
+                ask.update(cx, |ta, cx| ta.set_value("", window, cx));
+            }
+        });
         h.shell
             .update(cx, |shell, cx| shell.navigate(AppRoute::Home, window, cx));
     });

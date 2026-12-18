@@ -47,7 +47,7 @@ impl ReviewDetailView {
                         .text_color(palette.fg)
                         .child("Add a general comment"),
                 )
-                .child(Textarea::new(&self.general_composer))
+                .child(Textarea::new(&self.general_composer).disabled(self.busy))
                 .child(
                     h_flex()
                         .items_center()
@@ -121,7 +121,7 @@ impl ReviewDetailView {
         } else {
             "Resolve"
         };
-        let reply_open = self.open_reply_ids.contains(&root_id);
+        let reply_open = self.reply_composers.get(&root_id).is_some_and(|e| e.open);
         let id_scope = if compact_inline { "inline" } else { "disc" };
 
         let mut card =
@@ -171,6 +171,7 @@ impl ReviewDetailView {
                                     ))
                                 })
                                 .when(!compact_inline && !root.file_path.is_empty(), |el| {
+                                    let jump_rev = root.revision;
                                     let jump_path = root.file_path.clone();
                                     let jump_side = comment_side_to_diff(root.side);
                                     let jump_line = root.start_line.max(1);
@@ -189,7 +190,12 @@ impl ReviewDetailView {
                                         .on_click(
                                             cx.listener(move |this, _, window, cx| {
                                                 this.jump_to_file_line(
-                                                    &jump_path, jump_side, jump_line, window, cx,
+                                                    Some(jump_rev),
+                                                    &jump_path,
+                                                    jump_side,
+                                                    jump_line,
+                                                    window,
+                                                    cx,
                                                 );
                                             }),
                                         ),
@@ -313,7 +319,7 @@ impl ReviewDetailView {
             card = card.child(replies_box);
         }
 
-        if reply_open && let Some(input) = self.reply_composers.get(&root_id) {
+        if reply_open && let Some(entry) = self.reply_composers.get(&root_id) {
             card = card.child(
                 v_flex()
                     .p(px(8.))
@@ -322,7 +328,7 @@ impl ReviewDetailView {
                     .border_1()
                     .border_color(palette.border_strong)
                     .gap(px(6.))
-                    .child(Textarea::new(input))
+                    .child(Textarea::new(&entry.input).disabled(self.busy))
                     .child(
                         h_flex().items_center().justify_end().gap_2().child(
                             Button::new(SharedString::from(format!(

@@ -6,9 +6,11 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    Subscription, Task, WeakEntity, Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::WindowExt as _;
+use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::dialog::AlertDialog;
 use gpui_component::notification::NotificationType;
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 
@@ -495,7 +497,7 @@ impl AppShell {
                 }
                 ReviewDetailEvent::ReviewDeleted { .. } => {
                     push_toast(window, NotificationType::Success, "Review deleted", cx);
-                    this.navigate(AppRoute::Reviews, window, cx);
+                    this.navigate_confirmed(AppRoute::Reviews, window, cx);
                 }
             },
         );
@@ -503,9 +505,63 @@ impl AppShell {
         self.review_detail_sub = Some(sub);
     }
 
-    /// Switches the active view route, closing overlays and restoring shell keyboard focus.
+    fn focus_active_view(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.route, AppRoute::ReviewDetail { .. })
+            && let Some(detail) = &self.review_detail
+        {
+            detail.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+    }
+
+    /// Switches the active view route, confirming before discarding unsent review drafts.
     pub fn navigate(&mut self, route: AppRoute, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.route, AppRoute::ReviewDetail { .. })
+            && self.route != route
+            && let Some(detail) = &self.review_detail
+            && detail.read(cx).has_unsent_drafts(cx)
+        {
+            let weak: WeakEntity<Self> = cx.entity().downgrade();
+            let next_route = route;
+            window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+                let weak = weak.clone();
+                let next_route = next_route.clone();
+                alert
+                    .confirm()
+                    .title("Discard unsent review drafts?")
+                    .description("Leaving this review discards unsent comment or question drafts.")
+                    .ok_text("Discard and leave")
+                    .ok_variant(ButtonVariant::Danger)
+                    .cancel_text("Stay")
+                    .on_ok(move |_, window, cx| {
+                        let next_route = next_route.clone();
+                        let closed = weak
+                            .update(cx, |this, cx| {
+                                this.navigate_confirmed(next_route, window, cx);
+                            })
+                            .is_ok();
+                        !closed
+                    })
+            });
+            return;
+        }
+        self.navigate_confirmed(route, window, cx);
+    }
+
+    pub(crate) fn navigate_confirmed(
+        &mut self,
+        route: AppRoute,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let leaving_detail = matches!(self.route, AppRoute::ReviewDetail { .. })
+            && self.route != route
+            && self.review_detail.is_some();
         self.close_command_search(window, cx);
+        if leaving_detail && window.has_active_dialog(cx) {
+            window.close_dialog(cx);
+        }
         let connected = self.has_configured_client();
         match &route {
             AppRoute::ReviewDetail { id } => {
@@ -525,7 +581,7 @@ impl AppShell {
             }
         }
         self.route = route;
-        self.focus_handle.focus(window, cx);
+        self.focus_active_view(window, cx);
         cx.notify();
     }
 
@@ -568,13 +624,23 @@ impl AppShell {
         self.search_open = false;
         self.command_search
             .update(cx, |search, cx| search.cancel_pending(cx));
-        self.focus_handle.focus(window, cx);
+        self.focus_active_view(window, cx);
         cx.notify();
     }
 
     /// Cycles Dark -> Light -> System theme preference and persists `settings.json`.
     pub fn cycle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_and_save_theme(self.settings.theme.next(), window, cx);
+    }
+
+    fn mark_connection_failed(&mut self, err: String, cx: &mut Context<Self>) {
+        self.connection_state = ConnectionState::Failed(err);
+        self.stop_job_watch();
+        self.reviews_inbox
+            .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
+        if self.review_detail.is_some() {
+            self.review_detail_sync_pending = true;
+        }
     }
 
     /// Configures `GrpcClient`, runs `OpsService.GetMeta`, and starts `OpsService.WatchJobs`.
@@ -585,13 +651,7 @@ impl AppShell {
         self.last_meta = None;
         self.job_snapshot = JobWatchSnapshot::default();
         if let Err(err) = cx.global::<GrpcClient>().configure(cfg) {
-            self.connection_state = ConnectionState::Failed(err.to_string());
-            self.stop_job_watch();
-            self.reviews_inbox
-                .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
-            if self.review_detail.is_some() {
-                self.review_detail_sync_pending = true;
-            }
+            self.mark_connection_failed(err.to_string(), cx);
             tracing::warn!("grpc client configuration failed: {err}");
             cx.notify();
             return false;
@@ -641,9 +701,8 @@ impl AppShell {
                             should_retry = true;
                         }
                         Err(err) => {
-                            this.connection_state = ConnectionState::Failed(err.to_string());
                             this.meta_task = None;
-                            this.stop_job_watch();
+                            this.mark_connection_failed(err.to_string(), cx);
                             if err.is_unauthenticated() && matches!(this.route, AppRoute::Home) {
                                 this.route = AppRoute::Settings;
                             }
@@ -696,8 +755,7 @@ impl AppShell {
                         }
                         StreamEvent::Failed(err) => {
                             this.meta_task = None;
-                            this.stop_job_watch();
-                            this.connection_state = ConnectionState::Failed(err.to_string());
+                            this.mark_connection_failed(err.to_string(), cx);
                             if err.is_unauthenticated() && matches!(this.route, AppRoute::Home) {
                                 this.route = AppRoute::Settings;
                             }

@@ -28,7 +28,7 @@ use super::badges::{
     approve_disabled_reason, audit_run_status_style, audit_status_style, open_comment_count,
     review_status_style, status_pill, tone_pill,
 };
-use super::detail::{ReviewDetailEvent, ReviewDetailView, ReviewTab};
+use super::detail::{ReviewDetailEvent, ReviewDetailView, ReviewTab, WatchStreamState};
 
 fn displayed_revision(detail: &ReviewDetail) -> i32 {
     if detail.revision.revision > 0 {
@@ -276,7 +276,7 @@ impl ReviewDetailView {
 
         let audit_strip = self.render_audit_strip(detail, palette, cx);
 
-        let actionable_count = detail.latest_audit.as_ref().map_or(0, |a| {
+        let actionable_count = self.revision_audit(detail).map_or(0, |a| {
             a.findings
                 .iter()
                 .filter(|f| is_actionable_finding(f))
@@ -400,26 +400,39 @@ impl ReviewDetailView {
 
         let is_draft = detail.revision.status == pb::RevisionStatus::Draft;
         let current_rev = displayed_revision(detail);
-        let can_start_audit = detail.latest_audit.as_ref().is_none_or(|a| {
+        let revision_audit = self.revision_audit(detail);
+        let can_start_audit = revision_audit.is_none_or(|a| {
             is_terminal_audit_status(a.audit.status)
                 || a.audit.status == pb::AuditStatus::AwaitingHuman
         });
 
-        let mut left = h_flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(6.))
-            .child(presence_badge)
-            .when(self.watchers > 0, |el| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.fg_subtle)
-                        .child(format!("{} watching", self.watchers)),
-                )
-            });
+        let mut left = h_flex().items_center().flex_wrap().gap(px(6.));
+        left = match &self.watch_stream_state {
+            WatchStreamState::Reconnecting(_) => left.child(tone_pill(
+                "Reconnecting...",
+                palette.warn_bg,
+                palette.warn_border,
+                palette.warn,
+            )),
+            WatchStreamState::Failed(_) => left.child(tone_pill(
+                "Live updates offline",
+                palette.danger_bg,
+                palette.danger_border,
+                palette.danger,
+            )),
+            WatchStreamState::Connecting | WatchStreamState::Connected => {
+                left.child(presence_badge).when(self.watchers > 0, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.fg_subtle)
+                            .child(format!("{} watching", self.watchers)),
+                    )
+                })
+            }
+        };
 
-        if let Some(audit_detail) = &detail.latest_audit {
+        if let Some(audit_detail) = revision_audit {
             let audit = &audit_detail.audit;
             let st = audit_status_style(audit.status, palette);
             left = left.child(status_pill(
@@ -490,7 +503,7 @@ impl ReviewDetailView {
         }
 
         let mut right = h_flex().items_center().flex_wrap().gap(px(6.));
-        if let Some(audit_detail) = &detail.latest_audit {
+        if let Some(audit_detail) = revision_audit {
             let aid = audit_detail.audit.id.clone();
             right = right.child(
                 Button::new("audit-prompts")
@@ -559,14 +572,14 @@ impl ReviewDetailView {
     }
 
     pub fn open_delete_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.entity();
+        let weak = cx.entity().downgrade();
         let title = self
             .detail
             .as_ref()
             .map(|d| d.review.title.clone())
             .unwrap_or_else(|| self.review_id.clone());
         window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
-            let entity = entity.clone();
+            let weak = weak.clone();
             alert
                 .confirm()
                 .title("Delete code review?")
@@ -577,7 +590,7 @@ impl ReviewDetailView {
                 .ok_variant(ButtonVariant::Danger)
                 .cancel_text("Cancel")
                 .on_ok(move |_, window, cx| {
-                    entity.update(cx, |this, cx| {
+                    let _ = weak.update(cx, |this, cx| {
                         this.delete_review_confirmed(window, cx);
                     });
                     true
@@ -586,11 +599,16 @@ impl ReviewDetailView {
     }
 
     pub fn open_learn_pr_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.entity();
+        let weak = cx.entity().downgrade();
+        let initial_draft = self.learn_pr_draft.clone();
         let focus_input = cx.new(|cx| {
-            TextareaState::new(window, cx)
+            let mut state = TextareaState::new(window, cx)
                 .placeholder("Optional focus prompt (e.g., trace auth middleware or locking)...")
-                .auto_grow(3, 6)
+                .auto_grow(3, 6);
+            if !initial_draft.is_empty() {
+                state.set_value(initial_draft, window, cx);
+            }
+            state
         });
         let did_focus = Rc::new(Cell::new(false));
         window.open_dialog(cx, move |dialog, window, cx| {
@@ -599,7 +617,7 @@ impl ReviewDetailView {
                 focus_input.update(cx, |s, cx| s.focus(window, cx));
             }
             let input_for_submit = focus_input.clone();
-            let entity_for_submit = entity.clone();
+            let weak_for_submit = weak.clone();
             dialog
                 .title("Generate Learn the PR Tutorial")
                 .width(px(520.))
@@ -622,7 +640,7 @@ impl ReviewDetailView {
                                     let focus_prompt =
                                         input_for_submit.read(cx).value().to_string();
                                     window.close_dialog(cx);
-                                    entity_for_submit.update(cx, |this, cx| {
+                                    let _ = weak_for_submit.update(cx, |this, cx| {
                                         this.submit_learn_pr(focus_prompt, window, cx);
                                     });
                                 }),
@@ -640,6 +658,7 @@ impl ReviewDetailView {
         if self.busy {
             return;
         }
+        self.learn_pr_draft = focus_prompt.clone();
         let review_id = self.review_id.clone();
         let call = cx
             .global::<GrpcClient>()
@@ -649,7 +668,8 @@ impl ReviewDetailView {
             "Learn PR failed",
             window,
             cx,
-            |_, created, window, cx| {
+            |this, created, window, cx| {
+                this.learn_pr_draft.clear();
                 push_toast(
                     window,
                     gpui_component::notification::NotificationType::Success,
