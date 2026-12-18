@@ -712,29 +712,42 @@ impl ReviewDetailView {
                 .collect()
         };
 
-        let pending_count = visible_files
-            .iter()
-            .filter(|m| {
-                self.file_load_tasks
-                    .contains_key(&self.cache_key_for_meta(detail, m))
-            })
-            .count();
-        let omitted_count = visible_files
-            .iter()
-            .filter(|m| self.effective_omitted_reason(detail, m).is_some())
-            .count();
-        let failed_count = visible_files
-            .iter()
-            .filter(|m| {
-                self.file_errors
-                    .contains_key(&self.cache_key_for_meta(detail, m))
-            })
-            .count();
+        #[derive(Default)]
+        struct StreamStatusCounts {
+            pending: usize,
+            omitted: usize,
+            failed: usize,
+        }
+
+        let mut status_counts = StreamStatusCounts::default();
+        if !self.focused_mode {
+            let head_revision = detail.revision.revision;
+            for m in &visible_files {
+                if !m.omitted_reason.is_empty() {
+                    status_counts.omitted += 1;
+                    continue;
+                }
+                let key = self.cache_key_for_parts(head_revision, m.id, &m.path);
+                if self.file_load_tasks.contains_key(&key) {
+                    status_counts.pending += 1;
+                }
+                if self
+                    .file_cache
+                    .peek(&key)
+                    .is_some_and(|entry| !entry.omitted_reason.is_empty())
+                {
+                    status_counts.omitted += 1;
+                }
+                if self.file_errors.contains_key(&key) {
+                    status_counts.failed += 1;
+                }
+            }
+        }
 
         let status_strip = if !self.focused_mode
-            && (pending_count > 0
-                || omitted_count > 0
-                || failed_count > 0
+            && (status_counts.pending > 0
+                || status_counts.omitted > 0
+                || status_counts.failed > 0
                 || self.stream_truncated_count > 0)
         {
             Some(
@@ -745,17 +758,18 @@ impl ReviewDetailView {
                     .bg(palette.surface_2)
                     .border_b_1()
                     .border_color(palette.border)
-                    .when(pending_count > 0, |el| {
+                    .when(status_counts.pending > 0, |el| {
                         el.child(
                             div()
                                 .text_xs()
                                 .text_color(palette.info)
-                                .child(format!("Loading {pending_count} file(s)...")),
+                                .child(format!("Loading {} file(s)...", status_counts.pending)),
                         )
                     })
-                    .when(omitted_count > 0, |el| {
+                    .when(status_counts.omitted > 0, |el| {
                         el.child(div().text_xs().text_color(palette.fg_muted).child(format!(
-                            "{omitted_count} omitted/binary file(s) excluded from stream"
+                            "{} omitted/binary file(s) excluded from stream",
+                            status_counts.omitted
                         )))
                     })
                     .when(self.stream_truncated_count > 0, |el| {
@@ -765,14 +779,15 @@ impl ReviewDetailView {
                             self.stream_truncated_count
                         )))
                     })
-                    .when(failed_count > 0, |el| {
+                    .when(status_counts.failed > 0, |el| {
                         el.child(
                             h_flex()
                                 .items_center()
                                 .gap(px(8.))
                                 .child(
                                     div().text_xs().text_color(palette.danger).child(format!(
-                                        "{failed_count} file(s) failed to load"
+                                        "{} file(s) failed to load",
+                                        status_counts.failed
                                     )),
                                 )
                                 .child(

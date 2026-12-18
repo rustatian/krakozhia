@@ -12,7 +12,7 @@ use gpui_component::diff::DiffSide;
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 
-use crate::api::{ReviewDesignDoc, ReviewDetail};
+use crate::api::{ReviewDesignDoc, ReviewDetail, ReviewRevision};
 use crate::theme::GruvboxPalette;
 
 use super::badges::tone_pill;
@@ -147,6 +147,11 @@ fn extract_markdown_sections(md: &str) -> Vec<MarkdownSection> {
     sections
 }
 
+pub(super) fn inherited_guidance_revision(rev: &ReviewRevision) -> Option<i32> {
+    (rev.guidance_from_revision > 0 && rev.guidance_from_revision != rev.revision)
+        .then_some(rev.guidance_from_revision)
+}
+
 impl ReviewDetailView {
     fn open_design_doc_modal(
         &mut self,
@@ -221,9 +226,7 @@ impl ReviewDetailView {
 
         let rev = &detail.revision;
         let short_sha: String = rev.head_sha.chars().take(12).collect();
-        let inherited_rev = (rev.guidance_from_revision > 0
-            && rev.guidance_from_revision != rev.revision)
-            .then_some(rev.guidance_from_revision);
+        let inherited_rev = inherited_guidance_revision(rev);
         let mut sections: Vec<AnyElement> = Vec::new();
         let mut toc_entries: Vec<OverviewTocEntry> = Vec::new();
 
@@ -595,9 +598,17 @@ impl ReviewDetailView {
                     entity.update(cx, |this, cx| this.toggle_diagram_code(show_code, cx));
                 })
             };
+            let diagram_target_rev = inherited_rev;
             let on_jump: DiagramJumpHandler = Rc::new(move |file_path, line, window, cx| {
                 entity.update(cx, |this, cx| {
-                    this.jump_to_file_line(None, &file_path, DiffSide::Modified, line, window, cx);
+                    this.jump_to_file_line(
+                        diagram_target_rev,
+                        &file_path,
+                        DiffSide::Modified,
+                        line,
+                        window,
+                        cx,
+                    );
                 });
             });
             let item_index = sections.len();

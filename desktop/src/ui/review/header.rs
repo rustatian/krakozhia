@@ -18,7 +18,8 @@ use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Disableable as _, IconName, Sizable as _, h_flex, v_flex};
 
 use crate::api::{
-    GrpcClient, ReviewAuditRunPrompt, ReviewDetail, is_actionable_finding, is_terminal_audit_status,
+    GrpcClient, ReviewAuditDetail, ReviewAuditRunPrompt, ReviewDetail, is_actionable_finding,
+    is_terminal_audit_status,
 };
 use crate::pb;
 use crate::state::AppRoute;
@@ -40,11 +41,21 @@ fn displayed_revision(detail: &ReviewDetail) -> i32 {
 }
 
 pub(super) fn valid_http_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return None;
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    if matches!(parsed.scheme(), "http" | "https") && parsed.has_host() {
+        Some(parsed.into())
+    } else {
+        None
     }
-    url::Url::parse(trimmed).ok().map(|_| trimmed.to_string())
+}
+
+pub(super) fn revision_workflow_url(
+    detail: &ReviewDetail,
+    revision_audit: Option<&ReviewAuditDetail>,
+) -> Option<String> {
+    revision_audit.and_then(|audit| {
+        valid_http_url(&audit.workflow_url).or_else(|| valid_http_url(&detail.audit_workflow_url))
+    })
 }
 
 impl ReviewDetailView {
@@ -414,9 +425,7 @@ impl ReviewDetailView {
         let is_archived = detail.review.status == pb::ReviewStatus::Archived;
         let current_rev = displayed_revision(detail);
         let revision_audit = self.revision_audit(detail);
-        let workflow_url = revision_audit
-            .and_then(|a| valid_http_url(&a.workflow_url))
-            .or_else(|| valid_http_url(&detail.audit_workflow_url));
+        let workflow_url = revision_workflow_url(detail, revision_audit);
         let can_start_audit = revision_audit.is_none_or(|a| {
             is_terminal_audit_status(a.audit.status)
                 || a.audit.status == pb::AuditStatus::AwaitingHuman

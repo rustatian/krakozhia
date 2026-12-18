@@ -538,9 +538,11 @@ impl ReviewDetailView {
             );
         }
 
+        let ref_rev = (finding.revision > 0).then_some(finding.revision);
         if !finding.references.is_empty() {
             card = card.child(self.render_code_ref_chips(
                 &format!("finding-{fid}"),
+                ref_rev,
                 &finding.references,
                 palette,
                 cx,
@@ -593,6 +595,7 @@ impl ReviewDetailView {
                 if !msg.references.is_empty() {
                     row = row.child(self.render_code_ref_chips(
                         &format!("finding-{fid}-msg-{mid}"),
+                        ref_rev,
                         &msg.references,
                         palette,
                         cx,
@@ -750,6 +753,7 @@ impl ReviewDetailView {
     pub(super) fn render_code_ref_chips(
         &self,
         id_prefix: &str,
+        source_revision: Option<i32>,
         refs: &[CodeReference],
         palette: GruvboxPalette,
         cx: &mut Context<Self>,
@@ -762,11 +766,10 @@ impl ReviewDetailView {
             if r.file_path.is_empty() {
                 continue;
             }
-            let in_diff = self.detail.as_ref().is_some_and(|d| {
-                self.active_files_meta(d)
-                    .iter()
-                    .any(|f| f.path == r.file_path)
-            });
+            let in_diff = self
+                .detail
+                .as_ref()
+                .is_some_and(|d| code_ref_can_jump(d, source_revision, &r.file_path));
             let line_suffix = if r.start_line > 0 && r.end_line > r.start_line {
                 format!("{}:{}-{}", r.file_path, r.start_line, r.end_line)
             } else if r.start_line > 0 {
@@ -794,7 +797,7 @@ impl ReviewDetailView {
                         .bg(palette.surface_2)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.jump_to_file_line(
-                                None,
+                                source_revision,
                                 &jump_path,
                                 DiffSide::Modified,
                                 jump_line,
@@ -880,5 +883,16 @@ impl ReviewDetailView {
             .child(row)
             .when(has_expanded, |el| el.child(expanded_blocks))
             .into_any_element()
+    }
+}
+
+pub(super) fn code_ref_can_jump(
+    detail: &ReviewDetail,
+    source_revision: Option<i32>,
+    file_path: &str,
+) -> bool {
+    match source_revision {
+        Some(rev) if rev > 0 && rev != detail.revision.revision => true,
+        _ => detail.files_meta.iter().any(|f| f.path == file_path),
     }
 }

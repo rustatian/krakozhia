@@ -260,6 +260,7 @@ impl ReviewDetailView {
 
         card = card.child(self.render_comment_body(
             &format!("{id_scope}-root-{root_id}"),
+            (root.revision > 0).then_some(root.revision),
             root,
             palette,
             cx,
@@ -273,6 +274,13 @@ impl ReviewDetailView {
                 .gap(px(6.));
             for reply in &thread.replies {
                 let rid = reply.id;
+                let reply_rev = if reply.revision > 0 {
+                    Some(reply.revision)
+                } else if root.revision > 0 {
+                    Some(root.revision)
+                } else {
+                    None
+                };
                 replies_box = replies_box.child(
                     v_flex()
                         .p(px(8.))
@@ -310,6 +318,7 @@ impl ReviewDetailView {
                         )
                         .child(self.render_comment_body(
                             &format!("{id_scope}-reply-{rid}"),
+                            reply_rev,
                             reply,
                             palette,
                             cx,
@@ -354,6 +363,7 @@ impl ReviewDetailView {
     fn render_comment_body(
         &self,
         id_prefix: &str,
+        source_revision: Option<i32>,
         comment: &ReviewComment,
         palette: GruvboxPalette,
         cx: &mut Context<Self>,
@@ -369,6 +379,7 @@ impl ReviewDetailView {
         if !comment.references.is_empty() {
             box_el = box_el.child(self.render_code_ref_chips(
                 id_prefix,
+                source_revision,
                 &comment.references,
                 palette,
                 cx,

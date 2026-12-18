@@ -341,19 +341,94 @@ struct VerticalEndpoints {
     c2y: f32,
 }
 
+struct EdgeDetourLanes {
+    tb_gutter: usize,
+    lr_bottom: usize,
+}
+
+struct DiagramCanvasSize {
+    width: f32,
+    height: f32,
+}
+
 fn route_edge(
-    src: &DiagramNodeBox,
-    dst: &DiagramNodeBox,
+    fi: usize,
+    ti: usize,
+    boxes: &[DiagramNodeBox],
     edge: &ReviewDiagramEdge,
     is_tb: bool,
-    total_h: &mut f32,
+    canvas: &mut DiagramCanvasSize,
+    lanes: &mut EdgeDetourLanes,
 ) -> DiagramEdgeRoute {
+    let src = &boxes[fi];
+    let dst = &boxes[ti];
     let dashed = edge.style.eq_ignore_ascii_case("dashed");
     let label_rows = wrap_diagram_text(&edge.label, 24, 1);
 
     if is_tb {
-        let x1 = src.x + src.w / 2.0;
-        let x2 = dst.x + dst.w / 2.0;
+        let x1_mid = src.x + src.w / 2.0;
+        let x2_mid = dst.x + dst.w / 2.0;
+        let x_min = x1_mid.min(x2_mid) - 70.0;
+        let x_max = x1_mid.max(x2_mid) + 70.0;
+        let obstructed = dst.y < src.y
+            || boxes.iter().enumerate().any(|(idx, b)| {
+                idx != fi
+                    && idx != ti
+                    && b.y + b.h > src.y + src.h
+                    && b.y < dst.y
+                    && b.x + b.w > x_min
+                    && b.x < x_max
+            });
+        if obstructed {
+            let span_top = src.y.min(dst.y);
+            let span_bottom = (src.y + src.h).max(dst.y + dst.h);
+            let max_right = boxes
+                .iter()
+                .filter(|b| b.y + b.h >= span_top && b.y <= span_bottom)
+                .map(|b| b.x + b.w)
+                .fold((src.x + src.w).max(dst.x + dst.w), f32::max);
+            let lane_offset = (lanes.tb_gutter as f32) * 36.0;
+            lanes.tb_gutter += 1;
+            let label_half_w = 136.0 / 2.0;
+            let target_x = max_right + 14.0 + label_half_w + lane_offset;
+            let x1 = src.x + src.w;
+            let y1 = src.y + src.h * 0.5;
+            let x2 = dst.x + dst.w;
+            let y2 = dst.y + dst.h * 0.5;
+            let cx = (target_x - 0.125 * (x1 + x2)) / 0.75;
+            let dy = ((y2 - y1).abs() * 0.25).max(16.0);
+            let ends = if dst.y < src.y {
+                VerticalEndpoints {
+                    y1,
+                    y2,
+                    c1y: y1 - dy,
+                    c2y: y2 + dy,
+                }
+            } else {
+                VerticalEndpoints {
+                    y1,
+                    y2,
+                    c1y: y1 + dy,
+                    c2y: y2 - dy,
+                }
+            };
+            canvas.width = canvas.width.max(target_x + label_half_w + PAD_X);
+            return DiagramEdgeRoute {
+                x1,
+                y1: ends.y1,
+                c1x: cx,
+                c1y: ends.c1y,
+                c2x: cx,
+                c2y: ends.c2y,
+                x2,
+                y2: ends.y2,
+                label_rows,
+                label_x: target_x,
+                label_y: (ends.y1 + ends.y2) / 2.0,
+                dashed,
+            };
+        }
+
         let ends = if dst.y >= src.y {
             let y1 = src.y + src.h;
             let y2 = dst.y;
@@ -376,31 +451,50 @@ fn route_edge(
             }
         };
         return DiagramEdgeRoute {
-            x1,
+            x1: x1_mid,
             y1: ends.y1,
-            c1x: x1,
+            c1x: x1_mid,
             c1y: ends.c1y,
-            c2x: x2,
+            c2x: x2_mid,
             c2y: ends.c2y,
-            x2,
+            x2: x2_mid,
             y2: ends.y2,
             label_rows,
-            label_x: (x1 + x2) / 2.0,
+            label_x: (x1_mid + x2_mid) / 2.0,
             label_y: (ends.y1 + ends.y2) / 2.0,
             dashed,
         };
     }
 
-    // LR layout routing: return edges arc below both boxes; forward edges connect horizontally between columns.
-    if dst.x < src.x {
+    // LR layout routing: return and skip-column edges arc cleanly below intermediate node boxes.
+    let y1_mid = src.y + src.h / 2.0;
+    let y2_mid = dst.y + dst.h / 2.0;
+    let needs_bottom_arc = dst.x < src.x
+        || boxes.iter().enumerate().any(|(idx, b)| {
+            idx != fi
+                && idx != ti
+                && b.x + b.w > src.x + src.w
+                && b.x < dst.x
+                && b.y + b.h > y1_mid.min(y2_mid) - 24.0
+                && b.y < y1_mid.max(y2_mid) + 24.0
+        });
+    if needs_bottom_arc {
+        let min_x = src.x.min(dst.x);
+        let max_x = (src.x + src.w).max(dst.x + dst.w);
+        let max_bottom = boxes
+            .iter()
+            .filter(|b| b.x + b.w >= min_x && b.x <= max_x)
+            .map(|b| b.y + b.h)
+            .fold((src.y + src.h).max(dst.y + dst.h), f32::max);
+        let lane_offset = (lanes.lr_bottom as f32) * 30.0;
+        lanes.lr_bottom += 1;
+        let target_y = max_bottom + 24.0 + lane_offset;
         let x1 = src.x + src.w / 2.0;
         let y1 = src.y + src.h;
         let x2 = dst.x + dst.w / 2.0;
         let y2 = dst.y + dst.h;
-        let cy = y1.max(y2) + 36.0;
-        if cy + 20.0 > *total_h {
-            *total_h = cy + 20.0;
-        }
+        let cy = (target_y - 0.125 * (y1 + y2)) / 0.75;
+        canvas.height = canvas.height.max(target_y + 24.0);
         return DiagramEdgeRoute {
             x1,
             y1,
@@ -412,28 +506,26 @@ fn route_edge(
             y2,
             label_rows,
             label_x: (x1 + x2) / 2.0,
-            label_y: cy - 4.0,
+            label_y: target_y,
             dashed,
         };
     }
 
     let x1 = src.x + src.w;
-    let y1 = src.y + src.h / 2.0;
     let x2 = dst.x;
-    let y2 = dst.y + dst.h / 2.0;
     let dx = ((x2 - x1).abs() / 2.0).max(42.0);
     DiagramEdgeRoute {
         x1,
-        y1,
+        y1: y1_mid,
         c1x: x1 + dx,
-        c1y: y1,
+        c1y: y1_mid,
         c2x: x2 - dx,
-        c2y: y2,
+        c2y: y2_mid,
         x2,
-        y2,
+        y2: y2_mid,
         label_rows,
         label_x: (x1 + x2) / 2.0,
-        label_y: (y1 + y2) / 2.0 - 6.0,
+        label_y: (y1_mid + y2_mid) / 2.0 - 6.0,
         dashed,
     }
 }
@@ -469,7 +561,7 @@ pub fn build_diagram_layout(diagram: &ReviewDiagram) -> DiagramLayout {
 
     let is_tb = diagram.direction.trim().eq_ignore_ascii_case("tb");
     let total_w;
-    let mut total_h;
+    let total_h;
 
     if is_tb {
         let mut row_heights = vec![0.0f32; max_layer + 1];
@@ -539,6 +631,14 @@ pub fn build_diagram_layout(diagram: &ReviewDiagram) -> DiagramLayout {
         }
     }
 
+    let mut canvas = DiagramCanvasSize {
+        width: total_w,
+        height: total_h,
+    };
+    let mut lanes = EdgeDetourLanes {
+        tb_gutter: 0,
+        lr_bottom: 0,
+    };
     let mut edges = Vec::new();
     for e in &diagram.edges {
         let (Some(&fi), Some(&ti)) = (
@@ -550,12 +650,20 @@ pub fn build_diagram_layout(diagram: &ReviewDiagram) -> DiagramLayout {
         if fi == ti {
             continue;
         }
-        edges.push(route_edge(&boxes[fi], &boxes[ti], e, is_tb, &mut total_h));
+        edges.push(route_edge(
+            fi,
+            ti,
+            &boxes,
+            e,
+            is_tb,
+            &mut canvas,
+            &mut lanes,
+        ));
     }
 
     DiagramLayout {
-        width: total_w,
-        height: total_h,
+        width: canvas.width,
+        height: canvas.height,
         top_to_bottom: is_tb,
         nodes: boxes,
         edges,
@@ -687,12 +795,6 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
         on_toggle_code,
         on_jump,
     } = props;
-    let layout = build_diagram_layout(diagram);
-    let code_source = if !fallback_mermaid.trim().is_empty() {
-        fallback_mermaid.trim().to_string()
-    } else {
-        render_structured_diagram_mermaid_code(diagram)
-    };
 
     let title = if diagram.title.trim().is_empty() {
         "Architecture Diagram".to_string()
@@ -771,6 +873,11 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
         );
 
     if show_code {
+        let code_source = if !fallback_mermaid.trim().is_empty() {
+            fallback_mermaid.trim().to_string()
+        } else {
+            render_structured_diagram_mermaid_code(diagram)
+        };
         card = card.child(
             div()
                 .p(px(12.))
@@ -786,6 +893,7 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
         return card.into_any_element();
     }
 
+    let layout = build_diagram_layout(diagram);
     let layout_for_paint = layout.clone();
     let edge_canvas = canvas(
         |_, _, _| (),
@@ -1293,6 +1401,145 @@ mod tests {
             "right {} overlaps dst left {}",
             rect.left + rect.width,
             dst.x
+        );
+    }
+
+    #[test]
+    fn multi_layer_and_return_edges_keep_labels_clear_of_intermediate_nodes() {
+        let label_overlaps_node =
+            |layout: &DiagramLayout, edge: &DiagramEdgeRoute, node: &DiagramNodeBox| -> bool {
+                let rect = compute_edge_label_rect(layout, edge);
+                let top = (edge.label_y - 10.0).clamp(2.0, (layout.height - 24.0).max(2.0));
+                let bottom = top + 20.0;
+                rect.left < node.x + node.w
+                    && rect.left + rect.width > node.x
+                    && top < node.y + node.h
+                    && bottom > node.y
+            };
+
+        // 1. 3-layer TB cycle: c -> a back-edge label clears every node box.
+        let tb_cycle = ReviewDiagram {
+            direction: "tb".to_string(),
+            nodes: vec![
+                ReviewDiagramNode {
+                    id: "a".to_string(),
+                    label: "A".to_string(),
+                    ..Default::default()
+                },
+                ReviewDiagramNode {
+                    id: "b".to_string(),
+                    label: "B".to_string(),
+                    ..Default::default()
+                },
+                ReviewDiagramNode {
+                    id: "c".to_string(),
+                    label: "C".to_string(),
+                    ..Default::default()
+                },
+            ],
+            edges: vec![
+                ReviewDiagramEdge {
+                    from: "a".to_string(),
+                    to: "b".to_string(),
+                    label: "step1".to_string(),
+                    style: String::new(),
+                },
+                ReviewDiagramEdge {
+                    from: "b".to_string(),
+                    to: "c".to_string(),
+                    label: "step2".to_string(),
+                    style: String::new(),
+                },
+                ReviewDiagramEdge {
+                    from: "c".to_string(),
+                    to: "a".to_string(),
+                    label: "back".to_string(),
+                    style: "dashed".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        let tb_layout = build_diagram_layout(&tb_cycle);
+        let back_edge = &tb_layout.edges[2];
+        for node in &tb_layout.nodes {
+            assert!(
+                !label_overlaps_node(&tb_layout, back_edge, node),
+                "TB back-edge label overlapped node {}",
+                node.id
+            );
+        }
+
+        // 2 & 3. 3-column LR graph with skip-column forward edge a -> c and return edge c -> a over a taller middle node b.
+        let lr_diagram = ReviewDiagram {
+            direction: "lr".to_string(),
+            nodes: vec![
+                ReviewDiagramNode {
+                    id: "a".to_string(),
+                    label: "A".to_string(),
+                    ..Default::default()
+                },
+                ReviewDiagramNode {
+                    id: "b".to_string(),
+                    label: "Middle node with a long title that wraps across two lines".to_string(),
+                    detail:
+                        "Detailed explanation text that wraps across two lines to make b taller"
+                            .to_string(),
+                    ..Default::default()
+                },
+                ReviewDiagramNode {
+                    id: "c".to_string(),
+                    label: "C".to_string(),
+                    ..Default::default()
+                },
+            ],
+            edges: vec![
+                ReviewDiagramEdge {
+                    from: "a".to_string(),
+                    to: "b".to_string(),
+                    label: "ab".to_string(),
+                    style: String::new(),
+                },
+                ReviewDiagramEdge {
+                    from: "b".to_string(),
+                    to: "c".to_string(),
+                    label: "bc".to_string(),
+                    style: String::new(),
+                },
+                ReviewDiagramEdge {
+                    from: "a".to_string(),
+                    to: "c".to_string(),
+                    label: "skip".to_string(),
+                    style: String::new(),
+                },
+                ReviewDiagramEdge {
+                    from: "c".to_string(),
+                    to: "a".to_string(),
+                    label: "return".to_string(),
+                    style: "dashed".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        let lr_layout = build_diagram_layout(&lr_diagram);
+        let mid = &lr_layout.nodes[1];
+        assert!(mid.h > lr_layout.nodes[0].h);
+        let skip_edge = &lr_layout.edges[2];
+        assert!(
+            !label_overlaps_node(&lr_layout, skip_edge, mid),
+            "LR skip edge label overlapped middle node b"
+        );
+        let return_edge = &lr_layout.edges[3];
+        let bezier_mid_y = 0.125 * (return_edge.y1 + return_edge.y2) + 0.75 * return_edge.c1y;
+        assert!(
+            bezier_mid_y > mid.y + mid.h,
+            "return arc midpoint {bezier_mid_y} did not clear middle node bottom {}",
+            mid.y + mid.h
+        );
+        assert!(
+            return_edge.label_y - 10.0 > mid.y + mid.h,
+            "return label top {} did not clear middle node bottom {}",
+            return_edge.label_y - 10.0,
+            mid.y + mid.h
         );
     }
 }
