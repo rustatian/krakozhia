@@ -1,0 +1,18 @@
+# Route gRPC requests to the cleartext HTTP/2 (kubernetes.io/h2c) service port 9090.
+# On Cilium Gateway API, set enableAlpn: true and enableAppProtocol: true and terminate TLS on the Gateway listener.
+apiVersion: gateway.networking.k8s.io/v1
+kind: GRPCRoute
+metadata:
+  name: krakozhia-grpc
+  namespace: krakozhia
+spec:
+  parentRefs:
+    - name: example-gateway
+      namespace: gateway
+      sectionName: grpc
+  hostnames:
+    - grpc.kb.example.com
+  rules:
+    - backendRefs:
+        - name: krakozhia
+          port: 9090

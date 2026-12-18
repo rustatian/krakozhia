@@ -60,6 +60,8 @@ Explore the retrieval pipeline step by step in [docs/notebooks/krakozhia_ai_memo
 | :--- | :--- | :--- |
 | `/mcp` | Bearer token | Streamable HTTP MCP server for Claude Code, Antigravity, Codex, and OpenCode |
 | `/api/v1/*` | Bearer token | JSON REST API for the CLI binary and hooks |
+| gRPC `:9090` (`krakozhia.v1.*`) | Bearer token (`authorization` metadata) | HTTP/2 gRPC server for `OpsService`, `KnowledgeService`, `ReviewService`, and `TutorialService`, generated from `proto/krakozhia/v1/` and canonical Buf image `proto/krakozhia.binpb` |
+| gRPC `:9090` (`grpc.health.v1.Health`) | None | Unauthenticated standard gRPC health checks |
 | `/reviews`, `/reviews/{id}`, `/reviews/{id}/htmx/*`, `/reviews/api/*`, `/tutorials`, `/tutorials/{id}`, `/tutorials/{id}/htmx/*`, `/tutorials/api/*` | Same-origin (`POST`, `DELETE`) | Go `templ` + HTMX + `@pierre/diffs` / `@pierre/trees` Web UI with HTMX mutations, lazy immutable per-file diff APIs, virtualized diff rendering, inline audit triage, fix queue, and Learn the PR tutorials |
 | `/`, `/projects/{project}`, `/jobs`, `/instructions`, `/learnings`, `/resources`, `/ui/htmx/*` | Same-origin (`POST`, `DELETE`) | Server-rendered Go `templ` + HTMX browser for projects (documents, notes, GitHub items, benchmarks, resources, reviews, and tutorials), global KB search, live HTMX jobs polling, editable global rules, learnings CRUD and AI merge, and curated reading resources |
 | `/healthz`, `/metrics` | None | Health probes and Prometheus metrics |
@@ -132,7 +134,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | Command | Purpose |
 | :--- | :--- |
 | `krakozhia help [command...] [--all]` | Show grouped CLI help, command details, or the full command and flag reference (`--all`) without requiring config |
-| `krakozhia serve` | Run the HTTP API, MCP server, web UI, Vertex AI enrichment workers, and GitHub syncer |
+| `krakozhia serve` | Run the HTTP API, gRPC server (`:9090`), MCP server, web UI, Vertex AI enrichment workers, and GitHub syncer |
 | `krakozhia admin reembed [--target T] [--batch-size N] [--after ID]` | Recompute vector embeddings across all five vector tables and reset the global rule cache |
 | `krakozhia search [--project P] [--kind note\|doc\|github\|learning\|resource] [--type T] [--tag G] [--state S] [-k N] [--rerank] <query>` | Run hybrid search and print matching pointers with snippets |
 | `krakozhia related [--kind doc\|note\|github\|learning\|resource] [--depth N] [-k N] <id>` | Show multi-hop graph links and semantic nearest neighbors for a record |
@@ -158,8 +160,9 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `KRAKOZHIA_DB_DSN` | required | PostgreSQL connection string |
-| `KRAKOZHIA_API_TOKEN` | required | Bearer token for `/mcp` and `/api/v1/*` |
+| `KRAKOZHIA_API_TOKEN` | required | Bearer token for `/mcp`, `/api/v1/*`, and `krakozhia.v1.*` gRPC services |
 | `KRAKOZHIA_LISTEN` | `:8080` | HTTP listen address |
+| `KRAKOZHIA_GRPC_LISTEN` | `:9090` | gRPC listen address |
 | `KRAKOZHIA_PUBLIC_URL` | empty | Optional canonical external base URL (such as `https://kb.example.com`) used to build `/reviews/<id>` links returned by CLI and MCP |
 | `KRAKOZHIA_VERTEX_PROJECT` | empty | GCP project ID for Vertex AI inference and Discovery Engine reranking (omit to run without inference) |
 | `KRAKOZHIA_VERTEX_LOCATION` | `global` | Vertex AI location for Gemini 4, `gemini-embedding-2`, and Discovery Engine Ranking |
