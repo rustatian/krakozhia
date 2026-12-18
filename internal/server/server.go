@@ -247,44 +247,14 @@ func (s *Server) Handler() http.Handler {
 	handleBrowser := func(pattern string, fn http.HandlerFunc) {
 		mux.Handle(pattern, s.wrapRoute(pattern, crossOrigin.Handler(fn)))
 	}
-	handleBrowser("GET /reviews/api/reviews", s.handleListReviews)
-	handleBrowser("GET /reviews/api/reviews/{id}", s.handleGetReview)
 	handleBrowser("GET /reviews/api/reviews/{id}/files/{fileID}", s.handleGetReviewFile)
 	handleBrowser("GET /reviews/api/reviews/{id}/compare-file", s.handleGetReviewCompareFile)
-	handleBrowser("DELETE /reviews/api/reviews/{id}", s.handleDeleteReview)
 	handleBrowser("GET /reviews/api/reviews/{id}/events", s.handleBrowserReviewEvents)
-	handleBrowser("POST /reviews/api/reviews/{id}/comments", s.handleBrowserCreateComment)
-	handleBrowser("POST /reviews/api/reviews/{id}/comments/{commentID}/status", s.handleBrowserUpdateCommentStatus)
 	handleBrowser("POST /reviews/api/reviews/{id}/files/{fileID}/viewed", s.handleBrowserSetFileViewed)
-	handleBrowser("POST /reviews/api/reviews/{id}/status", s.handleBrowserUpdateReviewStatus)
-	handleBrowser("POST /reviews/api/reviews/{id}/sync", s.handleSyncReviewBranch)
-	handleBrowser("POST /reviews/api/reviews/{id}/audits", s.handleStartReviewAudit)
-	handleBrowser("GET /reviews/api/reviews/{id}/audits", s.handleListReviewAudits)
-	handleBrowser("GET /reviews/api/reviews/{id}/audits/{auditID}", s.handleGetReviewAudit)
-	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/cancel", s.handleCancelReviewAudit)
-	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/runs/{reviewer}/retry", s.handleRetryReviewAuditRun)
-	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/findings/{findingID}/ask", s.handleAskReviewFinding)
-	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/findings/{findingID}/decision", s.handleSetReviewFindingDecision)
-	handleBrowser("POST /reviews/api/reviews/{id}/audits/{auditID}/fix-plan", s.handleSubmitReviewFixPlan)
-	handleBrowser("GET /tutorials/api/tutorials", s.handleListTutorials)
-	handleBrowser("GET /tutorials/api/tutorials/{id}", s.handleGetTutorial)
 	handleBrowser("GET /tutorials/api/tutorials/{id}/steps/{stepIndex}/files", s.handleGetTutorialStepFiles)
-	handleBrowser("POST /tutorials/api/reviews/{reviewID}/tutorials", s.handleBrowserRequestTutorialFromReview)
-	handleBrowser("POST /tutorials/api/tutorials/{id}/retry", s.handleBrowserRetryTutorial)
-	handleBrowser("POST /tutorials/api/tutorials/{id}/cancel", s.handleBrowserCancelTutorial)
-	handleBrowser("POST /tutorials/api/tutorials/{id}/steps/{stepIndex}/completed", s.handleBrowserSetTutorialStepCompleted)
-	handleBrowser("POST /tutorials/api/tutorials/{id}/comments", s.handleBrowserCreateTutorialComment)
-	handleBrowser("POST /tutorials/api/tutorials/{id}/comments/{commentID}/status", s.handleBrowserUpdateTutorialCommentStatus)
 	handleBrowser("GET /tutorials/api/tutorials/{id}/events", s.handleBrowserTutorialEvents)
 	handleBrowser("GET /tutorials/api/tutorials/{id}/archive.tar.gz", s.handleDownloadTutorialArchive)
 
-	if s.store != nil {
-		handleBrowser("POST /ui/api/search", s.handleSearch)
-		handleBrowser("POST /ui/api/instructions", s.handleSaveGlobalInstructions)
-		handleBrowser("POST /ui/api/learnings", s.handleBrowserSaveLearning)
-		handleBrowser("DELETE /ui/api/learnings/{id}", s.handleBrowserDeleteLearning)
-		mux.Handle("/ui/api/", s.wrapRoute("/ui/api/", newUIAPI(s.store, s.inf)))
-	}
 	mux.Handle("/", s.wrapRoute("UI", s.webuiHandler()))
 	return gzipMiddleware(mux)
 }
@@ -1283,30 +1253,6 @@ func (s *Server) handleMergeLearnings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteLearning(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
-	if err := s.deleteLearning(r.Context(), id); err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]string{"deleted": id})
-}
-
-func (s *Server) handleBrowserSaveLearning(w http.ResponseWriter, r *http.Request) {
-	var req api.SaveLearningRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
-		return
-	}
-	req.SourceAgent = cmp.Or(strings.TrimSpace(req.SourceAgent), "webui")
-	l, err := s.saveLearning(r.Context(), req)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, l)
-}
-
-func (s *Server) handleBrowserDeleteLearning(w http.ResponseWriter, r *http.Request) {
-	id := cmp.Or(strings.TrimSpace(r.PathValue("id")), strings.TrimSpace(r.URL.Query().Get("id")))
 	if err := s.deleteLearning(r.Context(), id); err != nil {
 		writeError(w, err)
 		return

@@ -174,7 +174,7 @@ func (s *Server) draftLearningMergeForWebUI(ctx context.Context, sourceIDs []str
 	}
 	chatCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
-	raw, err := s.inf.ChatJSON(chatCtx, learningMergeSystemPrompt, buildLearningMergePrompt(sources, ""), learningMergeMaxTokens)
+	raw, err := s.inf.ChatJSON(chatCtx, learningMergeSystemPrompt, buildLearningMergePrompt(sources), learningMergeMaxTokens)
 	if err != nil {
 		return webui.LearningMergeDraft{}, err
 	}
@@ -216,4 +216,36 @@ func (s *Server) applyLearningMergeForWebUI(ctx context.Context, in store.Consol
 		}
 	}
 	return s.store.ConsolidateLearnings(ctx, &in)
+}
+
+func validateLearningStatusTransition(current, next store.LearningStatus) error {
+	allowed := (current == store.LearningStatusCandidate && (next == store.LearningStatusActive || next == store.LearningStatusRejected)) ||
+		(current == store.LearningStatusActive && (next == store.LearningStatusArchived || next == store.LearningStatusRejected))
+	if !allowed {
+		return fmt.Errorf("invalid learning status transition: %w", store.ErrConflict)
+	}
+	return nil
+}
+
+func pickUniqueResourceID(ctx context.Context, st interface {
+	GetResource(ctx context.Context, id string) (store.Resource, error)
+}, base, normURL string) (string, error) {
+	const maxSuffix = 100
+	for n := 1; n <= maxSuffix; n++ {
+		candidate := base
+		if n > 1 {
+			candidate = fmt.Sprintf("%s-%d", base, n)
+		}
+		existing, err := st.GetResource(ctx, candidate)
+		if errors.Is(err, store.ErrNotFound) {
+			return candidate, nil
+		}
+		if err != nil {
+			return "", err
+		}
+		if existing.URL == normURL {
+			return candidate, nil
+		}
+	}
+	return fmt.Sprintf("%s-%d", base, time.Now().UTC().Unix()), nil
 }

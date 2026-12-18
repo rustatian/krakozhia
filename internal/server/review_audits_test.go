@@ -267,9 +267,8 @@ func TestReviewAuditsHTTPAuthAndOrigin(t *testing.T) {
 		{
 			name:       "cross-site browser start audit rejected with 403",
 			method:     http.MethodPost,
-			path:       "/reviews/api/reviews/rev_abc/audits",
+			path:       "/reviews/rev_abc/htmx/audits/start",
 			secFetch:   "cross-site",
-			body:       `{}`,
 			wantStatus: http.StatusForbidden,
 		},
 		{
@@ -281,37 +280,37 @@ func TestReviewAuditsHTTPAuthAndOrigin(t *testing.T) {
 		{
 			name:       "cross-site browser fix-plan rejected with 403",
 			method:     http.MethodPost,
-			path:       "/reviews/api/reviews/rev_abc/audits/aud_1/fix-plan",
+			path:       "/reviews/rev_abc/htmx/audits/aud_1/fix-plan",
 			secFetch:   "cross-site",
-			body:       `{"approved_finding_ids":[1]}`,
 			wantStatus: http.StatusForbidden,
 		},
 		{
 			name:       "cross-site browser finding decision rejected with 403",
 			method:     http.MethodPost,
-			path:       "/reviews/api/reviews/rev_abc/audits/aud_1/findings/1/decision",
+			path:       "/reviews/rev_abc/htmx/audits/aud_1/findings/1/decision",
 			secFetch:   "cross-site",
-			body:       `{"decision":"approved"}`,
 			wantStatus: http.StatusForbidden,
 		},
 		{
 			name:       "cross-site browser delete review rejected with 403",
 			method:     http.MethodDelete,
-			path:       "/reviews/api/reviews/rev_abc",
+			path:       "/reviews/rev_abc/htmx",
 			secFetch:   "cross-site",
 			wantStatus: http.StatusForbidden,
 		},
 		{
-			name:        "browser retry returns 503 when temporal is unconfigured",
+			name:        "authed retry returns 503 when temporal is unconfigured",
 			method:      http.MethodPost,
-			path:        "/reviews/api/reviews/rev_abc/audits/aud_1/runs/codex/retry",
+			path:        "/api/v1/reviews/rev_abc/audits/aud_1/runs/codex/retry",
+			authHeader:  "Bearer secret-token-123",
 			wantStatus:  http.StatusServiceUnavailable,
 			wantContain: "temporal audit workflow is not configured",
 		},
 		{
-			name:        "browser ask returns 503 when temporal is unconfigured",
+			name:        "authed ask returns 503 when temporal is unconfigured",
 			method:      http.MethodPost,
-			path:        "/reviews/api/reviews/rev_abc/audits/aud_1/findings/1/ask",
+			path:        "/api/v1/reviews/rev_abc/audits/aud_1/findings/1/ask",
+			authHeader:  "Bearer secret-token-123",
 			body:        `{"body_md":"check caller"}`,
 			wantStatus:  http.StatusServiceUnavailable,
 			wantContain: "temporal audit workflow is not configured",
@@ -444,7 +443,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	cancelReconn()
 
 	var detail api.ReviewDetailResponse
-	status = h.doJSON(http.MethodGet, "/reviews/api/reviews/"+created.ReviewID, "", nil, &detail)
+	status = h.doJSON(http.MethodGet, "/api/v1/reviews/"+created.ReviewID, "secret-token-123", nil, &detail)
 	if status != http.StatusOK || detail.LatestAudit == nil || !strings.Contains(detail.AuditWorkflowURL, "https://temporal.example.com/") {
 		t.Fatalf("unexpected review detail audit fields: status=%d wfURL=%q latest=%+v", status, detail.AuditWorkflowURL, detail.LatestAudit)
 	}
@@ -505,8 +504,8 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		t.Fatalf("triage_review_findings failed: %+v", res.Content)
 	}
 
-	// Browser ask validates auditID match and works even after main-agent rebuttal cap.
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/aud_wrong/findings/%d/ask", created.ReviewID, findingID), "", server.AskReviewFindingRequest{
+	// Ask validates auditID match and works even after main-agent rebuttal cap.
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/aud_wrong/findings/%d/ask", created.ReviewID, findingID), "secret-token-123", api.AskReviewFindingRequest{
 		BodyMD: "Wrong audit ID",
 	}, nil)
 	if status != http.StatusNotFound {
@@ -516,7 +515,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	h.wf.mu.Lock()
 	h.wf.followupErr = temporal.NewNonRetryableApplicationError("reviewer has not completed review yet", reviewwf.ErrTypeUpdateRejected, nil)
 	h.wf.mu.Unlock()
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "secret-token-123", api.AskReviewFindingRequest{
 		BodyMD: "Rejected question.",
 	}, nil)
 	if status != http.StatusConflict {
@@ -525,7 +524,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	h.wf.mu.Lock()
 	h.wf.followupErr = temporal.NewNonRetryableApplicationError("unexpected activity invalid input", reviewwf.ErrTypeInvalidInput, nil)
 	h.wf.mu.Unlock()
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "secret-token-123", api.AskReviewFindingRequest{
 		BodyMD: "InvalidInput non-rejection question.",
 	}, nil)
 	if status != http.StatusInternalServerError {
@@ -534,7 +533,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	h.wf.mu.Lock()
 	h.wf.followupErr = errors.New("temporal unavailable")
 	h.wf.mu.Unlock()
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "secret-token-123", api.AskReviewFindingRequest{
 		BodyMD: "Transient failed question.",
 	}, nil)
 	if status != http.StatusInternalServerError {
@@ -553,7 +552,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		}
 	}
 
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "", server.AskReviewFindingRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "secret-token-123", api.AskReviewFindingRequest{
 		BodyMD: "Should we return an error or saturate?",
 	}, nil)
 	if status != http.StatusOK {
@@ -561,7 +560,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	}
 
 	// Fix plan wakes live & reconnecting watchers, and Rev 2 push preserves fixes_approved for mark_findings_fixed.
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "", server.SubmitReviewFixPlanRequest{
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "secret-token-123", api.SubmitReviewFixPlanRequest{
 		ApprovedFindingIDs: []int64{findingID},
 	}, nil)
 	if status != http.StatusOK {
@@ -663,7 +662,7 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 
 	// Start manual delta audit on Rev 2, complete agy with 0 findings, and reconcile timed-out codex via FinalizeReviewAuditRequest.
 	var deltaResp api.ReviewAuditDetailResponse
-	status = h.doJSON(http.MethodPost, "/reviews/api/reviews/"+created.ReviewID+"/audits", "", api.StartReviewAuditRequest{
+	status = h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/audits", "secret-token-123", api.StartReviewAuditRequest{
 		Revision: 2,
 		Mode:     store.AuditModeDelta,
 	}, &deltaResp)
@@ -692,7 +691,7 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	h.wf.mu.Lock()
 	h.wf.retryErr = errors.New("workflow closed")
 	h.wf.mu.Unlock()
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "", nil, nil)
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", nil, nil)
 	if status != http.StatusInternalServerError {
 		t.Fatalf("retry codex on update error status = %d, want 500", status)
 	}
@@ -705,7 +704,7 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	}
 
 	// Retry failed codex run, then push Rev 3 to cancel the active delta audit.
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "", nil, nil)
+	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", nil, nil)
 	if status != http.StatusOK {
 		t.Fatalf("retry codex status = %d", status)
 	}
@@ -826,21 +825,21 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		t.Fatalf("triage_review_findings failed: %+v", res.Content)
 	}
 
-	// Browser can inspect individual audit detail and persist per-finding Fix Queue decisions.
+	// API callers can inspect individual audit detail and persist per-finding Fix Queue decisions.
 	var gotAudit api.ReviewAuditDetailResponse
-	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s", created.ReviewID, auditID), "", nil, &gotAudit); status != http.StatusOK || gotAudit.Audit.ID != auditID {
-		t.Fatalf("GET browser audit detail status=%d audit=%+v", status, gotAudit.Audit)
+	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/reviews/%s/audits/%s", created.ReviewID, auditID), "secret-token-123", nil, &gotAudit); status != http.StatusOK || gotAudit.Audit.ID != auditID {
+		t.Fatalf("GET audit detail status=%d audit=%+v", status, gotAudit.Audit)
 	}
 	var decided api.ReviewAuditDetailResponse
-	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/findings/%d/decision", created.ReviewID, auditID, afterAgy.Findings[0].ID), "", server.SetReviewFindingDecisionRequest{
+	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/decision", created.ReviewID, auditID, afterAgy.Findings[0].ID), "secret-token-123", api.SetReviewFindingDecisionRequest{
 		Decision: store.FindingHumanApproved,
 	}, &decided); status != http.StatusOK || decided.Findings[0].HumanDecision != store.FindingHumanApproved {
-		t.Fatalf("POST browser finding decision status=%d finding=%+v", status, decided.Findings)
+		t.Fatalf("POST finding decision status=%d finding=%+v", status, decided.Findings)
 	}
 	if _, err := h.store.CompleteActiveReviewAudits(ctx, created.ReviewID); err != nil {
 		t.Fatalf("CompleteActiveReviewAudits: %v", err)
 	}
-	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/reviews/api/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "", server.SubmitReviewFixPlanRequest{
+	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "secret-token-123", api.SubmitReviewFixPlanRequest{
 		ApprovedFindingIDs: []int64{afterAgy.Findings[0].ID},
 	}, nil); status != http.StatusConflict {
 		t.Fatalf("POST fix-plan on completed audit status = %d, want 409", status)
@@ -871,7 +870,7 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/reviews/api/reviews/%s/files/%d", created.ReviewID, pageData.Files[0].ID), "", nil, &fetchedFile); status != http.StatusOK || !strings.Contains(fetchedFile.AfterContent, "func Run") {
 		t.Fatalf("GET single review file status=%d file=%+v", status, fetchedFile)
 	}
-	var comparedFile server.ReviewCompareFileResponse
+	var comparedFile api.ReviewCompareFileResponse
 	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/reviews/api/reviews/%s/compare-file?base=1&head=2&path=worker.go", created.ReviewID), "", nil, &comparedFile); status != http.StatusOK || comparedFile.ChangeType != store.FileChangeModified || comparedFile.Unchanged {
 		t.Fatalf("GET compare-file status=%d resp=%+v", status, comparedFile)
 	}
@@ -900,10 +899,10 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		t.Fatalf("did not expect rust-rule or cand-rule in Go review bundle, got %v", gotLearningIDs)
 	}
 
-	// Browser UI KB endpoints: search, save global instructions, create + delete learning, delete review.
+	// API v1 KB endpoints: search, save global instructions, create + delete learning, delete review.
 	var searchOut api.SearchResponse
-	if status := h.doJSON(http.MethodPost, "/ui/api/search", "", api.SearchRequest{Query: "Krakozhia", Kind: "learning", Limit: 5}, &searchOut); status != http.StatusOK {
-		t.Fatalf("POST /ui/api/search status = %d, want 200", status)
+	if status := h.doJSON(http.MethodPost, "/api/v1/search", "secret-token-123", api.SearchRequest{Query: "Krakozhia", Kind: "learning", Limit: 5}, &searchOut); status != http.StatusOK {
+		t.Fatalf("POST /api/v1/search status = %d, want 200", status)
 	}
 	foundSeeded := false
 	for _, hit := range searchOut.Hits {
@@ -913,24 +912,25 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		}
 	}
 	if !foundSeeded {
-		t.Fatalf("expected seeded Krakozhia record in POST /ui/api/search hits, got %+v", searchOut.Hits)
+		t.Fatalf("expected seeded Krakozhia record in POST /api/v1/search hits, got %+v", searchOut.Hits)
 	}
 	var savedInst store.GlobalInstructions
-	if status := h.doJSON(http.MethodPost, "/ui/api/instructions", "", api.SaveGlobalInstructionsRequest{ContentMD: "## Core rules\nUpdated from UI.", SourceAgent: "webui"}, &savedInst); status != http.StatusOK || savedInst.Revision != 2 {
-		t.Fatalf("POST /ui/api/instructions status=%d inst=%+v", status, savedInst)
+	if status := h.doJSON(http.MethodPost, "/api/v1/instructions", "secret-token-123", api.SaveGlobalInstructionsRequest{ContentMD: "## Core rules\nUpdated from UI.", SourceAgent: "webui"}, &savedInst); status != http.StatusOK || savedInst.Revision != 2 {
+		t.Fatalf("POST /api/v1/instructions status=%d inst=%+v", status, savedInst)
 	}
 	var savedLearning api.SaveLearningResponse
-	if status := h.doJSON(http.MethodPost, "/ui/api/learnings", "", api.SaveLearningRequest{
-		ID:         "ui-created-rule",
-		Project:    "krakozhia",
-		Category:   "style",
-		Title:      "UI created rule",
-		Content:    "Keep buttons crisp.",
-		CreateOnly: true,
+	if status := h.doJSON(http.MethodPost, "/api/v1/learnings", "secret-token-123", api.SaveLearningRequest{
+		ID:          "ui-created-rule",
+		Project:     "krakozhia",
+		Category:    "style",
+		Title:       "UI created rule",
+		Content:     "Keep buttons crisp.",
+		SourceAgent: "webui",
+		CreateOnly:  true,
 	}, &savedLearning); status != http.StatusOK || savedLearning.ID != "ui-created-rule" || savedLearning.SourceAgent != "webui" {
-		t.Fatalf("POST /ui/api/learnings status=%d resp=%+v", status, savedLearning)
+		t.Fatalf("POST /api/v1/learnings status=%d resp=%+v", status, savedLearning)
 	}
-	if status := h.doJSON(http.MethodPost, "/ui/api/learnings", "", api.SaveLearningRequest{
+	if status := h.doJSON(http.MethodPost, "/api/v1/learnings", "secret-token-123", api.SaveLearningRequest{
 		ID:         "ui-created-rule",
 		Project:    "krakozhia",
 		Category:   "style",
@@ -943,10 +943,10 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	if got, err := h.store.GetLearning(ctx, "ui-created-rule"); err != nil || got.Title != "UI created rule" {
 		t.Fatalf("expected original learning preserved after create_only collision, got=%+v err=%v", got, err)
 	}
-	if status := h.doJSON(http.MethodDelete, "/ui/api/learnings/ui-created-rule", "", nil, nil); status != http.StatusOK {
-		t.Fatalf("DELETE /ui/api/learnings/ui-created-rule status = %d, want 200", status)
+	if status := h.doJSON(http.MethodDelete, "/api/v1/learnings?id=ui-created-rule", "secret-token-123", nil, nil); status != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/learnings status = %d, want 200", status)
 	}
-	if status := h.doJSON(http.MethodDelete, "/reviews/api/reviews/"+created.ReviewID, "", nil, nil); status != http.StatusOK {
-		t.Fatalf("DELETE /reviews/api/reviews/%s status = %d, want 200", created.ReviewID, status)
+	if status := h.doJSON(http.MethodDelete, "/api/v1/reviews/"+created.ReviewID, "secret-token-123", nil, nil); status != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/reviews/%s status = %d, want 200", created.ReviewID, status)
 	}
 }

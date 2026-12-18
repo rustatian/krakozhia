@@ -6,6 +6,7 @@ import (
 	json "encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"testing"
@@ -86,17 +87,17 @@ func TestTutorialsHTTPAuthAndOriginProtection(t *testing.T) {
 		{
 			name:       "cross-site browser request tutorial POST rejected with 403",
 			method:     http.MethodPost,
-			path:       "/tutorials/api/reviews/rev_abc/tutorials",
+			path:       "/reviews/rev_abc/htmx/learn-pr",
 			secFetch:   "cross-site",
-			body:       []byte(`{}`),
+			body:       []byte("focus_prompt=init"),
 			wantStatus: http.StatusForbidden,
 		},
 		{
 			name:       "cross-site browser tutorial comment POST rejected with 403",
 			method:     http.MethodPost,
-			path:       "/tutorials/api/tutorials/tut_abc/comments",
+			path:       "/tutorials/tut_abc/htmx/comments",
 			secFetch:   "cross-site",
-			body:       []byte(`{"body":"hi"}`),
+			body:       []byte("body=hi"),
 			wantStatus: http.StatusForbidden,
 		},
 	}
@@ -229,24 +230,24 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 		t.Fatalf("save_review_notes: %v", err)
 	}
 
-	// Browser requests tutorial from ready review.
-	reqBody, _ := json.Marshal(server.RequestTutorialFromReviewRequest{FocusPrompt: "focus on init"})
-	trigReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/tutorials/api/reviews/"+revOut.ReviewID+"/tutorials", bytes.NewReader(reqBody))
-	trigReq.Header.Set("Content-Type", "application/json")
+	// Browser requests tutorial from ready review via HTMX route.
+	form := url.Values{"focus_prompt": {"focus on init"}}
+	trigReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/reviews/"+revOut.ReviewID+"/htmx/learn-pr", strings.NewReader(form.Encode()))
+	trigReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	trigResp, err := http.DefaultClient.Do(trigReq)
 	if err != nil {
 		t.Fatalf("request tutorial: %v", err)
 	}
-	var created api.TutorialSummaryResponse
-	err = json.UnmarshalRead(trigResp.Body, &created)
+	hxRedirect := trigResp.Header.Get("Hx-Redirect")
 	_ = trigResp.Body.Close()
-	if err != nil || trigResp.StatusCode != http.StatusOK || created.URL != "https://kb.example.com/tutorials/"+created.ID {
-		t.Fatalf("unexpected trigger response: status=%d err=%v out=%+v", trigResp.StatusCode, err, created)
+	tutID, ok := strings.CutPrefix(hxRedirect, "/tutorials/")
+	if trigResp.StatusCode != http.StatusOK || !ok || tutID == "" {
+		t.Fatalf("unexpected trigger response: status=%d Hx-Redirect=%q", trigResp.StatusCode, hxRedirect)
 	}
 
 	// Worker claims and uploads gzip steps.
 	claimBody, _ := json.Marshal(api.ClaimTutorialRequest{WorkerID: "w1", StaleAfterSeconds: 60})
-	claimReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/tutorials/"+created.ID+"/claim", bytes.NewReader(claimBody))
+	claimReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/tutorials/"+tutID+"/claim", bytes.NewReader(claimBody))
 	claimReq.Header.Set("Authorization", "Bearer secret-token-123")
 	claimResp, err := http.DefaultClient.Do(claimReq)
 	if err != nil || claimResp.StatusCode != http.StatusOK {
@@ -272,7 +273,7 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 			},
 		},
 	})
-	pushReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/tutorials/"+created.ID+"/steps", bytes.NewReader(gzipBytes(t, stepsPayload)))
+	pushReq, _ := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/tutorials/"+tutID+"/steps", bytes.NewReader(gzipBytes(t, stepsPayload)))
 	pushReq.Header.Set("Authorization", "Bearer secret-token-123")
 	pushReq.Header.Set("Content-Encoding", "gzip")
 	pushResp, err := http.DefaultClient.Do(pushReq)
@@ -285,7 +286,7 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 	saveNotesRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "save_tutorial_notes",
 		Arguments: store.SaveTutorialNotesInput{
-			TutorialID: created.ID,
+			TutorialID: tutID,
 			ClaimToken: claimed.Tutorial.ClaimToken,
 			OverviewMD: "Standalone demo",
 			Steps: []store.SaveTutorialNotesStepInput{
@@ -303,8 +304,16 @@ func TestTutorialsEndToEndStoreAndHTTP(t *testing.T) {
 		t.Fatalf("save_tutorial_notes failed: err=%v res=%+v", err, saveNotesRes)
 	}
 
+	// Fetch step files via active diff-island endpoint.
+	stepFilesReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/tutorials/api/tutorials/"+tutID+"/steps/0/files", http.NoBody)
+	stepFilesResp, err := http.DefaultClient.Do(stepFilesReq)
+	if err != nil || stepFilesResp.StatusCode != http.StatusOK {
+		t.Fatalf("step files fetch failed: err=%v resp=%+v", err, stepFilesResp)
+	}
+	_ = stepFilesResp.Body.Close()
+
 	// Download archive.tar.gz.
-	dlReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/tutorials/api/tutorials/"+created.ID+"/archive.tar.gz", http.NoBody)
+	dlReq, _ := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/tutorials/api/tutorials/"+tutID+"/archive.tar.gz", http.NoBody)
 	dlResp, err := http.DefaultClient.Do(dlReq)
 	if err != nil || dlResp.StatusCode != http.StatusOK {
 		t.Fatalf("archive download failed: err=%v resp=%+v", err, dlResp)

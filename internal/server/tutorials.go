@@ -48,27 +48,6 @@ func (s *Server) handleGetTutorialStepFiles(w http.ResponseWriter, r *http.Reque
 	})
 }
 
-// RequestTutorialFromReviewRequest triggers Learn this PR for an existing ready review.
-type RequestTutorialFromReviewRequest struct {
-	FocusPrompt string `json:"focus_prompt,omitempty"`
-}
-
-// BrowserTutorialStepCompletedRequest toggles persistent step completion state.
-type BrowserTutorialStepCompletedRequest struct {
-	Completed bool `json:"completed"`
-}
-
-// BrowserCreateTutorialCommentRequest creates a human question thread or reply inside a tutorial.
-type BrowserCreateTutorialCommentRequest struct {
-	StepIndex int    `json:"step_index"`
-	ParentID  *int64 `json:"parent_id,omitzero"`
-	FilePath  string `json:"file_path,omitempty"`
-	Side      string `json:"side,omitempty"`
-	StartLine int    `json:"start_line,omitzero"`
-	EndLine   int    `json:"end_line,omitzero"`
-	Body      string `json:"body"`
-}
-
 // MCPTutorialStepStats summarizes one step in a compact get_tutorial response without raw file contents.
 type MCPTutorialStepStats struct {
 	StepIndex int                          `json:"step_index"`
@@ -112,7 +91,7 @@ type mcpReplyTutorialCommentInput struct {
 	References []store.ReviewCodeReference `json:"references,omitempty" jsonschema:"Optional code references from the tutorial or source PR"`
 }
 
-func decodeTutorialJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) error {
+func decodeTutorialJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	limited := http.MaxBytesReader(w, r.Body, maxReviewWireBytes)
 	enc := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Encoding")))
 
@@ -144,9 +123,6 @@ func decodeTutorialJSON(w http.ResponseWriter, r *http.Request, dst any, allowEm
 		return payloadTooLargeError{msg: "decompressed request body too large"}
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
-		if allowEmpty {
-			return nil
-		}
 		return badRequestError{msg: "invalid json: empty body"}
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
@@ -157,7 +133,7 @@ func decodeTutorialJSON(w http.ResponseWriter, r *http.Request, dst any, allowEm
 
 func (s *Server) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
 	var req store.CreateTutorialInput
-	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
+	if err := decodeTutorialJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -185,7 +161,7 @@ func (s *Server) handleCreateTutorial(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handlePushTutorialSteps(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	var req api.PushTutorialStepsRequest
-	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
+	if err := decodeTutorialJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -207,7 +183,7 @@ const maxClaimStaleSeconds = 24 * 60 * 60
 func (s *Server) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	var req api.ClaimTutorialRequest
-	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
+	if err := decodeTutorialJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -240,7 +216,7 @@ func (s *Server) handleClaimTutorial(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	var req api.HeartbeatTutorialRequest
-	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
+	if err := decodeTutorialJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -262,7 +238,7 @@ func (s *Server) handleHeartbeatTutorial(w http.ResponseWriter, r *http.Request)
 func (s *Server) handleUpdateTutorialStatus(w http.ResponseWriter, r *http.Request) {
 	tutorialID := strings.TrimSpace(r.PathValue("id"))
 	var req api.UpdateTutorialStatusRequest
-	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
+	if err := decodeTutorialJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
 	}
@@ -344,24 +320,6 @@ func (s *Server) requestTutorialFromReview(ctx context.Context, reviewID, focusP
 	return created, nil
 }
 
-func (s *Server) handleBrowserRequestTutorialFromReview(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("reviewID"))
-	var req RequestTutorialFromReviewRequest
-	if err := decodeTutorialJSON(w, r, &req, true); err != nil {
-		writeError(w, err)
-		return
-	}
-	created, err := s.requestTutorialFromReview(r.Context(), reviewID, req.FocusPrompt)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, api.TutorialSummaryResponse{
-		URL:      s.tutorialURL(r.Context(), r, created.ID),
-		Tutorial: created,
-	})
-}
-
 func (s *Server) retryTutorial(ctx context.Context, tutorialID string) (store.Tutorial, error) {
 	updated, err := s.store.RetryTutorial(ctx, tutorialID)
 	if err != nil {
@@ -376,15 +334,6 @@ func (s *Server) retryTutorial(ctx context.Context, tutorialID string) (store.Tu
 		StatusMessage: updated.StatusMessage,
 	})
 	return updated, nil
-}
-
-func (s *Server) handleBrowserRetryTutorial(w http.ResponseWriter, r *http.Request) {
-	updated, err := s.retryTutorial(r.Context(), strings.TrimSpace(r.PathValue("id")))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) cancelTutorial(ctx context.Context, tutorialID string) (store.Tutorial, error) {
@@ -403,15 +352,6 @@ func (s *Server) cancelTutorial(ctx context.Context, tutorialID string) (store.T
 	return updated, nil
 }
 
-func (s *Server) handleBrowserCancelTutorial(w http.ResponseWriter, r *http.Request) {
-	updated, err := s.cancelTutorial(r.Context(), strings.TrimSpace(r.PathValue("id")))
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
-}
-
 func (s *Server) setTutorialStepCompleted(ctx context.Context, tutorialID string, stepIndex int, completed bool) (store.TutorialStep, error) {
 	step, err := s.store.SetTutorialStepCompleted(ctx, tutorialID, stepIndex, completed)
 	if err != nil {
@@ -424,26 +364,6 @@ func (s *Server) setTutorialStepCompleted(ctx context.Context, tutorialID string
 		Completed:  new(step.Completed),
 	})
 	return step, nil
-}
-
-func (s *Server) handleBrowserSetTutorialStepCompleted(w http.ResponseWriter, r *http.Request) {
-	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	stepIndex, err := strconv.Atoi(strings.TrimSpace(r.PathValue("stepIndex")))
-	if err != nil || stepIndex < 0 {
-		writeError(w, badRequestError{msg: "valid non-negative step_index is required"})
-		return
-	}
-	var req BrowserTutorialStepCompletedRequest
-	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
-		writeError(w, err)
-		return
-	}
-	step, err := s.setTutorialStepCompleted(r.Context(), tutorialID, stepIndex, req.Completed)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, step)
 }
 
 func (s *Server) createTutorialComment(ctx context.Context, in *store.AddTutorialCommentInput) (store.TutorialComment, error) {
@@ -476,30 +396,6 @@ func (s *Server) createTutorialComment(ctx context.Context, in *store.AddTutoria
 	return created, nil
 }
 
-func (s *Server) handleBrowserCreateTutorialComment(w http.ResponseWriter, r *http.Request) {
-	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	var req BrowserCreateTutorialCommentRequest
-	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
-		writeError(w, err)
-		return
-	}
-	created, err := s.createTutorialComment(r.Context(), &store.AddTutorialCommentInput{
-		TutorialID: tutorialID,
-		StepIndex:  req.StepIndex,
-		ParentID:   req.ParentID,
-		FilePath:   req.FilePath,
-		Side:       cmp.Or(strings.TrimSpace(req.Side), store.TutorialCommentSideFile),
-		StartLine:  req.StartLine,
-		EndLine:    req.EndLine,
-		Body:       req.Body,
-	})
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, created)
-}
-
 func (s *Server) updateTutorialCommentStatus(ctx context.Context, tutorialID string, commentID int64, status string) (store.TutorialComment, error) {
 	cleanStatus := strings.TrimSpace(status)
 	if cleanStatus != store.CommentStatusResolved && cleanStatus != store.CommentStatusOpen {
@@ -517,26 +413,6 @@ func (s *Server) updateTutorialCommentStatus(ctx context.Context, tutorialID str
 		Comment:    &updated,
 	})
 	return updated, nil
-}
-
-func (s *Server) handleBrowserUpdateTutorialCommentStatus(w http.ResponseWriter, r *http.Request) {
-	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	commentID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("commentID")), 10, 64)
-	if err != nil || commentID <= 0 {
-		writeError(w, badRequestError{msg: "valid comment_id is required"})
-		return
-	}
-	var req BrowserCommentStatusRequest
-	if err := decodeTutorialJSON(w, r, &req, false); err != nil {
-		writeError(w, err)
-		return
-	}
-	updated, err := s.updateTutorialCommentStatus(r.Context(), tutorialID, commentID, req.Status)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleDownloadTutorialArchive(w http.ResponseWriter, r *http.Request) {

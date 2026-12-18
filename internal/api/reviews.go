@@ -144,3 +144,15 @@ type MCPGetReviewResponse struct {
 type BrowserFileViewedRequest struct {
 	Viewed bool `json:"viewed"`
 }
+
+// ReviewCompareFileResponse returns the before/after snapshots for one file compared between two revisions.
+type ReviewCompareFileResponse struct {
+	Path          string `json:"path"`
+	OldPath       string `json:"old_path,omitempty"`
+	ChangeType    string `json:"change_type"`
+	Language      string `json:"language,omitempty"`
+	BeforeContent string `json:"before_content"`
+	AfterContent  string `json:"after_content"`
+	OmittedReason string `json:"omitted_reason,omitempty"`
+	Unchanged     bool   `json:"unchanged,omitzero"`
+}

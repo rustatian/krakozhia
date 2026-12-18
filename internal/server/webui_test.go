@@ -282,3 +282,113 @@ func TestWebUIServerEndToEndSSRAndHTMX(t *testing.T) {
 		t.Fatalf("audit-prompts partial missing persisted prompt or injected context:\n%s", promptBody)
 	}
 }
+
+func TestWebUILearningMergeHTMX(t *testing.T) {
+	st := openServerTestStore(t)
+	ctx := t.Context()
+
+	for _, in := range []store.SaveLearningInput{
+		{ID: "cand-1", Project: "demo", Languages: []string{"go"}, Category: "style", Title: "Candidate 1", Content: "Prefer switch.", Status: store.LearningStatusCandidate},
+		{ID: "act-1", Project: "demo", Languages: []string{"go"}, Category: "engineering", Title: "Active 1", Content: "Use early returns.", Status: store.LearningStatusActive},
+		{ID: "rej-1", Project: "demo", Languages: []string{"go"}, Category: "style", Title: "Rejected 1", Content: "Old rule.", Status: store.LearningStatusRejected},
+	} {
+		if _, err := st.SaveLearning(ctx, in); err != nil {
+			t.Fatalf("SaveLearning(%s): %v", in.ID, err)
+		}
+	}
+
+	var lastPrompt string
+	inf := &fakeInference{
+		chatJSONFn: func(_, userPrompt string, _ int) (string, error) {
+			lastPrompt = userPrompt
+			return `{"id":"act-1","category":"engineering","project":"demo","languages":["go"],"title":"Unified Go style","content":"Prefer switch and use early returns."}`, nil
+		},
+	}
+	srv := server.New(server.Config{
+		Store:     st,
+		Inference: inf,
+		Token:     "test-token",
+		Version:   "test",
+	})
+	t.Cleanup(srv.Close)
+	h := srv.Handler()
+
+	// Draft merge returns HTMX form partial with consolidated fields.
+	draftForm := url.Values{"source_ids": {"cand-1", "act-1"}}
+	draftReq := httptest.NewRequest(http.MethodPost, "/ui/htmx/learnings/merge-draft", strings.NewReader(draftForm.Encode()))
+	draftReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	draftRec := httptest.NewRecorder()
+	h.ServeHTTP(draftRec, draftReq)
+	if draftRec.Code != http.StatusOK {
+		t.Fatalf("merge-draft status = %d, want 200 (body=%q)", draftRec.Code, draftRec.Body.String())
+	}
+	if !strings.Contains(draftRec.Body.String(), "Unified Go style") || !strings.Contains(lastPrompt, "cand-1") || !strings.Contains(lastPrompt, "act-1") {
+		t.Fatalf("unexpected draft response or prompt: body=%q prompt=%q", draftRec.Body.String(), lastPrompt)
+	}
+
+	// Rejected learning returns 409 conflict on draft.
+	badDraftForm := url.Values{"source_ids": {"cand-1", "rej-1"}}
+	badDraftReq := httptest.NewRequest(http.MethodPost, "/ui/htmx/learnings/merge-draft", strings.NewReader(badDraftForm.Encode()))
+	badDraftReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badDraftRec := httptest.NewRecorder()
+	h.ServeHTTP(badDraftRec, badDraftReq)
+	if badDraftRec.Code != http.StatusConflict {
+		t.Fatalf("merge-draft with rejected learning status = %d, want 409", badDraftRec.Code)
+	}
+
+	// Nil inference returns 503 on draft.
+	noInfSrv := server.New(server.Config{Store: st, Token: "test-token", Version: "test"})
+	t.Cleanup(noInfSrv.Close)
+	noInfReq := httptest.NewRequest(http.MethodPost, "/ui/htmx/learnings/merge-draft", strings.NewReader(draftForm.Encode()))
+	noInfReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	noInfRec := httptest.NewRecorder()
+	noInfSrv.Handler().ServeHTTP(noInfRec, noInfReq)
+	if noInfRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("merge-draft without inference status = %d, want 503", noInfRec.Code)
+	}
+
+	// Secret in merge-apply returns danger banner without deleting source learnings.
+	secretApplyForm := url.Values{
+		"source_ids": {"cand-1", "act-1"},
+		"id":         {"act-1"},
+		"project":    {"demo"},
+		"languages":  {"go"},
+		"category":   {"engineering"},
+		"title":      {"Leaked secret"},
+		"content":    {"ghp_" + "1234567890abcdefghijklmnopqrstuvwxyz"},
+		"status":     {"active"},
+	}
+	secretReq := httptest.NewRequest(http.MethodPost, "/ui/htmx/learnings/merge-apply", strings.NewReader(secretApplyForm.Encode()))
+	secretReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	secretRec := httptest.NewRecorder()
+	h.ServeHTTP(secretRec, secretReq)
+	if !strings.Contains(secretRec.Body.String(), "banner--danger") {
+		t.Fatalf("expected secret error banner, got status=%d body=%q", secretRec.Code, secretRec.Body.String())
+	}
+
+	// Valid merge-apply consolidates sources and redirects to /learnings.
+	applyForm := url.Values{
+		"source_ids": {"cand-1", "act-1"},
+		"id":         {"act-1"},
+		"project":    {"demo"},
+		"languages":  {"go"},
+		"category":   {"engineering"},
+		"title":      {"Unified Go style"},
+		"content":    {"Prefer switch and use early returns."},
+		"status":     {"active"},
+	}
+	applyReq := httptest.NewRequest(http.MethodPost, "/ui/htmx/learnings/merge-apply", strings.NewReader(applyForm.Encode()))
+	applyReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	applyRec := httptest.NewRecorder()
+	h.ServeHTTP(applyRec, applyReq)
+	if applyRec.Code != http.StatusOK || applyRec.Header().Get("Hx-Redirect") != "/learnings" {
+		t.Fatalf("merge-apply status=%d Hx-Redirect=%q body=%q", applyRec.Code, applyRec.Header().Get("Hx-Redirect"), applyRec.Body.String())
+	}
+	if _, err := st.GetLearning(ctx, "cand-1"); err == nil {
+		t.Fatal("expected superseded source cand-1 to be deleted")
+	}
+	merged, err := st.GetLearning(ctx, "act-1")
+	if err != nil || merged.Title != "Unified Go style" {
+		t.Fatalf("expected consolidated act-1, got=%+v err=%v", merged, err)
+	}
+}

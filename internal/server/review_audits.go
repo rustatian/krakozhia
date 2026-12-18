@@ -669,7 +669,7 @@ func (s *Server) handleAskReviewFinding(w http.ResponseWriter, r *http.Request) 
 		writeError(w, badRequestError{msg: "valid findingID is required"})
 		return
 	}
-	var req AskReviewFindingRequest
+	var req api.AskReviewFindingRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -790,7 +790,7 @@ func (s *Server) handleSetReviewFindingDecision(w http.ResponseWriter, r *http.R
 		writeError(w, badRequestError{msg: "valid findingID is required"})
 		return
 	}
-	var req SetReviewFindingDecisionRequest
+	var req api.SetReviewFindingDecisionRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return
@@ -806,7 +806,7 @@ func (s *Server) handleSetReviewFindingDecision(w http.ResponseWriter, r *http.R
 func (s *Server) handleSubmitReviewFixPlan(w http.ResponseWriter, r *http.Request) {
 	reviewID := strings.TrimSpace(r.PathValue("id"))
 	auditID := strings.TrimSpace(r.PathValue("auditID"))
-	var req SubmitReviewFixPlanRequest
+	var req api.SubmitReviewFixPlanRequest
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, err)
 		return

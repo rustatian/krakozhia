@@ -26,28 +26,6 @@ const (
 
 type requestBaseURLKey struct{}
 
-// BrowserCreateCommentRequest creates a human comment thread or reply from the Web UI.
-type BrowserCreateCommentRequest struct {
-	Revision  int    `json:"revision,omitzero"`
-	ParentID  *int64 `json:"parent_id,omitempty"`
-	FilePath  string `json:"file_path,omitempty"`
-	Side      string `json:"side,omitempty"`
-	StartLine int    `json:"start_line,omitzero"`
-	EndLine   int    `json:"end_line,omitzero"`
-	Body      string `json:"body"`
-}
-
-// BrowserCommentStatusRequest toggles a human comment thread between resolved and open.
-type BrowserCommentStatusRequest struct {
-	Status string `json:"status"`
-}
-
-// BrowserReviewStatusRequest updates the overall review decision status.
-type BrowserReviewStatusRequest struct {
-	Status           string `json:"status"`
-	ExpectedRevision int    `json:"expected_revision,omitzero"`
-}
-
 func withRequestBaseURL(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if base := deriveRequestBaseURL(r); base != "" {
@@ -267,18 +245,6 @@ func (s *Server) handleGetReview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// ReviewCompareFileResponse returns the before/after snapshots for one file compared between two revisions.
-type ReviewCompareFileResponse struct {
-	Path          string `json:"path"`
-	OldPath       string `json:"old_path,omitempty"`
-	ChangeType    string `json:"change_type"`
-	Language      string `json:"language,omitempty"`
-	BeforeContent string `json:"before_content"`
-	AfterContent  string `json:"after_content"`
-	OmittedReason string `json:"omitted_reason,omitempty"`
-	Unchanged     bool   `json:"unchanged,omitzero"`
-}
-
 func (s *Server) handleGetReviewFile(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	fileID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("fileID")), 10, 64)
@@ -331,7 +297,7 @@ func (s *Server) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	var resp ReviewCompareFileResponse
+	var resp api.ReviewCompareFileResponse
 	switch {
 	case hasBase && hasHead:
 		bfDeleted := baseFile.ChangeType == store.FileChangeDeleted
@@ -364,7 +330,7 @@ func (s *Server) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Reque
 		case baseFile.AfterSHA != "" && headFile.AfterSHA != "":
 			unchanged = baseFile.AfterSHA == headFile.AfterSHA && bfDeleted == hfDeleted
 		}
-		resp = ReviewCompareFileResponse{
+		resp = api.ReviewCompareFileResponse{
 			Path:          headFile.Path,
 			ChangeType:    changeType,
 			Language:      headFile.Language,
@@ -382,7 +348,7 @@ func (s *Server) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Reque
 		if headFile.ChangeType == store.FileChangeDeleted {
 			after = ""
 		}
-		resp = ReviewCompareFileResponse{
+		resp = api.ReviewCompareFileResponse{
 			Path:          headFile.Path,
 			OldPath:       headFile.OldPath,
 			ChangeType:    headFile.ChangeType,
@@ -408,7 +374,7 @@ func (s *Server) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Reque
 		case store.FileChangeDeleted:
 			revertType = store.FileChangeAdded
 		}
-		resp = ReviewCompareFileResponse{
+		resp = api.ReviewCompareFileResponse{
 			Path:          baseFile.Path,
 			OldPath:       baseFile.OldPath,
 			ChangeType:    revertType,
@@ -471,30 +437,6 @@ func (s *Server) createReviewComment(ctx context.Context, in *store.AddReviewCom
 	return created, nil
 }
 
-func (s *Server) handleBrowserCreateComment(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("id"))
-	var req BrowserCreateCommentRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
-		return
-	}
-	created, err := s.createReviewComment(r.Context(), &store.AddReviewCommentInput{
-		ReviewID:  reviewID,
-		Revision:  req.Revision,
-		ParentID:  req.ParentID,
-		FilePath:  req.FilePath,
-		Side:      req.Side,
-		StartLine: req.StartLine,
-		EndLine:   req.EndLine,
-		Body:      req.Body,
-	})
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, created)
-}
-
 func (s *Server) updateReviewCommentStatus(ctx context.Context, reviewID string, commentID int64, status string) (store.ReviewComment, error) {
 	cleanStatus := strings.TrimSpace(status)
 	if cleanStatus != store.CommentStatusResolved && cleanStatus != store.CommentStatusOpen {
@@ -512,26 +454,6 @@ func (s *Server) updateReviewCommentStatus(ctx context.Context, reviewID string,
 		Comment:  &updated,
 	})
 	return updated, nil
-}
-
-func (s *Server) handleBrowserUpdateCommentStatus(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("id"))
-	commentID, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("commentID")), 10, 64)
-	if err != nil || commentID <= 0 {
-		writeError(w, badRequestError{msg: "valid comment_id is required"})
-		return
-	}
-	var req BrowserCommentStatusRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
-		return
-	}
-	updated, err := s.updateReviewCommentStatus(r.Context(), reviewID, commentID, req.Status)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handleBrowserSetFileViewed(w http.ResponseWriter, r *http.Request) {
@@ -578,21 +500,6 @@ func (s *Server) updateReviewStatus(ctx context.Context, reviewID, status string
 		Status:   updated.Status,
 	})
 	return updated, nil
-}
-
-func (s *Server) handleBrowserUpdateReviewStatus(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("id"))
-	var req BrowserReviewStatusRequest
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, err)
-		return
-	}
-	updated, err := s.updateReviewStatus(r.Context(), reviewID, req.Status, req.ExpectedRevision)
-	if err != nil {
-		writeError(w, err)
-		return
-	}
-	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) syncReviewBranch(ctx context.Context, reviewID string) (store.SyncReviewRevisionResult, int, string, error) {
