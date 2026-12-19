@@ -141,6 +141,7 @@ pub struct ResourcesView {
     list_prefix_rows: Vec<ResourcesListRow>,
     list_rows: Vec<ResourcesListRow>,
     list_tail_len: usize,
+    list_tail_is_empty: bool,
     known_projects: BTreeSet<String>,
     known_languages: BTreeSet<String>,
     known_topics: BTreeSet<String>,
@@ -234,6 +235,7 @@ impl ResourcesView {
             list_prefix_rows: Vec::new(),
             list_rows: Vec::new(),
             list_tail_len: 0,
+            list_tail_is_empty: true,
             known_projects,
             known_languages: BTreeSet::new(),
             known_topics: BTreeSet::new(),
@@ -392,11 +394,12 @@ impl ResourcesView {
             self.list_prefix_rows = next_prefix;
             changed = true;
         }
-        if next_tail_len != self.list_tail_len {
+        if next_tail_len != self.list_tail_len || next_tail_is_empty != self.list_tail_is_empty {
             let prefix_len = self.list_prefix_rows.len();
             self.list_state
                 .splice(prefix_len..prefix_len + self.list_tail_len, next_tail_len);
             self.list_tail_len = next_tail_len;
+            self.list_tail_is_empty = next_tail_is_empty;
             changed = true;
         }
         if changed || (self.list_rows.is_empty() && self.list_tail_len > 0) {
@@ -566,8 +569,10 @@ impl ResourcesView {
                         this.stale = false;
                         this.error = None;
                         let prev_tail = this.list_tail_len;
+                        let prev_empty = this.list_tail_is_empty;
                         this.sync_list_rows();
-                        if this.list_tail_len == prev_tail {
+                        if this.list_tail_len == prev_tail && this.list_tail_is_empty == prev_empty
+                        {
                             this.list_state.remeasure();
                         }
                     }

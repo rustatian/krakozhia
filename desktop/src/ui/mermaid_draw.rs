@@ -417,16 +417,19 @@ fn resolve_font(style: &DrawTextStyle, sans_font: &SharedString) -> Font {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_single_text_line(
-    text: &str,
+struct TextLinePlacement<'a> {
     position: [f64; 2],
     dy: f64,
     anchor: DrawTextAnchor,
     baseline: DrawTextBaseline,
-    style: &DrawTextStyle,
+    style: &'a DrawTextStyle,
     opacity: f64,
     transform: Option<DrawGroupTransform>,
+}
+
+fn paint_single_text_line(
+    text: &str,
+    placement: TextLinePlacement<'_>,
     ctx: &DrawContext,
     window: &mut Window,
     cx: &mut App,
@@ -434,10 +437,13 @@ fn paint_single_text_line(
     if text.is_empty() {
         return;
     }
-    let font = resolve_font(style, &ctx.sans_font);
-    let font_size = px(style.size.max(8.0) as f32);
-    let color = to_hsla(style.fill, opacity);
-    let anchor_pt = ctx.map_point([position[0], position[1] + dy], transform);
+    let font = resolve_font(placement.style, &ctx.sans_font);
+    let font_size = px(placement.style.size.max(8.0) as f32);
+    let color = to_hsla(placement.style.fill, placement.opacity);
+    let anchor_pt = ctx.map_point(
+        [placement.position[0], placement.position[1] + placement.dy],
+        placement.transform,
+    );
 
     // GPUI `shape_line` panics on embedded newlines, so split multi-line labels explicitly.
     let segments: Vec<&str> = text.split('\n').collect();
@@ -461,12 +467,12 @@ fn paint_single_text_line(
             None,
         );
         let line_h = shaped.ascent + shaped.descent;
-        let x = match anchor {
+        let x = match placement.anchor {
             DrawTextAnchor::Start => anchor_pt.x,
             DrawTextAnchor::Middle => anchor_pt.x - shaped.width() * 0.5,
             DrawTextAnchor::End => anchor_pt.x - shaped.width(),
         };
-        let base_y = match baseline {
+        let base_y = match placement.baseline {
             DrawTextBaseline::Alphabetic => anchor_pt.y - shaped.ascent,
             DrawTextBaseline::Central | DrawTextBaseline::Middle => anchor_pt.y - line_h * 0.5,
         };
@@ -496,13 +502,15 @@ fn paint_draw_text(
 ) {
     paint_single_text_line(
         &dt.text,
-        dt.position,
-        dt.dy,
-        dt.anchor,
-        dt.baseline,
-        &dt.style,
-        opacity,
-        transform,
+        TextLinePlacement {
+            position: dt.position,
+            dy: dt.dy,
+            anchor: dt.anchor,
+            baseline: dt.baseline,
+            style: &dt.style,
+            opacity,
+            transform,
+        },
         ctx,
         window,
         cx,
@@ -520,13 +528,15 @@ fn paint_draw_text_runs(
     for run in &dtr.runs {
         paint_single_text_line(
             &run.text,
-            run.position,
-            run.dy,
-            dtr.anchor,
-            dtr.baseline,
-            &dtr.style,
-            opacity,
-            transform,
+            TextLinePlacement {
+                position: run.position,
+                dy: run.dy,
+                anchor: dtr.anchor,
+                baseline: dtr.baseline,
+                style: &dtr.style,
+                opacity,
+                transform,
+            },
             ctx,
             window,
             cx,

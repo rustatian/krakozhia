@@ -71,6 +71,12 @@ pub(super) struct TutorialPaneResize {
     pub(super) drag: PaneResizeDrag,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryStepDirection {
+    Back,
+    Forward,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct TutorialJumpCheckpoint {
     selection: TutorialSelection,
@@ -555,6 +561,9 @@ impl TutorialDetailView {
         self.watch_pump_task = None;
         self.clear_step_file_state();
         self.last_tree_paths.clear();
+        self.nav_back.clear();
+        self.nav_forward.clear();
+        self.pending_diff_scroll_top = None;
         self.detail = None;
         self.error = None;
         self.loading = false;
@@ -580,6 +589,9 @@ impl TutorialDetailView {
         self.step_files_tasks.clear();
         self.watch_subscription = None;
         self.watch_pump_task = None;
+        self.nav_back.clear();
+        self.nav_forward.clear();
+        self.pending_diff_scroll_top = None;
         self.connected = false;
         self.loading = false;
         self.busy = false;
@@ -651,6 +663,12 @@ impl TutorialDetailView {
         {
             self.selection = TutorialSelection::Overview;
         }
+        let step_exists = |sel: TutorialSelection| match sel {
+            TutorialSelection::Overview => true,
+            TutorialSelection::Step(idx) => data.steps.iter().any(|s| s.step_index == idx),
+        };
+        self.nav_back.retain(|cp| step_exists(cp.selection));
+        self.nav_forward.retain(|cp| step_exists(cp.selection));
         self.detail = Some(data);
         self.error = None;
 
@@ -741,13 +759,33 @@ impl TutorialDetailView {
         cx.emit(TutorialDetailEvent::NavHistoryChanged);
     }
 
-    fn restore_nav_checkpoint(
+    fn has_unsent_inline_draft(&self, cx: &App) -> bool {
+        self.inline_composer
+            .as_ref()
+            .is_some_and(|c| !c.input.read(cx).value().trim().is_empty())
+    }
+
+    fn apply_restored_nav_checkpoint(
         &mut self,
         cp: TutorialJumpCheckpoint,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selection = cp.selection;
+        let valid_selection = match cp.selection {
+            TutorialSelection::Overview => TutorialSelection::Overview,
+            TutorialSelection::Step(step_idx) => {
+                if self
+                    .detail
+                    .as_ref()
+                    .is_some_and(|d| d.steps.iter().any(|s| s.step_index == step_idx))
+                {
+                    TutorialSelection::Step(step_idx)
+                } else {
+                    TutorialSelection::Overview
+                }
+            }
+        };
+        self.selection = valid_selection;
         self.code_mode = cp.code_mode;
         self.selected_file_path = cp.selected_file_path;
         self.checks_drawer_open = cp.checks_drawer_open;
@@ -755,7 +793,9 @@ impl TutorialDetailView {
         self.last_diff_signature = None;
         self.last_tree_paths.clear();
         self.pending_scroll_line = None;
-        self.pending_diff_scroll_top = Some(cp.diff_scroll_top);
+        self.pending_diff_scroll_top = (matches!(self.selection, TutorialSelection::Step(_))
+            && self.code_mode != TutorialCodeMode::Guided)
+            .then_some(cp.diff_scroll_top);
         self.overview_scroll_handle
             .set_offset(cp.overview_scroll_offset);
         self.guided_scroll_handle
@@ -768,6 +808,64 @@ impl TutorialDetailView {
         cx.notify();
     }
 
+    fn step_history(
+        &mut self,
+        dir: HistoryStepDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let has_target = match dir {
+            HistoryStepDirection::Back => !self.nav_back.is_empty(),
+            HistoryStepDirection::Forward => !self.nav_forward.is_empty(),
+        };
+        if !has_target {
+            return false;
+        }
+        if self.has_unsent_inline_draft(cx) {
+            let weak: WeakEntity<Self> = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+                let weak = weak.clone();
+                alert
+                    .confirm()
+                    .title("Discard unsent inline question?")
+                    .description("Navigating away discards your unsent inline question draft.")
+                    .ok_text("Discard and navigate")
+                    .ok_variant(ButtonVariant::Danger)
+                    .cancel_text("Stay")
+                    .on_ok(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.commit_history_step(dir, window, cx);
+                        });
+                        true
+                    })
+            });
+            return true;
+        }
+        self.commit_history_step(dir, window, cx)
+    }
+
+    fn commit_history_step(
+        &mut self,
+        dir: HistoryStepDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = match dir {
+            HistoryStepDirection::Back => self.nav_back.pop_back(),
+            HistoryStepDirection::Forward => self.nav_forward.pop_back(),
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        let current = self.capture_nav_checkpoint(cx);
+        match dir {
+            HistoryStepDirection::Back => push_bounded_checkpoint(&mut self.nav_forward, current),
+            HistoryStepDirection::Forward => push_bounded_checkpoint(&mut self.nav_back, current),
+        }
+        self.apply_restored_nav_checkpoint(target, window, cx);
+        true
+    }
+
     pub fn can_go_back(&self) -> bool {
         !self.nav_back.is_empty()
     }
@@ -777,23 +875,11 @@ impl TutorialDetailView {
     }
 
     pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(target) = self.nav_back.pop_back() else {
-            return false;
-        };
-        let current = self.capture_nav_checkpoint(cx);
-        push_bounded_checkpoint(&mut self.nav_forward, current);
-        self.restore_nav_checkpoint(target, window, cx);
-        true
+        self.step_history(HistoryStepDirection::Back, window, cx)
     }
 
     pub fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(target) = self.nav_forward.pop_back() else {
-            return false;
-        };
-        let current = self.capture_nav_checkpoint(cx);
-        push_bounded_checkpoint(&mut self.nav_back, current);
-        self.restore_nav_checkpoint(target, window, cx);
-        true
+        self.step_history(HistoryStepDirection::Forward, window, cx)
     }
 
     pub fn select_overview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2367,10 +2453,18 @@ impl Render for TutorialDetailView {
                 .key_context(TUTORIAL_DETAIL_CONTEXT)
                 .track_focus(&self.focus_handle)
                 .on_mouse_move(move |ev, _, cx| {
+                    if view_move.read(cx).resizing_pane.is_none() {
+                        return;
+                    }
                     view_move.update(cx, |this, cx| {
                         let Some(resize) = this.resizing_pane else {
                             return;
                         };
+                        if !ev.dragging() {
+                            this.resizing_pane = None;
+                            cx.notify();
+                            return;
+                        }
                         let delta = f32::from(ev.position.x - resize.drag.start_x);
                         match resize.target {
                             TutorialResizeTarget::CurriculumRail => {

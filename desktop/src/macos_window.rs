@@ -96,7 +96,7 @@ pub fn compute_resized_frame(
 }
 
 /// Configures the macOS backing view and Metal layer to anchor stale drawables
-/// at top-left during live resize instead of stretching them across the window.
+/// at top-left during live resize so existing frames preserve their scale.
 #[cfg(target_os = "macos")]
 pub fn configure_resize_layer(window: &Window, bg: Rgba) {
     use objc2_app_kit::NSViewLayerContentsPlacement;

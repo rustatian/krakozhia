@@ -225,32 +225,81 @@ fn render_mermaid_output(source: &str, mode: ThemeMode) -> Result<MermaidRenderO
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static LAST_MERMAID_SCROLL_HANDLE: std::cell::RefCell<Option<ScrollHandle>> =
-        const { std::cell::RefCell::new(None) };
+struct MermaidInFlightGuard {
+    state: Arc<Mutex<MermaidCacheState>>,
+    key: MermaidCacheKey,
+    armed: bool,
+}
+
+impl MermaidInFlightGuard {
+    fn new(state: Arc<Mutex<MermaidCacheState>>, key: MermaidCacheKey) -> Self {
+        Self {
+            state,
+            key,
+            armed: true,
+        }
+    }
+
+    fn complete(mut self, entry: CachedMermaidBlock) -> bool {
+        self.armed = false;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let was_in_flight = guard.in_flight.remove(&self.key);
+        if was_in_flight && guard.entries.peek(&self.key).is_none() {
+            guard.entries.insert(self.key, entry);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for MermaidInFlightGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            guard.in_flight.remove(&self.key);
+        }
+    }
+}
+
+struct ParsedMermaidBlock {
+    source: String,
+    start_offset: usize,
+}
+
+fn block_instance_hash(source_hash: u64, start_offset: usize) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source_hash.hash(&mut hasher);
+    start_offset.hash(&mut hasher);
+    hasher.finish()
 }
 
 fn wrap_scrollable_diagram(
-    source_hash: u64,
+    instance_hash: u64,
     content: gpui::AnyElement,
     palette: ThemePalette,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui::AnyElement {
     let scroll_handle = window.use_keyed_state(
-        SharedString::from(format!("mermaid-scroll-{source_hash:x}")),
+        SharedString::from(format!("mermaid-scroll-{instance_hash:x}")),
         cx,
         |_, _| ScrollHandle::new(),
     );
     let handle = scroll_handle.read(cx).clone();
-    #[cfg(test)]
-    LAST_MERMAID_SCROLL_HANDLE.with(|slot| {
-        *slot.borrow_mut() = Some(handle.clone());
-    });
     let shift_handle = handle.clone();
+    let vp_selector = format!("mermaid-vp-{instance_hash:x}");
+    let content_selector = format!("mermaid-content-{instance_hash:x}");
     div()
-        .id(SharedString::from(format!("mermaid-frame-{source_hash:x}")))
+        .id(SharedString::from(format!(
+            "mermaid-frame-{instance_hash:x}"
+        )))
         .relative()
         .my_2()
         .w_full()
@@ -263,8 +312,9 @@ fn wrap_scrollable_diagram(
         .child(
             h_flex()
                 .id(SharedString::from(format!(
-                    "mermaid-scroll-vp-{source_hash:x}"
+                    "mermaid-scroll-vp-{instance_hash:x}"
                 )))
+                .debug_selector(move || vp_selector)
                 .w_full()
                 .min_w_0()
                 .overflow_x_scroll()
@@ -292,11 +342,18 @@ fn wrap_scrollable_diagram(
                 })
                 .p(px(12.))
                 .pb(px(18.))
-                .child(content),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .debug_selector(move || content_selector)
+                        .child(content),
+                ),
         )
         .child(
             Scrollbar::horizontal(&handle)
-                .id(SharedString::from(format!("mermaid-hbar-{source_hash:x}")))
+                .id(SharedString::from(format!(
+                    "mermaid-hbar-{instance_hash:x}"
+                )))
                 .mode(ScrollbarMode::Always),
         )
         .into_any_element()
@@ -342,10 +399,17 @@ impl MermaidMarkdownPlugin {
     }
 
     /// Renders raw Mermaid source as a native GPUI `DrawList`, SVG fallback, placeholder, or error card.
-    fn render_block(&self, source: &str, window: &mut Window, cx: &mut App) -> gpui::AnyElement {
+    fn render_block(
+        &self,
+        source: &str,
+        start_offset: usize,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> gpui::AnyElement {
         let mode = cx.theme().mode;
         let palette = ThemePalette::for_mode(mode);
         let source_hash = hash_source(source);
+        let instance_hash = block_instance_hash(source_hash, start_offset);
         let key = MermaidCacheKey {
             dark: mode == ThemeMode::Dark,
             source_hash,
@@ -381,7 +445,7 @@ impl MermaidMarkdownPlugin {
                 .min_w(px(sz.width))
                 .h(px(sz.height));
                 wrap_scrollable_diagram(
-                    source_hash,
+                    instance_hash,
                     diagram_canvas.into_any_element(),
                     palette,
                     window,
@@ -398,7 +462,7 @@ impl MermaidMarkdownPlugin {
                     image_el = image_el.w(w).min_w(w).h(h);
                 }
                 wrap_scrollable_diagram(
-                    source_hash,
+                    instance_hash,
                     image_el.into_any_element(),
                     palette,
                     window,
@@ -438,6 +502,7 @@ impl MermaidMarkdownPlugin {
                 let executor = cx.background_executor().clone();
 
                 cx.spawn(async move |cx| {
+                    let in_flight_guard = MermaidInFlightGuard::new(state, key);
                     let next_entry = executor
                         .spawn(async move {
                             match render_mermaid_output(&source_owned, mode) {
@@ -456,17 +521,7 @@ impl MermaidMarkdownPlugin {
                             }
                         })
                         .await;
-                    let updated = {
-                        let mut guard = state.lock().unwrap_or_else(|poison| poison.into_inner());
-                        let was_in_flight = guard.in_flight.remove(&key);
-                        if was_in_flight && guard.entries.peek(&key).is_none() {
-                            guard.entries.insert(key, next_entry);
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if updated {
+                    if in_flight_guard.complete(next_entry) {
                         let _ = cx.update_window(window_handle, |_, window, _| {
                             window.refresh();
                         });
@@ -489,9 +544,15 @@ fn parse_mermaid_code_node(node: &markdown_ast::Node) -> Option<MarkdownNode> {
         return None;
     }
     Some(
-        MarkdownNode::new("mermaid", code.value.clone())
-            .text(code.value.clone())
-            .accessibility_label("Mermaid diagram"),
+        MarkdownNode::new(
+            "mermaid",
+            ParsedMermaidBlock {
+                source: code.value.clone(),
+                start_offset: code.position.as_ref().map_or(0, |p| p.start.offset),
+            },
+        )
+        .text(code.value.clone())
+        .accessibility_label("Mermaid diagram"),
     )
 }
 
@@ -513,11 +574,11 @@ impl MarkdownPlugin for MermaidMarkdownPlugin {
     }
 
     fn render(&self, node: &MarkdownNode, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let source = node
-            .data::<String>()
-            .map(String::as_str)
-            .unwrap_or_else(|| node.as_text());
-        self.render_block(source, window, cx)
+        if let Some(parsed) = node.data::<ParsedMermaidBlock>() {
+            self.render_block(&parsed.source, parsed.start_offset, window, cx)
+        } else {
+            self.render_block(node.as_text(), 0, window, cx)
+        }
     }
 }
 
@@ -681,9 +742,9 @@ mod tests {
 
         visual_cx.update(|window, cx| {
             gpui_component::Theme::change(ThemeMode::Light, Some(window), cx);
-            let _ = plugin.render_block(valid_src, window, cx);
+            let _ = plugin.render_block(valid_src, 0, window, cx);
             gpui_component::Theme::change(ThemeMode::Dark, Some(window), cx);
-            let _ = plugin.render_block(valid_src, window, cx);
+            let _ = plugin.render_block(valid_src, 0, window, cx);
             let guard = plugin
                 .state
                 .lock()
@@ -719,7 +780,7 @@ mod tests {
 
         visual_cx.update(|window, cx| {
             gpui_component::Theme::change(ThemeMode::Light, Some(window), cx);
-            let _ = plugin.render_block(invalid_src, window, cx);
+            let _ = plugin.render_block(invalid_src, 0, window, cx);
         });
         visual_cx.run_until_parked();
         let cached = {
@@ -735,7 +796,7 @@ mod tests {
             CachedMermaidBlock::Failed(SharedString::from("sentinel cached error")),
         );
         visual_cx.update(|window, cx| {
-            let _ = plugin.render_block(invalid_src, window, cx);
+            let _ = plugin.render_block(invalid_src, 0, window, cx);
         });
         visual_cx.run_until_parked();
         let still_sentinel = {
@@ -754,7 +815,7 @@ mod tests {
             gpui_component::Theme::change(ThemeMode::Dark, Some(window), cx);
             for idx in 0..(MERMAID_CACHE_CAPACITY + 4) {
                 let invalid_filler = format!("invalid diagram block {idx}");
-                let _ = plugin.render_block(&invalid_filler, window, cx);
+                let _ = plugin.render_block(&invalid_filler, 0, window, cx);
             }
         });
         visual_cx.run_until_parked();
@@ -782,10 +843,10 @@ mod tests {
         }
         impl Render for DiagramHost {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                let source_hash = hash_source(self.source);
-                let el = self.plugin.render_block(self.source, window, cx);
+                let instance_hash = block_instance_hash(hash_source(self.source), 0);
+                let el = self.plugin.render_block(self.source, 0, window, cx);
                 let h = window.use_keyed_state(
-                    SharedString::from(format!("mermaid-scroll-{source_hash:x}")),
+                    SharedString::from(format!("mermaid-scroll-{instance_hash:x}")),
                     cx,
                     |_, _| ScrollHandle::new(),
                 );
@@ -887,7 +948,6 @@ mod tests {
             }
         }
 
-        LAST_MERMAID_SCROLL_HANDLE.with(|slot| *slot.borrow_mut() = None);
         let parent_handle = ScrollHandle::new();
         let (_root_view, visual_cx) = cx.add_window_view({
             let parent_handle = parent_handle.clone();
@@ -912,19 +972,26 @@ mod tests {
             });
         }
 
-        let diagram_handle = LAST_MERMAID_SCROLL_HANDLE
-            .with(|slot| slot.borrow().clone())
-            .expect("diagram scroll handle captured from TextView::markdown");
-        let max_x = diagram_handle.max_offset().x;
-        let bounds = diagram_handle.bounds();
+        let instance_hash =
+            block_instance_hash(hash_source(wide_src), "### High-Level Flow\n\n".len());
+        let vp_sel: &'static str =
+            Box::leak(format!("mermaid-vp-{instance_hash:x}").into_boxed_str());
+        let content_sel: &'static str =
+            Box::leak(format!("mermaid-content-{instance_hash:x}").into_boxed_str());
+        let vp_bounds = visual_cx
+            .debug_bounds(vp_sel)
+            .expect("diagram viewport bounds recorded");
+        let content_bounds_initial = visual_cx
+            .debug_bounds(content_sel)
+            .expect("diagram content bounds recorded");
         assert!(
-            max_x > px(0.),
-            "wide Mermaid diagram inside TextView::markdown must overflow horizontally, got max_x={max_x:?}, bounds={bounds:?}"
+            content_bounds_initial.size.width > vp_bounds.size.width,
+            "wide Mermaid diagram inside TextView::markdown must overflow horizontally, got content={content_bounds_initial:?}, vp={vp_bounds:?}"
         );
 
         let wheel_pos = point(
-            bounds.origin.x + bounds.size.width / 2.0,
-            bounds.origin.y + bounds.size.height / 2.0,
+            vp_bounds.origin.x + vp_bounds.size.width / 2.0,
+            vp_bounds.origin.y + vp_bounds.size.height / 2.0,
         );
         visual_cx.update(|window, cx| {
             let _ = window.dispatch_event(
@@ -940,20 +1007,24 @@ mod tests {
             window.draw(cx).clear(cx);
         });
         let parent_y_after_plain = parent_handle.offset().y;
+        let content_after_plain = visual_cx
+            .debug_bounds(content_sel)
+            .expect("diagram content bounds after plain wheel");
         assert!(
             parent_y_after_plain < px(0.),
             "plain vertical wheel over Mermaid diagram must scroll vertical parent, got {parent_y_after_plain:?}"
         );
         assert_eq!(
-            diagram_handle.offset().x,
-            px(0.),
+            content_after_plain.origin.x, content_bounds_initial.origin.x,
             "plain vertical wheel over Mermaid diagram must not scroll horizontally"
         );
 
-        let bounds_after_plain = diagram_handle.bounds();
+        let vp_after_plain = visual_cx
+            .debug_bounds(vp_sel)
+            .expect("diagram viewport bounds after plain wheel");
         let wheel_pos_after_plain = point(
-            bounds_after_plain.origin.x + bounds_after_plain.size.width / 2.0,
-            bounds_after_plain.origin.y + bounds_after_plain.size.height / 2.0,
+            vp_after_plain.origin.x + vp_after_plain.size.width / 2.0,
+            vp_after_plain.origin.y + vp_after_plain.size.height / 2.0,
         );
         visual_cx.update(|window, cx| {
             let _ = window.dispatch_event(
@@ -971,10 +1042,14 @@ mod tests {
             );
             window.draw(cx).clear(cx);
         });
+        let content_after_shift = visual_cx
+            .debug_bounds(content_sel)
+            .expect("diagram content bounds after shift wheel");
         assert!(
-            diagram_handle.offset().x < px(0.),
-            "Shift+wheel over Mermaid diagram must scroll horizontally, got {:?} (parent_y={parent_y_after_plain:?}, bounds={bounds_after_plain:?}, max_x={max_x:?})",
-            diagram_handle.offset().x
+            content_after_shift.origin.x < content_after_plain.origin.x,
+            "Shift+wheel over Mermaid diagram must scroll horizontally, before={:?}, after={:?}",
+            content_after_plain.origin.x,
+            content_after_shift.origin.x
         );
         assert_eq!(
             parent_handle.offset().y,
@@ -982,7 +1057,7 @@ mod tests {
             "Shift+wheel over Mermaid diagram must not scroll vertical parent"
         );
 
-        let full_sweep = -(max_x + px(400.));
+        let full_sweep = -(content_bounds_initial.size.width + px(400.));
         visual_cx.update(|window, cx| {
             let _ = window.dispatch_event(
                 PlatformInput::Scroll(ScrollEvent {
@@ -996,22 +1071,45 @@ mod tests {
             );
             window.draw(cx).clear(cx);
         });
+        let content_after_sweep = visual_cx
+            .debug_bounds(content_sel)
+            .expect("diagram content bounds after sweep");
         assert!(
-            (diagram_handle.offset().x + max_x).abs() < px(1.),
-            "horizontal sweep must reach full right end (-{max_x:?}), got {:?}",
-            diagram_handle.offset().x
+            content_after_sweep.right() <= vp_after_plain.right(),
+            "horizontal sweep must reach full right end: content_right={:?}, vp_right={:?}",
+            content_after_sweep.right(),
+            vp_after_plain.right()
         );
 
-        // Reset scroll to origin and verify dragging the visible horizontal scrollbar thumb.
-        diagram_handle.set_offset(point(px(0.), px(0.)));
-        parent_handle.set_offset(point(px(0.), px(0.)));
+        // Scroll back to origin via positive wheel sweep, then verify scrollbar thumb drag.
         visual_cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: wheel_pos_after_plain,
+                    delta: ScrollDelta::Pixels(point(-full_sweep, px(0.))),
+                    modifiers: Modifiers::none(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::default(),
+                }),
+                cx,
+            );
             window.draw(cx).clear(cx);
             window.draw(cx).clear(cx);
         });
-        let bounds = diagram_handle.bounds();
-        let drag_start = point(bounds.origin.x + px(24.), bounds.bottom() - px(6.));
-        let drag_end = point(bounds.origin.x + px(140.), bounds.bottom() - px(6.));
+        let vp_for_drag = visual_cx
+            .debug_bounds(vp_sel)
+            .expect("diagram viewport bounds before drag");
+        let content_before_drag = visual_cx
+            .debug_bounds(content_sel)
+            .expect("diagram content bounds before drag");
+        let drag_start = point(
+            vp_for_drag.origin.x + px(24.),
+            vp_for_drag.bottom() - px(6.),
+        );
+        let drag_end = point(
+            vp_for_drag.origin.x + px(140.),
+            vp_for_drag.bottom() - px(6.),
+        );
         visual_cx.update(|window, cx| {
             let _ = window.dispatch_event(
                 PlatformInput::MouseDown(MouseDownEvent {
@@ -1042,10 +1140,23 @@ mod tests {
             );
             window.draw(cx).clear(cx);
         });
+        let content_after_drag = visual_cx
+            .debug_bounds(content_sel)
+            .expect("diagram content bounds after drag");
         assert!(
-            diagram_handle.offset().x < px(0.),
-            "dragging horizontal scrollbar thumb inside selectable TextView must scroll Mermaid diagram, got {:?} (bounds={bounds:?})",
-            diagram_handle.offset().x
+            content_after_drag.origin.x < content_before_drag.origin.x,
+            "dragging horizontal scrollbar thumb inside selectable TextView must scroll Mermaid diagram, before={:?}, after={:?}",
+            content_before_drag.origin.x,
+            content_after_drag.origin.x
         );
+    }
+
+    #[test]
+    fn block_instance_hash_separates_identical_sources_by_offset() {
+        let src_hash = hash_source("flowchart LR\n  A --> B");
+        let first = block_instance_hash(src_hash, 0);
+        let second = block_instance_hash(src_hash, 42);
+        assert_ne!(first, second);
+        assert_eq!(first, block_instance_hash(src_hash, 0));
     }
 }

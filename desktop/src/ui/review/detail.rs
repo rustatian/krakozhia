@@ -86,6 +86,12 @@ pub enum ReviewDetailEvent {
     ReviewDeleted { id: String },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryStepDirection {
+    Back,
+    Forward,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct ReviewJumpCheckpoint {
     viewed_revision: i32,
@@ -501,9 +507,12 @@ impl ReviewDetailView {
         self.watch_stream_state = WatchStreamState::Connecting;
         self.pending_scroll_line = None;
         self.pending_scroll_file = None;
+        self.pending_diff_scroll_top = None;
         self.pending_jump = None;
         self.pending_load_target = None;
         self.failed_load_target = None;
+        self.nav_back.clear();
+        self.nav_forward.clear();
         self.pending_viewed_updates.clear();
         self.general_drafts_by_revision.clear();
         self.diff_state.update(cx, |state, cx| {
@@ -1512,12 +1521,19 @@ impl ReviewDetailView {
         self.push_checkpoint_value(cp, cx);
     }
 
-    fn restore_nav_checkpoint(
+    fn apply_restored_nav_checkpoint(
         &mut self,
         cp: ReviewJumpCheckpoint,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let active_rev = self
+            .detail
+            .as_ref()
+            .map_or(self.viewed_revision, |d| d.revision.revision);
+        let will_switch_revision = cp.viewed_revision > 0
+            && (cp.viewed_revision != active_rev || cp.compare_revision != self.compare_revision);
+
         self.active_tab = cp.active_tab;
         self.selected_file_path = cp.selected_file_path;
         self.focused_mode = cp.focused_mode;
@@ -1537,21 +1553,91 @@ impl ReviewDetailView {
             .set_offset(cp.discussion_scroll_offset);
         self.pending_scroll_line = None;
         self.pending_scroll_file = None;
-        self.pending_diff_scroll_top = Some(cp.diff_scroll_top);
+        self.pending_diff_scroll_top =
+            (cp.active_tab == ReviewTab::Changes).then_some(cp.diff_scroll_top);
 
+        if will_switch_revision {
+            self.focused_mode_initialized = true;
+            self.load_review(cp.viewed_revision, cp.compare_revision, false, window, cx);
+        } else {
+            if self.load_task.is_some() || self.pending_load_target.is_some() {
+                self.load_generation = self.load_generation.wrapping_add(1);
+                self.load_task = None;
+                self.pending_load_target = None;
+                self.loading = false;
+            }
+            if self.detail.is_some() {
+                self.sync_tree_and_diff(window, cx);
+            }
+        }
+        cx.emit(ReviewDetailEvent::NavHistoryChanged);
+        cx.notify();
+    }
+
+    fn step_history(
+        &mut self,
+        dir: HistoryStepDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(peeked) = (match dir {
+            HistoryStepDirection::Back => self.nav_back.back(),
+            HistoryStepDirection::Forward => self.nav_forward.back(),
+        }) else {
+            return false;
+        };
         let active_rev = self
             .detail
             .as_ref()
             .map_or(self.viewed_revision, |d| d.revision.revision);
-        if cp.viewed_revision > 0
-            && (cp.viewed_revision != active_rev || cp.compare_revision != self.compare_revision)
-        {
-            self.load_review(cp.viewed_revision, cp.compare_revision, true, window, cx);
-        } else if self.detail.is_some() {
-            self.sync_tree_and_diff(window, cx);
+        let will_switch_revision = peeked.viewed_revision > 0
+            && (peeked.viewed_revision != active_rev
+                || peeked.compare_revision != self.compare_revision);
+        if will_switch_revision && self.has_unsent_inline_draft(cx) {
+            let weak: WeakEntity<Self> = cx.entity().downgrade();
+            window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
+                let weak = weak.clone();
+                alert
+                    .confirm()
+                    .title("Discard unsent inline comment?")
+                    .description(
+                        "Navigating to another revision discards your unsent inline comment draft.",
+                    )
+                    .ok_text("Discard and navigate")
+                    .ok_variant(ButtonVariant::Danger)
+                    .cancel_text("Stay")
+                    .on_ok(move |_, window, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.commit_history_step(dir, window, cx);
+                        });
+                        true
+                    })
+            });
+            return true;
         }
-        cx.emit(ReviewDetailEvent::NavHistoryChanged);
-        cx.notify();
+        self.commit_history_step(dir, window, cx)
+    }
+
+    fn commit_history_step(
+        &mut self,
+        dir: HistoryStepDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = match dir {
+            HistoryStepDirection::Back => self.nav_back.pop_back(),
+            HistoryStepDirection::Forward => self.nav_forward.pop_back(),
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        let current = self.capture_nav_checkpoint(cx);
+        match dir {
+            HistoryStepDirection::Back => push_bounded_checkpoint(&mut self.nav_forward, current),
+            HistoryStepDirection::Forward => push_bounded_checkpoint(&mut self.nav_back, current),
+        }
+        self.apply_restored_nav_checkpoint(target, window, cx);
+        true
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -1563,23 +1649,11 @@ impl ReviewDetailView {
     }
 
     pub fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(target) = self.nav_back.pop_back() else {
-            return false;
-        };
-        let current = self.capture_nav_checkpoint(cx);
-        push_bounded_checkpoint(&mut self.nav_forward, current);
-        self.restore_nav_checkpoint(target, window, cx);
-        true
+        self.step_history(HistoryStepDirection::Back, window, cx)
     }
 
     pub fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(target) = self.nav_forward.pop_back() else {
-            return false;
-        };
-        let current = self.capture_nav_checkpoint(cx);
-        push_bounded_checkpoint(&mut self.nav_back, current);
-        self.restore_nav_checkpoint(target, window, cx);
-        true
+        self.step_history(HistoryStepDirection::Forward, window, cx)
     }
 
     pub(super) fn back_return_label(&self) -> Option<&'static str> {

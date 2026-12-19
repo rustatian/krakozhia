@@ -761,20 +761,29 @@ impl ReviewDetailView {
             .gap(px(16.))
             .p(px(Metrics::PAGE_EDGE))
             .on_mouse_move(move |ev, _, cx| {
+                if view_drag_move.read(cx).resizing_overview_rail.is_none() {
+                    return;
+                }
                 view_drag_move.update(cx, |this, cx| {
-                    if let Some(drag) = this.resizing_overview_rail {
-                        let delta = f32::from(ev.position.x - drag.start_x);
-                        let next = clamp_pane_width(
-                            drag.start_width,
-                            delta,
-                            OVERVIEW_RAIL_MIN_W,
-                            OVERVIEW_RAIL_MAX_W,
-                            true,
-                        );
-                        if (next - this.overview_rail_width).abs() > 0.5 {
-                            this.overview_rail_width = next;
-                            cx.notify();
-                        }
+                    let Some(drag) = this.resizing_overview_rail else {
+                        return;
+                    };
+                    if !ev.dragging() {
+                        this.resizing_overview_rail = None;
+                        cx.notify();
+                        return;
+                    }
+                    let delta = f32::from(ev.position.x - drag.start_x);
+                    let next = clamp_pane_width(
+                        drag.start_width,
+                        delta,
+                        OVERVIEW_RAIL_MIN_W,
+                        OVERVIEW_RAIL_MAX_W,
+                        true,
+                    );
+                    if (next - this.overview_rail_width).abs() > 0.5 {
+                        this.overview_rail_width = next;
+                        cx.notify();
                     }
                 });
             })

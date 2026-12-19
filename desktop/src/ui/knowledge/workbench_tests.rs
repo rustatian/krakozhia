@@ -3062,3 +3062,118 @@ fn resources_resize_virtualizes_and_keeps_scrolled_card_anchored(cx: &mut TestAp
         );
     }
 }
+
+#[gpui::test]
+fn learnings_and_resources_transition_cleanly_between_zero_and_one_item(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+    let now_ts = ts(1_797_640_000);
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.learnings.clear();
+        guard.resources.clear();
+    }
+
+    // Learnings: 0 -> 1 -> 0.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Learnings);
+    let learnings_view = visual_cx.read_entity(&h.shell, |this, _| this.learnings_view.clone());
+    pump_until(visual_cx, "empty learnings loaded", || {
+        visual_cx.read_entity(&learnings_view, |v, _| {
+            !v.loading && v.learnings().is_empty()
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(visual_cx.debug_bounds("learning-card-0").is_none());
+
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.learnings.push(pb::Learning {
+            id: "single-rule".to_string(),
+            project: "alpha".to_string(),
+            languages: vec!["rust".to_string()],
+            category: pb::LearningCategory::Engineering as i32,
+            title: "Single rule".to_string(),
+            content: "Rule body.".to_string(),
+            evidence: String::new(),
+            status: pb::LearningStatus::Active as i32,
+            source_agent: "human".to_string(),
+            created_at: Some(now_ts),
+            updated_at: Some(now_ts),
+        });
+    }
+    visual_cx.update_entity(&learnings_view, |v, cx| v.reload(false, cx));
+    pump_until(visual_cx, "single learning loaded", || {
+        visual_cx.read_entity(&learnings_view, |v, _| {
+            !v.loading && v.learnings().len() == 1
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.debug_bounds("learning-card-0").is_some(),
+        "0 -> 1 learnings transition must mount learning-card-0 instead of keeping EmptyState"
+    );
+
+    h.server.state.lock().expect("lock state").learnings.clear();
+    visual_cx.update_entity(&learnings_view, |v, cx| v.reload(false, cx));
+    pump_until(visual_cx, "learnings cleared", || {
+        visual_cx.read_entity(&learnings_view, |v, _| {
+            !v.loading && v.learnings().is_empty()
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.debug_bounds("learning-card-0").is_none(),
+        "1 -> 0 learnings transition must replace learning-card-0 with EmptyState"
+    );
+
+    // Resources: 0 -> 1 -> 0.
+    navigate_shell(&h.shell, visual_cx, AppRoute::Resources);
+    let resources_view = visual_cx.read_entity(&h.shell, |this, _| this.resources_view.clone());
+    pump_until(visual_cx, "empty resources loaded", || {
+        visual_cx.read_entity(&resources_view, |v, _| {
+            !v.loading && v.resources().is_empty()
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(visual_cx.debug_bounds("resource-card-0").is_none());
+
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.resources.push(pb::Resource {
+            id: "single-res".to_string(),
+            project: "alpha".to_string(),
+            languages: vec!["rust".to_string()],
+            topics: vec!["docs".to_string()],
+            title: "Single resource".to_string(),
+            url: "https://example.com/single".to_string(),
+            when_to_read: "Read when testing 0 to 1 transitions.".to_string(),
+            notes: String::new(),
+            source_agent: "human".to_string(),
+            created_at: Some(now_ts),
+            updated_at: Some(now_ts),
+        });
+    }
+    visual_cx.update_entity(&resources_view, |v, cx| v.reload(false, cx));
+    pump_until(visual_cx, "single resource loaded", || {
+        visual_cx.read_entity(&resources_view, |v, _| {
+            !v.loading && v.resources().len() == 1
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.debug_bounds("resource-card-0").is_some(),
+        "0 -> 1 resources transition must mount resource-card-0 instead of keeping EmptyState"
+    );
+
+    h.server.state.lock().expect("lock state").resources.clear();
+    visual_cx.update_entity(&resources_view, |v, cx| v.reload(false, cx));
+    pump_until(visual_cx, "resources cleared", || {
+        visual_cx.read_entity(&resources_view, |v, _| {
+            !v.loading && v.resources().is_empty()
+        })
+    });
+    draw_frames(visual_cx, 2);
+    assert!(
+        visual_cx.debug_bounds("resource-card-0").is_none(),
+        "1 -> 0 resources transition must replace resource-card-0 with EmptyState"
+    );
+}

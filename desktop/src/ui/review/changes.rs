@@ -858,20 +858,29 @@ impl ReviewDetailView {
                     .size_full()
                     .overflow_hidden()
                     .on_mouse_move(move |ev, _, cx| {
+                        if view_drag_move.read(cx).resizing_files_pane.is_none() {
+                            return;
+                        }
                         view_drag_move.update(cx, |this, cx| {
-                            if let Some(drag) = this.resizing_files_pane {
-                                let delta = f32::from(ev.position.x - drag.start_x);
-                                let next = clamp_pane_width(
-                                    drag.start_width,
-                                    delta,
-                                    FILES_PANE_MIN_W,
-                                    FILES_PANE_MAX_W,
-                                    false,
-                                );
-                                if (next - this.files_pane_width).abs() > 0.5 {
-                                    this.files_pane_width = next;
-                                    cx.notify();
-                                }
+                            let Some(drag) = this.resizing_files_pane else {
+                                return;
+                            };
+                            if !ev.dragging() {
+                                this.resizing_files_pane = None;
+                                cx.notify();
+                                return;
+                            }
+                            let delta = f32::from(ev.position.x - drag.start_x);
+                            let next = clamp_pane_width(
+                                drag.start_width,
+                                delta,
+                                FILES_PANE_MIN_W,
+                                FILES_PANE_MAX_W,
+                                false,
+                            );
+                            if (next - this.files_pane_width).abs() > 0.5 {
+                                this.files_pane_width = next;
+                                cx.notify();
                             }
                         });
                     })

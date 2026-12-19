@@ -321,6 +321,7 @@ pub struct LearningsView {
     list_prefix_rows: Vec<LearningsListRow>,
     list_rows: Vec<LearningsListRow>,
     list_tail_len: usize,
+    list_tail_is_empty: bool,
     pub(crate) overlaps: HashMap<String, Vec<SimilarLearningItem>>,
     known_projects: BTreeSet<String>,
     known_languages: BTreeSet<String>,
@@ -426,6 +427,7 @@ impl LearningsView {
             list_prefix_rows: Vec::new(),
             list_rows: Vec::new(),
             list_tail_len: 0,
+            list_tail_is_empty: true,
             overlaps: HashMap::new(),
             known_projects,
             known_languages: BTreeSet::new(),
@@ -604,11 +606,12 @@ impl LearningsView {
             self.list_prefix_rows = next_prefix;
             changed = true;
         }
-        if next_tail_len != self.list_tail_len {
+        if next_tail_len != self.list_tail_len || next_tail_is_empty != self.list_tail_is_empty {
             let prefix_len = self.list_prefix_rows.len();
             self.list_state
                 .splice(prefix_len..prefix_len + self.list_tail_len, next_tail_len);
             self.list_tail_len = next_tail_len;
+            self.list_tail_is_empty = next_tail_is_empty;
             changed = true;
         }
         if changed || (self.list_rows.is_empty() && self.list_tail_len > 0) {
@@ -771,8 +774,10 @@ impl LearningsView {
                         this.stale = false;
                         this.error = None;
                         let prev_tail = this.list_tail_len;
+                        let prev_empty = this.list_tail_is_empty;
                         this.sync_list_rows();
-                        if this.list_tail_len == prev_tail {
+                        if this.list_tail_len == prev_tail && this.list_tail_is_empty == prev_empty
+                        {
                             this.list_state.remeasure();
                         }
                     }

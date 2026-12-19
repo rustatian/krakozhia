@@ -737,32 +737,7 @@ fn render_file_header_row(
             .justify_between()
             .gap(px(8.))
             .hover(move |s| s.bg(palette.hover))
-            .relative()
-            .when_some(
-                #[cfg(test)]
-                Some(()),
-                #[cfg(not(test))]
-                None::<()>,
-                |el, ()| {
-                    #[cfg(test)]
-                    {
-                        el.child(
-                            gpui::canvas(
-                                move |bounds, _, _| {
-                                    tests::record_header_bounds(row_ix, bounds);
-                                },
-                                |_, _, _, _| {},
-                            )
-                            .absolute()
-                            .inset_0(),
-                        )
-                    }
-                    #[cfg(not(test))]
-                    {
-                        el
-                    }
-                },
-            )
+            .debug_selector(move || format!("code-diff-file-header-{row_ix}"))
             .child(
                 div()
                     .id(("code-diff-collapse", row_ix))
@@ -1915,16 +1890,6 @@ mod tests {
         );
     }
 
-    thread_local! {
-        static HEADER_BOUNDS: RefCell<HashMap<usize, Bounds<Pixels>>> = RefCell::new(HashMap::new());
-    }
-
-    pub(super) fn record_header_bounds(row_ix: usize, bounds: Bounds<Pixels>) {
-        HEADER_BOUNDS.with(|map| {
-            map.borrow_mut().insert(row_ix, bounds);
-        });
-    }
-
     struct HeaderOverlapProbeView {
         diff_state: Entity<DiffState>,
     }
@@ -1942,7 +1907,6 @@ mod tests {
 
     #[gpui::test]
     async fn expanded_file_header_does_not_overlap_following_row(cx: &mut TestAppContext) {
-        HEADER_BOUNDS.with(|map| map.borrow_mut().clear());
         cx.update(|cx| {
             gpui_component::init(cx);
         });
@@ -1976,8 +1940,8 @@ mod tests {
 
         let diff_state = diff_state_slot.expect("diff state initialized");
         let list_state = visual_cx.update(|_, cx| diff_state.read(cx).list_state());
-        let header_bounds = HEADER_BOUNDS
-            .with(|map| map.borrow().get(&1).copied())
+        let header_bounds = visual_cx
+            .debug_bounds("code-diff-file-header-1")
             .expect("header bounds for row 1 recorded");
         let next_row_bounds = list_state
             .bounds_for_item(2)
@@ -2069,7 +2033,6 @@ mod tests {
 
     #[gpui::test]
     async fn clicking_header_left_toggles_collapse_and_suffix_does_not(cx: &mut TestAppContext) {
-        HEADER_BOUNDS.with(|map| map.borrow_mut().clear());
         cx.update(|cx| {
             gpui_component::init(cx);
         });
@@ -2100,8 +2063,8 @@ mod tests {
             .borrow()
             .clone()
             .expect("diff state initialized");
-        let bounds = HEADER_BOUNDS
-            .with(|map| map.borrow().get(&0).copied())
+        let bounds = visual_cx
+            .debug_bounds("code-diff-file-header-0")
             .expect("header bounds for row 0 recorded");
         let mid_y = bounds.origin.y + bounds.size.height / 2.0;
 
