@@ -224,7 +224,7 @@ Optional server and Vertex AI inference environment variables:
   KRAKOZHIA_VERTEX_LOCATION             Vertex AI location (default "global")
   KRAKOZHIA_INFERENCE_TIMEOUT           Inference request timeout (default "60s")
   KRAKOZHIA_EMBED_MODEL                 Vertex AI embedding model name (default "gemini-embedding-2")
-  KRAKOZHIA_CHAT_MODEL                  Vertex AI Gemini model name (default "gemini-4-hydrogen")
+  KRAKOZHIA_CHAT_MODEL                  Vertex AI Gemini model name (default "gemini-helium")
   KRAKOZHIA_RERANK_MODEL                Discovery Engine ranking model name (default "semantic-ranker-default-004")
   GOOGLE_APPLICATION_CREDENTIALS        Path to GCP service account key JSON (or use standard ADC)
   KRAKOZHIA_ENRICH_WORKERS              Background enrichment worker count (default "1", 0 disables workers)

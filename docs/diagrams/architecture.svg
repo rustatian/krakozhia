@@ -159,7 +159,7 @@
   <text x="1078" y="402" text-anchor="end" class="mono" font-size="9.5" fill="#8f5a0d">GCP</text>
   <text x="792" y="430" class="mono code">gemini-embedding-2</text>
   <text x="954" y="430" class="sans muted">1024-dim MRL embed</text>
-  <text x="792" y="450" class="mono code">gemini-4-hydrogen</text>
+  <text x="792" y="450" class="mono code">gemini-helium</text>
   <text x="954" y="450" class="sans muted">enrich &amp; judge (low)</text>
   <text x="792" y="470" class="mono code">semantic-ranker-default-004</text>
   <text x="974" y="470" class="sans muted">Discovery rank</text>

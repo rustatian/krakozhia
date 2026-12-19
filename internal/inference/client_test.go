@@ -497,7 +497,7 @@ func TestChatJSON(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				wantPath := "/v1beta1/projects/rustatian/locations/global/publishers/google/models/gemini-4-hydrogen:generateContent"
+				wantPath := "/v1beta1/projects/rustatian/locations/global/publishers/google/models/gemini-helium:generateContent"
 				if r.Method != http.MethodPost || r.URL.Path != wantPath {
 					t.Errorf("unexpected request: %s %s, want POST %s", r.Method, r.URL.Path, wantPath)
 				}
@@ -508,10 +508,10 @@ func TestChatJSON(t *testing.T) {
 						} `json:"parts"`
 					} `json:"systemInstruction"`
 					GenerationConfig struct {
-						Temperature      float32 `json:"temperature"`
-						TopP             float32 `json:"topP"`
-						MaxOutputTokens  int32   `json:"maxOutputTokens"`
-						ResponseMIMEType string  `json:"responseMimeType"`
+						Temperature      *float32 `json:"temperature"`
+						TopP             *float32 `json:"topP"`
+						MaxOutputTokens  int32    `json:"maxOutputTokens"`
+						ResponseMIMEType string   `json:"responseMimeType"`
 						ThinkingConfig   struct {
 							ThinkingLevel string `json:"thinkingLevel"`
 						} `json:"thinkingConfig"`
@@ -522,6 +522,12 @@ func TestChatJSON(t *testing.T) {
 				}
 				if len(req.SystemInstruction.Parts) != 1 || req.SystemInstruction.Parts[0].Text != "sys prompt" {
 					t.Errorf("systemInstruction = %+v", req.SystemInstruction)
+				}
+				if req.GenerationConfig.Temperature != nil {
+					t.Errorf("temperature = %v, want nil", *req.GenerationConfig.Temperature)
+				}
+				if req.GenerationConfig.TopP != nil {
+					t.Errorf("topP = %v, want nil", *req.GenerationConfig.TopP)
 				}
 				if req.GenerationConfig.ThinkingConfig.ThinkingLevel != "LOW" {
 					t.Errorf("thinkingLevel = %q, want LOW", req.GenerationConfig.ThinkingConfig.ThinkingLevel)
