@@ -6,26 +6,25 @@ use gpui::{
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, px,
 };
-use gpui_component::button::Button;
 use gpui_component::clipboard::Clipboard;
 use gpui_component::text::TextView;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{GrpcClient, NoteItem, RecordLinkItem, RelatedRecordsResult, relative_time_label};
-use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
-use crate::theme::{MONO_FONT, ThemePalette};
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::UrlHandler;
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
+    neutral_badge, pane_header, surface_card, tone_badge,
+};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::rail::NavigateHandler;
-use crate::ui::review::badges::{now_unix_secs, tone_pill};
+use crate::ui::review::badges::now_unix_secs;
 
-use super::{
-    open_safe_markdown_link, render_empty_section, render_error_banner,
-    render_related_records_card, render_section_card,
-};
+use super::{open_safe_markdown_link, render_related_records_card};
 
 /// Events emitted from `NoteView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -259,26 +258,30 @@ impl gpui::Render for NoteView {
         };
 
         let header = self.render_header(now, palette, cx);
-        let mut body = v_flex().w_full().max_w(px(1080.)).gap(px(14.));
+        let mut body = v_flex()
+            .w_full()
+            .min_w_0()
+            .max_w(px(1080.))
+            .gap(px(Metrics::SECTION_GAP));
 
         if let Some(err) = &self.error {
-            body = body.child(render_error_banner("note-view-error", err, palette));
+            body = body.child(error_panel("note-view-error", err.clone(), palette, None));
         } else if !self.connected {
-            body = body.child(render_section_card(
-                "Connection Required",
-                None,
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Unplug,
+                "Connection required",
+                "Connect to Krakozhia in Settings to load notes.",
                 None,
                 palette,
-                render_empty_section("Connect to Krakozhia in Settings to load notes.", palette),
-            ));
+            )));
         } else if self.loading && self.note.is_none() {
-            body = body.child(render_section_card(
-                "Loading Note",
-                None,
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::ScrollText,
+                "Loading note",
+                "Fetching note body and related records...",
                 None,
                 palette,
-                render_empty_section("Fetching note body and related records...", palette),
-            ));
+            )));
         }
 
         if let Some(note) = &self.note {
@@ -288,27 +291,20 @@ impl gpui::Render for NoteView {
                 note.content.clone()
             };
             body = body.child(
-                v_flex()
-                    .w_full()
-                    .p(px(18.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("note-markdown-{}", note.id)),
-                            content_md,
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true)
-                        .on_link_click(open_safe_markdown_link),
-                    ),
+                surface_card(palette).p(px(20.)).child(
+                    TextView::markdown(
+                        SharedString::from(format!("note-markdown-{}", note.id)),
+                        content_md,
+                    )
+                    .plugin(self.mermaid_plugin.clone())
+                    .selectable(true)
+                    .on_link_click(open_safe_markdown_link),
+                ),
             );
 
             if let Some(related_card) = render_related_records_card(
                 "note-related",
-                "Linked Records & Semantic Neighbors",
+                "Linked records & semantic neighbors",
                 &self.links,
                 &self.related,
                 palette,
@@ -322,6 +318,7 @@ impl gpui::Render for NoteView {
         v_flex()
             .id("note-view")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .child(header)
@@ -329,9 +326,10 @@ impl gpui::Render for NoteView {
                 div()
                     .id("note-view-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(20.))
+                    .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
     }
@@ -347,119 +345,89 @@ impl NoteView {
             .unwrap_or(&self.note_id)
             .to_string();
 
-        h_flex()
+        let subtitle = self.note.as_ref().map(|note| {
+            let updated = relative_time_label(note.updated_at, now);
+            if note.description.trim().is_empty() {
+                SharedString::from(format!("{} · updated {updated}", note.id))
+            } else {
+                SharedString::from(format!(
+                    "{} · {} · updated {updated}",
+                    note.description.trim(),
+                    note.id
+                ))
+            }
+        });
+
+        let right_actions = self.note.as_ref().map(|note| {
+            Clipboard::new("note-copy-md")
+                .value(note.content.clone())
+                .tooltip("Copy Markdown")
+                .into_any_element()
+        });
+        let view_proj = cx.entity();
+
+        v_flex()
             .w_full()
-            .px(px(20.))
-            .py(px(12.))
+            .min_w_0()
+            .px(px(Metrics::PAGE_EDGE))
+            .py(px(8.))
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
-            .items_start()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(10.))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(6.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(lucide_icon(IconName::ScrollText, px(16.), palette.accent))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(MONO_FONT)
-                                    .text_base()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child(heading),
-                            ),
-                    )
-                    .when_some(self.note.as_ref(), |el, note| {
-                        let project = note.project.clone();
-                        el.when(!note.description.trim().is_empty(), |col| {
-                            col.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(palette.fg_muted)
-                                    .child(note.description.clone()),
+            .gap(px(6.))
+            .child(pane_header(heading, subtitle, None, right_actions, palette))
+            .when_some(self.note.as_ref(), |el, note| {
+                let project = note.project.clone();
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .pb(px(4.))
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .when(!project.trim().is_empty(), |row| {
+                            let proj = project.clone();
+                            let view_proj = view_proj.clone();
+                            row.child(action_button(
+                                ActionButtonSpec {
+                                    id: "note-project-link".into(),
+                                    label: Some(proj.clone().into()),
+                                    icon: Some(IconName::FolderGit2),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: false,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |_window, cx| {
+                                    view_proj.update(cx, |this, cx| {
+                                        this.navigate(AppRoute::Project { name: proj.clone() }, cx);
+                                    });
+                                },
+                            ))
+                        })
+                        .when(!note.note_type.trim().is_empty(), |row| {
+                            row.child(neutral_badge(note.note_type.clone(), palette))
+                        })
+                        .when(!note.source_agent.trim().is_empty(), |row| {
+                            row.child(
+                                tone_badge(
+                                    note.source_agent.clone(),
+                                    ToneStyle {
+                                        bg: palette.ai_bg,
+                                        border: palette.ai_border,
+                                        fg: palette.ai,
+                                    },
+                                )
+                                .font_family(MONO_FONT),
                             )
                         })
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .when(!project.trim().is_empty(), |row| {
-                                    let proj = project.clone();
-                                    row.child(
-                                        Button::new("note-project-link")
-                                            .outline()
-                                            .xsmall()
-                                            .icon(lucide_icon(
-                                                IconName::FolderGit2,
-                                                px(ICON_MICRO),
-                                                palette.info,
-                                            ))
-                                            .label(proj.clone())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.navigate(
-                                                    AppRoute::Project { name: proj.clone() },
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                })
-                                .when(!note.note_type.trim().is_empty(), |row| {
-                                    row.child(tone_pill(
-                                        note.note_type.clone(),
-                                        palette.surface_2,
-                                        palette.border,
-                                        palette.fg_muted,
-                                    ))
-                                })
-                                .when(!note.source_agent.trim().is_empty(), |row| {
-                                    row.child(
-                                        tone_pill(
-                                            note.source_agent.clone(),
-                                            palette.ai_bg,
-                                            palette.ai_border,
-                                            palette.ai,
-                                        )
-                                        .font_family(MONO_FONT),
-                                    )
-                                })
-                                .children(note.tags.iter().map(|tag| {
-                                    tone_pill(
-                                        tag.clone(),
-                                        palette.bg,
-                                        palette.border,
-                                        palette.fg_subtle,
-                                    )
-                                }))
-                                .child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_xs()
-                                        .text_color(palette.fg_subtle)
-                                        .child(format!(
-                                            "{} · updated {}",
-                                            note.id,
-                                            relative_time_label(note.updated_at, now)
-                                        )),
-                                ),
-                        )
-                    }),
-            )
-            .when_some(self.note.as_ref(), |el, note| {
-                el.child(
-                    Clipboard::new("note-copy-md")
-                        .value(note.content.clone())
-                        .tooltip("Copy Markdown"),
+                        .children(
+                            note.tags
+                                .iter()
+                                .map(|tag| neutral_badge(tag.clone(), palette)),
+                        ),
                 )
             })
             .into_any_element()

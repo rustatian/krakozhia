@@ -5,15 +5,14 @@ use gpui::{
     Task, Window, div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonVariant};
 use gpui_component::clipboard::Clipboard;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
-use gpui_component::tab::{Tab, TabBar};
 use gpui_component::text::TextView;
-use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use tonic::Code;
 
@@ -21,14 +20,17 @@ use crate::api::{ApiError, GlobalInstructionsItem, GrpcClient, relative_time_lab
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::{WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
-use crate::theme::{MONO_FONT, ThemePalette};
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
+    empty_state, error_panel, neutral_badge, pane_header, segmented_control, surface_card,
+    tone_badge,
+};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
-use crate::ui::review::badges::{now_unix_secs, tone_pill};
+use crate::ui::review::badges::now_unix_secs;
 
-use super::{
-    open_safe_markdown_link, render_empty_section, render_error_banner, render_section_card,
-};
+use super::open_safe_markdown_link;
 
 /// Display and editing modes for Global Instructions (`AGENTS.md`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -549,203 +551,239 @@ impl gpui::Render for InstructionsView {
                 })
         });
 
-        let mode_tabs = TabBar::new("instructions-mode-tabs")
-            .small()
-            .selected_index(self.mode.index())
-            .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                this.set_mode(InstructionsMode::from_index(*idx), cx);
-            }))
-            .children(
-                InstructionsMode::ALL
-                    .into_iter()
-                    .map(|mode| Tab::new().label(mode.label())),
-            );
+        let view_mode = cx.entity();
+        let mode_tabs = segmented_control(
+            "instructions-mode-tabs",
+            InstructionsMode::ALL
+                .into_iter()
+                .map(|mode| SegmentOption::new(mode.label()))
+                .collect(),
+            self.mode.index(),
+            palette,
+            move |idx, _window, cx| {
+                view_mode.update(cx, |this, cx| {
+                    this.set_mode(InstructionsMode::from_index(idx), cx);
+                });
+            },
+        );
 
-        let header = h_flex()
+        let subtitle = self.loaded.as_ref().map(|item| {
+            SharedString::from(format!(
+                "r{} · {} · updated {}",
+                item.revision,
+                if item.source_agent.is_empty() {
+                    "system"
+                } else {
+                    &item.source_agent
+                },
+                relative_time_label(item.created_at, now),
+            ))
+        });
+
+        let left_extra = h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .child(neutral_badge("AGENTS.md", palette).font_family(MONO_FONT))
+            .when(dirty, |el| {
+                el.child(tone_badge(
+                    "unsaved",
+                    ToneStyle {
+                        bg: palette.warn_bg,
+                        border: palette.warn_border,
+                        fg: palette.warn,
+                    },
+                ))
+            })
+            .child(mode_tabs)
+            .into_any_element();
+
+        let right_actions = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .when_some(revision_picker, |el, picker| el.child(picker))
+            .when(self.loaded.is_some(), |el| {
+                el.child(
+                    Clipboard::new("instructions-copy-md")
+                        .value(editor_value.clone())
+                        .tooltip("Copy AGENTS.md"),
+                )
+            })
+            .into_any_element();
+
+        let header = div()
             .w_full()
-            .px(px(20.))
-            .py(px(12.))
+            .min_w_0()
+            .px(px(Metrics::PAGE_EDGE))
+            .py(px(8.))
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(10.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(lucide_icon(IconName::ScrollText, px(18.), palette.accent))
-                    .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_lg()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.fg)
-                                            .child("Global Instructions"),
-                                    )
-                                    .child(
-                                        tone_pill(
-                                            "AGENTS.md",
-                                            palette.surface_2,
-                                            palette.border,
-                                            palette.aqua,
-                                        )
-                                        .font_family(MONO_FONT),
-                                    )
-                                    .when(dirty, |el| {
-                                        el.child(tone_pill(
-                                            "unsaved",
-                                            palette.warn_bg,
-                                            palette.warn_border,
-                                            palette.warn,
-                                        ))
-                                    }),
-                            )
-                            .when_some(self.loaded.as_ref(), |el, item| {
-                                el.child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_xs()
-                                        .text_color(palette.fg_muted)
-                                        .child(format!(
-                                            "r{} · {} · updated {}",
-                                            item.revision,
-                                            if item.source_agent.is_empty() {
-                                                "system"
-                                            } else {
-                                                &item.source_agent
-                                            },
-                                            relative_time_label(item.created_at, now),
-                                        )),
-                                )
-                            }),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(8.))
-                    .when_some(revision_picker, |el, picker| el.child(picker))
-                    .child(mode_tabs)
-                    .when(self.loaded.is_some(), |el| {
-                        el.child(
-                            Clipboard::new("instructions-copy-md")
-                                .value(editor_value.clone())
-                                .tooltip("Copy AGENTS.md"),
-                        )
-                    }),
-            );
+            .child(pane_header(
+                "Global instructions",
+                subtitle,
+                Some(left_extra),
+                Some(right_actions),
+                palette,
+            ));
 
-        let mut body = v_flex().w_full().max_w(px(1080.)).gap(px(12.));
+        let mut body = v_flex()
+            .w_full()
+            .min_w_0()
+            .max_w(px(1080.))
+            .gap(px(Metrics::SECTION_GAP));
 
         if let Some(err) = &self.error {
-            body = body.child(render_error_banner("instructions-view-error", err, palette));
+            body = body.child(error_panel(
+                "instructions-view-error",
+                err.clone(),
+                palette,
+                None,
+            ));
         }
         if let Some(err) = &self.save_error {
-            body = body.child(render_error_banner("instructions-save-error", err, palette));
+            body = body.child(error_panel(
+                "instructions-save-error",
+                err.clone(),
+                palette,
+                None,
+            ));
         }
         if let Some(notice) = &self.notice {
             body = body.child(
                 h_flex()
                     .id("instructions-notice")
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .gap(px(8.))
-                    .p(px(10.))
-                    .rounded(px(8.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(Metrics::RADIUS_MD))
                     .bg(palette.ok_bg)
                     .border_1()
                     .border_color(palette.ok_border)
                     .child(lucide_icon(IconName::Check, px(ICON_MICRO), palette.ok))
-                    .child(div().text_xs().text_color(palette.ok).child(notice.clone())),
-            );
-        }
-        if self.remote_update_available {
-            body = body.child(
-                h_flex()
-                    .id("instructions-remote-update-banner")
-                    .items_center()
-                    .justify_between()
-                    .gap(px(10.))
-                    .p(px(10.))
-                    .rounded(px(8.))
-                    .bg(palette.info_bg)
-                    .border_1()
-                    .border_color(palette.info_border)
-                    .child(div().text_xs().text_color(palette.info).child(
-                        "A newer AGENTS.md revision was saved remotely while you are editing.",
-                    ))
                     .child(
-                        Button::new("instructions-reload-latest")
-                            .outline()
-                            .xsmall()
-                            .label("Load latest")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.select_revision(0, window, cx);
-                            })),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.ok)
+                            .child(notice.clone()),
                     ),
             );
         }
+        if self.remote_update_available {
+            let view_reload = cx.entity();
+            body = body.child(
+                h_flex()
+                    .id("instructions-remote-update-banner")
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(Metrics::RADIUS_MD))
+                    .bg(palette.info_bg)
+                    .border_1()
+                    .border_color(palette.info_border)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.info)
+                            .child(
+                                "A newer AGENTS.md revision was saved remotely while you are editing.",
+                            ),
+                    )
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: "instructions-reload-latest".into(),
+                            label: Some("Load latest".into()),
+                            icon: None,
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        move |window, cx| {
+                            view_reload.update(cx, |this, cx| this.select_revision(0, window, cx));
+                        },
+                    )),
+            );
+        }
         if self.loaded.is_some() && !can_edit && latest_rev > 0 {
+            let view_latest = cx.entity();
             body = body.child(
                 h_flex()
                     .id("instructions-historical-banner")
                     .debug_selector(|| "instructions-historical-banner".to_string())
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
-                    .p(px(10.))
-                    .rounded(px(8.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(Metrics::RADIUS_MD))
                     .bg(palette.warn_bg)
                     .border_1()
                     .border_color(palette.warn_border)
                     .child(
                         div()
-                            .text_xs()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .text_color(palette.warn)
                             .child(format!(
                                 "Viewing historical revision r{viewing_rev} of r{latest_rev}. Editing is locked until you switch back to latest."
                             )),
                     )
-                    .child(
-                        Button::new("instructions-view-latest")
-                            .outline()
-                            .xsmall()
-                            .label(format!("Switch to r{latest_rev}"))
-                            .on_click(cx.listener(|this, _, window, cx| {
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: "instructions-view-latest".into(),
+                            label: Some(format!("Switch to r{latest_rev}").into()),
+                            icon: None,
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        move |window, cx| {
+                            view_latest.update(cx, |this, cx| {
                                 this.load_revision(0, true, window, cx);
-                            })),
-                    ),
+                            });
+                        },
+                    )),
             );
         }
 
         if !self.connected {
-            body = body.child(render_section_card(
-                "Connection Required",
-                None,
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Unplug,
+                "Connection required",
+                "Connect to Krakozhia in Settings to view and edit AGENTS.md.",
                 None,
                 palette,
-                render_empty_section(
-                    "Connect to Krakozhia in Settings to view and edit AGENTS.md.",
-                    palette,
-                ),
-            ));
+            )));
         } else if self.loading && self.loaded.is_none() {
-            body = body.child(render_section_card(
-                "Loading Global Instructions",
-                None,
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::ScrollText,
+                "Loading global instructions",
+                "Fetching AGENTS.md revision history...",
                 None,
                 palette,
-                render_empty_section("Fetching AGENTS.md revision history...", palette),
-            ));
+            )));
         } else if let Some(item) = &self.loaded {
             match self.mode {
                 InstructionsMode::Rendered => {
@@ -755,109 +793,114 @@ impl gpui::Render for InstructionsView {
                         editor_value
                     };
                     body = body.child(
-                        v_flex()
-                            .p(px(18.))
-                            .rounded(px(8.))
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.border)
-                            .child(
-                                TextView::markdown(
-                                    SharedString::from(format!(
-                                        "instructions-md-r{}",
-                                        item.revision
-                                    )),
-                                    md,
-                                )
-                                .plugin(self.mermaid_plugin.clone())
-                                .selectable(true)
-                                .on_link_click(open_safe_markdown_link),
-                            ),
+                        surface_card(palette).p(px(20.)).child(
+                            TextView::markdown(
+                                SharedString::from(format!("instructions-md-r{}", item.revision)),
+                                md,
+                            )
+                            .plugin(self.mermaid_plugin.clone())
+                            .selectable(true)
+                            .on_link_click(open_safe_markdown_link),
+                        ),
                     );
                 }
                 InstructionsMode::Raw => {
                     body = body.child(
-                        div()
-                            .p(px(14.))
-                            .rounded(px(8.))
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.border)
+                        surface_card(palette)
+                            .p(px(16.))
                             .font_family(MONO_FONT)
-                            .text_xs()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .text_color(palette.fg)
                             .child(editor_value),
                     );
                 }
                 InstructionsMode::Edit => {
+                    let view_reset = cx.entity();
+                    let view_save = cx.entity();
                     body = body.child(
-                        v_flex()
-                            .p(px(14.))
-                            .rounded(px(8.))
-                            .bg(palette.surface)
-                            .border_1()
-                            .border_color(palette.border)
-                            .gap(px(10.))
-                            .child(
-                                div().w_full().font_family(MONO_FONT).child(
-                                    Textarea::new(&self.editor_state)
-                                        .disabled(!can_edit || self.saving || self.loading),
-                                ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .flex_wrap()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .font_family(MONO_FONT)
-                                            .text_xs()
-                                            .text_color(palette.fg_subtle)
-                                            .child(format!(
-                                                "r{} · {} lines · {} chars",
-                                                item.revision, line_count, char_count
-                                            )),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .when(dirty, |el| {
-                                                el.child(
-                                                    Button::new("instructions-reset-draft")
-                                                        .ghost()
-                                                        .small()
-                                                        .disabled(self.saving)
-                                                        .label("Reset")
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.reset_draft(window, cx);
-                                                            },
-                                                        )),
-                                                )
-                                            })
-                                            .child(
-                                                Button::new("instructions-save")
-                                                    .primary()
-                                                    .small()
-                                                    .disabled(
-                                                        !can_edit || self.saving || self.loading,
-                                                    )
-                                                    .label(if self.saving {
-                                                        "Saving..."
-                                                    } else {
-                                                        "Save new revision"
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.save(window, cx);
-                                                        },
-                                                    )),
-                                            ),
+                        surface_card(palette).p(px(16.)).child(
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .gap(px(12.))
+                                .child(
+                                    div().w_full().min_w_0().font_family(MONO_FONT).child(
+                                        Textarea::new(&self.editor_state)
+                                            .disabled(!can_edit || self.saving || self.loading),
                                     ),
-                            ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .items_center()
+                                        .justify_between()
+                                        .flex_wrap()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(Metrics::TYPE_META))
+                                                .text_color(palette.fg_subtle)
+                                                .child(format!(
+                                                    "r{} · {} lines · {} chars",
+                                                    item.revision, line_count, char_count
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .when(dirty, |el| {
+                                                    let view_reset = view_reset.clone();
+                                                    el.child(action_button(
+                                                        ActionButtonSpec {
+                                                            id: "instructions-reset-draft".into(),
+                                                            label: Some("Reset".into()),
+                                                            icon: None,
+                                                            variant: ActionVariant::Ghost,
+                                                            size: ActionSize::Standard,
+                                                            disabled: self.saving,
+                                                            tooltip: None,
+                                                            palette,
+                                                        },
+                                                        move |window, cx| {
+                                                            view_reset.update(cx, |this, cx| {
+                                                                this.reset_draft(window, cx);
+                                                            });
+                                                        },
+                                                    ))
+                                                })
+                                                .child(action_button(
+                                                    ActionButtonSpec {
+                                                        id: "instructions-save".into(),
+                                                        label: Some(
+                                                            if self.saving {
+                                                                "Saving..."
+                                                            } else {
+                                                                "Save new revision"
+                                                            }
+                                                            .into(),
+                                                        ),
+                                                        icon: Some(IconName::Check),
+                                                        variant: ActionVariant::Primary,
+                                                        size: ActionSize::Standard,
+                                                        disabled: !can_edit
+                                                            || self.saving
+                                                            || self.loading,
+                                                        tooltip: None,
+                                                        palette,
+                                                    },
+                                                    move |window, cx| {
+                                                        view_save.update(cx, |this, cx| {
+                                                            this.save(window, cx);
+                                                        });
+                                                    },
+                                                )),
+                                        ),
+                                ),
+                        ),
                     );
                 }
             }
@@ -866,6 +909,7 @@ impl gpui::Render for InstructionsView {
         v_flex()
             .id("instructions-view")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .child(header)
@@ -873,9 +917,10 @@ impl gpui::Render for InstructionsView {
                 div()
                     .id("instructions-view-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(20.))
+                    .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
     }

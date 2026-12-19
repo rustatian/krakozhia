@@ -17,21 +17,21 @@ use crate::api::{
     GrpcClient, KnowledgeRecordKind, NoteItem, ProjectDetailData, ResourceItem, ReviewSummary,
     TutorialSummaryItem, format_benchmark_delta, format_benchmark_value, relative_time_label,
 };
-use crate::assets::{ICON_MICRO, ICON_ROW, lucide_icon};
 use crate::state::{
     AppRoute, WorkspaceProjectItem, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal,
 };
-use crate::theme::{MONO_FONT, ThemePalette};
-use crate::ui::dashboard::{KpiCardSpec, kpi_card};
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, StatTileSpec, action_button, empty_state,
+    error_panel, grouped_card, neutral_badge, pane_header, section_header, stat_tile, surface_card,
+    tone_badge,
+};
 use crate::ui::rail::NavigateHandler;
-use crate::ui::review::badges::{now_unix_secs, review_status_style, status_pill, tone_pill};
+use crate::ui::review::badges::{now_unix_secs, review_status_style};
 use crate::ui::review::valid_http_url;
 use crate::ui::tutorial::{format_short_sha, tutorial_status_style};
 
-use super::{
-    benchmark_status_style, job_status_style, render_empty_section, render_error_banner,
-    render_section_card, route_for_record_link,
-};
+use super::{benchmark_status_style, job_status_style, route_for_record_link};
 
 const WORKSPACE_RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 
@@ -283,106 +283,88 @@ impl ProjectDetailView {
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> AnyElement {
-        h_flex()
+        let view = cx.entity();
+        let filter_btn = |id: &'static str, label: &'static str, target: ProjectFilterTarget| {
+            let entity = view.clone();
+            action_button(
+                ActionButtonSpec {
+                    id: id.into(),
+                    label: Some(label.into()),
+                    icon: None,
+                    variant: ActionVariant::Secondary,
+                    size: ActionSize::Standard,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                move |_window, cx| {
+                    entity.update(cx, |this, cx| this.open_filtered(target, cx));
+                },
+            )
+        };
+        let view_home = view.clone();
+        let right_actions = h_flex()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(filter_btn(
+                "proj-filter-reviews",
+                "Reviews",
+                ProjectFilterTarget::Reviews,
+            ))
+            .child(filter_btn(
+                "proj-filter-tutorials",
+                "Tutorials",
+                ProjectFilterTarget::Tutorials,
+            ))
+            .child(filter_btn(
+                "proj-filter-learnings",
+                "Learnings",
+                ProjectFilterTarget::Learnings,
+            ))
+            .child(filter_btn(
+                "proj-filter-resources",
+                "Resources",
+                ProjectFilterTarget::Resources,
+            ))
+            .child(filter_btn(
+                "proj-filter-jobs",
+                "Jobs",
+                ProjectFilterTarget::Jobs,
+            ))
+            .child(action_button(
+                ActionButtonSpec {
+                    id: "proj-back-dashboard".into(),
+                    label: Some("Dashboard".into()),
+                    icon: Some(IconName::ArrowLeft),
+                    variant: ActionVariant::Ghost,
+                    size: ActionSize::Standard,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                move |_window, cx| {
+                    view_home.update(cx, |this, cx| this.navigate(AppRoute::Home, cx));
+                },
+            ))
+            .into_any_element();
+
+        div()
             .w_full()
-            .px(px(20.))
-            .py(px(12.))
+            .min_w_0()
+            .px(px(Metrics::PAGE_EDGE))
+            .py(px(8.))
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(12.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(lucide_icon(
-                        IconName::FolderGit2,
-                        px(ICON_ROW + 4.),
-                        palette.accent,
-                    ))
-                    .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child(display_name.to_string()),
-                            )
-                            .child(div().text_xs().text_color(palette.fg_muted).child(subtitle)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .child(
-                        Button::new("proj-filter-reviews")
-                            .debug_selector(|| "proj-filter-reviews".to_string())
-                            .outline()
-                            .small()
-                            .label("Reviews")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_filtered(ProjectFilterTarget::Reviews, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("proj-filter-tutorials")
-                            .outline()
-                            .small()
-                            .label("Tutorials")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_filtered(ProjectFilterTarget::Tutorials, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("proj-filter-learnings")
-                            .outline()
-                            .small()
-                            .label("Learnings")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_filtered(ProjectFilterTarget::Learnings, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("proj-filter-resources")
-                            .outline()
-                            .small()
-                            .label("Resources")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_filtered(ProjectFilterTarget::Resources, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("proj-filter-jobs")
-                            .outline()
-                            .small()
-                            .label("Jobs")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.open_filtered(ProjectFilterTarget::Jobs, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("proj-back-dashboard")
-                            .outline()
-                            .small()
-                            .icon(lucide_icon(
-                                IconName::ArrowLeft,
-                                px(ICON_MICRO),
-                                palette.fg_muted,
-                            ))
-                            .label("Dashboard")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate(AppRoute::Home, cx);
-                            })),
-                    ),
-            )
+            .child(pane_header(
+                display_name.to_string(),
+                Some(subtitle.into()),
+                None,
+                Some(right_actions),
+                palette,
+            ))
             .into_any_element()
     }
 }
@@ -429,14 +411,16 @@ impl gpui::Render for ProjectDetailView {
         let header = self.render_header(display_name, subtitle, palette, cx);
 
         let kpis = h_flex()
-            .gap(px(10.))
+            .w_full()
+            .min_w_0()
+            .gap(px(12.))
             .flex_wrap()
-            .child(kpi_card(
-                KpiCardSpec {
+            .child(stat_tile(
+                StatTileSpec {
                     id: "proj-detail-kpi-reviews",
                     icon: IconName::GitPullRequest,
                     accent: palette.info,
-                    title: "Open Reviews",
+                    title: "Open reviews".into(),
                     value: summary.open_reviews.to_string(),
                     subtitle: "Filtered project reviews".to_string(),
                     palette,
@@ -450,12 +434,12 @@ impl gpui::Render for ProjectDetailView {
                     }
                 },
             ))
-            .child(kpi_card(
-                KpiCardSpec {
+            .child(stat_tile(
+                StatTileSpec {
                     id: "proj-detail-kpi-tutorials",
                     icon: IconName::BookOpen,
                     accent: palette.aqua,
-                    title: "Active Tutorials",
+                    title: "Active tutorials".into(),
                     value: summary.active_tutorials.to_string(),
                     subtitle: "Filtered project tutorials".to_string(),
                     palette,
@@ -469,12 +453,12 @@ impl gpui::Render for ProjectDetailView {
                     }
                 },
             ))
-            .child(kpi_card(
-                KpiCardSpec {
+            .child(stat_tile(
+                StatTileSpec {
                     id: "proj-detail-kpi-candidates",
                     icon: IconName::Sparkles,
                     accent: palette.warn,
-                    title: "Candidate Rules",
+                    title: "Candidate rules".into(),
                     value: summary.candidate_learnings.to_string(),
                     subtitle: format!("{} active rules", summary.active_learnings),
                     palette,
@@ -488,8 +472,8 @@ impl gpui::Render for ProjectDetailView {
                     }
                 },
             ))
-            .child(kpi_card(
-                KpiCardSpec {
+            .child(stat_tile(
+                StatTileSpec {
                     id: "proj-detail-kpi-jobs",
                     icon: IconName::Activity,
                     accent: if summary.failed_jobs > 0 {
@@ -497,7 +481,7 @@ impl gpui::Render for ProjectDetailView {
                     } else {
                         palette.ok
                     },
-                    title: "Active Jobs",
+                    title: "Active jobs".into(),
                     value: summary.active_jobs.to_string(),
                     subtitle: format!("{} failed", summary.failed_jobs),
                     palette,
@@ -512,32 +496,36 @@ impl gpui::Render for ProjectDetailView {
                 },
             ));
 
-        let mut body = v_flex().w_full().max_w(px(1140.)).gap(px(14.)).child(kpis);
+        let mut body = v_flex()
+            .w_full()
+            .min_w_0()
+            .max_w(px(1140.))
+            .gap(px(Metrics::SECTION_GAP))
+            .child(kpis);
 
         if let Some(err) = &self.error {
-            body = body.child(render_error_banner("project-detail-error", err, palette));
+            body = body.child(error_panel(
+                "project-detail-error",
+                err.clone(),
+                palette,
+                None,
+            ));
         } else if !self.connected {
-            body = body.child(render_section_card(
-                "Connection Required",
-                None,
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Unplug,
+                "Connection required",
+                "Configure endpoint URL and Bearer token in Settings to inspect project records.",
                 None,
                 palette,
-                render_empty_section(
-                    "Configure endpoint URL and Bearer token in Settings to inspect project records.",
-                    palette,
-                ),
-            ));
+            )));
         } else if self.loading && self.detail.is_none() {
-            body = body.child(render_section_card(
-                "Loading Project",
-                None,
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::FolderGit2,
+                "Loading project",
+                "Fetching project documents, notes, benchmarks, and activity...",
                 None,
                 palette,
-                render_empty_section(
-                    "Fetching project documents, notes, benchmarks, and activity...",
-                    palette,
-                ),
-            ));
+            )));
         }
 
         if let Some(detail) = &self.detail {
@@ -607,6 +595,7 @@ impl gpui::Render for ProjectDetailView {
         v_flex()
             .id("project-detail-view")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .child(header)
@@ -614,12 +603,28 @@ impl gpui::Render for ProjectDetailView {
                 div()
                     .id("project-detail-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(20.))
+                    .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
     }
+}
+
+fn project_section(
+    title: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    body: AnyElement,
+    palette: ThemePalette,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap(px(Metrics::LABEL_GAP))
+        .child(section_header(title, trailing, palette))
+        .child(body)
+        .into_any_element()
 }
 
 fn render_documents_card(
@@ -629,11 +634,21 @@ fn render_documents_card(
     on_navigate: NavigateHandler,
 ) -> AnyElement {
     let body = if docs.is_empty() {
-        render_empty_section("No documents indexed for this project yet.", palette)
+        surface_card(palette)
+            .px(px(14.))
+            .py(px(12.))
+            .child(
+                div()
+                    .text_size(px(Metrics::TYPE_DESC))
+                    .text_color(palette.fg_muted)
+                    .child("No documents indexed for this project yet."),
+            )
+            .into_any_element()
     } else {
-        v_flex()
-            .gap(px(6.))
-            .children(docs.iter().enumerate().map(|(idx, doc)| {
+        let rows = docs
+            .iter()
+            .enumerate()
+            .map(|(idx, doc)| {
                 let doc_id = doc.id.clone();
                 let title = if doc.title.trim().is_empty() {
                     doc.name.clone()
@@ -643,17 +658,15 @@ fn render_documents_card(
                 let nav = Rc::clone(&on_navigate);
                 h_flex()
                     .id(SharedString::from(format!("proj-doc-{idx}")))
+                    .w_full()
+                    .min_w_0()
                     .items_start()
                     .justify_between()
                     .gap(px(10.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(6.))
-                    .bg(palette.surface_2)
-                    .border_1()
-                    .border_color(palette.border_subtle)
+                    .px(px(14.))
+                    .py(px(10.))
                     .cursor_pointer()
-                    .hover(|s| s.border_color(palette.border_strong))
+                    .hover(move |s| s.bg(palette.hover))
                     .on_click(move |_, window, cx| {
                         nav(AppRoute::Document { id: doc_id.clone() }, window, cx);
                     })
@@ -664,7 +677,8 @@ fn render_documents_card(
                             .gap(px(3.))
                             .child(
                                 div()
-                                    .text_sm()
+                                    .min_w_0()
+                                    .text_size(px(Metrics::TYPE_UI))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(palette.accent)
                                     .truncate()
@@ -673,7 +687,8 @@ fn render_documents_card(
                             .when(!doc.summary.trim().is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .text_xs()
+                                        .min_w_0()
+                                        .text_size(px(Metrics::TYPE_DESC))
                                         .text_color(palette.fg_muted)
                                         .truncate()
                                         .child(doc.summary.clone()),
@@ -682,38 +697,37 @@ fn render_documents_card(
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap(px(6.))
                             .when(!doc.doc_type.trim().is_empty(), |el| {
-                                el.child(tone_pill(
-                                    doc.doc_type.clone(),
-                                    palette.bg,
-                                    palette.border,
-                                    palette.fg_muted,
-                                ))
+                                el.child(neutral_badge(doc.doc_type.clone(), palette))
                             })
                             .child(
-                                tone_pill(
+                                tone_badge(
                                     format!("r{}", doc.current_revision),
-                                    palette.info_bg,
-                                    palette.info_border,
-                                    palette.info,
+                                    ToneStyle {
+                                        bg: palette.info_bg,
+                                        border: palette.info_border,
+                                        fg: palette.info,
+                                    },
                                 )
                                 .font_family(MONO_FONT),
                             )
                             .child(
                                 div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_META))
                                     .text_color(palette.fg_subtle)
                                     .child(relative_time_label(doc.updated_at, now)),
                             ),
                     )
-            }))
-            .into_any_element()
+                    .into_any_element()
+            })
+            .collect();
+        grouped_card(rows, palette)
     };
 
-    render_section_card("Documents", Some(docs.len()), None, palette, body)
+    project_section(format!("Documents ({})", docs.len()), None, body, palette)
 }
 
 fn render_notes_card(
@@ -723,11 +737,21 @@ fn render_notes_card(
     on_navigate: NavigateHandler,
 ) -> AnyElement {
     let body = if notes.is_empty() {
-        render_empty_section("No memory notes stored for this project yet.", palette)
+        surface_card(palette)
+            .px(px(14.))
+            .py(px(12.))
+            .child(
+                div()
+                    .text_size(px(Metrics::TYPE_DESC))
+                    .text_color(palette.fg_muted)
+                    .child("No memory notes stored for this project yet."),
+            )
+            .into_any_element()
     } else {
-        v_flex()
-            .gap(px(6.))
-            .children(notes.iter().enumerate().map(|(idx, note)| {
+        let rows = notes
+            .iter()
+            .enumerate()
+            .map(|(idx, note)| {
                 let note_id = note.id.clone();
                 let label = if note.name.trim().is_empty() {
                     note.id.clone()
@@ -737,17 +761,15 @@ fn render_notes_card(
                 let nav = Rc::clone(&on_navigate);
                 h_flex()
                     .id(SharedString::from(format!("proj-note-{idx}")))
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .gap(px(10.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(6.))
-                    .bg(palette.surface_2)
-                    .border_1()
-                    .border_color(palette.border_subtle)
+                    .px(px(14.))
+                    .py(px(10.))
                     .cursor_pointer()
-                    .hover(|s| s.border_color(palette.border_strong))
+                    .hover(move |s| s.bg(palette.hover))
                     .on_click(move |_, window, cx| {
                         nav(
                             AppRoute::Note {
@@ -765,8 +787,10 @@ fn render_notes_card(
                             .gap(px(8.))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(MONO_FONT)
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(palette.accent)
                                     .child(label),
@@ -776,7 +800,7 @@ fn render_notes_card(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_xs()
+                                        .text_size(px(Metrics::TYPE_DESC))
                                         .text_color(palette.fg_muted)
                                         .truncate()
                                         .child(note.description.clone()),
@@ -785,29 +809,26 @@ fn render_notes_card(
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap(px(6.))
                             .when(!note.note_type.trim().is_empty(), |el| {
-                                el.child(tone_pill(
-                                    note.note_type.clone(),
-                                    palette.bg,
-                                    palette.border,
-                                    palette.fg_muted,
-                                ))
+                                el.child(neutral_badge(note.note_type.clone(), palette))
                             })
                             .child(
                                 div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_META))
                                     .text_color(palette.fg_subtle)
                                     .child(relative_time_label(note.updated_at, now)),
                             ),
                     )
-            }))
-            .into_any_element()
+                    .into_any_element()
+            })
+            .collect();
+        grouped_card(rows, palette)
     };
 
-    render_section_card("Notes", Some(notes.len()), None, palette, body)
+    project_section(format!("Notes ({})", notes.len()), None, body, palette)
 }
 
 fn render_benchmarks_card(
@@ -816,23 +837,23 @@ fn render_benchmarks_card(
     palette: ThemePalette,
     on_navigate: NavigateHandler,
 ) -> AnyElement {
-    let rows = v_flex()
-        .gap(px(6.))
-        .children(benchmarks.iter().enumerate().map(|(idx, bench)| {
+    let rows = benchmarks
+        .iter()
+        .enumerate()
+        .map(|(idx, bench)| {
             let short_sha = format_short_sha(&bench.git_commit);
             let doc_id = bench.document_id.clone().filter(|id| !id.trim().is_empty());
             let nav = Rc::clone(&on_navigate);
+            let style = benchmark_status_style(bench.status, palette);
             h_flex()
+                .w_full()
+                .min_w_0()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
                 .gap(px(8.))
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(6.))
-                .bg(palette.surface_2)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .px(px(14.))
+                .py(px(9.))
                 .child(
                     h_flex()
                         .flex_1()
@@ -842,21 +863,20 @@ fn render_benchmarks_card(
                         .gap(px(8.))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(palette.fg)
                                 .child(format!("{} / {}", bench.suite, bench.metric)),
                         )
-                        .child({
-                            let style = benchmark_status_style(bench.status, palette);
-                            status_pill(style.label, style)
-                        })
+                        .child(tone_badge(style.label, style.into()))
                         .when(!short_sha.is_empty(), |el| {
                             el.child(
                                 div()
                                     .font_family(MONO_FONT)
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_META))
                                     .text_color(palette.fg_subtle)
                                     .child(short_sha),
                             )
@@ -864,12 +884,13 @@ fn render_benchmarks_card(
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(px(8.))
                         .child(
                             div()
                                 .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(palette.fg)
                                 .child(format_benchmark_value(bench.value, &bench.unit)),
@@ -877,7 +898,7 @@ fn render_benchmarks_card(
                         .child(
                             div()
                                 .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_muted)
                                 .child(format_benchmark_delta(bench.delta_pct)),
                         )
@@ -894,51 +915,50 @@ fn render_benchmarks_card(
                         })
                         .child(
                             div()
-                                .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_subtle)
                                 .child(relative_time_label(bench.recorded_at, now)),
                         ),
                 )
-        }))
-        .into_any_element();
+                .into_any_element()
+        })
+        .collect();
 
-    render_section_card(
-        "Recent Benchmarks",
-        Some(benchmarks.len()),
+    project_section(
+        format!("Recent benchmarks ({})", benchmarks.len()),
         None,
+        grouped_card(rows, palette),
         palette,
-        rows,
     )
 }
 
 fn render_repos_card(repos: &[GitHubRepoItem], palette: ThemePalette) -> AnyElement {
-    let chips = h_flex()
-        .flex_wrap()
-        .gap(px(6.))
-        .children(repos.iter().map(|repo| {
-            let suffix = if repo.is_archived {
-                " (archived)"
-            } else if repo.is_private {
-                " (private)"
-            } else {
-                ""
-            };
-            tone_pill(
-                format!("{}{}", repo.full_name, suffix),
-                palette.surface_2,
-                palette.border,
-                palette.fg,
-            )
-            .font_family(MONO_FONT)
-        }))
+    let chips = surface_card(palette)
+        .p(px(14.))
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(repos.iter().map(|repo| {
+                    let suffix = if repo.is_archived {
+                        " (archived)"
+                    } else if repo.is_private {
+                        " (private)"
+                    } else {
+                        ""
+                    };
+                    neutral_badge(format!("{}{}", repo.full_name, suffix), palette)
+                        .font_family(MONO_FONT)
+                })),
+        )
         .into_any_element();
-    render_section_card(
-        "GitHub Repositories",
-        Some(repos.len()),
+    project_section(
+        format!("GitHub repositories ({})", repos.len()),
         None,
-        palette,
         chips,
+        palette,
     )
 }
 
@@ -947,20 +967,20 @@ fn render_github_items_card(
     now: i64,
     palette: ThemePalette,
 ) -> AnyElement {
-    let rows = v_flex()
-        .gap(px(6.))
-        .children(items.iter().enumerate().map(|(idx, item)| {
+    let rows = items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
             let safe_url = valid_http_url(&item.url);
             h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(6.))
-                .bg(palette.surface_2)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .px(px(14.))
+                .py(px(9.))
                 .child(
                     h_flex()
                         .flex_1()
@@ -969,8 +989,9 @@ fn render_github_items_card(
                         .gap(px(8.))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_muted)
                                 .child(format!("#{}", item.number)),
                         )
@@ -987,7 +1008,7 @@ fn render_github_items_card(
                             None => div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .text_color(palette.fg)
                                 .truncate()
                                 .child(item.title.clone())
@@ -996,41 +1017,38 @@ fn render_github_items_card(
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(px(6.))
                         .when(!item.kind.trim().is_empty(), |el| {
-                            el.child(tone_pill(
-                                item.kind.clone(),
-                                palette.bg,
-                                palette.border,
-                                palette.fg_muted,
-                            ))
+                            el.child(neutral_badge(item.kind.clone(), palette))
                         })
                         .when(!item.state.trim().is_empty(), |el| {
-                            el.child(tone_pill(
+                            el.child(tone_badge(
                                 item.state.clone(),
-                                palette.info_bg,
-                                palette.info_border,
-                                palette.info,
+                                ToneStyle {
+                                    bg: palette.info_bg,
+                                    border: palette.info_border,
+                                    fg: palette.info,
+                                },
                             ))
                         })
                         .child(
                             div()
-                                .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_subtle)
                                 .child(relative_time_label(item.github_updated_at, now)),
                         ),
                 )
-        }))
-        .into_any_element();
+                .into_any_element()
+        })
+        .collect();
 
-    render_section_card(
-        "GitHub Issues & PRs",
-        Some(items.len()),
+    project_section(
+        format!("GitHub issues & PRs ({})", items.len()),
         None,
+        grouped_card(rows, palette),
         palette,
-        rows,
     )
 }
 
@@ -1040,9 +1058,10 @@ fn render_reviews_card(
     palette: ThemePalette,
     on_navigate: NavigateHandler,
 ) -> AnyElement {
-    let rows = v_flex()
-        .gap(px(6.))
-        .children(reviews.iter().enumerate().map(|(idx, summary)| {
+    let rows = reviews
+        .iter()
+        .enumerate()
+        .map(|(idx, summary)| {
             let rev_id = summary.review.id.clone();
             let title = if summary.review.title.trim().is_empty() {
                 rev_id.clone()
@@ -1053,17 +1072,16 @@ fn render_reviews_card(
             let nav = Rc::clone(&on_navigate);
             h_flex()
                 .id(SharedString::from(format!("proj-review-{idx}")))
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(6.))
-                .bg(palette.surface_2)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .px(px(14.))
+                .py(px(9.))
                 .cursor_pointer()
-                .hover(|s| s.border_color(palette.border_strong))
+                .hover(move |s| s.bg(palette.hover))
                 .on_click(move |_, window, cx| {
                     nav(AppRoute::ReviewDetail { id: rev_id.clone() }, window, cx);
                 })
@@ -1075,7 +1093,8 @@ fn render_reviews_card(
                         .gap(px(8.))
                         .child(
                             div()
-                                .text_xs()
+                                .min_w_0()
+                                .text_size(px(Metrics::TYPE_UI))
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .text_color(palette.accent)
                                 .truncate()
@@ -1084,8 +1103,10 @@ fn render_reviews_card(
                         .when(!summary.review.branch.trim().is_empty(), |el| {
                             el.child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(MONO_FONT)
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_META))
                                     .text_color(palette.fg_subtle)
                                     .child(summary.review.branch.clone()),
                             )
@@ -1093,21 +1114,27 @@ fn render_reviews_card(
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(px(6.))
-                        .child(status_pill(style.label, style))
+                        .child(tone_badge(style.label, style.into()))
                         .child(
                             div()
-                                .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_subtle)
                                 .child(relative_time_label(summary.review.updated_at, now)),
                         ),
                 )
-        }))
-        .into_any_element();
+                .into_any_element()
+        })
+        .collect();
 
-    render_section_card("Code Reviews", Some(reviews.len()), None, palette, rows)
+    project_section(
+        format!("Code reviews ({})", reviews.len()),
+        None,
+        grouped_card(rows, palette),
+        palette,
+    )
 }
 
 fn render_tutorials_card(
@@ -1116,9 +1143,10 @@ fn render_tutorials_card(
     palette: ThemePalette,
     on_navigate: NavigateHandler,
 ) -> AnyElement {
-    let rows = v_flex()
-        .gap(px(6.))
-        .children(tutorials.iter().enumerate().map(|(idx, item)| {
+    let rows = tutorials
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
             let tut_id = item.tutorial.id.clone();
             let title = if item.tutorial.title.trim().is_empty() {
                 tut_id.clone()
@@ -1129,17 +1157,16 @@ fn render_tutorials_card(
             let nav = Rc::clone(&on_navigate);
             h_flex()
                 .id(SharedString::from(format!("proj-tutorial-{idx}")))
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(6.))
-                .bg(palette.surface_2)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .px(px(14.))
+                .py(px(9.))
                 .cursor_pointer()
-                .hover(|s| s.border_color(palette.border_strong))
+                .hover(move |s| s.bg(palette.hover))
                 .on_click(move |_, window, cx| {
                     nav(AppRoute::TutorialDetail { id: tut_id.clone() }, window, cx);
                 })
@@ -1147,7 +1174,7 @@ fn render_tutorials_card(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_xs()
+                        .text_size(px(Metrics::TYPE_UI))
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(palette.accent)
                         .truncate()
@@ -1155,80 +1182,87 @@ fn render_tutorials_card(
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(px(6.))
-                        .child(status_pill(style.label, style))
+                        .child(tone_badge(style.label, style.into()))
+                        .child(neutral_badge(
+                            format!("{}/{} steps", item.completed_step_count, item.step_count),
+                            palette,
+                        ))
                         .child(
                             div()
-                                .font_family(MONO_FONT)
-                                .text_xs()
-                                .text_color(palette.fg_muted)
-                                .child(format!(
-                                    "{}/{} steps",
-                                    item.completed_step_count, item.step_count
-                                )),
-                        )
-                        .child(
-                            div()
-                                .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_subtle)
                                 .child(relative_time_label(item.tutorial.updated_at, now)),
                         ),
                 )
-        }))
-        .into_any_element();
+                .into_any_element()
+        })
+        .collect();
 
-    render_section_card("Tutorials", Some(tutorials.len()), None, palette, rows)
+    project_section(
+        format!("Tutorials ({})", tutorials.len()),
+        None,
+        grouped_card(rows, palette),
+        palette,
+    )
 }
 
 fn render_resources_card(resources: &[ResourceItem], palette: ThemePalette) -> AnyElement {
-    let rows = v_flex()
-        .gap(px(6.))
-        .children(resources.iter().enumerate().map(|(idx, res)| {
+    let rows = resources
+        .iter()
+        .enumerate()
+        .map(|(idx, res)| {
             let safe_url = valid_http_url(&res.url);
             v_flex()
-                .gap(px(3.))
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(6.))
-                .bg(palette.surface_2)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .child(match safe_url {
-                    Some(url) => Button::new(SharedString::from(format!("proj-res-{idx}")))
-                        .link()
-                        .small()
-                        .icon(IconName::ExternalLink)
-                        .label(res.title.clone())
-                        .on_click(move |_, _, cx| {
-                            cx.open_url(&url);
-                        })
-                        .into_any_element(),
-                    None => div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::MEDIUM)
-                        .text_color(palette.fg)
-                        .child(res.title.clone())
-                        .into_any_element(),
-                })
+                .w_full()
+                .min_w_0()
+                .gap(px(4.))
+                .px(px(14.))
+                .py(px(10.))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .items_center()
+                        .child(match safe_url {
+                            Some(url) => Button::new(SharedString::from(format!("proj-res-{idx}")))
+                                .link()
+                                .small()
+                                .icon(IconName::ExternalLink)
+                                .label(res.title.clone())
+                                .on_click(move |_, _, cx| {
+                                    cx.open_url(&url);
+                                })
+                                .into_any_element(),
+                            None => div()
+                                .min_w_0()
+                                .text_size(px(Metrics::TYPE_UI))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(palette.fg)
+                                .child(res.title.clone())
+                                .into_any_element(),
+                        }),
+                )
                 .when(!res.when_to_read.trim().is_empty(), |el| {
                     el.child(
                         div()
-                            .text_xs()
+                            .min_w_0()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .text_color(palette.fg_muted)
                             .child(res.when_to_read.clone()),
                     )
                 })
-        }))
-        .into_any_element();
+                .into_any_element()
+        })
+        .collect();
 
-    render_section_card(
-        "Curated Resources",
-        Some(resources.len()),
+    project_section(
+        format!("Curated resources ({})", resources.len()),
         None,
+        grouped_card(rows, palette),
         palette,
-        rows,
     )
 }
 
@@ -1239,25 +1273,24 @@ fn render_jobs_card(
     on_navigate: NavigateHandler,
     on_open_queue: crate::ui::rail::ToggleHandler,
 ) -> AnyElement {
-    let rows = v_flex()
-        .gap(px(6.))
-        .children(jobs.iter().enumerate().map(|(idx, job)| {
+    let rows = jobs
+        .iter()
+        .enumerate()
+        .map(|(idx, job)| {
             let style = job_status_style(job.status, palette);
             let target_kind = KnowledgeRecordKind::from_proto_str(&job.target_kind);
             let target_route = route_for_record_link(&target_kind, &job.target_id);
             let target_label = format!("{}:{}", job.target_kind, job.target_id);
             let nav = Rc::clone(&on_navigate);
             h_flex()
+                .w_full()
+                .min_w_0()
                 .items_center()
                 .justify_between()
                 .flex_wrap()
                 .gap(px(8.))
-                .px(px(10.))
-                .py(px(7.))
-                .rounded(px(6.))
-                .bg(palette.surface_2)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .px(px(14.))
+                .py(px(9.))
                 .child(
                     h_flex()
                         .flex_1()
@@ -1267,17 +1300,13 @@ fn render_jobs_card(
                         .gap(px(8.))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_subtle)
                                 .child(format!("#{}", job.id)),
                         )
-                        .child(tone_pill(
-                            job.job_type.clone(),
-                            palette.bg,
-                            palette.border,
-                            palette.fg,
-                        ))
+                        .child(neutral_badge(job.job_type.clone(), palette).font_family(MONO_FONT))
                         .child(match target_route {
                             Some(route) => {
                                 Button::new(SharedString::from(format!("proj-job-{idx}")))
@@ -1290,8 +1319,10 @@ fn render_jobs_card(
                                     .into_any_element()
                             }
                             None => div()
+                                .min_w_0()
+                                .truncate()
                                 .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .text_color(palette.fg_muted)
                                 .child(target_label)
                                 .into_any_element(),
@@ -1299,32 +1330,39 @@ fn render_jobs_card(
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(px(6.))
-                        .child(status_pill(style.label, style))
+                        .child(tone_badge(style.label, style.into()))
                         .child(
                             div()
-                                .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_subtle)
                                 .child(relative_time_label(job.updated_at, now)),
                         ),
                 )
-        }))
-        .into_any_element();
+                .into_any_element()
+        })
+        .collect();
 
-    let right_slot = Button::new("proj-open-jobs")
-        .link()
-        .xsmall()
-        .label("View queue")
-        .on_click(move |_, window, cx| on_open_queue(window, cx))
-        .into_any_element();
+    let trailing = action_button(
+        ActionButtonSpec {
+            id: "proj-open-jobs".into(),
+            label: Some("View queue".into()),
+            icon: None,
+            variant: ActionVariant::Ghost,
+            size: ActionSize::Row,
+            disabled: false,
+            tooltip: None,
+            palette,
+        },
+        move |window, cx| on_open_queue(window, cx),
+    );
 
-    render_section_card(
-        "Recent Enrichment Jobs",
-        Some(jobs.len()),
-        Some(right_slot),
+    project_section(
+        format!("Recent enrichment jobs ({})", jobs.len()),
+        Some(trailing),
+        grouped_card(rows, palette),
         palette,
-        rows,
     )
 }

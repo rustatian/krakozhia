@@ -23,6 +23,7 @@ impl Metrics {
     pub const HEADER_H: f32 = 56.0;
     pub const NAV_H: f32 = 32.0;
     pub const ROW_H: f32 = 44.0;
+    pub const ROW_H_DESCRIBED: f32 = 60.0;
     pub const BTN_H: f32 = 28.0;
     pub const ROW_BTN_H: f32 = 24.0;
 
@@ -90,8 +91,8 @@ fn resolve_button_colors(variant: ActionVariant, palette: ThemePalette) -> Butto
             icon: palette.primary_fg,
         },
         ActionVariant::Secondary => ButtonColors {
-            bg: palette.surface,
-            hover_bg: palette.surface_2,
+            bg: palette.surface_2,
+            hover_bg: palette.surface_3,
             border: palette.border,
             hover_border: palette.border_strong,
             fg: palette.fg,
@@ -155,9 +156,11 @@ pub fn action_button(
     let style = resolve_button_size(spec.size, spec.label.is_some());
     let disabled = spec.disabled;
     let tooltip = spec.tooltip;
+    let debug_id = spec.id.clone();
 
     div()
         .id(spec.id)
+        .debug_selector(move || debug_id.to_string())
         .h(px(style.height))
         .px(px(style.pad_x))
         .flex_shrink_0()
@@ -171,11 +174,7 @@ pub fn action_button(
         .gap(px(5.))
         .text_size(px(style.font_size))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(if disabled {
-            spec.palette.fg_subtle
-        } else {
-            colors.fg
-        })
+        .text_color(colors.fg)
         .whitespace_nowrap()
         .when(!disabled, |el| {
             el.cursor_pointer()
@@ -186,20 +185,12 @@ pub fn action_button(
                 })
                 .on_click(move |_, window, cx| on_click(window, cx))
         })
-        .when(disabled, |el| el.opacity(0.5))
+        .when(disabled, |el| el.opacity(0.45))
         .when_some(tooltip, |el, tip| {
             el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
         })
         .when_some(spec.icon, |el, icon| {
-            el.child(lucide_icon(
-                icon,
-                px(style.icon_size),
-                if disabled {
-                    spec.palette.fg_subtle
-                } else {
-                    colors.icon
-                },
-            ))
+            el.child(lucide_icon(icon, px(style.icon_size), colors.icon))
         })
         .when_some(spec.label, |el, label| el.child(label))
         .into_any_element()
@@ -257,9 +248,24 @@ impl SegmentOption {
         }
     }
 
+    /// Always displays `count` beside the segment label, including zero.
     pub fn with_count(mut self, count: usize) -> Self {
         self.count = Some(count);
         self
+    }
+
+    /// Displays `count` beside the segment label only when greater than zero.
+    pub fn with_nonzero_count(mut self, count: usize) -> Self {
+        self.count = (count > 0).then_some(count);
+        self
+    }
+
+    /// Formats the rendered segment text with any configured count suffix.
+    pub fn format_label(&self) -> SharedString {
+        match self.count {
+            Some(c) => SharedString::from(format!("{} ({c})", self.label)),
+            None => self.label.clone(),
+        }
     }
 }
 
@@ -271,6 +277,9 @@ pub fn segmented_control(
     palette: ThemePalette,
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    if options.is_empty() {
+        return div().into_any_element();
+    }
     let on_select = std::rc::Rc::new(on_select);
     let mut track = h_flex()
         .id(SharedString::from(id_prefix))
@@ -286,10 +295,7 @@ pub fn segmented_control(
         let selected = idx == selected_index;
         let handler = std::rc::Rc::clone(&on_select);
         let seg_id = SharedString::from(format!("{id_prefix}-{idx}"));
-        let text = match opt.count {
-            Some(c) if c > 0 => format!("{} ({c})", opt.label),
-            _ => opt.label.to_string(),
-        };
+        let text = opt.format_label();
         track = track.child(
             div()
                 .id(seg_id)
@@ -330,7 +336,7 @@ pub fn segmented_control(
     track.into_any_element()
 }
 
-/// Renders the standardized `52px` pane header: title and optional view switch on the left, actions on the right.
+/// Renders the standardized `56px` pane header: title and optional view switch on the left, actions on the right.
 pub fn pane_header(
     title: impl Into<SharedString>,
     subtitle: Option<SharedString>,
@@ -380,7 +386,8 @@ pub fn pane_header(
         .when_some(right_actions, |el, actions| {
             el.child(
                 h_flex()
-                    .flex_shrink_0()
+                    .min_w_0()
+                    .max_w_full()
                     .flex_wrap()
                     .items_center()
                     .gap(px(8.))
@@ -415,20 +422,158 @@ pub fn section_header(
         .into_any_element()
 }
 
-/// Returns a standard `8px` radius card with subtle hairline border matching OpenCode's tone.
+/// Returns a standard `8px` radius card with subtle hairline border sitting on `bg_base`.
 pub fn surface_card(palette: ThemePalette) -> Div {
     div()
         .w_full()
         .min_w_0()
         .rounded(px(Metrics::RADIUS_LG))
-        .bg(palette.bg)
+        .bg(palette.surface)
         .border_1()
         .border_color(palette.border)
         .overflow_hidden()
 }
 
+/// Renders a 6px circular indicator dot for live stream or worker states.
+pub fn status_dot(color: gpui::Hsla) -> Div {
+    div()
+        .w(px(6.))
+        .h(px(6.))
+        .flex_shrink_0()
+        .rounded(px(999.))
+        .bg(color)
+}
+
+/// Configuration for a clickable summary metric tile used on Dashboard and Project views.
+pub struct StatTileSpec {
+    pub id: &'static str,
+    pub icon: IconName,
+    pub accent: gpui::Hsla,
+    pub title: SharedString,
+    pub value: String,
+    pub subtitle: String,
+    pub palette: ThemePalette,
+}
+
+/// Renders a clickable metric card aligned with Hex typography and `8px` card corners.
+pub fn stat_tile(
+    spec: StatTileSpec,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let palette = spec.palette;
+    let debug_id = spec.id;
+    div()
+        .id(spec.id)
+        .debug_selector(move || debug_id.to_string())
+        .min_w(px(150.))
+        .flex_1()
+        .overflow_hidden()
+        .p(px(12.))
+        .rounded(px(Metrics::RADIUS_LG))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(palette.border)
+        .cursor_pointer()
+        .hover(move |s| s.bg(palette.surface_2).border_color(palette.border_strong))
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(
+            v_flex()
+                .min_w_0()
+                .gap(px(4.))
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(palette.fg_muted)
+                                .child(spec.title),
+                        )
+                        .child(div().flex_shrink_0().child(lucide_icon(
+                            spec.icon,
+                            px(ICON_ROW),
+                            spec.accent,
+                        ))),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(Metrics::TYPE_DISPLAY))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(palette.fg)
+                        .child(spec.value),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(Metrics::TYPE_META))
+                        .text_color(palette.fg_subtle)
+                        .truncate()
+                        .child(spec.subtitle),
+                ),
+        )
+        .into_any_element()
+}
+
+/// Renders one settings row inside a `grouped_card` with no hover fill on the row itself.
+pub fn setting_row(
+    title: impl Into<SharedString>,
+    description: Option<SharedString>,
+    control: AnyElement,
+    palette: ThemePalette,
+) -> AnyElement {
+    let min_h = if description.is_some() {
+        Metrics::ROW_H_DESCRIBED
+    } else {
+        Metrics::ROW_H
+    };
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .min_h(px(min_h))
+        .px(px(16.))
+        .py(px(12.))
+        .flex_wrap()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(180.))
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(Metrics::TYPE_UI))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(palette.fg)
+                        .child(title.into()),
+                )
+                .when_some(description, |el, desc| {
+                    el.child(
+                        div()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.fg_muted)
+                            .child(desc),
+                    )
+                }),
+        )
+        .child(div().flex_shrink_0().child(control))
+        .into_any_element()
+}
+
 /// Wraps rows inside one rounded card separated by edge-to-edge hairline rules.
 pub fn grouped_card(rows: Vec<AnyElement>, palette: ThemePalette) -> AnyElement {
+    if rows.is_empty() {
+        return div().into_any_element();
+    }
     let mut stack = v_flex().w_full().min_w_0();
     for (idx, row) in rows.into_iter().enumerate() {
         let mut cell = div().w_full().min_w_0();
@@ -493,8 +638,9 @@ pub fn error_panel(
     palette: ThemePalette,
     on_retry: Option<ActionCallback>,
 ) -> AnyElement {
-    let retry_id = SharedString::from(format!("{}-retry", id.into()));
+    let id = id.into();
     h_flex()
+        .id(id.clone())
         .w_full()
         .min_w_0()
         .flex_wrap()
@@ -528,6 +674,7 @@ pub fn error_panel(
                 ),
         )
         .when_some(on_retry, |el, retry| {
+            let retry_id = SharedString::from(format!("{id}-retry"));
             el.child(action_button(
                 ActionButtonSpec {
                     id: retry_id,
@@ -599,14 +746,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn primary_button_uses_contrast_foreground_for_both_icon_and_text() {
+    fn primary_and_secondary_button_colors_preserve_contrast_across_themes() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let palette = ThemePalette::for_mode(mode);
-            let colors = resolve_button_colors(ActionVariant::Primary, palette);
-            assert_eq!(colors.bg, palette.primary_bg);
-            assert_eq!(colors.fg, palette.primary_fg);
-            assert_eq!(colors.icon, palette.primary_fg);
-            assert_ne!(colors.bg, colors.fg);
+            let primary = resolve_button_colors(ActionVariant::Primary, palette);
+            assert_eq!(primary.bg, palette.primary_bg);
+            assert_eq!(primary.fg, palette.primary_fg);
+            assert_eq!(primary.icon, palette.primary_fg);
+            assert_ne!(primary.bg, primary.fg);
+
+            let secondary = resolve_button_colors(ActionVariant::Secondary, palette);
+            assert_ne!(secondary.bg, palette.surface);
+            assert_ne!(secondary.bg, secondary.hover_bg);
+            assert_eq!(secondary.fg, palette.fg);
+        }
+    }
+
+    #[test]
+    fn segment_option_count_formatting_table() {
+        struct SegmentCase {
+            option: SegmentOption,
+            expected: &'static str,
+        }
+        let cases = [
+            SegmentCase {
+                option: SegmentOption::new("All"),
+                expected: "All",
+            },
+            SegmentCase {
+                option: SegmentOption::new("Failed").with_count(0),
+                expected: "Failed (0)",
+            },
+            SegmentCase {
+                option: SegmentOption::new("Running").with_count(4),
+                expected: "Running (4)",
+            },
+            SegmentCase {
+                option: SegmentOption::new("Candidate").with_nonzero_count(0),
+                expected: "Candidate",
+            },
+            SegmentCase {
+                option: SegmentOption::new("Candidate").with_nonzero_count(3),
+                expected: "Candidate (3)",
+            },
+        ];
+        for case in cases {
+            assert_eq!(case.option.format_label().as_ref(), case.expected);
         }
     }
 

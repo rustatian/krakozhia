@@ -8,7 +8,6 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::tab::{Tab, TabBar};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -21,10 +20,15 @@ use crate::pb;
 use crate::state::{
     AppRoute, WorkspaceJobsState, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal,
 };
-use crate::theme::{MONO_FONT, ThemePalette};
-use crate::ui::review::badges::{now_unix_secs, status_pill, tone_pill};
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
+    empty_state, error_panel, grouped_card, neutral_badge, pane_header, segmented_control,
+    status_dot, surface_card, tone_badge,
+};
+use crate::ui::review::badges::now_unix_secs;
 
-use super::{job_status_style, render_empty_section, render_error_banner, route_for_record_link};
+use super::{job_status_style, route_for_record_link};
 
 const JOBS_WATCH_LIMIT: i32 = 100;
 const JOBS_RECONCILE_INTERVAL_SECS: i32 = 30;
@@ -501,41 +505,59 @@ impl gpui::Render for JobsView {
             self.snapshot.clone()
         };
 
-        let status_badge = match &self.stream_health {
-            JobsStreamHealth::Live => {
-                tone_pill("Live stream", palette.ok_bg, palette.ok_border, palette.ok)
-            }
-            JobsStreamHealth::Paused => {
-                tone_pill("Paused", palette.warn_bg, palette.warn_border, palette.warn)
-            }
-            JobsStreamHealth::Idle => {
-                tone_pill("Idle", palette.surface_2, palette.border, palette.fg_muted)
-            }
-            JobsStreamHealth::Connecting => tone_pill(
-                "Connecting",
-                palette.info_bg,
-                palette.info_border,
-                palette.info,
-            ),
-            JobsStreamHealth::Reconnecting(_) => tone_pill(
-                "Reconnecting",
-                palette.warn_bg,
-                palette.warn_border,
-                palette.warn,
-            ),
-            JobsStreamHealth::Failed(_) => tone_pill(
-                "Stream error",
-                palette.danger_bg,
-                palette.danger_border,
-                palette.danger,
-            ),
-            JobsStreamHealth::Disconnected => tone_pill(
-                "Offline",
-                palette.surface_2,
-                palette.border,
-                palette.fg_muted,
-            ),
+        struct StreamChip {
+            dot: gpui::Hsla,
+            label: &'static str,
+        }
+        let chip = match &self.stream_health {
+            JobsStreamHealth::Live => StreamChip {
+                dot: palette.ok,
+                label: "Live stream",
+            },
+            JobsStreamHealth::Paused => StreamChip {
+                dot: palette.warn,
+                label: "Paused",
+            },
+            JobsStreamHealth::Idle => StreamChip {
+                dot: palette.fg_subtle,
+                label: "Idle",
+            },
+            JobsStreamHealth::Connecting => StreamChip {
+                dot: palette.info,
+                label: "Connecting",
+            },
+            JobsStreamHealth::Reconnecting(_) => StreamChip {
+                dot: palette.warn,
+                label: "Reconnecting",
+            },
+            JobsStreamHealth::Failed(_) => StreamChip {
+                dot: palette.danger,
+                label: "Stream error",
+            },
+            JobsStreamHealth::Disconnected => StreamChip {
+                dot: palette.fg_subtle,
+                label: "Offline",
+            },
         };
+        let status_badge = h_flex()
+            .h(px(Metrics::ROW_BTN_H))
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.))
+            .px(px(8.))
+            .rounded(px(Metrics::RADIUS_SM))
+            .bg(palette.surface_2)
+            .border_1()
+            .border_color(palette.border_subtle)
+            .child(status_dot(chip.dot))
+            .child(
+                div()
+                    .text_size(px(Metrics::TYPE_META))
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(palette.fg_muted)
+                    .whitespace_nowrap()
+                    .child(chip.label),
+            );
 
         let entity = cx.entity();
         let projects: Vec<String> = self.known_projects.iter().cloned().collect();
@@ -576,205 +598,141 @@ impl gpui::Render for JobsView {
                 menu
             });
 
-        let tab_bar = TabBar::new("jobs-status-tabs")
-            .small()
-            .selected_index(self.status_filter.index())
-            .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                this.set_status_filter(JobStatusFilter::from_index(*idx), cx);
-            }))
-            .children(
-                JobStatusFilter::ALL
-                    .into_iter()
-                    .map(|opt| Tab::new().label(opt.label())),
-            );
+        let counts = &active_snapshot.counts;
+        let segment_options = JobStatusFilter::ALL
+            .into_iter()
+            .map(|opt| {
+                let option = SegmentOption::new(opt.label());
+                match opt {
+                    JobStatusFilter::All => option,
+                    JobStatusFilter::Pending => option.with_count(counts.pending.max(0) as usize),
+                    JobStatusFilter::Running => option.with_count(counts.running.max(0) as usize),
+                    JobStatusFilter::Done => option.with_count(counts.done.max(0) as usize),
+                    JobStatusFilter::Failed => option.with_count(counts.failed.max(0) as usize),
+                }
+            })
+            .collect();
+        let view_tabs = cx.entity();
+        let status_tabs = segmented_control(
+            "jobs-status-tabs",
+            segment_options,
+            self.status_filter.index(),
+            palette,
+            move |idx, _window, cx| {
+                view_tabs.update(cx, |this, cx| {
+                    this.set_status_filter(JobStatusFilter::from_index(idx), cx);
+                });
+            },
+        );
 
-        let header = v_flex()
+        let view_pause = cx.entity();
+        let subtitle = active_snapshot.sampled_at.map(|ts| {
+            SharedString::from(format!("Updated {}", relative_time_label(Some(ts), now)))
+        });
+        let right_actions = h_flex()
+            .min_w_0()
+            .items_center()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(status_badge)
+            .child(project_menu)
+            .child(action_button(
+                ActionButtonSpec {
+                    id: "jobs-pause-toggle".into(),
+                    label: Some(
+                        if self.paused {
+                            "Resume stream"
+                        } else {
+                            "Pause stream"
+                        }
+                        .into(),
+                    ),
+                    icon: Some(if self.paused {
+                        IconName::Play
+                    } else {
+                        IconName::Pause
+                    }),
+                    variant: ActionVariant::Secondary,
+                    size: ActionSize::Standard,
+                    disabled: false,
+                    tooltip: None,
+                    palette,
+                },
+                move |_window, cx| {
+                    view_pause.update(cx, |this, cx| this.toggle_pause(cx));
+                },
+            ))
+            .into_any_element();
+
+        let header = div()
             .w_full()
-            .px(px(20.))
-            .py(px(12.))
+            .min_w_0()
+            .px(px(Metrics::PAGE_EDGE))
+            .py(px(8.))
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
-            .gap(px(10.))
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(lucide_icon(IconName::Activity, px(18.), palette.accent))
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child("Background Jobs"),
-                            )
-                            .child(status_badge)
-                            .when_some(active_snapshot.sampled_at, |el, ts| {
-                                el.child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_xs()
-                                        .text_color(palette.fg_subtle)
-                                        .child(format!(
-                                            "updated {}",
-                                            relative_time_label(Some(ts), now)
-                                        )),
-                                )
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .child(project_menu)
-                            .child(
-                                Button::new("jobs-pause-toggle")
-                                    .outline()
-                                    .small()
-                                    .icon(lucide_icon(
-                                        if self.paused {
-                                            IconName::Play
-                                        } else {
-                                            IconName::Pause
-                                        },
-                                        px(ICON_MICRO),
-                                        palette.fg,
-                                    ))
-                                    .label(if self.paused {
-                                        "Resume stream"
-                                    } else {
-                                        "Pause stream"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_pause(cx);
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap(px(10.))
-                    .child(tab_bar)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .flex_wrap()
-                            .gap(px(6.))
-                            .child(render_count_pill(
-                                "jobs-kpi-pending",
-                                "pending",
-                                active_snapshot.counts.pending,
-                                pb::JobStatus::Pending,
-                                JobStatusFilter::Pending,
-                                palette,
-                                cx,
-                            ))
-                            .child(render_count_pill(
-                                "jobs-kpi-running",
-                                "running",
-                                active_snapshot.counts.running,
-                                pb::JobStatus::Running,
-                                JobStatusFilter::Running,
-                                palette,
-                                cx,
-                            ))
-                            .child(render_count_pill(
-                                "jobs-kpi-done",
-                                "done",
-                                active_snapshot.counts.done,
-                                pb::JobStatus::Done,
-                                JobStatusFilter::Done,
-                                palette,
-                                cx,
-                            ))
-                            .child(render_count_pill(
-                                "jobs-kpi-failed",
-                                "failed",
-                                active_snapshot.counts.failed,
-                                pb::JobStatus::Failed,
-                                JobStatusFilter::Failed,
-                                palette,
-                                cx,
-                            )),
-                    ),
-            );
+            .child(pane_header(
+                "Background jobs",
+                subtitle,
+                Some(status_tabs),
+                Some(right_actions),
+                palette,
+            ));
 
-        let mut body = v_flex().w_full().max_w(px(1200.)).gap(px(10.));
+        let mut body = v_flex().w_full().min_w_0().max_w(px(1200.)).gap(px(12.));
 
         if let JobsStreamHealth::Failed(err) = &self.stream_health {
-            body = body.child(render_error_banner("jobs-stream-error", err, palette));
+            body = body.child(error_panel("jobs-stream-error", err.clone(), palette, None));
         } else if let Some(err) = &self.list_error {
-            body = body.child(render_error_banner("jobs-list-error", err, palette));
+            body = body.child(error_panel("jobs-list-error", err.clone(), palette, None));
         } else if let JobsStreamHealth::Reconnecting(msg) = &self.stream_health {
             body = body.child(
                 div()
-                    .p(px(10.))
-                    .rounded(px(8.))
+                    .w_full()
+                    .min_w_0()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .rounded(px(Metrics::RADIUS_MD))
                     .bg(palette.warn_bg)
                     .border_1()
                     .border_color(palette.warn_border)
-                    .text_xs()
+                    .text_size(px(Metrics::TYPE_DESC))
                     .text_color(palette.warn)
                     .child(format!("Reconnecting WatchJobs stream ({msg})")),
             );
         }
 
         if !self.connected {
-            body = body.child(
-                div()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(render_empty_section(
-                        "Connect to Krakozhia in Settings to stream enrichment jobs.",
-                        palette,
-                    )),
-            );
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Unplug,
+                "Connection required",
+                "Connect to Krakozhia in Settings to stream enrichment jobs.",
+                None,
+                palette,
+            )));
         } else if active_snapshot.jobs.is_empty() {
-            body = body.child(
-                div()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(render_empty_section(
-                        "No enrichment jobs match the active filters.",
-                        palette,
-                    )),
-            );
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Activity,
+                "No matching jobs",
+                "No enrichment jobs match the active filters.",
+                None,
+                palette,
+            )));
         } else {
-            body = body.child(
-                v_flex()
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .children(
-                        active_snapshot
-                            .jobs
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, job)| self.render_job_row(idx, job, now, palette, cx)),
-                    ),
-            );
+            let rows = active_snapshot
+                .jobs
+                .iter()
+                .enumerate()
+                .map(|(idx, job)| self.render_job_row(idx, job, now, palette, cx))
+                .collect();
+            body = body.child(grouped_card(rows, palette));
         }
 
         v_flex()
             .id("jobs-view")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .child(header)
@@ -782,9 +740,10 @@ impl gpui::Render for JobsView {
                 div()
                     .id("jobs-view-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(20.))
+                    .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
     }
@@ -809,16 +768,18 @@ impl JobsView {
         };
         let error_expanded = self.expanded_errors.contains(&job.id);
         let job_id = job.id;
+        let view_proj = cx.entity();
 
         v_flex()
-            .px(px(12.))
-            .py(px(9.))
-            .when(idx > 0, |el| {
-                el.border_t_1().border_color(palette.border_subtle)
-            })
-            .gap(px(4.))
+            .w_full()
+            .min_w_0()
+            .px(px(14.))
+            .py(px(10.))
+            .gap(px(6.))
             .child(
                 h_flex()
+                    .w_full()
+                    .min_w_0()
                     .items_center()
                     .justify_between()
                     .flex_wrap()
@@ -832,19 +793,14 @@ impl JobsView {
                             .gap(px(8.))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .font_family(MONO_FONT)
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_META))
                                     .text_color(palette.fg_subtle)
                                     .child(format!("#{}", job.id)),
                             )
                             .child(
-                                tone_pill(
-                                    job.job_type.clone(),
-                                    palette.surface_2,
-                                    palette.border,
-                                    palette.fg,
-                                )
-                                .font_family(MONO_FONT),
+                                neutral_badge(job.job_type.clone(), palette).font_family(MONO_FONT),
                             )
                             .child(match target_route {
                                 Some(route) => {
@@ -858,54 +814,66 @@ impl JobsView {
                                         .into_any_element()
                                 }
                                 None => div()
+                                    .min_w_0()
+                                    .truncate()
                                     .font_family(MONO_FONT)
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .text_color(palette.fg_muted)
                                     .child(target_label)
                                     .into_any_element(),
                             })
                             .when(!job.project.trim().is_empty(), |el| {
                                 let proj = job.project.clone();
-                                el.child(
-                                    Button::new(SharedString::from(format!("job-proj-{idx}")))
-                                        .outline()
-                                        .xsmall()
-                                        .label(proj.clone())
-                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                let view_proj = view_proj.clone();
+                                el.child(action_button(
+                                    ActionButtonSpec {
+                                        id: format!("job-proj-{idx}").into(),
+                                        label: Some(proj.clone().into()),
+                                        icon: None,
+                                        variant: ActionVariant::Secondary,
+                                        size: ActionSize::Row,
+                                        disabled: false,
+                                        tooltip: None,
+                                        palette,
+                                    },
+                                    move |_window, cx| {
+                                        view_proj.update(cx, |_, cx| {
                                             cx.emit(JobsViewEvent::Navigate(AppRoute::Project {
                                                 name: proj.clone(),
                                             }));
-                                        })),
-                                )
+                                        });
+                                    },
+                                ))
                             }),
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap(px(8.))
-                            .child(status_pill(st_style.label, st_style))
+                            .child(tone_badge(st_style.label, st_style.into()))
                             .when(!job.lease_owner.trim().is_empty(), |el| {
                                 el.child(
-                                    tone_pill(
+                                    tone_badge(
                                         job.lease_owner.clone(),
-                                        palette.info_bg,
-                                        palette.info_border,
-                                        palette.info,
+                                        ToneStyle {
+                                            bg: palette.info_bg,
+                                            border: palette.info_border,
+                                            fg: palette.info,
+                                        },
                                     )
                                     .font_family(MONO_FONT),
                                 )
                             })
                             .child(
                                 div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_META))
                                     .text_color(palette.fg_muted)
                                     .child(format!("{} try", job.attempts)),
                             )
                             .child(
                                 div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_META))
                                     .text_color(palette.fg_subtle)
                                     .child(relative_time_label(job.updated_at, now)),
                             ),
@@ -915,23 +883,25 @@ impl JobsView {
                 el.child(
                     h_flex()
                         .id(SharedString::from(format!("job-err-{job_id}")))
+                        .w_full()
+                        .min_w_0()
                         .items_start()
                         .gap(px(6.))
                         .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_error_expanded(job_id, cx);
                         }))
-                        .child(lucide_icon(
+                        .child(div().flex_shrink_0().pt(px(2.)).child(lucide_icon(
                             IconName::TriangleAlert,
                             px(ICON_MICRO),
                             palette.danger,
-                        ))
+                        )))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .font_family(MONO_FONT)
-                                .text_xs()
+                                .text_size(px(Metrics::TYPE_DESC))
                                 .text_color(palette.danger)
                                 .when(!error_expanded, |d| d.truncate())
                                 .child(job.last_error.clone()),
@@ -940,26 +910,6 @@ impl JobsView {
             })
             .into_any_element()
     }
-}
-
-fn render_count_pill(
-    id: &'static str,
-    label: &'static str,
-    count: i64,
-    status: pb::JobStatus,
-    filter: JobStatusFilter,
-    palette: ThemePalette,
-    cx: &Context<JobsView>,
-) -> AnyElement {
-    let style = job_status_style(status, palette);
-    h_flex()
-        .id(id)
-        .cursor_pointer()
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.set_status_filter(filter, cx);
-        }))
-        .child(status_pill(format!("{label}: {count}"), style).font_family(MONO_FONT))
-        .into_any_element()
 }
 
 #[cfg(test)]

@@ -16,19 +16,19 @@ use gpui_kit_assets::IconName;
 use crate::api::{
     DocumentItem, GrpcClient, RecordLinkItem, RelatedRecordsResult, relative_time_label,
 };
-use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal};
-use crate::theme::{MONO_FONT, ThemePalette};
+use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::UrlHandler;
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
+    neutral_badge, pane_header, surface_card, tone_badge,
+};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::rail::NavigateHandler;
-use crate::ui::review::badges::{now_unix_secs, tone_pill};
+use crate::ui::review::badges::now_unix_secs;
 
-use super::{
-    open_safe_markdown_link, render_empty_section, render_error_banner,
-    render_related_records_card, render_section_card,
-};
+use super::{open_safe_markdown_link, render_related_records_card};
 
 /// Events emitted from `DocumentView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,29 +295,30 @@ impl gpui::Render for DocumentView {
         };
 
         let header = self.render_header(now, palette, cx);
-        let mut body = v_flex().w_full().max_w(px(1080.)).gap(px(14.));
+        let mut body = v_flex()
+            .w_full()
+            .min_w_0()
+            .max_w(px(1080.))
+            .gap(px(Metrics::SECTION_GAP));
 
         if let Some(err) = &self.error {
-            body = body.child(render_error_banner("doc-view-error", err, palette));
+            body = body.child(error_panel("doc-view-error", err.clone(), palette, None));
         } else if !self.connected {
-            body = body.child(render_section_card(
-                "Connection Required",
-                None,
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::Unplug,
+                "Connection required",
+                "Connect to Krakozhia in Settings to load documents.",
                 None,
                 palette,
-                render_empty_section(
-                    "Connect to Krakozhia in Settings to load documents.",
-                    palette,
-                ),
-            ));
+            )));
         } else if self.loading && self.detail.is_none() {
-            body = body.child(render_section_card(
-                "Loading Document",
-                None,
+            body = body.child(surface_card(palette).child(empty_state(
+                IconName::FileText,
+                "Loading document",
+                "Fetching document content and graph links...",
                 None,
                 palette,
-                render_empty_section("Fetching document content and graph links...", palette),
-            ));
+            )));
         }
 
         if let Some(doc) = &self.detail {
@@ -328,43 +329,57 @@ impl gpui::Render for DocumentView {
             };
             if doc.current_revision > 0 && active_rev > 0 && active_rev < doc.current_revision {
                 let latest_rev = doc.current_revision;
+                let view_jump = cx.entity();
                 body = body.child(
                     h_flex()
                         .id("doc-historical-banner")
                         .debug_selector(|| "doc-historical-banner".to_string())
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(10.))
                         .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(8.))
+                        .py(px(10.))
+                        .rounded(px(Metrics::RADIUS_MD))
                         .bg(palette.warn_bg)
                         .border_1()
                         .border_color(palette.warn_border)
-                        .child(div().text_xs().text_color(palette.warn).child(format!(
-                            "Viewing historical revision r{active_rev} of r{latest_rev}."
-                        )))
                         .child(
-                            Button::new("doc-jump-latest")
-                                .outline()
-                                .xsmall()
-                                .label(format!("View r{latest_rev} (latest)"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.select_revision(0, cx);
-                                })),
-                        ),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.warn)
+                                .child(format!(
+                                    "Viewing historical revision r{active_rev} of r{latest_rev}."
+                                )),
+                        )
+                        .child(action_button(
+                            ActionButtonSpec {
+                                id: "doc-jump-latest".into(),
+                                label: Some(format!("View r{latest_rev} (latest)").into()),
+                                icon: None,
+                                variant: ActionVariant::Secondary,
+                                size: ActionSize::Row,
+                                disabled: false,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |_window, cx| {
+                                view_jump.update(cx, |this, cx| this.select_revision(0, cx));
+                            },
+                        )),
                 );
             }
 
             if !doc.summary.trim().is_empty() {
                 body = body.child(
-                    div()
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .text_xs()
+                    surface_card(palette)
+                        .px(px(14.))
+                        .py(px(12.))
+                        .text_size(px(Metrics::TYPE_DESC))
                         .text_color(palette.fg_muted)
                         .child(doc.summary.clone()),
                 );
@@ -376,30 +391,20 @@ impl gpui::Render for DocumentView {
                 doc.content_md.clone()
             };
             body = body.child(
-                v_flex()
-                    .w_full()
-                    .p(px(18.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!(
-                                "doc-markdown-{}-r{}",
-                                doc.id, doc.revision
-                            )),
-                            markdown_content,
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true)
-                        .on_link_click(open_safe_markdown_link),
-                    ),
+                surface_card(palette).p(px(20.)).child(
+                    TextView::markdown(
+                        SharedString::from(format!("doc-markdown-{}-r{}", doc.id, doc.revision)),
+                        markdown_content,
+                    )
+                    .plugin(self.mermaid_plugin.clone())
+                    .selectable(true)
+                    .on_link_click(open_safe_markdown_link),
+                ),
             );
 
             if let Some(related_card) = render_related_records_card(
                 "doc-related",
-                "Linked Records & Semantic Neighbors",
+                "Linked records & semantic neighbors",
                 &self.links,
                 &self.related,
                 palette,
@@ -413,6 +418,7 @@ impl gpui::Render for DocumentView {
         v_flex()
             .id("document-view")
             .size_full()
+            .min_w_0()
             .min_h_0()
             .overflow_hidden()
             .child(header)
@@ -420,9 +426,10 @@ impl gpui::Render for DocumentView {
                 div()
                     .id("document-view-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .p(px(20.))
+                    .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
     }
@@ -437,6 +444,14 @@ impl DocumentView {
             .filter(|t| !t.is_empty())
             .unwrap_or(&self.document_id)
             .to_string();
+
+        let subtitle = self.detail.as_ref().map(|doc| {
+            SharedString::from(format!(
+                "{} · updated {}",
+                doc.id,
+                relative_time_label(doc.updated_at, now)
+            ))
+        });
 
         let revision_picker = self
             .detail
@@ -478,132 +493,108 @@ impl DocumentView {
                     .into_any_element()
             });
 
-        h_flex()
+        let right_actions = h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(8.))
+            .when_some(revision_picker, |el, picker| el.child(picker))
+            .when_some(self.detail.as_ref(), |el, doc| {
+                el.child(
+                    Clipboard::new("doc-copy-md")
+                        .value(doc.content_md.clone())
+                        .tooltip("Copy Markdown"),
+                )
+            })
+            .into_any_element();
+
+        let view_proj = cx.entity();
+
+        v_flex()
             .w_full()
-            .px(px(20.))
-            .py(px(12.))
+            .min_w_0()
+            .px(px(Metrics::PAGE_EDGE))
+            .py(px(8.))
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
-            .items_start()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(10.))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(6.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(lucide_icon(IconName::FileText, px(16.), palette.accent))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_lg()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child(title),
-                            ),
-                    )
-                    .when_some(self.detail.as_ref(), |el, doc| {
-                        let project = doc.project.clone();
-                        let rev = if doc.revision > 0 {
-                            doc.revision
-                        } else {
-                            doc.current_revision
-                        };
-                        el.child(
-                            h_flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap(px(6.))
-                                .when(!project.trim().is_empty(), |row| {
-                                    let proj = project.clone();
-                                    row.child(
-                                        Button::new("doc-project-link")
-                                            .outline()
-                                            .xsmall()
-                                            .icon(lucide_icon(
-                                                IconName::FolderGit2,
-                                                px(ICON_MICRO),
-                                                palette.info,
-                                            ))
-                                            .label(proj.clone())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.navigate(
-                                                    AppRoute::Project { name: proj.clone() },
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                })
-                                .when(!doc.doc_type.trim().is_empty(), |row| {
-                                    row.child(tone_pill(
-                                        doc.doc_type.clone(),
-                                        palette.surface_2,
-                                        palette.border,
-                                        palette.fg_muted,
-                                    ))
-                                })
-                                .child(
-                                    tone_pill(
-                                        format!("r{rev}/{}", doc.current_revision),
-                                        palette.info_bg,
-                                        palette.info_border,
-                                        palette.info,
-                                    )
-                                    .font_family(MONO_FONT),
+            .gap(px(6.))
+            .child(pane_header(
+                title,
+                subtitle,
+                None,
+                Some(right_actions),
+                palette,
+            ))
+            .when_some(self.detail.as_ref(), |el, doc| {
+                let project = doc.project.clone();
+                let rev = if doc.revision > 0 {
+                    doc.revision
+                } else {
+                    doc.current_revision
+                };
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .pb(px(4.))
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .when(!project.trim().is_empty(), |row| {
+                            let proj = project.clone();
+                            let view_proj = view_proj.clone();
+                            row.child(action_button(
+                                ActionButtonSpec {
+                                    id: "doc-project-link".into(),
+                                    label: Some(proj.clone().into()),
+                                    icon: Some(IconName::FolderGit2),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: false,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |_window, cx| {
+                                    view_proj.update(cx, |this, cx| {
+                                        this.navigate(AppRoute::Project { name: proj.clone() }, cx);
+                                    });
+                                },
+                            ))
+                        })
+                        .when(!doc.doc_type.trim().is_empty(), |row| {
+                            row.child(neutral_badge(doc.doc_type.clone(), palette))
+                        })
+                        .child(
+                            tone_badge(
+                                format!("r{rev}/{}", doc.current_revision),
+                                ToneStyle {
+                                    bg: palette.info_bg,
+                                    border: palette.info_border,
+                                    fg: palette.info,
+                                },
+                            )
+                            .font_family(MONO_FONT),
+                        )
+                        .when(!doc.source_agent.trim().is_empty(), |row| {
+                            row.child(
+                                tone_badge(
+                                    doc.source_agent.clone(),
+                                    ToneStyle {
+                                        bg: palette.ai_bg,
+                                        border: palette.ai_border,
+                                        fg: palette.ai,
+                                    },
                                 )
-                                .when(!doc.source_agent.trim().is_empty(), |row| {
-                                    row.child(
-                                        tone_pill(
-                                            doc.source_agent.clone(),
-                                            palette.ai_bg,
-                                            palette.ai_border,
-                                            palette.ai,
-                                        )
-                                        .font_family(MONO_FONT),
-                                    )
-                                })
-                                .children(doc.tags.iter().map(|tag| {
-                                    tone_pill(
-                                        tag.clone(),
-                                        palette.bg,
-                                        palette.border,
-                                        palette.fg_subtle,
-                                    )
-                                }))
-                                .child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_xs()
-                                        .text_color(palette.fg_subtle)
-                                        .child(format!(
-                                            "{} · updated {}",
-                                            doc.id,
-                                            relative_time_label(doc.updated_at, now)
-                                        )),
-                                ),
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .when_some(revision_picker, |el, picker| el.child(picker))
-                    .when_some(self.detail.as_ref(), |el, doc| {
-                        el.child(
-                            Clipboard::new("doc-copy-md")
-                                .value(doc.content_md.clone())
-                                .tooltip("Copy Markdown"),
-                        )
-                    }),
-            )
+                                .font_family(MONO_FONT),
+                            )
+                        })
+                        .children(
+                            doc.tags
+                                .iter()
+                                .map(|tag| neutral_badge(tag.clone(), palette)),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }
