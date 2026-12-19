@@ -35,17 +35,17 @@ use crate::ui::tag_filter::{
 use super::badges::{audit_status_style, can_approve_summary, now_unix_secs, review_status_style};
 
 const INBOX_FETCH_LIMIT: i32 = 200;
-const COL_STATUS_COMPACT_W: f32 = 78.0;
-const COL_STATUS_WIDE_W: f32 = 136.0;
-const COL_OPEN_COMMENTS_W: f32 = 76.0;
-const COL_AUDIT_COMPACT_W: f32 = 88.0;
-const COL_AUDIT_WIDE_W: f32 = 128.0;
-const COL_REVIEWER_PROGRESS_W: f32 = 38.0;
-const COL_CONFIRMED_W: f32 = 98.0;
-const COL_DIFF_ADD_W: f32 = 58.0;
-const COL_DIFF_DEL_W: f32 = 50.0;
-const COL_DIFF_FILES_W: f32 = 42.0;
-const COL_TIME_W: f32 = 36.0;
+pub(crate) const COL_STATUS_COMPACT_W: f32 = 82.0;
+pub(crate) const COL_STATUS_WIDE_W: f32 = 144.0;
+pub(crate) const COL_OPEN_COMMENTS_W: f32 = 82.0;
+pub(crate) const COL_AUDIT_COMPACT_W: f32 = 90.0;
+pub(crate) const COL_AUDIT_WIDE_W: f32 = 138.0;
+pub(crate) const COL_REVIEWER_PROGRESS_W: f32 = 46.0;
+pub(crate) const COL_CONFIRMED_W: f32 = 108.0;
+pub(crate) const COL_DIFF_ADD_W: f32 = 62.0;
+pub(crate) const COL_DIFF_DEL_W: f32 = 56.0;
+pub(crate) const COL_DIFF_FILES_W: f32 = 56.0;
+pub(crate) const COL_TIME_W: f32 = 82.0;
 const COL_APPROVE_BTN_W: f32 = 86.0;
 const COL_ACTION_BTN_W: f32 = 84.0;
 
@@ -1039,7 +1039,7 @@ impl Render for ReviewsInboxView {
                                 .when(layout.show_reviewer_progress, |el| {
                                     el.child(
                                         div()
-                                            .w(px(COL_REVIEWER_PROGRESS_W))
+                                            .min_w(px(COL_REVIEWER_PROGRESS_W))
                                             .flex_shrink_0()
                                             .text_right()
                                             .whitespace_nowrap()
@@ -1069,12 +1069,13 @@ impl Render for ReviewsInboxView {
                                     h_flex()
                                         .flex_shrink_0()
                                         .items_center()
-                                        .gap(px(4.))
+                                        .gap(px(6.))
                                         .text_size(px(Metrics::TYPE_DESC))
                                         .font_family(MONO_FONT)
                                         .child(
                                             div()
-                                                .w(px(COL_DIFF_ADD_W))
+                                                .min_w(px(COL_DIFF_ADD_W))
+                                                .flex_shrink_0()
                                                 .text_right()
                                                 .whitespace_nowrap()
                                                 .text_color(palette.ok)
@@ -1082,32 +1083,42 @@ impl Render for ReviewsInboxView {
                                         )
                                         .child(
                                             div()
-                                                .w(px(COL_DIFF_DEL_W))
+                                                .min_w(px(COL_DIFF_DEL_W))
+                                                .flex_shrink_0()
                                                 .text_right()
                                                 .whitespace_nowrap()
                                                 .text_color(palette.danger)
                                                 .child(format!("-{}", summary.deleted_lines)),
                                         )
-                                        .child(
+                                        .child({
+                                            let files_id = review_id.clone();
                                             div()
-                                                .w(px(COL_DIFF_FILES_W))
+                                                .debug_selector(move || {
+                                                    format!("review-inbox-files-{files_id}")
+                                                })
+                                                .min_w(px(COL_DIFF_FILES_W))
+                                                .flex_shrink_0()
                                                 .text_right()
                                                 .whitespace_nowrap()
                                                 .text_color(palette.fg_subtle)
-                                                .child(format!("({}f)", summary.file_count)),
-                                        ),
+                                                .child(format!("({}f)", summary.file_count))
+                                        }),
                                 )
-                                .child(
+                                .child({
+                                    let time_id = review_id.clone();
                                     div()
-                                        .w(px(COL_TIME_W))
+                                        .debug_selector(move || {
+                                            format!("review-inbox-time-{time_id}")
+                                        })
+                                        .min_w(px(COL_TIME_W))
                                         .flex_shrink_0()
                                         .text_right()
                                         .whitespace_nowrap()
                                         .font_family(MONO_FONT)
                                         .text_size(px(Metrics::TYPE_DESC))
                                         .text_color(palette.fg_subtle)
-                                        .child(relative_time_label(summary.review.updated_at, now)),
-                                )
+                                        .child(relative_time_label(summary.review.updated_at, now))
+                                })
                                 .when(layout.show_approve, |el| {
                                     el.child(
                                         div()

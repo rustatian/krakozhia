@@ -630,16 +630,16 @@ fn project_section(
         .into_any_element()
 }
 
-const PROJ_COL_TIME_W: f32 = 44.0;
-const PROJ_COL_TYPE_W: f32 = 88.0;
-const PROJ_COL_REV_W: f32 = 38.0;
-const PROJ_COL_GH_KIND_W: f32 = 64.0;
-const PROJ_COL_GH_STATE_W: f32 = 68.0;
-const PROJ_COL_REVIEW_STATUS_COMPACT_W: f32 = 80.0;
-const PROJ_COL_REVIEW_STATUS_WIDE_W: f32 = 136.0;
-const PROJ_COL_TUTORIAL_STATUS_W: f32 = 88.0;
-const PROJ_COL_STEPS_W: f32 = 78.0;
-const PROJ_COL_JOB_STATUS_W: f32 = 76.0;
+pub(crate) const PROJ_COL_TIME_W: f32 = 76.0;
+pub(crate) const PROJ_COL_TYPE_W: f32 = 92.0;
+pub(crate) const PROJ_COL_REV_W: f32 = 50.0;
+pub(crate) const PROJ_COL_GH_KIND_W: f32 = 94.0;
+pub(crate) const PROJ_COL_GH_STATE_W: f32 = 72.0;
+pub(crate) const PROJ_COL_REVIEW_STATUS_COMPACT_W: f32 = 82.0;
+pub(crate) const PROJ_COL_REVIEW_STATUS_WIDE_W: f32 = 144.0;
+pub(crate) const PROJ_COL_TUTORIAL_STATUS_W: f32 = 94.0;
+pub(crate) const PROJ_COL_STEPS_W: f32 = 104.0;
+pub(crate) const PROJ_COL_JOB_STATUS_W: f32 = 76.0;
 
 fn render_documents_card(
     docs: &[DocumentItem],
@@ -743,7 +743,7 @@ fn render_documents_card(
                             )
                             .child(
                                 div()
-                                    .w(px(PROJ_COL_TIME_W))
+                                    .min_w(px(PROJ_COL_TIME_W))
                                     .flex_shrink_0()
                                     .text_right()
                                     .whitespace_nowrap()
@@ -860,7 +860,7 @@ fn render_notes_card(
                             })
                             .child(
                                 div()
-                                    .w(px(PROJ_COL_TIME_W))
+                                    .min_w(px(PROJ_COL_TIME_W))
                                     .flex_shrink_0()
                                     .text_right()
                                     .whitespace_nowrap()
@@ -963,6 +963,11 @@ fn render_benchmarks_card(
                         })
                         .child(
                             div()
+                                .min_w(px(PROJ_COL_TIME_W))
+                                .flex_shrink_0()
+                                .text_right()
+                                .whitespace_nowrap()
+                                .font_family(MONO_FONT)
                                 .text_size(px(Metrics::TYPE_META))
                                 .text_color(palette.fg_subtle)
                                 .child(relative_time_label(bench.recorded_at, now)),
@@ -1105,7 +1110,7 @@ fn render_github_items_card(
                         })
                         .child(
                             div()
-                                .w(px(PROJ_COL_TIME_W))
+                                .min_w(px(PROJ_COL_TIME_W))
                                 .flex_shrink_0()
                                 .text_right()
                                 .whitespace_nowrap()
@@ -1207,7 +1212,7 @@ fn render_reviews_card(
                         )
                         .child(
                             div()
-                                .w(px(PROJ_COL_TIME_W))
+                                .min_w(px(PROJ_COL_TIME_W))
                                 .flex_shrink_0()
                                 .text_right()
                                 .whitespace_nowrap()
@@ -1293,7 +1298,7 @@ fn render_tutorials_card(
                         )
                         .child(
                             div()
-                                .w(px(PROJ_COL_TIME_W))
+                                .min_w(px(PROJ_COL_TIME_W))
                                 .flex_shrink_0()
                                 .text_right()
                                 .whitespace_nowrap()
@@ -1446,7 +1451,7 @@ fn render_jobs_card(
                         )
                         .child(
                             div()
-                                .w(px(PROJ_COL_TIME_W))
+                                .min_w(px(PROJ_COL_TIME_W))
                                 .flex_shrink_0()
                                 .text_right()
                                 .whitespace_nowrap()

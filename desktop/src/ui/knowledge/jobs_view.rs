@@ -32,12 +32,12 @@ use super::{job_status_style, route_for_record_link};
 const JOBS_WATCH_LIMIT: i32 = 100;
 const JOBS_RECONCILE_INTERVAL_SECS: i32 = 30;
 const COL_ID_W: f32 = 60.0;
-const COL_TYPE_W: f32 = 136.0;
+pub(crate) const COL_TYPE_W: f32 = 148.0;
 const COL_PROJECT_W: f32 = 112.0;
 const COL_STATUS_W: f32 = 76.0;
 const STATUS_BADGE_W: f32 = 70.0;
-const COL_TRIES_W: f32 = 48.0;
-const COL_TIME_W: f32 = 58.0;
+pub(crate) const COL_TRIES_W: f32 = 58.0;
+pub(crate) const COL_TIME_W: f32 = 82.0;
 const ROW_GAP: f32 = 8.0;
 
 /// Events emitted from `JobsView` to `AppShell`.

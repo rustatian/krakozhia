@@ -5735,3 +5735,540 @@ async fn shell_navigate_back_unwinds_intra_review_history_before_route(cx: &mut 
         );
     });
 }
+
+#[gpui::test]
+async fn inbox_and_list_columns_fit_worst_case_labels_without_overlap(cx: &mut TestAppContext) {
+    use gpui::{Font, FontFeatures, FontStyle, FontWeight, TextRun, px};
+    use gpui_component::ActiveTheme as _;
+
+    use crate::api::{ReviewInfo, ReviewSummary, relative_time_label};
+    use crate::assets::ICON_MICRO;
+    use crate::theme::MONO_FONT;
+    use crate::ui::dashboard::{
+        DASH_COL_COUNTER_PILL_W, DASH_COL_DIFF_ADD_W, DASH_COL_DIFF_DEL_W, DASH_COL_STEPS_W,
+    };
+    use crate::ui::kit::Metrics;
+    use crate::ui::knowledge::jobs_view::{
+        COL_TIME_W as JOBS_COL_TIME_W, COL_TRIES_W as JOBS_COL_TRIES_W,
+        COL_TYPE_W as JOBS_COL_TYPE_W,
+    };
+    use crate::ui::knowledge::project_detail::{
+        PROJ_COL_GH_KIND_W, PROJ_COL_GH_STATE_W, PROJ_COL_JOB_STATUS_W, PROJ_COL_REV_W,
+        PROJ_COL_REVIEW_STATUS_WIDE_W, PROJ_COL_STEPS_W, PROJ_COL_TIME_W,
+        PROJ_COL_TUTORIAL_STATUS_W, PROJ_COL_TYPE_W,
+    };
+    use crate::ui::review::badges::now_unix_secs;
+    use crate::ui::review::inbox::{
+        COL_AUDIT_COMPACT_W, COL_AUDIT_WIDE_W, COL_CONFIRMED_W, COL_DIFF_ADD_W, COL_DIFF_DEL_W,
+        COL_DIFF_FILES_W, COL_OPEN_COMMENTS_W, COL_REVIEWER_PROGRESS_W, COL_STATUS_COMPACT_W,
+        COL_STATUS_WIDE_W, COL_TIME_W,
+    };
+    use crate::ui::tutorial::inbox::{
+        COL_OPEN_COMMENTS_W as TUT_COL_OPEN_COMMENTS_W, COL_STATUS_W as TUT_COL_STATUS_W,
+        COL_STEPS_LABEL_W as TUT_COL_STEPS_LABEL_W, COL_TIME_W as TUT_COL_TIME_W,
+    };
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    struct ColumnWidthCase {
+        name: &'static str,
+        text: &'static str,
+        mono: bool,
+        font_size: f32,
+        weight: FontWeight,
+        chrome_px: f32,
+        col_width: f32,
+    }
+
+    let badge_chrome = 16.0;
+    let icon_badge_chrome = 16.0 + 4.0 + ICON_MICRO;
+    let counter_pill_chrome = 14.0 + 4.0 + ICON_MICRO;
+
+    let cases = [
+        ColumnWidthCase {
+            name: "review status compact",
+            text: "archived",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_STATUS_COMPACT_W,
+        },
+        ColumnWidthCase {
+            name: "review status wide",
+            text: "changes_requested",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_STATUS_WIDE_W,
+        },
+        ColumnWidthCase {
+            name: "review open comments",
+            text: "999 open",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_OPEN_COMMENTS_W,
+        },
+        ColumnWidthCase {
+            name: "review audit compact",
+            text: "completed",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_AUDIT_COMPACT_W,
+        },
+        ColumnWidthCase {
+            name: "review audit wide",
+            text: "rebuttal_running",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_AUDIT_WIDE_W,
+        },
+        ColumnWidthCase {
+            name: "review reviewer progress",
+            text: "10/10",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_REVIEWER_PROGRESS_W,
+        },
+        ColumnWidthCase {
+            name: "review confirmed",
+            text: "99 confirmed",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: COL_CONFIRMED_W,
+        },
+        ColumnWidthCase {
+            name: "review diff add",
+            text: "+123456",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_DIFF_ADD_W,
+        },
+        ColumnWidthCase {
+            name: "review diff del",
+            text: "-123456",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_DIFF_DEL_W,
+        },
+        ColumnWidthCase {
+            name: "review diff files 172f",
+            text: "(172f)",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_DIFF_FILES_W,
+        },
+        ColumnWidthCase {
+            name: "review diff files 1234f",
+            text: "(1234f)",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_DIFF_FILES_W,
+        },
+        ColumnWidthCase {
+            name: "review time 10h ago",
+            text: "10h ago",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_TIME_W,
+        },
+        ColumnWidthCase {
+            name: "review time just now",
+            text: "just now",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_TIME_W,
+        },
+        ColumnWidthCase {
+            name: "review time date",
+            text: "2026-12-19",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: COL_TIME_W,
+        },
+        ColumnWidthCase {
+            name: "tutorial status",
+            text: "generating",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: TUT_COL_STATUS_W,
+        },
+        ColumnWidthCase {
+            name: "tutorial steps label",
+            text: "12/12 steps",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: TUT_COL_STEPS_LABEL_W,
+        },
+        ColumnWidthCase {
+            name: "tutorial open comments",
+            text: "99 open",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: icon_badge_chrome,
+            col_width: TUT_COL_OPEN_COMMENTS_W,
+        },
+        ColumnWidthCase {
+            name: "tutorial time date",
+            text: "2026-12-19",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: TUT_COL_TIME_W,
+        },
+        ColumnWidthCase {
+            name: "dashboard diff add",
+            text: "+123456",
+            mono: true,
+            font_size: Metrics::TYPE_META,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: DASH_COL_DIFF_ADD_W,
+        },
+        ColumnWidthCase {
+            name: "dashboard diff del",
+            text: "-123456",
+            mono: true,
+            font_size: Metrics::TYPE_META,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: DASH_COL_DIFF_DEL_W,
+        },
+        ColumnWidthCase {
+            name: "dashboard counter pill",
+            text: "999",
+            mono: false,
+            font_size: Metrics::TYPE_META,
+            weight: FontWeight::MEDIUM,
+            chrome_px: counter_pill_chrome,
+            col_width: DASH_COL_COUNTER_PILL_W,
+        },
+        ColumnWidthCase {
+            name: "dashboard tutorial steps",
+            text: "12/12 steps",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: DASH_COL_STEPS_W,
+        },
+        ColumnWidthCase {
+            name: "project detail time date",
+            text: "2026-12-19",
+            mono: true,
+            font_size: Metrics::TYPE_META,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: PROJ_COL_TIME_W,
+        },
+        ColumnWidthCase {
+            name: "project detail type",
+            text: "reference",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_TYPE_W,
+        },
+        ColumnWidthCase {
+            name: "project detail rev",
+            text: "r100",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_REV_W,
+        },
+        ColumnWidthCase {
+            name: "project detail github kind",
+            text: "discussion",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_GH_KIND_W,
+        },
+        ColumnWidthCase {
+            name: "project detail github state",
+            text: "closed",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_GH_STATE_W,
+        },
+        ColumnWidthCase {
+            name: "project detail review status wide",
+            text: "changes_requested",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_REVIEW_STATUS_WIDE_W,
+        },
+        ColumnWidthCase {
+            name: "project detail tutorial status",
+            text: "generating",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_TUTORIAL_STATUS_W,
+        },
+        ColumnWidthCase {
+            name: "project detail steps",
+            text: "12/12 steps",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_STEPS_W,
+        },
+        ColumnWidthCase {
+            name: "project detail job status",
+            text: "running",
+            mono: false,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: PROJ_COL_JOB_STATUS_W,
+        },
+        ColumnWidthCase {
+            name: "jobs type embed_github_item",
+            text: "embed_github_item",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: JOBS_COL_TYPE_W,
+        },
+        ColumnWidthCase {
+            name: "jobs type extract_learnings",
+            text: "extract_learnings",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::MEDIUM,
+            chrome_px: badge_chrome,
+            col_width: JOBS_COL_TYPE_W,
+        },
+        ColumnWidthCase {
+            name: "jobs tries",
+            text: "100 try",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: JOBS_COL_TRIES_W,
+        },
+        ColumnWidthCase {
+            name: "jobs time date",
+            text: "2026-12-19",
+            mono: true,
+            font_size: Metrics::TYPE_DESC,
+            weight: FontWeight::NORMAL,
+            chrome_px: 0.0,
+            col_width: JOBS_COL_TIME_W,
+        },
+    ];
+
+    let mut failures = Vec::new();
+    visual_cx.update(|window, cx| {
+        let sans_font = cx.theme().font_family.clone();
+        for case in &cases {
+            let run = TextRun {
+                len: case.text.len(),
+                font: Font {
+                    family: if case.mono {
+                        SharedString::from(MONO_FONT)
+                    } else {
+                        sans_font.clone()
+                    },
+                    features: FontFeatures::default(),
+                    fallbacks: None,
+                    weight: case.weight,
+                    style: FontStyle::Normal,
+                },
+                color: gpui::white(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let shaped = window.text_system().shape_line(
+                SharedString::from(case.text),
+                px(case.font_size),
+                &[run],
+                None,
+            );
+            let needed = f32::from(shaped.width) + case.chrome_px + 2.0;
+            if needed > case.col_width {
+                failures.push(format!(
+                    "{}: '{}' needs {:.2}px (text {:.2}px + chrome {:.2}px + 2.0px) > col_width {:.2}px",
+                    case.name,
+                    case.text,
+                    needed,
+                    f32::from(shaped.width),
+                    case.chrome_px,
+                    case.col_width
+                ));
+            }
+        }
+    });
+    assert!(
+        failures.is_empty(),
+        "undersized columns:\n{}",
+        failures.join("\n")
+    );
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx);
+        });
+    });
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.reviews_inbox.clone());
+    pump_until(visual_cx, "reviews inbox loaded", || {
+        visual_cx.read_entity(&inbox_entity, |view, _| !view.loading)
+    });
+
+    let now = now_unix_secs();
+    let row_51_ts = now - 10 * 3600;
+    let row_172_ts = now - 14 * 86_400;
+    let row_51_label = relative_time_label(Some(row_51_ts), now);
+    let row_172_label = relative_time_label(Some(row_172_ts), now);
+
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |view, cx| {
+            view.reviews = vec![
+                ReviewSummary {
+                    review: ReviewInfo {
+                        id: "rev_51f".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Monotonic delta sequence".to_string(),
+                        branch: "fix/delta-seq".to_string(),
+                        base_ref: "main".to_string(),
+                        status: pb::ReviewStatus::Open,
+                        current_revision: 3,
+                        updated_at: Some(row_51_ts),
+                        ..Default::default()
+                    },
+                    added_lines: 5761,
+                    deleted_lines: 391,
+                    file_count: 51,
+                    ..Default::default()
+                },
+                ReviewSummary {
+                    review: ReviewInfo {
+                        id: "rev_172f".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Large refactor".to_string(),
+                        branch: "refactor/core".to_string(),
+                        base_ref: "main".to_string(),
+                        status: pb::ReviewStatus::Open,
+                        current_revision: 1,
+                        updated_at: Some(row_172_ts),
+                        ..Default::default()
+                    },
+                    added_lines: 42608,
+                    deleted_lines: 908,
+                    file_count: 172,
+                    ..Default::default()
+                },
+            ];
+            view.loading = false;
+            cx.notify();
+        });
+    });
+    draw_frames(visual_cx, 2);
+
+    for (id, files_sel, time_sel, time_label) in [
+        (
+            "rev_51f",
+            "review-inbox-files-rev_51f",
+            "review-inbox-time-rev_51f",
+            row_51_label,
+        ),
+        (
+            "rev_172f",
+            "review-inbox-files-rev_172f",
+            "review-inbox-time-rev_172f",
+            row_172_label,
+        ),
+    ] {
+        let files_bounds = visual_cx
+            .debug_bounds(files_sel)
+            .unwrap_or_else(|| panic!("missing bounds for {files_sel}"));
+        let time_bounds = visual_cx
+            .debug_bounds(time_sel)
+            .unwrap_or_else(|| panic!("missing bounds for {time_sel}"));
+        let shaped_time_w = visual_cx.update(|window, _| {
+            let run = TextRun {
+                len: time_label.len(),
+                font: Font {
+                    family: SharedString::from(MONO_FONT),
+                    features: FontFeatures::default(),
+                    fallbacks: None,
+                    weight: FontWeight::NORMAL,
+                    style: FontStyle::Normal,
+                },
+                color: gpui::white(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            f32::from(
+                window
+                    .text_system()
+                    .shape_line(
+                        SharedString::from(time_label.clone()),
+                        px(Metrics::TYPE_DESC),
+                        &[run],
+                        None,
+                    )
+                    .width,
+            )
+        });
+        assert!(
+            f32::from(files_bounds.right()) + 7.5 <= f32::from(time_bounds.left()),
+            "{id}: files right {:.2} overlaps time left {:.2}",
+            f32::from(files_bounds.right()),
+            f32::from(time_bounds.left())
+        );
+        assert!(
+            f32::from(time_bounds.size.width) >= shaped_time_w,
+            "{id}: time bounds width {:.2} < shaped '{}' width {:.2}",
+            f32::from(time_bounds.size.width),
+            time_label,
+            shaped_time_w
+        );
+    }
+}

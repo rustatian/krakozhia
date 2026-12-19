@@ -40,10 +40,10 @@ use crate::ui::tag_filter::{
 use super::tutorial_status_style;
 
 const INBOX_FETCH_LIMIT: i32 = 200;
-const COL_STATUS_W: f32 = 88.0;
-const COL_STEPS_LABEL_W: f32 = 74.0;
-const COL_OPEN_COMMENTS_W: f32 = 84.0;
-const COL_TIME_W: f32 = 40.0;
+pub(crate) const COL_STATUS_W: f32 = 94.0;
+pub(crate) const COL_STEPS_LABEL_W: f32 = 88.0;
+pub(crate) const COL_OPEN_COMMENTS_W: f32 = 92.0;
+pub(crate) const COL_TIME_W: f32 = 82.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct TutorialInboxColumnLayout {
@@ -806,7 +806,7 @@ fn render_step_progress(completed: i32, total: i32, palette: ThemePalette) -> gp
         )
         .child(
             div()
-                .w(px(COL_STEPS_LABEL_W))
+                .min_w(px(COL_STEPS_LABEL_W))
                 .flex_shrink_0()
                 .text_right()
                 .whitespace_nowrap()
@@ -1079,7 +1079,7 @@ impl Render for TutorialsInboxView {
                     })
                     .child(
                         div()
-                            .w(px(COL_TIME_W))
+                            .min_w(px(COL_TIME_W))
                             .flex_shrink_0()
                             .text_right()
                             .whitespace_nowrap()
