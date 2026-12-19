@@ -1,6 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -9,18 +10,16 @@ use gpui::{
     Subscription, Task, WeakEntity, Window, div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::notification::NotificationType;
-use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
-use crate::api::{
-    ConnectionConfig, ConnectionState, GrpcClient, JobWatchSnapshot, JobWatchSubscription,
-    ServerMeta, StoreSummary, StreamEvent, normalize_grpc_url,
-};
+use crate::api::{ConnectionConfig, ConnectionState, GrpcClient, ServerMeta, normalize_grpc_url};
+use crate::pb;
 use crate::state::{
     AppRoute, DesktopSettings, NavHistory, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal,
-    read_api_token,
+    WorkspaceStreamStatus, read_api_token,
 };
 use crate::theme::{
     GruvboxPalette, ThemePreference, apply_prepared_theme, apply_theme, prepare_theme,
@@ -31,7 +30,10 @@ use super::actions::{
     NavigateResources, NavigateReviews, NavigateTutorials, OpenCommandSearch, OpenSettings,
     QuitApp, SHELL_CONTEXT, ToggleRail,
 };
-use super::command_search::{CommandSearch, CommandSearchEvent};
+use super::command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
+use super::dashboard::{
+    DashboardHandlers, DashboardProps, render_dashboard, render_project_overview,
+};
 use super::push_toast;
 use super::rail::{NavigateHandler, RailHandlers, RailProps, ToggleHandler, render_rail};
 use super::review::{
@@ -42,9 +44,15 @@ use super::settings_view::{SettingsEvent, SettingsView};
 use super::status_bar::{ReviewBarMetrics, StatusBarHandlers, StatusBarProps, render_status_bar};
 use super::titlebar::{TitlebarHandlers, TitlebarProps, render_titlebar};
 
-const JOB_POLL_INTERVAL_SECS: i32 = 5;
 const DEFAULT_META_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_META_RETRY_BACKOFF: Duration = Duration::from_secs(10);
+
+fn current_epoch_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_default()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NavTransition {
@@ -63,9 +71,7 @@ pub struct AppShell {
     last_meta: Option<ServerMeta>,
     connection_generation: u64,
     pub(crate) meta_retry_backoff: Duration,
-    pub(crate) job_snapshot: JobWatchSnapshot,
-    job_subscription: Option<JobWatchSubscription>,
-    job_pump_task: Option<Task<()>>,
+    pending_learning_tasks: HashMap<String, Task<()>>,
     meta_task: Option<Task<()>>,
     pub(crate) boot_task: Option<Task<()>>,
     url_task: Option<Task<()>>,
@@ -84,76 +90,6 @@ pub struct AppShell {
 impl Focusable for AppShell {
     fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-fn stat_card(title: &str, value: String, palette: GruvboxPalette) -> AnyElement {
-    v_flex()
-        .min_w(px(140.))
-        .flex_1()
-        .p(px(14.))
-        .rounded(px(8.))
-        .bg(palette.surface)
-        .border_1()
-        .border_color(palette.border)
-        .gap(px(4.))
-        .child(
-            div()
-                .text_xs()
-                .text_color(palette.fg_muted)
-                .child(title.to_string()),
-        )
-        .child(
-            div()
-                .text_xl()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .text_color(palette.fg)
-                .child(value),
-        )
-        .into_any_element()
-}
-
-fn render_stats_grid(stats: Option<&StoreSummary>, palette: GruvboxPalette) -> AnyElement {
-    match stats {
-        Some(stats) => h_flex()
-            .gap(px(12.))
-            .flex_wrap()
-            .child(stat_card("Documents", stats.documents.to_string(), palette))
-            .child(stat_card("Notes", stats.notes.to_string(), palette))
-            .child(stat_card(
-                "Active Learnings",
-                stats.learnings.to_string(),
-                palette,
-            ))
-            .child(stat_card(
-                "Candidate Learnings",
-                stats.candidate_learnings.to_string(),
-                palette,
-            ))
-            .child(stat_card("Reviews", stats.reviews.to_string(), palette))
-            .child(stat_card("Resources", stats.resources.to_string(), palette))
-            .into_any_element(),
-        None => v_flex()
-            .p(px(14.))
-            .rounded(px(8.))
-            .bg(palette.warn_bg)
-            .border_1()
-            .border_color(palette.warn_border)
-            .gap(px(4.))
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(palette.warn)
-                    .child("Store statistics unavailable"),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.fg_muted)
-                    .child("The server returned metadata without store counts."),
-            )
-            .into_any_element(),
     }
 }
 
@@ -228,7 +164,9 @@ impl AppShell {
     ) -> Self {
         let workspace_store = cx.new(|_| WorkspaceStore::new());
         cx.set_global(WorkspaceStoreGlobal(workspace_store.clone()));
-        let workspace_sub = cx.observe(&workspace_store, |_, _, cx| cx.notify());
+        let workspace_sub = cx.observe(&workspace_store, |this, store, cx| {
+            this.on_workspace_updated(store, cx);
+        });
 
         let settings_view =
             cx.new(|cx| SettingsView::new(&settings, &settings_path, false, window, cx));
@@ -264,6 +202,13 @@ impl AppShell {
                 CommandSearchEvent::OpenExternalUrl(external_url) => {
                     this.close_command_search(window, cx);
                     cx.open_url(external_url);
+                }
+                CommandSearchEvent::RunAction(action) => {
+                    this.close_command_search(window, cx);
+                    match action {
+                        PaletteAction::ToggleRail => this.toggle_rail(window, cx),
+                        PaletteAction::CycleTheme => this.cycle_theme(window, cx),
+                    }
                 }
                 CommandSearchEvent::Close => {
                     this.close_command_search(window, cx);
@@ -317,9 +262,7 @@ impl AppShell {
             last_meta: None,
             connection_generation: 0,
             meta_retry_backoff: DEFAULT_META_RETRY_BACKOFF,
-            job_snapshot: JobWatchSnapshot::default(),
-            job_subscription: None,
-            job_pump_task: None,
+            pending_learning_tasks: HashMap::new(),
             meta_task: None,
             boot_task: None,
             url_task: None,
@@ -444,9 +387,9 @@ impl AppShell {
         self.boot_task = None;
         self.meta_task = None;
         self.connection_generation = self.connection_generation.wrapping_add(1);
+        self.pending_learning_tasks.clear();
         self.settings = next;
         self.last_meta = Some(meta.clone());
-        self.job_snapshot = JobWatchSnapshot::default();
         self.connection_state = ConnectionState::Connected(Box::new(meta.clone()));
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
@@ -460,7 +403,8 @@ impl AppShell {
         if let Some(detail) = &self.review_detail {
             detail.update(cx, |view, cx| view.reset_for_connection(true, window, cx));
         }
-        self.start_job_watch(cx);
+        self.workspace_store
+            .update(cx, |store, cx| store.connect(cx));
         self.settings_view.update(cx, |sv, cx| {
             sv.finish_save_succeeded(&self.settings, &meta, window, cx);
         });
@@ -471,9 +415,10 @@ impl AppShell {
         self.boot_task = None;
         self.meta_task = None;
         self.connection_generation = self.connection_generation.wrapping_add(1);
-        self.stop_job_watch();
+        self.pending_learning_tasks.clear();
+        self.workspace_store
+            .update(cx, |store, cx| store.disconnect(cx));
         self.last_meta = None;
-        self.job_snapshot = JobWatchSnapshot::default();
         self.connection_state = ConnectionState::Disconnected;
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
@@ -713,7 +658,9 @@ impl AppShell {
 
     fn mark_connection_failed(&mut self, err: String, cx: &mut Context<Self>) {
         self.connection_state = ConnectionState::Failed(err);
-        self.stop_job_watch();
+        self.pending_learning_tasks.clear();
+        self.workspace_store
+            .update(cx, |store, cx| store.disconnect(cx));
         self.reviews_inbox
             .update(cx, |inbox, cx| inbox.reset_for_connection(false, cx));
         if let Some(detail) = &self.review_detail {
@@ -721,13 +668,13 @@ impl AppShell {
         }
     }
 
-    /// Configures `GrpcClient`, runs `OpsService.GetMeta`, and starts `OpsService.WatchJobs`.
+    /// Configures `GrpcClient`, runs `OpsService.GetMeta`, and starts `WorkspaceService.WatchWorkspace`.
     pub fn connect_with_config(&mut self, cfg: &ConnectionConfig, cx: &mut Context<Self>) -> bool {
         self.boot_task = None;
         self.meta_task = None;
         self.connection_generation = self.connection_generation.wrapping_add(1);
+        self.pending_learning_tasks.clear();
         self.last_meta = None;
-        self.job_snapshot = JobWatchSnapshot::default();
         if let Err(err) = cx.global::<GrpcClient>().configure(cfg) {
             self.mark_connection_failed(err.to_string(), cx);
             tracing::warn!("grpc client configuration failed: {err}");
@@ -757,7 +704,8 @@ impl AppShell {
             });
         }
         self.refresh_meta(cx);
-        self.start_job_watch(cx);
+        self.workspace_store
+            .update(cx, |store, cx| store.connect(cx));
         cx.notify();
         true
     }
@@ -819,65 +767,136 @@ impl AppShell {
         }));
     }
 
-    fn start_job_watch(&mut self, cx: &mut Context<Self>) {
-        self.stop_job_watch();
-        let generation = self.connection_generation;
-        let sub = cx.global::<GrpcClient>().watch_jobs(JOB_POLL_INTERVAL_SECS);
-        let rx = sub.receiver.clone();
-        self.job_subscription = Some(sub);
-        self.job_pump_task = Some(cx.spawn(async move |view, cx| {
-            while let Ok(event) = rx.recv().await {
-                let updated = view.update(cx, |this, cx| {
-                    if this.connection_generation != generation {
-                        return;
-                    }
-                    match event {
-                        StreamEvent::Connected => {
-                            if this.meta_task.is_none()
-                                && matches!(
-                                    this.connection_state,
-                                    ConnectionState::Disconnected
-                                        | ConnectionState::Reconnecting { .. }
-                                )
-                            {
-                                this.refresh_meta(cx);
-                            } else if matches!(this.connection_state, ConnectionState::Connected(_))
-                                && matches!(this.route, AppRoute::Reviews)
-                            {
-                                this.reviews_inbox.update(cx, |inbox, cx| {
-                                    inbox.reload_if_needed_on_recovery(cx);
-                                });
-                            }
-                        }
-                        StreamEvent::Item(snapshot) => {
-                            this.job_snapshot = snapshot;
-                        }
-                        StreamEvent::Reconnecting { attempt, error } => {
-                            this.connection_state = ConnectionState::Reconnecting {
-                                attempt,
-                                last_error: error,
-                            };
-                        }
-                        StreamEvent::Failed(err) => {
-                            this.meta_task = None;
-                            this.mark_connection_failed(err.to_string(), cx);
-                            if err.is_unauthenticated() && matches!(this.route, AppRoute::Home) {
-                                this.route = AppRoute::Settings;
-                            }
-                        }
-                    }
-                    cx.notify();
-                });
-                if updated.is_err() {
-                    break;
+    fn on_workspace_updated(&mut self, store: Entity<WorkspaceStore>, cx: &mut Context<Self>) {
+        enum SyncAction {
+            None,
+            RefreshMeta,
+            SetReconnecting { attempt: u32, last_error: String },
+            FailConnection(String),
+        }
+
+        let (stream_meta, action) = {
+            let ws = &store.read(cx).state;
+            let live_meta = if matches!(ws.stream_status, WorkspaceStreamStatus::Live { .. })
+                && matches!(self.connection_state, ConnectionState::Connected(_))
+            {
+                ws.to_server_meta()
+            } else {
+                None
+            };
+            let action = match &ws.stream_status {
+                WorkspaceStreamStatus::Live { .. }
+                    if self.meta_task.is_none()
+                        && matches!(
+                            self.connection_state,
+                            ConnectionState::Disconnected | ConnectionState::Reconnecting { .. }
+                        ) =>
+                {
+                    SyncAction::RefreshMeta
                 }
+                WorkspaceStreamStatus::Reconnecting {
+                    attempt,
+                    last_error,
+                } if self.meta_task.is_none()
+                    && matches!(
+                        self.connection_state,
+                        ConnectionState::Connected(_) | ConnectionState::Reconnecting { .. }
+                    ) =>
+                {
+                    SyncAction::SetReconnecting {
+                        attempt: *attempt,
+                        last_error: last_error.clone(),
+                    }
+                }
+                WorkspaceStreamStatus::Failed(err)
+                    if self.meta_task.is_none()
+                        && matches!(
+                            self.connection_state,
+                            ConnectionState::Connected(_) | ConnectionState::Reconnecting { .. }
+                        ) =>
+                {
+                    SyncAction::FailConnection(err.clone())
+                }
+                WorkspaceStreamStatus::Disconnected
+                | WorkspaceStreamStatus::Connecting
+                | WorkspaceStreamStatus::Live { .. }
+                | WorkspaceStreamStatus::Reconnecting { .. }
+                | WorkspaceStreamStatus::Unavailable(_)
+                | WorkspaceStreamStatus::Failed(_) => SyncAction::None,
+            };
+            (live_meta, action)
+        };
+
+        if let (ConnectionState::Connected(current), Some(mut live_meta)) =
+            (&self.connection_state, stream_meta)
+        {
+            if live_meta.version.is_empty() {
+                live_meta.version = current.version.clone();
             }
-        }));
+            if live_meta.stats.is_none() {
+                live_meta.stats = current.stats.clone();
+            }
+            self.last_meta = Some(live_meta.clone());
+            self.connection_state = ConnectionState::Connected(Box::new(live_meta));
+        }
+
+        match action {
+            SyncAction::None => {}
+            SyncAction::RefreshMeta => self.refresh_meta(cx),
+            SyncAction::SetReconnecting {
+                attempt,
+                last_error,
+            } => {
+                self.connection_state = ConnectionState::Reconnecting {
+                    attempt,
+                    last_error,
+                };
+            }
+            SyncAction::FailConnection(err) => self.mark_connection_failed(err, cx),
+        }
+
+        cx.notify();
     }
 
-    fn stop_job_watch(&mut self) {
-        self.job_pump_task = None;
-        self.job_subscription = None;
+    pub(crate) fn triage_learning(
+        &mut self,
+        id: String,
+        status: pb::LearningStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if id.trim().is_empty() || self.pending_learning_tasks.contains_key(&id) {
+            return;
+        }
+        let call = cx.read_global::<GrpcClient, _>(|client, _| {
+            client.update_learning_status(id.clone(), status)
+        });
+        let id_for_call = id.clone();
+        let task = cx.spawn_in(window, async move |view, cx| {
+            let outcome = call.recv().await;
+            let _ = view.update_in(cx, |this, window, cx| {
+                this.pending_learning_tasks.remove(&id_for_call);
+                match outcome {
+                    Ok(updated) => {
+                        this.workspace_store.update(cx, |store, cx| {
+                            store.apply_local_learning_updated(updated, cx);
+                        });
+                        let label = match status {
+                            pb::LearningStatus::Active => "Learning approved",
+                            pb::LearningStatus::Rejected => "Learning rejected",
+                            _ => "Learning updated",
+                        };
+                        push_toast(window, NotificationType::Success, label, cx);
+                    }
+                    Err(err) => {
+                        push_toast(window, NotificationType::Error, err.to_string(), cx);
+                    }
+                }
+                cx.notify();
+            });
+        });
+        self.pending_learning_tasks.insert(id, task);
+        cx.notify();
     }
 
     fn spawn_deep_link_listener(
@@ -948,190 +967,6 @@ impl AppShell {
         }));
     }
 
-    fn render_home(&self, palette: GruvboxPalette, cx: &mut Context<Self>) -> AnyElement {
-        match &self.connection_state {
-            ConnectionState::Connected(meta) => v_flex()
-                .w_full()
-                .max_w(px(1080.))
-                .gap(px(18.))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            v_flex()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(palette.fg)
-                                        .child("Krakozhia Knowledge Base"),
-                                )
-                                .child(div().text_sm().text_color(palette.fg_muted).child(
-                                    format!(
-                                        "Connected to {} · DB: {} · Inference: {}",
-                                        self.settings.grpc_url,
-                                        meta.database_status,
-                                        meta.inference_status
-                                    ),
-                                )),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("home-open-search")
-                                        .outline()
-                                        .small()
-                                        .label("Search (Cmd+K)")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.open_command_search(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("home-refresh-meta")
-                                        .primary()
-                                        .small()
-                                        .label("Refresh")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.refresh_meta(cx);
-                                        })),
-                                ),
-                        ),
-                )
-                .child(render_stats_grid(meta.stats.as_ref(), palette))
-                .child(
-                    v_flex()
-                        .p(px(16.))
-                        .rounded(px(10.))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.fg)
-                                .child("Live Enrichment Jobs Stream"),
-                        )
-                        .child(div().text_sm().text_color(palette.fg_muted).child(format!(
-                            "Pending: {} · Running: {} · Done: {} · Failed: {}",
-                            self.job_snapshot.pending,
-                            self.job_snapshot.running,
-                            self.job_snapshot.done,
-                            self.job_snapshot.failed
-                        ))),
-                )
-                .into_any_element(),
-            ConnectionState::Connecting => phase_placeholder(
-                "Connecting to Krakozhia gRPC",
-                &format!("Dialing {}", self.settings.grpc_url),
-                "Validating Bearer token via OpsService.GetMeta...",
-                "Connecting",
-                palette,
-            ),
-            ConnectionState::Reconnecting {
-                attempt,
-                last_error,
-            } => v_flex()
-                .w_full()
-                .max_w(px(1080.))
-                .gap(px(14.))
-                .child(phase_placeholder(
-                    &format!("Reconnecting (attempt #{attempt})"),
-                    &self.settings.grpc_url,
-                    last_error,
-                    "Backoff",
-                    palette,
-                ))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("reconnect-retry-now")
-                                .primary()
-                                .small()
-                                .label("Retry Now")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.refresh_meta(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("reconnect-open-settings")
-                                .outline()
-                                .small()
-                                .label("Check Connection Settings")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.navigate(AppRoute::Settings, window, cx);
-                                })),
-                        ),
-                )
-                .when_some(self.last_meta.as_ref(), |el, meta| {
-                    el.child(
-                        v_flex()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(palette.fg_muted)
-                                    .child(format!("Last known snapshot ({})", meta.version)),
-                            )
-                            .child(render_stats_grid(meta.stats.as_ref(), palette)),
-                    )
-                })
-                .into_any_element(),
-            ConnectionState::Disconnected => v_flex()
-                .w_full()
-                .max_w(px(820.))
-                .gap(px(12.))
-                .child(phase_placeholder(
-                    "Not Connected",
-                    "Configure your gRPC endpoint and Bearer token to connect.",
-                    "Use Import from CLI config in Settings for one-click setup.",
-                    "Setup Needed",
-                    palette,
-                ))
-                .child(
-                    h_flex().gap_2().child(
-                        Button::new("disconnected-open-settings")
-                            .primary()
-                            .small()
-                            .label("Open Settings")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.navigate(AppRoute::Settings, window, cx);
-                            })),
-                    ),
-                )
-                .into_any_element(),
-            ConnectionState::Failed(error) => v_flex()
-                .w_full()
-                .max_w(px(820.))
-                .gap(px(12.))
-                .child(phase_placeholder(
-                    "Connection Failed",
-                    &self.settings.grpc_url,
-                    error,
-                    "Error",
-                    palette,
-                ))
-                .child(
-                    h_flex().gap_2().child(
-                        Button::new("failed-open-settings")
-                            .primary()
-                            .small()
-                            .label("Open Settings")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.navigate(AppRoute::Settings, window, cx);
-                            })),
-                    ),
-                )
-                .into_any_element(),
-        }
-    }
-
     fn detail_title<'a>(
         &'a self,
         workspace: &'a WorkspaceState,
@@ -1175,16 +1010,57 @@ impl AppShell {
     }
 
     fn render_content(&self, palette: GruvboxPalette, cx: &mut Context<Self>) -> AnyElement {
+        let shell_weak = cx.entity().downgrade();
         match &self.route {
-            AppRoute::Home => self.render_home(palette, cx),
+            AppRoute::Home => {
+                let shell_nav = shell_weak.clone();
+                let shell_search = shell_weak.clone();
+                let shell_triage = shell_weak;
+                let pending_ids: HashSet<String> =
+                    self.pending_learning_tasks.keys().cloned().collect();
+                let workspace = &self.workspace_store.read(cx).state;
+                let handlers = DashboardHandlers {
+                    on_navigate: Rc::new(move |route, window, cx| {
+                        let _ = shell_nav.update(cx, |this, cx| this.navigate(route, window, cx));
+                    }),
+                    on_open_search: Rc::new(move |window, cx| {
+                        let _ = shell_search.update(cx, |this, cx| {
+                            this.open_command_search(window, cx);
+                        });
+                    }),
+                    on_triage_learning: Rc::new(move |id, status, window, cx| {
+                        let _ = shell_triage.update(cx, |this, cx| {
+                            this.triage_learning(id, status, window, cx);
+                        });
+                    }),
+                };
+                render_dashboard(
+                    DashboardProps {
+                        grpc_url: &self.settings.grpc_url,
+                        connection_state: &self.connection_state,
+                        workspace,
+                        pending_learning_ids: &pending_ids,
+                        now_epoch_secs: current_epoch_secs(),
+                        palette,
+                    },
+                    handlers,
+                )
+            }
             AppRoute::Settings => self.settings_view.clone().into_any_element(),
-            AppRoute::Project { name } => phase_placeholder(
-                &format!("Project: {name}"),
-                "Project dashboard, documents, notes, benchmarks, and GitHub items.",
-                &format!("Selected project slug: {name}"),
-                "Phase 6",
-                palette,
-            ),
+            AppRoute::Project { name } => {
+                let workspace = &self.workspace_store.read(cx).state;
+                render_project_overview(
+                    name,
+                    workspace,
+                    current_epoch_secs(),
+                    palette,
+                    Rc::new(move |route, window, cx| {
+                        let _ = shell_weak.update(cx, |this, cx| {
+                            this.navigate(route, window, cx);
+                        });
+                    }),
+                )
+            }
             AppRoute::Reviews => self.reviews_inbox.clone().into_any_element(),
             AppRoute::ReviewDetail { id } => {
                 if let Some(detail) = &self.review_detail {
@@ -1255,20 +1131,23 @@ impl AppShell {
                 "Phase 6",
                 palette,
             ),
-            AppRoute::Jobs => phase_placeholder(
-                "Enrichment Jobs",
-                "Live streaming OpsService.WatchJobs queue status.",
-                &format!(
-                    "Live counts: Pending: {}, Running: {}, Done: {}, Failed: {} ({} active)",
-                    self.job_snapshot.pending,
-                    self.job_snapshot.running,
-                    self.job_snapshot.done,
-                    self.job_snapshot.failed,
-                    self.job_snapshot.pending + self.job_snapshot.running,
-                ),
-                "Phase 6",
-                palette,
-            ),
+            AppRoute::Jobs => {
+                let jobs = &self.workspace_store.read(cx).state.jobs;
+                phase_placeholder(
+                    "Enrichment Jobs",
+                    "Live streaming WorkspaceService.WatchWorkspace queue counters.",
+                    &format!(
+                        "Live counts: Pending: {}, Running: {}, Done: {}, Failed: {} ({} active)",
+                        jobs.pending,
+                        jobs.running,
+                        jobs.done,
+                        jobs.failed,
+                        jobs.pending + jobs.running,
+                    ),
+                    "Phase 6",
+                    palette,
+                )
+            }
         }
     }
 }
@@ -2074,6 +1953,315 @@ mod tests {
                 sv.set_token_from_keychain(Some("stale-keychain-token".to_string()), window, cx);
                 assert_eq!(sv.token_input.read(cx).value().as_str(), "user-typed-token");
             });
+        });
+    }
+
+    fn candidate_learning(id: &str, title: &str) -> pb::Learning {
+        pb::Learning {
+            id: id.to_string(),
+            project: "krakozhia".to_string(),
+            languages: vec!["rust".to_string()],
+            category: pb::LearningCategory::Engineering as i32,
+            title: title.to_string(),
+            content: "Prefer structured named types over opaque tuples.".to_string(),
+            status: pb::LearningStatus::Candidate as i32,
+            ..Default::default()
+        }
+    }
+
+    #[gpui::test]
+    fn workspace_stream_snapshot_and_delta_updates_live_state_without_refresh_button(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let server = MockGrpcServer::start_with(MockServerConfig {
+            workspace_snapshot: Some(pb::WorkspaceSnapshot {
+                seq: 1,
+                reviews: vec![pb::ReviewSummary {
+                    review: Some(pb::Review {
+                        id: "rev-live-1".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Stream-driven dashboard".to_string(),
+                        branch: "feat/dashboard".to_string(),
+                        status: pb::ReviewStatus::Open as i32,
+                        current_revision: 1,
+                        ..Default::default()
+                    }),
+                    file_count: 4,
+                    added_lines: 120,
+                    deleted_lines: 20,
+                    ..Default::default()
+                }],
+                jobs: Some(pb::WorkspaceJobsSnapshot {
+                    counts_by_status: HashMap::from([
+                        ("pending".to_string(), 1),
+                        ("done".to_string(), 3),
+                    ]),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (shell, visual_cx) = open_shell(
+            cx,
+            DesktopSettings::default(),
+            dir.path().join("settings.json"),
+        );
+
+        visual_cx.update_entity(&shell, |this, cx| {
+            assert!(this.connect_with_config(
+                &ConnectionConfig {
+                    grpc_url: server.grpc_url.clone(),
+                    token: TEST_BEARER_TOKEN.to_string(),
+                },
+                cx,
+            ));
+        });
+
+        pump_until(
+            visual_cx,
+            "connected and initial WorkspaceSnapshot applied",
+            || {
+                visual_cx.read_entity(&shell, |this, cx| {
+                    let ws = &this.workspace_store.read(cx).state;
+                    matches!(this.connection_state(), ConnectionState::Connected(_))
+                        && ws.has_snapshot
+                        && matches!(
+                            ws.stream_status,
+                            WorkspaceStreamStatus::Live { last_seq: 1 }
+                        )
+                })
+            },
+        );
+        visual_cx.dispatch_action(NavigateHome);
+        draw_frames(visual_cx, 2);
+
+        visual_cx.read_entity(&shell, |this, cx| {
+            let ws = &this.workspace_store.read(cx).state;
+            assert_eq!(ws.reviews.len(), 1);
+            assert_eq!(ws.jobs.pending, 1);
+            assert_eq!(ws.jobs.done, 3);
+        });
+        assert!(
+            visual_cx.debug_bounds("home-refresh-meta").is_none(),
+            "Dashboard must not render manual Refresh button"
+        );
+        assert!(
+            visual_cx.debug_bounds("dashboard-open-search").is_some(),
+            "Dashboard header must render Search Cmd+K button"
+        );
+
+        server.push_workspace_delta(pb::WorkspaceDelta {
+            seq: 2,
+            change: Some(pb::workspace_delta::Change::JobsUpdated(
+                pb::WorkspaceJobsSnapshot {
+                    counts_by_status: HashMap::from([
+                        ("pending".to_string(), 0),
+                        ("running".to_string(), 2),
+                        ("done".to_string(), 4),
+                    ]),
+                    ..Default::default()
+                },
+            )),
+        });
+
+        pump_until(visual_cx, "workspace delta updates jobs live", || {
+            visual_cx.read_entity(&shell, |this, cx| {
+                let ws = &this.workspace_store.read(cx).state;
+                ws.last_seq == 2 && ws.jobs.running == 2 && ws.jobs.done == 4
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn dashboard_inline_learning_triage_approve_and_reject_sends_grpc_and_evicts_candidate(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let server = MockGrpcServer::start_with(MockServerConfig {
+            workspace_snapshot: Some(pb::WorkspaceSnapshot {
+                seq: 1,
+                candidate_learnings: vec![
+                    candidate_learning("cand-approve", "Approve me"),
+                    candidate_learning("cand-reject", "Reject me"),
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (shell, visual_cx) = open_shell(
+            cx,
+            DesktopSettings::default(),
+            dir.path().join("settings.json"),
+        );
+
+        visual_cx.update_entity(&shell, |this, cx| {
+            assert!(this.connect_with_config(
+                &ConnectionConfig {
+                    grpc_url: server.grpc_url.clone(),
+                    token: TEST_BEARER_TOKEN.to_string(),
+                },
+                cx,
+            ));
+        });
+
+        pump_until(visual_cx, "connected with two candidate learnings", || {
+            visual_cx.read_entity(&shell, |this, cx| {
+                matches!(this.connection_state(), ConnectionState::Connected(_))
+                    && this
+                        .workspace_store
+                        .read(cx)
+                        .state
+                        .candidate_learnings
+                        .len()
+                        == 2
+            })
+        });
+        visual_cx.dispatch_action(NavigateHome);
+        draw_frames(visual_cx, 2);
+
+        let approve_bounds = visual_cx
+            .debug_bounds("dashboard-approve-learning:cand-approve")
+            .expect("approve button debug bounds");
+        visual_cx.simulate_click(approve_bounds.center(), Modifiers::none());
+
+        pump_until(
+            visual_cx,
+            "approve learning RPC completes and evicts candidate",
+            || {
+                let updates = server.recorded_learning_updates();
+                updates.len() == 1
+                    && visual_cx.read_entity(&shell, |this, cx| {
+                        this.workspace_store
+                            .read(cx)
+                            .state
+                            .candidate_learnings
+                            .iter()
+                            .all(|l| l.id != "cand-approve")
+                    })
+            },
+        );
+        draw_frames(visual_cx, 2);
+
+        let reject_bounds = visual_cx
+            .debug_bounds("dashboard-reject-learning:cand-reject")
+            .expect("reject button debug bounds");
+        visual_cx.simulate_click(reject_bounds.center(), Modifiers::none());
+
+        pump_until(
+            visual_cx,
+            "reject learning RPC completes and empties queue",
+            || {
+                let updates = server.recorded_learning_updates();
+                updates.len() == 2
+                    && visual_cx.read_entity(&shell, |this, cx| {
+                        this.workspace_store
+                            .read(cx)
+                            .state
+                            .candidate_learnings
+                            .is_empty()
+                    })
+            },
+        );
+
+        let updates = server.recorded_learning_updates();
+        assert_eq!(updates[0].id, "cand-approve");
+        assert_eq!(updates[0].status, pb::LearningStatus::Active);
+        assert_eq!(updates[1].id, "cand-reject");
+        assert_eq!(updates[1].status, pb::LearningStatus::Rejected);
+    }
+
+    #[gpui::test]
+    fn nav_history_back_and_forward_traverses_routes_via_actions(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (shell, visual_cx) = open_shell(
+            cx,
+            DesktopSettings::default(),
+            dir.path().join("settings.json"),
+        );
+
+        visual_cx.dispatch_action(NavigateHome);
+        visual_cx.dispatch_action(NavigateReviews);
+        visual_cx.dispatch_action(NavigateTutorials);
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert_eq!(this.route(), &AppRoute::Tutorials);
+        });
+
+        visual_cx.dispatch_action(NavigateBack);
+        draw_frames(visual_cx, 1);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert_eq!(this.route(), &AppRoute::Reviews);
+        });
+
+        visual_cx.dispatch_action(NavigateBack);
+        draw_frames(visual_cx, 1);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert_eq!(this.route(), &AppRoute::Home);
+        });
+
+        visual_cx.dispatch_action(NavigateForward);
+        draw_frames(visual_cx, 1);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert_eq!(this.route(), &AppRoute::Reviews);
+        });
+
+        // Navigating to a new route clears forward history.
+        visual_cx.dispatch_action(NavigateJobs);
+        visual_cx.dispatch_action(NavigateForward);
+        draw_frames(visual_cx, 1);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert_eq!(this.route(), &AppRoute::Jobs);
+        });
+    }
+
+    #[gpui::test]
+    fn command_search_local_quick_jumps_and_palette_actions_execute_locally(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let (shell, visual_cx) = open_shell(
+            cx,
+            DesktopSettings::default(),
+            dir.path().join("settings.json"),
+        );
+
+        visual_cx.dispatch_action(NavigateHome);
+        draw_frames(visual_cx, 2);
+
+        // Open Cmd+K with empty query, pick page #1 ("Reviews"), and confirm locally.
+        visual_cx.simulate_keystrokes("cmd-k");
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_keystrokes("down enter");
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert!(!this.is_search_open());
+            assert_eq!(this.route(), &AppRoute::Reviews);
+            assert!(!this.settings().rail_collapsed);
+        });
+
+        // Open Cmd+K again, move down 9 steps to "Toggle Sidebar", and confirm.
+        visual_cx.simulate_keystrokes("cmd-k");
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_keystrokes("down down down down down down down down down enter");
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert!(!this.is_search_open());
+            assert!(this.settings().rail_collapsed);
+            assert_eq!(this.settings().theme, ThemePreference::Dark);
+        });
+
+        // Open Cmd+K again, move down 10 steps to "Cycle Theme", and confirm.
+        visual_cx.simulate_keystrokes("cmd-k");
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_keystrokes("down down down down down down down down down down enter");
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert!(!this.is_search_open());
+            assert_eq!(this.settings().theme, ThemePreference::Light);
         });
     }
 }

@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod command_search;
+pub mod dashboard;
 pub mod diff_builder;
 pub mod mermaid;
 pub mod rail;
@@ -15,7 +16,7 @@ pub use actions::{
     NavigateReviews, NavigateTutorials, OpenCommandSearch, OpenSettings, QuitApp, SEARCH_CONTEXT,
     SHELL_CONTEXT, ToggleRail, bind_keys, install_menus,
 };
-pub use command_search::{CommandSearch, CommandSearchEvent};
+pub use command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
 pub use settings_view::{SettingsEvent, SettingsView};
 pub use shell::AppShell;
 
