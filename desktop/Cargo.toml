@@ -43,7 +43,7 @@ redundant_clone = "warn"
 [package.metadata.bundle]
 name = "Krakozhia"
 identifier = "me.rustatian.krakozhia.desktop"
-icon = ["assets/icons/krakozhia-app-icon.png"]
+icon = ["assets/icons/krakozhia-app-icon.svg"]
 category = "public.app-category.developer-tools"
 short_description = "Native macOS GPUI client for Krakozhia"
 
