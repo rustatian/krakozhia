@@ -5585,7 +5585,10 @@ async fn review_overview_code_jump_back_restores_tab_and_scroll_offset(cx: &mut 
     let saved_y = visual_cx.read_entity(&detail_entity, |view, _| {
         view.overview_scroll_handle.offset().y
     });
-    assert!(saved_y < gpui::px(0.), "overview should start scrolled: {saved_y:?}");
+    assert!(
+        saved_y < gpui::px(0.),
+        "overview should start scrolled: {saved_y:?}"
+    );
 
     let jumped = visual_cx.update(|window, cx| {
         detail_entity.update(cx, |view, cx| {
@@ -5601,9 +5604,8 @@ async fn review_overview_code_jump_back_restores_tab_and_scroll_offset(cx: &mut 
         assert!(view.can_go_back());
     });
 
-    let went_back = visual_cx.update(|window, cx| {
-        detail_entity.update(cx, |view, cx| view.go_back(window, cx))
-    });
+    let went_back = visual_cx
+        .update(|window, cx| detail_entity.update(cx, |view, cx| view.go_back(window, cx)));
     assert!(went_back);
     draw_frames(visual_cx, 3);
 
@@ -5617,15 +5619,17 @@ async fn review_overview_code_jump_back_restores_tab_and_scroll_offset(cx: &mut 
         assert!(view.can_go_forward());
     });
 
-    let went_forward = visual_cx.update(|window, cx| {
-        detail_entity.update(cx, |view, cx| view.go_forward(window, cx))
-    });
+    let went_forward = visual_cx
+        .update(|window, cx| detail_entity.update(cx, |view, cx| view.go_forward(window, cx)));
     assert!(went_forward);
     draw_frames(visual_cx, 2);
 
     visual_cx.read_entity(&detail_entity, |view, _| {
         assert_eq!(view.active_tab, ReviewTab::Changes);
-        assert_eq!(view.selected_file_path.as_deref(), Some(first_file.as_str()));
+        assert_eq!(
+            view.selected_file_path.as_deref(),
+            Some(first_file.as_str())
+        );
     });
 }
 
@@ -5676,7 +5680,8 @@ async fn shell_navigate_back_unwinds_intra_review_history_before_route(cx: &mut 
 
     // Back #1 returns from Changes to Overview within ReviewDetail.
     visual_cx.update(|window, cx| {
-        h.shell.update(cx, |shell, cx| shell.navigate_back(window, cx));
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_back(window, cx));
     });
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&h.shell, |shell, cx| {
@@ -5691,7 +5696,8 @@ async fn shell_navigate_back_unwinds_intra_review_history_before_route(cx: &mut 
 
     // Back #2 returns from Overview to Changes within ReviewDetail.
     visual_cx.update(|window, cx| {
-        h.shell.update(cx, |shell, cx| shell.navigate_back(window, cx));
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_back(window, cx));
     });
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&h.shell, |shell, cx| {
@@ -5706,7 +5712,8 @@ async fn shell_navigate_back_unwinds_intra_review_history_before_route(cx: &mut 
 
     // Back #3 exits ReviewDetail back to Reviews inbox.
     visual_cx.update(|window, cx| {
-        h.shell.update(cx, |shell, cx| shell.navigate_back(window, cx));
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_back(window, cx));
     });
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&h.shell, |shell, _| {
@@ -5715,7 +5722,8 @@ async fn shell_navigate_back_unwinds_intra_review_history_before_route(cx: &mut 
 
     // Forward re-enters ReviewDetail.
     visual_cx.update(|window, cx| {
-        h.shell.update(cx, |shell, cx| shell.navigate_forward(window, cx));
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_forward(window, cx));
     });
     draw_frames(visual_cx, 2);
     visual_cx.read_entity(&h.shell, |shell, _| {

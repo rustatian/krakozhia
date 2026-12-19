@@ -25,13 +25,16 @@ use crate::ui::code_diff::{
 };
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
-    SegmentOption, action_button, composer_card, copy_button, disclosure_button, empty_state,
-    error_panel, markdown_view, neutral_badge, section_header, segmented_control, surface_card,
-    tone_badge, tree_filter_field,
+    PaneResizeDrag, SegmentOption, action_button, composer_card, copy_button, disclosure_button,
+    empty_state, error_panel, markdown_view, neutral_badge, section_header, segmented_control,
+    surface_card, tone_badge, tree_filter_field, vertical_resize_handle,
 };
 use crate::ui::review::badges::{file_change_style, now_unix_secs};
 
-use super::detail::{GuidedDiffKey, TutorialDetailView, TutorialInlineComposerState};
+use super::detail::{
+    GuidedDiffKey, TUTORIAL_FILES_PANE_DEFAULT_W, TutorialDetailView, TutorialInlineComposerState,
+    TutorialPaneResize, TutorialResizeTarget,
+};
 use super::discussion::{
     CommentCardOptions, filter_visible_notes, lines_overlap, note_ids_rendered_in_sections,
 };
@@ -1415,13 +1418,11 @@ impl TutorialDetailView {
         let left_tree = self.files_pane_open.then(|| {
             let view_clear = view.clone();
             v_flex()
-                .w(px(Metrics::SIDEBAR_W))
+                .w(px(self.files_pane_width))
                 .flex_shrink_0()
                 .h_full()
                 .min_h_0()
                 .bg(palette.surface)
-                .border_r_1()
-                .border_color(palette.border)
                 .p(px(8.))
                 .gap(px(8.))
                 .child(tree_filter_field(
@@ -2109,13 +2110,43 @@ impl TutorialDetailView {
                 .child(col)
         });
 
+        let view_files_start = cx.entity();
+        let view_files_reset = cx.entity();
+        let files_dragging = self
+            .resizing_pane
+            .is_some_and(|r| r.target == TutorialResizeTarget::FilesPane);
+
         h_flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .when_some(left_tree, |el, tree_pane| el.child(tree_pane))
+            .when_some(left_tree, |el, tree_pane| {
+                el.child(tree_pane).child(vertical_resize_handle(
+                    "tut-files-resize-handle",
+                    files_dragging,
+                    palette,
+                    move |start_x, _, cx| {
+                        view_files_start.update(cx, |this, cx| {
+                            this.resizing_pane = Some(TutorialPaneResize {
+                                target: TutorialResizeTarget::FilesPane,
+                                drag: PaneResizeDrag {
+                                    start_x,
+                                    start_width: this.files_pane_width,
+                                },
+                            });
+                            cx.notify();
+                        });
+                    },
+                    move |_, cx| {
+                        view_files_reset.update(cx, |this, cx| {
+                            this.files_pane_width = TUTORIAL_FILES_PANE_DEFAULT_W;
+                            cx.notify();
+                        });
+                    },
+                ))
+            })
             .child(center_pane)
             .when_some(checks_drawer, |el, drawer| el.child(drawer))
             .into_any_element()

@@ -171,6 +171,9 @@ struct StreamSelectTarget {
 pub(super) const FILES_PANE_DEFAULT_W: f32 = 270.0;
 pub(super) const FILES_PANE_MIN_W: f32 = 220.0;
 pub(super) const FILES_PANE_MAX_W: f32 = 480.0;
+pub(super) const OVERVIEW_RAIL_DEFAULT_W: f32 = 280.0;
+pub(super) const OVERVIEW_RAIL_MIN_W: f32 = 220.0;
+pub(super) const OVERVIEW_RAIL_MAX_W: f32 = 480.0;
 
 #[derive(Debug, Clone)]
 pub(super) struct PendingJump {
@@ -276,6 +279,8 @@ pub struct ReviewDetailView {
     pub(super) overview_branch_summary_expanded: bool,
     pub(super) overview_scroll_handle: ScrollHandle,
     pub(super) overview_rail_scroll_handle: ScrollHandle,
+    pub(super) overview_rail_width: f32,
+    pub(super) resizing_overview_rail: Option<PaneResizeDrag>,
     pub(super) findings_scroll_handle: ScrollHandle,
     pub(super) discussion_scroll_handle: ScrollHandle,
     pub(super) expanded_code_refs: HashSet<String>,
@@ -414,6 +419,8 @@ impl ReviewDetailView {
             overview_branch_summary_expanded: false,
             overview_scroll_handle: ScrollHandle::new(),
             overview_rail_scroll_handle: ScrollHandle::new(),
+            overview_rail_width: OVERVIEW_RAIL_DEFAULT_W,
+            resizing_overview_rail: None,
             findings_scroll_handle: ScrollHandle::new(),
             discussion_scroll_handle: ScrollHandle::new(),
             expanded_code_refs: HashSet::new(),
@@ -1731,7 +1738,14 @@ impl ReviewDetailView {
     ) {
         let target_line = line.max(1);
         if self.detail.is_some() {
-            self.apply_local_jump(&file_path, DiffSide::Modified, target_line, false, window, cx);
+            self.apply_local_jump(
+                &file_path,
+                DiffSide::Modified,
+                target_line,
+                false,
+                window,
+                cx,
+            );
         } else {
             self.pending_jump = Some(PendingJump {
                 file_path,

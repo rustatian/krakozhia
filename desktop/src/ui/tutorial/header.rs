@@ -3,6 +3,7 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
+use gpui_component::tooltip::Tooltip;
 use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -21,6 +22,22 @@ use super::{
     TutorialDetailEvent, TutorialSelection, format_short_sha, tutorial_status_style,
     worker_presence_style,
 };
+
+pub(super) fn format_step_rail_title(step_index: i32, title: &str) -> String {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let step_colon = format!("step {step_index}:");
+    let step_space = format!("step {step_index} ");
+    let num_dot = format!("{step_index}.");
+    if lower.starts_with(&step_colon)
+        || lower.starts_with(&step_space)
+        || lower.starts_with(&num_dot)
+    {
+        trimmed.to_string()
+    } else {
+        format!("{step_index}. {trimmed}")
+    }
+}
 
 fn effective_worker_status(
     raw_status: pb::WorkerPresenceStatus,
@@ -387,7 +404,7 @@ impl TutorialDetailView {
                 })
                 .border_1()
                 .border_color(if overview_active {
-                    palette.accent
+                    palette.border_strong
                 } else {
                     gpui::transparent_black()
                 })
@@ -414,7 +431,7 @@ impl TutorialDetailView {
                                     IconName::BookOpen,
                                     px(ICON_MICRO),
                                     if overview_active {
-                                        palette.accent
+                                        palette.fg
                                     } else {
                                         palette.fg_muted
                                     },
@@ -449,6 +466,8 @@ impl TutorialDetailView {
             let active = self.selection == TutorialSelection::Step(idx);
             let open_q = open_question_counts_for_step(&detail.comments, idx, false);
             let sha = format_short_sha(&step.commit_sha);
+            let display_title = format_step_rail_title(idx, &step.title);
+            let full_title = SharedString::from(display_title.clone());
 
             items = items.child(
                 div()
@@ -466,10 +485,11 @@ impl TutorialDetailView {
                     })
                     .border_1()
                     .border_color(if active {
-                        palette.accent
+                        palette.border_strong
                     } else {
                         gpui::transparent_black()
                     })
+                    .tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
                     .when(!active, |el| {
                         el.hover(move |s| s.bg(palette.hover).border_color(palette.border_subtle))
                     })
@@ -480,7 +500,7 @@ impl TutorialDetailView {
                         h_flex()
                             .w_full()
                             .min_w_0()
-                            .items_center()
+                            .items_start()
                             .justify_between()
                             .gap(px(6.))
                             .child(
@@ -488,21 +508,21 @@ impl TutorialDetailView {
                                     .flex_1()
                                     .min_w_0()
                                     .text_size(px(Metrics::TYPE_DESC))
+                                    .line_height(px(17.))
                                     .font_weight(if active {
                                         gpui::FontWeight::SEMIBOLD
                                     } else {
                                         gpui::FontWeight::MEDIUM
                                     })
                                     .text_color(if active { palette.fg } else { palette.fg_muted })
-                                    .truncate()
-                                    .child(format!("{idx}. {}", step.title)),
+                                    .child(display_title),
                             )
                             .when(step.completed, |el| {
-                                el.child(lucide_icon(
+                                el.child(div().flex_shrink_0().pt(px(2.)).child(lucide_icon(
                                     IconName::CircleCheck,
                                     px(ICON_MICRO),
                                     palette.ok,
-                                ))
+                                )))
                             }),
                     )
                     .when(!sha.is_empty() || open_q > 0, |el| {
@@ -538,13 +558,11 @@ impl TutorialDetailView {
         };
 
         v_flex()
-            .w(px(Metrics::SIDEBAR_W))
+            .w(px(self.curriculum_rail_width))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
             .bg(palette.surface)
-            .border_r_1()
-            .border_color(palette.border)
             .child(
                 v_flex()
                     .flex_shrink_0()
@@ -636,5 +654,62 @@ impl TutorialDetailView {
                     )),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_step_rail_title;
+
+    #[test]
+    fn format_step_rail_title_deduplicates_existing_prefixes() {
+        struct TitleCase {
+            name: &'static str,
+            step_index: i32,
+            raw: &'static str,
+            expected: &'static str,
+        }
+
+        let cases = [
+            TitleCase {
+                name: "deduplicates Step N colon prefix",
+                step_index: 0,
+                raw: "Step 0: Workspace and CLI",
+                expected: "Step 0: Workspace and CLI",
+            },
+            TitleCase {
+                name: "deduplicates lowercase step N space prefix",
+                step_index: 1,
+                raw: "step 1 building cache",
+                expected: "step 1 building cache",
+            },
+            TitleCase {
+                name: "deduplicates N dot prefix",
+                step_index: 2,
+                raw: "2. Already numbered",
+                expected: "2. Already numbered",
+            },
+            TitleCase {
+                name: "adds index prefix to plain title",
+                step_index: 3,
+                raw: "Wire Live Stream",
+                expected: "3. Wire Live Stream",
+            },
+            TitleCase {
+                name: "trims surrounding whitespace before checking prefix",
+                step_index: 4,
+                raw: "  Step 4: Verification  ",
+                expected: "Step 4: Verification",
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                format_step_rail_title(case.step_index, case.raw),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
     }
 }

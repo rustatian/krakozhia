@@ -2705,9 +2705,8 @@ async fn tutorial_overview_code_jump_back_restores_selection_and_scroll(cx: &mut
         });
     });
     draw_frames(visual_cx, 2);
-    let saved_y = visual_cx.read_entity(&tut_entity, |tut, _| {
-        tut.overview_scroll_handle.offset().y
-    });
+    let saved_y =
+        visual_cx.read_entity(&tut_entity, |tut, _| tut.overview_scroll_handle.offset().y);
     assert!(
         saved_y < gpui::px(0.),
         "tutorial overview should start scrolled: {saved_y:?}"
@@ -2726,7 +2725,8 @@ async fn tutorial_overview_code_jump_back_restores_selection_and_scroll(cx: &mut
     draw_frames(visual_cx, 2);
 
     visual_cx.update(|window, cx| {
-        h.shell.update(cx, |shell, cx| shell.navigate_back(window, cx));
+        h.shell
+            .update(cx, |shell, cx| shell.navigate_back(window, cx));
     });
     draw_frames(visual_cx, 3);
 

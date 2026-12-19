@@ -5,9 +5,9 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ListOffset, ParentElement as _, Pixels, Point, Render,
-    ScrollHandle, ScrollStrategy, SharedString, Styled as _, Subscription, SystemNotification,
-    Task, WeakEntity, Window, div, px,
+    InteractiveElement as _, IntoElement, ListOffset, MouseButton, ParentElement as _, Pixels,
+    Point, Render, ScrollHandle, ScrollStrategy, SharedString, Styled as _, Subscription,
+    SystemNotification, Task, WeakEntity, Window, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
@@ -34,7 +34,10 @@ use crate::ui::code_diff::{
     DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState, build_diff_from_tutorial,
     build_excerpt_file_for_tutorial, build_full_file_for_tutorial, extract_tutorial_code_snippet,
 };
-use crate::ui::kit::{Metrics, empty_state, error_panel, surface_card};
+use crate::ui::kit::{
+    Metrics, PaneResizeDrag, clamp_pane_width, empty_state, error_panel, surface_card,
+    vertical_resize_handle,
+};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 
@@ -48,6 +51,25 @@ use super::{
 const STEP_CACHE_CAPACITY: usize = 16;
 const WATCH_REFRESH_DEBOUNCE: Duration = Duration::from_millis(150);
 const MAX_INTRA_VIEW_HISTORY: usize = 64;
+
+pub(super) const CURRICULUM_RAIL_DEFAULT_W: f32 = 260.0;
+pub(super) const CURRICULUM_RAIL_MIN_W: f32 = 200.0;
+pub(super) const CURRICULUM_RAIL_MAX_W: f32 = 440.0;
+pub(super) const TUTORIAL_FILES_PANE_DEFAULT_W: f32 = 240.0;
+pub(super) const TUTORIAL_FILES_PANE_MIN_W: f32 = 180.0;
+pub(super) const TUTORIAL_FILES_PANE_MAX_W: f32 = 420.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TutorialResizeTarget {
+    CurriculumRail,
+    FilesPane,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct TutorialPaneResize {
+    pub(super) target: TutorialResizeTarget,
+    pub(super) drag: PaneResizeDrag,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct TutorialJumpCheckpoint {
@@ -225,7 +247,10 @@ pub struct TutorialDetailView {
     pub(super) diff_mode: DiffMode,
     pub(super) show_full_context: bool,
     pub(super) curriculum_rail_open: bool,
+    pub(super) curriculum_rail_width: f32,
     pub(super) files_pane_open: bool,
+    pub(super) files_pane_width: f32,
+    pub(super) resizing_pane: Option<TutorialPaneResize>,
     pub(super) checks_drawer_open: bool,
     pub(super) diff_state: Entity<DiffState>,
     pub(super) tree_state: Entity<TreeState>,
@@ -377,7 +402,10 @@ impl TutorialDetailView {
             diff_mode: DiffMode::Unified,
             show_full_context: false,
             curriculum_rail_open: true,
+            curriculum_rail_width: CURRICULUM_RAIL_DEFAULT_W,
             files_pane_open: true,
+            files_pane_width: TUTORIAL_FILES_PANE_DEFAULT_W,
+            resizing_pane: None,
             checks_drawer_open: false,
             diff_state,
             tree_state,
@@ -772,12 +800,7 @@ impl TutorialDetailView {
         self.select_overview_inner(true, window, cx);
     }
 
-    fn select_overview_inner(
-        &mut self,
-        record: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn select_overview_inner(&mut self, record: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.selection == TutorialSelection::Overview {
             return;
         }
@@ -2330,10 +2353,69 @@ impl Render for TutorialDetailView {
                 }
             };
 
+            let view_move = cx.entity();
+            let view_up = cx.entity();
+            let view_up_out = cx.entity();
+            let view_rail_start = cx.entity();
+            let view_rail_reset = cx.entity();
+            let rail_dragging = self
+                .resizing_pane
+                .is_some_and(|r| r.target == TutorialResizeTarget::CurriculumRail);
+
             return v_flex()
                 .id("tut-detail-root")
                 .key_context(TUTORIAL_DETAIL_CONTEXT)
                 .track_focus(&self.focus_handle)
+                .on_mouse_move(move |ev, _, cx| {
+                    view_move.update(cx, |this, cx| {
+                        let Some(resize) = this.resizing_pane else {
+                            return;
+                        };
+                        let delta = f32::from(ev.position.x - resize.drag.start_x);
+                        match resize.target {
+                            TutorialResizeTarget::CurriculumRail => {
+                                let next = clamp_pane_width(
+                                    resize.drag.start_width,
+                                    delta,
+                                    CURRICULUM_RAIL_MIN_W,
+                                    CURRICULUM_RAIL_MAX_W,
+                                    false,
+                                );
+                                if (next - this.curriculum_rail_width).abs() > 0.5 {
+                                    this.curriculum_rail_width = next;
+                                    cx.notify();
+                                }
+                            }
+                            TutorialResizeTarget::FilesPane => {
+                                let next = clamp_pane_width(
+                                    resize.drag.start_width,
+                                    delta,
+                                    TUTORIAL_FILES_PANE_MIN_W,
+                                    TUTORIAL_FILES_PANE_MAX_W,
+                                    false,
+                                );
+                                if (next - this.files_pane_width).abs() > 0.5 {
+                                    this.files_pane_width = next;
+                                    cx.notify();
+                                }
+                            }
+                        }
+                    });
+                })
+                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                    view_up.update(cx, |this, cx| {
+                        if this.resizing_pane.take().is_some() {
+                            cx.notify();
+                        }
+                    });
+                })
+                .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                    view_up_out.update(cx, |this, cx| {
+                        if this.resizing_pane.take().is_some() {
+                            cx.notify();
+                        }
+                    });
+                })
                 .on_action(cx.listener(|this, _: &PrevTutorialStep, window, cx| {
                     this.step_prev(window, cx);
                 }))
@@ -2364,7 +2446,31 @@ impl Render for TutorialDetailView {
                         .w_full()
                         .overflow_hidden()
                         .when(self.curriculum_rail_open, |el| {
-                            el.child(self.render_step_rail(&detail, palette, cx))
+                            el.child(self.render_step_rail(&detail, palette, cx)).child(
+                                vertical_resize_handle(
+                                    "tut-curriculum-resize-handle",
+                                    rail_dragging,
+                                    palette,
+                                    move |start_x, _, cx| {
+                                        view_rail_start.update(cx, |this, cx| {
+                                            this.resizing_pane = Some(TutorialPaneResize {
+                                                target: TutorialResizeTarget::CurriculumRail,
+                                                drag: PaneResizeDrag {
+                                                    start_x,
+                                                    start_width: this.curriculum_rail_width,
+                                                },
+                                            });
+                                            cx.notify();
+                                        });
+                                    },
+                                    move |_, cx| {
+                                        view_rail_reset.update(cx, |this, cx| {
+                                            this.curriculum_rail_width = CURRICULUM_RAIL_DEFAULT_W;
+                                            cx.notify();
+                                        });
+                                    },
+                                ),
+                            )
                         })
                         .child(main_content),
                 );

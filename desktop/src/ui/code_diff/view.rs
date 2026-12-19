@@ -2109,15 +2109,30 @@ mod tests {
         visual_cx.simulate_click(point(bounds.right() - px(40.), mid_y), Modifiers::default());
         draw_frames(visual_cx, 2);
         assert_eq!(suffix_clicks.get(), 1);
-        let collapsed_after_suffix =
-            visual_cx.update(|_, cx| diff_state.read(cx).is_file_collapsed(&"backend/internal/api/reviews.go".into()));
-        assert!(!collapsed_after_suffix, "clicking suffix must not collapse file");
+        let collapsed_after_suffix = visual_cx.update(|_, cx| {
+            diff_state
+                .read(cx)
+                .is_file_collapsed(&"backend/internal/api/reviews.go".into())
+        });
+        assert!(
+            !collapsed_after_suffix,
+            "clicking suffix must not collapse file"
+        );
 
         // Click open middle space of left header region: must collapse the file.
-        visual_cx.simulate_click(point(bounds.origin.x + bounds.size.width / 2.0, mid_y), Modifiers::default());
+        visual_cx.simulate_click(
+            point(bounds.origin.x + bounds.size.width / 2.0, mid_y),
+            Modifiers::default(),
+        );
         draw_frames(visual_cx, 2);
-        let collapsed_after_header =
-            visual_cx.update(|_, cx| diff_state.read(cx).is_file_collapsed(&"backend/internal/api/reviews.go".into()));
-        assert!(collapsed_after_header, "clicking left header region must collapse file");
+        let collapsed_after_header = visual_cx.update(|_, cx| {
+            diff_state
+                .read(cx)
+                .is_file_collapsed(&"backend/internal/api/reviews.go".into())
+        });
+        assert!(
+            collapsed_after_header,
+            "clicking left header region must collapse file"
+        );
     }
 }
