@@ -611,6 +611,62 @@ fn render_list_row(
     rendered
 }
 
+fn render_annotation_tray(
+    left_pad: f32,
+    content: impl IntoElement,
+    cfg: &RenderConfig,
+    palette: ThemePalette,
+) -> gpui::Div {
+    pin_to_viewport(
+        div()
+            .w_full()
+            .min_w_0()
+            .pl(px(left_pad))
+            .pr(px(12.))
+            .py(px(10.))
+            .bg(palette.diff_comment_bg)
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(680.))
+                    .min_w_0()
+                    .gap(px(8.))
+                    .child(content),
+            ),
+        cfg,
+    )
+}
+
+fn unified_gutter_width(cfg: &RenderConfig, single_column: bool) -> f32 {
+    let bar_w = if cfg.change_indicator == DiffChangeIndicator::Bars {
+        3.0
+    } else {
+        0.0
+    };
+    let marker_w = if cfg.overlays.gutter_markers.is_empty() {
+        0.0
+    } else {
+        MARKER_SLOT_WIDTH_PX
+    };
+    let ln_w = if cfg.show_line_numbers {
+        if single_column {
+            LINE_NUM_WIDTH_PX
+        } else {
+            LINE_NUM_WIDTH_PX * 2.0
+        }
+    } else {
+        0.0
+    };
+    let sign_w = if cfg.change_indicator == DiffChangeIndicator::Signs
+        || (!single_column && cfg.change_indicator == DiffChangeIndicator::Bars)
+    {
+        14.0
+    } else {
+        0.0
+    };
+    bar_w + ADD_BTN_WIDTH_PX + marker_w + ln_w + sign_w + 8.0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_file_header_row(
     row_ix: usize,
@@ -696,21 +752,16 @@ fn render_file_header_row(
     if let (Some(anns), Some(render_ann)) = (file_anns, &cfg.render_annotation)
         && !anns.is_empty()
     {
-        let mut stack = v_flex().w_full().min_w_0().child(header);
+        let mut ann_stack = v_flex().w_full().min_w_0().gap(px(8.));
         for ann in anns {
-            stack = stack.child(pin_to_viewport(
-                div()
-                    .min_w_0()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .bg(palette.bg)
-                    .border_b_1()
-                    .border_color(palette.border_subtle)
-                    .child(render_ann(ann, window, cx)),
-                cfg,
-            ));
+            ann_stack = ann_stack.child(render_ann(ann, window, cx));
         }
-        return stack.into_any_element();
+        return v_flex()
+            .w_full()
+            .min_w_0()
+            .child(header)
+            .child(render_annotation_tray(16.0, ann_stack, cfg, palette))
+            .into_any_element();
     }
 
     header.into_any_element()
@@ -1192,28 +1243,49 @@ fn render_unified_line_row(
         anchor
     };
 
+    let row_group = SharedString::from(format!("code-diff-row-grp-{row_ix}"));
+    let show_marker_col = !cfg.overlays.gutter_markers.is_empty();
     let add_btn = if let (Some(on_add), Some(add_anchor)) = (&cfg.on_add_annotation, add_anchor) {
         let on_add = Rc::clone(on_add);
         let state_add = state_entity.clone();
         let path_add = doc.path().clone();
+        let interactive_hover = palette.interactive.opacity(0.88);
         div()
-            .id(("code-diff-add", row_ix))
             .w(px(ADD_BTN_WIDTH_PX))
             .h(px(LINE_HEIGHT_PX))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
-            .text_color(palette.fg_subtle)
-            .opacity(0.65)
-            .hover(move |s| s.opacity(1.0).bg(palette.hover).text_color(palette.accent))
-            .on_click(move |_, window, cx| {
-                let pos = DiffLinePosition::new(path_add.clone(), add_anchor.side, add_anchor.line);
-                let range = state_add.read(cx).range_for_add_button(pos);
-                on_add(&range, window, cx);
-            })
-            .child(Icon::new(IconName::Plus).size(px(11.)))
+            .child(
+                div()
+                    .id(("code-diff-add", row_ix))
+                    .w(px(18.))
+                    .h(px(18.))
+                    .rounded(px(Metrics::RADIUS_SM))
+                    .bg(palette.interactive)
+                    .shadow_xs()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(gpui::white())
+                    .when(!selected, |el| {
+                        el.opacity(0.0)
+                            .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                    })
+                    .hover(move |s| s.bg(interactive_hover))
+                    .on_click(move |_, window, cx| {
+                        let pos = DiffLinePosition::new(
+                            path_add.clone(),
+                            add_anchor.side,
+                            add_anchor.line,
+                        );
+                        let range = state_add.read(cx).range_for_add_button(pos);
+                        on_add(&range, window, cx);
+                    })
+                    .child(Icon::new(IconName::Plus).size(px(11.))),
+            )
             .into_any_element()
     } else {
         div()
@@ -1275,6 +1347,7 @@ fn render_unified_line_row(
 
     let line_row = h_flex()
         .id(("code-diff-row", row_ix))
+        .group(row_group)
         .w_full()
         .min_w_0()
         .min_h(px(LINE_HEIGHT_PX))
@@ -1294,7 +1367,7 @@ fn render_unified_line_row(
             )
         })
         .child(add_btn)
-        .child(marker_slot)
+        .when(show_marker_col, |el| el.child(marker_slot))
         .when(cfg.show_line_numbers && !single_column, |el| {
             el.child(num_cell(
                 "code-diff-old-ln",
@@ -1339,21 +1412,21 @@ fn render_unified_line_row(
     if !anns.is_empty()
         && let Some(render_ann) = &cfg.render_annotation
     {
-        let mut stack = v_flex().w_full().min_w_0().child(line_row);
+        let mut ann_stack = v_flex().w_full().min_w_0().gap(px(8.));
         for ann in anns {
-            stack = stack.child(pin_to_viewport(
-                div()
-                    .min_w_0()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .bg(palette.bg)
-                    .border_y_1()
-                    .border_color(palette.border_subtle)
-                    .child(render_ann(ann, window, cx)),
-                cfg,
-            ));
+            ann_stack = ann_stack.child(render_ann(ann, window, cx));
         }
-        return stack.into_any_element();
+        return v_flex()
+            .w_full()
+            .min_w_0()
+            .child(line_row)
+            .child(render_annotation_tray(
+                unified_gutter_width(cfg, single_column),
+                ann_stack,
+                cfg,
+                palette,
+            ))
+            .into_any_element();
     }
 
     line_row.into_any_element()
@@ -1431,28 +1504,45 @@ fn render_split_side_cell(
         DiffHoverHighlight::LineNumber | DiffHoverHighlight::Both
     );
 
+    let cell_group = SharedString::from(format!("{row_id_tag}-grp-{row_ix}"));
+    let show_marker_col = !cfg.overlays.gutter_markers.is_empty();
     let add_btn = if let (Some(on_add), Some(num)) = (&cfg.on_add_annotation, line_no) {
         let on_add = Rc::clone(on_add);
         let state_add = state_entity.clone();
         let path_add = doc.path().clone();
+        let interactive_hover = palette.interactive.opacity(0.88);
         div()
-            .id((id_suffix, row_ix))
             .w(px(ADD_BTN_WIDTH_PX))
             .h(px(LINE_HEIGHT_PX))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .cursor_pointer()
-            .text_color(palette.fg_subtle)
-            .opacity(0.65)
-            .hover(move |s| s.opacity(1.0).bg(palette.hover).text_color(palette.accent))
-            .on_click(move |_, window, cx| {
-                let pos = DiffLinePosition::new(path_add.clone(), side, num);
-                let range = state_add.read(cx).range_for_add_button(pos);
-                on_add(&range, window, cx);
-            })
-            .child(Icon::new(IconName::Plus).size(px(11.)))
+            .child(
+                div()
+                    .id((id_suffix, row_ix))
+                    .w(px(18.))
+                    .h(px(18.))
+                    .rounded(px(Metrics::RADIUS_SM))
+                    .bg(palette.interactive)
+                    .shadow_xs()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_color(gpui::white())
+                    .when(!selected, |el| {
+                        el.opacity(0.0)
+                            .group_hover(cell_group.clone(), |s| s.opacity(1.0))
+                    })
+                    .hover(move |s| s.bg(interactive_hover))
+                    .on_click(move |_, window, cx| {
+                        let pos = DiffLinePosition::new(path_add.clone(), side, num);
+                        let range = state_add.read(cx).range_for_add_button(pos);
+                        on_add(&range, window, cx);
+                    })
+                    .child(Icon::new(IconName::Plus).size(px(11.))),
+            )
             .into_any_element()
     } else {
         div()
@@ -1481,6 +1571,7 @@ fn render_split_side_cell(
 
     h_flex()
         .id((row_id_tag, row_ix))
+        .group(cell_group)
         .flex_1()
         .min_w_0()
         .min_h(px(LINE_HEIGHT_PX))
@@ -1500,7 +1591,7 @@ fn render_split_side_cell(
             )
         })
         .child(add_btn)
-        .child(marker_slot)
+        .when(show_marker_col, |el| el.child(marker_slot))
         .when(cfg.show_line_numbers, |el| {
             el.child(
                 div()
@@ -1648,29 +1739,29 @@ fn render_split_line_row(
     if !anns.is_empty()
         && let Some(render_ann) = &cfg.render_annotation
     {
-        let mut stack = v_flex().w_full().min_w_0().child(split_row);
+        let mut ann_stack = v_flex().w_full().min_w_0().gap(px(8.));
         for entry in anns {
             let side_label = match entry.side {
                 DiffSide::Original => "Original",
                 DiffSide::Modified => "Modified",
             };
-            stack = stack.child(pin_to_viewport(
+            ann_stack = ann_stack.child(
                 v_flex()
+                    .w_full()
                     .min_w_0()
-                    .px(px(12.))
-                    .py(px(6.))
                     .gap(px(6.))
-                    .bg(palette.bg)
-                    .border_y_1()
-                    .border_color(palette.border_subtle)
                     .when(has_original, |el| {
                         el.child(h_flex().child(neutral_badge(side_label, palette)))
                     })
                     .child(render_ann(entry.ann, window, cx)),
-                cfg,
-            ));
+            );
         }
-        return stack.into_any_element();
+        return v_flex()
+            .w_full()
+            .min_w_0()
+            .child(split_row)
+            .child(render_annotation_tray(16.0, ann_stack, cfg, palette))
+            .into_any_element();
     }
 
     split_row.into_any_element()

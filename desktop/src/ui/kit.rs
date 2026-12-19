@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Div, ElementId, Entity, Focusable as _, FontWeight,
-    Hsla, InteractiveElement, Interactivity, IntoElement, ParentElement as _, RenderOnce,
-    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled,
-    Window, div, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Div, ElementId, Entity,
+    Focusable as _, FontWeight, Hsla, InteractiveElement, Interactivity, IntoElement,
+    ParentElement as _, RenderOnce, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div, ease_out_quint, px,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::popover::Popover;
@@ -650,6 +650,11 @@ pub fn select_menu(
                             el.child(Scrollbar::vertical(&scroll_handle))
                         }),
                 )
+                .with_animation(
+                    SharedString::from(format!("anim-select-menu-{menu_trigger_id}")),
+                    Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+                    |el, delta| el.opacity(delta),
+                )
         })
         .into_any_element()
 }
@@ -1043,7 +1048,7 @@ pub fn recessed_textarea(
         .into_any_element()
 }
 
-/// Renders a calm neutral composer card matching the Hex macOS dark card layout.
+/// Renders a single-shell OpenCode comment composer card with a borderless textarea inside.
 pub fn composer_card(
     spec: ComposerCardSpec,
     input: &Entity<TextareaState>,
@@ -1053,10 +1058,11 @@ pub fn composer_card(
     cx: &App,
 ) -> AnyElement {
     let palette = spec.palette;
-    let has_header = spec.title.is_some() || spec.location.is_some();
+    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+    let is_inline = spec.location.is_some();
     let mut inner = v_flex().w_full().min_w_0();
 
-    if has_header {
+    if !is_inline && let Some(title) = spec.title {
         inner = inner.child(
             h_flex()
                 .w_full()
@@ -1066,37 +1072,14 @@ pub fn composer_card(
                 .justify_between()
                 .gap(px(8.))
                 .px(px(12.))
-                .py(px(8.))
-                .border_b_1()
-                .border_color(palette.border_subtle)
+                .pt(px(10.))
                 .child(
-                    h_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .items_center()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .when_some(spec.title, |el, title| {
-                            el.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(Metrics::TYPE_UI))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.fg)
-                                    .child(title),
-                            )
-                        })
-                        .when_some(spec.location, |el, loc| {
-                            el.child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(Metrics::TYPE_DESC))
-                                    .text_color(palette.fg_muted)
-                                    .child(loc),
-                            )
-                        }),
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(Metrics::TYPE_UI))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.fg)
+                        .child(title),
                 )
                 .when_some(spec.header_hint, |el, hint| {
                     el.child(
@@ -1127,6 +1110,7 @@ pub fn composer_card(
             move |window, cx| on_cancel(window, cx),
         ));
     }
+    let anim_id = SharedString::from(format!("anim-{}", spec.submit_id));
     actions = actions.child(action_button(
         ActionButtonSpec {
             id: spec.submit_id,
@@ -1141,35 +1125,82 @@ pub fn composer_card(
         on_submit,
     ));
 
-    inner = inner.child(
-        v_flex()
-            .w_full()
-            .min_w_0()
-            .px(px(12.))
-            .py(px(10.))
-            .gap(px(8.))
-            .child(recessed_textarea(input, spec.disabled, palette, window, cx))
-            .child(
-                h_flex()
-                    .w_full()
+    let footer_meta = h_flex()
+        .flex_1()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
+        .gap(px(8.))
+        .when_some(spec.location, |el, loc| {
+            el.child(
+                div()
                     .min_w_0()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(match spec.footer_hint {
-                        Some(hint) => div()
-                            .text_size(px(Metrics::TYPE_META))
-                            .text_color(palette.fg_subtle)
-                            .child(hint)
-                            .into_any_element(),
-                        None => div().into_any_element(),
-                    })
-                    .child(actions),
-            ),
-    );
+                    .truncate()
+                    .font_family(MONO_FONT)
+                    .text_size(px(Metrics::TYPE_META))
+                    .text_color(palette.fg_muted)
+                    .child(loc),
+            )
+        })
+        .when_some(spec.footer_hint, |el, hint| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(Metrics::TYPE_META))
+                    .text_color(palette.fg_subtle)
+                    .child(hint),
+            )
+        });
 
-    surface_card(palette).child(inner).into_any_element()
+    inner = inner
+        .child(
+            div().w_full().min_w_0().px(px(2.)).pt(px(2.)).child(
+                Textarea::new(input)
+                    .appearance(false)
+                    .disabled(spec.disabled),
+            ),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .px(px(12.))
+                .pb(px(10.))
+                .pt(px(2.))
+                .child(footer_meta)
+                .child(actions),
+        );
+
+    let card = div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .rounded(px(Metrics::RADIUS_MD))
+        .bg(palette.surface)
+        .border_1()
+        .border_color(if focused {
+            palette.border_strong
+        } else {
+            palette.border
+        })
+        .shadow_sm()
+        .overflow_hidden()
+        .child(inner);
+
+    if is_inline {
+        card.with_animation(
+            anim_id,
+            Animation::new(Duration::from_millis(120)).with_easing(ease_out_quint()),
+            |el, delta| el.opacity(delta),
+        )
+        .into_any_element()
+    } else {
+        card.into_any_element()
+    }
 }
 
 /// Builds a selectable Markdown `TextView` with Mermaid diagram support and OpenCode translucent inline code pills.

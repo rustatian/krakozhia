@@ -1565,14 +1565,14 @@ impl ReviewDetailView {
                     let cancel_view = view.clone();
                     return composer_card(
                         ComposerCardSpec {
-                            title: Some("New comment".into()),
+                            title: None,
                             location: Some(loc.into()),
                             header_hint: None,
-                            footer_hint: Some("Cmd/Ctrl+Enter to post".into()),
+                            footer_hint: Some("Cmd/Ctrl+Enter".into()),
                             submit_id: "inline-composer-submit".into(),
                             submit_label: "Comment".into(),
                             submit_icon: Some(IconName::Send),
-                            submit_variant: ActionVariant::Secondary,
+                            submit_variant: ActionVariant::Primary,
                             button_size: ActionSize::Row,
                             disabled: self.busy || self.is_switching_view(),
                             palette,

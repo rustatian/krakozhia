@@ -357,7 +357,7 @@ impl TutorialDetailView {
         let mut card = v_flex()
             .w_full()
             .min_w_0()
-            .p(px(if opts.compact { 10. } else { 12. }))
+            .p(px(12.))
             .gap(px(8.))
             .child(
                 h_flex()
@@ -653,6 +653,8 @@ impl TutorialDetailView {
 
         let card_shell = if opts.compact {
             surface_card(palette)
+                .rounded(px(Metrics::RADIUS_MD))
+                .shadow_sm()
         } else {
             surface_card(palette).bg(palette.bg)
         };

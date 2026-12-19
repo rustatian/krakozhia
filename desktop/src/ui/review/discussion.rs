@@ -134,7 +134,7 @@ impl ReviewDetailView {
         let mut card = v_flex()
             .w_full()
             .min_w_0()
-            .p(px(if compact_inline { 10. } else { 14. }))
+            .p(px(if compact_inline { 12. } else { 14. }))
             .gap(px(8.))
             .child(
                 h_flex()
@@ -376,7 +376,14 @@ impl ReviewDetailView {
                 );
         }
 
-        surface_card(palette).child(card).into_any_element()
+        let shell = if compact_inline {
+            surface_card(palette)
+                .rounded(px(Metrics::RADIUS_MD))
+                .shadow_sm()
+        } else {
+            surface_card(palette)
+        };
+        shell.child(card).into_any_element()
     }
 
     fn render_comment_body(

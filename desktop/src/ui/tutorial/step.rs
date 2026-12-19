@@ -419,14 +419,14 @@ impl TutorialDetailView {
                     let cancel_view = view.clone();
                     return composer_card(
                         ComposerCardSpec {
-                            title: Some("Ask question".into()),
+                            title: None,
                             location: Some(loc.into()),
                             header_hint: None,
-                            footer_hint: Some("Cmd/Ctrl+Enter to post".into()),
+                            footer_hint: Some("Cmd/Ctrl+Enter".into()),
                             submit_id: "tut-inline-submit".into(),
                             submit_label: "Ask".into(),
                             submit_icon: Some(IconName::Send),
-                            submit_variant: ActionVariant::Secondary,
+                            submit_variant: ActionVariant::Primary,
                             button_size: ActionSize::Row,
                             disabled: self.busy,
                             palette,
