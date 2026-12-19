@@ -11,8 +11,8 @@ use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
-    EnrichmentJobItem, GrpcClient, JobStatusCounts, JobsStreamSnapshot, ListJobsFilter,
-    StreamEvent, WatchJobsFilter, relative_time_label,
+    EnrichmentJobItem, GrpcClient, JobStatusCounts, JobsStreamSnapshot, StreamEvent,
+    WatchJobsFilter, relative_time_label,
 };
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
@@ -107,7 +107,6 @@ pub enum JobsStreamHealth {
     Idle,
     Connecting,
     Live,
-    Paused,
     Reconnecting(String),
     Failed(String),
 }
@@ -170,7 +169,6 @@ fn project_workspace_jobs(
 pub struct JobsView {
     project_filter: String,
     status_filter: JobStatusFilter,
-    paused: bool,
     is_active: bool,
     connected: bool,
     has_stream_frame: bool,
@@ -178,11 +176,8 @@ pub struct JobsView {
     known_projects: BTreeSet<String>,
     pub(crate) expanded_errors: HashSet<i64>,
     pub(crate) stream_health: JobsStreamHealth,
-    pub(crate) list_error: Option<String>,
     stream_generation: u64,
-    list_generation: u64,
     watch_task: Option<Task<()>>,
-    list_task: Option<Task<()>>,
     workspace_store: Option<Entity<WorkspaceStore>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -203,7 +198,6 @@ impl JobsView {
         Self {
             project_filter: String::new(),
             status_filter: JobStatusFilter::All,
-            paused: false,
             is_active: false,
             connected,
             has_stream_frame: false,
@@ -215,19 +209,11 @@ impl JobsView {
             } else {
                 JobsStreamHealth::Disconnected
             },
-            list_error: None,
             stream_generation: 0,
-            list_generation: 0,
             watch_task: None,
-            list_task: None,
             workspace_store,
             _subscriptions: subscriptions,
         }
-    }
-
-    /// Returns whether live `WatchJobs` updates are currently paused.
-    pub fn is_paused(&self) -> bool {
-        self.paused
     }
 
     /// Returns the active jobs snapshot currently displayed.
@@ -254,48 +240,18 @@ impl JobsView {
             return;
         }
         self.project_filter = trimmed;
-        if self.paused {
-            self.load_once_while_paused(cx);
-        } else {
-            self.has_stream_frame = false;
-            self.sync_stream(cx);
-        }
+        self.has_stream_frame = false;
+        self.sync_stream(cx);
         cx.notify();
     }
 
-    /// Switches status tab filter and restarts the live stream (or runs one-shot query if paused).
+    /// Switches status tab filter and restarts the live stream.
     pub fn set_status_filter(&mut self, status: JobStatusFilter, cx: &mut Context<Self>) {
         if self.status_filter == status {
             return;
         }
         self.status_filter = status;
-        if self.paused {
-            self.load_once_while_paused(cx);
-        } else {
-            self.has_stream_frame = false;
-            self.sync_stream(cx);
-        }
-        cx.notify();
-    }
-
-    /// Toggles live `WatchJobs` stream pause/resume without discarding the frozen table.
-    pub fn toggle_pause(&mut self, cx: &mut Context<Self>) {
-        self.paused = !self.paused;
-        self.list_error = None;
-        if self.paused && !self.has_stream_frame {
-            self.snapshot = self
-                .workspace_store
-                .as_ref()
-                .map(|ws| {
-                    project_workspace_jobs(
-                        &ws.read(cx).state.jobs,
-                        &self.project_filter,
-                        self.status_filter,
-                    )
-                })
-                .unwrap_or_default();
-            self.has_stream_frame = true;
-        }
+        self.has_stream_frame = false;
         self.sync_stream(cx);
         cx.notify();
     }
@@ -308,14 +264,11 @@ impl JobsView {
         cx: &mut Context<Self>,
     ) {
         self.stream_generation = self.stream_generation.wrapping_add(1);
-        self.list_generation = self.list_generation.wrapping_add(1);
         self.watch_task = None;
-        self.list_task = None;
         self.connected = connected;
         self.has_stream_frame = false;
         self.snapshot = JobsStreamSnapshot::default();
         self.expanded_errors.clear();
-        self.list_error = None;
         if clear_filters {
             self.project_filter.clear();
             self.known_projects.clear();
@@ -326,11 +279,8 @@ impl JobsView {
     /// Stops active streams when gRPC disconnects or fails authentication.
     pub fn disconnect_for_connection(&mut self, cx: &mut Context<Self>) {
         self.stream_generation = self.stream_generation.wrapping_add(1);
-        self.list_generation = self.list_generation.wrapping_add(1);
         self.watch_task = None;
-        self.list_task = None;
         self.connected = false;
-        self.list_error = None;
         self.stream_health = JobsStreamHealth::Disconnected;
         cx.notify();
     }
@@ -351,18 +301,11 @@ impl JobsView {
 
     fn sync_stream(&mut self, cx: &mut Context<Self>) {
         self.stream_generation = self.stream_generation.wrapping_add(1);
-        self.list_generation = self.list_generation.wrapping_add(1);
         let stream_gen = self.stream_generation;
         self.watch_task = None;
-        self.list_task = None;
 
         if !self.connected {
             self.stream_health = JobsStreamHealth::Disconnected;
-            cx.notify();
-            return;
-        }
-        if self.paused {
-            self.stream_health = JobsStreamHealth::Paused;
             cx.notify();
             return;
         }
@@ -384,7 +327,7 @@ impl JobsView {
             let rx = sub.receiver.clone();
             while let Ok(event) = rx.recv().await {
                 let keep_going = view.update(cx, |this, cx| {
-                    if this.stream_generation != stream_gen || !this.connected || this.paused {
+                    if this.stream_generation != stream_gen || !this.connected {
                         return false;
                     }
                     match event {
@@ -393,7 +336,6 @@ impl JobsView {
                         }
                         StreamEvent::Item(snap) => {
                             this.stream_health = JobsStreamHealth::Live;
-                            this.list_error = None;
                             for job in &snap.jobs {
                                 let proj = job.project.trim();
                                 if !proj.is_empty() {
@@ -425,50 +367,6 @@ impl JobsView {
             drop(sub);
         }));
         cx.notify();
-    }
-
-    fn load_once_while_paused(&mut self, cx: &mut Context<Self>) {
-        if !self.connected {
-            return;
-        }
-        self.list_generation = self.list_generation.wrapping_add(1);
-        let list_gen = self.list_generation;
-        let filter = ListJobsFilter {
-            project: self.project_filter.clone(),
-            status: self.status_filter.to_proto(),
-            limit: JOBS_WATCH_LIMIT,
-        };
-        let call = cx.read_global::<GrpcClient, _>(|client, _| client.list_jobs(filter));
-        self.list_task = Some(cx.spawn(async move |view, cx| {
-            let outcome = call.recv().await;
-            let _ = view.update(cx, |this, cx| {
-                if this.list_generation != list_gen || !this.connected || !this.paused {
-                    return;
-                }
-                this.list_task = None;
-                match outcome {
-                    Ok(page) => {
-                        for job in &page.jobs {
-                            let proj = job.project.trim();
-                            if !proj.is_empty() {
-                                this.known_projects.insert(proj.to_string());
-                            }
-                        }
-                        this.snapshot = JobsStreamSnapshot {
-                            jobs: page.jobs,
-                            counts: page.counts,
-                            sampled_at: this.snapshot.sampled_at,
-                        };
-                        this.has_stream_frame = true;
-                        this.list_error = None;
-                    }
-                    Err(err) => {
-                        this.list_error = Some(err.to_string());
-                    }
-                }
-                cx.notify();
-            });
-        }));
     }
 
     pub(crate) fn toggle_error_expanded(&mut self, job_id: i64, cx: &mut Context<Self>) {
@@ -520,10 +418,6 @@ impl gpui::Render for JobsView {
             JobsStreamHealth::Live => StreamChip {
                 dot: palette.ok,
                 label: "Live stream",
-            },
-            JobsStreamHealth::Paused => StreamChip {
-                dot: palette.warn,
-                label: "Paused",
             },
             JobsStreamHealth::Idle => StreamChip {
                 dot: palette.fg_subtle,
@@ -619,7 +513,6 @@ impl gpui::Render for JobsView {
             },
         );
 
-        let view_pause = cx.entity();
         let subtitle = active_snapshot.sampled_at.map(|ts| {
             SharedString::from(format!("Updated {}", relative_time_label(Some(ts), now)))
         });
@@ -630,32 +523,6 @@ impl gpui::Render for JobsView {
             .gap(px(8.))
             .child(status_badge)
             .child(project_menu)
-            .child(action_button(
-                ActionButtonSpec {
-                    id: "jobs-pause-toggle".into(),
-                    label: Some(
-                        if self.paused {
-                            "Resume stream"
-                        } else {
-                            "Pause stream"
-                        }
-                        .into(),
-                    ),
-                    icon: Some(if self.paused {
-                        IconName::Play
-                    } else {
-                        IconName::Pause
-                    }),
-                    variant: ActionVariant::Secondary,
-                    size: ActionSize::Standard,
-                    disabled: false,
-                    tooltip: None,
-                    palette,
-                },
-                move |_window, cx| {
-                    view_pause.update(cx, |this, cx| this.toggle_pause(cx));
-                },
-            ))
             .into_any_element();
 
         let header = div()
@@ -678,8 +545,6 @@ impl gpui::Render for JobsView {
 
         if let JobsStreamHealth::Failed(err) = &self.stream_health {
             body = body.child(error_panel("jobs-stream-error", err.clone(), palette, None));
-        } else if let Some(err) = &self.list_error {
-            body = body.child(error_panel("jobs-list-error", err.clone(), palette, None));
         } else if let JobsStreamHealth::Reconnecting(msg) = &self.stream_health {
             body = body.child(
                 div()

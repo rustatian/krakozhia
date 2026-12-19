@@ -99,13 +99,6 @@ struct HeldStatusGate {
     release: watch::Receiver<bool>,
 }
 
-#[derive(Clone)]
-struct HeldListJobsGate {
-    entered: Arc<AtomicBool>,
-    release: watch::Receiver<bool>,
-    fail_after_release: bool,
-}
-
 #[derive(Default)]
 struct MockKbState {
     project_details: HashMap<String, pb::GetProjectDetailResponse>,
@@ -129,7 +122,6 @@ struct MockKbState {
     next_learning_id: u32,
     fail_next_save_instructions: bool,
     held_status: Option<HeldStatusGate>,
-    held_list_jobs: Option<HeldListJobsGate>,
     project_detail_calls: Vec<String>,
     document_calls: Vec<RecordedDocumentCall>,
     link_calls: Vec<RecordedLinkCall>,
@@ -695,19 +687,11 @@ impl OpsService for MockOps {
     ) -> Result<Response<pb::ListJobsResponse>, Status> {
         require_bearer(&request)?;
         let req = request.into_inner();
-        let held_gate = {
+        let guard = {
             let mut guard = self.state.lock().expect("lock state");
             guard.list_jobs_calls.push(req.clone());
-            guard.held_list_jobs.take()
+            guard
         };
-        if let Some(mut gate) = held_gate {
-            gate.entered.store(true, Ordering::SeqCst);
-            let _ = gate.release.wait_for(|&released| released).await;
-            if gate.fail_after_release {
-                return Err(Status::unavailable("simulated stale paused list error"));
-            }
-        }
-        let guard = self.state.lock().expect("lock state");
         let page = filter_jobs_for_request(&guard.jobs, &req.project, req.status);
         Ok(Response::new(pb::ListJobsResponse {
             jobs: page.jobs,
@@ -2023,7 +2007,7 @@ fn prompts_load_filter_and_open_instructions_jump(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn jobs_active_only_stream_pause_resume_and_stop_on_leave(cx: &mut TestAppContext) {
+fn jobs_active_only_stream_filters_and_stop_on_leave(cx: &mut TestAppContext) {
     let (h, visual_cx) = open_kb_shell(cx);
     assert_eq!(h.server.active_jobs_streams(), 0);
 
@@ -2090,40 +2074,32 @@ fn jobs_active_only_stream_pause_resume_and_stop_on_leave(cx: &mut TestAppContex
         })
     });
 
-    // Toggle pause: closes stream, preserves frozen jobs list, and uses ListJobs on filter change.
-    visual_cx.update_entity(&view, |v, cx| v.toggle_pause(cx));
-    pump_until(visual_cx, "jobs stream closed on pause", || {
-        h.server.active_jobs_streams() == 0
-            && visual_cx.read_entity(&view, |v, _| v.is_paused() && v.jobs().len() == 3)
-    });
-
+    // Switch status filter: restarts WatchJobs stream with the selected status filter.
     visual_cx.update_entity(&view, |v, cx| {
         v.set_status_filter(JobStatusFilter::Failed, cx)
     });
-    pump_until(
-        visual_cx,
-        "paused ListJobs filter refresh completed",
-        || {
-            let calls = &h.server.state.lock().expect("lock state").list_jobs_calls;
-            calls.len() == 1
-                && calls[0].status == pb::JobStatus::Failed as i32
-                && visual_cx.read_entity(&view, |v, _| {
-                    v.jobs().len() == 1
-                        && v.jobs()[0].id == 102
-                        && v.snapshot.counts.failed == 1
-                        && v.snapshot.counts.running == 1
-                        && v.snapshot.counts.done == 1
-                        && v.snapshot.counts.pending == 0
-                })
-        },
-    );
-    assert_eq!(h.server.active_jobs_streams(), 0);
-
-    // Resume restarts live filtered stream; leaving /jobs closes stream.
-    visual_cx.update_entity(&view, |v, cx| v.toggle_pause(cx));
-    pump_until(visual_cx, "resumed WatchJobs stream active", || {
-        h.server.active_jobs_streams() == 1 && visual_cx.read_entity(&view, |v, _| !v.is_paused())
+    pump_until(visual_cx, "filtered WatchJobs stream applied", || {
+        h.server.active_jobs_streams() == 1
+            && visual_cx.read_entity(&view, |v, _| {
+                matches!(v.stream_health, JobsStreamHealth::Live)
+                    && v.jobs().len() == 1
+                    && v.jobs()[0].id == 102
+                    && v.snapshot.counts.failed == 1
+                    && v.snapshot.counts.running == 1
+                    && v.snapshot.counts.done == 1
+                    && v.snapshot.counts.pending == 0
+            })
     });
+    assert!(
+        h.server
+            .state
+            .lock()
+            .expect("lock state")
+            .list_jobs_calls
+            .is_empty()
+    );
+
+    // Leaving /jobs closes the active stream.
     navigate_shell(&h.shell, visual_cx, AppRoute::Home);
     pump_until(
         visual_cx,
@@ -2730,70 +2706,6 @@ fn resources_edit_dirty_detection_and_discard_cleanup(cx: &mut TestAppContext) {
         assert!(v.form_inputs.title.read(cx).value().is_empty());
         assert!(v.form_inputs.topics.read(cx).value().is_empty());
         assert!(v.form_inputs.notes.read(cx).value().is_empty());
-    });
-}
-
-#[gpui::test]
-fn jobs_resume_ignores_inflight_paused_list_response(cx: &mut TestAppContext) {
-    let (h, visual_cx) = open_kb_shell(cx);
-
-    navigate_shell(&h.shell, visual_cx, AppRoute::Jobs);
-    let view = visual_cx.read_entity(&h.shell, |this, _| this.jobs_view.clone());
-    pump_until(visual_cx, "jobs WatchJobs stream live", || {
-        h.server.active_jobs_streams() == 1
-            && visual_cx.read_entity(&view, |v, _| {
-                v.jobs().len() == 2 && matches!(v.stream_health, JobsStreamHealth::Live)
-            })
-    });
-
-    visual_cx.update_entity(&view, |v, cx| v.toggle_pause(cx));
-    pump_until(visual_cx, "jobs paused", || {
-        h.server.active_jobs_streams() == 0
-            && visual_cx.read_entity(&view, |v, _| {
-                matches!(v.stream_health, JobsStreamHealth::Paused)
-            })
-    });
-
-    // Trigger paused ListJobs and hold it on the mock server while resuming.
-    let entered = Arc::new(AtomicBool::new(false));
-    let (release_tx, release_rx) = watch::channel(false);
-    h.server.state.lock().expect("lock state").held_list_jobs = Some(HeldListJobsGate {
-        entered: Arc::clone(&entered),
-        release: release_rx,
-        fail_after_release: true,
-    });
-    visual_cx.update_entity(&view, |v, cx| {
-        v.set_status_filter(JobStatusFilter::Failed, cx)
-    });
-    pump_until(visual_cx, "paused ListJobs reached server", || {
-        entered.load(Ordering::SeqCst)
-    });
-
-    // Resume live streaming before the stale ListJobs call resolves, then release the stale call.
-    visual_cx.update_entity(&view, |v, cx| {
-        v.toggle_pause(cx);
-        v.set_status_filter(JobStatusFilter::All, cx);
-    });
-    pump_until(
-        visual_cx,
-        "resumed live stream running with All jobs",
-        || {
-            h.server.active_jobs_streams() == 1
-                && visual_cx.read_entity(&view, |v, _| {
-                    matches!(v.stream_health, JobsStreamHealth::Live) && v.jobs().len() == 2
-                })
-        },
-    );
-
-    let _ = release_tx.send(true);
-    draw_frames(visual_cx, 3);
-    visual_cx.read_entity(&view, |v, _| {
-        assert!(
-            v.list_error.is_none(),
-            "stale paused list failure must be ignored after resume"
-        );
-        assert!(matches!(v.stream_health, JobsStreamHealth::Live));
-        assert_eq!(v.jobs().len(), 2);
     });
 }
 
