@@ -6,16 +6,19 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::WindowExt as _;
-use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dialog::{DialogClose, DialogFooter};
 use gpui_component::text::TextView;
-use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit_assets::IconName;
 
 use crate::api::{ReviewDesignDoc, ReviewDetail, ReviewRevision};
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::code_diff::DiffSide;
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state,
+    section_header, surface_card, tone_badge,
+};
 
-use super::badges::tone_pill;
 use super::detail::ReviewDetailView;
 use super::diagram::{
     DiagramJumpHandler, DiagramToggleCodeHandler, ReviewDiagramProps, render_review_diagram,
@@ -190,36 +193,31 @@ impl ReviewDetailView {
                     item_index,
                 });
             }
-            let mut card = v_flex()
-                .p(px(14.))
-                .rounded(px(8.))
-                .bg(opts.palette.surface)
-                .border_1()
-                .border_color(opts.palette.border)
-                .gap(px(8.));
+            let mut card_body = v_flex().w_full().min_w_0().p(px(14.)).gap(px(8.));
             if sec_idx == 0
                 && let Some(header) = first_header.take()
             {
-                card = card.child(
+                card_body = card_body.child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
                         .items_center()
-                        .gap_2()
+                        .gap(px(8.))
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(px(Metrics::TYPE_BODY))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(opts.palette.fg)
                                 .child(header.title),
                         )
-                        .child(tone_pill(
+                        .child(tone_badge(
                             format!("Inherited from r{}", header.from_revision),
-                            opts.palette.info_bg,
-                            opts.palette.info_border,
-                            opts.palette.info,
+                            opts.palette.info_tone(),
                         )),
                 );
             }
-            card = card.child(
+            card_body = card_body.child(
                 TextView::markdown(
                     SharedString::from(format!("{}-{sec_idx}", opts.id_prefix)),
                     sec.markdown,
@@ -227,7 +225,11 @@ impl ReviewDetailView {
                 .plugin(self.mermaid_plugin.clone())
                 .selectable(true),
             );
-            sections.push(card.into_any_element());
+            sections.push(
+                surface_card(opts.palette)
+                    .child(card_body)
+                    .into_any_element(),
+            );
         }
     }
 
@@ -256,7 +258,7 @@ impl ReviewDetailView {
             if !subtitle.is_empty() {
                 body = body.child(
                     div()
-                        .text_xs()
+                        .text_size(px(Metrics::TYPE_DESC))
                         .text_color(palette.fg_muted)
                         .child(format!("{} · {subtitle}", doc.id)),
                 );
@@ -264,7 +266,7 @@ impl ReviewDetailView {
             if doc.content_md.trim().is_empty() {
                 body = body.child(
                     div()
-                        .text_sm()
+                        .text_size(px(Metrics::TYPE_BODY))
                         .text_color(palette.fg_muted)
                         .child("No design document content recorded for this revision."),
                 );
@@ -303,13 +305,16 @@ impl ReviewDetailView {
         }
 
         let rev = &detail.revision;
+        let view = cx.entity();
         let short_sha: String = rev.head_sha.chars().take(12).collect();
         let inherited_rev = inherited_guidance_revision(rev);
+        let info_tone = palette.info_tone();
+        let ok_tone = palette.ok_tone();
+        let danger_tone = palette.danger_tone();
         let mut sections: Vec<AnyElement> = Vec::new();
         let mut toc_entries: Vec<OverviewTocEntry> = Vec::new();
 
         if let Some(doc) = &detail.design_doc {
-            let doc_owned = doc.clone();
             let doc_empty = doc.content_md.trim().is_empty();
             let doc_meta = if doc.revision > 0 && doc.revision != doc.current_revision {
                 format!(
@@ -319,40 +324,58 @@ impl ReviewDetailView {
             } else {
                 doc.title.clone()
             };
+            let view = view.clone();
             sections.push(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .p(px(12.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
+                surface_card(palette)
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
                             .items_center()
-                            .gap_2()
-                            .child(tone_pill(
-                                "Design doc",
-                                palette.info_bg,
-                                palette.info_border,
-                                palette.info,
-                            ))
-                            .child(div().text_sm().text_color(palette.fg).child(doc_meta)),
-                    )
-                    .child(
-                        Button::new("overview-open-design-doc")
-                            .outline()
-                            .xsmall()
-                            .label("Open document")
-                            .disabled(doc_empty)
-                            .when(doc_empty, |b| {
-                                b.tooltip("No design document content recorded for this revision.")
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_design_doc_modal(doc_owned.clone(), window, cx);
-                            })),
+                            .justify_between()
+                            .gap(px(12.))
+                            .p(px(12.))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(tone_badge("Design doc", info_tone))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(Metrics::TYPE_BODY))
+                                            .text_color(palette.fg)
+                                            .child(doc_meta),
+                                    ),
+                            )
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "overview-open-design-doc".into(),
+                                    label: Some("Open document".into()),
+                                    icon: Some(IconName::FileText),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: doc_empty,
+                                    tooltip: doc_empty.then_some(
+                                        "No design document content recorded for this revision."
+                                            .into(),
+                                    ),
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        if let Some(doc) =
+                                            this.detail.as_ref().and_then(|d| d.design_doc.clone())
+                                        {
+                                            this.open_design_doc_modal(doc, window, cx);
+                                        }
+                                    });
+                                },
+                            )),
                     )
                     .into_any_element(),
             );
@@ -366,27 +389,28 @@ impl ReviewDetailView {
             };
             let item_index = sections.len();
             sections.push(
-                v_flex()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .gap(px(8.))
+                surface_card(palette)
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.accent)
-                            .child(band_title),
-                    )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("overview-step-r{}", rev.revision)),
-                            rev.step_summary_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(14.))
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(Metrics::TYPE_BODY))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(palette.accent)
+                                    .child(band_title),
+                            )
+                            .child(
+                                TextView::markdown(
+                                    SharedString::from(format!("overview-step-r{}", rev.revision)),
+                                    rev.step_summary_md.clone(),
+                                )
+                                .plugin(self.mermaid_plugin.clone())
+                                .selectable(true),
+                            ),
                     )
                     .into_any_element(),
             );
@@ -406,63 +430,84 @@ impl ReviewDetailView {
             if !rev.summary_md.trim().is_empty() {
                 let expanded = self.overview_branch_summary_expanded;
                 let item_index = sections.len();
+                let view = view.clone();
                 sections.push(
-                    v_flex()
-                        .p(px(14.))
-                        .rounded(px(8.))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .gap(px(8.))
+                    surface_card(palette)
                         .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .p(px(14.))
+                                .gap(px(8.))
                                 .child(
                                     h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_wrap()
                                         .items_center()
-                                        .gap_2()
+                                        .justify_between()
+                                        .gap(px(8.))
                                         .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .text_color(palette.fg)
-                                                .child("Branch implementation summary"),
+                                            h_flex()
+                                                .min_w_0()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(Metrics::TYPE_BODY))
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(palette.fg)
+                                                        .child("Branch implementation summary"),
+                                                )
+                                                .when_some(inherited_rev, |el, from_rev| {
+                                                    el.child(tone_badge(
+                                                        format!("Inherited from r{from_rev}"),
+                                                        info_tone,
+                                                    ))
+                                                }),
                                         )
-                                        .when_some(inherited_rev, |el, from_rev| {
-                                            el.child(tone_pill(
-                                                format!("Inherited from r{from_rev}"),
-                                                palette.info_bg,
-                                                palette.info_border,
-                                                palette.info,
-                                            ))
-                                        }),
+                                        .child(action_button(
+                                            ActionButtonSpec {
+                                                id: "overview-toggle-branch-summary".into(),
+                                                label: Some(
+                                                    if expanded { "Collapse" } else { "Expand" }
+                                                        .into(),
+                                                ),
+                                                icon: Some(if expanded {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                }),
+                                                variant: ActionVariant::Ghost,
+                                                size: ActionSize::Row,
+                                                disabled: false,
+                                                tooltip: None,
+                                                palette,
+                                            },
+                                            move |_, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.overview_branch_summary_expanded =
+                                                        !this.overview_branch_summary_expanded;
+                                                    cx.notify();
+                                                });
+                                            },
+                                        )),
                                 )
-                                .child(
-                                    Button::new("overview-toggle-branch-summary")
-                                        .ghost()
-                                        .xsmall()
-                                        .label(if expanded { "Collapse" } else { "Expand" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.overview_branch_summary_expanded =
-                                                !this.overview_branch_summary_expanded;
-                                            cx.notify();
-                                        })),
-                                ),
+                                .when(expanded, |el| {
+                                    el.child(
+                                        TextView::markdown(
+                                            SharedString::from(format!(
+                                                "overview-branch-r{}",
+                                                rev.revision
+                                            )),
+                                            rev.summary_md.clone(),
+                                        )
+                                        .plugin(self.mermaid_plugin.clone())
+                                        .selectable(true),
+                                    )
+                                }),
                         )
-                        .when(expanded, |el| {
-                            el.child(
-                                TextView::markdown(
-                                    SharedString::from(format!(
-                                        "overview-branch-r{}",
-                                        rev.revision
-                                    )),
-                                    rev.summary_md.clone(),
-                                )
-                                .plugin(self.mermaid_plugin.clone())
-                                .selectable(true),
-                            )
-                        })
                         .into_any_element(),
                 );
                 toc_entries.push(OverviewTocEntry {
@@ -505,87 +550,63 @@ impl ReviewDetailView {
 
         if !rev.tests.is_empty() {
             let passed = rev.tests.iter().filter(|t| t.passed).count();
-            let mut tests_card = v_flex()
-                .p(px(14.))
-                .rounded(px(8.))
-                .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border)
-                .gap(px(8.))
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.fg)
-                                .child("Reported Tests"),
-                        )
-                        .child(tone_pill(
-                            format!("{passed}/{} passed", rev.tests.len()),
-                            if passed == rev.tests.len() {
-                                palette.ok_bg
-                            } else {
-                                palette.danger_bg
-                            },
-                            if passed == rev.tests.len() {
-                                palette.ok_border
-                            } else {
-                                palette.danger_border
-                            },
-                            if passed == rev.tests.len() {
-                                palette.ok
-                            } else {
-                                palette.danger
-                            },
-                        )),
-                );
+            let mut tests_body =
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(14.))
+                    .gap(px(8.))
+                    .child(section_header(
+                        "Reported Tests",
+                        Some(
+                            tone_badge(
+                                format!("{passed}/{} passed", rev.tests.len()),
+                                if passed == rev.tests.len() {
+                                    ok_tone
+                                } else {
+                                    danger_tone
+                                },
+                            )
+                            .into_any_element(),
+                        ),
+                        palette,
+                    ));
             for test in &rev.tests {
-                tests_card = tests_card.child(
+                tests_body = tests_body.child(
                     v_flex()
-                        .p(px(8.))
-                        .rounded(px(6.))
+                        .w_full()
+                        .min_w_0()
+                        .p(px(10.))
+                        .rounded(px(Metrics::RADIUS_MD))
                         .bg(palette.surface_2)
                         .border_1()
-                        .border_color(palette.border)
+                        .border_color(palette.border_subtle)
                         .gap(px(4.))
                         .child(
                             h_flex()
+                                .w_full()
+                                .min_w_0()
                                 .items_center()
                                 .justify_between()
-                                .gap_2()
+                                .gap(px(8.))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(Metrics::TYPE_DESC))
                                         .font_family(MONO_FONT)
                                         .text_color(palette.fg)
                                         .child(test.command.clone()),
                                 )
-                                .child(tone_pill(
+                                .child(tone_badge(
                                     if test.passed { "pass" } else { "fail" },
-                                    if test.passed {
-                                        palette.ok_bg
-                                    } else {
-                                        palette.danger_bg
-                                    },
-                                    if test.passed {
-                                        palette.ok_border
-                                    } else {
-                                        palette.danger_border
-                                    },
-                                    if test.passed {
-                                        palette.ok
-                                    } else {
-                                        palette.danger
-                                    },
+                                    if test.passed { ok_tone } else { danger_tone },
                                 )),
                         )
                         .when(!test.summary.trim().is_empty(), |el| {
                             el.child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .text_color(palette.fg_muted)
                                     .child(test.summary.clone()),
                             )
@@ -593,7 +614,7 @@ impl ReviewDetailView {
                 );
             }
             let item_index = sections.len();
-            sections.push(tests_card.into_any_element());
+            sections.push(surface_card(palette).child(tests_body).into_any_element());
             toc_entries.push(OverviewTocEntry {
                 title: "Reported tests".to_string(),
                 level: 1,
@@ -602,7 +623,7 @@ impl ReviewDetailView {
         }
 
         if let Some(diag) = &rev.diagram {
-            let entity = cx.entity();
+            let entity = view;
             let on_toggle_code: DiagramToggleCodeHandler = {
                 let entity = entity.clone();
                 Rc::new(move |show_code, _, cx| {
@@ -642,40 +663,45 @@ impl ReviewDetailView {
             let fenced = format!("```mermaid\n{}\n```", rev.diagram_mermaid.trim());
             let item_index = sections.len();
             sections.push(
-                v_flex()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .gap(px(8.))
+                surface_card(palette)
                     .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(14.))
+                            .gap(px(8.))
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child("Architecture Diagram"),
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(px(Metrics::TYPE_BODY))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.fg)
+                                            .child("Architecture Diagram"),
+                                    )
+                                    .when_some(inherited_rev, |el, from_rev| {
+                                        el.child(tone_badge(
+                                            format!("Inherited from r{from_rev}"),
+                                            info_tone,
+                                        ))
+                                    }),
                             )
-                            .when_some(inherited_rev, |el, from_rev| {
-                                el.child(tone_pill(
-                                    format!("Inherited from r{from_rev}"),
-                                    palette.info_bg,
-                                    palette.info_border,
-                                    palette.info,
-                                ))
-                            }),
-                    )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("overview-mermaid-r{}", rev.revision)),
-                            fenced,
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
+                            .child(
+                                TextView::markdown(
+                                    SharedString::from(format!(
+                                        "overview-mermaid-r{}",
+                                        rev.revision
+                                    )),
+                                    fenced,
+                                )
+                                .plugin(self.mermaid_plugin.clone())
+                                .selectable(true),
+                            ),
                     )
                     .into_any_element(),
             );
@@ -694,15 +720,14 @@ impl ReviewDetailView {
             && rev.diagram_mermaid.trim().is_empty()
         {
             sections.push(
-                div()
-                    .p(px(16.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .text_sm()
-                    .text_color(palette.fg_muted)
-                    .child("No overview notes for this revision.")
+                surface_card(palette)
+                    .child(empty_state(
+                        IconName::FileText,
+                        "No overview notes",
+                        "No overview notes were recorded for this revision.",
+                        None,
+                        palette,
+                    ))
                     .into_any_element(),
             );
         }
@@ -723,11 +748,12 @@ impl ReviewDetailView {
 
         let mut outer = h_flex()
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .size_full()
             .items_start()
             .gap(px(16.))
-            .p(px(20.))
+            .p(px(Metrics::PAGE_EDGE))
             .child(scroll_pane);
 
         if !toc_entries.is_empty() || !rev.reading_order.is_empty() {
@@ -736,78 +762,87 @@ impl ReviewDetailView {
                 .w(px(260.))
                 .flex_shrink_0()
                 .max_h_full()
+                .overflow_x_hidden()
                 .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap(px(12.));
 
             if !toc_entries.is_empty() {
-                let mut toc_list = v_flex().gap(px(2.));
+                let mut toc_list = v_flex().w_full().min_w_0().gap(px(2.));
                 for (idx, entry) in toc_entries.into_iter().enumerate() {
                     let item_ix = entry.item_index;
-                    let indent = px(10. * f32::from(entry.level.saturating_sub(1)));
+                    let indent = px(6. + 10. * f32::from(entry.level.saturating_sub(1)));
                     toc_list = toc_list.child(
-                        div().pl(indent).child(
-                            Button::new(SharedString::from(format!("overview-toc-{idx}")))
-                                .ghost()
-                                .xsmall()
-                                .label(entry.title)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.overview_scroll_handle.scroll_to_top_of_item(item_ix);
-                                    cx.notify();
-                                })),
-                        ),
+                        div()
+                            .id(SharedString::from(format!("overview-toc-{idx}")))
+                            .w_full()
+                            .min_w_0()
+                            .pl(indent)
+                            .pr(px(6.))
+                            .py(px(4.))
+                            .rounded(px(Metrics::RADIUS_SM))
+                            .cursor_pointer()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .text_color(palette.fg_muted)
+                            .hover(move |s| s.bg(palette.hover).text_color(palette.fg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.overview_scroll_handle.scroll_to_top_of_item(item_ix);
+                                cx.notify();
+                            }))
+                            .child(div().min_w_0().truncate().child(entry.title)),
                     );
                 }
                 rail = rail.child(
-                    v_flex()
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.fg_muted)
-                                .child("On this page"),
-                        )
-                        .child(toc_list),
+                    surface_card(palette).child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(12.))
+                            .gap(px(8.))
+                            .child(section_header("On this page", None, palette))
+                            .child(toc_list),
+                    ),
                 );
             }
 
             if !rev.reading_order.is_empty() {
-                let mut order_list = v_flex().gap(px(4.));
+                let mut order_list = v_flex().w_full().min_w_0().gap(px(2.));
                 for (idx, path) in rev.reading_order.iter().enumerate() {
                     let target = path.clone();
                     order_list = order_list.child(
-                        Button::new(SharedString::from(format!("reading-order-{idx}")))
-                            .ghost()
-                            .xsmall()
-                            .label(format!("{}. {}", idx + 1, path))
+                        div()
+                            .id(SharedString::from(format!("reading-order-{idx}")))
+                            .w_full()
+                            .min_w_0()
+                            .px(px(6.))
+                            .py(px(4.))
+                            .rounded(px(Metrics::RADIUS_SM))
+                            .cursor_pointer()
+                            .text_size(px(Metrics::TYPE_DESC))
+                            .font_family(MONO_FONT)
+                            .text_color(palette.fg_muted)
+                            .hover(move |s| s.bg(palette.hover).text_color(palette.fg))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.jump_to_file_header(&target, window, cx);
-                            })),
+                            }))
+                            .child(div().min_w_0().truncate().child(format!(
+                                "{}. {}",
+                                idx + 1,
+                                path
+                            ))),
                     );
                 }
                 rail = rail.child(
-                    v_flex()
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(palette.surface)
-                        .border_1()
-                        .border_color(palette.border)
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(palette.fg_muted)
-                                .child("Recommended reading order"),
-                        )
-                        .child(order_list),
+                    surface_card(palette).child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(12.))
+                            .gap(px(8.))
+                            .child(section_header("Recommended reading order", None, palette))
+                            .child(order_list),
+                    ),
                 );
             }
 
@@ -818,14 +853,16 @@ impl ReviewDetailView {
     }
 
     fn render_compare_overview(&self, detail: &ReviewDetail, palette: ThemePalette) -> AnyElement {
-        let mut container = v_flex().gap(px(12.)).child(
+        let mut container = v_flex().w_full().min_w_0().gap(px(12.)).child(
             div()
+                .w_full()
+                .min_w_0()
                 .p(px(12.))
-                .rounded(px(8.))
+                .rounded(px(Metrics::RADIUS_MD))
                 .bg(palette.info_bg)
                 .border_1()
                 .border_color(palette.info_border)
-                .text_sm()
+                .text_size(px(Metrics::TYPE_DESC))
                 .text_color(palette.info)
                 .child(format!(
                     "Comparing r{} -> r{}. Revision delta notes appear below.",
@@ -846,58 +883,55 @@ impl ReviewDetailView {
                 format!("Revision r{} ({})", rev.revision, short_sha)
             };
             container = container.child(
-                v_flex()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.fg)
-                            .child(heading),
-                    )
-                    .child(if rev.step_summary_md.trim().is_empty() {
-                        div()
-                            .text_xs()
-                            .text_color(palette.fg_muted)
-                            .child("No step summary recorded for this revision.")
-                            .into_any_element()
-                    } else {
-                        TextView::markdown(
-                            SharedString::from(format!("compare-delta-r{}", rev.revision)),
-                            rev.step_summary_md.clone(),
+                surface_card(palette).child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(14.))
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(Metrics::TYPE_BODY))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.fg)
+                                .child(heading),
                         )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true)
-                        .into_any_element()
-                    }),
+                        .child(if rev.step_summary_md.trim().is_empty() {
+                            div()
+                                .text_size(px(Metrics::TYPE_DESC))
+                                .text_color(palette.fg_muted)
+                                .child("No step summary recorded for this revision.")
+                                .into_any_element()
+                        } else {
+                            TextView::markdown(
+                                SharedString::from(format!("compare-delta-r{}", rev.revision)),
+                                rev.step_summary_md.clone(),
+                            )
+                            .plugin(self.mermaid_plugin.clone())
+                            .selectable(true)
+                            .into_any_element()
+                        }),
+                ),
             );
         }
 
         if delta_count == 0 {
-            container = container.child(
-                div()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .text_sm()
-                    .text_color(palette.fg_muted)
-                    .child("No revisions found in this compare range."),
-            );
+            container = container.child(surface_card(palette).child(empty_state(
+                IconName::FileText,
+                "No delta revisions",
+                "No revisions found in this compare range.",
+                None,
+                palette,
+            )));
         }
 
         div()
             .id("review-compare-overview-scroll")
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(20.))
+            .p(px(Metrics::PAGE_EDGE))
             .child(container)
             .into_any_element()
     }

@@ -5,19 +5,19 @@ use gpui::{
     AnyElement, Context, ElementId, IntoElement, ParentElement as _, SharedString, Styled as _,
     Window, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, Textarea};
 use gpui_component::list::ListItem;
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::text::TextView;
 use gpui_component::tree::{TreeEntry, TreeItem, tree};
-use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{
     ReviewAuditDetail, ReviewDetail, ReviewFileMeta, ReviewFinding, is_actionable_finding,
 };
-use crate::assets::{FileTypeIcon, ICON_ROW, lucide_icon};
+use crate::assets::{FileTypeIcon, ICON_MICRO, ICON_ROW, lucide_icon};
 use crate::pb;
 use crate::state::ReviewFileCacheKey;
 use crate::theme::{MONO_FONT, ThemePalette};
@@ -25,10 +25,13 @@ use crate::ui::code_diff::{
     Diff, DiffAnnotation, DiffChangeIndicator, DiffDecoration, DiffGutterMarker,
     DiffHoverHighlight, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
 };
-
-use super::badges::{
-    file_change_style, finding_severity_style, now_unix_secs, status_pill, tone_pill,
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, SegmentOption, action_button,
+    empty_state, error_panel, neutral_badge, segmented_control, status_dot, surface_card,
+    tone_badge,
 };
+
+use super::badges::{file_change_style, finding_severity_style, now_unix_secs};
 use super::detail::ReviewDetailView;
 use super::discussion::comment_author_label;
 
@@ -122,7 +125,7 @@ fn render_tree_count_badge(icon: IconName, count: usize, color: gpui::Hsla) -> i
     h_flex()
         .items_center()
         .gap(px(2.))
-        .child(lucide_icon(icon, px(11.), color))
+        .child(lucide_icon(icon, px(ICON_MICRO), color))
         .child(
             div()
                 .text_xs()
@@ -324,12 +327,16 @@ impl ReviewDetailView {
         let active_files = self.active_files_meta(detail);
         let viewed_count = active_files.iter().filter(|f| f.viewed).count();
         let total_files = active_files.len();
+        let view = cx.entity();
+        let diff_empty = self.diff_state.read(cx).files().is_empty();
 
         let toolbar = h_flex()
+            .w_full()
+            .min_w_0()
             .items_center()
             .justify_between()
             .flex_wrap()
-            .gap_2()
+            .gap(px(8.))
             .px(px(16.))
             .py(px(8.))
             .bg(palette.surface)
@@ -340,127 +347,152 @@ impl ReviewDetailView {
                     .min_w_0()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
-                    .child(
-                        Button::new("changes-toggle-files")
-                            .outline()
-                            .xsmall()
-                            .icon(if self.files_pane_open {
+                    .gap(px(8.))
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: "changes-toggle-files".into(),
+                            label: Some(
+                                if self.files_pane_open {
+                                    "Hide files"
+                                } else {
+                                    "Files"
+                                }
+                                .into(),
+                            ),
+                            icon: Some(if self.files_pane_open {
                                 IconName::PanelLeftClose
                             } else {
                                 IconName::PanelLeftOpen
-                            })
-                            .label(if self.files_pane_open {
-                                "Hide files"
-                            } else {
-                                "Files"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.files_pane_open = !this.files_pane_open;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("changes-mode-focused")
-                            .xsmall()
-                            .icon(IconName::FileCode)
-                            .label("Focused")
-                            .when(self.focused_mode, ButtonVariants::primary)
-                            .when(!self.focused_mode, ButtonVariants::ghost)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_focused_mode(true, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("changes-mode-stream")
-                            .xsmall()
-                            .icon(IconName::Files)
-                            .label("Stream")
-                            .when(!self.focused_mode, ButtonVariants::primary)
-                            .when(self.focused_mode, ButtonVariants::ghost)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_focused_mode(false, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("changes-diff-unified")
-                            .xsmall()
-                            .icon(IconName::Rows2)
-                            .label("Unified")
-                            .when(self.diff_mode == DiffMode::Unified, ButtonVariants::primary)
-                            .when(self.diff_mode != DiffMode::Unified, ButtonVariants::ghost)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_diff_mode(DiffMode::Unified, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("changes-diff-split")
-                            .xsmall()
-                            .icon(IconName::Columns2)
-                            .label("Split")
-                            .when(self.diff_mode == DiffMode::Split, ButtonVariants::primary)
-                            .when(self.diff_mode != DiffMode::Split, ButtonVariants::ghost)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_diff_mode(DiffMode::Split, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("changes-show-full")
-                            .xsmall()
-                            .icon(IconName::UnfoldVertical)
-                            .label("Show full")
-                            .when(self.show_full_context, ButtonVariants::primary)
-                            .when(!self.show_full_context, Button::outline)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_full_context(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("changes-prev-hunk")
-                            .outline()
-                            .xsmall()
-                            .icon(IconName::ChevronUp)
-                            .tooltip("Previous change")
-                            .disabled(self.diff_state.read(cx).files().is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.diff_state
-                                    .update(cx, |state, cx| state.previous_change(cx));
-                            })),
-                    )
-                    .child(
-                        Button::new("changes-next-hunk")
-                            .outline()
-                            .xsmall()
-                            .icon(IconName::ChevronDown)
-                            .tooltip("Next change")
-                            .disabled(self.diff_state.read(cx).files().is_empty())
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.diff_state
-                                    .update(cx, |state, cx| state.next_change(cx));
-                            })),
-                    ),
+                            }),
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        {
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.files_pane_open = !this.files_pane_open;
+                                    cx.notify();
+                                });
+                            }
+                        },
+                    ))
+                    .child(segmented_control(
+                        "changes-mode",
+                        vec![SegmentOption::new("Focused"), SegmentOption::new("Stream")],
+                        usize::from(!self.focused_mode),
+                        palette,
+                        {
+                            let view = view.clone();
+                            move |idx, window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.set_focused_mode(idx == 0, window, cx);
+                                });
+                            }
+                        },
+                    ))
+                    .child(segmented_control(
+                        "changes-diff-mode",
+                        vec![SegmentOption::new("Unified"), SegmentOption::new("Split")],
+                        usize::from(self.diff_mode == DiffMode::Split),
+                        palette,
+                        {
+                            let view = view.clone();
+                            move |idx, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.set_diff_mode(
+                                        if idx == 1 {
+                                            DiffMode::Split
+                                        } else {
+                                            DiffMode::Unified
+                                        },
+                                        cx,
+                                    );
+                                });
+                            }
+                        },
+                    ))
+                    .child(segmented_control(
+                        "changes-context",
+                        vec![SegmentOption::new("Hunks"), SegmentOption::new("Full")],
+                        usize::from(self.show_full_context),
+                        palette,
+                        {
+                            let view = view.clone();
+                            move |idx, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    let want_full = idx == 1;
+                                    if this.show_full_context != want_full {
+                                        this.toggle_full_context(cx);
+                                    }
+                                });
+                            }
+                        },
+                    ))
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: "changes-prev-hunk".into(),
+                            label: None,
+                            icon: Some(IconName::ChevronUp),
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: diff_empty,
+                            tooltip: Some("Previous change".into()),
+                            palette,
+                        },
+                        {
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.diff_state
+                                        .update(cx, |state, cx| state.previous_change(cx));
+                                });
+                            }
+                        },
+                    ))
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: "changes-next-hunk".into(),
+                            label: None,
+                            icon: Some(IconName::ChevronDown),
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: diff_empty,
+                            tooltip: Some("Next change".into()),
+                            palette,
+                        },
+                        {
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.diff_state
+                                        .update(cx, |state, cx| state.next_change(cx));
+                                });
+                            }
+                        },
+                    )),
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(8.))
                     .when(compare_mode, |el| {
-                        el.child(tone_pill(
+                        el.child(tone_badge(
                             format!(
                                 "Compare r{} -> r{}",
                                 self.compare_revision, detail.revision.revision
                             ),
-                            palette.info_bg,
-                            palette.info_border,
-                            palette.info,
+                            palette.info_tone(),
                         ))
                     })
                     .when(!compare_mode, |el| {
-                        el.child(tone_pill(
+                        el.child(neutral_badge(
                             format!("Viewed {viewed_count}/{total_files}"),
-                            palette.surface_2,
-                            palette.border,
-                            palette.fg_muted,
+                            palette,
                         ))
                     }),
             );
@@ -489,7 +521,7 @@ impl ReviewDetailView {
         let sidebar_panel = resizable_panel()
             .visible(self.files_pane_open)
             .size(px(270.))
-            .size_range(px(190.)..px(480.))
+            .size_range(px(220.)..px(480.))
             .child(
                 v_flex()
                     .size_full()
@@ -509,49 +541,44 @@ impl ReviewDetailView {
                                     .child(Input::new(&self.file_filter_input).small()),
                             )
                             .when(!self.file_filter_input.read(cx).value().is_empty(), |el| {
-                                el.child(
-                                    Button::new("changes-clear-filter")
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(IconName::X)
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                let view = view.clone();
+                                el.child(action_button(
+                                    ActionButtonSpec {
+                                        id: "changes-clear-filter".into(),
+                                        label: None,
+                                        icon: Some(IconName::X),
+                                        variant: ActionVariant::Ghost,
+                                        size: ActionSize::Row,
+                                        disabled: false,
+                                        tooltip: Some("Clear filter".into()),
+                                        palette,
+                                    },
+                                    move |window, cx| {
+                                        view.update(cx, |this, cx| {
                                             this.file_filter_input.update(cx, |input, cx| {
                                                 input.clean(window, cx);
                                             });
-                                        })),
-                                )
+                                        });
+                                    },
+                                ))
                             }),
                     )
                     .when(!compare_mode, |el| {
-                        el.child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    Button::new("changes-filter-all")
-                                        .xsmall()
-                                        .flex_1()
-                                        .label("All files")
-                                        .when(!self.findings_only, ButtonVariants::primary)
-                                        .when(self.findings_only, ButtonVariants::ghost)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.set_findings_only(false, window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("changes-filter-findings")
-                                        .xsmall()
-                                        .flex_1()
-                                        .label("Findings only")
-                                        .when(self.findings_only, ButtonVariants::primary)
-                                        .when(!self.findings_only, ButtonVariants::ghost)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.set_findings_only(true, window, cx);
-                                        })),
-                                ),
-                        )
+                        let view = view.clone();
+                        el.child(h_flex().w_full().min_w_0().child(segmented_control(
+                            "changes-filter",
+                            vec![SegmentOption::new("All"), SegmentOption::new("Findings")],
+                            usize::from(self.findings_only),
+                            palette,
+                            move |idx, window, cx| {
+                                view.update(cx, |this, cx| {
+                                    this.set_findings_only(idx == 1, window, cx);
+                                });
+                            },
+                        )))
                     })
                     .child({
-                        let entity_tree = cx.entity();
+                        let entity_tree = view;
                         div()
                             .flex_1()
                             .min_h_0()
@@ -656,7 +683,7 @@ impl ReviewDetailView {
                                                             .when(is_viewed, |row| {
                                                                 row.child(lucide_icon(
                                                                     IconName::Check,
-                                                                    px(11.5),
+                                                                    px(ICON_MICRO),
                                                                     palette.ok,
                                                                 ))
                                                             })
@@ -709,7 +736,7 @@ impl ReviewDetailView {
                                                                 } else {
                                                                     IconName::ChevronRight
                                                                 },
-                                                                px(11.5),
+                                                                px(ICON_MICRO),
                                                                 palette.fg_subtle,
                                                             ))
                                                             .child(lucide_icon(
@@ -766,14 +793,9 @@ impl ReviewDetailView {
                                                                     && ind.unviewed_files > 0
                                                                     && !compare_mode,
                                                                 |row| {
-                                                                    row.child(
-                                                                        div()
-                                                                            .size(px(6.))
-                                                                            .rounded_full()
-                                                                            .bg(palette
-                                                                                .info
-                                                                                .opacity(0.75)),
-                                                                    )
+                                                                    row.child(status_dot(
+                                                                        palette.info.opacity(0.75),
+                                                                    ))
                                                                 },
                                                             ),
                                                     ),
@@ -859,10 +881,15 @@ impl ReviewDetailView {
         if filtered.is_empty() {
             return div()
                 .flex_1()
-                .p(px(24.))
-                .text_sm()
-                .text_color(palette.fg_muted)
-                .child("No changed files match the active filter.")
+                .min_w_0()
+                .p(px(Metrics::PAGE_EDGE))
+                .child(surface_card(palette).child(empty_state(
+                    IconName::FileCode,
+                    "No matching files",
+                    "No changed files match the active filter.",
+                    None,
+                    palette,
+                )))
                 .into_any_element();
         }
 
@@ -893,7 +920,7 @@ impl ReviewDetailView {
                     .gap_2()
                     .px(px(14.))
                     .py(px(8.))
-                    .bg(palette.surface_2)
+                    .bg(palette.surface)
                     .border_b_1()
                     .border_color(palette.border)
                     .child(
@@ -927,57 +954,85 @@ impl ReviewDetailView {
                     )
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .items_center()
-                            .gap_2()
+                            .gap(px(6.))
                             .when(!compare_mode && file_id > 0, |el| {
-                                el.child(
-                                    Button::new("focused-toggle-viewed")
-                                        .xsmall()
-                                        .when(current_viewed, |b| b.icon(IconName::Check))
-                                        .label(if current_viewed {
-                                            "Viewed"
-                                        } else {
-                                            "Mark viewed"
-                                        })
-                                        .when(current_viewed, ButtonVariants::success)
-                                        .when(!current_viewed, Button::outline)
-                                        .disabled(self.busy)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                let entity = entity.clone();
+                                el.child(action_button(
+                                    ActionButtonSpec {
+                                        id: "focused-toggle-viewed".into(),
+                                        label: Some(
+                                            if current_viewed {
+                                                "Viewed"
+                                            } else {
+                                                "Mark viewed"
+                                            }
+                                            .into(),
+                                        ),
+                                        icon: current_viewed.then_some(IconName::Check),
+                                        variant: ActionVariant::Secondary,
+                                        size: ActionSize::Row,
+                                        disabled: self.busy,
+                                        tooltip: None,
+                                        palette,
+                                    },
+                                    move |window, cx| {
+                                        entity.update(cx, |this, cx| {
                                             this.toggle_file_viewed(
                                                 file_id,
                                                 !current_viewed,
                                                 window,
                                                 cx,
                                             );
-                                        })),
-                                )
+                                        });
+                                    },
+                                ))
                             })
-                            .child(
-                                Button::new("focused-prev-file")
-                                    .outline()
-                                    .xsmall()
-                                    .icon(IconName::ChevronLeft)
-                                    .label("Previous")
-                                    .disabled(prev_path.is_none())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "focused-prev-file".into(),
+                                    label: Some("Previous".into()),
+                                    icon: Some(IconName::ChevronLeft),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: prev_path.is_none(),
+                                    tooltip: None,
+                                    palette,
+                                },
+                                {
+                                    let entity = entity.clone();
+                                    move |window, cx| {
                                         if let Some(p) = &prev_path {
-                                            this.select_file_by_path(p, window, cx);
+                                            entity.update(cx, |this, cx| {
+                                                this.select_file_by_path(p, window, cx);
+                                            });
                                         }
-                                    })),
-                            )
-                            .child(
-                                Button::new("focused-next-file")
-                                    .outline()
-                                    .xsmall()
-                                    .icon(IconName::ChevronRight)
-                                    .label("Next")
-                                    .disabled(next_path.is_none())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                    }
+                                },
+                            ))
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: "focused-next-file".into(),
+                                    label: Some("Next".into()),
+                                    icon: Some(IconName::ChevronRight),
+                                    variant: ActionVariant::Secondary,
+                                    size: ActionSize::Row,
+                                    disabled: next_path.is_none(),
+                                    tooltip: None,
+                                    palette,
+                                },
+                                {
+                                    let entity = entity.clone();
+                                    move |window, cx| {
                                         if let Some(p) = &next_path {
-                                            this.select_file_by_path(p, window, cx);
+                                            entity.update(cx, |this, cx| {
+                                                this.select_file_by_path(p, window, cx);
+                                            });
                                         }
-                                    })),
-                            ),
+                                    }
+                                },
+                            )),
                     ),
             )
         } else {
@@ -991,15 +1046,20 @@ impl ReviewDetailView {
             if let Some(reason) = self.effective_omitted_reason(detail, meta) {
                 return v_flex()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .size_full()
                     .when_some(focused_header, |el, h| el.child(h))
                     .child(
                         div()
-                            .p(px(20.))
-                            .text_sm()
-                            .text_color(palette.fg_muted)
-                            .child(format!("Diff omitted: {reason}")),
+                            .p(px(Metrics::PAGE_EDGE))
+                            .child(surface_card(palette).child(empty_state(
+                                IconName::FileCode,
+                                "Diff omitted",
+                                format!("Diff omitted: {reason}"),
+                                None,
+                                palette,
+                            ))),
                     )
                     .into_any_element();
             }
@@ -1008,40 +1068,39 @@ impl ReviewDetailView {
                 let meta_owned = (*meta).clone();
                 return v_flex()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .size_full()
                     .when_some(focused_header, |el, h| el.child(h))
-                    .child(
-                        v_flex()
-                            .p(px(20.))
-                            .gap(px(8.))
-                            .child(div().text_sm().text_color(palette.danger).child(err_text))
-                            .child(
-                                h_flex().child(
-                                    Button::new("focused-retry-file")
-                                        .outline()
-                                        .small()
-                                        .label("Retry")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.retry_file_load(&meta_owned, window, cx);
-                                        })),
-                                ),
-                            ),
-                    )
+                    .child(div().p(px(Metrics::PAGE_EDGE)).child(error_panel(
+                        "focused-file-error",
+                        err_text,
+                        palette,
+                        Some(Box::new(move |window, cx| {
+                            entity.update(cx, |this, cx| {
+                                this.retry_file_load(&meta_owned, window, cx);
+                            });
+                        })),
+                    )))
                     .into_any_element();
             }
             if self.file_load_tasks.contains_key(&key) {
                 return v_flex()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
                     .size_full()
                     .when_some(focused_header, |el, h| el.child(h))
                     .child(
                         div()
-                            .p(px(20.))
-                            .text_sm()
-                            .text_color(palette.fg_muted)
-                            .child(format!("Loading diff for {}...", meta.path)),
+                            .p(px(Metrics::PAGE_EDGE))
+                            .child(surface_card(palette).child(empty_state(
+                                IconName::FileCode,
+                                "Loading diff",
+                                format!("Loading diff for {}...", meta.path),
+                                None,
+                                palette,
+                            ))),
                     )
                     .into_any_element();
             }
@@ -1104,7 +1163,7 @@ impl ReviewDetailView {
                     .px(px(14.))
                     .py(px(6.))
                     .gap(px(10.))
-                    .bg(palette.surface_2)
+                    .bg(palette.surface)
                     .border_b_1()
                     .border_color(palette.border)
                     .when(status_counts.pending > 0, |el| {
@@ -1129,6 +1188,7 @@ impl ReviewDetailView {
                         )))
                     })
                     .when(status_counts.failed > 0, |el| {
+                        let entity = entity.clone();
                         el.child(
                             h_flex()
                                 .items_center()
@@ -1139,16 +1199,23 @@ impl ReviewDetailView {
                                         status_counts.failed
                                     )),
                                 )
-                                .child(
-                                    Button::new("stream-retry-failed")
-                                        .outline()
-                                        .xsmall()
-                                        .icon(IconName::RotateCcw)
-                                        .label("Retry failed")
-                                        .on_click(cx.listener(|this, _, window, cx| {
+                                .child(action_button(
+                                    ActionButtonSpec {
+                                        id: "stream-retry-failed".into(),
+                                        label: Some("Retry failed".into()),
+                                        icon: Some(IconName::RotateCcw),
+                                        variant: ActionVariant::Secondary,
+                                        size: ActionSize::Row,
+                                        disabled: false,
+                                        tooltip: None,
+                                        palette,
+                                    },
+                                    move |window, cx| {
+                                        entity.update(cx, |this, cx| {
                                             this.retry_failed_files(window, cx);
-                                        })),
-                                ),
+                                        });
+                                    },
+                                )),
                         )
                     }),
             )
@@ -1228,20 +1295,23 @@ impl ReviewDetailView {
                         )
                     })
                     .when(!compare_mode && !focused_mode && file_id > 0, |el| {
-                        el.child(
-                            Button::new(SharedString::from(format!("hdr-viewed-{file_id}")))
-                                .xsmall()
-                                .when(viewed, |b| b.icon(IconName::Check))
-                                .label(if viewed { "Viewed" } else { "Mark viewed" })
-                                .when(viewed, ButtonVariants::success)
-                                .when(!viewed, Button::outline)
-                                .disabled(busy)
-                                .on_click(move |_, window, cx| {
-                                    entity_view.update(cx, |this, cx| {
-                                        this.toggle_file_viewed(file_id, !viewed, window, cx);
-                                    });
-                                }),
-                        )
+                        el.child(action_button(
+                            ActionButtonSpec {
+                                id: SharedString::from(format!("hdr-viewed-{file_id}")),
+                                label: Some(if viewed { "Viewed" } else { "Mark viewed" }.into()),
+                                icon: viewed.then_some(IconName::Check),
+                                variant: ActionVariant::Secondary,
+                                size: ActionSize::Row,
+                                disabled: busy,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |window, cx| {
+                                entity_view.update(cx, |this, cx| {
+                                    this.toggle_file_viewed(file_id, !viewed, window, cx);
+                                });
+                            },
+                        ))
                     })
                     .into_any_element()
             });
@@ -1267,7 +1337,7 @@ impl ReviewDetailView {
                     Button::new(marker.id().clone())
                         .ghost()
                         .xsmall()
-                        .icon(lucide_icon(icon, px(11.), color))
+                        .icon(lucide_icon(icon, px(ICON_MICRO), color))
                         .tooltip(label)
                         .on_click(move |_, window, cx| {
                             if is_finding {
@@ -1304,10 +1374,15 @@ impl ReviewDetailView {
             .child(if diff_files_count == 0 {
                 div()
                     .flex_1()
-                    .p(px(20.))
-                    .text_sm()
-                    .text_color(palette.fg_muted)
-                    .child("Select a changed file to inspect its diff.")
+                    .min_w_0()
+                    .p(px(Metrics::PAGE_EDGE))
+                    .child(surface_card(palette).child(empty_state(
+                        IconName::FileCode,
+                        "No file selected",
+                        "Select a changed file to inspect its diff.",
+                        None,
+                        palette,
+                    )))
                     .into_any_element()
             } else {
                 diff_el.into_any_element()
@@ -1398,58 +1473,86 @@ impl ReviewDetailView {
                             composer.file_path, composer.start_line, composer.end_line
                         )
                     };
-                    return v_flex()
-                        .p(px(10.))
-                        .rounded(px(8.))
-                        .bg(palette.surface)
-                        .border_1()
+                    let view = cx.entity();
+                    return surface_card(palette)
                         .border_color(palette.accent)
-                        .gap(px(8.))
                         .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .p(px(10.))
+                                .gap(px(8.))
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family(MONO_FONT)
-                                        .text_color(palette.accent)
-                                        .child(format!("New comment on {loc}")),
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(Metrics::TYPE_DESC))
+                                                .font_family(MONO_FONT)
+                                                .text_color(palette.accent)
+                                                .child(format!("New comment on {loc}")),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(Metrics::TYPE_META))
+                                                .text_color(palette.fg_subtle)
+                                                .child("Cmd/Ctrl+Enter to post"),
+                                        ),
                                 )
                                 .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.fg_subtle)
-                                        .child("Cmd/Ctrl+Enter to post"),
-                                ),
-                        )
-                        .child(
-                            Textarea::new(&composer.input)
-                                .disabled(self.busy || self.is_switching_view()),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_end()
-                                .gap_2()
-                                .child(
-                                    Button::new("inline-composer-cancel")
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.cancel_inline_composer(cx);
-                                        })),
+                                    Textarea::new(&composer.input)
+                                        .disabled(self.busy || self.is_switching_view()),
                                 )
                                 .child(
-                                    Button::new("inline-composer-submit")
-                                        .primary()
-                                        .xsmall()
-                                        .label("Comment")
-                                        .disabled(self.busy || self.is_switching_view())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.submit_inline_comment(window, cx);
-                                        })),
+                                    h_flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(6.))
+                                        .child(action_button(
+                                            ActionButtonSpec {
+                                                id: "inline-composer-cancel".into(),
+                                                label: Some("Cancel".into()),
+                                                icon: None,
+                                                variant: ActionVariant::Ghost,
+                                                size: ActionSize::Row,
+                                                disabled: false,
+                                                tooltip: None,
+                                                palette,
+                                            },
+                                            {
+                                                let view = view.clone();
+                                                move |_, cx| {
+                                                    view.update(cx, |this, cx| {
+                                                        this.cancel_inline_composer(cx);
+                                                    });
+                                                }
+                                            },
+                                        ))
+                                        .child(action_button(
+                                            ActionButtonSpec {
+                                                id: "inline-composer-submit".into(),
+                                                label: Some("Comment".into()),
+                                                icon: Some(IconName::Send),
+                                                variant: ActionVariant::Primary,
+                                                size: ActionSize::Row,
+                                                disabled: self.busy || self.is_switching_view(),
+                                                tooltip: None,
+                                                palette,
+                                            },
+                                            move |window, cx| {
+                                                view.update(cx, |this, cx| {
+                                                    this.submit_inline_comment(window, cx);
+                                                });
+                                            },
+                                        )),
                                 ),
                         )
                         .into_any_element();
@@ -1491,59 +1594,79 @@ impl ReviewDetailView {
     ) -> AnyElement {
         let sev = finding_severity_style(finding.severity, palette);
         let fid = finding.id;
-        v_flex()
-            .p(px(10.))
-            .rounded(px(8.))
-            .bg(palette.surface)
-            .border_1()
+        let view = cx.entity();
+        surface_card(palette)
             .border_color(sev.border)
-            .gap(px(6.))
             .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(10.))
+                    .gap(px(6.))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(6.))
-                            .child(status_pill(sev.label, sev))
-                            .when(!finding.reviewer.is_empty(), |el| {
-                                el.child(tone_pill(
-                                    finding.reviewer.clone(),
-                                    palette.ai_bg,
-                                    palette.ai_border,
-                                    palette.ai,
-                                ))
-                            })
+                            .justify_between()
+                            .gap(px(8.))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child(finding.title.clone()),
-                            ),
+                                h_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(tone_badge(sev.label, sev.into()))
+                                    .when(!finding.reviewer.is_empty(), |el| {
+                                        el.child(tone_badge(
+                                            finding.reviewer.clone(),
+                                            palette.ai_tone(),
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.fg)
+                                            .child(finding.title.clone()),
+                                    ),
+                            )
+                            .child(action_button(
+                                ActionButtonSpec {
+                                    id: SharedString::from(format!("inline-finding-tab-{fid}")),
+                                    label: Some("Inspect in Findings".into()),
+                                    icon: None,
+                                    variant: ActionVariant::Ghost,
+                                    size: ActionSize::Row,
+                                    disabled: false,
+                                    tooltip: None,
+                                    palette,
+                                },
+                                move |window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.set_tab(
+                                            super::detail::ReviewTab::Findings,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                },
+                            )),
                     )
-                    .child(
-                        Button::new(SharedString::from(format!("inline-finding-tab-{fid}")))
-                            .ghost()
-                            .xsmall()
-                            .label("Inspect in Findings")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_tab(super::detail::ReviewTab::Findings, window, cx);
-                            })),
-                    ),
+                    .when(!finding.body_md.trim().is_empty(), |el| {
+                        el.child(
+                            TextView::markdown(
+                                SharedString::from(format!("inline-finding-body-{fid}")),
+                                finding.body_md.clone(),
+                            )
+                            .plugin(self.mermaid_plugin.clone())
+                            .selectable(true),
+                        )
+                    }),
             )
-            .when(!finding.body_md.trim().is_empty(), |el| {
-                el.child(
-                    TextView::markdown(
-                        SharedString::from(format!("inline-finding-body-{fid}")),
-                        finding.body_md.clone(),
-                    )
-                    .plugin(self.mermaid_plugin.clone())
-                    .selectable(true),
-                )
-            })
             .into_any_element()
     }
 

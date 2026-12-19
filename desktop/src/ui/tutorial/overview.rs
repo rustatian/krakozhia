@@ -12,9 +12,11 @@ use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::TutorialDetailData;
-use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::theme::{MONO_FONT, ThemePalette};
-use crate::ui::review::badges::tone_pill;
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, neutral_badge,
+    section_header, surface_card,
+};
 use crate::ui::review::{ReviewDiagramProps, render_review_diagram, valid_http_url};
 
 use super::TutorialDetailEvent;
@@ -28,6 +30,7 @@ impl TutorialDetailView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let tut = &detail.tutorial;
+        let view = cx.entity();
         let has_intro =
             !tut.subtitle.is_empty() || !tut.focus_prompt.is_empty() || !tut.language.is_empty();
         let has_diagram = !tut.diagram.nodes.is_empty() || !tut.diagram.edges.is_empty();
@@ -37,99 +40,89 @@ impl TutorialDetailView {
 
         if has_intro {
             content = content.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .gap(px(8.))
-                    .when(!tut.subtitle.is_empty() || !tut.language.is_empty(), |el| {
-                        el.child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .flex_wrap()
-                                .gap(px(8.))
-                                .when(!tut.subtitle.is_empty(), |row| {
-                                    row.child(
+                surface_card(palette).child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(14.))
+                        .gap(px(8.))
+                        .when(!tut.subtitle.is_empty() || !tut.language.is_empty(), |el| {
+                            el.child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .when(!tut.subtitle.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(px(Metrics::TYPE_BODY))
+                                                .text_color(palette.fg)
+                                                .child(tut.subtitle.clone()),
+                                        )
+                                    })
+                                    .when(!tut.language.is_empty(), |row| {
+                                        row.child(
+                                            neutral_badge(tut.language.clone(), palette)
+                                                .font_family(MONO_FONT),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when(!tut.focus_prompt.is_empty(), |el| {
+                            el.child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_start()
+                                    .gap(px(8.))
+                                    .p(px(10.))
+                                    .rounded(px(Metrics::RADIUS_MD))
+                                    .bg(palette.surface_2)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(palette.accent)
+                                            .child("Focus:"),
+                                    )
+                                    .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_sm()
-                                            .text_color(palette.fg)
-                                            .child(tut.subtitle.clone()),
-                                    )
-                                })
-                                .when(!tut.language.is_empty(), |row| {
-                                    row.child(
-                                        tone_pill(
-                                            tut.language.clone(),
-                                            palette.surface_2,
-                                            palette.border,
-                                            palette.aqua,
-                                        )
-                                        .font_family(MONO_FONT),
-                                    )
-                                }),
-                        )
-                    })
-                    .when(!tut.focus_prompt.is_empty(), |el| {
-                        el.child(
-                            h_flex()
-                                .items_start()
-                                .gap(px(8.))
-                                .p(px(10.))
-                                .rounded(px(6.))
-                                .bg(palette.surface_2)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(palette.accent)
-                                        .child("Focus:"),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_xs()
-                                        .text_color(palette.fg_muted)
-                                        .child(tut.focus_prompt.clone()),
-                                ),
-                        )
-                    }),
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .text_color(palette.fg_muted)
+                                            .child(tut.focus_prompt.clone()),
+                                    ),
+                            )
+                        }),
+                ),
             );
         }
 
         if !tut.overview_md.trim().is_empty() {
             content = content.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .p(px(16.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .child(
+                surface_card(palette).child(
+                    v_flex().w_full().min_w_0().p(px(16.)).child(
                         TextView::markdown("tut-overview-md", tut.overview_md.clone())
                             .plugin(self.mermaid_plugin.clone())
                             .selectable(true),
                     ),
+                ),
             );
         }
 
         if has_diagram {
             let show_code = self.show_diagram_code.contains("overview");
-            let entity_toggle = cx.entity();
-            let entity_jump = cx.entity();
+            let entity_toggle = view.clone();
+            let entity_jump = view.clone();
             content = content.child(render_review_diagram(ReviewDiagramProps {
                 id_prefix: "tut-overview-diagram",
                 diagram: &tut.diagram,
@@ -151,40 +144,50 @@ impl TutorialDetailView {
         }
 
         if has_scope {
-            let mut included_col = v_flex().flex_1().min_w(px(260.)).gap(px(8.)).child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(palette.ok)
-                    .child("INCLUDED IN TUTORIAL"),
-            );
+            let mut included_col = v_flex()
+                .flex_1()
+                .min_w(px(240.))
+                .max_w_full()
+                .gap(px(8.))
+                .child(section_header("Included in tutorial", None, palette));
 
             for (idx, item) in tut.scope.included.iter().enumerate() {
-                let mut file_chips = h_flex().flex_wrap().gap(px(6.));
+                let mut file_chips = h_flex().w_full().min_w_0().flex_wrap().gap(px(6.));
                 for (f_ix, path) in item.files.iter().enumerate() {
                     let jump_path = path.clone();
-                    file_chips = file_chips.child(
-                        Button::new(SharedString::from(format!("tut-scope-inc-{idx}-{f_ix}")))
-                            .outline()
-                            .xsmall()
-                            .label(path.clone())
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                    let view = view.clone();
+                    file_chips = file_chips.child(action_button(
+                        ActionButtonSpec {
+                            id: SharedString::from(format!("tut-scope-inc-{idx}-{f_ix}")),
+                            label: Some(path.clone().into()),
+                            icon: None,
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: false,
+                            tooltip: None,
+                            palette,
+                        },
+                        move |window, cx| {
+                            view.update(cx, |this, cx| {
                                 this.jump_to_file_and_line(&jump_path, 1, None, None, window, cx);
-                            })),
-                    );
+                            });
+                        },
+                    ));
                 }
 
                 included_col = included_col.child(
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .p(px(12.))
-                        .rounded(px(6.))
-                        .bg(palette.surface_2)
+                        .rounded(px(Metrics::RADIUS_MD))
+                        .bg(palette.bg)
                         .border_1()
                         .border_color(palette.ok_border)
                         .gap(px(6.))
                         .child(
                             div()
-                                .text_sm()
+                                .text_size(px(Metrics::TYPE_BODY))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(palette.fg)
                                 .child(item.title.clone()),
@@ -192,7 +195,7 @@ impl TutorialDetailView {
                         .when(!item.summary.is_empty(), |el| {
                             el.child(
                                 div()
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .text_color(palette.fg_muted)
                                     .child(item.summary.clone()),
                             )
@@ -201,13 +204,12 @@ impl TutorialDetailView {
                 );
             }
 
-            let mut omitted_col = v_flex().flex_1().min_w(px(260.)).gap(px(8.)).child(
-                div()
-                    .text_xs()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(palette.warn)
-                    .child("OMITTED PRODUCTION CONCERNS"),
-            );
+            let mut omitted_col = v_flex()
+                .flex_1()
+                .min_w(px(240.))
+                .max_w_full()
+                .gap(px(8.))
+                .child(section_header("Omitted production concerns", None, palette));
 
             struct OmittedPrJump {
                 review_id: String,
@@ -224,119 +226,134 @@ impl TutorialDetailView {
                         file_path: item.review_file_path.clone(),
                         line: (item.review_start_line > 0).then_some(item.review_start_line),
                     });
-                omitted_col =
-                    omitted_col.child(
-                        v_flex()
-                            .p(px(12.))
-                            .rounded(px(6.))
-                            .bg(palette.surface_2)
-                            .border_1()
-                            .border_color(palette.border)
-                            .gap(px(6.))
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .text_sm()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(palette.fg)
-                                            .child(item.title.clone()),
-                                    )
-                                    .when_some(pr_jump, |el, jump| {
-                                        el.child(
-                                            Button::new(SharedString::from(format!(
+                omitted_col = omitted_col.child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(12.))
+                        .rounded(px(Metrics::RADIUS_MD))
+                        .bg(palette.bg)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .gap(px(6.))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(Metrics::TYPE_BODY))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(palette.fg)
+                                        .child(item.title.clone()),
+                                )
+                                .when_some(pr_jump, |el, jump| {
+                                    let view = view.clone();
+                                    el.child(action_button(
+                                        ActionButtonSpec {
+                                            id: SharedString::from(format!(
                                                 "tut-scope-omitted-pr-{idx}"
-                                            )))
-                                            .outline()
-                                            .xsmall()
-                                            .icon(IconName::ExternalLink)
-                                            .label("View in PR")
-                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                            )),
+                                            label: Some("View in PR".into()),
+                                            icon: Some(IconName::ExternalLink),
+                                            variant: ActionVariant::Secondary,
+                                            size: ActionSize::Row,
+                                            disabled: false,
+                                            tooltip: None,
+                                            palette,
+                                        },
+                                        move |_, cx| {
+                                            view.update(cx, |_, cx| {
                                                 cx.emit(TutorialDetailEvent::OpenReview {
                                                     id: jump.review_id.clone(),
                                                     file_path: Some(jump.file_path.clone()),
                                                     line: jump.line,
                                                 });
-                                            })),
-                                        )
-                                    }),
+                                            });
+                                        },
+                                    ))
+                                }),
+                        )
+                        .when(!item.reason.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(Metrics::TYPE_DESC))
+                                    .text_color(palette.fg_muted)
+                                    .child(item.reason.clone()),
                             )
-                            .when(!item.reason.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(palette.fg_muted)
-                                        .child(item.reason.clone()),
-                                )
-                            })
-                            .when(!item.snippet.trim().is_empty(), |el| {
-                                el.child(
-                                    h_flex()
-                                        .items_start()
-                                        .justify_between()
-                                        .gap(px(6.))
-                                        .p(px(8.))
-                                        .rounded(px(4.))
-                                        .bg(palette.bg)
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .font_family(MONO_FONT)
-                                                .text_color(palette.fg)
-                                                .child(item.snippet.clone()),
-                                        )
-                                        .child(
+                        })
+                        .when(!item.snippet.trim().is_empty(), |el| {
+                            el.child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_start()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .p(px(8.))
+                                    .rounded(px(Metrics::RADIUS_SM))
+                                    .bg(palette.surface)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "tut-omitted-snippet-scroll-{idx}"
+                                            )))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_x_scroll()
+                                            .text_size(px(Metrics::TYPE_DESC))
+                                            .font_family(MONO_FONT)
+                                            .text_color(palette.fg)
+                                            .child(item.snippet.clone()),
+                                    )
+                                    .child(
+                                        div().flex_shrink_0().child(
                                             Clipboard::new(SharedString::from(format!(
                                                 "copy-omitted-snippet-{idx}"
                                             )))
                                             .value(item.snippet.clone())
                                             .tooltip("Copy snippet"),
                                         ),
-                                )
-                            }),
-                    );
+                                    ),
+                            )
+                        }),
+                );
             }
 
             content = content.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(palette.fg)
-                            .child("20-30% Scope Budget"),
-                    )
-                    .child(
-                        h_flex()
-                            .items_start()
-                            .flex_wrap()
-                            .gap(px(12.))
-                            .child(included_col)
-                            .child(omitted_col),
-                    ),
+                surface_card(palette).child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(14.))
+                        .gap(px(10.))
+                        .child(section_header("20-30% Scope Budget", None, palette))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_start()
+                                .flex_wrap()
+                                .gap(px(12.))
+                                .child(included_col)
+                                .child(omitted_col),
+                        ),
+                ),
             );
         }
 
         if !tut.sources.is_empty() {
-            let mut groups = v_flex().gap(px(10.));
+            let mut groups = v_flex().w_full().min_w_0().gap(px(10.));
             for (g_ix, grp) in tut.sources.iter().enumerate() {
-                let mut links = v_flex().gap(px(4.));
+                let mut links = v_flex().w_full().min_w_0().gap(px(4.));
                 for (l_ix, link) in grp.links.iter().enumerate() {
                     let safe_url = valid_http_url(&link.url);
                     let title = if link.title.is_empty() {
@@ -346,6 +363,8 @@ impl TutorialDetailView {
                     };
                     links = links.child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .flex_wrap()
                             .gap(px(6.))
@@ -362,7 +381,7 @@ impl TutorialDetailView {
                                 })
                                 .into_any_element(),
                                 None => div()
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .text_color(palette.fg)
                                     .child(title)
                                     .into_any_element(),
@@ -370,7 +389,7 @@ impl TutorialDetailView {
                             .when(!link.note.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .text_xs()
+                                        .text_size(px(Metrics::TYPE_DESC))
                                         .text_color(palette.fg_muted)
                                         .child(format!("- {}", link.note)),
                                 )
@@ -380,49 +399,26 @@ impl TutorialDetailView {
 
                 groups = groups.child(
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .gap(px(4.))
                         .when(!grp.group.is_empty(), |el| {
-                            el.child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg_subtle)
-                                    .child(grp.group.to_ascii_uppercase()),
-                            )
+                            el.child(section_header(grp.group.clone(), None, palette))
                         })
                         .child(links),
                 );
             }
 
             content = content.child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .p(px(14.))
-                    .rounded(px(8.))
-                    .bg(palette.surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .gap(px(10.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(lucide_icon(
-                                IconName::GraduationCap,
-                                px(ICON_MICRO),
-                                palette.aqua,
-                            ))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg)
-                                    .child("Primary Sources"),
-                            ),
-                    )
-                    .child(groups),
+                surface_card(palette).child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(14.))
+                        .gap(px(10.))
+                        .child(section_header("Primary Sources", None, palette))
+                        .child(groups),
+                ),
             );
         }
 
@@ -437,7 +433,7 @@ impl TutorialDetailView {
             .overflow_y_scroll()
             .overflow_x_hidden()
             .track_scroll(&self.overview_scroll_handle)
-            .p(px(24.))
+            .p(px(Metrics::PAGE_EDGE))
             .child(content)
             .into_any_element()
     }

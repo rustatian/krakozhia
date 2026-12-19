@@ -3,15 +3,17 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::TutorialDetailData;
-use crate::assets::{ICON_MICRO, ICON_ROW, lucide_icon};
+use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
-use crate::ui::review::badges::{status_pill, tone_pill};
+use crate::ui::kit::{
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, error_panel,
+    neutral_badge, section_header, tone_badge,
+};
 
 use super::detail::TutorialDetailView;
 use super::discussion::open_question_counts_for_step;
@@ -80,6 +82,7 @@ impl TutorialDetailView {
             tut.title.clone()
         };
 
+        let view = cx.entity();
         let top_row = h_flex()
             .w_full()
             .min_w_0()
@@ -89,191 +92,220 @@ impl TutorialDetailView {
             .gap(px(10.))
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w(px(220.))
                     .items_center()
                     .gap(px(8.))
                     .flex_wrap()
-                    .min_w_0()
-                    .child(
-                        Button::new("tut-toggle-curriculum")
-                            .outline()
-                            .xsmall()
-                            .icon(if self.curriculum_rail_open {
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: "tut-toggle-curriculum".into(),
+                            label: None,
+                            icon: Some(if self.curriculum_rail_open {
                                 IconName::PanelLeftClose
                             } else {
                                 IconName::PanelLeftOpen
-                            })
-                            .tooltip(if self.curriculum_rail_open {
-                                "Hide curriculum"
-                            } else {
-                                "Show curriculum"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_curriculum_rail(cx);
-                            })),
-                    )
-                    .child(lucide_icon(IconName::BookOpen, px(ICON_ROW), palette.aqua))
+                            }),
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: false,
+                            tooltip: Some(
+                                if self.curriculum_rail_open {
+                                    "Hide curriculum"
+                                } else {
+                                    "Show curriculum"
+                                }
+                                .into(),
+                            ),
+                            palette,
+                        },
+                        {
+                            let view = view.clone();
+                            move |_, cx| {
+                                view.update(cx, |this, cx| this.toggle_curriculum_rail(cx));
+                            }
+                        },
+                    ))
                     .child(
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_base()
+                            .text_size(px(Metrics::TYPE_BODY))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(palette.fg)
                             .child(title),
                     )
-                    .child(status_pill(st_style.label, st_style))
+                    .child(tone_badge(st_style.label, st_style.into()))
                     .child(
-                        tone_pill(
-                            worker_style.label,
-                            worker_style.bg,
-                            worker_style.border,
-                            worker_style.fg,
-                        )
-                        .child(lucide_icon(
+                        tone_badge(worker_style.label, worker_style.into()).child(lucide_icon(
                             worker_icon,
                             px(ICON_MICRO),
                             worker_style.fg,
                         )),
                     )
                     .when(!tut.project.is_empty(), |el| {
-                        el.child(tone_pill(
-                            tut.project.clone(),
-                            palette.surface_2,
-                            palette.border,
-                            palette.fg_muted,
-                        ))
+                        el.child(neutral_badge(tut.project.clone(), palette))
                     }),
             )
             .child(
                 h_flex()
+                    .min_w_0()
+                    .max_w_full()
                     .items_center()
                     .gap(px(6.))
                     .flex_wrap()
                     .when_some(review_id, |el, rev_id| {
-                        el.child(
-                            Button::new("tut-open-pr-review")
-                                .outline()
-                                .xsmall()
-                                .icon(IconName::ExternalLink)
-                                .label("Open PR Review")
-                                .on_click(cx.listener(move |_, _, _, cx| {
+                        let view = view.clone();
+                        el.child(action_button(
+                            ActionButtonSpec {
+                                id: "tut-open-pr-review".into(),
+                                label: Some("Open PR Review".into()),
+                                icon: Some(IconName::ExternalLink),
+                                variant: ActionVariant::Secondary,
+                                size: ActionSize::Row,
+                                disabled: false,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |_, cx| {
+                                view.update(cx, |_, cx| {
                                     cx.emit(TutorialDetailEvent::OpenReview {
                                         id: rev_id.clone(),
                                         file_path: None,
                                         line: None,
                                     });
-                                })),
-                        )
+                                });
+                            },
+                        ))
                     })
                     .when(has_steps, |el| {
-                        let export_tooltip = match self.selection {
+                        let export_tooltip: SharedString = match self.selection {
                             TutorialSelection::Step(idx) => {
-                                format!("Export Step {idx} snapshot (.tar.gz)")
+                                format!("Export Step {idx} snapshot (.tar.gz)").into()
                             }
                             TutorialSelection::Overview => {
-                                "Export final tutorial snapshot (.tar.gz)".to_string()
+                                "Export final tutorial snapshot (.tar.gz)".into()
                             }
                         };
-                        el.child(
-                            Button::new("tut-export-archive")
-                                .outline()
-                                .xsmall()
-                                .icon(IconName::Download)
-                                .label(if self.downloading_archive {
-                                    "Exporting..."
-                                } else {
-                                    "Download .tar.gz"
-                                })
-                                .tooltip(export_tooltip)
-                                .disabled(self.downloading_archive || self.busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
+                        let view = view.clone();
+                        el.child(action_button(
+                            ActionButtonSpec {
+                                id: "tut-export-archive".into(),
+                                label: Some(
+                                    if self.downloading_archive {
+                                        "Exporting..."
+                                    } else {
+                                        "Download .tar.gz"
+                                    }
+                                    .into(),
+                                ),
+                                icon: Some(IconName::Download),
+                                variant: ActionVariant::Secondary,
+                                size: ActionSize::Row,
+                                disabled: self.downloading_archive || self.busy,
+                                tooltip: Some(export_tooltip),
+                                palette,
+                            },
+                            move |window, cx| {
+                                view.update(cx, |this, cx| {
                                     this.prompt_and_download_archive(window, cx);
-                                })),
-                        )
+                                });
+                            },
+                        ))
                     })
                     .when(on_step, |el| {
-                        el.child(
-                            Button::new("tut-build-mode")
-                                .xsmall()
-                                .icon(IconName::Hammer)
-                                .label(if self.build_mode {
-                                    "Build Mode: On"
+                        let view = view.clone();
+                        el.child(action_button(
+                            ActionButtonSpec {
+                                id: "tut-build-mode".into(),
+                                label: Some(
+                                    if self.build_mode {
+                                        "Build Mode: On"
+                                    } else {
+                                        "Build Mode: Off"
+                                    }
+                                    .into(),
+                                ),
+                                icon: Some(if self.build_mode {
+                                    IconName::Check
                                 } else {
-                                    "Build Mode: Off"
-                                })
-                                .when(self.build_mode, ButtonVariants::primary)
-                                .when(!self.build_mode, Button::outline)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_build_mode(cx);
-                                })),
-                        )
+                                    IconName::Hammer
+                                }),
+                                variant: if self.build_mode {
+                                    ActionVariant::Secondary
+                                } else {
+                                    ActionVariant::Ghost
+                                },
+                                size: ActionSize::Row,
+                                disabled: false,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |_, cx| {
+                                view.update(cx, |this, cx| this.toggle_build_mode(cx));
+                            },
+                        ))
                     })
                     .when(can_retry, |el| {
-                        el.child(
-                            Button::new("tut-retry")
-                                .outline()
-                                .xsmall()
-                                .icon(IconName::RotateCcw)
-                                .label("Retry")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.retry_tutorial(window, cx);
-                                })),
-                        )
+                        let view = view.clone();
+                        el.child(action_button(
+                            ActionButtonSpec {
+                                id: "tut-retry".into(),
+                                label: Some("Retry".into()),
+                                icon: Some(IconName::RotateCcw),
+                                variant: ActionVariant::Secondary,
+                                size: ActionSize::Row,
+                                disabled: self.busy,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |window, cx| {
+                                view.update(cx, |this, cx| this.retry_tutorial(window, cx));
+                            },
+                        ))
                     })
                     .when(can_cancel, |el| {
-                        el.child(
-                            Button::new("tut-cancel")
-                                .outline()
-                                .xsmall()
-                                .icon(IconName::CircleX)
-                                .label("Cancel")
-                                .disabled(self.busy)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.cancel_tutorial(window, cx);
-                                })),
-                        )
+                        let view = view.clone();
+                        el.child(action_button(
+                            ActionButtonSpec {
+                                id: "tut-cancel".into(),
+                                label: Some("Cancel".into()),
+                                icon: Some(IconName::CircleX),
+                                variant: ActionVariant::Danger,
+                                size: ActionSize::Row,
+                                disabled: self.busy,
+                                tooltip: None,
+                                palette,
+                            },
+                            move |window, cx| {
+                                view.update(cx, |this, cx| this.cancel_tutorial(window, cx));
+                            },
+                        ))
                     })
-                    .child(
-                        Button::new("tut-delete")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::Trash)
-                            .tooltip("Delete tutorial")
-                            .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_delete_dialog(window, cx);
-                            })),
-                    ),
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: "tut-delete".into(),
+                            label: None,
+                            icon: Some(IconName::Trash),
+                            variant: ActionVariant::Ghost,
+                            size: ActionSize::Row,
+                            disabled: self.busy,
+                            tooltip: Some("Delete tutorial".into()),
+                            palette,
+                        },
+                        move |window, cx| {
+                            view.update(cx, |this, cx| this.open_delete_dialog(window, cx));
+                        },
+                    )),
             );
 
         let status_strip = if !tut.error_message.is_empty() {
-            Some(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(10.))
-                    .py(px(6.))
-                    .rounded(px(6.))
-                    .bg(palette.danger_bg)
-                    .border_1()
-                    .border_color(palette.danger_border)
-                    .child(div().flex_shrink_0().child(lucide_icon(
-                        IconName::CircleAlert,
-                        px(ICON_MICRO),
-                        palette.danger,
-                    )))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(palette.danger)
-                            .child(tut.error_message.clone()),
-                    ),
-            )
+            Some(error_panel(
+                "tut-header-error",
+                tut.error_message.clone(),
+                palette,
+                None,
+            ))
         } else if tut.status != pb::TutorialStatus::Ready && !tut.status_message.is_empty() {
             Some(
                 h_flex()
@@ -283,7 +315,7 @@ impl TutorialDetailView {
                     .gap(px(6.))
                     .px(px(10.))
                     .py(px(6.))
-                    .rounded(px(6.))
+                    .rounded(px(Metrics::RADIUS_MD))
                     .bg(palette.info_bg)
                     .border_1()
                     .border_color(palette.info_border)
@@ -296,10 +328,11 @@ impl TutorialDetailView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_xs()
+                            .text_size(px(Metrics::TYPE_DESC))
                             .text_color(palette.info)
                             .child(tut.status_message.clone()),
-                    ),
+                    )
+                    .into_any_element(),
             )
         } else {
             None
@@ -309,8 +342,8 @@ impl TutorialDetailView {
             .w_full()
             .min_w_0()
             .flex_shrink_0()
-            .px(px(18.))
-            .py(px(12.))
+            .px(px(16.))
+            .py(px(10.))
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
@@ -333,37 +366,47 @@ impl TutorialDetailView {
         } else {
             0.0
         };
+        let view = cx.entity();
         let overview_questions = open_question_counts_for_step(&detail.comments, 0, true);
         let overview_active = self.selection == TutorialSelection::Overview;
+        let warn_tone = palette.warn_tone();
 
-        let mut items = v_flex().gap(px(4.)).child(
+        let mut items = v_flex().w_full().min_w_0().gap(px(4.)).child(
             div()
                 .id("tut-rail-overview")
+                .w_full()
+                .min_w_0()
                 .cursor_pointer()
                 .px(px(10.))
                 .py(px(8.))
-                .rounded(px(6.))
+                .rounded(px(Metrics::RADIUS_MD))
                 .bg(if overview_active {
                     palette.surface_3
                 } else {
-                    palette.surface
+                    gpui::transparent_black()
                 })
                 .border_1()
                 .border_color(if overview_active {
                     palette.accent
                 } else {
-                    palette.border_subtle
+                    gpui::transparent_black()
+                })
+                .when(!overview_active, |el| {
+                    el.hover(move |s| s.bg(palette.hover).border_color(palette.border_subtle))
                 })
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.select_overview(window, cx);
                 }))
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
                         .items_center()
                         .justify_between()
                         .gap(px(6.))
                         .child(
                             h_flex()
+                                .flex_1()
                                 .items_center()
                                 .gap(px(6.))
                                 .min_w_0()
@@ -378,7 +421,8 @@ impl TutorialDetailView {
                                 ))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .min_w_0()
+                                        .text_size(px(Metrics::TYPE_DESC))
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(palette.fg)
                                         .truncate()
@@ -386,18 +430,15 @@ impl TutorialDetailView {
                                 ),
                         )
                         .when(overview_questions > 0, |el| {
-                            el.child(tone_pill(
-                                format!("{overview_questions}"),
-                                palette.warn_bg,
-                                palette.warn_border,
-                                palette.warn,
-                            ))
+                            el.child(tone_badge(format!("{overview_questions}"), warn_tone))
                         }),
                 )
                 .child(
                     div()
                         .mt(px(2.))
-                        .text_xs()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(Metrics::TYPE_META))
                         .text_color(palette.fg_subtle)
                         .child("Scope map and sources"),
                 ),
@@ -412,26 +453,33 @@ impl TutorialDetailView {
             items = items.child(
                 div()
                     .id(SharedString::from(format!("tut-rail-step-{idx}")))
+                    .w_full()
+                    .min_w_0()
                     .cursor_pointer()
                     .px(px(10.))
                     .py(px(8.))
-                    .rounded(px(6.))
+                    .rounded(px(Metrics::RADIUS_MD))
                     .bg(if active {
                         palette.surface_3
                     } else {
-                        palette.surface
+                        gpui::transparent_black()
                     })
                     .border_1()
                     .border_color(if active {
                         palette.accent
                     } else {
-                        palette.border_subtle
+                        gpui::transparent_black()
+                    })
+                    .when(!active, |el| {
+                        el.hover(move |s| s.bg(palette.hover).border_color(palette.border_subtle))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_step(idx, window, cx);
                     }))
                     .child(
                         h_flex()
+                            .w_full()
+                            .min_w_0()
                             .items_center()
                             .justify_between()
                             .gap(px(6.))
@@ -439,7 +487,7 @@ impl TutorialDetailView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_xs()
+                                    .text_size(px(Metrics::TYPE_DESC))
                                     .font_weight(if active {
                                         gpui::FontWeight::SEMIBOLD
                                     } else {
@@ -450,30 +498,33 @@ impl TutorialDetailView {
                                     .child(format!("{idx}. {}", step.title)),
                             )
                             .when(step.completed, |el| {
-                                el.child(lucide_icon(IconName::CircleCheck, px(13.), palette.ok))
+                                el.child(lucide_icon(
+                                    IconName::CircleCheck,
+                                    px(ICON_MICRO),
+                                    palette.ok,
+                                ))
                             }),
                     )
                     .when(!sha.is_empty() || open_q > 0, |el| {
                         el.child(
                             h_flex()
                                 .mt(px(4.))
+                                .w_full()
+                                .min_w_0()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(6.))
                                 .child(
                                     div()
-                                        .text_xs()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(Metrics::TYPE_META))
                                         .font_family(MONO_FONT)
                                         .text_color(palette.fg_subtle)
                                         .child(sha),
                                 )
                                 .when(open_q > 0, |row| {
-                                    row.child(tone_pill(
-                                        format!("{open_q}"),
-                                        palette.warn_bg,
-                                        palette.warn_border,
-                                        palette.warn,
-                                    ))
+                                    row.child(tone_badge(format!("{open_q}"), warn_tone))
                                 }),
                         )
                     }),
@@ -487,7 +538,7 @@ impl TutorialDetailView {
         };
 
         v_flex()
-            .w(px(216.))
+            .w(px(Metrics::SIDEBAR_W))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -501,25 +552,18 @@ impl TutorialDetailView {
                     .border_b_1()
                     .border_color(palette.border_subtle)
                     .gap(px(6.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(palette.fg_muted)
-                                    .child("CURRICULUM"),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_family(MONO_FONT)
-                                    .text_color(palette.fg_subtle)
-                                    .child(format!("{completed_steps}/{total_steps} done")),
-                            ),
-                    )
+                    .child(section_header(
+                        "Curriculum",
+                        Some(
+                            div()
+                                .text_size(px(Metrics::TYPE_META))
+                                .font_family(MONO_FONT)
+                                .text_color(palette.fg_subtle)
+                                .child(format!("{completed_steps}/{total_steps} done"))
+                                .into_any_element(),
+                        ),
+                        palette,
+                    ))
                     .child(
                         div()
                             .w_full()
@@ -540,7 +584,9 @@ impl TutorialDetailView {
                 div()
                     .id("tut-rail-scroll")
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
                     .p(px(8.))
                     .child(items),
@@ -548,34 +594,45 @@ impl TutorialDetailView {
             .child(
                 h_flex()
                     .flex_shrink_0()
+                    .items_center()
+                    .justify_between()
                     .p(px(8.))
                     .border_t_1()
                     .border_color(palette.border_subtle)
                     .gap(px(6.))
-                    .child(
-                        Button::new("tut-rail-prev")
-                            .outline()
-                            .xsmall()
-                            .flex_1()
-                            .icon(IconName::ChevronLeft)
-                            .label("Prev")
-                            .disabled(!can_prev)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.step_prev(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tut-rail-next")
-                            .outline()
-                            .xsmall()
-                            .flex_1()
-                            .icon(IconName::ChevronRight)
-                            .label("Next")
-                            .disabled(!can_next)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.step_next(window, cx);
-                            })),
-                    ),
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: "tut-rail-prev".into(),
+                            label: Some("Prev".into()),
+                            icon: Some(IconName::ChevronLeft),
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: !can_prev,
+                            tooltip: None,
+                            palette,
+                        },
+                        {
+                            let view = view.clone();
+                            move |window, cx| {
+                                view.update(cx, |this, cx| this.step_prev(window, cx));
+                            }
+                        },
+                    ))
+                    .child(action_button(
+                        ActionButtonSpec {
+                            id: "tut-rail-next".into(),
+                            label: Some("Next".into()),
+                            icon: Some(IconName::ChevronRight),
+                            variant: ActionVariant::Secondary,
+                            size: ActionSize::Row,
+                            disabled: !can_next,
+                            tooltip: None,
+                            palette,
+                        },
+                        move |window, cx| {
+                            view.update(cx, |this, cx| this.step_next(window, cx));
+                        },
+                    )),
             )
             .into_any_element()
     }

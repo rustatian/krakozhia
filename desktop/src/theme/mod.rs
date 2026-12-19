@@ -55,8 +55,8 @@ impl ThemePreference {
     }
 }
 
-/// Foreground, background, and border color trio for diagram nodes and status pills.
-#[derive(Debug, Clone, Copy)]
+/// Foreground, background, and border color trio for diagram nodes and status badges.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ToneStyle {
     pub bg: Hsla,
     pub border: Hsla,
@@ -310,6 +310,51 @@ impl ThemePalette {
                     fg: rgb(0x161616).into(),
                 },
             },
+        }
+    }
+
+    /// Returns the success semantic badge tone.
+    pub fn ok_tone(self) -> ToneStyle {
+        ToneStyle {
+            bg: self.ok_bg,
+            border: self.ok_border,
+            fg: self.ok,
+        }
+    }
+
+    /// Returns the warning semantic badge tone.
+    pub fn warn_tone(self) -> ToneStyle {
+        ToneStyle {
+            bg: self.warn_bg,
+            border: self.warn_border,
+            fg: self.warn,
+        }
+    }
+
+    /// Returns the danger semantic badge tone.
+    pub fn danger_tone(self) -> ToneStyle {
+        ToneStyle {
+            bg: self.danger_bg,
+            border: self.danger_border,
+            fg: self.danger,
+        }
+    }
+
+    /// Returns the informational semantic badge tone.
+    pub fn info_tone(self) -> ToneStyle {
+        ToneStyle {
+            bg: self.info_bg,
+            border: self.info_border,
+            fg: self.info,
+        }
+    }
+
+    /// Returns the AI/agent semantic badge tone.
+    pub fn ai_tone(self) -> ToneStyle {
+        ToneStyle {
+            bg: self.ai_bg,
+            border: self.ai_border,
+            fg: self.ai,
         }
     }
 }
