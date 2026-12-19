@@ -1450,6 +1450,26 @@ impl ReviewDetailView {
         true
     }
 
+    /// Jumps to a file and 1-based line immediately if loaded, or queues the jump for when detail loads.
+    pub fn queue_external_file_jump(
+        &mut self,
+        file_path: String,
+        line: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_line = line.max(1);
+        if self.detail.is_some() {
+            self.apply_local_jump(&file_path, DiffSide::Modified, target_line, window, cx);
+        } else {
+            self.pending_jump = Some(PendingJump {
+                file_path,
+                side: DiffSide::Modified,
+                line: target_line,
+            });
+        }
+    }
+
     pub fn set_tab(&mut self, tab: ReviewTab, _window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == tab {
             return;

@@ -9,6 +9,7 @@ pub mod settings_view;
 pub mod shell;
 pub mod status_bar;
 pub mod titlebar;
+pub mod tutorial;
 
 pub use actions::{
     CloseOverlay, ConfirmSelection, CycleTheme, MoveSelectionDown, MoveSelectionUp, NavigateBack,
