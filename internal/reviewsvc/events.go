@@ -461,6 +461,19 @@ func (h *reviewEventHub) isAgentOnline(reviewID string) bool {
 	return st == api.AgentStatusListening || st == api.AgentStatusReplying
 }
 
+func (h *reviewEventHub) hasSubscribers(reviewID string) bool {
+	if h == nil || reviewID == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	room := h.rooms[reviewID]
+	return room != nil && len(room.subs) > 0
+}
+
 func (h *reviewEventHub) activeAgentCount() int {
 	if h == nil {
 		return 0
@@ -657,7 +670,7 @@ func (h *reviewEventHub) publish(ev *api.ReviewEvent) {
 	subs := slices.Collect(maps.Keys(room.subs))
 	var wasOnline bool
 	if ev.Event == "review.deleted" {
-		wasOnline = room.presenceStatus(now) != api.AgentStatusOffline
+		wasOnline = room.presenceStatus(now) != api.AgentStatusOffline || !room.replyingUntil.IsZero()
 		if room.timer != nil {
 			room.timer.Stop()
 			room.timer = nil

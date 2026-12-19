@@ -65,6 +65,7 @@ func (s *Server) IngestChats(ctx context.Context, req api.IngestChatsRequest) ap
 			Action:          "enqueued",
 			AffectsJobs:     true,
 			WakeJobs:        true,
+			AffectsStats:    true,
 			AffectsProjects: true,
 		})
 	}

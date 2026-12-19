@@ -265,9 +265,6 @@ func setOptionalReviewDeps(cfg *server.Config, branchClient *githubsync.BranchCl
 }
 
 func seedWorkspaceActivity(ctx context.Context, st *store.Store, bus *eventbus.Bus) {
-	if st == nil || bus == nil {
-		return
-	}
 	records, err := st.ListRecentActivity(ctx, eventbus.MaxRecentActivity)
 	if err != nil {
 		slog.Warn("seed workspace recent activity failed", "err", err)

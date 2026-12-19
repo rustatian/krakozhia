@@ -76,7 +76,10 @@ func New(cfg Config) *Server {
 		globalRules = store.NewGlobalRuleCache()
 	}
 	publicURL := strings.TrimRight(strings.TrimSpace(cfg.PublicURL), "/")
-	bus := cmp.Or(cfg.EventBus, eventbus.New())
+	bus := cfg.EventBus
+	if bus == nil {
+		bus = eventbus.New()
+	}
 	s := &Server{
 		store:    cfg.Store,
 		inf:      cfg.Inference,

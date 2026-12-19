@@ -40,113 +40,126 @@ type ActivityRecord struct {
 // ordered by active work items first and then most recent activity.
 func (s *Store) ListWorkspaceProjects(ctx context.Context) ([]WorkspaceProjectSummary, error) {
 	rows, err := s.pool.Query(ctx, `
-		WITH projects AS (
-			SELECT project FROM documents WHERE project <> ''
+		WITH job_scope AS (
+			SELECT id, project, status, updated_at
+			FROM enrichment_jobs
+			WHERE project <> ''
 			UNION
-			SELECT project FROM notes WHERE project <> ''
-			UNION
-			SELECT project FROM learnings WHERE project <> ''
-			UNION
-			SELECT project FROM reviews WHERE project <> ''
-			UNION
-			SELECT project FROM tutorials WHERE project <> ''
-			UNION
-			SELECT project FROM benchmarks WHERE project <> ''
-			UNION
-			SELECT project FROM enrichment_jobs WHERE project <> ''
-			UNION
-			SELECT project FROM chat_sessions WHERE project <> ''
-			UNION
-			SELECT project FROM resources WHERE project <> ''
+			SELECT j.id, pr.project, j.status, j.updated_at
+			FROM enrichment_jobs j
+			JOIN github_items gi ON j.target_kind = 'github' AND gi.id = j.target_id
+			JOIN project_repos pr ON pr.repo_full_name = gi.repo_full_name
+			WHERE pr.project <> ''
 		),
-		doc_agg AS (
-			SELECT project, count(*) AS cnt, max(updated_at) AS last_at
+		per_table AS (
+			SELECT project,
+			       count(*) AS docs, 0::bigint AS notes,
+			       0::bigint AS active_learnings, 0::bigint AS cand_learnings,
+			       0::bigint AS open_reviews, 0::bigint AS active_tutorials,
+			       0::bigint AS active_jobs, 0::bigint AS failed_jobs,
+			       0::bigint AS benchmarks, max(updated_at) AS last_at
 			FROM documents
 			WHERE project <> ''
 			GROUP BY project
-		),
-		note_agg AS (
-			SELECT project, count(*) AS cnt, max(updated_at) AS last_at
+			UNION ALL
+			SELECT project,
+			       0, count(*),
+			       0, 0,
+			       0, 0,
+			       0, 0,
+			       0, max(updated_at)
 			FROM notes
 			WHERE project <> ''
 			GROUP BY project
-		),
-		learning_agg AS (
+			UNION ALL
 			SELECT project,
-			       count(*) FILTER (WHERE status = 'active') AS active_cnt,
-			       count(*) FILTER (WHERE status = 'candidate') AS cand_cnt,
-			       max(updated_at) AS last_at
+			       0, 0,
+			       count(*) FILTER (WHERE status = 'active'),
+			       count(*) FILTER (WHERE status = 'candidate'),
+			       0, 0,
+			       0, 0,
+			       0, max(updated_at)
 			FROM learnings
 			WHERE project <> ''
 			GROUP BY project
-		),
-		review_agg AS (
+			UNION ALL
 			SELECT project,
-			       count(*) FILTER (WHERE status IN ('draft', 'open', 'changes_requested')) AS open_cnt,
-			       max(updated_at) AS last_at
+			       0, 0,
+			       0, 0,
+			       count(*) FILTER (WHERE status IN ('draft', 'open', 'changes_requested')),
+			       0,
+			       0, 0,
+			       0, max(updated_at)
 			FROM reviews
 			WHERE project <> ''
 			GROUP BY project
-		),
-		tut_agg AS (
+			UNION ALL
 			SELECT project,
-			       count(*) FILTER (WHERE status IN ('requested', 'generating', 'ready')) AS active_cnt,
-			       max(updated_at) AS last_at
+			       0, 0,
+			       0, 0,
+			       0, count(*) FILTER (WHERE status IN ('requested', 'generating', 'ready')),
+			       0, 0,
+			       0, max(updated_at)
 			FROM tutorials
 			WHERE project <> ''
 			GROUP BY project
-		),
-		job_agg AS (
+			UNION ALL
 			SELECT project,
-			       count(*) FILTER (WHERE status IN ('running', 'pending')) AS active_cnt,
-			       count(*) FILTER (WHERE status = 'failed') AS failed_cnt,
-			       max(updated_at) AS last_at
-			FROM enrichment_jobs
-			WHERE project <> ''
+			       0, 0,
+			       0, 0,
+			       0, 0,
+			       count(*) FILTER (WHERE status IN ('running', 'pending')),
+			       count(*) FILTER (WHERE status = 'failed'),
+			       0, max(updated_at)
+			FROM job_scope
 			GROUP BY project
-		),
-		bench_agg AS (
-			SELECT project, count(*) AS cnt, max(recorded_at) AS last_at
+			UNION ALL
+			SELECT project,
+			       0, 0,
+			       0, 0,
+			       0, 0,
+			       0, 0,
+			       count(*), max(recorded_at)
 			FROM benchmarks
 			WHERE project <> ''
 			GROUP BY project
-		),
-		chat_agg AS (
-			SELECT project, max(updated_at) AS last_at
+			UNION ALL
+			SELECT project,
+			       0, 0,
+			       0, 0,
+			       0, 0,
+			       0, 0,
+			       0, max(updated_at)
 			FROM chat_sessions
 			WHERE project <> ''
 			GROUP BY project
-		),
-		res_agg AS (
-			SELECT project, max(updated_at) AS last_at
+			UNION ALL
+			SELECT project,
+			       0, 0,
+			       0, 0,
+			       0, 0,
+			       0, 0,
+			       0, max(updated_at)
 			FROM resources
 			WHERE project <> ''
 			GROUP BY project
 		)
-		SELECT p.project,
-		       coalesce(d.cnt, 0),
-		       coalesce(n.cnt, 0),
-		       coalesce(l.active_cnt, 0),
-		       coalesce(l.cand_cnt, 0),
-		       coalesce(rv.open_cnt, 0),
-		       coalesce(t.active_cnt, 0),
-		       coalesce(j.active_cnt, 0),
-		       coalesce(j.failed_cnt, 0),
-		       coalesce(b.cnt, 0),
-		       coalesce(GREATEST(d.last_at, n.last_at, l.last_at, rv.last_at, t.last_at, j.last_at, b.last_at, c.last_at, rs.last_at), TO_TIMESTAMP(0)) AS last_updated_at
-		FROM projects p
-		LEFT JOIN doc_agg d ON d.project = p.project
-		LEFT JOIN note_agg n ON n.project = p.project
-		LEFT JOIN learning_agg l ON l.project = p.project
-		LEFT JOIN review_agg rv ON rv.project = p.project
-		LEFT JOIN tut_agg t ON t.project = p.project
-		LEFT JOIN job_agg j ON j.project = p.project
-		LEFT JOIN bench_agg b ON b.project = p.project
-		LEFT JOIN chat_agg c ON c.project = p.project
-		LEFT JOIN res_agg rs ON rs.project = p.project
-		ORDER BY (coalesce(rv.open_cnt, 0) + coalesce(t.active_cnt, 0) + coalesce(l.cand_cnt, 0) + coalesce(j.active_cnt, 0) + coalesce(j.failed_cnt, 0)) DESC,
+		SELECT project,
+		       sum(docs)::bigint,
+		       sum(notes)::bigint,
+		       sum(active_learnings)::bigint,
+		       sum(cand_learnings)::bigint,
+		       sum(open_reviews)::bigint,
+		       sum(active_tutorials)::bigint,
+		       sum(active_jobs)::bigint,
+		       sum(failed_jobs)::bigint,
+		       sum(benchmarks)::bigint,
+		       coalesce(max(last_at), TO_TIMESTAMP(0)) AS last_updated_at
+		FROM per_table
+		GROUP BY project
+		ORDER BY (sum(open_reviews) + sum(active_tutorials) + sum(cand_learnings) + sum(active_jobs) + sum(failed_jobs)) DESC,
 		         last_updated_at DESC,
-		         p.project ASC`)
+		         project ASC`)
 	if err != nil {
 		return nil, err
 	}

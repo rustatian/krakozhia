@@ -79,7 +79,9 @@ type tutorialBusOpts struct {
 }
 
 func (s *Service) publishTutorialLifecycleEvent(ctx context.Context, ev *api.TutorialEvent, opts tutorialBusOpts) {
-	if ev != nil && ev.Event != "tutorial.deleted" {
+	needHubSummary := ev != nil && ev.Event != "tutorial.deleted" && !opts.skipHub
+	needBusSummary := s.bus != nil && ev != nil && ev.Event != "tutorial.deleted" && (ev.Project == "" || (opts.activityAction != "" && opts.activityTitle == ""))
+	if needHubSummary || needBusSummary {
 		summary := s.bestEffortTutorialSummary(ctx, ev.TutorialID)
 		ev.TutorialSummary = summary
 		if summary != nil {
@@ -176,7 +178,8 @@ func (s *Service) PushSteps(ctx context.Context, tutorialID, claimToken string, 
 		Event:      "tutorial.steps",
 		TutorialID: tutorialID,
 	}, tutorialBusOpts{
-		skipHub: true,
+		skipHub:         true,
+		affectsProjects: true,
 	})
 	return api.PushTutorialStepsResponse{
 		TutorialID: tutorialID,
@@ -527,7 +530,7 @@ func (s *Service) CreateComment(ctx context.Context, in *store.AddTutorialCommen
 		StepIndex:    new(created.StepIndex),
 		Comment:      &created,
 		AfterComment: created.ID,
-	}, tutorialBusOpts{})
+	}, tutorialBusOpts{affectsProjects: true})
 	return created, nil
 }
 
@@ -547,7 +550,7 @@ func (s *Service) UpdateCommentStatus(ctx context.Context, tutorialID string, co
 		StepIndex:  new(updated.StepIndex),
 		Status:     updated.Status,
 		Comment:    &updated,
-	}, tutorialBusOpts{})
+	}, tutorialBusOpts{affectsProjects: true})
 	return updated, nil
 }
 
@@ -771,7 +774,7 @@ func (s *Service) replyTutorialComment(ctx context.Context, in *mcpReplyTutorial
 		TutorialID: cleanID,
 		StepIndex:  new(reply.StepIndex),
 		Comment:    &reply,
-	}, tutorialBusOpts{})
+	}, tutorialBusOpts{affectsProjects: true})
 	return reply, nil
 }
 

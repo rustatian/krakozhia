@@ -105,7 +105,9 @@ type reviewBusOpts struct {
 
 func (s *Service) publishReviewLifecycleEvent(ctx context.Context, ev *api.ReviewEvent, project string, opts reviewBusOpts) {
 	var summary *store.ReviewSummary
-	if ev != nil && ev.Event != "review.deleted" {
+	needHubSummary := ev != nil && ev.Event != "review.created" && ev.Event != "review.deleted" && s.hub.hasSubscribers(ev.ReviewID)
+	needBusSummary := s.bus != nil && ev != nil && ev.Event != "review.deleted" && (project == "" || (opts.activityAction != "" && opts.activityTitle == ""))
+	if needHubSummary || needBusSummary {
 		summary = s.bestEffortReviewSummary(ctx, ev.ReviewID)
 		ev.ReviewSummary = summary
 		if project == "" && summary != nil {
@@ -562,9 +564,16 @@ func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Requ
 
 // Delete removes a review, cancels any active audit workflows, and notifies live SSE watchers.
 func (s *Service) Delete(ctx context.Context, id string) error {
-	s.cancelActiveAuditsForReview(ctx, id, 0, "review deleted")
+	cancelledAudits := s.cancelActiveAuditsForReview(ctx, id, 0, "review deleted")
 	prev := s.bestEffortReviewSummary(ctx, id)
 	if err := s.store.DeleteReview(ctx, id); err != nil {
+		if cancelledAudits {
+			s.publishBusEvent(eventbus.Event{
+				Topic:    eventbus.TopicAudit,
+				Action:   store.AuditStatusCancelled,
+				TargetID: id,
+			})
+		}
 		return err
 	}
 	var project, title string
@@ -634,8 +643,9 @@ func (s *Service) CreateComment(ctx context.Context, in *store.AddReviewCommentI
 		Comment:      &created,
 		AfterComment: created.ID,
 	}, "", reviewBusOpts{
-		activityAction: actAction,
-		activityDetail: cmp.Or(created.FilePath, fmt.Sprintf("rev %d", created.Revision)),
+		affectsProjects: true,
+		activityAction:  actAction,
+		activityDetail:  cmp.Or(created.FilePath, fmt.Sprintf("rev %d", created.Revision)),
 	})
 	return created, nil
 }
@@ -656,7 +666,7 @@ func (s *Service) UpdateCommentStatus(ctx context.Context, reviewID string, comm
 		Revision: updated.Revision,
 		Status:   updated.Status,
 		Comment:  &updated,
-	}, "", reviewBusOpts{})
+	}, "", reviewBusOpts{affectsProjects: true})
 	return updated, nil
 }
 
@@ -906,8 +916,9 @@ func (s *Service) replyReviewComment(ctx context.Context, in *mcpReplyReviewComm
 		Revision: reply.Revision,
 		Comment:  &reply,
 	}, "", reviewBusOpts{
-		activityAction: "replied",
-		activityDetail: cmp.Or(reply.FilePath, fmt.Sprintf("rev %d", reply.Revision)),
+		affectsProjects: true,
+		activityAction:  "replied",
+		activityDetail:  cmp.Or(reply.FilePath, fmt.Sprintf("rev %d", reply.Revision)),
 	})
 	return reply, nil
 }

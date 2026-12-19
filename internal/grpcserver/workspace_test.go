@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 	"time"
 
@@ -11,19 +12,21 @@ import (
 	"google.golang.org/grpc/codes"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/rustatian/krakozhia/internal/eventbus"
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/server"
+	"github.com/rustatian/krakozhia/internal/store"
 )
 
-func recvWorkspaceDeltaUntil(
+func recvWorkspaceResponseUntil(
 	t *testing.T,
 	stream pb.WorkspaceService_WatchWorkspaceClient,
 	timeout time.Duration,
 	desc string,
-	match func(*pb.WorkspaceDelta) bool,
-) *pb.WorkspaceDelta {
+	match func(*pb.WatchWorkspaceResponse) bool,
+) *pb.WatchWorkspaceResponse {
 	t.Helper()
 	type recvMsg struct {
 		resp *pb.WatchWorkspaceResponse
@@ -33,7 +36,7 @@ func recvWorkspaceDeltaUntil(
 	for {
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			t.Fatalf("timed out waiting for workspace delta (%s)", desc)
+			t.Fatalf("timed out waiting for workspace response (%s)", desc)
 		}
 		ch := make(chan recvMsg, 1)
 		go func() {
@@ -45,14 +48,28 @@ func recvWorkspaceDeltaUntil(
 			if msg.err != nil {
 				t.Fatalf("WatchWorkspace Recv while waiting for %s: %v", desc, msg.err)
 			}
-			delta := msg.resp.GetDelta()
-			if delta != nil && match(delta) {
-				return delta
+			if match(msg.resp) {
+				return msg.resp
 			}
 		case <-time.After(rem):
-			t.Fatalf("timed out waiting for workspace delta (%s)", desc)
+			t.Fatalf("timed out waiting for workspace response (%s)", desc)
 		}
 	}
+}
+
+func recvWorkspaceDeltaUntil(
+	t *testing.T,
+	stream pb.WorkspaceService_WatchWorkspaceClient,
+	timeout time.Duration,
+	desc string,
+	match func(*pb.WorkspaceDelta) bool,
+) *pb.WorkspaceDelta {
+	t.Helper()
+	resp := recvWorkspaceResponseUntil(t, stream, timeout, desc, func(r *pb.WatchWorkspaceResponse) bool {
+		delta := r.GetDelta()
+		return delta != nil && match(delta)
+	})
+	return resp.GetDelta()
 }
 
 func TestWatchWorkspaceValidation(t *testing.T) {
@@ -173,12 +190,11 @@ func TestWorkspaceConvertersAndHealthEqual(t *testing.T) {
 		{
 			name: "database status changed",
 			a:    h1,
-			b: &pb.WorkspaceHealth{
-				Version:               "0.1.0",
-				DatabaseStatus:        "degraded",
-				ActiveReviewAgents:    1,
-				OnlineTutorialWorkers: 2,
-			},
+			b: func() *pb.WorkspaceHealth {
+				degraded := proto.Clone(h1).(*pb.WorkspaceHealth)
+				degraded.DatabaseStatus = "degraded"
+				return degraded
+			}(),
 			want: false,
 		},
 	}
@@ -237,18 +253,19 @@ func TestWorkspaceBatchCoalescingAndJobFilter(t *testing.T) {
 	b.apply(&eventbus.Event{Seq: 1, Topic: eventbus.TopicReview, TargetID: "rev_1", AffectsStats: true, AffectsProjects: true})
 	b.apply(&eventbus.Event{Seq: 2, Topic: eventbus.TopicAudit, TargetID: "rev_2"})
 	b.apply(&eventbus.Event{Seq: 3, Topic: eventbus.TopicReview, TargetID: "rev_1", Deleted: true})
-	b.apply(&eventbus.Event{Seq: 4, Topic: eventbus.TopicLearning, TargetID: "learn_1", Deleted: true})
-	b.apply(&eventbus.Event{Seq: 5, Topic: eventbus.TopicLearning, TargetID: "learn_1", AffectsJobs: true})
-	b.apply(&eventbus.Event{Seq: 6, Topic: eventbus.TopicHealth, Activity: &eventbus.Activity{Topic: eventbus.TopicReview, Action: "created", Title: "New"}})
+	b.apply(&eventbus.Event{Seq: 4, Topic: eventbus.TopicAudit, TargetID: "rev_1"})
+	b.apply(&eventbus.Event{Seq: 5, Topic: eventbus.TopicLearning, TargetID: "learn_1", Deleted: true})
+	b.apply(&eventbus.Event{Seq: 6, Topic: eventbus.TopicLearning, TargetID: "learn_1", AffectsJobs: true})
+	b.apply(&eventbus.Event{Seq: 7, Topic: eventbus.TopicHealth, Activity: &eventbus.Activity{Topic: eventbus.TopicReview, Action: "created", Title: "New"}})
 
-	if b.seq != 6 || !b.statsDirty || !b.projectsDirty || !b.jobsDirty || !b.healthDirty {
+	if b.seq != 7 || !b.statsDirty || !b.projectsDirty || !b.jobsDirty || !b.healthDirty {
 		t.Fatalf("unexpected batch dirty flags: %+v", b)
 	}
 	if _, ok := b.reviewRemovals["rev_1"]; !ok {
 		t.Fatal("expected rev_1 in reviewRemovals")
 	}
 	if _, ok := b.reviewUpserts["rev_1"]; ok {
-		t.Fatal("expected deleted rev_1 removed from reviewUpserts")
+		t.Fatal("expected deleted rev_1 removed from reviewUpserts even after trailing TopicAudit")
 	}
 	if _, ok := b.reviewUpserts["rev_2"]; !ok {
 		t.Fatal("expected audit event on rev_2 to trigger reviewUpserts")
@@ -271,11 +288,11 @@ func TestWorkspaceBatchCoalescingAndJobFilter(t *testing.T) {
 		tutorialUpserts:  map[string]struct{}{},
 		tutorialRemovals: map[string]struct{}{},
 	}
-	aliasBatch.apply(&eventbus.Event{Seq: 7, Topic: eventbus.TopicProject, Action: "alias_set"})
+	aliasBatch.apply(&eventbus.Event{Seq: 8, Topic: eventbus.TopicProject, Action: "alias.set"})
 	if !aliasBatch.projectsDirty || aliasBatch.overflow {
-		t.Fatalf("alias_set batch flags = (projectsDirty=%v, overflow=%v), want (true, false)", aliasBatch.projectsDirty, aliasBatch.overflow)
+		t.Fatalf("alias.set batch flags = (projectsDirty=%v, overflow=%v), want (true, false)", aliasBatch.projectsDirty, aliasBatch.overflow)
 	}
-	aliasBatch.apply(&eventbus.Event{Seq: 8, Topic: eventbus.TopicProject, Action: "merged"})
+	aliasBatch.apply(&eventbus.Event{Seq: 9, Topic: eventbus.TopicProject, Action: "merged"})
 	if !aliasBatch.projectsDirty || !aliasBatch.overflow {
 		t.Fatalf("merged batch flags = (projectsDirty=%v, overflow=%v), want (true, true)", aliasBatch.projectsDirty, aliasBatch.overflow)
 	}
@@ -289,7 +306,9 @@ func TestWorkspaceBatchCoalescingAndJobFilter(t *testing.T) {
 		{name: "matching project job", ev: eventbus.Event{Topic: eventbus.TopicJob, Project: "krakozhia", AffectsJobs: true}, project: "krakozhia", want: true},
 		{name: "other project ignored", ev: eventbus.Event{Topic: eventbus.TopicJob, Project: "other", AffectsJobs: true}, project: "krakozhia", want: false},
 		{name: "empty project event wakes all filters", ev: eventbus.Event{Topic: eventbus.TopicJob, AffectsJobs: true}, project: "krakozhia", want: true},
-		{name: "project merge wakes filtered watch", ev: eventbus.Event{Topic: eventbus.TopicProject, Project: "target", AffectsJobs: true}, project: "krakozhia", want: true},
+		{name: "project alias wakes filtered watch", ev: eventbus.Event{Topic: eventbus.TopicProject, Action: "alias.set", Project: "target"}, project: "krakozhia", want: true},
+		{name: "project merge wakes filtered watch", ev: eventbus.Event{Topic: eventbus.TopicProject, Action: "merged", Project: "target", AffectsJobs: true}, project: "krakozhia", want: true},
+		{name: "project alias without job impact skips unfiltered watch", ev: eventbus.Event{Topic: eventbus.TopicProject, Action: "alias.set", Project: "target"}, project: "", want: false},
 		{name: "non-job event ignored", ev: eventbus.Event{Topic: eventbus.TopicReview, Project: "krakozhia"}, project: "krakozhia", want: false},
 	}
 	for _, tc := range jobFilterCases {
@@ -316,11 +335,12 @@ func (f *fakeWorkspaceStream) Send(msg *pb.WatchWorkspaceResponse) error {
 
 func TestWorkspaceFlushBatchMonotonicSeqAndSnapshotActivityFilter(t *testing.T) {
 	items := recentActivityToProto([]eventbus.Activity{
-		{Seq: 0, Topic: eventbus.TopicDocument, Action: "spec", Title: "Seeded"},
+		{Seq: 12, Topic: eventbus.TopicReview, Action: "approved", Title: "Future 2"},
+		{Seq: 11, Topic: eventbus.TopicReview, Action: "approved", Title: "Future 1"},
 		{Seq: 10, Topic: eventbus.TopicReview, Action: "created", Title: "Included"},
-		{Seq: 11, Topic: eventbus.TopicReview, Action: "approved", Title: "Future"},
-	}, 10)
-	if len(items) != 2 || items[0].GetTitle() != "Seeded" || items[1].GetTitle() != "Included" {
+		{Seq: 0, Topic: eventbus.TopicDocument, Action: "spec", Title: "Seeded"},
+	}, 10, 2)
+	if len(items) != 2 || items[0].GetTitle() != "Included" || items[1].GetTitle() != "Seeded" {
 		t.Fatalf("unexpected filtered snapshot activities: %+v", items)
 	}
 
@@ -412,13 +432,9 @@ func TestWorkspaceStreamAndEventDrivenJobs(t *testing.T) {
 	if len(snap.GetCandidateLearnings()) != 1 || snap.GetCandidateLearnings()[0].GetId() != "cand-rule-1" {
 		t.Fatalf("unexpected initial candidate learnings: %+v", snap.GetCandidateLearnings())
 	}
-	foundDocProj := false
-	for _, p := range snap.GetProjects() {
-		if p.GetProject() == "doc-only-proj" {
-			foundDocProj = true
-		}
-	}
-	if !foundDocProj {
+	if !slices.ContainsFunc(snap.GetProjects(), func(p *pb.WorkspaceProjectSummary) bool {
+		return p.GetProject() == "doc-only-proj"
+	}) {
 		t.Fatalf("expected doc-only-proj in initial snapshot projects: %+v", snap.GetProjects())
 	}
 
@@ -480,6 +496,15 @@ func TestWorkspaceStreamAndEventDrivenJobs(t *testing.T) {
 		return d.GetHealthUpdated() != nil && d.GetHealthUpdated().GetActiveReviewAgents() == 1
 	})
 
+	if _, err := st.SaveReviewNotes(ctx, &store.SaveReviewNotesInput{
+		ReviewID:     createdRev.GetReviewId(),
+		SummaryMD:    "Promotes revision 1 to ready.",
+		ReadingOrder: []string{"main.go"},
+	}); err != nil {
+		cancelAgent()
+		t.Fatalf("SaveReviewNotes: %v", err)
+	}
+
 	viewerStream, err := env.reviews.WatchReviewEvents(ctx, &pb.WatchReviewEventsRequest{
 		ReviewId: createdRev.GetReviewId(),
 		Role:     pb.StreamRole_STREAM_ROLE_VIEWER,
@@ -494,8 +519,9 @@ func TestWorkspaceStreamAndEventDrivenJobs(t *testing.T) {
 	}
 
 	if _, err := env.reviews.UpdateReviewStatus(ctx, &pb.UpdateReviewStatusRequest{
-		ReviewId: createdRev.GetReviewId(),
-		Status:   pb.ReviewStatus_REVIEW_STATUS_APPROVED,
+		ReviewId:         createdRev.GetReviewId(),
+		Status:           pb.ReviewStatus_REVIEW_STATUS_APPROVED,
+		ExpectedRevision: 1,
 	}); err != nil {
 		cancelAgent()
 		t.Fatalf("UpdateReviewStatus: %v", err)
@@ -570,39 +596,15 @@ func TestWorkspaceStreamAndEventDrivenJobs(t *testing.T) {
 		t.Fatalf("MergeProject: %v", err)
 	}
 
-	mergeDeadline := time.Now().Add(3 * time.Second)
-	gotMergedSnap := false
-	for !gotMergedSnap {
-		rem := time.Until(mergeDeadline)
-		if rem <= 0 {
-			t.Fatal("timed out waiting for WorkspaceSnapshot resync after MergeProject")
+	recvWorkspaceResponseUntil(t, wsStream, 3*time.Second, "MergeProject snapshot resync", func(r *pb.WatchWorkspaceResponse) bool {
+		resync := r.GetSnapshot()
+		if resync == nil {
+			return false
 		}
-		type wsMsg struct {
-			resp *pb.WatchWorkspaceResponse
-			err  error
-		}
-		ch := make(chan wsMsg, 1)
-		go func() {
-			r, recvErr := wsStream.Recv()
-			ch <- wsMsg{resp: r, err: recvErr}
-		}()
-		select {
-		case msg := <-ch:
-			if msg.err != nil {
-				t.Fatalf("WatchWorkspace Recv after MergeProject: %v", msg.err)
-			}
-			if resync := msg.resp.GetSnapshot(); resync != nil {
-				for _, p := range resync.GetProjects() {
-					if p.GetProject() == "merged-proj" {
-						gotMergedSnap = true
-						break
-					}
-				}
-			}
-		case <-time.After(rem):
-			t.Fatal("timed out waiting for WorkspaceSnapshot resync after MergeProject")
-		}
-	}
+		return slices.ContainsFunc(resync.GetProjects(), func(p *pb.WorkspaceProjectSummary) bool {
+			return p.GetProject() == "merged-proj"
+		})
+	})
 
 	shutCtx, cancelShut := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancelShut()

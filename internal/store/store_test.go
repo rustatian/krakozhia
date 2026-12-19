@@ -425,8 +425,8 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 	if err != nil || job == nil {
 		t.Fatalf("ClaimNextJob = %+v, %v", job, err)
 	}
-	if err := s.CompleteJob(ctx, job.ID, job.LeaseOwner, job.Attempts); err != nil {
-		t.Fatalf("CompleteJob: %v", err)
+	if updated, err := s.CompleteJob(ctx, job.ID, job.LeaseOwner, job.Attempts); err != nil || !updated {
+		t.Fatalf("CompleteJob = (%v, %v), want (true, nil)", updated, err)
 	}
 	if ok, err := s.UpdateDocumentEnrichment(ctx, "krakozhia/vector-design", 0, "Summary text.", []string{"postgres", "pgvector"}); err != nil || !ok {
 		t.Fatalf("UpdateDocumentEnrichment: ok=%v err=%v", ok, err)
@@ -501,7 +501,7 @@ func TestStoreDocumentsNotesBenchmarksSearchAndJobs(t *testing.T) {
 	if err := s.DeleteNotes(ctx, []string{"infra/pgvector-note"}); err != nil {
 		t.Fatalf("DeleteNotes: %v", err)
 	}
-	if err := s.DeleteDocument(ctx, "krakozhia/vector-design"); err != nil {
+	if _, err := s.DeleteDocument(ctx, "krakozhia/vector-design"); err != nil {
 		t.Fatalf("DeleteDocument: %v", err)
 	}
 }
@@ -755,7 +755,7 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 		if j == nil {
 			break
 		}
-		if err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
+		if _, err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
 			t.Fatalf("drain CompleteJob: %v", err)
 		}
 	}
@@ -790,11 +790,11 @@ func TestRecencySupersedeAndJobQueue(t *testing.T) {
 		t.Fatalf("expected reclaimed job %d at attempt 2 with new owner, got %+v err=%v", j2.ID, j3, err)
 	}
 	// Late CompleteJob or FailJob from attempt 1 must not overwrite attempt 2.
-	if err := s.CompleteJob(ctx, j2.ID, j2.LeaseOwner, j2.Attempts); err != nil {
-		t.Fatalf("stale CompleteJob: %v", err)
+	if updated, err := s.CompleteJob(ctx, j2.ID, j2.LeaseOwner, j2.Attempts); err != nil || updated {
+		t.Fatalf("stale CompleteJob = (%v, %v), want (false, nil)", updated, err)
 	}
-	if err := s.FailJob(ctx, j2.ID, j2.LeaseOwner, j2.Attempts, "stale error", time.Second); err != nil {
-		t.Fatalf("stale FailJob: %v", err)
+	if nextStatus, err := s.FailJob(ctx, j2.ID, j2.LeaseOwner, j2.Attempts, "stale error", time.Second); err != nil || nextStatus != "" {
+		t.Fatalf("stale FailJob = (%q, %v), want (\"\", nil)", nextStatus, err)
 	}
 	runningAfterStale, err := s.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Status: "running", Limit: 10})
 	if err != nil || len(runningAfterStale) != 1 || runningAfterStale[0].ID != j3.ID || runningAfterStale[0].Attempts != 2 {
@@ -1422,7 +1422,7 @@ func TestStoreReviewRegressions(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("AddRecordLink doc->other: %v", err)
 	}
-	if err := s.DeleteDocument(ctx, "krakozhia/doc-a"); err != nil {
+	if _, err := s.DeleteDocument(ctx, "krakozhia/doc-a"); err != nil {
 		t.Fatalf("DeleteDocument: %v", err)
 	}
 	if links, err := s.ListRecordLinks(ctx, "doc", "krakozhia/doc-other"); err != nil || len(links) != 0 {
@@ -1624,8 +1624,8 @@ func TestClaimNextJobPriorityOrder(t *testing.T) {
 			t.Fatalf("ClaimNextJob() = %+v, err=%v", j, err)
 		}
 		gotOrder = append(gotOrder, j.JobType)
-		if err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
-			t.Fatalf("CompleteJob(%d): %v", j.ID, err)
+		if updated, err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil || !updated {
+			t.Fatalf("CompleteJob(%d) = (%v, %v)", j.ID, updated, err)
 		}
 	}
 	if !slices.Equal(gotOrder, wantOrder) {
@@ -1737,7 +1737,7 @@ func TestUpsertChatSessionRetryFailedStages(t *testing.T) {
 		if err != nil || j == nil || j.JobType != "extract_learnings" {
 			t.Fatalf("ClaimNextJob extract_learnings = (%+v, %v)", j, err)
 		}
-		if err := s.FailJob(ctx, j.ID, j.LeaseOwner, j.Attempts, "inference outage", 0); err != nil {
+		if _, err := s.FailJob(ctx, j.ID, j.LeaseOwner, j.Attempts, "inference outage", 0); err != nil {
 			t.Fatalf("FailJob: %v", err)
 		}
 	}

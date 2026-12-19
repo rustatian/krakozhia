@@ -121,18 +121,27 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
+func jobEventProject(job *store.EnrichmentJob) string {
+	if job.JobType == "embed_github_item" {
+		return ""
+	}
+	return job.Project
+}
+
 // ProcessOnce claims and runs one pending job. It returns false when no ready job exists.
 func (w *Worker) ProcessOnce(ctx context.Context) (bool, error) {
 	job, err := w.store.ClaimNextJob(ctx)
 	if err != nil || job == nil {
 		return false, err
 	}
+	project := jobEventProject(job)
 	w.publishBusEvent(eventbus.Event{
-		Topic:       eventbus.TopicJob,
-		Action:      "claimed",
-		Project:     job.Project,
-		TargetID:    strconv.FormatInt(job.ID, 10),
-		AffectsJobs: true,
+		Topic:        eventbus.TopicJob,
+		Action:       "claimed",
+		Project:      project,
+		TargetID:     strconv.FormatInt(job.ID, 10),
+		AffectsJobs:  true,
+		AffectsStats: true,
 	})
 
 	jobCtx, jobCancel := context.WithCancel(ctx)
@@ -177,12 +186,16 @@ func (w *Worker) ProcessOnce(ctx context.Context) (bool, error) {
 	if runErr != nil {
 		finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if fErr := w.store.FailJob(finCtx, job.ID, job.LeaseOwner, job.Attempts, runErr.Error(), Backoff(job.Attempts)); fErr != nil {
+		nextStatus, fErr := w.store.FailJob(finCtx, job.ID, job.LeaseOwner, job.Attempts, runErr.Error(), Backoff(job.Attempts))
+		if fErr != nil {
 			w.log.Error("failed to record job error", "job_id", job.ID, "err", fErr)
 			return true, runErr
 		}
+		if nextStatus == "" {
+			return true, runErr
+		}
 		var act *eventbus.Activity
-		terminalFailure := job.Attempts >= store.MaxJobAttempts
+		terminalFailure := nextStatus == "failed"
 		if terminalFailure {
 			act = &eventbus.Activity{
 				Topic:  eventbus.TopicJob,
@@ -194,9 +207,10 @@ func (w *Worker) ProcessOnce(ctx context.Context) (bool, error) {
 		w.publishBusEvent(eventbus.Event{
 			Topic:           eventbus.TopicJob,
 			Action:          "failed",
-			Project:         job.Project,
+			Project:         project,
 			TargetID:        strconv.FormatInt(job.ID, 10),
 			AffectsJobs:     true,
+			AffectsStats:    true,
 			AffectsProjects: terminalFailure,
 			Activity:        act,
 		})
@@ -204,13 +218,17 @@ func (w *Worker) ProcessOnce(ctx context.Context) (bool, error) {
 	}
 	finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := w.store.CompleteJob(finCtx, job.ID, job.LeaseOwner, job.Attempts); err != nil {
+	updated, err := w.store.CompleteJob(finCtx, job.ID, job.LeaseOwner, job.Attempts)
+	if err != nil {
 		return true, err
+	}
+	if !updated {
+		return true, nil
 	}
 	w.publishBusEvent(eventbus.Event{
 		Topic:           eventbus.TopicJob,
 		Action:          "completed",
-		Project:         job.Project,
+		Project:         project,
 		TargetID:        strconv.FormatInt(job.ID, 10),
 		AffectsJobs:     true,
 		AffectsStats:    true,

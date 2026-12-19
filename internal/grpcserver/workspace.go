@@ -110,6 +110,7 @@ func (b *workspaceBatch) apply(ev *eventbus.Event) {
 		markEntityMutation(ev.TargetID, ev.Deleted, b.tutorialUpserts, b.tutorialRemovals)
 	case eventbus.TopicJob:
 		b.jobsDirty = true
+		b.statsDirty = true
 	case eventbus.TopicProject:
 		b.projectsDirty = true
 		if ev.Action == "merged" {
@@ -190,7 +191,9 @@ type workspaceStreamState struct {
 }
 
 func (w *workspaceStreamState) buildHealth(ctx context.Context) *pb.WorkspaceHealth {
-	meta := probeServerMeta(ctx, w.srv)
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	meta := probeServerMeta(probeCtx, w.srv)
 	var activeAgents, onlineWorkers int
 	if rev := w.srv.Reviews(); rev != nil {
 		activeAgents = rev.ActiveAgentCount()
@@ -247,7 +250,7 @@ func (w *workspaceStreamState) sendFullSnapshot(ctx context.Context) error {
 		pbCandidates = append(pbCandidates, learningToProto(&candidates[i]))
 	}
 
-	tutorials, err := w.st.ListTutorials(ctx, &store.TutorialFilter{Limit: w.limits.tutorials})
+	tutorials, err := w.st.ListTutorials(ctx, &store.TutorialFilter{ActiveOnly: true, Limit: w.limits.tutorials})
 	if err != nil {
 		return toGRPCError(err)
 	}
@@ -270,8 +273,8 @@ func (w *workspaceStreamState) sendFullSnapshot(ctx context.Context) error {
 		return toGRPCError(err)
 	}
 
-	recent := w.bus.RecentActivity(w.limits.activity)
-	pbActivity := recentActivityToProto(recent, seq)
+	recent := w.bus.RecentActivity(eventbus.MaxRecentActivity)
+	pbActivity := recentActivityToProto(recent, seq, w.limits.activity)
 
 	if err := w.stream.Send(&pb.WatchWorkspaceResponse{
 		Payload: &pb.WatchWorkspaceResponse_Snapshot{
@@ -295,14 +298,20 @@ func (w *workspaceStreamState) sendFullSnapshot(ctx context.Context) error {
 	return nil
 }
 
-func recentActivityToProto(recent []eventbus.Activity, maxSeq uint64) []*pb.WorkspaceActivityItem {
-	pbActivity := make([]*pb.WorkspaceActivityItem, 0, len(recent))
+func recentActivityToProto(recent []eventbus.Activity, maxSeq uint64, limit int) []*pb.WorkspaceActivityItem {
+	if limit <= 0 {
+		limit = len(recent)
+	}
+	pbActivity := make([]*pb.WorkspaceActivityItem, 0, min(limit, len(recent)))
 	for i := range recent {
 		// Keep startup-seeded items (Seq == 0) and items <= snapshot seq; newer items arrive via deltas.
 		if recent[i].Seq > maxSeq {
 			continue
 		}
 		pbActivity = append(pbActivity, workspaceActivityToProto(&recent[i]))
+		if len(pbActivity) >= limit {
+			break
+		}
 	}
 	return pbActivity
 }

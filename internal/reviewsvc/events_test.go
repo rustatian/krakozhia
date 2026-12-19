@@ -231,8 +231,8 @@ func TestReviewEventHubPresenceHealthBusTransitions(t *testing.T) {
 
 	hub := newReviewEventHub()
 	hub.bus = bus
-	hub.humanGrace = 40 * time.Millisecond
-	hub.activityTTL = 40 * time.Millisecond
+	hub.humanGrace = 150 * time.Millisecond
+	hub.activityTTL = 150 * time.Millisecond
 	defer hub.close()
 
 	const revID = "rev_health_1"
@@ -276,5 +276,24 @@ func TestReviewEventHubPresenceHealthBusTransitions(t *testing.T) {
 	expectHealthEvent(1)
 
 	hub.unsubscribe(agentSub)
+	expectHealthEvent(0)
+
+	// 5. review.deleted after grace deadline elapsed before timer acquisition still emits TopicHealth.
+	const revDeletedID = "rev_health_deleted_1"
+	viewerDeletedSub, _ := hub.subscribe(revDeletedID, false)
+	defer hub.unsubscribe(viewerDeletedSub)
+	hub.noteAgentActivity(revDeletedID)
+	expectHealthEvent(1)
+	hub.mu.Lock()
+	room := hub.rooms[revDeletedID]
+	if room != nil && room.timer != nil {
+		room.timer.Stop()
+		room.timer = nil
+	}
+	if room != nil {
+		room.replyingUntil = time.Now().Add(-time.Millisecond)
+	}
+	hub.mu.Unlock()
+	hub.publish(&api.ReviewEvent{Event: "review.deleted", ReviewID: revDeletedID})
 	expectHealthEvent(0)
 }

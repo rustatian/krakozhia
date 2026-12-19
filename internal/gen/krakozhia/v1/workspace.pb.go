@@ -488,7 +488,9 @@ func (x *WorkspaceJobsSnapshot) GetSampledAt() *timestamppb.Timestamp {
 }
 
 type WorkspaceActivityItem struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Monotonic eventbus sequence number for live activity items, or 0 for startup-seeded historical items.
+	// Clients replace recent_activity on every WorkspaceSnapshot and deduplicate activity_appended by seq only when seq > 0.
 	Seq           uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`
 	Kind          WorkspaceActivityKind  `protobuf:"varint,2,opt,name=kind,proto3,enum=krakozhia.v1.WorkspaceActivityKind" json:"kind,omitempty"`
 	Action        string                 `protobuf:"bytes,3,opt,name=action,proto3" json:"action,omitempty"`
@@ -740,8 +742,9 @@ func (x *WorkspaceProjectsUpdated) GetProjects() []*WorkspaceProjectSummary {
 }
 
 // WorkspaceDelta carries one incremental update from a coalesced event batch.
-// Multiple deltas from the same batch share the batch's monotonic seq, while
-// WorkspaceActivityItem.seq holds the original activity event sequence for deduplication.
+// WorkspaceDelta.seq is monotonically non-decreasing (>=): multiple deltas from the same batch
+// and periodic health_updated deltas can repeat the current sequence number, while live
+// WorkspaceActivityItem.seq > 0 holds the unique activity event sequence for deduplication.
 type WorkspaceDelta struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	Seq   uint64                 `protobuf:"varint,1,opt,name=seq,proto3" json:"seq,omitempty"`

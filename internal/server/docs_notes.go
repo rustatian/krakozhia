@@ -103,15 +103,16 @@ func (s *Server) DeleteDocument(ctx context.Context, id string) error {
 	if trimmed == "" {
 		return httpx.BadRequestError{Msg: "id is required"}
 	}
-	if err := s.store.DeleteDocument(ctx, trimmed); err != nil {
+	deletedID, err := s.store.DeleteDocument(ctx, trimmed)
+	if err != nil {
 		return err
 	}
-	project, _, _ := strings.Cut(trimmed, "/")
+	project, _, _ := strings.Cut(deletedID, "/")
 	s.publishBusEvent(eventbus.Event{
 		Topic:           eventbus.TopicDocument,
 		Action:          "deleted",
 		Project:         project,
-		TargetID:        trimmed,
+		TargetID:        deletedID,
 		Deleted:         true,
 		AffectsJobs:     true,
 		AffectsStats:    true,
@@ -174,14 +175,13 @@ func (s *Server) GetDocument(ctx context.Context, id string, revision int) (api.
 	return api.GetDocumentResponse{Kind: "document", Document: &doc}, nil
 }
 
-// SaveNote validates, secret-scans, embeds, and upserts one memory note.
-func (s *Server) SaveNote(ctx context.Context, req api.SaveNoteRequest) error {
+func (s *Server) saveNote(ctx context.Context, req api.SaveNoteRequest) (string, error) {
 	if strings.TrimSpace(req.ID) == "" || strings.TrimSpace(req.Project) == "" ||
 		strings.TrimSpace(req.NoteType) == "" || strings.TrimSpace(req.Name) == "" {
-		return httpx.BadRequestError{Msg: "id, project, note_type, and name are required"}
+		return "", httpx.BadRequestError{Msg: "id, project, note_type, and name are required"}
 	}
 	if findings := secrets.Scan(req.ID + "\n" + req.Name + "\n" + req.Description + "\n" + req.Content); len(findings) > 0 {
-		return &secrets.FindingsError{Findings: findings}
+		return "", &secrets.FindingsError{Findings: findings}
 	}
 	var vec []float32
 	if s.inf != nil {
@@ -201,12 +201,25 @@ func (s *Server) SaveNote(ctx context.Context, req api.SaveNoteRequest) error {
 		UpdatedAt:   req.UpdatedAt,
 		Embedding:   vec,
 	}); err != nil {
+		return "", err
+	}
+	canonicalProject, err := s.store.ResolveProjectAlias(ctx, req.Project)
+	if err != nil {
+		canonicalProject = strings.TrimSpace(req.Project)
+	}
+	return canonicalProject, nil
+}
+
+// SaveNote validates, secret-scans, embeds, and upserts one memory note.
+func (s *Server) SaveNote(ctx context.Context, req api.SaveNoteRequest) error {
+	project, err := s.saveNote(ctx, req)
+	if err != nil {
 		return err
 	}
 	s.publishBusEvent(eventbus.Event{
 		Topic:           eventbus.TopicNote,
 		Action:          "saved",
-		Project:         req.Project,
+		Project:         project,
 		TargetID:        req.ID,
 		AffectsJobs:     true,
 		WakeJobs:        true,
@@ -220,11 +233,21 @@ func (s *Server) SaveNote(ctx context.Context, req api.SaveNoteRequest) error {
 func (s *Server) SyncNotes(ctx context.Context, req api.SyncNotesRequest) api.SyncNotesResponse {
 	var res api.SyncNotesResponse
 	for _, n := range req.Notes {
-		if err := s.SaveNote(ctx, n); err != nil {
+		if _, err := s.saveNote(ctx, n); err != nil {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", n.ID, err))
 			continue
 		}
 		res.Written++
+	}
+	if res.Written > 0 {
+		s.publishBusEvent(eventbus.Event{
+			Topic:           eventbus.TopicNote,
+			Action:          "synced",
+			AffectsJobs:     true,
+			WakeJobs:        true,
+			AffectsStats:    true,
+			AffectsProjects: true,
+		})
 	}
 	if len(req.DeleteIDs) > 0 {
 		if err := s.store.DeleteNotes(ctx, req.DeleteIDs); err != nil {

@@ -5,7 +5,6 @@ import (
 	"cmp"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -64,7 +63,7 @@ type Event struct {
 type Subscription struct {
 	bus      *Bus
 	ch       chan Event
-	overflow atomic.Bool
+	overflow bool
 	once     sync.Once
 }
 
@@ -78,10 +77,14 @@ func (s *Subscription) Events() <-chan Event {
 
 // TakeOverflow reports whether events were dropped due to a full buffer and resets the flag.
 func (s *Subscription) TakeOverflow() bool {
-	if s == nil {
+	if s == nil || s.bus == nil {
 		return false
 	}
-	return s.overflow.Swap(false)
+	s.bus.mu.Lock()
+	over := s.overflow
+	s.overflow = false
+	s.bus.mu.Unlock()
+	return over
 }
 
 // Close unregisters the subscription and closes its event channel.
@@ -252,7 +255,7 @@ func (b *Bus) Publish(ev Event) uint64 {
 		select {
 		case sub.ch <- ev:
 		default:
-			sub.overflow.Store(true)
+			sub.overflow = true
 		}
 	}
 	b.mu.Unlock()

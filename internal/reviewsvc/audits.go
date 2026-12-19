@@ -47,13 +47,12 @@ type auditPublishOpts struct {
 	detail        *store.ReviewAuditDetail
 	detailLoaded  bool
 	skipWorkspace bool
-	activityTitle string
 	activityText  string
 }
 
 func (s *Service) publishAuditEvent(ctx context.Context, event, reviewID string, revision int, auditID, auditStatus string, findingID int64, opts auditPublishOpts) {
 	detail := opts.detail
-	if !opts.detailLoaded && detail == nil && s.store != nil && reviewID != "" && auditID != "" && ctx != nil {
+	if !opts.detailLoaded && detail == nil && s.store != nil && reviewID != "" && auditID != "" && ctx != nil && s.hub.hasSubscribers(reviewID) {
 		if fetched, err := s.store.GetReviewAudit(ctx, reviewID, auditID); err == nil {
 			detail = &fetched
 		}
@@ -71,19 +70,16 @@ func (s *Service) publishAuditEvent(ctx context.Context, event, reviewID string,
 		return
 	}
 	var act *eventbus.Activity
+	var project string
 	if opts.activityText != "" {
 		act = &eventbus.Activity{
 			Topic:  eventbus.TopicAudit,
 			Action: cmp.Or(auditStatus, event),
-			Title:  opts.activityTitle,
 			Detail: opts.activityText,
 		}
-	}
-	var project string
-	if ctx != nil {
-		if summary := s.bestEffortReviewSummary(ctx, reviewID); summary != nil {
-			project = summary.Project
-			if act != nil && act.Title == "" {
+		if ctx != nil {
+			if summary := s.bestEffortReviewSummary(ctx, reviewID); summary != nil {
+				project = summary.Project
 				act.Title = summary.Title
 			}
 		}
@@ -123,8 +119,16 @@ func (s *Service) startAudit(
 	}
 
 	// Cancel any active audits on the same revision before launching a manual re-run.
+	cancelledPrior := false
 	if !onlyIfFirst {
-		s.cancelActiveAuditsForReview(ctx, reviewID, 0, "superseded by new audit run")
+		cancelledPrior = s.cancelActiveAuditsForReview(ctx, reviewID, 0, "superseded by new audit run")
+	}
+	publishCancelledWorkspace := func() {
+		s.publishBusEvent(eventbus.Event{
+			Topic:    eventbus.TopicAudit,
+			Action:   store.AuditStatusCancelled,
+			TargetID: reviewID,
+		})
 	}
 
 	created, err := s.store.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
@@ -136,9 +140,15 @@ func (s *Service) startAudit(
 		OnlyIfFirstForRevision: onlyIfFirst,
 	})
 	if err != nil {
+		if cancelledPrior {
+			publishCancelledWorkspace()
+		}
 		return api.ReviewAuditDetailResponse{}, err
 	}
 	if !created.Created {
+		if cancelledPrior {
+			publishCancelledWorkspace()
+		}
 		return api.ReviewAuditDetailResponse{}, nil
 	}
 
@@ -168,6 +178,11 @@ func (s *Service) startAudit(
 		defer cancel()
 		if _, cancelErr := s.store.CancelReviewAudit(cancelCtx, created.Detail.Audit.ReviewID, created.Detail.Audit.ID, "failed to start workflow: "+err.Error()); cancelErr != nil {
 			slog.Warn("cancel audit in store after temporal start failure", "audit_id", created.Detail.Audit.ID, "error", cancelErr)
+		} else {
+			cancelledPrior = true
+		}
+		if cancelledPrior {
+			publishCancelledWorkspace()
 		}
 		return api.ReviewAuditDetailResponse{}, fmt.Errorf("start temporal audit workflow: %w", err)
 	}
@@ -204,14 +219,14 @@ func (s *Service) triggerRev1AutoAudit(reviewID string) {
 	})
 }
 
-func (s *Service) cancelActiveAuditsForReview(ctx context.Context, reviewID string, beforeRevision int, reason string) {
+func (s *Service) cancelActiveAuditsForReview(ctx context.Context, reviewID string, beforeRevision int, reason string) bool {
 	if s.store == nil {
-		return
+		return false
 	}
 	cancelled, err := s.store.CancelActiveReviewAudits(ctx, reviewID, beforeRevision, reason)
 	if err != nil {
 		slog.Warn("cancel active review audits in store", "review_id", reviewID, "error", err)
-		return
+		return false
 	}
 	var toCancel []store.ReviewAudit
 	for i := range cancelled {
@@ -221,20 +236,20 @@ func (s *Service) cancelActiveAuditsForReview(ctx context.Context, reviewID stri
 			toCancel = append(toCancel, *a)
 		}
 	}
-	if len(toCancel) == 0 {
-		return
-	}
-	// Detached from the HTTP request context so status updates return immediately; cancelled via Service.Close.
-	s.startBackground(func(bgCtx context.Context) { //nolint:contextcheck // uses Service lifecycle bgCtx intentionally
-		for i := range toCancel {
-			a := &toCancel[i]
-			cancelCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
-			if err := s.auditWF.CancelAudit(cancelCtx, a.WorkflowID, a.WorkflowRunID); err != nil {
-				slog.Warn("cancel temporal audit workflow", "audit_id", a.ID, "workflow_id", a.WorkflowID, "error", err)
+	if len(toCancel) > 0 {
+		// Detached from the HTTP request context so status updates return immediately; cancelled via Service.Close.
+		s.startBackground(func(bgCtx context.Context) { //nolint:contextcheck // uses Service lifecycle bgCtx intentionally
+			for i := range toCancel {
+				a := &toCancel[i]
+				cancelCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
+				if err := s.auditWF.CancelAudit(cancelCtx, a.WorkflowID, a.WorkflowRunID); err != nil {
+					slog.Warn("cancel temporal audit workflow", "audit_id", a.ID, "workflow_id", a.WorkflowID, "error", err)
+				}
+				cancel()
 			}
-			cancel()
-		}
-	})
+		})
+	}
+	return len(cancelled) > 0
 }
 
 func (s *Service) completeActiveAuditsForReview(ctx context.Context, reviewID, reason string) {
@@ -747,6 +762,9 @@ func (s *Service) AskFinding(ctx context.Context, reviewID, auditID string, find
 	}
 	detail, err := s.store.GetReviewAudit(ctx, reviewID, res.Audit.ID)
 	if err != nil {
+		s.publishAuditEvent(ctx, "audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID, auditPublishOpts{
+			detailLoaded: true,
+		})
 		return store.ReviewAuditDetail{}, err
 	}
 	s.publishAuditEvent(ctx, "audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID, auditPublishOpts{

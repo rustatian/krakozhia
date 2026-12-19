@@ -69,6 +69,8 @@ enum WorkspaceActivityKind {
 }
 
 message WorkspaceActivityItem {
+  // Monotonic eventbus sequence number for live activity items, or 0 for startup-seeded historical items.
+  // Clients replace recent_activity on every WorkspaceSnapshot and deduplicate activity_appended by seq only when seq > 0.
   uint64 seq = 1;
   WorkspaceActivityKind kind = 2;
   string action = 3;
@@ -96,8 +98,9 @@ message WorkspaceProjectsUpdated {
 }
 
 // WorkspaceDelta carries one incremental update from a coalesced event batch.
-// Multiple deltas from the same batch share the batch's monotonic seq, while
-// WorkspaceActivityItem.seq holds the original activity event sequence for deduplication.
+// WorkspaceDelta.seq is monotonically non-decreasing (>=): multiple deltas from the same batch
+// and periodic health_updated deltas can repeat the current sequence number, while live
+// WorkspaceActivityItem.seq > 0 holds the unique activity event sequence for deduplication.
 message WorkspaceDelta {
   uint64 seq = 1;
   oneof change {

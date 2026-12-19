@@ -365,10 +365,11 @@ type SaveTutorialNotesResult struct {
 
 // TutorialFilter restricts tutorial list queries.
 type TutorialFilter struct {
-	Project  string
-	ReviewID string
-	Status   string
-	Limit    int
+	Project    string
+	ReviewID   string
+	Status     string
+	ActiveOnly bool
+	Limit      int
 }
 
 // AddTutorialCommentInput adds a human or agent comment or reply on a tutorial.
@@ -1513,6 +1514,8 @@ func (s *Store) ListTutorials(ctx context.Context, filter *TutorialFilter) ([]Tu
 		}
 		args = append(args, cleanStatus)
 		conds = append(conds, fmt.Sprintf("t.status = $%d", len(args)))
+	} else if f.ActiveOnly {
+		conds = append(conds, "t.status IN ('requested', 'generating', 'ready')")
 	}
 
 	whereClause := ""
@@ -1607,14 +1610,14 @@ func (s *Store) GetTutorialSummary(ctx context.Context, id string) (TutorialSumm
 	return item, err
 }
 
-func scanTutorialSummary(scanner interface{ Scan(...any) error }) (TutorialSummary, error) {
+func scanTutorialSummary(row pgx.Row) (TutorialSummary, error) {
 	var (
 		item      TutorialSummary
 		scopeRaw  []byte
 		diagRaw   []byte
 		sourceRaw []byte
 	)
-	if err := scanner.Scan(
+	if err := row.Scan(
 		&item.ID, &item.ReviewID, &item.Project, &item.Title, &item.Subtitle, &item.Language, &item.FocusPrompt,
 		&item.Status, &item.StatusMessage, &item.ErrorMessage, &item.OverviewMD, &scopeRaw, &diagRaw,
 		&sourceRaw, &item.SourceAgent, &item.SourceConversationID, &item.WorkerID, &item.HeartbeatAt,

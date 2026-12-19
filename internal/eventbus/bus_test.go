@@ -38,8 +38,9 @@ func TestBusPublishOrderAndActivityHistory(t *testing.T) {
 	defer bus.Close()
 
 	baseTime := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
-	seed := make([]Activity, 0, MaxRecentActivity+6)
-	for i := range MaxRecentActivity + 6 {
+	seed := make([]Activity, 0, MaxRecentActivity+8)
+	// Pass newest-first plus tied timestamps (unlike chronological order) to verify SeedActivity comparator.
+	for i := MaxRecentActivity + 5; i >= 0; i-- {
 		seed = append(seed, Activity{
 			Topic:      TopicDocument,
 			Action:     "saved",
@@ -49,14 +50,19 @@ func TestBusPublishOrderAndActivityHistory(t *testing.T) {
 			OccurredAt: baseTime.Add(time.Duration(i) * time.Second),
 		})
 	}
+	tiedAt := baseTime.Add(time.Duration(MaxRecentActivity+5) * time.Second)
+	seed = append(seed,
+		Activity{Topic: TopicNote, Action: "saved", Project: "krakozhia", TargetID: "krakozhia/tie-b", Title: "Tie B", OccurredAt: tiedAt},
+		Activity{Topic: TopicReview, Action: "open", Project: "krakozhia", TargetID: "krakozhia/tie-a", Title: "Tie A", OccurredAt: tiedAt},
+	)
 	bus.SeedActivity(seed)
 
 	seededRecent := bus.RecentActivity(MaxRecentActivity)
 	if len(seededRecent) != MaxRecentActivity {
 		t.Fatalf("seeded RecentActivity len = %d, want %d", len(seededRecent), MaxRecentActivity)
 	}
-	if seededRecent[0].TargetID != fmt.Sprintf("krakozhia/doc-%03d", MaxRecentActivity+5) {
-		t.Fatalf("newest seeded item = %s, want latest index", seededRecent[0].TargetID)
+	if seededRecent[0].Topic != TopicReview || seededRecent[0].TargetID != "krakozhia/tie-a" {
+		t.Fatalf("newest seeded item = %+v, want review tie-a", seededRecent[0])
 	}
 
 	sub1 := bus.Subscribe()
@@ -124,6 +130,8 @@ func TestBusOverflowResetsAndJobWakeCoalesces(t *testing.T) {
 
 	slow := bus.Subscribe()
 	defer slow.Close()
+	fast := bus.Subscribe()
+	defer fast.Close()
 
 	total := subChannelSize + 10
 	for i := range total {
@@ -134,10 +142,18 @@ func TestBusOverflowResetsAndJobWakeCoalesces(t *testing.T) {
 			AffectsJobs: true,
 			WakeJobs:    true,
 		})
+		select {
+		case <-fast.Events():
+		case <-time.After(time.Second):
+			t.Fatalf("fast subscriber stalled on iteration %d", i)
+		}
 	}
 
 	if !slow.TakeOverflow() {
 		t.Fatal("expected overflow flag to be set after exceeding subscriber buffer")
+	}
+	if fast.TakeOverflow() {
+		t.Fatal("expected fast subscriber not to overflow")
 	}
 	if slow.TakeOverflow() {
 		t.Fatal("expected TakeOverflow to reset flag")
@@ -180,13 +196,15 @@ func TestBusCloseAndConcurrentPublishRace(t *testing.T) {
 			if ctx.Err() != nil {
 				return
 			}
-			bus.Publish(Event{
+			if bus.Publish(Event{
 				Topic:    TopicLearning,
 				Action:   "updated",
 				TargetID: "learn-1",
 				WakeJobs: true,
 				Activity: &Activity{Title: "Learning updated"},
-			})
+			}) == 0 {
+				return
+			}
 		}
 	})
 	wg.Go(func() {
@@ -201,10 +219,12 @@ func TestBusCloseAndConcurrentPublishRace(t *testing.T) {
 			s.Close()
 		}
 	})
+	wg.Go(func() {
+		time.Sleep(time.Millisecond)
+		bus.Close()
+		bus.Close() // idempotent
+	})
 	wg.Wait()
-
-	bus.Close()
-	bus.Close() // idempotent
 
 closeLoop:
 	for {
@@ -216,6 +236,10 @@ closeLoop:
 		case <-time.After(time.Second):
 			t.Fatal("subscriber channel did not close on bus.Close")
 		}
+	}
+	closedSub := bus.Subscribe()
+	if _, ok := <-closedSub.Events(); ok {
+		t.Fatal("Subscribe after Close should return already-closed channel")
 	}
 	if seq := bus.Publish(Event{Topic: TopicNote, TargetID: "after-close"}); seq != 0 {
 		t.Fatalf("Publish after Close = %d, want 0", seq)

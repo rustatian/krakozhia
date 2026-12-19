@@ -29,9 +29,7 @@ type opsServer struct {
 }
 
 func probeServerMeta(ctx context.Context, srv *server.Server) *pb.GetMetaResponse {
-	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	dbStatus, infStatus, _ := srv.CheckHealth(probeCtx)
+	dbStatus, infStatus, _ := srv.CheckHealth(ctx)
 
 	var (
 		temporalUIURL   string
@@ -58,10 +56,10 @@ func probeServerMeta(ctx context.Context, srv *server.Server) *pb.GetMetaRespons
 }
 
 func (s *opsServer) GetMeta(ctx context.Context, _ *pb.GetMetaRequest) (*pb.GetMetaResponse, error) {
-	meta := probeServerMeta(ctx, s.srv)
-	if st := s.srv.Store(); st != nil {
-		probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	meta := probeServerMeta(probeCtx, s.srv)
+	if st := s.srv.Store(); st != nil && meta.GetDatabaseStatus() == "ok" {
 		if stats, err := st.Stats(probeCtx); err == nil {
 			meta.Stats = storeStatsToProto(&stats)
 		}
@@ -117,10 +115,16 @@ func (s *opsServer) ListJobs(ctx context.Context, req *pb.ListJobsRequest) (*pb.
 }
 
 func isRelevantJobEvent(ev *eventbus.Event, filterProject string) bool {
-	if ev == nil || (!ev.AffectsJobs && ev.Topic != eventbus.TopicJob) {
+	if ev == nil {
 		return false
 	}
-	return filterProject == "" || ev.Project == "" || ev.Topic == eventbus.TopicProject || ev.Project == filterProject
+	if ev.Topic == eventbus.TopicProject {
+		return filterProject != "" || ev.AffectsJobs
+	}
+	if !ev.AffectsJobs && ev.Topic != eventbus.TopicJob {
+		return false
+	}
+	return filterProject == "" || ev.Project == "" || ev.Project == filterProject
 }
 
 func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStreamingServer[pb.WatchJobsResponse]) error {
@@ -142,20 +146,30 @@ func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStream
 	}
 
 	ctx := stream.Context()
-	project := strings.TrimSpace(req.GetProject())
-	if project != "" {
-		resolved, err := st.ResolveProjectAlias(ctx, project)
-		if err != nil {
-			return toGRPCError(err)
-		}
-		project = resolved
-	}
+	rawProject := strings.TrimSpace(req.GetProject())
 	limit := int(req.GetLimit())
 
+	// Subscribe before resolving aliases so concurrent alias changes cannot slip between lookup and stream attach.
 	sub := s.srv.EventBus().Subscribe()
 	defer sub.Close()
 
-	prev, err := buildJobsWatchEvent(ctx, st, project, cleanStatus, limit)
+	filterProject := rawProject
+	refreshFilter := func() error {
+		if rawProject == "" {
+			return nil
+		}
+		resolved, rErr := st.ResolveProjectAlias(ctx, rawProject)
+		if rErr != nil {
+			return rErr
+		}
+		filterProject = resolved
+		return nil
+	}
+	if err := refreshFilter(); err != nil {
+		return toGRPCError(err)
+	}
+
+	prev, err := buildJobsWatchEvent(ctx, st, rawProject, cleanStatus, limit)
 	if err != nil {
 		return toGRPCError(err)
 	}
@@ -167,7 +181,7 @@ func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStream
 	defer ticker.Stop()
 
 	sendIfChanged := func() error {
-		next, err := buildJobsWatchEvent(ctx, st, project, cleanStatus, limit)
+		next, err := buildJobsWatchEvent(ctx, st, rawProject, cleanStatus, limit)
 		if err != nil {
 			return toGRPCError(err)
 		}
@@ -188,6 +202,9 @@ func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStream
 		case <-s.done:
 			return nil
 		case <-ticker.C:
+			if err := refreshFilter(); err != nil {
+				return toGRPCError(err)
+			}
 			if err := sendIfChanged(); err != nil {
 				return err
 			}
@@ -195,7 +212,9 @@ func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStream
 			if !ok {
 				return nil
 			}
-			relevant := sub.TakeOverflow() || isRelevantJobEvent(&ev, project)
+			overflow := sub.TakeOverflow()
+			relevant := overflow || isRelevantJobEvent(&ev, filterProject)
+			projectChanged := overflow || ev.Topic == eventbus.TopicProject
 			closed := false
 		drainLoop:
 			for {
@@ -205,7 +224,10 @@ func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStream
 						closed = true
 						break drainLoop
 					}
-					if isRelevantJobEvent(&nextEv, project) {
+					if nextEv.Topic == eventbus.TopicProject {
+						projectChanged = true
+					}
+					if isRelevantJobEvent(&nextEv, filterProject) {
 						relevant = true
 					}
 				default:
@@ -214,9 +236,15 @@ func (s *opsServer) WatchJobs(req *pb.WatchJobsRequest, stream grpc.ServerStream
 			}
 			if sub.TakeOverflow() {
 				relevant = true
+				projectChanged = true
 			}
 			if closed {
 				return nil
+			}
+			if projectChanged {
+				if err := refreshFilter(); err != nil {
+					return toGRPCError(err)
+				}
 			}
 			if !relevant {
 				continue

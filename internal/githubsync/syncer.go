@@ -484,7 +484,14 @@ func (s *Syncer) syncRepoNode(
 	if r.IsArchived {
 		if existing, err := s.store.GetGitHubRepo(ctx, r.NameWithOwner); err == nil && !existing.IsArchived {
 			existing.IsArchived = true
-			_ = s.store.UpsertGitHubRepo(ctx, existing)
+			if s.store.UpsertGitHubRepo(ctx, existing) == nil && s.bus != nil {
+				s.bus.Publish(eventbus.Event{
+					Topic:        eventbus.TopicProject,
+					Action:       "github.repo_archived",
+					TargetID:     r.NameWithOwner,
+					AffectsStats: true,
+				})
+			}
 		}
 		return sum
 	}
@@ -508,6 +515,7 @@ func (s *Syncer) syncRepoNode(
 		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: load repo: %v", r.NameWithOwner, getErr))
 		return sum
 	}
+	repoCreated := errors.Is(getErr, store.ErrNotFound)
 
 	now := s.now()
 	repoRecord := store.GitHubRepo{
@@ -594,19 +602,30 @@ func (s *Syncer) syncRepoNode(
 	if len(fetched.errs) == 0 && !writeFailed {
 		repoRecord.SyncHash = syncHash
 	}
-	if err := s.store.UpsertGitHubRepo(ctx, repoRecord); err != nil {
-		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: save sync hash: %v", r.NameWithOwner, err))
+	repoSaveErr := s.store.UpsertGitHubRepo(ctx, repoRecord)
+	if repoSaveErr != nil {
+		sum.Errors = append(sum.Errors, fmt.Sprintf("%s: save sync hash: %v", r.NameWithOwner, repoSaveErr))
 	}
-	if s.bus != nil && (sum.ItemsUpserted > 0 || sum.ItemsChanged > 0) {
-		s.bus.Publish(eventbus.Event{
-			Topic:           eventbus.TopicJob,
-			Action:          "github.synced",
-			TargetID:        r.NameWithOwner,
-			AffectsJobs:     true,
-			WakeJobs:        true,
-			AffectsStats:    true,
-			AffectsProjects: true,
-		})
+	if s.bus != nil {
+		switch {
+		case sum.ItemsChanged > 0:
+			s.bus.Publish(eventbus.Event{
+				Topic:           eventbus.TopicJob,
+				Action:          "github.synced",
+				TargetID:        r.NameWithOwner,
+				AffectsJobs:     true,
+				WakeJobs:        true,
+				AffectsStats:    true,
+				AffectsProjects: true,
+			})
+		case repoCreated && repoSaveErr == nil:
+			s.bus.Publish(eventbus.Event{
+				Topic:        eventbus.TopicProject,
+				Action:       "github.repo_added",
+				TargetID:     r.NameWithOwner,
+				AffectsStats: true,
+			})
+		}
 	}
 	return sum
 }

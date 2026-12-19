@@ -1619,9 +1619,9 @@ func (s *Store) GetReviewSummary(ctx context.Context, id string) (ReviewSummary,
 	return rs, nil
 }
 
-func scanReviewSummary(scanner interface{ Scan(...any) error }) (ReviewSummary, error) {
+func scanReviewSummary(row pgx.Row) (ReviewSummary, error) {
 	var rs ReviewSummary
-	if err := scanner.Scan(
+	if err := row.Scan(
 		&rs.ID, &rs.Project, &rs.RepoFullName, &rs.Title, &rs.Branch, &rs.BaseRef, &rs.BaseSHA,
 		&rs.DesignDocID, &rs.Status, &rs.CurrentRevision, &rs.CreatedAt, &rs.UpdatedAt,
 		&rs.FileCount, &rs.AddedLines, &rs.DeletedLines,
