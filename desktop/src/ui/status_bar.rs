@@ -14,7 +14,7 @@ use gpui_kit_assets::IconName;
 use crate::api::ConnectionState;
 use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::state::{AppRoute, WorkspaceState, WorkspaceStreamStatus};
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{GruvboxPalette, MONO_FONT, ToneStyle};
 
 use super::UrlHandler;
 use super::rail::{NavigateHandler, ToggleHandler};
@@ -69,7 +69,7 @@ fn stream_pill_style(
         .unwrap_or_default();
 
     match (&workspace.stream_status, connection_state) {
-        (_, ConnectionState::Failed(_)) | (WorkspaceStreamStatus::Failed(_), _) => {
+        (_, ConnectionState::Failed(_)) | (WorkspaceStreamStatus::Failed { .. }, _) => {
             StreamPillStyle {
                 dot: palette.danger,
                 label: "Connection Error".to_string(),
@@ -105,21 +105,29 @@ fn stream_pill_style(
 }
 
 fn capability_chip(label: &str, enabled: bool, palette: GruvboxPalette) -> AnyElement {
-    let (fg, bg, border) = if enabled {
-        (palette.ok, palette.ok_bg, palette.ok_border)
+    let tone = if enabled {
+        ToneStyle {
+            bg: palette.ok_bg,
+            border: palette.ok_border,
+            fg: palette.ok,
+        }
     } else {
-        (palette.fg_subtle, palette.surface_2, palette.border)
+        ToneStyle {
+            bg: palette.surface_2,
+            border: palette.border,
+            fg: palette.fg_subtle,
+        }
     };
     div()
         .px(px(6.))
         .py(px(2.))
         .rounded(px(4.))
-        .bg(bg)
+        .bg(tone.bg)
         .border_1()
-        .border_color(border)
+        .border_color(tone.border)
         .text_size(px(10.5))
         .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(fg)
+        .text_color(tone.fg)
         .child(label.to_string())
         .into_any_element()
 }
@@ -150,7 +158,8 @@ pub fn render_status_bar(props: StatusBarProps<'_>, handlers: StatusBarHandlers)
     let popover_status = workspace.stream_status.clone();
     let temporal_url = popover_health
         .as_ref()
-        .map(|h| h.temporal_ui_url.clone())
+        .map(|h| h.temporal_ui_url.trim().to_string())
+        .filter(|url| url.starts_with("https://") || url.starts_with("http://"))
         .unwrap_or_default();
 
     let on_jobs_nav = Rc::clone(&handlers.on_navigate);
@@ -179,7 +188,7 @@ pub fn render_status_bar(props: StatusBarProps<'_>, handlers: StatusBarHandlers)
                         ),
                 ),
         )
-        .content(move |state, window, cx| {
+        .content(move |_state, _window, cx| {
             let mut body = v_flex()
                 .w(px(332.))
                 .p(px(12.))
@@ -270,7 +279,6 @@ pub fn render_status_bar(props: StatusBarProps<'_>, handlers: StatusBarHandlers)
             let on_settings = Rc::clone(&on_settings_nav);
             let on_temporal = Rc::clone(&on_open_temporal);
             let temporal_link = temporal_url.clone();
-            let _ = (state, window);
 
             body = body
                 .child(
@@ -403,7 +411,7 @@ pub fn render_status_bar(props: StatusBarProps<'_>, handlers: StatusBarHandlers)
         ),
         _ => match &workspace.stats {
             Some(stats) => format!(
-                "{}d · {}n · {}r · {}rev",
+                "{} docs · {} notes · {} rules · {} rev",
                 stats.documents, stats.notes, stats.learnings, stats.reviews
             ),
             None => "ready".to_string(),

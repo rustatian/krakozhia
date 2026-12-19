@@ -97,14 +97,18 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
 
     let warning_pill = warning_pill_style(props.connection_state, props.stream_status, palette);
 
-    let mut crumbs = h_flex().items_center().gap(px(4.)).min_w_0();
+    let mut crumbs = h_flex()
+        .items_center()
+        .gap(px(4.))
+        .min_w_0()
+        .overflow_hidden();
     for (idx, seg) in segments.into_iter().enumerate() {
         if idx > 0 {
-            crumbs = crumbs.child(lucide_icon(
+            crumbs = crumbs.child(div().flex_shrink_0().child(lucide_icon(
                 IconName::ChevronRight,
                 px(ICON_MICRO),
                 palette.fg_subtle,
-            ));
+            )));
         }
         let is_last = idx == last_idx;
         if let Some(target) = seg.route {
@@ -112,12 +116,14 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
             crumbs = crumbs.child(
                 div()
                     .id(("titlebar-crumb", idx))
+                    .flex_shrink_0()
                     .px(px(5.))
                     .py(px(2.))
                     .rounded(px(4.))
                     .text_xs()
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(palette.fg_muted)
+                    .whitespace_nowrap()
                     .cursor_pointer()
                     .hover(|s| s.bg(palette.surface_3).text_color(palette.fg))
                     .on_click(move |_, window, cx| on_navigate(target.clone(), window, cx))
@@ -126,6 +132,8 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
         } else {
             crumbs = crumbs.child(
                 div()
+                    .when(!is_last, |el| el.flex_shrink_0().whitespace_nowrap())
+                    .when(is_last, |el| el.min_w_0().truncate())
                     .px(px(4.))
                     .py(px(2.))
                     .text_xs()
@@ -135,7 +143,6 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
                         gpui::FontWeight::MEDIUM
                     })
                     .text_color(palette.fg)
-                    .truncate()
                     .child(seg.label),
             );
         }
@@ -217,6 +224,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
                             el.child(
                                 div()
                                     .id("titlebar-warning-pill")
+                                    .flex_shrink_0()
                                     .ml(px(6.))
                                     .px(px(8.))
                                     .py(px(2.))
@@ -227,6 +235,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
                                     .text_xs()
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(pill.fg)
+                                    .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_click(move |_, window, cx| on_warning_settings(window, cx))
                                     .child(pill.label),
@@ -235,6 +244,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(px(6.))
                         .child(
@@ -260,6 +270,7 @@ pub fn render_titlebar(props: TitlebarProps<'_>, handlers: TitlebarHandlers) -> 
                                     div()
                                         .text_xs()
                                         .text_color(palette.fg_muted)
+                                        .whitespace_nowrap()
                                         .child("Search or jump..."),
                                 )
                                 .child(

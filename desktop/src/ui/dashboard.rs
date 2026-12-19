@@ -256,12 +256,37 @@ fn render_review_attention_row(
     } else {
         summary.review.title.clone()
     };
-    let (icon, icon_color, status_label) = match summary.review.status {
-        pb::ReviewStatus::ChangesRequested => {
-            (IconName::TriangleAlert, palette.warn, "changes requested")
-        }
-        pb::ReviewStatus::Draft => (IconName::GitPullRequestDraft, palette.fg_subtle, "draft"),
-        _ => (IconName::GitPullRequest, palette.info, "open"),
+    struct ReviewStatusStyle {
+        icon: IconName,
+        color: Hsla,
+        label: &'static str,
+    }
+    let status_style = match summary.review.status {
+        pb::ReviewStatus::ChangesRequested => ReviewStatusStyle {
+            icon: IconName::TriangleAlert,
+            color: palette.warn,
+            label: "changes requested",
+        },
+        pb::ReviewStatus::Draft => ReviewStatusStyle {
+            icon: IconName::GitPullRequestDraft,
+            color: palette.fg_subtle,
+            label: "draft",
+        },
+        pb::ReviewStatus::Approved => ReviewStatusStyle {
+            icon: IconName::CircleCheck,
+            color: palette.ok,
+            label: "approved",
+        },
+        pb::ReviewStatus::Archived => ReviewStatusStyle {
+            icon: IconName::GitPullRequest,
+            color: palette.fg_subtle,
+            label: "archived",
+        },
+        pb::ReviewStatus::Open | pb::ReviewStatus::Unspecified => ReviewStatusStyle {
+            icon: IconName::GitPullRequest,
+            color: palette.info,
+            label: "open",
+        },
     };
     let unfixed_findings = summary
         .audit_summary
@@ -303,11 +328,11 @@ fn render_review_attention_row(
                         .gap(px(9.))
                         .flex_1()
                         .min_w_0()
-                        .child(
-                            div()
-                                .pt(px(2.))
-                                .child(lucide_icon(icon, px(ICON_ROW), icon_color)),
-                        )
+                        .child(div().pt(px(2.)).child(lucide_icon(
+                            status_style.icon,
+                            px(ICON_ROW),
+                            status_style.color,
+                        )))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -352,8 +377,8 @@ fn render_review_attention_row(
                                         .child(
                                             div()
                                                 .text_size(px(11.))
-                                                .text_color(icon_color)
-                                                .child(status_label),
+                                                .text_color(status_style.color)
+                                                .child(status_style.label),
                                         )
                                         .child(
                                             div()
@@ -530,9 +555,9 @@ fn stream_badge(status: &WorkspaceStreamStatus, palette: GruvboxPalette) -> Stre
         },
         WorkspaceStreamStatus::Unavailable(_) => StreamBadge {
             dot: palette.info,
-            label: "Snapshot fallback".to_string(),
+            label: "Stream unavailable".to_string(),
         },
-        WorkspaceStreamStatus::Failed(_) => StreamBadge {
+        WorkspaceStreamStatus::Failed { .. } => StreamBadge {
             dot: palette.danger,
             label: "Stream degraded".to_string(),
         },
@@ -742,9 +767,9 @@ fn render_needs_attention_card(
     let workspace = props.workspace;
     let failed_jobs = workspace.failed_job_count();
     let attention_reviews = workspace.attention_reviews();
-    let attention_count = workspace.needs_attention_count();
-    let has_attention_items =
-        failed_jobs > 0 || !attention_reviews.is_empty() || !workspace.tutorials.is_empty();
+    let attention_count =
+        attention_reviews.len() + workspace.tutorials.len() + usize::from(failed_jobs > 0);
+    let has_attention_items = attention_count > 0;
 
     let mut attention_list = v_flex().gap(px(8.));
     if failed_jobs > 0 {
@@ -777,7 +802,11 @@ fn render_needs_attention_card(
                                         .text_xs()
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(palette.danger)
-                                        .child(format!("{failed_jobs} enrichment job(s) failed")),
+                                        .child(if failed_jobs == 1 {
+                                            "1 enrichment job failed".to_string()
+                                        } else {
+                                            format!("{failed_jobs} enrichment jobs failed")
+                                        }),
                                 ),
                         )
                         .child(
@@ -1105,6 +1134,8 @@ fn render_candidate_learnings_card(
         }
     }
 
+    let total_candidates = workspace.candidate_learning_count();
+
     v_flex()
         .id("dashboard-candidate-learnings")
         .w_full()
@@ -1129,7 +1160,7 @@ fn render_candidate_learnings_card(
                                 .text_color(palette.fg)
                                 .child("Candidate Learnings"),
                         )
-                        .when(!workspace.candidate_learnings.is_empty(), |el| {
+                        .when(total_candidates > 0, |el| {
                             el.child(
                                 div()
                                     .px(px(6.))
@@ -1139,7 +1170,7 @@ fn render_candidate_learnings_card(
                                     .font_family(MONO_FONT)
                                     .text_size(px(10.5))
                                     .text_color(palette.warn)
-                                    .child(workspace.candidate_learnings.len().to_string()),
+                                    .child(total_candidates.to_string()),
                             )
                         }),
                 )
@@ -1158,19 +1189,31 @@ fn render_candidate_learnings_card(
         .into_any_element()
 }
 
+struct WorkersSummary<'a> {
+    agents: i32,
+    workers: i32,
+    db_status: &'a str,
+    inf_status: &'a str,
+}
+
 fn render_workers_pulse_card(
     workspace: &WorkspaceState,
     palette: GruvboxPalette,
     on_navigate: &NavigateHandler,
 ) -> AnyElement {
-    let (agents, workers, db_status, inf_status) = match &workspace.health {
-        Some(h) => (
-            h.active_review_agents,
-            h.online_tutorial_workers,
-            h.database_status.as_str(),
-            h.inference_status.as_str(),
-        ),
-        None => (0, 0, "-", "-"),
+    let summary = match &workspace.health {
+        Some(h) => WorkersSummary {
+            agents: h.active_review_agents,
+            workers: h.online_tutorial_workers,
+            db_status: h.database_status.as_str(),
+            inf_status: h.inference_status.as_str(),
+        },
+        None => WorkersSummary {
+            agents: 0,
+            workers: 0,
+            db_status: "-",
+            inf_status: "-",
+        },
     };
 
     v_flex()
@@ -1226,7 +1269,7 @@ fn render_workers_pulse_card(
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(palette.fg)
-                                .child(agents.to_string()),
+                                .child(summary.agents.to_string()),
                         ),
                 )
                 .child(
@@ -1248,7 +1291,7 @@ fn render_workers_pulse_card(
                                 .text_sm()
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(palette.fg)
-                                .child(workers.to_string()),
+                                .child(summary.workers.to_string()),
                         ),
                 ),
         )
@@ -1258,8 +1301,11 @@ fn render_workers_pulse_card(
                 .text_size(px(11.))
                 .text_color(palette.fg_muted)
                 .child(format!(
-                    "DB: {db_status} · Inference: {inf_status} · Run: {} · Pend: {}",
-                    workspace.jobs.running, workspace.jobs.pending
+                    "DB: {} · Inference: {} · Run: {} · Pend: {}",
+                    summary.db_status,
+                    summary.inf_status,
+                    workspace.jobs.running,
+                    workspace.jobs.pending
                 )),
         )
         .into_any_element()
@@ -1566,8 +1612,9 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
         .child(render_needs_attention_card(&props, &handlers.on_navigate))
         .child(render_candidate_learnings_card(&props, &handlers));
     let right_col = v_flex()
-        .w(px(340.))
-        .flex_shrink_0()
+        .flex_1()
+        .min_w(px(280.))
+        .max_w(px(380.))
         .gap(px(16.))
         .child(render_workers_pulse_card(
             workspace,
@@ -1620,6 +1667,7 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
         .child(
             h_flex()
                 .w_full()
+                .flex_wrap()
                 .items_start()
                 .gap(px(16.))
                 .child(left_col)
@@ -1838,81 +1886,109 @@ mod tests {
         }
     }
 
+    struct ActivityRouteCase {
+        entry: WorkspaceActivityEntry,
+        expected: AppRoute,
+    }
+
+    struct LearningCategoryCase {
+        category: pb::LearningCategory,
+        expected: &'static str,
+    }
+
     #[test]
     fn route_for_activity_maps_all_kinds_and_fallbacks() {
         let cases = [
-            (
-                activity(pb::WorkspaceActivityKind::Review, "rev-1", "krakozhia"),
-                AppRoute::ReviewDetail {
+            ActivityRouteCase {
+                entry: activity(pb::WorkspaceActivityKind::Review, "rev-1", "krakozhia"),
+                expected: AppRoute::ReviewDetail {
                     id: "rev-1".to_string(),
                 },
-            ),
-            (
-                activity(pb::WorkspaceActivityKind::Audit, "rev-2", "krakozhia"),
-                AppRoute::ReviewDetail {
+            },
+            ActivityRouteCase {
+                entry: activity(pb::WorkspaceActivityKind::Audit, "rev-2", "krakozhia"),
+                expected: AppRoute::ReviewDetail {
                     id: "rev-2".to_string(),
                 },
-            ),
-            (
-                activity(pb::WorkspaceActivityKind::Tutorial, "tut-1", "krakozhia"),
-                AppRoute::TutorialDetail {
+            },
+            ActivityRouteCase {
+                entry: activity(pb::WorkspaceActivityKind::Tutorial, "tut-1", "krakozhia"),
+                expected: AppRoute::TutorialDetail {
                     id: "tut-1".to_string(),
                 },
-            ),
-            (
-                activity(pb::WorkspaceActivityKind::Document, "doc-1", "krakozhia"),
-                AppRoute::Document {
+            },
+            ActivityRouteCase {
+                entry: activity(pb::WorkspaceActivityKind::Document, "doc-1", "krakozhia"),
+                expected: AppRoute::Document {
                     id: "doc-1".to_string(),
                 },
-            ),
-            (
-                activity(pb::WorkspaceActivityKind::Note, "note-1", "krakozhia"),
-                AppRoute::Note {
+            },
+            ActivityRouteCase {
+                entry: activity(pb::WorkspaceActivityKind::Note, "note-1", "krakozhia"),
+                expected: AppRoute::Note {
                     id: "note-1".to_string(),
                 },
-            ),
-            (
-                activity(pb::WorkspaceActivityKind::Learning, "l-1", "krakozhia"),
-                AppRoute::Learnings,
-            ),
-            (
-                activity(pb::WorkspaceActivityKind::Resource, "r-1", "krakozhia"),
-                AppRoute::Resources,
-            ),
-            (
-                activity(pb::WorkspaceActivityKind::Job, "j-1", "krakozhia"),
-                AppRoute::Jobs,
-            ),
-            (
-                activity(pb::WorkspaceActivityKind::Review, "", "krakozhia"),
-                AppRoute::Project {
+            },
+            ActivityRouteCase {
+                entry: activity(pb::WorkspaceActivityKind::Learning, "l-1", "krakozhia"),
+                expected: AppRoute::Learnings,
+            },
+            ActivityRouteCase {
+                entry: activity(pb::WorkspaceActivityKind::Resource, "r-1", "krakozhia"),
+                expected: AppRoute::Resources,
+            },
+            ActivityRouteCase {
+                entry: activity(pb::WorkspaceActivityKind::Job, "j-1", "krakozhia"),
+                expected: AppRoute::Jobs,
+            },
+            ActivityRouteCase {
+                entry: activity(pb::WorkspaceActivityKind::Review, "", "krakozhia"),
+                expected: AppRoute::Project {
                     name: "krakozhia".to_string(),
                 },
-            ),
-            (
-                activity(pb::WorkspaceActivityKind::Unspecified, "", " "),
-                AppRoute::Home,
-            ),
+            },
+            ActivityRouteCase {
+                entry: activity(pb::WorkspaceActivityKind::Unspecified, "", " "),
+                expected: AppRoute::Home,
+            },
         ];
 
-        for (entry, expected) in cases {
-            assert_eq!(route_for_activity(&entry), expected);
+        for case in cases {
+            assert_eq!(route_for_activity(&case.entry), case.expected);
         }
     }
 
     #[test]
     fn learning_category_label_maps_every_variant() {
         let cases = [
-            (pb::LearningCategory::Style, "style"),
-            (pb::LearningCategory::Discussion, "discussion"),
-            (pb::LearningCategory::Workflow, "workflow"),
-            (pb::LearningCategory::Engineering, "engineering"),
-            (pb::LearningCategory::Communication, "communication"),
-            (pb::LearningCategory::Unspecified, "general"),
+            LearningCategoryCase {
+                category: pb::LearningCategory::Style,
+                expected: "style",
+            },
+            LearningCategoryCase {
+                category: pb::LearningCategory::Discussion,
+                expected: "discussion",
+            },
+            LearningCategoryCase {
+                category: pb::LearningCategory::Workflow,
+                expected: "workflow",
+            },
+            LearningCategoryCase {
+                category: pb::LearningCategory::Engineering,
+                expected: "engineering",
+            },
+            LearningCategoryCase {
+                category: pb::LearningCategory::Communication,
+                expected: "communication",
+            },
+            LearningCategoryCase {
+                category: pb::LearningCategory::Unspecified,
+                expected: "general",
+            },
         ];
 
-        for (cat, expected) in cases {
-            assert_eq!(learning_category_label(cat), expected);
+        for case in cases {
+            assert_eq!(learning_category_label(case.category), case.expected);
         }
     }
 }

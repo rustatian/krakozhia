@@ -264,26 +264,6 @@ impl AppRoute {
         }
     }
 
-    /// Returns the breadcrumb string shown in the macOS titlebar.
-    pub fn breadcrumb(&self) -> String {
-        match self {
-            Self::Home => "Krakozhia / Overview".to_string(),
-            Self::Project { name } => format!("Krakozhia / Projects / {name}"),
-            Self::Reviews => "Krakozhia / Reviews".to_string(),
-            Self::ReviewDetail { id } => format!("Krakozhia / Reviews / {id}"),
-            Self::Tutorials => "Krakozhia / Tutorials".to_string(),
-            Self::TutorialDetail { id } => format!("Krakozhia / Tutorials / {id}"),
-            Self::Document { id } => format!("Krakozhia / Documents / {id}"),
-            Self::Note { id } => format!("Krakozhia / Notes / {id}"),
-            Self::Learnings => "Krakozhia / Learnings".to_string(),
-            Self::Resources => "Krakozhia / Resources".to_string(),
-            Self::Instructions => "Krakozhia / Instructions".to_string(),
-            Self::Prompts => "Krakozhia / Prompts".to_string(),
-            Self::Jobs => "Krakozhia / Jobs".to_string(),
-            Self::Settings => "Krakozhia / Settings".to_string(),
-        }
-    }
-
     /// Returns clickable breadcrumb segments with optional live titles for entity routes.
     pub fn breadcrumb_segments(&self, detail_title: Option<&str>) -> Vec<BreadcrumbSegment> {
         let root = BreadcrumbSegment {

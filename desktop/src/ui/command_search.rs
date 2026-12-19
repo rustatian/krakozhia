@@ -22,8 +22,25 @@ use super::actions::{
 
 const DEFAULT_SEARCH_DEBOUNCE: Duration = Duration::from_millis(180);
 const DEFAULT_SEARCH_LIMIT: i32 = 25;
-const MAX_EMPTY_LOCAL_ITEMS: usize = 16;
+const MAX_EMPTY_LOCAL_ITEMS: usize = 20;
+const MAX_EMPTY_REVIEWS: usize = 4;
+const MAX_EMPTY_TUTORIALS: usize = 2;
+const MAX_EMPTY_PROJECTS: usize = 3;
 const MAX_FILTERED_LOCAL_ITEMS: usize = 10;
+
+struct PageQuickJump {
+    title: &'static str,
+    subtitle: &'static str,
+    icon: IconName,
+    route: AppRoute,
+}
+
+struct CommandQuickJump {
+    title: &'static str,
+    subtitle: &'static str,
+    icon: IconName,
+    action: PaletteAction,
+}
 
 /// Instant local command triggered from the `Cmd+K` palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +82,7 @@ pub struct CommandSearch {
     pub(crate) selected_index: usize,
     pub(crate) loading: bool,
     pub(crate) error: Option<String>,
+    user_moved_selection: bool,
     last_executed: Option<ExecutedQuery>,
     pending_search_task: Option<Task<()>>,
     scroll_handle: ScrollHandle,
@@ -140,7 +158,12 @@ fn build_local_quick_items(
     let mut all = Vec::new();
 
     if let Some(ws) = workspace {
-        for rev in ws.attention_reviews().into_iter().take(12) {
+        let (max_reviews, max_tutorials, max_projects) = if tokens.is_empty() {
+            (MAX_EMPTY_REVIEWS, MAX_EMPTY_TUTORIALS, MAX_EMPTY_PROJECTS)
+        } else {
+            (12, 8, 12)
+        };
+        for rev in ws.attention_reviews().into_iter().take(max_reviews) {
             let title = if rev.review.title.trim().is_empty() {
                 rev.review.id.clone()
             } else {
@@ -160,7 +183,7 @@ fn build_local_quick_items(
                 }),
             });
         }
-        for tut in ws.tutorials.iter().take(8) {
+        for tut in ws.tutorials.iter().take(max_tutorials) {
             let title = if tut.title.trim().is_empty() {
                 tut.id.clone()
             } else {
@@ -180,7 +203,7 @@ fn build_local_quick_items(
                 }),
             });
         }
-        for proj in ws.projects.iter().take(12) {
+        for proj in ws.projects.iter().take(max_projects) {
             let subtitle = format!(
                 "{} open rev · {} docs · {} rules",
                 proj.open_reviews, proj.documents, proj.active_learnings
@@ -200,94 +223,94 @@ fn build_local_quick_items(
     }
 
     let pages = [
-        (
-            "Dashboard",
-            "Overview & attention queue",
-            IconName::LayoutDashboard,
-            AppRoute::Home,
-        ),
-        (
-            "Reviews",
-            "Code review inbox",
-            IconName::GitPullRequest,
-            AppRoute::Reviews,
-        ),
-        (
-            "Tutorials",
-            "Learn the PR walkthroughs",
-            IconName::BookOpen,
-            AppRoute::Tutorials,
-        ),
-        (
-            "Learnings",
-            "Engineering learnings triage",
-            IconName::Sparkles,
-            AppRoute::Learnings,
-        ),
-        (
-            "Resources",
-            "Curated engineering resources",
-            IconName::Bookmark,
-            AppRoute::Resources,
-        ),
-        (
-            "Instructions",
-            "Global repository guidelines",
-            IconName::ScrollText,
-            AppRoute::Instructions,
-        ),
-        (
-            "Prompts",
-            "Audit prompts and skills",
-            IconName::Terminal,
-            AppRoute::Prompts,
-        ),
-        (
-            "Jobs",
-            "Enrichment worker queue",
-            IconName::Activity,
-            AppRoute::Jobs,
-        ),
-        (
-            "Settings",
-            "gRPC endpoint & Keychain token",
-            IconName::Settings,
-            AppRoute::Settings,
-        ),
+        PageQuickJump {
+            title: "Dashboard",
+            subtitle: "Overview & attention queue",
+            icon: IconName::LayoutDashboard,
+            route: AppRoute::Home,
+        },
+        PageQuickJump {
+            title: "Reviews",
+            subtitle: "Code review inbox",
+            icon: IconName::GitPullRequest,
+            route: AppRoute::Reviews,
+        },
+        PageQuickJump {
+            title: "Tutorials",
+            subtitle: "Learn the PR walkthroughs",
+            icon: IconName::BookOpen,
+            route: AppRoute::Tutorials,
+        },
+        PageQuickJump {
+            title: "Learnings",
+            subtitle: "Engineering learnings triage",
+            icon: IconName::Sparkles,
+            route: AppRoute::Learnings,
+        },
+        PageQuickJump {
+            title: "Resources",
+            subtitle: "Curated engineering resources",
+            icon: IconName::Bookmark,
+            route: AppRoute::Resources,
+        },
+        PageQuickJump {
+            title: "Instructions",
+            subtitle: "Global repository guidelines",
+            icon: IconName::ScrollText,
+            route: AppRoute::Instructions,
+        },
+        PageQuickJump {
+            title: "Prompts",
+            subtitle: "Audit prompts and skills",
+            icon: IconName::Terminal,
+            route: AppRoute::Prompts,
+        },
+        PageQuickJump {
+            title: "Jobs",
+            subtitle: "Enrichment worker queue",
+            icon: IconName::Activity,
+            route: AppRoute::Jobs,
+        },
+        PageQuickJump {
+            title: "Settings",
+            subtitle: "gRPC endpoint & Keychain token",
+            icon: IconName::Settings,
+            route: AppRoute::Settings,
+        },
     ];
-    for (title, subtitle, icon, route) in pages {
+    for page in pages {
         all.push(LocalQuickItem {
             kind_label: "page",
-            icon,
-            title: title.to_string(),
-            subtitle: subtitle.to_string(),
-            search_text: format!("page {title} {subtitle}").to_ascii_lowercase(),
-            event: CommandSearchEvent::Navigate(route),
+            icon: page.icon,
+            title: page.title.to_string(),
+            subtitle: page.subtitle.to_string(),
+            search_text: format!("page {} {}", page.title, page.subtitle).to_ascii_lowercase(),
+            event: CommandSearchEvent::Navigate(page.route),
         });
     }
 
     let commands = [
-        (
-            "Toggle Sidebar",
-            "Cmd+B or [",
-            IconName::PanelLeft,
-            PaletteAction::ToggleRail,
-        ),
-        (
-            "Cycle Theme",
-            "Dark / Light / System",
-            IconName::Palette,
-            PaletteAction::CycleTheme,
-        ),
+        CommandQuickJump {
+            title: "Toggle Sidebar",
+            subtitle: "Cmd+B or [",
+            icon: IconName::PanelLeft,
+            action: PaletteAction::ToggleRail,
+        },
+        CommandQuickJump {
+            title: "Cycle Theme",
+            subtitle: "Dark / Light / System",
+            icon: IconName::Palette,
+            action: PaletteAction::CycleTheme,
+        },
     ];
-    for (title, subtitle, icon, action) in commands {
+    for cmd in commands {
         all.push(LocalQuickItem {
             kind_label: "command",
-            icon,
-            title: title.to_string(),
-            subtitle: subtitle.to_string(),
-            search_text: format!("command {title} {subtitle}").to_ascii_lowercase(),
-            event: CommandSearchEvent::RunAction(action),
+            icon: cmd.icon,
+            title: cmd.title.to_string(),
+            subtitle: cmd.subtitle.to_string(),
+            search_text: format!("command {} {}", cmd.title, cmd.subtitle).to_ascii_lowercase(),
+            event: CommandSearchEvent::RunAction(cmd.action),
         });
     }
 
@@ -329,6 +352,14 @@ struct VisibleQueryState {
     remote_len: usize,
 }
 
+fn scroll_child_index(query_empty: bool, remote_len: usize, item_idx: usize) -> usize {
+    if query_empty || item_idx >= remote_len {
+        item_idx + 1
+    } else {
+        item_idx
+    }
+}
+
 impl CommandSearch {
     /// Creates the Command Search overlay entity and wires input change subscriptions.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -353,6 +384,7 @@ impl CommandSearch {
             selected_index: 0,
             loading: false,
             error: None,
+            user_moved_selection: false,
             last_executed: None,
             pending_search_task: None,
             scroll_handle: ScrollHandle::new(),
@@ -364,6 +396,7 @@ impl CommandSearch {
     /// Focuses the query input and executes any pending query when reopening the overlay.
     pub(crate) fn on_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.query_input.focus_handle(cx).focus(window, cx);
+        self.user_moved_selection = false;
         let query = self.query_input.read(cx).value().trim().to_string();
         if query.is_empty() {
             self.selected_index = 0;
@@ -394,14 +427,20 @@ impl CommandSearch {
 
     /// Resets query text, cached hits, and active filters on connection changes.
     pub(crate) fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pending_search_task = None;
         self.query_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         self.kind = SearchKind::Default;
+        self.clear_results(cx);
+    }
+
+    /// Clears pending search state and cached remote results without modifying input text.
+    pub(crate) fn clear_results(&mut self, cx: &mut Context<Self>) {
+        self.pending_search_task = None;
         self.result = SearchResult::default();
         self.selected_index = 0;
         self.loading = false;
         self.error = None;
+        self.user_moved_selection = false;
         self.last_executed = None;
         self.scroll_handle.set_offset(gpui::point(px(0.), px(0.)));
         cx.notify();
@@ -414,6 +453,7 @@ impl CommandSearch {
         }
         self.kind = kind;
         self.selected_index = 0;
+        self.user_moved_selection = false;
         self.schedule_search(true, cx);
     }
 
@@ -424,9 +464,15 @@ impl CommandSearch {
             self.selected_index = 0;
             return;
         }
+        let state = self.visible_query_state(cx);
         let next = (self.selected_index as isize + delta).rem_euclid(len as isize) as usize;
         self.selected_index = next;
-        self.scroll_handle.scroll_to_item(next);
+        self.user_moved_selection = true;
+        self.scroll_handle.scroll_to_item(scroll_child_index(
+            state.query.is_empty(),
+            state.remote_len,
+            next,
+        ));
         cx.notify();
     }
 
@@ -452,19 +498,26 @@ impl CommandSearch {
     }
 
     fn confirm_or_run_search(&mut self, cx: &mut Context<Self>) {
-        let query = self.query_input.read(cx).value().trim().to_string();
-        if query.is_empty() {
-            let locals = self.local_items(&query, cx);
+        let state = self.visible_query_state(cx);
+        let locals = self.local_items(&state.query, cx);
+        if state.query.is_empty() {
             if let Some(item) = locals.get(self.selected_index) {
                 cx.emit(item.event.clone());
             }
             return;
         }
         let current = ExecutedQuery {
-            query,
+            query: state.query.clone(),
             kind: self.kind,
         };
         if self.loading || self.last_executed.as_ref() != Some(&current) {
+            if state.remote_len == 0
+                && !locals.is_empty()
+                && (self.error.is_some() || self.user_moved_selection)
+            {
+                self.confirm_index(self.selected_index, cx);
+                return;
+            }
             self.schedule_search(true, cx);
             return;
         }
@@ -499,6 +552,7 @@ impl CommandSearch {
         self.result = SearchResult::default();
         self.selected_index = 0;
         self.error = None;
+        self.user_moved_selection = false;
         self.last_executed = None;
         self.scroll_handle.set_offset(gpui::point(px(0.), px(0.)));
 
@@ -756,7 +810,7 @@ impl Render for CommandSearch {
 
         let timing_label = if !query_empty && !self.loading && self.error.is_none() {
             Some(format_timing_label(&self.result))
-        } else if query_empty {
+        } else if query_empty && self.kind == SearchKind::Default {
             Some(format!("{} quick jumps", local_rows.len()))
         } else {
             None
@@ -771,18 +825,38 @@ impl Render for CommandSearch {
             .p(px(10.))
             .gap(px(6.));
         if query_empty {
-            results_container = results_container.child(
-                div()
-                    .px(px(4.))
-                    .text_size(px(10.5))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(palette.fg_subtle)
-                    .child("QUICK JUMP"),
-            );
-            results_container = results_container.children(local_rows);
+            if self.kind == SearchKind::Default {
+                results_container = results_container
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.fg_subtle)
+                            .child("QUICK JUMP"),
+                    )
+                    .children(local_rows);
+            } else {
+                results_container = results_container.child(
+                    div()
+                        .p(px(12.))
+                        .text_sm()
+                        .text_color(palette.fg_muted)
+                        .child(format!("Type to search {}...", self.kind.label())),
+                );
+            }
         } else if self.loading {
             if !local_rows.is_empty() {
-                results_container = results_container.children(local_rows);
+                results_container = results_container
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.fg_subtle)
+                            .child("LOCAL QUICK JUMPS"),
+                    )
+                    .children(local_rows);
             }
             results_container = results_container.child(
                 div()
@@ -793,7 +867,16 @@ impl Render for CommandSearch {
             );
         } else if let Some(err) = self.error.clone() {
             if !local_rows.is_empty() {
-                results_container = results_container.children(local_rows);
+                results_container = results_container
+                    .child(
+                        div()
+                            .px(px(4.))
+                            .text_size(px(10.5))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(palette.fg_subtle)
+                            .child("LOCAL QUICK JUMPS"),
+                    )
+                    .children(local_rows);
             }
             results_container = results_container.child(
                 div()
@@ -1089,5 +1172,41 @@ mod tests {
         );
 
         assert!(build_local_quick_items("theme", SearchKind::Doc, Some(&ws)).is_empty());
+    }
+
+    #[test]
+    fn build_local_quick_items_keeps_pages_and_commands_with_many_active_items() {
+        let mut ws = WorkspaceState::default();
+        for idx in 0..12 {
+            ws.reviews
+                .push(crate::api::ReviewSummary::from(crate::pb::ReviewSummary {
+                    review: Some(crate::pb::Review {
+                        id: format!("rev_{idx}"),
+                        project: "krakozhia".to_string(),
+                        title: format!("Open Review {idx}"),
+                        status: crate::pb::ReviewStatus::Open as i32,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }));
+            ws.projects.push(crate::state::WorkspaceProjectItem {
+                project: format!("proj_{idx}"),
+                ..Default::default()
+            });
+        }
+        let items = build_local_quick_items("", SearchKind::Default, Some(&ws));
+        assert_eq!(items.len(), 4 + 3 + 9 + 2);
+        assert!(items.iter().any(|item| item.title == "Reviews"));
+        assert!(items.iter().any(|item| item.title == "Settings"));
+        assert!(items.iter().any(|item| item.title == "Toggle Sidebar"));
+        assert!(items.iter().any(|item| item.title == "Cycle Theme"));
+    }
+
+    #[test]
+    fn scroll_child_index_accounts_for_section_headers() {
+        assert_eq!(scroll_child_index(true, 0, 0), 1);
+        assert_eq!(scroll_child_index(false, 0, 0), 1);
+        assert_eq!(scroll_child_index(false, 3, 2), 2);
+        assert_eq!(scroll_child_index(false, 3, 3), 4);
     }
 }

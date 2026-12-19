@@ -195,7 +195,9 @@ fn stream_dot_color(
     palette: GruvboxPalette,
 ) -> Hsla {
     match (connection_state, stream_status) {
-        (ConnectionState::Failed(_), _) | (_, WorkspaceStreamStatus::Failed(_)) => palette.danger,
+        (ConnectionState::Failed(_), _) | (_, WorkspaceStreamStatus::Failed { .. }) => {
+            palette.danger
+        }
         (ConnectionState::Reconnecting { .. }, _)
         | (_, WorkspaceStreamStatus::Reconnecting { .. })
         | (ConnectionState::Connecting, _)
@@ -249,6 +251,27 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
         palette,
     );
 
+    let attention_reviews = if collapsed {
+        Vec::new()
+    } else {
+        props.workspace.attention_reviews()
+    };
+    let quick_jump_count = attention_reviews.len();
+    let show_quick_jump = !collapsed && quick_jump_count > 0;
+    let visible_quick_jumps: Vec<_> = if show_quick_jump && props.active_reviews_expanded {
+        attention_reviews
+            .into_iter()
+            .take(MAX_ACTIVE_REVIEWS_QUICK_JUMP)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let quick_jump_owns_active_route = matches!(
+        props.active_route,
+        AppRoute::ReviewDetail { id }
+            if visible_quick_jumps.iter().any(|s| &s.review.id == id)
+    );
+
     let mut groups_el = v_flex().gap(px(12.));
     for group in NAV_GROUPS {
         let mut group_box = v_flex().gap(px(2.)).when(!collapsed, |el| {
@@ -264,8 +287,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
         });
 
         for &entry in group.entries {
-            let is_active = entry.section == props.active_section
-                && !matches!(props.active_route, AppRoute::ReviewDetail { .. });
+            let is_active = entry.section == props.active_section && !quick_jump_owns_active_route;
             let badge = nav_badge(entry.section, props.workspace, palette);
             let on_navigate = Rc::clone(&handlers.on_navigate);
             let icon_color = if is_active {
@@ -359,10 +381,6 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
         groups_el = groups_el.child(group_box);
     }
 
-    let attention_reviews = props.workspace.attention_reviews();
-    let quick_jump_count = attention_reviews.len();
-    let show_quick_jump = !collapsed && quick_jump_count > 0;
-
     let mut quick_jump_el = v_flex().gap(px(2.));
     if show_quick_jump {
         let on_toggle_reviews = Rc::clone(&handlers.on_toggle_active_reviews);
@@ -408,100 +426,95 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                 ),
         );
 
-        if props.active_reviews_expanded {
-            for summary in attention_reviews
-                .into_iter()
-                .take(MAX_ACTIVE_REVIEWS_QUICK_JUMP)
-            {
-                let id = summary.review.id.clone();
-                let is_current = matches!(
-                    props.active_route,
-                    AppRoute::ReviewDetail { id: current_id } if current_id == &id
-                );
-                let title = if summary.review.title.trim().is_empty() {
-                    id.clone()
-                } else {
-                    summary.review.title.clone()
-                };
-                let status_dot = match summary.review.status {
-                    pb::ReviewStatus::ChangesRequested => palette.warn,
-                    pb::ReviewStatus::Open => palette.info,
-                    _ => palette.fg_subtle,
-                };
-                let on_navigate = Rc::clone(&handlers.on_navigate);
-                let target_id = id.clone();
+        for summary in visible_quick_jumps {
+            let id = summary.review.id.clone();
+            let is_current = matches!(
+                props.active_route,
+                AppRoute::ReviewDetail { id: current_id } if current_id == &id
+            );
+            let title = if summary.review.title.trim().is_empty() {
+                id.clone()
+            } else {
+                summary.review.title.clone()
+            };
+            let status_dot = match summary.review.status {
+                pb::ReviewStatus::ChangesRequested => palette.warn,
+                pb::ReviewStatus::Open => palette.info,
+                _ => palette.fg_subtle,
+            };
+            let on_navigate = Rc::clone(&handlers.on_navigate);
+            let target_id = id.clone();
 
-                quick_jump_el = quick_jump_el.child(
-                    div()
-                        .id(gpui::SharedString::from(format!("rail-quick-review:{id}")))
-                        .h(px(26.))
-                        .px(px(8.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .bg(if is_current {
-                            palette.surface_elevated
+            quick_jump_el = quick_jump_el.child(
+                div()
+                    .id(gpui::SharedString::from(format!("rail-quick-review:{id}")))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .bg(if is_current {
+                        palette.surface_elevated
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .hover(|s| {
+                        if is_current {
+                            s.bg(palette.surface_elevated)
                         } else {
-                            gpui::transparent_black()
-                        })
-                        .hover(|s| {
-                            if is_current {
-                                s.bg(palette.surface_elevated)
-                            } else {
-                                s.bg(palette.surface_2)
-                            }
-                        })
-                        .on_click(move |_, window, cx| {
-                            on_navigate(
-                                AppRoute::ReviewDetail {
-                                    id: target_id.clone(),
-                                },
-                                window,
-                                cx,
-                            )
-                        })
-                        .child(
-                            h_flex()
-                                .size_full()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(7.))
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .w(px(6.))
-                                                .h(px(6.))
-                                                .flex_shrink_0()
-                                                .rounded(px(999.))
-                                                .bg(status_dot),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(if is_current {
-                                                    palette.fg
-                                                } else {
-                                                    palette.fg_muted
-                                                })
-                                                .truncate()
-                                                .child(title),
-                                        ),
-                                )
-                                .when(summary.open_comment_count > 0, |el| {
-                                    el.child(
+                            s.bg(palette.surface_2)
+                        }
+                    })
+                    .on_click(move |_, window, cx| {
+                        on_navigate(
+                            AppRoute::ReviewDetail {
+                                id: target_id.clone(),
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                    .child(
+                        h_flex()
+                            .size_full()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .min_w_0()
+                                    .child(
                                         div()
-                                            .font_family(MONO_FONT)
-                                            .text_size(px(10.))
-                                            .text_color(palette.warn)
-                                            .child(format!("#{}", summary.open_comment_count)),
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .flex_shrink_0()
+                                            .rounded(px(999.))
+                                            .bg(status_dot),
                                     )
-                                }),
-                        ),
-                );
-            }
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if is_current {
+                                                palette.fg
+                                            } else {
+                                                palette.fg_muted
+                                            })
+                                            .truncate()
+                                            .child(title),
+                                    ),
+                            )
+                            .when(summary.open_comment_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .font_family(MONO_FONT)
+                                        .text_size(px(10.))
+                                        .text_color(palette.warn)
+                                        .child(format!("{}c", summary.open_comment_count)),
+                                )
+                            }),
+                    ),
+            );
         }
     }
 

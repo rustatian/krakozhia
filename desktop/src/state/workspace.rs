@@ -1,5 +1,3 @@
-use std::cmp::Reverse;
-
 use gpui::{Context, Entity, Global, Task};
 
 use crate::api::{
@@ -34,7 +32,10 @@ pub enum WorkspaceStreamStatus {
         last_error: String,
     },
     Unavailable(String),
-    Failed(String),
+    Failed {
+        message: String,
+        unauthenticated: bool,
+    },
 }
 
 impl WorkspaceStreamStatus {
@@ -51,9 +52,17 @@ impl WorkspaceStreamStatus {
             Self::Live { .. } => "Live".to_string(),
             Self::Reconnecting { attempt, .. } => format!("Reconnecting #{attempt}"),
             Self::Unavailable(_) => "Stream N/A".to_string(),
-            Self::Failed(_) => "Stream Error".to_string(),
+            Self::Failed { .. } => "Stream Error".to_string(),
         }
     }
+}
+
+/// Membership effect on `candidate_learnings` after applying one learning update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateChange {
+    Added,
+    Removed,
+    Unchanged,
 }
 
 /// Server runtime health and worker presence streamed by `WatchWorkspace`.
@@ -324,20 +333,31 @@ pub struct WorkspaceState {
 }
 
 fn sort_reviews(reviews: &mut [ReviewSummary]) {
-    reviews.sort_by_key(|r| {
-        (
-            Reverse(r.review.updated_at.unwrap_or(0)),
-            r.review.id.clone(),
-        )
+    reviews.sort_by(|a, b| {
+        b.review
+            .updated_at
+            .unwrap_or(0)
+            .cmp(&a.review.updated_at.unwrap_or(0))
+            .then_with(|| a.review.id.cmp(&b.review.id))
     });
 }
 
 fn sort_learnings(learnings: &mut [WorkspaceLearningItem]) {
-    learnings.sort_by_key(|l| (Reverse(l.updated_at.unwrap_or(0)), l.id.clone()));
+    learnings.sort_by(|a, b| {
+        b.updated_at
+            .unwrap_or(0)
+            .cmp(&a.updated_at.unwrap_or(0))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 fn sort_tutorials(tutorials: &mut [WorkspaceTutorialItem]) {
-    tutorials.sort_by_key(|t| (Reverse(t.updated_at.unwrap_or(0)), t.id.clone()));
+    tutorials.sort_by(|a, b| {
+        b.updated_at
+            .unwrap_or(0)
+            .cmp(&a.updated_at.unwrap_or(0))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 fn review_attention_tier(summary: &ReviewSummary) -> u8 {
@@ -474,12 +494,23 @@ impl WorkspaceState {
     }
 
     /// Updates or evicts a candidate learning directly after a mutation RPC succeeds.
-    pub fn upsert_learning(&mut self, pb_learning: pb::Learning) {
+    pub fn upsert_learning(&mut self, pb_learning: pb::Learning) -> CandidateChange {
         let item = WorkspaceLearningItem::from(pb_learning);
+        let before_len = self.candidate_learnings.len();
         self.candidate_learnings.retain(|l| l.id != item.id);
+        let was_present = self.candidate_learnings.len() < before_len;
         if item.status == pb::LearningStatus::Candidate {
             self.candidate_learnings.push(item);
             sort_learnings(&mut self.candidate_learnings);
+            if was_present {
+                CandidateChange::Unchanged
+            } else {
+                CandidateChange::Added
+            }
+        } else if was_present {
+            CandidateChange::Removed
+        } else {
+            CandidateChange::Unchanged
         }
     }
 
@@ -498,12 +529,16 @@ impl WorkspaceState {
             .iter()
             .filter(|r| review_attention_tier(r) > 0)
             .collect();
-        items.sort_by_key(|r| {
-            (
-                Reverse(review_attention_tier(r)),
-                Reverse(r.review.updated_at.unwrap_or(0)),
-                &r.review.id,
-            )
+        items.sort_by(|a, b| {
+            review_attention_tier(b)
+                .cmp(&review_attention_tier(a))
+                .then_with(|| {
+                    b.review
+                        .updated_at
+                        .unwrap_or(0)
+                        .cmp(&a.review.updated_at.unwrap_or(0))
+                })
+                .then_with(|| a.review.id.cmp(&b.review.id))
         });
         items
     }
@@ -529,13 +564,6 @@ impl WorkspaceState {
     /// Returns failed enrichment job count.
     pub fn failed_job_count(&self) -> i64 {
         self.jobs.failed
-    }
-
-    /// Returns total actionable items needing user attention across reviews, learnings, and failed jobs.
-    pub fn needs_attention_count(&self) -> usize {
-        self.open_review_count()
-            + self.candidate_learning_count()
-            + (self.failed_job_count().max(0) as usize)
     }
 
     /// Resolves a review title by ID for breadcrumbs and quick-jump items.
@@ -666,7 +694,10 @@ impl WorkspaceStore {
                                     code: tonic::Code::Unimplemented,
                                     ..
                                 } => WorkspaceStreamStatus::Unavailable(err.to_string()),
-                                _ => WorkspaceStreamStatus::Failed(err.to_string()),
+                                _ => WorkspaceStreamStatus::Failed {
+                                    message: err.to_string(),
+                                    unauthenticated: err.is_unauthenticated(),
+                                },
                             };
                         }
                     }
@@ -690,9 +721,18 @@ impl WorkspaceStore {
 
     /// Applies an optimistic or confirmed learning update locally so triage buttons settle immediately.
     pub fn apply_local_learning_updated(&mut self, learning: pb::Learning, cx: &mut Context<Self>) {
-        self.state.upsert_learning(learning);
+        let change = self.state.upsert_learning(learning);
         if let Some(stats) = &mut self.state.stats {
-            stats.candidate_learnings = self.state.candidate_learnings.len() as i64;
+            let min_len = self.state.candidate_learnings.len() as i64;
+            match change {
+                CandidateChange::Removed => {
+                    stats.candidate_learnings = (stats.candidate_learnings - 1).max(min_len);
+                }
+                CandidateChange::Added => {
+                    stats.candidate_learnings = (stats.candidate_learnings + 1).max(min_len);
+                }
+                CandidateChange::Unchanged => {}
+            }
         }
         cx.notify();
     }
@@ -1057,5 +1097,46 @@ mod tests {
             assert!(s.state.candidate_learnings.is_empty());
         });
         store.update(cx, |s, cx| s.disconnect(cx));
+    }
+
+    #[gpui::test]
+    fn apply_local_learning_updated_preserves_total_above_watch_limit(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let store = cx.new(|_| WorkspaceStore::new());
+        store.update(cx, |s, _| {
+            let learnings: Vec<pb::Learning> = (0..DEFAULT_WATCH_LIMIT)
+                .map(|idx| {
+                    pb_learning(
+                        &format!("cand_{idx}"),
+                        pb::LearningStatus::Candidate,
+                        100 + idx as i64,
+                    )
+                })
+                .collect();
+            s.state.apply_snapshot(pb::WorkspaceSnapshot {
+                seq: 1,
+                stats: Some(pb::StoreStats {
+                    candidate_learnings: 60,
+                    ..Default::default()
+                }),
+                candidate_learnings: learnings,
+                ..Default::default()
+            });
+        });
+
+        store.update(cx, |s, cx| {
+            s.apply_local_learning_updated(
+                pb_learning("cand_0", pb::LearningStatus::Active, 200),
+                cx,
+            );
+        });
+
+        store.read_with(cx, |s, _| {
+            assert_eq!(s.state.candidate_learnings.len(), 49);
+            assert_eq!(s.state.candidate_learning_count(), 59);
+        });
     }
 }

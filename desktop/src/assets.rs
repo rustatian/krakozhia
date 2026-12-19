@@ -159,7 +159,10 @@ impl FileTypeIcon {
             return Self::Docker;
         }
 
-        let ext = lower_name.rsplit('.').next().unwrap_or("");
+        let ext = lower_name
+            .rsplit_once('.')
+            .filter(|(stem, _)| !stem.is_empty())
+            .map_or("", |(_, ext)| ext);
         match ext {
             "rs" => Self::Rust,
             "go" => Self::Go,
@@ -236,7 +239,7 @@ mod tests {
             .expect("mark asset present");
         let mark_str = std::str::from_utf8(&mark).expect("utf8 mark svg");
         assert!(mark_str.contains("<svg"));
-        assert!(!mark_str.contains("<text"));
+        assert!(!mark_str.to_ascii_lowercase().contains("<text"));
 
         let variants = [
             FileTypeIcon::Rust,
@@ -267,7 +270,7 @@ mod tests {
                 variant.asset_path()
             );
             assert!(
-                !text.contains("<text"),
+                !text.to_ascii_lowercase().contains("<text"),
                 "{} contains <text element",
                 variant.asset_path()
             );
@@ -313,6 +316,10 @@ mod tests {
             ("deploy/service.dockerfile", FileTypeIcon::Docker),
             ("scripts/setup.zsh", FileTypeIcon::Shell),
             ("docs/diagrams/architecture.svg", FileTypeIcon::Svg),
+            ("CARGO.TOML", FileTypeIcon::Cargo),
+            ("go", FileTypeIcon::Generic),
+            ("sh", FileTypeIcon::Generic),
+            (".rs", FileTypeIcon::Generic),
             ("LICENSE", FileTypeIcon::Generic),
         ];
 

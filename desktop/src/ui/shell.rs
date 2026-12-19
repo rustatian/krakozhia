@@ -68,7 +68,6 @@ pub struct AppShell {
     nav_history: NavHistory,
     active_reviews_expanded: bool,
     connection_state: ConnectionState,
-    last_meta: Option<ServerMeta>,
     connection_generation: u64,
     pub(crate) meta_retry_backoff: Duration,
     pending_learning_tasks: HashMap<String, Task<()>>,
@@ -259,7 +258,6 @@ impl AppShell {
             nav_history: NavHistory::default(),
             active_reviews_expanded: true,
             connection_state: ConnectionState::Disconnected,
-            last_meta: None,
             connection_generation: 0,
             meta_retry_backoff: DEFAULT_META_RETRY_BACKOFF,
             pending_learning_tasks: HashMap::new(),
@@ -389,7 +387,6 @@ impl AppShell {
         self.connection_generation = self.connection_generation.wrapping_add(1);
         self.pending_learning_tasks.clear();
         self.settings = next;
-        self.last_meta = Some(meta.clone());
         self.connection_state = ConnectionState::Connected(Box::new(meta.clone()));
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
@@ -418,7 +415,6 @@ impl AppShell {
         self.pending_learning_tasks.clear();
         self.workspace_store
             .update(cx, |store, cx| store.disconnect(cx));
-        self.last_meta = None;
         self.connection_state = ConnectionState::Disconnected;
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
@@ -462,7 +458,7 @@ impl AppShell {
                 }
                 ReviewDetailEvent::ReviewDeleted { .. } => {
                     push_toast(window, NotificationType::Success, "Review deleted", cx);
-                    this.navigate_confirmed(AppRoute::Reviews, window, cx);
+                    this.apply_navigation(AppRoute::Reviews, NavTransition::History, window, cx);
                 }
             },
         );
@@ -659,6 +655,9 @@ impl AppShell {
     fn mark_connection_failed(&mut self, err: String, cx: &mut Context<Self>) {
         self.connection_state = ConnectionState::Failed(err);
         self.pending_learning_tasks.clear();
+        cx.global::<GrpcClient>().disconnect();
+        self.command_search
+            .update(cx, |search, cx| search.clear_results(cx));
         self.workspace_store
             .update(cx, |store, cx| store.disconnect(cx));
         self.reviews_inbox
@@ -674,7 +673,6 @@ impl AppShell {
         self.meta_task = None;
         self.connection_generation = self.connection_generation.wrapping_add(1);
         self.pending_learning_tasks.clear();
-        self.last_meta = None;
         if let Err(err) = cx.global::<GrpcClient>().configure(cfg) {
             self.mark_connection_failed(err.to_string(), cx);
             tracing::warn!("grpc client configuration failed: {err}");
@@ -730,7 +728,6 @@ impl AppShell {
                     }
                     match outcome {
                         Ok(meta) => {
-                            this.last_meta = Some(meta.clone());
                             this.connection_state = ConnectionState::Connected(Box::new(meta));
                             this.meta_task = None;
                             if matches!(this.route, AppRoute::Reviews) {
@@ -751,7 +748,17 @@ impl AppShell {
                             this.meta_task = None;
                             this.mark_connection_failed(err.to_string(), cx);
                             if err.is_unauthenticated() && matches!(this.route, AppRoute::Home) {
+                                this.search_open = false;
                                 this.route = AppRoute::Settings;
+                                let window_handle = this.window_handle;
+                                let shell_weak = cx.entity().downgrade();
+                                cx.defer(move |cx| {
+                                    let _ = window_handle.update(cx, |_, window, cx| {
+                                        let _ = shell_weak.update(cx, |this, cx| {
+                                            this.focus_active_view(window, cx);
+                                        });
+                                    });
+                                });
                             }
                         }
                     }
@@ -775,7 +782,12 @@ impl AppShell {
             FailConnection(String),
         }
 
-        let (stream_meta, action) = {
+        struct WorkspaceSyncPlan {
+            live_meta: Option<ServerMeta>,
+            action: SyncAction,
+        }
+
+        let plan = {
             let ws = &store.read(cx).state;
             let live_meta = if matches!(ws.stream_status, WorkspaceStreamStatus::Live { .. })
                 && matches!(self.connection_state, ConnectionState::Connected(_))
@@ -808,27 +820,29 @@ impl AppShell {
                         last_error: last_error.clone(),
                     }
                 }
-                WorkspaceStreamStatus::Failed(err)
-                    if self.meta_task.is_none()
-                        && matches!(
-                            self.connection_state,
-                            ConnectionState::Connected(_) | ConnectionState::Reconnecting { .. }
-                        ) =>
+                WorkspaceStreamStatus::Failed {
+                    message,
+                    unauthenticated: true,
+                } if self.meta_task.is_none()
+                    && matches!(
+                        self.connection_state,
+                        ConnectionState::Connected(_) | ConnectionState::Reconnecting { .. }
+                    ) =>
                 {
-                    SyncAction::FailConnection(err.clone())
+                    SyncAction::FailConnection(message.clone())
                 }
                 WorkspaceStreamStatus::Disconnected
                 | WorkspaceStreamStatus::Connecting
                 | WorkspaceStreamStatus::Live { .. }
                 | WorkspaceStreamStatus::Reconnecting { .. }
                 | WorkspaceStreamStatus::Unavailable(_)
-                | WorkspaceStreamStatus::Failed(_) => SyncAction::None,
+                | WorkspaceStreamStatus::Failed { .. } => SyncAction::None,
             };
-            (live_meta, action)
+            WorkspaceSyncPlan { live_meta, action }
         };
 
         if let (ConnectionState::Connected(current), Some(mut live_meta)) =
-            (&self.connection_state, stream_meta)
+            (&self.connection_state, plan.live_meta)
         {
             if live_meta.version.is_empty() {
                 live_meta.version = current.version.clone();
@@ -836,11 +850,12 @@ impl AppShell {
             if live_meta.stats.is_none() {
                 live_meta.stats = current.stats.clone();
             }
-            self.last_meta = Some(live_meta.clone());
-            self.connection_state = ConnectionState::Connected(Box::new(live_meta));
+            if &live_meta != current.as_ref() {
+                self.connection_state = ConnectionState::Connected(Box::new(live_meta));
+            }
         }
 
-        match action {
+        match plan.action {
             SyncAction::None => {}
             SyncAction::RefreshMeta => self.refresh_meta(cx),
             SyncAction::SetReconnecting {
@@ -1070,7 +1085,7 @@ impl AppShell {
                         &format!("Review {id}"),
                         "Loading review workbench...",
                         &format!("Target review ID: {id}"),
-                        "Phase 4",
+                        "Loading",
                         palette,
                     )
                 }
@@ -1154,31 +1169,37 @@ impl AppShell {
 
 impl Render for AppShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = GruvboxPalette::for_mode(cx.theme().mode);
-        let shell_entity = cx.entity();
+        struct ShellChrome {
+            titlebar: AnyElement,
+            rail: AnyElement,
+            status_bar: AnyElement,
+        }
 
-        let (titlebar, rail, status_bar) = {
+        let palette = GruvboxPalette::for_mode(cx.theme().mode);
+        let shell_weak = cx.entity().downgrade();
+
+        let chrome = {
             let workspace = &self.workspace_store.read(cx).state;
             let detail_title = self.detail_title(workspace, cx);
             let active_review_metrics = self.active_review_metrics(workspace, cx);
 
             let on_navigate: NavigateHandler = {
-                let shell = shell_entity.clone();
+                let shell = shell_weak.clone();
                 Rc::new(move |route, window, cx| {
-                    shell.update(cx, |this, cx| this.navigate(route, window, cx));
+                    let _ = shell.update(cx, |this, cx| this.navigate(route, window, cx));
                 })
             };
             let on_toggle_collapse: ToggleHandler = {
-                let shell = shell_entity.clone();
+                let shell = shell_weak.clone();
                 Rc::new(move |window, cx| {
-                    shell.update(cx, |this, cx| this.toggle_rail(window, cx));
+                    let _ = shell.update(cx, |this, cx| this.toggle_rail(window, cx));
                 })
             };
 
             let on_open_search: ToggleHandler = {
-                let shell = shell_entity.clone();
+                let shell = shell_weak.clone();
                 Rc::new(move |window, cx| {
-                    shell.update(cx, |this, cx| this.open_command_search(window, cx));
+                    let _ = shell.update(cx, |this, cx| this.open_command_search(window, cx));
                 })
             };
 
@@ -1197,29 +1218,29 @@ impl Render for AppShell {
                 TitlebarHandlers {
                     on_toggle_rail: Rc::clone(&on_toggle_collapse),
                     on_back: {
-                        let shell = shell_entity.clone();
+                        let shell = shell_weak.clone();
                         Rc::new(move |window, cx| {
-                            shell.update(cx, |this, cx| this.navigate_back(window, cx));
+                            let _ = shell.update(cx, |this, cx| this.navigate_back(window, cx));
                         })
                     },
                     on_forward: {
-                        let shell = shell_entity.clone();
+                        let shell = shell_weak.clone();
                         Rc::new(move |window, cx| {
-                            shell.update(cx, |this, cx| this.navigate_forward(window, cx));
+                            let _ = shell.update(cx, |this, cx| this.navigate_forward(window, cx));
                         })
                     },
                     on_navigate: Rc::clone(&on_navigate),
                     on_open_search: Rc::clone(&on_open_search),
                     on_cycle_theme: {
-                        let shell = shell_entity.clone();
+                        let shell = shell_weak.clone();
                         Rc::new(move |window, cx| {
-                            shell.update(cx, |this, cx| this.cycle_theme(window, cx));
+                            let _ = shell.update(cx, |this, cx| this.cycle_theme(window, cx));
                         })
                     },
                     on_open_settings: {
-                        let shell = shell_entity.clone();
+                        let shell = shell_weak.clone();
                         Rc::new(move |window, cx| {
-                            shell.update(cx, |this, cx| {
+                            let _ = shell.update(cx, |this, cx| {
                                 this.navigate(AppRoute::Settings, window, cx)
                             });
                         })
@@ -1241,9 +1262,9 @@ impl Render for AppShell {
                     on_navigate: Rc::clone(&on_navigate),
                     on_toggle_collapse,
                     on_toggle_active_reviews: {
-                        let shell = shell_entity;
+                        let shell = shell_weak;
                         Rc::new(move |_window, cx| {
-                            shell.update(cx, |this, cx| this.toggle_active_reviews(cx));
+                            let _ = shell.update(cx, |this, cx| this.toggle_active_reviews(cx));
                         })
                     },
                 },
@@ -1267,7 +1288,11 @@ impl Render for AppShell {
                 },
             );
 
-            (titlebar, rail, status_bar)
+            ShellChrome {
+                titlebar,
+                rail,
+                status_bar,
+            }
         };
 
         let content = self.render_content(palette, cx);
@@ -1339,16 +1364,16 @@ impl Render for AppShell {
             .text_color(palette.fg)
             .flex()
             .flex_col()
-            .child(titlebar)
+            .child(chrome.titlebar)
             .child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .child(rail)
+                    .child(chrome.rail)
                     .child(workspace_body),
             )
-            .child(status_bar)
+            .child(chrome.status_bar)
             .when(self.search_open, |el| {
                 el.child(
                     div()
@@ -2222,6 +2247,7 @@ mod tests {
     fn command_search_local_quick_jumps_and_palette_actions_execute_locally(
         cx: &mut TestAppContext,
     ) {
+        cx.executor().allow_parking();
         let dir = tempfile::tempdir().expect("create tempdir");
         let (shell, visual_cx) = open_shell(
             cx,
@@ -2232,7 +2258,7 @@ mod tests {
         visual_cx.dispatch_action(NavigateHome);
         draw_frames(visual_cx, 2);
 
-        // Open Cmd+K with empty query, pick page #1 ("Reviews"), and confirm locally.
+        // Open Cmd+K with empty query, pick Reviews via down+enter.
         visual_cx.simulate_keystrokes("cmd-k");
         draw_frames(visual_cx, 1);
         visual_cx.simulate_keystrokes("down enter");
@@ -2243,10 +2269,22 @@ mod tests {
             assert!(!this.settings().rail_collapsed);
         });
 
-        // Open Cmd+K again, move down 9 steps to "Toggle Sidebar", and confirm.
+        // Open Cmd+K from Reviews, press Enter immediately on Dashboard (item #0).
         visual_cx.simulate_keystrokes("cmd-k");
         draw_frames(visual_cx, 1);
-        visual_cx.simulate_keystrokes("down down down down down down down down down enter");
+        visual_cx.simulate_keystrokes("enter");
+        draw_frames(visual_cx, 2);
+        visual_cx.read_entity(&shell, |this, _| {
+            assert!(!this.is_search_open());
+            assert_eq!(this.route(), &AppRoute::Home);
+        });
+
+        // Type a local command query while disconnected, press Down to target local row, and Enter before debounce completes.
+        visual_cx.simulate_keystrokes("cmd-k");
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_input("toggle sidebar");
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_keystrokes("down enter");
         draw_frames(visual_cx, 2);
         visual_cx.read_entity(&shell, |this, _| {
             assert!(!this.is_search_open());
@@ -2254,10 +2292,25 @@ mod tests {
             assert_eq!(this.settings().theme, ThemePreference::Dark);
         });
 
-        // Open Cmd+K again, move down 10 steps to "Cycle Theme", and confirm.
+        // Type "cycle theme", trigger offline search error, then press Enter directly on the surviving local command.
         visual_cx.simulate_keystrokes("cmd-k");
         draw_frames(visual_cx, 1);
-        visual_cx.simulate_keystrokes("down down down down down down down down down down enter");
+        let search = visual_cx.read_entity(&shell, |this, _| this.command_search.clone());
+        visual_cx.update(|window, cx| {
+            search.update(cx, |s, cx| {
+                s.query_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                });
+            });
+        });
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_input("cycle theme");
+        draw_frames(visual_cx, 1);
+        visual_cx.simulate_keystrokes("enter");
+        pump_until(visual_cx, "offline search records error", || {
+            visual_cx.read_entity(&search, |s, _| s.error.is_some())
+        });
+        visual_cx.simulate_keystrokes("enter");
         draw_frames(visual_cx, 2);
         visual_cx.read_entity(&shell, |this, _| {
             assert!(!this.is_search_open());

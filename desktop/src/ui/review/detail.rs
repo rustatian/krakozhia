@@ -710,7 +710,7 @@ impl ReviewDetailView {
         }
         Some(crate::ui::status_bar::ReviewBarMetrics {
             project: detail.review.project.clone(),
-            revision: self.viewed_revision.max(detail.review.current_revision),
+            revision: detail.revision.revision,
             file_count,
             added_lines,
             deleted_lines,
