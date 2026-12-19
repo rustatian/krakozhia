@@ -29,11 +29,12 @@ func (s *Server) SaveGlobalInstructions(ctx context.Context, req api.SaveGlobalI
 	}
 	if !res.Unchanged {
 		s.publishBusEvent(eventbus.Event{
-			Topic:  eventbus.TopicDocument,
-			Action: "instructions.saved",
+			Topic:    eventbus.TopicDocument,
+			Action:   "instructions.saved",
+			TargetID: "AGENTS.md",
 			Activity: &eventbus.Activity{
 				Topic:  eventbus.TopicDocument,
-				Action: "updated",
+				Action: "instructions.saved",
 				Title:  "Global Instructions",
 				Detail: fmt.Sprintf("rev %d", res.Revision),
 			},

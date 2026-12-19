@@ -11,13 +11,12 @@ use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::api::{ConnectionState, ReviewSummary, relative_time_label};
-use crate::assets::{ICON_NAV, ICON_ROW, ICON_TOOLBAR, lucide_icon};
+use crate::assets::{ICON_NAV, ICON_ROW, lucide_icon};
 use crate::pb;
-use crate::state::{
-    AppRoute, WorkspaceActivityEntry, WorkspaceProjectItem, WorkspaceState, WorkspaceStreamStatus,
-};
+use crate::state::{AppRoute, WorkspaceActivityEntry, WorkspaceState, WorkspaceStreamStatus};
 use crate::theme::{GruvboxPalette, MONO_FONT};
 
+use super::knowledge::learning_category_label;
 use super::rail::{NavigateHandler, ToggleHandler};
 
 /// Callback invoked when triaging a candidate learning inline (`Active` or `Rejected`).
@@ -53,9 +52,16 @@ fn route_for_activity(entry: &WorkspaceActivityEntry) -> AppRoute {
         pb::WorkspaceActivityKind::Tutorial if !target.is_empty() => AppRoute::TutorialDetail {
             id: target.to_string(),
         },
-        pb::WorkspaceActivityKind::Document if !target.is_empty() => AppRoute::Document {
-            id: target.to_string(),
-        },
+        pb::WorkspaceActivityKind::Document
+            if entry.action == "instructions.saved" || target == "AGENTS.md" =>
+        {
+            AppRoute::Instructions
+        }
+        pb::WorkspaceActivityKind::Document if !target.is_empty() && entry.action != "deleted" => {
+            AppRoute::Document {
+                id: target.to_string(),
+            }
+        }
         pb::WorkspaceActivityKind::Note if !target.is_empty() => AppRoute::Note {
             id: target.to_string(),
         },
@@ -85,28 +91,17 @@ fn icon_for_activity(kind: pb::WorkspaceActivityKind) -> IconName {
     }
 }
 
-fn learning_category_label(cat: pb::LearningCategory) -> &'static str {
-    match cat {
-        pb::LearningCategory::Style => "style",
-        pb::LearningCategory::Discussion => "discussion",
-        pb::LearningCategory::Workflow => "workflow",
-        pb::LearningCategory::Engineering => "engineering",
-        pb::LearningCategory::Communication => "communication",
-        pb::LearningCategory::Unspecified => "general",
-    }
+pub(crate) struct KpiCardSpec<'a> {
+    pub id: &'static str,
+    pub icon: IconName,
+    pub accent: Hsla,
+    pub title: &'a str,
+    pub value: String,
+    pub subtitle: String,
+    pub palette: GruvboxPalette,
 }
 
-struct KpiCardSpec<'a> {
-    id: &'static str,
-    icon: IconName,
-    accent: Hsla,
-    title: &'a str,
-    value: String,
-    subtitle: String,
-    palette: GruvboxPalette,
-}
-
-fn kpi_card(
+pub(crate) fn kpi_card(
     spec: KpiCardSpec<'_>,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -1677,194 +1672,6 @@ pub fn render_dashboard(props: DashboardProps<'_>, handlers: DashboardHandlers) 
         .into_any_element()
 }
 
-/// Renders a live project overview driven by `WorkspaceStore` data for `AppRoute::Project`.
-pub fn render_project_overview(
-    name: &str,
-    workspace: &WorkspaceState,
-    now_epoch_secs: i64,
-    palette: GruvboxPalette,
-    on_navigate: NavigateHandler,
-) -> AnyElement {
-    let summary = workspace
-        .project_summary(name)
-        .cloned()
-        .unwrap_or(WorkspaceProjectItem {
-            project: name.to_string(),
-            ..Default::default()
-        });
-    let project_reviews: Vec<&ReviewSummary> = workspace
-        .reviews
-        .iter()
-        .filter(|r| r.review.project == name)
-        .collect();
-    let project_tutorials_count = workspace
-        .tutorials
-        .iter()
-        .filter(|t| t.project == name)
-        .count();
-    let project_candidates_count = workspace
-        .candidate_learnings
-        .iter()
-        .filter(|l| l.project == name)
-        .count();
-
-    let back_nav = Rc::clone(&on_navigate);
-
-    v_flex()
-        .w_full()
-        .max_w(px(1080.))
-        .gap(px(16.))
-        .child(
-            h_flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(lucide_icon(IconName::FolderGit2, px(20.), palette.accent))
-                        .child(
-                            v_flex()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_xl()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(palette.fg)
-                                        .child(name.to_string()),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_xs()
-                                        .text_color(palette.fg_muted)
-                                        .child(format!(
-                                            "{} docs · {} notes · {} active rules · {} benchmarks",
-                                            summary.documents,
-                                            summary.notes,
-                                            summary.active_learnings,
-                                            summary.benchmarks
-                                        )),
-                                ),
-                        ),
-                )
-                .child(
-                    Button::new("project-back-dashboard")
-                        .outline()
-                        .small()
-                        .icon(lucide_icon(
-                            IconName::ArrowLeft,
-                            px(ICON_TOOLBAR),
-                            palette.fg_muted,
-                        ))
-                        .label("Dashboard")
-                        .on_click(move |_, window, cx| back_nav(AppRoute::Home, window, cx)),
-                ),
-        )
-        .child(
-            h_flex()
-                .gap(px(10.))
-                .flex_wrap()
-                .child(kpi_card(
-                    KpiCardSpec {
-                        id: "proj-kpi-reviews",
-                        icon: IconName::GitPullRequest,
-                        accent: palette.info,
-                        title: "Open Reviews",
-                        value: summary.open_reviews.to_string(),
-                        subtitle: format!("{} in live cache", project_reviews.len()),
-                        palette,
-                    },
-                    {
-                        let nav = Rc::clone(&on_navigate);
-                        move |window, cx| nav(AppRoute::Reviews, window, cx)
-                    },
-                ))
-                .child(kpi_card(
-                    KpiCardSpec {
-                        id: "proj-kpi-tutorials",
-                        icon: IconName::BookOpen,
-                        accent: palette.aqua,
-                        title: "Active Tutorials",
-                        value: summary.active_tutorials.to_string(),
-                        subtitle: format!("{project_tutorials_count} active"),
-                        palette,
-                    },
-                    {
-                        let nav = Rc::clone(&on_navigate);
-                        move |window, cx| nav(AppRoute::Tutorials, window, cx)
-                    },
-                ))
-                .child(kpi_card(
-                    KpiCardSpec {
-                        id: "proj-kpi-candidates",
-                        icon: IconName::Sparkles,
-                        accent: palette.warn,
-                        title: "Candidate Rules",
-                        value: summary.candidate_learnings.to_string(),
-                        subtitle: format!("{project_candidates_count} queued"),
-                        palette,
-                    },
-                    {
-                        let nav = Rc::clone(&on_navigate);
-                        move |window, cx| nav(AppRoute::Learnings, window, cx)
-                    },
-                ))
-                .child(kpi_card(
-                    KpiCardSpec {
-                        id: "proj-kpi-jobs",
-                        icon: IconName::Activity,
-                        accent: if summary.failed_jobs > 0 {
-                            palette.danger
-                        } else {
-                            palette.ok
-                        },
-                        title: "Jobs",
-                        value: summary.active_jobs.to_string(),
-                        subtitle: format!("{} failed", summary.failed_jobs),
-                        palette,
-                    },
-                    {
-                        let nav = Rc::clone(&on_navigate);
-                        move |window, cx| nav(AppRoute::Jobs, window, cx)
-                    },
-                )),
-        )
-        .child(
-            v_flex()
-                .p(px(14.))
-                .rounded(px(8.))
-                .bg(palette.surface)
-                .border_1()
-                .border_color(palette.border)
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(palette.fg)
-                        .child("Project Reviews"),
-                )
-                .when(project_reviews.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_xs()
-                            .text_color(palette.fg_muted)
-                            .child("No active reviews for this project."),
-                    )
-                })
-                .children(project_reviews.into_iter().map(|summary| {
-                    render_review_attention_row(
-                        summary,
-                        now_epoch_secs,
-                        palette,
-                        Rc::clone(&on_navigate),
-                    )
-                })),
-        )
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1921,6 +1728,22 @@ mod tests {
                 entry: activity(pb::WorkspaceActivityKind::Document, "doc-1", "krakozhia"),
                 expected: AppRoute::Document {
                     id: "doc-1".to_string(),
+                },
+            },
+            ActivityRouteCase {
+                entry: WorkspaceActivityEntry {
+                    action: "instructions.saved".to_string(),
+                    ..activity(pb::WorkspaceActivityKind::Document, "AGENTS.md", "")
+                },
+                expected: AppRoute::Instructions,
+            },
+            ActivityRouteCase {
+                entry: WorkspaceActivityEntry {
+                    action: "deleted".to_string(),
+                    ..activity(pb::WorkspaceActivityKind::Document, "doc-1", "krakozhia")
+                },
+                expected: AppRoute::Project {
+                    name: "krakozhia".to_string(),
                 },
             },
             ActivityRouteCase {

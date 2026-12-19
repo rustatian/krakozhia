@@ -416,7 +416,7 @@ impl ReviewsInboxView {
         self.refresh_active_view(cx);
     }
 
-    fn set_project_filter_with_input(
+    pub fn set_project_filter_with_input(
         &mut self,
         project: String,
         window: &mut Window,

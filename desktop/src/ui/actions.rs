@@ -15,6 +15,8 @@ actions!(
         NavigateTutorials,
         NavigateLearnings,
         NavigateResources,
+        NavigateInstructions,
+        NavigatePrompts,
         NavigateJobs,
         QuitApp,
         CloseOverlay,
@@ -103,6 +105,8 @@ pub fn install_menus(cx: &mut App) {
             MenuItem::action("Tutorials", NavigateTutorials),
             MenuItem::action("Learnings", NavigateLearnings),
             MenuItem::action("Curated Resources", NavigateResources),
+            MenuItem::action("Instructions", NavigateInstructions),
+            MenuItem::action("Prompts", NavigatePrompts),
             MenuItem::action("Jobs", NavigateJobs),
         ]),
     ]);

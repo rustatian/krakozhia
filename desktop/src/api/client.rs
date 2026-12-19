@@ -25,6 +25,8 @@ use super::url::normalize_grpc_url;
 
 const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const EMBED_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const AI_MERGE_RPC_TIMEOUT: Duration = Duration::from_secs(95);
 pub(crate) const SYNC_BRANCH_RPC_TIMEOUT: Duration = Duration::from_secs(600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
@@ -577,8 +579,8 @@ macro_rules! configure_grpc_client {
 configure_grpc_client!(pub(crate) fn review_client -> ReviewServiceClient);
 configure_grpc_client!(pub(crate) fn tutorial_client -> TutorialServiceClient);
 configure_grpc_client!(pub(crate) fn workspace_client -> WorkspaceServiceClient);
-configure_grpc_client!(fn ops_client -> OpsServiceClient);
-configure_grpc_client!(fn knowledge_client -> KnowledgeServiceClient);
+configure_grpc_client!(pub(crate) fn ops_client -> OpsServiceClient);
+configure_grpc_client!(pub(crate) fn knowledge_client -> KnowledgeServiceClient);
 
 fn build_connection(
     cfg: &ConnectionConfig,

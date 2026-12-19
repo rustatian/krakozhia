@@ -580,6 +580,79 @@ func TestWorkspaceStreamAndEventDrivenJobs(t *testing.T) {
 		t.Fatal("timed out waiting for event-driven WatchJobs push with 60s poll interval")
 	}
 
+	if _, err := env.kb.SaveGlobalInstructions(ctx, &pb.SaveGlobalInstructionsRequest{
+		ContentMd:   "## Workspace Rules\nKeep live deltas accurate.\n",
+		SourceAgent: "human",
+	}); err != nil {
+		t.Fatalf("SaveGlobalInstructions: %v", err)
+	}
+	recvWorkspaceDeltaUntil(t, wsStream, 3*time.Second, "instructions.saved activity delta", func(d *pb.WorkspaceDelta) bool {
+		act := d.GetActivityAppended()
+		return act != nil &&
+			act.GetKind() == pb.WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_DOCUMENT &&
+			act.GetAction() == "instructions.saved" &&
+			act.GetTargetId() == "AGENTS.md"
+	})
+
+	if _, err := env.kb.SaveNote(ctx, &pb.SaveNoteRequest{
+		Id:       "note-ws-live",
+		Project:  "doc-only-proj",
+		NoteType: "decision",
+		Name:     "Live Note Event",
+		Content:  "# Live Note Event\nTriggers activity delta.",
+	}); err != nil {
+		t.Fatalf("SaveNote: %v", err)
+	}
+	recvWorkspaceDeltaUntil(t, wsStream, 3*time.Second, "note saved activity delta", func(d *pb.WorkspaceDelta) bool {
+		act := d.GetActivityAppended()
+		return act != nil &&
+			act.GetKind() == pb.WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_NOTE &&
+			act.GetAction() == "saved" &&
+			act.GetTargetId() == "note-ws-live" &&
+			act.GetTitle() == "Live Note Event"
+	})
+
+	syncResp, err := env.kb.SyncNotes(ctx, &pb.SyncNotesRequest{
+		Notes: []*pb.SaveNoteRequest{
+			{
+				Id:       "note-ws-synced",
+				Project:  "doc-only-proj",
+				NoteType: "decision",
+				Name:     "Synced Note Event",
+				Content:  "# Synced Note Event",
+			},
+		},
+		DeleteIds: []string{"note-ws-live"},
+	})
+	if err != nil || syncResp.GetWritten() != 1 || syncResp.GetDeleted() != 1 {
+		t.Fatalf("SyncNotes = (%+v, %v)", syncResp, err)
+	}
+	recvWorkspaceDeltaUntil(t, wsStream, 3*time.Second, "note synced activity delta", func(d *pb.WorkspaceDelta) bool {
+		act := d.GetActivityAppended()
+		return act != nil &&
+			act.GetKind() == pb.WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_NOTE &&
+			act.GetAction() == "synced" &&
+			act.GetTitle() == "1 note synced"
+	})
+	recvWorkspaceDeltaUntil(t, wsStream, 3*time.Second, "note deleted activity delta", func(d *pb.WorkspaceDelta) bool {
+		act := d.GetActivityAppended()
+		return act != nil &&
+			act.GetKind() == pb.WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_NOTE &&
+			act.GetAction() == "deleted" &&
+			act.GetTitle() == "1 note deleted"
+	})
+
+	if _, err := env.kb.DeleteDocument(ctx, &pb.DeleteDocumentRequest{Id: "doc-only-proj/second-doc"}); err != nil {
+		t.Fatalf("DeleteDocument: %v", err)
+	}
+	recvWorkspaceDeltaUntil(t, wsStream, 3*time.Second, "document deleted activity delta", func(d *pb.WorkspaceDelta) bool {
+		act := d.GetActivityAppended()
+		return act != nil &&
+			act.GetKind() == pb.WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_DOCUMENT &&
+			act.GetAction() == "deleted" &&
+			act.GetTargetId() == "doc-only-proj/second-doc"
+	})
+
 	if _, err := env.kb.SaveDocument(ctx, &pb.SaveDocumentRequest{
 		Project: "merge-src-proj",
 		Name:    "note-to-merge",

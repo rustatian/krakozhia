@@ -2,6 +2,7 @@ pub mod actions;
 pub mod command_search;
 pub mod dashboard;
 pub mod diff_builder;
+pub mod knowledge;
 pub mod mermaid;
 pub mod rail;
 pub mod review;
@@ -13,11 +14,11 @@ pub mod tutorial;
 
 pub use actions::{
     CloseOverlay, ConfirmSelection, CycleTheme, MoveSelectionDown, MoveSelectionUp, NavigateBack,
-    NavigateForward, NavigateHome, NavigateJobs, NavigateLearnings, NavigateResources,
-    NavigateReviews, NavigateTutorials, NextTutorialStep, OpenCommandSearch, OpenSettings,
-    PrevTutorialStep, QuitApp, REVIEW_DETAIL_CONTEXT, SEARCH_CONTEXT, SHELL_CONTEXT,
-    TUTORIAL_DETAIL_CONTEXT, ToggleBuildMode, ToggleRail, TutorialModeDiff, TutorialModeFull,
-    TutorialModeGuided, bind_keys, install_menus,
+    NavigateForward, NavigateHome, NavigateInstructions, NavigateJobs, NavigateLearnings,
+    NavigatePrompts, NavigateResources, NavigateReviews, NavigateTutorials, NextTutorialStep,
+    OpenCommandSearch, OpenSettings, PrevTutorialStep, QuitApp, REVIEW_DETAIL_CONTEXT,
+    SEARCH_CONTEXT, SHELL_CONTEXT, TUTORIAL_DETAIL_CONTEXT, ToggleBuildMode, ToggleRail,
+    TutorialModeDiff, TutorialModeFull, TutorialModeGuided, bind_keys, install_menus,
 };
 pub use command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
 pub use settings_view::{SettingsEvent, SettingsView};
