@@ -26,9 +26,9 @@ use crate::ui::code_diff::{
 };
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
-    PaneResizeDrag, SegmentOption, action_button, clamp_pane_width, composer_card, empty_state,
-    error_panel, markdown_view, neutral_badge, segmented_control, surface_card, tone_badge,
-    tree_filter_field, vertical_resize_handle,
+    PaneResizeDrag, ResizeHandleAnchor, SegmentOption, action_button, clamp_pane_width,
+    composer_card, empty_state, error_panel, markdown_view, neutral_badge, segmented_control,
+    surface_card, tone_badge, tree_filter_field, vertical_resize_handle,
 };
 
 use super::badges::{file_change_style, finding_severity_style, now_unix_secs};
@@ -532,6 +532,8 @@ impl ReviewDetailView {
                         .min_h_0()
                         .overflow_hidden()
                         .bg(palette.surface)
+                        .border_r_1()
+                        .border_color(palette.border)
                         .p(px(8.))
                         .gap(px(8.))
                         .child({
@@ -819,6 +821,7 @@ impl ReviewDetailView {
 
         let resize_handle = vertical_resize_handle(
             "review-changes-resize-handle",
+            ResizeHandleAnchor::Left(self.files_pane_width),
             is_dragging,
             palette,
             move |start_x, _, cx| {
@@ -848,6 +851,7 @@ impl ReviewDetailView {
             .child(
                 h_flex()
                     .id("review-changes-split")
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
@@ -885,10 +889,9 @@ impl ReviewDetailView {
                             }
                         });
                     })
-                    .when_some(sidebar_panel, |el, panel| {
-                        el.child(panel).child(resize_handle)
-                    })
-                    .child(right_panel),
+                    .when_some(sidebar_panel, |el, panel| el.child(panel))
+                    .child(right_panel)
+                    .when(self.files_pane_open, |el| el.child(resize_handle)),
             )
             .into_any_element()
     }

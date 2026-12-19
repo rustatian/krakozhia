@@ -16,9 +16,9 @@ use crate::api::{ReviewDesignDoc, ReviewDetail, ReviewRevision};
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::code_diff::DiffSide;
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, PaneResizeDrag, action_button,
-    clamp_pane_width, empty_state, markdown_view, section_header, surface_card, tone_badge,
-    vertical_resize_handle,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, PaneResizeDrag, ResizeHandleAnchor,
+    action_button, clamp_pane_width, empty_state, markdown_view, section_header, surface_card,
+    tone_badge, vertical_resize_handle,
 };
 
 use super::detail::{
@@ -752,12 +752,13 @@ impl ReviewDetailView {
 
         let mut outer = h_flex()
             .id("review-overview-outer")
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .size_full()
             .items_start()
-            .gap(px(8.))
+            .gap(px(16.))
             .p(px(Metrics::PAGE_EDGE))
             .on_mouse_move(move |ev, _, cx| {
                 view_drag_move.update(cx, |this, cx| {
@@ -940,28 +941,27 @@ impl ReviewDetailView {
                 );
             }
 
-            outer = outer
-                .child(vertical_resize_handle(
-                    "review-overview-rail-resize-handle",
-                    rail_dragging,
-                    palette,
-                    move |start_x, _, cx| {
-                        view_drag_start.update(cx, |this, cx| {
-                            this.resizing_overview_rail = Some(PaneResizeDrag {
-                                start_x,
-                                start_width: this.overview_rail_width,
-                            });
-                            cx.notify();
+            outer = outer.child(rail).child(vertical_resize_handle(
+                "review-overview-rail-resize-handle",
+                ResizeHandleAnchor::Right(Metrics::PAGE_EDGE + self.overview_rail_width + 8.0),
+                rail_dragging,
+                palette,
+                move |start_x, _, cx| {
+                    view_drag_start.update(cx, |this, cx| {
+                        this.resizing_overview_rail = Some(PaneResizeDrag {
+                            start_x,
+                            start_width: this.overview_rail_width,
                         });
-                    },
-                    move |_, cx| {
-                        view_drag_reset.update(cx, |this, cx| {
-                            this.overview_rail_width = OVERVIEW_RAIL_DEFAULT_W;
-                            cx.notify();
-                        });
-                    },
-                ))
-                .child(rail);
+                        cx.notify();
+                    });
+                },
+                move |_, cx| {
+                    view_drag_reset.update(cx, |this, cx| {
+                        this.overview_rail_width = OVERVIEW_RAIL_DEFAULT_W;
+                        cx.notify();
+                    });
+                },
+            ));
         }
 
         outer.into_any_element()

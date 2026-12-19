@@ -25,9 +25,9 @@ use crate::ui::code_diff::{
 };
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
-    PaneResizeDrag, SegmentOption, action_button, composer_card, copy_button, disclosure_button,
-    empty_state, error_panel, markdown_view, neutral_badge, section_header, segmented_control,
-    surface_card, tone_badge, tree_filter_field, vertical_resize_handle,
+    PaneResizeDrag, ResizeHandleAnchor, SegmentOption, action_button, composer_card, copy_button,
+    disclosure_button, empty_state, error_panel, markdown_view, neutral_badge, section_header,
+    segmented_control, surface_card, tone_badge, tree_filter_field, vertical_resize_handle,
 };
 use crate::ui::review::badges::{file_change_style, now_unix_secs};
 
@@ -1423,6 +1423,8 @@ impl TutorialDetailView {
                 .h_full()
                 .min_h_0()
                 .bg(palette.surface)
+                .border_r_1()
+                .border_color(palette.border)
                 .p(px(8.))
                 .gap(px(8.))
                 .child(tree_filter_field(
@@ -2117,14 +2119,19 @@ impl TutorialDetailView {
             .is_some_and(|r| r.target == TutorialResizeTarget::FilesPane);
 
         h_flex()
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .w_full()
             .overflow_hidden()
-            .when_some(left_tree, |el, tree_pane| {
-                el.child(tree_pane).child(vertical_resize_handle(
+            .when_some(left_tree, |el, tree_pane| el.child(tree_pane))
+            .child(center_pane)
+            .when_some(checks_drawer, |el, drawer| el.child(drawer))
+            .when(self.files_pane_open, |el| {
+                el.child(vertical_resize_handle(
                     "tut-files-resize-handle",
+                    ResizeHandleAnchor::Left(self.files_pane_width),
                     files_dragging,
                     palette,
                     move |start_x, _, cx| {
@@ -2147,8 +2154,6 @@ impl TutorialDetailView {
                     },
                 ))
             })
-            .child(center_pane)
-            .when_some(checks_drawer, |el, drawer| el.child(drawer))
             .into_any_element()
     }
 }

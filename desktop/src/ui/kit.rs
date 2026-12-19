@@ -43,9 +43,17 @@ pub fn clamp_pane_width(
     raw.clamp(min_w, max_w)
 }
 
-/// Renders a 7px vertical resize divider centered on a 1px hairline rule with double-click reset.
+/// Horizontal anchor edge for an `.absolute()` split-pane resize overlay (`offset` is measured from that edge).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ResizeHandleAnchor {
+    Left(f32),
+    Right(f32),
+}
+
+/// Renders an invisible 8px vertical resize overlay centered on a pane edge with hover highlight and double-click reset.
 pub fn vertical_resize_handle(
     id: impl Into<SharedString>,
+    anchor: ResizeHandleAnchor,
     dragging: bool,
     palette: ThemePalette,
     on_start: impl Fn(Pixels, &mut Window, &mut App) + 'static,
@@ -54,23 +62,19 @@ pub fn vertical_resize_handle(
     let id_shared: SharedString = id.into();
     let group_name = SharedString::from(format!("{id_shared}-grp"));
     let group_hover_name = group_name.clone();
-    let line_color = if dragging {
-        palette.accent
-    } else {
-        palette.border
-    };
     let hover_color = if dragging {
         palette.accent
     } else {
         palette.border_strong
     };
 
-    div()
+    let base = div()
         .id(id_shared)
         .group(group_name)
-        .w(px(7.))
-        .h_full()
-        .flex_shrink_0()
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(px(8.))
         .cursor_col_resize()
         .flex()
         .justify_center()
@@ -80,13 +84,19 @@ pub fn vertical_resize_handle(
             } else {
                 on_start(ev.position.x, window, cx);
             }
-        })
+        });
+    let positioned = match anchor {
+        ResizeHandleAnchor::Left(x) => base.left(px((x - 4.0).max(0.0))),
+        ResizeHandleAnchor::Right(x) => base.right(px((x - 4.0).max(0.0))),
+    };
+
+    positioned
         .child(
             div()
-                .w(if dragging { px(2.) } else { px(1.) })
+                .w(px(2.))
                 .h_full()
-                .bg(line_color)
-                .group_hover(group_hover_name, move |s| s.w(px(2.)).bg(hover_color)),
+                .when(dragging, |el| el.bg(palette.accent))
+                .group_hover(group_hover_name, move |s| s.bg(hover_color)),
         )
         .into_any_element()
 }
@@ -1971,5 +1981,92 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[gpui::test]
+    async fn vertical_resize_handle_receives_clicks_across_seam_and_double_click_reset(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            AppContext as _, Context, Modifiers, MouseDownEvent, Render, VisualTestContext, point,
+        };
+        use gpui_component::{Root, ThemeMode};
+        use std::cell::Cell;
+
+        struct ResizeHarness {
+            starts: Rc<Cell<usize>>,
+            resets: Rc<Cell<usize>>,
+        }
+
+        impl Render for ResizeHarness {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                let starts = Rc::clone(&self.starts);
+                let resets = Rc::clone(&self.resets);
+                h_flex()
+                    .relative()
+                    .size_full()
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .h_full()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .border_r_1()
+                            .border_color(palette.border),
+                    )
+                    .child(div().flex_1().h_full().occlude())
+                    .child(vertical_resize_handle(
+                        "test-resize-overlay",
+                        ResizeHandleAnchor::Left(200.0),
+                        false,
+                        palette,
+                        move |_, _, _| starts.set(starts.get() + 1),
+                        move |_, _| resets.set(resets.get() + 1),
+                    ))
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let starts = Rc::new(Cell::new(0usize));
+        let resets = Rc::new(Cell::new(0usize));
+        let starts_ref = Rc::clone(&starts);
+        let resets_ref = Rc::clone(&resets);
+        let window_handle = cx.add_window(|window, cx| {
+            let view = cx.new(|_| ResizeHarness {
+                starts: starts_ref,
+                resets: resets_ref,
+            });
+            Root::new(view, window, cx)
+        });
+        let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        // 3px left of seam (inside overflow_hidden left pane).
+        visual_cx.simulate_click(point(px(197.), px(80.)), Modifiers::none());
+        // 3px right of seam (above occluding right pane).
+        visual_cx.simulate_click(point(px(203.), px(80.)), Modifiers::none());
+        assert_eq!(
+            starts.get(),
+            2,
+            "overlay must capture clicks on both sides of seam"
+        );
+
+        // Double-click at seam triggers reset instead of start.
+        visual_cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(200.), px(80.)),
+            modifiers: Modifiers::none(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        assert_eq!(resets.get(), 1, "double-click on seam must trigger reset");
+        assert_eq!(starts.get(), 2, "double-click must not increment starts");
     }
 }

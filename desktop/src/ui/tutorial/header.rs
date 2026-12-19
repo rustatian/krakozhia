@@ -563,6 +563,8 @@ impl TutorialDetailView {
             .h_full()
             .min_h_0()
             .bg(palette.surface)
+            .border_r_1()
+            .border_color(palette.border)
             .child(
                 v_flex()
                     .flex_shrink_0()

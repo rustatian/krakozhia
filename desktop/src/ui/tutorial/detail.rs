@@ -35,8 +35,8 @@ use crate::ui::code_diff::{
     build_excerpt_file_for_tutorial, build_full_file_for_tutorial, extract_tutorial_code_snippet,
 };
 use crate::ui::kit::{
-    Metrics, PaneResizeDrag, clamp_pane_width, empty_state, error_panel, surface_card,
-    vertical_resize_handle,
+    Metrics, PaneResizeDrag, ResizeHandleAnchor, clamp_pane_width, empty_state, error_panel,
+    surface_card, vertical_resize_handle,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -2440,39 +2440,42 @@ impl Render for TutorialDetailView {
                 .child(self.render_workbench_header(&detail, palette, cx))
                 .child(
                     h_flex()
+                        .relative()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
                         .when(self.curriculum_rail_open, |el| {
-                            el.child(self.render_step_rail(&detail, palette, cx)).child(
-                                vertical_resize_handle(
-                                    "tut-curriculum-resize-handle",
-                                    rail_dragging,
-                                    palette,
-                                    move |start_x, _, cx| {
-                                        view_rail_start.update(cx, |this, cx| {
-                                            this.resizing_pane = Some(TutorialPaneResize {
-                                                target: TutorialResizeTarget::CurriculumRail,
-                                                drag: PaneResizeDrag {
-                                                    start_x,
-                                                    start_width: this.curriculum_rail_width,
-                                                },
-                                            });
-                                            cx.notify();
-                                        });
-                                    },
-                                    move |_, cx| {
-                                        view_rail_reset.update(cx, |this, cx| {
-                                            this.curriculum_rail_width = CURRICULUM_RAIL_DEFAULT_W;
-                                            cx.notify();
-                                        });
-                                    },
-                                ),
-                            )
+                            el.child(self.render_step_rail(&detail, palette, cx))
                         })
-                        .child(main_content),
+                        .child(main_content)
+                        .when(self.curriculum_rail_open, |el| {
+                            el.child(vertical_resize_handle(
+                                "tut-curriculum-resize-handle",
+                                ResizeHandleAnchor::Left(self.curriculum_rail_width),
+                                rail_dragging,
+                                palette,
+                                move |start_x, _, cx| {
+                                    view_rail_start.update(cx, |this, cx| {
+                                        this.resizing_pane = Some(TutorialPaneResize {
+                                            target: TutorialResizeTarget::CurriculumRail,
+                                            drag: PaneResizeDrag {
+                                                start_x,
+                                                start_width: this.curriculum_rail_width,
+                                            },
+                                        });
+                                        cx.notify();
+                                    });
+                                },
+                                move |_, cx| {
+                                    view_rail_reset.update(cx, |this, cx| {
+                                        this.curriculum_rail_width = CURRICULUM_RAIL_DEFAULT_W;
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                        }),
                 );
         }
 
