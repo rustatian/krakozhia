@@ -6,7 +6,6 @@ use gpui::{
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, px,
 };
-use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -19,8 +18,8 @@ use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::UrlHandler;
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SelectMenuOption,
-    SelectMenuSpec, action_button, copy_button, empty_state, error_panel, neutral_badge,
-    pane_header, select_menu, surface_card, tone_badge,
+    SelectMenuSpec, action_button, copy_button, empty_state, error_panel, markdown_view,
+    neutral_badge, pane_header, select_menu, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::rail::NavigateHandler;
@@ -386,12 +385,12 @@ impl gpui::Render for DocumentView {
             };
             body = body.child(
                 surface_card(palette).p(px(20.)).child(
-                    TextView::markdown(
+                    markdown_view(
                         SharedString::from(format!("doc-markdown-{}-r{}", doc.id, doc.revision)),
                         markdown_content,
+                        self.mermaid_plugin.clone(),
+                        palette,
                     )
-                    .plugin(self.mermaid_plugin.clone())
-                    .selectable(true)
                     .on_link_click(open_safe_markdown_link),
                 ),
             );

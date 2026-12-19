@@ -7,7 +7,6 @@ use gpui::{
 };
 use gpui_component::WindowExt as _;
 use gpui_component::dialog::{DialogClose, DialogFooter};
-use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -16,7 +15,7 @@ use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::code_diff::DiffSide;
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state,
-    section_header, surface_card, tone_badge,
+    markdown_view, section_header, surface_card, tone_badge,
 };
 
 use super::detail::ReviewDetailView;
@@ -217,14 +216,12 @@ impl ReviewDetailView {
                         )),
                 );
             }
-            card_body = card_body.child(
-                TextView::markdown(
-                    SharedString::from(format!("{}-{sec_idx}", opts.id_prefix)),
-                    sec.markdown,
-                )
-                .plugin(self.mermaid_plugin.clone())
-                .selectable(true),
-            );
+            card_body = card_body.child(markdown_view(
+                SharedString::from(format!("{}-{sec_idx}", opts.id_prefix)),
+                sec.markdown,
+                self.mermaid_plugin.clone(),
+                opts.palette,
+            ));
             sections.push(
                 surface_card(opts.palette)
                     .child(card_body)
@@ -254,7 +251,7 @@ impl ReviewDetailView {
         };
         window.open_dialog(cx, move |dialog, _, cx| {
             let palette = ThemePalette::for_mode(cx.theme().mode);
-            let mut body = v_flex().gap(px(10.));
+            let mut body = v_flex().w_full().min_w_0().gap(px(10.));
             if !subtitle.is_empty() {
                 body = body.child(
                     div()
@@ -271,14 +268,12 @@ impl ReviewDetailView {
                         .child("No design document content recorded for this revision."),
                 );
             } else {
-                body = body.child(
-                    TextView::markdown(
-                        SharedString::from(format!("design-doc-modal-{}", doc.id)),
-                        doc.content_md.clone(),
-                    )
-                    .plugin(mermaid_plugin.clone())
-                    .selectable(true),
-                );
+                body = body.child(markdown_view(
+                    SharedString::from(format!("design-doc-modal-{}", doc.id)),
+                    doc.content_md.clone(),
+                    mermaid_plugin.clone(),
+                    palette,
+                ));
             }
             dialog
                 .title(title.clone())
@@ -286,6 +281,8 @@ impl ReviewDetailView {
                 .child(
                     div()
                         .id("overview-design-doc-modal-scroll")
+                        .w_full()
+                        .min_w_0()
                         .max_h(px(620.))
                         .overflow_x_hidden()
                         .overflow_y_scroll()
@@ -405,14 +402,12 @@ impl ReviewDetailView {
                                     .text_color(palette.accent)
                                     .child(band_title),
                             )
-                            .child(
-                                TextView::markdown(
-                                    SharedString::from(format!("overview-step-r{}", rev.revision)),
-                                    rev.step_summary_md.clone(),
-                                )
-                                .plugin(self.mermaid_plugin.clone())
-                                .selectable(true),
-                            ),
+                            .child(markdown_view(
+                                SharedString::from(format!("overview-step-r{}", rev.revision)),
+                                rev.step_summary_md.clone(),
+                                self.mermaid_plugin.clone(),
+                                palette,
+                            )),
                     )
                     .into_any_element(),
             );
@@ -497,17 +492,15 @@ impl ReviewDetailView {
                                         )),
                                 )
                                 .when(expanded, |el| {
-                                    el.child(
-                                        TextView::markdown(
-                                            SharedString::from(format!(
-                                                "overview-branch-r{}",
-                                                rev.revision
-                                            )),
-                                            rev.summary_md.clone(),
-                                        )
-                                        .plugin(self.mermaid_plugin.clone())
-                                        .selectable(true),
-                                    )
+                                    el.child(markdown_view(
+                                        SharedString::from(format!(
+                                            "overview-branch-r{}",
+                                            rev.revision
+                                        )),
+                                        rev.summary_md.clone(),
+                                        self.mermaid_plugin.clone(),
+                                        palette,
+                                    ))
                                 }),
                         )
                         .into_any_element(),
@@ -693,17 +686,12 @@ impl ReviewDetailView {
                                         ))
                                     }),
                             )
-                            .child(
-                                TextView::markdown(
-                                    SharedString::from(format!(
-                                        "overview-mermaid-r{}",
-                                        rev.revision
-                                    )),
-                                    fenced,
-                                )
-                                .plugin(self.mermaid_plugin.clone())
-                                .selectable(true),
-                            ),
+                            .child(markdown_view(
+                                SharedString::from(format!("overview-mermaid-r{}", rev.revision)),
+                                fenced,
+                                self.mermaid_plugin.clone(),
+                                palette,
+                            )),
                     )
                     .into_any_element(),
             );
@@ -908,12 +896,12 @@ impl ReviewDetailView {
                                 .child("No step summary recorded for this revision.")
                                 .into_any_element()
                         } else {
-                            TextView::markdown(
+                            markdown_view(
                                 SharedString::from(format!("compare-delta-r{}", rev.revision)),
                                 rev.step_summary_md.clone(),
+                                self.mermaid_plugin.clone(),
+                                palette,
                             )
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true)
                             .into_any_element()
                         }),
                 ),

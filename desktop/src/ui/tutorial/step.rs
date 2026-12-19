@@ -8,7 +8,6 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::list::ListItem;
-use gpui_component::text::TextView;
 use gpui_component::tree::{TreeEntry, TreeItem, tree};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -27,8 +26,8 @@ use crate::ui::code_diff::{
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
     SegmentOption, action_button, composer_card, copy_button, disclosure_button, empty_state,
-    error_panel, neutral_badge, section_header, segmented_control, status_dot, surface_card,
-    tone_badge,
+    error_panel, markdown_view, neutral_badge, section_header, segmented_control, status_dot,
+    surface_card, tone_badge,
 };
 use crate::ui::review::badges::{file_change_style, now_unix_secs};
 
@@ -735,18 +734,14 @@ impl TutorialDetailView {
         let mut content = v_flex().w_full().min_w_0().gap(px(16.));
 
         if !step.summary_md.trim().is_empty() {
-            content = content.child(
-                surface_card(palette).child(
-                    v_flex().w_full().min_w_0().p(px(14.)).child(
-                        TextView::markdown(
-                            SharedString::from(format!("tut-step-summary-{step_index}")),
-                            step.summary_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    ),
-                ),
-            );
+            content = content.child(surface_card(palette).child(
+                v_flex().w_full().min_w_0().p(px(14.)).child(markdown_view(
+                    SharedString::from(format!("tut-step-summary-{step_index}")),
+                    step.summary_md.clone(),
+                    self.mermaid_plugin.clone(),
+                    palette,
+                )),
+            ));
         }
 
         if let Some(visuals_el) = self.render_step_visuals(step_index, &step.visuals, palette, cx) {
@@ -994,14 +989,12 @@ impl TutorialDetailView {
         );
 
         if !sec.intro_md.trim().is_empty() {
-            card = card.child(
-                TextView::markdown(
-                    SharedString::from(format!("tut-sec-intro-{step_index}-{idx}")),
-                    sec.intro_md.clone(),
-                )
-                .plugin(self.mermaid_plugin.clone())
-                .selectable(true),
-            );
+            card = card.child(markdown_view(
+                SharedString::from(format!("tut-sec-intro-{step_index}-{idx}")),
+                sec.intro_md.clone(),
+                self.mermaid_plugin.clone(),
+                palette,
+            ));
         }
 
         for (c_ix, callout) in sec.callouts.iter().enumerate() {
@@ -1035,16 +1028,12 @@ impl TutorialDetailView {
                                 )
                             }),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!(
-                                "tut-sec-callout-{step_index}-{idx}-{c_ix}"
-                            )),
-                            callout.body_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    ),
+                    .child(markdown_view(
+                        SharedString::from(format!("tut-sec-callout-{step_index}-{idx}-{c_ix}")),
+                        callout.body_md.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    )),
             );
         }
 
@@ -1126,16 +1115,14 @@ impl TutorialDetailView {
                                 .bg(palette.surface_2)
                                 .border_1()
                                 .border_color(palette.border_subtle)
-                                .child(
-                                    TextView::markdown(
-                                        SharedString::from(format!(
-                                            "tut-sec-hint-md-{step_index}-{idx}"
-                                        )),
-                                        sec.hint_md.clone(),
-                                    )
-                                    .plugin(self.mermaid_plugin.clone())
-                                    .selectable(true),
-                                ),
+                                .child(markdown_view(
+                                    SharedString::from(format!(
+                                        "tut-sec-hint-md-{step_index}-{idx}"
+                                    )),
+                                    sec.hint_md.clone(),
+                                    self.mermaid_plugin.clone(),
+                                    palette,
+                                )),
                         )
                     }),
             );
@@ -1247,7 +1234,7 @@ impl TutorialDetailView {
                     let extra_px = overlays.annotations.len() as f32 * 96.0
                         + if has_composer { 140.0 } else { 0.0 };
                     let diff_height =
-                        (48.0 + cached.line_count as f32 * 22.0 + extra_px).clamp(160.0, 560.0);
+                        (56.0 + cached.line_count as f32 * 22.0 + extra_px).clamp(160.0, 560.0);
 
                     let file_change = file.change_type;
                     let added_lines = file.added_lines;
@@ -1361,20 +1348,28 @@ impl TutorialDetailView {
                             });
                         });
 
-                    card = card.child(div().w_full().h(px(diff_height)).min_h_0().child(diff_el));
+                    card = card.child(
+                        div()
+                            .w_full()
+                            .h(px(diff_height))
+                            .min_h_0()
+                            .rounded(px(Metrics::RADIUS_MD))
+                            .border_1()
+                            .border_color(palette.border)
+                            .overflow_hidden()
+                            .child(diff_el),
+                    );
                 }
             }
         }
 
         if !build_hidden && !sec.after_md.trim().is_empty() {
-            card = card.child(
-                TextView::markdown(
-                    SharedString::from(format!("tut-sec-after-{step_index}-{idx}")),
-                    sec.after_md.clone(),
-                )
-                .plugin(self.mermaid_plugin.clone())
-                .selectable(true),
-            );
+            card = card.child(markdown_view(
+                SharedString::from(format!("tut-sec-after-{step_index}-{idx}")),
+                sec.after_md.clone(),
+                self.mermaid_plugin.clone(),
+                palette,
+            ));
         }
 
         surface_card(palette).child(card)

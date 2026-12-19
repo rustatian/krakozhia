@@ -418,6 +418,8 @@ struct RowSnapshot {
     row: DisplayRow,
     doc: DiffDocument,
     collapsed: bool,
+    top_pad: bool,
+    bottom_pad: bool,
 }
 
 fn pin_to_viewport(el: gpui::Div, cfg: &RenderConfig) -> gpui::Div {
@@ -469,7 +471,8 @@ fn render_list_row(
 
     let Some(snap) = ({
         let state = state_entity.read(cx);
-        state.rows().get(ix).cloned().and_then(|row| {
+        let rows = state.rows();
+        rows.get(ix).cloned().and_then(|row| {
             let file_ix = match &row {
                 DisplayRow::FileHeader { file_ix }
                 | DisplayRow::HunkHeader { file_ix, .. }
@@ -479,10 +482,14 @@ fn render_list_row(
             };
             let doc = state.files().get(file_ix).cloned()?;
             let collapsed = state.is_file_collapsed(doc.path());
+            let top_pad = ix > 0 && matches!(rows.get(ix - 1), Some(DisplayRow::FileHeader { .. }));
+            let bottom_pad = matches!(rows.get(ix + 1), None | Some(DisplayRow::FileHeader { .. }));
             Some(RowSnapshot {
                 row,
                 doc,
                 collapsed,
+                top_pad,
+                bottom_pad,
             })
         })
     }) else {
@@ -492,37 +499,47 @@ fn render_list_row(
         row,
         doc,
         collapsed,
+        top_pad,
+        bottom_pad,
     } = snap;
 
-    match row {
-        DisplayRow::FileHeader { file_ix } => render_file_header_row(
-            ix,
-            file_ix,
-            &doc,
-            collapsed,
-            state_entity,
-            cfg,
-            palette,
-            window,
-            cx,
+    let (rendered, allow_edge_pad) = match row {
+        DisplayRow::FileHeader { file_ix } => (
+            render_file_header_row(
+                ix,
+                file_ix,
+                &doc,
+                collapsed,
+                state_entity,
+                cfg,
+                palette,
+                window,
+                cx,
+            ),
+            false,
         ),
-        DisplayRow::HunkHeader { header, .. } => render_hunk_header_row(header, cfg, palette),
+        DisplayRow::HunkHeader { header, .. } => {
+            (render_hunk_header_row(header, cfg, palette), false)
+        }
         DisplayRow::Fold {
             segment_ix,
             start_line_ix,
             hidden_count,
             ..
-        } => render_fold_row(
-            ix,
-            FoldKey {
-                doc_id: doc.doc_id(),
-                segment_ix,
-                start_line_ix,
-            },
-            hidden_count,
-            state_entity,
-            cfg,
-            palette,
+        } => (
+            render_fold_row(
+                ix,
+                FoldKey {
+                    doc_id: doc.doc_id(),
+                    segment_ix,
+                    start_line_ix,
+                },
+                hidden_count,
+                state_entity,
+                cfg,
+                palette,
+            ),
+            true,
         ),
         DisplayRow::UnifiedLine {
             segment_ix,
@@ -533,17 +550,20 @@ fn render_list_row(
                 .syntax_highlight
                 .then(|| cached_highlight_for_doc(&doc, mode, highlight_theme, weak_state, cfg, cx))
                 .flatten();
-            render_unified_line_row(
-                ix,
-                &doc,
-                segment_ix,
-                line_ix,
-                highlighted_doc.as_deref(),
-                state_entity,
-                cfg,
-                palette,
-                window,
-                cx,
+            (
+                render_unified_line_row(
+                    ix,
+                    &doc,
+                    segment_ix,
+                    line_ix,
+                    highlighted_doc.as_deref(),
+                    state_entity,
+                    cfg,
+                    palette,
+                    window,
+                    cx,
+                ),
+                true,
             )
         }
         DisplayRow::SplitLine {
@@ -556,21 +576,39 @@ fn render_list_row(
                 .syntax_highlight
                 .then(|| cached_highlight_for_doc(&doc, mode, highlight_theme, weak_state, cfg, cx))
                 .flatten();
-            render_split_line_row(
-                ix,
-                &doc,
-                segment_ix,
-                left_line_ix,
-                right_line_ix,
-                highlighted_doc.as_deref(),
-                state_entity,
-                cfg,
-                palette,
-                window,
-                cx,
+            (
+                render_split_line_row(
+                    ix,
+                    &doc,
+                    segment_ix,
+                    left_line_ix,
+                    right_line_ix,
+                    highlighted_doc.as_deref(),
+                    state_entity,
+                    cfg,
+                    palette,
+                    window,
+                    cx,
+                ),
+                true,
             )
         }
+    };
+
+    if allow_edge_pad && (top_pad || bottom_pad) {
+        return v_flex()
+            .w_full()
+            .min_w_0()
+            .when(top_pad, |el| {
+                el.child(div().h(px(6.)).w_full().bg(palette.bg))
+            })
+            .child(rendered)
+            .when(bottom_pad, |el| {
+                el.child(div().h(px(12.)).w_full().bg(palette.bg))
+            })
+            .into_any_element();
     }
+    rendered
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -607,7 +645,7 @@ fn render_file_header_row(
             .py(px(6.))
             .mt(if row_ix == 0 { px(0.) } else { px(8.) })
             .bg(palette.surface)
-            .border_t_1()
+            .when(row_ix > 0, |el| el.border_t_1())
             .border_b_1()
             .border_color(palette.border)
             .items_center()

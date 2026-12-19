@@ -225,6 +225,12 @@ fn render_mermaid_output(source: &str, mode: ThemeMode) -> Result<MermaidRenderO
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAST_MERMAID_SCROLL_HANDLE: std::cell::RefCell<Option<ScrollHandle>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 fn wrap_scrollable_diagram(
     source_hash: u64,
     content: gpui::AnyElement,
@@ -238,6 +244,10 @@ fn wrap_scrollable_diagram(
         |_, _| ScrollHandle::new(),
     );
     let handle = scroll_handle.read(cx).clone();
+    #[cfg(test)]
+    LAST_MERMAID_SCROLL_HANDLE.with(|slot| {
+        *slot.borrow_mut() = Some(handle.clone());
+    });
     let shift_handle = handle.clone();
     div()
         .id(SharedString::from(format!("mermaid-frame-{source_hash:x}")))
@@ -810,6 +820,232 @@ mod tests {
         assert!(
             max_x > px(0.),
             "wide DrawList diagram should overflow horizontally in a 320px host, got max_x={max_x:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn mermaid_inside_selectable_markdown_card_scrolls_and_drags_scrollbar(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput,
+            ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point,
+        };
+        use gpui_component::{Root, v_flex};
+
+        use crate::ui::kit::{markdown_view, surface_card};
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let plugin = MermaidMarkdownPlugin::new();
+        let wide_src = "flowchart LR\n  A[\"POST /reviews\"] --> B[\"Validate (incl. no NUL) & answerKey()\"] --> C[\"Replay lookup (reviews)\"] -->|miss| D[\"Tx1: LEFT JOIN cards + card_progress + review_grade_cache\"] --> E[\"grade()\"] --> F[\"persist()\"]";
+        let md = format!("### High-Level Flow\n\n```mermaid\n{wide_src}\n```\n");
+
+        struct OverviewLikeHost {
+            plugin: MermaidMarkdownPlugin,
+            markdown: String,
+            parent_handle: ScrollHandle,
+        }
+        impl Render for OverviewLikeHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                let card = surface_card(palette).child(
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .p(px(14.))
+                        .gap(px(8.))
+                        .child(markdown_view(
+                            "overview-high-level-flow",
+                            self.markdown.clone(),
+                            self.plugin.clone(),
+                            palette,
+                        )),
+                );
+                div()
+                    .id("overview-parent-scroll")
+                    .w(px(380.))
+                    .h(px(360.))
+                    .overflow_x_hidden()
+                    .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.parent_handle)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .p(px(12.))
+                            .gap(px(12.))
+                            .child(card)
+                            .child(div().w_full().h(px(800.))),
+                    )
+            }
+        }
+
+        LAST_MERMAID_SCROLL_HANDLE.with(|slot| *slot.borrow_mut() = None);
+        let parent_handle = ScrollHandle::new();
+        let (_root_view, visual_cx) = cx.add_window_view({
+            let parent_handle = parent_handle.clone();
+            move |window, cx| {
+                let host = cx.new(|_| OverviewLikeHost {
+                    plugin,
+                    markdown: md,
+                    parent_handle,
+                });
+                Root::new(host, window, cx)
+            }
+        });
+
+        visual_cx.update(|window, cx| {
+            window.resize(size(px(380.), px(360.)));
+            window.draw(cx).clear(cx);
+        });
+        visual_cx.run_until_parked();
+        for _ in 0..4 {
+            visual_cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+        }
+
+        let diagram_handle = LAST_MERMAID_SCROLL_HANDLE
+            .with(|slot| slot.borrow().clone())
+            .expect("diagram scroll handle captured from TextView::markdown");
+        let max_x = diagram_handle.max_offset().x;
+        let bounds = diagram_handle.bounds();
+        assert!(
+            max_x > px(0.),
+            "wide Mermaid diagram inside TextView::markdown must overflow horizontally, got max_x={max_x:?}, bounds={bounds:?}"
+        );
+
+        let wheel_pos = point(
+            bounds.origin.x + bounds.size.width / 2.0,
+            bounds.origin.y + bounds.size.height / 2.0,
+        );
+        visual_cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: wheel_pos,
+                    delta: ScrollDelta::Lines(point(0., -3.)),
+                    modifiers: Modifiers::none(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::default(),
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        });
+        let parent_y_after_plain = parent_handle.offset().y;
+        assert!(
+            parent_y_after_plain < px(0.),
+            "plain vertical wheel over Mermaid diagram must scroll vertical parent, got {parent_y_after_plain:?}"
+        );
+        assert_eq!(
+            diagram_handle.offset().x,
+            px(0.),
+            "plain vertical wheel over Mermaid diagram must not scroll horizontally"
+        );
+
+        let bounds_after_plain = diagram_handle.bounds();
+        let wheel_pos_after_plain = point(
+            bounds_after_plain.origin.x + bounds_after_plain.size.width / 2.0,
+            bounds_after_plain.origin.y + bounds_after_plain.size.height / 2.0,
+        );
+        visual_cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: wheel_pos_after_plain,
+                    delta: ScrollDelta::Lines(point(0., -5.)),
+                    modifiers: Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::default(),
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            diagram_handle.offset().x < px(0.),
+            "Shift+wheel over Mermaid diagram must scroll horizontally, got {:?} (parent_y={parent_y_after_plain:?}, bounds={bounds_after_plain:?}, max_x={max_x:?})",
+            diagram_handle.offset().x
+        );
+        assert_eq!(
+            parent_handle.offset().y,
+            parent_y_after_plain,
+            "Shift+wheel over Mermaid diagram must not scroll vertical parent"
+        );
+
+        let full_sweep = -(max_x + px(400.));
+        visual_cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::Scroll(ScrollEvent {
+                    position: wheel_pos_after_plain,
+                    delta: ScrollDelta::Pixels(point(full_sweep, px(0.))),
+                    modifiers: Modifiers::none(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::default(),
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            (diagram_handle.offset().x + max_x).abs() < px(1.),
+            "horizontal sweep must reach full right end (-{max_x:?}), got {:?}",
+            diagram_handle.offset().x
+        );
+
+        // Reset scroll to origin and verify dragging the visible horizontal scrollbar thumb.
+        diagram_handle.set_offset(point(px(0.), px(0.)));
+        parent_handle.set_offset(point(px(0.), px(0.)));
+        visual_cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+        });
+        let bounds = diagram_handle.bounds();
+        let drag_start = point(bounds.origin.x + px(24.), bounds.bottom() - px(6.));
+        let drag_end = point(bounds.origin.x + px(140.), bounds.bottom() - px(6.));
+        visual_cx.update(|window, cx| {
+            let _ = window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: drag_start,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                PlatformInput::MouseMove(MouseMoveEvent {
+                    position: drag_end,
+                    pressed_button: Some(MouseButton::Left),
+                    modifiers: Modifiers::none(),
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: drag_end,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            diagram_handle.offset().x < px(0.),
+            "dragging horizontal scrollbar thumb inside selectable TextView must scroll Mermaid diagram, got {:?} (bounds={bounds:?})",
+            diagram_handle.offset().x
         );
     }
 }

@@ -4,7 +4,6 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::text::TextView;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -13,7 +12,8 @@ use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, ComposerCardSpec, Metrics, action_button,
-    composer_card, empty_state, neutral_badge, recessed_textarea, surface_card, tone_badge,
+    composer_card, empty_state, markdown_view, neutral_badge, recessed_textarea, surface_card,
+    tone_badge,
 };
 
 use super::badges::{comment_status_style, now_unix_secs};
@@ -387,14 +387,12 @@ impl ReviewDetailView {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let mut box_el = v_flex().gap(px(6.)).child(
-            TextView::markdown(
-                SharedString::from(id_prefix.to_string()),
-                comment.body.clone(),
-            )
-            .plugin(self.mermaid_plugin.clone())
-            .selectable(true),
-        );
+        let mut box_el = v_flex().gap(px(6.)).child(markdown_view(
+            SharedString::from(id_prefix.to_string()),
+            comment.body.clone(),
+            self.mermaid_plugin.clone(),
+            palette,
+        ));
         if !comment.references.is_empty() {
             box_el = box_el.child(self.render_code_ref_chips(
                 id_prefix,

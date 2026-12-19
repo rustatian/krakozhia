@@ -3,20 +3,22 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, ClipboardItem, Div, Entity, Focusable as _, FontWeight, Hsla,
-    InteractiveElement, Interactivity, IntoElement, ParentElement as _, RenderOnce, ScrollHandle,
-    SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div,
-    px,
+    Anchor, AnyElement, App, ClipboardItem, Div, ElementId, Entity, Focusable as _, FontWeight,
+    Hsla, InteractiveElement, Interactivity, IntoElement, ParentElement as _, RenderOnce,
+    ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled,
+    Window, div, px,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_component::popover::Popover;
 use gpui_component::scroll::Scrollbar;
+use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{Selectable, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::assets::{ICON_MICRO, ICON_NAV, ICON_ROW, lucide_icon};
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
+use crate::ui::mermaid::MermaidMarkdownPlugin;
 
 /// Spatial, radius, and typography tokens aligned with the Hex / OpenCode design system (4pt base).
 pub struct Metrics;
@@ -1168,6 +1170,19 @@ pub fn composer_card(
     );
 
     surface_card(palette).child(inner).into_any_element()
+}
+
+/// Builds a selectable Markdown `TextView` with Mermaid diagram support and OpenCode translucent inline code pills.
+pub fn markdown_view(
+    id: impl Into<ElementId>,
+    source: impl Into<SharedString>,
+    mermaid_plugin: MermaidMarkdownPlugin,
+    palette: ThemePalette,
+) -> TextView {
+    TextView::markdown(id, source)
+        .plugin(mermaid_plugin)
+        .selectable(true)
+        .inline_code_style(StyleRefinement::default().bg(palette.inline_code_bg))
 }
 
 /// Returns a standard `8px` radius card with subtle hairline border sitting on `bg_base`.

@@ -11,7 +11,6 @@ use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::{AlertDialog, DialogClose, DialogFooter};
 use gpui_component::input::{Textarea, TextareaState};
-use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -25,8 +24,8 @@ use crate::state::AppRoute;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
-    SelectMenuOption, SelectMenuSpec, action_button, empty_state, neutral_badge, segmented_control,
-    select_menu, surface_card, tone_badge,
+    SelectMenuOption, SelectMenuSpec, action_button, empty_state, markdown_view, neutral_badge,
+    segmented_control, select_menu, surface_card, tone_badge,
 };
 use crate::ui::push_toast;
 
@@ -1091,14 +1090,12 @@ impl ReviewDetailView {
                                 )
                                 .child(tone_badge(run_style.label, run_style.into())),
                         )
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("audit-prompt-md-{idx}")),
-                                run.prompt_md.clone(),
-                            )
-                            .plugin(mermaid_plugin.clone())
-                            .selectable(true),
-                        );
+                        .child(markdown_view(
+                            SharedString::from(format!("audit-prompt-md-{idx}")),
+                            run.prompt_md.clone(),
+                            mermaid_plugin.clone(),
+                            palette,
+                        ));
 
                     if !run.injected_context.is_empty() {
                         let mut ctx_box = v_flex().w_full().min_w_0().gap(px(6.)).child(
@@ -1135,16 +1132,14 @@ impl ReviewDetailView {
                                         )
                                     })
                                     .when(!item.content_md.trim().is_empty(), |el| {
-                                        el.child(
-                                            TextView::markdown(
-                                                SharedString::from(format!(
-                                                    "audit-prompt-ctx-{idx}-{ctx_idx}"
-                                                )),
-                                                item.content_md.clone(),
-                                            )
-                                            .plugin(mermaid_plugin.clone())
-                                            .selectable(true),
-                                        )
+                                        el.child(markdown_view(
+                                            SharedString::from(format!(
+                                                "audit-prompt-ctx-{idx}-{ctx_idx}"
+                                            )),
+                                            item.content_md.clone(),
+                                            mermaid_plugin.clone(),
+                                            palette,
+                                        ))
                                     }),
                             );
                         }

@@ -9,7 +9,6 @@ use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{InputEvent, Textarea, TextareaState};
 use gpui_component::notification::NotificationType;
-use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 use tonic::Code;
@@ -22,7 +21,8 @@ use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
     SelectMenuOption, SelectMenuSpec, action_button, copy_button, empty_state, error_panel,
-    neutral_badge, pane_header, segmented_control, select_menu, surface_card, tone_badge,
+    markdown_view, neutral_badge, pane_header, segmented_control, select_menu, surface_card,
+    tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -806,12 +806,12 @@ impl gpui::Render for InstructionsView {
                     };
                     body = body.child(
                         surface_card(palette).p(px(20.)).child(
-                            TextView::markdown(
+                            markdown_view(
                                 SharedString::from(format!("instructions-md-r{}", item.revision)),
                                 md,
+                                self.mermaid_plugin.clone(),
+                                palette,
                             )
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true)
                             .on_link_click(open_safe_markdown_link),
                         ),
                     );

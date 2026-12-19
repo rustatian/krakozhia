@@ -6,7 +6,6 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::text::TextView;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -14,7 +13,7 @@ use crate::api::TutorialDetailData;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, copy_button,
-    neutral_badge, section_header, surface_card,
+    markdown_view, neutral_badge, section_header, surface_card,
 };
 use crate::ui::review::{ReviewDiagramProps, render_review_diagram, valid_http_url};
 
@@ -108,15 +107,14 @@ impl TutorialDetailView {
         }
 
         if !tut.overview_md.trim().is_empty() {
-            content = content.child(
-                surface_card(palette).child(
-                    v_flex().w_full().min_w_0().p(px(16.)).child(
-                        TextView::markdown("tut-overview-md", tut.overview_md.clone())
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true),
-                    ),
-                ),
-            );
+            content = content.child(surface_card(palette).child(
+                v_flex().w_full().min_w_0().p(px(16.)).child(markdown_view(
+                    "tut-overview-md",
+                    tut.overview_md.clone(),
+                    self.mermaid_plugin.clone(),
+                    palette,
+                )),
+            ));
         }
 
         if has_diagram {

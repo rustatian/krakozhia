@@ -4,7 +4,6 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::text::TextView;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -17,7 +16,8 @@ use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::code_diff::DiffSide;
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, disclosure_button,
-    empty_state, neutral_badge, recessed_textarea, section_header, surface_card, tone_badge,
+    empty_state, markdown_view, neutral_badge, recessed_textarea, section_header, surface_card,
+    tone_badge,
 };
 
 use super::badges::{
@@ -133,14 +133,12 @@ impl ReviewDetailView {
                         .p(px(14.))
                         .gap(px(8.))
                         .child(section_header("Triage Summary", None, palette))
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("triage-summary-{}", audit.id)),
-                                audit.triage_summary_md.clone(),
-                            )
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true),
-                        ),
+                        .child(markdown_view(
+                            SharedString::from(format!("triage-summary-{}", audit.id)),
+                            audit.triage_summary_md.clone(),
+                            self.mermaid_plugin.clone(),
+                            palette,
+                        )),
                 ),
             );
         }
@@ -456,14 +454,12 @@ impl ReviewDetailView {
             );
 
         if !finding.body_md.trim().is_empty() {
-            card = card.child(
-                TextView::markdown(
-                    SharedString::from(format!("finding-body-{fid}")),
-                    finding.body_md.clone(),
-                )
-                .plugin(self.mermaid_plugin.clone())
-                .selectable(true),
-            );
+            card = card.child(markdown_view(
+                SharedString::from(format!("finding-body-{fid}")),
+                finding.body_md.clone(),
+                self.mermaid_plugin.clone(),
+                palette,
+            ));
         }
 
         if !finding.trigger_md.trim().is_empty() {
@@ -482,14 +478,12 @@ impl ReviewDetailView {
                             .text_color(palette.fg_muted)
                             .child("Trigger"),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("finding-trigger-{fid}")),
-                            finding.trigger_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    ),
+                    .child(markdown_view(
+                        SharedString::from(format!("finding-trigger-{fid}")),
+                        finding.trigger_md.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    )),
             );
         }
 
@@ -509,14 +503,12 @@ impl ReviewDetailView {
                             .text_color(palette.fg_muted)
                             .child("Suggested fix"),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("finding-fix-{fid}")),
-                            finding.suggested_fix_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    ),
+                    .child(markdown_view(
+                        SharedString::from(format!("finding-fix-{fid}")),
+                        finding.suggested_fix_md.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    )),
             );
         }
 
@@ -538,14 +530,12 @@ impl ReviewDetailView {
                             .text_color(palette.info)
                             .child("Main agent triage note"),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("finding-triage-note-{fid}")),
-                            finding.main_agent_note.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    ),
+                    .child(markdown_view(
+                        SharedString::from(format!("finding-triage-note-{fid}")),
+                        finding.main_agent_note.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    )),
             );
         }
 
@@ -604,14 +594,12 @@ impl ReviewDetailView {
                                     .child(relative_time_label(msg.created_at, now)),
                             ),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("finding-msg-{fid}-{mid}")),
-                            msg.body_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    );
+                    .child(markdown_view(
+                        SharedString::from(format!("finding-msg-{fid}-{mid}")),
+                        msg.body_md.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    ));
                 if !msg.references.is_empty() {
                     row = row.child(self.render_code_ref_chips(
                         &format!("finding-{fid}-msg-{mid}"),

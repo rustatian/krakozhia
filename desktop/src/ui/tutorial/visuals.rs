@@ -5,7 +5,6 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
-use gpui_component::text::TextView;
 use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -14,8 +13,8 @@ use crate::assets::{ICON_MICRO, lucide_icon};
 use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, neutral_badge,
-    surface_card, tone_badge,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, markdown_view,
+    neutral_badge, surface_card, tone_badge,
 };
 use crate::ui::review::{ReviewDiagramProps, render_review_diagram};
 
@@ -366,16 +365,14 @@ impl TutorialDetailView {
                         }),
                 )
                 .when(!item.detail_md.trim().is_empty(), |el| {
-                    el.child(
-                        TextView::markdown(
-                            SharedString::from(format!(
-                                "tut-explorer-md-{step_index}-{visual_index}-{selected_idx}"
-                            )),
-                            item.detail_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    )
+                    el.child(markdown_view(
+                        SharedString::from(format!(
+                            "tut-explorer-md-{step_index}-{visual_index}-{selected_idx}"
+                        )),
+                        item.detail_md.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    ))
                 })
                 .when(!item.steps.is_empty(), |el| el.child(steps_list))
         });

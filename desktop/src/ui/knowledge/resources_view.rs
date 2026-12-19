@@ -14,7 +14,6 @@ use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::notification::NotificationType;
 use gpui_component::scroll::Scrollbar;
-use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -27,8 +26,8 @@ use crate::state::{AppRoute, WorkspaceState, WorkspaceStore, WorkspaceStoreGloba
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SelectMenuOption,
-    SelectMenuSpec, action_button, copy_button, empty_state, error_panel, neutral_badge,
-    pane_header, select_menu, surface_card, tone_badge,
+    SelectMenuSpec, action_button, copy_button, empty_state, error_panel, markdown_view,
+    neutral_badge, pane_header, select_menu, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -1706,12 +1705,12 @@ impl ResourcesView {
                                 .border_1()
                                 .border_color(palette.border_subtle)
                                 .child(
-                                    TextView::markdown(
+                                    markdown_view(
                                         SharedString::from(format!("res-notes-md-{}", item.id)),
                                         item.notes.clone(),
+                                        self.mermaid_plugin.clone(),
+                                        palette,
                                     )
-                                    .plugin(self.mermaid_plugin.clone())
-                                    .selectable(true)
                                     .on_link_click(open_safe_markdown_link),
                                 ),
                         )

@@ -6,7 +6,6 @@ use gpui::{
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, px,
 };
-use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -17,7 +16,7 @@ use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::UrlHandler;
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, copy_button, empty_state,
-    error_panel, neutral_badge, pane_header, surface_card, tone_badge,
+    error_panel, markdown_view, neutral_badge, pane_header, surface_card, tone_badge,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::rail::NavigateHandler;
@@ -287,12 +286,12 @@ impl gpui::Render for NoteView {
             };
             body = body.child(
                 surface_card(palette).p(px(20.)).child(
-                    TextView::markdown(
+                    markdown_view(
                         SharedString::from(format!("note-markdown-{}", note.id)),
                         content_md,
+                        self.mermaid_plugin.clone(),
+                        palette,
                     )
-                    .plugin(self.mermaid_plugin.clone())
-                    .selectable(true)
                     .on_link_click(open_safe_markdown_link),
                 ),
             );

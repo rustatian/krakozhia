@@ -8,7 +8,6 @@ use gpui::{
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::list::ListItem;
-use gpui_component::text::TextView;
 use gpui_component::tree::{TreeEntry, TreeItem, tree};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -26,8 +25,8 @@ use crate::ui::code_diff::{
 };
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
-    SegmentOption, action_button, composer_card, empty_state, error_panel, neutral_badge,
-    segmented_control, status_dot, surface_card, tone_badge,
+    SegmentOption, action_button, composer_card, empty_state, error_panel, markdown_view,
+    neutral_badge, segmented_control, status_dot, surface_card, tone_badge,
 };
 
 use super::badges::{file_change_style, finding_severity_style, now_unix_secs};
@@ -1698,14 +1697,12 @@ impl ReviewDetailView {
                             )),
                     )
                     .when(!finding.body_md.trim().is_empty(), |el| {
-                        el.child(
-                            TextView::markdown(
-                                SharedString::from(format!("inline-finding-body-{fid}")),
-                                finding.body_md.clone(),
-                            )
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true),
-                        )
+                        el.child(markdown_view(
+                            SharedString::from(format!("inline-finding-body-{fid}")),
+                            finding.body_md.clone(),
+                            self.mermaid_plugin.clone(),
+                            palette,
+                        ))
                     }),
             )
             .into_any_element()

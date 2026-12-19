@@ -5,7 +5,6 @@ use gpui::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
-use gpui_component::text::TextView;
 use gpui_component::{h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -14,7 +13,7 @@ use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, copy_button,
-    neutral_badge, recessed_textarea, section_header, surface_card, tone_badge,
+    markdown_view, neutral_badge, recessed_textarea, section_header, surface_card, tone_badge,
 };
 use crate::ui::review::badges::{comment_status_style, now_unix_secs};
 
@@ -306,14 +305,12 @@ impl TutorialDetailView {
                                 )
                             }),
                     )
-                    .child(
-                        TextView::markdown(
-                            SharedString::from(format!("{id_prefix}-note-md-{}", note.id)),
-                            note.body_md.clone(),
-                        )
-                        .plugin(self.mermaid_plugin.clone())
-                        .selectable(true),
-                    )
+                    .child(markdown_view(
+                        SharedString::from(format!("{id_prefix}-note-md-{}", note.id)),
+                        note.body_md.clone(),
+                        self.mermaid_plugin.clone(),
+                        palette,
+                    ))
                     .when_some(refs_el, |el, r| el.child(r)),
             )
     }
@@ -502,14 +499,12 @@ impl TutorialDetailView {
                     )
                 },
             )
-            .child(
-                TextView::markdown(
-                    SharedString::from(format!("{id_prefix}-comment-body-{cid}")),
-                    root.body.clone(),
-                )
-                .plugin(self.mermaid_plugin.clone())
-                .selectable(true),
-            )
+            .child(markdown_view(
+                SharedString::from(format!("{id_prefix}-comment-body-{cid}")),
+                root.body.clone(),
+                self.mermaid_plugin.clone(),
+                palette,
+            ))
             .when_some(root_refs, |el, r| el.child(r));
 
         if !thread.replies.is_empty() {
@@ -560,14 +555,12 @@ impl TutorialDetailView {
                                         .child(relative_time_label(reply.created_at, now)),
                                 ),
                         )
-                        .child(
-                            TextView::markdown(
-                                SharedString::from(format!("{id_prefix}-reply-body-{}", reply.id)),
-                                reply.body.clone(),
-                            )
-                            .plugin(self.mermaid_plugin.clone())
-                            .selectable(true),
-                        )
+                        .child(markdown_view(
+                            SharedString::from(format!("{id_prefix}-reply-body-{}", reply.id)),
+                            reply.body.clone(),
+                            self.mermaid_plugin.clone(),
+                            palette,
+                        ))
                         .when_some(rep_refs, |el, r| el.child(r)),
                 );
             }

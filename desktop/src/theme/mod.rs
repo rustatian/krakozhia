@@ -98,6 +98,8 @@ pub struct ThemePalette {
     pub fg_muted: Hsla,
     /// Faint metadata, timestamps, and placeholders.
     pub fg_subtle: Hsla,
+    /// Translucent inline code background tint matching OpenCode (`text-base @ 8%`).
+    pub inline_code_bg: Hsla,
     /// High-contrast solid primary action fill (at most one per screen).
     pub primary_bg: Hsla,
     /// High-contrast solid primary action foreground and icon color.
@@ -133,6 +135,10 @@ pub struct ThemePalette {
     pub diff_del_strong_bg: Hsla,
     pub diff_del_fg: Hsla,
     pub diff_hunk_bg: Hsla,
+    /// Subtle accent-tinted background for inline code annotation trays (`--diffs-comment-bg`).
+    pub diff_comment_bg: Hsla,
+    /// OpenCode interactive accent fill for hover-revealed gutter controls (`icon-interactive-base`).
+    pub interactive: Hsla,
     pub diagram_cream: ToneStyle,
     pub diagram_yellow: ToneStyle,
     pub diagram_green: ToneStyle,
@@ -163,6 +169,7 @@ impl ThemePalette {
                 fg: rgb(0xfafafa).into(),
                 fg_muted: rgb(0xaeaeae).into(),
                 fg_subtle: rgb(0x8c8c8c).into(),
+                inline_code_bg: rgba(0xfafafa14).into(),
                 primary_bg: rgb(0xfafafa).into(),
                 primary_fg: rgb(0x161616).into(),
                 accent: rgb(0xa2bcff).into(),
@@ -192,6 +199,8 @@ impl ThemePalette {
                 diff_del_strong_bg: rgba(0xf1747121).into(),
                 diff_del_fg: rgb(0xf17471).into(),
                 diff_hunk_bg: rgb(0x1d2129).into(),
+                diff_comment_bg: rgb(0x181a23).into(),
+                interactive: rgb(0x1456f7).into(),
                 diagram_cream: ToneStyle {
                     bg: rgb(0x242424).into(),
                     border: rgba(0xffffff29).into(),
@@ -245,6 +254,7 @@ impl ThemePalette {
                 fg: rgb(0x161616).into(),
                 fg_muted: rgb(0x5c5c5c).into(),
                 fg_subtle: rgb(0x6b6b6b).into(),
+                inline_code_bg: rgba(0x16161614).into(),
                 primary_bg: rgb(0x242424).into(),
                 primary_fg: rgb(0xffffff).into(),
                 accent: rgb(0x3b5cf6).into(),
@@ -274,6 +284,8 @@ impl ThemePalette {
                 diff_del_strong_bg: rgba(0xb82d3524).into(),
                 diff_del_fg: rgb(0xb82d35).into(),
                 diff_hunk_bg: rgb(0xf0f2f5).into(),
+                diff_comment_bg: rgb(0xf1f3fc).into(),
+                interactive: rgb(0x054dfd).into(),
                 diagram_cream: ToneStyle {
                     bg: rgb(0xf8f8f8).into(),
                     border: rgba(0x00000024).into(),
@@ -451,6 +463,8 @@ mod tests {
         assert_eq!(dark.mono_font_family.as_deref(), Some("OpenMono"));
         assert_eq!(dark.colors.background.as_deref(), Some("#161616"));
         assert_eq!(dark.colors.foreground.as_deref(), Some("#fafafa"));
+        assert_eq!(dark.colors.selection.as_deref(), Some("#a2bcff40"));
+        assert_ne!(dark.colors.selection, dark.colors.accent);
         let dark_hl = dark.highlight.as_ref().expect("dark highlight config");
         assert!(dark_hl.syntax.keyword.is_some());
         assert!(dark_hl.syntax.comment_doc.is_some());
@@ -462,6 +476,8 @@ mod tests {
         assert_eq!(light.mono_font_family.as_deref(), Some("OpenMono"));
         assert_eq!(light.colors.background.as_deref(), Some("#ffffff"));
         assert_eq!(light.colors.foreground.as_deref(), Some("#161616"));
+        assert_eq!(light.colors.selection.as_deref(), Some("#3b5cf629"));
+        assert_ne!(light.colors.selection, light.colors.accent);
         let light_hl = light.highlight.as_ref().expect("light highlight config");
         assert!(light_hl.syntax.keyword.is_some());
         assert!(light_hl.syntax.comment_doc.is_some());
