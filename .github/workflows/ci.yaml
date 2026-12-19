@@ -43,6 +43,7 @@ jobs:
       - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1.50.0
         with:
           version: '1.76.0'
+          github_token: ${{ github.token }}
       - run: buf lint
       - run: |
           if git cat-file -e origin/main:buf.yaml 2>/dev/null; then
