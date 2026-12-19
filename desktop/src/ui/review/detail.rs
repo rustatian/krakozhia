@@ -4,9 +4,9 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
-    ScrollHandle, ScrollStrategy, SharedString, Styled as _, Subscription, SystemNotification,
-    Task, WeakEntity, Window, div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
+    ScrollStrategy, SharedString, Styled as _, Subscription, SystemNotification, Task, WeakEntity,
+    Window, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
@@ -33,8 +33,8 @@ use crate::ui::code_diff::{
     build_diff_from_review,
 };
 use crate::ui::kit::{
-    ActionButtonSpec, ActionSize, ActionVariant, Metrics, action_button, empty_state, error_panel,
-    surface_card,
+    ActionButtonSpec, ActionSize, ActionVariant, Metrics, PaneResizeDrag, action_button,
+    empty_state, error_panel, surface_card,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
@@ -140,13 +140,6 @@ struct StreamSelectTarget {
     is_errored: bool,
 }
 
-/// Tracks an active pointer drag on the review changes file-tree resize handle.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct FilesPaneResizeDrag {
-    pub(super) start_x: Pixels,
-    pub(super) start_width: f32,
-}
-
 pub(super) const FILES_PANE_DEFAULT_W: f32 = 270.0;
 pub(super) const FILES_PANE_MIN_W: f32 = 220.0;
 pub(super) const FILES_PANE_MAX_W: f32 = 480.0;
@@ -234,7 +227,7 @@ pub struct ReviewDetailView {
     pub(crate) diff_state: Entity<DiffState>,
     pub(super) tree_state: Entity<TreeState>,
     pub(super) files_pane_width: f32,
-    pub(super) resizing_files_pane: Option<FilesPaneResizeDrag>,
+    pub(super) resizing_files_pane: Option<PaneResizeDrag>,
     pub(super) file_filter_input: Entity<InputState>,
     pub(super) files_pane_open: bool,
     pub(super) focused_mode: bool,

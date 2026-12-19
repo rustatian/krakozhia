@@ -4,8 +4,8 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, ClipboardItem, Div, ElementId, Entity,
-    Focusable as _, FontWeight, Hsla, InteractiveElement, Interactivity, IntoElement,
-    ParentElement as _, RenderOnce, ScrollHandle, SharedString, Stateful,
+    Focusable as _, FontWeight, Hsla, InteractiveElement, Interactivity, IntoElement, MouseButton,
+    ParentElement as _, Pixels, RenderOnce, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div, ease_out_quint, px,
 };
 use gpui_component::input::{Input, InputState, Textarea, TextareaState};
@@ -19,6 +19,124 @@ use gpui_kit_assets::IconName;
 use crate::assets::{ICON_MICRO, ICON_NAV, ICON_ROW, lucide_icon};
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
+
+/// Tracks an active horizontal pointer drag on a vertical split-pane resize divider.
+#[derive(Debug, Clone, Copy)]
+pub struct PaneResizeDrag {
+    pub start_x: Pixels,
+    pub start_width: f32,
+}
+
+/// Computes a clamped pane width from a resize drag delta. Set `invert` for right-side rails.
+pub fn clamp_pane_width(
+    start_width: f32,
+    delta_x: f32,
+    min_w: f32,
+    max_w: f32,
+    invert: bool,
+) -> f32 {
+    let raw = if invert {
+        start_width - delta_x
+    } else {
+        start_width + delta_x
+    };
+    raw.clamp(min_w, max_w)
+}
+
+/// Renders a 7px vertical resize divider centered on a 1px hairline rule with double-click reset.
+pub fn vertical_resize_handle(
+    id: impl Into<SharedString>,
+    dragging: bool,
+    palette: ThemePalette,
+    on_start: impl Fn(Pixels, &mut Window, &mut App) + 'static,
+    on_reset: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let id_shared: SharedString = id.into();
+    let group_name = SharedString::from(format!("{id_shared}-grp"));
+    let group_hover_name = group_name.clone();
+    let line_color = if dragging {
+        palette.accent
+    } else {
+        palette.border
+    };
+    let hover_color = if dragging {
+        palette.accent
+    } else {
+        palette.border_strong
+    };
+
+    div()
+        .id(id_shared)
+        .group(group_name)
+        .w(px(7.))
+        .h_full()
+        .flex_shrink_0()
+        .cursor_col_resize()
+        .flex()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, move |ev, window, cx| {
+            if ev.click_count >= 2 {
+                on_reset(window, cx);
+            } else {
+                on_start(ev.position.x, window, cx);
+            }
+        })
+        .child(
+            div()
+                .w(if dragging { px(2.) } else { px(1.) })
+                .h_full()
+                .bg(line_color)
+                .group_hover(group_hover_name, move |s| s.w(px(2.)).bg(hover_color)),
+        )
+        .into_any_element()
+}
+
+/// Renders a compact OpenCode-style file-tree filter input with a leading search icon and inline clear button.
+pub fn tree_filter_field(
+    clear_id: impl Into<ElementId>,
+    input: &Entity<InputState>,
+    has_value: bool,
+    palette: ThemePalette,
+    on_clear: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    h_flex()
+        .flex_shrink_0()
+        .w_full()
+        .min_w_0()
+        .h(px(28.))
+        .px(px(8.))
+        .gap(px(6.))
+        .rounded(px(Metrics::RADIUS_MD))
+        .bg(palette.bg)
+        .border_1()
+        .border_color(palette.border)
+        .items_center()
+        .child(lucide_icon(IconName::Search, px(13.), palette.fg_subtle))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(Input::new(input).appearance(false).small()),
+        )
+        .when(has_value, |el| {
+            el.child(
+                div()
+                    .id(clear_id)
+                    .w(px(18.))
+                    .h(px(18.))
+                    .flex_shrink_0()
+                    .rounded(px(Metrics::RADIUS_SM))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(palette.hover))
+                    .on_click(move |_, window, cx| on_clear(window, cx))
+                    .child(lucide_icon(IconName::X, px(12.), palette.fg_subtle)),
+            )
+        })
+        .into_any_element()
+}
 
 /// Spatial, radius, and typography tokens aligned with the Hex / OpenCode design system (4pt base).
 pub struct Metrics;
@@ -1774,5 +1892,84 @@ mod tests {
             visual_cx.debug_bounds("test-select-list").is_none(),
             "popover must dismiss after selection"
         );
+    }
+
+    #[test]
+    fn clamp_pane_width_handles_normal_inverted_and_bounds() {
+        struct ClampCase {
+            name: &'static str,
+            start: f32,
+            delta: f32,
+            min_w: f32,
+            max_w: f32,
+            invert: bool,
+            expected: f32,
+        }
+
+        let cases = [
+            ClampCase {
+                name: "left rail widens on positive delta",
+                start: 260.0,
+                delta: 40.0,
+                min_w: 200.0,
+                max_w: 440.0,
+                invert: false,
+                expected: 300.0,
+            },
+            ClampCase {
+                name: "left rail clamps to max",
+                start: 400.0,
+                delta: 120.0,
+                min_w: 200.0,
+                max_w: 440.0,
+                invert: false,
+                expected: 440.0,
+            },
+            ClampCase {
+                name: "left rail clamps to min",
+                start: 220.0,
+                delta: -80.0,
+                min_w: 200.0,
+                max_w: 440.0,
+                invert: false,
+                expected: 200.0,
+            },
+            ClampCase {
+                name: "right rail widens on negative delta",
+                start: 280.0,
+                delta: -50.0,
+                min_w: 220.0,
+                max_w: 480.0,
+                invert: true,
+                expected: 330.0,
+            },
+            ClampCase {
+                name: "right rail clamps to min on large positive delta",
+                start: 280.0,
+                delta: 100.0,
+                min_w: 220.0,
+                max_w: 480.0,
+                invert: true,
+                expected: 220.0,
+            },
+            ClampCase {
+                name: "zero delta preserves start width",
+                start: 270.0,
+                delta: 0.0,
+                min_w: 220.0,
+                max_w: 480.0,
+                invert: false,
+                expected: 270.0,
+            },
+        ];
+
+        for case in cases {
+            assert_eq!(
+                clamp_pane_width(case.start, case.delta, case.min_w, case.max_w, case.invert),
+                case.expected,
+                "case '{}' mismatch",
+                case.name
+            );
+        }
     }
 }

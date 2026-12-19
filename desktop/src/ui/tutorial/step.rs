@@ -6,8 +6,8 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::Input;
 use gpui_component::list::ListItem;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::tree::{TreeEntry, TreeItem, tree};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -26,8 +26,8 @@ use crate::ui::code_diff::{
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
     SegmentOption, action_button, composer_card, copy_button, disclosure_button, empty_state,
-    error_panel, markdown_view, neutral_badge, section_header, segmented_control, status_dot,
-    surface_card, tone_badge,
+    error_panel, markdown_view, neutral_badge, section_header, segmented_control, surface_card,
+    tone_badge, tree_filter_field,
 };
 use crate::ui::review::badges::{file_change_style, now_unix_secs};
 
@@ -131,22 +131,6 @@ pub(super) fn build_tutorial_file_tree_items(paths: &[String]) -> Vec<TreeItem> 
         root.insert(&parts, path, "");
     }
     into_tree_items_from_children(root.children)
-}
-
-fn render_indent_guides(depth: usize, palette: ThemePalette) -> gpui::Div {
-    let mut guides = h_flex().items_center().flex_shrink_0();
-    for _ in 0..depth {
-        guides = guides.child(
-            div()
-                .w(px(12.))
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .pl(px(5.))
-                .child(div().w(px(1.)).h_full().bg(palette.border.opacity(0.6))),
-        );
-    }
-    guides
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1438,43 +1422,21 @@ impl TutorialDetailView {
                 .bg(palette.surface)
                 .border_r_1()
                 .border_color(palette.border)
-                .p(px(10.))
+                .p(px(8.))
                 .gap(px(8.))
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                Input::new(&self.file_filter_input)
-                                    .small()
-                                    .h(px(Metrics::ROW_BTN_H))
-                                    .rounded(px(Metrics::RADIUS_SM)),
-                            ),
-                        )
-                        .when(!query.is_empty(), |el| {
-                            el.child(action_button(
-                                ActionButtonSpec {
-                                    id: "tut-file-filter-clear".into(),
-                                    label: None,
-                                    icon: Some(IconName::X),
-                                    variant: ActionVariant::Ghost,
-                                    size: ActionSize::Row,
-                                    disabled: false,
-                                    tooltip: Some("Clear filter".into()),
-                                    palette,
-                                },
-                                move |window, cx| {
-                                    view_clear.update(cx, |this, cx| {
-                                        this.file_filter_input.update(cx, |input, cx| {
-                                            input.clean(window, cx);
-                                        });
-                                    });
-                                },
-                            ))
-                        }),
-                )
+                .child(tree_filter_field(
+                    "tut-file-filter-clear",
+                    &self.file_filter_input,
+                    !query.is_empty(),
+                    palette,
+                    move |window, cx| {
+                        view_clear.update(cx, |this, cx| {
+                            this.file_filter_input.update(cx, |input, cx| {
+                                input.clean(window, cx);
+                            });
+                        });
+                    },
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -1497,11 +1459,18 @@ impl TutorialDetailView {
                                         );
                                     let counts =
                                         counts_by_file.get(path).copied().unwrap_or_default();
+                                    let tip_path = SharedString::from(click_path.clone());
+                                    let indent = 8.0 + entry.depth() as f32 * 16.0;
                                     ListItem::new(SharedString::from(format!("tut-tree-row-{ix}")))
                                         .selected(selected)
-                                        .pl(px(6.))
-                                        .pr(px(18.))
-                                        .py(px(4.))
+                                        .h(px(28.))
+                                        .py(px(0.))
+                                        .pl(px(indent))
+                                        .pr(px(8.))
+                                        .rounded(px(Metrics::RADIUS_MD))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip_path.clone()).build(window, cx)
+                                        })
                                         .on_click(move |_, window, cx| {
                                             entity_click.update(cx, |this, cx| {
                                                 this.select_file_by_path(&click_path, window, cx);
@@ -1512,26 +1481,25 @@ impl TutorialDetailView {
                                                 .w_full()
                                                 .items_center()
                                                 .justify_between()
-                                                .gap(px(4.))
+                                                .gap(px(6.))
                                                 .child(
                                                     h_flex()
                                                         .flex_1()
                                                         .min_w_0()
                                                         .items_center()
-                                                        .gap(px(5.))
-                                                        .child(render_indent_guides(
-                                                            entry.depth(),
-                                                            pal,
-                                                        ))
+                                                        .gap(px(6.))
                                                         .child(
                                                             FileTypeIcon::for_path(path)
-                                                                .render(px(ICON_ROW), pal),
+                                                                .render(px(14.), pal),
                                                         )
                                                         .child(
                                                             div()
                                                                 .flex_1()
                                                                 .min_w_0()
-                                                                .text_size(px(Metrics::TYPE_UI))
+                                                                .text_size(px(Metrics::TYPE_DESC))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
                                                                 .truncate()
                                                                 .text_color(if selected {
                                                                     pal.fg
@@ -1597,13 +1565,13 @@ impl TutorialDetailView {
                                                         })
                                                         .child(
                                                             div()
-                                                                .w(px(14.))
+                                                                .w(px(16.))
                                                                 .flex()
                                                                 .justify_center()
-                                                                .text_size(px(Metrics::TYPE_DESC))
+                                                                .text_size(px(Metrics::TYPE_META))
                                                                 .font_family(MONO_FONT)
                                                                 .font_weight(
-                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                    gpui::FontWeight::MEDIUM,
                                                                 )
                                                                 .text_color(ch.fg)
                                                                 .child(ch.label),
@@ -1613,63 +1581,124 @@ impl TutorialDetailView {
                                 } else {
                                     let dir_prefix =
                                         item.id.as_ref().strip_prefix("dir:").unwrap_or("");
-                                    let has_activity = counts_by_file.iter().any(|(p, c)| {
-                                        (c.notes > 0 || c.open_comments > 0)
-                                            && (dir_prefix.is_empty()
-                                                || p.starts_with(&format!("{dir_prefix}/")))
-                                    });
+                                    let tip_dir = SharedString::from(dir_prefix.to_string());
+                                    let mut dir_counts = TreeEntryCounts::default();
+                                    for (p, c) in &counts_by_file {
+                                        if dir_prefix.is_empty()
+                                            || p.starts_with(&format!("{dir_prefix}/"))
+                                        {
+                                            dir_counts.notes += c.notes;
+                                            dir_counts.open_comments += c.open_comments;
+                                        }
+                                    }
+                                    let indent = 8.0 + entry.depth() as f32 * 16.0;
                                     ListItem::new(SharedString::from(format!("tut-tree-dir-{ix}")))
                                         .selected(selected)
-                                        .pl(px(6.))
-                                        .pr(px(18.))
-                                        .py(px(4.))
+                                        .h(px(28.))
+                                        .py(px(0.))
+                                        .pl(px(indent))
+                                        .pr(px(8.))
+                                        .rounded(px(Metrics::RADIUS_MD))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip_dir.clone()).build(window, cx)
+                                        })
                                         .child(
                                             h_flex()
                                                 .w_full()
                                                 .items_center()
                                                 .justify_between()
-                                                .gap(px(4.))
+                                                .gap(px(6.))
                                                 .child(
                                                     h_flex()
                                                         .flex_1()
                                                         .min_w_0()
                                                         .items_center()
-                                                        .gap(px(5.))
-                                                        .child(render_indent_guides(
-                                                            entry.depth(),
-                                                            pal,
-                                                        ))
+                                                        .gap(px(6.))
                                                         .child(lucide_icon(
                                                             if entry.is_expanded() {
                                                                 IconName::ChevronDown
                                                             } else {
                                                                 IconName::ChevronRight
                                                             },
-                                                            px(ICON_MICRO),
+                                                            px(13.),
                                                             pal.fg_subtle,
-                                                        ))
-                                                        .child(lucide_icon(
-                                                            if entry.is_expanded() {
-                                                                IconName::FolderOpen
-                                                            } else {
-                                                                IconName::Folder
-                                                            },
-                                                            px(ICON_ROW),
-                                                            pal.fg_muted,
                                                         ))
                                                         .child(
                                                             div()
                                                                 .flex_1()
                                                                 .min_w_0()
-                                                                .text_size(px(Metrics::TYPE_UI))
+                                                                .text_size(px(Metrics::TYPE_DESC))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::MEDIUM,
+                                                                )
                                                                 .truncate()
-                                                                .text_color(pal.fg_muted)
+                                                                .text_color(if selected {
+                                                                    pal.fg
+                                                                } else {
+                                                                    pal.fg_muted
+                                                                })
                                                                 .child(item.label.clone()),
                                                         ),
                                                 )
-                                                .when(has_activity, |row| {
-                                                    row.child(status_dot(pal.aqua))
-                                                }),
+                                                .child(
+                                                    h_flex()
+                                                        .flex_shrink_0()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .when(dir_counts.notes > 0, |row| {
+                                                            row.child(
+                                                                h_flex()
+                                                                    .items_center()
+                                                                    .gap(px(2.))
+                                                                    .child(lucide_icon(
+                                                                        IconName::Info,
+                                                                        px(ICON_MICRO),
+                                                                        pal.info,
+                                                                    ))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(
+                                                                                Metrics::TYPE_DESC,
+                                                                            ))
+                                                                            .font_family(MONO_FONT)
+                                                                            .text_color(pal.info)
+                                                                            .child(format!(
+                                                                                "{}",
+                                                                                dir_counts.notes
+                                                                            )),
+                                                                    ),
+                                                            )
+                                                        })
+                                                        .when(
+                                                            dir_counts.notes == 0
+                                                                && dir_counts.open_comments > 0,
+                                                            |row| {
+                                                                row.child(
+                                                                    h_flex()
+                                                                        .items_center()
+                                                                        .gap(px(2.))
+                                                                        .child(lucide_icon(
+                                                                            IconName::MessageSquare,
+                                                                            px(ICON_MICRO),
+                                                                            pal.warn,
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(px(
+                                                                                    Metrics::TYPE_DESC,
+                                                                                ))
+                                                                                .font_family(MONO_FONT)
+                                                                                .text_color(pal.warn)
+                                                                                .child(format!(
+                                                                                    "{}",
+                                                                                    dir_counts
+                                                                                        .open_comments
+                                                                                )),
+                                                                        ),
+                                                                )
+                                                            },
+                                                        ),
+                                                ),
                                         )
                                 }
                             },

@@ -90,9 +90,9 @@ pub fn file_change_style(change_type: pb::FileChangeType, palette: ThemePalette)
         },
         pb::FileChangeType::Modified | pb::FileChangeType::Unspecified => BadgeColors {
             label: "M",
-            bg: palette.warn_bg,
-            border: palette.warn_border,
-            fg: palette.warn,
+            bg: palette.info_bg,
+            border: palette.info_border,
+            fg: palette.info,
         },
     }
 }

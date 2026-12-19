@@ -7,8 +7,8 @@ use gpui::{
     px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::Input;
 use gpui_component::list::ListItem;
+use gpui_component::tooltip::Tooltip;
 use gpui_component::tree::{TreeEntry, TreeItem, tree};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -26,12 +26,13 @@ use crate::ui::code_diff::{
 };
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, ComposerCancelSpec, ComposerCardSpec, Metrics,
-    SegmentOption, action_button, composer_card, empty_state, error_panel, markdown_view,
-    neutral_badge, segmented_control, status_dot, surface_card, tone_badge,
+    PaneResizeDrag, SegmentOption, action_button, clamp_pane_width, composer_card, empty_state,
+    error_panel, markdown_view, neutral_badge, segmented_control, surface_card, tone_badge,
+    tree_filter_field, vertical_resize_handle,
 };
 
 use super::badges::{file_change_style, finding_severity_style, now_unix_secs};
-use super::detail::{FILES_PANE_MAX_W, FILES_PANE_MIN_W, FilesPaneResizeDrag, ReviewDetailView};
+use super::detail::{FILES_PANE_DEFAULT_W, FILES_PANE_MAX_W, FILES_PANE_MIN_W, ReviewDetailView};
 use super::discussion::comment_author_label;
 
 #[derive(Default)]
@@ -44,7 +45,6 @@ struct TreeCounts {
 struct FolderIndicator {
     findings: usize,
     open_comments: usize,
-    unviewed_files: usize,
 }
 
 fn compact_dir(mut dir: DirBuilder) -> DirBuilder {
@@ -67,7 +67,6 @@ fn compact_dir(mut dir: DirBuilder) -> DirBuilder {
 fn compute_folder_indicators(
     files: &[&ReviewFileMeta],
     counts: &TreeCounts,
-    compare_mode: bool,
 ) -> HashMap<String, FolderIndicator> {
     let mut map: HashMap<String, FolderIndicator> = HashMap::new();
     for file in files {
@@ -77,7 +76,6 @@ fn compute_folder_indicators(
             .get(&file.path)
             .copied()
             .unwrap_or(0);
-        let unviewed = usize::from(!compare_mode && !file.viewed);
         let mut parts = file.path.split('/').filter(|s| !s.is_empty()).peekable();
         let mut prefix = String::new();
         while let Some(part) = parts.next() {
@@ -91,26 +89,9 @@ fn compute_folder_indicators(
             let entry = map.entry(prefix.clone()).or_default();
             entry.findings += findings;
             entry.open_comments += open_comments;
-            entry.unviewed_files += unviewed;
         }
     }
     map
-}
-
-fn render_indent_guides(depth: usize, palette: ThemePalette) -> impl IntoElement {
-    let guide_color = palette.border.opacity(0.6);
-    h_flex()
-        .items_center()
-        .flex_shrink_0()
-        .children((0..depth).map(move |_| {
-            div()
-                .w(px(12.))
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .pl(px(5.))
-                .child(div().w(px(1.)).h_full().bg(guide_color))
-        }))
 }
 
 #[derive(Default)]
@@ -504,7 +485,7 @@ impl ReviewDetailView {
         }
 
         let counts = self.compute_tree_counts(detail);
-        let folder_indicators = compute_folder_indicators(&filtered, &counts, compare_mode);
+        let folder_indicators = compute_folder_indicators(&filtered, &counts);
         let file_meta_map: HashMap<String, TreeFileMeta> = active_files
             .iter()
             .map(|f| {
@@ -531,44 +512,25 @@ impl ReviewDetailView {
                         .min_h_0()
                         .overflow_hidden()
                         .bg(palette.surface)
-                        .p(px(10.))
+                        .p(px(8.))
                         .gap(px(8.))
-                        .child(
-                            h_flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div().flex_1().min_w_0().child(
-                                        Input::new(&self.file_filter_input)
-                                            .small()
-                                            .h(px(Metrics::ROW_BTN_H))
-                                            .rounded(px(Metrics::RADIUS_SM)),
-                                    ),
-                                )
-                                .when(!self.file_filter_input.read(cx).value().is_empty(), |el| {
-                                    let view = view.clone();
-                                    el.child(action_button(
-                                        ActionButtonSpec {
-                                            id: "changes-clear-filter".into(),
-                                            label: None,
-                                            icon: Some(IconName::X),
-                                            variant: ActionVariant::Ghost,
-                                            size: ActionSize::Row,
-                                            disabled: false,
-                                            tooltip: Some("Clear filter".into()),
-                                            palette,
-                                        },
-                                        move |window, cx| {
-                                            view.update(cx, |this, cx| {
-                                                this.file_filter_input.update(cx, |input, cx| {
-                                                    input.clean(window, cx);
-                                                });
-                                            });
-                                        },
-                                    ))
-                                }),
-                        )
+                        .child({
+                            let has_filter = !self.file_filter_input.read(cx).value().is_empty();
+                            let view_clear = view.clone();
+                            tree_filter_field(
+                                "changes-clear-filter",
+                                &self.file_filter_input,
+                                has_filter,
+                                palette,
+                                move |window, cx| {
+                                    view_clear.update(cx, |this, cx| {
+                                        this.file_filter_input.update(cx, |input, cx| {
+                                            input.clean(window, cx);
+                                        });
+                                    });
+                                },
+                            )
+                        })
                         .when(!compare_mode, |el| {
                             let view = view.clone();
                             el.child(h_flex().flex_shrink_0().w_full().min_w_0().child(
@@ -623,13 +585,20 @@ impl ReviewDetailView {
                                             let is_viewed =
                                                 meta.is_some_and(|m| m.viewed) && !compare_mode;
 
+                                            let tip_path = SharedString::from(file_path.clone());
+                                            let indent = 8.0 + entry.depth() as f32 * 16.0;
                                             ListItem::new(SharedString::from(format!(
                                                 "tree-row-{ix}"
                                             )))
                                             .selected(selected)
-                                            .pl(px(6.))
-                                            .pr(px(18.))
-                                            .py(px(4.))
+                                            .h(px(28.))
+                                            .py(px(0.))
+                                            .pl(px(indent))
+                                            .pr(px(8.))
+                                            .rounded(px(Metrics::RADIUS_MD))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(tip_path.clone()).build(window, cx)
+                                            })
                                             .on_click(move |_, window, cx| {
                                                 entity_click.update(cx, |this, cx| {
                                                     this.select_file_by_path(
@@ -642,27 +611,27 @@ impl ReviewDetailView {
                                                     .w_full()
                                                     .items_center()
                                                     .justify_between()
-                                                    .gap(px(4.))
+                                                    .gap(px(6.))
                                                     .child(
                                                         h_flex()
                                                             .flex_1()
                                                             .min_w_0()
                                                             .items_center()
-                                                            .gap(px(5.))
-                                                            .child(render_indent_guides(
-                                                                entry.depth(),
-                                                                palette,
-                                                            ))
-                                                            .child(div().w(px(12.)).flex_shrink_0())
+                                                            .gap(px(6.))
                                                             .child(
                                                                 FileTypeIcon::for_path(path)
-                                                                    .render(px(ICON_ROW), palette),
+                                                                    .render(px(14.), palette),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .flex_1()
                                                                     .min_w_0()
-                                                                    .text_size(px(Metrics::TYPE_UI))
+                                                                    .text_size(px(
+                                                                        Metrics::TYPE_DESC,
+                                                                    ))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::MEDIUM,
+                                                                    )
                                                                     .truncate()
                                                                     .text_color(if selected {
                                                                         palette.fg
@@ -696,21 +665,21 @@ impl ReviewDetailView {
                                                             .when(is_viewed, |row| {
                                                                 row.child(lucide_icon(
                                                                     IconName::Check,
-                                                                    px(ICON_MICRO),
+                                                                    px(12.),
                                                                     palette.ok,
                                                                 ))
                                                             })
                                                             .child(
                                                                 div()
-                                                                    .w(px(14.))
+                                                                    .w(px(16.))
                                                                     .flex()
                                                                     .justify_center()
                                                                     .text_size(px(
-                                                                        Metrics::TYPE_DESC,
+                                                                        Metrics::TYPE_META,
                                                                     ))
                                                                     .font_family(MONO_FONT)
                                                                     .font_weight(
-                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                        gpui::FontWeight::MEDIUM,
                                                                     )
                                                                     .text_color(ch_style.fg)
                                                                     .child(ch_style.label),
@@ -720,56 +689,55 @@ impl ReviewDetailView {
                                         } else {
                                             let dir_path =
                                                 id_str.strip_prefix("dir:").unwrap_or(id_str);
+                                            let tip_dir = SharedString::from(dir_path.to_string());
                                             let ind = folder_indicators
                                                 .get(dir_path)
                                                 .copied()
                                                 .unwrap_or_default();
+                                            let indent = 8.0 + entry.depth() as f32 * 16.0;
                                             ListItem::new(SharedString::from(format!(
                                                 "tree-dir-{ix}"
                                             )))
                                             .selected(selected)
-                                            .pl(px(6.))
-                                            .pr(px(18.))
-                                            .py(px(4.))
+                                            .h(px(28.))
+                                            .py(px(0.))
+                                            .pl(px(indent))
+                                            .pr(px(8.))
+                                            .rounded(px(Metrics::RADIUS_MD))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(tip_dir.clone()).build(window, cx)
+                                            })
                                             .child(
                                                 h_flex()
                                                     .w_full()
                                                     .items_center()
                                                     .justify_between()
-                                                    .gap(px(4.))
+                                                    .gap(px(6.))
                                                     .child(
                                                         h_flex()
                                                             .flex_1()
                                                             .min_w_0()
                                                             .items_center()
-                                                            .gap(px(5.))
-                                                            .child(render_indent_guides(
-                                                                entry.depth(),
-                                                                palette,
-                                                            ))
+                                                            .gap(px(6.))
                                                             .child(lucide_icon(
                                                                 if entry.is_expanded() {
                                                                     IconName::ChevronDown
                                                                 } else {
                                                                     IconName::ChevronRight
                                                                 },
-                                                                px(ICON_MICRO),
+                                                                px(13.),
                                                                 palette.fg_subtle,
-                                                            ))
-                                                            .child(lucide_icon(
-                                                                if entry.is_expanded() {
-                                                                    IconName::FolderOpen
-                                                                } else {
-                                                                    IconName::Folder
-                                                                },
-                                                                px(ICON_ROW),
-                                                                palette.fg_muted,
                                                             ))
                                                             .child(
                                                                 div()
                                                                     .flex_1()
                                                                     .min_w_0()
-                                                                    .text_size(px(Metrics::TYPE_UI))
+                                                                    .text_size(px(
+                                                                        Metrics::TYPE_DESC,
+                                                                    ))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::MEDIUM,
+                                                                    )
                                                                     .text_color(if selected {
                                                                         palette.fg
                                                                     } else {
@@ -803,17 +771,6 @@ impl ReviewDetailView {
                                                                         ),
                                                                     )
                                                                 },
-                                                            )
-                                                            .when(
-                                                                ind.findings == 0
-                                                                    && ind.open_comments == 0
-                                                                    && ind.unviewed_files > 0
-                                                                    && !compare_mode,
-                                                                |row| {
-                                                                    row.child(status_dot(
-                                                                        palette.info.opacity(0.75),
-                                                                    ))
-                                                                },
                                                             ),
                                                     ),
                                             )
@@ -835,37 +792,31 @@ impl ReviewDetailView {
 
         let is_dragging = self.resizing_files_pane.is_some();
         let view_drag_down = view.clone();
+        let view_drag_reset = view.clone();
         let view_drag_move = view.clone();
         let view_drag_up = view.clone();
         let view_drag_out = view;
 
-        let resize_handle = div()
-            .id("review-changes-resize-handle")
-            .w(px(4.))
-            .h_full()
-            .flex_shrink_0()
-            .cursor_col_resize()
-            .flex()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                view_drag_down.update(cx, |this, _| {
-                    this.resizing_files_pane = Some(FilesPaneResizeDrag {
-                        start_x: ev.position.x,
+        let resize_handle = vertical_resize_handle(
+            "review-changes-resize-handle",
+            is_dragging,
+            palette,
+            move |start_x, _, cx| {
+                view_drag_down.update(cx, |this, cx| {
+                    this.resizing_files_pane = Some(PaneResizeDrag {
+                        start_x,
                         start_width: this.files_pane_width,
                     });
+                    cx.notify();
                 });
-            })
-            .child(
-                div()
-                    .w(px(1.))
-                    .h_full()
-                    .bg(if is_dragging {
-                        palette.accent
-                    } else {
-                        palette.border
-                    })
-                    .hover(move |s| s.bg(palette.border_strong)),
-            );
+            },
+            move |_, cx| {
+                view_drag_reset.update(cx, |this, cx| {
+                    this.files_pane_width = FILES_PANE_DEFAULT_W;
+                    cx.notify();
+                });
+            },
+        );
 
         v_flex()
             .flex_1()
@@ -886,8 +837,13 @@ impl ReviewDetailView {
                         view_drag_move.update(cx, |this, cx| {
                             if let Some(drag) = this.resizing_files_pane {
                                 let delta = f32::from(ev.position.x - drag.start_x);
-                                let next = (drag.start_width + delta)
-                                    .clamp(FILES_PANE_MIN_W, FILES_PANE_MAX_W);
+                                let next = clamp_pane_width(
+                                    drag.start_width,
+                                    delta,
+                                    FILES_PANE_MIN_W,
+                                    FILES_PANE_MAX_W,
+                                    false,
+                                );
                                 if (next - this.files_pane_width).abs() > 0.5 {
                                     this.files_pane_width = next;
                                     cx.notify();
@@ -1948,46 +1904,31 @@ mod tests {
 
         struct Case {
             name: &'static str,
-            compare_mode: bool,
             dir: &'static str,
             expected: FolderIndicator,
         }
 
         let cases = [
             Case {
-                name: "normal mode rolls up findings comments and unviewed files to root dir",
-                compare_mode: false,
+                name: "rolls up findings and comments to root dir",
                 dir: "src",
                 expected: FolderIndicator {
                     findings: 2,
                     open_comments: 4,
-                    unviewed_files: 2,
                 },
             },
             Case {
-                name: "normal mode rolls up compacted nested chain prefixes",
-                compare_mode: false,
+                name: "rolls up compacted nested chain prefixes",
                 dir: "src/ui/review",
                 expected: FolderIndicator {
                     findings: 2,
                     open_comments: 3,
-                    unviewed_files: 1,
-                },
-            },
-            Case {
-                name: "compare mode zeroes unviewed_files indicator",
-                compare_mode: true,
-                dir: "src",
-                expected: FolderIndicator {
-                    findings: 2,
-                    open_comments: 4,
-                    unviewed_files: 0,
                 },
             },
         ];
 
+        let map = compute_folder_indicators(&refs, &counts);
         for case in cases {
-            let map = compute_folder_indicators(&refs, &counts, case.compare_mode);
             assert_eq!(
                 map.get(case.dir).copied().unwrap_or_default(),
                 case.expected,
