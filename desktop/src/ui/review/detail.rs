@@ -686,6 +686,37 @@ impl ReviewDetailView {
         }
     }
 
+    /// Returns the loaded review title, if available.
+    pub(crate) fn review_title(&self) -> Option<&str> {
+        self.detail
+            .as_ref()
+            .map(|d| d.review.title.as_str())
+            .filter(|title| !title.trim().is_empty())
+    }
+
+    /// Returns project, revision, non-context file count, and line delta totals for the bottom status bar.
+    pub(crate) fn status_bar_metrics(&self) -> Option<crate::ui::status_bar::ReviewBarMetrics> {
+        let detail = self.detail.as_ref()?;
+        let mut file_count = 0usize;
+        let mut added_lines = 0i32;
+        let mut deleted_lines = 0i32;
+        for file in self.active_files_meta(detail) {
+            if file.change_type == pb::FileChangeType::Context {
+                continue;
+            }
+            file_count += 1;
+            added_lines += file.added_lines;
+            deleted_lines += file.deleted_lines;
+        }
+        Some(crate::ui::status_bar::ReviewBarMetrics {
+            project: detail.review.project.clone(),
+            revision: self.viewed_revision.max(detail.review.current_revision),
+            file_count,
+            added_lines,
+            deleted_lines,
+        })
+    }
+
     fn apply_loaded_detail(
         &mut self,
         mut detail: ReviewDetail,

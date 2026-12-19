@@ -18,34 +18,47 @@ use crate::api::{
     ConnectionConfig, ConnectionState, GrpcClient, JobWatchSnapshot, JobWatchSubscription,
     ServerMeta, StoreSummary, StreamEvent, normalize_grpc_url,
 };
-use crate::state::{AppRoute, DesktopSettings, read_api_token};
+use crate::state::{
+    AppRoute, DesktopSettings, NavHistory, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal,
+    read_api_token,
+};
 use crate::theme::{
     GruvboxPalette, ThemePreference, apply_prepared_theme, apply_theme, prepare_theme,
 };
 
 use super::actions::{
-    CycleTheme, NavigateHome, NavigateJobs, NavigateLearnings, NavigateResources, NavigateReviews,
-    NavigateTutorials, OpenCommandSearch, OpenSettings, QuitApp, SHELL_CONTEXT, ToggleRail,
+    CycleTheme, NavigateBack, NavigateForward, NavigateHome, NavigateJobs, NavigateLearnings,
+    NavigateResources, NavigateReviews, NavigateTutorials, OpenCommandSearch, OpenSettings,
+    QuitApp, SHELL_CONTEXT, ToggleRail,
 };
 use super::command_search::{CommandSearch, CommandSearchEvent};
 use super::push_toast;
-use super::rail::{NavigateHandler, ToggleHandler, render_rail};
+use super::rail::{NavigateHandler, RailHandlers, RailProps, ToggleHandler, render_rail};
 use super::review::{
     ReviewDetailEvent, ReviewDetailView, ReviewsInboxEvent, ReviewsInboxView,
     parse_review_notification_tag,
 };
 use super::settings_view::{SettingsEvent, SettingsView};
-use super::titlebar::{TitlebarProps, render_titlebar};
+use super::status_bar::{ReviewBarMetrics, StatusBarHandlers, StatusBarProps, render_status_bar};
+use super::titlebar::{TitlebarHandlers, TitlebarProps, render_titlebar};
 
 const JOB_POLL_INTERVAL_SECS: i32 = 5;
 const DEFAULT_META_RETRY_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_META_RETRY_BACKOFF: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NavTransition {
+    Record,
+    History,
+}
 
 /// Root workspace view hosting the macOS titlebar, collapsible rail, active route, and Cmd+K search overlay.
 pub struct AppShell {
     settings: DesktopSettings,
     pub(crate) settings_path: PathBuf,
     route: AppRoute,
+    nav_history: NavHistory,
+    active_reviews_expanded: bool,
     connection_state: ConnectionState,
     last_meta: Option<ServerMeta>,
     connection_generation: u64,
@@ -56,6 +69,7 @@ pub struct AppShell {
     meta_task: Option<Task<()>>,
     pub(crate) boot_task: Option<Task<()>>,
     url_task: Option<Task<()>>,
+    pub(crate) workspace_store: Entity<WorkspaceStore>,
     pub(crate) settings_view: Entity<SettingsView>,
     pub(crate) command_search: Entity<CommandSearch>,
     pub(crate) reviews_inbox: Entity<ReviewsInboxView>,
@@ -212,6 +226,10 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let workspace_store = cx.new(|_| WorkspaceStore::new());
+        cx.set_global(WorkspaceStoreGlobal(workspace_store.clone()));
+        let workspace_sub = cx.observe(&workspace_store, |_, _, cx| cx.notify());
+
         let settings_view =
             cx.new(|cx| SettingsView::new(&settings, &settings_path, false, window, cx));
         let command_search = cx.new(|cx| CommandSearch::new(window, cx));
@@ -293,6 +311,8 @@ impl AppShell {
             settings,
             settings_path,
             route: AppRoute::Home,
+            nav_history: NavHistory::default(),
+            active_reviews_expanded: true,
             connection_state: ConnectionState::Disconnected,
             last_meta: None,
             connection_generation: 0,
@@ -303,6 +323,7 @@ impl AppShell {
             meta_task: None,
             boot_task: None,
             url_task: None,
+            workspace_store,
             settings_view,
             command_search,
             reviews_inbox,
@@ -311,7 +332,13 @@ impl AppShell {
             window_handle: window.window_handle(),
             search_open: false,
             focus_handle: cx.focus_handle(),
-            _subscriptions: vec![settings_sub, search_sub, reviews_sub, appearance_sub],
+            _subscriptions: vec![
+                workspace_sub,
+                settings_sub,
+                search_sub,
+                reviews_sub,
+                appearance_sub,
+            ],
         };
 
         shell.focus_handle.focus(window, cx);
@@ -508,18 +535,20 @@ impl AppShell {
         }
     }
 
-    /// Switches the active view route, confirming before discarding unsent review drafts.
-    pub fn navigate(&mut self, route: AppRoute, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_leave_review_then(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_proceed: impl Fn(&mut Self, &mut Window, &mut Context<Self>) -> bool + Clone + 'static,
+    ) {
         if matches!(self.route, AppRoute::ReviewDetail { .. })
-            && self.route != route
             && let Some(detail) = &self.review_detail
             && detail.read(cx).has_unsent_drafts(cx)
         {
             let weak: WeakEntity<Self> = cx.entity().downgrade();
-            let next_route = route;
             window.open_alert_dialog(cx, move |alert: AlertDialog, _, _| {
                 let weak = weak.clone();
-                let next_route = next_route.clone();
+                let on_proceed = on_proceed.clone();
                 alert
                     .confirm()
                     .title("Discard unsent review drafts?")
@@ -528,18 +557,59 @@ impl AppShell {
                     .ok_variant(ButtonVariant::Danger)
                     .cancel_text("Stay")
                     .on_ok(move |_, window, cx| {
-                        let next_route = next_route.clone();
+                        let on_proceed = on_proceed.clone();
                         let closed = weak
-                            .update(cx, |this, cx| {
-                                this.navigate_confirmed(next_route, window, cx)
-                            })
+                            .update(cx, |this, cx| on_proceed(this, window, cx))
                             .unwrap_or(false);
                         !closed
                     })
             });
             return;
         }
-        self.navigate_confirmed(route, window, cx);
+        let _ = on_proceed(self, window, cx);
+    }
+
+    /// Switches the active view route, confirming before discarding unsent review drafts.
+    pub fn navigate(&mut self, route: AppRoute, window: &mut Window, cx: &mut Context<Self>) {
+        if self.route == route {
+            self.close_command_search(window, cx);
+            return;
+        }
+        self.confirm_leave_review_then(window, cx, move |this, window, cx| {
+            this.navigate_confirmed(route.clone(), window, cx)
+        });
+    }
+
+    /// Steps backward in navigation history, prompting before discarding unsent review drafts.
+    pub fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.nav_history.can_back() {
+            return;
+        }
+        self.confirm_leave_review_then(window, cx, |this, window, cx| {
+            let Some(target) = this.nav_history.go_back(this.route.clone()) else {
+                return false;
+            };
+            this.apply_navigation(target, NavTransition::History, window, cx)
+        });
+    }
+
+    /// Steps forward in navigation history, prompting before discarding unsent review drafts.
+    pub fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.nav_history.can_forward() {
+            return;
+        }
+        self.confirm_leave_review_then(window, cx, |this, window, cx| {
+            let Some(target) = this.nav_history.go_forward(this.route.clone()) else {
+                return false;
+            };
+            this.apply_navigation(target, NavTransition::History, window, cx)
+        });
+    }
+
+    /// Toggles sidebar active-reviews quick-jump list visibility.
+    pub fn toggle_active_reviews(&mut self, cx: &mut Context<Self>) {
+        self.active_reviews_expanded = !self.active_reviews_expanded;
+        cx.notify();
     }
 
     pub(crate) fn navigate_confirmed(
@@ -548,6 +618,19 @@ impl AppShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.apply_navigation(route, NavTransition::Record, window, cx)
+    }
+
+    fn apply_navigation(
+        &mut self,
+        route: AppRoute,
+        transition: NavTransition,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if transition == NavTransition::Record && self.route != route {
+            self.nav_history.push(self.route.clone());
+        }
         let leaving_detail = matches!(self.route, AppRoute::ReviewDetail { .. })
             && self.route != route
             && self.review_detail.is_some();
@@ -1049,6 +1132,48 @@ impl AppShell {
         }
     }
 
+    fn detail_title<'a>(
+        &'a self,
+        workspace: &'a WorkspaceState,
+        cx: &'a gpui::App,
+    ) -> Option<&'a str> {
+        match &self.route {
+            AppRoute::ReviewDetail { id } => self
+                .review_detail
+                .as_ref()
+                .and_then(|detail| detail.read(cx).review_title())
+                .or_else(|| workspace.review_title(id)),
+            AppRoute::TutorialDetail { id } => workspace.tutorial_title(id),
+            _ => None,
+        }
+    }
+
+    fn active_review_metrics(
+        &self,
+        workspace: &WorkspaceState,
+        cx: &gpui::App,
+    ) -> Option<ReviewBarMetrics> {
+        let AppRoute::ReviewDetail { id } = &self.route else {
+            return None;
+        };
+        self.review_detail
+            .as_ref()
+            .and_then(|detail| detail.read(cx).status_bar_metrics())
+            .or_else(|| {
+                workspace
+                    .reviews
+                    .iter()
+                    .find(|r| &r.review.id == id)
+                    .map(|summary| ReviewBarMetrics {
+                        project: summary.review.project.clone(),
+                        revision: summary.review.current_revision,
+                        file_count: summary.file_count.max(0) as usize,
+                        added_lines: summary.added_lines,
+                        deleted_lines: summary.deleted_lines,
+                    })
+            })
+    }
+
     fn render_content(&self, palette: GruvboxPalette, cx: &mut Context<Self>) -> AnyElement {
         match &self.route {
             AppRoute::Home => self.render_home(palette, cx),
@@ -1153,53 +1278,118 @@ impl Render for AppShell {
         let palette = GruvboxPalette::for_mode(cx.theme().mode);
         let shell_entity = cx.entity();
 
-        let on_navigate: NavigateHandler = {
-            let shell = shell_entity.clone();
-            Rc::new(move |route, window, cx| {
-                shell.update(cx, |this, cx| this.navigate(route, window, cx));
-            })
-        };
-        let on_toggle_collapse: ToggleHandler = {
-            let shell = shell_entity.clone();
-            Rc::new(move |window, cx| {
-                shell.update(cx, |this, cx| this.toggle_rail(window, cx));
-            })
-        };
+        let (titlebar, rail, status_bar) = {
+            let workspace = &self.workspace_store.read(cx).state;
+            let detail_title = self.detail_title(workspace, cx);
+            let active_review_metrics = self.active_review_metrics(workspace, cx);
 
-        let titlebar = render_titlebar(
-            TitlebarProps {
-                route: &self.route,
-                connection_state: &self.connection_state,
-                theme_pref: self.settings.theme,
-                palette,
-            },
-            {
+            let on_navigate: NavigateHandler = {
                 let shell = shell_entity.clone();
-                move |window, cx| {
+                Rc::new(move |route, window, cx| {
+                    shell.update(cx, |this, cx| this.navigate(route, window, cx));
+                })
+            };
+            let on_toggle_collapse: ToggleHandler = {
+                let shell = shell_entity.clone();
+                Rc::new(move |window, cx| {
+                    shell.update(cx, |this, cx| this.toggle_rail(window, cx));
+                })
+            };
+
+            let on_open_search: ToggleHandler = {
+                let shell = shell_entity.clone();
+                Rc::new(move |window, cx| {
                     shell.update(cx, |this, cx| this.open_command_search(window, cx));
-                }
-            },
-            {
-                let shell = shell_entity.clone();
-                move |window, cx| {
-                    shell.update(cx, |this, cx| this.cycle_theme(window, cx));
-                }
-            },
-            {
-                let shell = shell_entity;
-                move |window, cx| {
-                    shell.update(cx, |this, cx| this.navigate(AppRoute::Settings, window, cx));
-                }
-            },
-        );
+                })
+            };
 
-        let rail = render_rail(
-            self.route.nav_section(),
-            self.settings.rail_collapsed,
-            palette,
-            on_navigate,
-            on_toggle_collapse,
-        );
+            let titlebar = render_titlebar(
+                TitlebarProps {
+                    route: &self.route,
+                    detail_title,
+                    connection_state: &self.connection_state,
+                    stream_status: &workspace.stream_status,
+                    can_back: self.nav_history.can_back(),
+                    can_forward: self.nav_history.can_forward(),
+                    rail_collapsed: self.settings.rail_collapsed,
+                    theme_pref: self.settings.theme,
+                    palette,
+                },
+                TitlebarHandlers {
+                    on_toggle_rail: Rc::clone(&on_toggle_collapse),
+                    on_back: {
+                        let shell = shell_entity.clone();
+                        Rc::new(move |window, cx| {
+                            shell.update(cx, |this, cx| this.navigate_back(window, cx));
+                        })
+                    },
+                    on_forward: {
+                        let shell = shell_entity.clone();
+                        Rc::new(move |window, cx| {
+                            shell.update(cx, |this, cx| this.navigate_forward(window, cx));
+                        })
+                    },
+                    on_navigate: Rc::clone(&on_navigate),
+                    on_open_search: Rc::clone(&on_open_search),
+                    on_cycle_theme: {
+                        let shell = shell_entity.clone();
+                        Rc::new(move |window, cx| {
+                            shell.update(cx, |this, cx| this.cycle_theme(window, cx));
+                        })
+                    },
+                    on_open_settings: {
+                        let shell = shell_entity.clone();
+                        Rc::new(move |window, cx| {
+                            shell.update(cx, |this, cx| {
+                                this.navigate(AppRoute::Settings, window, cx)
+                            });
+                        })
+                    },
+                },
+            );
+
+            let rail = render_rail(
+                RailProps {
+                    active_section: self.route.nav_section(),
+                    active_route: &self.route,
+                    collapsed: self.settings.rail_collapsed,
+                    active_reviews_expanded: self.active_reviews_expanded,
+                    workspace,
+                    connection_state: &self.connection_state,
+                    palette,
+                },
+                RailHandlers {
+                    on_navigate: Rc::clone(&on_navigate),
+                    on_toggle_collapse,
+                    on_toggle_active_reviews: {
+                        let shell = shell_entity;
+                        Rc::new(move |_window, cx| {
+                            shell.update(cx, |this, cx| this.toggle_active_reviews(cx));
+                        })
+                    },
+                },
+            );
+
+            let status_bar = render_status_bar(
+                StatusBarProps {
+                    route: &self.route,
+                    grpc_url: &self.settings.grpc_url,
+                    connection_state: &self.connection_state,
+                    workspace,
+                    active_review_metrics,
+                    palette,
+                },
+                StatusBarHandlers {
+                    on_navigate,
+                    on_open_url: Rc::new(move |url, _window, cx| {
+                        cx.open_url(&url);
+                    }),
+                    on_open_search,
+                },
+            );
+
+            (titlebar, rail, status_bar)
+        };
 
         let content = self.render_content(palette, cx);
         let workspace_body = match &self.route {
@@ -1237,6 +1427,12 @@ impl Render for AppShell {
             .on_action(cx.listener(|this, _: &CycleTheme, window, cx| {
                 this.cycle_theme(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
+                this.navigate_back(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateForward, window, cx| {
+                this.navigate_forward(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &NavigateHome, window, cx| {
                 this.navigate(AppRoute::Home, window, cx);
             }))
@@ -1273,6 +1469,7 @@ impl Render for AppShell {
                     .child(rail)
                     .child(workspace_body),
             )
+            .child(status_bar)
             .when(self.search_open, |el| {
                 el.child(
                     div()

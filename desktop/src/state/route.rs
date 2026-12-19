@@ -1,4 +1,8 @@
+use std::collections::VecDeque;
+
 use url::Url;
+
+const MAX_NAV_HISTORY: usize = 64;
 
 /// Top-level navigation section highlighted in the sidebar rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -12,6 +16,63 @@ pub enum NavSection {
     Prompts,
     Jobs,
     Settings,
+}
+
+/// Interactive segment displayed in the macOS titlebar breadcrumb trail.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreadcrumbSegment {
+    pub label: String,
+    pub route: Option<AppRoute>,
+}
+
+/// Bounded back/forward navigation stack preserving recent desktop routes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NavHistory {
+    back: VecDeque<AppRoute>,
+    forward: VecDeque<AppRoute>,
+}
+
+impl NavHistory {
+    /// Records the previous route before moving to a new destination and clears forward history.
+    pub fn push(&mut self, previous: AppRoute) {
+        if self.back.back() != Some(&previous) {
+            self.back.push_back(previous);
+            while self.back.len() > MAX_NAV_HISTORY {
+                self.back.pop_front();
+            }
+        }
+        self.forward.clear();
+    }
+
+    /// Pops the previous route and pushes `current` onto the forward stack.
+    pub fn go_back(&mut self, current: AppRoute) -> Option<AppRoute> {
+        let target = self.back.pop_back()?;
+        self.forward.push_back(current);
+        while self.forward.len() > MAX_NAV_HISTORY {
+            self.forward.pop_front();
+        }
+        Some(target)
+    }
+
+    /// Pops the next route from forward history and pushes `current` onto the back stack.
+    pub fn go_forward(&mut self, current: AppRoute) -> Option<AppRoute> {
+        let target = self.forward.pop_back()?;
+        self.back.push_back(current);
+        while self.back.len() > MAX_NAV_HISTORY {
+            self.back.pop_front();
+        }
+        Some(target)
+    }
+
+    /// Returns true when at least one previous route can be popped.
+    pub fn can_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    /// Returns true when at least one forward route can be popped.
+    pub fn can_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
 }
 
 /// Desktop application route state and deep-link target.
@@ -220,6 +281,142 @@ impl AppRoute {
             Self::Prompts => "Krakozhia / Prompts".to_string(),
             Self::Jobs => "Krakozhia / Jobs".to_string(),
             Self::Settings => "Krakozhia / Settings".to_string(),
+        }
+    }
+
+    /// Returns clickable breadcrumb segments with optional live titles for entity routes.
+    pub fn breadcrumb_segments(&self, detail_title: Option<&str>) -> Vec<BreadcrumbSegment> {
+        let root = BreadcrumbSegment {
+            label: "Krakozhia".to_string(),
+            route: Some(Self::Home),
+        };
+        let resolved_detail = |fallback: &str| -> String {
+            detail_title
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .unwrap_or(fallback)
+                .to_string()
+        };
+
+        match self {
+            Self::Home => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Dashboard".to_string(),
+                    route: None,
+                },
+            ],
+            Self::Project { name } => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Projects".to_string(),
+                    route: Some(Self::Home),
+                },
+                BreadcrumbSegment {
+                    label: name.clone(),
+                    route: None,
+                },
+            ],
+            Self::Reviews => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Reviews".to_string(),
+                    route: None,
+                },
+            ],
+            Self::ReviewDetail { id } => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Reviews".to_string(),
+                    route: Some(Self::Reviews),
+                },
+                BreadcrumbSegment {
+                    label: resolved_detail(id),
+                    route: None,
+                },
+            ],
+            Self::Tutorials => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Tutorials".to_string(),
+                    route: None,
+                },
+            ],
+            Self::TutorialDetail { id } => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Tutorials".to_string(),
+                    route: Some(Self::Tutorials),
+                },
+                BreadcrumbSegment {
+                    label: resolved_detail(id),
+                    route: None,
+                },
+            ],
+            Self::Document { id } => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Documents".to_string(),
+                    route: Some(Self::Home),
+                },
+                BreadcrumbSegment {
+                    label: resolved_detail(id),
+                    route: None,
+                },
+            ],
+            Self::Note { id } => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Notes".to_string(),
+                    route: Some(Self::Home),
+                },
+                BreadcrumbSegment {
+                    label: resolved_detail(id),
+                    route: None,
+                },
+            ],
+            Self::Learnings => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Learnings".to_string(),
+                    route: None,
+                },
+            ],
+            Self::Resources => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Resources".to_string(),
+                    route: None,
+                },
+            ],
+            Self::Instructions => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Instructions".to_string(),
+                    route: None,
+                },
+            ],
+            Self::Prompts => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Prompts".to_string(),
+                    route: None,
+                },
+            ],
+            Self::Jobs => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Jobs".to_string(),
+                    route: None,
+                },
+            ],
+            Self::Settings => vec![
+                root,
+                BreadcrumbSegment {
+                    label: "Settings".to_string(),
+                    route: None,
+                },
+            ],
         }
     }
 }
@@ -449,5 +646,76 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn nav_history_tracks_back_forward_and_bounds() {
+        let mut history = NavHistory::default();
+        assert!(!history.can_back());
+        assert!(!history.can_forward());
+
+        history.push(AppRoute::Home);
+        history.push(AppRoute::Reviews);
+        assert!(history.can_back());
+        assert!(!history.can_forward());
+
+        let prev = history.go_back(AppRoute::ReviewDetail {
+            id: "rev_1".to_string(),
+        });
+        assert_eq!(prev, Some(AppRoute::Reviews));
+        assert!(history.can_back());
+        assert!(history.can_forward());
+
+        let fwd = history.go_forward(AppRoute::Reviews);
+        assert_eq!(
+            fwd,
+            Some(AppRoute::ReviewDetail {
+                id: "rev_1".to_string()
+            })
+        );
+        assert!(!history.can_forward());
+
+        // New navigation clears forward stack.
+        let _ = history.go_back(AppRoute::ReviewDetail {
+            id: "rev_1".to_string(),
+        });
+        history.push(AppRoute::Tutorials);
+        assert!(!history.can_forward());
+
+        for idx in 0..80 {
+            history.push(AppRoute::Project {
+                name: format!("proj_{idx}"),
+            });
+        }
+        let mut popped = 0;
+        while history.go_back(AppRoute::Home).is_some() {
+            popped += 1;
+        }
+        assert_eq!(popped, MAX_NAV_HISTORY);
+    }
+
+    #[test]
+    fn breadcrumb_segments_use_detail_titles_and_clickable_parents() {
+        let segs = AppRoute::ReviewDetail {
+            id: "rev_abc".to_string(),
+        }
+        .breadcrumb_segments(Some("Fix auth race"));
+        assert_eq!(
+            segs,
+            vec![
+                BreadcrumbSegment {
+                    label: "Krakozhia".to_string(),
+                    route: Some(AppRoute::Home),
+                },
+                BreadcrumbSegment {
+                    label: "Reviews".to_string(),
+                    route: Some(AppRoute::Reviews),
+                },
+                BreadcrumbSegment {
+                    label: "Fix auth race".to_string(),
+                    route: None,
+                },
+            ]
+        );
     }
 }
