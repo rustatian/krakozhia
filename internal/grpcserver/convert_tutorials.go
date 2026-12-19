@@ -466,9 +466,10 @@ func tutorialEventToProto(ctx context.Context, svc *tutorialsvc.Service, ev *api
 	}
 	var tutStatus pb.TutorialStatus
 	var commentStatus pb.CommentStatus
-	if ev.Event == "comment.status" {
+	switch ev.Event {
+	case "comment.status", "comment.replied":
 		commentStatus = commentStatusToProto(ev.Status)
-	} else {
+	default:
 		tutStatus = tutorialStatusToProto(ev.Status)
 	}
 	var summary *pb.TutorialSummary

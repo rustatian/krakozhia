@@ -489,6 +489,22 @@ func (h *tutorialEventHub) onlineWorkerCount() int {
 	return len(h.globalWorkers)
 }
 
+func (h *tutorialEventHub) hasSubscribers(tutorialID string) bool {
+	if h == nil || tutorialID == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	if len(h.globalWorkers) > 0 {
+		return true
+	}
+	room := h.rooms[tutorialID]
+	return room != nil && len(room.subs) > 0
+}
+
 func (h *tutorialEventHub) buildPresenceLocked(tutorialID string, room *tutorialRoom, now time.Time) api.TutorialEvent {
 	workers := len(h.globalWorkers) + room.watchers
 	status := room.presenceStatus(len(h.globalWorkers), now)

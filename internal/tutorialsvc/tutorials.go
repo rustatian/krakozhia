@@ -79,7 +79,7 @@ type tutorialBusOpts struct {
 }
 
 func (s *Service) publishTutorialLifecycleEvent(ctx context.Context, ev *api.TutorialEvent, opts tutorialBusOpts) {
-	needHubSummary := ev != nil && ev.Event != "tutorial.deleted" && !opts.skipHub
+	needHubSummary := ev != nil && ev.Event != "tutorial.deleted" && !opts.skipHub && s.hub.hasSubscribers(ev.TutorialID)
 	needBusSummary := s.bus != nil && ev != nil && ev.Event != "tutorial.deleted" && (ev.Project == "" || (opts.activityAction != "" && opts.activityTitle == ""))
 	if needHubSummary || needBusSummary {
 		summary := s.bestEffortTutorialSummary(ctx, ev.TutorialID)
@@ -178,7 +178,6 @@ func (s *Service) PushSteps(ctx context.Context, tutorialID, claimToken string, 
 		Event:      "tutorial.steps",
 		TutorialID: tutorialID,
 	}, tutorialBusOpts{
-		skipHub:         true,
 		affectsProjects: true,
 	})
 	return api.PushTutorialStepsResponse{
@@ -497,6 +496,20 @@ func (s *Service) SetStepCompleted(ctx context.Context, tutorialID string, stepI
 	return step, nil
 }
 
+func newTutorialCommentLifecycleEvent(evType, parentStatus string, c store.TutorialComment) *api.TutorialEvent {
+	ev := &api.TutorialEvent{
+		Event:        evType,
+		TutorialID:   c.TutorialID,
+		StepIndex:    new(c.StepIndex),
+		Comment:      &c,
+		AfterComment: c.ID,
+	}
+	if evType == "comment.replied" {
+		ev.Status = parentStatus
+	}
+	return ev
+}
+
 // CreateComment persists a human learner question or reply and publishes an SSE notification.
 func (s *Service) CreateComment(ctx context.Context, in *store.AddTutorialCommentInput) (store.TutorialComment, error) {
 	if in == nil {
@@ -521,16 +534,16 @@ func (s *Service) CreateComment(ctx context.Context, in *store.AddTutorialCommen
 		return store.TutorialComment{}, err
 	}
 	evType := "tutorial.comment.created"
+	actAction := "commented"
 	if in.ParentID != nil {
 		evType = "comment.replied"
+		actAction = "replied"
 	}
-	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
-		Event:        evType,
-		TutorialID:   created.TutorialID,
-		StepIndex:    new(created.StepIndex),
-		Comment:      &created,
-		AfterComment: created.ID,
-	}, tutorialBusOpts{affectsProjects: true})
+	s.publishTutorialLifecycleEvent(ctx, newTutorialCommentLifecycleEvent(evType, in.SetParentStatus, created), tutorialBusOpts{
+		affectsProjects: true,
+		activityAction:  actAction,
+		activityDetail:  cmp.Or(created.FilePath, fmt.Sprintf("step %d", created.StepIndex)),
+	})
 	return created, nil
 }
 
@@ -769,12 +782,11 @@ func (s *Service) replyTutorialComment(ctx context.Context, in *mcpReplyTutorial
 		return store.TutorialComment{}, err
 	}
 	s.hub.noteWorkerActivity(cleanID)
-	s.publishTutorialLifecycleEvent(ctx, &api.TutorialEvent{
-		Event:      "comment.replied",
-		TutorialID: cleanID,
-		StepIndex:  new(reply.StepIndex),
-		Comment:    &reply,
-	}, tutorialBusOpts{affectsProjects: true})
+	s.publishTutorialLifecycleEvent(ctx, newTutorialCommentLifecycleEvent("comment.replied", cleanStatus, reply), tutorialBusOpts{
+		affectsProjects: true,
+		activityAction:  "replied",
+		activityDetail:  cmp.Or(reply.FilePath, fmt.Sprintf("step %d", reply.StepIndex)),
+	})
 	return reply, nil
 }
 

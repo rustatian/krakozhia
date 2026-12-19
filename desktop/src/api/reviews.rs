@@ -9,11 +9,11 @@ use super::client::{
     tutorial_client,
 };
 
-fn proto_enum<E: TryFrom<i32> + Default>(raw: i32) -> E {
+pub(crate) fn proto_enum<E: TryFrom<i32> + Default>(raw: i32) -> E {
     E::try_from(raw).unwrap_or_default()
 }
 
-fn ts_seconds(ts: Option<prost_types::Timestamp>) -> Option<i64> {
+pub(crate) fn ts_seconds(ts: Option<prost_types::Timestamp>) -> Option<i64> {
     ts.map(|t| t.seconds)
 }
 

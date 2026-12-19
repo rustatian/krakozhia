@@ -41,7 +41,7 @@ fn displayed_revision(detail: &ReviewDetail) -> i32 {
     }
 }
 
-pub(super) fn valid_http_url(raw: &str) -> Option<String> {
+pub fn valid_http_url(raw: &str) -> Option<String> {
     let parsed = url::Url::parse(raw.trim()).ok()?;
     if matches!(parsed.scheme(), "http" | "https") && parsed.has_host() {
         Some(parsed.into())

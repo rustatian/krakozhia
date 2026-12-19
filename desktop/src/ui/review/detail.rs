@@ -201,9 +201,9 @@ pub struct ReviewDetailView {
     pub(crate) review_id: String,
     pub(super) viewed_revision: i32,
     pub(super) compare_revision: i32,
-    pub(super) active_tab: ReviewTab,
-    pub(super) detail: Option<ReviewDetail>,
-    pub(super) loading: bool,
+    pub(crate) active_tab: ReviewTab,
+    pub(crate) detail: Option<ReviewDetail>,
+    pub(crate) loading: bool,
     pub(super) busy: bool,
     pub(super) error: Option<String>,
     load_generation: u64,
@@ -213,7 +213,7 @@ pub struct ReviewDetailView {
     pub(super) file_errors: HashMap<ReviewFileCacheKey, String>,
     pub(super) stream_truncated_count: usize,
     pub(super) mermaid_plugin: MermaidMarkdownPlugin,
-    pub(super) diff_state: Entity<DiffState>,
+    pub(crate) diff_state: Entity<DiffState>,
     pub(super) tree_state: Entity<TreeState>,
     pub(super) resizable_state: Entity<ResizableState>,
     pub(super) file_filter_input: Entity<InputState>,
@@ -223,8 +223,8 @@ pub struct ReviewDetailView {
     pub(super) findings_only: bool,
     pub(super) diff_mode: DiffMode,
     pub(super) show_full_context: bool,
-    pub(super) selected_file_path: Option<String>,
-    pub(super) pending_scroll_line: Option<DiffLinePosition>,
+    pub(crate) selected_file_path: Option<String>,
+    pub(crate) pending_scroll_line: Option<DiffLinePosition>,
     pub(super) pending_scroll_file: Option<String>,
     pending_jump: Option<PendingJump>,
     pending_load_target: Option<LoadTarget>,
@@ -1448,6 +1448,26 @@ impl ReviewDetailView {
         }
         self.sync_tree_and_diff(window, cx);
         true
+    }
+
+    /// Jumps to a file and 1-based line immediately if loaded, or queues the jump for when detail loads.
+    pub fn queue_external_file_jump(
+        &mut self,
+        file_path: String,
+        line: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_line = line.max(1);
+        if self.detail.is_some() {
+            self.apply_local_jump(&file_path, DiffSide::Modified, target_line, window, cx);
+        } else {
+            self.pending_jump = Some(PendingJump {
+                file_path,
+                side: DiffSide::Modified,
+                line: target_line,
+            });
+        }
     }
 
     pub fn set_tab(&mut self, tab: ReviewTab, _window: &mut Window, cx: &mut Context<Self>) {

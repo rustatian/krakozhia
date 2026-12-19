@@ -322,6 +322,7 @@ pub struct WorkspaceState {
     pub stream_status: WorkspaceStreamStatus,
     pub has_snapshot: bool,
     pub reviews_snapshot_capped: bool,
+    pub tutorials_snapshot_capped: bool,
     pub last_seq: u64,
     pub health: Option<WorkspaceHealthState>,
     pub stats: Option<StoreSummary>,
@@ -383,6 +384,7 @@ impl WorkspaceState {
     pub fn apply_snapshot(&mut self, snap: pb::WorkspaceSnapshot) {
         self.has_snapshot = true;
         self.reviews_snapshot_capped = snap.reviews.len() >= DEFAULT_WATCH_LIMIT as usize;
+        self.tutorials_snapshot_capped = snap.tutorials.len() >= DEFAULT_WATCH_LIMIT as usize;
         self.last_seq = snap.seq;
         self.stream_status = WorkspaceStreamStatus::Live { last_seq: snap.seq };
         self.health = snap.health.map(Into::into);
@@ -1139,6 +1141,52 @@ mod tests {
         store.read_with(cx, |s, _| {
             assert_eq!(s.state.candidate_learnings.len(), 49);
             assert_eq!(s.state.candidate_learning_count(), 59);
+        });
+    }
+
+    #[gpui::test]
+    fn tutorials_snapshot_capped_tracks_limit_and_resets_on_disconnect(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+
+        let store = cx.new(|_| WorkspaceStore::new());
+        store.update(cx, |s, _| {
+            let tutorials: Vec<pb::TutorialSummary> = (0..DEFAULT_WATCH_LIMIT)
+                .map(|idx| pb::TutorialSummary {
+                    url: format!("krakozhia://tutorials/tut_{idx}"),
+                    tutorial: Some(pb::Tutorial {
+                        id: format!("tut_{idx}"),
+                        project: "krakozhia".to_string(),
+                        title: format!("Tutorial {idx}"),
+                        status: pb::TutorialStatus::Ready as i32,
+                        updated_at: Some(prost_types::Timestamp {
+                            seconds: 100 + idx as i64,
+                            nanos: 0,
+                        }),
+                        ..Default::default()
+                    }),
+                    step_count: 2,
+                    completed_step_count: 1,
+                    open_comment_count: 0,
+                })
+                .collect();
+            s.state.apply_snapshot(pb::WorkspaceSnapshot {
+                seq: 1,
+                tutorials,
+                ..Default::default()
+            });
+        });
+
+        store.read_with(cx, |s, _| {
+            assert!(s.state.tutorials_snapshot_capped);
+            assert_eq!(s.state.tutorials.len(), DEFAULT_WATCH_LIMIT as usize);
+        });
+
+        store.update(cx, |s, cx| s.disconnect(cx));
+        store.read_with(cx, |s, _| {
+            assert!(!s.state.tutorials_snapshot_capped);
+            assert!(s.state.tutorials.is_empty());
         });
     }
 }

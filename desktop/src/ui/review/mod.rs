@@ -15,4 +15,5 @@ pub use detail::{ReviewDetailEvent, ReviewDetailView, ReviewTab};
 pub use diagram::{
     DiagramJumpHandler, DiagramToggleCodeHandler, ReviewDiagramProps, render_review_diagram,
 };
+pub use header::valid_http_url;
 pub use inbox::{InboxStatusFilter, ReviewsInboxEvent, ReviewsInboxView};

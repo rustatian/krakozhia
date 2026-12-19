@@ -9,12 +9,15 @@ pub mod settings_view;
 pub mod shell;
 pub mod status_bar;
 pub mod titlebar;
+pub mod tutorial;
 
 pub use actions::{
     CloseOverlay, ConfirmSelection, CycleTheme, MoveSelectionDown, MoveSelectionUp, NavigateBack,
     NavigateForward, NavigateHome, NavigateJobs, NavigateLearnings, NavigateResources,
-    NavigateReviews, NavigateTutorials, OpenCommandSearch, OpenSettings, QuitApp, SEARCH_CONTEXT,
-    SHELL_CONTEXT, ToggleRail, bind_keys, install_menus,
+    NavigateReviews, NavigateTutorials, NextTutorialStep, OpenCommandSearch, OpenSettings,
+    PrevTutorialStep, QuitApp, REVIEW_DETAIL_CONTEXT, SEARCH_CONTEXT, SHELL_CONTEXT,
+    TUTORIAL_DETAIL_CONTEXT, ToggleBuildMode, ToggleRail, TutorialModeDiff, TutorialModeFull,
+    TutorialModeGuided, bind_keys, install_menus,
 };
 pub use command_search::{CommandSearch, CommandSearchEvent, PaletteAction};
 pub use settings_view::{SettingsEvent, SettingsView};
