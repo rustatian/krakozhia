@@ -24,7 +24,7 @@ use crate::pb;
 use crate::pb::ops_service_server::{OpsService, OpsServiceServer};
 use crate::pb::review_service_server::{ReviewService, ReviewServiceServer};
 use crate::pb::tutorial_service_server::{TutorialService, TutorialServiceServer};
-use crate::state::{AppRoute, DesktopSettings, ReviewFileCacheKey};
+use crate::state::{AppRoute, DesktopSettings, ReviewFileCacheKey, WorkspaceStoreGlobal};
 use crate::test_support::{draw_frames, pump_until};
 use crate::theme::{ThemePreference, apply_theme, register_bundled_fonts};
 use crate::ui::review::{
@@ -4799,4 +4799,240 @@ fn review_workbench_inplace_stream_deltas_skip_reload_and_preserve_drafts(cx: &m
             "draft ask inplace"
         );
     });
+}
+
+#[gpui::test]
+fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppContext) {
+    for (idx, filter) in [
+        InboxStatusFilter::Active,
+        InboxStatusFilter::All,
+        InboxStatusFilter::Open,
+        InboxStatusFilter::ChangesRequested,
+        InboxStatusFilter::Approved,
+        InboxStatusFilter::Archived,
+        InboxStatusFilter::Draft,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(filter.index(), idx);
+        assert_eq!(InboxStatusFilter::from_index(idx), filter);
+    }
+
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(AppRoute::Reviews, window, cx)
+        });
+    });
+
+    let inbox_entity = visual_cx.read_entity(&h.shell, |shell, _| shell.reviews_inbox.clone());
+    pump_until(visual_cx, "initial inbox loaded via ListReviews", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            !inbox.loading && inbox.reviews.len() == 1
+        })
+    });
+    let initial_list_calls = h
+        .server
+        .state
+        .lock()
+        .expect("lock")
+        .list_reviews_requests
+        .len();
+
+    let ws_entity = visual_cx.update(|_, cx| cx.global::<WorkspaceStoreGlobal>().0.clone());
+    visual_cx.update_entity(&ws_entity, |store, cx| {
+        store.state.apply_snapshot(pb::WorkspaceSnapshot {
+            seq: 10,
+            reviews: vec![
+                pb::ReviewSummary {
+                    review: Some(pb::Review {
+                        id: "rev_ws_1".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Live review one".to_string(),
+                        status: pb::ReviewStatus::Open as i32,
+                        current_revision: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                pb::ReviewSummary {
+                    review: Some(pb::Review {
+                        id: "rev_ws_2".to_string(),
+                        project: "rapira".to_string(),
+                        title: "Live review two".to_string(),
+                        status: pb::ReviewStatus::Approved as i32,
+                        current_revision: 2,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        cx.notify();
+    });
+    draw_frames(visual_cx, 2);
+
+    visual_cx.read_entity(&inbox_entity, |inbox, _| {
+        assert_eq!(inbox.reviews.len(), 2);
+        assert!(inbox.reviews.iter().any(|r| r.review.id == "rev_ws_1"));
+        assert!(inbox.reviews.iter().any(|r| r.review.id == "rev_ws_2"));
+    });
+    assert_eq!(
+        h.server
+            .state
+            .lock()
+            .expect("lock")
+            .list_reviews_requests
+            .len(),
+        initial_list_calls,
+        "live WorkspaceStore snapshot should update Inbox without ListReviews"
+    );
+
+    // Filter as you type without clicking Apply.
+    let filter_input =
+        visual_cx.read_entity(&inbox_entity, |inbox, _| inbox.project_filter_input.clone());
+    visual_cx.update(|window, cx| {
+        filter_input.update(cx, |state, cx| state.insert("rap", window, cx));
+    });
+    pump_until(
+        visual_cx,
+        "typeahead project filter projected matching WorkspaceStore row",
+        || {
+            visual_cx.read_entity(&inbox_entity, |inbox, _| {
+                inbox.project_filter == "rap"
+                    && inbox.reviews.len() == 1
+                    && inbox.reviews[0].review.id == "rev_ws_2"
+            })
+        },
+    );
+    assert_eq!(
+        h.server
+            .state
+            .lock()
+            .expect("lock")
+            .list_reviews_requests
+            .len(),
+        initial_list_calls,
+        "WorkspaceStore projection should filter without extra ListReviews calls"
+    );
+
+    // Clear input and push an incremental WorkspaceDelta upsert.
+    visual_cx.update(|window, cx| {
+        filter_input.update(cx, |state, cx| state.clean(window, cx));
+    });
+    visual_cx.update_entity(&ws_entity, |store, cx| {
+        store.state.apply_delta(pb::WorkspaceDelta {
+            seq: 11,
+            change: Some(pb::workspace_delta::Change::ReviewUpserted(
+                pb::ReviewSummary {
+                    review: Some(pb::Review {
+                        id: "rev_ws_3".to_string(),
+                        project: "delta-proj".to_string(),
+                        title: "Live delta three".to_string(),
+                        status: pb::ReviewStatus::Open as i32,
+                        current_revision: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        });
+        cx.notify();
+    });
+    pump_until(
+        visual_cx,
+        "incremental WorkspaceDelta reflected without Refresh",
+        || {
+            visual_cx.read_entity(&inbox_entity, |inbox, _| {
+                inbox.project_filter.is_empty()
+                    && inbox.reviews.len() == 3
+                    && inbox.reviews.iter().any(|r| r.review.id == "rev_ws_3")
+            })
+        },
+    );
+    assert_eq!(
+        h.server
+            .state
+            .lock()
+            .expect("lock")
+            .list_reviews_requests
+            .len(),
+        initial_list_calls
+    );
+
+    // Status tab switch to Open uses WorkspaceStore projection directly.
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        inbox.set_status_filter(InboxStatusFilter::Open, cx);
+    });
+    visual_cx.read_entity(&inbox_entity, |inbox, _| {
+        assert_eq!(inbox.reviews.len(), 2);
+        assert!(
+            inbox
+                .reviews
+                .iter()
+                .all(|r| r.review.status == pb::ReviewStatus::Open)
+        );
+    });
+    assert_eq!(
+        h.server
+            .state
+            .lock()
+            .expect("lock")
+            .list_reviews_requests
+            .len(),
+        initial_list_calls
+    );
+
+    // Switching to All queries server; subsequent WorkspaceDelta auto-reloads All/Archived.
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        inbox.set_status_filter(InboxStatusFilter::All, cx);
+    });
+    pump_until(visual_cx, "all tab reloaded from ListReviews", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| !inbox.loading)
+    });
+    let after_all_calls = h
+        .server
+        .state
+        .lock()
+        .expect("lock")
+        .list_reviews_requests
+        .len();
+    assert!(after_all_calls > initial_list_calls);
+
+    visual_cx.update_entity(&ws_entity, |store, cx| {
+        store.state.apply_delta(pb::WorkspaceDelta {
+            seq: 12,
+            change: Some(pb::workspace_delta::Change::ReviewUpserted(
+                pb::ReviewSummary {
+                    review: Some(pb::Review {
+                        id: "rev_ws_4".to_string(),
+                        project: "delta-proj".to_string(),
+                        title: "Live delta four".to_string(),
+                        status: pb::ReviewStatus::Open as i32,
+                        current_revision: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        });
+        cx.notify();
+    });
+    pump_until(
+        visual_cx,
+        "All view auto-reloaded after WorkspaceDelta",
+        || {
+            h.server
+                .state
+                .lock()
+                .expect("lock")
+                .list_reviews_requests
+                .len()
+                > after_all_calls
+                && visual_cx.read_entity(&inbox_entity, |inbox, _| !inbox.loading)
+        },
+    );
 }
