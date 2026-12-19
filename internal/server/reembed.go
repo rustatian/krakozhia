@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 
 	"github.com/rustatian/krakozhia/internal/api"
@@ -75,20 +74,6 @@ func (s *Server) Reembed(ctx context.Context, req api.ReembedRequest) (api.Reemb
 		Results:          results,
 		GlobalRulesReset: true,
 	}, nil
-}
-
-func (s *Server) handleAdminReembed(w http.ResponseWriter, r *http.Request) {
-	var req api.ReembedRequest
-	if err := httpx.DecodeOptionalJSON(w, r, &req); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	resp, err := s.Reembed(r.Context(), req)
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, resp)
 }
 
 func isValidReembedTarget(t api.ReembedTarget) bool {

@@ -20,6 +20,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 	"github.com/rustatian/krakozhia/internal/tutorialworker"
 )
@@ -186,7 +187,7 @@ func newTutorialListCmd(env *clibase.Env) *cobra.Command {
 			}
 			for i := range rows {
 				row := &rows[i]
-				tutURL := cmp.Or(row.URL, client.BaseURL()+"/tutorials/"+row.ID)
+				tutURL := cmp.Or(row.URL, httpx.EntityURL("", "/tutorials/", row.ID))
 				if _, err := fmt.Fprintf(env.Stdout, "%s  [%s %s steps=%d/%d open=%d]  %s  %s\n",
 					row.ID, row.Project, row.Status, row.CompletedStepCount, row.StepCount, row.OpenCommentCount, row.Title, tutURL); err != nil {
 					return err

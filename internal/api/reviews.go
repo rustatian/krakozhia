@@ -2,14 +2,14 @@ package api
 
 import "github.com/rustatian/krakozhia/internal/store"
 
-// Live agent presence states exposed over review SSE streams.
+// Live agent presence states exposed over review event streams.
 const (
 	AgentStatusListening = "listening"
 	AgentStatusReplying  = "replying"
 	AgentStatusOffline   = "offline"
 )
 
-// ReviewEvent represents one live review lifecycle or comment event streamed over SSE.
+// ReviewEvent represents one live review lifecycle or comment event.
 type ReviewEvent struct {
 	Event             string                   `json:"event"`
 	ReviewID          string                   `json:"review_id"`
@@ -53,20 +53,6 @@ type AddReviewRevisionRequest struct {
 	SnapshotOrigin string                  `json:"snapshot_origin,omitempty"`
 	SourceAgent    string                  `json:"source_agent,omitempty"`
 	Files          []store.ReviewFileInput `json:"files"`
-}
-
-// SyncReviewResponse reports the outcome of syncing a review with its remote GitHub branch.
-type SyncReviewResponse struct {
-	ReviewID    string `json:"review_id"`
-	Revision    int    `json:"revision"`
-	HeadSHA     string `json:"head_sha"`
-	BaseSHA     string `json:"base_sha"`
-	Status      string `json:"status"`
-	Synced      bool   `json:"synced"`
-	UpToDate    bool   `json:"up_to_date"`
-	CommitCount int    `json:"commit_count"`
-	Message     string `json:"message"`
-	URL         string `json:"url"`
 }
 
 // CreateReviewResponse returns the stored review metadata, clickable URL, and hunk manifest.
@@ -140,11 +126,6 @@ type MCPGetReviewResponse struct {
 	Files     []MCPReviewFileStats        `json:"files"`
 	WhyNotes  []store.ReviewWhyNote       `json:"why_notes"`
 	Comments  []store.ReviewCommentThread `json:"comments"`
-}
-
-// BrowserFileViewedRequest updates a review file's viewed flag from the diff island.
-type BrowserFileViewedRequest struct {
-	Viewed bool `json:"viewed"`
 }
 
 // ReviewCompareFileResponse returns the before/after snapshots for one file compared between two revisions.

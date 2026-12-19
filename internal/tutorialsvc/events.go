@@ -4,9 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
-	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,15 +38,12 @@ type WatchGlobalOptions struct {
 }
 
 type tutorialWatchHooks struct {
-	onInitial   func(WatchTutorialInitialState) error
-	onEvent     func(api.TutorialEvent) error
-	onKeepalive func() error
+	onInitial func(WatchTutorialInitialState) error
+	onEvent   func(api.TutorialEvent) error
 }
 
 type tutorialGlobalWatchHooks struct {
-	onConnected func() error
-	onEvent     func(api.TutorialEvent) error
-	onKeepalive func() error
+	onEvent func(api.TutorialEvent) error
 }
 
 func tutorialRequestedEvent(t *store.Tutorial) api.TutorialEvent {
@@ -141,14 +136,6 @@ func (s *Service) watchTutorialWatcherStream(ctx context.Context, tutorialID str
 		lastCursor = replayMaxID
 	}
 
-	var keepalive *time.Ticker
-	var keepaliveCh <-chan time.Time
-	if hooks.onKeepalive != nil {
-		keepalive = time.NewTicker(s.hub.keepaliveDur)
-		defer keepalive.Stop()
-		keepaliveCh = keepalive.C
-	}
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -172,10 +159,6 @@ func (s *Service) watchTutorialWatcherStream(ctx context.Context, tutorialID str
 			}
 			if ev.Event == "tutorial.deleted" {
 				return nil
-			}
-		case <-keepaliveCh:
-			if err := hooks.onKeepalive(); err != nil {
-				return err
 			}
 		}
 	}
@@ -206,14 +189,6 @@ func (s *Service) watchTutorialViewerStream(ctx context.Context, tutorialID stri
 		}
 	}
 
-	var keepalive *time.Ticker
-	var keepaliveCh <-chan time.Time
-	if hooks.onKeepalive != nil {
-		keepalive = time.NewTicker(s.hub.keepaliveDur)
-		defer keepalive.Stop()
-		keepaliveCh = keepalive.C
-	}
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -228,10 +203,6 @@ func (s *Service) watchTutorialViewerStream(ctx context.Context, tutorialID stri
 			}
 			if ev.Event == "tutorial.deleted" {
 				return nil
-			}
-		case <-keepaliveCh:
-			if err := hooks.onKeepalive(); err != nil {
-				return err
 			}
 		}
 	}
@@ -275,12 +246,6 @@ func (s *Service) watchGlobalStream(ctx context.Context, afterComment int64, sta
 	missedComments, err := s.store.ListOpenHumanTutorialCommentsAfter(ctx, afterComment)
 	if err != nil {
 		return err
-	}
-
-	if hooks.onConnected != nil {
-		if err := hooks.onConnected(); err != nil {
-			return err
-		}
 	}
 
 	emitPending := func(rows []store.Tutorial) error {
@@ -346,11 +311,6 @@ func (s *Service) watchGlobalStream(ctx context.Context, afterComment int64, sta
 				}
 			}
 		case <-keepalive.C:
-			if hooks.onKeepalive != nil {
-				if err := hooks.onKeepalive(); err != nil {
-					return err
-				}
-			}
 			// Re-check for stale generating leases so already-connected workers reclaim expired jobs without reconnecting.
 			stalePending, err := s.store.ListPendingTutorials(ctx, staleAfter)
 			if err != nil {
@@ -364,8 +324,9 @@ func (s *Service) watchGlobalStream(ctx context.Context, afterComment int64, sta
 }
 
 const (
-	tutorialHumanReplyGrace = 90 * time.Second
-	tutorialActivityGrace   = 15 * time.Second
+	tutorialWatchKeepaliveInterval = 25 * time.Second
+	tutorialHumanReplyGrace        = 90 * time.Second
+	tutorialActivityGrace          = 15 * time.Second
 )
 
 type tutorialSubscriber struct {
@@ -417,7 +378,7 @@ type tutorialEventHub struct {
 
 func newTutorialEventHub(keepalive time.Duration) *tutorialEventHub {
 	if keepalive <= 0 {
-		keepalive = httpx.SSEKeepaliveInterval
+		keepalive = tutorialWatchKeepaliveInterval
 	}
 	return &tutorialEventHub{
 		globalWorkers: map[*tutorialSubscriber]struct{}{},
@@ -888,135 +849,5 @@ func (h *tutorialEventHub) publish(ev *api.TutorialEvent) {
 		if extraPresence != nil {
 			fanOutTutorialEvent(roomSubs, extraPresence)
 		}
-	}
-}
-
-func (s *Service) handleWatchGlobalTutorialEvents(w http.ResponseWriter, r *http.Request) {
-	afterComment, err := httpx.ParseNonNegativeInt64Query(r, "after_comment")
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	staleSec := defaultClaimStaleSeconds
-	if raw := strings.TrimSpace(r.URL.Query().Get("stale_after_seconds")); raw != "" {
-		parsed, parseErr := strconv.Atoi(raw)
-		if parseErr != nil || parsed < 1 || parsed > maxClaimStaleSeconds {
-			httpx.WriteError(w, httpx.BadRequestError{Msg: fmt.Sprintf("stale_after_seconds must be between 1 and %d", maxClaimStaleSeconds)})
-			return
-		}
-		staleSec = parsed
-	}
-	if s.store == nil {
-		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
-		return
-	}
-
-	started := false
-	var rc *http.ResponseController
-	err = s.watchGlobalStream(r.Context(), afterComment, time.Duration(staleSec)*time.Second, tutorialGlobalWatchHooks{
-		onConnected: func() error {
-			rc = httpx.BeginSSE(w)
-			started = true
-			return httpx.WriteAndFlushSSE(rc, func() error {
-				_, err := fmt.Fprint(w, ": connected\n\n")
-				return err
-			})
-		},
-		onEvent: func(ev api.TutorialEvent) error {
-			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
-		},
-		onKeepalive: func() error {
-			return httpx.WriteAndFlushSSE(rc, func() error {
-				_, err := fmt.Fprint(w, ": keepalive\n\n")
-				return err
-			})
-		},
-	})
-	if err != nil && !started {
-		httpx.WriteError(w, err)
-	}
-}
-
-func (s *Service) handleWatchSingleTutorialEvents(w http.ResponseWriter, r *http.Request) {
-	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	if tutorialID == "" {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial_id is required"})
-		return
-	}
-	afterComment, err := httpx.ParseNonNegativeInt64Query(r, "after_comment")
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	if s.store == nil {
-		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
-		return
-	}
-
-	started := false
-	var rc *http.ResponseController
-	err = s.watchTutorialWatcherStream(r.Context(), tutorialID, afterComment, tutorialWatchHooks{
-		onInitial: func(init WatchTutorialInitialState) error {
-			w.Header().Set("X-Tutorial-Status", init.Status)
-			rc = httpx.BeginSSE(w)
-			started = true
-			return httpx.WriteAndFlushSSE(rc, func() error {
-				_, err := fmt.Fprint(w, ": connected\n\n")
-				return err
-			})
-		},
-		onEvent: func(ev api.TutorialEvent) error {
-			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
-		},
-		onKeepalive: func() error {
-			return httpx.WriteAndFlushSSE(rc, func() error {
-				_, err := fmt.Fprint(w, ": keepalive\n\n")
-				return err
-			})
-		},
-	})
-	if err != nil && !started {
-		httpx.WriteError(w, err)
-	}
-}
-
-func (s *Service) handleBrowserTutorialEvents(w http.ResponseWriter, r *http.Request) {
-	tutorialID := strings.TrimSpace(r.PathValue("id"))
-	if tutorialID == "" {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "tutorial_id is required"})
-		return
-	}
-	if s.store == nil {
-		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
-		return
-	}
-
-	started := false
-	var rc *http.ResponseController
-	err := s.watchTutorialViewerStream(r.Context(), tutorialID, tutorialWatchHooks{
-		onInitial: func(init WatchTutorialInitialState) error {
-			rc = httpx.BeginSSE(w)
-			started = true
-			ev := api.TutorialEvent{
-				Event:             "presence",
-				TutorialID:        tutorialID,
-				WorkerStatus:      init.WorkerStatus,
-				Workers:           init.Workers,
-				ReplyingCommentID: init.ReplyingCommentID,
-			}
-			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
-		},
-		onEvent: func(ev api.TutorialEvent) error {
-			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
-		},
-		onKeepalive: func() error {
-			return httpx.WriteAndFlushSSE(rc, func() error {
-				_, err := fmt.Fprint(w, ": keepalive\n\n")
-				return err
-			})
-		},
-	})
-	if err != nil && !started {
-		httpx.WriteError(w, err)
 	}
 }

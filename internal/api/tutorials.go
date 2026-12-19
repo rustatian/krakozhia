@@ -2,14 +2,14 @@ package api
 
 import "github.com/rustatian/krakozhia/internal/store"
 
-// Live tutorial worker presence states exposed over SSE.
+// Live tutorial worker presence states exposed over tutorial event streams.
 const (
 	WorkerStatusOnline   = "online"
 	WorkerStatusReplying = "replying"
 	WorkerStatusOffline  = "offline"
 )
 
-// TutorialEvent represents one tutorial lifecycle, progress, step completion, or Q&A event over SSE.
+// TutorialEvent represents one live tutorial lifecycle, progress, step completion, or Q&A event.
 type TutorialEvent struct {
 	Event             string                 `json:"event"`
 	TutorialID        string                 `json:"tutorial_id"`
@@ -45,12 +45,6 @@ type TutorialStepFilesResponse struct {
 	TutorialID string               `json:"tutorial_id"`
 	StepIndex  int                  `json:"step_index"`
 	Files      []store.TutorialFile `json:"files"`
-}
-
-// PushTutorialStepsRequest uploads deterministic git-commit steps for a tutorial.
-type PushTutorialStepsRequest struct {
-	ClaimToken string                          `json:"claim_token,omitempty"`
-	Steps      []store.TutorialStepUploadInput `json:"steps"`
 }
 
 // PushTutorialStepsResponse returns the uploaded step manifests and tutorial URL.

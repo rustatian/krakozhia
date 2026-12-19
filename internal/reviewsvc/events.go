@@ -3,11 +3,8 @@ package reviewsvc
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"maps"
-	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -282,8 +279,9 @@ func (s *Service) watchViewerStream(ctx context.Context, reviewID string, hooks 
 }
 
 const (
-	humanCommentReplyGrace = 90 * time.Second
-	agentActivityGrace     = 15 * time.Second
+	humanCommentReplyGrace       = 90 * time.Second
+	agentActivityGrace           = 15 * time.Second
+	reviewWatchKeepaliveInterval = 25 * time.Second
 )
 
 type reviewSubscriber struct {
@@ -336,7 +334,7 @@ func newReviewEventHub() *reviewEventHub {
 		rooms:        map[string]*reviewRoom{},
 		humanGrace:   humanCommentReplyGrace,
 		activityTTL:  agentActivityGrace,
-		keepaliveDur: httpx.SSEKeepaliveInterval,
+		keepaliveDur: reviewWatchKeepaliveInterval,
 		done:         make(chan struct{}),
 	}
 }
@@ -687,110 +685,5 @@ func (h *reviewEventHub) publish(ev *api.ReviewEvent) {
 	}
 	if ev.Event == "review.deleted" {
 		h.publishPresenceHealthIfChanged(wasOnline, false, ev.ReviewID)
-	}
-}
-
-func (s *Service) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("id"))
-	if reviewID == "" {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "review_id is required"})
-		return
-	}
-	afterComment, err := httpx.ParseNonNegativeInt64Query(r, "after_comment")
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	var ignoreApproved bool
-	if raw := strings.TrimSpace(r.URL.Query().Get("ignore_approved")); raw != "" {
-		parsed, parseErr := strconv.ParseBool(raw)
-		if parseErr != nil {
-			httpx.WriteError(w, httpx.BadRequestError{Msg: "ignore_approved must be a boolean"})
-			return
-		}
-		ignoreApproved = parsed
-	}
-	ignoreApprovedRev, err := httpx.ParseNonNegativeIntQuery(r, "ignore_approved_revision")
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	if s.store == nil {
-		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
-		return
-	}
-
-	started := false
-	var rc *http.ResponseController
-	err = s.watchAgentStream(r.Context(), WatchOptions{
-		ReviewID:               reviewID,
-		IsAgent:                true,
-		AfterComment:           afterComment,
-		IgnoreApproved:         ignoreApproved,
-		IgnoreApprovedRevision: ignoreApprovedRev,
-	}, reviewWatchHooks{
-		onInitial: func(init WatchInitialState) error {
-			w.Header().Set("X-Review-Status", init.ReviewStatus)
-			w.Header().Set("X-Review-Revision", strconv.Itoa(init.CurrentRevision))
-			rc = httpx.BeginSSE(w)
-			started = true
-			return httpx.WriteAndFlushSSE(rc, func() error {
-				_, err := fmt.Fprint(w, ": connected\n\n")
-				return err
-			})
-		},
-		onEvent: func(ev api.ReviewEvent) error {
-			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
-		},
-		onKeepalive: func() error {
-			return httpx.WriteAndFlushSSE(rc, func() error {
-				_, err := fmt.Fprint(w, ": keepalive\n\n")
-				return err
-			})
-		},
-	})
-	if err != nil && !started {
-		httpx.WriteError(w, err)
-	}
-}
-
-func (s *Service) handleBrowserReviewEvents(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("id"))
-	if reviewID == "" {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "review_id is required"})
-		return
-	}
-	if s.store == nil {
-		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
-		return
-	}
-
-	started := false
-	var rc *http.ResponseController
-	err := s.watchViewerStream(r.Context(), reviewID, reviewWatchHooks{
-		onInitial: func(init WatchInitialState) error {
-			rc = httpx.BeginSSE(w)
-			started = true
-			ev := api.ReviewEvent{
-				Event:             "presence",
-				ReviewID:          reviewID,
-				AgentStatus:       init.AgentStatus,
-				Watchers:          init.Watchers,
-				ReplyingCommentID: init.ReplyingCommentID,
-			}
-			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
-		},
-		onEvent: func(ev api.ReviewEvent) error {
-			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
-		},
-		onKeepalive: func() error {
-			return httpx.WriteAndFlushSSE(rc, func() error {
-				_, err := fmt.Fprint(w, ": keepalive\n\n")
-				return err
-			})
-		},
-	})
-	if err != nil && !started {
-		httpx.WriteError(w, err)
 	}
 }

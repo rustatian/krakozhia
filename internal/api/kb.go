@@ -1,4 +1,4 @@
-// Package api defines the HTTP and SSE wire request and response types shared by Krakozhia servers, clients, and workers.
+// Package api defines shared service, gRPC, MCP, CLI, and worker request and response types for Krakozhia.
 package api
 
 import (
@@ -119,12 +119,6 @@ type UpdateLearningLanguagesRequest struct {
 	Languages []string `json:"languages"`
 }
 
-// MergeLearningsRequest specifies a candidate-to-candidate learning merge payload.
-type MergeLearningsRequest struct {
-	SourceID string `json:"source_id"`
-	TargetID string `json:"target_id"`
-}
-
 // SaveResourceRequest specifies a curated reading resource upsert payload.
 type SaveResourceRequest struct {
 	ID          string   `json:"id" jsonschema:"Unique resource slug without whitespace or slashes (for example rust-perf-book-benchmarking)"`
@@ -149,21 +143,4 @@ type IngestChatsResponse struct {
 	Queued    int      `json:"queued"`
 	Unchanged int      `json:"unchanged"`
 	Errors    []string `json:"errors,omitempty"`
-}
-
-// SetProjectAliasRequest binds an alias project name to a canonical project name.
-type SetProjectAliasRequest struct {
-	Alias     string `json:"alias"`
-	Canonical string `json:"canonical"`
-}
-
-// MergeProjectRequest merges all records from From into canonical project To.
-type MergeProjectRequest struct {
-	From string `json:"from"`
-	To   string `json:"to"`
-}
-
-// BenchmarksResponse wraps benchmark query and comparison results.
-type BenchmarksResponse struct {
-	Benchmarks []store.Benchmark `json:"benchmarks"`
 }

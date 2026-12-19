@@ -11,7 +11,7 @@ const (
 	ReembedTargetResources ReembedTarget = "resources"
 )
 
-// ReembedRequest configures POST /api/v1/admin/reembed.
+// ReembedRequest configures an embedding backfill operation.
 // When Target is empty, all five vector tables are re-embedded to completion in one call.
 // When Target is set, one cursor page of up to BatchSize rows is processed starting after AfterID.
 type ReembedRequest struct {
@@ -29,7 +29,7 @@ type ReembedTableResult struct {
 	Done        bool          `json:"done"`
 }
 
-// ReembedResponse reports the outcome of POST /api/v1/admin/reembed.
+// ReembedResponse reports the outcome of an embedding backfill operation.
 type ReembedResponse struct {
 	Results          []ReembedTableResult `json:"results"`
 	GlobalRulesReset bool                 `json:"global_rules_reset"`

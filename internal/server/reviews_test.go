@@ -310,20 +310,7 @@ func TestServerReviewsAndMCPLifecycle(t *testing.T) {
 	}
 }
 
-type headerOverrideTransport struct {
-	base  http.RoundTripper
-	host  string
-	proto string
-}
-
-func (t headerOverrideTransport) RoundTrip(r *http.Request) (*http.Response, error) {
-	cloned := r.Clone(r.Context())
-	cloned.Host = t.host
-	cloned.Header.Set("X-Forwarded-Proto", t.proto)
-	return t.base.RoundTrip(cloned)
-}
-
-func TestReviewURLHeaderFallback(t *testing.T) {
+func TestReviewURLDefaultDeepLink(t *testing.T) {
 	s := openServerTestStore(t)
 	srv := server.New(server.Config{
 		Store:     s,
@@ -335,52 +322,21 @@ func TestReviewURLHeaderFallback(t *testing.T) {
 
 	created, err := srv.Reviews().Create(ctx, &store.CreateReviewInput{
 		Project: "krakozhia",
-		Title:   "header url fallback",
+		Title:   "default deep link",
 		Files:   []store.ReviewFileInput{{Path: "a.go", ChangeType: store.FileChangeAdded, AfterContent: "package a\n"}},
 	})
 	if err != nil {
 		t.Fatalf("Create review: %v", err)
 	}
-	if created.URL != "/reviews/"+created.ReviewID {
-		t.Fatalf("service URL = %q, want /reviews/%s", created.URL, created.ReviewID)
+	wantURL := "krakozhia://reviews/" + created.ReviewID
+	if created.URL != wantURL {
+		t.Fatalf("service URL = %q, want %q", created.URL, wantURL)
 	}
 
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 
-	forwardedClient := mcp.NewClient(&mcp.Implementation{Name: "hdr-forwarded-client", Version: "1.0"}, nil)
-	forwardedSession, err := forwardedClient.Connect(ctx, &mcp.StreamableClientTransport{
-		Endpoint: ts.URL + "/mcp",
-		HTTPClient: &http.Client{
-			Transport: headerOverrideTransport{
-				base:  bearerTransport{token: "secret-token-123"},
-				host:  "kb.internal:8443",
-				proto: "https, http",
-			},
-		},
-	}, nil)
-	if err != nil {
-		t.Fatalf("connect forwarded MCP: %v", err)
-	}
-	t.Cleanup(func() { _ = forwardedSession.Close() })
-
-	fwdRes, err := forwardedSession.CallTool(ctx, &mcp.CallToolParams{
-		Name:      "get_review",
-		Arguments: map[string]any{"review_id": created.ReviewID},
-	})
-	if err != nil || fwdRes.IsError {
-		t.Fatalf("forwarded get_review failed: err=%v res=%+v", err, fwdRes)
-	}
-	var fwdOut api.MCPGetReviewResponse
-	rawFwd, _ := json.Marshal(fwdRes.StructuredContent)
-	if err := json.Unmarshal(rawFwd, &fwdOut); err != nil {
-		t.Fatalf("unmarshal forwarded: %v", err)
-	}
-	if fwdOut.URL != "https://kb.internal:8443/reviews/"+created.ReviewID {
-		t.Fatalf("forwarded MCP URL = %q, want https://kb.internal:8443/reviews/%s", fwdOut.URL, created.ReviewID)
-	}
-
-	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "hdr-client", Version: "1.0"}, nil)
+	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "deeplink-client", Version: "1.0"}, nil)
 	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint: ts.URL + "/mcp",
 		HTTPClient: &http.Client{
@@ -404,8 +360,8 @@ func TestReviewURLHeaderFallback(t *testing.T) {
 	if err := json.Unmarshal(raw, &out); err != nil {
 		t.Fatalf("unmarshal: %v", err)
 	}
-	if out.URL != ts.URL+"/reviews/"+created.ReviewID {
-		t.Fatalf("MCP URL = %q, want %s/reviews/%s", out.URL, ts.URL, created.ReviewID)
+	if out.URL != wantURL {
+		t.Fatalf("MCP URL = %q, want %q", out.URL, wantURL)
 	}
 }
 

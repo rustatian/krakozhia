@@ -1584,7 +1584,7 @@ func TestTutorialEventToProto(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := tutorialEventToProto(t.Context(), nil, &tc.ev)
+			got := tutorialEventToProto(nil, &tc.ev)
 			if got.GetStatus() != tc.wantTutStatus {
 				t.Fatalf("Status = %v, want %v", got.GetStatus(), tc.wantTutStatus)
 			}

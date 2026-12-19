@@ -3,7 +3,6 @@ package reviewsvc
 
 import (
 	"context"
-	"net/http"
 	"strings"
 	"sync"
 
@@ -144,46 +143,9 @@ func (s *Service) bestEffortReviewSummary(ctx context.Context, reviewID string) 
 	return &rs
 }
 
-// RegisterAPIRoutes registers all Bearer-authenticated /api/v1/reviews/* endpoints using the caller's route wrapper.
-func (s *Service) RegisterAPIRoutes(handle func(pattern string, fn http.HandlerFunc)) {
-	handle("POST /api/v1/reviews", s.handleCreateReview)
-	handle("POST /api/v1/reviews/{id}/revisions", s.handleAddReviewRevision)
-	handle("POST /api/v1/reviews/{id}/sync", s.handleSyncReviewBranch)
-	handle("GET /api/v1/reviews", s.handleListReviews)
-	handle("GET /api/v1/reviews/{id}", s.handleGetReview)
-	handle("GET /api/v1/reviews/{id}/audit-context", s.handleGetReviewAuditContext)
-	handle("GET /api/v1/reviews/{id}/events", s.handleWatchReviewEvents)
-	handle("DELETE /api/v1/reviews/{id}", s.handleDeleteReview)
-	handle("POST /api/v1/reviews/{id}/audits", s.handleStartReviewAudit)
-	handle("GET /api/v1/reviews/{id}/audits", s.handleListReviewAudits)
-	handle("GET /api/v1/reviews/{id}/audits/{auditID}", s.handleGetReviewAudit)
-	handle("POST /api/v1/reviews/{id}/audits/{auditID}/cancel", s.handleCancelReviewAudit)
-	handle("POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/status", s.handleUpdateReviewAuditRunStatus)
-	handle("POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/complete", s.handleCompleteReviewAuditRun)
-	handle("POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/fail", s.handleFailReviewAuditRun)
-	handle("POST /api/v1/reviews/{id}/audits/{auditID}/runs/{reviewer}/retry", s.handleRetryReviewAuditRun)
-	handle("POST /api/v1/reviews/{id}/audits/{auditID}/finalize", s.handleFinalizeReviewAudit)
-	handle("POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/ask", s.handleAskReviewFinding)
-	handle("POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/decision", s.handleSetReviewFindingDecision)
-	handle("POST /api/v1/reviews/{id}/audits/{auditID}/findings/{findingID}/reply", s.handleReplyReviewFinding)
-	handle("POST /api/v1/reviews/{id}/audits/{auditID}/fix-plan", s.handleSubmitReviewFixPlan)
-}
-
-// RegisterBrowserRoutes registers same-origin browser diff-island and SSE endpoints using the caller's route wrapper.
-func (s *Service) RegisterBrowserRoutes(handle func(pattern string, fn http.HandlerFunc)) {
-	handle("GET /reviews/api/reviews/{id}/files/{fileID}", s.handleGetReviewFile)
-	handle("GET /reviews/api/reviews/{id}/compare-file", s.handleGetReviewCompareFile)
-	handle("GET /reviews/api/reviews/{id}/events", s.handleBrowserReviewEvents)
-	handle("POST /reviews/api/reviews/{id}/files/{fileID}/viewed", s.handleBrowserSetFileViewed)
-}
-
-func (s *Service) reviewURL(ctx context.Context, r *http.Request, reviewID string) string {
-	return httpx.EntityURL(ctx, r, s.publicURL, "/reviews/", reviewID)
-}
-
 // ReviewURL returns the canonical web link for reviewID using the service public URL configuration.
-func (s *Service) ReviewURL(ctx context.Context, reviewID string) string {
-	return s.reviewURL(ctx, nil, reviewID)
+func (s *Service) ReviewURL(reviewID string) string {
+	return httpx.EntityURL(s.publicURL, "/reviews/", reviewID)
 }
 
 // AuditWorkflowURL returns the Temporal Web UI execution URL when configured.

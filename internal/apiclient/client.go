@@ -155,6 +155,9 @@ func parseBaseURL(raw string) (string, error) {
 	if trimmed == "" {
 		return "", errors.New("base url is required")
 	}
+	if strings.EqualFold(trimmed, "krakozhia://") {
+		return "krakozhia://", nil
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return "", fmt.Errorf("invalid base url %q: %w", raw, err)
@@ -281,6 +284,9 @@ func (c *Client) unaryCtx(ctx context.Context) (context.Context, context.CancelF
 func (c *Client) resolveURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if strings.HasPrefix(trimmed, "/") && c.baseURL != "" {
+		if strings.HasSuffix(c.baseURL, "://") {
+			return c.baseURL + strings.TrimPrefix(trimmed, "/")
+		}
 		return c.baseURL + trimmed
 	}
 	return trimmed

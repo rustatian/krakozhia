@@ -3,7 +3,6 @@ package tutorialsvc
 
 import (
 	"context"
-	"net/http"
 	"strings"
 	"time"
 
@@ -77,32 +76,7 @@ func (s *Service) bestEffortTutorialSummary(ctx context.Context, tutorialID stri
 	return &ts
 }
 
-// RegisterAPIRoutes registers all Bearer-authenticated /api/v1/tutorials/* endpoints using the caller's route wrapper.
-func (s *Service) RegisterAPIRoutes(handle func(pattern string, fn http.HandlerFunc)) {
-	handle("POST /api/v1/tutorials", s.handleCreateTutorial)
-	handle("GET /api/v1/tutorials", s.handleListTutorials)
-	handle("GET /api/v1/tutorials/events", s.handleWatchGlobalTutorialEvents)
-	handle("GET /api/v1/tutorials/{id}", s.handleGetTutorial)
-	handle("DELETE /api/v1/tutorials/{id}", s.handleDeleteTutorial)
-	handle("POST /api/v1/tutorials/{id}/steps", s.handlePushTutorialSteps)
-	handle("POST /api/v1/tutorials/{id}/claim", s.handleClaimTutorial)
-	handle("POST /api/v1/tutorials/{id}/heartbeat", s.handleHeartbeatTutorial)
-	handle("POST /api/v1/tutorials/{id}/status", s.handleUpdateTutorialStatus)
-	handle("GET /api/v1/tutorials/{id}/events", s.handleWatchSingleTutorialEvents)
-}
-
-// RegisterBrowserRoutes registers same-origin browser step-file, SSE, and archive endpoints using the caller's route wrapper.
-func (s *Service) RegisterBrowserRoutes(handle func(pattern string, fn http.HandlerFunc)) {
-	handle("GET /tutorials/api/tutorials/{id}/steps/{stepIndex}/files", s.handleGetTutorialStepFiles)
-	handle("GET /tutorials/api/tutorials/{id}/events", s.handleBrowserTutorialEvents)
-	handle("GET /tutorials/api/tutorials/{id}/archive.tar.gz", s.handleDownloadTutorialArchive)
-}
-
-func (s *Service) tutorialURL(ctx context.Context, r *http.Request, tutorialID string) string {
-	return httpx.EntityURL(ctx, r, s.publicURL, "/tutorials/", tutorialID)
-}
-
 // TutorialURL returns the canonical web link for tutorialID using the service public URL configuration.
-func (s *Service) TutorialURL(ctx context.Context, tutorialID string) string {
-	return s.tutorialURL(ctx, nil, tutorialID)
+func (s *Service) TutorialURL(tutorialID string) string {
+	return httpx.EntityURL(s.publicURL, "/tutorials/", tutorialID)
 }

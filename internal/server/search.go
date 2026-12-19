@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -214,32 +213,4 @@ func sigmoid(x float64) float64 {
 	}
 	e := math.Exp(x)
 	return e / (1.0 + e)
-}
-
-func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
-	var req api.SearchRequest
-	if err := httpx.DecodeJSON(w, r, &req); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	res, err := s.SearchKnowledge(r.Context(), req)
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleFindRelated(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	kind := cmp.Or(strings.TrimSpace(q.Get("kind")), "doc")
-	id := strings.TrimSpace(q.Get("id"))
-	depth := httpx.ParseIntQuery(q.Get("depth"), 2)
-	limit := httpx.ParseIntQuery(q.Get("limit"), 5)
-	res, err := s.store.FindRelated(r.Context(), kind, id, depth, limit)
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, res)
 }

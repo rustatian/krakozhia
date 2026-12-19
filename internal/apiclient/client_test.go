@@ -239,6 +239,7 @@ func TestClientBaseURLDefaults(t *testing.T) {
 		{name: "ignores_non_http_with_base_url_grpc", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("grpc://127.0.0.1:9090")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
 		{name: "ignores_non_http_with_base_url_hostport", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("127.0.0.1:9090")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
 		{name: "with_base_url_overrides", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("https://web.example.com/")}, wantBase: "https://web.example.com", resolveIn: "/tutorials/tut_1", wantOut: "https://web.example.com/tutorials/tut_1"},
+		{name: "with_krakozhia_scheme_base_url", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("krakozhia://")}, wantBase: "krakozhia://", resolveIn: "/reviews/rev_1", wantOut: "krakozhia://reviews/rev_1"},
 		{name: "ignores_malformed_base_url", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("https://")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
 		{name: "ignores_userinfo_in_base_url", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("https://user:secret@kb.example")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
 		{name: "ignores_query_in_base_url", target: "grpc://127.0.0.1:9090", opts: []Option{WithBaseURL("https://kb.example?q=1")}, wantBase: "", resolveIn: "/reviews/rev_1", wantOut: "/reviews/rev_1"},
@@ -268,6 +269,8 @@ func TestClientBaseURLDefaults(t *testing.T) {
 	}{
 		{raw: "https://kb.example.com/", wantErr: false},
 		{raw: "http://127.0.0.1:8080", wantErr: false},
+		{raw: "krakozhia://", wantErr: false},
+		{raw: "krakozhia:///", wantErr: true},
 		{raw: "", wantErr: true},
 		{raw: "https://", wantErr: true},
 		{raw: "htps://kb.example", wantErr: true},

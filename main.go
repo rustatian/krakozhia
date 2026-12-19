@@ -25,6 +25,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/grpcserver"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/inference"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
@@ -334,9 +335,9 @@ func buildReviewAuditClient() (*reviewwf.Client, error) {
 	if addr == "" {
 		return nil, nil
 	}
-	uiURL, err := normalizePublicURL(os.Getenv("KRAKOZHIA_TEMPORAL_UI_URL"))
+	uiURL, err := normalizeHTTPURL("KRAKOZHIA_TEMPORAL_UI_URL", os.Getenv("KRAKOZHIA_TEMPORAL_UI_URL"))
 	if err != nil {
-		return nil, fmt.Errorf("invalid KRAKOZHIA_TEMPORAL_UI_URL: %w", err)
+		return nil, err
 	}
 	return reviewwf.Dial(reviewwf.ClientConfig{
 		Address:           addr,
@@ -364,13 +365,24 @@ func normalizePublicURL(raw string) (string, error) {
 	if trimmed == "" {
 		return "", nil
 	}
+	if strings.EqualFold(trimmed, httpx.DefaultPublicURL) {
+		return httpx.DefaultPublicURL, nil
+	}
+	return normalizeHTTPURL("KRAKOZHIA_PUBLIC_URL", trimmed)
+}
+
+func normalizeHTTPURL(envName, raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return "", fmt.Errorf("invalid KRAKOZHIA_PUBLIC_URL %q: %w", raw, err)
+		return "", fmt.Errorf("invalid %s %q: %w", envName, raw, err)
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if (scheme != "http" && scheme != "https") || u.Hostname() == "" {
-		return "", fmt.Errorf("invalid KRAKOZHIA_PUBLIC_URL %q: http or https URL with host is required", raw)
+		return "", fmt.Errorf("invalid %s %q: http or https URL with host is required", envName, raw)
 	}
 	u.Scheme = scheme
 	return strings.TrimRight(u.String(), "/"), nil

@@ -251,7 +251,7 @@ func (s *kbServer) GetProjectDetail(ctx context.Context, req *pb.GetProjectDetai
 	for i := range reviews {
 		var u string
 		if rev := s.srv.Reviews(); rev != nil {
-			u = rev.ReviewURL(ctx, reviews[i].ID)
+			u = rev.ReviewURL(reviews[i].ID)
 		}
 		outReviews = append(outReviews, reviewSummaryToProto(u, &reviews[i]))
 	}
@@ -259,7 +259,7 @@ func (s *kbServer) GetProjectDetail(ctx context.Context, req *pb.GetProjectDetai
 	for i := range tutorials {
 		var u string
 		if tut := s.srv.Tutorials(); tut != nil {
-			u = tut.TutorialURL(ctx, tutorials[i].ID)
+			u = tut.TutorialURL(tutorials[i].ID)
 		}
 		outTutorials = append(outTutorials, tutorialSummaryToProto(u, &tutorials[i]))
 	}

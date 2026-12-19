@@ -185,60 +185,9 @@ func (s *Server) Handler() http.Handler {
 	}, &mcp.StreamableHTTPOptions{
 		Stateless: true,
 	})
-	mux.Handle("/mcp", s.wrapRoute("/mcp", s.requireAuth(httpx.WithRequestBaseURL(mcpHandler))))
-
-	s.handleAuthed(mux, "POST /api/v1/search", s.handleSearch)
-	s.handleAuthed(mux, "GET /api/v1/related", s.handleFindRelated)
-	s.handleAuthed(mux, "POST /api/v1/documents", s.handleSaveDocument)
-	s.handleAuthed(mux, "GET /api/v1/documents", s.handleListDocuments)
-	s.handleAuthed(mux, "GET /api/v1/documents/get", s.handleGetDocument)
-	s.handleAuthed(mux, "DELETE /api/v1/documents", s.handleDeleteDocument)
-	s.handleAuthed(mux, "GET /api/v1/notes/hashes", s.handleListNoteHashes)
-	s.handleAuthed(mux, "POST /api/v1/notes", s.handleSaveNote)
-	s.handleAuthed(mux, "POST /api/v1/notes/sync", s.handleSyncNotes)
-	s.handleAuthed(mux, "GET /api/v1/notes/get", s.handleGetNote)
-	s.handleAuthed(mux, "GET /api/v1/chats/hashes", s.handleListChatHashes)
-	s.handleAuthed(mux, "POST /api/v1/chats/ingest", s.handleIngestChats)
-	s.handleAuthed(mux, "POST /api/v1/github/sync", s.handleSyncGitHub)
-	s.handleAuthed(mux, "POST /api/v1/benchmarks", s.handleRecordBenchmark)
-	s.handleAuthed(mux, "GET /api/v1/benchmarks", s.handleQueryBenchmarks)
-	s.handleAuthed(mux, "GET /api/v1/benchmarks/compare", s.handleCompareBenchmarks)
-	s.handleAuthed(mux, "GET /api/v1/instructions", s.handleGetGlobalInstructions)
-	s.handleAuthed(mux, "POST /api/v1/instructions", s.handleSaveGlobalInstructions)
-	s.handleAuthed(mux, "GET /api/v1/learnings", s.handleListLearnings)
-	s.handleAuthed(mux, "POST /api/v1/learnings", s.handleSaveLearning)
-	s.handleAuthed(mux, "POST /api/v1/learnings/status", s.handleUpdateLearningStatus)
-	s.handleAuthed(mux, "POST /api/v1/learnings/project", s.handleUpdateLearningProject)
-	s.handleAuthed(mux, "POST /api/v1/learnings/languages", s.handleUpdateLearningLanguages)
-	s.handleAuthed(mux, "POST /api/v1/learnings/merge", s.handleMergeLearnings)
-	s.handleAuthed(mux, "DELETE /api/v1/learnings", s.handleDeleteLearning)
-	s.handleAuthed(mux, "GET /api/v1/resources", s.handleListResources)
-	s.handleAuthed(mux, "GET /api/v1/resources/get", s.handleGetResource)
-	s.handleAuthed(mux, "POST /api/v1/resources", s.handleSaveResource)
-	s.handleAuthed(mux, "DELETE /api/v1/resources", s.handleDeleteResource)
-	s.handleAuthed(mux, "GET /api/v1/projects/aliases", s.handleListProjectAliases)
-	s.handleAuthed(mux, "POST /api/v1/projects/aliases", s.handleSetProjectAlias)
-	s.handleAuthed(mux, "DELETE /api/v1/projects/aliases", s.handleDeleteProjectAlias)
-	s.handleAuthed(mux, "POST /api/v1/projects/merge", s.handleMergeProject)
-	s.handleAuthed(mux, "POST /api/v1/admin/reembed", s.handleAdminReembed)
-	handleAuthed := func(pattern string, fn http.HandlerFunc) {
-		s.handleAuthed(mux, pattern, fn)
-	}
-	s.reviews.RegisterAPIRoutes(handleAuthed)
-	s.tutorials.RegisterAPIRoutes(handleAuthed)
-
-	crossOrigin := http.NewCrossOriginProtection()
-	handleBrowser := func(pattern string, fn http.HandlerFunc) {
-		mux.Handle(pattern, s.wrapRoute(pattern, crossOrigin.Handler(fn)))
-	}
-	s.reviews.RegisterBrowserRoutes(handleBrowser)
-	s.tutorials.RegisterBrowserRoutes(handleBrowser)
+	mux.Handle("/mcp", s.wrapRoute("/mcp", s.requireAuth(mcpHandler)))
 
 	return gzipMiddleware(mux)
-}
-
-func (s *Server) handleAuthed(mux *http.ServeMux, pattern string, fn http.HandlerFunc) {
-	mux.Handle(pattern, s.wrapRoute(pattern, s.requireAuth(fn)))
 }
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {

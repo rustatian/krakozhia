@@ -1,7 +1,6 @@
 package grpcserver
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/rustatian/krakozhia/internal/api"
@@ -831,12 +830,12 @@ func injectedContextItemsFromProto(items []*pb.InjectedContextItem) []store.Inje
 	return out
 }
 
-func reviewEventToProto(ctx context.Context, svc *reviewsvc.Service, ev *api.ReviewEvent) *pb.ReviewEvent {
+func reviewEventToProto(svc *reviewsvc.Service, ev *api.ReviewEvent) *pb.ReviewEvent {
 	var summary *pb.ReviewSummary
 	if ev.ReviewSummary != nil {
 		var reviewURL string
 		if svc != nil {
-			reviewURL = svc.ReviewURL(ctx, ev.ReviewSummary.ID)
+			reviewURL = svc.ReviewURL(ev.ReviewSummary.ID)
 		}
 		summary = reviewSummaryToProto(reviewURL, ev.ReviewSummary)
 	}
