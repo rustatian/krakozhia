@@ -234,7 +234,6 @@ func (s *Server) Handler() http.Handler {
 	s.reviews.RegisterBrowserRoutes(handleBrowser)
 	s.tutorials.RegisterBrowserRoutes(handleBrowser)
 
-	mux.Handle("/", s.wrapRoute("UI", s.webuiHandler()))
 	return gzipMiddleware(mux)
 }
 

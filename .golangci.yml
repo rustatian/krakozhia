@@ -152,10 +152,6 @@ linters:
         linters:
           - gocritic
         text: "^rangeValCopy:"
-      - path: internal/webui/
-        linters:
-          - contextcheck
-        text: "->.*\\$1"
 
 formatters:
   enable:
