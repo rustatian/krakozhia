@@ -1,10 +1,12 @@
 use gpui::{AppContext as _, QuitMode, WindowBounds, WindowOptions, px, size};
+use gpui_component::ActiveTheme as _;
 use gpui_component::WindowExt as _;
 use gpui_component::notification::{Notification, NotificationType};
 use krakozhia_desktop::api::GrpcClient;
 use krakozhia_desktop::assets::DesktopAssets;
+use krakozhia_desktop::macos_window::configure_resize_layer;
 use krakozhia_desktop::state::{DesktopSettings, default_settings_path};
-use krakozhia_desktop::theme::{apply_theme, register_bundled_fonts};
+use krakozhia_desktop::theme::{ThemePalette, apply_theme, register_bundled_fonts};
 use krakozhia_desktop::ui::{AppShell, bind_keys, install_menus};
 
 fn main() -> anyhow::Result<()> {
@@ -72,6 +74,8 @@ fn main() -> anyhow::Result<()> {
         let open_task = cx.open_window(window_options, move |window, cx| {
             let shell =
                 cx.new(|cx| AppShell::new(settings, settings_path, Some(url_rx), window, cx));
+            let palette = ThemePalette::for_mode(cx.theme().mode);
+            configure_resize_layer(window, palette.bg.into());
             let root = cx.new(|cx| gpui_component::Root::new(shell, window, cx));
             if let Some(warning) = settings_warning {
                 window.defer(cx, move |window, cx| {

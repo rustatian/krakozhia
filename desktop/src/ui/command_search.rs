@@ -855,7 +855,9 @@ impl Render for CommandSearch {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .overflow_x_hidden()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.scroll_handle)
             .p(px(8.))
             .gap(px(2.));
@@ -945,6 +947,7 @@ impl Render for CommandSearch {
             .flex_col()
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .px(px(12.))
@@ -982,6 +985,7 @@ impl Render for CommandSearch {
             )
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .flex_wrap()
@@ -1007,6 +1011,7 @@ impl Render for CommandSearch {
             .child(results_container)
             .child(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .px(px(12.))

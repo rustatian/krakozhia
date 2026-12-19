@@ -426,6 +426,7 @@ impl gpui::Render for DocumentView {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
                     .restrict_scroll_to_axis()
                     .p(px(Metrics::PAGE_EDGE))
@@ -525,6 +526,7 @@ impl DocumentView {
         let view_proj = cx.entity();
 
         v_flex()
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .px(px(Metrics::PAGE_EDGE))

@@ -330,6 +330,7 @@ impl ReviewDetailView {
         let diff_empty = self.diff_state.read(cx).files().is_empty();
 
         let toolbar = h_flex()
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .items_center()
@@ -534,6 +535,7 @@ impl ReviewDetailView {
                         .gap(px(8.))
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
                                 .child(
@@ -569,17 +571,19 @@ impl ReviewDetailView {
                         )
                         .when(!compare_mode, |el| {
                             let view = view.clone();
-                            el.child(h_flex().w_full().min_w_0().child(segmented_control(
-                                "changes-filter",
-                                vec![SegmentOption::new("All"), SegmentOption::new("Findings")],
-                                usize::from(self.findings_only),
-                                palette,
-                                move |idx, window, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.set_findings_only(idx == 1, window, cx);
-                                    });
-                                },
-                            )))
+                            el.child(h_flex().flex_shrink_0().w_full().min_w_0().child(
+                                segmented_control(
+                                    "changes-filter",
+                                    vec![SegmentOption::new("All"), SegmentOption::new("Findings")],
+                                    usize::from(self.findings_only),
+                                    palette,
+                                    move |idx, window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.set_findings_only(idx == 1, window, cx);
+                                        });
+                                    },
+                                ),
+                            ))
                         })
                         .child({
                             let entity_tree = view.clone();

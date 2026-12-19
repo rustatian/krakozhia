@@ -462,6 +462,7 @@ impl ReviewDetailView {
         );
 
         v_flex()
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .bg(palette.surface)
@@ -1158,7 +1159,9 @@ impl ReviewDetailView {
                     div()
                         .id("audit-prompts-dialog-scroll")
                         .max_h(px(540.))
+                        .overflow_x_hidden()
                         .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
                         .child(body),
                 )
                 .footer(DialogFooter::new().child(DialogClose::new().trigger(|b| b.label("Close"))))

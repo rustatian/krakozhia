@@ -413,14 +413,18 @@ pub(crate) fn prepare_theme(
 
 pub(crate) fn apply_prepared_theme(
     prepared: &PreparedTheme,
-    window: Option<&mut Window>,
+    mut window: Option<&mut Window>,
     cx: &mut App,
 ) -> ThemeMode {
-    Theme::change(prepared.mode, window, cx);
+    Theme::change(prepared.mode, window.as_deref_mut(), cx);
     Theme::update(cx, |theme| {
         theme.apply_config(&prepared.config);
         theme.focus_ring = false;
     });
+    if let Some(window) = window {
+        let palette = ThemePalette::for_mode(prepared.mode);
+        crate::macos_window::sync_window_background(window, palette.bg.into());
+    }
     prepared.mode
 }
 

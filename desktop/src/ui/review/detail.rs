@@ -3007,6 +3007,7 @@ impl Render for ReviewDetailView {
                 let view_retry = view.clone();
                 let view_dismiss = view;
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .flex_wrap()

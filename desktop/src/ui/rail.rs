@@ -508,6 +508,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                 .gap(px(12.))
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .h(px(30.))
                         .px(px(8.))
                         .items_center()
@@ -542,6 +543,7 @@ pub fn render_rail(props: RailProps<'_>, handlers: RailHandlers) -> AnyElement {
                         .min_h_0()
                         .overflow_y_scroll()
                         .overflow_x_hidden()
+                        .restrict_scroll_to_axis()
                         .child(v_flex().w_full().gap(px(14.)).child(groups_el).when(
                             show_quick_jump,
                             |el| {

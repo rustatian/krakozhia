@@ -1769,6 +1769,7 @@ impl Render for AppShell {
                 .min_h_0()
                 .overflow_y_scroll()
                 .overflow_x_hidden()
+                .restrict_scroll_to_axis()
                 .p(px(Metrics::PAGE_EDGE))
                 .child(content)
                 .into_any_element(),

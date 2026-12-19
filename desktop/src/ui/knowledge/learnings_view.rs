@@ -1457,6 +1457,7 @@ impl gpui::Render for LearningsView {
         );
 
         let header = v_flex()
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .px(px(Metrics::PAGE_EDGE))
@@ -1575,6 +1576,7 @@ impl gpui::Render for LearningsView {
             let view_chip = cx.entity();
             h_flex()
                 .id("learnings-merge-bar")
+                .flex_shrink_0()
                 .w_full()
                 .min_w_0()
                 .px(px(Metrics::PAGE_EDGE))
@@ -1691,7 +1693,9 @@ impl gpui::Render for LearningsView {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )

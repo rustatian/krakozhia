@@ -1087,7 +1087,9 @@ impl Render for ReviewsInboxView {
             .size_full()
             .min_w_0()
             .min_h_0()
+            .overflow_x_hidden()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .p(px(Metrics::PAGE_EDGE))
             .child(
                 v_flex()

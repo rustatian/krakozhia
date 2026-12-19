@@ -1441,6 +1441,7 @@ impl TutorialDetailView {
                 .gap(px(8.))
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap(px(4.))
                         .child(
@@ -1905,7 +1906,9 @@ impl TutorialDetailView {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
+                .overflow_x_hidden()
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .p(px(Metrics::PAGE_EDGE))
                 .child(hidden_col)
                 .into_any_element()
@@ -2087,6 +2090,7 @@ impl TutorialDetailView {
                 .min_h_0()
                 .overflow_y_scroll()
                 .overflow_x_hidden()
+                .restrict_scroll_to_axis()
                 .bg(palette.bg)
                 .border_l_1()
                 .border_color(palette.border)

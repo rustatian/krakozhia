@@ -66,7 +66,9 @@ impl ReviewDetailView {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
+                .overflow_x_hidden()
                 .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .p(px(Metrics::PAGE_EDGE))
                 .child(surface_card(palette).child(empty_state(
                     IconName::ShieldAlert,
@@ -192,6 +194,7 @@ impl ReviewDetailView {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .overflow_x_hidden()
             .overflow_y_scroll()
             .restrict_scroll_to_axis()
             .p(px(Metrics::PAGE_EDGE))
@@ -201,6 +204,7 @@ impl ReviewDetailView {
         let sticky_bar = if audit.status == pb::AuditStatus::FixesApproved {
             Some(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .flex_wrap()
@@ -239,6 +243,7 @@ impl ReviewDetailView {
             let view_approve = view;
             Some(
                 h_flex()
+                    .flex_shrink_0()
                     .w_full()
                     .min_w_0()
                     .items_center()

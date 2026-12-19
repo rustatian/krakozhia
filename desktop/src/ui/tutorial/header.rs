@@ -588,6 +588,7 @@ impl TutorialDetailView {
                     .min_h_0()
                     .overflow_x_hidden()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .p(px(8.))
                     .child(items),
             )

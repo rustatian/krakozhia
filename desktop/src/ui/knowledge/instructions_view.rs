@@ -629,6 +629,7 @@ impl gpui::Render for InstructionsView {
             .into_any_element();
 
         let header = div()
+            .flex_shrink_0()
             .w_full()
             .min_w_0()
             .px(px(Metrics::PAGE_EDGE))
@@ -934,7 +935,9 @@ impl gpui::Render for InstructionsView {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .overflow_x_hidden()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )
