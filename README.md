@@ -134,7 +134,7 @@ Configure hooks to inject active learnings and cross-project memory automaticall
 
 ### Desktop App (macOS)
 
-The native macOS GPUI client is in `desktop/` and connects to gRPC `:9090` with Keychain auth, `Cmd+K` hybrid search, the code reviews inbox, and the code review workbench (unified and split diffs, inline comments, multi-agent audits, findings and fix queue, Merman and DAG diagrams, live `WatchReviewEvents`, and macOS notifications). Install Xcode `MetalToolchain` before you build (`xcodebuild -downloadComponent MetalToolchain`). Run or test the desktop crate with Cargo:
+The native macOS GPUI client in `desktop/` connects to gRPC `:9090` with Keychain auth. It streams `WorkspaceService.WatchWorkspace` into `WorkspaceStore` for a real-time Dashboard, inline candidate learning triage, and project overviews. The shell provides a grouped sidebar with `NavHistory`, a `StatusBar` inspector, local-and-remote `Cmd+K` search, and `DesktopAssets` icons (Lucide marks and vector file-type SVGs). It also provides the code reviews inbox and review workbench (unified and split diffs, inline comments, multi-agent audits, findings queue, Merman and DAG diagrams, live `WatchReviewEvents`, and macOS notifications). Install Xcode `MetalToolchain` before you build (`xcodebuild -downloadComponent MetalToolchain`). Run or test the desktop crate with Cargo:
 
 ```sh
 cargo run --manifest-path desktop/Cargo.toml
