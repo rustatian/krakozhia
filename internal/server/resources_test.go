@@ -2,20 +2,25 @@ package server_test
 
 import (
 	json "encoding/json/v2"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/rustatian/krakozhia/internal/httpx"
+	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
-func TestServerResourcesRESTAndMCP(t *testing.T) {
+func TestServerResourcesAndMCP(t *testing.T) {
 	st := openServerTestStore(t)
+	ctx := t.Context()
 	token := "test-secret-token"
 	inf := &fakeInference{}
 	srv := server.New(server.Config{
@@ -24,89 +29,98 @@ func TestServerResourcesRESTAndMCP(t *testing.T) {
 		Token:     token,
 		Version:   "0.1.0",
 	})
+	defer srv.Close()
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Validation errors return 400.
-	code, _ := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/resources", map[string]any{
-		"id":           "bad-url",
-		"title":        "Bad URL",
-		"url":          "javascript:alert(1)",
-		"when_to_read": "Never",
-	})
-	if code != http.StatusBadRequest {
-		t.Fatalf("POST invalid URL = %d, want 400", code)
+	// Validation errors return BadRequestError.
+	if _, err := srv.SaveResource(ctx, &store.SaveResourceInput{
+		ID:         "bad-url",
+		Title:      "Bad URL",
+		URL:        "javascript:alert(1)",
+		WhenToRead: "Never",
+	}); err == nil {
+		t.Fatalf("SaveResource invalid URL succeeded, want BadRequestError")
+	} else if _, ok := errors.AsType[httpx.BadRequestError](err); !ok {
+		t.Fatalf("SaveResource invalid URL err = %v, want BadRequestError", err)
 	}
 
-	// Secret scanning returns 422.
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/resources", map[string]any{
-		"id":           "secret-res",
-		"title":        "Secret",
-		"url":          "https://example.com",
-		"when_to_read": "Read with ghp_1234567890abcdef1234567890abcdef1234",
-	})
-	if code != http.StatusUnprocessableEntity {
-		t.Fatalf("POST resource with secret = %d, want 422", code)
+	// Secret scanning returns FindingsError.
+	if _, err := srv.SaveResource(ctx, &store.SaveResourceInput{
+		ID:         "secret-res",
+		Title:      "Secret",
+		URL:        "https://example.com",
+		WhenToRead: "Read with ghp_1234567890abcdef1234567890abcdef1234",
+	}); err == nil {
+		t.Fatalf("SaveResource with secret succeeded, want FindingsError")
+	} else if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+		t.Fatalf("SaveResource with secret err = %v, want FindingsError", err)
 	}
 
-	// Save general Rust benchmarking resource via REST (triggers embedding).
-	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/resources", map[string]any{
-		"id":           "rust-perf-book-benchmarking",
-		"languages":    []string{"rs"},
-		"topics":       []string{"benchmarking", "Performance"},
-		"title":        "The Rust Performance Book: Benchmarking",
-		"url":          "https://nnethercote.github.io/perf-book/benchmarking.html",
-		"when_to_read": "Read before writing or interpreting Rust benchmarks.",
-		"notes":        "Prefer instruction counts and stable hardware over noisy wall time.",
-		"source_agent": "antigravity",
+	// Save general Rust benchmarking resource (triggers embedding).
+	saved, err := srv.SaveResource(ctx, &store.SaveResourceInput{
+		ID:          "rust-perf-book-benchmarking",
+		Languages:   []string{"rs"},
+		Topics:      []string{"benchmarking", "Performance"},
+		Title:       "The Rust Performance Book: Benchmarking",
+		URL:         "https://nnethercote.github.io/perf-book/benchmarking.html",
+		WhenToRead:  "Read before writing or interpreting Rust benchmarks.",
+		Notes:       "Prefer instruction counts and stable hardware over noisy wall time.",
+		SourceAgent: "antigravity",
 	})
-	if code != http.StatusOK {
-		t.Fatalf("POST /api/v1/resources = %d (%s)", code, body)
-	}
-	var saved store.Resource
-	if err := json.Unmarshal(body, &saved); err != nil {
-		t.Fatalf("decode saved resource: %v", err)
+	if err != nil {
+		t.Fatalf("SaveResource rust-perf-book-benchmarking: %v", err)
 	}
 	if saved.ID != "rust-perf-book-benchmarking" || len(saved.Languages) != 1 || saved.Languages[0] != "rust" {
 		t.Fatalf("saved resource = %+v", saved)
 	}
 
-	// Save project-specific Go resource via REST.
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/resources", map[string]any{
-		"id":           "pg-textsearch-bm25",
-		"project":      "krakozhia",
-		"languages":    []string{"go", "sql"},
-		"topics":       []string{"bm25", "search"},
-		"title":        "Timescale pg_textsearch BM25",
-		"url":          "https://github.com/timescale/pg_textsearch",
-		"when_to_read": "Read before changing BM25 index definitions or scoring.",
+	// Save project-specific Go resource.
+	if _, err := srv.SaveResource(ctx, &store.SaveResourceInput{
+		ID:         "pg-textsearch-bm25",
+		Project:    "krakozhia",
+		Languages:  []string{"go", "sql"},
+		Topics:     []string{"bm25", "search"},
+		Title:      "Timescale pg_textsearch BM25",
+		URL:        "https://github.com/timescale/pg_textsearch",
+		WhenToRead: "Read before changing BM25 index definitions or scoring.",
+	}); err != nil {
+		t.Fatalf("SaveResource pg-textsearch-bm25: %v", err)
+	}
+
+	// Get single resource and missing resource.
+	got, err := srv.GetResource(ctx, "rust-perf-book-benchmarking")
+	if err != nil || !strings.Contains(got.URL, "nnethercote.github.io") {
+		t.Fatalf("GetResource = (%+v, %v)", got, err)
+	}
+	if _, err := srv.GetResource(ctx, "missing"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetResource missing err = %v, want ErrNotFound", err)
+	}
+
+	// Filter listing by project, language, topic, and query.
+	hasID := func(rows []store.Resource, id string) bool {
+		return slices.ContainsFunc(rows, func(r store.Resource) bool { return r.ID == id })
+	}
+	filtered, err := srv.ListResources(ctx, &store.ResourceFilter{
+		Project:                 "krakozhia",
+		IncludeGeneral:          true,
+		Languages:               []string{"go"},
+		IncludeLanguageAgnostic: true,
 	})
-	if code != http.StatusOK {
-		t.Fatalf("POST project resource = %d (%s)", code, body)
+	if err != nil || !hasID(filtered, "pg-textsearch-bm25") || hasID(filtered, "rust-perf-book-benchmarking") {
+		t.Fatalf("ListResources project+lang = (%+v, %v)", filtered, err)
 	}
-
-	// GET single resource and missing resource.
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/resources/get?id=rust-perf-book-benchmarking", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "nnethercote.github.io") {
-		t.Fatalf("GET /api/v1/resources/get = %d (%s)", code, body)
+	topicRows, err := srv.ListResources(ctx, &store.ResourceFilter{
+		Topics: []string{"benchmarking"},
+		Query:  "instruction",
+	})
+	if err != nil || !hasID(topicRows, "rust-perf-book-benchmarking") || hasID(topicRows, "pg-textsearch-bm25") {
+		t.Fatalf("ListResources topic+query = (%+v, %v)", topicRows, err)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/resources/get?id=missing", nil)
-	if code != http.StatusNotFound {
-		t.Fatalf("GET missing resource = %d, want 404", code)
-	}
-
-	// Filter REST listing by project, language, topic, and query.
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/resources?project=krakozhia&include_general=true&languages=go&include_agnostic=true", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "pg-textsearch-bm25") || strings.Contains(string(body), "rust-perf-book-benchmarking") {
-		t.Fatalf("GET filtered resources = %d (%s)", code, body)
-	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/resources?topics=benchmarking&q=instruction", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "rust-perf-book-benchmarking") || strings.Contains(string(body), "pg-textsearch-bm25") {
-		t.Fatalf("GET topic+q resources = %d (%s)", code, body)
-	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/resources?topics=bad/topic", nil)
-	if code != http.StatusBadRequest {
-		t.Fatalf("GET invalid topics = %d, want 400", code)
+	if _, err := srv.ListResources(ctx, &store.ResourceFilter{
+		Topics: []string{"bad/topic"},
+	}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("ListResources invalid topics err = %v, want ErrInvalidInput", err)
 	}
 
 	// Metrics include krakozhia_records_total{kind="resources"} 2.
@@ -121,7 +135,6 @@ func TestServerResourcesRESTAndMCP(t *testing.T) {
 	}
 
 	// MCP client tests: save_resource, get_resources, search_knowledge(kind=resource), delete_resource.
-	ctx := t.Context()
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
 	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             ts.URL + "/mcp",
@@ -182,7 +195,7 @@ func TestServerResourcesRESTAndMCP(t *testing.T) {
 		t.Fatalf("MCP search_knowledge resource payload = %s", rawSearch)
 	}
 
-	// MCP delete_resource deletes and REST DELETE missing returns 404.
+	// MCP delete_resource deletes and deleting again returns ErrNotFound.
 	delRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "delete_resource",
 		Arguments: map[string]any{
@@ -192,8 +205,7 @@ func TestServerResourcesRESTAndMCP(t *testing.T) {
 	if err != nil || delRes.IsError {
 		t.Fatalf("MCP delete_resource = %+v, err=%v", delRes, err)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/resources?id=rfc-9110-http", nil)
-	if code != http.StatusNotFound {
-		t.Fatalf("DELETE already-deleted resource = %d, want 404", code)
+	if err := srv.DeleteResource(ctx, "rfc-9110-http"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("DeleteResource already-deleted err = %v, want ErrNotFound", err)
 	}
 }

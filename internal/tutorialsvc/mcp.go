@@ -51,7 +51,7 @@ func (s *Service) RegisterMCPTools(srv *mcp.Server) {
 		if err != nil {
 			return nil, api.MCPGetTutorialResponse{}, err
 		}
-		return nil, toMCPGetTutorialResponse(s.tutorialURL(ctx, nil, detail.Tutorial.ID), &detail), nil
+		return nil, toMCPGetTutorialResponse(s.TutorialURL(detail.Tutorial.ID), &detail), nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{

@@ -29,7 +29,7 @@ kubectl apply -k deploy/k8s/krakozhia
 kubectl -n krakozhia rollout status deploy/krakozhia --timeout=180s
 ```
 
-To expose `krakozhia` HTTP (`8080`) through Gateway API, copy [krakozhia/httproute.example.yaml](krakozhia/httproute.example.yaml), replace the gateway name and hostname, and apply it. To expose gRPC (`9090`) without L7 proxy stream idle timeouts, apply an L4 `LoadBalancer` Service based on [krakozhia/grpc-lb.example.yaml](krakozhia/grpc-lb.example.yaml), mount a `cert-manager` TLS Secret, and set `KRAKOZHIA_GRPC_TLS_CERT` and `KRAKOZHIA_GRPC_TLS_KEY` (reloaded automatically on handshakes when renewed).
+To expose `krakozhia` HTTP (`8080`, serving `/mcp`, `/healthz`, and `/metrics`) through Gateway API, copy [krakozhia/httproute.example.yaml](krakozhia/httproute.example.yaml), replace the gateway name and hostname, and apply it. To expose gRPC (`9090`) without L7 proxy stream idle timeouts, apply an L4 `LoadBalancer` Service based on [krakozhia/grpc-lb.example.yaml](krakozhia/grpc-lb.example.yaml), mount a `cert-manager` TLS Secret, and set `KRAKOZHIA_GRPC_TLS_CERT` and `KRAKOZHIA_GRPC_TLS_KEY` (reloaded automatically on handshakes when renewed).
 
 ## Verify
 

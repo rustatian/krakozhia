@@ -24,6 +24,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/secrets"
 )
 
@@ -155,6 +156,9 @@ func parseBaseURL(raw string) (string, error) {
 	if trimmed == "" {
 		return "", errors.New("base url is required")
 	}
+	if strings.EqualFold(trimmed, httpx.DefaultPublicURL) {
+		return httpx.DefaultPublicURL, nil
+	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return "", fmt.Errorf("invalid base url %q: %w", raw, err)
@@ -178,7 +182,7 @@ func parseBaseURL(raw string) (string, error) {
 	}
 }
 
-// ValidateBaseURL validates a non-empty HTTP or HTTPS web base URL.
+// ValidateBaseURL validates a non-empty HTTP, HTTPS, or krakozhia:// base URL.
 func ValidateBaseURL(raw string) error {
 	_, err := parseBaseURL(raw)
 	return err
@@ -261,11 +265,6 @@ func (c *Client) Close() error {
 	return c.conn.Close()
 }
 
-// BaseURL returns the configured web base URL for building fallback browser links.
-func (c *Client) BaseURL() string {
-	return c.baseURL
-}
-
 // SetTimeout updates the unary RPC timeout used when the caller context has no shorter deadline.
 func (c *Client) SetTimeout(d time.Duration) {
 	c.timeoutNS.Store(int64(d))
@@ -281,6 +280,9 @@ func (c *Client) unaryCtx(ctx context.Context) (context.Context, context.CancelF
 func (c *Client) resolveURL(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if strings.HasPrefix(trimmed, "/") && c.baseURL != "" {
+		if strings.HasSuffix(c.baseURL, "://") {
+			return c.baseURL + strings.TrimPrefix(trimmed, "/")
+		}
 		return c.baseURL + trimmed
 	}
 	return trimmed

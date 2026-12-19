@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/rustatian/krakozhia/internal/api"
@@ -17,38 +15,7 @@ type parsedScopeFilter struct {
 	generalOnly             bool
 	includeGeneral          bool
 	languages               []string
-	languageAgnosticOnly    bool
 	includeLanguageAgnostic bool
-}
-
-func parseHTTPScopeFilter(q url.Values) (parsedScopeFilter, error) {
-	var scope parsedScopeFilter
-	rawProject := strings.TrimSpace(q.Get("project"))
-	switch {
-	case rawProject == "" || strings.EqualFold(rawProject, "all"):
-	case strings.EqualFold(rawProject, "general"):
-		scope.generalOnly = true
-	default:
-		scope.project = rawProject
-		inc := strings.TrimSpace(q.Get("include_general"))
-		scope.includeGeneral = strings.EqualFold(inc, "true") || inc == "1"
-	}
-
-	rawLanguages := strings.TrimSpace(q.Get("languages"))
-	switch {
-	case rawLanguages == "" || strings.EqualFold(rawLanguages, "all"):
-	case strings.EqualFold(rawLanguages, "none"):
-		scope.languageAgnosticOnly = true
-	default:
-		langs, err := store.ParseLearningLanguages(rawLanguages)
-		if err != nil {
-			return parsedScopeFilter{}, err
-		}
-		scope.languages = langs
-		inc := strings.TrimSpace(q.Get("include_agnostic"))
-		scope.includeLanguageAgnostic = strings.EqualFold(inc, "true") || inc == "1"
-	}
-	return scope, nil
 }
 
 func buildMCPScopeFilter(project string, languages []string) (parsedScopeFilter, error) {
@@ -170,73 +137,4 @@ func (s *Server) DeleteResource(ctx context.Context, id string) error {
 		AffectsProjects: true,
 	})
 	return nil
-}
-
-func (s *Server) handleListResources(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	scope, err := parseHTTPScopeFilter(q)
-	if err != nil {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: err.Error()})
-		return
-	}
-	filter := store.ResourceFilter{
-		Project:                 scope.project,
-		GeneralOnly:             scope.generalOnly,
-		IncludeGeneral:          scope.includeGeneral,
-		Languages:               scope.languages,
-		LanguageAgnosticOnly:    scope.languageAgnosticOnly,
-		IncludeLanguageAgnostic: scope.includeLanguageAgnostic,
-		Query:                   strings.TrimSpace(q.Get("q")),
-		Limit:                   httpx.ParseIntQuery(q.Get("limit"), 100),
-	}
-	if rawTopics := strings.TrimSpace(q.Get("topics")); rawTopics != "" && !strings.EqualFold(rawTopics, "all") {
-		topics, err := store.ParseResourceTopics(rawTopics)
-		if err != nil {
-			httpx.WriteError(w, httpx.BadRequestError{Msg: err.Error()})
-			return
-		}
-		filter.Topics = topics
-	}
-
-	rows, err := s.ListResources(r.Context(), &filter)
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, struct {
-		Resources []store.Resource `json:"resources"`
-	}{Resources: rows})
-}
-
-func (s *Server) handleGetResource(w http.ResponseWriter, r *http.Request) {
-	res, err := s.GetResource(r.Context(), r.URL.Query().Get("id"))
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleSaveResource(w http.ResponseWriter, r *http.Request) {
-	var req api.SaveResourceRequest
-	if err := httpx.DecodeJSON(w, r, &req); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	in := resourceInputFromAPI(&req)
-	res, err := s.SaveResource(r.Context(), &in)
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, res)
-}
-
-func (s *Server) handleDeleteResource(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimSpace(r.URL.Query().Get("id"))
-	if err := s.DeleteResource(r.Context(), id); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }

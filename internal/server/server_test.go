@@ -1,7 +1,6 @@
 package server_test
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -26,7 +25,9 @@ import (
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/chunk"
 	"github.com/rustatian/krakozhia/internal/githubsync"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/inference"
+	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -227,106 +228,89 @@ func TestBearerAuth(t *testing.T) {
 		Token:     "secret-token-123",
 		Version:   "test",
 	})
+	emptyTokenSrv := server.New(server.Config{
+		Inference: &fakeInference{},
+		Token:     "",
+		Version:   "test",
+	})
 	h := srv.Handler()
+	emptyTokenH := emptyTokenSrv.Handler()
 
 	cases := []struct {
 		name       string
+		handler    http.Handler
 		method     string
 		path       string
 		authHeader string
 		wantStatus int
+		wantAuthOK bool
 	}{
 		{
 			name:       "healthz requires no auth",
+			handler:    h,
 			method:     http.MethodGet,
 			path:       "/healthz",
 			wantStatus: http.StatusServiceUnavailable, // store is nil, proves auth did not block
 		},
 		{
 			name:       "missing authorization header rejected",
-			method:     http.MethodGet,
-			path:       "/api/v1/documents",
+			handler:    h,
+			method:     http.MethodPost,
+			path:       "/mcp",
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name:       "wrong token rejected",
-			method:     http.MethodGet,
-			path:       "/api/v1/documents",
+			handler:    h,
+			method:     http.MethodPost,
+			path:       "/mcp",
 			authHeader: "Bearer wrong",
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
 			name:       "basic scheme rejected",
+			handler:    h,
 			method:     http.MethodPost,
 			path:       "/mcp",
 			authHeader: "Basic dXNlcjpwYXNz",
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
-			name:       "instructions GET requires bearer auth",
-			method:     http.MethodGet,
-			path:       "/api/v1/instructions",
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:       "instructions POST requires bearer auth",
+			name:       "empty server token rejected",
+			handler:    emptyTokenH,
 			method:     http.MethodPost,
-			path:       "/api/v1/instructions",
+			path:       "/mcp",
+			authHeader: "Bearer ",
 			wantStatus: http.StatusUnauthorized,
 		},
 		{
-			name:       "learnings GET requires bearer auth",
-			method:     http.MethodGet,
-			path:       "/api/v1/learnings",
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:       "learnings POST requires bearer auth",
+			name:       "valid bearer token passes auth check",
+			handler:    h,
 			method:     http.MethodPost,
-			path:       "/api/v1/learnings",
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:       "learnings status POST requires bearer auth",
-			method:     http.MethodPost,
-			path:       "/api/v1/learnings/status",
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:       "learnings project POST requires bearer auth",
-			method:     http.MethodPost,
-			path:       "/api/v1/learnings/project",
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:       "learnings languages POST requires bearer auth",
-			method:     http.MethodPost,
-			path:       "/api/v1/learnings/languages",
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:       "related GET requires bearer auth",
-			method:     http.MethodGet,
-			path:       "/api/v1/related?kind=doc&id=krakozhia/arch",
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:       "learnings DELETE requires bearer auth",
-			method:     http.MethodDelete,
-			path:       "/api/v1/learnings?id=test",
-			wantStatus: http.StatusUnauthorized,
+			path:       "/mcp",
+			authHeader: "Bearer secret-token-123",
+			wantAuthOK: true,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			req := httptest.NewRequest(tc.method, tc.path, http.NoBody)
+			req := httptest.NewRequestWithContext(t.Context(), tc.method, tc.path, http.NoBody)
 			if tc.authHeader != "" {
 				req.Header.Set("Authorization", tc.authHeader)
 			}
 			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
+			tc.handler.ServeHTTP(rec, req)
+			if tc.wantAuthOK {
+				if rec.Code == http.StatusUnauthorized {
+					t.Fatalf("%s %s unexpectedly returned 401 (body=%s)", tc.method, tc.path, rec.Body.String())
+				}
+				if got := rec.Header().Get("WWW-Authenticate"); got != "" {
+					t.Fatalf("unexpected WWW-Authenticate header %q when auth passed", got)
+				}
+				return
+			}
 			if rec.Code != tc.wantStatus {
 				t.Fatalf("%s %s status = %d, want %d (body=%s)", tc.method, tc.path, rec.Code, tc.wantStatus, rec.Body.String())
 			}
@@ -337,33 +321,108 @@ func TestBearerAuth(t *testing.T) {
 	}
 }
 
-func doAuthedJSON(t *testing.T, baseURL, token, method, path string, body any) (int, []byte) {
-	t.Helper()
-	var buf bytes.Buffer
-	if body != nil {
-		if err := json.NewEncoder(&buf).Encode(body); err != nil {
-			t.Fatalf("encode request: %v", err)
-		}
+func TestRemovedHTTPRoutesReturnNotFound(t *testing.T) {
+	t.Parallel()
+
+	srv := server.New(server.Config{
+		Inference: &fakeInference{},
+		Token:     "test-token",
+		Version:   "test",
+	})
+	t.Cleanup(srv.Close)
+	h := srv.Handler()
+
+	cases := []struct {
+		name   string
+		method string
+		path   string
+	}{
+		{name: "root_webui", method: http.MethodGet, path: "/"},
+		{name: "reviews_page", method: http.MethodGet, path: "/reviews"},
+		{name: "tutorials_page", method: http.MethodGet, path: "/tutorials"},
+		{name: "legacy_rest_search", method: http.MethodPost, path: "/api/v1/search"},
+		{name: "legacy_rest_reviews", method: http.MethodGet, path: "/api/v1/reviews"},
+		{name: "legacy_htmx_jobs", method: http.MethodGet, path: "/ui/htmx/jobs"},
 	}
-	req, err := http.NewRequest(method, baseURL+path, &buf)
-	if err != nil {
-		t.Fatalf("new request: %v", err)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := httptest.NewRequest(tc.method, tc.path, http.NoBody)
+			req.Header.Set("Authorization", "Bearer test-token")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("%s %s status = %d, want 404", tc.method, tc.path, rec.Code)
+			}
+		})
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("do %s %s: %v", method, path, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	var raw bytes.Buffer
-	_, _ = raw.ReadFrom(resp.Body)
-	return resp.StatusCode, raw.Bytes()
 }
 
-func TestRESTAndMCPIntegration(t *testing.T) {
+func TestPublicURLPreservedThroughConstructors(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		cfgPublicURL string
+		wantPublic   string
+		wantReview   string
+		wantTutorial string
+	}{
+		{
+			name:         "empty_defaults_to_krakozhia_scheme",
+			cfgPublicURL: "",
+			wantPublic:   "",
+			wantReview:   "krakozhia://reviews/rev_1",
+			wantTutorial: "krakozhia://tutorials/tut_1",
+		},
+		{
+			name:         "explicit_krakozhia_scheme_preserved",
+			cfgPublicURL: "krakozhia://",
+			wantPublic:   "krakozhia://",
+			wantReview:   "krakozhia://reviews/rev_1",
+			wantTutorial: "krakozhia://tutorials/tut_1",
+		},
+		{
+			name:         "uppercase_krakozhia_scheme_normalized",
+			cfgPublicURL: "  KRAKOZHIA:// ",
+			wantPublic:   "krakozhia://",
+			wantReview:   "krakozhia://reviews/rev_1",
+			wantTutorial: "krakozhia://tutorials/tut_1",
+		},
+		{
+			name:         "https_trailing_slash_trimmed",
+			cfgPublicURL: "https://kb.example.com/",
+			wantPublic:   "https://kb.example.com",
+			wantReview:   "https://kb.example.com/reviews/rev_1",
+			wantTutorial: "https://kb.example.com/tutorials/tut_1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := server.New(server.Config{
+				PublicURL: tc.cfgPublicURL,
+				Token:     "tok",
+				Version:   "test",
+			})
+			t.Cleanup(srv.Close)
+			if got := srv.PublicURL(); got != tc.wantPublic {
+				t.Fatalf("PublicURL() = %q, want %q", got, tc.wantPublic)
+			}
+			if got := srv.Reviews().ReviewURL("rev_1"); got != tc.wantReview {
+				t.Fatalf("ReviewURL() = %q, want %q", got, tc.wantReview)
+			}
+			if got := srv.Tutorials().TutorialURL("tut_1"); got != tc.wantTutorial {
+				t.Fatalf("TutorialURL() = %q, want %q", got, tc.wantTutorial)
+			}
+		})
+	}
+}
+
+func TestServerAndMCPIntegration(t *testing.T) {
+	ctx := t.Context()
 	st := openServerTestStore(t)
 	inf := &fakeInference{}
 	const token = "integration-bearer-token"
@@ -397,140 +456,134 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	}
 	inf.healthErr = nil
 
-	// Secret detection returns 422.
-	code, _ := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
-		"project":  "krakozhia",
-		"name":     "bad-doc",
-		"doc_type": "spec",
-		"content":  "# Bad\n\n" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\n",
+	// Secret detection returns *secrets.FindingsError.
+	_, err = srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project: "krakozhia",
+		Name:    "bad-doc",
+		DocType: "spec",
+		Content: "# Bad\n\n" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\n",
 	})
-	if code != http.StatusUnprocessableEntity {
-		t.Fatalf("secret doc status = %d, want 422", code)
+	if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+		t.Fatalf("secret doc err = %v, want *secrets.FindingsError", err)
 	}
 
-	// Save document, list, get full & chunk, verify optimistic revision check (409), and verify missing is 404.
-	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
-		"project":           "krakozhia",
-		"name":              "arch",
-		"doc_type":          "spec",
-		"content":           "# Architecture\n\n## Database\nUses PostgreSQL with pgvector 0.8.7.\n\n## GPU\nUses RX 9070 XT.\n",
-		"source_agent":      "claude",
-		"expected_revision": 0,
-	})
-	if code != http.StatusOK {
-		t.Fatalf("POST /api/v1/documents = %d (%s)", code, body)
+	// Save document, get chunk, verify optimistic revision check (ErrConflict), and verify missing is ErrNotFound.
+	if _, err := srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project:          "krakozhia",
+		Name:             "arch",
+		DocType:          "spec",
+		Content:          "# Architecture\n\n## Database\nUses PostgreSQL with pgvector 0.8.7.\n\n## GPU\nUses RX 9070 XT.\n",
+		SourceAgent:      "claude",
+		ExpectedRevision: new(0),
+	}); err != nil {
+		t.Fatalf("SaveDocument arch: %v", err)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
-		"project":           "krakozhia",
-		"name":              "arch",
-		"doc_type":          "spec",
-		"content":           "# Architecture\n\nConflicting write.\n",
-		"expected_revision": 0,
-	})
-	if code != http.StatusConflict {
-		t.Fatalf("POST /api/v1/documents stale expected_revision = %d, want 409", code)
+	if _, err := srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project:          "krakozhia",
+		Name:             "arch",
+		DocType:          "spec",
+		Content:          "# Architecture\n\nConflicting write.\n",
+		ExpectedRevision: new(0),
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("SaveDocument stale expected_revision err = %v, want store.ErrConflict", err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/documents/get?id=krakozhia/arch%230", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "pgvector 0.8.7") {
-		t.Fatalf("GET chunk = %d (%s)", code, body)
+	chunkResp, err := srv.GetDocument(ctx, "krakozhia/arch#0", 0)
+	if err != nil || chunkResp.Chunk == nil || !strings.Contains(chunkResp.Chunk.Content, "pgvector 0.8.7") {
+		t.Fatalf("GetDocument chunk = %+v, err=%v", chunkResp, err)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/documents/get?id=krakozhia/missing", nil)
-	if code != http.StatusNotFound {
-		t.Fatalf("GET missing doc = %d, want 404", code)
+	if _, err := srv.GetDocument(ctx, "krakozhia/missing", 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetDocument missing err = %v, want store.ErrNotFound", err)
 	}
 
 	// Sync notes and verify hashes.
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/notes/sync", map[string]any{
-		"notes": []map[string]any{
+	syncNotesRes := srv.SyncNotes(ctx, api.SyncNotesRequest{
+		Notes: []api.SaveNoteRequest{
 			{
-				"id":           "infra/gpu-note",
-				"project":      "infra",
-				"note_type":    "reference",
-				"name":         "RX 9070 XT",
-				"description":  "Vulkan router mode on wodka-3",
-				"content":      "Runs llama-server with pgvector embeddings.",
-				"source_agent": "claude",
+				ID:          "infra/gpu-note",
+				Project:     "infra",
+				NoteType:    "reference",
+				Name:        "RX 9070 XT",
+				Description: "Vulkan router mode on wodka-3",
+				Content:     "Runs llama-server with pgvector embeddings.",
+				SourceAgent: "claude",
 			},
 		},
 	})
-	if code != http.StatusOK {
-		t.Fatalf("POST /api/v1/notes/sync = %d (%s)", code, body)
+	if syncNotesRes.Written != 1 || len(syncNotesRes.Errors) != 0 {
+		t.Fatalf("SyncNotes = %+v, want written=1 errors=0", syncNotesRes)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/notes/hashes", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "infra/gpu-note") {
-		t.Fatalf("GET /api/v1/notes/hashes = %d (%s)", code, body)
+	noteHashes, err := st.ListNoteHashes(ctx)
+	if err != nil || noteHashes["infra/gpu-note"] == "" {
+		t.Fatalf("ListNoteHashes = %v, err=%v; want infra/gpu-note", noteHashes, err)
 	}
 
 	// Chat session ingest and hashes.
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/chats/ingest", map[string]any{
-		"chats": []map[string]any{
+	ingestRes := srv.IngestChats(ctx, api.IngestChatsRequest{
+		Chats: []store.IngestChatInput{
 			{
-				"source_agent": "claude",
-				"external_id":  "sess-42",
-				"project":      "krakozhia",
-				"title":        "Architecture discussion",
-				"raw_excerpt":  "User: Design chat sync.\nAssistant: Use async GPU distillation.",
+				SourceAgent: "claude",
+				ExternalID:  "sess-42",
+				Project:     "krakozhia",
+				Title:       "Architecture discussion",
+				RawExcerpt:  "User: Design chat sync.\nAssistant: Use async GPU distillation.",
 			},
 		},
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"queued":1`) {
-		t.Fatalf("POST /api/v1/chats/ingest = %d (%s)", code, body)
+	if ingestRes.Queued != 1 || len(ingestRes.Errors) != 0 {
+		t.Fatalf("IngestChats = %+v, want queued=1 errors=0", ingestRes)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/chats/hashes", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "claude:sess-42") {
-		t.Fatalf("GET /api/v1/chats/hashes = %d (%s)", code, body)
+	chatHashes, err := st.ListChatHashes(ctx)
+	if err != nil || chatHashes["claude:sess-42"] == "" {
+		t.Fatalf("ListChatHashes = %v, err=%v; want claude:sess-42", chatHashes, err)
 	}
 
 	// Search hybrid + graceful fallback when inference fails.
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
-		"form":        "hybrid",
-		"query":       "pgvector",
-		"dedupe_docs": true,
-		"limit":       5,
+	searchOut, err := srv.SearchKnowledge(ctx, api.SearchRequest{
+		Form:       "hybrid",
+		Query:      "pgvector",
+		DedupeDocs: true,
+		Limit:      5,
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), "krakozhia/arch#0") {
-		t.Fatalf("POST /api/v1/search = %d (%s)", code, body)
+	if err != nil || !slices.ContainsFunc(searchOut.Hits, func(h store.SearchHit) bool { return h.ID == "krakozhia/arch#0" }) {
+		t.Fatalf("SearchKnowledge hybrid = %+v, err=%v", searchOut, err)
 	}
 
 	inf.embedErr = errors.New("inference down")
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
-		"form":  "hybrid",
-		"query": "pgvector",
-		"limit": 5,
+	degradedOut, err := srv.SearchKnowledge(ctx, api.SearchRequest{
+		Form:  "hybrid",
+		Query: "pgvector",
+		Limit: 5,
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"degraded":true`) {
-		t.Fatalf("degraded POST /api/v1/search = %d (%s)", code, body)
-	}
 	inf.embedErr = nil
-
-	// Benchmarks REST + validation + JSON round-trip.
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/benchmarks", map[string]any{
-		"project": "krakozhia",
-	})
-	if code != http.StatusBadRequest {
-		t.Fatalf("invalid benchmark = %d, want 400", code)
+	if err != nil || !degradedOut.Degraded {
+		t.Fatalf("degraded SearchKnowledge = %+v, err=%v; want degraded=true", degradedOut, err)
 	}
 
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/benchmarks", map[string]any{
-		"project":      "krakozhia",
-		"suite":        "recall",
-		"metric":       "p95_ms",
-		"value":        200.0,
-		"unit":         "ms",
-		"git_commit":   "abc1234",
-		"branch":       "main",
-		"environment":  "wodka",
-		"status":       "baseline",
-		"notes":        "initial run",
-		"document_id":  "krakozhia/arch",
-		"source_agent": "claude",
-	})
-	if code != http.StatusOK {
-		t.Fatalf("POST baseline benchmark = %d (%s)", code, body)
+	// Benchmarks validation + round-trip.
+	if _, err := srv.RecordBenchmark(ctx, store.RecordBenchmarkInput{
+		Project: "krakozhia",
+	}); err == nil {
+		t.Fatalf("invalid benchmark unexpectedly succeeded")
+	} else if _, ok := errors.AsType[httpx.BadRequestError](err); !ok {
+		t.Fatalf("invalid benchmark err = %v, want httpx.BadRequestError", err)
 	}
-	var baseBench store.Benchmark
-	if err := json.Unmarshal(body, &baseBench); err != nil {
-		t.Fatalf("unmarshal baseline benchmark: %v", err)
+
+	baseBench, err := srv.RecordBenchmark(ctx, store.RecordBenchmarkInput{
+		Project:     "krakozhia",
+		Suite:       "recall",
+		Metric:      "p95_ms",
+		Value:       200.0,
+		Unit:        "ms",
+		GitCommit:   "abc1234",
+		Branch:      "main",
+		Environment: "wodka",
+		Status:      "baseline",
+		Notes:       "initial run",
+		DocumentID:  new("krakozhia/arch"),
+		SourceAgent: "claude",
+	})
+	if err != nil {
+		t.Fatalf("RecordBenchmark baseline: %v", err)
 	}
 	if baseBench.GitCommit != "abc1234" || baseBench.Branch != "main" || baseBench.Environment != "wodka" ||
 		baseBench.Status != "baseline" || baseBench.Notes != "initial run" ||
@@ -539,26 +592,22 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("baseline benchmark fields lost: %+v", baseBench)
 	}
 
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/benchmarks", map[string]any{
-		"project":      "krakozhia",
-		"suite":        "recall",
-		"metric":       "p95_ms",
-		"value":        150.0,
-		"unit":         "ms",
-		"baseline_id":  baseBench.ID,
-		"git_commit":   "def5678",
-		"branch":       "main",
-		"environment":  "wodka",
-		"status":       "kept",
-		"notes":        "tuned query",
-		"source_agent": "claude",
+	impBench, err := srv.RecordBenchmark(ctx, store.RecordBenchmarkInput{
+		Project:     "krakozhia",
+		Suite:       "recall",
+		Metric:      "p95_ms",
+		Value:       150.0,
+		Unit:        "ms",
+		BaselineID:  new(baseBench.ID),
+		GitCommit:   "def5678",
+		Branch:      "main",
+		Environment: "wodka",
+		Status:      "kept",
+		Notes:       "tuned query",
+		SourceAgent: "claude",
 	})
-	if code != http.StatusOK {
-		t.Fatalf("POST improved benchmark = %d (%s)", code, body)
-	}
-	var impBench store.Benchmark
-	if err := json.Unmarshal(body, &impBench); err != nil {
-		t.Fatalf("unmarshal improved benchmark: %v", err)
+	if err != nil {
+		t.Fatalf("RecordBenchmark improved: %v", err)
 	}
 	if impBench.BaselineID == nil || *impBench.BaselineID != baseBench.ID {
 		t.Fatalf("baseline_id = %v, want %d", impBench.BaselineID, baseBench.ID)
@@ -567,243 +616,241 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("delta_pct = %v, want -25", impBench.DeltaPct)
 	}
 
-	// Global instructions REST lifecycle: 404 before upload, 422 on secret, revisions, unchanged.
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/instructions", nil)
-	if code != http.StatusNotFound {
-		t.Fatalf("GET empty instructions = %d, want 404", code)
+	// Global instructions lifecycle: ErrNotFound before upload, FindingsError on secret, revisions, unchanged.
+	if _, err := st.GetGlobalInstructions(ctx, 0); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("GetGlobalInstructions empty err = %v, want store.ErrNotFound", err)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/instructions", map[string]any{
-		"content_md": "token=" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\n",
+	_, err = srv.SaveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{
+		ContentMD: "token=" + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\n",
 	})
-	if code != http.StatusUnprocessableEntity {
-		t.Fatalf("POST secret instructions = %d, want 422", code)
+	if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+		t.Fatalf("secret instructions err = %v, want *secrets.FindingsError", err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/instructions", map[string]any{
-		"content_md":   "## Global Rules\n- Use short sentences.\n",
-		"source_agent": "antigravity",
+	giRev1, err := srv.SaveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{
+		ContentMD:   "## Global Rules\n- Use short sentences.\n",
+		SourceAgent: "antigravity",
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"revision":1`) {
-		t.Fatalf("POST instructions rev1 = %d (%s)", code, body)
+	if err != nil || giRev1.Revision != 1 {
+		t.Fatalf("SaveGlobalInstructions rev1 = %+v, err=%v", giRev1, err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/instructions", map[string]any{
-		"content_md":   "## Global Rules\n- Use short sentences.\n",
-		"source_agent": "antigravity",
+	giUnchanged, err := srv.SaveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{
+		ContentMD:   "## Global Rules\n- Use short sentences.\n",
+		SourceAgent: "antigravity",
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"unchanged":true`) {
-		t.Fatalf("POST unchanged instructions = %d (%s)", code, body)
+	if err != nil || !giUnchanged.Unchanged {
+		t.Fatalf("SaveGlobalInstructions unchanged = %+v, err=%v", giUnchanged, err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/instructions", map[string]any{
-		"content_md":   "## Global Rules\n- Use short sentences.\n- Prove answers.\n",
-		"source_agent": "antigravity",
+	giRev2, err := srv.SaveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{
+		ContentMD:   "## Global Rules\n- Use short sentences.\n- Prove answers.\n",
+		SourceAgent: "antigravity",
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"revision":2`) {
-		t.Fatalf("POST instructions rev2 = %d (%s)", code, body)
+	if err != nil || giRev2.Revision != 2 {
+		t.Fatalf("SaveGlobalInstructions rev2 = %+v, err=%v", giRev2, err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/instructions?revision=1", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), `"revision":1`) || strings.Contains(string(body), "Prove answers") {
-		t.Fatalf("GET instructions rev1 = %d (%s)", code, body)
+	gotGIRev1, err := st.GetGlobalInstructions(ctx, 1)
+	if err != nil || gotGIRev1.Revision != 1 || strings.Contains(gotGIRev1.ContentMD, "Prove answers") {
+		t.Fatalf("GetGlobalInstructions rev1 = %+v, err=%v", gotGIRev1, err)
 	}
 
-	// Learnings REST lifecycle: validation, secret scan, default active filter, status=all, delete.
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":       "bad status",
-		"category": "style",
-		"title":    "Bad",
-		"content":  "Invalid id",
+	// Learnings lifecycle: validation, secret scan, default active filter, status=all, delete.
+	hasLearning := func(rows []store.Learning, id string) bool {
+		return slices.ContainsFunc(rows, func(l store.Learning) bool { return l.ID == id })
+	}
+	_, err = srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "bad status",
+		Category: "style",
+		Title:    "Bad",
+		Content:  "Invalid id",
+	}, false)
+	if _, ok := errors.AsType[httpx.BadRequestError](err); !ok {
+		t.Fatalf("invalid learning err = %v, want httpx.BadRequestError", err)
+	}
+	_, err = srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "secret-learning",
+		Category: "style",
+		Title:    "Secret",
+		Content:  "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+	}, false)
+	if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+		t.Fatalf("secret learning err = %v, want *secrets.FindingsError", err)
+	}
+	savedLearn, err := srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:          "prefer-proven-answers",
+		Category:    "discussion",
+		Title:       "Prefer proven answers",
+		Content:     "Verify answers against code, docs, or measurements.",
+		Evidence:    "User feedback",
+		SourceAgent: "antigravity",
+	}, false)
+	if err != nil || savedLearn.Status != store.LearningStatusActive || savedLearn.Warning != "" {
+		t.Fatalf("SaveLearning 1 = %+v, err=%v", savedLearn, err)
+	}
+	longLearn, err := srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "long-rest-rule",
+		Category: "workflow",
+		Title:    "Long REST rule",
+		Content:  strings.Repeat("x", store.MaxRecommendedLearningRunes+1),
+	}, false)
+	if err != nil || longLearn.Warning == "" || !strings.Contains(longLearn.Warning, "601 chars") {
+		t.Fatalf("SaveLearning over-limit = %+v, err=%v", longLearn, err)
+	}
+	activeLearnings, err := srv.ListLearnings(ctx, store.LearningFilter{})
+	if err != nil || !hasLearning(activeLearnings, "long-rest-rule") || !slices.ContainsFunc(activeLearnings, func(l store.Learning) bool {
+		return l.ID == "prefer-proven-answers" && l.Evidence == "User feedback"
+	}) {
+		t.Fatalf("ListLearnings active after over-limit save = %+v, err=%v", activeLearnings, err)
+	}
+	if err := srv.DeleteLearning(ctx, "long-rest-rule"); err != nil {
+		t.Fatalf("DeleteLearning long-rest-rule: %v", err)
+	}
+	if _, err := srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "old-rule",
+		Category: "workflow",
+		Title:    "Old rule",
+		Content:  "Promoted into global instructions.",
+		Status:   store.LearningStatusPromoted,
+	}, false); err != nil {
+		t.Fatalf("SaveLearning old-rule: %v", err)
+	}
+	activeLearnings, err = srv.ListLearnings(ctx, store.LearningFilter{})
+	if err != nil || !hasLearning(activeLearnings, "prefer-proven-answers") || hasLearning(activeLearnings, "old-rule") {
+		t.Fatalf("ListLearnings active = %+v, err=%v", activeLearnings, err)
+	}
+	allLearnings, err := srv.ListLearnings(ctx, store.LearningFilter{Status: "all"})
+	if err != nil || !hasLearning(allLearnings, "prefer-proven-answers") || !hasLearning(allLearnings, "old-rule") {
+		t.Fatalf("ListLearnings all = %+v, err=%v", allLearnings, err)
+	}
+	_, err = srv.ListLearnings(ctx, store.LearningFilter{Status: "bogus"})
+	if _, ok := errors.AsType[httpx.BadRequestError](err); !ok {
+		t.Fatalf("ListLearnings invalid status err = %v, want httpx.BadRequestError", err)
+	}
+	candLearn, err := srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "candidate-rule",
+		Category: "workflow",
+		Title:    "Candidate rule",
+		Content:  "Wait for approval before activating.",
+		Status:   store.LearningStatusCandidate,
+	}, false)
+	if err != nil || candLearn.Status != store.LearningStatusCandidate {
+		t.Fatalf("SaveLearning candidate = %+v, err=%v", candLearn, err)
+	}
+	activeLearnings, err = srv.ListLearnings(ctx, store.LearningFilter{})
+	if err != nil || hasLearning(activeLearnings, "candidate-rule") {
+		t.Fatalf("ListLearnings default active unexpectedly included candidate = %+v, err=%v", activeLearnings, err)
+	}
+	candLearnings, err := srv.ListLearnings(ctx, store.LearningFilter{Status: store.LearningStatusCandidate})
+	if err != nil || !hasLearning(candLearnings, "candidate-rule") {
+		t.Fatalf("ListLearnings candidate = %+v, err=%v", candLearnings, err)
+	}
+	updated, err := srv.UpdateLearningStatus(ctx, api.UpdateLearningStatusRequest{
+		ID:     "candidate-rule",
+		Status: store.LearningStatusActive,
 	})
-	if code != http.StatusBadRequest {
-		t.Fatalf("POST invalid learning = %d, want 400", code)
+	if err != nil || updated.Status != store.LearningStatusActive {
+		t.Fatalf("UpdateLearningStatus active = %+v, err=%v", updated, err)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":       "secret-learning",
-		"category": "style",
-		"title":    "Secret",
-		"content":  "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+	updated, err = srv.UpdateLearningStatus(ctx, api.UpdateLearningStatusRequest{
+		ID:     "candidate-rule",
+		Status: store.LearningStatusRejected,
 	})
-	if code != http.StatusUnprocessableEntity {
-		t.Fatalf("POST secret learning = %d, want 422", code)
+	if err != nil || updated.Status != store.LearningStatusRejected {
+		t.Fatalf("UpdateLearningStatus rejected = %+v, err=%v", updated, err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":           "prefer-proven-answers",
-		"category":     "discussion",
-		"title":        "Prefer proven answers",
-		"content":      "Verify answers against code, docs, or measurements.",
-		"evidence":     "User feedback",
-		"source_agent": "antigravity",
+	_, err = srv.UpdateLearningStatus(ctx, api.UpdateLearningStatusRequest{
+		ID:     "candidate-rule",
+		Status: "bogus",
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"status":"active"`) || strings.Contains(string(body), `"warning"`) {
-		t.Fatalf("POST learning 1 = %d (%s)", code, body)
+	if _, ok := errors.AsType[httpx.BadRequestError](err); !ok {
+		t.Fatalf("UpdateLearningStatus invalid err = %v, want httpx.BadRequestError", err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":       "long-rest-rule",
-		"category": "workflow",
-		"title":    "Long REST rule",
-		"content":  strings.Repeat("x", store.MaxRecommendedLearningRunes+1),
+	if _, err := srv.UpdateLearningStatus(ctx, api.UpdateLearningStatusRequest{
+		ID:     "missing-rule",
+		Status: store.LearningStatusActive,
+	}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("UpdateLearningStatus missing err = %v, want store.ErrNotFound", err)
+	}
+	updated, err = srv.UpdateLearningProject(ctx, api.UpdateLearningProjectRequest{
+		ID:      "candidate-rule",
+		Project: "krakozhia",
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"warning"`) || !strings.Contains(string(body), "601 chars") {
-		t.Fatalf("POST over-limit learning = %d (%s)", code, body)
+	if err != nil || updated.Project != "krakozhia" {
+		t.Fatalf("UpdateLearningProject = %+v, err=%v", updated, err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "long-rest-rule") || !strings.Contains(string(body), `"evidence":"User feedback"`) {
-		t.Fatalf("GET active learnings after over-limit POST = %d (%s)", code, body)
+	projLearnings, err := srv.ListLearnings(ctx, store.LearningFilter{Status: store.LearningStatusRejected, Project: "krakozhia"})
+	if err != nil || !hasLearning(projLearnings, "candidate-rule") {
+		t.Fatalf("ListLearnings project=krakozhia = %+v, err=%v", projLearnings, err)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/learnings?id=long-rest-rule", nil)
-	if code != http.StatusOK {
-		t.Fatalf("DELETE long-rest-rule = %d, want 200", code)
+	genLearnings, err := srv.ListLearnings(ctx, store.LearningFilter{Status: store.LearningStatusRejected, Project: "general"})
+	if err != nil || hasLearning(genLearnings, "candidate-rule") {
+		t.Fatalf("ListLearnings project=general unexpectedly included project learning = %+v, err=%v", genLearnings, err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":       "old-rule",
-		"category": "workflow",
-		"title":    "Old rule",
-		"content":  "Promoted into global instructions.",
-		"status":   "promoted",
+	_, err = srv.UpdateLearningProject(ctx, api.UpdateLearningProjectRequest{
+		ID:      "candidate-rule",
+		Project: "bad/project",
 	})
-	if code != http.StatusOK {
-		t.Fatalf("POST learning 2 = %d (%s)", code, body)
+	if _, ok := errors.AsType[httpx.BadRequestError](err); !ok {
+		t.Fatalf("UpdateLearningProject invalid err = %v, want httpx.BadRequestError", err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "prefer-proven-answers") || strings.Contains(string(body), "old-rule") {
-		t.Fatalf("GET active learnings = %d (%s)", code, body)
+	if _, err := srv.UpdateLearningProject(ctx, api.UpdateLearningProjectRequest{
+		ID:      "missing-rule",
+		Project: "krakozhia",
+	}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("UpdateLearningProject missing err = %v, want store.ErrNotFound", err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=all", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "prefer-proven-answers") || !strings.Contains(string(body), "old-rule") {
-		t.Fatalf("GET all learnings = %d (%s)", code, body)
-	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=bogus", nil)
-	if code != http.StatusBadRequest {
-		t.Fatalf("GET invalid status learnings = %d, want 400", code)
-	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":       "candidate-rule",
-		"category": "workflow",
-		"title":    "Candidate rule",
-		"content":  "Wait for approval before activating.",
-		"status":   "candidate",
+	updated, err = srv.UpdateLearningLanguages(ctx, api.UpdateLearningLanguagesRequest{
+		ID:        "candidate-rule",
+		Languages: []string{"Golang", "c"},
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"status":"candidate"`) {
-		t.Fatalf("POST candidate learning = %d (%s)", code, body)
+	if err != nil || !slices.Equal(updated.Languages, []string{"c", "go"}) {
+		t.Fatalf("UpdateLearningLanguages = %+v, err=%v", updated, err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings", nil)
-	if code != http.StatusOK || strings.Contains(string(body), "candidate-rule") {
-		t.Fatalf("GET default active learnings unexpectedly included candidate = %d (%s)", code, body)
+	goLearnings, err := srv.ListLearnings(ctx, store.LearningFilter{Status: store.LearningStatusRejected, Languages: []string{"go"}})
+	if err != nil || !hasLearning(goLearnings, "candidate-rule") {
+		t.Fatalf("ListLearnings languages=go = %+v, err=%v", goLearnings, err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=candidate", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "candidate-rule") {
-		t.Fatalf("GET candidate learnings = %d (%s)", code, body)
+	rustLearnings, err := srv.ListLearnings(ctx, store.LearningFilter{Status: store.LearningStatusRejected, Languages: []string{"rust"}})
+	if err != nil || hasLearning(rustLearnings, "candidate-rule") {
+		t.Fatalf("ListLearnings languages=rust unexpectedly matched = %+v, err=%v", rustLearnings, err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
-		"id":     "candidate-rule",
-		"status": "active",
+	goAgnosticLearnings, err := srv.ListLearnings(ctx, store.LearningFilter{
+		Status:                  "all",
+		Languages:               []string{"go"},
+		IncludeLanguageAgnostic: true,
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"status":"active"`) {
-		t.Fatalf("POST approve learning status = %d (%s)", code, body)
+	if err != nil || !hasLearning(goAgnosticLearnings, "candidate-rule") || !hasLearning(goAgnosticLearnings, "prefer-proven-answers") {
+		t.Fatalf("ListLearnings languages=go include_agnostic = %+v, err=%v", goAgnosticLearnings, err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
-		"id":     "candidate-rule",
-		"status": "rejected",
+	agnosticLearnings, err := srv.ListLearnings(ctx, store.LearningFilter{Status: store.LearningStatusRejected, LanguageAgnosticOnly: true})
+	if err != nil || hasLearning(agnosticLearnings, "candidate-rule") {
+		t.Fatalf("ListLearnings language-agnostic unexpectedly matched = %+v, err=%v", agnosticLearnings, err)
+	}
+	if _, err := srv.ListLearnings(ctx, store.LearningFilter{Languages: []string{"bad/lang"}}); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("ListLearnings invalid languages err = %v, want store.ErrInvalidInput", err)
+	}
+	_, err = srv.UpdateLearningLanguages(ctx, api.UpdateLearningLanguagesRequest{
+		ID:        "candidate-rule",
+		Languages: []string{"bad/lang"},
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"status":"rejected"`) {
-		t.Fatalf("POST reject learning status = %d (%s)", code, body)
+	if _, ok := errors.AsType[httpx.BadRequestError](err); !ok {
+		t.Fatalf("UpdateLearningLanguages invalid err = %v, want httpx.BadRequestError", err)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
-		"id":     "candidate-rule",
-		"status": "bogus",
-	})
-	if code != http.StatusBadRequest {
-		t.Fatalf("POST invalid learning status = %d, want 400", code)
+	if _, err := srv.UpdateLearningLanguages(ctx, api.UpdateLearningLanguagesRequest{
+		ID:        "missing-rule",
+		Languages: []string{"go"},
+	}); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("UpdateLearningLanguages missing err = %v, want store.ErrNotFound", err)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
-		"id":     "missing-rule",
-		"status": "active",
-	})
-	if code != http.StatusNotFound {
-		t.Fatalf("POST missing learning status = %d, want 404", code)
+	if err := srv.DeleteLearning(ctx, "candidate-rule"); err != nil {
+		t.Fatalf("DeleteLearning candidate-rule: %v", err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/project", map[string]any{
-		"id":      "candidate-rule",
-		"project": "krakozhia",
-	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"project":"krakozhia"`) {
-		t.Fatalf("POST update learning project = %d (%s)", code, body)
+	if err := srv.DeleteLearning(ctx, "old-rule"); err != nil {
+		t.Fatalf("DeleteLearning old-rule: %v", err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=rejected&project=krakozhia", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "candidate-rule") {
-		t.Fatalf("GET project-scoped learnings = %d (%s)", code, body)
-	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=rejected&project=general", nil)
-	if code != http.StatusOK || strings.Contains(string(body), "candidate-rule") {
-		t.Fatalf("GET general-only learnings unexpectedly included project learning = %d (%s)", code, body)
-	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/project", map[string]any{
-		"id":      "candidate-rule",
-		"project": "bad/project",
-	})
-	if code != http.StatusBadRequest {
-		t.Fatalf("POST invalid learning project = %d, want 400", code)
-	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/project", map[string]any{
-		"id":      "missing-rule",
-		"project": "krakozhia",
-	})
-	if code != http.StatusNotFound {
-		t.Fatalf("POST missing learning project = %d, want 404", code)
-	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/languages", map[string]any{
-		"id":        "candidate-rule",
-		"languages": []string{"Golang", "c"},
-	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"languages":["c","go"]`) {
-		t.Fatalf("POST update learning languages = %d (%s)", code, body)
-	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=rejected&languages=go", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "candidate-rule") {
-		t.Fatalf("GET language-scoped learnings (go) = %d (%s)", code, body)
-	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=rejected&languages=rust", nil)
-	if code != http.StatusOK || strings.Contains(string(body), "candidate-rule") {
-		t.Fatalf("GET language-scoped learnings (rust) unexpectedly matched = %d (%s)", code, body)
-	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=all&languages=go&include_agnostic=true", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "candidate-rule") || !strings.Contains(string(body), "prefer-proven-answers") {
-		t.Fatalf("GET language-scoped learnings with include_agnostic = %d (%s)", code, body)
-	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?status=rejected&languages=none", nil)
-	if code != http.StatusOK || strings.Contains(string(body), "candidate-rule") {
-		t.Fatalf("GET language-agnostic learnings unexpectedly matched = %d (%s)", code, body)
-	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/learnings?languages=bad/lang", nil)
-	if code != http.StatusBadRequest {
-		t.Fatalf("GET invalid languages query = %d, want 400", code)
-	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/languages", map[string]any{
-		"id":        "candidate-rule",
-		"languages": []string{"bad/lang"},
-	})
-	if code != http.StatusBadRequest {
-		t.Fatalf("POST invalid learning languages = %d, want 400", code)
-	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/languages", map[string]any{
-		"id":        "missing-rule",
-		"languages": []string{"go"},
-	})
-	if code != http.StatusNotFound {
-		t.Fatalf("POST missing learning languages = %d, want 404", code)
-	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/learnings?id=candidate-rule", nil)
-	if code != http.StatusOK {
-		t.Fatalf("DELETE candidate-rule = %d, want 200", code)
-	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/learnings?id=old-rule", nil)
-	if code != http.StatusOK {
-		t.Fatalf("DELETE learning = %d, want 200", code)
-	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodDelete, "/api/v1/learnings?id=old-rule", nil)
-	if code != http.StatusNotFound {
-		t.Fatalf("DELETE missing learning = %d, want 404", code)
+	if err := srv.DeleteLearning(ctx, "old-rule"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("DeleteLearning missing err = %v, want store.ErrNotFound", err)
 	}
 
 	// MCP Streamable HTTP client end-to-end.
-	ctx := t.Context()
 	mcpClient := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
 	session, err := mcpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             ts.URL + "/mcp",
@@ -898,14 +945,13 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP get_learnings unexpectedly exposed unapproved candidates: %s", rawPreApprove)
 	}
 
-	// Approve both candidates via REST so subsequent get_learnings checks verify active filtering.
+	// Approve both candidates via server method so subsequent get_learnings checks verify active filtering.
 	for _, approveID := range []string{"discuss-proposals-critically", "krakozhia-only-rule"} {
-		code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
-			"id":     approveID,
-			"status": "active",
-		})
-		if code != http.StatusOK {
-			t.Fatalf("approve %s = %d (%s)", approveID, code, body)
+		if _, err := srv.UpdateLearningStatus(ctx, api.UpdateLearningStatusRequest{
+			ID:     approveID,
+			Status: store.LearningStatusActive,
+		}); err != nil {
+			t.Fatalf("approve %s: %v", approveID, err)
 		}
 	}
 
@@ -1032,12 +1078,11 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP save_learning rust = %+v, err=%v", saveRustLearnRes, err)
 	}
 	for _, approveID := range []string{"go-named-structs-mcp", "rust-no-unwrap-mcp"} {
-		code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/status", map[string]any{
-			"id":     approveID,
-			"status": "active",
-		})
-		if code != http.StatusOK {
-			t.Fatalf("approve %s = %d (%s)", approveID, code, body)
+		if _, err := srv.UpdateLearningStatus(ctx, api.UpdateLearningStatusRequest{
+			ID:     approveID,
+			Status: store.LearningStatusActive,
+		}); err != nil {
+			t.Fatalf("approve %s: %v", approveID, err)
 		}
 	}
 
@@ -1161,18 +1206,27 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 		t.Fatalf("MCP record_benchmark = %+v, err=%v", benchRes, err)
 	}
 
-	// REST and MCP find_related end-to-end (including linked benchmark and semantic neighbor).
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/related?kind=doc&id=krakozhia/arch&depth=2&limit=5", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), `"evidenced_by"`) || !strings.Contains(string(body), "infra/gpu-note") {
-		t.Fatalf("GET /api/v1/related = %d (%s)", code, body)
+	// Store and MCP find_related end-to-end (including linked benchmark and semantic neighbor).
+	rel, err := st.FindRelated(ctx, "doc", "krakozhia/arch", 2, 5)
+	if err != nil {
+		t.Fatalf("FindRelated: %v", err)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/related?kind=bogus&id=krakozhia/arch", nil)
-	if code != http.StatusBadRequest {
-		t.Fatalf("GET /api/v1/related invalid kind = %d, want 400", code)
+	hasEvidencedBy := slices.ContainsFunc(rel.GraphLinks, func(r store.RelatedRecord) bool {
+		return r.Relation == "evidenced_by"
+	})
+	hasGPUNote := slices.ContainsFunc(rel.GraphLinks, func(r store.RelatedRecord) bool {
+		return r.ID == "infra/gpu-note"
+	}) || slices.ContainsFunc(rel.SemanticNeighbors, func(r store.RelatedRecord) bool {
+		return r.ID == "infra/gpu-note"
+	})
+	if !hasEvidencedBy || !hasGPUNote {
+		t.Fatalf("FindRelated = %+v, want evidenced_by link and infra/gpu-note", rel)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/related?kind=doc&id=krakozhia/missing", nil)
-	if code != http.StatusNotFound {
-		t.Fatalf("GET /api/v1/related missing = %d, want 404", code)
+	if _, err := st.FindRelated(ctx, "bogus", "krakozhia/arch", 2, 5); !errors.Is(err, store.ErrInvalidInput) {
+		t.Fatalf("FindRelated invalid kind err = %v, want store.ErrInvalidInput", err)
+	}
+	if _, err := st.FindRelated(ctx, "doc", "krakozhia/missing", 2, 5); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("FindRelated missing err = %v, want store.ErrNotFound", err)
 	}
 	relRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name: "find_related",
@@ -1192,7 +1246,7 @@ func TestRESTAndMCPIntegration(t *testing.T) {
 	}
 }
 
-func TestProjectAliasesAndMergeEndpoints(t *testing.T) {
+func TestProjectAliasesAndMerge(t *testing.T) {
 	st := openServerTestStore(t)
 	ctx := t.Context()
 
@@ -1202,154 +1256,112 @@ func TestProjectAliasesAndMergeEndpoints(t *testing.T) {
 		Token:     "tok",
 		Version:   "test",
 	})
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
 
-	doReq := func(method, path, body string) *http.Response {
-		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, method, ts.URL+path, strings.NewReader(body))
-		if err != nil {
-			t.Fatalf("new request: %v", err)
-		}
-		req.Header.Set("Authorization", "Bearer tok")
-		if body != "" {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			t.Fatalf("%s %s: %v", method, path, err)
-		}
-		return resp
-	}
-
-	// Unauthenticated request rejected.
-	unauthResp, err := http.Get(ts.URL + "/api/v1/projects/aliases")
-	if err != nil {
-		t.Fatalf("unauth GET aliases: %v", err)
-	}
-	_ = unauthResp.Body.Close()
-	if unauthResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("unauth status = %d, want 401", unauthResp.StatusCode)
-	}
-
-	// Invalid alias and merge payloads return 400 or 404.
+	// Invalid alias and merge operations return ErrInvalidInput, BadRequestError, or ErrNotFound.
 	invalidCases := []struct {
-		name       string
-		method     string
-		path       string
-		body       string
-		wantStatus int
+		name  string
+		run   func() error
+		check func(error) bool
+		want  string
 	}{
 		{
-			name:       "set alias self rejected",
-			method:     http.MethodPost,
-			path:       "/api/v1/projects/aliases",
-			body:       `{"alias":"rapira","canonical":"rapira"}`,
-			wantStatus: http.StatusBadRequest,
+			name:  "set alias self rejected",
+			run:   func() error { _, err := srv.SetProjectAlias(ctx, "rapira", "rapira"); return err },
+			check: func(err error) bool { return errors.Is(err, store.ErrInvalidInput) },
+			want:  "store.ErrInvalidInput",
 		},
 		{
-			name:       "set alias slash rejected",
-			method:     http.MethodPost,
-			path:       "/api/v1/projects/aliases",
-			body:       `{"alias":"rapira/core","canonical":"rapira"}`,
-			wantStatus: http.StatusBadRequest,
+			name:  "set alias slash rejected",
+			run:   func() error { _, err := srv.SetProjectAlias(ctx, "rapira/core", "rapira"); return err },
+			check: func(err error) bool { return errors.Is(err, store.ErrInvalidInput) },
+			want:  "store.ErrInvalidInput",
 		},
 		{
-			name:       "delete alias missing param",
-			method:     http.MethodDelete,
-			path:       "/api/v1/projects/aliases",
-			wantStatus: http.StatusBadRequest,
+			name: "delete alias missing param",
+			run:  func() error { return srv.DeleteProjectAlias(ctx, "") },
+			check: func(err error) bool {
+				_, ok := errors.AsType[httpx.BadRequestError](err)
+				return ok
+			},
+			want: "httpx.BadRequestError",
 		},
 		{
-			name:       "delete unknown alias returns 404",
-			method:     http.MethodDelete,
-			path:       "/api/v1/projects/aliases?alias=nonexistent",
-			wantStatus: http.StatusNotFound,
+			name:  "delete unknown alias returns not found",
+			run:   func() error { return srv.DeleteProjectAlias(ctx, "nonexistent") },
+			check: func(err error) bool { return errors.Is(err, store.ErrNotFound) },
+			want:  "store.ErrNotFound",
 		},
 		{
-			name:       "merge self rejected",
-			method:     http.MethodPost,
-			path:       "/api/v1/projects/merge",
-			body:       `{"from":"rapira","to":"rapira"}`,
-			wantStatus: http.StatusBadRequest,
+			name:  "merge self rejected",
+			run:   func() error { _, err := srv.MergeProject(ctx, "rapira", "rapira"); return err },
+			check: func(err error) bool { return errors.Is(err, store.ErrInvalidInput) },
+			want:  "store.ErrInvalidInput",
 		},
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
-			resp := doReq(tc.method, tc.path, tc.body)
-			defer func() { _ = resp.Body.Close() }()
-			if resp.StatusCode != tc.wantStatus {
-				t.Fatalf("%s %s status = %d, want %d", tc.method, tc.path, resp.StatusCode, tc.wantStatus)
+			if err := tc.run(); !tc.check(err) {
+				t.Fatalf("%s err = %v, want %s", tc.name, err, tc.want)
 			}
 		})
 	}
 
-	// Seed documents under core and rapira before merging via HTTP.
-	resp := doReq(http.MethodPost, "/api/v1/documents", `{"project":"core","name":"engine","doc_type":"spec","content":"# Engine\n\npgvector notes."}`)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("seed core doc status = %d, want 200", resp.StatusCode)
+	// Seed documents under core and rapira before merging.
+	if _, err := srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project: "core",
+		Name:    "engine",
+		DocType: "spec",
+		Content: "# Engine\n\npgvector notes.",
+	}); err != nil {
+		t.Fatalf("seed core doc: %v", err)
 	}
-	resp = doReq(http.MethodPost, "/api/v1/documents", `{"project":"rapira","name":"intro","doc_type":"spec","content":"# Intro\n\nOverview."}`)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("seed rapira doc status = %d, want 200", resp.StatusCode)
+	if _, err := srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project: "rapira",
+		Name:    "intro",
+		DocType: "spec",
+		Content: "# Intro\n\nOverview.",
+	}); err != nil {
+		t.Fatalf("seed rapira doc: %v", err)
 	}
 
-	mergeResp := doReq(http.MethodPost, "/api/v1/projects/merge", `{"from":"core","to":"rapira"}`)
-	defer func() { _ = mergeResp.Body.Close() }()
-	if mergeResp.StatusCode != http.StatusOK {
-		t.Fatalf("merge status = %d, want 200", mergeResp.StatusCode)
-	}
-	var mergeOut store.MergeProjectResult
-	if err := json.NewDecoder(mergeResp.Body).Decode(&mergeOut); err != nil {
-		t.Fatalf("decode merge result: %v", err)
+	mergeOut, err := srv.MergeProject(ctx, "core", "rapira")
+	if err != nil {
+		t.Fatalf("MergeProject: %v", err)
 	}
 	if mergeOut.From != "core" || mergeOut.To != "rapira" || mergeOut.DocumentsMoved != 1 {
 		t.Fatalf("mergeOut = %+v, want core->rapira docs=1", mergeOut)
 	}
 
 	// Set a second alias and list both.
-	setResp := doReq(http.MethodPost, "/api/v1/projects/aliases", `{"alias":"rapira-core","canonical":"rapira"}`)
-	defer func() { _ = setResp.Body.Close() }()
-	if setResp.StatusCode != http.StatusOK {
-		t.Fatalf("set alias status = %d, want 200", setResp.StatusCode)
+	if _, err := srv.SetProjectAlias(ctx, "rapira-core", "rapira"); err != nil {
+		t.Fatalf("SetProjectAlias rapira-core: %v", err)
 	}
 
-	listResp := doReq(http.MethodGet, "/api/v1/projects/aliases", "")
-	defer func() { _ = listResp.Body.Close() }()
-	if listResp.StatusCode != http.StatusOK {
-		t.Fatalf("list aliases status = %d, want 200", listResp.StatusCode)
+	aliases, err := st.ListProjectAliases(ctx)
+	if err != nil {
+		t.Fatalf("ListProjectAliases: %v", err)
 	}
-	var listOut struct {
-		Aliases []store.ProjectAlias `json:"aliases"`
-	}
-	if err := json.NewDecoder(listResp.Body).Decode(&listOut); err != nil {
-		t.Fatalf("decode aliases: %v", err)
-	}
-	if len(listOut.Aliases) != 2 || listOut.Aliases[0].Alias != "core" || listOut.Aliases[1].Alias != "rapira-core" {
-		t.Fatalf("aliases = %+v, want [core, rapira-core]", listOut.Aliases)
+	if len(aliases) != 2 || aliases[0].Alias != "core" || aliases[1].Alias != "rapira-core" {
+		t.Fatalf("aliases = %+v, want [core, rapira-core]", aliases)
 	}
 
 	// Saving a document through the alias writes to the canonical project.
-	saveViaAlias := doReq(http.MethodPost, "/api/v1/documents", `{"project":"rapira-core","name":"from-alias","doc_type":"decision","content":"# Decision\n\nSaved via alias."}`)
-	defer func() { _ = saveViaAlias.Body.Close() }()
-	if saveViaAlias.StatusCode != http.StatusOK {
-		t.Fatalf("save via alias status = %d, want 200", saveViaAlias.StatusCode)
-	}
-	var saveRes store.SaveDocumentResult
-	if err := json.NewDecoder(saveViaAlias.Body).Decode(&saveRes); err != nil {
-		t.Fatalf("decode save result: %v", err)
+	saveRes, err := srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project: "rapira-core",
+		Name:    "from-alias",
+		DocType: "decision",
+		Content: "# Decision\n\nSaved via alias.",
+	})
+	if err != nil {
+		t.Fatalf("SaveDocument via alias: %v", err)
 	}
 	if saveRes.ID != "rapira/from-alias" {
 		t.Fatalf("save via alias ID = %q, want rapira/from-alias", saveRes.ID)
 	}
 
-	// Deleting one alias returns 200 and removes it.
-	delResp := doReq(http.MethodDelete, "/api/v1/projects/aliases?alias=rapira-core", "")
-	_ = delResp.Body.Close()
-	if delResp.StatusCode != http.StatusOK {
-		t.Fatalf("delete alias status = %d, want 200", delResp.StatusCode)
+	// Deleting one alias removes it.
+	if err := srv.DeleteProjectAlias(ctx, "rapira-core"); err != nil {
+		t.Fatalf("DeleteProjectAlias rapira-core: %v", err)
 	}
 }
 
@@ -1427,20 +1439,16 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 		})
 		return out, nil
 	}
-	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
-		"form":        "hybrid",
-		"query":       "pgvector rerank",
-		"kind":        "doc",
-		"limit":       1,
-		"dedupe_docs": true,
-		"rerank":      true,
+	res, err := srv.SearchKnowledge(ctx, api.SearchRequest{
+		Form:       "hybrid",
+		Query:      "pgvector rerank",
+		Kind:       "doc",
+		Limit:      1,
+		DedupeDocs: true,
+		Rerank:     true,
 	})
-	if code != http.StatusOK {
-		t.Fatalf("rerank search = %d (%s)", code, body)
-	}
-	var res api.SearchResponse
-	if err := json.Unmarshal(body, &res); err != nil {
-		t.Fatalf("decode search: %v", err)
+	if err != nil {
+		t.Fatalf("rerank search: %v", err)
 	}
 	if len(res.Hits) != 1 || res.Hits[0].DocumentID != "krakozhia/doc-c" {
 		t.Fatalf("promoted hit = %+v, want 1 hit krakozhia/doc-c", res.Hits)
@@ -1469,19 +1477,16 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 		}
 		return out, nil
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
-		"form":        "hybrid",
-		"query":       "pgvector rerank",
-		"kind":        "doc",
-		"limit":       3,
-		"dedupe_docs": true,
-		"rerank":      true,
+	res, err = srv.SearchKnowledge(ctx, api.SearchRequest{
+		Form:       "hybrid",
+		Query:      "pgvector rerank",
+		Kind:       "doc",
+		Limit:      3,
+		DedupeDocs: true,
+		Rerank:     true,
 	})
-	if code != http.StatusOK {
-		t.Fatalf("equal logit rerank = %d (%s)", code, body)
-	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		t.Fatalf("decode equal logit rerank: %v", err)
+	if err != nil {
+		t.Fatalf("equal logit rerank: %v", err)
 	}
 	if len(res.Hits) < 2 || res.Hits[0].DocumentID != "krakozhia/doc-c" {
 		t.Fatalf("expected non-superseded doc-c ranked first, got %+v", res.Hits)
@@ -1498,19 +1503,16 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 
 	// 3. Rerank failure degrades gracefully and still caps output at limit.
 	inf.rerankErr = errors.New("reranker timeout")
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
-		"form":   "hybrid",
-		"query":  "pgvector rerank",
-		"kind":   "doc",
-		"limit":  1,
-		"rerank": true,
+	res, err = srv.SearchKnowledge(ctx, api.SearchRequest{
+		Form:   "hybrid",
+		Query:  "pgvector rerank",
+		Kind:   "doc",
+		Limit:  1,
+		Rerank: true,
 	})
 	inf.rerankErr = nil
-	if code != http.StatusOK {
-		t.Fatalf("degraded rerank = %d (%s)", code, body)
-	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		t.Fatalf("decode degraded rerank: %v", err)
+	if err != nil {
+		t.Fatalf("degraded rerank: %v", err)
 	}
 	if !res.Degraded || len(res.Hits) != 1 {
 		t.Fatalf("degraded rerank got degraded=%v len=%d, want true and 1", res.Degraded, len(res.Hits))
@@ -1594,63 +1596,50 @@ func TestSearchRerankPipelineAndVectorNilInference(t *testing.T) {
 		t.Fatalf("explicit kind=learning MCP search missed active learning: %s", string(raw))
 	}
 
-	// 5. form="vector" with nil or failing inference returns 503, and invalid search form returns 400.
+	// 5. form="vector" with nil or failing inference returns ServiceUnavailableError, and invalid search form returns BadRequestError.
 	nilInfSrv := server.New(server.Config{Store: st, Token: token, Version: "test"})
-	nilTS := httptest.NewServer(nilInfSrv.Handler())
-	defer nilTS.Close()
-	code, _ = doAuthedJSON(t, nilTS.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
-		"form":  "vector",
-		"query": "pgvector",
+	_, err = nilInfSrv.SearchKnowledge(ctx, api.SearchRequest{
+		Form:  "vector",
+		Query: "pgvector",
 	})
-	if code != http.StatusServiceUnavailable {
-		t.Fatalf("vector search with nil inference = %d, want 503", code)
+	if _, ok := errors.AsType[httpx.ServiceUnavailableError](err); !ok {
+		t.Fatalf("vector search with nil inference err = %v, want httpx.ServiceUnavailableError", err)
 	}
 
 	inf.embedErr = errors.New("gpu offline")
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
-		"form":  "vector",
-		"query": "pgvector",
+	_, err = srv.SearchKnowledge(ctx, api.SearchRequest{
+		Form:  "vector",
+		Query: "pgvector",
 	})
 	inf.embedErr = nil
-	if code != http.StatusServiceUnavailable {
-		t.Fatalf("vector search with failing inference = %d, want 503", code)
+	if _, ok := errors.AsType[httpx.ServiceUnavailableError](err); !ok {
+		t.Fatalf("vector search with failing inference err = %v, want httpx.ServiceUnavailableError", err)
 	}
 
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
-		"form":  "bogus",
-		"query": "pgvector",
+	_, err = srv.SearchKnowledge(ctx, api.SearchRequest{
+		Form:  "bogus",
+		Query: "pgvector",
 	})
-	if code != http.StatusBadRequest {
-		t.Fatalf("invalid search form = %d, want 400", code)
+	if _, ok := errors.AsType[httpx.BadRequestError](err); !ok {
+		t.Fatalf("invalid search form err = %v, want httpx.BadRequestError", err)
 	}
 
-	// 6. Secret in document title returns 422 before embedding, and trailing JSON returns 400.
+	// 6. Secret in document title returns *secrets.FindingsError before embedding.
+	callsBeforeSecret := inf.embedCalls.Load()
 	inf.embedErr = errors.New("embedder must not run before secret scan")
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
-		"project":  "krakozhia",
-		"name":     "secret-title-doc",
-		"doc_type": "spec",
-		"title":    "Token " + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
-		"content":  "# Clean\n\nBody.\n",
+	_, err = srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project: "krakozhia",
+		Name:    "secret-title-doc",
+		DocType: "spec",
+		Title:   "Token " + "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+		Content: "# Clean\n\nBody.\n",
 	})
 	inf.embedErr = nil
-	if code != http.StatusUnprocessableEntity {
-		t.Fatalf("secret in document title = %d, want 422", code)
+	if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+		t.Fatalf("secret in document title err = %v, want *secrets.FindingsError", err)
 	}
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+"/api/v1/search", strings.NewReader(`{"query":"pgvector"}{"extra":true}`))
-	if err != nil {
-		t.Fatalf("new trailing json request: %v", err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("do trailing json request: %v", err)
-	}
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("trailing JSON status = %d, want 400", resp.StatusCode)
+	if inf.embedCalls.Load() != callsBeforeSecret {
+		t.Fatalf("embedder ran before secret scan: before=%d after=%d", callsBeforeSecret, inf.embedCalls.Load())
 	}
 }
 
@@ -1735,15 +1724,12 @@ func TestSearchRerankLogOddsGraphBoostAndPostDedupe(t *testing.T) {
 	}
 
 	inf := &fakeInference{}
-	const token = "logodds-tok"
 	srv := server.New(server.Config{
 		Store:     st,
 		Inference: inf,
-		Token:     token,
+		Token:     "logodds-tok",
 		Version:   "test",
 	})
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
 
 	// Check 1: Post-rerank DedupeDocs lets cross-encoder promote chunk #1 of multi-sec over chunk #0.
 	inf.rerankFn = func(_ string, docs []string) ([]inference.RerankResult, error) {
@@ -1759,20 +1745,16 @@ func TestSearchRerankLogOddsGraphBoostAndPostDedupe(t *testing.T) {
 		}
 		return out, nil
 	}
-	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
-		"form":        "hybrid",
-		"query":       "pgvector",
-		"kind":        "doc",
-		"limit":       1,
-		"dedupe_docs": true,
-		"rerank":      true,
+	res, err := srv.SearchKnowledge(ctx, api.SearchRequest{
+		Form:       "hybrid",
+		Query:      "pgvector",
+		Kind:       "doc",
+		Limit:      1,
+		DedupeDocs: true,
+		Rerank:     true,
 	})
-	if code != http.StatusOK {
-		t.Fatalf("post-dedupe rerank = %d (%s)", code, body)
-	}
-	var res api.SearchResponse
-	if err := json.Unmarshal(body, &res); err != nil {
-		t.Fatalf("decode post-dedupe: %v", err)
+	if err != nil {
+		t.Fatalf("post-dedupe rerank: %v", err)
 	}
 	if len(res.Hits) != 1 || res.Hits[0].ID != "krakozhia/multi-sec#1" {
 		t.Fatalf("post-rerank dedupe top hit = %+v, want krakozhia/multi-sec#1", res.Hits)
@@ -1798,19 +1780,16 @@ func TestSearchRerankLogOddsGraphBoostAndPostDedupe(t *testing.T) {
 		}
 		return out, nil
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
-		"form":        "hybrid",
-		"query":       "pgvector",
-		"kind":        "doc",
-		"limit":       6,
-		"dedupe_docs": true,
-		"rerank":      true,
+	res, err = srv.SearchKnowledge(ctx, api.SearchRequest{
+		Form:       "hybrid",
+		Query:      "pgvector",
+		Kind:       "doc",
+		Limit:      6,
+		DedupeDocs: true,
+		Rerank:     true,
 	})
-	if code != http.StatusOK {
-		t.Fatalf("log-odds rerank = %d (%s)", code, body)
-	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		t.Fatalf("decode log-odds: %v", err)
+	if err != nil {
+		t.Fatalf("log-odds rerank: %v", err)
 	}
 	pos := map[string]int{}
 	for i, h := range res.Hits {
@@ -1828,18 +1807,15 @@ func TestSearchRerankLogOddsGraphBoostAndPostDedupe(t *testing.T) {
 		return []inference.RerankResult{{Index: 0, Score: -3.25}}, nil
 	}
 	callsBeforeSingle := inf.rerankCalls
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/search", map[string]any{
-		"form":   "text",
-		"query":  "Strong Older",
-		"kind":   "doc",
-		"limit":  5,
-		"rerank": true,
+	res, err = srv.SearchKnowledge(ctx, api.SearchRequest{
+		Form:   "text",
+		Query:  "Strong Older",
+		Kind:   "doc",
+		Limit:  5,
+		Rerank: true,
 	})
-	if code != http.StatusOK {
-		t.Fatalf("single-hit rerank = %d (%s)", code, body)
-	}
-	if err := json.Unmarshal(body, &res); err != nil {
-		t.Fatalf("decode single-hit rerank: %v", err)
+	if err != nil {
+		t.Fatalf("single-hit rerank: %v", err)
 	}
 	if inf.rerankCalls != callsBeforeSingle+1 {
 		t.Fatalf("single-hit rerank calls = %d, want %d", inf.rerankCalls, callsBeforeSingle+1)
@@ -1850,6 +1826,7 @@ func TestSearchRerankLogOddsGraphBoostAndPostDedupe(t *testing.T) {
 }
 
 func TestDocumentHistoricalSectionReadAndUnchangedEmbedSkip(t *testing.T) {
+	ctx := t.Context()
 	st := openServerTestStore(t)
 	embedCalls := 0
 	inf := &fakeInference{
@@ -1860,97 +1837,92 @@ func TestDocumentHistoricalSectionReadAndUnchangedEmbedSkip(t *testing.T) {
 			return v
 		},
 	}
-	const token = "hist-tok"
 	srv := server.New(server.Config{
 		Store:     st,
 		Inference: inf,
-		Token:     token,
+		Token:     "hist-tok",
 		Version:   "test",
 	})
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
 
 	// Save rev 1 and rev 2.
-	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
-		"project":  "krakozhia",
-		"name":     "hist-doc",
-		"doc_type": "spec",
-		"content":  "# History\n\n## Alpha\nRevision one body.\n",
-	})
-	if code != http.StatusOK {
-		t.Fatalf("save rev1 = %d (%s)", code, body)
+	if _, err := srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project: "krakozhia",
+		Name:    "hist-doc",
+		DocType: "spec",
+		Content: "# History\n\n## Alpha\nRevision one body.\n",
+	}); err != nil {
+		t.Fatalf("save rev1: %v", err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
-		"project":  "krakozhia",
-		"name":     "hist-doc",
-		"doc_type": "spec",
-		"content":  "# History\n\n## Alpha\nRevision two replacement body.\n",
-	})
-	if code != http.StatusOK {
-		t.Fatalf("save rev2 = %d (%s)", code, body)
+	if _, err := srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project: "krakozhia",
+		Name:    "hist-doc",
+		DocType: "spec",
+		Content: "# History\n\n## Alpha\nRevision two replacement body.\n",
+	}); err != nil {
+		t.Fatalf("save rev2: %v", err)
 	}
 
 	// Unchanged repeat save skips redundant EmbedDocuments calls.
 	callsBeforeRepeat := embedCalls
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
-		"project":  "krakozhia",
-		"name":     "hist-doc",
-		"doc_type": "spec",
-		"content":  "# History\n\n## Alpha\nRevision two replacement body.\n",
+	repeatRes, err := srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project: "krakozhia",
+		Name:    "hist-doc",
+		DocType: "spec",
+		Content: "# History\n\n## Alpha\nRevision two replacement body.\n",
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"unchanged":true`) {
-		t.Fatalf("unchanged repeat save = %d (%s)", code, body)
+	if err != nil || !repeatRes.Unchanged {
+		t.Fatalf("unchanged repeat save = %+v, err=%v", repeatRes, err)
 	}
 	if embedCalls != callsBeforeRepeat {
 		t.Fatalf("unchanged repeat save invoked embedder %d times, want 0", embedCalls-callsBeforeRepeat)
 	}
 
 	// Fetching section #0 at revision=1 returns rev 1 text (not rev 2).
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/documents/get?id=krakozhia/hist-doc%230&revision=1", nil)
-	if code != http.StatusOK || !strings.Contains(string(body), "Revision one body.") || strings.Contains(string(body), "Revision two") {
-		t.Fatalf("historical section rev1 = %d (%s)", code, body)
+	histResp, err := srv.GetDocument(ctx, "krakozhia/hist-doc#0", 1)
+	if err != nil || histResp.Chunk == nil ||
+		!strings.Contains(histResp.Chunk.Content, "Revision one body.") ||
+		strings.Contains(histResp.Chunk.Content, "Revision two") {
+		t.Fatalf("historical section rev1 = %+v, err=%v", histResp, err)
 	}
 
-	// Fetching section #0 at nonexistent revision=999 returns 404.
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodGet, "/api/v1/documents/get?id=krakozhia/hist-doc%230&revision=999", nil)
-	if code != http.StatusNotFound {
-		t.Fatalf("nonexistent historical section rev999 = %d (%s), want 404", code, body)
+	// Fetching section #0 at nonexistent revision=999 returns ErrNotFound.
+	if _, err := srv.GetDocument(ctx, "krakozhia/hist-doc#0", 999); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("nonexistent historical section rev999 err = %v, want store.ErrNotFound", err)
 	}
 
-	// Conflicting expected_revision skips redundant embedding calls and returns 409.
+	// Conflicting expected_revision skips redundant embedding calls and returns ErrConflict.
 	callsBeforeConflict := embedCalls
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
-		"project":           "krakozhia",
-		"name":              "hist-doc",
-		"doc_type":          "spec",
-		"content":           "# History\n\n## Alpha\nRevision three candidate.\n",
-		"expected_revision": 1,
-	})
-	if code != http.StatusConflict {
-		t.Fatalf("conflicting expected_revision = %d, want 409", code)
+	if _, err := srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project:          "krakozhia",
+		Name:             "hist-doc",
+		DocType:          "spec",
+		Content:          "# History\n\n## Alpha\nRevision three candidate.\n",
+		ExpectedRevision: new(1),
+	}); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("conflicting expected_revision err = %v, want store.ErrConflict", err)
 	}
 	if embedCalls != callsBeforeConflict {
 		t.Fatalf("conflicting save invoked embedder %d times, want 0", embedCalls-callsBeforeConflict)
 	}
 
 	// Unchanged repeat save repairs missing chunk embeddings after an earlier inference outage.
-	if err := st.Exec(t.Context(), `UPDATE chunks SET embedding = NULL WHERE document_id = 'krakozhia/hist-doc'`); err != nil {
+	if err := st.Exec(ctx, `UPDATE chunks SET embedding = NULL WHERE document_id = 'krakozhia/hist-doc'`); err != nil {
 		t.Fatalf("clear chunk embedding: %v", err)
 	}
 	callsBeforeRepair := embedCalls
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/documents", map[string]any{
-		"project":  "krakozhia",
-		"name":     "hist-doc",
-		"doc_type": "spec",
-		"content":  "# History\n\n## Alpha\nRevision two replacement body.\n",
+	repairRes, err := srv.SaveDocument(ctx, api.SaveDocumentRequest{
+		Project: "krakozhia",
+		Name:    "hist-doc",
+		DocType: "spec",
+		Content: "# History\n\n## Alpha\nRevision two replacement body.\n",
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"unchanged":true`) {
-		t.Fatalf("repair repeat save = %d (%s)", code, body)
+	if err != nil || !repairRes.Unchanged {
+		t.Fatalf("repair repeat save = %+v, err=%v", repairRes, err)
 	}
 	if embedCalls == callsBeforeRepair {
 		t.Fatalf("expected repeat save with missing embeddings to call embedder")
 	}
-	repairedChunks, err := st.ListChunks(t.Context(), "krakozhia/hist-doc")
+	repairedChunks, err := st.ListChunks(ctx, "krakozhia/hist-doc")
 	if err != nil || len(repairedChunks) != 1 || !repairedChunks[0].HasEmbedding {
 		t.Fatalf("repaired chunks = %+v, err=%v", repairedChunks, err)
 	}
@@ -2066,40 +2038,37 @@ func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {
 		Logger:       slog.New(slog.DiscardHandler),
 	})
 
-	const token = "integration-bearer-token"
 	srv := server.New(server.Config{
 		Store:        st,
 		Inference:    &fakeInference{},
 		GitHubSyncer: syncer,
-		Token:        token,
+		Token:        "integration-bearer-token",
 		Version:      "test",
 	})
 	defer srv.Close()
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
 
-	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/chats/ingest", map[string]any{
-		"chats": []map[string]any{
+	ingestRes := srv.IngestChats(t.Context(), api.IngestChatsRequest{
+		Chats: []store.IngestChatInput{
 			{
-				"source_agent":   "claude",
-				"external_id":    "sync-1",
-				"project":        "krakozhia",
-				"repo_full_name": "rustatian/krakozhia",
-				"title":          "Tracked repo chat",
-				"raw_excerpt":    "User: Track krakozhia repo.\nAssistant: Syncing now.",
+				SourceAgent:  "claude",
+				ExternalID:   "sync-1",
+				Project:      "krakozhia",
+				RepoFullName: "rustatian/krakozhia",
+				Title:        "Tracked repo chat",
+				RawExcerpt:   "User: Track krakozhia repo.\nAssistant: Syncing now.",
 			},
 			{
-				"source_agent":   "claude",
-				"external_id":    "sync-2",
-				"project":        "untracked",
-				"repo_full_name": "other/untracked",
-				"title":          "Untracked repo chat",
-				"raw_excerpt":    "User: Track other repo.\nAssistant: Ignored by allowlist.",
+				SourceAgent:  "claude",
+				ExternalID:   "sync-2",
+				Project:      "untracked",
+				RepoFullName: "other/untracked",
+				Title:        "Untracked repo chat",
+				RawExcerpt:   "User: Track other repo.\nAssistant: Ignored by allowlist.",
 			},
 		},
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"queued":2`) {
-		t.Fatalf("POST /api/v1/chats/ingest = %d (%s)", code, body)
+	if ingestRes.Queued != 2 || len(ingestRes.Errors) != 0 {
+		t.Fatalf("IngestChats = %+v, want queued=2 errors=0", ingestRes)
 	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
@@ -2141,26 +2110,26 @@ func TestIngestChatsTriggersAsyncGitHubSyncForNewTrackedRepo(t *testing.T) {
 
 	// Second ingest with Chats and ProjectRepos for an already-synced repo skips SyncRepo and queues extract_learnings.
 	reqsBefore := len(reqs)
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/chats/ingest", map[string]any{
-		"project_repos": []map[string]any{
+	ingestRes = srv.IngestChats(ctx, api.IngestChatsRequest{
+		ProjectRepos: []store.ProjectRepoInput{
 			{
-				"project":        "core",
-				"repo_full_name": "rustatian/krakozhia",
+				Project:      "core",
+				RepoFullName: "rustatian/krakozhia",
 			},
 		},
-		"chats": []map[string]any{
+		Chats: []store.IngestChatInput{
 			{
-				"source_agent":   "claude",
-				"external_id":    "sync-3",
-				"project":        "core",
-				"repo_full_name": "rustatian/krakozhia",
-				"title":          "Map synced repo to new chat project",
-				"raw_excerpt":    "User: Link core to synced repo.\nAssistant: Linked.",
+				SourceAgent:  "claude",
+				ExternalID:   "sync-3",
+				Project:      "core",
+				RepoFullName: "rustatian/krakozhia",
+				Title:        "Map synced repo to new chat project",
+				RawExcerpt:   "User: Link core to synced repo.\nAssistant: Linked.",
 			},
 		},
 	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"queued":1`) {
-		t.Fatalf("second POST /api/v1/chats/ingest = %d (%s)", code, body)
+	if ingestRes.Queued != 1 || len(ingestRes.Errors) != 0 {
+		t.Fatalf("second IngestChats = %+v, want queued=1 errors=0", ingestRes)
 	}
 	jobs, err := st.ListEnrichmentJobs(ctx, store.EnrichmentJobFilter{Project: "core", Limit: 20})
 	if err != nil {
@@ -2245,49 +2214,49 @@ func TestServerLearningCandidateGateAndDedup(t *testing.T) {
 		t.Fatalf("SaveGlobalInstructions: %v", err)
 	}
 
-	// Seed one active learning and one rejected learning via REST so embeddings are populated on write.
-	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":           "prefer-named-structs-rust",
-		"languages":    []string{"rust"},
-		"category":     "engineering",
-		"title":        "Prefer private named structs over tuples",
-		"content":      "Use private named structs for multi-field results in Rust.",
-		"source_agent": "cli",
-	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"status":"active"`) {
-		t.Fatalf("REST seed active = %d (%s)", code, body)
+	// Seed one active learning and one rejected learning via srv.SaveLearning so embeddings are populated on write.
+	savedActive, err := srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:          "prefer-named-structs-rust",
+		Languages:   []string{"rust"},
+		Category:    "engineering",
+		Title:       "Prefer private named structs over tuples",
+		Content:     "Use private named structs for multi-field results in Rust.",
+		SourceAgent: "cli",
+	}, false)
+	if err != nil || savedActive.Status != store.LearningStatusActive {
+		t.Fatalf("SaveLearning seed active = %+v, err=%v", savedActive, err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":           "dismissed-task-rule",
-		"project":      "roadrunner",
-		"category":     "workflow",
-		"title":        "Hold compression docs PR until release",
-		"content":      "Do not merge this dismissed task PR before v3.5.0.",
-		"status":       "rejected",
-		"source_agent": "cli",
-	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"status":"rejected"`) {
-		t.Fatalf("REST seed rejected = %d (%s)", code, body)
+	savedRejected, err := srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:          "dismissed-task-rule",
+		Project:     "roadrunner",
+		Category:    "workflow",
+		Title:       "Hold compression docs PR until release",
+		Content:     "Do not merge this dismissed task PR before v3.5.0.",
+		Status:      store.LearningStatusRejected,
+		SourceAgent: "cli",
+	}, false)
+	if err != nil || savedRejected.Status != store.LearningStatusRejected {
+		t.Fatalf("SaveLearning seed rejected = %+v, err=%v", savedRejected, err)
 	}
 
-	// Both REST-saved learnings must already be embedded immediately on write.
+	// Both saved learnings must already be embedded immediately on write.
 	unembedded, err := st.ListUnembeddedLearnings(ctx, 20)
 	if err != nil || len(unembedded) != 0 {
-		t.Fatalf("ListUnembeddedLearnings after REST save = %+v, err=%v; want 0", unembedded, err)
+		t.Fatalf("ListUnembeddedLearnings after SaveLearning = %+v, err=%v; want 0", unembedded, err)
 	}
 
-	// REST secret scan must happen BEFORE calling EmbedDocument.
+	// Secret scan must happen BEFORE calling EmbedDocument.
 	embedMu.Lock()
 	callsBeforeSecret := embedCalls
 	embedMu.Unlock()
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":       "secret-before-embed",
-		"category": "style",
-		"title":    "Secret check",
-		"content":  "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
-	})
-	if code != http.StatusUnprocessableEntity {
-		t.Fatalf("REST secret learning = %d, want 422", code)
+	_, err = srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "secret-before-embed",
+		Category: "style",
+		Title:    "Secret check",
+		Content:  "ghp_" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
+	}, false)
+	if _, ok := errors.AsType[*secrets.FindingsError](err); !ok {
+		t.Fatalf("secret learning err = %v, want *secrets.FindingsError", err)
 	}
 	embedMu.Lock()
 	callsAfterSecret := embedCalls
@@ -2296,39 +2265,38 @@ func TestServerLearningCandidateGateAndDedup(t *testing.T) {
 		t.Fatalf("EmbedDocument called on secret learning: before=%d after=%d", callsBeforeSecret, callsAfterSecret)
 	}
 
-	// REST updating existing learning by its own ID succeeds (no self-conflict).
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":           "prefer-named-structs-rust",
-		"languages":    []string{"rust"},
-		"category":     "engineering",
-		"title":        "Prefer private named structs over tuples",
-		"content":      "Use private named structs for multi-field results in Rust; avoid opaque tuples.",
-		"source_agent": "cli",
-	})
-	if code != http.StatusOK {
-		t.Fatalf("REST self-update = %d (%s), want 200", code, body)
+	// Updating existing learning by its own ID succeeds (no self-conflict).
+	if _, err := srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:          "prefer-named-structs-rust",
+		Languages:   []string{"rust"},
+		Category:    "engineering",
+		Title:       "Prefer private named structs over tuples",
+		Content:     "Use private named structs for multi-field results in Rust; avoid opaque tuples.",
+		SourceAgent: "cli",
+	}, false); err != nil {
+		t.Fatalf("self-update SaveLearning: %v", err)
 	}
 
-	// REST duplicate under a different ID returns 409 Conflict (exact normalized title and semantic near-duplicate).
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":       "rapira-named-structs-dup",
-		"project":  "rapira",
-		"category": "engineering",
-		"title":    "  PREFER   private named structs over tuples \n",
-		"content":  "Different body text but identical normalized title.",
-	})
-	if code != http.StatusConflict || !strings.Contains(string(body), "prefer-named-structs-rust") {
-		t.Fatalf("REST duplicate title = %d (%s), want 409 naming existing ID", code, body)
+	// Duplicate under a different ID returns ErrConflict (exact normalized title and semantic near-duplicate).
+	_, err = srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "rapira-named-structs-dup",
+		Project:  "rapira",
+		Category: "engineering",
+		Title:    "  PREFER   private named structs over tuples \n",
+		Content:  "Different body text but identical normalized title.",
+	}, false)
+	if !errors.Is(err, store.ErrConflict) || !strings.Contains(err.Error(), "prefer-named-structs-rust") {
+		t.Fatalf("duplicate title err = %v, want store.ErrConflict naming existing ID", err)
 	}
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings", map[string]any{
-		"id":       "rapira-rest-semantic-dup",
-		"project":  "rapira",
-		"category": "engineering",
-		"title":    "Avoid anonymous tuples in Rust",
-		"content":  "REST semantic near duplicate of named structs rule.",
-	})
-	if code != http.StatusConflict || !strings.Contains(string(body), "prefer-named-structs-rust") || !strings.Contains(string(body), "cosine_distance=0.010") {
-		t.Fatalf("REST semantic duplicate = %d (%s), want 409 with cosine_distance=0.010", code, body)
+	_, err = srv.SaveLearning(ctx, store.SaveLearningInput{
+		ID:       "rapira-rest-semantic-dup",
+		Project:  "rapira",
+		Category: "engineering",
+		Title:    "Avoid anonymous tuples in Rust",
+		Content:  "REST semantic near duplicate of named structs rule.",
+	}, false)
+	if !errors.Is(err, store.ErrConflict) || !strings.Contains(err.Error(), "prefer-named-structs-rust") || !strings.Contains(err.Error(), "cosine_distance=0.010") {
+		t.Fatalf("semantic duplicate err = %v, want store.ErrConflict with cosine_distance=0.010", err)
 	}
 
 	// Connect MCP client and verify save_learning schema omits status and enforces candidate-only writes.
@@ -2568,22 +2536,15 @@ func TestServerLearningCandidateGateAndDedup(t *testing.T) {
 		t.Fatalf("offline exact content duplicate unexpectedly succeeded: %+v", offlineDupRes)
 	}
 
-	// REST POST /api/v1/learnings/merge consolidates two candidates and blocks non-candidate merges.
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/merge", map[string]any{
-		"source_id": "offline-unique-rule",
-		"target_id": "rust-distinct-rule",
-	})
-	if code != http.StatusOK || !strings.Contains(string(body), `"id":"rust-distinct-rule"`) {
-		t.Fatalf("REST merge candidates = %d (%s), want 200 with target id", code, body)
+	// MergeAndDeleteCandidateLearning consolidates two candidates and blocks non-candidate merges.
+	merged, err := srv.MergeAndDeleteCandidateLearning(ctx, "offline-unique-rule", "rust-distinct-rule")
+	if err != nil || merged.ID != "rust-distinct-rule" {
+		t.Fatalf("MergeAndDeleteCandidateLearning = %+v, err=%v; want target id rust-distinct-rule", merged, err)
 	}
 	if _, err := st.GetLearning(ctx, "offline-unique-rule"); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("merged source learning should be deleted, got err=%v", err)
 	}
-	code, _ = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/learnings/merge", map[string]any{
-		"source_id": "rust-distinct-rule",
-		"target_id": "prefer-named-structs-rust",
-	})
-	if code != http.StatusConflict {
-		t.Fatalf("REST merge into active = %d, want 409", code)
+	if _, err := srv.MergeAndDeleteCandidateLearning(ctx, "rust-distinct-rule", "prefer-named-structs-rust"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("merge into active err = %v, want store.ErrConflict", err)
 	}
 }

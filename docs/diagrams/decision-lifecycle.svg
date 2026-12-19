@@ -137,7 +137,7 @@
   <rect x="868" y="256" width="184" height="114" rx="9" fill="#ffffff" stroke="#1b6e42" stroke-width="1.75"/>
   <path d="M 868 265 Q 868 256 877 256 L 1043 256 Q 1052 256 1052 265 L 1052 280 L 868 280 Z" fill="#e7f5ed"/>
   <text x="880" y="272" class="sans card-title" fill="#1b6e42">5. Curate &amp; Inject</text>
-  <text x="880" y="299" class="sans body">Web UI / CLI review</text>
+  <text x="880" y="299" class="sans body">Desktop / CLI review</text>
   <text x="880" y="316" class="sans body">Approve -&gt; active rule</text>
   <text x="880" y="333" class="mono code">SessionStart + MCP</text>
   <text x="880" y="352" class="sans muted">Matches project + langs</text>

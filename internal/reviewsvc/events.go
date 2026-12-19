@@ -3,11 +3,8 @@ package reviewsvc
 import (
 	"cmp"
 	"context"
-	"fmt"
 	"maps"
-	"net/http"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,12 +34,6 @@ type WatchInitialState struct {
 	ReplyingCommentID int64
 }
 
-type reviewWatchHooks struct {
-	onInitial   func(WatchInitialState) error
-	onEvent     func(api.ReviewEvent) error
-	onKeepalive func() error
-}
-
 // Watch streams review lifecycle, presence, and comment events for an agent or passive viewer.
 func (s *Service) Watch(
 	ctx context.Context,
@@ -63,12 +54,8 @@ func (s *Service) Watch(
 	if s.store == nil {
 		return httpx.ServiceUnavailableError{Msg: "store unavailable"}
 	}
-	hooks := reviewWatchHooks{
-		onInitial: emitInitial,
-		onEvent:   emitEvent,
-	}
 	if !opts.IsAgent {
-		return s.watchViewerStream(ctx, reviewID, hooks)
+		return s.watchViewerStream(ctx, reviewID, emitInitial, emitEvent)
 	}
 	return s.watchAgentStream(ctx, WatchOptions{
 		ReviewID:               reviewID,
@@ -76,10 +63,15 @@ func (s *Service) Watch(
 		AfterComment:           opts.AfterComment,
 		IgnoreApproved:         opts.IgnoreApproved,
 		IgnoreApprovedRevision: opts.IgnoreApprovedRevision,
-	}, hooks)
+	}, emitInitial, emitEvent)
 }
 
-func (s *Service) watchAgentStream(ctx context.Context, opts WatchOptions, hooks reviewWatchHooks) error {
+func (s *Service) watchAgentStream(
+	ctx context.Context,
+	opts WatchOptions,
+	emitInitial func(WatchInitialState) error,
+	emitEvent func(api.ReviewEvent) error,
+) error {
 	// Subscribe before reading Postgres so concurrent comments cannot slip between query and stream attach.
 	sub, initialPresence := s.hub.subscribe(opts.ReviewID, true)
 	if sub == nil {
@@ -111,8 +103,8 @@ func (s *Service) watchAgentStream(ctx context.Context, opts WatchOptions, hooks
 		}
 	}
 
-	if hooks.onInitial != nil {
-		if err := hooks.onInitial(WatchInitialState{
+	if emitInitial != nil {
+		if err := emitInitial(WatchInitialState{
 			ReviewID:          opts.ReviewID,
 			ReviewStatus:      reviewStatus,
 			CurrentRevision:   currentRevision,
@@ -133,8 +125,8 @@ func (s *Service) watchAgentStream(ctx context.Context, opts WatchOptions, hooks
 			if c.ParentID != nil {
 				evType = "comment.replied"
 			}
-			if hooks.onEvent != nil {
-				if err := hooks.onEvent(api.ReviewEvent{
+			if emitEvent != nil {
+				if err := emitEvent(api.ReviewEvent{
 					Event:        evType,
 					ReviewID:     opts.ReviewID,
 					Revision:     c.Revision,
@@ -149,8 +141,8 @@ func (s *Service) watchAgentStream(ctx context.Context, opts WatchOptions, hooks
 		lastCursor = replayMaxID
 	} else {
 		if reviewStatus == store.ReviewStatusArchived || (reviewStatus == store.ReviewStatusApproved && !ignoreApproved) {
-			if hooks.onEvent != nil {
-				return hooks.onEvent(api.ReviewEvent{
+			if emitEvent != nil {
+				return emitEvent(api.ReviewEvent{
 					Event:        "review.status",
 					ReviewID:     opts.ReviewID,
 					Revision:     currentRevision,
@@ -160,8 +152,8 @@ func (s *Service) watchAgentStream(ctx context.Context, opts WatchOptions, hooks
 			}
 			return nil
 		}
-		if pendingAudit != nil && hooks.onEvent != nil {
-			if err := hooks.onEvent(api.ReviewEvent{
+		if pendingAudit != nil && emitEvent != nil {
+			if err := emitEvent(api.ReviewEvent{
 				Event:        pendingAudit.Event,
 				ReviewID:     opts.ReviewID,
 				Revision:     pendingAudit.Revision,
@@ -172,14 +164,6 @@ func (s *Service) watchAgentStream(ctx context.Context, opts WatchOptions, hooks
 				return err
 			}
 		}
-	}
-
-	var keepalive *time.Ticker
-	var keepaliveCh <-chan time.Time
-	if hooks.onKeepalive != nil {
-		keepalive = time.NewTicker(s.hub.keepaliveDur)
-		defer keepalive.Stop()
-		keepaliveCh = keepalive.C
 	}
 
 	for {
@@ -208,23 +192,24 @@ func (s *Service) watchAgentStream(ctx context.Context, opts WatchOptions, hooks
 			if ev.AfterComment == 0 && lastCursor > 0 {
 				ev.AfterComment = lastCursor
 			}
-			if hooks.onEvent != nil {
-				if err := hooks.onEvent(ev); err != nil {
+			if emitEvent != nil {
+				if err := emitEvent(ev); err != nil {
 					return err
 				}
 			}
 			if ev.Event == "review.deleted" {
 				return nil
 			}
-		case <-keepaliveCh:
-			if err := hooks.onKeepalive(); err != nil {
-				return err
-			}
 		}
 	}
 }
 
-func (s *Service) watchViewerStream(ctx context.Context, reviewID string, hooks reviewWatchHooks) error {
+func (s *Service) watchViewerStream(
+	ctx context.Context,
+	reviewID string,
+	emitInitial func(WatchInitialState) error,
+	emitEvent func(api.ReviewEvent) error,
+) error {
 	// Subscribe before reading Postgres so concurrent updates cannot slip between state read and stream attach.
 	sub, initialPresence := s.hub.subscribe(reviewID, false)
 	if sub == nil {
@@ -237,8 +222,8 @@ func (s *Service) watchViewerStream(ctx context.Context, reviewID string, hooks 
 		return err
 	}
 
-	if hooks.onInitial != nil {
-		if err := hooks.onInitial(WatchInitialState{
+	if emitInitial != nil {
+		if err := emitInitial(WatchInitialState{
 			ReviewID:          reviewID,
 			ReviewStatus:      state.Status,
 			CurrentRevision:   state.CurrentRevision,
@@ -250,14 +235,6 @@ func (s *Service) watchViewerStream(ctx context.Context, reviewID string, hooks 
 		}
 	}
 
-	var keepalive *time.Ticker
-	var keepaliveCh <-chan time.Time
-	if hooks.onKeepalive != nil {
-		keepalive = time.NewTicker(s.hub.keepaliveDur)
-		defer keepalive.Stop()
-		keepaliveCh = keepalive.C
-	}
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -265,17 +242,13 @@ func (s *Service) watchViewerStream(ctx context.Context, reviewID string, hooks 
 		case <-s.hub.done:
 			return nil
 		case ev := <-sub.ch:
-			if hooks.onEvent != nil {
-				if err := hooks.onEvent(ev); err != nil {
+			if emitEvent != nil {
+				if err := emitEvent(ev); err != nil {
 					return err
 				}
 			}
 			if ev.Event == "review.deleted" {
 				return nil
-			}
-		case <-keepaliveCh:
-			if err := hooks.onKeepalive(); err != nil {
-				return err
 			}
 		}
 	}
@@ -324,7 +297,6 @@ type reviewEventHub struct {
 	bus          *eventbus.Bus
 	humanGrace   time.Duration
 	activityTTL  time.Duration
-	keepaliveDur time.Duration
 	nextTimerGen uint64
 	done         chan struct{}
 	closeOnce    sync.Once
@@ -333,11 +305,10 @@ type reviewEventHub struct {
 
 func newReviewEventHub() *reviewEventHub {
 	return &reviewEventHub{
-		rooms:        map[string]*reviewRoom{},
-		humanGrace:   humanCommentReplyGrace,
-		activityTTL:  agentActivityGrace,
-		keepaliveDur: httpx.SSEKeepaliveInterval,
-		done:         make(chan struct{}),
+		rooms:       map[string]*reviewRoom{},
+		humanGrace:  humanCommentReplyGrace,
+		activityTTL: agentActivityGrace,
+		done:        make(chan struct{}),
 	}
 }
 
@@ -687,110 +658,5 @@ func (h *reviewEventHub) publish(ev *api.ReviewEvent) {
 	}
 	if ev.Event == "review.deleted" {
 		h.publishPresenceHealthIfChanged(wasOnline, false, ev.ReviewID)
-	}
-}
-
-func (s *Service) handleWatchReviewEvents(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("id"))
-	if reviewID == "" {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "review_id is required"})
-		return
-	}
-	afterComment, err := httpx.ParseNonNegativeInt64Query(r, "after_comment")
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	var ignoreApproved bool
-	if raw := strings.TrimSpace(r.URL.Query().Get("ignore_approved")); raw != "" {
-		parsed, parseErr := strconv.ParseBool(raw)
-		if parseErr != nil {
-			httpx.WriteError(w, httpx.BadRequestError{Msg: "ignore_approved must be a boolean"})
-			return
-		}
-		ignoreApproved = parsed
-	}
-	ignoreApprovedRev, err := httpx.ParseNonNegativeIntQuery(r, "ignore_approved_revision")
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	if s.store == nil {
-		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
-		return
-	}
-
-	started := false
-	var rc *http.ResponseController
-	err = s.watchAgentStream(r.Context(), WatchOptions{
-		ReviewID:               reviewID,
-		IsAgent:                true,
-		AfterComment:           afterComment,
-		IgnoreApproved:         ignoreApproved,
-		IgnoreApprovedRevision: ignoreApprovedRev,
-	}, reviewWatchHooks{
-		onInitial: func(init WatchInitialState) error {
-			w.Header().Set("X-Review-Status", init.ReviewStatus)
-			w.Header().Set("X-Review-Revision", strconv.Itoa(init.CurrentRevision))
-			rc = httpx.BeginSSE(w)
-			started = true
-			return httpx.WriteAndFlushSSE(rc, func() error {
-				_, err := fmt.Fprint(w, ": connected\n\n")
-				return err
-			})
-		},
-		onEvent: func(ev api.ReviewEvent) error {
-			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
-		},
-		onKeepalive: func() error {
-			return httpx.WriteAndFlushSSE(rc, func() error {
-				_, err := fmt.Fprint(w, ": keepalive\n\n")
-				return err
-			})
-		},
-	})
-	if err != nil && !started {
-		httpx.WriteError(w, err)
-	}
-}
-
-func (s *Service) handleBrowserReviewEvents(w http.ResponseWriter, r *http.Request) {
-	reviewID := strings.TrimSpace(r.PathValue("id"))
-	if reviewID == "" {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "review_id is required"})
-		return
-	}
-	if s.store == nil {
-		httpx.WriteError(w, httpx.ServiceUnavailableError{Msg: "store unavailable"})
-		return
-	}
-
-	started := false
-	var rc *http.ResponseController
-	err := s.watchViewerStream(r.Context(), reviewID, reviewWatchHooks{
-		onInitial: func(init WatchInitialState) error {
-			rc = httpx.BeginSSE(w)
-			started = true
-			ev := api.ReviewEvent{
-				Event:             "presence",
-				ReviewID:          reviewID,
-				AgentStatus:       init.AgentStatus,
-				Watchers:          init.Watchers,
-				ReplyingCommentID: init.ReplyingCommentID,
-			}
-			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
-		},
-		onEvent: func(ev api.ReviewEvent) error {
-			return httpx.WriteSSEEvent(w, rc, ev.Event, &ev)
-		},
-		onKeepalive: func() error {
-			return httpx.WriteAndFlushSSE(rc, func() error {
-				_, err := fmt.Fprint(w, ": keepalive\n\n")
-				return err
-			})
-		},
-	})
-	if err != nil && !started {
-		httpx.WriteError(w, err)
 	}
 }

@@ -28,7 +28,7 @@ pub type DiagramJumpHandler = Rc<dyn Fn(String, i32, &mut Window, &mut App)>;
 /// Callback invoked when the user switches a structured diagram between Preview and Code.
 pub type DiagramToggleCodeHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
 
-/// Gruvbox semantic diagram node tone matching `internal/webui/diagram_svg.go`.
+/// Gruvbox semantic diagram node tone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiagramTone {
     Cream,

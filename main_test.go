@@ -160,3 +160,56 @@ func TestLoadGRPCTLSCredentials(t *testing.T) {
 		})
 	}
 }
+
+func TestNormalizePublicAndHTTPURL(t *testing.T) {
+	t.Parallel()
+
+	publicCases := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty", raw: "", want: ""},
+		{name: "krakozhia_scheme", raw: "krakozhia://", want: "krakozhia://"},
+		{name: "krakozhia_scheme_uppercase", raw: "  KRAKOZHIA://  ", want: "krakozhia://"},
+		{name: "krakozhia_triple_slash_rejected", raw: "krakozhia:///", wantErr: true},
+		{name: "https_normalized", raw: "HTTPS://kb.lab.rustatian.me/", want: "https://kb.lab.rustatian.me"},
+		{name: "missing_host_rejected", raw: "https://", wantErr: true},
+	}
+	for _, tc := range publicCases {
+		t.Run("public_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := normalizePublicURL(tc.raw)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("normalizePublicURL(%q) err = %v, wantErr %v", tc.raw, err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Fatalf("normalizePublicURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	httpCases := []struct {
+		name    string
+		raw     string
+		want    string
+		wantErr bool
+	}{
+		{name: "empty", raw: "", want: ""},
+		{name: "https_valid", raw: "https://temporal.lab.rustatian.me/", want: "https://temporal.lab.rustatian.me"},
+		{name: "krakozhia_rejected_for_temporal_ui", raw: "krakozhia://", wantErr: true},
+	}
+	for _, tc := range httpCases {
+		t.Run("http_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := normalizeHTTPURL("KRAKOZHIA_TEMPORAL_UI_URL", tc.raw)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("normalizeHTTPURL(%q) err = %v, wantErr %v", tc.raw, err, tc.wantErr)
+			}
+			if !tc.wantErr && got != tc.want {
+				t.Fatalf("normalizeHTTPURL(%q) = %q, want %q", tc.raw, got, tc.want)
+			}
+		})
+	}
+}

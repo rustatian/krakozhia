@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -18,17 +17,6 @@ import (
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
-
-func (s *Server) handleListChatHashes(w http.ResponseWriter, r *http.Request) {
-	hashes, err := s.store.ListChatHashes(r.Context())
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, struct {
-		Hashes map[string]string `json:"hashes"`
-	}{Hashes: hashes})
-}
 
 // IngestChats submits chat transcripts and optional project-repo mappings for background learning extraction.
 func (s *Server) IngestChats(ctx context.Context, req api.IngestChatsRequest) api.IngestChatsResponse {
@@ -70,16 +58,6 @@ func (s *Server) IngestChats(ctx context.Context, req api.IngestChatsRequest) ap
 		})
 	}
 	return res
-}
-
-func (s *Server) handleIngestChats(w http.ResponseWriter, r *http.Request) {
-	var req api.IngestChatsRequest
-	if err := httpx.DecodeJSON(w, r, &req); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	res := s.IngestChats(r.Context(), req)
-	httpx.WriteJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) triggerNewRepoSyncs(ctx context.Context, candidateRepos []string) {
@@ -124,15 +102,6 @@ func (s *Server) SyncGitHub(ctx context.Context) (githubsync.SyncSummary, error)
 	return s.ghSyncer.SyncAll(ctx)
 }
 
-func (s *Server) handleSyncGitHub(w http.ResponseWriter, r *http.Request) {
-	sum, err := s.SyncGitHub(r.Context())
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, sum)
-}
-
 // ListProjectNames returns sorted distinct non-empty project slugs across chats, learnings, and resources.
 func (s *Server) ListProjectNames(ctx context.Context) []string {
 	if s.store == nil {
@@ -160,17 +129,6 @@ func (s *Server) ListProjectNames(ctx context.Context) []string {
 		}
 	}
 	return slices.Sorted(maps.Keys(seen))
-}
-
-func (s *Server) handleListProjectAliases(w http.ResponseWriter, r *http.Request) {
-	aliases, err := s.store.ListProjectAliases(r.Context())
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, struct {
-		Aliases []store.ProjectAlias `json:"aliases"`
-	}{Aliases: aliases})
 }
 
 // SetProjectAlias binds an alias slug to a canonical project and notifies watchers.
@@ -230,45 +188,4 @@ func (s *Server) MergeProject(ctx context.Context, from, to string) (store.Merge
 		},
 	})
 	return res, nil
-}
-
-func (s *Server) handleSetProjectAlias(w http.ResponseWriter, r *http.Request) {
-	var req api.SetProjectAliasRequest
-	if err := httpx.DecodeJSON(w, r, &req); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	pa, err := s.SetProjectAlias(r.Context(), req.Alias, req.Canonical)
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, pa)
-}
-
-func (s *Server) handleDeleteProjectAlias(w http.ResponseWriter, r *http.Request) {
-	alias := strings.TrimSpace(r.URL.Query().Get("alias"))
-	if alias == "" {
-		httpx.WriteError(w, httpx.BadRequestError{Msg: "alias query parameter is required"})
-		return
-	}
-	if err := s.DeleteProjectAlias(r.Context(), alias); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": alias})
-}
-
-func (s *Server) handleMergeProject(w http.ResponseWriter, r *http.Request) {
-	var req api.MergeProjectRequest
-	if err := httpx.DecodeJSON(w, r, &req); err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	res, err := s.MergeProject(r.Context(), req.From, req.To)
-	if err != nil {
-		httpx.WriteError(w, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusOK, res)
 }

@@ -1,7 +1,6 @@
 package grpcserver
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/rustatian/krakozhia/internal/api"
@@ -459,7 +458,7 @@ func tutorialStepManifestsToProto(steps []store.TutorialStepManifest) []*pb.Tuto
 	return out
 }
 
-func tutorialEventToProto(ctx context.Context, svc *tutorialsvc.Service, ev *api.TutorialEvent) *pb.TutorialEvent {
+func tutorialEventToProto(svc *tutorialsvc.Service, ev *api.TutorialEvent) *pb.TutorialEvent {
 	var stepIdx *int32
 	if ev.StepIndex != nil {
 		stepIdx = new(clampInt32(*ev.StepIndex))
@@ -476,7 +475,7 @@ func tutorialEventToProto(ctx context.Context, svc *tutorialsvc.Service, ev *api
 	if ev.TutorialSummary != nil {
 		var tutURL string
 		if svc != nil {
-			tutURL = svc.TutorialURL(ctx, ev.TutorialSummary.ID)
+			tutURL = svc.TutorialURL(ev.TutorialSummary.ID)
 		}
 		summary = tutorialSummaryToProto(tutURL, ev.TutorialSummary)
 	}

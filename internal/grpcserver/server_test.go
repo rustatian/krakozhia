@@ -552,11 +552,6 @@ func TestGRPCErrorMapping(t *testing.T) {
 			wantCode: codes.InvalidArgument,
 		},
 		{
-			name:     "httpx PayloadTooLargeError maps to ResourceExhausted",
-			err:      httpx.PayloadTooLargeError{Msg: "too large"},
-			wantCode: codes.ResourceExhausted,
-		},
-		{
 			name:     "httpx ServiceUnavailableError maps to Unavailable",
 			err:      httpx.ServiceUnavailableError{Msg: "offline"},
 			wantCode: codes.Unavailable,
@@ -1584,7 +1579,7 @@ func TestTutorialEventToProto(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			got := tutorialEventToProto(t.Context(), nil, &tc.ev)
+			got := tutorialEventToProto(nil, &tc.ev)
 			if got.GetStatus() != tc.wantTutStatus {
 				t.Fatalf("Status = %v, want %v", got.GetStatus(), tc.wantTutStatus)
 			}

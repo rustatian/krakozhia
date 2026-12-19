@@ -2,14 +2,19 @@ package server
 
 import (
 	"cmp"
+	"context"
 	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/rustatian/krakozhia/internal/enrich"
+	"github.com/rustatian/krakozhia/internal/eventbus"
+	"github.com/rustatian/krakozhia/internal/httpx"
+	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -191,4 +196,73 @@ func resolveDraftLanguages(raw []string, sources []store.Learning) []string {
 		return []string{}
 	}
 	return slices.Sorted(maps.Keys(seen))
+}
+
+// DraftLearningMerge generates an AI consolidation draft for 2 to 6 active or candidate learnings.
+func (s *Server) DraftLearningMerge(ctx context.Context, sourceIDs []string) (LearningMergeDraft, error) {
+	if s.inf == nil {
+		return LearningMergeDraft{}, httpx.ServiceUnavailableError{Msg: "LLM inference client is not configured"}
+	}
+	ids, err := store.NormalizeMergeSourceIDs(sourceIDs)
+	if err != nil {
+		return LearningMergeDraft{}, err
+	}
+	sources := make([]store.Learning, 0, len(ids))
+	for _, id := range ids {
+		l, err := s.store.GetLearning(ctx, id)
+		if err != nil {
+			return LearningMergeDraft{}, err
+		}
+		if l.Status != store.LearningStatusActive && l.Status != store.LearningStatusCandidate {
+			return LearningMergeDraft{}, fmt.Errorf("%w: learning %q has status %q (only active and candidate learnings can be merged)", store.ErrConflict, l.ID, l.Status)
+		}
+		sources = append(sources, l)
+	}
+	chatCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	raw, err := s.inf.ChatJSON(chatCtx, learningMergeSystemPrompt, buildLearningMergePrompt(sources), learningMergeMaxTokens)
+	if err != nil {
+		return LearningMergeDraft{}, err
+	}
+	draft, err := parseLearningMergeDraft(raw, sources)
+	if err != nil {
+		return LearningMergeDraft{}, err
+	}
+	draft.SourceIDs = ids
+	if warn := store.LearningLengthWarning(draft.Content); warn != "" {
+		draft.Warnings = []string{warn}
+	}
+	return draft, nil
+}
+
+// ApplyLearningMerge validates, secret-scans, embeds, and atomically consolidates learnings into one target learning.
+func (s *Server) ApplyLearningMerge(ctx context.Context, in store.ConsolidateLearningsInput) (store.ConsolidateLearningsResult, error) {
+	if err := store.ValidateLearningInput(in.Target); err != nil {
+		return store.ConsolidateLearningsResult{}, err
+	}
+	if matches := secrets.Scan(in.Target.Title + "\n" + in.Target.Content + "\n" + in.Target.Evidence); len(matches) > 0 {
+		return store.ConsolidateLearningsResult{}, &secrets.FindingsError{Findings: matches}
+	}
+	if s.inf != nil {
+		embedCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		vec, err := s.inf.EmbedDocument(embedCtx, store.LearningEmbedText(in.Target.Title, in.Target.Content))
+		cancel()
+		if err == nil {
+			in.Target.Embedding = vec
+		}
+	}
+	res, err := s.store.ConsolidateLearnings(ctx, &in)
+	if err != nil {
+		return store.ConsolidateLearningsResult{}, err
+	}
+	for _, srcID := range res.DeletedIDs {
+		s.publishBusEvent(eventbus.Event{
+			Topic:    eventbus.TopicLearning,
+			Action:   "deleted",
+			TargetID: srcID,
+			Deleted:  true,
+		})
+	}
+	s.publishLearningEvent("consolidated", &res.Learning)
+	return res, nil
 }

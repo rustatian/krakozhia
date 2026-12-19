@@ -84,7 +84,7 @@ func (s *Service) RegisterMCPTools(srv *mcp.Server) {
 		if err != nil {
 			return nil, api.MCPGetReviewResponse{}, err
 		}
-		return nil, toMCPGetReviewResponse(s.reviewURL(ctx, nil, detail.Review.ID), &detail), nil
+		return nil, toMCPGetReviewResponse(s.ReviewURL(detail.Review.ID), &detail), nil
 	})
 
 	mcp.AddTool(srv, &mcp.Tool{

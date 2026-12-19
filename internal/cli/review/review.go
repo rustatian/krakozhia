@@ -20,6 +20,7 @@ import (
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/cli/clibase"
 	"github.com/rustatian/krakozhia/internal/gitdiff"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/reviewworker"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -219,7 +220,7 @@ func newReviewListCmd(env *clibase.Env) *cobra.Command {
 			}
 			for i := range rows {
 				r := &rows[i]
-				reviewURL := cmp.Or(r.URL, client.BaseURL()+"/reviews/"+r.ID)
+				reviewURL := cmp.Or(r.URL, httpx.EntityURL("", "/reviews/", r.ID))
 				if _, err := fmt.Fprintf(env.Stdout, "%s  [%s rev=%d %s]  %s  (+%d -%d open_comments=%d)  %s  %s\n",
 					r.ID, r.Project, r.CurrentRevision, r.Status, r.Title, r.AddedLines, r.DeletedLines, r.OpenCommentCount, r.Branch, reviewURL); err != nil {
 					return err

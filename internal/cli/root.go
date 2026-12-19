@@ -206,18 +206,20 @@ func newServeCmd(env *clibase.Env) *cobra.Command {
 	return &cobra.Command{
 		Use:     "serve",
 		GroupID: clibase.GroupOps,
-		Short:   "Start the krakozhia HTTP API, gRPC server, web UI, and MCP server",
-		Long: `Start the krakozhia HTTP API, gRPC server (:9090), web UI, MCP server (/mcp), background enrichment workers, and optional GitHub syncer.
+		Short:   "Start the krakozhia gRPC server, MCP server, and enrichment workers",
+		Long: `Start the krakozhia gRPC server (:9090), HTTP MCP/health/metrics server (:8080), background enrichment workers, and optional GitHub syncer.
 Configure the server with environment variables:
 
 Required environment variables:
   KRAKOZHIA_DB_DSN                      PostgreSQL connection string
-  KRAKOZHIA_API_TOKEN                   Bearer token for /mcp, /api/v1/*, and krakozhia.v1.* gRPC services
+  KRAKOZHIA_API_TOKEN                   Bearer token for /mcp and krakozhia.v1.* gRPC services
 
 Optional server and Vertex AI inference environment variables:
   KRAKOZHIA_LISTEN                      HTTP listen address (default ":8080")
   KRAKOZHIA_GRPC_LISTEN                 gRPC listen address (default ":9090")
-  KRAKOZHIA_PUBLIC_URL                  Canonical external http or https base URL for review and tutorial links
+  KRAKOZHIA_GRPC_TLS_CERT               Optional PEM TLS certificate file for :9090 gRPC (hot-reloaded on renewal)
+  KRAKOZHIA_GRPC_TLS_KEY                Optional PEM TLS private key file for :9090 gRPC (hot-reloaded on renewal)
+  KRAKOZHIA_PUBLIC_URL                  Canonical base URL for review and tutorial links (default "krakozhia://"; also accepts http or https URLs)
   KRAKOZHIA_VERTEX_PROJECT              GCP project ID for Vertex AI inference and Discovery Engine reranking (omit to run without inference)
   KRAKOZHIA_VERTEX_LOCATION             Vertex AI location (default "global")
   KRAKOZHIA_INFERENCE_TIMEOUT           Inference request timeout (default "60s")

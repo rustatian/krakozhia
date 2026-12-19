@@ -233,7 +233,7 @@ func (w *workspaceStreamState) sendFullSnapshot(ctx context.Context) error {
 	for i := range reviews {
 		var reviewURL string
 		if revSvc != nil {
-			reviewURL = revSvc.ReviewURL(ctx, reviews[i].ID)
+			reviewURL = revSvc.ReviewURL(reviews[i].ID)
 		}
 		pbReviews = append(pbReviews, reviewSummaryToProto(reviewURL, &reviews[i]))
 	}
@@ -259,7 +259,7 @@ func (w *workspaceStreamState) sendFullSnapshot(ctx context.Context) error {
 	for i := range tutorials {
 		var tutURL string
 		if tutSvc != nil {
-			tutURL = tutSvc.TutorialURL(ctx, tutorials[i].ID)
+			tutURL = tutSvc.TutorialURL(tutorials[i].ID)
 		}
 		pbTutorials = append(pbTutorials, tutorialSummaryToProto(tutURL, &tutorials[i]))
 	}
@@ -378,7 +378,7 @@ func (w *workspaceStreamState) flushBatch(ctx context.Context, batch *workspaceB
 		}
 		var reviewURL string
 		if rev := w.srv.Reviews(); rev != nil {
-			reviewURL = rev.ReviewURL(ctx, rs.ID)
+			reviewURL = rev.ReviewURL(rs.ID)
 		}
 		return w.sendDelta(&pb.WorkspaceDelta{
 			Seq: batch.seq,
@@ -430,7 +430,7 @@ func (w *workspaceStreamState) flushBatch(ctx context.Context, batch *workspaceB
 		}
 		var tutURL string
 		if tut := w.srv.Tutorials(); tut != nil {
-			tutURL = tut.TutorialURL(ctx, ts.ID)
+			tutURL = tut.TutorialURL(ts.ID)
 		}
 		return w.sendDelta(&pb.WorkspaceDelta{
 			Seq: batch.seq,

@@ -106,7 +106,7 @@ func (s *reviewServer) SyncReviewBranch(ctx context.Context, req *pb.SyncReviewB
 		UpToDate:    !res.Synced,
 		CommitCount: clampInt32(res.CommitCount),
 		Message:     res.Message,
-		Url:         s.srv.Reviews().ReviewURL(ctx, reviewID),
+		Url:         s.srv.Reviews().ReviewURL(reviewID),
 	}, nil
 }
 
@@ -660,7 +660,7 @@ func (s *reviewServer) WatchReviewEvents(req *pb.WatchReviewEventsRequest, strea
 		func(ev api.ReviewEvent) error {
 			return stream.Send(&pb.WatchReviewEventsResponse{
 				Payload: &pb.WatchReviewEventsResponse_Event{
-					Event: reviewEventToProto(stream.Context(), s.srv.Reviews(), &ev),
+					Event: reviewEventToProto(s.srv.Reviews(), &ev),
 				},
 			})
 		},

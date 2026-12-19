@@ -1,11 +1,13 @@
 package reviewsvc
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/eventbus"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -360,5 +362,82 @@ func TestCommentReplyEventStatusAndFanout(t *testing.T) {
 		case <-time.After(time.Second):
 			t.Fatalf("%s: timed out waiting for published event", tc.name)
 		}
+	}
+}
+
+func TestServiceUnavailableAndWatchValidation(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	svc := New(Config{})
+	t.Cleanup(svc.Close)
+
+	unavailableCases := []struct {
+		name string
+		call func() error
+	}{
+		{
+			name: "start_audit_nil_store",
+			call: func() error {
+				_, err := svc.StartAudit(ctx, "rev_1", &api.StartReviewAuditRequest{})
+				return err
+			},
+		},
+		{
+			name: "retry_audit_nil_workflow",
+			call: func() error {
+				_, err := svc.RetryAuditRun(ctx, "rev_1", "aud_1", "agy")
+				return err
+			},
+		},
+		{
+			name: "ask_finding_nil_workflow",
+			call: func() error {
+				_, err := svc.AskFinding(ctx, "rev_1", "aud_1", 1, "Why?")
+				return err
+			},
+		},
+		{
+			name: "sync_branch_nil_syncer",
+			call: func() error {
+				_, err := svc.SyncBranch(ctx, "rev_1")
+				return err
+			},
+		},
+		{
+			name: "watch_nil_store",
+			call: func() error {
+				return svc.Watch(ctx, WatchOptions{ReviewID: "rev_1"}, nil, nil)
+			},
+		},
+	}
+
+	for _, tc := range unavailableCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := tc.call()
+			if _, ok := errors.AsType[httpx.ServiceUnavailableError](err); !ok {
+				t.Fatalf("%s err = %v, want ServiceUnavailableError", tc.name, err)
+			}
+		})
+	}
+
+	badWatchCases := []struct {
+		name string
+		opts WatchOptions
+	}{
+		{name: "empty_review_id", opts: WatchOptions{ReviewID: "   "}},
+		{name: "negative_after_comment", opts: WatchOptions{ReviewID: "rev_1", AfterComment: -1}},
+		{name: "negative_ignore_approved_revision", opts: WatchOptions{ReviewID: "rev_1", IgnoreApprovedRevision: -2}},
+	}
+
+	for _, tc := range badWatchCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := svc.Watch(ctx, tc.opts, nil, nil)
+			if _, ok := errors.AsType[httpx.BadRequestError](err); !ok {
+				t.Fatalf("Watch(%+v) err = %v, want BadRequestError", tc.opts, err)
+			}
+		})
 	}
 }
