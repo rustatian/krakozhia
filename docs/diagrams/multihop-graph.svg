@@ -128,9 +128,9 @@
   <!-- Consumer 2: find_related (Graph + MaxSim Semantic NN) -->
   <rect x="568" y="250" width="484" height="142" rx="10" fill="#ffffff" stroke="#1c559c" stroke-width="1.6"/>
   <path d="M 568 260 Q 568 250 578 250 L 1042 250 Q 1052 250 1052 260 L 1052 276 L 568 276 Z" fill="#e7f0fb"/>
-  <text x="582" y="267" class="sans card-title" fill="#1c559c">B. Multi-Hop find_related (REST, MCP, CLI)</text>
+  <text x="582" y="267" class="sans card-title" fill="#1c559c">B. Multi-Hop find_related (gRPC, MCP, CLI)</text>
   <text x="1038" y="267" text-anchor="end" class="mono" font-size="9.5" fill="#1c559c">depth 1..4</text>
-  <text x="582" y="297" class="mono code">GET /api/v1/related  |  MCP find_related  |  krakozhia related &lt;id&gt;</text>
+  <text x="582" y="297" class="mono code">KnowledgeService.FindRelated | MCP find_related | krakozhia related &lt;id&gt;</text>
   <text x="582" y="318" class="sans body">1. Bidirectional WITH RECURSIVE walk over record_links (depth 1..4).</text>
   <text x="582" y="337" class="sans body">2. Adds structural edges (benchmarks.document_id, GitHub parent/sub-issues).</text>
   <text x="582" y="356" class="sans body">3. Samples &lt;=4 diverse chunks (MaxSim) -&gt; top-k HNSW nearest</text>
