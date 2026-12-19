@@ -22,6 +22,12 @@ struct DiffHeaders {
     new: String,
 }
 
+/// Built diff entry and precomputed hunk count produced in a single pass over file text.
+pub struct BuiltDiff {
+    pub file: Option<DiffFile>,
+    pub hunk_count: usize,
+}
+
 fn previous_path<'a>(src: &'a PatchSource<'a>) -> &'a str {
     if src.old_path.is_empty() {
         src.path
@@ -103,9 +109,12 @@ fn apply_language(mut files: Vec<DiffFile>, language: &str) -> Option<DiffFile> 
     }
 }
 
-fn build_diff_file_from_parts(src: PatchSource<'_>) -> Option<DiffFile> {
+fn build_diff_from_parts(src: PatchSource<'_>) -> BuiltDiff {
     if !src.omitted_reason.is_empty() {
-        return None;
+        return BuiltDiff {
+            file: None,
+            hunk_count: 0,
+        };
     }
 
     if src.change_type == pb::FileChangeType::Context {
@@ -118,7 +127,10 @@ fn build_diff_file_from_parts(src: PatchSource<'_>) -> Option<DiffFile> {
         if !src.language.is_empty() {
             file = file.with_language(src.language.to_string());
         }
-        return Some(file);
+        return BuiltDiff {
+            file: Some(file),
+            hunk_count: 0,
+        };
     }
 
     let equal_contents = src.before_content == src.after_content;
@@ -130,13 +142,19 @@ fn build_diff_file_from_parts(src: PatchSource<'_>) -> Option<DiffFile> {
             && let Ok(parsed) = DiffFile::parse(&patch)
             && let Some(file) = apply_language(parsed, src.language)
         {
-            return Some(file);
+            return BuiltDiff {
+                file: Some(file),
+                hunk_count: 0,
+            };
         }
         let mut file = DiffFile::unchanged(src.path.to_string(), src.after_content);
         if !src.language.is_empty() {
             file = file.with_language(src.language.to_string());
         }
-        return Some(file);
+        return BuiltDiff {
+            file: Some(file),
+            hunk_count: 0,
+        };
     }
 
     if !src.before_content.is_empty() || !src.after_content.is_empty() {
@@ -147,7 +165,9 @@ fn build_diff_file_from_parts(src: PatchSource<'_>) -> Option<DiffFile> {
             .count()
             .max(src.after_content.lines().count())
             .max(1);
-        let body = TextDiff::from_lines(src.before_content, src.after_content)
+        let text_diff = TextDiff::from_lines(src.before_content, src.after_content);
+        let hunk_count = text_diff.grouped_ops(3).len();
+        let body = text_diff
             .unified_diff()
             .context_radius(max_lines)
             .header(&headers.old, &headers.new)
@@ -165,7 +185,10 @@ fn build_diff_file_from_parts(src: PatchSource<'_>) -> Option<DiffFile> {
             if let Ok(parsed) = DiffFile::parse(&patch)
                 && let Some(file) = apply_language(parsed, src.language)
             {
-                return Some(file);
+                return BuiltDiff {
+                    file: Some(file),
+                    hunk_count,
+                };
             }
         }
     }
@@ -174,40 +197,26 @@ fn build_diff_file_from_parts(src: PatchSource<'_>) -> Option<DiffFile> {
         && let Ok(parsed) = DiffFile::parse(src.unified_diff)
         && let Some(file) = apply_language(parsed, src.language)
     {
-        return Some(file);
+        let hunk_count = src
+            .unified_diff
+            .lines()
+            .filter(|line| line.starts_with("@@ "))
+            .count();
+        return BuiltDiff {
+            file: Some(file),
+            hunk_count,
+        };
     }
 
-    None
+    BuiltDiff {
+        file: None,
+        hunk_count: 0,
+    }
 }
 
-/// Counts collapsible change hunks (`3` context lines) for header navigation badges.
-pub fn count_diff_hunks(
-    before_content: &str,
-    after_content: &str,
-    unified_diff: &str,
-    change_type: pb::FileChangeType,
-    force_unchanged: bool,
-) -> usize {
-    if force_unchanged || change_type == pb::FileChangeType::Context {
-        return 0;
-    }
-    if !before_content.is_empty() || !after_content.is_empty() {
-        if before_content == after_content {
-            return 0;
-        }
-        return TextDiff::from_lines(before_content, after_content)
-            .grouped_ops(3)
-            .len();
-    }
-    unified_diff
-        .lines()
-        .filter(|line| line.starts_with("@@ "))
-        .count()
-}
-
-/// Converts a loaded `ReviewFile` snapshot into a full-context `DiffFile` for `DiffState`.
-pub fn build_diff_file_from_review(file: &ReviewFile) -> Option<DiffFile> {
-    build_diff_file_from_parts(PatchSource {
+/// Converts a loaded `ReviewFile` snapshot into a full-context `DiffFile` and hunk count.
+pub fn build_diff_from_review(file: &ReviewFile) -> BuiltDiff {
+    build_diff_from_parts(PatchSource {
         path: &file.path,
         old_path: &file.old_path,
         change_type: file.change_type,
@@ -220,9 +229,9 @@ pub fn build_diff_file_from_review(file: &ReviewFile) -> Option<DiffFile> {
     })
 }
 
-/// Converts an inter-revision `CompareFileResult` into a full-context `DiffFile` for `DiffState`.
-pub fn build_diff_file_from_compare(cmp: &CompareFileResult) -> Option<DiffFile> {
-    build_diff_file_from_parts(PatchSource {
+/// Converts an inter-revision `CompareFileResult` into a full-context `DiffFile` and hunk count.
+pub fn build_diff_from_compare(cmp: &CompareFileResult) -> BuiltDiff {
+    build_diff_from_parts(PatchSource {
         path: &cmp.path,
         old_path: &cmp.old_path,
         change_type: cmp.change_type,
@@ -247,6 +256,7 @@ mod tests {
             name: &'static str,
             file: ReviewFile,
             expected_status: Option<DiffFileStatus>,
+            expected_hunk_count: usize,
             expected_additions: usize,
             expected_deletions: usize,
             min_source_lines: usize,
@@ -259,9 +269,12 @@ mod tests {
                 file: ReviewFile {
                     path: "large.bin".to_string(),
                     omitted_reason: "binary file".to_string(),
+                    before_content: "a\n".to_string(),
+                    after_content: "b\n".to_string(),
                     ..Default::default()
                 },
                 expected_status: None,
+                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -280,6 +293,7 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Modified),
+                expected_hunk_count: 2,
                 expected_additions: 2,
                 expected_deletions: 2,
                 min_source_lines: 14,
@@ -295,6 +309,7 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Modified),
+                expected_hunk_count: 1,
                 expected_additions: 1,
                 expected_deletions: 1,
                 min_source_lines: 2,
@@ -309,6 +324,7 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Added),
+                expected_hunk_count: 1,
                 expected_additions: 1,
                 expected_deletions: 0,
                 min_source_lines: 1,
@@ -323,6 +339,7 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Deleted),
+                expected_hunk_count: 1,
                 expected_additions: 0,
                 expected_deletions: 1,
                 min_source_lines: 1,
@@ -336,6 +353,7 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Added),
+                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -349,6 +367,7 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Deleted),
+                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -366,6 +385,7 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Renamed),
+                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 2,
@@ -382,6 +402,7 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Modified),
+                expected_hunk_count: 1,
                 expected_additions: 1,
                 expected_deletions: 1,
                 min_source_lines: 2,
@@ -398,6 +419,7 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: Some(DiffFileStatus::Unchanged),
+                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 1,
@@ -412,6 +434,7 @@ mod tests {
                     ..Default::default()
                 },
                 expected_status: None,
+                expected_hunk_count: 0,
                 expected_additions: 0,
                 expected_deletions: 0,
                 min_source_lines: 0,
@@ -420,12 +443,18 @@ mod tests {
         ];
 
         for case in cases {
-            let built = build_diff_file_from_review(&case.file);
+            let built = build_diff_from_review(&case.file);
+            assert_eq!(
+                built.hunk_count, case.expected_hunk_count,
+                "case '{}' hunk_count",
+                case.name
+            );
             match case.expected_status {
-                None => assert!(built.is_none(), "case '{}' expected None", case.name),
+                None => assert!(built.file.is_none(), "case '{}' expected None", case.name),
                 Some(status) => {
-                    let df =
-                        built.unwrap_or_else(|| panic!("case '{}' expected DiffFile", case.name));
+                    let df = built
+                        .file
+                        .unwrap_or_else(|| panic!("case '{}' expected DiffFile", case.name));
                     assert_eq!(df.status(), status, "case '{}' status", case.name);
                     assert_eq!(
                         df.additions(),
@@ -459,107 +488,10 @@ mod tests {
             unchanged: true,
             ..Default::default()
         };
-        let cmp_df = build_diff_file_from_compare(&cmp_unchanged).expect("compare unchanged");
+        let cmp_built = build_diff_from_compare(&cmp_unchanged);
+        assert_eq!(cmp_built.hunk_count, 0);
+        let cmp_df = cmp_built.file.expect("compare unchanged");
         assert_eq!(cmp_df.status(), DiffFileStatus::Unchanged);
         assert_eq!(cmp_df.source_lines().count(), 1);
-    }
-
-    #[test]
-    fn count_diff_hunks_table() {
-        struct Case {
-            name: &'static str,
-            before: &'static str,
-            after: &'static str,
-            unified_diff: &'static str,
-            change_type: pb::FileChangeType,
-            force_unchanged: bool,
-            expected: usize,
-        }
-
-        let separated_before = "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12\n";
-        let separated_after = "l1-edit\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\nl11\nl12-edit\n";
-        let adjacent_before = "a1\na2\na3\na4\na5\na6\n";
-        let adjacent_after = "a1-edit\na2\na3\na4\na5-edit\na6\n";
-
-        let cases = [
-            Case {
-                name: "equal before and after has zero hunks",
-                before: "same\n",
-                after: "same\n",
-                unified_diff: "",
-                change_type: pb::FileChangeType::Modified,
-                force_unchanged: false,
-                expected: 0,
-            },
-            Case {
-                name: "context file returns zero even when contents differ",
-                before: "old\n",
-                after: "new\n",
-                unified_diff: "",
-                change_type: pb::FileChangeType::Context,
-                force_unchanged: false,
-                expected: 0,
-            },
-            Case {
-                name: "force unchanged returns zero even when contents differ",
-                before: "old\n",
-                after: "new\n",
-                unified_diff: "",
-                change_type: pb::FileChangeType::Modified,
-                force_unchanged: true,
-                expected: 0,
-            },
-            Case {
-                name: "pure added file has one hunk",
-                before: "",
-                after: "line1\nline2\n",
-                unified_diff: "",
-                change_type: pb::FileChangeType::Added,
-                force_unchanged: false,
-                expected: 1,
-            },
-            Case {
-                name: "separated edits stay two distinct hunks",
-                before: separated_before,
-                after: separated_after,
-                unified_diff: "",
-                change_type: pb::FileChangeType::Modified,
-                force_unchanged: false,
-                expected: 2,
-            },
-            Case {
-                name: "edits within context radius merge into one hunk",
-                before: adjacent_before,
-                after: adjacent_after,
-                unified_diff: "",
-                change_type: pb::FileChangeType::Modified,
-                force_unchanged: false,
-                expected: 1,
-            },
-            Case {
-                name: "unified diff fallback counts @@ hunk markers",
-                before: "",
-                after: "",
-                unified_diff: "--- a/x.rs\n+++ b/x.rs\n@@ -1,2 +1,2 @@\n-a\n+b\n@@ -20,2 +20,2 @@\n-c\n+d\n",
-                change_type: pb::FileChangeType::Modified,
-                force_unchanged: false,
-                expected: 2,
-            },
-        ];
-
-        for case in cases {
-            assert_eq!(
-                count_diff_hunks(
-                    case.before,
-                    case.after,
-                    case.unified_diff,
-                    case.change_type,
-                    case.force_unchanged,
-                ),
-                case.expected,
-                "case: {}",
-                case.name
-            );
-        }
     }
 }

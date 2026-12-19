@@ -105,6 +105,8 @@ struct MockReviewState {
     in_flight_create_comments: usize,
     hold_update_status: Option<oneshot::Receiver<()>>,
     in_flight_status_updates: usize,
+    hold_list_reviews: Option<oneshot::Receiver<()>>,
+    in_flight_list_reviews: usize,
     prompts: Vec<pb::ReviewAuditRunPrompt>,
     next_comment_id: i64,
     list_reviews_requests: Vec<pb::ListReviewsRequest>,
@@ -655,6 +657,8 @@ impl MockReviewState {
             in_flight_create_comments: 0,
             hold_update_status: None,
             in_flight_status_updates: 0,
+            hold_list_reviews: None,
+            in_flight_list_reviews: 0,
             prompts,
             next_comment_id: 501,
             list_reviews_requests: Vec::new(),
@@ -765,8 +769,17 @@ impl ReviewService for MockReviewSvc {
     ) -> Result<Response<pb::ListReviewsResponse>, Status> {
         require_bearer(&request)?;
         let req = request.into_inner();
+        let hold = {
+            let mut guard = self.state.lock().expect("lock state");
+            guard.list_reviews_requests.push(req.clone());
+            guard.in_flight_list_reviews += 1;
+            guard.hold_list_reviews.take()
+        };
+        if let Some(rx) = hold {
+            let _ = rx.await;
+        }
         let mut guard = self.state.lock().expect("lock state");
-        guard.list_reviews_requests.push(req.clone());
+        guard.in_flight_list_reviews = guard.in_flight_list_reviews.saturating_sub(1);
         let rows = guard
             .reviews
             .iter()
@@ -4661,6 +4674,7 @@ fn review_workbench_inplace_stream_deltas_skip_reload_and_preserve_drafts(cx: &m
         event: "comment.replied".to_string(),
         review_id: "rev_1".to_string(),
         revision: 2,
+        status: "addressed".to_string(),
         comment: Some(pb::ReviewComment {
             id: 701,
             review_id: "rev_1".to_string(),
@@ -4672,6 +4686,31 @@ fn review_workbench_inplace_stream_deltas_skip_reload_and_preserve_drafts(cx: &m
         }),
         ..Default::default()
     });
+    pump_until(
+        visual_cx,
+        "comment.replied updated parent thread status to Addressed in place",
+        || {
+            visual_cx.read_entity(&detail_entity, |view, _| {
+                view.detail.as_ref().is_some_and(|d| {
+                    d.comments.iter().any(|t| {
+                        t.root.id == 700
+                            && t.root.status == pb::CommentStatus::Addressed
+                            && t.replies.iter().any(|r| r.id == 701)
+                    })
+                })
+            })
+        },
+    );
+    assert_eq!(
+        h.server
+            .state
+            .lock()
+            .expect("lock")
+            .get_review_requests
+            .len(),
+        before_get_count,
+        "comment.replied with parent status must not trigger GetReview"
+    );
     h.server.emit_event(pb::ReviewEvent {
         event: "comment.status".to_string(),
         review_id: "rev_1".to_string(),
@@ -4799,6 +4838,221 @@ fn review_workbench_inplace_stream_deltas_skip_reload_and_preserve_drafts(cx: &m
             "draft ask inplace"
         );
     });
+
+    // audit.updated while findings_only is active syncs tree_state and diff_state in place.
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.set_focused_mode(false, window, cx);
+            view.set_findings_only(true, window, cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "findings_only hides src/api.rs initially",
+        || {
+            visual_cx.read_entity(&detail_entity, |view, cx| {
+                let files = view.diff_state.read(cx).files();
+                files.iter().any(|f| f.path().as_ref() == "src/lib.rs")
+                    && !files.iter().any(|f| f.path().as_ref() == "src/api.rs")
+                    && view
+                        .tree_state
+                        .read(cx)
+                        .index_of(&SharedString::from("file:src/api.rs"))
+                        .is_none()
+            })
+        },
+    );
+    let before_audit_tree_sync_calls = h
+        .server
+        .state
+        .lock()
+        .expect("lock")
+        .get_review_requests
+        .len();
+    h.server.emit_event(pb::ReviewEvent {
+        event: "audit.updated".to_string(),
+        review_id: "rev_1".to_string(),
+        revision: 2,
+        audit_id: "aud_1".to_string(),
+        audit_status: "awaiting_human".to_string(),
+        audit_detail: Some(pb::ReviewAuditDetail {
+            audit: Some(pb::ReviewAudit {
+                id: "aud_1".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                status: pb::AuditStatus::AwaitingHuman as i32,
+                ..Default::default()
+            }),
+            findings: vec![
+                pb::ReviewFinding {
+                    id: 901,
+                    audit_id: "aud_1".to_string(),
+                    review_id: "rev_1".to_string(),
+                    revision: 2,
+                    reviewer: "codex".to_string(),
+                    severity: pb::FindingSeverity::High as i32,
+                    category: pb::FindingCategory::Bug as i32,
+                    file_path: "src/lib.rs".to_string(),
+                    start_line: 2,
+                    end_line: 2,
+                    title: "Confirmed finding".to_string(),
+                    triage_status: pb::FindingTriageStatus::Confirmed as i32,
+                    ..Default::default()
+                },
+                pb::ReviewFinding {
+                    id: 903,
+                    audit_id: "aud_1".to_string(),
+                    review_id: "rev_1".to_string(),
+                    revision: 2,
+                    reviewer: "codex".to_string(),
+                    severity: pb::FindingSeverity::Medium as i32,
+                    category: pb::FindingCategory::Security as i32,
+                    file_path: "src/api.rs".to_string(),
+                    start_line: 2,
+                    end_line: 2,
+                    title: "New api finding".to_string(),
+                    triage_status: pb::FindingTriageStatus::Confirmed as i32,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    pump_until(
+        visual_cx,
+        "audit.updated revealed src/api.rs in findings_only tree and diff_state",
+        || {
+            visual_cx.read_entity(&detail_entity, |view, cx| {
+                view.tree_state
+                    .read(cx)
+                    .index_of(&SharedString::from("file:src/api.rs"))
+                    .is_some()
+                    && view
+                        .diff_state
+                        .read(cx)
+                        .files()
+                        .iter()
+                        .any(|f| f.path().as_ref() == "src/api.rs")
+            })
+        },
+    );
+    assert_eq!(
+        h.server
+            .state
+            .lock()
+            .expect("lock")
+            .get_review_requests
+            .len(),
+        before_audit_tree_sync_calls,
+        "findings_only tree/diff sync after audit.updated must not reload GetReview"
+    );
+
+    // Older revision audit event must not overwrite newer revision latest_audit.
+    visual_cx.update_entity(&detail_entity, |view, _| {
+        view.detail
+            .as_mut()
+            .expect("detail present")
+            .revision
+            .revision = 1;
+        let applied = view.apply_audit_detail(ReviewAuditDetail {
+            workflow_url: String::new(),
+            audit: ReviewAudit {
+                id: "aud_old_r1".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 1,
+                status: pb::AuditStatus::Completed,
+                ..Default::default()
+            },
+            runs: Vec::new(),
+            findings: Vec::new(),
+        });
+        assert!(!applied);
+        assert_eq!(
+            view.detail
+                .as_ref()
+                .and_then(|d| d.latest_audit.as_ref())
+                .map(|a| a.audit.revision),
+            Some(2)
+        );
+        view.detail
+            .as_mut()
+            .expect("detail present")
+            .revision
+            .revision = 2;
+    });
+
+    // comment.replied with empty status triggers fallback GetReview while preserving drafts.
+    let before_missing_status_calls = h
+        .server
+        .state
+        .lock()
+        .expect("lock")
+        .get_review_requests
+        .len();
+    h.server.emit_event(pb::ReviewEvent {
+        event: "comment.replied".to_string(),
+        review_id: "rev_1".to_string(),
+        revision: 2,
+        status: String::new(),
+        comment: Some(pb::ReviewComment {
+            id: 702,
+            review_id: "rev_1".to_string(),
+            revision: 2,
+            parent_id: Some(700),
+            author: pb::CommentAuthor::Agent as i32,
+            body: "Reply without status triggers refresh".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    pump_until(
+        visual_cx,
+        "reply 702 applied and debounced refresh armed",
+        || {
+            visual_cx.read_entity(&detail_entity, |view, _| {
+                view.debounced_refresh_task.is_some()
+                    && view.detail.as_ref().is_some_and(|d| {
+                        d.comments
+                            .iter()
+                            .any(|t| t.replies.iter().any(|r| r.id == 702))
+                    })
+            })
+        },
+    );
+    visual_cx
+        .executor()
+        .advance_clock(Duration::from_millis(250));
+    pump_until(
+        visual_cx,
+        "fallback GetReview ran when comment.replied lacked status",
+        || {
+            h.server
+                .state
+                .lock()
+                .expect("lock")
+                .get_review_requests
+                .len()
+                > before_missing_status_calls
+                && visual_cx.read_entity(&detail_entity, |view, _| !view.loading)
+        },
+    );
+    visual_cx.read_entity(&detail_entity, |view, cx| {
+        assert_eq!(
+            view.general_composer.read(cx).value().as_ref(),
+            "draft general inplace"
+        );
+        assert_eq!(
+            view.ask_composers
+                .get(&901)
+                .expect("ask draft still preserved")
+                .input
+                .read(cx)
+                .value()
+                .as_ref(),
+            "draft ask inplace"
+        );
+    });
 }
 
 #[gpui::test]
@@ -4891,18 +5145,18 @@ fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppC
         "live WorkspaceStore snapshot should update Inbox without ListReviews"
     );
 
-    // Filter as you type without clicking Apply.
+    // Filter as you type without clicking Apply (exact slug match matching server ListReviews).
     let filter_input =
         visual_cx.read_entity(&inbox_entity, |inbox, _| inbox.project_filter_input.clone());
     visual_cx.update(|window, cx| {
-        filter_input.update(cx, |state, cx| state.insert("rap", window, cx));
+        filter_input.update(cx, |state, cx| state.insert("rapira", window, cx));
     });
     pump_until(
         visual_cx,
         "typeahead project filter projected matching WorkspaceStore row",
         || {
             visual_cx.read_entity(&inbox_entity, |inbox, _| {
-                inbox.project_filter == "rap"
+                inbox.project_filter == "rapira"
                     && inbox.reviews.len() == 1
                     && inbox.reviews[0].review.id == "rev_ws_2"
             })
@@ -5032,6 +5286,147 @@ fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppC
                 .list_reviews_requests
                 .len()
                 > after_all_calls
+                && visual_cx.read_entity(&inbox_entity, |inbox, _| !inbox.loading)
+        },
+    );
+
+    // Delta arriving while All ListReviews is in flight triggers a follow-up reload.
+    let (list_tx, list_rx) = oneshot::channel::<()>();
+    h.server.state.lock().expect("lock").hold_list_reviews = Some(list_rx);
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        inbox.reload(cx);
+    });
+    pump_until(visual_cx, "All ListReviews held in flight", || {
+        h.server.state.lock().expect("lock").in_flight_list_reviews == 1
+    });
+    let calls_while_held = h
+        .server
+        .state
+        .lock()
+        .expect("lock")
+        .list_reviews_requests
+        .len();
+    visual_cx.update_entity(&ws_entity, |store, cx| {
+        store.state.apply_delta(pb::WorkspaceDelta {
+            seq: 13,
+            change: Some(pb::workspace_delta::Change::ReviewUpserted(
+                pb::ReviewSummary {
+                    review: Some(pb::Review {
+                        id: "rev_ws_5".to_string(),
+                        project: "delta-proj".to_string(),
+                        title: "Mid-flight delta".to_string(),
+                        status: pb::ReviewStatus::Open as i32,
+                        current_revision: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        });
+        cx.notify();
+    });
+    let _ = list_tx.send(());
+    pump_until(
+        visual_cx,
+        "follow-up ListReviews ran after mid-flight WorkspaceDelta",
+        || {
+            h.server
+                .state
+                .lock()
+                .expect("lock")
+                .list_reviews_requests
+                .len()
+                > calls_while_held
+                && visual_cx.read_entity(&inbox_entity, |inbox, _| !inbox.loading)
+        },
+    );
+
+    // Capped snapshot (>= 50 reviews) uses ListReviews even after archiving below 50.
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        inbox.set_status_filter(InboxStatusFilter::Active, cx);
+    });
+    let capped_reviews: Vec<pb::ReviewSummary> = (0..50)
+        .map(|i| pb::ReviewSummary {
+            review: Some(pb::Review {
+                id: format!("rev_cap_{i}"),
+                project: "krakozhia".to_string(),
+                title: format!("Capped {i}"),
+                status: pb::ReviewStatus::Open as i32,
+                current_revision: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .collect();
+    let before_cap_calls = h
+        .server
+        .state
+        .lock()
+        .expect("lock")
+        .list_reviews_requests
+        .len();
+    visual_cx.update_entity(&ws_entity, |store, cx| {
+        store.state.apply_snapshot(pb::WorkspaceSnapshot {
+            seq: 20,
+            reviews: capped_reviews,
+            ..Default::default()
+        });
+        assert!(store.state.reviews_snapshot_capped);
+        cx.notify();
+    });
+    pump_until(
+        visual_cx,
+        "capped WorkspaceSnapshot fell back to ListReviews on Active",
+        || {
+            h.server
+                .state
+                .lock()
+                .expect("lock")
+                .list_reviews_requests
+                .len()
+                > before_cap_calls
+                && visual_cx.read_entity(&inbox_entity, |inbox, _| !inbox.loading)
+        },
+    );
+    let after_cap_calls = h
+        .server
+        .state
+        .lock()
+        .expect("lock")
+        .list_reviews_requests
+        .len();
+    visual_cx.update_entity(&ws_entity, |store, cx| {
+        store.state.apply_delta(pb::WorkspaceDelta {
+            seq: 21,
+            change: Some(pb::workspace_delta::Change::ReviewUpserted(
+                pb::ReviewSummary {
+                    review: Some(pb::Review {
+                        id: "rev_cap_0".to_string(),
+                        project: "krakozhia".to_string(),
+                        title: "Capped 0".to_string(),
+                        status: pb::ReviewStatus::Archived as i32,
+                        current_revision: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        });
+        assert_eq!(store.state.reviews.len(), 49);
+        assert!(store.state.reviews_snapshot_capped);
+        cx.notify();
+    });
+    pump_until(
+        visual_cx,
+        "archiving below 50 still triggers ListReviews while snapshot capped",
+        || {
+            h.server
+                .state
+                .lock()
+                .expect("lock")
+                .list_reviews_requests
+                .len()
+                > after_cap_calls
                 && visual_cx.read_entity(&inbox_entity, |inbox, _| !inbox.loading)
         },
     );

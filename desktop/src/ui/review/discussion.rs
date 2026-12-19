@@ -10,7 +10,7 @@ use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
 
 use crate::api::{ReviewComment, ReviewCommentThread, ReviewDetail, relative_time_label};
 use crate::pb;
-use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::theme::{GruvboxPalette, MONO_FONT, ToneStyle};
 
 use super::badges::{comment_status_style, now_unix_secs, status_pill, tone_pill};
 use super::changes::comment_side_to_diff;
@@ -25,12 +25,20 @@ pub(super) fn comment_author_label(author: pb::CommentAuthor) -> &'static str {
 }
 
 fn render_comment_author_pill(author: pb::CommentAuthor, palette: GruvboxPalette) -> gpui::Div {
-    let (bg, border, fg) = if author == pb::CommentAuthor::Agent {
-        (palette.ai_bg, palette.ai_border, palette.ai)
+    let tone = if author == pb::CommentAuthor::Agent {
+        ToneStyle {
+            bg: palette.ai_bg,
+            border: palette.ai_border,
+            fg: palette.ai,
+        }
     } else {
-        (palette.info_bg, palette.info_border, palette.info)
+        ToneStyle {
+            bg: palette.info_bg,
+            border: palette.info_border,
+            fg: palette.info,
+        }
     };
-    tone_pill(comment_author_label(author), bg, border, fg)
+    tone_pill(comment_author_label(author), tone.bg, tone.border, tone.fg)
 }
 
 impl ReviewDetailView {

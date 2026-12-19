@@ -30,20 +30,7 @@ use super::badges::{
 };
 
 const INBOX_FETCH_LIMIT: i32 = 200;
-const WORKSPACE_REVIEW_STREAM_CAP: usize = 50;
 const PROJECT_FILTER_DEBOUNCE_MS: u64 = 180;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct WorkspaceReviewVersion {
-    id: String,
-    status: pb::ReviewStatus,
-    revision: i32,
-    updated_at: Option<i64>,
-    open_comments: i32,
-    audit_status: Option<pb::AuditStatus>,
-    done_reviewers: i32,
-    confirmed_count: i32,
-}
 
 /// Events emitted from `ReviewsInboxView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,7 +137,8 @@ pub struct ReviewsInboxView {
     pub(super) busy: bool,
     connected: bool,
     workspace_store: Option<Entity<WorkspaceStore>>,
-    last_workspace_reviews: Vec<WorkspaceReviewVersion>,
+    last_workspace_reviews: Vec<ReviewSummary>,
+    pending_workspace_reload: bool,
     project_debounce_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
@@ -159,40 +147,10 @@ pub struct ReviewsInboxView {
     _subscriptions: Vec<Subscription>,
 }
 
-fn workspace_review_versions(reviews: &[ReviewSummary]) -> Vec<WorkspaceReviewVersion> {
-    reviews
-        .iter()
-        .map(|summary| WorkspaceReviewVersion {
-            id: summary.review.id.clone(),
-            status: summary.review.status,
-            revision: summary.review.current_revision,
-            updated_at: summary.review.updated_at,
-            open_comments: summary.open_comment_count,
-            audit_status: summary.audit_summary.as_ref().map(|a| a.status),
-            done_reviewers: summary
-                .audit_summary
-                .as_ref()
-                .map_or(0, |a| a.done_reviewers),
-            confirmed_count: summary
-                .audit_summary
-                .as_ref()
-                .map_or(0, |a| a.confirmed_count),
-        })
-        .collect()
-}
-
-fn can_project_from_workspace(
-    state: &WorkspaceState,
-    status: InboxStatusFilter,
-    project_filter: &str,
-) -> bool {
-    if !state.has_snapshot {
-        return false;
-    }
-    if matches!(status, InboxStatusFilter::All | InboxStatusFilter::Archived) {
-        return false;
-    }
-    project_filter.is_empty() || state.reviews.len() < WORKSPACE_REVIEW_STREAM_CAP
+fn can_project_from_workspace(state: &WorkspaceState, status: InboxStatusFilter) -> bool {
+    state.has_snapshot
+        && !state.reviews_snapshot_capped
+        && !matches!(status, InboxStatusFilter::All | InboxStatusFilter::Archived)
 }
 
 fn project_workspace_reviews(
@@ -200,18 +158,11 @@ fn project_workspace_reviews(
     status: InboxStatusFilter,
     project_filter: &str,
 ) -> Vec<ReviewSummary> {
-    let needle = project_filter.trim().to_ascii_lowercase();
+    let slug = project_filter.trim();
     state
         .reviews
         .iter()
-        .filter(|summary| {
-            needle.is_empty()
-                || summary
-                    .review
-                    .project
-                    .to_ascii_lowercase()
-                    .contains(&needle)
-        })
+        .filter(|summary| slug.is_empty() || summary.review.project == slug)
         .filter(|summary| match status {
             InboxStatusFilter::Active => summary.review.status != pb::ReviewStatus::Archived,
             InboxStatusFilter::All => true,
@@ -265,6 +216,7 @@ impl ReviewsInboxView {
             connected,
             workspace_store,
             last_workspace_reviews: Vec::new(),
+            pending_workspace_reload: false,
             project_debounce_task: None,
             load_task: None,
             action_task: None,
@@ -282,6 +234,7 @@ impl ReviewsInboxView {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.load_task = None;
         self.loading = false;
+        self.pending_workspace_reload = false;
     }
 
     fn ingest_known_projects(&mut self, state: &WorkspaceState) -> bool {
@@ -310,7 +263,7 @@ impl ReviewsInboxView {
         };
         let state = &ws.read(cx).state;
         self.ingest_known_projects(state);
-        if !can_project_from_workspace(state, self.status_filter, &self.project_filter) {
+        if !can_project_from_workspace(state, self.status_filter) {
             return false;
         }
         let projected = project_workspace_reviews(state, self.status_filter, &self.project_filter);
@@ -337,14 +290,13 @@ impl ReviewsInboxView {
         let action = {
             let state = &ws.read(cx).state;
             let projects_changed = self.ingest_known_projects(state);
-            let versions = workspace_review_versions(&state.reviews);
-            let ws_reviews_changed = versions != self.last_workspace_reviews;
+            let ws_reviews_changed = state.reviews != self.last_workspace_reviews;
             if ws_reviews_changed {
-                self.last_workspace_reviews = versions;
+                self.last_workspace_reviews = state.reviews.clone();
             }
 
             if self.connected && state.has_snapshot {
-                if can_project_from_workspace(state, self.status_filter, &self.project_filter) {
+                if can_project_from_workspace(state, self.status_filter) {
                     let projected =
                         project_workspace_reviews(state, self.status_filter, &self.project_filter);
                     let reviews_updated =
@@ -357,8 +309,15 @@ impl ReviewsInboxView {
                     WorkspaceSyncAction::Updated {
                         should_notify: reviews_updated || projects_changed,
                     }
-                } else if ws_reviews_changed && !self.loading {
-                    WorkspaceSyncAction::ReloadServer
+                } else if ws_reviews_changed {
+                    if self.loading {
+                        self.pending_workspace_reload = true;
+                        WorkspaceSyncAction::Updated {
+                            should_notify: projects_changed,
+                        }
+                    } else {
+                        WorkspaceSyncAction::ReloadServer
+                    }
                 } else {
                     WorkspaceSyncAction::Updated {
                         should_notify: projects_changed,
@@ -378,6 +337,7 @@ impl ReviewsInboxView {
                 }
             }
             WorkspaceSyncAction::ReloadServer => {
+                self.project_debounce_task = None;
                 self.reload(cx);
             }
         }
@@ -391,6 +351,7 @@ impl ReviewsInboxView {
         self.load_task = None;
         self.action_task = None;
         self.last_workspace_reviews.clear();
+        self.pending_workspace_reload = false;
         self.busy = false;
         self.connected = connected;
         self.reviews.clear();
@@ -435,6 +396,7 @@ impl ReviewsInboxView {
             self.connection_generation = self.connection_generation.wrapping_add(1);
             self.project_debounce_task = None;
             self.last_workspace_reviews.clear();
+            self.pending_workspace_reload = false;
             self.load_task = None;
             self.action_task = None;
             self.busy = false;
@@ -523,6 +485,7 @@ impl ReviewsInboxView {
         if self.status_filter == status {
             return;
         }
+        self.project_debounce_task = None;
         self.status_filter = status;
         self.refresh_active_view(cx);
     }
@@ -530,6 +493,8 @@ impl ReviewsInboxView {
     /// Reloads reviews from `ReviewService.ListReviews` using active filters.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
+        self.project_debounce_task = None;
+        self.pending_workspace_reload = false;
         let generation = self.load_generation;
         if !self.connected {
             self.loading = false;
@@ -573,6 +538,10 @@ impl ReviewsInboxView {
                         this.error = Some(err.to_string());
                     }
                 }
+                if std::mem::take(&mut this.pending_workspace_reload) {
+                    this.reload(cx);
+                    return;
+                }
                 cx.notify();
             });
         }));
@@ -608,7 +577,7 @@ impl ReviewsInboxView {
                 }
                 match outcome {
                     Ok(_) => {
-                        this.reload(cx);
+                        this.refresh_active_view(cx);
                     }
                     Err(err) => {
                         push_toast(
@@ -702,11 +671,7 @@ impl Render for ReviewsInboxView {
                                 Button::new("reviews-project-filter")
                                     .outline()
                                     .small()
-                                    .icon(lucide_icon(
-                                        IconName::Folder,
-                                        px(ICON_MICRO),
-                                        palette.fg_muted,
-                                    ))
+                                    .icon(IconName::Folder)
                                     .label(project_label)
                                     .dropdown_menu(move |mut menu, _, _| {
                                         let entity = inbox_entity.clone();
@@ -765,11 +730,7 @@ impl Render for ReviewsInboxView {
                                     Button::new("reviews-project-clear")
                                         .ghost()
                                         .small()
-                                        .icon(lucide_icon(
-                                            IconName::X,
-                                            px(ICON_MICRO),
-                                            palette.fg_muted,
-                                        ))
+                                        .icon(IconName::X)
                                         .label("Clear")
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.set_project_filter_with_input(
@@ -829,17 +790,28 @@ impl Render for ReviewsInboxView {
                         Button::new("reviews-error-retry")
                             .outline()
                             .small()
-                            .icon(lucide_icon(
-                                IconName::RotateCcw,
-                                px(ICON_MICRO),
-                                palette.fg_muted,
-                            ))
+                            .icon(IconName::RotateCcw)
                             .label("Retry")
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     ),
                 )
                 .into_any_element()
-        } else if self.reviews.is_empty() && !self.loading {
+        } else if self.reviews.is_empty() && self.loading {
+            v_flex()
+                .p(px(20.))
+                .rounded(px(8.))
+                .bg(palette.surface)
+                .border_1()
+                .border_color(palette.border)
+                .items_center()
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(palette.fg_muted)
+                        .child("Loading reviews..."),
+                )
+                .into_any_element()
+        } else if self.reviews.is_empty() {
             v_flex()
                 .p(px(24.))
                 .rounded(px(10.))
@@ -1036,11 +1008,7 @@ impl Render for ReviewsInboxView {
                                             )))
                                             .success()
                                             .xsmall()
-                                            .icon(lucide_icon(
-                                                IconName::Check,
-                                                px(ICON_MICRO),
-                                                palette.bg,
-                                            ))
+                                            .icon(IconName::Check)
                                             .label("Approve")
                                             .disabled(busy)
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1062,11 +1030,7 @@ impl Render for ReviewsInboxView {
                                             )))
                                             .outline()
                                             .xsmall()
-                                            .icon(lucide_icon(
-                                                IconName::Archive,
-                                                px(ICON_MICRO),
-                                                palette.fg_muted,
-                                            ))
+                                            .icon(IconName::Archive)
                                             .label("Archive")
                                             .disabled(busy)
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1088,11 +1052,7 @@ impl Render for ReviewsInboxView {
                                             )))
                                             .outline()
                                             .xsmall()
-                                            .icon(lucide_icon(
-                                                IconName::RotateCcw,
-                                                px(ICON_MICRO),
-                                                palette.fg_muted,
-                                            ))
+                                            .icon(IconName::RotateCcw)
                                             .label("Reopen")
                                             .disabled(busy)
                                             .on_click(cx.listener(move |this, _, window, cx| {

@@ -297,3 +297,68 @@ func TestReviewEventHubPresenceHealthBusTransitions(t *testing.T) {
 	hub.publish(&api.ReviewEvent{Event: "review.deleted", ReviewID: revDeletedID})
 	expectHealthEvent(0)
 }
+
+func TestCommentReplyEventStatusAndFanout(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name       string
+		evType     string
+		status     string
+		author     string
+		parentID   *int64
+		wantStatus string
+	}{
+		{
+			name:       "root comment has empty status",
+			evType:     "comment.created",
+			status:     "",
+			author:     store.CommentAuthorHuman,
+			wantStatus: "",
+		},
+		{
+			name:       "human reply carries reopened parent status",
+			evType:     "comment.replied",
+			status:     store.CommentStatusOpen,
+			author:     store.CommentAuthorHuman,
+			parentID:   new(int64(10)),
+			wantStatus: store.CommentStatusOpen,
+		},
+		{
+			name:       "agent reply carries addressed parent status",
+			evType:     "comment.replied",
+			status:     store.CommentStatusAddressed,
+			author:     store.CommentAuthorAgent,
+			parentID:   new(int64(10)),
+			wantStatus: store.CommentStatusAddressed,
+		},
+	}
+
+	hub := newReviewEventHub()
+	const revID = "rev_reply_status_1"
+	sub, _ := hub.subscribe(revID, false)
+	defer hub.unsubscribe(sub)
+
+	for i, tc := range cases {
+		comment := store.ReviewComment{
+			ID:       int64(20 + i),
+			ReviewID: revID,
+			Revision: 1,
+			ParentID: tc.parentID,
+			Author:   tc.author,
+			Body:     "Reply body",
+		}
+		ev := newCommentLifecycleEvent(tc.evType, tc.status, comment)
+		hub.publish(ev)
+
+		select {
+		case got := <-sub.ch:
+			if got.Event != tc.evType || got.Status != tc.wantStatus || got.AfterComment != comment.ID {
+				t.Fatalf("%s: got Event=%q Status=%q AfterComment=%d, want %q/%q/%d",
+					tc.name, got.Event, got.Status, got.AfterComment, tc.evType, tc.wantStatus, comment.ID)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s: timed out waiting for published event", tc.name)
+		}
+	}
+}

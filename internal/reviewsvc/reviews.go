@@ -607,6 +607,17 @@ func (s *Service) handleDeleteReview(w http.ResponseWriter, r *http.Request) {
 	httpx.WriteJSON(w, http.StatusOK, map[string]string{"deleted": id})
 }
 
+func newCommentLifecycleEvent(evType, status string, comment store.ReviewComment) *api.ReviewEvent {
+	return &api.ReviewEvent{
+		Event:        evType,
+		ReviewID:     comment.ReviewID,
+		Revision:     comment.Revision,
+		Status:       status,
+		Comment:      &comment,
+		AfterComment: comment.ID,
+	}
+}
+
 // CreateComment persists a human review comment or reply and publishes a live SSE notification.
 func (s *Service) CreateComment(ctx context.Context, in *store.AddReviewCommentInput) (store.ReviewComment, error) {
 	if in == nil {
@@ -636,13 +647,7 @@ func (s *Service) CreateComment(ctx context.Context, in *store.AddReviewCommentI
 		evType = "comment.replied"
 		actAction = "replied"
 	}
-	s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
-		Event:        evType,
-		ReviewID:     created.ReviewID,
-		Revision:     created.Revision,
-		Comment:      &created,
-		AfterComment: created.ID,
-	}, "", reviewBusOpts{
+	s.publishReviewLifecycleEvent(ctx, newCommentLifecycleEvent(evType, in.SetParentStatus, created), "", reviewBusOpts{
 		affectsProjects: true,
 		activityAction:  actAction,
 		activityDetail:  cmp.Or(created.FilePath, fmt.Sprintf("rev %d", created.Revision)),
@@ -910,12 +915,7 @@ func (s *Service) replyReviewComment(ctx context.Context, in *mcpReplyReviewComm
 		return store.ReviewComment{}, err
 	}
 	s.hub.noteAgentActivity(cleanID)
-	s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
-		Event:    "comment.replied",
-		ReviewID: cleanID,
-		Revision: reply.Revision,
-		Comment:  &reply,
-	}, "", reviewBusOpts{
+	s.publishReviewLifecycleEvent(ctx, newCommentLifecycleEvent("comment.replied", cleanStatus, reply), "", reviewBusOpts{
 		affectsProjects: true,
 		activityAction:  "replied",
 		activityDetail:  cmp.Or(reply.FilePath, fmt.Sprintf("rev %d", reply.Revision)),

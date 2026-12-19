@@ -29,9 +29,7 @@ use crate::pb;
 use crate::state::{AppRoute, CachedFileEntry, ReviewFileCache, ReviewFileCacheKey};
 use crate::theme::GruvboxPalette;
 use crate::ui::actions::{FocusFileFilter, REVIEW_DETAIL_CONTEXT};
-use crate::ui::diff_builder::{
-    build_diff_file_from_compare, build_diff_file_from_review, count_diff_hunks,
-};
+use crate::ui::diff_builder::{build_diff_from_compare, build_diff_from_review};
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;
 
@@ -1116,18 +1114,15 @@ impl ReviewDetailView {
             self.spawn_entry_fetch(
                 key,
                 call,
-                |cmp| CachedFileEntry {
-                    diff: build_diff_file_from_compare(&cmp),
-                    hunk_count: count_diff_hunks(
-                        &cmp.before_content,
-                        &cmp.after_content,
-                        "",
-                        cmp.change_type,
-                        cmp.unchanged,
-                    ),
-                    omitted_reason: cmp.omitted_reason,
-                    before_content: cmp.before_content,
-                    after_content: cmp.after_content,
+                |cmp| {
+                    let built = build_diff_from_compare(&cmp);
+                    CachedFileEntry {
+                        diff: built.file,
+                        hunk_count: built.hunk_count,
+                        omitted_reason: cmp.omitted_reason,
+                        before_content: cmp.before_content,
+                        after_content: cmp.after_content,
+                    }
                 },
                 window,
                 cx,
@@ -1139,18 +1134,15 @@ impl ReviewDetailView {
             self.spawn_entry_fetch(
                 key,
                 call,
-                |file| CachedFileEntry {
-                    diff: build_diff_file_from_review(&file),
-                    hunk_count: count_diff_hunks(
-                        &file.before_content,
-                        &file.after_content,
-                        &file.unified_diff,
-                        file.change_type,
-                        false,
-                    ),
-                    omitted_reason: file.omitted_reason,
-                    before_content: file.before_content,
-                    after_content: file.after_content,
+                |file| {
+                    let built = build_diff_from_review(&file);
+                    CachedFileEntry {
+                        diff: built.file,
+                        hunk_count: built.hunk_count,
+                        omitted_reason: file.omitted_reason,
+                        before_content: file.before_content,
+                        after_content: file.after_content,
+                    }
                 },
                 window,
                 cx,
@@ -1639,6 +1631,15 @@ impl ReviewDetailView {
         }));
     }
 
+    fn parse_comment_status_name(raw: &str) -> Option<pb::CommentStatus> {
+        match raw.trim() {
+            "open" => Some(pb::CommentStatus::Open),
+            "addressed" => Some(pb::CommentStatus::Addressed),
+            "resolved" => Some(pb::CommentStatus::Resolved),
+            _ => None,
+        }
+    }
+
     pub(super) fn apply_audit_detail(&mut self, audit_detail: ReviewAuditDetail) -> bool {
         let mut applied = false;
         if let Some(detail) = &mut self.detail
@@ -1647,6 +1648,10 @@ impl ReviewDetailView {
                     .latest_audit
                     .as_ref()
                     .is_some_and(|cur| cur.audit.id == audit_detail.audit.id))
+            && detail.latest_audit.as_ref().is_none_or(|cur| {
+                audit_detail.audit.revision >= cur.audit.revision
+                    || cur.audit.id == audit_detail.audit.id
+            })
         {
             detail.latest_audit = Some(audit_detail);
             applied = true;
@@ -1658,6 +1663,7 @@ impl ReviewDetailView {
     pub(super) fn apply_comment_delta(
         &mut self,
         comment: ReviewComment,
+        parent_status: Option<pb::CommentStatus>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(detail) = &mut self.detail else {
@@ -1666,7 +1672,7 @@ impl ReviewDetailView {
         if comment.revision > 0 && comment.revision != detail.revision.revision {
             return false;
         }
-        match comment.parent_id {
+        let parent_resolved = match comment.parent_id {
             Some(parent_id) if parent_id > 0 => {
                 let Some(thread) = detail.comments.iter_mut().find(|t| t.root.id == parent_id)
                 else {
@@ -1676,6 +1682,12 @@ impl ReviewDetailView {
                     *existing = comment;
                 } else {
                     thread.replies.push(comment);
+                }
+                if let Some(status) = parent_status {
+                    thread.root.status = status;
+                    true
+                } else {
+                    false
                 }
             }
             _ => {
@@ -1687,10 +1699,11 @@ impl ReviewDetailView {
                         replies: Vec::new(),
                     });
                 }
+                true
             }
-        }
+        };
         cx.notify();
-        true
+        parent_resolved
     }
 
     pub(super) fn apply_review_summary_delta(
@@ -2652,11 +2665,18 @@ impl ReviewDetailView {
                         actions: Vec::new(),
                     });
                 }
+                let parent_status = (ev.event == "comment.replied")
+                    .then(|| Self::parse_comment_status_name(&ev.status))
+                    .flatten();
                 if let Some(comment) = ev.comment.clone()
-                    && self.apply_comment_delta(comment, cx)
+                    && self.apply_comment_delta(comment, parent_status, cx)
                 {
-                    if let Some(summary) = ev.review_summary.clone() {
-                        let _ = self.apply_review_summary_delta(summary, cx);
+                    if ev
+                        .review_summary
+                        .clone()
+                        .is_some_and(|summary| !self.apply_review_summary_delta(summary, cx))
+                    {
+                        self.schedule_debounced_refresh(window, cx);
                     }
                 } else {
                     self.schedule_debounced_refresh(window, cx);
@@ -2697,19 +2717,28 @@ impl ReviewDetailView {
                     && !audit_detail.audit.id.is_empty()
                     && self.apply_audit_detail(audit_detail)
                 {
-                    if let Some(summary) = ev.review_summary.clone() {
-                        let _ = self.apply_review_summary_delta(summary, cx);
+                    if ev
+                        .review_summary
+                        .clone()
+                        .is_some_and(|summary| !self.apply_review_summary_delta(summary, cx))
+                    {
+                        self.schedule_debounced_refresh(window, cx);
                     }
-                    cx.notify();
+                    if self.findings_only && self.compare_revision == 0 {
+                        self.sync_tree_and_diff(window, cx);
+                    } else {
+                        cx.notify();
+                    }
                 } else {
                     self.schedule_debounced_refresh(window, cx);
                 }
             }
             "review.status" => {
-                if let Some(summary) = ev.review_summary.clone()
-                    && self.apply_review_summary_delta(summary, cx)
+                if !ev
+                    .review_summary
+                    .clone()
+                    .is_some_and(|summary| self.apply_review_summary_delta(summary, cx))
                 {
-                } else {
                     self.schedule_debounced_refresh(window, cx);
                 }
             }

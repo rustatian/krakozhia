@@ -21,7 +21,7 @@ use gpui_kit_assets::IconName;
 use crate::api::{
     ReviewAuditDetail, ReviewDetail, ReviewFileMeta, ReviewFinding, is_actionable_finding,
 };
-use crate::assets::{FileTypeIcon, ICON_MICRO, ICON_ROW, lucide_icon};
+use crate::assets::{FileTypeIcon, ICON_ROW, lucide_icon};
 use crate::pb;
 use crate::state::ReviewFileCacheKey;
 use crate::theme::{GruvboxPalette, MONO_FONT};
@@ -111,12 +111,32 @@ fn render_indent_guides(depth: usize, palette: GruvboxPalette) -> impl IntoEleme
         }))
 }
 
+#[derive(Default)]
+struct DiffOverlays {
+    annotations: Vec<DiffAnnotation>,
+    gutter_markers: Vec<DiffGutterMarker>,
+    decorations: Vec<DiffDecoration>,
+}
+
+fn render_tree_count_badge(icon: IconName, count: usize, color: gpui::Hsla) -> impl IntoElement {
+    h_flex()
+        .items_center()
+        .gap(px(2.))
+        .child(lucide_icon(icon, px(11.), color))
+        .child(
+            div()
+                .text_xs()
+                .font_family(MONO_FONT)
+                .text_color(color)
+                .child(count.to_string()),
+        )
+}
+
 fn build_diff_gutter_markers(
     detail: &ReviewDetail,
     revision_audit: Option<&ReviewAuditDetail>,
-    visible_files: &[&ReviewFileMeta],
+    visible_paths: &HashSet<&str>,
 ) -> Vec<DiffGutterMarker> {
-    let visible_paths: HashSet<&str> = visible_files.iter().map(|f| f.path.as_str()).collect();
     let viewed_rev = detail.revision.revision;
     let mut out = Vec::new();
 
@@ -165,13 +185,12 @@ fn build_diff_gutter_markers(
 
 fn build_diff_decorations(
     revision_audit: Option<&ReviewAuditDetail>,
-    visible_files: &[&ReviewFileMeta],
+    visible_paths: &HashSet<&str>,
     palette: GruvboxPalette,
 ) -> Vec<DiffDecoration> {
     let Some(audit_detail) = revision_audit else {
         return Vec::new();
     };
-    let visible_paths: HashSet<&str> = visible_files.iter().map(|f| f.path.as_str()).collect();
     let mut out = Vec::new();
 
     for finding in &audit_detail.findings {
@@ -184,11 +203,9 @@ fn build_diff_decorations(
         let start = finding.start_line.max(1) as usize;
         let end = finding.end_line.max(finding.start_line).max(1) as usize;
         let tint = match finding.severity {
-            pb::FindingSeverity::Critical | pb::FindingSeverity::High => {
-                palette.danger_bg.opacity(0.35)
-            }
-            pb::FindingSeverity::Medium => palette.warn_bg.opacity(0.35),
-            _ => palette.info_bg.opacity(0.28),
+            pb::FindingSeverity::Critical | pb::FindingSeverity::High => palette.danger_bg,
+            pb::FindingSeverity::Medium => palette.warn_bg,
+            _ => palette.info_bg,
         };
         out.push(
             DiffDecoration::new(DiffLineRange::new(
@@ -247,29 +264,36 @@ impl DirBuilder {
     }
 
     fn into_tree_items(self) -> Vec<TreeItem> {
-        self.children
-            .into_values()
-            .map(|child| match child {
-                DirNodeChild::Dir(sub) => {
-                    let compacted = compact_dir(sub);
-                    let id = SharedString::from(format!("dir:{}", compacted.full_path));
-                    let label = SharedString::from(compacted.name.clone());
-                    TreeItem::new(id, label)
-                        .expanded(true)
-                        .children(compacted.into_tree_items())
-                }
-                DirNodeChild::File(file) => {
-                    let name = file
-                        .path
-                        .rsplit('/')
-                        .next()
-                        .unwrap_or(&file.path)
-                        .to_string();
-                    TreeItem::new(SharedString::from(format!("file:{}", file.path)), name)
-                }
-            })
-            .collect()
+        into_tree_items_from_children(self.children)
     }
+}
+
+fn into_tree_items_from_children(children: BTreeMap<String, DirNodeChild>) -> Vec<TreeItem> {
+    children
+        .into_values()
+        .map(|child| match child {
+            DirNodeChild::Dir(sub) => {
+                let DirBuilder {
+                    name,
+                    full_path,
+                    children,
+                } = compact_dir(sub);
+                let id = SharedString::from(format!("dir:{full_path}"));
+                TreeItem::new(id, name)
+                    .expanded(true)
+                    .children(into_tree_items_from_children(children))
+            }
+            DirNodeChild::File(file) => {
+                let name = file
+                    .path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&file.path)
+                    .to_string();
+                TreeItem::new(SharedString::from(format!("file:{}", file.path)), name)
+            }
+        })
+        .collect()
 }
 
 pub(super) fn build_file_tree_items(files: &[&ReviewFileMeta]) -> Vec<TreeItem> {
@@ -388,6 +412,30 @@ impl ReviewDetailView {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_full_context(cx);
                             })),
+                    )
+                    .child(
+                        Button::new("changes-prev-hunk")
+                            .outline()
+                            .xsmall()
+                            .icon(IconName::ChevronUp)
+                            .tooltip("Previous change")
+                            .disabled(self.diff_state.read(cx).files().is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.diff_state
+                                    .update(cx, |state, cx| state.previous_change(cx));
+                            })),
+                    )
+                    .child(
+                        Button::new("changes-next-hunk")
+                            .outline()
+                            .xsmall()
+                            .icon(IconName::ChevronDown)
+                            .tooltip("Next change")
+                            .disabled(self.diff_state.read(cx).files().is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.diff_state
+                                    .update(cx, |state, cx| state.next_change(cx));
+                            })),
                     ),
             )
             .child(
@@ -462,11 +510,7 @@ impl ReviewDetailView {
                                     Button::new("changes-clear-filter")
                                         .ghost()
                                         .xsmall()
-                                        .icon(lucide_icon(
-                                            IconName::X,
-                                            px(ICON_MICRO),
-                                            palette.fg_muted,
-                                        ))
+                                        .icon(IconName::X)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.file_filter_input.update(cx, |input, cx| {
                                                 input.clean(window, cx);
@@ -593,56 +637,18 @@ impl ReviewDetailView {
                                                             .items_center()
                                                             .gap(px(5.))
                                                             .when(findings_n > 0, |row| {
-                                                                row.child(
-                                                                    h_flex()
-                                                                        .items_center()
-                                                                        .gap(px(2.))
-                                                                        .child(lucide_icon(
-                                                                            IconName::ShieldAlert,
-                                                                            px(11.),
-                                                                            palette.danger,
-                                                                        ))
-                                                                        .child(
-                                                                            div()
-                                                                                .text_xs()
-                                                                                .font_family(
-                                                                                    MONO_FONT,
-                                                                                )
-                                                                                .text_color(
-                                                                                    palette.danger,
-                                                                                )
-                                                                                .child(
-                                                                                    findings_n
-                                                                                        .to_string(),
-                                                                                ),
-                                                                        ),
-                                                                )
+                                                                row.child(render_tree_count_badge(
+                                                                    IconName::ShieldAlert,
+                                                                    findings_n,
+                                                                    palette.danger,
+                                                                ))
                                                             })
                                                             .when(comments_n > 0, |row| {
-                                                                row.child(
-                                                                    h_flex()
-                                                                        .items_center()
-                                                                        .gap(px(2.))
-                                                                        .child(lucide_icon(
-                                                                            IconName::MessageSquare,
-                                                                            px(11.),
-                                                                            palette.warn,
-                                                                        ))
-                                                                        .child(
-                                                                            div()
-                                                                                .text_xs()
-                                                                                .font_family(
-                                                                                    MONO_FONT,
-                                                                                )
-                                                                                .text_color(
-                                                                                    palette.warn,
-                                                                                )
-                                                                                .child(
-                                                                                    comments_n
-                                                                                        .to_string(),
-                                                                                ),
-                                                                        ),
-                                                                )
+                                                                row.child(render_tree_count_badge(
+                                                                    IconName::MessageSquare,
+                                                                    comments_n,
+                                                                    palette.warn,
+                                                                ))
                                                             })
                                                             .when(is_viewed, |row| {
                                                                 row.child(lucide_icon(
@@ -667,7 +673,8 @@ impl ReviewDetailView {
                                                     ),
                                             )
                                     } else {
-                                        let dir_path = id_str.strip_prefix("dir:").unwrap_or(id_str);
+                                        let dir_path =
+                                            id_str.strip_prefix("dir:").unwrap_or(id_str);
                                         let ind = folder_indicators
                                             .get(dir_path)
                                             .copied()
@@ -731,58 +738,22 @@ impl ReviewDetailView {
                                                             .items_center()
                                                             .gap(px(5.))
                                                             .when(ind.findings > 0, |row| {
-                                                                row.child(
-                                                                    h_flex()
-                                                                        .items_center()
-                                                                        .gap(px(2.))
-                                                                        .child(lucide_icon(
-                                                                            IconName::ShieldAlert,
-                                                                            px(11.),
-                                                                            palette.danger,
-                                                                        ))
-                                                                        .child(
-                                                                            div()
-                                                                                .text_xs()
-                                                                                .font_family(
-                                                                                    MONO_FONT,
-                                                                                )
-                                                                                .text_color(
-                                                                                    palette.danger,
-                                                                                )
-                                                                                .child(
-                                                                                    ind.findings
-                                                                                        .to_string(),
-                                                                                ),
-                                                                        ),
-                                                                )
+                                                                row.child(render_tree_count_badge(
+                                                                    IconName::ShieldAlert,
+                                                                    ind.findings,
+                                                                    palette.danger,
+                                                                ))
                                                             })
                                                             .when(
                                                                 ind.findings == 0
                                                                     && ind.open_comments > 0,
                                                                 |row| {
                                                                     row.child(
-                                                                        h_flex()
-                                                                            .items_center()
-                                                                            .gap(px(2.))
-                                                                            .child(lucide_icon(
-                                                                                IconName::MessageSquare,
-                                                                                px(11.),
-                                                                                palette.warn,
-                                                                            ))
-                                                                            .child(
-                                                                                div()
-                                                                                    .text_xs()
-                                                                                    .font_family(
-                                                                                        MONO_FONT,
-                                                                                    )
-                                                                                    .text_color(
-                                                                                        palette.warn,
-                                                                                    )
-                                                                                    .child(
-                                                                                        ind.open_comments
-                                                                                            .to_string(),
-                                                                                    ),
-                                                                            ),
+                                                                        render_tree_count_badge(
+                                                                            IconName::MessageSquare,
+                                                                            ind.open_comments,
+                                                                            palette.warn,
+                                                                        ),
                                                                     )
                                                                 },
                                                             )
@@ -1156,21 +1127,25 @@ impl ReviewDetailView {
             None
         };
 
-        let (annotations, gutter_markers, decorations) = if compare_mode {
-            (Vec::new(), Vec::new(), Vec::new())
+        let overlays = if compare_mode {
+            DiffOverlays::default()
         } else {
+            let visible_paths: HashSet<&str> =
+                visible_files.iter().map(|f| f.path.as_str()).collect();
             let revision_audit = self.revision_audit(detail);
-            (
-                self.build_diff_annotations(detail, &visible_files),
-                build_diff_gutter_markers(detail, revision_audit, &visible_files),
-                build_diff_decorations(revision_audit, &visible_files, palette),
-            )
+            DiffOverlays {
+                annotations: self.build_diff_annotations(detail, &visible_paths),
+                gutter_markers: build_diff_gutter_markers(detail, revision_audit, &visible_paths),
+                decorations: build_diff_decorations(revision_audit, &visible_paths, palette),
+            }
         };
 
         let diff_files_count = self.diff_state.read(cx).files().len();
         let entity_header = entity.clone();
+        let entity_gutter = entity.clone();
         let entity_ann = entity.clone();
         let entity_add = entity;
+        let diff_state_gutter = self.diff_state.clone();
 
         let mut diff_el = Diff::new(&self.diff_state)
             .flex_1()
@@ -1194,7 +1169,6 @@ impl ReviewDetailView {
                 let palette = GruvboxPalette::for_mode(cx.theme().mode);
                 let compare_mode = view.compare_revision > 0;
                 let focused_mode = view.focused_mode;
-                let diff_state = view.diff_state.clone();
                 let meta = view
                     .active_files_meta(detail)
                     .iter()
@@ -1220,42 +1194,12 @@ impl ReviewDetailView {
                         } else {
                             format!("{hunk_count} hunks")
                         };
-                        let prev_state = diff_state.clone();
-                        let next_state = diff_state.clone();
                         el.child(
                             div()
                                 .text_xs()
                                 .font_family(MONO_FONT)
                                 .text_color(palette.fg_subtle)
                                 .child(hunk_label),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("hdr-prev-hunk-{path}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(lucide_icon(
-                                    IconName::ChevronUp,
-                                    px(ICON_MICRO),
-                                    palette.fg_muted,
-                                ))
-                                .tooltip("Previous change")
-                                .on_click(move |_, _, cx| {
-                                    prev_state.update(cx, |state, cx| state.previous_change(cx));
-                                }),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("hdr-next-hunk-{path}")))
-                                .ghost()
-                                .xsmall()
-                                .icon(lucide_icon(
-                                    IconName::ChevronDown,
-                                    px(ICON_MICRO),
-                                    palette.fg_muted,
-                                ))
-                                .tooltip("Next change")
-                                .on_click(move |_, _, cx| {
-                                    next_state.update(cx, |state, cx| state.next_change(cx));
-                                }),
                         )
                     })
                     .when(!compare_mode && !focused_mode && file_id > 0, |el| {
@@ -1279,23 +1223,41 @@ impl ReviewDetailView {
 
         if !compare_mode {
             diff_el = diff_el
-                .gutter_markers(gutter_markers)
-                .render_gutter_marker(|marker, _window, cx| {
+                .gutter_markers(overlays.gutter_markers)
+                .render_gutter_marker(move |marker, _window, cx| {
                     let palette = GruvboxPalette::for_mode(cx.theme().mode);
                     let label = marker.label().clone();
-                    let (icon, color) = if label.as_ref().starts_with("Finding:") {
+                    let is_finding = matches!(
+                        marker.id(),
+                        ElementId::NamedInteger(name, _) if name == "gutter-finding"
+                    );
+                    let (icon, color) = if is_finding {
                         (IconName::ShieldAlert, palette.danger)
                     } else {
                         (IconName::MessageSquare, palette.warn)
                     };
+                    let marker_pos = marker.position().clone();
+                    let entity_click = entity_gutter.clone();
+                    let diff_state_click = diff_state_gutter.clone();
                     Button::new(marker.id().clone())
                         .ghost()
                         .xsmall()
                         .icon(lucide_icon(icon, px(11.), color))
                         .tooltip(label)
+                        .on_click(move |_, window, cx| {
+                            if is_finding {
+                                entity_click.update(cx, |this, cx| {
+                                    this.set_tab(super::detail::ReviewTab::Findings, window, cx);
+                                });
+                            } else {
+                                diff_state_click.update(cx, |state, cx| {
+                                    state.scroll_to_line(marker_pos.clone(), cx);
+                                });
+                            }
+                        })
                 })
-                .decorations(decorations)
-                .annotations(annotations)
+                .decorations(overlays.decorations)
+                .annotations(overlays.annotations)
                 .render_annotation(move |ann, window, cx| {
                     entity_ann.update(cx, |this, cx| this.render_diff_annotation(ann, window, cx))
                 })
@@ -1329,9 +1291,8 @@ impl ReviewDetailView {
     pub(super) fn build_diff_annotations(
         &self,
         detail: &ReviewDetail,
-        visible_files: &[&ReviewFileMeta],
+        visible_paths: &HashSet<&str>,
     ) -> Vec<DiffAnnotation> {
-        let visible_paths: HashSet<&str> = visible_files.iter().map(|f| f.path.as_str()).collect();
         let viewed_rev = detail.revision.revision;
         let mut out = Vec::new();
 
@@ -1916,8 +1877,8 @@ mod tests {
             ..Default::default()
         };
 
-        let visible = [&visible_meta];
-        let markers = build_diff_gutter_markers(&detail, Some(&audit), &visible);
+        let visible_paths = HashSet::from([visible_meta.path.as_str()]);
+        let markers = build_diff_gutter_markers(&detail, Some(&audit), &visible_paths);
         assert_eq!(markers.len(), 3);
         assert_eq!(markers[0].label().as_ref(), "Finding: Missing bounds check");
         assert_eq!(markers[0].position().line(), 4);
@@ -1928,15 +1889,15 @@ mod tests {
         assert_eq!(markers[2].position().line(), 4);
 
         let palette = GruvboxPalette::for_mode(gpui_component::ThemeMode::Dark);
-        let decs = build_diff_decorations(Some(&audit), &visible, palette);
+        let decs = build_diff_decorations(Some(&audit), &visible_paths, palette);
         assert_eq!(decs.len(), 2);
         assert_eq!(decs[0].range().start(), 4);
         assert_eq!(decs[0].range().end(), 7);
         assert_eq!(decs[0].range().side(), DiffSide::Modified);
-        assert_eq!(decs[0].background(), Some(palette.danger_bg.opacity(0.35)));
+        assert_eq!(decs[0].background(), Some(palette.danger_bg));
         assert_eq!(decs[1].range().start(), 15);
         assert_eq!(decs[1].range().end(), 16);
         assert_eq!(decs[1].range().side(), DiffSide::Original);
-        assert_eq!(decs[1].background(), Some(palette.warn_bg.opacity(0.35)));
+        assert_eq!(decs[1].background(), Some(palette.warn_bg));
     }
 }
