@@ -305,7 +305,7 @@ impl TutorialDetailView {
         let now = opts.now;
         let jump_comment = root.clone();
         let reply_entry = self.reply_composers.get(&cid);
-        let reply_open = reply_entry.is_some_and(|e| e.open);
+        let reply_open = reply_entry.is_some_and(|e| e.open_slot.as_deref() == Some(id_prefix));
         let root_refs = self.render_code_ref_chips(
             &format!("{id_prefix}-comment-{cid}"),
             &root.references,
@@ -539,6 +539,7 @@ impl TutorialDetailView {
                         ),
                 );
         } else {
+            let open_slot = id_prefix.to_string();
             card = card.child(
                 h_flex().child(
                     Button::new(SharedString::from(format!("{id_prefix}-reply-open-{cid}")))
@@ -547,7 +548,7 @@ impl TutorialDetailView {
                         .icon(IconName::MessageSquare)
                         .label("Reply")
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_reply_composer(cid, window, cx);
+                            this.open_reply_composer(cid, open_slot.clone(), window, cx);
                         })),
                 ),
             );

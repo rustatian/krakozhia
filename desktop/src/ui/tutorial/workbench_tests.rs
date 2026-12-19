@@ -2078,7 +2078,7 @@ fn tutorial_workbench_live_events_preserve_drafts_guard_navigation_and_notificat
                     input.set_value("unsent inline draft", window, cx);
                 });
             }
-            tut.open_reply_composer(301, window, cx);
+            tut.open_reply_composer(301, "tut-qa-step".to_string(), window, cx);
             if let Some(entry) = tut.reply_composers.get(&301) {
                 entry.input.update(cx, |input, cx| {
                     input.set_value("unsent reply draft", window, cx);

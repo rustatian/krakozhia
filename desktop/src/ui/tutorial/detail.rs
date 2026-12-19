@@ -85,7 +85,7 @@ pub(super) struct TutorialInlineComposerState {
 
 pub(super) struct TutorialThreadComposerEntry {
     pub input: Entity<TextareaState>,
-    pub open: bool,
+    pub open_slot: Option<String>,
     _sub: Subscription,
 }
 
@@ -462,9 +462,9 @@ impl TutorialDetailView {
         {
             return true;
         }
-        self.reply_composers
-            .values()
-            .any(|entry| entry.open && !entry.input.read(cx).value().trim().is_empty())
+        self.reply_composers.values().any(|entry| {
+            entry.open_slot.is_some() && !entry.input.read(cx).value().trim().is_empty()
+        })
     }
 
     /// Returns contextual progress and mode metrics for the bottom workspace `StatusBar`.
@@ -1713,11 +1713,12 @@ impl TutorialDetailView {
     pub(super) fn open_reply_composer(
         &mut self,
         comment_id: i64,
+        slot: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(existing) = self.reply_composers.get_mut(&comment_id) {
-            existing.open = true;
+            existing.open_slot = Some(slot);
             existing.input.update(cx, |s, cx| s.focus(window, cx));
             cx.notify();
             return;
@@ -1747,7 +1748,7 @@ impl TutorialDetailView {
             comment_id,
             TutorialThreadComposerEntry {
                 input,
-                open: true,
+                open_slot: Some(slot),
                 _sub: sub,
             },
         );
@@ -1756,7 +1757,7 @@ impl TutorialDetailView {
 
     pub(super) fn close_reply_composer(&mut self, comment_id: i64, cx: &mut Context<Self>) {
         if let Some(entry) = self.reply_composers.get_mut(&comment_id) {
-            entry.open = false;
+            entry.open_slot = None;
         }
         cx.notify();
     }
@@ -1815,7 +1816,7 @@ impl TutorialDetailView {
                             if entry.input.read(cx).value().trim() == submitted {
                                 entry.input.update(cx, |s, cx| s.set_value("", window, cx));
                             }
-                            entry.open = false;
+                            entry.open_slot = None;
                         }
                         this.apply_reply_comment(reply, Some(pb::CommentStatus::Open));
                     }

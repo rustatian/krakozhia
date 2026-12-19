@@ -889,6 +889,7 @@ impl GrpcClient {
             let mut filename = String::new();
             let mut total_bytes = 0i64;
             let mut received_bytes = 0usize;
+            let mut writer_closed = false;
             let mut stream_err = None;
             loop {
                 match stream.message().await {
@@ -902,6 +903,7 @@ impl GrpcClient {
                         if !chunk.data.is_empty() {
                             received_bytes = received_bytes.saturating_add(chunk.data.len());
                             if tx.send(ArchiveWriterMsg::Chunk(chunk.data)).await.is_err() {
+                                writer_closed = true;
                                 break;
                             }
                         }
@@ -914,7 +916,7 @@ impl GrpcClient {
                 }
             }
 
-            if stream_err.is_none() {
+            if stream_err.is_none() && !writer_closed {
                 if received_bytes == 0 {
                     stream_err = Some(ApiError::Transport(
                         "archive stream ended without data".to_string(),
