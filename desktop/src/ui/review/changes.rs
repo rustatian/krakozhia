@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, ElementId, IntoElement as _, ParentElement as _, SharedString,
-    Styled as _, Window, div, px,
+    AnyElement, Context, ElementId, IntoElement, ParentElement as _, SharedString, Styled as _,
+    Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::diff::{Diff, DiffAnnotation, DiffLinePosition, DiffMode, DiffSide};
@@ -12,14 +12,14 @@ use gpui_component::list::ListItem;
 use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::text::TextView;
 use gpui_component::tree::{TreeEntry, TreeItem, tree};
-use gpui_component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
-};
+use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
+use gpui_kit_assets::IconName;
 
 use crate::api::{ReviewDetail, ReviewFileMeta, ReviewFinding, is_actionable_finding};
+use crate::assets::{FileTypeIcon, ICON_MICRO, ICON_ROW, lucide_icon};
 use crate::pb;
 use crate::state::ReviewFileCacheKey;
-use crate::theme::GruvboxPalette;
+use crate::theme::{GruvboxPalette, MONO_FONT};
 
 use super::badges::{
     file_change_style, finding_severity_style, now_unix_secs, status_pill, tone_pill,
@@ -30,6 +30,79 @@ use super::detail::ReviewDetailView;
 struct TreeCounts {
     finding_counts: HashMap<String, usize>,
     open_comment_counts: HashMap<String, usize>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct FolderIndicator {
+    findings: usize,
+    open_comments: usize,
+    unviewed_files: usize,
+}
+
+fn compact_dir(mut dir: DirBuilder) -> DirBuilder {
+    while dir.children.len() == 1 {
+        let Some(key) = dir.children.keys().next().cloned() else {
+            break;
+        };
+        if !matches!(dir.children.get(&key), Some(DirNodeChild::Dir(_))) {
+            break;
+        }
+        if let Some(DirNodeChild::Dir(child)) = dir.children.remove(&key) {
+            dir.name = format!("{}/{}", dir.name, child.name);
+            dir.full_path = child.full_path;
+            dir.children = child.children;
+        }
+    }
+    dir
+}
+
+fn compute_folder_indicators(
+    files: &[&ReviewFileMeta],
+    counts: &TreeCounts,
+    compare_mode: bool,
+) -> HashMap<String, FolderIndicator> {
+    let mut map: HashMap<String, FolderIndicator> = HashMap::new();
+    for file in files {
+        let findings = counts.finding_counts.get(&file.path).copied().unwrap_or(0);
+        let open_comments = counts
+            .open_comment_counts
+            .get(&file.path)
+            .copied()
+            .unwrap_or(0);
+        let unviewed = usize::from(!compare_mode && !file.viewed);
+        let mut parts = file.path.split('/').filter(|s| !s.is_empty()).peekable();
+        let mut prefix = String::new();
+        while let Some(part) = parts.next() {
+            if parts.peek().is_none() {
+                break;
+            }
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            let entry = map.entry(prefix.clone()).or_default();
+            entry.findings += findings;
+            entry.open_comments += open_comments;
+            entry.unviewed_files += unviewed;
+        }
+    }
+    map
+}
+
+fn render_indent_guides(depth: usize, palette: GruvboxPalette) -> impl IntoElement {
+    let guide_color = palette.border.opacity(0.6);
+    h_flex()
+        .items_center()
+        .flex_shrink_0()
+        .children((0..depth).map(move |_| {
+            div()
+                .w(px(12.))
+                .h(px(20.))
+                .flex()
+                .items_center()
+                .pl(px(5.))
+                .child(div().w(px(1.)).h_full().bg(guide_color))
+        }))
 }
 
 enum DirNodeChild {
@@ -79,11 +152,12 @@ impl DirBuilder {
             .into_values()
             .map(|child| match child {
                 DirNodeChild::Dir(sub) => {
-                    let id = SharedString::from(format!("dir:{}", sub.full_path));
-                    let label = SharedString::from(sub.name.clone());
+                    let compacted = compact_dir(sub);
+                    let id = SharedString::from(format!("dir:{}", compacted.full_path));
+                    let label = SharedString::from(compacted.name.clone());
                     TreeItem::new(id, label)
                         .expanded(true)
-                        .children(sub.into_tree_items())
+                        .children(compacted.into_tree_items())
                 }
                 DirNodeChild::File(file) => {
                     let name = file
@@ -239,6 +313,7 @@ impl ReviewDetailView {
         }
 
         let counts = self.compute_tree_counts(detail);
+        let folder_indicators = compute_folder_indicators(&filtered, &counts, compare_mode);
         let file_meta_map: HashMap<String, TreeFileMeta> = active_files
             .iter()
             .map(|f| {
@@ -278,10 +353,14 @@ impl ReviewDetailView {
                                     Button::new("changes-clear-filter")
                                         .ghost()
                                         .xsmall()
-                                        .icon(IconName::Close)
+                                        .icon(lucide_icon(
+                                            IconName::X,
+                                            px(ICON_MICRO),
+                                            palette.fg_muted,
+                                        ))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.file_filter_input.update(cx, |input, cx| {
-                                                input.set_value("", window, cx);
+                                                input.clean(window, cx);
                                             });
                                         })),
                                 )
@@ -352,9 +431,9 @@ impl ReviewDetailView {
 
                                         ListItem::new(SharedString::from(format!("tree-row-{ix}")))
                                             .selected(selected)
-                                            .pl(px(8.0 + (entry.depth() as f32) * 12.0))
-                                            .pr(px(8.))
-                                            .py(px(4.))
+                                            .pl(px(6.))
+                                            .pr(px(6.))
+                                            .py(px(2.))
                                             .on_click(move |_, window, cx| {
                                                 entity_click.update(cx, |this, cx| {
                                                     this.select_file_by_path(
@@ -373,16 +452,15 @@ impl ReviewDetailView {
                                                             .flex_1()
                                                             .min_w_0()
                                                             .items_center()
-                                                            .gap(px(6.))
+                                                            .gap(px(5.))
+                                                            .child(render_indent_guides(
+                                                                entry.depth(),
+                                                                palette,
+                                                            ))
+                                                            .child(div().w(px(12.)).flex_shrink_0())
                                                             .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .font_family("OpenMono")
-                                                                    .font_weight(
-                                                                        gpui::FontWeight::SEMIBOLD,
-                                                                    )
-                                                                    .text_color(ch_style.fg)
-                                                                    .child(ch_style.label),
+                                                                FileTypeIcon::for_path(path)
+                                                                    .render(px(ICON_ROW), palette),
                                                             )
                                                             .child(
                                                                 div()
@@ -392,6 +470,8 @@ impl ReviewDetailView {
                                                                     .truncate()
                                                                     .text_color(if selected {
                                                                         palette.fg
+                                                                    } else if is_viewed {
+                                                                        palette.fg_subtle
                                                                     } else {
                                                                         palette.fg_muted
                                                                     })
@@ -400,62 +480,219 @@ impl ReviewDetailView {
                                                     )
                                                     .child(
                                                         h_flex()
+                                                            .flex_shrink_0()
                                                             .items_center()
-                                                            .gap(px(4.))
+                                                            .gap(px(5.))
                                                             .when(findings_n > 0, |row| {
                                                                 row.child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(palette.danger)
-                                                                        .child(format!(
-                                                                            "!{findings_n}"
-                                                                        )),
+                                                                    h_flex()
+                                                                        .items_center()
+                                                                        .gap(px(2.))
+                                                                        .child(lucide_icon(
+                                                                            IconName::ShieldAlert,
+                                                                            px(11.),
+                                                                            palette.danger,
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .font_family(
+                                                                                    MONO_FONT,
+                                                                                )
+                                                                                .text_color(
+                                                                                    palette.danger,
+                                                                                )
+                                                                                .child(
+                                                                                    findings_n
+                                                                                        .to_string(),
+                                                                                ),
+                                                                        ),
                                                                 )
                                                             })
                                                             .when(comments_n > 0, |row| {
                                                                 row.child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(palette.warn)
-                                                                        .child(format!(
-                                                                            "#{comments_n}"
-                                                                        )),
+                                                                    h_flex()
+                                                                        .items_center()
+                                                                        .gap(px(2.))
+                                                                        .child(lucide_icon(
+                                                                            IconName::MessageSquare,
+                                                                            px(11.),
+                                                                            palette.warn,
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .font_family(
+                                                                                    MONO_FONT,
+                                                                                )
+                                                                                .text_color(
+                                                                                    palette.warn,
+                                                                                )
+                                                                                .child(
+                                                                                    comments_n
+                                                                                        .to_string(),
+                                                                                ),
+                                                                        ),
                                                                 )
                                                             })
                                                             .when(is_viewed, |row| {
-                                                                row.child(
-                                                                    Icon::new(IconName::Check)
-                                                                        .size(px(12.))
-                                                                        .text_color(palette.ok),
-                                                                )
-                                                            }),
+                                                                row.child(lucide_icon(
+                                                                    IconName::Check,
+                                                                    px(11.5),
+                                                                    palette.ok,
+                                                                ))
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .w(px(14.))
+                                                                    .flex()
+                                                                    .justify_center()
+                                                                    .text_xs()
+                                                                    .font_family(MONO_FONT)
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_color(ch_style.fg)
+                                                                    .child(ch_style.label),
+                                                            ),
                                                     ),
                                             )
                                     } else {
+                                        let dir_path = id_str.strip_prefix("dir:").unwrap_or(id_str);
+                                        let ind = folder_indicators
+                                            .get(dir_path)
+                                            .copied()
+                                            .unwrap_or_default();
                                         ListItem::new(SharedString::from(format!("tree-dir-{ix}")))
                                             .selected(selected)
-                                            .pl(px(8.0 + (entry.depth() as f32) * 12.0))
-                                            .pr(px(8.))
-                                            .py(px(4.))
+                                            .pl(px(6.))
+                                            .pr(px(6.))
+                                            .py(px(2.))
                                             .child(
                                                 h_flex()
+                                                    .w_full()
                                                     .items_center()
-                                                    .gap(px(6.))
+                                                    .justify_between()
+                                                    .gap(px(4.))
                                                     .child(
-                                                        Icon::new(if entry.is_expanded() {
-                                                            IconName::FolderOpen
-                                                        } else {
-                                                            IconName::Folder
-                                                        })
-                                                        .size(px(13.))
-                                                        .text_color(palette.fg_muted),
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .items_center()
+                                                            .gap(px(5.))
+                                                            .child(render_indent_guides(
+                                                                entry.depth(),
+                                                                palette,
+                                                            ))
+                                                            .child(lucide_icon(
+                                                                if entry.is_expanded() {
+                                                                    IconName::ChevronDown
+                                                                } else {
+                                                                    IconName::ChevronRight
+                                                                },
+                                                                px(11.5),
+                                                                palette.fg_subtle,
+                                                            ))
+                                                            .child(lucide_icon(
+                                                                if entry.is_expanded() {
+                                                                    IconName::FolderOpen
+                                                                } else {
+                                                                    IconName::Folder
+                                                                },
+                                                                px(ICON_ROW),
+                                                                palette.fg_muted,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .text_xs()
+                                                                    .text_color(if selected {
+                                                                        palette.fg
+                                                                    } else {
+                                                                        palette.fg_muted
+                                                                    })
+                                                                    .truncate()
+                                                                    .child(item.label.clone()),
+                                                            ),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(palette.fg_muted)
-                                                            .truncate()
-                                                            .child(item.label.clone()),
+                                                        h_flex()
+                                                            .flex_shrink_0()
+                                                            .items_center()
+                                                            .gap(px(5.))
+                                                            .when(ind.findings > 0, |row| {
+                                                                row.child(
+                                                                    h_flex()
+                                                                        .items_center()
+                                                                        .gap(px(2.))
+                                                                        .child(lucide_icon(
+                                                                            IconName::ShieldAlert,
+                                                                            px(11.),
+                                                                            palette.danger,
+                                                                        ))
+                                                                        .child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .font_family(
+                                                                                    MONO_FONT,
+                                                                                )
+                                                                                .text_color(
+                                                                                    palette.danger,
+                                                                                )
+                                                                                .child(
+                                                                                    ind.findings
+                                                                                        .to_string(),
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                            })
+                                                            .when(
+                                                                ind.findings == 0
+                                                                    && ind.open_comments > 0,
+                                                                |row| {
+                                                                    row.child(
+                                                                        h_flex()
+                                                                            .items_center()
+                                                                            .gap(px(2.))
+                                                                            .child(lucide_icon(
+                                                                                IconName::MessageSquare,
+                                                                                px(11.),
+                                                                                palette.warn,
+                                                                            ))
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_xs()
+                                                                                    .font_family(
+                                                                                        MONO_FONT,
+                                                                                    )
+                                                                                    .text_color(
+                                                                                        palette.warn,
+                                                                                    )
+                                                                                    .child(
+                                                                                        ind.open_comments
+                                                                                            .to_string(),
+                                                                                    ),
+                                                                            ),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .when(
+                                                                ind.findings == 0
+                                                                    && ind.open_comments == 0
+                                                                    && ind.unviewed_files > 0
+                                                                    && !compare_mode,
+                                                                |row| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .size(px(6.))
+                                                                            .rounded_full()
+                                                                            .bg(palette
+                                                                                .info
+                                                                                .opacity(0.75)),
+                                                                    )
+                                                                },
+                                                            ),
                                                     ),
                                             )
                                     }
@@ -1170,5 +1407,214 @@ impl ReviewDetailView {
         meta: &ReviewFileMeta,
     ) -> ReviewFileCacheKey {
         self.cache_key_for_parts(detail.revision.revision, meta.id, &meta.path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(path: &str, viewed: bool) -> ReviewFileMeta {
+        ReviewFileMeta {
+            id: 1,
+            path: path.to_string(),
+            change_type: pb::FileChangeType::Modified,
+            language: "rust".to_string(),
+            added_lines: 1,
+            viewed,
+            ..Default::default()
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TreeEntrySummary {
+        id: &'static str,
+        label: &'static str,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct OwnedTreeEntry {
+        id: String,
+        label: String,
+    }
+
+    fn collect_tree_ids_and_labels(items: &[TreeItem]) -> Vec<OwnedTreeEntry> {
+        let mut out = Vec::new();
+        for item in items {
+            out.push(OwnedTreeEntry {
+                id: item.id.to_string(),
+                label: item.label.to_string(),
+            });
+            out.extend(collect_tree_ids_and_labels(&item.children));
+        }
+        out
+    }
+
+    #[test]
+    fn build_file_tree_compaction_and_ids_table() {
+        struct Case {
+            name: &'static str,
+            paths: &'static [&'static str],
+            expected: &'static [TreeEntrySummary],
+        }
+
+        let cases = [
+            Case {
+                name: "single-child chain compacts directory label and path while keeping file id",
+                paths: &["a/b/c/main.rs"],
+                expected: &[
+                    TreeEntrySummary {
+                        id: "dir:a/b/c",
+                        label: "a/b/c",
+                    },
+                    TreeEntrySummary {
+                        id: "file:a/b/c/main.rs",
+                        label: "main.rs",
+                    },
+                ],
+            },
+            Case {
+                name: "compaction stops at branching directory",
+                paths: &["src/ui/review/a.rs", "src/ui/other/b.rs"],
+                expected: &[
+                    TreeEntrySummary {
+                        id: "dir:src/ui",
+                        label: "src/ui",
+                    },
+                    TreeEntrySummary {
+                        id: "dir:src/ui/other",
+                        label: "other",
+                    },
+                    TreeEntrySummary {
+                        id: "file:src/ui/other/b.rs",
+                        label: "b.rs",
+                    },
+                    TreeEntrySummary {
+                        id: "dir:src/ui/review",
+                        label: "review",
+                    },
+                    TreeEntrySummary {
+                        id: "file:src/ui/review/a.rs",
+                        label: "a.rs",
+                    },
+                ],
+            },
+            Case {
+                name: "direct file at parent stops compaction",
+                paths: &["src/lib.rs", "src/ui/a.rs"],
+                expected: &[
+                    TreeEntrySummary {
+                        id: "dir:src",
+                        label: "src",
+                    },
+                    TreeEntrySummary {
+                        id: "dir:src/ui",
+                        label: "ui",
+                    },
+                    TreeEntrySummary {
+                        id: "file:src/ui/a.rs",
+                        label: "a.rs",
+                    },
+                    TreeEntrySummary {
+                        id: "file:src/lib.rs",
+                        label: "lib.rs",
+                    },
+                ],
+            },
+            Case {
+                name: "root file stays top-level without directory wrapper",
+                paths: &["Cargo.toml"],
+                expected: &[TreeEntrySummary {
+                    id: "file:Cargo.toml",
+                    label: "Cargo.toml",
+                }],
+            },
+        ];
+
+        for case in cases {
+            let owned: Vec<ReviewFileMeta> = case.paths.iter().map(|p| meta(p, false)).collect();
+            let refs: Vec<&ReviewFileMeta> = owned.iter().collect();
+            let items = build_file_tree_items(&refs);
+            let actual = collect_tree_ids_and_labels(&items);
+            let expected: Vec<OwnedTreeEntry> = case
+                .expected
+                .iter()
+                .map(|entry| OwnedTreeEntry {
+                    id: entry.id.to_string(),
+                    label: entry.label.to_string(),
+                })
+                .collect();
+            assert_eq!(actual, expected, "case: {}", case.name);
+        }
+    }
+
+    #[test]
+    fn compute_folder_indicators_rollup_table() {
+        let files = [
+            meta("src/ui/review/a.rs", false),
+            meta("src/ui/review/b.rs", true),
+            meta("src/lib.rs", false),
+        ];
+        let refs: Vec<&ReviewFileMeta> = files.iter().collect();
+        let mut counts = TreeCounts::default();
+        counts
+            .finding_counts
+            .insert("src/ui/review/a.rs".to_string(), 2);
+        counts
+            .open_comment_counts
+            .insert("src/ui/review/b.rs".to_string(), 3);
+        counts
+            .open_comment_counts
+            .insert("src/lib.rs".to_string(), 1);
+
+        struct Case {
+            name: &'static str,
+            compare_mode: bool,
+            dir: &'static str,
+            expected: FolderIndicator,
+        }
+
+        let cases = [
+            Case {
+                name: "normal mode rolls up findings comments and unviewed files to root dir",
+                compare_mode: false,
+                dir: "src",
+                expected: FolderIndicator {
+                    findings: 2,
+                    open_comments: 4,
+                    unviewed_files: 2,
+                },
+            },
+            Case {
+                name: "normal mode rolls up compacted nested chain prefixes",
+                compare_mode: false,
+                dir: "src/ui/review",
+                expected: FolderIndicator {
+                    findings: 2,
+                    open_comments: 3,
+                    unviewed_files: 1,
+                },
+            },
+            Case {
+                name: "compare mode zeroes unviewed_files indicator",
+                compare_mode: true,
+                dir: "src",
+                expected: FolderIndicator {
+                    findings: 2,
+                    open_comments: 4,
+                    unviewed_files: 0,
+                },
+            },
+        ];
+
+        for case in cases {
+            let map = compute_folder_indicators(&refs, &counts, case.compare_mode);
+            assert_eq!(
+                map.get(case.dir).copied().unwrap_or_default(),
+                case.expected,
+                "case: {}",
+                case.name
+            );
+        }
     }
 }
