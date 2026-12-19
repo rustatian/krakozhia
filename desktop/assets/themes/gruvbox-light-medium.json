@@ -5,8 +5,8 @@
   "font.size": 13.5,
   "mono_font.family": "OpenMono",
   "mono_font.size": 13.0,
-  "radius": 7,
-  "radius.lg": 10,
+  "radius": 6,
+  "radius.lg": 8,
   "shadow": true,
   "colors": {
     "background": "#fbf1c7",

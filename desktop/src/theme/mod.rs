@@ -66,12 +66,15 @@ pub struct ToneStyle {
 /// Extended Gruvbox semantic palette matching the web CSS design tokens.
 #[derive(Debug, Clone, Copy)]
 pub struct GruvboxPalette {
+    /// Background, surface, and hairline contrast tokens for the workspace chrome.
     pub bg: Hsla,
     pub surface: Hsla,
     pub surface_2: Hsla,
     pub surface_3: Hsla,
+    pub surface_elevated: Hsla,
     pub hover: Hsla,
     pub border: Hsla,
+    pub border_subtle: Hsla,
     pub border_strong: Hsla,
     pub fg: Hsla,
     pub fg_muted: Hsla,
@@ -113,8 +116,10 @@ impl GruvboxPalette {
                 surface: rgb(0x1d2021).into(),
                 surface_2: rgb(0x2c2a29).into(),
                 surface_3: rgb(0x3c3836).into(),
+                surface_elevated: rgb(0x32302f).into(),
                 hover: rgb(0x504945).into(),
                 border: rgb(0x3c3836).into(),
+                border_subtle: rgba(0x3c383688).into(),
                 border_strong: rgb(0x504945).into(),
                 fg: rgb(0xebdbb2).into(),
                 fg_muted: rgb(0xa89984).into(),
@@ -179,8 +184,10 @@ impl GruvboxPalette {
                 surface: rgb(0xf2e5bc).into(),
                 surface_2: rgb(0xebdbb2).into(),
                 surface_3: rgb(0xd5c4a1).into(),
+                surface_elevated: rgb(0xf9eecf).into(),
                 hover: rgb(0xd5c4a1).into(),
                 border: rgb(0xd5c4a1).into(),
+                border_subtle: rgba(0xd5c4a18c).into(),
                 border_strong: rgb(0xbdae93).into(),
                 fg: rgb(0x282828).into(),
                 fg_muted: rgb(0x504945).into(),
@@ -243,6 +250,9 @@ impl GruvboxPalette {
         }
     }
 }
+
+/// Bundled monospaced typeface family for code, SHAs, and tabular numbers.
+pub const MONO_FONT: &str = "OpenMono";
 
 /// Registers the bundled OpenMono TrueType faces with GPUI's text system.
 pub fn register_bundled_fonts(cx: &App) -> anyhow::Result<()> {

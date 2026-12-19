@@ -1,4 +1,5 @@
 pub mod api;
+pub mod assets;
 pub mod pb {
     tonic::include_proto!("krakozhia.v1");
 }
