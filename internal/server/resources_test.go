@@ -12,6 +12,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -32,14 +33,16 @@ func TestServerResourcesAndMCP(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// Validation errors return ErrInvalidInput.
+	// Validation errors return BadRequestError.
 	if _, err := srv.SaveResource(ctx, &store.SaveResourceInput{
 		ID:         "bad-url",
 		Title:      "Bad URL",
 		URL:        "javascript:alert(1)",
 		WhenToRead: "Never",
-	}); !errors.Is(err, store.ErrInvalidInput) {
-		t.Fatalf("SaveResource invalid URL err = %v, want ErrInvalidInput", err)
+	}); err == nil {
+		t.Fatalf("SaveResource invalid URL succeeded, want BadRequestError")
+	} else if _, ok := errors.AsType[httpx.BadRequestError](err); !ok {
+		t.Fatalf("SaveResource invalid URL err = %v, want BadRequestError", err)
 	}
 
 	// Secret scanning returns FindingsError.

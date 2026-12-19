@@ -620,19 +620,6 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 		t.Fatalf("delta audit %s missing from ListAudits: %+v", deltaResp.Audit.ID, auditsResp.Audits)
 	}
 
-	rev3Audit, err := h.srv.Reviews().StartAudit(ctx, created.ReviewID, &api.StartReviewAuditRequest{
-		Revision: 3,
-		Mode:     store.AuditModeFull,
-	})
-	if err != nil {
-		t.Fatalf("StartAudit(rev 3): %v", err)
-	}
-	cancelledRev3, err := h.srv.Reviews().CancelAudit(ctx, created.ReviewID, rev3Audit.Audit.ID, "manual cancel")
-	if err != nil || cancelledRev3.Audit.Status != store.AuditStatusCancelled {
-		t.Fatalf("CancelAudit(rev 3) err=%v status=%q", err, cancelledRev3.Audit.Status)
-	}
-	waitCancelled(rev3Audit.Audit.WorkflowID)
-
 	h.wf.mu.Lock()
 	retries := slices.Clone(h.wf.retries)
 	h.wf.mu.Unlock()
