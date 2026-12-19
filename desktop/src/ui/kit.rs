@@ -1,14 +1,17 @@
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ClipboardItem, Div, Hsla, InteractiveElement, Interactivity, IntoElement,
-    ParentElement as _, RenderOnce, SharedString, Stateful, StatefulInteractiveElement as _,
-    StyleRefinement, Styled, Window, div, px,
+    Anchor, AnyElement, App, ClipboardItem, Div, FontWeight, Hsla, InteractiveElement,
+    Interactivity, IntoElement, ParentElement as _, RenderOnce, ScrollHandle, SharedString,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Window, div, px,
 };
-use gpui_component::menu::DropdownMenu;
+use gpui_component::input::{Input, InputState};
+use gpui_component::popover::Popover;
+use gpui_component::scroll::Scrollbar;
 use gpui_component::tooltip::Tooltip;
-use gpui_component::{Selectable, h_flex, v_flex};
+use gpui_component::{Selectable, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
 use crate::assets::{ICON_MICRO, ICON_NAV, ICON_ROW, lucide_icon};
@@ -247,8 +250,6 @@ impl Selectable for DropdownTrigger {
     }
 }
 
-impl DropdownMenu for DropdownTrigger {}
-
 impl RenderOnce for DropdownTrigger {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let colors = resolve_button_colors(ActionVariant::Secondary, self.spec.palette);
@@ -317,6 +318,336 @@ pub fn dropdown_button(spec: DropdownButtonSpec) -> DropdownTrigger {
         spec,
         selected: false,
     }
+}
+
+/// Default option count above which `select_menu` shows an inline search input.
+pub const DEFAULT_SELECT_SEARCH_THRESHOLD: usize = 8;
+
+/// One row displayed inside a unified `select_menu` popover.
+#[derive(Debug, Clone)]
+pub struct SelectMenuOption {
+    pub label: SharedString,
+    pub detail: Option<SharedString>,
+    pub detail_mono: bool,
+    pub selected: bool,
+}
+
+impl SelectMenuOption {
+    /// Creates an option with a primary label and selection state.
+    pub fn new(label: impl Into<SharedString>, selected: bool) -> Self {
+        Self {
+            label: label.into(),
+            detail: None,
+            detail_mono: false,
+            selected,
+        }
+    }
+
+    /// Attaches muted right-aligned detail text (such as `"latest"`).
+    pub fn with_detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self.detail_mono = false;
+        self
+    }
+
+    /// Attaches monospace right-aligned detail text (such as a short commit SHA).
+    pub fn with_mono_detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self.detail_mono = true;
+        self
+    }
+}
+
+/// Configuration for the unified Hex / OpenCode elevated select popover.
+pub struct SelectMenuSpec {
+    pub trigger: DropdownButtonSpec,
+    pub options: Vec<SelectMenuOption>,
+    pub anchor: Anchor,
+    pub min_width: f32,
+    pub max_width: f32,
+    pub searchable_threshold: usize,
+    pub search_placeholder: Option<SharedString>,
+}
+
+impl SelectMenuSpec {
+    /// Creates a select menu specification with standard widths and search threshold.
+    pub fn new(trigger: DropdownButtonSpec, options: Vec<SelectMenuOption>) -> Self {
+        Self {
+            trigger,
+            options,
+            anchor: Anchor::TopLeft,
+            min_width: 180.0,
+            max_width: 300.0,
+            searchable_threshold: DEFAULT_SELECT_SEARCH_THRESHOLD,
+            search_placeholder: None,
+        }
+    }
+
+    pub fn anchor(mut self, anchor: Anchor) -> Self {
+        self.anchor = anchor;
+        self
+    }
+
+    pub fn min_width(mut self, width: f32) -> Self {
+        self.min_width = width;
+        self
+    }
+
+    pub fn max_width(mut self, width: f32) -> Self {
+        self.max_width = width;
+        self
+    }
+
+    pub fn search_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
+        self.search_placeholder = Some(placeholder.into());
+        self
+    }
+}
+
+struct IndexedSelectOption<'a> {
+    orig_idx: usize,
+    option: &'a SelectMenuOption,
+}
+
+/// Renders an elevated, scrollable, optionally searchable select menu popover matching Hex.
+pub fn select_menu(
+    spec: SelectMenuSpec,
+    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let trigger_id = spec.trigger.id.clone();
+    let palette = spec.trigger.palette;
+    let options = Rc::new(spec.options);
+    let searchable = options.len() > spec.searchable_threshold;
+    let search_placeholder = spec
+        .search_placeholder
+        .unwrap_or_else(|| "Filter options...".into());
+    let on_select = Rc::new(on_select);
+    let popover_id = SharedString::from(format!("{trigger_id}-popover"));
+    let menu_trigger_id = trigger_id;
+
+    Popover::new(popover_id)
+        .anchor(spec.anchor)
+        .offset(px(6.))
+        .p(px(5.))
+        .rounded(px(Metrics::RADIUS_XL))
+        .bg(palette.surface_elevated)
+        .border_1()
+        .border_color(palette.border_strong)
+        .min_w(px(spec.min_width))
+        .max_w(px(spec.max_width))
+        .trigger(dropdown_button(spec.trigger))
+        .content(move |_state, window, cx| {
+            let popover_entity = cx.entity();
+            let search_state = searchable.then(|| {
+                let placeholder = search_placeholder.clone();
+                window.use_keyed_state(
+                    SharedString::from(format!("select-menu-search:{menu_trigger_id}")),
+                    cx,
+                    |window, cx| {
+                        InputState::new(window, cx)
+                            .placeholder(placeholder)
+                            .clean_on_escape()
+                    },
+                )
+            });
+            let query = search_state
+                .as_ref()
+                .map(|s| s.read(cx).value().trim().to_ascii_lowercase())
+                .unwrap_or_default();
+
+            let filtered: Vec<IndexedSelectOption<'_>> = options
+                .iter()
+                .enumerate()
+                .filter(|(_, opt)| {
+                    if query.is_empty() {
+                        return true;
+                    }
+                    opt.label.to_ascii_lowercase().contains(&query)
+                        || opt
+                            .detail
+                            .as_ref()
+                            .is_some_and(|d| d.to_ascii_lowercase().contains(&query))
+                })
+                .map(|(orig_idx, option)| IndexedSelectOption { orig_idx, option })
+                .collect();
+
+            let scroll_state = window.use_keyed_state(
+                SharedString::from(format!("select-menu-scroll:{menu_trigger_id}")),
+                cx,
+                |_, _| ScrollHandle::new(),
+            );
+            let scroll_handle = scroll_state.read(cx).clone();
+            let needs_scroll = filtered.len() > DEFAULT_SELECT_SEARCH_THRESHOLD;
+
+            let mut list_rows = v_flex()
+                .w_full()
+                .min_w_0()
+                .gap(px(2.))
+                .when(needs_scroll, |el| el.pr(px(10.)));
+            if filtered.is_empty() {
+                list_rows = list_rows.child(
+                    div()
+                        .h(px(32.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(Metrics::TYPE_DESC))
+                        .text_color(palette.fg_subtle)
+                        .child("No matching options"),
+                );
+            } else {
+                for entry in filtered {
+                    let orig_idx = entry.orig_idx;
+                    let opt = entry.option;
+                    let selected = opt.selected;
+                    let row_id = SharedString::from(format!("{menu_trigger_id}-opt-{orig_idx}"));
+                    let row_debug_id = row_id.clone();
+                    let row_popover = popover_entity.clone();
+                    let row_search = search_state.clone();
+                    let row_on_select = Rc::clone(&on_select);
+                    list_rows = list_rows.child(
+                        div()
+                            .id(row_id)
+                            .debug_selector(move || row_debug_id.to_string())
+                            .w_full()
+                            .min_w_0()
+                            .h(px(32.))
+                            .px(px(10.))
+                            .rounded(px(Metrics::RADIUS_MD))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .cursor_pointer()
+                            .when(selected, |el| el.bg(palette.hover))
+                            .hover(move |s| s.bg(palette.surface_3))
+                            .on_click(move |_, window, cx| {
+                                if let Some(search) = &row_search {
+                                    search.update(cx, |state, cx| {
+                                        state.set_value("", window, cx);
+                                    });
+                                }
+                                row_popover.update(cx, |state, cx| {
+                                    state.dismiss(window, cx);
+                                });
+                                row_on_select(orig_idx, window, cx);
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(Metrics::TYPE_UI))
+                                    .font_weight(if selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(palette.fg)
+                                    .child(opt.label.clone()),
+                            )
+                            .child(
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .when_some(opt.detail.clone(), |el, detail| {
+                                        el.child(
+                                            div()
+                                                .when(opt.detail_mono, |d| {
+                                                    d.font_family(MONO_FONT)
+                                                        .text_size(px(Metrics::TYPE_META))
+                                                })
+                                                .when(!opt.detail_mono, |d| {
+                                                    d.text_size(px(Metrics::TYPE_DESC))
+                                                })
+                                                .text_color(palette.fg_subtle)
+                                                .child(detail),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(14.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(selected, |slot| {
+                                                slot.child(lucide_icon(
+                                                    IconName::Check,
+                                                    px(13.),
+                                                    palette.fg,
+                                                ))
+                                            }),
+                                    ),
+                            ),
+                    );
+                }
+            }
+
+            let list_debug_id = format!("{menu_trigger_id}-list");
+            let search_debug_id = format!("{menu_trigger_id}-search");
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .when_some(search_state, |el, search| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .mb(px(4.))
+                            .pb(px(5.))
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
+                            .child(
+                                h_flex()
+                                    .debug_selector(move || search_debug_id)
+                                    .w_full()
+                                    .min_w_0()
+                                    .h(px(28.))
+                                    .px(px(8.))
+                                    .gap(px(6.))
+                                    .rounded(px(Metrics::RADIUS_MD))
+                                    .bg(palette.bg)
+                                    .border_1()
+                                    .border_color(palette.border)
+                                    .items_center()
+                                    .child(lucide_icon(
+                                        IconName::Search,
+                                        px(12.),
+                                        palette.fg_subtle,
+                                    ))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&search).appearance(false).small(),
+                                        ),
+                                    ),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .id(SharedString::from(list_debug_id.clone()))
+                                .debug_selector(move || list_debug_id)
+                                .w_full()
+                                .min_w_0()
+                                .max_h(px(300.))
+                                .overflow_y_scroll()
+                                .overflow_x_hidden()
+                                .restrict_scroll_to_axis()
+                                .track_scroll(&scroll_handle)
+                                .child(list_rows),
+                        )
+                        .when(needs_scroll, |el| {
+                            el.child(Scrollbar::vertical(&scroll_handle))
+                        }),
+                )
+        })
+        .into_any_element()
 }
 
 /// Renders a standardized `28px` live-status pill for pane headers (`Dashboard`, `Jobs`).
@@ -1106,6 +1437,117 @@ mod tests {
             1,
             palette,
             |_, _, _| {},
+        );
+    }
+
+    #[gpui::test]
+    fn select_menu_opens_filters_with_space_selects_original_index_and_dismisses(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::Cell;
+
+        use gpui::{AppContext as _, Context, Modifiers, Render, VisualTestContext};
+        use gpui_component::Root;
+
+        struct SelectHarness {
+            selected: Rc<Cell<Option<usize>>>,
+            labels: Vec<&'static str>,
+        }
+
+        impl Render for SelectHarness {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                let active = self.selected.get().unwrap_or(0);
+                let options = self
+                    .labels
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, label)| SelectMenuOption::new(*label, idx == active))
+                    .collect();
+                let selected = Rc::clone(&self.selected);
+                div()
+                    .size_full()
+                    .p(px(24.))
+                    .child(select_menu(
+                        SelectMenuSpec::new(
+                            DropdownButtonSpec {
+                                id: "test-select".into(),
+                                label: self.labels[active].into(),
+                                icon: None,
+                                size: ActionSize::Standard,
+                                disabled: false,
+                                tooltip: None,
+                                palette,
+                            },
+                            options,
+                        )
+                        .search_placeholder("Search items..."),
+                        move |idx, _, _| {
+                            selected.set(Some(idx));
+                        },
+                    ))
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let selected = Rc::new(Cell::new(None));
+        let selected_ref = Rc::clone(&selected);
+        let window_handle = cx.add_window(|window, cx| {
+            let view = cx.new(|_| SelectHarness {
+                selected: selected_ref,
+                labels: vec![
+                    "alpha zero",
+                    "alpha one",
+                    "alpha two",
+                    "alpha three",
+                    "alpha four",
+                    "alpha five",
+                    "alpha six",
+                    "alpha seven",
+                    "alpha eight",
+                    "beta nine",
+                ],
+            });
+            Root::new(view, window, cx)
+        });
+        let mut visual_cx = VisualTestContext::from_window(window_handle.into(), cx);
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let trigger = visual_cx
+            .debug_bounds("test-select")
+            .expect("select trigger bounds");
+        visual_cx.simulate_click(trigger.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        let search_bounds = visual_cx
+            .debug_bounds("test-select-search")
+            .expect("search input shown when option count exceeds threshold");
+        assert!(visual_cx.debug_bounds("test-select-opt-0").is_some());
+        assert!(visual_cx.debug_bounds("test-select-opt-9").is_some());
+
+        visual_cx.simulate_click(search_bounds.center(), Modifiers::none());
+        visual_cx.simulate_input("beta nine");
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert!(
+            visual_cx.debug_bounds("test-select-opt-0").is_none(),
+            "non-matching option should be filtered out"
+        );
+        let target = visual_cx
+            .debug_bounds("test-select-opt-9")
+            .expect("filtered option opt-9 must remain visible");
+        visual_cx.simulate_click(target.center(), Modifiers::none());
+        visual_cx.run_until_parked();
+        visual_cx.update(|window, cx| window.draw(cx).clear(cx));
+
+        assert_eq!(selected.get(), Some(9));
+        assert!(
+            visual_cx.debug_bounds("test-select-list").is_none(),
+            "popover must dismiss after selection"
         );
     }
 }

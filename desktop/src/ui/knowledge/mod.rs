@@ -24,11 +24,10 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, ClickEvent, IntoElement as _, ParentElement as _, SharedString, Styled as _,
-    Window, div, px,
+    Anchor, AnyElement, App, ClickEvent, IntoElement as _, ParentElement as _, SharedString,
+    Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
 use gpui_component::{Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -38,8 +37,8 @@ use crate::pb;
 use crate::state::AppRoute;
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
-    ActionSize, DropdownButtonSpec, Metrics, dropdown_button, grouped_card, neutral_badge,
-    section_header, tone_badge,
+    ActionSize, DropdownButtonSpec, Metrics, SelectMenuOption, SelectMenuSpec, grouped_card,
+    neutral_badge, section_header, select_menu, tone_badge,
 };
 use crate::ui::rail::NavigateHandler;
 use crate::ui::review::badges::BadgeColors;
@@ -386,45 +385,46 @@ pub(crate) fn render_project_scope_menu(
     palette: ThemePalette,
     on_select: ProjectScopeSelect,
 ) -> AnyElement {
-    dropdown_button(DropdownButtonSpec {
-        id: id.into(),
-        label: active.label().into(),
-        icon: None,
-        size: ActionSize::Standard,
-        disabled: false,
-        tooltip: None,
-        palette,
-    })
-    .dropdown_menu(move |mut menu, _, _| {
-        let cb_all = Rc::clone(&on_select);
-        menu = menu.item(
-            PopupMenuItem::new("All projects")
-                .checked(active == ProjectScopeFilter::All)
-                .on_click(move |_, window, cx| {
-                    cb_all(ProjectScopeFilter::All, window, cx);
-                }),
-        );
-        let cb_gen = Rc::clone(&on_select);
-        menu = menu.item(
-            PopupMenuItem::new("General only")
-                .checked(active == ProjectScopeFilter::GeneralOnly)
-                .on_click(move |_, window, cx| {
-                    cb_gen(ProjectScopeFilter::GeneralOnly, window, cx);
-                }),
-        );
-        for proj in &options {
-            let target = ProjectScopeFilter::Project(proj.clone());
-            let checked = active == target;
-            let cb_proj = Rc::clone(&on_select);
-            menu = menu.item(PopupMenuItem::new(proj.clone()).checked(checked).on_click(
-                move |_, window, cx| {
-                    cb_proj(target.clone(), window, cx);
-                },
-            ));
-        }
-        menu
-    })
-    .into_any_element()
+    let mut values = Vec::with_capacity(options.len() + 2);
+    let mut menu_options = Vec::with_capacity(options.len() + 2);
+    values.push(ProjectScopeFilter::All);
+    menu_options.push(SelectMenuOption::new(
+        "All projects",
+        active == ProjectScopeFilter::All,
+    ));
+    values.push(ProjectScopeFilter::GeneralOnly);
+    menu_options.push(SelectMenuOption::new(
+        "General only",
+        active == ProjectScopeFilter::GeneralOnly,
+    ));
+    for proj in options {
+        let target = ProjectScopeFilter::Project(proj.clone());
+        let selected = active == target;
+        menu_options.push(SelectMenuOption::new(proj, selected));
+        values.push(target);
+    }
+    select_menu(
+        SelectMenuSpec::new(
+            DropdownButtonSpec {
+                id: id.into(),
+                label: active.label().into(),
+                icon: None,
+                size: ActionSize::Standard,
+                disabled: false,
+                tooltip: None,
+                palette,
+            },
+            menu_options,
+        )
+        .anchor(Anchor::TopLeft)
+        .min_width(210.0)
+        .search_placeholder("Search projects..."),
+        move |idx, window, cx| {
+            if let Some(target) = values.get(idx) {
+                on_select(target.clone(), window, cx);
+            }
+        },
+    )
 }
 
 pub(crate) fn render_language_scope_menu(
@@ -434,45 +434,46 @@ pub(crate) fn render_language_scope_menu(
     palette: ThemePalette,
     on_select: LanguageScopeSelect,
 ) -> AnyElement {
-    dropdown_button(DropdownButtonSpec {
-        id: id.into(),
-        label: active.label().into(),
-        icon: None,
-        size: ActionSize::Standard,
-        disabled: false,
-        tooltip: None,
-        palette,
-    })
-    .dropdown_menu(move |mut menu, _, _| {
-        let cb_all = Rc::clone(&on_select);
-        menu = menu.item(
-            PopupMenuItem::new("All languages")
-                .checked(active == LanguageScopeFilter::All)
-                .on_click(move |_, window, cx| {
-                    cb_all(LanguageScopeFilter::All, window, cx);
-                }),
-        );
-        let cb_none = Rc::clone(&on_select);
-        menu = menu.item(
-            PopupMenuItem::new("Language-agnostic")
-                .checked(active == LanguageScopeFilter::AgnosticOnly)
-                .on_click(move |_, window, cx| {
-                    cb_none(LanguageScopeFilter::AgnosticOnly, window, cx);
-                }),
-        );
-        for lang in &options {
-            let target = LanguageScopeFilter::Language(lang.clone());
-            let checked = active == target;
-            let cb_lang = Rc::clone(&on_select);
-            menu = menu.item(PopupMenuItem::new(lang.clone()).checked(checked).on_click(
-                move |_, window, cx| {
-                    cb_lang(target.clone(), window, cx);
-                },
-            ));
-        }
-        menu
-    })
-    .into_any_element()
+    let mut values = Vec::with_capacity(options.len() + 2);
+    let mut menu_options = Vec::with_capacity(options.len() + 2);
+    values.push(LanguageScopeFilter::All);
+    menu_options.push(SelectMenuOption::new(
+        "All languages",
+        active == LanguageScopeFilter::All,
+    ));
+    values.push(LanguageScopeFilter::AgnosticOnly);
+    menu_options.push(SelectMenuOption::new(
+        "Language-agnostic",
+        active == LanguageScopeFilter::AgnosticOnly,
+    ));
+    for lang in options {
+        let target = LanguageScopeFilter::Language(lang.clone());
+        let selected = active == target;
+        menu_options.push(SelectMenuOption::new(lang, selected));
+        values.push(target);
+    }
+    select_menu(
+        SelectMenuSpec::new(
+            DropdownButtonSpec {
+                id: id.into(),
+                label: active.label().into(),
+                icon: None,
+                size: ActionSize::Standard,
+                disabled: false,
+                tooltip: None,
+                palette,
+            },
+            menu_options,
+        )
+        .anchor(Anchor::TopLeft)
+        .min_width(200.0)
+        .search_placeholder("Search languages..."),
+        move |idx, window, cx| {
+            if let Some(target) = values.get(idx) {
+                on_select(target.clone(), window, cx);
+            }
+        },
+    )
 }
 
 #[derive(Hash, PartialEq, Eq)]

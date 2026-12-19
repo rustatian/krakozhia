@@ -2,11 +2,10 @@ use std::collections::{BTreeSet, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
+    Anchor, AnyElement, AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _,
     IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
     Subscription, Task, Window, div, px,
 };
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
 
@@ -22,8 +21,9 @@ use crate::state::{
 use crate::theme::{MONO_FONT, ThemePalette, ToneStyle};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
-    action_button, dropdown_button, empty_state, error_panel, grouped_card, neutral_badge,
-    pane_header, segmented_control, status_pill, surface_card, tone_badge,
+    SelectMenuOption, SelectMenuSpec, action_button, empty_state, error_panel, grouped_card,
+    neutral_badge, pane_header, segmented_control, select_menu, status_pill, surface_card,
+    tone_badge,
 };
 use crate::ui::review::badges::now_unix_secs;
 
@@ -450,41 +450,41 @@ impl gpui::Render for JobsView {
         } else {
             format!("Project: {current_project}")
         };
-        let project_menu = dropdown_button(DropdownButtonSpec {
-            id: "jobs-project-filter".into(),
-            label: project_label.into(),
-            icon: None,
-            size: ActionSize::Standard,
-            disabled: false,
-            tooltip: Some("Filter jobs by project".into()),
-            palette,
-        })
-        .dropdown_menu(move |mut menu, _, _| {
-            let all_entity = entity.clone();
-            menu = menu.item(
-                PopupMenuItem::new("All projects")
-                    .checked(current_project.is_empty())
-                    .on_click(move |_, _, cx| {
-                        all_entity.update(cx, |this, cx| {
-                            this.set_project_filter(String::new(), cx);
-                        });
-                    }),
-            );
-            for proj in &projects {
-                let target_proj = proj.clone();
-                let row_entity = entity.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(proj.clone())
-                        .checked(current_project == *proj)
-                        .on_click(move |_, _, cx| {
-                            row_entity.update(cx, |this, cx| {
-                                this.set_project_filter(target_proj.clone(), cx);
-                            });
-                        }),
-                );
-            }
-            menu
-        });
+        let mut values = Vec::with_capacity(projects.len() + 1);
+        let mut options = Vec::with_capacity(projects.len() + 1);
+        values.push(String::new());
+        options.push(SelectMenuOption::new(
+            "All projects",
+            current_project.is_empty(),
+        ));
+        for proj in projects {
+            options.push(SelectMenuOption::new(proj.clone(), current_project == proj));
+            values.push(proj);
+        }
+        let project_menu = select_menu(
+            SelectMenuSpec::new(
+                DropdownButtonSpec {
+                    id: "jobs-project-filter".into(),
+                    label: project_label.into(),
+                    icon: None,
+                    size: ActionSize::Standard,
+                    disabled: false,
+                    tooltip: Some("Filter jobs by project".into()),
+                    palette,
+                },
+                options,
+            )
+            .anchor(Anchor::TopRight)
+            .min_width(210.0)
+            .search_placeholder("Search projects..."),
+            move |idx, _, cx| {
+                if let Some(target) = values.get(idx) {
+                    entity.update(cx, |this, cx| {
+                        this.set_project_filter(target.clone(), cx);
+                    });
+                }
+            },
+        );
 
         let counts = &active_snapshot.counts;
         let segment_options = JobStatusFilter::ALL

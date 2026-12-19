@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement as _,
+    Anchor, AnyElement, AppContext as _, Context, InteractiveElement as _, IntoElement as _,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     px,
 };
@@ -11,7 +11,6 @@ use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::{AlertDialog, DialogClose, DialogFooter};
 use gpui_component::input::{Textarea, TextareaState};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
@@ -26,8 +25,8 @@ use crate::state::AppRoute;
 use crate::theme::{MONO_FONT, ThemePalette};
 use crate::ui::kit::{
     ActionButtonSpec, ActionSize, ActionVariant, DropdownButtonSpec, Metrics, SegmentOption,
-    action_button, dropdown_button, empty_state, neutral_badge, segmented_control, surface_card,
-    tone_badge,
+    SelectMenuOption, SelectMenuSpec, action_button, empty_state, neutral_badge,
+    segmented_control, select_menu, surface_card, tone_badge,
 };
 use crate::ui::push_toast;
 
@@ -137,39 +136,48 @@ impl ReviewDetailView {
 
         let revision_picker = (detail.revisions.len() > 1).then(|| {
             let active_rev = current_rev;
-            let revisions = detail.revisions.clone();
-            let entity = view.clone();
-            dropdown_button(DropdownButtonSpec {
-                id: "review-revision-select".into(),
-                label: format!("r{active_rev}").into(),
-                icon: None,
-                size: ActionSize::Standard,
-                disabled: false,
-                tooltip: Some("Switch review revision".into()),
-                palette,
-            })
-            .dropdown_menu(move |mut menu, _, _| {
-                for rev in revisions.iter().rev() {
-                    let rev_num = rev.revision;
+            let rev_numbers: Vec<i32> = detail.revisions.iter().rev().map(|r| r.revision).collect();
+            let options: Vec<SelectMenuOption> = detail
+                .revisions
+                .iter()
+                .rev()
+                .map(|rev| {
                     let short: String = rev.head_sha.chars().take(7).collect();
-                    let label = if short.is_empty() {
-                        format!("r{rev_num}")
-                    } else {
-                        format!("r{rev_num} ({short})")
-                    };
-                    let entity = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(rev_num == active_rev)
-                            .on_click(move |_, window, cx| {
-                                entity.update(cx, |this, cx| {
-                                    this.select_revision(rev_num, window, cx);
-                                });
-                            }),
+                    let opt = SelectMenuOption::new(
+                        format!("r{}", rev.revision),
+                        rev.revision == active_rev,
                     );
-                }
-                menu
-            })
+                    if short.is_empty() {
+                        opt
+                    } else {
+                        opt.with_mono_detail(short)
+                    }
+                })
+                .collect();
+            let entity = view.clone();
+            select_menu(
+                SelectMenuSpec::new(
+                    DropdownButtonSpec {
+                        id: "review-revision-select".into(),
+                        label: format!("r{active_rev}").into(),
+                        icon: None,
+                        size: ActionSize::Standard,
+                        disabled: false,
+                        tooltip: Some("Switch review revision".into()),
+                        palette,
+                    },
+                    options,
+                )
+                .anchor(Anchor::TopRight)
+                .min_width(180.0),
+                move |idx, window, cx| {
+                    if let Some(&rev_num) = rev_numbers.get(idx) {
+                        entity.update(cx, |this, cx| {
+                            this.select_revision(rev_num, window, cx);
+                        });
+                    }
+                },
+            )
         });
 
         let compare_candidates: Vec<_> = detail
@@ -187,41 +195,44 @@ impl ReviewDetailView {
                 } else {
                     "Base diff".to_string()
                 };
-                dropdown_button(DropdownButtonSpec {
-                    id: "review-compare-select".into(),
-                    label: label.into(),
-                    icon: None,
-                    size: ActionSize::Standard,
-                    disabled: false,
-                    tooltip: Some("Compare against another revision".into()),
-                    palette,
-                })
-                .dropdown_menu(move |mut menu, _, _| {
-                    let entity_base = entity.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new("Base diff")
-                            .checked(cmp_rev == 0)
-                            .on_click(move |_, window, cx| {
-                                entity_base.update(cx, |this, cx| {
-                                    this.select_compare_revision(0, window, cx);
-                                });
-                            }),
-                    );
-                    for rev in compare_candidates.iter().rev() {
-                        let rnum = rev.revision;
-                        let entity_cmp = entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(format!("vs r{rnum}"))
-                                .checked(cmp_rev == rnum)
-                                .on_click(move |_, window, cx| {
-                                    entity_cmp.update(cx, |this, cx| {
-                                        this.select_compare_revision(rnum, window, cx);
-                                    });
-                                }),
-                        );
-                    }
-                    menu
-                })
+                let mut target_revs = Vec::with_capacity(compare_candidates.len() + 1);
+                let mut options = Vec::with_capacity(compare_candidates.len() + 1);
+                target_revs.push(0);
+                options.push(SelectMenuOption::new("Base diff", cmp_rev == 0));
+                for rev in compare_candidates.iter().rev() {
+                    let short: String = rev.head_sha.chars().take(7).collect();
+                    let opt =
+                        SelectMenuOption::new(format!("vs r{}", rev.revision), cmp_rev == rev.revision);
+                    options.push(if short.is_empty() {
+                        opt
+                    } else {
+                        opt.with_mono_detail(short)
+                    });
+                    target_revs.push(rev.revision);
+                }
+                select_menu(
+                    SelectMenuSpec::new(
+                        DropdownButtonSpec {
+                            id: "review-compare-select".into(),
+                            label: label.into(),
+                            icon: None,
+                            size: ActionSize::Standard,
+                            disabled: false,
+                            tooltip: Some("Compare against another revision".into()),
+                            palette,
+                        },
+                        options,
+                    )
+                    .anchor(Anchor::TopRight)
+                    .min_width(180.0),
+                    move |idx, window, cx| {
+                        if let Some(&rnum) = target_revs.get(idx) {
+                            entity.update(cx, |this, cx| {
+                                this.select_compare_revision(rnum, window, cx);
+                            });
+                        }
+                    },
+                )
             });
 
         let top_bar = h_flex()
