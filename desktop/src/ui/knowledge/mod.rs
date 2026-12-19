@@ -1,10 +1,16 @@
 pub mod document_view;
+pub mod instructions_view;
+pub mod jobs_view;
 pub mod note_view;
 pub mod project_detail;
+pub mod prompts_view;
 
 pub use document_view::{DocumentView, DocumentViewEvent};
+pub use instructions_view::{InstructionsMode, InstructionsView, can_edit_instructions};
+pub use jobs_view::{JobStatusFilter, JobsStreamHealth, JobsView, JobsViewEvent};
 pub use note_view::{NoteView, NoteViewEvent};
 pub use project_detail::{ProjectDetailEvent, ProjectDetailView, ProjectFilterTarget};
+pub use prompts_view::{PromptsView, PromptsViewEvent};
 
 use std::collections::HashSet;
 use std::rc::Rc;
