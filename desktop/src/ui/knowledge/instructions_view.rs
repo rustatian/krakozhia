@@ -645,11 +645,7 @@ impl gpui::Render for InstructionsView {
                 palette,
             ));
 
-        let mut body = v_flex()
-            .w_full()
-            .min_w_0()
-            .max_w(px(1080.))
-            .gap(px(Metrics::SECTION_GAP));
+        let mut body = v_flex().w_full().min_w_0().gap(px(Metrics::SECTION_GAP));
 
         if let Some(err) = &self.error {
             body = body.child(error_panel(

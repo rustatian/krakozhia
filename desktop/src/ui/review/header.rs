@@ -256,7 +256,7 @@ impl ReviewDetailView {
                             id: "review-back-inbox".into(),
                             label: Some("Reviews".into()),
                             icon: Some(IconName::ChevronLeft),
-                            variant: ActionVariant::Ghost,
+                            variant: ActionVariant::Secondary,
                             size: ActionSize::Row,
                             disabled: false,
                             tooltip: None,

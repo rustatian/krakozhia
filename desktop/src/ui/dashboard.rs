@@ -111,7 +111,6 @@ fn empty_state_card(
     on_action: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     surface_card(palette)
-        .max_w(px(760.))
         .p(px(20.))
         .child(
             v_flex()

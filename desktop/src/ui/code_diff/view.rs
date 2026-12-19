@@ -663,8 +663,8 @@ fn render_file_header_row(
             stack = stack.child(pin_to_viewport(
                 div()
                     .min_w_0()
-                    .px(px(14.))
-                    .py(px(10.))
+                    .px(px(12.))
+                    .py(px(6.))
                     .bg(palette.bg)
                     .border_b_1()
                     .border_color(palette.border_subtle)
@@ -1306,8 +1306,8 @@ fn render_unified_line_row(
             stack = stack.child(pin_to_viewport(
                 div()
                     .min_w_0()
-                    .px(px(16.))
-                    .py(px(10.))
+                    .px(px(12.))
+                    .py(px(6.))
                     .bg(palette.bg)
                     .border_y_1()
                     .border_color(palette.border_subtle)
@@ -1619,8 +1619,8 @@ fn render_split_line_row(
             stack = stack.child(pin_to_viewport(
                 v_flex()
                     .min_w_0()
-                    .px(px(16.))
-                    .py(px(10.))
+                    .px(px(12.))
+                    .py(px(6.))
                     .gap(px(6.))
                     .bg(palette.bg)
                     .border_y_1()

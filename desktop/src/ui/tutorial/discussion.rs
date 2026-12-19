@@ -644,7 +644,7 @@ impl TutorialDetailView {
                     id: SharedString::from(format!("{id_prefix}-reply-open-{cid}")),
                     label: Some("Reply".into()),
                     icon: Some(IconName::MessageSquare),
-                    variant: ActionVariant::Ghost,
+                    variant: ActionVariant::Secondary,
                     size: ActionSize::Row,
                     disabled: false,
                     tooltip: None,
@@ -699,12 +699,15 @@ impl TutorialDetailView {
             .collect();
 
         let filter_scope = if is_overview { "overview" } else { "step" };
-        let mut filters = h_flex()
-            .w_full()
-            .min_w_0()
+        let mut filters_tray = h_flex()
             .items_center()
-            .gap(px(4.))
-            .flex_wrap();
+            .flex_wrap()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(Metrics::RADIUS_MD))
+            .bg(palette.surface_2)
+            .border_1()
+            .border_color(palette.border);
         for opt in CommentStatusFilter::ALL {
             let count = all_for_scope
                 .iter()
@@ -712,7 +715,7 @@ impl TutorialDetailView {
                 .count();
             let active = self.qa_status_filter == opt;
             let view_opt = view.clone();
-            filters = filters.child(action_button(
+            filters_tray = filters_tray.child(action_button(
                 ActionButtonSpec {
                     id: SharedString::from(format!("tut-qa-filter-{filter_scope}-{}", opt.label())),
                     label: Some(format!("{} ({count})", opt.label()).into()),
@@ -735,6 +738,11 @@ impl TutorialDetailView {
                 },
             ));
         }
+        let filters = h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .child(filters_tray);
 
         let composer_entity = if is_overview {
             &self.overview_composer

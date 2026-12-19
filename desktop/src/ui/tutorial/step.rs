@@ -732,7 +732,7 @@ impl TutorialDetailView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let step_index = step.step_index;
-        let mut content = v_flex().w_full().min_w_0().max_w(px(1120.)).gap(px(16.));
+        let mut content = v_flex().w_full().min_w_0().gap(px(16.));
 
         if !step.summary_md.trim().is_empty() {
             content = content.child(

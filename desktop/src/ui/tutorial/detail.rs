@@ -2227,7 +2227,7 @@ impl Render for TutorialDetailView {
                 .size_full()
                 .min_w_0()
                 .p(px(Metrics::PAGE_EDGE))
-                .child(div().w_full().max_w(px(640.)).child(error_panel(
+                .child(div().w_full().child(error_panel(
                     "tut-detail-error-panel",
                     err.clone(),
                     palette,
@@ -2246,7 +2246,6 @@ impl Render for TutorialDetailView {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(640.))
                     .child(surface_card(palette).child(empty_state(
                         if self.connected {
                             IconName::Loader

@@ -176,11 +176,14 @@ impl TutorialDetailView {
                 .flex_wrap()
                 .gap(px(8.)),
             pb::TutorialExplorerMode::Presets | pb::TutorialExplorerMode::Unspecified => h_flex()
-                .w_full()
-                .min_w_0()
                 .items_center()
                 .flex_wrap()
-                .gap(px(6.)),
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(Metrics::RADIUS_MD))
+                .bg(palette.surface_2)
+                .border_1()
+                .border_color(palette.border),
         };
 
         for (idx, item) in explorer.items.iter().enumerate() {
@@ -411,7 +414,18 @@ impl TutorialDetailView {
                                 .child(explorer.prompt.clone()),
                         )
                     })
-                    .when(!explorer.items.is_empty(), |el| el.child(selector))
+                    .when(!explorer.items.is_empty(), |el| {
+                        let selector_el = if matches!(
+                            explorer.mode,
+                            pb::TutorialExplorerMode::Presets
+                                | pb::TutorialExplorerMode::Unspecified
+                        ) {
+                            h_flex().w_full().min_w_0().child(selector)
+                        } else {
+                            selector
+                        };
+                        el.child(selector_el)
+                    })
                     .when_some(detail_panel, |el, panel| el.child(panel)),
             )
             .into_any_element()

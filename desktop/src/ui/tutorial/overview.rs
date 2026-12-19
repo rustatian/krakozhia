@@ -36,7 +36,7 @@ impl TutorialDetailView {
         let has_diagram = !tut.diagram.nodes.is_empty() || !tut.diagram.edges.is_empty();
         let has_scope = !tut.scope.included.is_empty() || !tut.scope.omitted.is_empty();
 
-        let mut content = v_flex().w_full().min_w_0().max_w(px(1120.)).gap(px(16.));
+        let mut content = v_flex().w_full().min_w_0().gap(px(16.));
 
         if has_intro {
             content = content.child(
