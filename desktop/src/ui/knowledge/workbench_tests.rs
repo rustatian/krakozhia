@@ -2764,3 +2764,301 @@ fn valid_http_url_scheme_and_host_table() {
         );
     }
 }
+
+#[gpui::test]
+fn learnings_resize_virtualizes_and_keeps_scrolled_card_anchored(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+    let now_ts = ts(1_797_640_000);
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.learnings = (0..200)
+            .map(|idx| match idx {
+                0 => pb::Learning {
+                    id: "reject-hacky-solutions-verify-before-recommending".to_string(),
+                    project: String::new(),
+                    languages: vec![],
+                    category: pb::LearningCategory::Engineering as i32,
+                    title: "Reject hacky solutions and verify runtime semantics before recommending".to_string(),
+                    content: "Never propose or accept hacky workarounds in code or infrastructure. Before recommending an architecture, verify actual runtime behavior (such as proxy idle timeouts, keepalive framing, and library semantics) against the real codebase and upstream docs. Push back when a cleaner direct design exists, and ask directly when trade-offs are unclear instead of defaulting to global overrides or dummy heartbeats.".to_string(),
+                    evidence: "Verified across multiple upstream audits and runtime checks.".to_string(),
+                    status: pb::LearningStatus::Active as i32,
+                    source_agent: "human".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+                1 => pb::Learning {
+                    id: "mark-completed-issue-checkboxes".to_string(),
+                    project: String::new(),
+                    languages: vec![],
+                    category: pb::LearningCategory::Workflow as i32,
+                    title: "Mark completed issue checkboxes after merging PRs".to_string(),
+                    content: "Update and check off completed checkboxes on parent GitHub issues immediately after merging a related PR.".to_string(),
+                    evidence: String::new(),
+                    status: pb::LearningStatus::Active as i32,
+                    source_agent: "human".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+                _ => pb::Learning {
+                    id: format!("rule-{idx:03}"),
+                    project: "alpha".to_string(),
+                    languages: vec!["rust".to_string()],
+                    category: pb::LearningCategory::Engineering as i32,
+                    title: format!("Use clear named types for state {idx}"),
+                    content: "Keep helper functions focused and avoid opaque multi-field tuples across modules.".to_string(),
+                    evidence: String::new(),
+                    status: pb::LearningStatus::Active as i32,
+                    source_agent: "agent".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+            })
+            .collect();
+    }
+
+    navigate_shell(&h.shell, visual_cx, AppRoute::Learnings);
+    let view = visual_cx.read_entity(&h.shell, |this, _| this.learnings_view.clone());
+    pump_until(visual_cx, "200 learnings loaded", || {
+        visual_cx.read_entity(&view, |v, _| {
+            !v.loading && v.error.is_none() && v.learnings().len() == 200
+        })
+    });
+
+    visual_cx.simulate_resize(gpui::size(px(1360.), px(900.)));
+    draw_frames(visual_cx, 3);
+
+    let header = visual_cx
+        .debug_bounds("learnings-header")
+        .expect("learnings-header bounds");
+    let scroll = visual_cx
+        .debug_bounds("learnings-view-scroll")
+        .expect("learnings-view-scroll bounds");
+    let card0 = visual_cx
+        .debug_bounds("learning-card-0")
+        .expect("learning-card-0 bounds");
+    assert!(
+        header.bottom() <= scroll.top() + px(1.0),
+        "header bottom ({:?}) must not overlap scroll top ({:?})",
+        header.bottom(),
+        scroll.top()
+    );
+    assert!(
+        card0.top() >= scroll.top() + px(20.0),
+        "card0 top ({:?}) must stay below scroll top + 20px ({:?})",
+        card0.top(),
+        scroll.top() + px(20.0)
+    );
+    assert!(
+        visual_cx.debug_bounds("learning-card-199").is_none(),
+        "off-screen learning-card-199 must not be mounted when scrolled to top"
+    );
+
+    let card1_initial = visual_cx
+        .debug_bounds("learning-card-1")
+        .expect("learning-card-1 bounds");
+    let mut remaining = (card1_initial.top() - scroll.top() + px(4.0)).max(px(1.0));
+    while remaining > px(0.0) {
+        let step = remaining.min(px(100.0));
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: scroll.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), -step)),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        draw_frames(visual_cx, 1);
+        remaining -= step;
+    }
+    draw_frames(visual_cx, 2);
+
+    let scroll_before = visual_cx
+        .debug_bounds("learnings-view-scroll")
+        .expect("learnings-view-scroll bounds after scroll");
+    let card1_before = visual_cx
+        .debug_bounds("learning-card-1")
+        .expect("learning-card-1 bounds after scroll");
+    let card1_rel_before = card1_before.top() - scroll_before.top();
+    assert!(
+        card1_rel_before <= px(0.0) && card1_rel_before >= px(-20.0),
+        "expected card1 to be anchored at top of scroll viewport (got rel top {:?})",
+        card1_rel_before
+    );
+
+    for (label, sz) in [
+        ("narrow-960x720", gpui::size(px(960.), px(720.))),
+        ("wide-1360x900", gpui::size(px(1360.), px(900.))),
+    ] {
+        visual_cx.simulate_resize(sz);
+        draw_frames(visual_cx, 3);
+        let header_after = visual_cx
+            .debug_bounds("learnings-header")
+            .expect("learnings-header bounds after resize");
+        let scroll_after = visual_cx
+            .debug_bounds("learnings-view-scroll")
+            .expect("learnings-view-scroll bounds after resize");
+        assert!(
+            header_after.bottom() <= scroll_after.top() + px(1.0),
+            "[{label}] header bottom ({:?}) must not overlap scroll top ({:?})",
+            header_after.bottom(),
+            scroll_after.top()
+        );
+        let card1_after = visual_cx
+            .debug_bounds("learning-card-1")
+            .expect("learning-card-1 bounds after resize");
+        let card1_rel_after = card1_after.top() - scroll_after.top();
+        assert!(
+            (card1_rel_after - card1_rel_before).abs() <= px(1.0),
+            "[{label}] card1 viewport-relative top shifted from {:?} to {:?} when card0 wrapped above viewport",
+            card1_rel_before,
+            card1_rel_after
+        );
+    }
+}
+
+#[gpui::test]
+fn resources_resize_virtualizes_and_keeps_scrolled_card_anchored(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_kb_shell(cx);
+    let now_ts = ts(1_797_640_000);
+    {
+        let mut guard = h.server.state.lock().expect("lock state");
+        guard.resources = (0..200)
+            .map(|idx| match idx {
+                0 => pb::Resource {
+                    id: "rust-perf-book-long".to_string(),
+                    project: String::new(),
+                    languages: vec!["rust".to_string()],
+                    topics: vec!["performance".to_string()],
+                    title: "The Rust Performance Book".to_string(),
+                    url: "https://nnethercote.github.io/perf-book/".to_string(),
+                    when_to_read: "Read before profiling allocations, benchmarking hot loops, optimizing layout, or changing data structures across desktop and backend Rust crates so every change is backed by measurements rather than guesswork.".to_string(),
+                    notes: "Always verify memory allocations, layout thrashing, and off-screen work before adding caches. Measure baseline timing with reproducible datasets, isolate one hypothesis per change, and verify that resize paths only lay out visible cards instead of remounting hundreds of markdown widgets.".to_string(),
+                    source_agent: "human".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+                1 => pb::Resource {
+                    id: "gpui-api-reference".to_string(),
+                    project: String::new(),
+                    languages: vec!["rust".to_string()],
+                    topics: vec!["ui".to_string()],
+                    title: "GPUI API Reference".to_string(),
+                    url: "https://docs.rs/gpui/latest".to_string(),
+                    when_to_read: "Read when implementing virtualized lists and scrollbars.".to_string(),
+                    notes: String::new(),
+                    source_agent: "human".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+                _ => pb::Resource {
+                    id: format!("res-{idx:03}"),
+                    project: "alpha".to_string(),
+                    languages: vec!["go".to_string()],
+                    topics: vec!["docs".to_string()],
+                    title: format!("Reference Guide {idx}"),
+                    url: format!("https://example.com/guide/{idx}"),
+                    when_to_read: "Read when working on service internals.".to_string(),
+                    notes: String::new(),
+                    source_agent: "agent".to_string(),
+                    created_at: Some(now_ts),
+                    updated_at: Some(now_ts),
+                },
+            })
+            .collect();
+    }
+
+    navigate_shell(&h.shell, visual_cx, AppRoute::Resources);
+    let view = visual_cx.read_entity(&h.shell, |this, _| this.resources_view.clone());
+    pump_until(visual_cx, "200 resources loaded", || {
+        visual_cx.read_entity(&view, |v, _| {
+            !v.loading && v.error.is_none() && v.resources().len() == 200
+        })
+    });
+
+    visual_cx.simulate_resize(gpui::size(px(1360.), px(900.)));
+    draw_frames(visual_cx, 3);
+
+    let header = visual_cx
+        .debug_bounds("resources-header")
+        .expect("resources-header bounds");
+    let scroll = visual_cx
+        .debug_bounds("resources-view-scroll")
+        .expect("resources-view-scroll bounds");
+    let card0 = visual_cx
+        .debug_bounds("resource-card-0")
+        .expect("resource-card-0 bounds");
+    assert!(
+        header.bottom() <= scroll.top() + px(1.0),
+        "header bottom ({:?}) must not overlap scroll top ({:?})",
+        header.bottom(),
+        scroll.top()
+    );
+    assert!(
+        card0.top() >= scroll.top() + px(20.0),
+        "card0 top ({:?}) must stay below scroll top + 20px ({:?})",
+        card0.top(),
+        scroll.top() + px(20.0)
+    );
+    assert!(
+        visual_cx.debug_bounds("resource-card-199").is_none(),
+        "off-screen resource-card-199 must not be mounted when scrolled to top"
+    );
+
+    let card1_initial = visual_cx
+        .debug_bounds("resource-card-1")
+        .expect("resource-card-1 bounds");
+    let mut remaining = (card1_initial.top() - scroll.top() + px(4.0)).max(px(1.0));
+    while remaining > px(0.0) {
+        let step = remaining.min(px(100.0));
+        visual_cx.simulate_event(gpui::ScrollEvent {
+            position: scroll.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), -step)),
+            touch_phase: gpui::TouchPhase::Moved,
+            ..Default::default()
+        });
+        draw_frames(visual_cx, 1);
+        remaining -= step;
+    }
+    draw_frames(visual_cx, 2);
+
+    let scroll_before = visual_cx
+        .debug_bounds("resources-view-scroll")
+        .expect("resources-view-scroll bounds after scroll");
+    let card1_before = visual_cx
+        .debug_bounds("resource-card-1")
+        .expect("resource-card-1 bounds after scroll");
+    let card1_rel_before = card1_before.top() - scroll_before.top();
+    assert!(
+        card1_rel_before <= px(0.0) && card1_rel_before >= px(-20.0),
+        "expected card1 to be anchored at top of scroll viewport (got rel top {:?})",
+        card1_rel_before
+    );
+
+    for (label, sz) in [
+        ("narrow-960x720", gpui::size(px(960.), px(720.))),
+        ("wide-1360x900", gpui::size(px(1360.), px(900.))),
+    ] {
+        visual_cx.simulate_resize(sz);
+        draw_frames(visual_cx, 3);
+        let header_after = visual_cx
+            .debug_bounds("resources-header")
+            .expect("resources-header bounds after resize");
+        let scroll_after = visual_cx
+            .debug_bounds("resources-view-scroll")
+            .expect("resources-view-scroll bounds after resize");
+        assert!(
+            header_after.bottom() <= scroll_after.top() + px(1.0),
+            "[{label}] header bottom ({:?}) must not overlap scroll top ({:?})",
+            header_after.bottom(),
+            scroll_after.top()
+        );
+        let card1_after = visual_cx
+            .debug_bounds("resource-card-1")
+            .expect("resource-card-1 bounds after resize");
+        let card1_rel_after = card1_after.top() - scroll_after.top();
+        assert!(
+            (card1_rel_after - card1_rel_before).abs() <= px(1.0),
+            "[{label}] card1 viewport-relative top shifted from {:?} to {:?} when card0 wrapped above viewport",
+            card1_rel_before,
+            card1_rel_after
+        );
+    }
+}
