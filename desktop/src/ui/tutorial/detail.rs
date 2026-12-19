@@ -11,7 +11,6 @@ use gpui::{
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariant};
 use gpui_component::dialog::AlertDialog;
-use gpui_component::diff::{DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState};
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::notification::NotificationType;
 use gpui_component::tree::TreeState;
@@ -30,9 +29,9 @@ use crate::ui::actions::{
     NextTutorialStep, PrevTutorialStep, TUTORIAL_DETAIL_CONTEXT, ToggleBuildMode, TutorialModeDiff,
     TutorialModeFull, TutorialModeGuided,
 };
-use crate::ui::diff_builder::{
-    build_diff_from_tutorial, build_excerpt_file_for_tutorial, build_full_file_for_tutorial,
-    extract_tutorial_code_snippet,
+use crate::ui::code_diff::{
+    DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState, build_diff_from_tutorial,
+    build_excerpt_file_for_tutorial, build_full_file_for_tutorial, extract_tutorial_code_snippet,
 };
 use crate::ui::mermaid::MermaidMarkdownPlugin;
 use crate::ui::push_toast;

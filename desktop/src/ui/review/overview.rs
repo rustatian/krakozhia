@@ -8,12 +8,12 @@ use gpui::{
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::dialog::{DialogClose, DialogFooter};
-use gpui_component::diff::DiffSide;
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme as _, Disableable as _, Sizable as _, h_flex, v_flex};
 
 use crate::api::{ReviewDesignDoc, ReviewDetail, ReviewRevision};
 use crate::theme::{MONO_FONT, ThemePalette};
+use crate::ui::code_diff::DiffSide;
 
 use super::badges::tone_pill;
 use super::detail::ReviewDetailView;

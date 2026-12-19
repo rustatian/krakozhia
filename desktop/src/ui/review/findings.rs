@@ -4,7 +4,6 @@ use gpui::{
     SharedString, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::diff::DiffSide;
 use gpui_component::input::Textarea;
 use gpui_component::text::TextView;
 use gpui_component::{Disableable as _, Sizable as _, h_flex, v_flex};
@@ -15,6 +14,7 @@ use crate::api::{
 };
 use crate::pb;
 use crate::theme::{MONO_FONT, ThemePalette};
+use crate::ui::code_diff::DiffSide;
 
 use super::badges::{
     finding_category_label, finding_severity_style, finding_stance_style, finding_triage_style,

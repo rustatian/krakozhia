@@ -6,10 +6,6 @@ use gpui::{
     Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
-use gpui_component::diff::{
-    Diff, DiffAnnotation, DiffChangeIndicator, DiffDecoration, DiffGutterMarker,
-    DiffHoverHighlight, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
-};
 use gpui_component::input::{Input, Textarea};
 use gpui_component::list::ListItem;
 use gpui_component::resizable::{h_resizable, resizable_panel};
@@ -25,6 +21,10 @@ use crate::assets::{FileTypeIcon, ICON_ROW, lucide_icon};
 use crate::pb;
 use crate::state::ReviewFileCacheKey;
 use crate::theme::{MONO_FONT, ThemePalette};
+use crate::ui::code_diff::{
+    Diff, DiffAnnotation, DiffChangeIndicator, DiffDecoration, DiffGutterMarker,
+    DiffHoverHighlight, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
+};
 
 use super::badges::{
     file_change_style, finding_severity_style, now_unix_secs, status_pill, tone_pill,

@@ -1,0 +1,1073 @@
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use gpui::{
+    App, Context, FocusHandle, Focusable, ListAlignment, ListOffset, ListState, Pixels,
+    ScrollHandle, SharedString, WeakEntity, point, px,
+};
+use gpui_component::highlighter::HighlightTheme;
+use gpui_component::{ActiveTheme as _, ThemeMode};
+
+use super::highlight::{
+    HighlightCacheKey, HighlightLookup, HighlightedDocument, finish_background_highlight,
+    highlight_document_sync, is_language_supported, lookup_or_claim_highlight,
+};
+use super::model::{
+    DiffDocument, DiffLine, DiffLineKind, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
+};
+
+const LIST_OVERDRAW_PX: f32 = 240.0;
+const EAGER_HIGHLIGHT_DOCS: usize = 4;
+const MIN_FOLD_LINES: usize = 3;
+const MONO_CHAR_WIDTH_PX: f32 = 7.6;
+const UNIFIED_CHROME_WIDTH_PX: f32 = 160.0;
+const SPLIT_SIDE_CHROME_WIDTH_PX: f32 = 112.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct FoldKey {
+    pub doc_id: u64,
+    pub segment_ix: usize,
+    pub start_line_ix: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum DisplayRow {
+    FileHeader {
+        file_ix: usize,
+    },
+    HunkHeader {
+        file_ix: usize,
+        header: SharedString,
+    },
+    Fold {
+        file_ix: usize,
+        segment_ix: usize,
+        start_line_ix: usize,
+        end_line_ix: usize,
+        hidden_count: usize,
+    },
+    UnifiedLine {
+        file_ix: usize,
+        segment_ix: usize,
+        line_ix: usize,
+    },
+    SplitLine {
+        file_ix: usize,
+        segment_ix: usize,
+        left_line_ix: Option<usize>,
+        right_line_ix: Option<usize>,
+    },
+}
+
+struct RowIndex {
+    rows: Vec<DisplayRow>,
+    file_header_rows: Vec<usize>,
+    change_rows: Vec<usize>,
+    max_line_chars: usize,
+}
+
+#[derive(Default)]
+struct AnnotationTracking {
+    fingerprint: u64,
+    annotated_rows: Vec<usize>,
+}
+
+/// Entity owning structured diff documents, virtualized row layout, folding, selection, and scrolling.
+pub struct DiffState {
+    files: Vec<DiffDocument>,
+    mode: DiffMode,
+    context_lines: Option<usize>,
+    collapsed_files: HashSet<SharedString>,
+    expanded_folds: HashSet<FoldKey>,
+    selected_lines: Option<DiffLineRange>,
+    selection_anchor: Option<DiffLinePosition>,
+    rows: Vec<DisplayRow>,
+    file_header_rows: Vec<usize>,
+    change_rows: Vec<usize>,
+    max_line_chars: usize,
+    active_change_row: Option<usize>,
+    list_state: ListState,
+    horizontal_scroll: ScrollHandle,
+    focus_handle: FocusHandle,
+    annotation_tracking: RefCell<AnnotationTracking>,
+}
+
+impl Focusable for DiffState {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl DiffState {
+    /// Creates a new `DiffState` in Unified mode with `Some(3)` default context lines.
+    pub fn new(files: Vec<DiffDocument>, cx: &mut Context<Self>) -> Self {
+        let mut state = Self {
+            files,
+            mode: DiffMode::Unified,
+            context_lines: Some(3),
+            collapsed_files: HashSet::new(),
+            expanded_folds: HashSet::new(),
+            selected_lines: None,
+            selection_anchor: None,
+            rows: Vec::new(),
+            file_header_rows: Vec::new(),
+            change_rows: Vec::new(),
+            max_line_chars: 0,
+            active_change_row: None,
+            list_state: ListState::new(0, ListAlignment::Top, px(LIST_OVERDRAW_PX)),
+            horizontal_scroll: ScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+            annotation_tracking: RefCell::new(AnnotationTracking::default()),
+        };
+        state.rebuild_rows(true);
+        state.prefetch_initial_highlights(cx);
+        state
+    }
+
+    pub fn files(&self) -> &[DiffDocument] {
+        &self.files
+    }
+
+    pub fn mode(&self) -> DiffMode {
+        self.mode
+    }
+
+    pub fn context_lines(&self) -> Option<usize> {
+        self.context_lines
+    }
+
+    pub fn selected_lines(&self) -> Option<DiffLineRange> {
+        self.selected_lines.clone()
+    }
+
+    pub fn set_selected_lines(&mut self, range: Option<DiffLineRange>, cx: &mut Context<Self>) {
+        self.selected_lines = range.clone();
+        self.selection_anchor =
+            range.map(|r| DiffLinePosition::new(r.path().clone(), r.side(), r.start()));
+        cx.notify();
+    }
+
+    /// Replaces the active document list while preserving fold/collapse state and cached syntax highlights.
+    pub fn set_files(&mut self, files: Vec<DiffDocument>, cx: &mut Context<Self>) {
+        let live_paths: HashSet<SharedString> = files.iter().map(|f| f.path().clone()).collect();
+        let live_ids: HashSet<u64> = files.iter().map(DiffDocument::doc_id).collect();
+        self.collapsed_files.retain(|p| live_paths.contains(p));
+        self.expanded_folds.retain(|k| live_ids.contains(&k.doc_id));
+        self.files = files;
+        self.selected_lines = None;
+        self.selection_anchor = None;
+        self.active_change_row = None;
+        self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
+        self.rebuild_rows(true);
+        self.prefetch_initial_highlights(cx);
+        cx.notify();
+    }
+
+    pub fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        let anchor = self
+            .top_visible_line(DiffSide::Modified)
+            .or_else(|| self.top_visible_line(DiffSide::Original));
+        self.mode = mode;
+        self.horizontal_scroll.set_offset(point(px(0.), px(0.)));
+        self.rebuild_rows(true);
+        if let Some(pos) = anchor
+            && let Some(row_ix) = self.find_row_for_position(&pos)
+        {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: row_ix,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn set_context_lines(&mut self, context_lines: Option<usize>, cx: &mut Context<Self>) {
+        if self.context_lines == context_lines {
+            return;
+        }
+        let anchor = self
+            .top_visible_line(DiffSide::Modified)
+            .or_else(|| self.top_visible_line(DiffSide::Original));
+        self.context_lines = context_lines;
+        self.rebuild_rows(true);
+        if let Some(pos) = anchor
+            && let Some(row_ix) = self.find_row_for_position(&pos)
+        {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: row_ix,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify();
+    }
+
+    /// Returns whether `pos` exists anywhere in the active documents (even if currently folded).
+    pub fn has_line(&self, pos: &DiffLinePosition) -> bool {
+        self.files.iter().any(|doc| doc.has_line(pos))
+    }
+
+    /// Returns the topmost visible code line on `side` for scroll-anchor preservation across reloads.
+    pub fn top_visible_line(&self, side: DiffSide) -> Option<DiffLinePosition> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        let start_ix = self
+            .list_state
+            .logical_scroll_top()
+            .item_ix
+            .min(self.rows.len() - 1);
+        for row in &self.rows[start_ix..] {
+            if let Some(pos) = self.row_position(row, side) {
+                return Some(pos);
+            }
+        }
+        for row in self.rows[..start_ix].iter().rev() {
+            if let Some(pos) = self.row_position(row, side) {
+                return Some(pos);
+            }
+        }
+        None
+    }
+
+    /// Expands collapsed files or folds containing `pos` and scrolls `pos` into view.
+    pub fn scroll_to_line(&mut self, pos: DiffLinePosition, cx: &mut Context<Self>) {
+        let Some(file_ix) = self.files.iter().position(|f| f.path() == pos.path()) else {
+            return;
+        };
+
+        if self.collapsed_files.remove(pos.path()) {
+            self.splice_file_body(file_ix);
+        }
+
+        if let Some(fold_key) = self.find_fold_containing(file_ix, &pos) {
+            self.expand_fold_internal(fold_key);
+        }
+
+        if let Some(row_ix) = self.find_row_for_position(&pos) {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: row_ix.saturating_sub(2),
+                offset_in_item: px(0.),
+            });
+        } else if let Some(&hdr_ix) = self.file_header_rows.get(file_ix) {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: hdr_ix,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify();
+    }
+
+    /// Scrolls directly to the header of the document matching `path`.
+    pub fn scroll_to_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(file_ix) = self.files.iter().position(|f| f.path().as_ref() == path) else {
+            return;
+        };
+        if let Some(&hdr_ix) = self.file_header_rows.get(file_ix) {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: hdr_ix,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        }
+    }
+
+    fn current_change_cursor(&self) -> usize {
+        if let Some(active) = self.active_change_row
+            && self.list_state.bounds_for_item(active).is_some()
+        {
+            return active;
+        }
+        self.list_state.logical_scroll_top().item_ix
+    }
+
+    /// Scrolls to the next change block across all loaded files (wrapping around at the end).
+    pub fn next_change(&mut self, cx: &mut Context<Self>) {
+        if self.change_rows.is_empty() {
+            return;
+        }
+        let cursor = self.current_change_cursor();
+        let next = self
+            .change_rows
+            .iter()
+            .copied()
+            .find(|&ix| ix > cursor)
+            .unwrap_or(self.change_rows[0]);
+        self.active_change_row = Some(next);
+        self.list_state.scroll_to(ListOffset {
+            item_ix: next.saturating_sub(2),
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    }
+
+    /// Scrolls to the previous change block across all loaded files (wrapping around at the start).
+    pub fn previous_change(&mut self, cx: &mut Context<Self>) {
+        if self.change_rows.is_empty() {
+            return;
+        }
+        let cursor = self.current_change_cursor();
+        let prev = self
+            .change_rows
+            .iter()
+            .rev()
+            .copied()
+            .find(|&ix| ix < cursor)
+            .unwrap_or(*self.change_rows.last().expect("non-empty change_rows"));
+        self.active_change_row = Some(prev);
+        self.list_state.scroll_to(ListOffset {
+            item_ix: prev.saturating_sub(2),
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    }
+
+    /// Extracts plain newline-joined text for the active line selection (`Cmd+C` copy).
+    pub fn selected_text(&self) -> String {
+        let Some(range) = &self.selected_lines else {
+            return String::new();
+        };
+        if range.side() != range.end_side() {
+            return String::new();
+        }
+        let Some(doc) = self.files.iter().find(|f| f.path() == range.path()) else {
+            return String::new();
+        };
+        let mut out = Vec::new();
+        for seg in doc.segments() {
+            for line in &seg.lines {
+                let line_no = match range.side() {
+                    DiffSide::Original => line.old_line,
+                    DiffSide::Modified => line.new_line,
+                };
+                if let Some(num) = line_no
+                    && num >= range.start()
+                    && num <= range.end()
+                {
+                    out.push(line.text.as_ref());
+                }
+            }
+        }
+        out.join("\n")
+    }
+
+    pub(super) fn rows(&self) -> &[DisplayRow] {
+        &self.rows
+    }
+
+    pub(super) fn list_state(&self) -> ListState {
+        self.list_state.clone()
+    }
+
+    pub(super) fn horizontal_scroll(&self) -> ScrollHandle {
+        self.horizontal_scroll.clone()
+    }
+
+    /// Estimates minimum horizontal content width in pixels so long lines scroll cleanly when unwrapped.
+    pub(super) fn estimated_content_width(&self) -> Pixels {
+        let text_w = self.max_line_chars as f32 * MONO_CHAR_WIDTH_PX + 24.0;
+        match self.mode {
+            DiffMode::Unified => px(UNIFIED_CHROME_WIDTH_PX + text_w),
+            DiffMode::Split => px((SPLIT_SIDE_CHROME_WIDTH_PX + text_w) * 2.0 + 1.0),
+        }
+    }
+
+    pub(super) fn is_file_collapsed(&self, path: &SharedString) -> bool {
+        self.collapsed_files.contains(path)
+    }
+
+    pub(super) fn toggle_file_collapsed(&mut self, file_ix: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.files.get(file_ix).map(|f| f.path().clone()) else {
+            return;
+        };
+        if !self.collapsed_files.remove(&path) {
+            self.collapsed_files.insert(path);
+        }
+        self.splice_file_body(file_ix);
+        cx.notify();
+    }
+
+    pub(super) fn expand_fold(&mut self, key: FoldKey, cx: &mut Context<Self>) {
+        if self.expand_fold_internal(key) {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn select_line_click(
+        &mut self,
+        pos: DiffLinePosition,
+        shift_held: bool,
+        cx: &mut Context<Self>,
+    ) -> DiffLineRange {
+        let range = if shift_held
+            && let Some(anchor) = &self.selection_anchor
+            && anchor.path() == pos.path()
+            && anchor.side() == pos.side()
+        {
+            DiffLineRange::new(pos.path().clone(), pos.side(), anchor.line(), pos.line())
+        } else {
+            self.selection_anchor = Some(pos.clone());
+            DiffLineRange::new(pos.path().clone(), pos.side(), pos.line(), pos.line())
+        };
+        self.selected_lines = Some(range.clone());
+        cx.notify();
+        range
+    }
+
+    pub(super) fn range_for_add_button(&self, pos: DiffLinePosition) -> DiffLineRange {
+        if let Some(sel) = &self.selected_lines
+            && sel.path() == pos.path()
+            && sel.side() == pos.side()
+            && sel.end_side() == pos.side()
+            && pos.line() >= sel.start()
+            && pos.line() <= sel.end()
+        {
+            return sel.clone();
+        }
+        DiffLineRange::new(pos.path().clone(), pos.side(), pos.line(), pos.line())
+    }
+
+    pub(super) fn is_line_selected(
+        &self,
+        path: &SharedString,
+        side: DiffSide,
+        line: usize,
+    ) -> bool {
+        self.selected_lines.as_ref().is_some_and(|sel| {
+            sel.path() == path
+                && sel.side() == side
+                && sel.end_side() == side
+                && line >= sel.start()
+                && line <= sel.end()
+        })
+    }
+
+    /// Remeasures only the rows whose attached annotations changed, preserving cached measurements elsewhere.
+    pub(super) fn sync_annotations(&self, fingerprint: u64, annotated_rows: Vec<usize>) {
+        let mut tracking = self.annotation_tracking.borrow_mut();
+        if tracking.fingerprint == fingerprint {
+            return;
+        }
+        let row_count = self.list_state.item_count();
+        let mut dirty: Vec<usize> = tracking
+            .annotated_rows
+            .iter()
+            .chain(annotated_rows.iter())
+            .copied()
+            .filter(|&ix| ix < row_count)
+            .collect();
+        dirty.sort_unstable();
+        dirty.dedup();
+        for ix in dirty {
+            self.list_state.remeasure_items(ix..ix + 1);
+        }
+        tracking.fingerprint = fingerprint;
+        tracking.annotated_rows = annotated_rows;
+    }
+
+    pub(super) fn find_row_for_position(&self, pos: &DiffLinePosition) -> Option<usize> {
+        let target = pos.line();
+        for (row_ix, row) in self.rows.iter().enumerate() {
+            match row {
+                DisplayRow::UnifiedLine {
+                    file_ix,
+                    segment_ix,
+                    line_ix,
+                } => {
+                    let doc = &self.files[*file_ix];
+                    if doc.path() != pos.path() {
+                        continue;
+                    }
+                    let line = &doc.segments()[*segment_ix].lines[*line_ix];
+                    let matched = match pos.side() {
+                        DiffSide::Original => line.old_line == Some(target),
+                        DiffSide::Modified => line.new_line == Some(target),
+                    };
+                    if matched {
+                        return Some(row_ix);
+                    }
+                }
+                DisplayRow::SplitLine {
+                    file_ix,
+                    segment_ix,
+                    left_line_ix,
+                    right_line_ix,
+                } => {
+                    let doc = &self.files[*file_ix];
+                    if doc.path() != pos.path() {
+                        continue;
+                    }
+                    let seg = &doc.segments()[*segment_ix];
+                    let matched = match pos.side() {
+                        DiffSide::Original => {
+                            left_line_ix.is_some_and(|i| seg.lines[i].old_line == Some(target))
+                        }
+                        DiffSide::Modified => {
+                            right_line_ix.is_some_and(|i| seg.lines[i].new_line == Some(target))
+                        }
+                    };
+                    if matched {
+                        return Some(row_ix);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub(super) fn file_header_row(&self, path: &SharedString) -> Option<usize> {
+        let file_ix = self.files.iter().position(|f| f.path() == path)?;
+        self.file_header_rows.get(file_ix).copied()
+    }
+
+    pub(super) fn ensure_highlighted(
+        doc: &DiffDocument,
+        dark: bool,
+        theme: Arc<HighlightTheme>,
+        entity: WeakEntity<Self>,
+        cx: &mut App,
+    ) -> Option<Arc<HighlightedDocument>> {
+        if !is_language_supported(doc.language().as_ref()) {
+            return None;
+        }
+        let key = HighlightCacheKey {
+            doc_id: doc.doc_id(),
+            dark,
+        };
+        match lookup_or_claim_highlight(key) {
+            HighlightLookup::Hit(hit) => Some(hit),
+            HighlightLookup::InFlight => None,
+            HighlightLookup::StartBackground(in_flight_guard) => {
+                let doc_clone = doc.clone();
+                let executor = cx.background_executor().clone();
+                cx.spawn(async move |cx| {
+                    let highlighted = executor
+                        .spawn(async move { Arc::new(highlight_document_sync(&doc_clone, &theme)) })
+                        .await;
+                    finish_background_highlight(in_flight_guard, highlighted);
+                    let _ = entity.update(cx, |_, cx| {
+                        cx.notify();
+                    });
+                })
+                .detach();
+                None
+            }
+        }
+    }
+
+    fn prefetch_initial_highlights(&self, cx: &mut Context<Self>) {
+        let dark = cx.theme().mode == ThemeMode::Dark;
+        let theme = Arc::clone(&cx.theme().highlight_theme);
+        let entity = cx.entity().downgrade();
+        for doc in self.files.iter().take(EAGER_HIGHLIGHT_DOCS) {
+            let _ = Self::ensure_highlighted(doc, dark, Arc::clone(&theme), entity.clone(), cx);
+        }
+    }
+
+    fn row_position(&self, row: &DisplayRow, side: DiffSide) -> Option<DiffLinePosition> {
+        match row {
+            DisplayRow::UnifiedLine {
+                file_ix,
+                segment_ix,
+                line_ix,
+            } => {
+                let doc = self.files.get(*file_ix)?;
+                let line = doc.segments().get(*segment_ix)?.lines.get(*line_ix)?;
+                let num = match side {
+                    DiffSide::Original => line.old_line?,
+                    DiffSide::Modified => line.new_line?,
+                };
+                Some(DiffLinePosition::new(doc.path().clone(), side, num))
+            }
+            DisplayRow::SplitLine {
+                file_ix,
+                segment_ix,
+                left_line_ix,
+                right_line_ix,
+            } => {
+                let doc = self.files.get(*file_ix)?;
+                let seg = doc.segments().get(*segment_ix)?;
+                let line_ix = match side {
+                    DiffSide::Original => (*left_line_ix)?,
+                    DiffSide::Modified => (*right_line_ix)?,
+                };
+                let line = seg.lines.get(line_ix)?;
+                let num = match side {
+                    DiffSide::Original => line.old_line?,
+                    DiffSide::Modified => line.new_line?,
+                };
+                Some(DiffLinePosition::new(doc.path().clone(), side, num))
+            }
+            _ => None,
+        }
+    }
+
+    fn find_fold_containing(&self, file_ix: usize, pos: &DiffLinePosition) -> Option<FoldKey> {
+        let doc = self.files.get(file_ix)?;
+        let target = pos.line();
+        for row in &self.rows {
+            if let DisplayRow::Fold {
+                file_ix: f_ix,
+                segment_ix,
+                start_line_ix,
+                end_line_ix,
+                ..
+            } = row
+                && *f_ix == file_ix
+            {
+                let lines = &doc.segments()[*segment_ix].lines[*start_line_ix..*end_line_ix];
+                let hit = lines.iter().any(|l| match pos.side() {
+                    DiffSide::Original => l.old_line == Some(target),
+                    DiffSide::Modified => l.new_line == Some(target),
+                });
+                if hit {
+                    return Some(FoldKey {
+                        doc_id: doc.doc_id(),
+                        segment_ix: *segment_ix,
+                        start_line_ix: *start_line_ix,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn splice_file_body(&mut self, file_ix: usize) {
+        let Some(&old_hdr_ix) = self.file_header_rows.get(file_ix) else {
+            self.rebuild_rows(false);
+            return;
+        };
+        let old_body_start = old_hdr_ix + 1;
+        let old_body_end = self
+            .file_header_rows
+            .get(file_ix + 1)
+            .copied()
+            .unwrap_or(self.rows.len());
+
+        let index = build_row_index(
+            &self.files,
+            self.mode,
+            self.context_lines,
+            &self.collapsed_files,
+            &self.expanded_folds,
+        );
+        let new_hdr_ix = index.file_header_rows[file_ix];
+        let new_body_start = new_hdr_ix + 1;
+        let new_body_end = index
+            .file_header_rows
+            .get(file_ix + 1)
+            .copied()
+            .unwrap_or(index.rows.len());
+        let new_body_len = new_body_end.saturating_sub(new_body_start);
+
+        self.rows = index.rows;
+        self.file_header_rows = index.file_header_rows;
+        self.change_rows = index.change_rows;
+        self.max_line_chars = index.max_line_chars;
+        self.active_change_row = None;
+        self.list_state
+            .splice(old_body_start..old_body_end, new_body_len);
+    }
+
+    fn expand_fold_internal(&mut self, key: FoldKey) -> bool {
+        if !self.expanded_folds.insert(key) {
+            return false;
+        }
+        let fold_row_ix = self.rows.iter().position(|row| {
+            matches!(
+                row,
+                DisplayRow::Fold {
+                    file_ix,
+                    segment_ix,
+                    start_line_ix,
+                    ..
+                } if self.files[*file_ix].doc_id() == key.doc_id
+                    && *segment_ix == key.segment_ix
+                    && *start_line_ix == key.start_line_ix
+            )
+        });
+        let old_len = self.rows.len();
+        let index = build_row_index(
+            &self.files,
+            self.mode,
+            self.context_lines,
+            &self.collapsed_files,
+            &self.expanded_folds,
+        );
+        let new_len = index.rows.len();
+        self.rows = index.rows;
+        self.file_header_rows = index.file_header_rows;
+        self.change_rows = index.change_rows;
+        self.max_line_chars = index.max_line_chars;
+        self.active_change_row = None;
+
+        if let Some(row_ix) = fold_row_ix {
+            let inserted = new_len.saturating_sub(old_len) + 1;
+            self.list_state.splice(row_ix..row_ix + 1, inserted);
+        } else {
+            let list_len = self.list_state.item_count();
+            self.list_state.splice(0..list_len, new_len);
+        }
+        true
+    }
+
+    fn rebuild_rows(&mut self, reset_scroll: bool) {
+        let index = build_row_index(
+            &self.files,
+            self.mode,
+            self.context_lines,
+            &self.collapsed_files,
+            &self.expanded_folds,
+        );
+        self.rows = index.rows;
+        self.file_header_rows = index.file_header_rows;
+        self.change_rows = index.change_rows;
+        self.max_line_chars = index.max_line_chars;
+        self.active_change_row = None;
+        if reset_scroll {
+            self.list_state.reset(self.rows.len());
+        } else {
+            let old_len = self.list_state.item_count();
+            self.list_state.splice(0..old_len, self.rows.len());
+        }
+    }
+}
+
+fn build_row_index(
+    files: &[DiffDocument],
+    mode: DiffMode,
+    context_lines: Option<usize>,
+    collapsed_files: &HashSet<SharedString>,
+    expanded_folds: &HashSet<FoldKey>,
+) -> RowIndex {
+    let mut rows = Vec::new();
+    let mut file_header_rows = Vec::with_capacity(files.len());
+    let mut change_rows = Vec::new();
+    let mut max_line_chars = 0usize;
+
+    for (file_ix, doc) in files.iter().enumerate() {
+        file_header_rows.push(rows.len());
+        rows.push(DisplayRow::FileHeader { file_ix });
+
+        if collapsed_files.contains(doc.path()) {
+            continue;
+        }
+
+        for (segment_ix, seg) in doc.segments().iter().enumerate() {
+            if let Some(header) = &seg.header {
+                rows.push(DisplayRow::HunkHeader {
+                    file_ix,
+                    header: header.clone(),
+                });
+            }
+            let lines = &seg.lines;
+            if lines.is_empty() {
+                continue;
+            }
+
+            let visible_mask = compute_visible_mask(lines, doc.is_foldable(), context_lines);
+            let mut ix = 0usize;
+            while ix < lines.len() {
+                if !visible_mask[ix] {
+                    let fold_start = ix;
+                    while ix < lines.len() && !visible_mask[ix] {
+                        ix += 1;
+                    }
+                    let fold_end = ix;
+                    let hidden_count = fold_end - fold_start;
+                    let fold_key = FoldKey {
+                        doc_id: doc.doc_id(),
+                        segment_ix,
+                        start_line_ix: fold_start,
+                    };
+                    if hidden_count >= MIN_FOLD_LINES && !expanded_folds.contains(&fold_key) {
+                        rows.push(DisplayRow::Fold {
+                            file_ix,
+                            segment_ix,
+                            start_line_ix: fold_start,
+                            end_line_ix: fold_end,
+                            hidden_count,
+                        });
+                    } else {
+                        emit_visible_run(
+                            file_ix,
+                            segment_ix,
+                            lines,
+                            fold_start,
+                            fold_end,
+                            mode,
+                            &mut rows,
+                            &mut change_rows,
+                            &mut max_line_chars,
+                        );
+                    }
+                    continue;
+                }
+
+                let run_start = ix;
+                while ix < lines.len() && visible_mask[ix] {
+                    ix += 1;
+                }
+                emit_visible_run(
+                    file_ix,
+                    segment_ix,
+                    lines,
+                    run_start,
+                    ix,
+                    mode,
+                    &mut rows,
+                    &mut change_rows,
+                    &mut max_line_chars,
+                );
+            }
+        }
+    }
+
+    RowIndex {
+        rows,
+        file_header_rows,
+        change_rows,
+        max_line_chars,
+    }
+}
+
+fn compute_visible_mask(
+    lines: &[DiffLine],
+    foldable: bool,
+    context_lines: Option<usize>,
+) -> Vec<bool> {
+    if !foldable {
+        return vec![true; lines.len()];
+    }
+    let Some(ctx) = context_lines else {
+        return vec![true; lines.len()];
+    };
+    let mut visible = vec![false; lines.len()];
+    for (ix, line) in lines.iter().enumerate() {
+        if line.kind != DiffLineKind::Context {
+            let start = ix.saturating_sub(ctx);
+            let end = (ix + ctx + 1).min(lines.len());
+            for slot in &mut visible[start..end] {
+                *slot = true;
+            }
+        }
+    }
+    visible
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_visible_run(
+    file_ix: usize,
+    segment_ix: usize,
+    lines: &[DiffLine],
+    start: usize,
+    end: usize,
+    mode: DiffMode,
+    rows: &mut Vec<DisplayRow>,
+    change_rows: &mut Vec<usize>,
+    max_line_chars: &mut usize,
+) {
+    for line in &lines[start..end] {
+        *max_line_chars = (*max_line_chars).max(line.text.chars().count());
+    }
+    match mode {
+        DiffMode::Unified => {
+            let mut in_change = false;
+            for (offset, line) in lines[start..end].iter().enumerate() {
+                let line_ix = start + offset;
+                let is_change = line.kind != DiffLineKind::Context;
+                if is_change && !in_change {
+                    change_rows.push(rows.len());
+                }
+                in_change = is_change;
+                rows.push(DisplayRow::UnifiedLine {
+                    file_ix,
+                    segment_ix,
+                    line_ix,
+                });
+            }
+        }
+        DiffMode::Split => {
+            let mut ix = start;
+            let mut in_change = false;
+            while ix < end {
+                match lines[ix].kind {
+                    DiffLineKind::Context => {
+                        in_change = false;
+                        rows.push(DisplayRow::SplitLine {
+                            file_ix,
+                            segment_ix,
+                            left_line_ix: Some(ix),
+                            right_line_ix: Some(ix),
+                        });
+                        ix += 1;
+                    }
+                    DiffLineKind::Deleted => {
+                        if !in_change {
+                            change_rows.push(rows.len());
+                            in_change = true;
+                        }
+                        let del_start = ix;
+                        while ix < end && lines[ix].kind == DiffLineKind::Deleted {
+                            ix += 1;
+                        }
+                        let del_end = ix;
+                        let add_start = ix;
+                        while ix < end && lines[ix].kind == DiffLineKind::Added {
+                            ix += 1;
+                        }
+                        let add_end = ix;
+                        let del_len = del_end - del_start;
+                        let add_len = add_end - add_start;
+                        let max_len = del_len.max(add_len);
+                        for k in 0..max_len {
+                            rows.push(DisplayRow::SplitLine {
+                                file_ix,
+                                segment_ix,
+                                left_line_ix: (k < del_len).then_some(del_start + k),
+                                right_line_ix: (k < add_len).then_some(add_start + k),
+                            });
+                        }
+                    }
+                    DiffLineKind::Added => {
+                        if !in_change {
+                            change_rows.push(rows.len());
+                            in_change = true;
+                        }
+                        rows.push(DisplayRow::SplitLine {
+                            file_ix,
+                            segment_ix,
+                            left_line_ix: None,
+                            right_line_ix: Some(ix),
+                        });
+                        ix += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{AppContext as _, TestAppContext};
+
+    use super::*;
+    use crate::ui::code_diff::model::DiffFileStatus;
+
+    fn thirty_line_doc(path: &str) -> DiffDocument {
+        let mut before = String::new();
+        let mut after = String::new();
+        for i in 1..=30 {
+            before.push_str(&format!("line {i}\n"));
+            if i == 2 {
+                after.push_str("line 2 modified\n");
+            } else if i == 28 {
+                after.push_str("line 28 modified\n");
+            } else {
+                after.push_str(&format!("line {i}\n"));
+            }
+        }
+        DiffDocument::from_snapshots(
+            path,
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            &before,
+            &after,
+        )
+    }
+
+    #[gpui::test]
+    async fn state_folds_expands_navigates_and_copies_selected_text(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let doc = thirty_line_doc("src/demo.rs");
+        let state = cx.new(|cx| DiffState::new(vec![doc.clone()], cx));
+
+        // Default context_lines = Some(3) folds lines 6..24 into one Fold row, while has_line stays true.
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.context_lines(), Some(3));
+            assert!(
+                s.rows()
+                    .iter()
+                    .any(|r| matches!(r, DisplayRow::Fold { .. }))
+            );
+            let hidden_pos = DiffLinePosition::new("src/demo.rs", DiffSide::Modified, 15);
+            assert!(s.has_line(&hidden_pos));
+            assert_eq!(s.change_rows.len(), 2);
+        });
+
+        // Collapsing the file and then scrolling to a folded line uncollapses, expands the fold, and scrolls off row 0.
+        state.update(cx, |s, cx| {
+            s.toggle_file_collapsed(0, cx);
+            assert!(s.is_file_collapsed(&SharedString::from("src/demo.rs")));
+            s.scroll_to_line(
+                DiffLinePosition::new("src/demo.rs", DiffSide::Modified, 15),
+                cx,
+            );
+        });
+        state.read_with(cx, |s, _| {
+            assert!(!s.is_file_collapsed(&SharedString::from("src/demo.rs")));
+            assert!(
+                !s.rows()
+                    .iter()
+                    .any(|r| matches!(r, DisplayRow::Fold { .. }))
+            );
+            assert!(s.list_state().logical_scroll_top().item_ix > 0);
+        });
+
+        // Shift-click range selection extracts exact text for Cmd+C copy, and set_files clears stale selection.
+        state.update(cx, |s, cx| {
+            s.select_line_click(
+                DiffLinePosition::new("src/demo.rs", DiffSide::Modified, 1),
+                false,
+                cx,
+            );
+            s.select_line_click(
+                DiffLinePosition::new("src/demo.rs", DiffSide::Modified, 3),
+                true,
+                cx,
+            );
+        });
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.selected_text(), "line 1\nline 2 modified\nline 3");
+        });
+        state.update(cx, |s, cx| {
+            s.set_files(vec![thirty_line_doc("src/first.rs"), doc], cx);
+        });
+        state.read_with(cx, |s, _| {
+            assert!(s.selected_lines().is_none());
+        });
+
+        // Collapsing file #2 while scrolled to file #2 keeps scroll anchored on file #2 header instead of jumping to row 0.
+        state.update(cx, |s, cx| {
+            s.scroll_to_file("src/demo.rs", cx);
+            let hdr_ix = s.list_state().logical_scroll_top().item_ix;
+            assert!(hdr_ix > 0);
+            s.toggle_file_collapsed(1, cx);
+            assert_eq!(s.list_state().logical_scroll_top().item_ix, hdr_ix);
+        });
+
+        // Switching to Split mode pairs deleted/added lines side-by-side.
+        state.update(cx, |s, cx| {
+            s.set_files(vec![thirty_line_doc("src/split.rs")], cx);
+            s.set_context_lines(None, cx);
+            s.set_mode(DiffMode::Split, cx);
+        });
+        state.read_with(cx, |s, _| {
+            assert_eq!(s.mode(), DiffMode::Split);
+            let split_count = s
+                .rows()
+                .iter()
+                .filter(|r| matches!(r, DisplayRow::SplitLine { .. }))
+                .count();
+            assert_eq!(split_count, 30);
+        });
+    }
+}

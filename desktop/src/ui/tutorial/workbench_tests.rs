@@ -7,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use gpui::{AppContext as _, Entity, SystemNotificationResponse, TestAppContext};
 use gpui_component::Root;
 use gpui_component::WindowExt as _;
-use gpui_component::diff::{DiffLineRange, DiffSide};
 use tokio::sync::{broadcast, mpsc, watch};
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::codec::CompressionEncoding;
@@ -23,6 +22,7 @@ use crate::pb::workspace_service_server::{WorkspaceService, WorkspaceServiceServ
 use crate::state::{AppRoute, DesktopSettings};
 use crate::test_support::{draw_frames, pump_until};
 use crate::theme::{ThemePreference, apply_theme, register_bundled_fonts};
+use crate::ui::code_diff::{DiffLineRange, DiffSide};
 use crate::ui::{AppShell, NextTutorialStep, PrevTutorialStep, bind_keys};
 
 use super::detail::{ExplorerKey, StepFileCacheKey, WatchStreamState};
