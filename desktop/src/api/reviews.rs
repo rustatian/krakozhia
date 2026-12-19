@@ -838,6 +838,9 @@ pub struct ReviewStreamEvent {
     pub agent_status: pb::AgentPresenceStatus,
     pub watchers: i32,
     pub replying_comment_id: i64,
+    pub next_after_comment: i64,
+    pub audit_detail: Option<ReviewAuditDetail>,
+    pub review_summary: Option<ReviewSummary>,
 }
 
 impl From<pb::ReviewEvent> for ReviewStreamEvent {
@@ -856,6 +859,9 @@ impl From<pb::ReviewEvent> for ReviewStreamEvent {
             agent_status: proto_enum(e.agent_status),
             watchers: e.watchers,
             replying_comment_id: e.replying_comment_id,
+            next_after_comment: e.next_after_comment,
+            audit_detail: e.audit_detail.map(Into::into),
+            review_summary: e.review_summary.map(Into::into),
         }
     }
 }

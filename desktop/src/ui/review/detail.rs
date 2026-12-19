@@ -20,9 +20,10 @@ use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 
 use crate::api::{
     CompareReviewFileParams, CreateReviewCommentParams, GetReviewParams, GrpcClient,
-    ReviewAuditDetail, ReviewDetail, ReviewEventSubscription, ReviewFileMeta, ReviewStreamEvent,
-    ReviewStreamItem, RpcCall, StartReviewAuditParams, StreamEvent, SubmitFixPlanParams,
-    is_actionable_finding, is_terminal_audit_status,
+    ReviewAuditDetail, ReviewComment, ReviewCommentThread, ReviewDetail, ReviewEventSubscription,
+    ReviewFileMeta, ReviewStreamEvent, ReviewStreamItem, ReviewSummary, RpcCall,
+    StartReviewAuditParams, StreamEvent, SubmitFixPlanParams, is_actionable_finding,
+    is_terminal_audit_status,
 };
 use crate::pb;
 use crate::state::{AppRoute, CachedFileEntry, ReviewFileCache, ReviewFileCacheKey};
@@ -1622,7 +1623,8 @@ impl ReviewDetailView {
         }));
     }
 
-    pub(super) fn apply_audit_detail(&mut self, audit_detail: ReviewAuditDetail) {
+    pub(super) fn apply_audit_detail(&mut self, audit_detail: ReviewAuditDetail) -> bool {
+        let mut applied = false;
         if let Some(detail) = &mut self.detail
             && (audit_detail.audit.revision == detail.revision.revision
                 || detail
@@ -1631,8 +1633,67 @@ impl ReviewDetailView {
                     .is_some_and(|cur| cur.audit.id == audit_detail.audit.id))
         {
             detail.latest_audit = Some(audit_detail);
+            applied = true;
         }
         self.prune_inaccessible_ask_composers();
+        applied
+    }
+
+    pub(super) fn apply_comment_delta(
+        &mut self,
+        comment: ReviewComment,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(detail) = &mut self.detail else {
+            return false;
+        };
+        if comment.revision > 0 && comment.revision != detail.revision.revision {
+            return false;
+        }
+        match comment.parent_id {
+            Some(parent_id) if parent_id > 0 => {
+                let Some(thread) = detail.comments.iter_mut().find(|t| t.root.id == parent_id)
+                else {
+                    return false;
+                };
+                if let Some(existing) = thread.replies.iter_mut().find(|r| r.id == comment.id) {
+                    *existing = comment;
+                } else {
+                    thread.replies.push(comment);
+                }
+            }
+            _ => {
+                if let Some(thread) = detail.comments.iter_mut().find(|t| t.root.id == comment.id) {
+                    thread.root = comment;
+                } else {
+                    detail.comments.push(ReviewCommentThread {
+                        root: comment,
+                        replies: Vec::new(),
+                    });
+                }
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn apply_review_summary_delta(
+        &mut self,
+        summary: ReviewSummary,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(detail) = &mut self.detail else {
+            return false;
+        };
+        if summary.review.id != detail.review.id
+            || (summary.review.current_revision > 0
+                && summary.review.current_revision != detail.review.current_revision)
+        {
+            return false;
+        }
+        detail.review = summary.review;
+        cx.notify();
+        true
     }
 
     pub fn toggle_file_viewed(
@@ -2575,7 +2636,15 @@ impl ReviewDetailView {
                         actions: Vec::new(),
                     });
                 }
-                self.schedule_debounced_refresh(window, cx);
+                if let Some(comment) = ev.comment.clone()
+                    && self.apply_comment_delta(comment, cx)
+                {
+                    if let Some(summary) = ev.review_summary.clone() {
+                        let _ = self.apply_review_summary_delta(summary, cx);
+                    }
+                } else {
+                    self.schedule_debounced_refresh(window, cx);
+                }
             }
             "audit.updated" | "findings.fix_approved" | "agent_review.ready_for_triage" => {
                 if ev.event == "audit.updated" && ev.revision > 0 {
@@ -2608,9 +2677,27 @@ impl ReviewDetailView {
                         }
                     }
                 }
-                self.schedule_debounced_refresh(window, cx);
+                if let Some(audit_detail) = ev.audit_detail.clone()
+                    && !audit_detail.audit.id.is_empty()
+                    && self.apply_audit_detail(audit_detail)
+                {
+                    if let Some(summary) = ev.review_summary.clone() {
+                        let _ = self.apply_review_summary_delta(summary, cx);
+                    }
+                    cx.notify();
+                } else {
+                    self.schedule_debounced_refresh(window, cx);
+                }
             }
-            "review.status" | "revision.created" => {
+            "review.status" => {
+                if let Some(summary) = ev.review_summary.clone()
+                    && self.apply_review_summary_delta(summary, cx)
+                {
+                } else {
+                    self.schedule_debounced_refresh(window, cx);
+                }
+            }
+            "revision.created" => {
                 self.schedule_debounced_refresh(window, cx);
             }
             "revision.ready" => {

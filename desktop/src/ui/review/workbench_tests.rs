@@ -4570,3 +4570,233 @@ fn review_workbench_revision3_edge_regressions(cx: &mut TestAppContext) {
         assert!(view.detail.is_none());
     });
 }
+
+#[gpui::test]
+fn review_workbench_inplace_stream_deltas_skip_reload_and_preserve_drafts(cx: &mut TestAppContext) {
+    let (h, visual_cx) = open_connected_shell(cx);
+
+    visual_cx.update(|window, cx| {
+        h.shell.update(cx, |shell, cx| {
+            shell.navigate(
+                AppRoute::ReviewDetail {
+                    id: "rev_1".to_string(),
+                },
+                window,
+                cx,
+            );
+        });
+    });
+
+    pump_until(visual_cx, "review rev_1 loaded for in-place deltas", || {
+        visual_cx.read_entity(&h.shell, |shell, cx| {
+            shell.review_detail.as_ref().is_some_and(|d| {
+                let d = d.read(cx);
+                !d.loading && d.detail.is_some()
+            })
+        })
+    });
+    let detail_entity = visual_cx.read_entity(&h.shell, |shell, _| {
+        shell.review_detail.clone().expect("detail_entity")
+    });
+
+    visual_cx.update(|window, cx| {
+        detail_entity.update(cx, |view, cx| {
+            view.general_composer.update(cx, |ta, cx| {
+                ta.set_value("draft general inplace", window, cx)
+            });
+            view.open_inline_composer(
+                &DiffLineRange::new(
+                    SharedString::from("crates/app/src/main.rs"),
+                    DiffSide::Modified,
+                    2,
+                    2,
+                ),
+                window,
+                cx,
+            );
+            view.inline_composer
+                .as_ref()
+                .expect("inline open")
+                .input
+                .update(cx, |ta, cx| {
+                    ta.set_value("draft inline inplace", window, cx)
+                });
+            view.toggle_ask_composer(901, window, cx);
+            view.ask_composers
+                .get(&901)
+                .expect("ask open")
+                .input
+                .update(cx, |ta, cx| ta.set_value("draft ask inplace", window, cx));
+        });
+    });
+
+    let before_get_count = h
+        .server
+        .state
+        .lock()
+        .expect("lock")
+        .get_review_requests
+        .len();
+
+    h.server.emit_event(pb::ReviewEvent {
+        event: "comment.created".to_string(),
+        review_id: "rev_1".to_string(),
+        revision: 2,
+        comment: Some(pb::ReviewComment {
+            id: 700,
+            review_id: "rev_1".to_string(),
+            revision: 2,
+            file_path: "crates/app/src/main.rs".to_string(),
+            side: pb::CommentSide::After as i32,
+            start_line: 2,
+            end_line: 2,
+            author: pb::CommentAuthor::Human as i32,
+            body: "Root comment streamed in-place".to_string(),
+            status: pb::CommentStatus::Open as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    h.server.emit_event(pb::ReviewEvent {
+        event: "comment.replied".to_string(),
+        review_id: "rev_1".to_string(),
+        revision: 2,
+        comment: Some(pb::ReviewComment {
+            id: 701,
+            review_id: "rev_1".to_string(),
+            revision: 2,
+            parent_id: Some(700),
+            author: pb::CommentAuthor::Agent as i32,
+            body: "Agent reply streamed in-place".to_string(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    h.server.emit_event(pb::ReviewEvent {
+        event: "comment.status".to_string(),
+        review_id: "rev_1".to_string(),
+        revision: 2,
+        comment: Some(pb::ReviewComment {
+            id: 700,
+            review_id: "rev_1".to_string(),
+            revision: 2,
+            file_path: "crates/app/src/main.rs".to_string(),
+            side: pb::CommentSide::After as i32,
+            start_line: 2,
+            end_line: 2,
+            author: pb::CommentAuthor::Human as i32,
+            body: "Root comment streamed in-place".to_string(),
+            status: pb::CommentStatus::Resolved as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    h.server.emit_event(pb::ReviewEvent {
+        event: "audit.updated".to_string(),
+        review_id: "rev_1".to_string(),
+        revision: 2,
+        audit_id: "aud_1".to_string(),
+        audit_status: "awaiting_human".to_string(),
+        audit_detail: Some(pb::ReviewAuditDetail {
+            audit: Some(pb::ReviewAudit {
+                id: "aud_1".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                status: pb::AuditStatus::AwaitingHuman as i32,
+                triage_summary_md: "Streamed updated triage summary".to_string(),
+                ..Default::default()
+            }),
+            findings: vec![pb::ReviewFinding {
+                id: 901,
+                audit_id: "aud_1".to_string(),
+                review_id: "rev_1".to_string(),
+                revision: 2,
+                reviewer: "codex".to_string(),
+                severity: pb::FindingSeverity::High as i32,
+                category: pb::FindingCategory::Bug as i32,
+                file_path: "src/lib.rs".to_string(),
+                start_line: 2,
+                end_line: 2,
+                title: "Confirmed finding".to_string(),
+                triage_status: pb::FindingTriageStatus::Confirmed as i32,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        review_summary: Some(pb::ReviewSummary {
+            review: Some(pb::Review {
+                id: "rev_1".to_string(),
+                project: "krakozhia".to_string(),
+                title: "Initial review title".to_string(),
+                status: pb::ReviewStatus::ChangesRequested as i32,
+                current_revision: 2,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    pump_until(
+        visual_cx,
+        "all comment, audit, and summary deltas applied in place",
+        || {
+            visual_cx.read_entity(&detail_entity, |view, _| {
+                view.detail.as_ref().is_some_and(|d| {
+                    d.review.status == pb::ReviewStatus::ChangesRequested
+                        && d.comments.iter().any(|t| {
+                            t.root.id == 700
+                                && t.root.status == pb::CommentStatus::Resolved
+                                && t.replies.iter().any(|r| r.id == 701)
+                        })
+                        && d.latest_audit.as_ref().is_some_and(|a| {
+                            a.audit.triage_summary_md == "Streamed updated triage summary"
+                        })
+                })
+            })
+        },
+    );
+
+    visual_cx
+        .executor()
+        .advance_clock(Duration::from_millis(250));
+    draw_frames(visual_cx, 2);
+
+    assert_eq!(
+        h.server
+            .state
+            .lock()
+            .expect("lock")
+            .get_review_requests
+            .len(),
+        before_get_count,
+        "in-place stream deltas must not emit fallback GetReview RPCs"
+    );
+    visual_cx.read_entity(&detail_entity, |view, cx| {
+        assert!(view.debounced_refresh_task.is_none());
+        assert_eq!(
+            view.general_composer.read(cx).value().as_ref(),
+            "draft general inplace"
+        );
+        assert_eq!(
+            view.inline_composer
+                .as_ref()
+                .expect("inline draft preserved")
+                .input
+                .read(cx)
+                .value()
+                .as_ref(),
+            "draft inline inplace"
+        );
+        assert_eq!(
+            view.ask_composers
+                .get(&901)
+                .expect("ask draft preserved")
+                .input
+                .read(cx)
+                .value()
+                .as_ref(),
+            "draft ask inplace"
+        );
+    });
+}
