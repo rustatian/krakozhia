@@ -7,7 +7,7 @@ use gpui::{
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
     img, px,
 };
-use gpui_component::scroll::Scrollbar;
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::text::{MarkdownNode, MarkdownParseContext, MarkdownPlugin, markdown_ast};
 use gpui_component::{ActiveTheme as _, ThemeMode, h_flex};
 use merman::svg::{RenderError as SvgRenderError, SvgPipeline};
@@ -238,7 +238,9 @@ fn wrap_scrollable_diagram(
         |_, _| ScrollHandle::new(),
     );
     let handle = scroll_handle.read(cx).clone();
+    let shift_handle = handle.clone();
     div()
+        .id(SharedString::from(format!("mermaid-frame-{source_hash:x}")))
         .relative()
         .my_2()
         .w_full()
@@ -258,11 +260,35 @@ fn wrap_scrollable_diagram(
                 .overflow_x_scroll()
                 .restrict_scroll_to_axis()
                 .track_scroll(&handle)
+                .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
+                    if !event.modifiers.shift {
+                        return;
+                    }
+                    let max_x = shift_handle.max_offset().x;
+                    if max_x <= px(0.) {
+                        return;
+                    }
+                    let pixel_delta = event.delta.pixel_delta(px(20.));
+                    if pixel_delta.x != px(0.) || pixel_delta.y == px(0.) {
+                        return;
+                    }
+                    let offset = shift_handle.offset();
+                    let next_x = (offset.x + pixel_delta.y).clamp(-max_x, px(0.));
+                    if next_x != offset.x {
+                        shift_handle.set_offset(gpui::point(next_x, offset.y));
+                        window.refresh();
+                    }
+                    cx.stop_propagation();
+                })
                 .p(px(12.))
-                .pb(px(16.))
+                .pb(px(18.))
                 .child(content),
         )
-        .child(Scrollbar::horizontal(&handle))
+        .child(
+            Scrollbar::horizontal(&handle)
+                .id(SharedString::from(format!("mermaid-hbar-{source_hash:x}")))
+                .mode(ScrollbarMode::Always),
+        )
         .into_any_element()
 }
 

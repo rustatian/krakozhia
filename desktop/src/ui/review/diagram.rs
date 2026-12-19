@@ -7,7 +7,7 @@ use gpui::{
     Point, RenderOnce, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
     Window, canvas, div, px,
 };
-use gpui_component::scroll::Scrollbar;
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::{h_flex, v_flex};
 
 use crate::api::{ReviewDiagram, ReviewDiagramEdge, ReviewDiagramNode};
@@ -864,23 +864,19 @@ pub fn render_review_diagram(props: ReviewDiagramProps<'_>) -> AnyElement {
         } else {
             render_structured_diagram_mermaid_code(diagram)
         };
-        body = body.child(
-            div()
-                .id(SharedString::from(format!("{id_prefix}-code-scroll")))
-                .w_full()
-                .min_w_0()
-                .overflow_x_scroll()
-                .restrict_scroll_to_axis()
-                .p(px(12.))
-                .rounded(px(Metrics::RADIUS_MD))
-                .bg(palette.surface_2)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .font_family(MONO_FONT)
-                .text_size(px(Metrics::TYPE_DESC))
-                .text_color(palette.fg)
-                .child(code_source),
-        );
+        let code_el = div()
+            .flex_shrink_0()
+            .p(px(12.))
+            .font_family(MONO_FONT)
+            .text_size(px(Metrics::TYPE_DESC))
+            .text_color(palette.fg)
+            .child(code_source)
+            .into_any_element();
+        body = body.child(DiagramScrollViewport {
+            id: SharedString::from(format!("{id_prefix}-code-scroll")),
+            content: code_el,
+            palette,
+        });
         return surface_card(palette).child(body).into_any_element();
     }
 
@@ -1030,7 +1026,11 @@ fn diagram_scroll_viewport(
     handle: ScrollHandle,
     palette: ThemePalette,
 ) -> AnyElement {
+    let shift_handle = handle.clone();
+    let frame_id = SharedString::from(format!("{id}-frame"));
+    let hbar_id = SharedString::from(format!("{id}-hbar"));
     div()
+        .id(frame_id)
         .relative()
         .w_full()
         .min_w_0()
@@ -1047,10 +1047,34 @@ fn diagram_scroll_viewport(
                 .overflow_x_scroll()
                 .restrict_scroll_to_axis()
                 .track_scroll(&handle)
-                .pb(px(14.))
+                .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
+                    if !event.modifiers.shift {
+                        return;
+                    }
+                    let max_x = shift_handle.max_offset().x;
+                    if max_x <= px(0.) {
+                        return;
+                    }
+                    let pixel_delta = event.delta.pixel_delta(px(20.));
+                    if pixel_delta.x != px(0.) || pixel_delta.y == px(0.) {
+                        return;
+                    }
+                    let offset = shift_handle.offset();
+                    let next_x = (offset.x + pixel_delta.y).clamp(-max_x, px(0.));
+                    if next_x != offset.x {
+                        shift_handle.set_offset(gpui::point(next_x, offset.y));
+                        window.refresh();
+                    }
+                    cx.stop_propagation();
+                })
+                .pb(px(18.))
                 .child(content),
         )
-        .child(Scrollbar::horizontal(&handle))
+        .child(
+            Scrollbar::horizontal(&handle)
+                .id(hbar_id)
+                .mode(ScrollbarMode::Always),
+        )
         .into_any_element()
 }
 
@@ -1717,6 +1741,183 @@ mod tests {
         assert!(
             (after_horiz + max_x).abs() < px(1.),
             "horizontal scroll must reach full right end (-{max_x:?}), got {after_horiz:?}"
+        );
+    }
+
+    #[gpui::test]
+    async fn review_diagram_scrolls_inside_vertical_parent_with_wheel_shift_and_scrollbar(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            Context, Modifiers, Render, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point,
+            size,
+        };
+        use gpui_component::ThemeMode;
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+
+        let nodes: Vec<ReviewDiagramNode> = (1..=6)
+            .map(|i| ReviewDiagramNode {
+                id: format!("n{i}"),
+                label: format!("Stage {i} Processor"),
+                detail: format!("src/stage_{i}.rs :: run()"),
+                ..Default::default()
+            })
+            .collect();
+        let edges: Vec<ReviewDiagramEdge> = (1..6)
+            .map(|i| ReviewDiagramEdge {
+                from: format!("n{i}"),
+                to: format!("n{}", i + 1),
+                label: format!("step {i}"),
+                style: String::new(),
+            })
+            .collect();
+        let diagram = ReviewDiagram {
+            title: "Nested Six-Stage Pipeline".to_string(),
+            direction: "lr".to_string(),
+            nodes,
+            edges,
+            ..Default::default()
+        };
+
+        struct NestedHost {
+            diagram: ReviewDiagram,
+            diagram_handle: ScrollHandle,
+            parent_handle: ScrollHandle,
+        }
+        impl Render for NestedHost {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let palette = ThemePalette::for_mode(ThemeMode::Dark);
+                let layout = build_diagram_layout(&self.diagram);
+                let canvas =
+                    build_diagram_canvas(&layout, "nested-dag", palette, Rc::new(|_, _, _, _| {}));
+                let viewport = diagram_scroll_viewport(
+                    SharedString::from("nested-dag-scroll"),
+                    canvas,
+                    self.diagram_handle.clone(),
+                    palette,
+                );
+                div()
+                    .id("parent-vscroll")
+                    .w(px(600.))
+                    .h(px(400.))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&self.parent_handle)
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
+                            .child(viewport)
+                            .child(div().w_full().h(px(800.))),
+                    )
+            }
+        }
+
+        let diagram_handle = ScrollHandle::new();
+        let parent_handle = ScrollHandle::new();
+        let win = cx.add_window(|_, _| NestedHost {
+            diagram,
+            diagram_handle: diagram_handle.clone(),
+            parent_handle: parent_handle.clone(),
+        });
+        let any_win: gpui::AnyWindowHandle = win.into();
+        cx.update(|cx| {
+            let _ = any_win.update(cx, |_, window, cx| {
+                window.resize(size(px(600.), px(400.)));
+                window.draw(cx).clear(cx);
+            });
+        });
+
+        let max_x = diagram_handle.max_offset().x;
+        assert!(
+            max_x > px(0.),
+            "diagram must overflow horizontally inside vertical parent, got max_x={max_x:?}"
+        );
+
+        let wheel_pos = point(px(200.), px(100.));
+        cx.update(|cx| {
+            let _ = any_win.update(cx, |_, window, cx| {
+                let _ = window.dispatch_event(
+                    gpui::PlatformInput::Scroll(ScrollEvent {
+                        position: wheel_pos,
+                        delta: ScrollDelta::Lines(point(0., -3.)),
+                        modifiers: Modifiers::none(),
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::default(),
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            });
+        });
+        assert_eq!(
+            diagram_handle.offset().x,
+            px(0.),
+            "plain vertical wheel must not scroll diagram horizontally"
+        );
+        let parent_y_after_plain = parent_handle.offset().y;
+        assert!(
+            parent_y_after_plain < px(0.),
+            "plain vertical wheel over diagram must scroll vertical parent, got {parent_y_after_plain:?}"
+        );
+
+        cx.update(|cx| {
+            let _ = any_win.update(cx, |_, window, cx| {
+                let _ = window.dispatch_event(
+                    gpui::PlatformInput::Scroll(ScrollEvent {
+                        position: wheel_pos,
+                        delta: ScrollDelta::Lines(point(0., -5.)),
+                        modifiers: Modifiers {
+                            shift: true,
+                            ..Default::default()
+                        },
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::default(),
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            });
+        });
+        assert!(
+            diagram_handle.offset().x < px(0.),
+            "Shift+wheel must scroll diagram horizontally, got {:?}",
+            diagram_handle.offset().x
+        );
+        assert_eq!(
+            parent_handle.offset().y,
+            parent_y_after_plain,
+            "Shift+wheel over diagram must not scroll vertical parent"
+        );
+
+        let full_sweep = -(max_x + px(400.));
+        cx.update(|cx| {
+            let _ = any_win.update(cx, |_, window, cx| {
+                let _ = window.dispatch_event(
+                    gpui::PlatformInput::Scroll(ScrollEvent {
+                        position: wheel_pos,
+                        delta: ScrollDelta::Pixels(point(full_sweep, px(0.))),
+                        modifiers: Modifiers::none(),
+                        touch_phase: TouchPhase::Moved,
+                        source: ScrollSource::default(),
+                    }),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            });
+        });
+        assert!(
+            (diagram_handle.offset().x + max_x).abs() < px(1.),
+            "horizontal sweep must reach full right end (-{max_x:?}), got {:?}",
+            diagram_handle.offset().x
         );
     }
 }

@@ -61,7 +61,10 @@
     "info.foreground": "#161616",
     "link": "#a2bcff",
     "link.hover": "#c3d4fd",
-    "link.active": "#c3d4fd"
+    "link.active": "#c3d4fd",
+    "scrollbar.background": "#16161600",
+    "scrollbar.thumb.background": "#525252",
+    "scrollbar.thumb.hover.background": "#737373"
   },
   "highlight": {
     "editor.background": "#161616",

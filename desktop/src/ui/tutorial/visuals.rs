@@ -427,7 +427,7 @@ impl TutorialDetailView {
         if visuals.is_empty() {
             return None;
         }
-        let mut container = v_flex().gap(px(12.));
+        let mut container = v_flex().w_full().min_w_0().gap(px(12.));
         for (visual_index, visual) in visuals.iter().enumerate() {
             match visual.kind {
                 pb::TutorialVisualKind::Diagram => {
@@ -441,6 +441,8 @@ impl TutorialDetailView {
                         let toggle_key = diagram_key.clone();
                         container = container.child(
                             v_flex()
+                                .w_full()
+                                .min_w_0()
                                 .gap(px(6.))
                                 .when(
                                     !visual.title.is_empty() || !visual.subtitle.is_empty(),
