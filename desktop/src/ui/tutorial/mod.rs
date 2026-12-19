@@ -1,6 +1,15 @@
+pub mod detail;
+pub mod discussion;
+pub mod header;
 pub mod inbox;
+pub mod overview;
+pub mod step;
+pub mod visuals;
 
+pub use detail::TutorialDetailView;
 pub use inbox::{TutorialStatusFilter, TutorialsInboxEvent, TutorialsInboxView};
+
+use gpui_component::diff::DiffSide;
 
 use crate::pb;
 use crate::theme::{GruvboxPalette, ToneStyle};
@@ -45,6 +54,17 @@ impl TutorialCodeMode {
     }
 }
 
+/// Contextual tutorial progress and mode metrics for the bottom workspace `StatusBar`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TutorialBarMetrics {
+    pub project: String,
+    pub step_label: String,
+    pub completed_steps: usize,
+    pub total_steps: usize,
+    pub mode_label: &'static str,
+    pub build_mode: bool,
+}
+
 /// Events emitted from `TutorialDetailView` up to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TutorialDetailEvent {
@@ -74,6 +94,22 @@ pub fn parse_tutorial_notification_tag(tag: &str) -> Option<&str> {
 /// Shortens a git SHA to 7 characters for rail and header pills.
 pub fn format_short_sha(sha: &str) -> String {
     sha.trim().chars().take(7).collect()
+}
+
+/// Maps tutorial comment side to `gpui_component::diff::DiffSide`.
+pub fn tutorial_comment_side_to_diff(side: pb::CommentSide) -> DiffSide {
+    match side {
+        pb::CommentSide::Before => DiffSide::Original,
+        _ => DiffSide::Modified,
+    }
+}
+
+/// Returns human-readable author label for tutorial comments.
+pub fn comment_author_label(author: pb::CommentAuthor) -> &'static str {
+    match author {
+        pb::CommentAuthor::Agent => "Agent",
+        pb::CommentAuthor::Human | pb::CommentAuthor::Unspecified => "Human",
+    }
 }
 
 /// Maps free-form semantic tone strings (`amber`, `blue`, `green`, etc.) to Gruvbox diagram tones.

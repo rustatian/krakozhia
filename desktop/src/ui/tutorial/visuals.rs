@@ -1,0 +1,454 @@
+use std::rc::Rc;
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, px,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::text::TextView;
+use gpui_component::{Sizable as _, h_flex, v_flex};
+use gpui_kit_assets::IconName;
+
+use crate::api::{TutorialComparisonCard, TutorialExplorer, TutorialVisual};
+use crate::assets::{ICON_MICRO, ICON_ROW, lucide_icon};
+use crate::pb;
+use crate::theme::{GruvboxPalette, MONO_FONT};
+use crate::ui::review::badges::tone_pill;
+use crate::ui::review::{ReviewDiagramProps, render_review_diagram};
+
+use super::detail::{ExplorerKey, TutorialDetailView};
+use super::semantic_tone_style;
+
+fn explorer_mode_meta(mode: pb::TutorialExplorerMode) -> (&'static str, IconName) {
+    match mode {
+        pb::TutorialExplorerMode::Layout => ("Layout", IconName::Layers),
+        pb::TutorialExplorerMode::Matrix => ("Matrix", IconName::Grid2x2),
+        pb::TutorialExplorerMode::Presets | pb::TutorialExplorerMode::Unspecified => {
+            ("Presets", IconName::SlidersHorizontal)
+        }
+    }
+}
+
+fn render_visual_header(title: &str, subtitle: &str, palette: GruvboxPalette) -> gpui::Div {
+    v_flex()
+        .gap(px(2.))
+        .when(!title.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(palette.fg)
+                    .child(title.to_string()),
+            )
+        })
+        .when(!subtitle.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.fg_muted)
+                    .child(subtitle.to_string()),
+            )
+        })
+}
+
+fn render_comparison_card(card: &TutorialComparisonCard, palette: GruvboxPalette) -> gpui::Div {
+    let tone = semantic_tone_style(&card.tone, palette);
+    let mut points = v_flex().gap(px(4.));
+    for point in &card.points {
+        points = points.child(
+            h_flex()
+                .items_start()
+                .gap(px(6.))
+                .child(div().text_xs().text_color(tone.fg).child("-"))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(palette.fg_muted)
+                        .child(point.clone()),
+                ),
+        );
+    }
+
+    v_flex()
+        .flex_1()
+        .min_w(px(220.))
+        .p(px(12.))
+        .rounded(px(8.))
+        .bg(palette.surface_2)
+        .border_1()
+        .border_color(tone.border)
+        .gap(px(8.))
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(palette.fg)
+                        .child(card.title.clone()),
+                )
+                .when(!card.tone.trim().is_empty(), |el| {
+                    el.child(tone_pill(card.tone.clone(), tone.bg, tone.border, tone.fg))
+                }),
+        )
+        .when(!card.summary.is_empty(), |el| {
+            el.child(
+                div()
+                    .text_xs()
+                    .text_color(palette.fg)
+                    .child(card.summary.clone()),
+            )
+        })
+        .when(!card.points.is_empty(), |el| el.child(points))
+}
+
+impl TutorialDetailView {
+    fn render_explorer_visual(
+        &self,
+        step_index: i32,
+        visual_index: usize,
+        visual: &TutorialVisual,
+        explorer: &TutorialExplorer,
+        palette: GruvboxPalette,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let key = ExplorerKey {
+            step_index,
+            visual_index,
+        };
+        let (mode_label, mode_icon) = explorer_mode_meta(explorer.mode);
+        let selected_idx = self
+            .explorer_selection
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+            .min(explorer.items.len().saturating_sub(1));
+
+        let mut selector = match explorer.mode {
+            pb::TutorialExplorerMode::Layout => h_flex().items_stretch().flex_wrap().gap(px(6.)),
+            pb::TutorialExplorerMode::Matrix => h_flex().items_stretch().flex_wrap().gap(px(8.)),
+            pb::TutorialExplorerMode::Presets | pb::TutorialExplorerMode::Unspecified => {
+                h_flex().items_center().flex_wrap().gap(px(6.))
+            }
+        };
+
+        for (idx, item) in explorer.items.iter().enumerate() {
+            let active = idx == selected_idx;
+            let tone = semantic_tone_style(&item.tone, palette);
+            let btn_id =
+                SharedString::from(format!("tut-explorer-{step_index}-{visual_index}-{idx}"));
+            let elem = match explorer.mode {
+                pb::TutorialExplorerMode::Layout => div()
+                    .id(btn_id)
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w(px(140.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(if active { tone.bg } else { palette.surface_2 })
+                    .border_1()
+                    .border_color(if active { tone.fg } else { palette.border })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_explorer_item(key, idx, cx);
+                    }))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if active { tone.fg } else { palette.fg })
+                                    .child(item.label.clone()),
+                            )
+                            .when(!item.meta.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .font_family(MONO_FONT)
+                                        .text_color(palette.fg_muted)
+                                        .child(item.meta.clone()),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+                pb::TutorialExplorerMode::Matrix => div()
+                    .id(btn_id)
+                    .cursor_pointer()
+                    .min_w(px(160.))
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(if active { tone.bg } else { palette.surface_2 })
+                    .border_1()
+                    .border_color(if active { tone.fg } else { palette.border })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_explorer_item(key, idx, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(if active { tone.fg } else { palette.fg })
+                                    .child(item.label.clone()),
+                            )
+                            .when(!item.meta.is_empty(), |el| {
+                                el.child(tone_pill(
+                                    item.meta.clone(),
+                                    palette.surface,
+                                    palette.border,
+                                    palette.fg_muted,
+                                ))
+                            }),
+                    )
+                    .into_any_element(),
+                pb::TutorialExplorerMode::Presets | pb::TutorialExplorerMode::Unspecified => {
+                    Button::new(btn_id)
+                        .xsmall()
+                        .label(item.label.clone())
+                        .when(active, ButtonVariants::primary)
+                        .when(!active, Button::outline)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_explorer_item(key, idx, cx);
+                        }))
+                        .into_any_element()
+                }
+            };
+            selector = selector.child(elem);
+        }
+
+        let detail_panel = explorer.items.get(selected_idx).map(|item| {
+            let tone = semantic_tone_style(&item.tone, palette);
+            let mut steps_list = v_flex().gap(px(4.));
+            for (s_ix, trace) in item.steps.iter().enumerate() {
+                steps_list = steps_list.child(
+                    h_flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family(MONO_FONT)
+                                .text_color(tone.fg)
+                                .child(format!("{}.", s_ix + 1)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(palette.fg)
+                                .child(trace.clone()),
+                        ),
+                );
+            }
+
+            v_flex()
+                .p(px(12.))
+                .rounded(px(6.))
+                .bg(palette.surface_2)
+                .border_1()
+                .border_color(tone.border)
+                .gap(px(8.))
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(palette.fg)
+                                .child(item.label.clone()),
+                        )
+                        .when(!item.meta.is_empty(), |el| {
+                            el.child(tone_pill(item.meta.clone(), tone.bg, tone.border, tone.fg))
+                        }),
+                )
+                .when(!item.detail_md.trim().is_empty(), |el| {
+                    el.child(
+                        TextView::markdown(
+                            SharedString::from(format!(
+                                "tut-explorer-md-{step_index}-{visual_index}-{selected_idx}"
+                            )),
+                            item.detail_md.clone(),
+                        )
+                        .plugin(self.mermaid_plugin.clone())
+                        .selectable(true),
+                    )
+                })
+                .when(!item.steps.is_empty(), |el| el.child(steps_list))
+        });
+
+        v_flex()
+            .p(px(14.))
+            .rounded(px(8.))
+            .bg(palette.surface)
+            .border_1()
+            .border_color(palette.border)
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(render_visual_header(
+                        &visual.title,
+                        &visual.subtitle,
+                        palette,
+                    ))
+                    .child(
+                        tone_pill(
+                            mode_label,
+                            palette.surface_2,
+                            palette.border,
+                            palette.fg_muted,
+                        )
+                        .child(lucide_icon(
+                            mode_icon,
+                            px(ICON_MICRO),
+                            palette.aqua,
+                        )),
+                    ),
+            )
+            .when(!explorer.prompt.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.fg_muted)
+                        .child(explorer.prompt.clone()),
+                )
+            })
+            .when(!explorer.items.is_empty(), |el| el.child(selector))
+            .when_some(detail_panel, |el, panel| el.child(panel))
+            .into_any_element()
+    }
+
+    pub(super) fn render_step_visuals(
+        &self,
+        step_index: i32,
+        visuals: &[TutorialVisual],
+        palette: GruvboxPalette,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Div> {
+        if visuals.is_empty() {
+            return None;
+        }
+        let mut container = v_flex().gap(px(12.));
+        for (visual_index, visual) in visuals.iter().enumerate() {
+            match visual.kind {
+                pb::TutorialVisualKind::Diagram => {
+                    if let Some(diagram) = &visual.diagram
+                        && (!diagram.nodes.is_empty() || !diagram.edges.is_empty())
+                    {
+                        let diagram_key = format!("step-{step_index}-vis-{visual_index}");
+                        let show_code = self.show_diagram_code.contains(&diagram_key);
+                        let entity_toggle = cx.entity();
+                        let entity_jump = cx.entity();
+                        let toggle_key = diagram_key.clone();
+                        container = container.child(
+                            v_flex()
+                                .gap(px(6.))
+                                .when(
+                                    !visual.title.is_empty() || !visual.subtitle.is_empty(),
+                                    |el| {
+                                        el.child(render_visual_header(
+                                            &visual.title,
+                                            &visual.subtitle,
+                                            palette,
+                                        ))
+                                    },
+                                )
+                                .child(render_review_diagram(ReviewDiagramProps {
+                                    id_prefix: &diagram_key,
+                                    diagram,
+                                    fallback_mermaid: "",
+                                    show_code,
+                                    inherited_from_revision: None,
+                                    palette,
+                                    on_toggle_code: Rc::new(move |code, _, cx| {
+                                        let key = toggle_key.clone();
+                                        entity_toggle.update(cx, |this, cx| {
+                                            this.set_diagram_code_visible(&key, code, cx);
+                                        });
+                                    }),
+                                    on_jump: Rc::new(move |path, line, window, cx| {
+                                        entity_jump.update(cx, |this, cx| {
+                                            this.jump_to_file_and_line(
+                                                &path,
+                                                line,
+                                                Some(step_index),
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                                })),
+                        );
+                    }
+                }
+                pb::TutorialVisualKind::Comparison => {
+                    if !visual.cards.is_empty() {
+                        let mut grid = h_flex().items_stretch().flex_wrap().gap(px(10.));
+                        for card in &visual.cards {
+                            grid = grid.child(render_comparison_card(card, palette));
+                        }
+                        container = container.child(
+                            v_flex()
+                                .p(px(14.))
+                                .rounded(px(8.))
+                                .bg(palette.surface)
+                                .border_1()
+                                .border_color(palette.border)
+                                .gap(px(10.))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(lucide_icon(
+                                            IconName::Layers,
+                                            px(ICON_ROW),
+                                            palette.aqua,
+                                        ))
+                                        .child(render_visual_header(
+                                            &visual.title,
+                                            &visual.subtitle,
+                                            palette,
+                                        )),
+                                )
+                                .child(grid),
+                        );
+                    }
+                }
+                pb::TutorialVisualKind::Explorer => {
+                    if let Some(explorer) = &visual.explorer {
+                        container = container.child(self.render_explorer_visual(
+                            step_index,
+                            visual_index,
+                            visual,
+                            explorer,
+                            palette,
+                            cx,
+                        ));
+                    }
+                }
+                pb::TutorialVisualKind::Unspecified => {}
+            }
+        }
+        Some(container)
+    }
+}
