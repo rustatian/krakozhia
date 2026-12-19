@@ -176,7 +176,7 @@ cargo test --manifest-path desktop/Cargo.toml
 | `KRAKOZHIA_VERTEX_LOCATION` | `global` | Vertex AI location for Gemini Helium, `gemini-embedding-2`, and Discovery Engine Ranking |
 | `KRAKOZHIA_INFERENCE_TIMEOUT` | `60s` | Request timeout for Vertex AI and Discovery Engine calls |
 | `KRAKOZHIA_EMBED_MODEL` | `gemini-embedding-2` | Vertex AI embedding model (1024-dim MRL output) |
-| `KRAKOZHIA_CHAT_MODEL` | `gemini-helium` | Vertex AI chat model (`thinking_level: LOW`) for document/note metadata, peer links, and learning extraction/verification |
+| `KRAKOZHIA_CHAT_MODEL` | `gemini-helium` | Vertex AI chat model (`thinkingLevel: LOW`) for document/note metadata, peer links, and learning extraction/verification |
 | `KRAKOZHIA_RERANK_MODEL` | `semantic-ranker-default-004` | Discovery Engine cross-encoder rerank model |
 | `GOOGLE_APPLICATION_CREDENTIALS` | empty | Path to GCP service account key JSON (or use standard ADC) |
 | `KRAKOZHIA_ENRICH_WORKERS` | `1` | Background enrichment worker count |

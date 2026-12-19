@@ -523,8 +523,11 @@ func TestChatJSON(t *testing.T) {
 				if len(req.SystemInstruction.Parts) != 1 || req.SystemInstruction.Parts[0].Text != "sys prompt" {
 					t.Errorf("systemInstruction = %+v", req.SystemInstruction)
 				}
-				if req.GenerationConfig.Temperature != nil || req.GenerationConfig.TopP != nil {
-					t.Errorf("sampling overrides sent: temperature=%v topP=%v, want nil", req.GenerationConfig.Temperature, req.GenerationConfig.TopP)
+				if req.GenerationConfig.Temperature != nil {
+					t.Errorf("temperature = %v, want nil", *req.GenerationConfig.Temperature)
+				}
+				if req.GenerationConfig.TopP != nil {
+					t.Errorf("topP = %v, want nil", *req.GenerationConfig.TopP)
 				}
 				if req.GenerationConfig.ThinkingConfig.ThinkingLevel != "LOW" {
 					t.Errorf("thinkingLevel = %q, want LOW", req.GenerationConfig.ThinkingConfig.ThinkingLevel)
