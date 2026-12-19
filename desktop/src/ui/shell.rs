@@ -420,7 +420,7 @@ impl AppShell {
         self.settings = next;
         self.last_meta = Some(meta.clone());
         self.job_snapshot = JobWatchSnapshot::default();
-        self.connection_state = ConnectionState::Connected(meta.clone());
+        self.connection_state = ConnectionState::Connected(Box::new(meta.clone()));
         self.command_search
             .update(cx, |search, cx| search.clear(window, cx));
         let endpoint_changed = prev_grpc_url.trim() != cfg.grpc_url.trim();
@@ -700,7 +700,7 @@ impl AppShell {
                     match outcome {
                         Ok(meta) => {
                             this.last_meta = Some(meta.clone());
-                            this.connection_state = ConnectionState::Connected(meta);
+                            this.connection_state = ConnectionState::Connected(Box::new(meta));
                             this.meta_task = None;
                             if matches!(this.route, AppRoute::Reviews) {
                                 this.reviews_inbox.update(cx, |inbox, cx| {

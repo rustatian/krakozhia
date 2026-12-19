@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -11,9 +12,12 @@ use crate::pb::knowledge_service_client::KnowledgeServiceClient;
 use crate::pb::ops_service_client::OpsServiceClient;
 use crate::pb::review_service_client::ReviewServiceClient;
 use crate::pb::tutorial_service_client::TutorialServiceClient;
+use crate::pb::workspace_service_client::WorkspaceServiceClient;
 use crate::pb::{
-    GetMetaRequest, GetMetaResponse, JobStatus, RecordKind, SearchForm, SearchRequest,
-    SearchResponse, WatchJobsRequest, WatchJobsResponse,
+    GetMetaRequest, GetMetaResponse, JobStatus, Learning, LearningStatus, RecordKind, SearchForm,
+    SearchRequest, SearchResponse, StoreStats, UpdateLearningStatusRequest, WatchJobsRequest,
+    WatchJobsResponse, WatchWorkspaceRequest, WatchWorkspaceResponse, WorkspaceDelta,
+    WorkspaceSnapshot, watch_workspace_response,
 };
 
 use super::error::ApiError;
@@ -45,15 +49,38 @@ impl std::fmt::Debug for ConnectionConfig {
     }
 }
 
-/// Summary counts returned by `OpsService.GetMeta`.
+/// Summary counts returned by `OpsService.GetMeta` and `WorkspaceService.WatchWorkspace`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StoreSummary {
     pub documents: i64,
+    pub chunks: i64,
     pub notes: i64,
+    pub benchmarks: i64,
+    pub github_repos: i64,
+    pub github_items: i64,
     pub learnings: i64,
     pub candidate_learnings: i64,
     pub resources: i64,
     pub reviews: i64,
+    pub jobs_by_status: HashMap<String, i64>,
+}
+
+impl From<StoreStats> for StoreSummary {
+    fn from(s: StoreStats) -> Self {
+        Self {
+            documents: s.documents,
+            chunks: s.chunks,
+            notes: s.notes,
+            benchmarks: s.benchmarks,
+            github_repos: s.github_repos,
+            github_items: s.github_items,
+            learnings: s.learnings,
+            candidate_learnings: s.candidate_learnings,
+            resources: s.resources,
+            reviews: s.reviews,
+            jobs_by_status: s.jobs_by_status,
+        }
+    }
 }
 
 /// Server metadata returned by `OpsService.GetMeta`.
@@ -73,14 +100,7 @@ pub struct ServerMeta {
 
 impl From<GetMetaResponse> for ServerMeta {
     fn from(resp: GetMetaResponse) -> Self {
-        let stats = resp.stats.map(|s| StoreSummary {
-            documents: s.documents,
-            notes: s.notes,
-            learnings: s.learnings,
-            candidate_learnings: s.candidate_learnings,
-            resources: s.resources,
-            reviews: s.reviews,
-        });
+        let stats = resp.stats.map(StoreSummary::from);
         Self {
             version: resp.version,
             public_url: resp.public_url,
@@ -102,7 +122,7 @@ pub enum ConnectionState {
     #[default]
     Disconnected,
     Connecting,
-    Connected(ServerMeta),
+    Connected(Box<ServerMeta>),
     Reconnecting {
         attempt: u32,
         last_error: String,
@@ -293,6 +313,16 @@ impl<T> Drop for StreamSubscription<T> {
 /// Owns a `WatchJobs` stream task and aborts it on drop.
 pub type JobWatchSubscription = StreamSubscription<JobWatchSnapshot>;
 
+/// Decoded payload emitted by `WorkspaceService.WatchWorkspace`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorkspaceStreamItem {
+    Snapshot(Box<WorkspaceSnapshot>),
+    Delta(Box<WorkspaceDelta>),
+}
+
+/// Owns a `WatchWorkspace` stream task and aborts it on drop.
+pub type WorkspaceWatchSubscription = StreamSubscription<WorkspaceStreamItem>;
+
 /// Per-message directive produced by stream decoders for `spawn_watch_stream`.
 pub(crate) enum StreamFrame<T> {
     Skip,
@@ -390,6 +420,37 @@ impl GrpcClient {
     /// Runs hybrid vector + text search over `KnowledgeService.Search`.
     pub fn search(&self, query: SearchQuery) -> RpcCall<SearchResult> {
         self.spawn_unary(move |conn| run_search(conn, query))
+    }
+
+    /// Transitions a learning status via `KnowledgeService.UpdateLearningStatus`.
+    pub fn update_learning_status(&self, id: String, status: LearningStatus) -> RpcCall<Learning> {
+        self.spawn_unary(move |conn| run_update_learning_status(conn, id, status))
+    }
+
+    /// Subscribes to `WorkspaceService.WatchWorkspace` with exponential reconnect backoff (`500ms` to `10s`).
+    pub fn watch_workspace(&self, req: WatchWorkspaceRequest) -> WorkspaceWatchSubscription {
+        self.spawn_watch_stream(
+            64,
+            DEFAULT_INITIAL_BACKOFF,
+            STREAM_HEALTHY_RESET_AFTER,
+            "workspace stream closed",
+            move |conn| async move {
+                let mut client = workspace_client(&conn);
+                Ok(client
+                    .watch_workspace(tonic::Request::new(req))
+                    .await?
+                    .into_inner())
+            },
+            |resp: WatchWorkspaceResponse| match resp.payload {
+                Some(watch_workspace_response::Payload::Snapshot(snap)) => {
+                    StreamFrame::Item(WorkspaceStreamItem::Snapshot(Box::new(snap)))
+                }
+                Some(watch_workspace_response::Payload::Delta(delta)) => {
+                    StreamFrame::Item(WorkspaceStreamItem::Delta(Box::new(delta)))
+                }
+                None => StreamFrame::Skip,
+            },
+        )
     }
 
     pub(crate) fn spawn_unary<F, Fut, T>(&self, f: F) -> RpcCall<T>
@@ -515,6 +576,7 @@ macro_rules! configure_grpc_client {
 
 configure_grpc_client!(pub(crate) fn review_client -> ReviewServiceClient);
 configure_grpc_client!(pub(crate) fn tutorial_client -> TutorialServiceClient);
+configure_grpc_client!(pub(crate) fn workspace_client -> WorkspaceServiceClient);
 configure_grpc_client!(fn ops_client -> OpsServiceClient);
 configure_grpc_client!(fn knowledge_client -> KnowledgeServiceClient);
 
@@ -580,6 +642,23 @@ async fn run_search(conn: ActiveConnection, query: SearchQuery) -> Result<Search
         .await?
         .into_inner();
     Ok(SearchResult::from(resp))
+}
+
+async fn run_update_learning_status(
+    conn: ActiveConnection,
+    id: String,
+    status: LearningStatus,
+) -> Result<Learning, ApiError> {
+    let mut client = knowledge_client(&conn);
+    let resp = client
+        .update_learning_status(rpc_request(UpdateLearningStatusRequest {
+            id,
+            status: status as i32,
+        }))
+        .await?
+        .into_inner();
+    resp.learning
+        .ok_or_else(|| ApiError::Transport("missing updated learning in response".to_string()))
 }
 
 async fn run_watch_stream_loop<T, M, OpenFut, OpenFn, MapFn>(

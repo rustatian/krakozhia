@@ -11,9 +11,14 @@ use tonic::{Request, Response, Status};
 
 use crate::pb::knowledge_service_server::{KnowledgeService, KnowledgeServiceServer};
 use crate::pb::ops_service_server::{OpsService, OpsServiceServer};
+use crate::pb::workspace_service_server::{WorkspaceService, WorkspaceServiceServer};
 use crate::pb::{
-    GetMetaRequest, GetMetaResponse, RecordKind, SearchHit, SearchRequest, SearchResponse,
-    StoreStats, WatchJobsRequest, WatchJobsResponse,
+    GetMetaRequest, GetMetaResponse, Learning, LearningCategory, LearningStatus, RecordKind,
+    SearchHit, SearchRequest, SearchResponse, StoreStats, UpdateLearningStatusRequest,
+    UpdateLearningStatusResponse, WatchJobsRequest, WatchJobsResponse, WatchWorkspaceRequest,
+    WatchWorkspaceResponse, WorkspaceActivityItem, WorkspaceActivityKind, WorkspaceDelta,
+    WorkspaceHealth, WorkspaceJobsSnapshot, WorkspaceProjectSummary, WorkspaceSnapshot,
+    watch_workspace_response,
 };
 
 pub(crate) const TEST_BEARER_TOKEN: &str = "krakozhia-test-bearer-token";
@@ -23,6 +28,12 @@ pub(crate) struct RecordedSearch {
     pub query: String,
     pub kind: i32,
     pub limit: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordedLearningUpdate {
+    pub id: String,
+    pub status: LearningStatus,
 }
 
 pub(crate) enum MockGetMetaMode {
@@ -57,6 +68,7 @@ pub(crate) struct MockServerConfig {
     pub get_meta: MockGetMetaMode,
     pub watch_jobs: MockWatchJobsMode,
     pub search: MockSearchMode,
+    pub workspace_snapshot: Option<WorkspaceSnapshot>,
 }
 
 impl Default for MockServerConfig {
@@ -66,6 +78,7 @@ impl Default for MockServerConfig {
             get_meta: MockGetMetaMode::Normal(Some(default_store_stats())),
             watch_jobs: MockWatchJobsMode::Steady,
             search: MockSearchMode::default(),
+            workspace_snapshot: None,
         }
     }
 }
@@ -89,6 +102,9 @@ pub(crate) fn default_store_stats() -> StoreStats {
 struct MockState {
     config: MockServerConfig,
     searches: Mutex<Vec<RecordedSearch>>,
+    learning_updates: Mutex<Vec<RecordedLearningUpdate>>,
+    workspace_subscribers:
+        Mutex<Vec<tokio::sync::mpsc::UnboundedSender<Result<WatchWorkspaceResponse, Status>>>>,
     watch_attempt: AtomicU32,
     shutdown: watch::Receiver<bool>,
 }
@@ -393,6 +409,157 @@ impl KnowledgeService for MockKnowledgeService {
             degraded: false,
         }))
     }
+
+    async fn update_learning_status(
+        &self,
+        request: Request<UpdateLearningStatusRequest>,
+    ) -> Result<Response<UpdateLearningStatusResponse>, Status> {
+        require_bearer(&request)?;
+        let req = request.into_inner();
+        let status = LearningStatus::try_from(req.status).unwrap_or(LearningStatus::Unspecified);
+        self.state
+            .learning_updates
+            .lock()
+            .expect("lock mock learning updates")
+            .push(RecordedLearningUpdate {
+                id: req.id.clone(),
+                status,
+            });
+        let base = self
+            .state
+            .config
+            .workspace_snapshot
+            .as_ref()
+            .and_then(|snap| snap.candidate_learnings.iter().find(|l| l.id == req.id))
+            .cloned()
+            .unwrap_or_else(|| Learning {
+                id: req.id.clone(),
+                project: "krakozhia".to_string(),
+                languages: vec!["rust".to_string()],
+                category: LearningCategory::Engineering as i32,
+                title: format!("Learning {}", req.id),
+                content: "Keep APIs direct.".to_string(),
+                ..Default::default()
+            });
+        let updated = Learning {
+            status: req.status,
+            ..base
+        };
+        Ok(Response::new(UpdateLearningStatusResponse {
+            learning: Some(updated),
+        }))
+    }
+}
+
+fn default_workspace_snapshot(config: &MockServerConfig) -> WorkspaceSnapshot {
+    if let Some(custom) = &config.workspace_snapshot {
+        return custom.clone();
+    }
+    let stats = match &config.get_meta {
+        MockGetMetaMode::Normal(s)
+        | MockGetMetaMode::FailFirstNThenOk { stats: s, .. }
+        | MockGetMetaMode::HoldUntilNotified { stats: s, .. } => s.clone(),
+    };
+    let mut job_counts = HashMap::new();
+    job_counts.insert("done".to_string(), 3);
+    WorkspaceSnapshot {
+        seq: 1,
+        health: Some(WorkspaceHealth {
+            version: config.version.clone(),
+            public_url: "https://kb.lab.rustatian.me".to_string(),
+            temporal_ui_url: "https://temporal.lab.rustatian.me".to_string(),
+            inference_enabled: true,
+            github_sync_enabled: true,
+            temporal_enabled: true,
+            branch_sync_enabled: true,
+            database_status: "ok".to_string(),
+            inference_status: "ok".to_string(),
+            active_review_agents: 1,
+            online_tutorial_workers: 1,
+            sampled_at: None,
+        }),
+        stats,
+        reviews: Vec::new(),
+        candidate_learnings: Vec::new(),
+        tutorials: Vec::new(),
+        projects: vec![WorkspaceProjectSummary {
+            project: "krakozhia".to_string(),
+            documents: 14,
+            notes: 7,
+            active_learnings: 25,
+            candidate_learnings: 3,
+            open_reviews: 1,
+            active_tutorials: 0,
+            active_jobs: 0,
+            failed_jobs: 0,
+            benchmarks: 4,
+            last_updated_at: None,
+        }],
+        jobs: Some(WorkspaceJobsSnapshot {
+            jobs: Vec::new(),
+            counts_by_status: job_counts,
+            sampled_at: None,
+        }),
+        recent_activity: vec![WorkspaceActivityItem {
+            seq: 1,
+            kind: WorkspaceActivityKind::Document as i32,
+            action: "spec".to_string(),
+            project: "krakozhia".to_string(),
+            target_id: "krakozhia/gpui-grpc-rewrite-plan".to_string(),
+            title: "GPUI Desktop Client Plan".to_string(),
+            detail: "spec".to_string(),
+            occurred_at: None,
+        }],
+    }
+}
+
+struct MockWorkspaceService {
+    state: Arc<MockState>,
+}
+
+#[tonic::async_trait]
+impl WorkspaceService for MockWorkspaceService {
+    async fn watch_workspace(
+        &self,
+        request: Request<WatchWorkspaceRequest>,
+    ) -> Result<Response<BoxStream<WatchWorkspaceResponse>>, Status> {
+        require_bearer(&request)?;
+        let snapshot = default_workspace_snapshot(&self.state.config);
+        let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = push_tx.send(Ok(WatchWorkspaceResponse {
+            payload: Some(watch_workspace_response::Payload::Snapshot(snapshot)),
+        }));
+        self.state
+            .workspace_subscribers
+            .lock()
+            .expect("lock mock workspace subscribers")
+            .push(push_tx);
+
+        let (stream_tx, stream_rx) = tokio::sync::mpsc::channel(32);
+        let mut shutdown = self.state.shutdown.clone();
+        tokio::spawn(async move {
+            let is_stopped = |rx: &watch::Receiver<bool>| *rx.borrow();
+            while !is_stopped(&shutdown) {
+                tokio::select! {
+                    msg = push_rx.recv() => {
+                        let Some(frame) = msg else { break; };
+                        if stream_tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                    changed = shutdown.changed() => {
+                        if changed.is_err() || is_stopped(&shutdown) {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(Response::new(Box::pin(
+            tokio_stream::wrappers::ReceiverStream::new(stream_rx),
+        )))
+    }
 }
 
 pub(crate) struct MockGrpcServer {
@@ -408,6 +575,8 @@ impl MockGrpcServer {
         let state = Arc::new(MockState {
             config,
             searches: Mutex::new(Vec::new()),
+            learning_updates: Mutex::new(Vec::new()),
+            workspace_subscribers: Mutex::new(Vec::new()),
             watch_attempt: AtomicU32::new(0),
             shutdown: shutdown_rx.clone(),
         });
@@ -434,6 +603,12 @@ impl MockGrpcServer {
                 .send_compressed(CompressionEncoding::Gzip);
 
                 let kb_svc = KnowledgeServiceServer::new(MockKnowledgeService {
+                    state: Arc::clone(&state_for_server),
+                })
+                .accept_compressed(CompressionEncoding::Gzip)
+                .send_compressed(CompressionEncoding::Gzip);
+
+                let ws_svc = WorkspaceServiceServer::new(MockWorkspaceService {
                     state: state_for_server,
                 })
                 .accept_compressed(CompressionEncoding::Gzip)
@@ -443,6 +618,7 @@ impl MockGrpcServer {
                 tonic::transport::Server::builder()
                     .add_service(ops_svc)
                     .add_service(kb_svc)
+                    .add_service(ws_svc)
                     .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async move {
                         let _ = server_shutdown.wait_for(|&stopped| stopped).await;
                     })
@@ -466,6 +642,28 @@ impl MockGrpcServer {
             .lock()
             .expect("lock mock searches")
             .clone()
+    }
+
+    pub(crate) fn recorded_learning_updates(&self) -> Vec<RecordedLearningUpdate> {
+        self.state
+            .learning_updates
+            .lock()
+            .expect("lock mock learning updates")
+            .clone()
+    }
+
+    pub(crate) fn push_workspace_delta(&self, delta: WorkspaceDelta) {
+        let mut subscribers = self
+            .state
+            .workspace_subscribers
+            .lock()
+            .expect("lock mock workspace subscribers");
+        subscribers.retain(|tx| {
+            tx.send(Ok(WatchWorkspaceResponse {
+                payload: Some(watch_workspace_response::Payload::Delta(delta.clone())),
+            }))
+            .is_ok()
+        });
     }
 }
 
