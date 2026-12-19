@@ -5,9 +5,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, WeakEntity, Window, div, px,
+    AnyElement, AppContext as _, Context, DispatchPhase, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, canvas, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
@@ -16,6 +17,9 @@ use gpui_component::notification::NotificationType;
 use gpui_component::{ActiveTheme as _, h_flex};
 
 use crate::api::{ConnectionConfig, ConnectionState, GrpcClient, ServerMeta, normalize_grpc_url};
+use crate::macos_window::{
+    WindowResizeDrag, WindowResizeEdge, begin_window_resize, update_window_resize,
+};
 use crate::pb;
 use crate::state::{
     AppRoute, DesktopSettings, NavHistory, WorkspaceState, WorkspaceStore, WorkspaceStoreGlobal,
@@ -103,6 +107,7 @@ pub struct AppShell {
     pub(crate) learnings_view: Entity<LearningsView>,
     pub(crate) resources_view: Entity<ResourcesView>,
     window_handle: gpui::AnyWindowHandle,
+    active_window_resize: Option<WindowResizeDrag>,
     search_open: bool,
     pub(crate) focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -351,6 +356,7 @@ impl AppShell {
             learnings_view,
             resources_view,
             window_handle: window.window_handle(),
+            active_window_resize: None,
             search_open: false,
             focus_handle: cx.focus_handle(),
             _subscriptions: vec![
@@ -1640,7 +1646,7 @@ impl AppShell {
 }
 
 impl Render for AppShell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         struct ShellChrome {
             titlebar: AnyElement,
             rail: AnyElement,
@@ -1807,6 +1813,105 @@ impl Render for AppShell {
                     .child(workspace_body),
             );
 
+        let show_resize_handles = cfg!(target_os = "macos") && !window.is_fullscreen();
+        let active_resize = self.active_window_resize;
+        let shell = cx.entity();
+        let resize_overlay = show_resize_handles.then(|| {
+            let capture_layer = canvas(
+                |_, _, _| (),
+                move |_, (), window, _cx| {
+                    if let Some(drag) = active_resize {
+                        window.set_window_cursor_style(drag.edge.cursor());
+                    }
+                    let shell_move = shell.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        let Some(drag) = shell_move.read(cx).active_window_resize else {
+                            return;
+                        };
+                        if event.dragging() {
+                            update_window_resize(window, drag);
+                            cx.stop_propagation();
+                        } else {
+                            shell_move.update(cx, |this, cx| {
+                                this.active_window_resize = None;
+                                cx.notify();
+                            });
+                        }
+                    });
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _window, cx| {
+                        if phase != DispatchPhase::Capture || event.button != MouseButton::Left {
+                            return;
+                        }
+                        if shell.read(cx).active_window_resize.is_some() {
+                            shell.update(cx, |this, cx| {
+                                this.active_window_resize = None;
+                                cx.notify();
+                            });
+                            cx.stop_propagation();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0();
+
+            let handles = WindowResizeEdge::ALL.into_iter().map(|edge| {
+                let (id, geom) = match edge {
+                    WindowResizeEdge::Left => (
+                        "window-resize-left",
+                        div().left_0().top(px(8.)).bottom(px(10.)).w(px(6.)),
+                    ),
+                    WindowResizeEdge::Right => (
+                        "window-resize-right",
+                        div().right_0().top(px(10.)).bottom(px(10.)).w(px(6.)),
+                    ),
+                    WindowResizeEdge::Top => (
+                        "window-resize-top",
+                        div().top_0().left(px(8.)).right(px(10.)).h(px(5.)),
+                    ),
+                    WindowResizeEdge::Bottom => (
+                        "window-resize-bottom",
+                        div().bottom_0().left(px(10.)).right(px(10.)).h(px(6.)),
+                    ),
+                    WindowResizeEdge::TopLeft => (
+                        "window-resize-top-left",
+                        div().top_0().left_0().w(px(8.)).h(px(8.)),
+                    ),
+                    WindowResizeEdge::TopRight => (
+                        "window-resize-top-right",
+                        div().top_0().right_0().w(px(10.)).h(px(8.)),
+                    ),
+                    WindowResizeEdge::BottomLeft => (
+                        "window-resize-bottom-left",
+                        div().bottom_0().left_0().w(px(10.)).h(px(10.)),
+                    ),
+                    WindowResizeEdge::BottomRight => (
+                        "window-resize-bottom-right",
+                        div().bottom_0().right_0().w(px(12.)).h(px(12.)),
+                    ),
+                };
+                geom.id(id).absolute().cursor(edge.cursor()).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        if let Some(drag) = begin_window_resize(window, edge) {
+                            this.active_window_resize = Some(drag);
+                            cx.notify();
+                            cx.stop_propagation();
+                        }
+                    }),
+                )
+            });
+
+            div()
+                .absolute()
+                .inset_0()
+                .child(capture_layer)
+                .children(handles)
+        });
+
         div()
             .id("krakozhia-shell")
             .key_context(SHELL_CONTEXT)
@@ -1873,6 +1978,7 @@ impl Render for AppShell {
                     .child(chrome.rail)
                     .child(content_panel),
             )
+            .when_some(resize_overlay, |el, overlay| el.child(overlay))
             .when(self.search_open, |el| {
                 el.child(
                     div()
