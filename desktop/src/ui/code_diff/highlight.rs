@@ -4,12 +4,14 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use gpui::{HighlightStyle, Hsla, SharedString};
+use gpui_component::ThemeMode;
 use gpui_component::highlighter::{HighlightTheme, LanguageRegistry};
 use tree_sitter::{Parser, Query, QueryCursor, StreamingIterator as _};
 
 use crate::state::BoundedLru;
+use crate::theme::ThemePalette;
 
-use super::model::{DiffDocument, DiffFileStatus, DiffSide, InlineSpan};
+use super::model::{DiffDocument, DiffFileStatus, DiffLineKind, DiffSide, InlineSpan};
 
 const HIGHLIGHT_CACHE_CAPACITY: usize = 128;
 
@@ -42,11 +44,14 @@ impl SideHighlights {
     }
 }
 
-/// Cached per-line `tree-sitter` syntax highlights for both sides of a `DiffDocument`.
+pub type HighlightRun = (Range<usize>, HighlightStyle);
+
+/// Cached per-line `tree-sitter` syntax highlights and pre-merged runs for a `DiffDocument`.
 pub struct HighlightedDocument {
     original: SideHighlights,
     modified: SideHighlights,
     same_sides: bool,
+    merged_lines: Vec<Vec<Vec<HighlightRun>>>,
 }
 
 impl HighlightedDocument {
@@ -62,6 +67,14 @@ impl HighlightedDocument {
             }
             DiffSide::Modified => self.modified.get(line_1based),
         }
+    }
+
+    /// Returns pre-merged syntax + word-diff highlight runs for `(segment_ix, line_ix)`.
+    pub fn merged_line_runs(&self, segment_ix: usize, line_ix: usize) -> Option<&[HighlightRun]> {
+        self.merged_lines
+            .get(segment_ix)?
+            .get(line_ix)
+            .map(Vec::as_slice)
     }
 }
 
@@ -260,17 +273,78 @@ fn highlight_fallback_side(
     }
 }
 
-/// Computes full-file `tree-sitter` syntax highlights for `doc` against `theme`.
+fn precompute_merged_lines(
+    doc: &DiffDocument,
+    original: &SideHighlights,
+    modified: &SideHighlights,
+    same_sides: bool,
+    mode: ThemeMode,
+) -> Vec<Vec<Vec<HighlightRun>>> {
+    let palette = ThemePalette::for_mode(mode);
+    doc.segments()
+        .iter()
+        .map(|seg| {
+            seg.lines
+                .iter()
+                .map(|line| {
+                    let (side, line_no, emphasis_bg) = match line.kind {
+                        DiffLineKind::Deleted => (
+                            DiffSide::Original,
+                            line.old_line,
+                            Some(palette.diff_del_strong_bg),
+                        ),
+                        DiffLineKind::Added => (
+                            DiffSide::Modified,
+                            line.new_line,
+                            Some(palette.diff_add_strong_bg),
+                        ),
+                        DiffLineKind::Context => {
+                            if let Some(n) = line.new_line {
+                                (DiffSide::Modified, Some(n), None)
+                            } else {
+                                (DiffSide::Original, line.old_line, None)
+                            }
+                        }
+                    };
+                    let syntax_spans = line_no
+                        .map(|n| match side {
+                            DiffSide::Original if same_sides => modified.get(n),
+                            DiffSide::Original => original.get(n),
+                            DiffSide::Modified => modified.get(n),
+                        })
+                        .unwrap_or(&[]);
+                    merge_line_highlights(
+                        line.text.as_ref(),
+                        syntax_spans,
+                        &line.emphasis_ranges,
+                        emphasis_bg,
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// Computes full-file `tree-sitter` syntax highlights and pre-merged runs for `doc` against `theme`.
 pub(super) fn highlight_document_sync(
     doc: &DiffDocument,
     theme: &HighlightTheme,
+    mode: ThemeMode,
 ) -> HighlightedDocument {
     let lang = doc.language().as_ref();
     if lang.is_empty() || compiled_language(lang).is_none() {
+        let merged_lines = precompute_merged_lines(
+            doc,
+            &SideHighlights::Empty,
+            &SideHighlights::Empty,
+            false,
+            mode,
+        );
         return HighlightedDocument {
             original: SideHighlights::Empty,
             modified: SideHighlights::Empty,
             same_sides: false,
+            merged_lines,
         };
     }
 
@@ -294,10 +368,12 @@ pub(super) fn highlight_document_sync(
         SideHighlights::Empty
     };
 
+    let merged_lines = precompute_merged_lines(doc, &original, &modified, same_sides, mode);
     HighlightedDocument {
         original,
         modified,
         same_sides,
+        merged_lines,
     }
 }
 
@@ -517,8 +593,6 @@ pub(super) fn merge_line_highlights(
 
 #[cfg(test)]
 mod tests {
-    use gpui::rgb;
-
     use super::*;
     use crate::ui::code_diff::model::DiffFileStatus;
 
@@ -607,7 +681,7 @@ mod tests {
             "fn greet() {\n    let msg = \"Привет Rust\";\n}\n",
         );
 
-        let highlighted = highlight_document_sync(&doc, &theme);
+        let highlighted = highlight_document_sync(&doc, &theme, ThemeMode::Dark);
         let line1 = highlighted.line_spans(DiffSide::Modified, 1);
         assert!(!line1.is_empty());
 
@@ -622,7 +696,7 @@ mod tests {
             mod_line2_text,
             line2_syntax,
             &emphasis,
-            Some(rgb(0x012902).into()),
+            Some(ThemePalette::for_mode(ThemeMode::Dark).diff_add_strong_bg),
         );
         assert!(!merged.is_empty());
         for (idx, (range, _)) in merged.iter().enumerate() {
@@ -638,6 +712,16 @@ mod tests {
                 .iter()
                 .any(|(r, st)| r.start == rust_start && st.background_color.is_some())
         );
+
+        let added_line_ix = doc.segments()[0]
+            .lines
+            .iter()
+            .position(|l| l.kind == DiffLineKind::Added)
+            .expect("added line");
+        assert_eq!(
+            highlighted.merged_line_runs(0, added_line_ix),
+            Some(merged.as_slice())
+        );
     }
 
     #[test]
@@ -651,7 +735,7 @@ mod tests {
             "",
             "fn created() {}\n",
         );
-        let hl = highlight_document_sync(&added, &theme);
+        let hl = highlight_document_sync(&added, &theme, ThemeMode::Dark);
         assert!(!hl.line_spans(DiffSide::Modified, 1).is_empty());
         assert!(hl.line_spans(DiffSide::Original, 1).is_empty());
     }

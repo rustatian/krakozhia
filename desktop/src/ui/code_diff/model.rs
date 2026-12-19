@@ -795,29 +795,57 @@ fn push_merged_span(spans: &mut Vec<InlineSpan>, start: usize, end: usize) {
     spans.push(InlineSpan { start, end });
 }
 
-struct PairEmphasis {
+struct PairEmphasisMatch {
+    score: usize,
     old: Vec<InlineSpan>,
     new: Vec<InlineSpan>,
 }
 
-fn compute_pair_emphasis(old_text: &str, new_text: &str) -> PairEmphasis {
+fn empty_pair_match() -> PairEmphasisMatch {
+    PairEmphasisMatch {
+        score: 0,
+        old: Vec::new(),
+        new: Vec::new(),
+    }
+}
+
+fn leading_indent_len(line: &str) -> usize {
+    let trimmed = line.trim_start();
+    line.len() - trimmed.len()
+}
+
+fn is_whitespace_token(slice: &str) -> bool {
+    slice.chars().next().is_some_and(char::is_whitespace)
+}
+
+fn is_word_token(slice: &str) -> bool {
+    slice
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+}
+
+fn compute_pair_emphasis(old_text: &str, new_text: &str) -> PairEmphasisMatch {
     if old_text.is_empty()
         || new_text.is_empty()
         || old_text.len() > MAX_WORD_DIFF_LINE_BYTES
         || new_text.len() > MAX_WORD_DIFF_LINE_BYTES
     {
-        return PairEmphasis {
-            old: Vec::new(),
-            new: Vec::new(),
-        };
+        return empty_pair_match();
     }
-    let old_tokens = tokenize_line(old_text);
-    let new_tokens = tokenize_line(new_text);
+    let old_indent = leading_indent_len(old_text);
+    let new_indent = leading_indent_len(new_text);
+    let old_body = &old_text[old_indent..];
+    let new_body = &new_text[new_indent..];
+    // Indentation-only changes carry no body token diff and should not highlight blank tabs or spaces.
+    if old_body.is_empty() || new_body.is_empty() || old_body == new_body {
+        return empty_pair_match();
+    }
+
+    let old_tokens = tokenize_line(old_body);
+    let new_tokens = tokenize_line(new_body);
     if old_tokens.is_empty() || new_tokens.is_empty() {
-        return PairEmphasis {
-            old: Vec::new(),
-            new: Vec::new(),
-        };
+        return empty_pair_match();
     }
 
     let mut input = InternedInput::default();
@@ -827,26 +855,48 @@ fn compute_pair_emphasis(old_text: &str, new_text: &str) -> PairEmphasis {
 
     let removed_count = diff.count_removals() as usize;
     let added_count = diff.count_additions() as usize;
-    // Skip noisy full-line highlight when almost every token differs.
-    if (removed_count * 5 > old_tokens.len() * 4 && added_count * 5 > new_tokens.len() * 4)
-        || (removed_count == 0 && added_count == 0)
-    {
-        return PairEmphasis {
-            old: Vec::new(),
-            new: Vec::new(),
-        };
+    if removed_count == 0 && added_count == 0 {
+        return empty_pair_match();
     }
 
+    let old_non_ws_bytes: usize = old_tokens
+        .iter()
+        .filter(|t| !is_whitespace_token(t.slice))
+        .map(|t| t.slice.len())
+        .sum();
+    let new_non_ws_bytes: usize = new_tokens
+        .iter()
+        .filter(|t| !is_whitespace_token(t.slice))
+        .map(|t| t.slice.len())
+        .sum();
+    if old_non_ws_bytes == 0 || new_non_ws_bytes == 0 {
+        return empty_pair_match();
+    }
+
+    let mut unchanged_non_ws_bytes = 0usize;
+    let mut unchanged_word_tokens = 0usize;
+    let mut old_cursor = 0usize;
     let mut old_spans = Vec::new();
     let mut new_spans = Vec::new();
+
     for hunk in diff.hunks() {
         let b_start = hunk.before.start as usize;
         let b_end = hunk.before.end as usize;
+        for tok in &old_tokens[old_cursor..b_start] {
+            if !is_whitespace_token(tok.slice) {
+                unchanged_non_ws_bytes += tok.slice.len();
+                if is_word_token(tok.slice) {
+                    unchanged_word_tokens += 1;
+                }
+            }
+        }
+        old_cursor = b_end;
+
         if b_start < b_end {
             push_merged_span(
                 &mut old_spans,
-                old_tokens[b_start].start,
-                old_tokens[b_end - 1].end,
+                old_indent + old_tokens[b_start].start,
+                old_indent + old_tokens[b_end - 1].end,
             );
         }
         let a_start = hunk.after.start as usize;
@@ -854,15 +904,40 @@ fn compute_pair_emphasis(old_text: &str, new_text: &str) -> PairEmphasis {
         if a_start < a_end {
             push_merged_span(
                 &mut new_spans,
-                new_tokens[a_start].start,
-                new_tokens[a_end - 1].end,
+                new_indent + new_tokens[a_start].start,
+                new_indent + new_tokens[a_end - 1].end,
             );
         }
     }
-    PairEmphasis {
+    for tok in &old_tokens[old_cursor..] {
+        if !is_whitespace_token(tok.slice) {
+            unchanged_non_ws_bytes += tok.slice.len();
+            if is_word_token(tok.slice) {
+                unchanged_word_tokens += 1;
+            }
+        }
+    }
+
+    // Require Dice similarity >= 0.55 (`2 * unchanged / (old + new) >= 11 / 20`) on non-whitespace bytes.
+    if unchanged_non_ws_bytes < 3
+        || (unchanged_word_tokens == 0 && unchanged_non_ws_bytes < 6)
+        || unchanged_non_ws_bytes * 40 < (old_non_ws_bytes + new_non_ws_bytes) * 11
+    {
+        return empty_pair_match();
+    }
+
+    PairEmphasisMatch {
+        score: unchanged_non_ws_bytes,
         old: old_spans,
         new: new_spans,
     }
+}
+
+#[derive(Clone, Copy)]
+enum DpStep {
+    SkipOld,
+    SkipNew,
+    Match,
 }
 
 /// Computes token-level inline word-diff emphasis spans for paired deleted/added runs inside `lines`.
@@ -894,14 +969,58 @@ pub(super) fn apply_inline_word_diffs(lines: &mut [DiffLine]) {
             continue;
         }
 
-        let pair_count = del_len.min(add_len);
-        for offset in 0..pair_count {
-            let emphasis = compute_pair_emphasis(
-                lines[del_start + offset].text.as_ref(),
-                lines[add_start + offset].text.as_ref(),
-            );
-            lines[del_start + offset].emphasis_ranges = emphasis.old;
-            lines[add_start + offset].emphasis_ranges = emphasis.new;
+        let cols = add_len + 1;
+        let mut matches: Vec<Option<PairEmphasisMatch>> = Vec::with_capacity(del_len * add_len);
+        for d in 0..del_len {
+            for a in 0..add_len {
+                let candidate = compute_pair_emphasis(
+                    lines[del_start + d].text.as_ref(),
+                    lines[add_start + a].text.as_ref(),
+                );
+                matches.push((candidate.score > 0).then_some(candidate));
+            }
+        }
+
+        let mut dp = vec![0usize; (del_len + 1) * cols];
+        let mut choice = vec![DpStep::SkipOld; (del_len + 1) * cols];
+        for d in (0..del_len).rev() {
+            for a in (0..add_len).rev() {
+                let idx = d * cols + a;
+                let skip_old = dp[(d + 1) * cols + a];
+                let skip_new = dp[d * cols + (a + 1)];
+                let mut best = skip_old;
+                let mut step = DpStep::SkipOld;
+                if skip_new > best {
+                    best = skip_new;
+                    step = DpStep::SkipNew;
+                }
+                if let Some(m) = &matches[d * add_len + a] {
+                    let take = m.score + dp[(d + 1) * cols + (a + 1)];
+                    if take > best {
+                        best = take;
+                        step = DpStep::Match;
+                    }
+                }
+                dp[idx] = best;
+                choice[idx] = step;
+            }
+        }
+
+        let mut d = 0usize;
+        let mut a = 0usize;
+        while d < del_len && a < add_len {
+            match choice[d * cols + a] {
+                DpStep::SkipOld => d += 1,
+                DpStep::SkipNew => a += 1,
+                DpStep::Match => {
+                    if let Some(m) = matches[d * add_len + a].take() {
+                        lines[del_start + d].emphasis_ranges = m.old;
+                        lines[add_start + a].emphasis_ranges = m.new;
+                    }
+                    d += 1;
+                    a += 1;
+                }
+            }
         }
     }
 }
@@ -1481,6 +1600,104 @@ mod tests {
         let add_span = add.emphasis_ranges[0];
         assert_eq!(&del.text.as_ref()[del_span.start..del_span.end], "мир");
         assert_eq!(&add.text.as_ref()[add_span.start..add_span.end], "Rust");
+    }
+
+    #[test]
+    fn inline_word_diff_avoids_noise_on_go_begin_func_hunk() {
+        let before = "\
+\ttag, err := s.DB.Exec(ctx, \"UPDATE cards SET archived = true WHERE group_id = $1 AND id = $2 AND NOT archived\",
+\t\tgroupID, cardID)
+\tif err != nil {
+\t\tserverError(w, r, me.Id, err)
+\t\treturn
+\t}
+\tif tag.RowsAffected() != 1 {
+";
+        let after = "\
+\terr := pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+\t\tvar exists int
+\t\tif err := tx.QueryRow(ctx, \"SELECT 1 FROM cards WHERE group_id = $1 AND id = $2 AND NOT archived FOR UPDATE\",
+\t\t\tgroupID, cardID).Scan(&exists); err != nil {
+\t\t\treturn err
+\t\t}
+\t\tif _, err := tx.Exec(ctx, \"UPDATE cards SET archived = true WHERE group_id = $1 AND id = $2 AND NOT archived\",
+\t\t\tgroupID, cardID); err != nil {
+";
+        let doc = DiffDocument::from_snapshots(
+            "backend/internal/api/cards.go",
+            None,
+            DiffFileStatus::Modified,
+            "go",
+            before,
+            after,
+        );
+        let lines = &doc.segments()[0].lines;
+        let del_lines: Vec<&DiffLine> = lines
+            .iter()
+            .filter(|l| l.kind == DiffLineKind::Deleted)
+            .collect();
+        let add_lines: Vec<&DiffLine> = lines
+            .iter()
+            .filter(|l| l.kind == DiffLineKind::Added)
+            .collect();
+        assert_eq!(del_lines.len(), 7);
+        assert_eq!(add_lines.len(), 8);
+
+        for idx in [2usize, 3, 4, 5] {
+            assert!(
+                del_lines[idx].emphasis_ranges.is_empty(),
+                "deleted line {idx} ({:?}) should not have word-diff emphasis: {:?}",
+                del_lines[idx].text,
+                del_lines[idx].emphasis_ranges
+            );
+        }
+        for idx in [1usize, 2, 4, 5] {
+            assert!(
+                add_lines[idx].emphasis_ranges.is_empty(),
+                "added line {idx} ({:?}) should not have word-diff emphasis: {:?}",
+                add_lines[idx].text,
+                add_lines[idx].emphasis_ranges
+            );
+        }
+
+        let old_update = del_lines[0];
+        let new_update = add_lines[6];
+        let old_emphasized: Vec<&str> = old_update
+            .emphasis_ranges
+            .iter()
+            .map(|s| &old_update.text.as_ref()[s.start..s.end])
+            .collect();
+        let new_emphasized: Vec<&str> = new_update
+            .emphasis_ranges
+            .iter()
+            .map(|s| &new_update.text.as_ref()[s.start..s.end])
+            .collect();
+        assert!(
+            old_emphasized.iter().any(|s| s.contains("tag"))
+                && old_emphasized.iter().any(|s| s.contains("s.DB")),
+            "expected targeted emphasis on deleted UPDATE line, got {old_emphasized:?}"
+        );
+        assert!(
+            new_emphasized.iter().any(|s| s.contains("if _"))
+                && new_emphasized.iter().any(|s| s.contains("tx")),
+            "expected targeted emphasis on added UPDATE line, got {new_emphasized:?}"
+        );
+    }
+
+    #[test]
+    fn inline_word_diff_skips_indentation_only_changes() {
+        let doc = DiffDocument::from_snapshots(
+            "src/indent.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            "}\n",
+            "    }\n",
+        );
+        let lines = &doc.segments()[0].lines;
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].emphasis_ranges.is_empty());
+        assert!(lines[1].emphasis_ranges.is_empty());
     }
 
     #[test]

@@ -445,6 +445,11 @@ impl DiffState {
         })
     }
 
+    /// Returns the last synced annotation fingerprint so callers skip scanning rows when unchanged.
+    pub(super) fn annotation_fingerprint(&self) -> u64 {
+        self.annotation_tracking.borrow().fingerprint
+    }
+
     /// Remeasures only the rows whose attached annotations changed, preserving cached measurements elsewhere.
     pub(super) fn sync_annotations(&self, fingerprint: u64, annotated_rows: Vec<usize>) {
         let mut tracking = self.annotation_tracking.borrow_mut();
@@ -526,7 +531,7 @@ impl DiffState {
 
     pub(super) fn ensure_highlighted(
         doc: &DiffDocument,
-        dark: bool,
+        mode: ThemeMode,
         theme: Arc<HighlightTheme>,
         entity: WeakEntity<Self>,
         cx: &mut App,
@@ -536,7 +541,7 @@ impl DiffState {
         }
         let key = HighlightCacheKey {
             doc_id: doc.doc_id(),
-            dark,
+            dark: mode == ThemeMode::Dark,
         };
         match lookup_or_claim_highlight(key) {
             HighlightLookup::Hit(hit) => Some(hit),
@@ -546,7 +551,9 @@ impl DiffState {
                 let executor = cx.background_executor().clone();
                 cx.spawn(async move |cx| {
                     let highlighted = executor
-                        .spawn(async move { Arc::new(highlight_document_sync(&doc_clone, &theme)) })
+                        .spawn(async move {
+                            Arc::new(highlight_document_sync(&doc_clone, &theme, mode))
+                        })
                         .await;
                     finish_background_highlight(in_flight_guard, highlighted);
                     let _ = entity.update(cx, |_, cx| {
@@ -560,11 +567,11 @@ impl DiffState {
     }
 
     fn prefetch_initial_highlights(&self, cx: &mut Context<Self>) {
-        let dark = cx.theme().mode == ThemeMode::Dark;
+        let mode = cx.theme().mode;
         let theme = Arc::clone(&cx.theme().highlight_theme);
         let entity = cx.entity().downgrade();
         for doc in self.files.iter().take(EAGER_HIGHLIGHT_DOCS) {
-            let _ = Self::ensure_highlighted(doc, dark, Arc::clone(&theme), entity.clone(), cx);
+            let _ = Self::ensure_highlighted(doc, mode, Arc::clone(&theme), entity.clone(), cx);
         }
     }
 

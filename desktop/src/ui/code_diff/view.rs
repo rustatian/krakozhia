@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash as _, Hasher as _};
 use std::rc::Rc;
@@ -162,6 +163,7 @@ struct RenderConfig {
     on_add_annotation: Option<AddAnnotationFn>,
     overlays: OverlayIndex,
     horizontal_scroll: ScrollHandle,
+    highlight_cache: RefCell<HashMap<u64, Option<Arc<HighlightedDocument>>>>,
 }
 
 /// Virtualized OpenCode-styled code diff viewer supporting Unified and Split modes, annotations, and inline word diffs.
@@ -317,8 +319,10 @@ impl RenderOnce for Diff {
         let overlays = OverlayIndex::build(self.annotations, self.gutter_markers, self.decorations);
         let snapshot = {
             let state = self.state.read(cx);
-            let annotated_rows = overlays.annotated_row_indices(state);
-            state.sync_annotations(overlays.annotation_fingerprint, annotated_rows);
+            if overlays.annotation_fingerprint != state.annotation_fingerprint() {
+                let annotated_rows = overlays.annotated_row_indices(state);
+                state.sync_annotations(overlays.annotation_fingerprint, annotated_rows);
+            }
             RenderStateSnapshot {
                 list_state: state.list_state(),
                 horizontal_scroll: state.horizontal_scroll(),
@@ -346,6 +350,7 @@ impl RenderOnce for Diff {
             on_add_annotation: self.on_add_annotation,
             overlays,
             horizontal_scroll: horizontal.clone(),
+            highlight_cache: RefCell::new(HashMap::new()),
         });
 
         let state_for_rows = self.state.clone();
@@ -429,6 +434,25 @@ fn pin_to_viewport(el: gpui::Div, cfg: &RenderConfig) -> gpui::Div {
     }
 }
 
+fn cached_highlight_for_doc(
+    doc: &DiffDocument,
+    mode: ThemeMode,
+    highlight_theme: Arc<gpui_component::highlighter::HighlightTheme>,
+    weak_state: gpui::WeakEntity<DiffState>,
+    cfg: &RenderConfig,
+    cx: &mut App,
+) -> Option<Arc<HighlightedDocument>> {
+    let doc_id = doc.doc_id();
+    if let Some(cached) = cfg.highlight_cache.borrow().get(&doc_id) {
+        return cached.clone();
+    }
+    let loaded = DiffState::ensure_highlighted(doc, mode, highlight_theme, weak_state, cx);
+    cfg.highlight_cache
+        .borrow_mut()
+        .insert(doc_id, loaded.clone());
+    loaded
+}
+
 fn render_list_row(
     ix: usize,
     state_entity: &Entity<DiffState>,
@@ -437,7 +461,6 @@ fn render_list_row(
     cx: &mut App,
 ) -> AnyElement {
     let mode = cx.theme().mode;
-    let dark = mode == ThemeMode::Dark;
     let palette = ThemePalette::for_mode(mode);
     let highlight_theme = Arc::clone(&cx.theme().highlight_theme);
     let weak_state = state_entity.downgrade();
@@ -504,10 +527,10 @@ fn render_list_row(
             line_ix,
             ..
         } => {
-            let highlighted = cfg.syntax_highlight.then(|| {
-                DiffState::ensure_highlighted(&doc, dark, highlight_theme, weak_state, cx)
-            });
-            let highlighted_doc = highlighted.flatten();
+            let highlighted_doc = cfg
+                .syntax_highlight
+                .then(|| cached_highlight_for_doc(&doc, mode, highlight_theme, weak_state, cfg, cx))
+                .flatten();
             render_unified_line_row(
                 ix,
                 &doc,
@@ -527,10 +550,10 @@ fn render_list_row(
             right_line_ix,
             ..
         } => {
-            let highlighted = cfg.syntax_highlight.then(|| {
-                DiffState::ensure_highlighted(&doc, dark, highlight_theme, weak_state, cx)
-            });
-            let highlighted_doc = highlighted.flatten();
+            let highlighted_doc = cfg
+                .syntax_highlight
+                .then(|| cached_highlight_for_doc(&doc, mode, highlight_theme, weak_state, cfg, cx))
+                .flatten();
             render_split_line_row(
                 ix,
                 &doc,
@@ -772,29 +795,45 @@ fn resolve_line_colors(kind: DiffLineKind, palette: ThemePalette) -> LineColors 
     }
 }
 
+fn resolve_hover_bg(effective_bg: Hsla, palette: ThemePalette) -> Hsla {
+    if effective_bg.a <= 0.0 {
+        palette.hover
+    } else {
+        effective_bg.blend(palette.hover)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_code_element(
     line: &DiffLine,
-    side: DiffSide,
-    line_no: Option<usize>,
+    segment_ix: usize,
+    line_ix: usize,
+    syntax_highlight: bool,
     highlighted: Option<&HighlightedDocument>,
     emphasis_bg: Option<Hsla>,
     soft_wrap: bool,
     palette: ThemePalette,
 ) -> AnyElement {
     let text_str = line.text.as_ref();
-    let syntax_spans = highlighted
-        .and_then(|h| line_no.map(|n| h.line_spans(side, n)))
-        .unwrap_or(&[]);
-    let runs = merge_line_highlights(text_str, syntax_spans, &line.emphasis_ranges, emphasis_bg);
-
-    let styled_text = if runs.is_empty() {
-        StyledText::new(if text_str.is_empty() {
-            SharedString::from(" ")
+    let styled_text = if text_str.is_empty() {
+        StyledText::new(SharedString::from(" "))
+    } else if syntax_highlight
+        && let Some(runs) = highlighted.and_then(|h| h.merged_line_runs(segment_ix, line_ix))
+    {
+        if runs.is_empty() {
+            StyledText::new(line.text.clone())
         } else {
-            line.text.clone()
-        })
+            StyledText::new(line.text.clone()).with_highlights(runs.iter().cloned())
+        }
+    } else if !line.emphasis_ranges.is_empty() && emphasis_bg.is_some() {
+        let runs = merge_line_highlights(text_str, &[], &line.emphasis_ranges, emphasis_bg);
+        if runs.is_empty() {
+            StyledText::new(line.text.clone())
+        } else {
+            StyledText::new(line.text.clone()).with_highlights(runs)
+        }
     } else {
-        StyledText::new(line.text.clone()).with_highlights(runs)
+        StyledText::new(line.text.clone())
     };
 
     div()
@@ -844,6 +883,9 @@ fn collect_annotations_for_line<'a>(
     new_line: Option<usize>,
     kind: DiffLineKind,
 ) -> Vec<&'a DiffAnnotation> {
+    if overlays.line_annotations.is_empty() {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     if let Some(n) = old_line
         && kind != DiffLineKind::Added
@@ -927,16 +969,20 @@ fn render_unified_line_row(
     };
     let selected = sel.old || sel.new;
 
-    let dec_bg = primary_line_no.and_then(|n| {
-        cfg.overlays
-            .decoration_bg(doc.path(), primary_side, n)
-            .or_else(|| {
-                line.old_line.and_then(|old_n| {
-                    cfg.overlays
-                        .decoration_bg(doc.path(), DiffSide::Original, old_n)
+    let dec_bg = if cfg.overlays.decorations.is_empty() {
+        None
+    } else {
+        primary_line_no.and_then(|n| {
+            cfg.overlays
+                .decoration_bg(doc.path(), primary_side, n)
+                .or_else(|| {
+                    line.old_line.and_then(|old_n| {
+                        cfg.overlays
+                            .decoration_bg(doc.path(), DiffSide::Original, old_n)
+                    })
                 })
-            })
-    });
+        })
+    };
 
     let effective_bg = if selected {
         palette.info_bg
@@ -945,28 +991,31 @@ fn render_unified_line_row(
     } else {
         colors.row_bg
     };
+    let hover_bg = resolve_hover_bg(effective_bg, palette);
 
     let single_column = doc.status() == DiffFileStatus::Unchanged;
     let mut markers: Vec<&DiffGutterMarker> = Vec::new();
-    if let Some(old_n) = line.old_line
-        && line.kind != DiffLineKind::Added
-        && let Some(found) = cfg.overlays.gutter_markers.get(&LineAnchorKey {
-            path: doc.path().clone(),
-            side: DiffSide::Original,
-            line: old_n,
-        })
-    {
-        markers.extend(found.iter());
-    }
-    if let Some(new_n) = line.new_line
-        && line.kind != DiffLineKind::Deleted
-        && let Some(found) = cfg.overlays.gutter_markers.get(&LineAnchorKey {
-            path: doc.path().clone(),
-            side: DiffSide::Modified,
-            line: new_n,
-        })
-    {
-        markers.extend(found.iter());
+    if !cfg.overlays.gutter_markers.is_empty() {
+        if let Some(old_n) = line.old_line
+            && line.kind != DiffLineKind::Added
+            && let Some(found) = cfg.overlays.gutter_markers.get(&LineAnchorKey {
+                path: doc.path().clone(),
+                side: DiffSide::Original,
+                line: old_n,
+            })
+        {
+            markers.extend(found.iter());
+        }
+        if let Some(new_n) = line.new_line
+            && line.kind != DiffLineKind::Deleted
+            && let Some(found) = cfg.overlays.gutter_markers.get(&LineAnchorKey {
+                path: doc.path().clone(),
+                side: DiffSide::Modified,
+                line: new_n,
+            })
+        {
+            markers.extend(found.iter());
+        }
     }
     let marker_slot = render_marker_slot(markers, cfg, window, cx);
 
@@ -1060,8 +1109,9 @@ fn render_unified_line_row(
 
     let code_el = build_code_element(
         line,
-        primary_side,
-        primary_line_no,
+        segment_ix,
+        line_ix,
+        cfg.syntax_highlight,
         highlighted,
         colors.emphasis_bg,
         cfg.soft_wrap,
@@ -1069,13 +1119,14 @@ fn render_unified_line_row(
     );
 
     let line_row = h_flex()
+        .id(("code-diff-row", row_ix))
         .w_full()
         .min_w_0()
         .min_h(px(LINE_HEIGHT_PX))
         .items_start()
         .bg(effective_bg)
         .when(hover_line && !selected, |el| {
-            el.hover(move |s| s.bg(palette.hover))
+            el.hover(move |s| s.bg(hover_bg))
         })
         .when(cfg.change_indicator == DiffChangeIndicator::Bars, |el| {
             el.child(
@@ -1156,10 +1207,12 @@ fn render_unified_line_row(
 #[allow(clippy::too_many_arguments)]
 fn render_split_side_cell(
     row_ix: usize,
+    row_id_tag: &'static str,
     id_suffix: &'static str,
     side: DiffSide,
     doc: &DiffDocument,
-    line: Option<&DiffLine>,
+    segment_ix: usize,
+    line_ix: Option<usize>,
     highlighted: Option<&HighlightedDocument>,
     state_entity: &Entity<DiffState>,
     cfg: &Rc<RenderConfig>,
@@ -1167,7 +1220,7 @@ fn render_split_side_cell(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let Some(line) = line else {
+    let Some(line_ix) = line_ix else {
         return div()
             .flex_1()
             .min_w_0()
@@ -1175,6 +1228,7 @@ fn render_split_side_cell(
             .bg(palette.surface)
             .into_any_element();
     };
+    let line = &doc.segments()[segment_ix].lines[line_ix];
 
     let line_no = match side {
         DiffSide::Original => line.old_line,
@@ -1183,7 +1237,11 @@ fn render_split_side_cell(
     let colors = resolve_line_colors(line.kind, palette);
     let selected =
         line_no.is_some_and(|n| state_entity.read(cx).is_line_selected(doc.path(), side, n));
-    let dec_bg = line_no.and_then(|n| cfg.overlays.decoration_bg(doc.path(), side, n));
+    let dec_bg = if cfg.overlays.decorations.is_empty() {
+        None
+    } else {
+        line_no.and_then(|n| cfg.overlays.decoration_bg(doc.path(), side, n))
+    };
     let effective_bg = if selected {
         palette.info_bg
     } else if let Some(bg) = dec_bg {
@@ -1191,17 +1249,22 @@ fn render_split_side_cell(
     } else {
         colors.row_bg
     };
+    let hover_bg = resolve_hover_bg(effective_bg, palette);
 
-    let markers: Vec<&DiffGutterMarker> = line_no
-        .and_then(|n| {
-            cfg.overlays.gutter_markers.get(&LineAnchorKey {
-                path: doc.path().clone(),
-                side,
-                line: n,
+    let markers: Vec<&DiffGutterMarker> = if cfg.overlays.gutter_markers.is_empty() {
+        Vec::new()
+    } else {
+        line_no
+            .and_then(|n| {
+                cfg.overlays.gutter_markers.get(&LineAnchorKey {
+                    path: doc.path().clone(),
+                    side,
+                    line: n,
+                })
             })
-        })
-        .map(|v| v.iter().collect())
-        .unwrap_or_default();
+            .map(|v| v.iter().collect())
+            .unwrap_or_default()
+    };
     let marker_slot = render_marker_slot(markers, cfg, window, cx);
 
     let hover_line = matches!(
@@ -1252,8 +1315,9 @@ fn render_split_side_cell(
 
     let code_el = build_code_element(
         line,
-        side,
-        line_no,
+        segment_ix,
+        line_ix,
+        cfg.syntax_highlight,
         highlighted,
         colors.emphasis_bg,
         cfg.soft_wrap,
@@ -1261,13 +1325,14 @@ fn render_split_side_cell(
     );
 
     h_flex()
+        .id((row_id_tag, row_ix))
         .flex_1()
         .min_w_0()
         .min_h(px(LINE_HEIGHT_PX))
         .items_start()
         .bg(effective_bg)
         .when(hover_line && !selected, |el| {
-            el.hover(move |s| s.bg(palette.hover))
+            el.hover(move |s| s.bg(hover_bg))
         })
         .when(cfg.change_indicator == DiffChangeIndicator::Bars, |el| {
             el.child(
@@ -1358,10 +1423,12 @@ fn render_split_line_row(
 
     let left_cell = render_split_side_cell(
         row_ix,
+        "code-diff-split-left-row",
         "code-diff-split-add-left",
         DiffSide::Original,
         doc,
-        left_line,
+        segment_ix,
+        left_line_ix,
         highlighted,
         state_entity,
         cfg,
@@ -1371,10 +1438,12 @@ fn render_split_line_row(
     );
     let right_cell = render_split_side_cell(
         row_ix,
+        "code-diff-split-right-row",
         "code-diff-split-add-right",
         DiffSide::Modified,
         doc,
-        right_line,
+        segment_ix,
+        right_line_ix,
         highlighted,
         state_entity,
         cfg,
@@ -1393,30 +1462,32 @@ fn render_split_line_row(
 
     let mut anns: Vec<SplitAnnotationEntry<'_>> = Vec::new();
     let mut has_original = false;
-    if let Some(old_n) = left_line.and_then(|l| l.old_line)
-        && let Some(found) = cfg.overlays.line_annotations.get(&LineAnchorKey {
-            path: doc.path().clone(),
-            side: DiffSide::Original,
-            line: old_n,
-        })
-    {
-        has_original = true;
-        anns.extend(found.iter().map(|ann| SplitAnnotationEntry {
-            side: DiffSide::Original,
-            ann,
-        }));
-    }
-    if let Some(new_n) = right_line.and_then(|l| l.new_line)
-        && let Some(found) = cfg.overlays.line_annotations.get(&LineAnchorKey {
-            path: doc.path().clone(),
-            side: DiffSide::Modified,
-            line: new_n,
-        })
-    {
-        anns.extend(found.iter().map(|ann| SplitAnnotationEntry {
-            side: DiffSide::Modified,
-            ann,
-        }));
+    if !cfg.overlays.line_annotations.is_empty() {
+        if let Some(old_n) = left_line.and_then(|l| l.old_line)
+            && let Some(found) = cfg.overlays.line_annotations.get(&LineAnchorKey {
+                path: doc.path().clone(),
+                side: DiffSide::Original,
+                line: old_n,
+            })
+        {
+            has_original = true;
+            anns.extend(found.iter().map(|ann| SplitAnnotationEntry {
+                side: DiffSide::Original,
+                ann,
+            }));
+        }
+        if let Some(new_n) = right_line.and_then(|l| l.new_line)
+            && let Some(found) = cfg.overlays.line_annotations.get(&LineAnchorKey {
+                path: doc.path().clone(),
+                side: DiffSide::Modified,
+                line: new_n,
+            })
+        {
+            anns.extend(found.iter().map(|ann| SplitAnnotationEntry {
+                side: DiffSide::Modified,
+                ann,
+            }));
+        }
     }
 
     if !anns.is_empty()
@@ -1448,4 +1519,85 @@ fn render_split_line_row(
     }
 
     split_row.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use gpui::{AppContext as _, Context, Modifiers, Render, TestAppContext, point};
+    use gpui_component::Root;
+
+    use super::*;
+    use crate::test_support::draw_frames;
+
+    #[test]
+    fn resolve_hover_bg_preserves_diff_hue_and_handles_transparent_rows() {
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            let palette = ThemePalette::for_mode(mode);
+            let ctx_hover = resolve_hover_bg(gpui::transparent_black(), palette);
+            assert_eq!(ctx_hover, palette.hover);
+
+            let add_hover = resolve_hover_bg(palette.diff_add_bg, palette);
+            assert_ne!(add_hover, palette.hover);
+            assert_ne!(add_hover, palette.diff_add_bg);
+            assert_eq!(add_hover, palette.diff_add_bg.blend(palette.hover));
+
+            let del_hover = resolve_hover_bg(palette.diff_del_bg, palette);
+            assert_ne!(del_hover, palette.hover);
+            assert_ne!(del_hover, palette.diff_del_bg);
+            assert_eq!(del_hover, palette.diff_del_bg.blend(palette.hover));
+        }
+    }
+
+    struct HoverProbeView {
+        diff_state: Entity<DiffState>,
+        render_count: Rc<Cell<usize>>,
+    }
+
+    impl Render for HoverProbeView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            self.render_count.set(self.render_count.get() + 1);
+            div().size_full().child(
+                Diff::new(&self.diff_state)
+                    .size_full()
+                    .syntax_highlight(false),
+            )
+        }
+    }
+
+    #[gpui::test]
+    async fn diff_code_line_hover_notifies_view_on_mouse_move(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+        });
+        let doc = DiffDocument::from_snapshots(
+            "src/hover.rs",
+            None,
+            DiffFileStatus::Modified,
+            "rust",
+            "fn alpha() { let x = 1; }\n",
+            "fn alpha() { let x = 2; }\n",
+        );
+        let render_count = Rc::new(Cell::new(0usize));
+        let count_for_view = Rc::clone(&render_count);
+        let (_root, visual_cx) = cx.add_window_view(move |window, cx| {
+            let diff_state = cx.new(|cx| DiffState::new(vec![doc], cx));
+            let probe = cx.new(|_| HoverProbeView {
+                diff_state,
+                render_count: count_for_view,
+            });
+            Root::new(probe, window, cx)
+        });
+        draw_frames(visual_cx, 3);
+        let before_hover = render_count.get();
+
+        // Point inside the code text area of row 1 (past the 141px gutter and below the 36px file header).
+        visual_cx.simulate_mouse_move(point(px(320.), px(46.)), None, Modifiers::default());
+        draw_frames(visual_cx, 2);
+        assert!(
+            render_count.get() > before_hover,
+            "hovering over the code text area must trigger a hover redraw"
+        );
+    }
 }
