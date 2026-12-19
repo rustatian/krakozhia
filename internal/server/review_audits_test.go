@@ -1,15 +1,12 @@
 package server_test
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	json "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,9 +16,11 @@ import (
 	"go.temporal.io/sdk/temporal"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/reviewsvc"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/tutorialsvc"
 )
 
 type startedAuditCall struct {
@@ -156,41 +155,6 @@ func newAuditTestHarness(t *testing.T) *auditTestHarness {
 	return &auditTestHarness{t: t, store: s, srv: srv, wf: fakeWF, ts: ts, session: session}
 }
 
-func (h *auditTestHarness) doJSON(method, path, token string, payload, dst any) int {
-	h.t.Helper()
-	var body []byte
-	if payload != nil {
-		var err error
-		body, err = json.Marshal(payload)
-		if err != nil {
-			h.t.Fatalf("marshal %s %s: %v", method, path, err)
-		}
-	}
-	req, err := http.NewRequestWithContext(h.t.Context(), method, h.ts.URL+path, bytes.NewReader(body))
-	if err != nil {
-		h.t.Fatalf("new request %s %s: %v", method, path, err)
-	}
-	if payload != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	} else {
-		req.Header.Set("Origin", h.ts.URL)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		h.t.Fatalf("do %s %s: %v", method, path, err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	if dst != nil && resp.StatusCode < 300 {
-		if err := json.UnmarshalRead(resp.Body, dst); err != nil {
-			h.t.Fatalf("decode %s %s: %v", method, path, err)
-		}
-	}
-	return resp.StatusCode
-}
-
 func (h *auditTestHarness) callMCP(name string, args any) *mcp.CallToolResult {
 	h.t.Helper()
 	res, err := h.session.CallTool(h.t.Context(), &mcp.CallToolParams{Name: name, Arguments: args})
@@ -202,8 +166,7 @@ func (h *auditTestHarness) callMCP(name string, args any) *mcp.CallToolResult {
 
 func (h *auditTestHarness) createSampleReview() api.CreateReviewResponse {
 	h.t.Helper()
-	var created api.CreateReviewResponse
-	status := h.doJSON(http.MethodPost, "/api/v1/reviews", "secret-token-123", api.CreateReviewRequest{
+	created, err := h.srv.Reviews().Create(h.t.Context(), &store.CreateReviewInput{
 		Project: "krakozhia",
 		Title:   "feat: durable agent audit",
 		Branch:  "feat/audit",
@@ -220,130 +183,11 @@ func (h *auditTestHarness) createSampleReview() api.CreateReviewResponse {
 				UnifiedDiff:  "--- /dev/null\n+++ b/worker.go\n@@ -0,0 +1,5 @@\n+package worker\n+\n+func Run(n int) int {\n+\treturn n + 1\n+}\n",
 			},
 		},
-	}, &created)
-	if status != http.StatusOK {
-		h.t.Fatalf("create review status = %d", status)
+	})
+	if err != nil {
+		h.t.Fatalf("create review: %v", err)
 	}
 	return created
-}
-
-func TestReviewAuditsHTTPAuthAndOrigin(t *testing.T) {
-	t.Parallel()
-
-	srv := server.New(server.Config{
-		Inference: &fakeInference{},
-		Token:     "secret-token-123",
-		PublicURL: "https://kb.example.com/",
-		Version:   "test",
-	})
-	h := srv.Handler()
-
-	cases := []struct {
-		name        string
-		method      string
-		path        string
-		authHeader  string
-		secFetch    string
-		body        string
-		wantStatus  int
-		wantContain string
-	}{
-		{
-			name:       "authed start audit requires bearer token",
-			method:     http.MethodPost,
-			path:       "/api/v1/reviews/rev_abc/audits",
-			body:       `{}`,
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:       "authed finalize audit requires bearer token",
-			method:     http.MethodPost,
-			path:       "/api/v1/reviews/rev_abc/audits/aud_1/finalize",
-			body:       `{}`,
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:        "authed start audit returns 503 when store is unconfigured",
-			method:      http.MethodPost,
-			path:        "/api/v1/reviews/rev_abc/audits",
-			authHeader:  "Bearer secret-token-123",
-			body:        `{}`,
-			wantStatus:  http.StatusServiceUnavailable,
-			wantContain: "store unavailable",
-		},
-		{
-			name:       "cross-site browser start audit rejected with 403",
-			method:     http.MethodPost,
-			path:       "/reviews/rev_abc/htmx/audits/start",
-			secFetch:   "cross-site",
-			wantStatus: http.StatusForbidden,
-		},
-		{
-			name:       "authed audit-context requires bearer token",
-			method:     http.MethodGet,
-			path:       "/api/v1/reviews/rev_abc/audit-context",
-			wantStatus: http.StatusUnauthorized,
-		},
-		{
-			name:       "cross-site browser fix-plan rejected with 403",
-			method:     http.MethodPost,
-			path:       "/reviews/rev_abc/htmx/audits/aud_1/fix-plan",
-			secFetch:   "cross-site",
-			wantStatus: http.StatusForbidden,
-		},
-		{
-			name:       "cross-site browser finding decision rejected with 403",
-			method:     http.MethodPost,
-			path:       "/reviews/rev_abc/htmx/audits/aud_1/findings/1/decision",
-			secFetch:   "cross-site",
-			wantStatus: http.StatusForbidden,
-		},
-		{
-			name:       "cross-site browser delete review rejected with 403",
-			method:     http.MethodDelete,
-			path:       "/reviews/rev_abc/htmx",
-			secFetch:   "cross-site",
-			wantStatus: http.StatusForbidden,
-		},
-		{
-			name:        "authed retry returns 503 when temporal is unconfigured",
-			method:      http.MethodPost,
-			path:        "/api/v1/reviews/rev_abc/audits/aud_1/runs/codex/retry",
-			authHeader:  "Bearer secret-token-123",
-			wantStatus:  http.StatusServiceUnavailable,
-			wantContain: "temporal audit workflow is not configured",
-		},
-		{
-			name:        "authed ask returns 503 when temporal is unconfigured",
-			method:      http.MethodPost,
-			path:        "/api/v1/reviews/rev_abc/audits/aud_1/findings/1/ask",
-			authHeader:  "Bearer secret-token-123",
-			body:        `{"body_md":"check caller"}`,
-			wantStatus:  http.StatusServiceUnavailable,
-			wantContain: "temporal audit workflow is not configured",
-		},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
-			if tc.authHeader != "" {
-				req.Header.Set("Authorization", tc.authHeader)
-			}
-			if tc.secFetch != "" {
-				req.Header.Set("Sec-Fetch-Site", tc.secFetch)
-			}
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-			if rec.Code != tc.wantStatus {
-				t.Fatalf("status = %d, want %d (body=%s)", rec.Code, tc.wantStatus, rec.Body.String())
-			}
-			if tc.wantContain != "" && !strings.Contains(rec.Body.String(), tc.wantContain) {
-				t.Fatalf("body = %q, want substring %q", rec.Body.String(), tc.wantContain)
-			}
-		})
-	}
 }
 
 func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
@@ -387,20 +231,27 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 
 	watchCtx, cancelWatch := context.WithCancel(ctx)
 	t.Cleanup(cancelWatch)
-	agentCh := openSSEStream(t, watchCtx, h.ts.URL+"/api/v1/reviews/"+created.ReviewID+"/events", "secret-token-123")
+	agentCh, _ := openReviewWatch(t, watchCtx, h.srv.Reviews(), reviewsvc.WatchOptions{
+		ReviewID: created.ReviewID,
+		IsAgent:  true,
+	})
 
 	auditID := autoAudit.input.AuditID
-	status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/status", created.ReviewID, auditID), "secret-token-123", api.UpdateReviewAuditRunRequest{
+	if _, err := h.srv.Reviews().UpdateAuditRunStatus(ctx, &store.UpdateReviewAuditRunInput{
+		ReviewID:     created.ReviewID,
+		AuditID:      auditID,
+		Reviewer:     store.ReviewerAgy,
 		Status:       store.AuditRunStatusRunning,
 		StageMessage: "Analyzing worker.go",
 		SessionID:    "agy-sess-1",
-	}, nil)
-	if status != http.StatusOK {
-		t.Fatalf("update run status = %d", status)
+	}); err != nil {
+		t.Fatalf("UpdateAuditRunStatus(agy): %v", err)
 	}
 
-	var afterComplete api.ReviewAuditDetailResponse
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/complete", created.ReviewID, auditID), "secret-token-123", api.CompleteReviewAuditRunRequest{
+	afterComplete, err := h.srv.Reviews().CompleteAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  created.ReviewID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerAgy,
 		SessionID: "agy-sess-1",
 		SummaryMD: "Found integer overflow.",
 		Findings: []store.ReviewFindingInput{
@@ -418,41 +269,47 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 				SuggestedFixMD: "Check n == math.MaxInt.",
 			},
 		},
-	}, &afterComplete)
-	if status != http.StatusOK || len(afterComplete.Findings) != 1 {
-		t.Fatalf("complete agy status=%d findings=%d", status, len(afterComplete.Findings))
+	})
+	if err != nil || len(afterComplete.Findings) != 1 {
+		t.Fatalf("CompleteAuditRun(agy) err=%v findings=%d", err, len(afterComplete.Findings))
 	}
 	findingID := afterComplete.Findings[0].ID
 
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/complete", created.ReviewID, auditID), "secret-token-123", api.CompleteReviewAuditRunRequest{
+	if _, err := h.srv.Reviews().CompleteAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  created.ReviewID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerCodex,
 		SessionID: "codex-sess-1",
 		SummaryMD: "No additional findings.",
 		Findings:  []store.ReviewFindingInput{},
-	}, nil)
-	if status != http.StatusOK {
-		t.Fatalf("complete codex status = %d", status)
+	}); err != nil {
+		t.Fatalf("CompleteAuditRun(codex): %v", err)
 	}
 
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", created.ReviewID, auditID), "secret-token-123", nil, nil)
-	if status != http.StatusOK {
-		t.Fatalf("finalize status = %d", status)
+	if _, err := h.srv.Reviews().FinalizeAudit(ctx, &store.FinalizeReviewAuditInput{
+		ReviewID: created.ReviewID,
+		AuditID:  auditID,
+	}); err != nil {
+		t.Fatalf("FinalizeAudit: %v", err)
 	}
 
-	waitSSEEvent(t, agentCh, func(ev api.ReviewEvent) bool {
+	waitReviewEvent(t, agentCh, func(ev api.ReviewEvent) bool {
 		return ev.Event == "agent_review.ready_for_triage" && ev.AuditID == auditID
 	}, "live agent watcher wakes on agent_review.ready_for_triage")
 
 	reconnCtx, cancelReconn := context.WithCancel(ctx)
-	reconnCh := openSSEStream(t, reconnCtx, h.ts.URL+"/api/v1/reviews/"+created.ReviewID+"/events", "secret-token-123")
-	waitSSEEvent(t, reconnCh, func(ev api.ReviewEvent) bool {
+	reconnCh, _ := openReviewWatch(t, reconnCtx, h.srv.Reviews(), reviewsvc.WatchOptions{
+		ReviewID: created.ReviewID,
+		IsAgent:  true,
+	})
+	waitReviewEvent(t, reconnCh, func(ev api.ReviewEvent) bool {
 		return ev.Event == "agent_review.ready_for_triage" && ev.AuditID == auditID
 	}, "reconnecting agent watcher replays agent_review.ready_for_triage")
 	cancelReconn()
 
-	var detail api.ReviewDetailResponse
-	status = h.doJSON(http.MethodGet, "/api/v1/reviews/"+created.ReviewID, "secret-token-123", nil, &detail)
-	if status != http.StatusOK || detail.LatestAudit == nil || !strings.Contains(detail.AuditWorkflowURL, "https://temporal.example.com/") {
-		t.Fatalf("unexpected review detail audit fields: status=%d wfURL=%q latest=%+v", status, detail.AuditWorkflowURL, detail.LatestAudit)
+	detailPayload, err := h.srv.Reviews().GetDetail(ctx, created.ReviewID, 0, 0)
+	if err != nil || detailPayload.Detail.LatestAudit == nil || !strings.Contains(detailPayload.Detail.AuditWorkflowURL, "https://temporal.example.com/") {
+		t.Fatalf("unexpected review detail audit fields: err=%v wfURL=%q latest=%+v", err, detailPayload.Detail.AuditWorkflowURL, detailPayload.Detail.LatestAudit)
 	}
 
 	if res := h.callMCP("get_review_findings", struct {
@@ -481,13 +338,15 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		t.Fatalf("expected second main-agent challenge to fail due to 1-round cap")
 	}
 
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/reply", created.ReviewID, auditID, findingID), "secret-token-123", api.ReplyReviewFindingRequest{
-		Reviewer: store.ReviewerAgy,
-		Stance:   store.FindingStanceMaintained,
-		BodyMD:   "Run is exported, so external callers can still pass math.MaxInt.",
-	}, nil)
-	if status != http.StatusOK {
-		t.Fatalf("finding reply status = %d", status)
+	if _, err := h.srv.Reviews().ReplyFinding(ctx, &store.RecordReviewFindingReplyInput{
+		ReviewID:  created.ReviewID,
+		AuditID:   auditID,
+		FindingID: findingID,
+		Reviewer:  store.ReviewerAgy,
+		Stance:    store.FindingStanceMaintained,
+		BodyMD:    "Run is exported, so external callers can still pass math.MaxInt.",
+	}); err != nil {
+		t.Fatalf("ReplyFinding: %v", err)
 	}
 
 	if res := h.callMCP("triage_review_findings", struct {
@@ -512,46 +371,37 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 	}
 
 	// Ask validates auditID match and works even after main-agent rebuttal cap.
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/aud_wrong/findings/%d/ask", created.ReviewID, findingID), "secret-token-123", api.AskReviewFindingRequest{
-		BodyMD: "Wrong audit ID",
-	}, nil)
-	if status != http.StatusNotFound {
-		t.Fatalf("ask with mismatched auditID status = %d, want 404", status)
+	if _, err := h.srv.Reviews().AskFinding(ctx, created.ReviewID, "aud_wrong", findingID, "Wrong audit ID"); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("AskFinding with mismatched auditID err = %v, want %v", err, store.ErrNotFound)
 	}
 	// Human ask rolls back its message cleanly when Temporal rejects the Update.
 	h.wf.mu.Lock()
 	h.wf.followupErr = temporal.NewNonRetryableApplicationError("reviewer has not completed review yet", reviewwf.ErrTypeUpdateRejected, nil)
 	h.wf.mu.Unlock()
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "secret-token-123", api.AskReviewFindingRequest{
-		BodyMD: "Rejected question.",
-	}, nil)
-	if status != http.StatusConflict {
-		t.Fatalf("human ask on Temporal validation rejection status = %d, want 409", status)
+	if _, err := h.srv.Reviews().AskFinding(ctx, created.ReviewID, auditID, findingID, "Rejected question."); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("AskFinding on Temporal validation rejection err = %v, want %v", err, store.ErrConflict)
 	}
 	h.wf.mu.Lock()
 	h.wf.followupErr = temporal.NewNonRetryableApplicationError("unexpected activity invalid input", reviewwf.ErrTypeInvalidInput, nil)
 	h.wf.mu.Unlock()
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "secret-token-123", api.AskReviewFindingRequest{
-		BodyMD: "InvalidInput non-rejection question.",
-	}, nil)
-	if status != http.StatusInternalServerError {
-		t.Fatalf("human ask on non-rejection InvalidInput status = %d, want 500", status)
+	if _, err := h.srv.Reviews().AskFinding(ctx, created.ReviewID, auditID, findingID, "InvalidInput non-rejection question."); err == nil || errors.Is(err, store.ErrConflict) {
+		t.Fatalf("AskFinding on non-rejection InvalidInput err = %v, want non-conflict ApplicationError", err)
+	} else if appErr, ok := errors.AsType[*temporal.ApplicationError](err); !ok || appErr.Type() != reviewwf.ErrTypeInvalidInput {
+		t.Fatalf("AskFinding on non-rejection InvalidInput err = %v, want ApplicationError(%s)", err, reviewwf.ErrTypeInvalidInput)
 	}
+	errTemporalUnavailable := errors.New("temporal unavailable")
 	h.wf.mu.Lock()
-	h.wf.followupErr = errors.New("temporal unavailable")
+	h.wf.followupErr = errTemporalUnavailable
 	h.wf.mu.Unlock()
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "secret-token-123", api.AskReviewFindingRequest{
-		BodyMD: "Transient failed question.",
-	}, nil)
-	if status != http.StatusInternalServerError {
-		t.Fatalf("human ask on update error status = %d, want 500", status)
+	if _, err := h.srv.Reviews().AskFinding(ctx, created.ReviewID, auditID, findingID, "Transient failed question."); !errors.Is(err, errTemporalUnavailable) || errors.Is(err, store.ErrConflict) {
+		t.Fatalf("AskFinding on update error err = %v, want %v", err, errTemporalUnavailable)
 	}
 	h.wf.mu.Lock()
 	h.wf.followupErr = nil
 	h.wf.mu.Unlock()
-	afterFailedAsk, err := h.store.GetReviewAudit(ctx, created.ReviewID, auditID)
+	afterFailedAsk, err := h.srv.Reviews().GetAudit(ctx, created.ReviewID, auditID)
 	if err != nil {
-		t.Fatalf("GetReviewAudit after failed ask: %v", err)
+		t.Fatalf("GetAudit after failed ask: %v", err)
 	}
 	for _, m := range afterFailedAsk.Findings[0].Messages {
 		if m.BodyMD == "Transient failed question." || m.BodyMD == "Rejected question." || m.BodyMD == "InvalidInput non-rejection question." {
@@ -559,35 +409,32 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 		}
 	}
 
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/ask", created.ReviewID, auditID, findingID), "secret-token-123", api.AskReviewFindingRequest{
-		BodyMD: "Should we return an error or saturate?",
-	}, nil)
-	if status != http.StatusOK {
-		t.Fatalf("human ask status = %d, want 200", status)
+	if _, err := h.srv.Reviews().AskFinding(ctx, created.ReviewID, auditID, findingID, "Should we return an error or saturate?"); err != nil {
+		t.Fatalf("AskFinding: %v", err)
 	}
 
 	// Fix plan wakes live & reconnecting watchers, and Rev 2 push preserves fixes_approved for mark_findings_fixed.
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "secret-token-123", api.SubmitReviewFixPlanRequest{
-		ApprovedFindingIDs: []int64{findingID},
-	}, nil)
-	if status != http.StatusOK {
-		t.Fatalf("fix-plan status = %d, want 200", status)
+	if _, err := h.srv.Reviews().SubmitFixPlan(ctx, created.ReviewID, auditID, []int64{findingID}, false); err != nil {
+		t.Fatalf("SubmitFixPlan: %v", err)
 	}
 
-	waitSSEEvent(t, agentCh, func(ev api.ReviewEvent) bool {
+	waitReviewEvent(t, agentCh, func(ev api.ReviewEvent) bool {
 		return ev.Event == "findings.fix_approved" && ev.AuditID == auditID
 	}, "live agent watcher wakes on findings.fix_approved")
 
 	reconn2Ctx, cancelReconn2 := context.WithCancel(ctx)
-	reconn2Ch := openSSEStream(t, reconn2Ctx, h.ts.URL+"/api/v1/reviews/"+created.ReviewID+"/events", "secret-token-123")
-	waitSSEEvent(t, reconn2Ch, func(ev api.ReviewEvent) bool {
+	reconn2Ch, _ := openReviewWatch(t, reconn2Ctx, h.srv.Reviews(), reviewsvc.WatchOptions{
+		ReviewID: created.ReviewID,
+		IsAgent:  true,
+	})
+	waitReviewEvent(t, reconn2Ch, func(ev api.ReviewEvent) bool {
 		return ev.Event == "findings.fix_approved" && ev.AuditID == auditID
 	}, "reconnecting agent watcher replays findings.fix_approved")
 	cancelReconn2()
 
-	var rev2 api.CreateReviewResponse
-	status = h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", api.AddReviewRevisionRequest{
-		HeadSHA: "333",
+	rev2, err := h.srv.Reviews().AddRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: created.ReviewID,
+		HeadSHA:  "333",
 		Files: []store.ReviewFileInput{
 			{
 				Path:         "worker.go",
@@ -598,9 +445,9 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 				UnifiedDiff:  "--- /dev/null\n+++ b/worker.go\n@@ -0,0 +1,10 @@\n+package worker\n+\n+import \"math\"\n+\n+func Run(n int) int {\n+\tif n == math.MaxInt {\n+\t\treturn n\n+\t}\n+\treturn n + 1\n+}\n",
 			},
 		},
-	}, &rev2)
-	if status != http.StatusOK || rev2.Revision != 2 {
-		t.Fatalf("push rev 2 status=%d rev=%d", status, rev2.Revision)
+	})
+	if err != nil || rev2.Revision != 2 {
+		t.Fatalf("AddRevision(2) err=%v rev=%d", err, rev2.Revision)
 	}
 
 	if res := h.callMCP("mark_findings_fixed", struct {
@@ -627,6 +474,7 @@ func TestServerReviewAuditPass1TriageAndWatchReplay(t *testing.T) {
 
 func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	h := newAuditTestHarness(t)
+	ctx := t.Context()
 	created := h.createSampleReview()
 
 	h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
@@ -642,8 +490,9 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 	}
 
 	// Push Rev 2 and promote ready.
-	status := h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", api.AddReviewRevisionRequest{
-		HeadSHA: "333",
+	if _, err := h.srv.Reviews().AddRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: created.ReviewID,
+		HeadSHA:  "333",
 		Files: []store.ReviewFileInput{
 			{
 				Path:         "worker.go",
@@ -654,9 +503,8 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 				UnifiedDiff:  "--- /dev/null\n+++ b/worker.go\n@@ -0,0 +1,5 @@\n+package worker\n+\n+func Run(n int) int {\n+\treturn n\n+}\n",
 			},
 		},
-	}, nil)
-	if status != http.StatusOK {
-		t.Fatalf("push rev 2 status = %d", status)
+	}); err != nil {
+		t.Fatalf("AddRevision(2): %v", err)
 	}
 	h.callMCP("save_review_notes", api.SaveReviewNotesRequest{
 		ReviewID:      created.ReviewID,
@@ -667,57 +515,59 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 		ReadingOrder:  []string{"worker.go"},
 	})
 
-	// Start manual delta audit on Rev 2, complete agy with 0 findings, and reconcile timed-out codex via FinalizeReviewAuditRequest.
-	var deltaResp api.ReviewAuditDetailResponse
-	status = h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/audits", "secret-token-123", api.StartReviewAuditRequest{
+	// Start manual delta audit on Rev 2, complete agy with 0 findings, and reconcile timed-out codex via FinalizeReviewAuditInput.
+	deltaResp, err := h.srv.Reviews().StartAudit(ctx, created.ReviewID, &api.StartReviewAuditRequest{
 		Revision: 2,
 		Mode:     store.AuditModeDelta,
-	}, &deltaResp)
-	if status != http.StatusOK || deltaResp.Audit.Mode != store.AuditModeDelta || deltaResp.Audit.BaseRevision != 1 {
-		t.Fatalf("start delta audit status=%d audit=%+v", status, deltaResp.Audit)
+	})
+	if err != nil || deltaResp.Audit.Mode != store.AuditModeDelta || deltaResp.Audit.BaseRevision != 1 {
+		t.Fatalf("StartAudit(delta) err=%v audit=%+v", err, deltaResp.Audit)
 	}
 
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/complete", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", api.CompleteReviewAuditRunRequest{
+	if _, err := h.srv.Reviews().CompleteAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  created.ReviewID,
+		AuditID:   deltaResp.Audit.ID,
+		Reviewer:  store.ReviewerAgy,
 		SessionID: "agy-delta-1",
 		SummaryMD: "Clean delta.",
 		Findings:  []store.ReviewFindingInput{},
-	}, nil)
-	if status != http.StatusOK {
-		t.Fatalf("complete agy status = %d", status)
+	}); err != nil {
+		t.Fatalf("CompleteAuditRun(agy): %v", err)
 	}
 
-	var finResp api.ReviewAuditDetailResponse
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", api.FinalizeReviewAuditRequest{
+	finResp, err := h.srv.Reviews().FinalizeAudit(ctx, &store.FinalizeReviewAuditInput{
+		ReviewID:        created.ReviewID,
+		AuditID:         deltaResp.Audit.ID,
 		FailedReviewers: []store.FailedReviewerRun{{Reviewer: store.ReviewerCodex, Error: "heartbeat timeout"}},
-	}, &finResp)
-	if status != http.StatusOK || finResp.Audit.Status != store.AuditStatusAwaitingHuman {
-		t.Fatalf("finalize with timed-out codex status=%d audit=%+v", status, finResp.Audit)
+	})
+	if err != nil || finResp.Audit.Status != store.AuditStatusAwaitingHuman {
+		t.Fatalf("FinalizeAudit with timed-out codex err=%v audit=%+v", err, finResp.Audit)
 	}
 
 	// Failed retry Update rolls back both review_audit_runs and review_audits.status.
+	errWorkflowClosed := errors.New("workflow closed")
 	h.wf.mu.Lock()
-	h.wf.retryErr = errors.New("workflow closed")
+	h.wf.retryErr = errWorkflowClosed
 	h.wf.mu.Unlock()
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", nil, nil)
-	if status != http.StatusInternalServerError {
-		t.Fatalf("retry codex on update error status = %d, want 500", status)
+	if _, err := h.srv.Reviews().RetryAuditRun(ctx, created.ReviewID, deltaResp.Audit.ID, store.ReviewerCodex); !errors.Is(err, errWorkflowClosed) {
+		t.Fatalf("RetryAuditRun(codex) on update error err = %v, want %v", err, errWorkflowClosed)
 	}
 	h.wf.mu.Lock()
 	h.wf.retryErr = nil
 	h.wf.mu.Unlock()
-	revertedAudit, err := h.store.GetReviewAudit(t.Context(), created.ReviewID, deltaResp.Audit.ID)
+	revertedAudit, err := h.srv.Reviews().GetAudit(ctx, created.ReviewID, deltaResp.Audit.ID)
 	if err != nil || revertedAudit.Audit.Status != store.AuditStatusAwaitingHuman {
 		t.Fatalf("expected audit status rolled back to awaiting_human, got %q err=%v", revertedAudit.Audit.Status, err)
 	}
 
 	// Retry failed codex run, then push Rev 3 to cancel the active delta audit.
-	status = h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/retry", created.ReviewID, deltaResp.Audit.ID), "secret-token-123", nil, nil)
-	if status != http.StatusOK {
-		t.Fatalf("retry codex status = %d", status)
+	if _, err := h.srv.Reviews().RetryAuditRun(ctx, created.ReviewID, deltaResp.Audit.ID, store.ReviewerCodex); err != nil {
+		t.Fatalf("RetryAuditRun(codex): %v", err)
 	}
 
-	status = h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", api.AddReviewRevisionRequest{
-		HeadSHA: "444",
+	if _, err := h.srv.Reviews().AddRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: created.ReviewID,
+		HeadSHA:  "444",
 		Files: []store.ReviewFileInput{
 			{
 				Path:         "worker.go",
@@ -728,29 +578,63 @@ func TestServerReviewAuditDeltaRetryCancelAndTimeoutReconcile(t *testing.T) {
 				UnifiedDiff:  "--- /dev/null\n+++ b/worker.go\n@@ -0,0 +1,1 @@\n+package worker\n",
 			},
 		},
-	}, nil)
-	if status != http.StatusOK {
-		t.Fatalf("push rev 3 status = %d", status)
+	}); err != nil {
+		t.Fatalf("AddRevision(3): %v", err)
+	}
+
+	waitCancelled := func(workflowID string) {
+		t.Helper()
+		deadline := time.After(3 * time.Second)
+		for {
+			h.wf.mu.Lock()
+			cancelled := slices.Clone(h.wf.cancelled)
+			h.wf.mu.Unlock()
+			if slices.Contains(cancelled, workflowID) {
+				return
+			}
+			select {
+			case <-h.wf.cancelNotify:
+			case <-deadline:
+				t.Fatalf("timed out waiting for workflow %s cancel, got %v", workflowID, cancelled)
+			}
+		}
 	}
 
 	// CancelAudit dispatches asynchronously in the server background pool.
-	deadline := time.After(3 * time.Second)
-	for {
-		h.wf.mu.Lock()
-		cancelled := append([]string(nil), h.wf.cancelled...)
-		h.wf.mu.Unlock()
-		if len(cancelled) > 0 && cancelled[len(cancelled)-1] == deltaResp.Audit.WorkflowID {
-			break
-		}
-		select {
-		case <-h.wf.cancelNotify:
-		case <-deadline:
-			t.Fatalf("timed out waiting for stale delta workflow %s cancel, got %v", deltaResp.Audit.WorkflowID, cancelled)
+	waitCancelled(deltaResp.Audit.WorkflowID)
+
+	auditsResp, err := h.srv.Reviews().ListAudits(ctx, created.ReviewID)
+	if err != nil || len(auditsResp.Audits) != 2 {
+		t.Fatalf("ListAudits err=%v count=%d", err, len(auditsResp.Audits))
+	}
+	deltaListed := false
+	for i := range auditsResp.Audits {
+		if auditsResp.Audits[i].ID == deltaResp.Audit.ID {
+			deltaListed = true
+			if auditsResp.Audits[i].Status != store.AuditStatusCancelled {
+				t.Fatalf("expected delta audit cancelled in ListAudits, got %q", auditsResp.Audits[i].Status)
+			}
 		}
 	}
+	if !deltaListed {
+		t.Fatalf("delta audit %s missing from ListAudits: %+v", deltaResp.Audit.ID, auditsResp.Audits)
+	}
+
+	rev3Audit, err := h.srv.Reviews().StartAudit(ctx, created.ReviewID, &api.StartReviewAuditRequest{
+		Revision: 3,
+		Mode:     store.AuditModeFull,
+	})
+	if err != nil {
+		t.Fatalf("StartAudit(rev 3): %v", err)
+	}
+	cancelledRev3, err := h.srv.Reviews().CancelAudit(ctx, created.ReviewID, rev3Audit.Audit.ID, "manual cancel")
+	if err != nil || cancelledRev3.Audit.Status != store.AuditStatusCancelled {
+		t.Fatalf("CancelAudit(rev 3) err=%v status=%q", err, cancelledRev3.Audit.Status)
+	}
+	waitCancelled(rev3Audit.Audit.WorkflowID)
 
 	h.wf.mu.Lock()
-	retries := append([]string(nil), h.wf.retries...)
+	retries := slices.Clone(h.wf.retries)
 	h.wf.mu.Unlock()
 	if len(retries) != 1 || retries[0] != store.ReviewerCodex {
 		t.Fatalf("expected codex retry signal, got %v", retries)
@@ -794,26 +678,35 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	}
 	auditID := rev1Audit.input.AuditID
 
-	var afterAgy api.ReviewAuditDetailResponse
-	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/agy/complete", created.ReviewID, auditID), "secret-token-123", api.CompleteReviewAuditRunRequest{
+	afterAgy, err := h.srv.Reviews().CompleteAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  created.ReviewID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerAgy,
 		SessionID: "agy-1",
 		SummaryMD: "Found simplification.",
 		Findings: []store.ReviewFindingInput{
 			{Severity: store.FindingSeverityLow, Category: store.FindingCategorySimplification, FilePath: "worker.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, Title: "Simplify Run", BodyMD: "Inline helper."},
 			{Severity: store.FindingSeverityLow, Category: store.FindingCategoryDeadTest, FilePath: "worker.go", Side: store.SideAfter, StartLine: 3, EndLine: 5, Title: "Dead test", BodyMD: "Remove tautology."},
 		},
-	}, &afterAgy); status != http.StatusOK || len(afterAgy.Findings) != 2 {
-		t.Fatalf("complete agy status=%d findings=%d", status, len(afterAgy.Findings))
+	})
+	if err != nil || len(afterAgy.Findings) != 2 {
+		t.Fatalf("CompleteAuditRun(agy) err=%v findings=%d", err, len(afterAgy.Findings))
 	}
-	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/runs/codex/complete", created.ReviewID, auditID), "secret-token-123", api.CompleteReviewAuditRunRequest{
+	if _, err := h.srv.Reviews().CompleteAuditRun(ctx, &store.CompleteReviewAuditRunInput{
+		ReviewID:  created.ReviewID,
+		AuditID:   auditID,
+		Reviewer:  store.ReviewerCodex,
 		SessionID: "codex-1",
 		SummaryMD: "Clean.",
 		Findings:  []store.ReviewFindingInput{},
-	}, nil); status != http.StatusOK {
-		t.Fatalf("complete codex status = %d", status)
+	}); err != nil {
+		t.Fatalf("CompleteAuditRun(codex): %v", err)
 	}
-	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/finalize", created.ReviewID, auditID), "secret-token-123", nil, nil); status != http.StatusOK {
-		t.Fatalf("finalize status = %d", status)
+	if _, err := h.srv.Reviews().FinalizeAudit(ctx, &store.FinalizeReviewAuditInput{
+		ReviewID: created.ReviewID,
+		AuditID:  auditID,
+	}); err != nil {
+		t.Fatalf("FinalizeAudit: %v", err)
 	}
 	if res := h.callMCP("triage_review_findings", struct {
 		ReviewID  string                              `json:"review_id"`
@@ -832,40 +725,37 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		t.Fatalf("triage_review_findings failed: %+v", res.Content)
 	}
 
-	// API callers can inspect individual audit detail and persist per-finding Fix Queue decisions.
-	var gotAudit api.ReviewAuditDetailResponse
-	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/reviews/%s/audits/%s", created.ReviewID, auditID), "secret-token-123", nil, &gotAudit); status != http.StatusOK || gotAudit.Audit.ID != auditID {
-		t.Fatalf("GET audit detail status=%d audit=%+v", status, gotAudit.Audit)
+	// Callers can inspect individual audit detail and persist per-finding Fix Queue decisions.
+	gotAudit, err := h.srv.Reviews().GetAudit(ctx, created.ReviewID, auditID)
+	if err != nil || gotAudit.Audit.ID != auditID {
+		t.Fatalf("GetAudit err=%v audit=%+v", err, gotAudit.Audit)
 	}
-	var decided api.ReviewAuditDetailResponse
-	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/findings/%d/decision", created.ReviewID, auditID, afterAgy.Findings[0].ID), "secret-token-123", api.SetReviewFindingDecisionRequest{
-		Decision: store.FindingHumanApproved,
-	}, &decided); status != http.StatusOK || decided.Findings[0].HumanDecision != store.FindingHumanApproved {
-		t.Fatalf("POST finding decision status=%d finding=%+v", status, decided.Findings)
+	decided, err := h.srv.Reviews().SetFindingDecision(ctx, created.ReviewID, auditID, afterAgy.Findings[0].ID, store.FindingHumanApproved)
+	if err != nil || decided.Findings[0].HumanDecision != store.FindingHumanApproved {
+		t.Fatalf("SetFindingDecision err=%v findings=%+v", err, decided.Findings)
 	}
 	if _, err := h.store.CompleteActiveReviewAudits(ctx, created.ReviewID); err != nil {
 		t.Fatalf("CompleteActiveReviewAudits: %v", err)
 	}
-	if status := h.doJSON(http.MethodPost, fmt.Sprintf("/api/v1/reviews/%s/audits/%s/fix-plan", created.ReviewID, auditID), "secret-token-123", api.SubmitReviewFixPlanRequest{
-		ApprovedFindingIDs: []int64{afterAgy.Findings[0].ID},
-	}, nil); status != http.StatusConflict {
-		t.Fatalf("POST fix-plan on completed audit status = %d, want 409", status)
+	if _, err := h.srv.Reviews().SubmitFixPlan(ctx, created.ReviewID, auditID, []int64{afterAgy.Findings[0].ID}, false); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("SubmitFixPlan on completed audit err = %v, want %v", err, store.ErrConflict)
 	}
-	if gotCompleted, err := h.store.GetReviewAudit(ctx, created.ReviewID, auditID); err != nil || gotCompleted.Audit.Status != store.AuditStatusCompleted {
+	if gotCompleted, err := h.srv.Reviews().GetAudit(ctx, created.ReviewID, auditID); err != nil || gotCompleted.Audit.Status != store.AuditStatusCompleted {
 		t.Fatalf("expected audit to remain completed after rejected fix-plan, got=%+v err=%v", gotCompleted.Audit, err)
 	}
 
 	// Push Rev 2 and fetch unified audit-context bundle for Rev 2 with base_revision=1.
-	if status := h.doJSON(http.MethodPost, "/api/v1/reviews/"+created.ReviewID+"/revisions", "secret-token-123", api.AddReviewRevisionRequest{
-		HeadSHA: "333",
+	if _, err := h.srv.Reviews().AddRevision(ctx, &store.AddReviewRevisionInput{
+		ReviewID: created.ReviewID,
+		HeadSHA:  "333",
 		Files: []store.ReviewFileInput{
 			{Path: "worker.go", ChangeType: store.FileChangeAdded, Language: "go", AddedLines: 3, AfterContent: "package worker\n\nfunc Run(n int) int { return n }\n", UnifiedDiff: "--- /dev/null\n+++ b/worker.go\n@@ -0,0 +1,3 @@\n+package worker\n+\n+func Run(n int) int { return n }\n"},
 		},
-	}, nil); status != http.StatusOK {
-		t.Fatalf("push rev 2 status = %d", status)
+	}); err != nil {
+		t.Fatalf("AddRevision(2): %v", err)
 	}
 
-	// Verify granular page data (no file bodies), single-file endpoint, and compare-file endpoint.
+	// Verify granular page data (no file bodies), single-file lookup, and compare-file lookup.
 	pageData, err := h.store.GetReviewPageData(ctx, created.ReviewID, 2)
 	if err != nil {
 		t.Fatalf("GetReviewPageData: %v", err)
@@ -873,18 +763,18 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 	if len(pageData.Files) != 1 || pageData.Files[0].Path != "worker.go" {
 		t.Fatalf("unexpected pageData.Files: %+v", pageData.Files)
 	}
-	var fetchedFile store.ReviewFile
-	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/reviews/api/reviews/%s/files/%d", created.ReviewID, pageData.Files[0].ID), "", nil, &fetchedFile); status != http.StatusOK || !strings.Contains(fetchedFile.AfterContent, "func Run") {
-		t.Fatalf("GET single review file status=%d file=%+v", status, fetchedFile)
+	fetchedFile, err := h.srv.Reviews().GetFile(ctx, created.ReviewID, pageData.Files[0].ID)
+	if err != nil || !strings.Contains(fetchedFile.AfterContent, "func Run") {
+		t.Fatalf("GetFile err=%v file=%+v", err, fetchedFile)
 	}
-	var comparedFile api.ReviewCompareFileResponse
-	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/reviews/api/reviews/%s/compare-file?base=1&head=2&path=worker.go", created.ReviewID), "", nil, &comparedFile); status != http.StatusOK || comparedFile.ChangeType != store.FileChangeModified || comparedFile.Unchanged {
-		t.Fatalf("GET compare-file status=%d resp=%+v", status, comparedFile)
+	comparedFile, err := h.srv.Reviews().CompareFile(ctx, created.ReviewID, 1, 2, "worker.go")
+	if err != nil || comparedFile.ChangeType != store.FileChangeModified || comparedFile.Unchanged {
+		t.Fatalf("CompareFile err=%v resp=%+v", err, comparedFile)
 	}
 
-	var bundle api.ReviewAuditContextResponse
-	if status := h.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/reviews/%s/audit-context?revision=2&base_revision=1", created.ReviewID), "secret-token-123", nil, &bundle); status != http.StatusOK {
-		t.Fatalf("GET audit-context status = %d, want 200", status)
+	bundle, err := h.srv.Reviews().GetAuditContext(ctx, created.ReviewID, 2, 1)
+	if err != nil {
+		t.Fatalf("GetAuditContext: %v", err)
 	}
 	if bundle.ReviewDetail.Revision.Revision != 2 || bundle.BaseDetail == nil || bundle.BaseDetail.Revision.Revision != 1 {
 		t.Fatalf("unexpected bundle revisions: target=%d base=%+v", bundle.ReviewDetail.Revision.Revision, bundle.BaseDetail)
@@ -906,10 +796,10 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		t.Fatalf("did not expect rust-rule or cand-rule in Go review bundle, got %v", gotLearningIDs)
 	}
 
-	// API v1 KB endpoints: search, save global instructions, create + delete learning, delete review.
-	var searchOut api.SearchResponse
-	if status := h.doJSON(http.MethodPost, "/api/v1/search", "secret-token-123", api.SearchRequest{Query: "Krakozhia", Kind: "learning", Limit: 5}, &searchOut); status != http.StatusOK {
-		t.Fatalf("POST /api/v1/search status = %d, want 200", status)
+	// KB service methods: search, save global instructions, create + delete learning, delete review.
+	searchOut, err := h.srv.SearchKnowledge(ctx, api.SearchRequest{Query: "Krakozhia", Kind: "learning", Limit: 5})
+	if err != nil {
+		t.Fatalf("SearchKnowledge: %v", err)
 	}
 	foundSeeded := false
 	for _, hit := range searchOut.Hits {
@@ -919,14 +809,13 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		}
 	}
 	if !foundSeeded {
-		t.Fatalf("expected seeded Krakozhia record in POST /api/v1/search hits, got %+v", searchOut.Hits)
+		t.Fatalf("expected seeded Krakozhia record in SearchKnowledge hits, got %+v", searchOut.Hits)
 	}
-	var savedInst store.GlobalInstructions
-	if status := h.doJSON(http.MethodPost, "/api/v1/instructions", "secret-token-123", api.SaveGlobalInstructionsRequest{ContentMD: "## Core rules\nUpdated from UI.", SourceAgent: "webui"}, &savedInst); status != http.StatusOK || savedInst.Revision != 2 {
-		t.Fatalf("POST /api/v1/instructions status=%d inst=%+v", status, savedInst)
+	savedInst, err := h.srv.SaveGlobalInstructions(ctx, api.SaveGlobalInstructionsRequest{ContentMD: "## Core rules\nUpdated from UI.", SourceAgent: "webui"})
+	if err != nil || savedInst.Revision != 2 {
+		t.Fatalf("SaveGlobalInstructions err=%v inst=%+v", err, savedInst)
 	}
-	var savedLearning api.SaveLearningResponse
-	if status := h.doJSON(http.MethodPost, "/api/v1/learnings", "secret-token-123", api.SaveLearningRequest{
+	savedLearning, err := h.srv.SaveLearning(ctx, store.SaveLearningInput{
 		ID:          "ui-created-rule",
 		Project:     "krakozhia",
 		Category:    "style",
@@ -934,27 +823,28 @@ func TestServerReviewAuditContextDecisionAndUIBackendAPIs(t *testing.T) {
 		Content:     "Keep buttons crisp.",
 		SourceAgent: "webui",
 		CreateOnly:  true,
-	}, &savedLearning); status != http.StatusOK || savedLearning.ID != "ui-created-rule" || savedLearning.SourceAgent != "webui" {
-		t.Fatalf("POST /api/v1/learnings status=%d resp=%+v", status, savedLearning)
+	}, false)
+	if err != nil || savedLearning.ID != "ui-created-rule" || savedLearning.SourceAgent != "webui" {
+		t.Fatalf("SaveLearning err=%v resp=%+v", err, savedLearning)
 	}
-	if status := h.doJSON(http.MethodPost, "/api/v1/learnings", "secret-token-123", api.SaveLearningRequest{
+	if _, err := h.srv.SaveLearning(ctx, store.SaveLearningInput{
 		ID:         "ui-created-rule",
 		Project:    "krakozhia",
 		Category:   "style",
 		Title:      "Conflicting overwrite",
 		Content:    "Should not replace original.",
 		CreateOnly: true,
-	}, nil); status != http.StatusConflict {
-		t.Fatalf("POST duplicate create_only learning status = %d, want 409", status)
+	}, false); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("duplicate create_only SaveLearning err = %v, want %v", err, store.ErrConflict)
 	}
 	if got, err := h.store.GetLearning(ctx, "ui-created-rule"); err != nil || got.Title != "UI created rule" {
 		t.Fatalf("expected original learning preserved after create_only collision, got=%+v err=%v", got, err)
 	}
-	if status := h.doJSON(http.MethodDelete, "/api/v1/learnings?id=ui-created-rule", "secret-token-123", nil, nil); status != http.StatusOK {
-		t.Fatalf("DELETE /api/v1/learnings status = %d, want 200", status)
+	if err := h.srv.DeleteLearning(ctx, "ui-created-rule"); err != nil {
+		t.Fatalf("DeleteLearning: %v", err)
 	}
-	if status := h.doJSON(http.MethodDelete, "/api/v1/reviews/"+created.ReviewID, "secret-token-123", nil, nil); status != http.StatusOK {
-		t.Fatalf("DELETE /api/v1/reviews/%s status = %d, want 200", created.ReviewID, status)
+	if err := h.srv.Reviews().Delete(ctx, created.ReviewID); err != nil {
+		t.Fatalf("Reviews().Delete(%s): %v", created.ReviewID, err)
 	}
 }
 
@@ -970,28 +860,29 @@ func TestServerCloseClosesTutorialStreamsBeforeWaitingReviewTasks(t *testing.T) 
 		}
 	})
 
-	ctx := t.Context()
-	// Open a live global tutorial SSE stream and confirm it is connected.
-	sseReq, err := http.NewRequestWithContext(ctx, http.MethodGet, h.ts.URL+"/api/v1/tutorials/events", http.NoBody)
-	if err != nil {
-		t.Fatalf("new SSE request: %v", err)
-	}
-	sseReq.Header.Set("Authorization", "Bearer secret-token-123")
-	sseResp, err := http.DefaultClient.Do(sseReq)
-	if err != nil {
-		t.Fatalf("connect tutorial SSE: %v", err)
-	}
-	defer func() { _ = sseResp.Body.Close() }()
-	reader := bufio.NewReader(sseResp.Body)
-	if _, err := reader.ReadString('\n'); err != nil {
-		t.Fatalf("read initial SSE handshake: %v", err)
-	}
-
-	sseClosed := make(chan error, 1)
+	watchCtx, cancelWatch := context.WithCancel(t.Context())
+	t.Cleanup(cancelWatch)
+	watchClosed := make(chan error, 1)
 	go func() {
-		_, copyErr := io.Copy(io.Discard, reader)
-		sseClosed <- copyErr
+		watchClosed <- h.srv.Tutorials().WatchGlobal(watchCtx, tutorialsvc.WatchGlobalOptions{}, func(api.TutorialEvent) error {
+			return nil
+		})
 	}()
+
+	// Wait until the global tutorial worker stream has registered.
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for h.srv.Tutorials().OnlineWorkerCount() != 1 {
+		select {
+		case err := <-watchClosed:
+			t.Fatalf("tutorial watch stream exited early: %v", err)
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for global tutorial worker to register, got count=%d", h.srv.Tutorials().OnlineWorkerCount())
+		case <-ticker.C:
+		}
+	}
 
 	// Create and promote Rev 1 via MCP so triggerRev1AutoAudit blocks inside wf.StartAudit.
 	created := h.createSampleReview()
@@ -1018,14 +909,14 @@ func TestServerCloseClosesTutorialStreamsBeforeWaitingReviewTasks(t *testing.T) 
 		close(closeDone)
 	}()
 
-	// Tutorial SSE stream must close immediately without waiting for releaseAudit.
+	// Tutorial watch stream must close immediately without waiting for releaseAudit.
 	select {
-	case err := <-sseClosed:
+	case err := <-watchClosed:
 		if err != nil {
-			t.Fatalf("tutorial SSE closed with error: %v", err)
+			t.Fatalf("tutorial watch stream closed with error: %v", err)
 		}
 	case <-time.After(2 * time.Second):
-		t.Fatal("tutorial SSE stream remained open while review background task blocked Close")
+		t.Fatal("tutorial watch stream remained open while review background task blocked Close")
 	}
 
 	close(releaseAudit)

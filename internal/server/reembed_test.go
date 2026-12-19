@@ -1,9 +1,7 @@
 package server_test
 
 import (
-	json "encoding/json/v2"
-	"net/http"
-	"net/http/httptest"
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -11,6 +9,7 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/api"
 	"github.com/rustatian/krakozhia/internal/chunk"
+	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/server"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -42,8 +41,6 @@ func TestAdminReembedBackfillAndPagination(t *testing.T) {
 		Version:     "test",
 	})
 	defer srv.Close()
-	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
 
 	// Seed global instructions and warm GlobalRuleCache with vecOld.
 	if _, err := st.SaveGlobalInstructions(ctx, store.SaveGlobalInstructionsInput{
@@ -138,29 +135,26 @@ func TestAdminReembedBackfillAndPagination(t *testing.T) {
 	// Switch fake inference output to vecNew.
 	currentVec = vecNew
 
-	// Invalid target returns 400.
-	code, body := doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/admin/reembed", map[string]any{
-		"target": "bogus",
-	})
-	if code != http.StatusBadRequest {
-		t.Fatalf("invalid target status = %d (%s), want 400", code, body)
+	// Invalid target returns BadRequestError.
+	if _, err := srv.Reembed(ctx, api.ReembedRequest{
+		Target: api.ReembedTarget("bogus"),
+	}); err == nil {
+		t.Fatalf("invalid target succeeded, want BadRequestError")
+	} else if _, ok := errors.AsType[httpx.BadRequestError](err); !ok {
+		t.Fatalf("invalid target err = %v, want BadRequestError", err)
 	}
 
 	// Paginated chunks backfill (batch_size=1) steps cleanly across both chunks.
 	var chunkPages []api.ReembedTableResult
 	after := ""
 	for range 5 {
-		code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/admin/reembed", map[string]any{
-			"target":     "chunks",
-			"after_id":   after,
-			"batch_size": 1,
+		resp, err := srv.Reembed(ctx, api.ReembedRequest{
+			Target:    api.ReembedTargetChunks,
+			AfterID:   after,
+			BatchSize: 1,
 		})
-		if code != http.StatusOK {
-			t.Fatalf("paginated chunks status = %d (%s)", code, body)
-		}
-		var resp api.ReembedResponse
-		if err := json.Unmarshal(body, &resp); err != nil {
-			t.Fatalf("decode chunks response: %v", err)
+		if err != nil {
+			t.Fatalf("paginated chunks Reembed: %v", err)
 		}
 		if len(resp.Results) != 1 {
 			t.Fatalf("expected 1 result, got %+v", resp)
@@ -180,13 +174,9 @@ func TestAdminReembedBackfillAndPagination(t *testing.T) {
 	}
 
 	// Full one-shot backfill refreshes all 5 tables and resets GlobalRuleCache.
-	code, body = doAuthedJSON(t, ts.URL, token, http.MethodPost, "/api/v1/admin/reembed", nil)
-	if code != http.StatusOK {
-		t.Fatalf("full reembed status = %d (%s)", code, body)
-	}
-	var fullResp api.ReembedResponse
-	if err := json.Unmarshal(body, &fullResp); err != nil {
-		t.Fatalf("decode full response: %v", err)
+	fullResp, err := srv.Reembed(ctx, api.ReembedRequest{})
+	if err != nil {
+		t.Fatalf("full Reembed: %v", err)
 	}
 	if !fullResp.GlobalRulesReset || len(fullResp.Results) != 5 {
 		t.Fatalf("unexpected full response: %+v", fullResp)
@@ -235,13 +225,14 @@ func TestAdminReembedBackfillAndPagination(t *testing.T) {
 		}
 	}
 
-	// Unconfigured inference returns 503.
+	// Unconfigured inference returns ServiceUnavailableError.
 	noInfSrv := server.New(server.Config{Store: st, Token: token})
 	defer noInfSrv.Close()
-	noInfTS := httptest.NewServer(noInfSrv.Handler())
-	defer noInfTS.Close()
-	code, body = doAuthedJSON(t, noInfTS.URL, token, http.MethodPost, "/api/v1/admin/reembed", nil)
-	if code != http.StatusServiceUnavailable || !strings.Contains(string(body), "inference") {
-		t.Fatalf("no-inf reembed = %d (%s), want 503", code, body)
+	_, err = noInfSrv.Reembed(ctx, api.ReembedRequest{})
+	if err == nil {
+		t.Fatalf("no-inf Reembed succeeded, want ServiceUnavailableError")
+	}
+	if _, ok := errors.AsType[httpx.ServiceUnavailableError](err); !ok || !strings.Contains(err.Error(), "inference") {
+		t.Fatalf("no-inf Reembed err = %v, want ServiceUnavailableError mentioning inference", err)
 	}
 }

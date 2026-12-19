@@ -20,9 +20,9 @@ func TestMetricsEndpoint(t *testing.T) {
 	})
 	h := srv.Handler()
 
-	// Trigger one 200 (/healthz -> 503 since store is nil) and one 401.
+	// Trigger /healthz (503 since store is nil) and unauthorized /mcp (401).
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", http.NoBody))
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v1/search", bytes.NewBufferString(`{"query":"x"}`)))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(`{}`)))
 
 	req := httptest.NewRequest(http.MethodGet, "/metrics", http.NoBody)
 	rec := httptest.NewRecorder()
@@ -38,7 +38,7 @@ func TestMetricsEndpoint(t *testing.T) {
 	for _, want := range []string{
 		"krakozhia_http_requests_total",
 		`route="GET /healthz"`,
-		`route="POST /api/v1/search"`,
+		`route="/mcp"`,
 		"krakozhia_search_requests_total",
 		"krakozhia_records_total",
 		"krakozhia_enrichment_jobs",
