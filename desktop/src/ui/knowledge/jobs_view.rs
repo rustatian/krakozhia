@@ -128,10 +128,16 @@ fn project_workspace_jobs(
             updated_at: j.updated_at,
         })
         .collect();
-    let filtered = !project.trim().is_empty() || target_status != pb::JobStatus::Unspecified;
-    let counts = if filtered {
+    let counts = if project.is_empty() {
+        JobStatusCounts {
+            pending: ws.pending,
+            running: ws.running,
+            done: ws.done,
+            failed: ws.failed,
+        }
+    } else {
         let mut counts = JobStatusCounts::default();
-        for job in &jobs {
+        for job in ws.jobs.iter().filter(|j| j.project == project) {
             match job.status {
                 pb::JobStatus::Pending => counts.pending += 1,
                 pb::JobStatus::Running => counts.running += 1,
@@ -141,13 +147,6 @@ fn project_workspace_jobs(
             }
         }
         counts
-    } else {
-        JobStatusCounts {
-            pending: ws.pending,
-            running: ws.running,
-            done: ws.done,
-            failed: ws.failed,
-        }
     };
     JobsStreamSnapshot {
         jobs,
@@ -320,6 +319,7 @@ impl JobsView {
         self.watch_task = None;
         self.list_task = None;
         self.connected = false;
+        self.list_error = None;
         self.stream_health = JobsStreamHealth::Disconnected;
         cx.notify();
     }
@@ -960,4 +960,91 @@ fn render_count_pill(
         }))
         .child(status_pill(format!("{label}: {count}"), style).font_family(MONO_FONT))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::WorkspaceJobItem;
+
+    fn sample_job(id: i64, project: &str, status: pb::JobStatus) -> WorkspaceJobItem {
+        WorkspaceJobItem {
+            id,
+            job_type: "embed_doc".to_string(),
+            target_kind: "document".to_string(),
+            target_id: format!("doc-{id}"),
+            project: project.to_string(),
+            status,
+            attempts: 1,
+            last_error: String::new(),
+            lease_owner: String::new(),
+            created_at: Some(100),
+            updated_at: Some(200),
+        }
+    }
+
+    #[test]
+    fn project_workspace_jobs_preserves_other_status_counts_table() {
+        let ws = WorkspaceJobsState {
+            pending: 4,
+            running: 2,
+            done: 10,
+            failed: 1,
+            sampled_at: Some(300),
+            jobs: vec![
+                sample_job(1, "alpha", pb::JobStatus::Running),
+                sample_job(2, "alpha", pb::JobStatus::Failed),
+                sample_job(3, "beta", pb::JobStatus::Pending),
+            ],
+        };
+
+        struct ProjectJobsCase {
+            project: &'static str,
+            status: JobStatusFilter,
+            want_len: usize,
+            want_counts: JobStatusCounts,
+        }
+
+        let cases = [
+            ProjectJobsCase {
+                project: "",
+                status: JobStatusFilter::Failed,
+                want_len: 1,
+                want_counts: JobStatusCounts {
+                    pending: 4,
+                    running: 2,
+                    done: 10,
+                    failed: 1,
+                },
+            },
+            ProjectJobsCase {
+                project: "alpha",
+                status: JobStatusFilter::Failed,
+                want_len: 1,
+                want_counts: JobStatusCounts {
+                    pending: 0,
+                    running: 1,
+                    done: 0,
+                    failed: 1,
+                },
+            },
+            ProjectJobsCase {
+                project: "alpha",
+                status: JobStatusFilter::All,
+                want_len: 2,
+                want_counts: JobStatusCounts {
+                    pending: 0,
+                    running: 1,
+                    done: 0,
+                    failed: 1,
+                },
+            },
+        ];
+
+        for case in cases {
+            let snap = project_workspace_jobs(&ws, case.project, case.status);
+            assert_eq!(snap.jobs.len(), case.want_len);
+            assert_eq!(snap.counts, case.want_counts);
+        }
+    }
 }

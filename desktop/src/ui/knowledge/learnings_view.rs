@@ -246,6 +246,7 @@ pub(crate) enum ActiveLearningPanel {
         project: String,
         category: pb::LearningCategory,
         status: pb::LearningStatus,
+        initial_languages: String,
     },
     MergeDraft {
         source_ids: Vec<String>,
@@ -464,16 +465,15 @@ impl LearningsView {
         }
         match &self.panel {
             ActiveLearningPanel::None => false,
-            ActiveLearningPanel::Create { .. } => {
-                let default_lang = match &self.language_filter {
-                    LanguageScopeFilter::Language(l) => l.as_str(),
-                    LanguageScopeFilter::All | LanguageScopeFilter::AgnosticOnly => "",
-                };
+            ActiveLearningPanel::Create {
+                initial_languages, ..
+            } => {
                 !self.form_inputs.title.read(cx).value().trim().is_empty()
                     || !self.form_inputs.content.read(cx).value().trim().is_empty()
                     || !self.form_inputs.id.read(cx).value().trim().is_empty()
                     || !self.form_inputs.evidence.read(cx).value().trim().is_empty()
-                    || self.form_inputs.languages.read(cx).value().trim() != default_lang
+                    || self.form_inputs.languages.read(cx).value().trim()
+                        != initial_languages.trim()
             }
             ActiveLearningPanel::MergeDraft { loaded, .. } => *loaded,
         }
@@ -819,7 +819,7 @@ impl LearningsView {
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.form_inputs
             .languages
-            .update(cx, |i, cx| i.set_value(default_langs, window, cx));
+            .update(cx, |i, cx| i.set_value(default_langs.clone(), window, cx));
         self.form_inputs
             .content
             .update(cx, |i, cx| i.set_value("", window, cx));
@@ -833,6 +833,7 @@ impl LearningsView {
                 other => other.to_proto(),
             },
             status: pb::LearningStatus::Active,
+            initial_languages: default_langs,
         };
         cx.notify();
     }
@@ -845,6 +846,7 @@ impl LearningsView {
             project,
             category,
             status,
+            ..
         } = &self.panel
         else {
             return;
@@ -1708,6 +1710,7 @@ impl LearningsView {
                 project,
                 category,
                 status,
+                ..
             } => ActivePanelProps {
                 title: "Create Learning",
                 project: project.clone(),

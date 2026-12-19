@@ -52,9 +52,16 @@ fn route_for_activity(entry: &WorkspaceActivityEntry) -> AppRoute {
         pb::WorkspaceActivityKind::Tutorial if !target.is_empty() => AppRoute::TutorialDetail {
             id: target.to_string(),
         },
-        pb::WorkspaceActivityKind::Document if !target.is_empty() => AppRoute::Document {
-            id: target.to_string(),
-        },
+        pb::WorkspaceActivityKind::Document
+            if entry.action == "instructions.saved" || target == "AGENTS.md" =>
+        {
+            AppRoute::Instructions
+        }
+        pb::WorkspaceActivityKind::Document if !target.is_empty() && entry.action != "deleted" => {
+            AppRoute::Document {
+                id: target.to_string(),
+            }
+        }
         pb::WorkspaceActivityKind::Note if !target.is_empty() => AppRoute::Note {
             id: target.to_string(),
         },
@@ -1721,6 +1728,22 @@ mod tests {
                 entry: activity(pb::WorkspaceActivityKind::Document, "doc-1", "krakozhia"),
                 expected: AppRoute::Document {
                     id: "doc-1".to_string(),
+                },
+            },
+            ActivityRouteCase {
+                entry: WorkspaceActivityEntry {
+                    action: "instructions.saved".to_string(),
+                    ..activity(pb::WorkspaceActivityKind::Document, "AGENTS.md", "")
+                },
+                expected: AppRoute::Instructions,
+            },
+            ActivityRouteCase {
+                entry: WorkspaceActivityEntry {
+                    action: "deleted".to_string(),
+                    ..activity(pb::WorkspaceActivityKind::Document, "doc-1", "krakozhia")
+                },
+                expected: AppRoute::Project {
+                    name: "krakozhia".to_string(),
                 },
             },
             ActivityRouteCase {

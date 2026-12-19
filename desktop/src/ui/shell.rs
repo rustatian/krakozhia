@@ -977,9 +977,13 @@ impl AppShell {
         }
         if leaving_route {
             match &self.route {
-                AppRoute::Instructions if self.instructions_view.read(cx).has_unsaved_edits(cx) => {
+                AppRoute::Instructions => {
                     self.instructions_view
-                        .update(cx, |view, cx| view.reset_draft(window, cx));
+                        .update(cx, |view, cx| view.set_active(false, window, cx));
+                    if self.instructions_view.read(cx).has_unsaved_edits(cx) {
+                        self.instructions_view
+                            .update(cx, |view, cx| view.reset_draft(window, cx));
+                    }
                 }
                 AppRoute::Learnings if self.learnings_view.read(cx).has_unsaved_drafts(cx) => {
                     self.learnings_view

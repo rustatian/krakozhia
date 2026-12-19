@@ -214,16 +214,11 @@ impl ProjectDetailView {
                 this.load_task = None;
                 match result {
                     Ok(data) => {
-                        if let Some(ws) = &this.workspace_store {
-                            let canonical = data.project.trim();
-                            let key = if canonical.is_empty() {
-                                &this.project
-                            } else {
-                                canonical
-                            };
-                            this.last_signature = project_signature(&ws.read(cx).state, key);
-                        }
                         this.detail = Some(data);
+                        if let Some(ws) = &this.workspace_store {
+                            let canonical = this.active_project_slug();
+                            this.last_signature = project_signature(&ws.read(cx).state, canonical);
+                        }
                         this.error = None;
                     }
                     Err(ApiError::Status {
@@ -277,13 +272,7 @@ impl ProjectDetailView {
     }
 
     pub(crate) fn open_filtered(&self, target: ProjectFilterTarget, cx: &mut Context<Self>) {
-        let project = self
-            .detail
-            .as_ref()
-            .map(|d| d.project.trim())
-            .filter(|p| !p.is_empty())
-            .unwrap_or(&self.project)
-            .to_string();
+        let project = self.active_project_slug().to_string();
         cx.emit(ProjectDetailEvent::OpenFiltered { target, project });
     }
 
@@ -407,12 +396,7 @@ impl gpui::Render for ProjectDetailView {
             .as_ref()
             .map(|ws| ws.read(cx).state.clone())
             .unwrap_or_default();
-        let display_name = self
-            .detail
-            .as_ref()
-            .map(|d| d.project.trim())
-            .filter(|p| !p.is_empty())
-            .unwrap_or(&self.project);
+        let display_name = self.active_project_slug();
         let summary = workspace
             .project_summary(display_name)
             .or_else(|| workspace.project_summary(&self.project))

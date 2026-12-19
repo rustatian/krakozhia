@@ -261,7 +261,7 @@ func (s *Server) SyncNotes(ctx context.Context, req api.SyncNotesRequest) api.Sy
 			Activity: &eventbus.Activity{
 				Topic:  eventbus.TopicNote,
 				Action: "synced",
-				Title:  fmt.Sprintf("%d notes synced", res.Written),
+				Title:  noteCountTitle(res.Written, "synced"),
 			},
 		})
 	}
@@ -280,12 +280,19 @@ func (s *Server) SyncNotes(ctx context.Context, req api.SyncNotesRequest) api.Sy
 				Activity: &eventbus.Activity{
 					Topic:  eventbus.TopicNote,
 					Action: "deleted",
-					Title:  fmt.Sprintf("%d notes deleted", res.Deleted),
+					Title:  noteCountTitle(res.Deleted, "deleted"),
 				},
 			})
 		}
 	}
 	return res
+}
+
+func noteCountTitle(count int, verb string) string {
+	if count == 1 {
+		return fmt.Sprintf("1 note %s", verb)
+	}
+	return fmt.Sprintf("%d notes %s", count, verb)
 }
 
 // RecordBenchmark validates and persists one structured benchmark measurement.

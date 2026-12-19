@@ -333,19 +333,20 @@ impl InstructionsView {
                 match outcome {
                     Ok(fetched) => {
                         let silent_dirty = !show_spinner && this.has_unsaved_edits(cx);
-                        this.latest_revision = fetched.latest_revision;
                         this.error = None;
                         this.save_error = None;
                         this.stale = false;
                         if silent_dirty {
                             if fetched.instructions.revision > this.viewing_revision {
                                 this.remote_update_available = true;
-                            } else if fetched.instructions.revision == this.viewing_revision
-                                && let Some(item) = &mut this.loaded
-                            {
-                                item.created_at = fetched.instructions.created_at;
+                            } else if fetched.instructions.revision == this.viewing_revision {
+                                this.latest_revision = fetched.latest_revision;
+                                if let Some(item) = &mut this.loaded {
+                                    item.created_at = fetched.instructions.created_at;
+                                }
                             }
                         } else {
+                            this.latest_revision = fetched.latest_revision;
                             this.viewing_revision = fetched.instructions.revision;
                             this.loaded_content = fetched.instructions.content_md.clone();
                             this.loaded = Some(fetched.instructions);
@@ -389,7 +390,7 @@ impl InstructionsView {
         self.notice = None;
         if self.remote_update_available {
             self.remote_update_available = false;
-            if self.is_active {
+            if self.is_active && self.connected {
                 self.load_revision(0, false, window, cx);
                 return;
             }

@@ -632,14 +632,14 @@ func TestWorkspaceStreamAndEventDrivenJobs(t *testing.T) {
 		return act != nil &&
 			act.GetKind() == pb.WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_NOTE &&
 			act.GetAction() == "synced" &&
-			act.GetTitle() == "1 notes synced"
+			act.GetTitle() == "1 note synced"
 	})
 	recvWorkspaceDeltaUntil(t, wsStream, 3*time.Second, "note deleted activity delta", func(d *pb.WorkspaceDelta) bool {
 		act := d.GetActivityAppended()
 		return act != nil &&
 			act.GetKind() == pb.WorkspaceActivityKind_WORKSPACE_ACTIVITY_KIND_NOTE &&
 			act.GetAction() == "deleted" &&
-			act.GetTitle() == "1 notes deleted"
+			act.GetTitle() == "1 note deleted"
 	})
 
 	if _, err := env.kb.DeleteDocument(ctx, &pb.DeleteDocumentRequest{Id: "doc-only-proj/second-doc"}); err != nil {

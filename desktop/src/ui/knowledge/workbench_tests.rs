@@ -2478,13 +2478,27 @@ fn learnings_concurrent_item_mutations_and_discard_cleanup(cx: &mut TestAppConte
         },
     );
 
-    // Dirty Create form (including languages) triggers confirm and clears completely on confirmed leave.
+    // Create form captures initial languages so toolbar filter changes do not cause false dirty state.
     visual_cx.update(|window, cx| {
         view.update(cx, |v, cx| {
+            v.language_filter = LanguageScopeFilter::Language("rust".to_string());
             v.open_create_form(window, cx);
+            v.language_filter = LanguageScopeFilter::All;
+        });
+    });
+    visual_cx.read_entity(&view, |v, cx| {
+        assert!(
+            !v.has_unsaved_drafts(cx),
+            "toolbar language filter change must not mark untouched create form dirty"
+        );
+    });
+
+    // Editing languages marks Create form dirty, triggers confirm, and clears on confirmed leave.
+    visual_cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
             v.form_inputs
                 .languages
-                .update(cx, |i, cx| i.set_value("rust", window, cx));
+                .update(cx, |i, cx| i.set_value("go", window, cx));
         });
     });
     visual_cx.read_entity(&view, |v, cx| assert!(v.has_unsaved_drafts(cx)));
@@ -2555,12 +2569,50 @@ fn instructions_empty_db_not_found_edit_save_and_discard(cx: &mut TestAppContext
         })
     });
 
-    // Confirmed leave while dirty resets draft back to saved r1 content.
+    // Silent refresh with a newer remote revision while dirty keeps edit mode and dirty guard active.
+    h.server
+        .state
+        .lock()
+        .expect("lock state")
+        .instructions
+        .push(pb::GlobalInstructions {
+            revision: 2,
+            content_md: "# Remote r2".to_string(),
+            content_hash: "hash-r2".to_string(),
+            source_agent: "agent".to_string(),
+            created_at: Some(ts(1_797_640_250)),
+        });
     visual_cx.update(|window, cx| {
         view.update(cx, |v, cx| {
             v.editor_state
                 .update(cx, |ed, cx| ed.set_value("# Unsaved draft", window, cx));
+            v.load_revision(0, false, window, cx);
         });
+    });
+    pump_until(
+        visual_cx,
+        "silent refresh flagged remote_update_available while dirty",
+        || visual_cx.read_entity(&view, |v, _| v.remote_update_available),
+    );
+    visual_cx.read_entity(&view, |v, cx| {
+        assert!(v.can_edit(), "silent newer revision must not lock editor");
+        assert!(
+            v.has_unsaved_edits(cx),
+            "silent newer revision must keep dirty leave guard active"
+        );
+        assert_eq!(v.viewing_revision, 1);
+        assert_eq!(v.latest_revision, 1);
+    });
+
+    // Confirmed leave resets draft back to saved r1 content without firing an extra fetch RPC.
+    let calls_before_leave = h
+        .server
+        .state
+        .lock()
+        .expect("lock state")
+        .get_instructions_calls
+        .len();
+    visual_cx.update(|window, cx| {
         assert!(view.read(cx).has_unsaved_edits(cx));
         h.shell.update(cx, |this, cx| {
             this.navigate_confirmed(AppRoute::Home, window, cx)
@@ -2575,6 +2627,15 @@ fn instructions_empty_db_not_found_edit_save_and_discard(cx: &mut TestAppContext
             "# First AGENTS.md"
         );
     });
+    assert_eq!(
+        h.server
+            .state
+            .lock()
+            .expect("lock state")
+            .get_instructions_calls
+            .len(),
+        calls_before_leave
+    );
 }
 
 #[gpui::test]
