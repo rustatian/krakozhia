@@ -25,6 +25,7 @@ type TutorialEvent struct {
 	Workers           int                    `json:"workers,omitzero"`
 	ReplyingCommentID int64                  `json:"replying_comment_id,omitzero"`
 	AfterComment      int64                  `json:"next_after_comment,omitzero"`
+	TutorialSummary   *store.TutorialSummary `json:"-"`
 }
 
 // TutorialSummaryResponse extends store.TutorialSummary with its clickable browser URL.

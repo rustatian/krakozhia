@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -64,10 +65,10 @@ func (s *Server) webuiHandler() http.Handler {
 			if err := validateLearningStatusTransition(current.Status, status); err != nil {
 				return store.Learning{}, err
 			}
-			return s.store.UpdateLearningStatus(ctx, id, status)
+			return s.UpdateLearningStatus(ctx, api.UpdateLearningStatusRequest{ID: id, Status: status})
 		},
 
-		UpdateLearningScope: s.store.UpdateLearningScope,
+		UpdateLearningScope: s.UpdateLearningScope,
 		DeleteLearning:      s.DeleteLearning,
 		DraftLearningMerge:  s.draftLearningMergeForWebUI,
 		ApplyLearningMerge:  s.ApplyLearningMerge,
@@ -182,7 +183,20 @@ func (s *Server) ApplyLearningMerge(ctx context.Context, in store.ConsolidateLea
 			in.Target.Embedding = vec
 		}
 	}
-	return s.store.ConsolidateLearnings(ctx, &in)
+	res, err := s.store.ConsolidateLearnings(ctx, &in)
+	if err != nil {
+		return store.ConsolidateLearningsResult{}, err
+	}
+	for _, srcID := range res.DeletedIDs {
+		s.publishBusEvent(eventbus.Event{
+			Topic:    eventbus.TopicLearning,
+			Action:   "deleted",
+			TargetID: srcID,
+			Deleted:  true,
+		})
+	}
+	s.publishLearningEvent("consolidated", &res.Learning)
+	return res, nil
 }
 
 func validateLearningStatusTransition(current, next store.LearningStatus) error {

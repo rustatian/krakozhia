@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/rustatian/krakozhia/internal/chats"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/secrets"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -124,7 +125,7 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 
 		switch verdict.Verdict {
 		case "KEEP":
-			if _, _, err := w.store.SaveCandidateLearning(ctx, store.SaveLearningInput{
+			saved, created, err := w.store.SaveCandidateLearning(ctx, store.SaveLearningInput{
 				ID:          item.ID,
 				Project:     project,
 				Languages:   item.Languages,
@@ -135,13 +136,46 @@ func (w *Worker) extractLearnings(ctx context.Context, chatID string) error {
 				Status:      store.LearningStatusCandidate,
 				SourceAgent: cs.SourceAgent,
 				Embedding:   vec,
-			}); err != nil {
+			})
+			if err != nil {
 				return err
+			}
+			if created {
+				w.publishBusEvent(eventbus.Event{
+					Topic:           eventbus.TopicLearning,
+					Action:          "candidate.created",
+					Project:         saved.Project,
+					TargetID:        saved.ID,
+					AffectsStats:    true,
+					AffectsProjects: true,
+					Activity: &eventbus.Activity{
+						Topic:  eventbus.TopicLearning,
+						Action: "candidate",
+						Title:  saved.Title,
+						Detail: fmt.Sprintf("%s · candidate", saved.Category),
+					},
+				})
 			}
 		case "MERGE":
 			merged, ok, err := w.store.MergeCandidateLearning(ctx, verdict.TargetID, evText, cs.SourceAgent)
 			if err != nil {
 				return err
+			}
+			if ok {
+				w.publishBusEvent(eventbus.Event{
+					Topic:           eventbus.TopicLearning,
+					Action:          "candidate.merged",
+					Project:         merged.Project,
+					TargetID:        merged.ID,
+					AffectsStats:    true,
+					AffectsProjects: true,
+					Activity: &eventbus.Activity{
+						Topic:  eventbus.TopicLearning,
+						Action: string(merged.Status),
+						Title:  merged.Title,
+						Detail: fmt.Sprintf("%s · evidence merged", merged.Category),
+					},
+				})
 			}
 			w.log.Info("merged candidate learning", "chat_id", cs.ID, "candidate_id", item.ID, "target_id", verdict.TargetID, "merged", ok, "merged_id", merged.ID, "reason", verdict.Reason)
 		default:

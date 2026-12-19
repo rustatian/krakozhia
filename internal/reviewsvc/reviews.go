@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -94,12 +95,73 @@ func BuildCompareFilesMeta(baseFiles, headFiles []store.ReviewFileMeta) []store.
 	return out
 }
 
+type reviewBusOpts struct {
+	affectsStats    bool
+	affectsProjects bool
+	activityAction  string
+	activityTitle   string
+	activityDetail  string
+}
+
+func (s *Service) publishReviewLifecycleEvent(ctx context.Context, ev *api.ReviewEvent, project string, opts reviewBusOpts) {
+	var summary *store.ReviewSummary
+	needHubSummary := ev != nil && ev.Event != "review.created" && ev.Event != "review.deleted" && s.hub.hasSubscribers(ev.ReviewID)
+	needBusSummary := s.bus != nil && ev != nil && ev.Event != "review.deleted" && (project == "" || (opts.activityAction != "" && opts.activityTitle == ""))
+	if needHubSummary || needBusSummary {
+		summary = s.bestEffortReviewSummary(ctx, ev.ReviewID)
+		ev.ReviewSummary = summary
+		if project == "" && summary != nil {
+			project = summary.Project
+		}
+		if opts.activityTitle == "" && summary != nil {
+			opts.activityTitle = summary.Title
+		}
+	}
+	if ev != nil && ev.Event != "review.created" {
+		s.hub.publish(ev)
+	}
+	if s.bus == nil || ev == nil {
+		return
+	}
+	var act *eventbus.Activity
+	if opts.activityAction != "" {
+		act = &eventbus.Activity{
+			Topic:  eventbus.TopicReview,
+			Action: opts.activityAction,
+			Title:  opts.activityTitle,
+			Detail: opts.activityDetail,
+		}
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicReview,
+		Action:          ev.Event,
+		Project:         project,
+		TargetID:        ev.ReviewID,
+		Deleted:         ev.Event == "review.deleted",
+		AffectsStats:    opts.affectsStats,
+		AffectsProjects: opts.affectsProjects,
+		Activity:        act,
+	})
+}
+
 // Create uploads a new pre-push review snapshot and Revision 1.
 func (s *Service) Create(ctx context.Context, in *store.CreateReviewInput) (api.CreateReviewResponse, error) {
 	res, err := s.store.CreateReview(ctx, in)
 	if err != nil {
 		return api.CreateReviewResponse{}, err
 	}
+	s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
+		Event:    "review.created",
+		ReviewID: res.ID,
+		Revision: res.Revision,
+		Status:   res.Status,
+	}, res.Project, reviewBusOpts{
+		affectsStats:    true,
+		affectsProjects: true,
+		activityAction:  "created",
+		activityTitle:   in.Title,
+		activityDetail:  fmt.Sprintf("rev %d · %s", res.Revision, res.Status),
+	})
 	return api.CreateReviewResponse{
 		ReviewID: res.ID,
 		Project:  res.Project,
@@ -144,11 +206,13 @@ func (s *Service) AddRevision(ctx context.Context, in *store.AddReviewRevisionIn
 		return api.CreateReviewResponse{}, err
 	}
 	s.cancelActiveAuditsForReview(ctx, res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
-	s.hub.publish(&api.ReviewEvent{
+	s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
 		Event:    "revision.created",
 		ReviewID: res.ID,
 		Revision: res.Revision,
 		Status:   res.Status,
+	}, res.Project, reviewBusOpts{
+		affectsProjects: true,
 	})
 	return api.CreateReviewResponse{
 		ReviewID: res.ID,
@@ -500,13 +564,32 @@ func (s *Service) handleGetReviewCompareFile(w http.ResponseWriter, r *http.Requ
 
 // Delete removes a review, cancels any active audit workflows, and notifies live SSE watchers.
 func (s *Service) Delete(ctx context.Context, id string) error {
-	s.cancelActiveAuditsForReview(ctx, id, 0, "review deleted")
+	cancelledAudits := s.cancelActiveAuditsForReview(ctx, id, 0, "review deleted")
+	prev := s.bestEffortReviewSummary(ctx, id)
 	if err := s.store.DeleteReview(ctx, id); err != nil {
+		if cancelledAudits {
+			s.publishBusEvent(eventbus.Event{
+				Topic:    eventbus.TopicAudit,
+				Action:   store.AuditStatusCancelled,
+				TargetID: id,
+			})
+		}
 		return err
 	}
-	s.hub.publish(&api.ReviewEvent{
+	var project, title string
+	if prev != nil {
+		project = prev.Project
+		title = prev.Title
+	}
+	s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
 		Event:    "review.deleted",
 		ReviewID: id,
+	}, project, reviewBusOpts{
+		affectsStats:    true,
+		affectsProjects: true,
+		activityAction:  "deleted",
+		activityTitle:   cmp.Or(title, id),
+		activityDetail:  "deleted",
 	})
 	return nil
 }
@@ -548,15 +631,21 @@ func (s *Service) CreateComment(ctx context.Context, in *store.AddReviewCommentI
 		return store.ReviewComment{}, err
 	}
 	evType := "comment.created"
+	actAction := "commented"
 	if in.ParentID != nil {
 		evType = "comment.replied"
+		actAction = "replied"
 	}
-	s.hub.publish(&api.ReviewEvent{
+	s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
 		Event:        evType,
 		ReviewID:     created.ReviewID,
 		Revision:     created.Revision,
 		Comment:      &created,
 		AfterComment: created.ID,
+	}, "", reviewBusOpts{
+		affectsProjects: true,
+		activityAction:  actAction,
+		activityDetail:  cmp.Or(created.FilePath, fmt.Sprintf("rev %d", created.Revision)),
 	})
 	return created, nil
 }
@@ -571,13 +660,13 @@ func (s *Service) UpdateCommentStatus(ctx context.Context, reviewID string, comm
 	if err != nil {
 		return store.ReviewComment{}, err
 	}
-	s.hub.publish(&api.ReviewEvent{
+	s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
 		Event:    "comment.status",
 		ReviewID: reviewID,
 		Revision: updated.Revision,
 		Status:   updated.Status,
 		Comment:  &updated,
-	})
+	}, "", reviewBusOpts{affectsProjects: true})
 	return updated, nil
 }
 
@@ -634,11 +723,16 @@ func (s *Service) UpdateStatus(ctx context.Context, reviewID, status string, exp
 	case store.ReviewStatusArchived:
 		s.cancelActiveAuditsForReview(ctx, reviewID, 0, "review archived")
 	}
-	s.hub.publish(&api.ReviewEvent{
+	s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
 		Event:    "review.status",
 		ReviewID: reviewID,
 		Revision: updated.CurrentRevision,
 		Status:   updated.Status,
+	}, updated.Project, reviewBusOpts{
+		affectsProjects: true,
+		activityAction:  updated.Status,
+		activityTitle:   updated.Title,
+		activityDetail:  fmt.Sprintf("rev %d · %s", updated.CurrentRevision, updated.Status),
 	})
 	return updated, nil
 }
@@ -703,11 +797,16 @@ func (s *Service) SyncBranch(ctx context.Context, reviewID string) (SyncBranchRe
 	}
 	if res.Synced {
 		s.cancelActiveAuditsForReview(ctx, res.ID, res.Revision, fmt.Sprintf("superseded by revision %d", res.Revision))
-		s.hub.publish(&api.ReviewEvent{
+		s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
 			Event:    "revision.ready",
 			ReviewID: res.ID,
 			Revision: res.Revision,
 			Status:   res.Status,
+		}, state.Review.Project, reviewBusOpts{
+			affectsProjects: true,
+			activityAction:  "synced",
+			activityTitle:   state.Review.Title,
+			activityDetail:  fmt.Sprintf("rev %d ready (%s)", res.Revision, githubsync.ShortSHA(res.HeadSHA)),
 		})
 		return SyncBranchResult{
 			SyncReviewRevisionResult: res,
@@ -768,11 +867,15 @@ func (s *Service) saveReviewNotes(ctx context.Context, req *api.SaveReviewNotesR
 		return api.SaveReviewNotesResponse{}, err
 	}
 	s.hub.noteAgentActivity(res.ID)
-	s.hub.publish(&api.ReviewEvent{
+	s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
 		Event:    "revision.ready",
 		ReviewID: res.ID,
 		Revision: res.Revision,
 		Status:   res.Status,
+	}, "", reviewBusOpts{
+		affectsProjects: true,
+		activityAction:  "ready",
+		activityDetail:  fmt.Sprintf("rev %d · %s", res.Revision, res.Status),
 	})
 	if res.Revision == 1 {
 		s.triggerRev1AutoAudit(res.ID) //nolint:contextcheck // background audit intentionally detaches from request context and uses service lifecycle context.
@@ -807,11 +910,15 @@ func (s *Service) replyReviewComment(ctx context.Context, in *mcpReplyReviewComm
 		return store.ReviewComment{}, err
 	}
 	s.hub.noteAgentActivity(cleanID)
-	s.hub.publish(&api.ReviewEvent{
+	s.publishReviewLifecycleEvent(ctx, &api.ReviewEvent{
 		Event:    "comment.replied",
 		ReviewID: cleanID,
 		Revision: reply.Revision,
 		Comment:  &reply,
+	}, "", reviewBusOpts{
+		affectsProjects: true,
+		activityAction:  "replied",
+		activityDetail:  cmp.Or(reply.FilePath, fmt.Sprintf("rev %d", reply.Revision)),
 	})
 	return reply, nil
 }

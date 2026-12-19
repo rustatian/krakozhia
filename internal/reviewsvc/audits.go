@@ -16,6 +16,7 @@ import (
 	"go.temporal.io/sdk/temporal"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/reviewwf"
 	"github.com/rustatian/krakozhia/internal/store"
@@ -42,7 +43,20 @@ func (s *Service) auditDetailResponse(detail *store.ReviewAuditDetail) api.Revie
 	}
 }
 
-func (s *Service) publishAuditEvent(event, reviewID string, revision int, auditID, auditStatus string, findingID int64) {
+type auditPublishOpts struct {
+	detail        *store.ReviewAuditDetail
+	detailLoaded  bool
+	skipWorkspace bool
+	activityText  string
+}
+
+func (s *Service) publishAuditEvent(ctx context.Context, event, reviewID string, revision int, auditID, auditStatus string, findingID int64, opts auditPublishOpts) {
+	detail := opts.detail
+	if !opts.detailLoaded && detail == nil && s.store != nil && reviewID != "" && auditID != "" && ctx != nil && s.hub.hasSubscribers(reviewID) {
+		if fetched, err := s.store.GetReviewAudit(ctx, reviewID, auditID); err == nil {
+			detail = &fetched
+		}
+	}
 	s.hub.publish(&api.ReviewEvent{
 		Event:       event,
 		ReviewID:    reviewID,
@@ -50,6 +64,32 @@ func (s *Service) publishAuditEvent(event, reviewID string, revision int, auditI
 		AuditID:     auditID,
 		AuditStatus: auditStatus,
 		FindingID:   findingID,
+		AuditDetail: detail,
+	})
+	if opts.skipWorkspace || s.bus == nil {
+		return
+	}
+	var act *eventbus.Activity
+	var project string
+	if opts.activityText != "" {
+		act = &eventbus.Activity{
+			Topic:  eventbus.TopicAudit,
+			Action: cmp.Or(auditStatus, event),
+			Detail: opts.activityText,
+		}
+		if ctx != nil {
+			if summary := s.bestEffortReviewSummary(ctx, reviewID); summary != nil {
+				project = summary.Project
+				act.Title = summary.Title
+			}
+		}
+	}
+	s.publishBusEvent(eventbus.Event{
+		Topic:    eventbus.TopicAudit,
+		Action:   cmp.Or(auditStatus, event),
+		Project:  project,
+		TargetID: reviewID,
+		Activity: act,
 	})
 }
 
@@ -79,8 +119,16 @@ func (s *Service) startAudit(
 	}
 
 	// Cancel any active audits on the same revision before launching a manual re-run.
+	cancelledPrior := false
 	if !onlyIfFirst {
-		s.cancelActiveAuditsForReview(ctx, reviewID, 0, "superseded by new audit run")
+		cancelledPrior = s.cancelActiveAuditsForReview(ctx, reviewID, 0, "superseded by new audit run")
+	}
+	publishCancelledWorkspace := func() {
+		s.publishBusEvent(eventbus.Event{
+			Topic:    eventbus.TopicAudit,
+			Action:   store.AuditStatusCancelled,
+			TargetID: reviewID,
+		})
 	}
 
 	created, err := s.store.CreateReviewAudit(ctx, &store.CreateReviewAuditInput{
@@ -92,9 +140,15 @@ func (s *Service) startAudit(
 		OnlyIfFirstForRevision: onlyIfFirst,
 	})
 	if err != nil {
+		if cancelledPrior {
+			publishCancelledWorkspace()
+		}
 		return api.ReviewAuditDetailResponse{}, err
 	}
 	if !created.Created {
+		if cancelledPrior {
+			publishCancelledWorkspace()
+		}
 		return api.ReviewAuditDetailResponse{}, nil
 	}
 
@@ -124,6 +178,11 @@ func (s *Service) startAudit(
 		defer cancel()
 		if _, cancelErr := s.store.CancelReviewAudit(cancelCtx, created.Detail.Audit.ReviewID, created.Detail.Audit.ID, "failed to start workflow: "+err.Error()); cancelErr != nil {
 			slog.Warn("cancel audit in store after temporal start failure", "audit_id", created.Detail.Audit.ID, "error", cancelErr)
+		} else {
+			cancelledPrior = true
+		}
+		if cancelledPrior {
+			publishCancelledWorkspace()
 		}
 		return api.ReviewAuditDetailResponse{}, fmt.Errorf("start temporal audit workflow: %w", err)
 	}
@@ -135,7 +194,11 @@ func (s *Service) startAudit(
 		created.Detail.Audit.WorkflowRunID = runID
 	}
 
-	s.publishAuditEvent("audit.updated", created.Detail.Audit.ReviewID, created.Detail.Audit.Revision, created.Detail.Audit.ID, created.Detail.Audit.Status, 0)
+	s.publishAuditEvent(ctx, "audit.updated", created.Detail.Audit.ReviewID, created.Detail.Audit.Revision, created.Detail.Audit.ID, created.Detail.Audit.Status, 0, auditPublishOpts{
+		detail:       &created.Detail,
+		detailLoaded: true,
+		activityText: fmt.Sprintf("audit rev %d · %s", created.Detail.Audit.Revision, created.Detail.Audit.Mode),
+	})
 	return s.auditDetailResponse(&created.Detail), nil
 }
 
@@ -156,37 +219,37 @@ func (s *Service) triggerRev1AutoAudit(reviewID string) {
 	})
 }
 
-func (s *Service) cancelActiveAuditsForReview(ctx context.Context, reviewID string, beforeRevision int, reason string) {
+func (s *Service) cancelActiveAuditsForReview(ctx context.Context, reviewID string, beforeRevision int, reason string) bool {
 	if s.store == nil {
-		return
+		return false
 	}
 	cancelled, err := s.store.CancelActiveReviewAudits(ctx, reviewID, beforeRevision, reason)
 	if err != nil {
 		slog.Warn("cancel active review audits in store", "review_id", reviewID, "error", err)
-		return
+		return false
 	}
 	var toCancel []store.ReviewAudit
 	for i := range cancelled {
 		a := &cancelled[i]
-		s.publishAuditEvent("audit.updated", a.ReviewID, a.Revision, a.ID, a.Status, 0)
+		s.publishAuditEvent(ctx, "audit.updated", a.ReviewID, a.Revision, a.ID, a.Status, 0, auditPublishOpts{skipWorkspace: true})
 		if s.auditWF != nil && a.WorkflowID != "" {
 			toCancel = append(toCancel, *a)
 		}
 	}
-	if len(toCancel) == 0 {
-		return
-	}
-	// Detached from the HTTP request context so status updates return immediately; cancelled via Service.Close.
-	s.startBackground(func(bgCtx context.Context) { //nolint:contextcheck // uses Service lifecycle bgCtx intentionally
-		for i := range toCancel {
-			a := &toCancel[i]
-			cancelCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
-			if err := s.auditWF.CancelAudit(cancelCtx, a.WorkflowID, a.WorkflowRunID); err != nil {
-				slog.Warn("cancel temporal audit workflow", "audit_id", a.ID, "workflow_id", a.WorkflowID, "error", err)
+	if len(toCancel) > 0 {
+		// Detached from the HTTP request context so status updates return immediately; cancelled via Service.Close.
+		s.startBackground(func(bgCtx context.Context) { //nolint:contextcheck // uses Service lifecycle bgCtx intentionally
+			for i := range toCancel {
+				a := &toCancel[i]
+				cancelCtx, cancel := context.WithTimeout(bgCtx, 10*time.Second)
+				if err := s.auditWF.CancelAudit(cancelCtx, a.WorkflowID, a.WorkflowRunID); err != nil {
+					slog.Warn("cancel temporal audit workflow", "audit_id", a.ID, "workflow_id", a.WorkflowID, "error", err)
+				}
+				cancel()
 			}
-			cancel()
-		}
-	})
+		})
+	}
+	return len(cancelled) > 0
 }
 
 func (s *Service) completeActiveAuditsForReview(ctx context.Context, reviewID, reason string) {
@@ -201,7 +264,7 @@ func (s *Service) completeActiveAuditsForReview(ctx context.Context, reviewID, r
 	var toComplete []store.ReviewAudit
 	for i := range completed {
 		a := &completed[i]
-		s.publishAuditEvent("audit.updated", a.ReviewID, a.Revision, a.ID, a.Status, 0)
+		s.publishAuditEvent(ctx, "audit.updated", a.ReviewID, a.Revision, a.ID, a.Status, 0, auditPublishOpts{skipWorkspace: true})
 		if s.auditWF != nil && a.WorkflowID != "" {
 			toComplete = append(toComplete, *a)
 		}
@@ -455,7 +518,11 @@ func (s *Service) CancelAudit(ctx context.Context, reviewID, auditID, reason str
 			}
 		})
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
+		detail:       &detail,
+		detailLoaded: true,
+		activityText: fmt.Sprintf("audit rev %d · cancelled", detail.Audit.Revision),
+	})
 	return detail, nil
 }
 
@@ -481,7 +548,7 @@ func (s *Service) UpdateAuditRunStatus(ctx context.Context, in *store.UpdateRevi
 	if err != nil {
 		return store.ReviewAuditRun{}, err
 	}
-	s.publishAuditEvent("audit.updated", in.ReviewID, 0, in.AuditID, run.Status, 0)
+	s.publishAuditEvent(ctx, "audit.updated", in.ReviewID, 0, in.AuditID, run.Status, 0, auditPublishOpts{})
 	return run, nil
 }
 
@@ -491,7 +558,10 @@ func (s *Service) CompleteAuditRun(ctx context.Context, in *store.CompleteReview
 	if err != nil {
 		return api.ReviewAuditDetailResponse{}, err
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
+		detail:       &detail,
+		detailLoaded: true,
+	})
 	return s.auditDetailResponse(&detail), nil
 }
 
@@ -501,7 +571,11 @@ func (s *Service) FailAuditRun(ctx context.Context, reviewID, auditID, reviewer,
 	if err != nil {
 		return api.ReviewAuditDetailResponse{}, err
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
+		detail:       &detail,
+		detailLoaded: true,
+		activityText: fmt.Sprintf("audit rev %d · %s failed", detail.Audit.Revision, reviewer),
+	})
 	return s.auditDetailResponse(&detail), nil
 }
 
@@ -511,9 +585,22 @@ func (s *Service) FinalizeAudit(ctx context.Context, in *store.FinalizeReviewAud
 	if err != nil {
 		return api.ReviewAuditDetailResponse{}, err
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	var actText string
+	switch detail.Audit.Status {
+	case store.AuditStatusAwaitingTriage, store.AuditStatusCompleted, store.AuditStatusFailed:
+		actText = fmt.Sprintf("audit rev %d · %s", detail.Audit.Revision, detail.Audit.Status)
+	}
+	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
+		detail:       &detail,
+		detailLoaded: true,
+		activityText: actText,
+	})
 	if detail.Audit.Status == store.AuditStatusAwaitingTriage {
-		s.publishAuditEvent("agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+		s.publishAuditEvent(ctx, "agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
+			detail:        &detail,
+			detailLoaded:  true,
+			skipWorkspace: true,
+		})
 	}
 	return s.auditDetailResponse(&detail), nil
 }
@@ -625,7 +712,10 @@ func (s *Service) RetryAuditRun(ctx context.Context, reviewID, auditID, reviewer
 		}
 		return store.ReviewAuditDetail{}, wrapTemporalUpdateErr("request temporal retry_reviewer", err)
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
+		detail:       &detail,
+		detailLoaded: true,
+	})
 	return detail, nil
 }
 
@@ -670,8 +760,18 @@ func (s *Service) AskFinding(ctx context.Context, reviewID, auditID string, find
 		}
 		return store.ReviewAuditDetail{}, wrapTemporalUpdateErr("request temporal followup", err)
 	}
-	s.publishAuditEvent("audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID)
-	return s.store.GetReviewAudit(ctx, reviewID, res.Audit.ID)
+	detail, err := s.store.GetReviewAudit(ctx, reviewID, res.Audit.ID)
+	if err != nil {
+		s.publishAuditEvent(ctx, "audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID, auditPublishOpts{
+			detailLoaded: true,
+		})
+		return store.ReviewAuditDetail{}, err
+	}
+	s.publishAuditEvent(ctx, "audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID, auditPublishOpts{
+		detail:       &detail,
+		detailLoaded: true,
+	})
+	return detail, nil
 }
 
 func (s *Service) handleAskReviewFinding(w http.ResponseWriter, r *http.Request) {
@@ -701,9 +801,16 @@ func (s *Service) ReplyFinding(ctx context.Context, in *store.RecordReviewFindin
 	if err != nil {
 		return api.ReviewAuditDetailResponse{}, err
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, in.FindingID)
+	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, in.FindingID, auditPublishOpts{
+		detail:       &detail,
+		detailLoaded: true,
+	})
 	if detail.Audit.Status == store.AuditStatusAwaitingTriage {
-		s.publishAuditEvent("agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, in.FindingID)
+		s.publishAuditEvent(ctx, "agent_review.ready_for_triage", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, in.FindingID, auditPublishOpts{
+			detail:        &detail,
+			detailLoaded:  true,
+			skipWorkspace: true,
+		})
 	}
 	return s.auditDetailResponse(&detail), nil
 }
@@ -752,7 +859,10 @@ func (s *Service) SetFindingDecision(ctx context.Context, reviewID, auditID stri
 	if err != nil {
 		return store.ReviewAuditDetail{}, err
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, findingID)
+	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, findingID, auditPublishOpts{
+		detail:       &detail,
+		detailLoaded: true,
+	})
 	return detail, nil
 }
 
@@ -762,19 +872,34 @@ func (s *Service) StageConfirmedFindings(ctx context.Context, reviewID, auditID 
 	if err != nil {
 		return store.ReviewAuditDetail{}, err
 	}
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
+		detail:       &detail,
+		detailLoaded: true,
+	})
 	return detail, nil
 }
 
-func (s *Service) finalizeReviewFixPlanEffects(detail *store.ReviewAuditDetail) {
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+func (s *Service) finalizeReviewFixPlanEffects(ctx context.Context, detail *store.ReviewAuditDetail) {
+	var actText string
+	if detail.Audit.Status == store.AuditStatusFixesApproved || detail.Audit.Status == store.AuditStatusCompleted {
+		actText = fmt.Sprintf("audit rev %d · %s", detail.Audit.Revision, detail.Audit.Status)
+	}
+	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
+		detail:       detail,
+		detailLoaded: true,
+		activityText: actText,
+	})
 	switch detail.Audit.Status {
 	case store.AuditStatusFixesApproved:
-		s.publishAuditEvent("findings.fix_approved", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+		s.publishAuditEvent(ctx, "findings.fix_approved", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
+			detail:        detail,
+			detailLoaded:  true,
+			skipWorkspace: true,
+		})
 	case store.AuditStatusCompleted:
 		if s.auditWF != nil && detail.Audit.WorkflowID != "" {
 			wfID, runID, audID := detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, detail.Audit.ID
-			s.startBackground(func(bgCtx context.Context) {
+			s.startBackground(func(bgCtx context.Context) { //nolint:contextcheck // background Temporal completion signal intentionally uses service lifecycle context instead of request context.
 				sigCtx, cancel := context.WithTimeout(bgCtx, 5*time.Second)
 				defer cancel()
 				if sigErr := s.auditWF.SignalComplete(sigCtx, wfID, runID, "no_fixes_needed"); sigErr != nil {
@@ -803,7 +928,7 @@ func (s *Service) SubmitFixPlan(ctx context.Context, reviewID, auditID string, a
 	if err != nil {
 		return store.ReviewAuditDetail{}, err
 	}
-	s.finalizeReviewFixPlanEffects(&detail) //nolint:contextcheck // background Temporal completion signal intentionally uses service lifecycle context instead of request context.
+	s.finalizeReviewFixPlanEffects(ctx, &detail)
 	return detail, nil
 }
 
@@ -898,7 +1023,7 @@ func (s *Service) challengeReviewFindingMCP(ctx context.Context, in *mcpChalleng
 		return mcpChallengeReviewFindingOutput{}, wrapTemporalUpdateErr("request temporal followup", err)
 	}
 	s.hub.noteAgentActivity(res.Audit.ReviewID)
-	s.publishAuditEvent("audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID)
+	s.publishAuditEvent(ctx, "audit.updated", res.Audit.ReviewID, res.Audit.Revision, res.Audit.ID, res.Audit.Status, res.Finding.ID, auditPublishOpts{})
 	return mcpChallengeReviewFindingOutput{
 		Audit:   res.Audit,
 		Finding: res.Finding,
@@ -920,7 +1045,11 @@ func (s *Service) triageReviewFindingsMCP(ctx context.Context, in *mcpTriageRevi
 		return api.ReviewAuditDetailResponse{}, err
 	}
 	s.hub.noteAgentActivity(detail.Audit.ReviewID)
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
+		detail:       &detail,
+		detailLoaded: true,
+		activityText: fmt.Sprintf("audit rev %d · triaged", detail.Audit.Revision),
+	})
 	return s.auditDetailResponse(&detail), nil
 }
 
@@ -933,7 +1062,15 @@ func (s *Service) markFindingsFixedMCP(ctx context.Context, in *mcpMarkFindingsF
 		return api.ReviewAuditDetailResponse{}, err
 	}
 	s.hub.noteAgentActivity(detail.Audit.ReviewID)
-	s.publishAuditEvent("audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0)
+	var fixedActText string
+	if detail.Audit.Status == store.AuditStatusCompleted {
+		fixedActText = fmt.Sprintf("audit rev %d · fixes verified", detail.Audit.Revision)
+	}
+	s.publishAuditEvent(ctx, "audit.updated", detail.Audit.ReviewID, detail.Audit.Revision, detail.Audit.ID, detail.Audit.Status, 0, auditPublishOpts{
+		detail:       &detail,
+		detailLoaded: true,
+		activityText: fixedActText,
+	})
 	if detail.Audit.Status == store.AuditStatusCompleted && s.auditWF != nil && detail.Audit.WorkflowID != "" {
 		sigCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		if sigErr := s.auditWF.SignalComplete(sigCtx, detail.Audit.WorkflowID, detail.Audit.WorkflowRunID, "fixes_verified"); sigErr != nil {

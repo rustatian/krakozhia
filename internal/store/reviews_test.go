@@ -2178,7 +2178,7 @@ func TestStoreReviewDesignDocLinkLifecycle(t *testing.T) {
 	}
 
 	// Deleting the linked document clears reviews.design_doc_id via ON DELETE SET NULL without breaking the review.
-	if err := s.DeleteDocument(ctx, wantMergedDocID); err != nil {
+	if _, err := s.DeleteDocument(ctx, wantMergedDocID); err != nil {
 		t.Fatalf("DeleteDocument: %v", err)
 	}
 	afterDelete, err := s.GetReviewPageData(ctx, created.ID, 2)

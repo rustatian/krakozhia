@@ -22,6 +22,7 @@ import (
 
 	"github.com/rustatian/krakozhia/internal/cli"
 	"github.com/rustatian/krakozhia/internal/enrich"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/githubsync"
 	"github.com/rustatian/krakozhia/internal/grpcserver"
 	"github.com/rustatian/krakozhia/internal/inference"
@@ -104,6 +105,10 @@ func runServe() error {
 		return fmt.Errorf("reclaim running jobs: %w", err)
 	}
 
+	bus := eventbus.New()
+	defer bus.Close()
+	seedWorkspaceActivity(ctx, st, bus)
+
 	var inf *inference.Client
 	if vertexProject != "" {
 		inf, err = inference.New(ctx, inference.Config{
@@ -119,7 +124,7 @@ func runServe() error {
 		}
 	}
 
-	ghSyncer, err := buildGitHubSyncer(st)
+	ghSyncer, err := buildGitHubSyncer(st, bus)
 	if err != nil {
 		return err
 	}
@@ -145,6 +150,7 @@ func runServe() error {
 		Token:        token,
 		Version:      "0.1.0",
 		PublicURL:    publicURL,
+		EventBus:     bus,
 	}
 	setOptionalReviewDeps(&srvCfg, ghBranchClient, auditWF)
 	if inf != nil {
@@ -184,6 +190,7 @@ func runServe() error {
 				Inference:   inf,
 				GlobalRules: globalRules,
 				Logger:      slog.Default(),
+				EventBus:    bus,
 			})
 			wg.Go(func() {
 				w.Run(ctx)
@@ -257,7 +264,32 @@ func setOptionalReviewDeps(cfg *server.Config, branchClient *githubsync.BranchCl
 	}
 }
 
-func buildGitHubSyncer(st *store.Store) (*githubsync.Syncer, error) {
+func seedWorkspaceActivity(ctx context.Context, st *store.Store, bus *eventbus.Bus) {
+	records, err := st.ListRecentActivity(ctx, eventbus.MaxRecentActivity)
+	if err != nil {
+		slog.Warn("seed workspace recent activity failed", "err", err)
+		return
+	}
+	if len(records) == 0 {
+		return
+	}
+	items := make([]eventbus.Activity, 0, len(records))
+	for i := range records {
+		rec := &records[i]
+		items = append(items, eventbus.Activity{
+			Topic:      eventbus.Topic(rec.Kind),
+			Action:     rec.Action,
+			Project:    rec.Project,
+			TargetID:   rec.TargetID,
+			Title:      rec.Title,
+			Detail:     rec.Detail,
+			OccurredAt: rec.OccurredAt,
+		})
+	}
+	bus.SeedActivity(items)
+}
+
+func buildGitHubSyncer(st *store.Store, bus *eventbus.Bus) (*githubsync.Syncer, error) {
 	owners := githubsync.ParseOwners(os.Getenv("KRAKOZHIA_GITHUB_OWNERS"))
 	repos := githubsync.ParseRepos(os.Getenv("KRAKOZHIA_GITHUB_REPOS"))
 	if len(owners) == 0 && len(repos) == 0 {
@@ -293,6 +325,7 @@ func buildGitHubSyncer(st *store.Store) (*githubsync.Syncer, error) {
 		SyncInterval:   syncInterval,
 		ClosedLookback: closedLookback,
 		Logger:         slog.Default(),
+		EventBus:       bus,
 	}), nil
 }
 

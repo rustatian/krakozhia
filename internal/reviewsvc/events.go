@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -320,6 +321,7 @@ func (r *reviewRoom) activeReplyingCommentID(now time.Time) int64 {
 type reviewEventHub struct {
 	mu           sync.Mutex
 	rooms        map[string]*reviewRoom
+	bus          *eventbus.Bus
 	humanGrace   time.Duration
 	activityTTL  time.Duration
 	keepaliveDur time.Duration
@@ -387,6 +389,16 @@ func (h *reviewEventHub) setGraceLocked(reviewID string, room *reviewRoom, now t
 	})
 }
 
+func (h *reviewEventHub) publishPresenceHealthIfChanged(wasOnline, isOnline bool, reviewID string) {
+	if h != nil && h.bus != nil && wasOnline != isOnline {
+		h.bus.Publish(eventbus.Event{
+			Topic:    eventbus.TopicHealth,
+			Action:   "review_agent.presence",
+			TargetID: reviewID,
+		})
+	}
+}
+
 func (h *reviewEventHub) onGraceExpired(reviewID string, gen uint64) {
 	h.mu.Lock()
 	if h.closed {
@@ -399,24 +411,28 @@ func (h *reviewEventHub) onGraceExpired(reviewID string, gen uint64) {
 		return
 	}
 	now := time.Now()
+	wasOnline := room.agentWatchers > 0 || !room.replyingUntil.IsZero()
 	room.replyingUntil = time.Time{}
 	room.replyingCommentID = 0
 	room.timer = nil
 	if len(room.subs) == 0 && room.agentWatchers == 0 {
 		delete(h.rooms, reviewID)
 		h.mu.Unlock()
+		h.publishPresenceHealthIfChanged(wasOnline, false, reviewID)
 		return
 	}
+	nextStatus := room.presenceStatus(now)
 	presence := api.ReviewEvent{
 		Event:             "presence",
 		ReviewID:          reviewID,
-		AgentStatus:       room.presenceStatus(now),
+		AgentStatus:       nextStatus,
 		Watchers:          room.agentWatchers,
 		ReplyingCommentID: room.activeReplyingCommentID(now),
 	}
 	subs := slices.Collect(maps.Keys(room.subs))
 	h.mu.Unlock()
 	fanOutReviewEvent(subs, &presence)
+	h.publishPresenceHealthIfChanged(wasOnline, nextStatus != api.AgentStatusOffline, reviewID)
 }
 
 func fanOutReviewEvent(subs []*reviewSubscriber, ev *api.ReviewEvent) {
@@ -443,6 +459,38 @@ func (h *reviewEventHub) isAgentOnline(reviewID string) bool {
 	}
 	st := room.presenceStatus(time.Now())
 	return st == api.AgentStatusListening || st == api.AgentStatusReplying
+}
+
+func (h *reviewEventHub) hasSubscribers(reviewID string) bool {
+	if h == nil || reviewID == "" {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	room := h.rooms[reviewID]
+	return room != nil && len(room.subs) > 0
+}
+
+func (h *reviewEventHub) activeAgentCount() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return 0
+	}
+	now := time.Now()
+	count := 0
+	for _, room := range h.rooms {
+		if room.presenceStatus(now) != api.AgentStatusOffline {
+			count++
+		}
+	}
+	return count
 }
 
 func (h *reviewEventHub) subscribe(reviewID string, isAgent bool) (*reviewSubscriber, api.ReviewEvent) {
@@ -478,6 +526,7 @@ func (h *reviewEventHub) subscribe(reviewID string, isAgent bool) (*reviewSubscr
 	if presence.AgentStatus != prevStatus && len(existing) > 0 {
 		fanOutReviewEvent(existing, &presence)
 	}
+	h.publishPresenceHealthIfChanged(prevStatus != api.AgentStatusOffline, presence.AgentStatus != api.AgentStatusOffline, reviewID)
 	return sub, presence
 }
 
@@ -506,12 +555,14 @@ func (h *reviewEventHub) unsubscribe(sub *reviewSubscriber) {
 	var subs []*reviewSubscriber
 	var presence api.ReviewEvent
 	if len(room.subs) == 0 && room.agentWatchers == 0 && (room.replyingUntil.IsZero() || !now.Before(room.replyingUntil)) {
+		wasOnline := prevStatus != api.AgentStatusOffline || !room.replyingUntil.IsZero()
 		if room.timer != nil {
 			room.timer.Stop()
 			room.timer = nil
 		}
 		delete(h.rooms, sub.reviewID)
 		h.mu.Unlock()
+		h.publishPresenceHealthIfChanged(wasOnline, false, sub.reviewID)
 		return
 	}
 	if nextStatus != prevStatus {
@@ -529,6 +580,7 @@ func (h *reviewEventHub) unsubscribe(sub *reviewSubscriber) {
 	if len(subs) > 0 {
 		fanOutReviewEvent(subs, &presence)
 	}
+	h.publishPresenceHealthIfChanged(prevStatus != api.AgentStatusOffline, nextStatus != api.AgentStatusOffline, sub.reviewID)
 }
 
 func (h *reviewEventHub) noteAgentActivity(reviewID string) {
@@ -568,6 +620,7 @@ func (h *reviewEventHub) noteAgentActivity(reviewID string) {
 	if len(subs) > 0 {
 		fanOutReviewEvent(subs, &presence)
 	}
+	h.publishPresenceHealthIfChanged(prevStatus != api.AgentStatusOffline, nextStatus != api.AgentStatusOffline, reviewID)
 }
 
 func (h *reviewEventHub) publish(ev *api.ReviewEvent) {
@@ -615,7 +668,9 @@ func (h *reviewEventHub) publish(ev *api.ReviewEvent) {
 		}
 	}
 	subs := slices.Collect(maps.Keys(room.subs))
+	var wasOnline bool
 	if ev.Event == "review.deleted" {
+		wasOnline = room.presenceStatus(now) != api.AgentStatusOffline || !room.replyingUntil.IsZero()
 		if room.timer != nil {
 			room.timer.Stop()
 			room.timer = nil
@@ -629,6 +684,9 @@ func (h *reviewEventHub) publish(ev *api.ReviewEvent) {
 	fanOutReviewEvent(subs, ev)
 	if extraPresence != nil {
 		fanOutReviewEvent(subs, extraPresence)
+	}
+	if ev.Event == "review.deleted" {
+		h.publishPresenceHealthIfChanged(wasOnline, false, ev.ReviewID)
 	}
 }
 

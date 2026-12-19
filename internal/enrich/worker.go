@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/chunk"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -31,6 +32,7 @@ type Config struct {
 	GlobalRules  *store.GlobalRuleCache
 	PollInterval time.Duration
 	Logger       *slog.Logger
+	EventBus     *eventbus.Bus
 }
 
 // Worker processes queued enrichment jobs against the configured inference client.
@@ -40,6 +42,7 @@ type Worker struct {
 	globalRules  *store.GlobalRuleCache
 	pollInterval time.Duration
 	log          *slog.Logger
+	bus          *eventbus.Bus
 }
 
 // DocMeta holds parsed document enrichment JSON.
@@ -82,11 +85,19 @@ func New(cfg Config) *Worker {
 		globalRules:  globalRules,
 		pollInterval: poll,
 		log:          logger,
+		bus:          cfg.EventBus,
 	}
 }
 
-// Run polls and processes enrichment jobs until ctx is canceled.
+func (w *Worker) publishBusEvent(ev eventbus.Event) {
+	if w != nil && w.bus != nil {
+		w.bus.Publish(ev)
+	}
+}
+
+// Run polls and processes enrichment jobs (waking early on Bus JobWake) until ctx is canceled.
 func (w *Worker) Run(ctx context.Context) {
+	wakeCh := w.bus.JobWake()
 	for {
 		if ctx.Err() != nil {
 			return
@@ -103,9 +114,18 @@ func (w *Worker) Run(ctx context.Context) {
 		case <-ctx.Done():
 			timer.Stop()
 			return
+		case <-wakeCh:
+			timer.Stop()
 		case <-timer.C:
 		}
 	}
+}
+
+func jobEventProject(job *store.EnrichmentJob) string {
+	if job.JobType == "embed_github_item" {
+		return ""
+	}
+	return job.Project
 }
 
 // ProcessOnce claims and runs one pending job. It returns false when no ready job exists.
@@ -114,6 +134,15 @@ func (w *Worker) ProcessOnce(ctx context.Context) (bool, error) {
 	if err != nil || job == nil {
 		return false, err
 	}
+	project := jobEventProject(job)
+	w.publishBusEvent(eventbus.Event{
+		Topic:        eventbus.TopicJob,
+		Action:       "claimed",
+		Project:      project,
+		TargetID:     strconv.FormatInt(job.ID, 10),
+		AffectsJobs:  true,
+		AffectsStats: true,
+	})
 
 	jobCtx, jobCancel := context.WithCancel(ctx)
 	defer jobCancel()
@@ -157,16 +186,54 @@ func (w *Worker) ProcessOnce(ctx context.Context) (bool, error) {
 	if runErr != nil {
 		finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if fErr := w.store.FailJob(finCtx, job.ID, job.LeaseOwner, job.Attempts, runErr.Error(), Backoff(job.Attempts)); fErr != nil {
+		nextStatus, fErr := w.store.FailJob(finCtx, job.ID, job.LeaseOwner, job.Attempts, runErr.Error(), Backoff(job.Attempts))
+		if fErr != nil {
 			w.log.Error("failed to record job error", "job_id", job.ID, "err", fErr)
+			return true, runErr
 		}
+		if nextStatus == "" {
+			return true, runErr
+		}
+		var act *eventbus.Activity
+		terminalFailure := nextStatus == "failed"
+		if terminalFailure {
+			act = &eventbus.Activity{
+				Topic:  eventbus.TopicJob,
+				Action: "failed",
+				Title:  fmt.Sprintf("%s (%s)", job.JobType, job.TargetID),
+				Detail: runErr.Error(),
+			}
+		}
+		w.publishBusEvent(eventbus.Event{
+			Topic:           eventbus.TopicJob,
+			Action:          "failed",
+			Project:         project,
+			TargetID:        strconv.FormatInt(job.ID, 10),
+			AffectsJobs:     true,
+			AffectsStats:    true,
+			AffectsProjects: terminalFailure,
+			Activity:        act,
+		})
 		return true, runErr
 	}
 	finCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := w.store.CompleteJob(finCtx, job.ID, job.LeaseOwner, job.Attempts); err != nil {
+	updated, err := w.store.CompleteJob(finCtx, job.ID, job.LeaseOwner, job.Attempts)
+	if err != nil {
 		return true, err
 	}
+	if !updated {
+		return true, nil
+	}
+	w.publishBusEvent(eventbus.Event{
+		Topic:           eventbus.TopicJob,
+		Action:          "completed",
+		Project:         project,
+		TargetID:        strconv.FormatInt(job.ID, 10),
+		AffectsJobs:     true,
+		AffectsStats:    true,
+		AffectsProjects: true,
+	})
 	return true, nil
 }
 

@@ -1551,13 +1551,8 @@ func (s *Store) ListReviews(ctx context.Context, filter *ReviewFilter) ([]Review
 	out := []ReviewSummary{}
 	reviewIDs := make([]string, 0)
 	for rows.Next() {
-		var rs ReviewSummary
-		if err := rows.Scan(
-			&rs.ID, &rs.Project, &rs.RepoFullName, &rs.Title, &rs.Branch, &rs.BaseRef, &rs.BaseSHA,
-			&rs.DesignDocID, &rs.Status, &rs.CurrentRevision, &rs.CreatedAt, &rs.UpdatedAt,
-			&rs.FileCount, &rs.AddedLines, &rs.DeletedLines,
-			&rs.OpenCommentCount, &rs.LatestRevisionStatus,
-		); err != nil {
+		rs, err := scanReviewSummary(rows)
+		if err != nil {
 			return nil, err
 		}
 		reviewIDs = append(reviewIDs, rs.ID)
@@ -1574,6 +1569,67 @@ func (s *Store) ListReviews(ctx context.Context, filter *ReviewFilter) ([]Review
 		out[i].AuditSummary = summaries[out[i].ID]
 	}
 	return out, nil
+}
+
+// GetReviewSummary returns one review summary with counts and latest audit summary by ID.
+func (s *Store) GetReviewSummary(ctx context.Context, id string) (ReviewSummary, error) {
+	reviewID := strings.TrimSpace(id)
+	if reviewID == "" {
+		return ReviewSummary{}, fmt.Errorf("%w: review id is required", ErrInvalidInput)
+	}
+	row := s.pool.QueryRow(ctx, `
+		SELECT r.id, r.project, r.repo_full_name, r.title, r.branch, r.base_ref, r.base_sha,
+		       COALESCE(r.design_doc_id, ''), r.status, r.current_revision, r.created_at, r.updated_at,
+		       coalesce(f.file_count, 0),
+		       coalesce(f.added_lines, 0),
+		       coalesce(f.deleted_lines, 0),
+		       coalesce(c.open_comments, 0),
+		       coalesce(rev.status, 'draft')
+		FROM reviews r
+		LEFT JOIN review_revisions rev
+		  ON rev.review_id = r.id AND rev.revision = r.current_revision
+		LEFT JOIN (
+			SELECT review_id, revision,
+			       count(*) FILTER (WHERE change_type <> 'context') AS file_count,
+			       coalesce(sum(added_lines), 0) AS added_lines,
+			       coalesce(sum(deleted_lines), 0) AS deleted_lines
+			FROM review_files
+			WHERE review_id = $1
+			GROUP BY review_id, revision
+		) f ON f.review_id = r.id AND f.revision = r.current_revision
+		LEFT JOIN (
+			SELECT review_id, count(*) AS open_comments
+			FROM review_comments
+			WHERE review_id = $1 AND parent_id IS NULL AND status = 'open'
+			GROUP BY review_id
+		) c ON c.review_id = r.id
+		WHERE r.id = $1`, reviewID)
+	rs, err := scanReviewSummary(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ReviewSummary{}, ErrNotFound
+	}
+	if err != nil {
+		return ReviewSummary{}, err
+	}
+	summaries, err := loadReviewAuditSummaries(ctx, s.pool, []string{rs.ID})
+	if err != nil {
+		return ReviewSummary{}, err
+	}
+	rs.AuditSummary = summaries[rs.ID]
+	return rs, nil
+}
+
+func scanReviewSummary(row pgx.Row) (ReviewSummary, error) {
+	var rs ReviewSummary
+	if err := row.Scan(
+		&rs.ID, &rs.Project, &rs.RepoFullName, &rs.Title, &rs.Branch, &rs.BaseRef, &rs.BaseSHA,
+		&rs.DesignDocID, &rs.Status, &rs.CurrentRevision, &rs.CreatedAt, &rs.UpdatedAt,
+		&rs.FileCount, &rs.AddedLines, &rs.DeletedLines,
+		&rs.OpenCommentCount, &rs.LatestRevisionStatus,
+	); err != nil {
+		return ReviewSummary{}, err
+	}
+	return rs, nil
 }
 
 // GetReview fetches one review and its requested revision (or current revision when revision == 0).

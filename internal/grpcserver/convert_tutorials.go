@@ -1,11 +1,13 @@
 package grpcserver
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/rustatian/krakozhia/internal/api"
 	pb "github.com/rustatian/krakozhia/internal/gen/krakozhia/v1"
 	"github.com/rustatian/krakozhia/internal/store"
+	"github.com/rustatian/krakozhia/internal/tutorialsvc"
 )
 
 func tutorialStatusToProto(raw string) pb.TutorialStatus {
@@ -457,7 +459,7 @@ func tutorialStepManifestsToProto(steps []store.TutorialStepManifest) []*pb.Tuto
 	return out
 }
 
-func tutorialEventToProto(ev *api.TutorialEvent) *pb.TutorialEvent {
+func tutorialEventToProto(ctx context.Context, svc *tutorialsvc.Service, ev *api.TutorialEvent) *pb.TutorialEvent {
 	var stepIdx *int32
 	if ev.StepIndex != nil {
 		stepIdx = new(clampInt32(*ev.StepIndex))
@@ -468,6 +470,14 @@ func tutorialEventToProto(ev *api.TutorialEvent) *pb.TutorialEvent {
 		commentStatus = commentStatusToProto(ev.Status)
 	} else {
 		tutStatus = tutorialStatusToProto(ev.Status)
+	}
+	var summary *pb.TutorialSummary
+	if ev.TutorialSummary != nil {
+		var tutURL string
+		if svc != nil {
+			tutURL = svc.TutorialURL(ctx, ev.TutorialSummary.ID)
+		}
+		summary = tutorialSummaryToProto(tutURL, ev.TutorialSummary)
 	}
 	return &pb.TutorialEvent{
 		Event:             ev.Event,
@@ -485,5 +495,6 @@ func tutorialEventToProto(ev *api.TutorialEvent) *pb.TutorialEvent {
 		ReplyingCommentId: ev.ReplyingCommentID,
 		NextAfterComment:  ev.AfterComment,
 		CommentStatus:     commentStatus,
+		TutorialSummary:   summary,
 	}
 }

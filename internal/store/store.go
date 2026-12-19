@@ -607,35 +607,39 @@ func (s *Store) queryDocuments(ctx context.Context, query string, args ...any) (
 	return out, rows.Err()
 }
 
-// DeleteDocument removes a document, its revisions and chunks, matching record_links, and pending jobs.
-func (s *Store) DeleteDocument(ctx context.Context, id string) error {
+// DeleteDocument removes a document, its revisions and chunks, matching record_links, and pending jobs,
+// returning the resolved canonical document ID.
+func (s *Store) DeleteDocument(ctx context.Context, id string) (string, error) {
 	trimmed := strings.TrimSpace(id)
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	targetID, err := resolveDocumentIDTx(ctx, tx, trimmed)
 	if err != nil {
-		return err
+		return "", err
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM documents WHERE id = $1`, targetID)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+		return "", ErrNotFound
 	}
 	if err := deleteRecordLinksTx(ctx, tx, "doc", targetID); err != nil {
-		return err
+		return "", err
 	}
 	if _, err := tx.Exec(ctx, `
 		DELETE FROM enrichment_jobs
 		WHERE target_kind = 'doc' AND target_id = $1 AND status = 'pending'`, targetID); err != nil {
-		return err
+		return "", err
 	}
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return targetID, nil
 }
 
 // UpsertNote creates or updates a memory note after secret scanning and queues enrichment.
@@ -1023,19 +1027,24 @@ func (s *Store) RenewJobLease(ctx context.Context, id int64, owner string, attem
 }
 
 // CompleteJob marks an enrichment job done only if the caller still holds the active claim.
-func (s *Store) CompleteJob(ctx context.Context, id int64, owner string, attempts int) error {
-	_, err := s.pool.Exec(ctx, `
+func (s *Store) CompleteJob(ctx context.Context, id int64, owner string, attempts int) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
 		UPDATE enrichment_jobs
 		SET status = 'done', last_error = '', lease_owner = '', lease_expires_at = NULL, updated_at = NOW()
 		WHERE id = $1 AND status = 'running' AND lease_owner = $2 AND attempts = $3`,
 		id, owner, attempts)
-	return err
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
-// FailJob schedules a retry or marks a job failed only if the caller still holds the active claim.
-func (s *Store) FailJob(ctx context.Context, id int64, owner string, attempts int, errMsg string, retryDelay time.Duration) error {
+// FailJob schedules a retry or marks a job failed only if the caller still holds the active claim,
+// returning the committed job status or empty string when the claim was lost.
+func (s *Store) FailJob(ctx context.Context, id int64, owner string, attempts int, errMsg string, retryDelay time.Duration) (string, error) {
 	const maxAttempts = 5
-	_, err := s.pool.Exec(ctx, `
+	var nextStatus string
+	err := s.pool.QueryRow(ctx, `
 		UPDATE enrichment_jobs e
 		SET status = CASE
 				WHEN EXISTS (
@@ -1054,9 +1063,16 @@ func (s *Store) FailJob(ctx context.Context, id int64, owner string, attempts in
 		    lease_expires_at = NULL,
 		    run_after = NOW() + ($3 * INTERVAL '1 millisecond'),
 		    updated_at = NOW()
-		WHERE e.id = $1 AND e.status = 'running' AND e.lease_owner = $5 AND e.attempts = $6`,
-		id, errMsg, retryDelay.Milliseconds(), maxAttempts, owner, attempts)
-	return err
+		WHERE e.id = $1 AND e.status = 'running' AND e.lease_owner = $5 AND e.attempts = $6
+		RETURNING e.status`,
+		id, errMsg, retryDelay.Milliseconds(), maxAttempts, owner, attempts).Scan(&nextStatus)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return nextStatus, nil
 }
 
 // ListEnrichmentJobs returns enrichment jobs filtered by optional project and status, prioritizing running, pending, failed, then done.

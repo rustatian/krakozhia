@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/httpx"
 	"github.com/rustatian/krakozhia/internal/store"
 )
@@ -404,6 +405,7 @@ type tutorialEventHub struct {
 	mu            sync.Mutex
 	globalWorkers map[*tutorialSubscriber]struct{}
 	rooms         map[string]*tutorialRoom
+	bus           *eventbus.Bus
 	humanGrace    time.Duration
 	activityTTL   time.Duration
 	keepaliveDur  time.Duration
@@ -473,6 +475,18 @@ func (h *tutorialEventHub) isWorkerOnline(tutorialID string) bool {
 		return false
 	}
 	return room.presenceStatus(0, time.Now()) != api.WorkerStatusOffline
+}
+
+func (h *tutorialEventHub) onlineWorkerCount() int {
+	if h == nil {
+		return 0
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return 0
+	}
+	return len(h.globalWorkers)
 }
 
 func (h *tutorialEventHub) buildPresenceLocked(tutorialID string, room *tutorialRoom, now time.Time) api.TutorialEvent {
@@ -582,6 +596,13 @@ func (h *tutorialEventHub) subscribeGlobalWorker() *tutorialSubscriber {
 	for i := range notifications {
 		fanOutTutorialEvent(notifications[i].subs, &notifications[i].ev)
 	}
+	if h.bus != nil {
+		h.bus.Publish(eventbus.Event{
+			Topic:    eventbus.TopicHealth,
+			Action:   "tutorial_worker.presence",
+			TargetID: "global",
+		})
+	}
 	return sub
 }
 
@@ -618,6 +639,13 @@ func (h *tutorialEventHub) unsubscribeGlobalWorker(sub *tutorialSubscriber) {
 
 	for i := range notifications {
 		fanOutTutorialEvent(notifications[i].subs, &notifications[i].ev)
+	}
+	if h.bus != nil {
+		h.bus.Publish(eventbus.Event{
+			Topic:    eventbus.TopicHealth,
+			Action:   "tutorial_worker.presence",
+			TargetID: "global",
+		})
 	}
 }
 

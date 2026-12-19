@@ -11,20 +11,22 @@ const (
 
 // ReviewEvent represents one live review lifecycle or comment event streamed over SSE.
 type ReviewEvent struct {
-	Event             string               `json:"event"`
-	ReviewID          string               `json:"review_id"`
-	Revision          int                  `json:"revision,omitzero"`
-	Status            string               `json:"status,omitempty"`
-	AuditID           string               `json:"audit_id,omitempty"`
-	AuditStatus       string               `json:"audit_status,omitempty"`
-	FindingID         int64                `json:"finding_id,omitzero"`
-	Comment           *store.ReviewComment `json:"comment,omitzero"`
-	FileID            int64                `json:"file_id,omitzero"`
-	Viewed            *bool                `json:"viewed,omitzero"`
-	AgentStatus       string               `json:"agent_status,omitempty"`
-	Watchers          int                  `json:"watchers,omitzero"`
-	ReplyingCommentID int64                `json:"replying_comment_id,omitzero"`
-	AfterComment      int64                `json:"next_after_comment,omitzero"`
+	Event             string                   `json:"event"`
+	ReviewID          string                   `json:"review_id"`
+	Revision          int                      `json:"revision,omitzero"`
+	Status            string                   `json:"status,omitempty"`
+	AuditID           string                   `json:"audit_id,omitempty"`
+	AuditStatus       string                   `json:"audit_status,omitempty"`
+	FindingID         int64                    `json:"finding_id,omitzero"`
+	Comment           *store.ReviewComment     `json:"comment,omitzero"`
+	FileID            int64                    `json:"file_id,omitzero"`
+	Viewed            *bool                    `json:"viewed,omitzero"`
+	AgentStatus       string                   `json:"agent_status,omitempty"`
+	Watchers          int                      `json:"watchers,omitzero"`
+	ReplyingCommentID int64                    `json:"replying_comment_id,omitzero"`
+	AfterComment      int64                    `json:"next_after_comment,omitzero"`
+	AuditDetail       *store.ReviewAuditDetail `json:"-"`
+	ReviewSummary     *store.ReviewSummary     `json:"-"`
 }
 
 // CreateReviewRequest uploads a new pre-push review snapshot and Revision 1.

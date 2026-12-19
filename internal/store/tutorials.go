@@ -365,10 +365,11 @@ type SaveTutorialNotesResult struct {
 
 // TutorialFilter restricts tutorial list queries.
 type TutorialFilter struct {
-	Project  string
-	ReviewID string
-	Status   string
-	Limit    int
+	Project    string
+	ReviewID   string
+	Status     string
+	ActiveOnly bool
+	Limit      int
 }
 
 // AddTutorialCommentInput adds a human or agent comment or reply on a tutorial.
@@ -1513,6 +1514,8 @@ func (s *Store) ListTutorials(ctx context.Context, filter *TutorialFilter) ([]Tu
 		}
 		args = append(args, cleanStatus)
 		conds = append(conds, fmt.Sprintf("t.status = $%d", len(args)))
+	} else if f.ActiveOnly {
+		conds = append(conds, "t.status IN ('requested', 'generating', 'ready')")
 	}
 
 	whereClause := ""
@@ -1558,27 +1561,75 @@ func (s *Store) ListTutorials(ctx context.Context, filter *TutorialFilter) ([]Tu
 
 	out := []TutorialSummary{}
 	for rows.Next() {
-		var (
-			item      TutorialSummary
-			scopeRaw  []byte
-			diagRaw   []byte
-			sourceRaw []byte
-		)
-		if err := rows.Scan(
-			&item.ID, &item.ReviewID, &item.Project, &item.Title, &item.Subtitle, &item.Language, &item.FocusPrompt,
-			&item.Status, &item.StatusMessage, &item.ErrorMessage, &item.OverviewMD, &scopeRaw, &diagRaw,
-			&sourceRaw, &item.SourceAgent, &item.SourceConversationID, &item.WorkerID, &item.HeartbeatAt,
-			&item.CreatedAt, &item.UpdatedAt,
-			&item.StepCount, &item.CompletedStepCount, &item.OpenCommentCount,
-		); err != nil {
-			return nil, err
-		}
-		if err := unmarshalTutorialJSONColumns(scopeRaw, diagRaw, sourceRaw, &item.Tutorial); err != nil {
+		item, err := scanTutorialSummary(rows)
+		if err != nil {
 			return nil, err
 		}
 		out = append(out, item)
 	}
 	return out, rows.Err()
+}
+
+// GetTutorialSummary returns one tutorial summary with step and open comment counts by ID.
+func (s *Store) GetTutorialSummary(ctx context.Context, id string) (TutorialSummary, error) {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		return TutorialSummary{}, fmt.Errorf("%w: tutorial_id is required", ErrInvalidInput)
+	}
+	row := s.pool.QueryRow(ctx, `
+		WITH step_agg AS (
+			SELECT tutorial_id,
+			       count(*)::int AS step_count,
+			       count(*) FILTER (WHERE completed)::int AS completed_count
+			FROM tutorial_steps
+			WHERE tutorial_id = $1
+			GROUP BY tutorial_id
+		),
+		comment_agg AS (
+			SELECT tutorial_id,
+			       count(*) FILTER (WHERE parent_id IS NULL AND status = 'open')::int AS open_comments
+			FROM tutorial_comments
+			WHERE tutorial_id = $1
+			GROUP BY tutorial_id
+		)
+		SELECT t.id, t.review_id, t.project, t.title, t.subtitle, t.language, t.focus_prompt,
+		       t.status, t.status_message, t.error_message, t.overview_md, t.scope_json, t.diagram_json,
+		       t.sources_json, t.source_agent, t.source_conversation_id, t.worker_id, t.heartbeat_at,
+		       t.created_at, t.updated_at,
+		       COALESCE(sa.step_count, 0),
+		       COALESCE(sa.completed_count, 0),
+		       COALESCE(ca.open_comments, 0)
+		FROM tutorials t
+		LEFT JOIN step_agg sa ON sa.tutorial_id = t.id
+		LEFT JOIN comment_agg ca ON ca.tutorial_id = t.id
+		WHERE t.id = $1`, cleanID)
+	item, err := scanTutorialSummary(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return TutorialSummary{}, ErrNotFound
+	}
+	return item, err
+}
+
+func scanTutorialSummary(row pgx.Row) (TutorialSummary, error) {
+	var (
+		item      TutorialSummary
+		scopeRaw  []byte
+		diagRaw   []byte
+		sourceRaw []byte
+	)
+	if err := row.Scan(
+		&item.ID, &item.ReviewID, &item.Project, &item.Title, &item.Subtitle, &item.Language, &item.FocusPrompt,
+		&item.Status, &item.StatusMessage, &item.ErrorMessage, &item.OverviewMD, &scopeRaw, &diagRaw,
+		&sourceRaw, &item.SourceAgent, &item.SourceConversationID, &item.WorkerID, &item.HeartbeatAt,
+		&item.CreatedAt, &item.UpdatedAt,
+		&item.StepCount, &item.CompletedStepCount, &item.OpenCommentCount,
+	); err != nil {
+		return TutorialSummary{}, err
+	}
+	if err := unmarshalTutorialJSONColumns(scopeRaw, diagRaw, sourceRaw, &item.Tutorial); err != nil {
+		return TutorialSummary{}, err
+	}
+	return item, nil
 }
 
 // TutorialExists checks whether a tutorial row exists by ID.

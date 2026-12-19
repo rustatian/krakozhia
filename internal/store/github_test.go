@@ -86,7 +86,7 @@ func TestGitHubStoreLifecycle(t *testing.T) {
 		if j == nil {
 			break
 		}
-		if err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
+		if _, err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
 			t.Fatalf("drain chat CompleteJob: %v", err)
 		}
 	}
@@ -164,8 +164,8 @@ func TestGitHubStoreLifecycle(t *testing.T) {
 	if updated, err := s.UpdateGitHubItemEmbedding(ctx, item.ID, "", unitVec(1024, 3, 1.0)); err != nil || !updated {
 		t.Fatalf("UpdateGitHubItemEmbedding = (%v, %v)", updated, err)
 	}
-	if err := s.CompleteJob(ctx, job.ID, job.LeaseOwner, job.Attempts); err != nil {
-		t.Fatalf("CompleteJob: %v", err)
+	if updated, err := s.CompleteJob(ctx, job.ID, job.LeaseOwner, job.Attempts); err != nil || !updated {
+		t.Fatalf("CompleteJob = (%v, %v), want (true, nil)", updated, err)
 	}
 
 	got, err := s.GetGitHubItem(ctx, item.ID)
@@ -270,8 +270,8 @@ func TestUpsertGitHubItemClearsStaleEmbedding(t *testing.T) {
 	// Complete initial embed job so we can observe re-queuing after edit and failed refresh.
 	if j, err := s.ClaimNextJob(ctx); err != nil || j == nil {
 		t.Fatalf("ClaimNextJob v1 = (%+v, %v)", j, err)
-	} else if err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil {
-		t.Fatalf("CompleteJob v1: %v", err)
+	} else if updated, err := s.CompleteJob(ctx, j.ID, j.LeaseOwner, j.Attempts); err != nil || !updated {
+		t.Fatalf("CompleteJob v1 = (%v, %v)", updated, err)
 	}
 
 	// Edit title/body; embedding must be cleared until a fresh vector is computed.
@@ -306,7 +306,7 @@ func TestUpsertGitHubItemClearsStaleEmbedding(t *testing.T) {
 		if err != nil || j == nil || j.JobType != "embed_github_item" {
 			t.Fatalf("ClaimNextJob v2 fail = (%+v, %v)", j, err)
 		}
-		if err := s.FailJob(ctx, j.ID, j.LeaseOwner, j.Attempts, "embed outage", 0); err != nil {
+		if _, err := s.FailJob(ctx, j.ID, j.LeaseOwner, j.Attempts, "embed outage", 0); err != nil {
 			t.Fatalf("FailJob v2: %v", err)
 		}
 	}

@@ -107,8 +107,8 @@
   <text x="422" y="193" class="mono code">Parallel HNSW + cov FTS + graph boost + rerank</text>
   <text x="422" y="210" class="mono code">krakozhia.v1.* (:9090) + grpc.health.v1.Health</text>
   <text x="422" y="227" class="mono code">/api/v1/*  /mcp  /reviews/*  /tutorials/*</text>
-  <text x="422" y="246" class="sans muted">Starts Temporal audits, streams Web UI SSE and</text>
-  <text x="422" y="262" class="sans muted">CLI, worker, and desktop gRPC, plus KB edits</text>
+  <text x="422" y="246" class="sans muted">Temporal audits, eventbus deltas, Web UI SSE,</text>
+  <text x="422" y="262" class="sans muted">WorkspaceService &amp; gRPC streams, plus KB edits</text>
   <text x="422" y="280" class="mono code">Buf image: proto/krakozhia.binpb</text>
 
   <!-- Card 2B: Async Enrichment Workers -->
@@ -120,7 +120,7 @@
   <text x="422" y="368" class="mono code">enrich_note -&gt; summary, tags, embedding</text>
   <text x="422" y="386" class="mono code">extract_learnings -&gt; 30m debounce + gate</text>
   <text x="422" y="404" class="mono code">embed_github_item -&gt; GitHub vector sync</text>
-  <text x="422" y="424" class="sans muted">Exponential backoff (30s..15m, 5 attempts)</text>
+  <text x="422" y="424" class="sans muted">eventbus JobWake + backoff (30s..15m, 5x)</text>
 
   <!-- Card 2C: GitHub GraphQL Syncer -->
   <rect x="408" y="464" width="300" height="74" rx="10" fill="#ffffff" stroke="#9bbbe6" stroke-width="1.5"/>

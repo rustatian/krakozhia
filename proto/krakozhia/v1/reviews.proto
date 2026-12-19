@@ -709,6 +709,8 @@ message ReviewEvent {
   int32 watchers = 12;
   int64 replying_comment_id = 13;
   int64 next_after_comment = 14;
+  ReviewAuditDetail audit_detail = 15;
+  ReviewSummary review_summary = 16;
 }
 
 message WatchReviewEventsResponse {

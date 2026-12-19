@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/rustatian/krakozhia/internal/api"
+	"github.com/rustatian/krakozhia/internal/eventbus"
 	"github.com/rustatian/krakozhia/internal/store"
 )
 
@@ -219,4 +220,80 @@ func TestReviewEventHubPresenceAndFanout(t *testing.T) {
 	if subAfterClose, _ := hub.subscribe(revID, false); subAfterClose != nil {
 		t.Fatalf("expected nil subscriber after hub.close, got %+v", subAfterClose)
 	}
+}
+
+func TestReviewEventHubPresenceHealthBusTransitions(t *testing.T) {
+	t.Parallel()
+
+	bus := eventbus.New()
+	sub := bus.Subscribe()
+	defer sub.Close()
+
+	hub := newReviewEventHub()
+	hub.bus = bus
+	hub.humanGrace = 150 * time.Millisecond
+	hub.activityTTL = 150 * time.Millisecond
+	defer hub.close()
+
+	const revID = "rev_health_1"
+
+	expectHealthEvent := func(wantCount int) {
+		t.Helper()
+		select {
+		case ev := <-sub.Events():
+			if ev.Topic != eventbus.TopicHealth || ev.Action != "review_agent.presence" {
+				t.Fatalf("unexpected health event: %+v", ev)
+			}
+			if got := hub.activeAgentCount(); got != wantCount {
+				t.Fatalf("activeAgentCount = %d, want %d", got, wantCount)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("timed out waiting for TopicHealth transition (wantCount=%d)", wantCount)
+		}
+	}
+
+	// 1. Passive viewer does not affect active review agent count or emit TopicHealth.
+	viewerSub, _ := hub.subscribe(revID, false)
+	defer hub.unsubscribe(viewerSub)
+	select {
+	case ev := <-sub.Events():
+		t.Fatalf("unexpected TopicHealth on viewer subscribe: %+v", ev)
+	default:
+	}
+	if got := hub.activeAgentCount(); got != 0 {
+		t.Fatalf("activeAgentCount = %d, want 0", got)
+	}
+
+	// 2. Detached agent activity arms grace timer and transitions 0 -> 1.
+	hub.noteAgentActivity(revID)
+	expectHealthEvent(1)
+
+	// 3. Grace timer expiration emits TopicHealth and transitions 1 -> 0.
+	expectHealthEvent(0)
+
+	// 4. Live agent watcher transitions 0 -> 1, and unsubscribe transitions 1 -> 0.
+	agentSub, _ := hub.subscribe(revID, true)
+	expectHealthEvent(1)
+
+	hub.unsubscribe(agentSub)
+	expectHealthEvent(0)
+
+	// 5. review.deleted after grace deadline elapsed before timer acquisition still emits TopicHealth.
+	const revDeletedID = "rev_health_deleted_1"
+	viewerDeletedSub, _ := hub.subscribe(revDeletedID, false)
+	defer hub.unsubscribe(viewerDeletedSub)
+	hub.noteAgentActivity(revDeletedID)
+	expectHealthEvent(1)
+	hub.mu.Lock()
+	room := hub.rooms[revDeletedID]
+	if room != nil && room.timer != nil {
+		room.timer.Stop()
+		room.timer = nil
+	}
+	if room != nil {
+		room.replyingUntil = time.Now().Add(-time.Millisecond)
+	}
+	hub.mu.Unlock()
+	hub.publish(&api.ReviewEvent{Event: "review.deleted", ReviewID: revDeletedID})
+	expectHealthEvent(0)
 }
