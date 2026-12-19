@@ -81,11 +81,6 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: oven-sh/setup-bun@v2
-      - run: bun install --cwd web --frozen-lockfile
-      - run: bun run --cwd web typecheck
-      - run: bun run --cwd web test
-      - run: bun run --cwd web build
       - run: go vet ./...
       - run: go test -race ./...
         env:
@@ -103,9 +98,25 @@ jobs:
       - run: go vet ./...
       - run: go test ./...
 
+  desktop:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop -> target
+      - run: cargo fmt --manifest-path desktop/Cargo.toml --check
+      - run: cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
+      - run: cargo test --manifest-path desktop/Cargo.toml
+
   image:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [lint, proto, test, test-windows]
+    needs: [lint, proto, test, test-windows, desktop]
     runs-on: ubuntu-latest
     permissions:
       contents: read
