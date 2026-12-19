@@ -905,6 +905,7 @@ impl TutorialDetailView {
             .h_full()
             .overflow_y_scroll()
             .overflow_x_hidden()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.guided_scroll_handle)
             .p(px(Metrics::PAGE_EDGE))
             .child(content)
@@ -1531,7 +1532,7 @@ impl TutorialDetailView {
                                     ListItem::new(SharedString::from(format!("tut-tree-row-{ix}")))
                                         .selected(selected)
                                         .pl(px(6.))
-                                        .pr(px(6.))
+                                        .pr(px(18.))
                                         .py(px(4.))
                                         .on_click(move |_, window, cx| {
                                             entity_click.update(cx, |this, cx| {
@@ -1652,7 +1653,7 @@ impl TutorialDetailView {
                                     ListItem::new(SharedString::from(format!("tut-tree-dir-{ix}")))
                                         .selected(selected)
                                         .pl(px(6.))
-                                        .pr(px(6.))
+                                        .pr(px(18.))
                                         .py(px(4.))
                                         .child(
                                             h_flex()

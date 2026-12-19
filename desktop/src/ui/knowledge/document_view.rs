@@ -428,6 +428,7 @@ impl gpui::Render for DocumentView {
                     .min_w_0()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .p(px(Metrics::PAGE_EDGE))
                     .child(body),
             )

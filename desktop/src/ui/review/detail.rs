@@ -4,16 +4,15 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, ScrollHandle,
-    ScrollStrategy, SharedString, Styled as _, Subscription, SystemNotification, Task, WeakEntity,
-    Window, div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
+    ScrollHandle, ScrollStrategy, SharedString, Styled as _, Subscription, SystemNotification,
+    Task, WeakEntity, Window, div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::ButtonVariant;
 use gpui_component::dialog::AlertDialog;
 use gpui_component::input::{InputEvent, InputState, TextareaState};
 use gpui_component::notification::NotificationType;
-use gpui_component::resizable::ResizableState;
 use gpui_component::tree::TreeState;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -141,6 +140,17 @@ struct StreamSelectTarget {
     is_errored: bool,
 }
 
+/// Tracks an active pointer drag on the review changes file-tree resize handle.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FilesPaneResizeDrag {
+    pub(super) start_x: Pixels,
+    pub(super) start_width: f32,
+}
+
+pub(super) const FILES_PANE_DEFAULT_W: f32 = 270.0;
+pub(super) const FILES_PANE_MIN_W: f32 = 220.0;
+pub(super) const FILES_PANE_MAX_W: f32 = 480.0;
+
 #[derive(Debug, Clone)]
 pub(super) struct PendingJump {
     file_path: String,
@@ -223,7 +233,8 @@ pub struct ReviewDetailView {
     pub(super) mermaid_plugin: MermaidMarkdownPlugin,
     pub(crate) diff_state: Entity<DiffState>,
     pub(super) tree_state: Entity<TreeState>,
-    pub(super) resizable_state: Entity<ResizableState>,
+    pub(super) files_pane_width: f32,
+    pub(super) resizing_files_pane: Option<FilesPaneResizeDrag>,
     pub(super) file_filter_input: Entity<InputState>,
     pub(super) files_pane_open: bool,
     pub(super) focused_mode: bool,
@@ -289,7 +300,6 @@ impl ReviewDetailView {
     ) -> Self {
         let diff_state = cx.new(|cx| DiffState::new(Vec::new(), cx));
         let tree_state = cx.new(|cx| TreeState::new(cx));
-        let resizable_state = cx.new(|_| ResizableState::default());
         let file_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Filter files (/)")
@@ -355,7 +365,8 @@ impl ReviewDetailView {
             mermaid_plugin: MermaidMarkdownPlugin::new(),
             diff_state,
             tree_state,
-            resizable_state,
+            files_pane_width: FILES_PANE_DEFAULT_W,
+            resizing_files_pane: None,
             file_filter_input,
             files_pane_open: true,
             focused_mode: false,

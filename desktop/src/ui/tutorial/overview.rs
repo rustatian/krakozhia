@@ -433,6 +433,7 @@ impl TutorialDetailView {
             .h_full()
             .overflow_y_scroll()
             .overflow_x_hidden()
+            .restrict_scroll_to_axis()
             .track_scroll(&self.overview_scroll_handle)
             .p(px(Metrics::PAGE_EDGE))
             .child(content)

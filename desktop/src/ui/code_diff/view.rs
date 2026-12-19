@@ -358,15 +358,13 @@ impl RenderOnce for Diff {
         let state_for_copy = self.state.clone();
         let palette = ThemePalette::for_mode(cx.theme().mode);
 
-        let viewport_w = horizontal.bounds().size.width;
         let list_el = list(snapshot.list_state, move |ix, window, cx| {
             render_list_row(ix, &state_for_rows, &cfg, window, cx)
         })
         .h_full()
         .when(soft_wrap, |el| el.w_full())
         .when(!soft_wrap, |el| {
-            let target_w = snapshot.estimated_content_width.max(viewport_w);
-            el.min_w_full().w(target_w)
+            el.w_full().min_w(snapshot.estimated_content_width)
         });
 
         let tracked_strip = div()
@@ -426,8 +424,11 @@ fn pin_to_viewport(el: gpui::Div, cfg: &RenderConfig) -> gpui::Div {
     if cfg.soft_wrap {
         return el.w_full();
     }
-    let viewport_w = cfg.horizontal_scroll.bounds().size.width;
     let offset_x = cfg.horizontal_scroll.offset().x;
+    if cfg.horizontal_scroll.max_offset().x <= px(0.) && offset_x == px(0.) {
+        return el.w_full();
+    }
+    let viewport_w = cfg.horizontal_scroll.bounds().size.width;
     if viewport_w > px(0.) {
         el.w(viewport_w).ml(-offset_x)
     } else {
@@ -601,7 +602,8 @@ fn render_file_header_row(
         h_flex()
             .min_w_0()
             .min_h(px(36.))
-            .px(px(12.))
+            .pl(px(12.))
+            .pr(px(20.))
             .py(px(6.))
             .mt(if row_ix == 0 { px(0.) } else { px(8.) })
             .bg(palette.surface)
@@ -953,7 +955,8 @@ fn build_code_element(
     div()
         .flex_1()
         .min_w_0()
-        .px(px(8.))
+        .pl(px(8.))
+        .pr(px(18.))
         .font_family(MONO_FONT)
         .text_size(px(Metrics::TYPE_UI))
         .line_height(px(LINE_HEIGHT_PX))

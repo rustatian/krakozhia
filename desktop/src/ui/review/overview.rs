@@ -740,6 +740,7 @@ impl ReviewDetailView {
             .min_h_0()
             .h_full()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .pr(px(4.))
             .flex()
             .flex_col()

@@ -2,13 +2,12 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, Context, ElementId, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Window, div, px,
+    AnyElement, Context, ElementId, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Input, Textarea};
 use gpui_component::list::ListItem;
-use gpui_component::resizable::{h_resizable, resizable_panel};
 use gpui_component::text::TextView;
 use gpui_component::tree::{TreeEntry, TreeItem, tree};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
@@ -32,7 +31,7 @@ use crate::ui::kit::{
 };
 
 use super::badges::{file_change_style, finding_severity_style, now_unix_secs};
-use super::detail::ReviewDetailView;
+use super::detail::{FILES_PANE_MAX_W, FILES_PANE_MIN_W, FilesPaneResizeDrag, ReviewDetailView};
 use super::discussion::comment_author_label;
 
 #[derive(Default)]
@@ -518,106 +517,114 @@ impl ReviewDetailView {
             })
             .collect();
 
-        let sidebar_panel = resizable_panel()
-            .visible(self.files_pane_open)
-            .size(px(270.))
-            .size_range(px(220.)..px(480.))
-            .child(
-                v_flex()
-                    .size_full()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .bg(palette.surface)
-                    .p(px(10.))
-                    .gap(px(8.))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.file_filter_input)
-                                        .small()
-                                        .h(px(Metrics::ROW_BTN_H))
-                                        .rounded(px(Metrics::RADIUS_SM)),
-                                ),
-                            )
-                            .when(!self.file_filter_input.read(cx).value().is_empty(), |el| {
-                                let view = view.clone();
-                                el.child(action_button(
-                                    ActionButtonSpec {
-                                        id: "changes-clear-filter".into(),
-                                        label: None,
-                                        icon: Some(IconName::X),
-                                        variant: ActionVariant::Ghost,
-                                        size: ActionSize::Row,
-                                        disabled: false,
-                                        tooltip: Some("Clear filter".into()),
-                                        palette,
-                                    },
-                                    move |window, cx| {
-                                        view.update(cx, |this, cx| {
-                                            this.file_filter_input.update(cx, |input, cx| {
-                                                input.clean(window, cx);
+        let sidebar_panel = self.files_pane_open.then(|| {
+            div()
+                .w(px(self.files_pane_width))
+                .h_full()
+                .min_h_0()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .child(
+                    v_flex()
+                        .size_full()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .bg(palette.surface)
+                        .p(px(10.))
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&self.file_filter_input)
+                                            .small()
+                                            .h(px(Metrics::ROW_BTN_H))
+                                            .rounded(px(Metrics::RADIUS_SM)),
+                                    ),
+                                )
+                                .when(!self.file_filter_input.read(cx).value().is_empty(), |el| {
+                                    let view = view.clone();
+                                    el.child(action_button(
+                                        ActionButtonSpec {
+                                            id: "changes-clear-filter".into(),
+                                            label: None,
+                                            icon: Some(IconName::X),
+                                            variant: ActionVariant::Ghost,
+                                            size: ActionSize::Row,
+                                            disabled: false,
+                                            tooltip: Some("Clear filter".into()),
+                                            palette,
+                                        },
+                                        move |window, cx| {
+                                            view.update(cx, |this, cx| {
+                                                this.file_filter_input.update(cx, |input, cx| {
+                                                    input.clean(window, cx);
+                                                });
                                             });
-                                        });
-                                    },
-                                ))
-                            }),
-                    )
-                    .when(!compare_mode, |el| {
-                        let view = view.clone();
-                        el.child(h_flex().w_full().min_w_0().child(segmented_control(
-                            "changes-filter",
-                            vec![SegmentOption::new("All"), SegmentOption::new("Findings")],
-                            usize::from(self.findings_only),
-                            palette,
-                            move |idx, window, cx| {
-                                view.update(cx, |this, cx| {
-                                    this.set_findings_only(idx == 1, window, cx);
-                                });
-                            },
-                        )))
-                    })
-                    .child({
-                        let entity_tree = view;
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_hidden()
-                            .child(tree(
-                                &self.tree_state,
-                                move |ix, entry: &TreeEntry, selected, _, cx| {
-                                    let palette = ThemePalette::for_mode(cx.theme().mode);
-                                    let item = entry.item();
-                                    let id_str = item.id.as_ref();
-                                    if let Some(path) = id_str.strip_prefix("file:") {
-                                        let file_path = path.to_string();
-                                        let entity_click = entity_tree.clone();
-                                        let meta = file_meta_map.get(path);
-                                        let ch_style = meta
-                                            .map(|m| file_change_style(m.change_type, palette))
-                                            .unwrap_or_else(|| {
-                                                file_change_style(
-                                                    pb::FileChangeType::Modified,
-                                                    palette,
-                                                )
-                                            });
-                                        let findings_n =
-                                            counts.finding_counts.get(path).copied().unwrap_or(0);
-                                        let comments_n = counts
-                                            .open_comment_counts
-                                            .get(path)
-                                            .copied()
-                                            .unwrap_or(0);
-                                        let is_viewed =
-                                            meta.is_some_and(|m| m.viewed) && !compare_mode;
+                                        },
+                                    ))
+                                }),
+                        )
+                        .when(!compare_mode, |el| {
+                            let view = view.clone();
+                            el.child(h_flex().w_full().min_w_0().child(segmented_control(
+                                "changes-filter",
+                                vec![SegmentOption::new("All"), SegmentOption::new("Findings")],
+                                usize::from(self.findings_only),
+                                palette,
+                                move |idx, window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.set_findings_only(idx == 1, window, cx);
+                                    });
+                                },
+                            )))
+                        })
+                        .child({
+                            let entity_tree = view.clone();
+                            div()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_hidden()
+                                .child(tree(
+                                    &self.tree_state,
+                                    move |ix, entry: &TreeEntry, selected, _, cx| {
+                                        let palette = ThemePalette::for_mode(cx.theme().mode);
+                                        let item = entry.item();
+                                        let id_str = item.id.as_ref();
+                                        if let Some(path) = id_str.strip_prefix("file:") {
+                                            let file_path = path.to_string();
+                                            let entity_click = entity_tree.clone();
+                                            let meta = file_meta_map.get(path);
+                                            let ch_style = meta
+                                                .map(|m| file_change_style(m.change_type, palette))
+                                                .unwrap_or_else(|| {
+                                                    file_change_style(
+                                                        pb::FileChangeType::Modified,
+                                                        palette,
+                                                    )
+                                                });
+                                            let findings_n = counts
+                                                .finding_counts
+                                                .get(path)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let comments_n = counts
+                                                .open_comment_counts
+                                                .get(path)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let is_viewed =
+                                                meta.is_some_and(|m| m.viewed) && !compare_mode;
 
-                                        ListItem::new(SharedString::from(format!("tree-row-{ix}")))
+                                            ListItem::new(SharedString::from(format!(
+                                                "tree-row-{ix}"
+                                            )))
                                             .selected(selected)
                                             .pl(px(6.))
-                                            .pr(px(6.))
+                                            .pr(px(18.))
                                             .py(px(4.))
                                             .on_click(move |_, window, cx| {
                                                 entity_click.update(cx, |this, cx| {
@@ -706,17 +713,19 @@ impl ReviewDetailView {
                                                             ),
                                                     ),
                                             )
-                                    } else {
-                                        let dir_path =
-                                            id_str.strip_prefix("dir:").unwrap_or(id_str);
-                                        let ind = folder_indicators
-                                            .get(dir_path)
-                                            .copied()
-                                            .unwrap_or_default();
-                                        ListItem::new(SharedString::from(format!("tree-dir-{ix}")))
+                                        } else {
+                                            let dir_path =
+                                                id_str.strip_prefix("dir:").unwrap_or(id_str);
+                                            let ind = folder_indicators
+                                                .get(dir_path)
+                                                .copied()
+                                                .unwrap_or_default();
+                                            ListItem::new(SharedString::from(format!(
+                                                "tree-dir-{ix}"
+                                            )))
                                             .selected(selected)
                                             .pl(px(6.))
-                                            .pr(px(6.))
+                                            .pr(px(18.))
                                             .py(px(4.))
                                             .child(
                                                 h_flex()
@@ -804,22 +813,55 @@ impl ReviewDetailView {
                                                             ),
                                                     ),
                                             )
-                                    }
-                                },
-                            ))
-                    }),
-            );
+                                        }
+                                    },
+                                ))
+                        }),
+                )
+        });
 
         let main_pane = self.render_diff_main_pane(detail, &filtered, palette, cx);
-        let right_panel = resizable_panel().child(
-            v_flex()
-                .flex_1()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .overflow_hidden()
-                .child(main_pane),
-        );
+        let right_panel = v_flex()
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .child(main_pane);
+
+        let is_dragging = self.resizing_files_pane.is_some();
+        let view_drag_down = view.clone();
+        let view_drag_move = view.clone();
+        let view_drag_up = view.clone();
+        let view_drag_out = view.clone();
+
+        let resize_handle = div()
+            .id("review-changes-resize-handle")
+            .w(px(4.))
+            .h_full()
+            .flex_shrink_0()
+            .cursor_col_resize()
+            .flex()
+            .justify_center()
+            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                view_drag_down.update(cx, |this, _| {
+                    this.resizing_files_pane = Some(FilesPaneResizeDrag {
+                        start_x: ev.position.x,
+                        start_width: this.files_pane_width,
+                    });
+                });
+            })
+            .child(
+                div()
+                    .w(px(1.))
+                    .h_full()
+                    .bg(if is_dragging {
+                        palette.accent
+                    } else {
+                        palette.border
+                    })
+                    .hover(move |s| s.bg(palette.border_strong)),
+            );
 
         v_flex()
             .flex_1()
@@ -829,18 +871,44 @@ impl ReviewDetailView {
             .overflow_hidden()
             .child(toolbar)
             .child(
-                div()
+                h_flex()
+                    .id("review-changes-split")
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .size_full()
                     .overflow_hidden()
-                    .child(
-                        h_resizable("review-changes-split")
-                            .with_state(&self.resizable_state)
-                            .child(sidebar_panel)
-                            .child(right_panel),
-                    ),
+                    .on_mouse_move(move |ev, _, cx| {
+                        view_drag_move.update(cx, |this, cx| {
+                            if let Some(drag) = this.resizing_files_pane {
+                                let delta = f32::from(ev.position.x - drag.start_x);
+                                let next = (drag.start_width + delta)
+                                    .clamp(FILES_PANE_MIN_W, FILES_PANE_MAX_W);
+                                if (next - this.files_pane_width).abs() > 0.5 {
+                                    this.files_pane_width = next;
+                                    cx.notify();
+                                }
+                            }
+                        });
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                        view_drag_up.update(cx, |this, cx| {
+                            if this.resizing_files_pane.take().is_some() {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
+                        view_drag_out.update(cx, |this, cx| {
+                            if this.resizing_files_pane.take().is_some() {
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .when_some(sidebar_panel, |el, panel| {
+                        el.child(panel).child(resize_handle)
+                    })
+                    .child(right_panel),
             )
             .into_any_element()
     }
