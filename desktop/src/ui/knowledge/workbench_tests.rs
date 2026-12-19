@@ -1666,7 +1666,8 @@ fn kb_boot_lazy_load_project_detail_not_found_and_filtered_jumps(cx: &mut TestAp
         || {
             let tutorial_filtered = visual_cx.read_entity(&h.shell, |this, cx| {
                 let inbox = this.tutorials_inbox.read(cx);
-                inbox.project_filter == "alpha"
+                inbox.selected_projects.len() == 1
+                    && inbox.selected_projects.contains("alpha")
                     && inbox
                         .tutorials()
                         .iter()

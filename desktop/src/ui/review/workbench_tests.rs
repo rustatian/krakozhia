@@ -3507,18 +3507,17 @@ fn review_workbench_inbox_custom_project_input_and_concurrent_reload_mutation(
         })
     });
 
-    // #492: Free-text project filter queries an unlisted project and survives reload().
-    visual_cx.update(|window, cx| {
+    // #492: Custom unlisted project filter queries server and survives reload().
+    visual_cx.update(|_, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox.project_filter_input.clone().update(cx, |input, cx| {
-                input.set_value("  unlisted-proj  ", window, cx)
-            });
-            inbox.apply_project_input(cx);
+            inbox.add_project_filter("  unlisted-proj  ".to_string(), cx);
         });
     });
     pump_until(visual_cx, "custom project filter applied", || {
         visual_cx.read_entity(&inbox_entity, |inbox, _| {
-            !inbox.loading && inbox.project_filter == "unlisted-proj"
+            !inbox.loading
+                && inbox.selected_projects.len() == 1
+                && inbox.selected_projects.contains("unlisted-proj")
         })
     });
     visual_cx.update_entity(&inbox_entity, |inbox, cx| {
@@ -3528,7 +3527,7 @@ fn review_workbench_inbox_custom_project_input_and_concurrent_reload_mutation(
         visual_cx.read_entity(&inbox_entity, |inbox, _| !inbox.loading)
     });
     visual_cx.read_entity(&inbox_entity, |inbox, _| {
-        assert_eq!(inbox.project_filter, "unlisted-proj");
+        assert!(inbox.selected_projects.contains("unlisted-proj"));
         assert!(inbox.reviews.is_empty());
     });
     assert!(
@@ -3543,16 +3542,12 @@ fn review_workbench_inbox_custom_project_input_and_concurrent_reload_mutation(
 
     visual_cx.update(|window, cx| {
         inbox_entity.update(cx, |inbox, cx| {
-            inbox
-                .project_filter_input
-                .clone()
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            inbox.apply_project_input(cx);
+            inbox.clear_project_filter(window, cx);
         });
     });
     pump_until(visual_cx, "project filter cleared", || {
         visual_cx.read_entity(&inbox_entity, |inbox, _| {
-            !inbox.loading && inbox.project_filter.is_empty() && inbox.reviews.len() == 1
+            !inbox.loading && inbox.selected_projects.is_empty() && inbox.reviews.len() == 1
         })
     });
 
@@ -5145,20 +5140,34 @@ fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppC
         "live WorkspaceStore snapshot should update Inbox without ListReviews"
     );
 
-    // Filter as you type without clicking Apply (exact slug match matching server ListReviews).
-    let filter_input =
-        visual_cx.read_entity(&inbox_entity, |inbox, _| inbox.project_filter_input.clone());
-    visual_cx.update(|window, cx| {
-        filter_input.update(cx, |state, cx| state.insert("rapira", window, cx));
+    // Multi-select project filtering projects locally from WorkspaceStore with zero extra RPCs.
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |inbox, cx| {
+            inbox.add_project_filter("rapira".to_string(), cx);
+        });
     });
     pump_until(
         visual_cx,
-        "typeahead project filter projected matching WorkspaceStore row",
+        "single project filter projected matching WorkspaceStore row",
         || {
             visual_cx.read_entity(&inbox_entity, |inbox, _| {
-                inbox.project_filter == "rapira"
+                inbox.selected_projects.contains("rapira")
                     && inbox.reviews.len() == 1
                     && inbox.reviews[0].review.id == "rev_ws_2"
+            })
+        },
+    );
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |inbox, cx| {
+            inbox.add_project_filter("krakozhia".to_string(), cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "multi-project filter projected both WorkspaceStore rows",
+        || {
+            visual_cx.read_entity(&inbox_entity, |inbox, _| {
+                inbox.selected_projects.len() == 2 && inbox.reviews.len() == 2
             })
         },
     );
@@ -5173,9 +5182,29 @@ fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppC
         "WorkspaceStore projection should filter without extra ListReviews calls"
     );
 
-    // Clear input and push an incremental WorkspaceDelta upsert.
+    // Removing one pill narrows back to the remaining project; clearing shows live deltas too.
+    visual_cx.update(|_, cx| {
+        inbox_entity.update(cx, |inbox, cx| {
+            inbox.remove_project_filter("rapira", cx);
+        });
+    });
+    pump_until(
+        visual_cx,
+        "removing one project pill narrows to remaining project",
+        || {
+            visual_cx.read_entity(&inbox_entity, |inbox, _| {
+                inbox.selected_projects.len() == 1
+                    && inbox.selected_projects.contains("krakozhia")
+                    && inbox.reviews.len() == 1
+                    && inbox.reviews[0].review.id == "rev_ws_1"
+            })
+        },
+    );
+
     visual_cx.update(|window, cx| {
-        filter_input.update(cx, |state, cx| state.clean(window, cx));
+        inbox_entity.update(cx, |inbox, cx| {
+            inbox.clear_project_filter(window, cx);
+        });
     });
     visual_cx.update_entity(&ws_entity, |store, cx| {
         store.state.apply_delta(pb::WorkspaceDelta {
@@ -5201,7 +5230,7 @@ fn review_workbench_inbox_live_workspace_updates_and_typeahead(cx: &mut TestAppC
         "incremental WorkspaceDelta reflected without Refresh",
         || {
             visual_cx.read_entity(&inbox_entity, |inbox, _| {
-                inbox.project_filter.is_empty()
+                inbox.selected_projects.is_empty()
                     && inbox.reviews.len() == 3
                     && inbox.reviews.iter().any(|r| r.review.id == "rev_ws_3")
             })

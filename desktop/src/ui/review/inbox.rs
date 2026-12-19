@@ -1,15 +1,15 @@
-use std::collections::BTreeSet;
-use std::time::Duration;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashSet};
+use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, px,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::combobox::ComboboxEvent;
 use gpui_component::notification::NotificationType;
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -27,11 +27,15 @@ use crate::ui::kit::{
     surface_card, tone_badge,
 };
 use crate::ui::push_toast;
+use crate::ui::tag_filter::{
+    ProjectComboboxState, collect_sorted_project_options, new_project_combobox,
+    render_project_combobox, render_selected_project_pills, selected_set_from_values,
+    sync_project_combobox,
+};
 
 use super::badges::{audit_status_style, can_approve_summary, now_unix_secs, review_status_style};
 
 const INBOX_FETCH_LIMIT: i32 = 200;
-const PROJECT_FILTER_DEBOUNCE_MS: u64 = 180;
 
 /// Events emitted from `ReviewsInboxView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,8 +132,10 @@ impl InboxStatusFilter {
 
 /// Interactive code reviews inbox view backed by `WorkspaceStore` and `ReviewService.ListReviews`.
 pub struct ReviewsInboxView {
-    pub(super) project_filter: String,
-    pub(super) project_filter_input: Entity<InputState>,
+    pub(super) selected_projects: BTreeSet<String>,
+    project_combobox: Entity<ProjectComboboxState>,
+    items_dirty: bool,
+    selection_dirty: bool,
     status_filter: InboxStatusFilter,
     pub(super) reviews: Vec<ReviewSummary>,
     known_projects: BTreeSet<String>,
@@ -140,7 +146,6 @@ pub struct ReviewsInboxView {
     workspace_store: Option<Entity<WorkspaceStore>>,
     last_workspace_reviews: Vec<ReviewSummary>,
     pending_workspace_reload: bool,
-    project_debounce_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
     load_generation: u64,
@@ -157,13 +162,14 @@ fn can_project_from_workspace(state: &WorkspaceState, status: InboxStatusFilter)
 fn project_workspace_reviews(
     state: &WorkspaceState,
     status: InboxStatusFilter,
-    project_filter: &str,
+    selected_projects: &BTreeSet<String>,
 ) -> Vec<ReviewSummary> {
-    let slug = project_filter.trim();
     state
         .reviews
         .iter()
-        .filter(|summary| slug.is_empty() || summary.review.project == slug)
+        .filter(|summary| {
+            selected_projects.is_empty() || selected_projects.contains(&summary.review.project)
+        })
         .filter(|summary| match status {
             InboxStatusFilter::Active => summary.review.status != pb::ReviewStatus::Archived,
             InboxStatusFilter::All => true,
@@ -179,35 +185,51 @@ fn project_workspace_reviews(
         .collect()
 }
 
+fn merge_review_pages(pages: Vec<Vec<ReviewSummary>>) -> Vec<ReviewSummary> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for page in pages {
+        for row in page {
+            if seen.insert(row.review.id.clone()) {
+                merged.push(row);
+            }
+        }
+    }
+    merged.sort_by(|a, b| {
+        Reverse(a.review.updated_at.unwrap_or(i64::MIN))
+            .cmp(&Reverse(b.review.updated_at.unwrap_or(i64::MIN)))
+            .then_with(|| a.review.id.cmp(&b.review.id))
+    });
+    merged.truncate(INBOX_FETCH_LIMIT as usize);
+    merged
+}
+
 impl EventEmitter<ReviewsInboxEvent> for ReviewsInboxView {}
 
 impl ReviewsInboxView {
     /// Initializes the reviews inbox view, observes `WorkspaceStore`, and loads reviews when connected.
     pub fn new(connected: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let project_filter_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Filter project...")
-                .clean_on_escape()
-        });
-        let filter_sub =
-            cx.subscribe(
-                &project_filter_input,
-                |this, _, event: &InputEvent, cx| match event {
-                    InputEvent::PressEnter { .. } => this.apply_project_input(cx),
-                    InputEvent::Change => this.on_project_input_changed(cx),
-                    _ => {}
-                },
-            );
+        let project_combobox = new_project_combobox(window, cx);
+        let combobox_sub = cx.subscribe(
+            &project_combobox,
+            |this, _, event: &ComboboxEvent<_>, cx| {
+                if let ComboboxEvent::Change(values) = event {
+                    this.apply_combobox_selection(selected_set_from_values(values), cx);
+                }
+            },
+        );
         let workspace_store = cx.try_global::<WorkspaceStoreGlobal>().map(|g| g.0.clone());
-        let mut subscriptions = vec![filter_sub];
+        let mut subscriptions = vec![combobox_sub];
         if let Some(ws) = &workspace_store {
             subscriptions.push(cx.observe(ws, |this, ws, cx| {
                 this.on_workspace_changed(&ws, cx);
             }));
         }
         let mut view = Self {
-            project_filter: String::new(),
-            project_filter_input,
+            selected_projects: BTreeSet::new(),
+            project_combobox,
+            items_dirty: true,
+            selection_dirty: false,
             status_filter: InboxStatusFilter::Active,
             reviews: Vec::new(),
             known_projects: BTreeSet::new(),
@@ -218,7 +240,6 @@ impl ReviewsInboxView {
             workspace_store,
             last_workspace_reviews: Vec::new(),
             pending_workspace_reload: false,
-            project_debounce_task: None,
             load_task: None,
             action_task: None,
             load_generation: 0,
@@ -252,6 +273,9 @@ impl ReviewsInboxView {
                 changed = true;
             }
         }
+        if changed {
+            self.items_dirty = true;
+        }
         changed
     }
 
@@ -267,7 +291,8 @@ impl ReviewsInboxView {
         if !can_project_from_workspace(state, self.status_filter) {
             return false;
         }
-        let projected = project_workspace_reviews(state, self.status_filter, &self.project_filter);
+        let projected =
+            project_workspace_reviews(state, self.status_filter, &self.selected_projects);
         self.cancel_in_flight_load();
         self.reviews = projected;
         self.error = None;
@@ -298,8 +323,11 @@ impl ReviewsInboxView {
 
             if self.connected && state.has_snapshot {
                 if can_project_from_workspace(state, self.status_filter) {
-                    let projected =
-                        project_workspace_reviews(state, self.status_filter, &self.project_filter);
+                    let projected = project_workspace_reviews(
+                        state,
+                        self.status_filter,
+                        &self.selected_projects,
+                    );
                     let reviews_updated =
                         self.reviews != projected || self.error.is_some() || self.loading;
                     if reviews_updated {
@@ -338,7 +366,6 @@ impl ReviewsInboxView {
                 }
             }
             WorkspaceSyncAction::ReloadServer => {
-                self.project_debounce_task = None;
                 self.reload(cx);
             }
         }
@@ -348,7 +375,6 @@ impl ReviewsInboxView {
     pub fn reset_for_connection(&mut self, connected: bool, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.connection_generation = self.connection_generation.wrapping_add(1);
-        self.project_debounce_task = None;
         self.load_task = None;
         self.action_task = None;
         self.last_workspace_reviews.clear();
@@ -357,6 +383,7 @@ impl ReviewsInboxView {
         self.connected = connected;
         self.reviews.clear();
         self.known_projects.clear();
+        self.items_dirty = true;
         self.error = None;
         self.loading = false;
         if connected {
@@ -366,12 +393,18 @@ impl ReviewsInboxView {
         }
     }
 
-    /// Clears the project slug filter and input text before switching to another server endpoint.
+    /// Clears all selected project filters before switching to another server endpoint.
     pub(crate) fn clear_project_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.project_debounce_task = None;
-        self.project_filter.clear();
-        self.project_filter_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        let had_any = !self.selected_projects.is_empty();
+        self.selected_projects.clear();
+        self.items_dirty = true;
+        self.selection_dirty = true;
+        self.sync_combobox_if_dirty(window, cx);
+        if had_any {
+            self.refresh_active_view(cx);
+        } else {
+            cx.notify();
+        }
     }
 
     /// Refreshes the inbox after connection recovery when rows are empty or an error is shown.
@@ -395,7 +428,6 @@ impl ReviewsInboxView {
         } else if !connected && was_connected {
             self.load_generation = self.load_generation.wrapping_add(1);
             self.connection_generation = self.connection_generation.wrapping_add(1);
-            self.project_debounce_task = None;
             self.last_workspace_reviews.clear();
             self.pending_workspace_reload = false;
             self.load_task = None;
@@ -406,78 +438,120 @@ impl ReviewsInboxView {
         }
     }
 
-    /// Updates the project slug filter and refreshes the review list.
+    /// Replaces active project filters with a single project slug (or clears when empty).
     pub fn set_project_filter(&mut self, project: String, cx: &mut Context<Self>) {
-        self.project_debounce_task = None;
-        let next = project.trim().to_string();
-        if self.project_filter == next {
+        let trimmed = project.trim().to_string();
+        let next = if trimmed.is_empty() {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([trimmed])
+        };
+        self.set_project_filters(next, cx);
+    }
+
+    /// Replaces active project filters with `projects` and refreshes matching reviews.
+    pub fn set_project_filters(&mut self, projects: BTreeSet<String>, cx: &mut Context<Self>) {
+        let next: BTreeSet<String> = projects
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if self.selected_projects == next {
             return;
         }
-        self.project_filter = next;
+        for slug in &next {
+            self.known_projects.insert(slug.clone());
+        }
+        self.selected_projects = next;
+        self.items_dirty = true;
+        self.selection_dirty = true;
         self.refresh_active_view(cx);
     }
 
+    /// Adds one project slug (including unlisted custom slugs) to the active filter set.
+    pub fn add_project_filter(&mut self, project: String, cx: &mut Context<Self>) {
+        let trimmed = project.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let added_known = self.known_projects.insert(trimmed.clone());
+        let added_selected = self.selected_projects.insert(trimmed);
+        if !added_known && !added_selected {
+            return;
+        }
+        self.items_dirty = true;
+        self.selection_dirty = true;
+        self.refresh_active_view(cx);
+    }
+
+    /// Removes one project slug from the active filter set.
+    pub fn remove_project_filter(&mut self, project: &str, cx: &mut Context<Self>) {
+        if !self.selected_projects.remove(project.trim()) {
+            return;
+        }
+        self.selection_dirty = true;
+        self.refresh_active_view(cx);
+    }
+
+    /// Programmatically sets a single project filter (or clears when empty) and synchronizes the combobox.
     pub fn set_project_filter_with_input(
         &mut self,
         project: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let next = project.trim().to_string();
-        self.project_filter_input
-            .update(cx, |input, cx| input.set_value(next.clone(), window, cx));
-        let had_pending = self.project_debounce_task.take().is_some();
-        if self.project_filter == next && !had_pending {
+        let trimmed = project.trim().to_string();
+        let next = if trimmed.is_empty() {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([trimmed])
+        };
+        let changed = self.selected_projects != next;
+        for slug in &next {
+            self.known_projects.insert(slug.clone());
+        }
+        self.selected_projects = next;
+        self.items_dirty = true;
+        self.selection_dirty = true;
+        self.sync_combobox_if_dirty(window, cx);
+        if changed {
+            self.refresh_active_view(cx);
+        }
+    }
+
+    fn apply_combobox_selection(&mut self, next: BTreeSet<String>, cx: &mut Context<Self>) {
+        if self.selected_projects == next {
             return;
         }
-        self.project_filter = next;
+        self.selected_projects = next;
         self.refresh_active_view(cx);
     }
 
-    fn on_project_input_changed(&mut self, cx: &mut Context<Self>) {
-        let next = self
-            .project_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if self.project_filter == next {
+    fn sync_combobox_if_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.items_dirty && !self.selection_dirty {
             return;
         }
-        self.project_filter = next;
-        if self.try_project_from_workspace(cx) || !self.connected {
-            self.project_debounce_task = None;
-            cx.notify();
-            return;
-        }
-        self.project_debounce_task = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(PROJECT_FILTER_DEBOUNCE_MS))
-                .await;
-            let _ = view.update(cx, |this, cx| {
-                this.project_debounce_task = None;
-                this.refresh_active_view(cx);
+        let items_dirty = std::mem::take(&mut self.items_dirty);
+        let selection_dirty = std::mem::take(&mut self.selection_dirty);
+        if selection_dirty {
+            let options = self.project_options();
+            sync_project_combobox(
+                &self.project_combobox,
+                &options,
+                &self.selected_projects,
+                window,
+                cx,
+            );
+        } else if items_dirty {
+            let options = self.project_options();
+            let items: Vec<SharedString> = options.into_iter().map(SharedString::from).collect();
+            self.project_combobox.update(cx, |state, cx| {
+                state.set_items(
+                    gpui_component::searchable_list::SearchableVec::new(items),
+                    window,
+                    cx,
+                );
             });
-        }));
-        cx.notify();
-    }
-
-    pub(super) fn apply_project_input(&mut self, cx: &mut Context<Self>) {
-        let had_pending_debounce = self.project_debounce_task.take().is_some();
-        let next = self
-            .project_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let changed = self.project_filter != next;
-        self.project_filter = next;
-        if !self.try_project_from_workspace(cx) {
-            if changed || had_pending_debounce {
-                self.reload(cx);
-            }
-        } else {
-            cx.notify();
         }
     }
 
@@ -486,7 +560,6 @@ impl ReviewsInboxView {
         if self.status_filter == status {
             return;
         }
-        self.project_debounce_task = None;
         self.status_filter = status;
         self.refresh_active_view(cx);
     }
@@ -494,7 +567,6 @@ impl ReviewsInboxView {
     /// Reloads reviews from `ReviewService.ListReviews` using active filters.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
-        self.project_debounce_task = None;
         self.pending_workspace_reload = false;
         let generation = self.load_generation;
         if !self.connected {
@@ -505,38 +577,59 @@ impl ReviewsInboxView {
         }
 
         let query = self.status_filter.to_query();
-        let filter = ListReviewsFilter {
-            project: self.project_filter.clone(),
-            status: query.status,
-            all_statuses: query.all_statuses,
-            limit: INBOX_FETCH_LIMIT,
+        let projects: Vec<String> = if self.selected_projects.is_empty() {
+            vec![String::new()]
+        } else {
+            self.selected_projects.iter().cloned().collect()
         };
-        let call = cx.global::<GrpcClient>().list_reviews(filter);
+        let client = cx.global::<GrpcClient>();
+        let calls: Vec<_> = projects
+            .into_iter()
+            .map(|project| {
+                client.list_reviews(ListReviewsFilter {
+                    project,
+                    status: query.status,
+                    all_statuses: query.all_statuses,
+                    limit: INBOX_FETCH_LIMIT,
+                })
+            })
+            .collect();
         self.loading = true;
         self.error = None;
         cx.notify();
 
         self.load_task = Some(cx.spawn(async move |view, cx| {
-            let outcome = call.recv().await;
+            let mut pages = Vec::with_capacity(calls.len());
+            let mut first_error = None;
+            for call in calls {
+                match call.recv().await {
+                    Ok(rows) => pages.push(rows),
+                    Err(err) => {
+                        first_error = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
             let _ = view.update(cx, |this, cx| {
                 if this.load_generation != generation {
                     return;
                 }
                 this.loading = false;
                 this.load_task = None;
-                match outcome {
-                    Ok(rows) => {
-                        for row in &rows {
+                match first_error {
+                    None => {
+                        let merged = merge_review_pages(pages);
+                        for row in &merged {
                             let proj = row.review.project.trim();
-                            if !proj.is_empty() {
-                                this.known_projects.insert(proj.to_string());
+                            if !proj.is_empty() && this.known_projects.insert(proj.to_string()) {
+                                this.items_dirty = true;
                             }
                         }
-                        this.reviews = rows;
+                        this.reviews = merged;
                         this.error = None;
                     }
-                    Err(err) => {
-                        this.error = Some(err.to_string());
+                    Some(err) => {
+                        this.error = Some(err);
                     }
                 }
                 if std::mem::take(&mut this.pending_workspace_reload) {
@@ -595,28 +688,18 @@ impl ReviewsInboxView {
     }
 
     fn project_options(&self) -> Vec<String> {
-        let mut projects = self.known_projects.clone();
-        if !self.project_filter.trim().is_empty() {
-            projects.insert(self.project_filter.trim().to_string());
-        }
-        projects.into_iter().collect()
+        collect_sorted_project_options(&self.known_projects, &self.selected_projects)
     }
 }
 
 impl Render for ReviewsInboxView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_combobox_if_dirty(window, cx);
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let view = cx.entity();
         let project_options = self.project_options();
-        let active_project = self.project_filter.clone();
-        let menu_project = active_project.clone();
         let active_status = self.status_filter;
-        let project_label = if active_project.is_empty() {
-            "All projects".to_string()
-        } else {
-            format!("Project: {active_project}")
-        };
 
         let status_tabs = segmented_control(
             "reviews-status-tabs",
@@ -636,94 +719,37 @@ impl Render for ReviewsInboxView {
             },
         );
 
-        let right_controls = h_flex()
-            .min_w_0()
-            .max_w_full()
-            .items_center()
-            .gap(px(8.))
-            .flex_wrap()
-            .child(
-                Button::new("reviews-project-filter")
-                    .outline()
-                    .small()
-                    .icon(IconName::Folder)
-                    .label(project_label)
-                    .dropdown_menu({
-                        let view = view.clone();
-                        move |mut menu, _, _| {
-                            let entity = view.clone();
-                            let current_proj = menu_project.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new("All projects")
-                                    .checked(current_proj.is_empty())
-                                    .on_click(move |_, window, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.set_project_filter_with_input(
-                                                String::new(),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            );
-                            for proj in &project_options {
-                                let proj_val = proj.clone();
-                                let is_selected = current_proj == proj_val;
-                                let entity = view.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(proj.clone())
-                                        .checked(is_selected)
-                                        .on_click(move |_, window, cx| {
-                                            entity.update(cx, |this, cx| {
-                                                this.set_project_filter_with_input(
-                                                    proj_val.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }
-                    }),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(lucide_icon(
-                        IconName::Search,
-                        px(ICON_MICRO),
-                        palette.fg_subtle,
-                    ))
-                    .child(
-                        div()
-                            .w(px(180.))
-                            .child(Input::new(&self.project_filter_input).small()),
-                    ),
-            )
-            .when(!active_project.is_empty(), |el| {
+        let right_controls = render_project_combobox(
+            "reviews-project-filter",
+            &self.project_combobox,
+            &project_options,
+            palette,
+            cx,
+            {
                 let view = view.clone();
-                el.child(action_button(
-                    ActionButtonSpec {
-                        id: "reviews-project-clear".into(),
-                        label: Some("Clear".into()),
-                        icon: Some(IconName::X),
-                        variant: ActionVariant::Ghost,
-                        size: ActionSize::Standard,
-                        disabled: false,
-                        tooltip: None,
-                        palette,
-                    },
-                    move |window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.set_project_filter_with_input(String::new(), window, cx);
-                        });
-                    },
-                ))
-            })
-            .into_any_element();
+                Rc::new(move |slug, _, cx| {
+                    view.update(cx, |this, cx| this.add_project_filter(slug, cx));
+                })
+            },
+        );
+
+        let selected_pills = render_selected_project_pills(
+            "reviews-project-filter",
+            &self.selected_projects,
+            palette,
+            {
+                let view = view.clone();
+                Rc::new(move |slug, _, cx| {
+                    view.update(cx, |this, cx| this.remove_project_filter(&slug, cx));
+                })
+            },
+            {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    view.update(cx, |this, cx| this.clear_project_filter(window, cx));
+                })
+            },
+        );
 
         let header = v_flex()
             .w_full()
@@ -744,7 +770,8 @@ impl Render for ReviewsInboxView {
                     .items_center()
                     .justify_between()
                     .child(status_tabs),
-            );
+            )
+            .when_some(selected_pills, |el, pills| el.child(pills));
 
         let body = if !self.connected && self.reviews.is_empty() {
             surface_card(palette)
@@ -1066,5 +1093,51 @@ impl Render for ReviewsInboxView {
                     .child(header)
                     .child(body),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_and_project_reviews_support_multiple_selected_projects() {
+        let row = |id: &str, project: &str, updated_at: i64| ReviewSummary {
+            review: crate::api::ReviewInfo {
+                id: id.to_string(),
+                project: project.to_string(),
+                updated_at: Some(updated_at),
+                status: pb::ReviewStatus::Open,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let merged = merge_review_pages(vec![
+            vec![row("rev_a", "alpha", 10), row("rev_dup", "alpha", 20)],
+            vec![row("rev_dup", "alpha", 20), row("rev_b", "beta", 30)],
+        ]);
+        let merged_ids: Vec<String> = merged.iter().map(|r| r.review.id.clone()).collect();
+        assert_eq!(merged_ids, vec!["rev_b", "rev_dup", "rev_a"]);
+
+        let ws = WorkspaceState {
+            has_snapshot: true,
+            reviews: vec![
+                row("rev_1", "krakozhia", 1),
+                row("rev_2", "rapira", 2),
+                row("rev_3", "infra", 3),
+            ],
+            ..Default::default()
+        };
+        let multi: BTreeSet<String> = ["krakozhia", "rapira"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let projected_ids: Vec<String> =
+            project_workspace_reviews(&ws, InboxStatusFilter::Active, &multi)
+                .into_iter()
+                .map(|r| r.review.id)
+                .collect();
+        assert_eq!(projected_ids, vec!["rev_1", "rev_2"]);
     }
 }

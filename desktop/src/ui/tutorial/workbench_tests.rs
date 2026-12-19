@@ -1654,6 +1654,16 @@ fn tutorial_workbench_inbox_live_projection_filters_fallback_and_open(cx: &mut T
         })
     });
 
+    // Adding a second project tag queries both projects and merges results cleanly.
+    visual_cx.update_entity(&inbox_entity, |inbox, cx| {
+        inbox.add_project_filter("krakozhia".to_string(), cx);
+    });
+    pump_until(visual_cx, "multi-project filter merged All results", || {
+        visual_cx.read_entity(&inbox_entity, |inbox, _| {
+            !inbox.loading && inbox.selected_projects.len() == 2 && inbox.tutorials.len() == 3
+        })
+    });
+
     // Opening a tutorial emits OpenTutorial and navigates Shell to TutorialDetail.
     visual_cx.update_entity(&inbox_entity, |_, cx| {
         cx.emit(TutorialsInboxEvent::OpenTutorial {

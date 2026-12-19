@@ -1,17 +1,17 @@
-use std::collections::BTreeSet;
-use std::time::Duration;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashSet};
+use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, Window, div, px,
+    Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    div, px,
 };
 use gpui_component::WindowExt as _;
 use gpui_component::button::{Button, ButtonVariant, ButtonVariants as _};
+use gpui_component::combobox::ComboboxEvent;
 use gpui_component::dialog::AlertDialog;
-use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_component::notification::NotificationType;
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use gpui_kit_assets::IconName;
@@ -31,11 +31,15 @@ use crate::ui::kit::{
 };
 use crate::ui::push_toast;
 use crate::ui::review::badges::now_unix_secs;
+use crate::ui::tag_filter::{
+    ProjectComboboxState, collect_sorted_project_options, new_project_combobox,
+    render_project_combobox, render_selected_project_pills, selected_set_from_values,
+    sync_project_combobox,
+};
 
 use super::tutorial_status_style;
 
 const INBOX_FETCH_LIMIT: i32 = 200;
-const PROJECT_FILTER_DEBOUNCE_MS: u64 = 180;
 
 /// Events emitted from `TutorialsInboxView` to `AppShell`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,13 +165,12 @@ fn can_project_from_workspace(state: &WorkspaceState, status: TutorialStatusFilt
 fn project_workspace_tutorials(
     state: &WorkspaceState,
     status: TutorialStatusFilter,
-    project_filter: &str,
+    selected_projects: &BTreeSet<String>,
 ) -> Vec<TutorialSummaryItem> {
-    let slug = project_filter.trim();
     state
         .tutorials
         .iter()
-        .filter(|item| slug.is_empty() || item.project == slug)
+        .filter(|item| selected_projects.is_empty() || selected_projects.contains(&item.project))
         .filter(|item| match status {
             TutorialStatusFilter::Active => item.is_active(),
             TutorialStatusFilter::Ready => item.status == pb::TutorialStatus::Ready,
@@ -180,10 +183,39 @@ fn project_workspace_tutorials(
         .collect()
 }
 
+fn merge_tutorial_pages(
+    pages: Vec<Vec<TutorialSummaryItem>>,
+    status_filter: TutorialStatusFilter,
+) -> Vec<TutorialSummaryItem> {
+    let mut seen = HashSet::new();
+    let mut merged = Vec::new();
+    for page in pages {
+        for row in page {
+            if status_filter == TutorialStatusFilter::Active
+                && !is_active_tutorial_status(row.tutorial.status)
+            {
+                continue;
+            }
+            if seen.insert(row.tutorial.id.clone()) {
+                merged.push(row);
+            }
+        }
+    }
+    merged.sort_by(|a, b| {
+        Reverse(a.tutorial.updated_at.unwrap_or(i64::MIN))
+            .cmp(&Reverse(b.tutorial.updated_at.unwrap_or(i64::MIN)))
+            .then_with(|| a.tutorial.id.cmp(&b.tutorial.id))
+    });
+    merged.truncate(INBOX_FETCH_LIMIT as usize);
+    merged
+}
+
 /// Interactive Learn the PR tutorials inbox bound to live `WorkspaceStore` state with gRPC fallback.
 pub struct TutorialsInboxView {
-    pub(crate) project_filter: String,
-    project_filter_input: Entity<InputState>,
+    pub(crate) selected_projects: BTreeSet<String>,
+    project_combobox: Entity<ProjectComboboxState>,
+    items_dirty: bool,
+    selection_dirty: bool,
     pub(super) status_filter: TutorialStatusFilter,
     pub(super) tutorials: Vec<TutorialSummaryItem>,
     known_projects: BTreeSet<String>,
@@ -194,7 +226,6 @@ pub struct TutorialsInboxView {
     workspace_store: Option<Entity<WorkspaceStore>>,
     last_workspace_tutorials: Vec<WorkspaceTutorialItem>,
     pending_workspace_reload: bool,
-    project_debounce_task: Option<Task<()>>,
     load_task: Option<Task<()>>,
     action_task: Option<Task<()>>,
     load_generation: u64,
@@ -207,30 +238,27 @@ impl EventEmitter<TutorialsInboxEvent> for TutorialsInboxView {}
 impl TutorialsInboxView {
     /// Initializes the tutorials inbox, subscribes to live workspace deltas, and loads rows when connected.
     pub fn new(connected: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let project_filter_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Filter project...")
-                .clean_on_escape()
-        });
-        let filter_sub =
-            cx.subscribe(
-                &project_filter_input,
-                |this, _, event: &InputEvent, cx| match event {
-                    InputEvent::PressEnter { .. } => this.apply_project_input(cx),
-                    InputEvent::Change => this.on_project_input_changed(cx),
-                    _ => {}
-                },
-            );
+        let project_combobox = new_project_combobox(window, cx);
+        let combobox_sub = cx.subscribe(
+            &project_combobox,
+            |this, _, event: &ComboboxEvent<_>, cx| {
+                if let ComboboxEvent::Change(values) = event {
+                    this.apply_combobox_selection(selected_set_from_values(values), cx);
+                }
+            },
+        );
         let workspace_store = cx.try_global::<WorkspaceStoreGlobal>().map(|g| g.0.clone());
-        let mut subscriptions = vec![filter_sub];
+        let mut subscriptions = vec![combobox_sub];
         if let Some(ws) = &workspace_store {
             subscriptions.push(cx.observe(ws, |this, ws, cx| {
                 this.on_workspace_changed(&ws, cx);
             }));
         }
         let mut view = Self {
-            project_filter: String::new(),
-            project_filter_input,
+            selected_projects: BTreeSet::new(),
+            project_combobox,
+            items_dirty: true,
+            selection_dirty: false,
             status_filter: TutorialStatusFilter::Active,
             tutorials: Vec::new(),
             known_projects: BTreeSet::new(),
@@ -241,7 +269,6 @@ impl TutorialsInboxView {
             workspace_store,
             last_workspace_tutorials: Vec::new(),
             pending_workspace_reload: false,
-            project_debounce_task: None,
             load_task: None,
             action_task: None,
             load_generation: 0,
@@ -285,6 +312,9 @@ impl TutorialsInboxView {
                 changed = true;
             }
         }
+        if changed {
+            self.items_dirty = true;
+        }
         changed
     }
 
@@ -301,7 +331,7 @@ impl TutorialsInboxView {
             return false;
         }
         let projected =
-            project_workspace_tutorials(state, self.status_filter, &self.project_filter);
+            project_workspace_tutorials(state, self.status_filter, &self.selected_projects);
         self.cancel_in_flight_load();
         self.tutorials = projected;
         self.error = None;
@@ -336,7 +366,7 @@ impl TutorialsInboxView {
                     let projected = project_workspace_tutorials(
                         state,
                         self.status_filter,
-                        &self.project_filter,
+                        &self.selected_projects,
                     );
                     let updated =
                         self.tutorials != projected || self.error.is_some() || self.loading;
@@ -376,7 +406,6 @@ impl TutorialsInboxView {
                 }
             }
             WorkspaceSyncAction::ReloadServer => {
-                self.project_debounce_task = None;
                 self.reload(cx);
             }
         }
@@ -386,7 +415,6 @@ impl TutorialsInboxView {
     pub fn reset_for_connection(&mut self, connected: bool, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.connection_generation = self.connection_generation.wrapping_add(1);
-        self.project_debounce_task = None;
         self.load_task = None;
         self.action_task = None;
         self.last_workspace_tutorials.clear();
@@ -395,6 +423,7 @@ impl TutorialsInboxView {
         self.connected = connected;
         self.tutorials.clear();
         self.known_projects.clear();
+        self.items_dirty = true;
         self.error = None;
         self.loading = false;
         if connected {
@@ -412,7 +441,6 @@ impl TutorialsInboxView {
         self.connected = connected;
         if !connected {
             self.cancel_in_flight_load();
-            self.project_debounce_task = None;
             self.action_task = None;
             self.busy = false;
             cx.notify();
@@ -428,74 +456,123 @@ impl TutorialsInboxView {
         }
     }
 
-    /// Clears any active project filter and updates the search input control.
+    /// Clears all selected project filters and synchronizes the combobox.
     pub fn clear_project_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.set_project_filter_with_input(String::new(), window, cx);
+        let had_any = !self.selected_projects.is_empty();
+        self.selected_projects.clear();
+        self.items_dirty = true;
+        self.selection_dirty = true;
+        self.sync_combobox_if_dirty(window, cx);
+        if had_any {
+            self.refresh_active_view(cx);
+        } else {
+            cx.notify();
+        }
     }
 
-    /// Programmatically sets the project filter and synchronizes the visible input control.
+    /// Replaces active project filters with `projects` and refreshes matching tutorials.
+    pub fn set_project_filters(&mut self, projects: BTreeSet<String>, cx: &mut Context<Self>) {
+        let next: BTreeSet<String> = projects
+            .into_iter()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if self.selected_projects == next {
+            return;
+        }
+        for slug in &next {
+            self.known_projects.insert(slug.clone());
+        }
+        self.selected_projects = next;
+        self.items_dirty = true;
+        self.selection_dirty = true;
+        self.refresh_active_view(cx);
+    }
+
+    /// Adds one project slug (including unlisted custom slugs) to the active filter set.
+    pub fn add_project_filter(&mut self, project: String, cx: &mut Context<Self>) {
+        let trimmed = project.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let added_known = self.known_projects.insert(trimmed.clone());
+        let added_selected = self.selected_projects.insert(trimmed);
+        if !added_known && !added_selected {
+            return;
+        }
+        self.items_dirty = true;
+        self.selection_dirty = true;
+        self.refresh_active_view(cx);
+    }
+
+    /// Removes one project slug from the active filter set.
+    pub fn remove_project_filter(&mut self, project: &str, cx: &mut Context<Self>) {
+        if !self.selected_projects.remove(project.trim()) {
+            return;
+        }
+        self.selection_dirty = true;
+        self.refresh_active_view(cx);
+    }
+
+    /// Programmatically sets a single project filter (or clears when empty) and synchronizes the combobox.
     pub fn set_project_filter_with_input(
         &mut self,
         project: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.project_debounce_task = None;
         let trimmed = project.trim().to_string();
-        if self.project_filter == trimmed {
+        let next = if trimmed.is_empty() {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([trimmed])
+        };
+        let changed = self.selected_projects != next;
+        for slug in &next {
+            self.known_projects.insert(slug.clone());
+        }
+        self.selected_projects = next;
+        self.items_dirty = true;
+        self.selection_dirty = true;
+        self.sync_combobox_if_dirty(window, cx);
+        if changed {
+            self.refresh_active_view(cx);
+        }
+    }
+
+    fn apply_combobox_selection(&mut self, next: BTreeSet<String>, cx: &mut Context<Self>) {
+        if self.selected_projects == next {
             return;
         }
-        self.project_filter = trimmed.clone();
-        self.project_filter_input.update(cx, |input, cx| {
-            input.set_value(trimmed, window, cx);
-        });
+        self.selected_projects = next;
         self.refresh_active_view(cx);
     }
 
-    fn on_project_input_changed(&mut self, cx: &mut Context<Self>) {
-        let next = self
-            .project_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if self.project_filter == next {
+    fn sync_combobox_if_dirty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.items_dirty && !self.selection_dirty {
             return;
         }
-        self.project_filter = next;
-        if self.try_project_from_workspace(cx) || !self.connected {
-            self.project_debounce_task = None;
-            cx.notify();
-            return;
-        }
-        self.project_debounce_task = Some(cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(PROJECT_FILTER_DEBOUNCE_MS))
-                .await;
-            let _ = view.update(cx, |this, cx| {
-                this.project_debounce_task = None;
-                this.refresh_active_view(cx);
+        let items_dirty = std::mem::take(&mut self.items_dirty);
+        let selection_dirty = std::mem::take(&mut self.selection_dirty);
+        if selection_dirty {
+            let options = self.project_options();
+            sync_project_combobox(
+                &self.project_combobox,
+                &options,
+                &self.selected_projects,
+                window,
+                cx,
+            );
+        } else if items_dirty {
+            let options = self.project_options();
+            let items: Vec<SharedString> = options.into_iter().map(SharedString::from).collect();
+            self.project_combobox.update(cx, |state, cx| {
+                state.set_items(
+                    gpui_component::searchable_list::SearchableVec::new(items),
+                    window,
+                    cx,
+                );
             });
-        }));
-        cx.notify();
-    }
-
-    fn apply_project_input(&mut self, cx: &mut Context<Self>) {
-        let had_pending_debounce = self.project_debounce_task.take().is_some();
-        let next = self
-            .project_filter_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let changed = self.project_filter != next;
-        self.project_filter = next;
-        if !self.try_project_from_workspace(cx) {
-            if changed || had_pending_debounce {
-                self.reload(cx);
-            }
-        } else {
-            cx.notify();
         }
     }
 
@@ -504,7 +581,6 @@ impl TutorialsInboxView {
         if self.status_filter == status {
             return;
         }
-        self.project_debounce_task = None;
         self.status_filter = status;
         self.refresh_active_view(cx);
     }
@@ -512,7 +588,6 @@ impl TutorialsInboxView {
     /// Loads matching tutorials from `TutorialService.ListTutorials` when local projection does not apply.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         self.load_generation = self.load_generation.wrapping_add(1);
-        self.project_debounce_task = None;
         self.pending_workspace_reload = false;
         let generation = self.load_generation;
         if !self.connected {
@@ -524,41 +599,59 @@ impl TutorialsInboxView {
 
         let status_filter = self.status_filter;
         let query = status_filter.to_query();
-        let filter = ListTutorialsFilter {
-            project: self.project_filter.clone(),
-            status: query.status,
-            all_statuses: query.all_statuses,
-            limit: INBOX_FETCH_LIMIT,
+        let projects: Vec<String> = if self.selected_projects.is_empty() {
+            vec![String::new()]
+        } else {
+            self.selected_projects.iter().cloned().collect()
         };
-        let call = cx.global::<GrpcClient>().list_tutorials(filter);
+        let client = cx.global::<GrpcClient>();
+        let calls: Vec<_> = projects
+            .into_iter()
+            .map(|project| {
+                client.list_tutorials(ListTutorialsFilter {
+                    project,
+                    status: query.status,
+                    all_statuses: query.all_statuses,
+                    limit: INBOX_FETCH_LIMIT,
+                })
+            })
+            .collect();
         self.loading = true;
         self.error = None;
         cx.notify();
 
         self.load_task = Some(cx.spawn(async move |view, cx| {
-            let outcome = call.recv().await;
+            let mut pages = Vec::with_capacity(calls.len());
+            let mut first_error = None;
+            for call in calls {
+                match call.recv().await {
+                    Ok(rows) => pages.push(rows),
+                    Err(err) => {
+                        first_error = Some(err.to_string());
+                        break;
+                    }
+                }
+            }
             let _ = view.update(cx, |this, cx| {
                 if this.load_generation != generation {
                     return;
                 }
                 this.loading = false;
                 this.load_task = None;
-                match outcome {
-                    Ok(mut rows) => {
-                        for row in &rows {
+                match first_error {
+                    None => {
+                        let merged = merge_tutorial_pages(pages, status_filter);
+                        for row in &merged {
                             let proj = row.tutorial.project.trim();
-                            if !proj.is_empty() {
-                                this.known_projects.insert(proj.to_string());
+                            if !proj.is_empty() && this.known_projects.insert(proj.to_string()) {
+                                this.items_dirty = true;
                             }
                         }
-                        if status_filter == TutorialStatusFilter::Active {
-                            rows.retain(|row| is_active_tutorial_status(row.tutorial.status));
-                        }
-                        this.tutorials = rows;
+                        this.tutorials = merged;
                         this.error = None;
                     }
-                    Err(err) => {
-                        this.error = Some(err.to_string());
+                    Some(err) => {
+                        this.error = Some(err);
                     }
                 }
                 if std::mem::take(&mut this.pending_workspace_reload) {
@@ -668,7 +761,7 @@ impl TutorialsInboxView {
                 projects.insert(proj.to_string());
             }
         }
-        projects.into_iter().collect()
+        collect_sorted_project_options(&projects, &self.selected_projects)
     }
 }
 
@@ -713,19 +806,13 @@ fn render_step_progress(completed: i32, total: i32, palette: ThemePalette) -> gp
 }
 
 impl Render for TutorialsInboxView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_combobox_if_dirty(window, cx);
         let palette = ThemePalette::for_mode(cx.theme().mode);
         let now = now_unix_secs();
         let view = cx.entity();
         let project_options = self.project_options();
-        let active_project = self.project_filter.clone();
-        let menu_project = active_project.clone();
         let active_status = self.status_filter;
-        let project_label = if active_project.is_empty() {
-            "All projects".to_string()
-        } else {
-            format!("Project: {active_project}")
-        };
 
         let status_tabs = segmented_control(
             "tutorials-status-tabs",
@@ -745,162 +832,37 @@ impl Render for TutorialsInboxView {
             },
         );
 
-        let mut filter_bar = h_flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .justify_between()
-            .flex_wrap()
-            .gap(px(10.))
-            .child(status_tabs);
-
-        if !project_options.is_empty() {
-            let mut chips = h_flex()
-                .min_w_0()
-                .items_center()
-                .gap(px(4.))
-                .flex_wrap()
-                .child(action_button(
-                    ActionButtonSpec {
-                        id: "tutorials-chip-all".into(),
-                        label: Some("All projects".into()),
-                        icon: active_project.is_empty().then_some(IconName::Check),
-                        variant: if active_project.is_empty() {
-                            ActionVariant::Secondary
-                        } else {
-                            ActionVariant::Ghost
-                        },
-                        size: ActionSize::Row,
-                        disabled: false,
-                        tooltip: None,
-                        palette,
-                    },
-                    {
-                        let view = view.clone();
-                        move |window, cx| {
-                            view.update(cx, |this, cx| {
-                                this.set_project_filter_with_input(String::new(), window, cx);
-                            });
-                        }
-                    },
-                ));
-            for proj in &project_options {
-                let is_selected = active_project == *proj;
-                let proj_val = proj.clone();
+        let right_controls = render_project_combobox(
+            "tutorials-project-filter",
+            &self.project_combobox,
+            &project_options,
+            palette,
+            cx,
+            {
                 let view = view.clone();
-                chips = chips.child(action_button(
-                    ActionButtonSpec {
-                        id: SharedString::from(format!("tutorials-chip-{proj}")),
-                        label: Some(proj.clone().into()),
-                        icon: is_selected.then_some(IconName::Check),
-                        variant: if is_selected {
-                            ActionVariant::Secondary
-                        } else {
-                            ActionVariant::Ghost
-                        },
-                        size: ActionSize::Row,
-                        disabled: false,
-                        tooltip: None,
-                        palette,
-                    },
-                    move |window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.set_project_filter_with_input(proj_val.clone(), window, cx);
-                        });
-                    },
-                ));
-            }
-            filter_bar = filter_bar.child(chips);
-        }
+                Rc::new(move |slug, _, cx| {
+                    view.update(cx, |this, cx| this.add_project_filter(slug, cx));
+                })
+            },
+        );
 
-        let right_controls = h_flex()
-            .min_w_0()
-            .max_w_full()
-            .items_center()
-            .gap(px(8.))
-            .flex_wrap()
-            .child(
-                Button::new("tutorials-project-filter")
-                    .outline()
-                    .small()
-                    .icon(IconName::Folder)
-                    .label(project_label)
-                    .dropdown_menu({
-                        let view = view.clone();
-                        move |mut menu, _, _| {
-                            let entity = view.clone();
-                            let current_proj = menu_project.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new("All projects")
-                                    .checked(current_proj.is_empty())
-                                    .on_click(move |_, window, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.set_project_filter_with_input(
-                                                String::new(),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    }),
-                            );
-                            for proj in &project_options {
-                                let proj_val = proj.clone();
-                                let is_selected = current_proj == proj_val;
-                                let entity = view.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(proj.clone())
-                                        .checked(is_selected)
-                                        .on_click(move |_, window, cx| {
-                                            entity.update(cx, |this, cx| {
-                                                this.set_project_filter_with_input(
-                                                    proj_val.clone(),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                );
-                            }
-                            menu
-                        }
-                    }),
-            )
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(lucide_icon(
-                        IconName::Search,
-                        px(ICON_MICRO),
-                        palette.fg_subtle,
-                    ))
-                    .child(
-                        div()
-                            .w(px(180.))
-                            .child(Input::new(&self.project_filter_input).small()),
-                    ),
-            )
-            .when(!active_project.is_empty(), |el| {
+        let selected_pills = render_selected_project_pills(
+            "tutorials-project-filter",
+            &self.selected_projects,
+            palette,
+            {
                 let view = view.clone();
-                el.child(action_button(
-                    ActionButtonSpec {
-                        id: "tutorials-project-clear".into(),
-                        label: Some("Clear".into()),
-                        icon: Some(IconName::X),
-                        variant: ActionVariant::Ghost,
-                        size: ActionSize::Standard,
-                        disabled: false,
-                        tooltip: None,
-                        palette,
-                    },
-                    move |window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.set_project_filter_with_input(String::new(), window, cx);
-                        });
-                    },
-                ))
-            })
-            .into_any_element();
+                Rc::new(move |slug, _, cx| {
+                    view.update(cx, |this, cx| this.remove_project_filter(&slug, cx));
+                })
+            },
+            {
+                let view = view.clone();
+                Rc::new(move |window, cx| {
+                    view.update(cx, |this, cx| this.clear_project_filter(window, cx));
+                })
+            },
+        );
 
         let header = v_flex()
             .w_full()
@@ -915,7 +877,17 @@ impl Render for TutorialsInboxView {
                 Some(right_controls),
                 palette,
             ))
-            .child(filter_bar);
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(status_tabs),
+            )
+            .when_some(selected_pills, |el, pills| el.child(pills));
 
         let body = if !self.connected && self.tutorials.is_empty() {
             surface_card(palette)
@@ -1173,7 +1145,7 @@ mod tests {
             name: &'a str,
             capped: bool,
             status: TutorialStatusFilter,
-            project: &'a str,
+            projects: &'a [&'a str],
             can_project: bool,
             want_ids: &'a [&'a str],
         }
@@ -1182,7 +1154,7 @@ mod tests {
                 name: "active projects all active across projects",
                 capped: false,
                 status: TutorialStatusFilter::Active,
-                project: "",
+                projects: &[],
                 can_project: true,
                 want_ids: &["tut_ready", "tut_gen"],
             },
@@ -1190,15 +1162,31 @@ mod tests {
                 name: "ready filters to project and ready status",
                 capped: false,
                 status: TutorialStatusFilter::Ready,
-                project: "krakozhia",
+                projects: &["krakozhia"],
                 can_project: true,
                 want_ids: &["tut_ready"],
+            },
+            ProjCase {
+                name: "active filters to multiple selected projects",
+                capped: false,
+                status: TutorialStatusFilter::Active,
+                projects: &["krakozhia", "rapira"],
+                can_project: true,
+                want_ids: &["tut_ready", "tut_gen"],
+            },
+            ProjCase {
+                name: "active excludes unmatched projects",
+                capped: false,
+                status: TutorialStatusFilter::Active,
+                projects: &["infra"],
+                can_project: true,
+                want_ids: &[],
             },
             ProjCase {
                 name: "generating tab projects generating only",
                 capped: false,
                 status: TutorialStatusFilter::Generating,
-                project: "",
+                projects: &[],
                 can_project: true,
                 want_ids: &["tut_gen"],
             },
@@ -1206,7 +1194,7 @@ mod tests {
                 name: "all tab disables local projection",
                 capped: false,
                 status: TutorialStatusFilter::All,
-                project: "",
+                projects: &[],
                 can_project: false,
                 want_ids: &["tut_ready", "tut_gen"],
             },
@@ -1214,7 +1202,7 @@ mod tests {
                 name: "failed tab disables local projection",
                 capped: false,
                 status: TutorialStatusFilter::Failed,
-                project: "",
+                projects: &[],
                 can_project: false,
                 want_ids: &[],
             },
@@ -1222,7 +1210,7 @@ mod tests {
                 name: "capped snapshot disables local projection",
                 capped: true,
                 status: TutorialStatusFilter::Active,
-                project: "",
+                projects: &[],
                 can_project: false,
                 want_ids: &["tut_ready", "tut_gen"],
             },
@@ -1231,18 +1219,56 @@ mod tests {
         for case in cases {
             let mut s = state.clone();
             s.tutorials_snapshot_capped = case.capped;
+            let selected: BTreeSet<String> =
+                case.projects.iter().map(|p| (*p).to_string()).collect();
             assert_eq!(
                 can_project_from_workspace(&s, case.status),
                 case.can_project,
                 "case '{}'",
                 case.name
             );
-            let got: Vec<String> = project_workspace_tutorials(&s, case.status, case.project)
+            let got: Vec<String> = project_workspace_tutorials(&s, case.status, &selected)
                 .into_iter()
                 .map(|t| t.tutorial.id)
                 .collect();
             let want: Vec<String> = case.want_ids.iter().map(|s| (*s).to_string()).collect();
             assert_eq!(got, want, "case '{}'", case.name);
         }
+    }
+
+    #[test]
+    fn merge_tutorial_pages_dedups_filters_active_and_sorts_desc() {
+        let row = |id: &str, updated_at: i64, status: pb::TutorialStatus| TutorialSummaryItem {
+            tutorial: TutorialRecord {
+                id: id.to_string(),
+                updated_at: Some(updated_at),
+                status,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let pages = vec![
+            vec![
+                row("tut_old", 10, pb::TutorialStatus::Ready),
+                row("tut_dup", 20, pb::TutorialStatus::Ready),
+                row("tut_failed", 50, pb::TutorialStatus::Failed),
+            ],
+            vec![
+                row("tut_dup", 20, pb::TutorialStatus::Ready),
+                row("tut_new", 30, pb::TutorialStatus::Generating),
+            ],
+        ];
+        let active_ids: Vec<String> =
+            merge_tutorial_pages(pages.clone(), TutorialStatusFilter::Active)
+                .into_iter()
+                .map(|r| r.tutorial.id)
+                .collect();
+        assert_eq!(active_ids, vec!["tut_new", "tut_dup", "tut_old"]);
+
+        let all_ids: Vec<String> = merge_tutorial_pages(pages, TutorialStatusFilter::All)
+            .into_iter()
+            .map(|r| r.tutorial.id)
+            .collect();
+        assert_eq!(all_ids, vec!["tut_failed", "tut_new", "tut_dup", "tut_old"]);
     }
 }
