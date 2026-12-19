@@ -26,6 +26,50 @@ const CUSTOM_ICONS: &[(&str, &[u8])] = &[
         include_bytes!("../assets/icons/file-rs.svg"),
     ),
     (
+        "icons/file-swift.svg",
+        include_bytes!("../assets/icons/file-swift.svg"),
+    ),
+    (
+        "icons/file-py.svg",
+        include_bytes!("../assets/icons/file-py.svg"),
+    ),
+    (
+        "icons/file-php.svg",
+        include_bytes!("../assets/icons/file-php.svg"),
+    ),
+    (
+        "icons/file-c.svg",
+        include_bytes!("../assets/icons/file-c.svg"),
+    ),
+    (
+        "icons/file-web.svg",
+        include_bytes!("../assets/icons/file-web.svg"),
+    ),
+    (
+        "icons/file-css.svg",
+        include_bytes!("../assets/icons/file-css.svg"),
+    ),
+    (
+        "icons/file-hcl.svg",
+        include_bytes!("../assets/icons/file-hcl.svg"),
+    ),
+    (
+        "icons/file-make.svg",
+        include_bytes!("../assets/icons/file-make.svg"),
+    ),
+    (
+        "icons/file-kt.svg",
+        include_bytes!("../assets/icons/file-kt.svg"),
+    ),
+    (
+        "icons/file-java.svg",
+        include_bytes!("../assets/icons/file-java.svg"),
+    ),
+    (
+        "icons/file-rb.svg",
+        include_bytes!("../assets/icons/file-rb.svg"),
+    ),
+    (
         "icons/file-go.svg",
         include_bytes!("../assets/icons/file-go.svg"),
     ),
@@ -127,6 +171,17 @@ pub fn lucide_icon(name: gpui_kit_assets::IconName, size: Pixels, color: Hsla) -
 pub enum FileTypeIcon {
     Rust,
     Go,
+    Swift,
+    Python,
+    Php,
+    C,
+    Web,
+    Css,
+    Hcl,
+    Build,
+    Kotlin,
+    Java,
+    Ruby,
     TypeScript,
     JavaScript,
     Cargo,
@@ -151,6 +206,21 @@ impl FileTypeIcon {
         if lower_name == "cargo.toml" || lower_name == "cargo.lock" {
             return Self::Cargo;
         }
+        if lower_name == "go.mod" || lower_name == "go.sum" || lower_name == "go.work" {
+            return Self::Go;
+        }
+        if lower_name == "package.resolved" {
+            return Self::Json;
+        }
+        if matches!(
+            lower_name.as_str(),
+            "makefile" | "gnumakefile" | "cmakelists.txt"
+        ) {
+            return Self::Build;
+        }
+        if matches!(lower_name.as_str(), "gemfile" | "rakefile" | "podfile") {
+            return Self::Ruby;
+        }
         if lower_name == "dockerfile"
             || lower_name == "containerfile"
             || lower_name.starts_with("dockerfile.")
@@ -166,13 +236,24 @@ impl FileTypeIcon {
         match ext {
             "rs" => Self::Rust,
             "go" => Self::Go,
+            "swift" => Self::Swift,
+            "py" | "pyi" => Self::Python,
+            "php" | "phtml" => Self::Php,
+            "c" | "h" | "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "m" | "mm" => Self::C,
+            "html" | "htm" | "xml" | "plist" | "entitlements" | "storyboard" | "xib" => Self::Web,
+            "css" | "scss" | "sass" => Self::Css,
+            "tf" | "tfvars" | "hcl" => Self::Hcl,
+            "mk" | "pbxproj" | "xcconfig" | "modulemap" => Self::Build,
+            "kt" | "kts" => Self::Kotlin,
+            "java" => Self::Java,
+            "rb" | "erb" => Self::Ruby,
             "ts" | "tsx" | "mts" | "cts" => Self::TypeScript,
             "js" | "jsx" | "mjs" | "cjs" => Self::JavaScript,
             "proto" => Self::Proto,
             "sql" => Self::Sql,
             "toml" => Self::Toml,
             "yaml" | "yml" => Self::Yaml,
-            "json" | "jsonc" => Self::Json,
+            "json" | "jsonc" | "xcstrings" => Self::Json,
             "md" | "mdx" | "markdown" => Self::Markdown,
             "sh" | "bash" | "zsh" | "fish" => Self::Shell,
             "svg" => Self::Svg,
@@ -185,6 +266,17 @@ impl FileTypeIcon {
         match self {
             Self::Rust => "icons/file-rs.svg",
             Self::Go => "icons/file-go.svg",
+            Self::Swift => "icons/file-swift.svg",
+            Self::Python => "icons/file-py.svg",
+            Self::Php => "icons/file-php.svg",
+            Self::C => "icons/file-c.svg",
+            Self::Web => "icons/file-web.svg",
+            Self::Css => "icons/file-css.svg",
+            Self::Hcl => "icons/file-hcl.svg",
+            Self::Build => "icons/file-make.svg",
+            Self::Kotlin => "icons/file-kt.svg",
+            Self::Java => "icons/file-java.svg",
+            Self::Ruby => "icons/file-rb.svg",
             Self::TypeScript => "icons/file-ts.svg",
             Self::JavaScript => "icons/file-js.svg",
             Self::Cargo => "icons/file-cargo.svg",
@@ -204,13 +296,14 @@ impl FileTypeIcon {
     /// Returns the OpenCode accent color paired with this file type.
     pub fn color(self, palette: ThemePalette) -> Hsla {
         match self {
-            Self::Rust | Self::Cargo => palette.orange,
-            Self::Go | Self::Proto | Self::Shell => palette.aqua,
-            Self::TypeScript | Self::Sql | Self::Docker => palette.info,
+            Self::Rust | Self::Cargo | Self::Swift | Self::Java | Self::Web => palette.orange,
+            Self::Go | Self::Proto | Self::Shell | Self::Css => palette.aqua,
+            Self::TypeScript | Self::Sql | Self::Docker | Self::Python | Self::C => palette.info,
             Self::JavaScript | Self::Toml => palette.warn,
-            Self::Yaml | Self::Svg => palette.ai,
+            Self::Yaml | Self::Svg | Self::Php | Self::Hcl | Self::Kotlin => palette.ai,
             Self::Markdown => palette.ok,
-            Self::Json | Self::Generic => palette.fg_muted,
+            Self::Ruby => palette.danger,
+            Self::Json | Self::Build | Self::Generic => palette.fg_muted,
         }
     }
 
@@ -244,6 +337,17 @@ mod tests {
         let variants = [
             FileTypeIcon::Rust,
             FileTypeIcon::Go,
+            FileTypeIcon::Swift,
+            FileTypeIcon::Python,
+            FileTypeIcon::Php,
+            FileTypeIcon::C,
+            FileTypeIcon::Web,
+            FileTypeIcon::Css,
+            FileTypeIcon::Hcl,
+            FileTypeIcon::Build,
+            FileTypeIcon::Kotlin,
+            FileTypeIcon::Java,
+            FileTypeIcon::Ruby,
             FileTypeIcon::TypeScript,
             FileTypeIcon::JavaScript,
             FileTypeIcon::Cargo,
@@ -302,6 +406,36 @@ mod tests {
         let cases = [
             ("desktop/src/main.rs", FileTypeIcon::Rust),
             ("internal/eventbus/bus.go", FileTypeIcon::Go),
+            ("go.mod", FileTypeIcon::Go),
+            ("go.sum", FileTypeIcon::Go),
+            ("go.work", FileTypeIcon::Go),
+            ("Slowo/Cards.swift", FileTypeIcon::Swift),
+            ("Package.swift", FileTypeIcon::Swift),
+            ("Package.resolved", FileTypeIcon::Json),
+            ("Localizable.xcstrings", FileTypeIcon::Json),
+            ("Slowo.entitlements", FileTypeIcon::Web),
+            ("Info.plist", FileTypeIcon::Web),
+            ("Main.storyboard", FileTypeIcon::Web),
+            ("Launch.xib", FileTypeIcon::Web),
+            ("index.html", FileTypeIcon::Web),
+            ("schema.xml", FileTypeIcon::Web),
+            ("styles.scss", FileTypeIcon::Css),
+            ("main.tf", FileTypeIcon::Hcl),
+            ("vars.tfvars", FileTypeIcon::Hcl),
+            ("terragrunt.hcl", FileTypeIcon::Hcl),
+            ("Makefile", FileTypeIcon::Build),
+            ("CMakeLists.txt", FileTypeIcon::Build),
+            ("Slowo.xcodeproj/project.pbxproj", FileTypeIcon::Build),
+            ("Config.xcconfig", FileTypeIcon::Build),
+            ("module.modulemap", FileTypeIcon::Build),
+            ("script.py", FileTypeIcon::Python),
+            ("index.php", FileTypeIcon::Php),
+            ("bridge.mm", FileTypeIcon::C),
+            ("main.hpp", FileTypeIcon::C),
+            ("App.kt", FileTypeIcon::Kotlin),
+            ("Main.java", FileTypeIcon::Java),
+            ("Gemfile", FileTypeIcon::Ruby),
+            ("app.rb", FileTypeIcon::Ruby),
             ("web/src/app.tsx", FileTypeIcon::TypeScript),
             ("scripts/index.mjs", FileTypeIcon::JavaScript),
             ("desktop/Cargo.toml", FileTypeIcon::Cargo),
